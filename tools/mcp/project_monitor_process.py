@@ -1,9 +1,7 @@
 """Detached worker process identity, version compatibility and liveness observation."""
 from __future__ import annotations
 
-import csv
 import hashlib
-import io
 import json
 import os
 import subprocess
@@ -11,6 +9,7 @@ import sys
 import uuid
 from pathlib import Path
 
+from chem_compute_core.local_process import windows_pid_is_alive as _windows_pid_is_alive
 from chem_mcp_shared import JsonDict
 from project_monitor_delivery import _dispatch_pending_wakeups
 from project_monitor_store import _append_event, _atomic_json, _file_lock, _read_state, _stored_json
@@ -87,25 +86,6 @@ def _spawn_worker(directory: Path) -> int:
         },
     )
     return int(child.pid)
-
-
-def _windows_pid_is_alive(pid: int) -> bool | None:
-    try:
-        result = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-            capture_output=True,
-            check=False,
-            text=True,
-            timeout=5,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if result.returncode != 0:
-        return None
-    return any(
-        len(row) > 1 and row[1].isdigit() and int(row[1]) == pid
-        for row in csv.reader(io.StringIO(result.stdout))
-    )
 
 
 def _worker_is_alive(directory: Path) -> bool | None:

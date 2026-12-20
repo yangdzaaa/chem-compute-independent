@@ -147,6 +147,7 @@ def test_project_mcp_catalog_exposes_historical_job_recovery(tmp_path: Path) -> 
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
         )["result"]["tools"]
         expected = {
+            "chem_compute_project_monitor",
             "chem_compute_project_adopt",
             "chem_compute_project_recover",
             "chem_compute_project_reconcile",

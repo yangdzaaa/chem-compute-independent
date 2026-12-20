@@ -258,6 +258,7 @@ MCP_DISCOVERY_STAGE_TOOLS = {
     ),
     "monitor": frozenset(
         {
+            "chem_compute_project_monitor",
             "chem_compute_project_status",
             "chem_compute_project_tasks",
             "chem_compute_background_monitor",

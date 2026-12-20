@@ -26,6 +26,7 @@ from chem_compute_core.durable_state import (
     DurableStateWriteRequest,
     DurableStateWriteStatus,
 )
+from chem_compute_core.local_process import process_is_alive
 
 from chem_compute_ops.task_record_storage import TASK_SCOPE
 from chem_compute_ops.workbench_catalog import is_expired_development_project
@@ -176,21 +177,59 @@ class OperationStore:
                 return payload
         raise RuntimeError("operation_record_conflict")
 
+    def monitor_records(self, task_ids: list[str]) -> dict[str, Any]:
+        """Read selected task observations without fetching unrelated project data."""
+        prefix = self.project_id + ":"
+        keys = list(dict.fromkeys(prefix + task_id for task_id in task_ids))
+        reader = getattr(self.store, "read_scope_recent_page", None)
+        if reader is None:
+            return {key[len(prefix):]: row for key in keys if (
+                row := self.store.read(DurableStateKey(scope="workbench_monitor", entity_id=key))
+            )}
+        records = {}
+        for start in range(0, len(keys), 100):
+            batch = keys[start:start + 100]
+            rows, _ = reader("workbench_monitor", entity_prefix=prefix, entity_ids=batch,
+                             limit=len(batch), include_total=False)
+            records.update((row.key.entity_id[len(prefix):], row) for row in rows)
+        return records
+
+    def _unfinished(self) -> Iterator[Any]:
+        prefix = self.project_id + ":"
+        page = getattr(self.store, "read_scope_recent_page", None)
+        if page is None:
+            reader = getattr(self.store, "read_scope", None)
+            if reader is not None:
+                yield from reader(OPERATION_SCOPE, entity_prefix=prefix, limit=1000)
+            return
+        for status in ("accepted", "running"):
+            before = None
+            while True:
+                rows, _ = page(OPERATION_SCOPE, entity_prefix=prefix, payload_equals={"status": status},
+                               before=before, limit=100, include_total=False)
+                yield from rows
+                if len(rows) < 100:
+                    break
+                before = (rows[-1].recorded_at.isoformat(), rows[-1].key.entity_id)
+
     def recover(self) -> None:
         # A lost HTTP response must never cause an automatic resubmission.
-        reader = getattr(self.store, "read_scope", None)
-        if reader is None:
-            return
-        records = reader(OPERATION_SCOPE, entity_prefix=self.project_id + ":", limit=1000)
-        for record in records:
+        for record in self._unfinished():
             payload = record.payload
-            if payload.get("status") in {"accepted", "running"}:
-                action = payload.get("action")
-                self.update(
-                    payload["operation_id"],
-                    status="uncertain" if action in {"submit", "cancel"} else "failed",
-                    error={"code": "service_interrupted", "reconcile_required": action == "submit"},
-                )
+            if payload.get("status") not in {"accepted", "running"}:
+                continue
+            if process_is_alive(payload.get("owner_pid")) is not False:
+                continue
+            # A concurrent completion always wins over this startup snapshot.
+            action = payload.get("action")
+            self.store.compare_and_set(DurableStateWriteRequest(
+                key=record.key, schema_ref=OPERATION_SCHEMA, expected_revision=record.revision,
+                recorded_at=datetime.now(UTC), payload={
+                    **payload, "updated_at": utc_now(),
+                    "status": "uncertain" if action in {"submit", "cancel"} else "failed",
+                    "error": {"code": "service_interrupted", "reconcile_required": action == "submit"},
+                },
+            ))
 
 
 class WorkbenchService:
@@ -589,6 +628,7 @@ class WorkbenchService:
             receipt = store.update(
                 operation_id,
                 status="accepted",
+                owner_pid=os.getpid(),
                 action=action,
                 task_id=task_id,
                 created_at=utc_now(),

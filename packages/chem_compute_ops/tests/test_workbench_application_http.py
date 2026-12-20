@@ -231,6 +231,59 @@ def test_restart_marks_unknown_submit_and_does_not_resubmit(setup):
     service.close()
 
 
+def test_history_over_one_thousand_recovers_only_interrupted_work(setup):
+    service, project, _ = setup
+    store = service.operations[project.id]
+    for n in range(1001):
+        store.update(f"{n:032x}", status="completed", action="status")
+    store.update("f" * 32, status="accepted", action="cancel")
+    store.recover()
+    assert store.get("f" * 32)["status"] == "uncertain"
+    assert store.get("0" * 32)["status"] == "completed"
+    service.close()
+
+
+def test_second_workbench_preserves_live_submission(setup):
+    service, project, application = setup
+    store = service.operations[project.id]
+    try:
+        receipt = service.enqueue(project, "live", "submit", {})
+        OperationStore(store.store, project.id).recover()
+        assert store.get(receipt["operation_id"])["status"] in {"accepted", "running"}
+    finally:
+        application.gate.set()
+        service.close()
+
+
+def test_task_list_batches_monitor_reads_by_project(setup, monkeypatch):
+    service, project, app = setup
+    backend = service.operations[project.id].store
+    batches = []
+    read_page = backend.read_scope_recent_page
+
+    def read(scope, **options):
+        if scope == "workbench_monitor":
+            batches.append(len(options["entity_ids"]))
+            assert not options["include_total"]
+        return read_page(scope, **options)
+
+    def listing(action, arguments):
+        return {"tasks": [{"task_id": str(n)} for n in range(205)]}
+
+    backend.compare_and_set(DurableStateWriteRequest(
+        key=DurableStateKey(scope="workbench_monitor", entity_id=project.id + ":144"),
+        schema_ref="chem_compute.workbench.monitor.v1", expected_revision=0,
+        payload={"task_id": "144", "stale": True}, recorded_at=datetime.now(UTC),
+    ))
+    monkeypatch.setattr(backend, "read_scope_recent_page", read)
+    monkeypatch.setattr(app, "call", listing)
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        result = client.get(f"/api/projects/{project.id}/tasks/").json()
+        assert result["tasks"][144]["monitor"]["task_id"] == "144"
+        assert "monitor" not in result["tasks"][143]
+    assert batches == [100, 100, 5]
+
+
 def test_sse_cursor_gap_requests_snapshot_and_keeps_project_identity(setup):
     service, project, _ = setup
     initial = service.event_snapshot(None)[0]

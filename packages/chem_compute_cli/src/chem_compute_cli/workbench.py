@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Annotated, Any, cast
 
 import typer
+from chem_compute_core.local_process import process_is_alive
 
 app = typer.Typer(help="Independent local project workbench; no model or MCP connection.")
 _RUNTIME_ROOT = Path(__file__).resolve().parents[4]
@@ -125,15 +126,7 @@ def service_health(state: dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 def _process_alive(pid: Any) -> bool:
-    if type(pid) is not int or pid < 1:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+    return process_is_alive(pid) is not False
 
 
 def _add_running_project(state: dict[str, Any], root: str) -> dict[str, Any]:

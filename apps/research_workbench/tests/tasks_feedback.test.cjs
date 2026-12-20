@@ -30,6 +30,30 @@ const { TasksPane } = compile("tasks-pane", name => {
   throw new Error(name);
 });
 const settle = () => new Promise(resolve => setImmediate(resolve));
+
+test("poll only the selected project and stop when the operation receipt is missing", async () => {
+  let url;
+  const api = { project: {id: "project.one"}, request: async path => {url = path; throw {status: 404};} };
+  const pane = new TasksPane(new Element("section"), api, () => {}, () => false, () => {});
+  const state = pane.beginOperation("one", "提交");
+  pane.followOperation("id", "one", state);
+  await settle();
+  assert.equal(url, "/api/operations/id?project_id=project.one");
+  assert.equal(state.pending, false);
+  assert.equal(state.envelope.status, "uncertain");
+});
+
+test("a partial task listing cannot silently deselect the active task", async () => {
+  const messages = [];
+  let data = { tasks: [{ task_id: "one", status: "submitted" }] };
+  const pane = new TasksPane(new Element("section"), { get: async () => data }, text => messages.push(text), () => false, () => {});
+  await pane.selectTask("one");
+  data = { tasks: [], status: "partial", has_more: true, pagination_status: "task_index_changed" };
+  await pane.refresh();
+  assert.equal(pane.taskId, "one");
+  assert.equal(messages.length, 1);
+  assert.equal(pane.tasks[0].task_id, "one");
+});
 function all(node) { return [node, ...node.children.flatMap(all)]; }
 
 test("task action feedback appears before POST resolves and never follows another task", async () => {

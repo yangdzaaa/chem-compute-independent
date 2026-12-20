@@ -88,6 +88,12 @@ Recovery also leaves the parent's Slurm dependency behind. Pass an explicit
 `scheduler_dependency` at preparation or submission only if the new run must
 wait for another job. Reuse the returned local and remote paths on retry.
 
+Discover monitoring actions with `chem_compute_list_tools` using
+`server="chem-compute"` and `stage="monitor"`. The installed CLI also accepts
+`chem-compute project monitor --request request.json` with the same project
+arguments. A partial snapshot can include jobs without current observations.
+Read the per-task results before deciding which tasks require a new query.
+
 For one bounded observation across a non-VASP project task, use
 `chem_compute_project_monitor`. It performs one scheduler or local-process
 observation, keeps the latest parser step and explicit convergence markers

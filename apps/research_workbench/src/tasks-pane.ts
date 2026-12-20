@@ -73,12 +73,18 @@ export class TasksPane {
   async refresh(): Promise<void> {
     const sequence = ++this.loadSequence;
     try {
-      const result = await this.api.get<{ tasks: Task[] } | Task[]>("tasks");
-      if (sequence !== this.loadSequence) return;
-      this.tasks = Array.isArray(result) ? result : result.tasks || [];
+      const result = await this.api.get<{ tasks: Task[], status?: string, has_more?: boolean } | Task[]>("tasks");
+      if (this.closed || sequence !== this.loadSequence) return;
+      const rows = Array.isArray(result) ? result : result.tasks;
+      if (!Array.isArray(rows)) throw new Error("未取得任务列表");
+      if (!Array.isArray(result) && (result.has_more || result.status === "partial")) {
+        this.notify("任务列表读取不完整，请刷新。", true);
+        if (this.tasks.length) return;
+      }
+      this.tasks = rows;
       if (this.selectedId && !this.tasks.some(task => this.id(task) === this.selectedId)) this.selectedId = null;
       this.render();
-    } catch (error) { this.notify(`任务读取失败（保留已显示记录）：${errorText(error)}`, true); }
+    } catch (error) { if (!this.closed && sequence === this.loadSequence) this.notify(`任务读取失败（保留已显示记录）：${errorText(error)}`, true); }
   }
 
   private id(task: Task): string { return task.task_id || task.id || task.logical_task_id; }
@@ -309,13 +315,18 @@ export class TasksPane {
     const poll = async () => {
       if (this.closed || this.operations.get(key) !== state) return;
       try {
-        const result = await this.api.request<Record<string, any>>(`/api/operations/${encodeURIComponent(id)}`);
+        const scope = this.api.project?.id ? `?project_id=${encodeURIComponent(this.api.project.id)}` : "";
+        const result = await this.api.request<Record<string, any>>(`/api/operations/${encodeURIComponent(id)}${scope}`);
         if (this.closed || this.operations.get(key) !== state) return;
         state.envelope = result; state.pending = operationFeedback(state.label, result).pending;
         this.renderOperation();
         if (!state.pending) { await this.refresh(); return; }
       } catch (error) {
         if (this.closed || this.operations.get(key) !== state) return;
+        if ((error as { status?: number })?.status === 404) {
+          state.envelope = { operation_id: id, status: "uncertain", error: errorText(error) };
+          state.pending = false; this.render(); return;
+        }
         state.envelope = { operation_id: id, status: "running", observation_error: errorText(error) };
         this.renderOperation();
       }

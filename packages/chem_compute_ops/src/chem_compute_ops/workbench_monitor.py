@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from chem_compute_core.durable_state import DurableStateKey, DurableStateWriteRequest
+from chem_compute_core.local_process import process_is_alive
 
 from ._file_lock import project_file_lock
 from .workbench_service import list_project_tasks, utc_now
@@ -86,6 +86,9 @@ def observe_projects(service: WorkbenchService) -> None:
             )
     if not candidates:
         return
+    # Polling updates the task index order. A stable rotation prevents busy
+    # tasks from repeatedly displacing older jobs on the next tick.
+    candidates.sort(key=lambda item: (item[0].id, item[1]))
     offset = service._monitor_offset % len(candidates)
     ordered = candidates[offset:] + candidates[:offset]
     selected = ordered[:16]
@@ -126,10 +129,9 @@ def _legacy_worker_is_live(project: Any, monitor_id: str) -> bool:
             return False
         if not 0 <= age <= 90:
             return False
-        os.kill(pid, 0)
+        return process_is_alive(pid) is True
     except (OSError, KeyError, TypeError, ValueError):
         return False
-    return True
 
 
 def _defer_legacy_monitor(service: Any, project: Any, task_id: str, monitor_id: str) -> None:

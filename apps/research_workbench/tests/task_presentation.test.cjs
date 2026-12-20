@@ -11,6 +11,17 @@ const exportsObject = {};
 vm.runInNewContext(compiled, { exports: exportsObject, Intl, Date });
 const { formatStatus, formatLocalTime, formatResource, formatDuration, formatDiagnostic, operationFeedback, rawValue, taskActionReason } = exportsObject;
 
+test("incomplete or uncertain domain replies never show a successful operation", () => {
+  for (const result of [{ status: "BLOCK" }, { status: "partial" }, { status: "uncertain" },
+    { status: "denied" }, { status: "submitted", submission_uncertain: true },
+    { status: "submitted", persistence_status: "failed" }]) {
+    const feedback = operationFeedback("提交", {status: "completed", result});
+    assert.equal(feedback.pending, false);
+    assert.notEqual(feedback.severity, "success", JSON.stringify(result));
+  }
+  assert.equal(operationFeedback("提交", {status: "blocked"}).pending, false);
+});
+
 test("task and scheduler status labels remain concise Chinese while retaining raw details", () => {
   assert.equal(formatStatus("submitted"), "已提交");
   assert.equal(formatStatus("RUNNING"), "运行中");

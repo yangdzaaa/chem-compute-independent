@@ -159,15 +159,23 @@ export interface OperationFeedback { text: string; severity: "pending" | "succes
 
 /** A completed HTTP worker can still contain a blocked or unknown domain result. */
 export function operationFeedback(label: string, envelope: Record<string, any>): OperationFeedback {
-  const status = String(envelope.status || "accepted");
+  const status = String(envelope.status || "accepted").toLowerCase();
   const result = envelope.result && typeof envelope.result === "object" ? envelope.result : {};
-  if (!["completed", "failed", "uncertain", "cancelled"].includes(status)) return { text: envelope.observation_error ? `${label}：进度读取暂时中断，正在重试。${formatDiagnostic(envelope.observation_error)}。服务端操作仍可能继续，请勿重复发起。` : `${label}：${status === "accepted" ? "服务已接收，正在处理…" : "正在处理…"}`, severity: "pending", pending: true };
-  const outcome = String(result.status || status);
+  if (["accepted", "queued", "pending", "running"].includes(status)) return { text: envelope.observation_error ? `${label}：进度读取暂时中断，正在重试。${formatDiagnostic(envelope.observation_error)}。服务端操作仍可能继续，请勿重复发起。` : `${label}：${status === "accepted" ? "服务已接收，正在处理…" : "正在处理…"}`, severity: "pending", pending: true };
+  const outcome = String(result.status || status).toLowerCase();
   const reason = formatDiagnostic([envelope.error, result.blockers, result.error, result.diagnostics, result.scheduler?.errors]);
-  if (["failed", "error", "blocked", "unknown", "uncertain", "submission_unknown", "cancelled"].includes(status) || ["blocked", "unknown", "error", "failed", "submission_unknown"].includes(outcome)) {
+  if (result.submission_uncertain || result.persistence_status === "failed" || result.next_action === "reconcile" ||
+      ["uncertain", "submission_unknown"].some(value => status === value || outcome === value)) {
+    return { text: `${label}：结果待核对。请先核对作业记录，避免重复提交。`, severity: "warning", pending: false };
+  }
+  if (outcome === "partial" || status === "partial") {
+    return { text: `${label}：仅部分完成，请查看技术详情。`, severity: "warning", pending: false };
+  }
+  if (status !== "completed" || ["block", "blocked", "denied", "invalid", "unknown", "error", "failed", "timeout"].includes(outcome)) {
     const identityPending = outcome === "unknown" && Array.isArray(result.blockers) && result.blockers.some((code: string) => ["scheduler_submission_identity_not_bound", "scheduler_job_identity_mismatch"].includes(code));
-    const state = identityPending ? "调度器记录已读取，作业归属待核对" : outcome === "unknown" ? "未取得有效状态" : status === "uncertain" || outcome === "submission_unknown" ? "结果待核对" : outcome === "blocked" ? "暂未执行" : status === "cancelled" ? "已取消" : "失败";
-    return { text: `${label}：${state}${reason !== MISSING_LABEL ? `。${reason}` : "。请查看查询诊断或技术详情。"}`, severity: outcome === "blocked" || outcome === "unknown" || status === "uncertain" ? "warning" : "error", pending: false };
+    const blocked = ["blocked", "block", "denied"].includes(outcome);
+    const state = identityPending ? "调度器记录已读取，作业归属待核对" : outcome === "unknown" ? "未取得有效状态" : blocked ? "暂未执行" : status === "cancelled" ? "已取消" : "失败";
+    return { text: `${label}：${state}${reason !== MISSING_LABEL ? `。${reason}` : "。请查看查询诊断或技术详情。"}`, severity: blocked || outcome === "unknown" ? "warning" : "error", pending: false };
   }
   const scheduler = Array.isArray(result.scheduler_states) ? result.scheduler_states.map(formatStatus).join("、") : "";
   return { text: `${label}：已完成${scheduler ? ` · ${scheduler}` : ""}。${label === "读取日志" ? "日志已更新到下方“日志与产物”。" : label === "查询状态" ? "下方显示最近一次实际查询结果。" : ""}`, severity: "success", pending: false };

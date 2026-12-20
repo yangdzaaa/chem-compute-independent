@@ -375,7 +375,7 @@ def project_action(
     action: Annotated[
         str,
         typer.Argument(
-            help="prepare, submit, status, collect, analyze, tasks, cancel, reconcile, recover, "
+            help="prepare, submit, status, monitor, collect, analyze, tasks, cancel, adjust_queue, reconcile, recover, "
             "batch, workflow, advance, vasp_assess, adopt, route or free_energy"
         ),
     ],

@@ -271,17 +271,12 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
             result = await run_in_threadpool(service.call, project, "tasks", arguments)
         else:
             result = await run_in_threadpool(list_project_tasks, service, project)
-        from chem_compute_core.durable_state import DurableStateKey
-
-        for task in result.get("tasks", []):
-            if not isinstance(task, dict) or not task.get("task_id"):
-                continue
-            record = await run_in_threadpool(
-                service.operations[project.id].store.read,
-                DurableStateKey(
-                    scope="workbench_monitor", entity_id=project.id + ":" + task["task_id"]
-                ),
-            )
+        rows = [task for task in result.get("tasks", []) if isinstance(task, dict) and task.get("task_id")]
+        observations = await run_in_threadpool(
+            service.operations[project.id].monitor_records, [task["task_id"] for task in rows],
+        )
+        for task in rows:
+            record = observations.get(task["task_id"])
             if record:
                 task["monitor"] = record.payload
                 scheduler = task.setdefault("scheduler", {})

@@ -10,13 +10,13 @@ from pathlib import Path
 from typing import Any
 
 CLIENT = r"""
-import asyncio,json,sys
+import asyncio,json,os,sys
 from mcp import ClientSession,StdioServerParameters
 from mcp.client.stdio import stdio_client
 async def main():
     configuration=json.loads(sys.argv[1])
     request=json.loads(sys.stdin.read())
-    parameters=StdioServerParameters(command=configuration["command"],args=configuration.get("args",[]),env=configuration.get("env"))
+    parameters=StdioServerParameters(command=configuration["command"],args=configuration["args"],env=dict(os.environ))
     async with stdio_client(parameters) as streams:
         async with ClientSession(*streams) as session:
             await session.initialize()
@@ -71,6 +71,10 @@ def resolve_manager_root(
         (legacy / "active-release.json").is_file() or (legacy / "launch_active.py").is_file()
     ):
         return legacy.absolute()
+    if system in {"Darwin", "macOS"} and not default.exists():
+        managed = home / "Chem_Compute" / "manager"
+        if (managed / "active-release.json").is_file() and (managed / "launch_active.py").is_file():
+            return managed.absolute()
     return default.absolute()
 
 
@@ -81,6 +85,8 @@ def call_project_action(
         "prepare",
         "submit",
         "status",
+        "monitor",
+        "adjust_queue",
         "collect",
         "analyze",
         "tasks",
@@ -109,7 +115,6 @@ def call_project_action(
     config = {
         "command": str(python),
         "args": ["-I", str(launcher)],
-        "env": dict(os.environ),
     }
     result = subprocess.run(
         [str(python), "-I", "-c", CLIENT, json.dumps(config)],

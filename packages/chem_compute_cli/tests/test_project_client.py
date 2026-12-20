@@ -93,6 +93,15 @@ def test_manager_root_resolver_uses_existing_legacy_layout_without_moving_it(tmp
     assert resolve_manager_root(platform_name="Darwin", home=home, environ={}) == canonical
 
 
+def test_mac_managed_root_is_found_only_with_an_existing_install(tmp_path):
+    root = tmp_path / "Chem_Compute" / "manager"
+    root.mkdir(parents=True)
+    assert resolve_manager_root(home=tmp_path, environ={}, platform_name="Darwin") != root
+    (root / "launch_active.py").touch()
+    (root / "active-release.json").touch()
+    assert resolve_manager_root(home=tmp_path, environ={}, platform_name="Darwin") == root
+
+
 def test_project_client_uses_temporary_home_default_manager(monkeypatch, tmp_path):
     import chem_compute_cli.project_client as client
 
@@ -121,7 +130,7 @@ def test_project_client_uses_temporary_home_default_manager(monkeypatch, tmp_pat
 
 
 @pytest.mark.parametrize(
-    "action", ["status", "batch", "workflow", "recover", "advance", "vasp_assess"]
+    "action", ["status", "batch", "workflow", "recover", "advance", "vasp_assess", "monitor", "adjust_queue"]
 )
 def test_project_client_keeps_current_virtualenv_interpreter_and_routes_installed_runtime(
     monkeypatch, tmp_path, action
@@ -129,6 +138,7 @@ def test_project_client_keeps_current_virtualenv_interpreter_and_routes_installe
     import chem_compute_cli.project_client as client
 
     root = tmp_path / "manager"
+    monkeypatch.setenv("TEST_PRIVATE_CONFIG", "must-stay-out-of-argv")
     root.mkdir()
     python = tmp_path / "python"
     python.write_text("test")
@@ -140,6 +150,7 @@ def test_project_client_keeps_current_virtualenv_interpreter_and_routes_installe
     def run(command, **kwargs):
         assert command[0] == str(python) and command[1] == "-I"
         configuration = json.loads(command[-1])
+        assert "must-stay-out-of-argv" not in str(command)
         assert configuration["args"] == ["-I", str(root / "launch_active.py")]
         request = json.loads(kwargs["input"])
         assert request["action"] == action

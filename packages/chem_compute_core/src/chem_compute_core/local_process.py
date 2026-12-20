@@ -2,12 +2,47 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import os
 import signal
 import subprocess
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
+
+
+def windows_pid_is_alive(pid: int) -> bool | None:
+    """Probe without sending a signal. Windows does not support POSIX signal zero."""
+    try:
+        result = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+            capture_output=True, check=False, text=True, timeout=5,
+        )
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    return any(
+        len(row) > 1 and row[1].isdigit() and int(row[1]) == pid
+        for row in csv.reader(io.StringIO(result.stdout))
+    )
+
+
+def process_is_alive(pid: object) -> bool | None:
+    if type(pid) is not int or not 0 < pid <= 2**31 - 1:
+        return False
+    if os.name == "nt":
+        return windows_pid_is_alive(pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+    return True
 
 
 def run_local_process(
