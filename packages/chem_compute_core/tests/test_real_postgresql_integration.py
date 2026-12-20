@@ -282,6 +282,97 @@ class TestRealPostgresqlIntegration:
         ready_tasks = queue.get_ready_tasks(limit=10)
         ready_ids = [t.spec.task_id for t in ready_tasks]
         assert "pg-test-task-dependent" in ready_ids
+        late = queue.enqueue_task(dependent_spec.model_copy(update={"task_id": "late"}))
+        assert late.state == QueueTaskState.READY
+        assert queue.get_ready_tasks(task_id="late", limit=1) == (late,)
+
+    def test_scope_recovery_and_idle_connections(self, queue):
+        from psycopg2.extensions import TRANSACTION_STATUS_IDLE
+
+        spec = QueueTaskSpec(
+            task_id="first", campaign_id="other", graph_id="graph", node_id="n",
+            engine_family="vasp", runner_profile_ref="local.mock", task_payload={},
+            authorization_ref=DomainRef(ref_type="authorization", ref_id="auth.first"),
+            decision_package_ref=DomainRef(ref_type="research_decision", ref_id="decision.test"),
+        )
+        queue.enqueue_task(spec)
+        target = queue.enqueue_task(spec.model_copy(update={
+            "task_id": "second", "campaign_id": "target",
+            "authorization_ref": DomainRef(ref_type="authorization", ref_id="auth.second"),
+            "enqueued_at": datetime.now(UTC),
+        }))
+        queue.get_task("second")
+        assert all(c.get_transaction_status() == TRANSACTION_STATUS_IDLE for c in queue._connections)
+        queue._connections[-1].close()
+        assert queue.get_ready_tasks(campaign_id="target", limit=1) == (target,)
+        with pytest.raises(ValueError, match="dispatch_runner_profile_mismatch"):
+            queue.mark_dispatched(task_id="second", run_id="wrong", runner_profile_ref="wrong")
+        observed = queue.claim_ready_task(task_id="second", claim_id="claim")
+        assert queue.get_dispatch_claims(engine_family="orca") == ()
+        assert queue.get_dispatch_claims(campaign_id="target") == (observed,)
+        with pytest.raises(ValueError, match="recovery_claim_snapshot_changed"):
+            queue.bind_recovered_dispatch(
+                expected=observed.model_copy(update={"retry_count": 1}), run_id="accepted",
+            )
+        recovered = queue.bind_recovered_dispatch(expected=observed, run_id="accepted")
+        assert recovered.run_id == "accepted" and recovered.state == QueueTaskState.DISPATCHED
+
+    def test_dispatchable_limit_skips_expired_authority(self, queue):
+        spec = QueueTaskSpec(
+            task_id="first", campaign_id="batch", graph_id="graph", node_id="n",
+            engine_family="vasp", runner_profile_ref="local.mock", task_payload={},
+            authorization_ref=DomainRef(ref_type="authorization", ref_id="auth.one"),
+            decision_package_ref=DomainRef(ref_type="research_decision", ref_id="decision.test"),
+        )
+        queue.enqueue_task(spec)
+        valid = queue.enqueue_task(spec.model_copy(update={
+            "task_id": "second", "enqueued_at": datetime.now(UTC),
+            "authorization_ref": DomainRef(ref_type="authorization", ref_id="auth.two"),
+        }))
+        peer = PostgresqlQueueConsumer(
+            profile=queue._profile, connection_pool_size=0,
+            authorization_ticket_resolver=lambda ref: _queue_ticket(ref) if ref.ref_id == "auth.two" else None,
+        )
+        assert peer.get_ready_tasks(limit=1) == (valid,)
+        with pytest.raises(ValueError):
+            peer.claim_ready_task(task_id="first", claim_id="revoked")
+        assert queue.get_task("first").dispatch_claim_id is None
+
+    def test_concurrent_parents_release_one_successor(self, queue, monkeypatch):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        spec = QueueTaskSpec(
+            task_id="child", campaign_id="batch", graph_id="graph", node_id="child",
+            engine_family="vasp", runner_profile_ref="local.mock", task_payload={},
+            authorization_ref=DomainRef(ref_type="authorization", ref_id="auth.one"),
+            decision_package_ref=DomainRef(ref_type="research_decision", ref_id="decision.test"),
+            depends_on_task_ids=("p1", "p2"),
+        )
+        for parent in spec.depends_on_task_ids:
+            queue.enqueue_task(spec.model_copy(update={
+                "task_id": parent, "node_id": parent, "depends_on_task_ids": (),
+            }))
+            queue.mark_dispatched(task_id=parent, run_id="run." + parent, runner_profile_ref="local.mock")
+        queue.enqueue_task(spec)
+        assert queue.get_active_tasks(campaign_id="other", limit=1) == ()
+        assert len(queue.get_active_tasks(campaign_id="batch", graph_id="graph")) == 2
+        barrier = Barrier(2, timeout=10)
+        check = queue._check_and_update_dependents
+
+        def simultaneous_check(cursor, parent):
+            barrier.wait()
+            check(cursor, parent)
+
+        monkeypatch.setattr(queue, "_check_and_update_dependents", simultaneous_check)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [
+                pool.submit(queue.mark_completed, task_id=key, evidence_refs=("output." + key,))
+                for key in spec.depends_on_task_ids
+            ]
+            for future in futures:
+                future.result(timeout=15)
+        assert [task.spec.task_id for task in queue.get_ready_tasks()] == ["child"]
 
     def test_postgresql_queue_metrics(
         self,

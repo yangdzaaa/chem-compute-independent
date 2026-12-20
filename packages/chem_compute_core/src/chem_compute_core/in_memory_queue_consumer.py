@@ -23,13 +23,13 @@ from chem_compute_core.queue_consumer import (
     QueueTaskSpec,
     QueueTaskState,
     _checked_recovery_claim,
+    _dependencies_collected,
     _require_current_attempt,
     _require_recovery_claim_match,
 )
 from chem_compute_core.recovery_receipts import (
     CompletionOutputReceipt,
     checked_completion_output_receipt,
-    completion_receipt_blockers,
     new_queue_attempt_id,
 )
 
@@ -75,7 +75,10 @@ class InMemoryQueueConsumer(QueueConsumerPort):
                 raise ValueError(f"Task {spec.task_id} already exists")
 
             # Determine initial state based on dependencies
-            state = QueueTaskState.READY if not spec.depends_on_task_ids else QueueTaskState.PENDING
+            state = (
+                QueueTaskState.READY if _dependencies_collected(spec.depends_on_task_ids, self._tasks.get)
+                else QueueTaskState.PENDING
+            )
 
             record = QueueTaskRecord(
                 spec=spec,
@@ -90,12 +93,19 @@ class InMemoryQueueConsumer(QueueConsumerPort):
         *,
         engine_family: str | None = None,
         limit: int = 10,
+        campaign_id: str | None = None,
+        task_id: str | None = None,
     ) -> tuple[QueueTaskRecord, ...]:
         """Get tasks that are ready to dispatch."""
+        if type(limit) is not int or not 1 <= limit <= 10_000:
+            raise ValueError("ready_task_limit_invalid")
         with self._lock:
             ready_tasks: list[QueueTaskRecord] = []
 
-            for task in self._tasks.values():
+            candidates = self._tasks.values() if task_id is None else (self._tasks.get(task_id),)
+            for task in candidates:
+                if task is None or (campaign_id is not None and task.spec.campaign_id != campaign_id):
+                    continue
                 # Skip if not in READY state
                 if task.state != QueueTaskState.READY:
                     continue
@@ -106,23 +116,9 @@ class InMemoryQueueConsumer(QueueConsumerPort):
                 if engine_family is not None and task.spec.engine_family != engine_family:
                     continue
 
-                # Check if all dependencies are completed
-                deps_completed = all(
-                    dep_id in self._tasks and self._tasks[dep_id].state == QueueTaskState.COMPLETED
-                    for dep_id in task.spec.depends_on_task_ids
-                )
-
                 if (
-                    deps_completed
+                    _dependencies_collected(task.spec.depends_on_task_ids, self._tasks.get)
                     and self._authorization.can_dispatch(task.spec)
-                    and all(
-                        not completion_receipt_blockers(
-                            dependency.model_dump(mode="python"), dependency_task_id=dep_id
-                        )
-                        for dep_id in task.spec.depends_on_task_ids
-                        for dependency in (self._tasks.get(dep_id),)
-                        if dependency is not None
-                    )
                 ):
                     ready_tasks.append(task)
 
@@ -255,14 +251,22 @@ class InMemoryQueueConsumer(QueueConsumerPort):
             self._tasks[task_id] = updated
             return updated
 
-    def get_dispatch_claims(self, *, limit: int = 1000) -> tuple[QueueTaskRecord, ...]:
+    def get_dispatch_claims(
+        self, *, limit: int = 1000, campaign_id: str | None = None, engine_family: str | None = None,
+        task_id: str | None = None,
+        graph_id: str | None = None,
+    ) -> tuple[QueueTaskRecord, ...]:
         if type(limit) is not int or not 1 <= limit <= 10_000:
             raise ValueError("dispatch_claim_limit_invalid")
         with self._lock:
+            candidates = self._tasks.values() if task_id is None else (self._tasks.get(task_id),)
             claimed = [
                 task
-                for task in self._tasks.values()
-                if task.state == QueueTaskState.READY and task.dispatch_claim_id is not None
+                for task in candidates
+                if task is not None and task.state == QueueTaskState.READY and task.dispatch_claim_id is not None
+                and (graph_id is None or task.spec.graph_id == graph_id)
+                and (campaign_id is None or task.spec.campaign_id == campaign_id)
+                and (engine_family is None or task.spec.engine_family == engine_family)
             ]
             claimed.sort(key=lambda task: task.dispatch_claimed_at or task.state_updated_at)
             return tuple(claimed[:limit])
@@ -450,14 +454,18 @@ class InMemoryQueueConsumer(QueueConsumerPort):
             self._tasks[task_id] = updated
             return updated
 
-    def get_active_tasks(self, *, limit: int = 1000) -> tuple[QueueTaskRecord, ...]:
-        if not 1 <= limit <= 10000:
+    def get_active_tasks(
+        self, *, limit: int = 1000, campaign_id: str | None = None, graph_id: str | None = None,
+    ) -> tuple[QueueTaskRecord, ...]:
+        if type(limit) is not int or not 1 <= limit <= 10000:
             raise ValueError("active_task_limit_invalid")
         with self._lock:
             records = (
                 task
                 for task in self._tasks.values()
                 if task.state in {QueueTaskState.DISPATCHED, QueueTaskState.RUNNING}
+                and (campaign_id is None or task.spec.campaign_id == campaign_id)
+                and (graph_id is None or task.spec.graph_id == graph_id)
             )
             return tuple(sorted(records, key=lambda task: task.state_updated_at)[:limit])
 
@@ -541,14 +549,7 @@ class InMemoryQueueConsumer(QueueConsumerPort):
                 and completed_task_id in task.spec.depends_on_task_ids
             ):
                 # Check if all dependencies are now completed
-                all_deps_completed = all(
-                    dep_id in self._tasks
-                    and not completion_receipt_blockers(
-                        self._tasks[dep_id].model_dump(mode="python"),
-                        dependency_task_id=dep_id,
-                    )
-                    for dep_id in task.spec.depends_on_task_ids
-                )
+                all_deps_completed = _dependencies_collected(task.spec.depends_on_task_ids, self._tasks.get)
 
                 if all_deps_completed:
                     # Transition to READY

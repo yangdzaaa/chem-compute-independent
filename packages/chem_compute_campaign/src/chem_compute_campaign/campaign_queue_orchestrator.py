@@ -543,53 +543,29 @@ class CampaignQueueOrchestrator:
         """
         if task_id is not None and (not isinstance(task_id, str) or not task_id.strip()):
             raise ValueError("dispatch_task_id_must_be_a_nonempty_string")
-        # The existing queue port cannot filter by campaign/task. Read the current
-        # ready set before applying the campaign filter, or unrelated tasks at
-        # the head of the queue can indefinitely starve the requested campaign.
-        fetch_limit = limit
-        if campaign_id is not None or task_id is not None:
-            fetch_limit = max(limit, self._queue.get_metrics().ready_count)
+        if type(limit) is not int or not 1 <= limit <= 10_000:
+            raise ValueError("ready_task_limit_invalid")
         ready_tasks = self._queue.get_ready_tasks(
-            engine_family=engine_family,
-            limit=fetch_limit,
+            engine_family=engine_family, campaign_id=campaign_id, task_id=task_id, limit=limit,
         )
-
-        # Apply all explicit scopes before the dispatch limit. An exact request
-        # must never fall back to a higher-priority or older unrelated task.
-        if campaign_id is not None:
-            ready_tasks = tuple(t for t in ready_tasks if t.spec.campaign_id == campaign_id)
-        if task_id is not None:
-            ready_tasks = tuple(t for t in ready_tasks if t.spec.task_id == task_id)
-        ready_tasks = ready_tasks[:limit]
-
-        # Claimed READY tasks are intentionally hidden from the ordinary ready
-        # set. Surface a bounded, actionable conflict for this campaign so a
-        # second process can explain why it skipped runner submission.
-        if task_id is None:
-            claimed_tasks = self._queue.get_dispatch_claims(limit=fetch_limit)
-        else:
-            # Do not truncate a lookup of this exact existing claim behind
-            # unrelated claims. It remains read-only; recovery is a separate step.
-            selected = self._queue.get_task(task_id)
-            claimed_tasks = (
-                (selected,)
-                if selected is not None
-                and selected.state == QueueTaskState.READY
-                and selected.dispatch_claim_id is not None
-                and (engine_family is None or selected.spec.engine_family == engine_family)
-                and all(t.spec.task_id != task_id for t in ready_tasks)
-                else ()
+        # Another dispatcher may claim a candidate between these reads.
+        if len(ready_tasks) < limit and not (task_id is not None and ready_tasks):
+            claims = self._queue.get_dispatch_claims(
+                engine_family=engine_family, campaign_id=campaign_id, task_id=task_id,
+                limit=limit - len(ready_tasks),
             )
-        if campaign_id is not None:
-            claimed_tasks = tuple(t for t in claimed_tasks if t.spec.campaign_id == campaign_id)
-        if claimed_tasks:
-            ready_tasks = tuple(ready_tasks) + tuple(
-                claimed_tasks[: max(0, limit - len(ready_tasks))]
-            )
+            selected = {task.spec.task_id for task in ready_tasks}
+            ready_tasks += tuple(task for task in claims if task.spec.task_id not in selected)
 
         results: list[RunnerDispatchReceipt | RunnerDispatchFailure] = []
 
         for task in ready_tasks:
+            if (
+                (campaign_id is not None and task.spec.campaign_id != campaign_id)
+                or (engine_family is not None and task.spec.engine_family != engine_family)
+                or (task_id is not None and task.spec.task_id != task_id)
+            ):
+                continue
             if task.dispatch_claim_id is not None:
                 results.append(
                     RunnerDispatchFailure(
@@ -871,7 +847,7 @@ class CampaignQueueOrchestrator:
         recovered: list[QueueTaskRecord] = []
         claimed_ids: set[str] = set()
         before_states: dict[str, QueueTaskState] = {}
-        for task in self._queue.get_dispatch_claims(limit=limit):
+        for task in self._queue.get_dispatch_claims(limit=limit, campaign_id=campaign_id, graph_id=graph_id):
             if task.spec.campaign_id != campaign_id or task.spec.graph_id != graph_id:
                 continue
             node = node_by_id.get(task.spec.node_id)
@@ -905,7 +881,7 @@ class CampaignQueueOrchestrator:
             )
         active = tuple(
             task
-            for task in self._queue.get_active_tasks(limit=limit)
+            for task in self._queue.get_active_tasks(limit=limit, campaign_id=campaign_id, graph_id=graph_id)
             if task.spec.task_id not in claimed_ids
         )
         for task in (*recovered, *active):

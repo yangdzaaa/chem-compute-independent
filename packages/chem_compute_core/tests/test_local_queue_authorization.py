@@ -407,6 +407,22 @@ def test_ready_filter_applies_before_limit_without_hiding_valid_tasks(queue_fact
     assert queue.get_task(revoked.spec.task_id) == revoked
 
 
+def test_late_enqueue_waits_only_for_missing_output_receipts(queue_factory):
+    queue = queue_factory(skip_authorization=True)
+    parent = queue.enqueue_task(_spec()).spec.task_id
+    queue.mark_dispatched(task_id=parent, run_id="run.1", runner_profile_ref="local.synthetic")
+    queue.mark_completed(task_id=parent, evidence_refs=("output.1",))
+    late = queue.enqueue_task(_spec(task_id="late", depends_on_task_ids=(parent,)))
+    assert late.state == QueueTaskState.READY
+    waiting = queue.enqueue_task(_spec(task_id="later", depends_on_task_ids=(parent, "missing")))
+    assert waiting.state == QueueTaskState.PENDING
+    assert queue.get_ready_tasks(task_id="late", campaign_id="campaign.synthetic") == (late,)
+    assert queue.get_ready_tasks(task_id="late", campaign_id="other") == ()
+    claimed = queue.claim_ready_task(task_id="late", claim_id="claim")
+    assert queue.get_dispatch_claims(engine_family="orca") == ()
+    assert queue.get_dispatch_claims(campaign_id="campaign.synthetic") == (claimed,)
+
+
 def test_separate_sqlite_instances_claim_atomically_with_fresh_resolvers(tmp_path):
     path = tmp_path / "concurrent.sqlite3"
     ticket = _ticket()

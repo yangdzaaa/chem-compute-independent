@@ -33,13 +33,13 @@ from chem_compute_core.queue_consumer import (
     QueueTaskSpec,
     QueueTaskState,
     _checked_recovery_claim,
+    _dependencies_collected,
     _require_current_attempt,
     _require_recovery_claim_match,
 )
 from chem_compute_core.recovery_receipts import (
     CompletionOutputReceipt,
     checked_completion_output_receipt,
-    completion_receipt_blockers,
     new_queue_attempt_id,
 )
 
@@ -237,15 +237,18 @@ class SqliteQueueConsumer(QueueConsumerPort):
 
     def enqueue_task(self, spec: QueueTaskSpec) -> QueueTaskRecord:
         checked_spec = QueueTaskSpec.model_validate(spec.model_dump(mode="python"))
-        state = (
-            QueueTaskState.READY if not checked_spec.depends_on_task_ids else QueueTaskState.PENDING
-        )
-        record = QueueTaskRecord(spec=checked_spec, state=state, state_updated_at=datetime.now(UTC))
         try:
             with self._write_transaction() as connection:
                 self._authorization.authorize(checked_spec, action="queue.enqueue")
                 if self._load_task(connection, checked_spec.task_id) is not None:
                     raise ValueError(f"Task {checked_spec.task_id} already exists")
+                ready = _dependencies_collected(
+                    checked_spec.depends_on_task_ids, lambda key: self._load_task(connection, key),
+                )
+                record = QueueTaskRecord(
+                    spec=checked_spec, state=QueueTaskState.READY if ready else QueueTaskState.PENDING,
+                    state_updated_at=datetime.now(UTC),
+                )
                 serialized, digest = _record_json(record)
                 connection.execute(
                     "INSERT INTO queue_tasks(task_id, schema_version, record_json, record_sha256) "
@@ -260,11 +263,27 @@ class SqliteQueueConsumer(QueueConsumerPort):
         return record
 
     def get_ready_tasks(
-        self, *, engine_family: str | None = None, limit: int = 10
+        self, *, engine_family: str | None = None, limit: int = 10,
+        campaign_id: str | None = None,
+        task_id: str | None = None,
     ) -> tuple[QueueTaskRecord, ...]:
         if type(limit) is not int or not 1 <= limit <= 10_000:
             raise ValueError("ready_task_limit_invalid")
         with self._read_connection() as connection:
+            if task_id is not None:
+                connection.execute("BEGIN")
+                task = self._load_task(connection, task_id)
+                if (
+                    task is None or task.state != QueueTaskState.READY or task.dispatch_claim_id
+                    or (campaign_id is not None and task.spec.campaign_id != campaign_id)
+                    or (engine_family is not None and task.spec.engine_family != engine_family)
+                    or not _dependencies_collected(
+                        task.spec.depends_on_task_ids, lambda key: self._load_task(connection, key)
+                    )
+                    or not self._authorization.can_dispatch(task.spec)
+                ):
+                    return ()
+                return (task,)
             records = self._load_all(connection)
         by_id = {record.spec.task_id: record for record in records}
         priority_order = {
@@ -278,13 +297,8 @@ class SqliteQueueConsumer(QueueConsumerPort):
             for record in records
             if record.state == QueueTaskState.READY
             and (engine_family is None or record.spec.engine_family == engine_family)
-            and all(
-                dep_id in by_id
-                and not completion_receipt_blockers(
-                    by_id[dep_id].model_dump(mode="python"), dependency_task_id=dep_id
-                )
-                for dep_id in record.spec.depends_on_task_ids
-            )
+            and (campaign_id is None or record.spec.campaign_id == campaign_id)
+            and _dependencies_collected(record.spec.depends_on_task_ids, by_id.get)
             and record.dispatch_claim_id is None
             and self._authorization.can_dispatch(record.spec)
         ]
@@ -407,14 +421,22 @@ class SqliteQueueConsumer(QueueConsumerPort):
             self._store_record(connection, updated)
         return updated
 
-    def get_dispatch_claims(self, *, limit: int = 1000) -> tuple[QueueTaskRecord, ...]:
+    def get_dispatch_claims(
+        self, *, limit: int = 1000, campaign_id: str | None = None, engine_family: str | None = None,
+        task_id: str | None = None,
+        graph_id: str | None = None,
+    ) -> tuple[QueueTaskRecord, ...]:
         if type(limit) is not int or not 1 <= limit <= 10_000:
             raise ValueError("dispatch_claim_limit_invalid")
         with self._read_connection() as connection:
+            candidates = self._load_all(connection) if task_id is None else [self._load_task(connection, task_id)]
             return tuple(
                 record
-                for record in self._load_all(connection)
-                if record.state == QueueTaskState.READY and record.dispatch_claim_id is not None
+                for record in candidates
+                if record is not None and record.state == QueueTaskState.READY and record.dispatch_claim_id is not None
+                and (graph_id is None or record.spec.graph_id == graph_id)
+                and (campaign_id is None or record.spec.campaign_id == campaign_id)
+                and (engine_family is None or record.spec.engine_family == engine_family)
             )[:limit]
 
     def update_runner_state(
@@ -575,7 +597,9 @@ class SqliteQueueConsumer(QueueConsumerPort):
             self._store_record(connection, updated)
         return updated
 
-    def get_active_tasks(self, *, limit: int = 1000) -> tuple[QueueTaskRecord, ...]:
+    def get_active_tasks(
+        self, *, limit: int = 1000, campaign_id: str | None = None, graph_id: str | None = None,
+    ) -> tuple[QueueTaskRecord, ...]:
         if type(limit) is not int or not 1 <= limit <= 10_000:
             raise ValueError("active_task_limit_invalid")
         with self._read_connection() as connection:
@@ -584,6 +608,8 @@ class SqliteQueueConsumer(QueueConsumerPort):
             record
             for record in records
             if record.state in {QueueTaskState.DISPATCHED, QueueTaskState.RUNNING}
+            and (campaign_id is None or record.spec.campaign_id == campaign_id)
+            and (graph_id is None or record.spec.graph_id == graph_id)
         ]
         return tuple(sorted(active, key=lambda record: record.state_updated_at)[:limit])
 
@@ -656,13 +682,7 @@ class SqliteQueueConsumer(QueueConsumerPort):
                 continue
             if completed_task_id not in record.spec.depends_on_task_ids:
                 continue
-            if not all(
-                dep_id in by_id
-                and not completion_receipt_blockers(
-                    by_id[dep_id].model_dump(mode="python"), dependency_task_id=dep_id
-                )
-                for dep_id in record.spec.depends_on_task_ids
-            ):
+            if not _dependencies_collected(record.spec.depends_on_task_ids, by_id.get):
                 continue
             self._store_record(
                 connection,

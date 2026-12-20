@@ -35,12 +35,14 @@ from chem_compute_core.queue_consumer import (
     QueueTaskRecord,
     QueueTaskSpec,
     QueueTaskState,
+    _checked_recovery_claim,
+    _dependencies_collected,
     _require_current_attempt,
+    _require_recovery_claim_match,
 )
 from chem_compute_core.recovery_receipts import (
     CompletionOutputReceipt,
     checked_completion_output_receipt,
-    completion_receipt_blockers,
     new_queue_attempt_id,
 )
 
@@ -103,8 +105,10 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                 self._initialize_schema()
                 self._initialized = True
 
-            if self._connections:
-                return self._connections.pop()
+            while self._connections:
+                connection = self._connections.pop()
+                if not connection.closed:
+                    return connection
 
             # Create new connection
             # In production, credentials come from SecretRef environment variables
@@ -139,6 +143,14 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
 
     def _return_connection(self, conn: Any) -> None:
         """Return a connection to the pool."""
+        if conn.closed:
+            return
+        try:
+            if conn.get_transaction_status() != psycopg2.extensions.TRANSACTION_STATUS_IDLE:
+                conn.rollback()
+        except psycopg2.Error:
+            conn.close()
+            return
         with self._lock:
             if len(self._connections) < self._pool_size:
                 self._connections.append(conn)
@@ -202,21 +214,21 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                         runner_state TEXT,
                         run_id TEXT,
                         attempt_id TEXT,
-                        dispatched_at TIMESTAMP,
-                        started_at TIMESTAMP,
-                        completed_at TIMESTAMP,
+                        dispatched_at TIMESTAMPTZ,
+                        started_at TIMESTAMPTZ,
+                        completed_at TIMESTAMPTZ,
                         failure_message TEXT,
                         retry_count INTEGER NOT NULL DEFAULT 0,
                         max_retries INTEGER NOT NULL DEFAULT 3,
-                        enqueued_at TIMESTAMP NOT NULL,
-                        state_updated_at TIMESTAMP NOT NULL,
+                        enqueued_at TIMESTAMPTZ NOT NULL,
+                        state_updated_at TIMESTAMPTZ NOT NULL,
                         produced_evidence_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
                         completion_receipt JSONB,
                         dispatch_claim_contract_version TEXT,
                         dispatch_claim_id TEXT,
-                        dispatch_claimed_at TIMESTAMP,
-                        created_at TIMESTAMP NOT NULL DEFAULT NOW(),
-                        updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+                        dispatch_claimed_at TIMESTAMPTZ,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                     )
                 """)
 
@@ -230,7 +242,7 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                 )
                 cur.execute(
                     f"ALTER TABLE {self._profile.schema_name}.queue_tasks "
-                    "ADD COLUMN IF NOT EXISTS dispatch_claimed_at TIMESTAMP"
+                    "ADD COLUMN IF NOT EXISTS dispatch_claimed_at TIMESTAMPTZ"
                 )
                 cur.execute(
                     f"ALTER TABLE {self._profile.schema_name}.queue_tasks "
@@ -277,6 +289,7 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
 
         Validates authorization before enqueueing.
         """
+        spec = QueueTaskSpec.model_validate(spec.model_dump(mode="python"))
         self._authorization.authorize(spec, action="queue.enqueue")
         authorization_ref = spec.authorization_ref
         decision_package_ref = spec.decision_package_ref
@@ -294,9 +307,10 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                 if cur.fetchone():
                     raise ValueError(f"Task {spec.task_id} already exists")
 
-                # Determine initial state based on dependencies
+                dependencies = self._dependencies(cur, set(spec.depends_on_task_ids), lock=True)
                 state = (
-                    QueueTaskState.READY if not spec.depends_on_task_ids else QueueTaskState.PENDING
+                    QueueTaskState.READY if _dependencies_collected(spec.depends_on_task_ids, dependencies.get)
+                    else QueueTaskState.PENDING
                 )
 
                 now = datetime.now(UTC)
@@ -311,7 +325,7 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                         depends_on_task_ids, resource_hints, enqueued_at, state_updated_at
                     ) VALUES (
                         %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
-                    )
+                    ) RETURNING *
                 """,
                     (
                         spec.task_id,
@@ -333,13 +347,9 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                     ),
                 )
 
+                record = self._row_to_record(cur.fetchone())
                 conn.commit()
-
-                return QueueTaskRecord(
-                    spec=spec,
-                    state=state,
-                    state_updated_at=now,
-                )
+                return record
 
         except Exception:
             conn.rollback()
@@ -352,81 +362,71 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
         *,
         engine_family: str | None = None,
         limit: int = 10,
+        campaign_id: str | None = None,
+        task_id: str | None = None,
     ) -> tuple[QueueTaskRecord, ...]:
-        """Get tasks that are ready to dispatch."""
+        """Filter and check receipts before counting candidates against the limit."""
+        if type(limit) is not int or not 1 <= limit <= 10_000:
+            raise ValueError("ready_task_limit_invalid")
+        where, params = self._selection(engine_family, campaign_id, task_id)
+        query = f"""
+            SELECT * FROM {self._profile.schema_name}.queue_tasks
+            WHERE state = 'ready' AND dispatch_claim_id IS NULL {where}
+            ORDER BY CASE priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1
+                     WHEN 'normal' THEN 2 WHEN 'low' THEN 3 ELSE 999 END,
+                     enqueued_at, task_id
+            FOR UPDATE SKIP LOCKED
+        """
+        records: list[QueueTaskRecord] = []
         conn = self._get_connection()
         try:
-            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                # Build query with optional engine family filter
-                query = f"""
-                    SELECT *
-                    FROM {self._profile.schema_name}.queue_tasks
-                    WHERE state = 'ready' AND dispatch_claim_id IS NULL
-                """
-
-                params: list[Any] = []
-                if engine_family is not None:
-                    query += " AND engine_family = %s"
-                    params.append(engine_family)
-
-                # Order by priority and enqueued_at
-                query += """
-                    ORDER BY
-                        CASE priority
-                            WHEN 'critical' THEN 0
-                            WHEN 'high' THEN 1
-                            WHEN 'normal' THEN 2
-                            WHEN 'low' THEN 3
-                            ELSE 999
-                        END,
-                        enqueued_at
-                    LIMIT %s
-                    FOR UPDATE SKIP LOCKED
-                """
-                params.append(limit)
-
-                cur.execute(query, params)
-                rows = cur.fetchall()
-
-                # Convert rows to QueueTaskRecord
-                records: list[QueueTaskRecord] = []
-                for row in rows:
-                    # Check if all dependencies are completed
-                    # RealDictCursor already deserializes JSONB to Python objects
-                    depends_on = row["depends_on_task_ids"]
-                    if depends_on:
-                        cur.execute(
-                            f"""
-                            SELECT *
-                            FROM {self._profile.schema_name}.queue_tasks
-                            WHERE task_id = ANY(%s)
-                        """,
-                            (depends_on,),
-                        )
-                        dependency_rows = cur.fetchall()
-                        dependencies = {
-                            dependency_row["task_id"]: self._row_to_record(dependency_row)
-                            for dependency_row in dependency_rows
-                        }
-                        if not all(
-                            dep_id in dependencies
-                            and not completion_receipt_blockers(
-                                dependencies[dep_id].model_dump(mode="python"),
-                                dependency_task_id=dep_id,
-                            )
-                            for dep_id in depends_on
-                        ):
-                            continue  # Not all dependencies completed
-
-                    record = self._row_to_record(row)
-                    if self._authorization.can_dispatch(record.spec):
-                        records.append(record)
-
-                conn.commit()
-                return tuple(records)
-
+            with (
+                conn.cursor(name="ready_candidates", cursor_factory=psycopg2.extras.RealDictCursor) as candidates,
+                conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur,
+            ):
+                candidates.execute(query, params)
+                while len(records) < limit:
+                    rows = candidates.fetchmany(min(256, limit - len(records)))
+                    if not rows:
+                        break
+                    tasks = [self._row_to_record(row) for row in rows]
+                    dependencies = self._dependencies(
+                        cur, {key for task in tasks for key in task.spec.depends_on_task_ids},
+                    )
+                    records.extend(
+                        task for task in tasks
+                        if _dependencies_collected(task.spec.depends_on_task_ids, dependencies.get)
+                        and self._authorization.can_dispatch(task.spec)
+                    )
+            conn.commit()
+            return tuple(records)
         finally:
             self._return_connection(conn)
+
+    @staticmethod
+    def _selection(
+        engine_family: str | None, campaign_id: str | None, task_id: str | None, graph_id: str | None = None,
+    ) -> tuple[str, list[str]]:
+        clauses, params = [], []
+        for field, value in (
+            ("engine_family", engine_family), ("campaign_id", campaign_id), ("task_id", task_id), ("graph_id", graph_id),
+        ):
+            if value is not None:
+                clauses.append(f"AND {field} = %s")
+                params.append(value)
+        return " ".join(clauses), params
+
+    def _dependencies(
+        self, cur: Any, keys: set[str], *, lock: bool = False,
+    ) -> dict[str, QueueTaskRecord]:
+        if not keys:
+            return {}
+        cur.execute(
+            f"SELECT * FROM {self._profile.schema_name}.queue_tasks "
+            "WHERE task_id = ANY(%s) ORDER BY task_id" + (" FOR SHARE" if lock else ""),
+            (list(keys),),
+        )
+        return {row["task_id"]: self._row_to_record(row) for row in cur.fetchall()}
 
     def mark_dispatched(
         self,
@@ -437,9 +437,30 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
         claim_id: str | None = None,
     ) -> QueueTaskRecord:
         """Mark a task as dispatched to a runner."""
+        return self._mark_dispatched(task_id, run_id, runner_profile_ref, claim_id)
+
+    def bind_recovered_dispatch(self, *, expected: QueueTaskRecord, run_id: str) -> QueueTaskRecord:
+        expected = _checked_recovery_claim(expected, run_id)
+        return self._mark_dispatched(
+            expected.spec.task_id, run_id, expected.spec.runner_profile_ref, expected.dispatch_claim_id, expected,
+        )
+
+    def _mark_dispatched(
+        self, task_id: str, run_id: str, runner_profile_ref: str,
+        claim_id: str | None, expected: QueueTaskRecord | None = None,
+    ) -> QueueTaskRecord:
+        if not run_id.strip() or not runner_profile_ref.strip():
+            raise ValueError("dispatch identity must be non-empty")
         conn = self._get_connection()
         try:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                if expected is not None:
+                    cur.execute(
+                        f"SELECT * FROM {self._profile.schema_name}.queue_tasks WHERE task_id = %s FOR UPDATE",
+                        (task_id,),
+                    )
+                    row = cur.fetchone()
+                    _require_recovery_claim_match(self._row_to_record(row) if row else None, expected)
                 now = datetime.now(UTC)
                 attempt_id = new_queue_attempt_id()
 
@@ -471,6 +492,8 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                     raise ValueError(f"Task {task_id} not found or not in READY state")
 
                 record = self._row_to_record(row)
+                if record.spec.runner_profile_ref != runner_profile_ref:
+                    raise ValueError("dispatch_runner_profile_mismatch")
                 self._authorization.authorize(record.spec, action="queue.dispatch")
 
                 conn.commit()
@@ -512,8 +535,10 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                 row = cur.fetchone()
                 if row is None:
                     raise ValueError("dispatch_claim_conflict")
+                record = self._row_to_record(row)
+                self._authorization.authorize(record.spec, action="queue.dispatch")
                 conn.commit()
-                return self._row_to_record(row)
+                return record
         except Exception:
             conn.rollback()
             raise
@@ -549,17 +574,22 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
         finally:
             self._return_connection(conn)
 
-    def get_dispatch_claims(self, *, limit: int = 1000) -> tuple[QueueTaskRecord, ...]:
-        if not 1 <= limit <= 10000:
+    def get_dispatch_claims(
+        self, *, limit: int = 1000, campaign_id: str | None = None, engine_family: str | None = None,
+        task_id: str | None = None,
+        graph_id: str | None = None,
+    ) -> tuple[QueueTaskRecord, ...]:
+        if type(limit) is not int or not 1 <= limit <= 10000:
             raise ValueError("dispatch_claim_limit_invalid")
+        where, params = self._selection(engine_family, campaign_id, task_id, graph_id)
         conn = self._get_connection()
         try:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
                     f"SELECT * FROM {self._profile.schema_name}.queue_tasks "
                     "WHERE state = 'ready' AND dispatch_claim_id IS NOT NULL "
-                    "ORDER BY dispatch_claimed_at LIMIT %s",
-                    (limit,),
+                    f"{where} ORDER BY dispatch_claimed_at, task_id LIMIT %s",
+                    (*params, limit),
                 )
                 return tuple(self._row_to_record(row) for row in cur.fetchall())
         finally:
@@ -846,16 +876,19 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
         finally:
             self._return_connection(conn)
 
-    def get_active_tasks(self, *, limit: int = 1000) -> tuple[QueueTaskRecord, ...]:
-        if not 1 <= limit <= 10000:
+    def get_active_tasks(
+        self, *, limit: int = 1000, campaign_id: str | None = None, graph_id: str | None = None,
+    ) -> tuple[QueueTaskRecord, ...]:
+        if type(limit) is not int or not 1 <= limit <= 10000:
             raise ValueError("active_task_limit_invalid")
+        where, params = self._selection(None, campaign_id, None, graph_id)
         conn = self._get_connection()
         try:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
                     f"SELECT * FROM {self._profile.schema_name}.queue_tasks "
-                    "WHERE state IN (%s, %s) ORDER BY state_updated_at LIMIT %s",
-                    (QueueTaskState.DISPATCHED.value, QueueTaskState.RUNNING.value, limit),
+                    f"WHERE state IN (%s, %s) {where} ORDER BY state_updated_at, task_id LIMIT %s",
+                    (QueueTaskState.DISPATCHED.value, QueueTaskState.RUNNING.value, *params, limit),
                 )
                 return tuple(self._row_to_record(row) for row in cur.fetchall())
         finally:
@@ -978,54 +1011,27 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
 
     def _check_and_update_dependents(self, cur: Any, completed_task_id: str) -> None:
         """Check if any pending tasks can now become ready."""
-        # Find tasks that depend on this completed task
+        # Concurrent parents serialize on their common children. The next
+        # statement then sees receipts committed by the previous parent.
         cur.execute(
-            f"""
-            SELECT task_id, depends_on_task_ids
-            FROM {self._profile.schema_name}.queue_tasks
-            WHERE state = 'pending'
-                AND depends_on_task_ids::jsonb ? %s
-        """,
+            f"SELECT task_id, depends_on_task_ids FROM {self._profile.schema_name}.queue_tasks "
+            "WHERE state = 'pending' AND depends_on_task_ids ? %s ORDER BY task_id FOR UPDATE",
             (completed_task_id,),
         )
-
-        for row in cur.fetchall():
-            task_id = row["task_id"]
-            # RealDictCursor already deserializes JSONB to Python objects
-            depends_on = row["depends_on_task_ids"]
-
-            # A terminal scheduler observation is insufficient without each
-            # dependency's identity-bound output receipt.
+        waiting = cur.fetchall()
+        dependencies = self._dependencies(cur, {dep for row in waiting for dep in row["depends_on_task_ids"]})
+        ready = [
+            row["task_id"] for row in waiting
+            if _dependencies_collected(tuple(row["depends_on_task_ids"]), dependencies.get)
+        ]
+        if ready:
+            now = datetime.now(UTC)
             cur.execute(
-                f"""
-                SELECT *
-                FROM {self._profile.schema_name}.queue_tasks
-                WHERE task_id = ANY(%s)
-            """,
-                (depends_on,),
+                f"UPDATE {self._profile.schema_name}.queue_tasks "
+                "SET state = 'ready', state_updated_at = %s, updated_at = %s "
+                "WHERE state = 'pending' AND task_id = ANY(%s)",
+                (now, now, ready),
             )
-            dependency_rows = cur.fetchall()
-            dependencies = {
-                dependency_row["task_id"]: self._row_to_record(dependency_row)
-                for dependency_row in dependency_rows
-            }
-            if all(
-                dep_id in dependencies
-                and not completion_receipt_blockers(
-                    dependencies[dep_id].model_dump(mode="python"), dependency_task_id=dep_id
-                )
-                for dep_id in depends_on
-            ):
-                # All dependencies completed, transition to READY
-                now = datetime.now(UTC)
-                cur.execute(
-                    f"""
-                    UPDATE {self._profile.schema_name}.queue_tasks
-                    SET state = 'ready', state_updated_at = %s, updated_at = %s
-                    WHERE task_id = %s
-                """,
-                    (now, now, task_id),
-                )
 
     def _row_to_record(self, row: dict[str, Any]) -> QueueTaskRecord:
         """Convert a database row to a QueueTaskRecord."""

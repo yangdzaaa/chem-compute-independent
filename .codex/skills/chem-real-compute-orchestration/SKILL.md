@@ -49,6 +49,8 @@ Query exact array elements together. JobId identifies the requested element and 
 
 For a project submission with `scheduler_identity.submission_received_at_utc`, reconcile, queue adjustment and cancellation compare the recorded SubmitTime in UTC. Historical adoptions retain the site clock. Do not manually offset the receipt or bypass an identity mismatch. Reconcile the exact job, owner and resolved work directory before retrying an uncertain action.
 
+Queue dispatch applies campaign, engine and exact task filters before the batch limit. A later stage can start immediately when all required upstream output receipts already exist. Scheduler completion alone leaves it waiting. For an unresolved claim, recover the accepted run against the original claim and runner profile before considering a new submission.
+
 ```json mcp=remote_job_detail
 {"server":"remote-cluster","tool":"remote_job_detail","arguments":{"job_ids":["123_0","123_1"]}}
 ```

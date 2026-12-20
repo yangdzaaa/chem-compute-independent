@@ -6,6 +6,7 @@ routing them to appropriate runners, and tracking their execution lifecycle.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
@@ -14,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from chem_compute_core.contracts import DomainRef, RunnerQueueState
 from chem_compute_core.durable_state import durable_state_payload_sha256
-from chem_compute_core.recovery_receipts import CompletionOutputReceipt
+from chem_compute_core.recovery_receipts import CompletionOutputReceipt, completion_receipt_blockers
 
 QUEUE_CONSUMER_CONTRACT_VERSION = "chem_compute_core.queue_consumer.v1"
 QUEUE_DISPATCH_CLAIM_CONTRACT_VERSION = "chem_compute_core.queue_dispatch_claim.v1"
@@ -123,6 +124,18 @@ class QueueConsumerMetrics(_FrozenModel):
     observed_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
+def _dependencies_collected(
+    dependencies: tuple[str, ...], lookup: Callable[[str], QueueTaskRecord | None],
+) -> bool:
+    for task_id in dependencies:
+        record = lookup(task_id)
+        if record is None or completion_receipt_blockers(
+            record.model_dump(mode="python"), dependency_task_id=task_id,
+        ):
+            return False
+    return True
+
+
 def _checked_recovery_claim(expected: QueueTaskRecord, run_id: str) -> QueueTaskRecord:
     from chem_compute_core.runner_dispatcher import _checked_submission_run_id
 
@@ -216,6 +229,8 @@ class QueueConsumerPort(QueueTaskReaderPort, Protocol):
         *,
         engine_family: str | None = None,
         limit: int = 10,
+        campaign_id: str | None = None,
+        task_id: str | None = None,
     ) -> tuple[QueueTaskRecord, ...]:
         """Get tasks that are ready to dispatch.
 
@@ -269,7 +284,11 @@ class QueueConsumerPort(QueueTaskReaderPort, Protocol):
         """Release a matching claim without changing the task's READY state."""
         ...
 
-    def get_dispatch_claims(self, *, limit: int = 1000) -> tuple[QueueTaskRecord, ...]:
+    def get_dispatch_claims(
+        self, *, limit: int = 1000, campaign_id: str | None = None, engine_family: str | None = None,
+        task_id: str | None = None,
+        graph_id: str | None = None,
+    ) -> tuple[QueueTaskRecord, ...]:
         """Return bounded claims that have no bound runner run id."""
         ...
 
@@ -344,7 +363,9 @@ class QueueConsumerPort(QueueTaskReaderPort, Protocol):
         """
         ...
 
-    def get_active_tasks(self, *, limit: int = 1000) -> tuple[QueueTaskRecord, ...]:
+    def get_active_tasks(
+        self, *, limit: int = 1000, campaign_id: str | None = None, graph_id: str | None = None,
+    ) -> tuple[QueueTaskRecord, ...]:
         """Return oldest dispatched/running records for bounded reconciliation."""
         ...
 
