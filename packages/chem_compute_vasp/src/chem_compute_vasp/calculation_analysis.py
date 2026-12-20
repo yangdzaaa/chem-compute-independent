@@ -157,11 +157,13 @@ def harmonic_frequency_correction(energies: list[float], temperature: float) -> 
     }
 
 
-def read_outcar_spectrum(outcar: Path) -> dict[str, Any]:
+def read_outcar_spectrum(outcar: Path, *, summary_out: dict[str, Any] | None = None) -> dict[str, Any]:
     """Parse frequency records and validate the execution envelope once."""
     consume_summary, get_summary = outcar_collector(outcar.parent / "POSCAR", history_limit=1)
     parsed = electronic_and_modes(outcar, observe=consume_summary)
     summary = get_summary()
+    if summary_out is not None:
+        summary_out.update(summary, **parsed["source"])
     digest = parsed["source"]["source_sha256"]
     if (not summary["completed"] or summary["error_markers"] or summary["nelm_reached"]
             or summary["run_header_count"] > 1 or not parsed["source"]["source_unchanged"]

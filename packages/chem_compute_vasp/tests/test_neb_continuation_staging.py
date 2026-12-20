@@ -107,6 +107,37 @@ def test_neb_continuation_staging_rewrites_internal_contcars_without_exposing_po
     assert service.materialize(plan).already_materialized is True
 
 
+def test_concurrent_continuation_staging_reuses_complete_manifest(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from chem_compute_vasp import neb_continuation_staging as staging
+
+    service = VaspNebContinuationStagingService()
+    plan = service.plan(_request(_continuation_root(tmp_path), tmp_path))
+    barrier = Barrier(4)
+    rename = staging.os.rename
+
+    def publish(source, dest):
+        if dest == plan.staged_locator:
+            barrier.wait(timeout=10)
+        return rename(source, dest)
+
+    monkeypatch.setattr(staging.os, "rename", publish)
+    with ThreadPoolExecutor(4) as executor:
+        receipts = list(executor.map(service.materialize, [plan] * 4))
+    assert sum(not r.already_materialized for r in receipts) == 1
+    assert list(plan.staged_locator.parent.iterdir()) == [plan.staged_locator]
+
+
+def test_continuation_rejects_aliased_images(tmp_path):
+    source = _continuation_root(tmp_path)
+    (source / "02").rename(source / "old")
+    (source / "02").symlink_to(source / "01", target_is_directory=True)
+    with pytest.raises(VaspNebContinuationStagingError, match="continuation_path"):
+        VaspNebContinuationStagingService().plan(_request(source, tmp_path))
+
+
 def test_neb_continuation_staging_blocks_incar_image_drift(tmp_path: Path) -> None:
     source = _continuation_root(tmp_path)
     incar = source / "INCAR"
@@ -116,6 +147,29 @@ def test_neb_continuation_staging_blocks_incar_image_drift(tmp_path: Path) -> No
 
     with pytest.raises(VaspNebContinuationStagingError, match="continuation_incar_images_mismatch"):
         VaspNebContinuationStagingService().plan(_request(source, tmp_path))
+
+
+@pytest.mark.parametrize(("row", "reason"), [
+    ("0 0 0 T F F", "selective_dynamics_mismatch"),
+    ("0 0.02 0 T T F", None),
+    ("0 0 0.05 T T F", "fixed_coordinates_changed"),
+    ("nan 0 0 T T F", "poscar_unparseable"),
+])
+def test_native_neb_continuation_preserves_fixed_components(tmp_path, row, reason):
+    source = _continuation_root(tmp_path)
+    incar = source / "INCAR"
+    incar.write_text("IMAGES=2; IBRION=1; POTIM=0.1; SPRING=-5; EDIFFG=-0.02; "
+                     "NSW=20; LWAVE=F; LCHARG=F\n")
+    for image in ("00/POSCAR", "01/CONTCAR", "02/CONTCAR", "03/POSCAR"):
+        path = source / image
+        settings = row if image == "02/CONTCAR" else "0 0 0 T T F"
+        path.write_text(path.read_text().split("Direct")[0] + "Selective dynamics\nDirect\n" + settings + "\n")
+    service = VaspNebContinuationStagingService()
+    if reason:
+        with pytest.raises(VaspNebContinuationStagingError, match=reason):
+            service.plan(_request(source, tmp_path))
+    else:
+        assert service.plan(_request(source, tmp_path)).incar_settings["IBRION"] == "1"
 
 
 def test_neb_continuation_staging_blocks_species_drift(tmp_path: Path) -> None:

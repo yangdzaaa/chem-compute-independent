@@ -591,6 +591,7 @@ def test_vasp_neb_remote_handlers_delegate_exactly_one_parser_snapshot(
         {
             "backend": "remote",
             "target": "yzw-cluster",
+            "remote_root": str(Path(remote_workdir).parent),
             "remote_workdir": remote_workdir,
             "fixture_stdout": remote_neb_parser_fixture(remote_workdir),
             **extra_arguments,
@@ -600,6 +601,7 @@ def test_vasp_neb_remote_handlers_delegate_exactly_one_parser_snapshot(
     assert calls == [
         {
             "target": "yzw-cluster",
+            "remote_root": str(Path(remote_workdir).parent),
             "workdirs": [remote_workdir],
             "include_parser_files": True,
             "fixture_stdout": remote_neb_parser_fixture(remote_workdir),

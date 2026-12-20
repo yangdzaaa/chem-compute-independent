@@ -93,6 +93,8 @@ def _resolve_vasp_neb_parser_input(
         return "remote", str(remote_path), normalize_remote_target(target)
     if normalized_backend == "remote":
         raise ValueError("backend=remote requires remote_workdir")
+    if arguments.get("remote_root") is not None:
+        raise ValueError("remote_root is only valid with remote_workdir")
     if optional_string(arguments.get("target")) is not None:
         raise ValueError("target is only valid with remote_workdir")
     assert local_workdir is not None
@@ -109,6 +111,8 @@ def _remote_vasp_neb_snapshot(
         "workdirs": [remote_workdir],
         "include_parser_files": True,
     }
+    if arguments.get("remote_root") is not None:
+        snapshot_arguments["remote_root"] = arguments["remote_root"]
     if arguments.get("fixture_stdout") is not None:
         snapshot_arguments["fixture_stdout"] = str(arguments.get("fixture_stdout") or "")
     if arguments.get("timeout_seconds") is not None:
@@ -703,6 +707,11 @@ def vasp_neb_qualify_barrier(arguments: JsonDict) -> JsonDict:
 
 
 def _bind_frequency_structures(request, result, locations):
+    from io import StringIO
+
+    from ase.io.vasp import read_vasp
+    from chem_compute_vasp.force_metrics import check_hessian_subspace, poscar_mask_text
+
     peak = next(image for image in request.observation.images if image.image_id == result["transition_image_id"])
     candidates = {"initial": request.observation.images[0], "transition": peak,
                   "final": request.observation.images[-1]}
@@ -718,8 +727,17 @@ def _bind_frequency_structures(request, result, locations):
             fingerprint = parse_neb_structure_fingerprint(raw.decode("utf-8"), source_file=image.structure.source_file)
             if fingerprint != image.structure:
                 raise ValueError("frequency_geometry_mismatch")
+            text = raw.decode("utf-8")
+            mask = poscar_mask_text(text, project_lattice=True)
+            if any(not all(row) for row in mask):
+                from servers.vasp_family_checks import parse_incar
+
+                tags = parse_incar(Path(harmonic["states"][state]["outcar"]).with_name("INCAR"))
+                check_hessian_subspace(mask, read_vasp(StringIO(text)).cell, tags.get("IBRION"))
         except (OSError, ValueError) as exc:
             reason = "frequency_geometry_missing" if isinstance(exc, OSError) else "frequency_geometry_mismatch"
+            if str(exc) in {"cartesian_hessian_differs_from_relaxation_subspace", "selective_displacements_require_ibrion5"}:
+                reason = str(exc)
             failures[state] = [{"reason": reason + ":" + state, "path": str(path), "artifact": "POSCAR"}]
         else:
             harmonic["states"][state]["frequency_poscar_sha256"] = hashlib.sha256(raw).hexdigest()
@@ -897,7 +915,11 @@ def _direction(request, result, corrections):
                   reverse_displacement_angstrom=(-step).tolist(), downhill_relaxations_verified=False,
                   image_bindings=image_bindings, transition_image_id=result["transition_image_id"])
     if "downhill" in spec:
-        _downhill(report, spec["downhill"], geometries, peak, masks[0], result["absolute_energies_ev"])
+        # Downhill evidence uses TOTEN even when the path backend uses E0.
+        energies = [image.final_energy_ev for image in request.observation.images]
+        if any(value is None for value in energies):
+            raise ValueError("downhill_toten_reference_missing")
+        _downhill(report, spec["downhill"], geometries, peak, masks[0], energies)
     return report
 
 
@@ -1201,8 +1223,10 @@ def _compare_endpoints(request: VaspNebBarrierQualificationRequest, result: Json
                 blockers.append("endpoint_frequency_geometry_mismatch:" + name)
             if endpoint["conditions"]["temperature_k"] != harmonic["temperature_k"]:
                 blockers.append("endpoint_temperature_mismatch:" + name)
-            reference = endpoint.get("neb_reference", endpoint)
-            if reference.get("energy_convention") not in {None, "toten"}:
+            convention = result.get("energy_convention") or "toten"
+            reference = (endpoint if endpoint.get("energy_convention") == convention
+                         else endpoint.get("neb_reference", endpoint))
+            if reference.get("energy_convention", "toten") != convention:
                 blockers.append("endpoint_energy_convention_mismatch:" + name)
             elif not math.isclose(reference["energy_ev"], result["absolute_energies_ev"][index],
                                   abs_tol=tolerance, rel_tol=0):
@@ -1347,6 +1371,11 @@ def _neb_harmonic_barriers(result: JsonDict, settings: JsonDict) -> JsonDict:
         raise ValueError("neb_barrier_review_required_before_harmonic_correction")
     if result["forward_barrier_ev"] is None or result["reverse_barrier_ev"] is None:
         raise ValueError("electronic_neb_barriers_required")
+    return _evaluate_harmonic_profile(result, settings)
+
+
+def _evaluate_harmonic_profile(result: JsonDict, settings: JsonDict) -> JsonDict:
+    """Fixed-geometry partition-function differences, independent of qualification."""
     paths = {
         state: Path(settings[f"{state}_outcar"]).resolve()
         for state in ("initial", "transition", "final")
@@ -1497,8 +1526,9 @@ def _bind_neb_enthalpy(result: JsonDict, correction: JsonDict) -> None:
     evaluate(harmonic, harmonic["temperature_k"], states)
     for index, row in enumerate(harmonic.get("temperature_rows", [])):
         evaluate(row, row["temperature_k"], {role: state["temperature_rows"][index] for role, state in states.items()})
+    convention = result.get("energy_convention") or "toten"
     harmonic["fixed_cell_enthalpy_conditions"] = {
-        "scope": "absolute_neb_toten_plus_vibrational_internal_energy_and_common_pv",
+        "scope": f"absolute_neb_{convention}_plus_vibrational_internal_energy_and_common_pv",
         "reference_state": reference, "pressure_gpa": pressure, "pressure_volume_ev": pv,
     }
 

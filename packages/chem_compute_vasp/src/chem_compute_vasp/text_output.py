@@ -501,6 +501,7 @@ def outcar_collector(
         frequencies = [frequency_modes[index] for index in sorted(frequency_modes)]
         imaginary = [value for value in frequencies if value < 0]
         summary["frequency_mode_count"] = len(frequencies)
+        summary["frequency_min_cm1"] = min(frequencies, default=None)
         summary["electronic_cycles"] = cycles.result()
         summary["ionic_stop"] = ionic_stop.result()
         summary["frequency_imaginary_mode_count"] = len(imaginary)

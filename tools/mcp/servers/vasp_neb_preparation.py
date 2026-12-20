@@ -85,6 +85,7 @@ def stage_vasp_neb_continuation(arguments: JsonDict) -> JsonDict:
         return {
             "status": "BLOCK",
             "blockers": [str(exc)],
+            **({"geometry_review": exc.geometry_review} if getattr(exc, "geometry_review", None) else {}),
             "submission_performed": False,
             "can_submit": False,
             "side_effect_level": "P0_readonly",

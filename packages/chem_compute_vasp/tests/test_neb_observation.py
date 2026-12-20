@@ -242,6 +242,23 @@ def test_neb_observation_parses_latest_complete_records_and_hashes() -> None:
     assert image.local_moments[-1].total == pytest.approx(0.03)
 
 
+def test_neb_optimizer_force_does_not_replace_raw_cartesian_force():
+    text = OUTCAR + "NEB: Tangent\n FORCES: max atom, RMS     0.012345    0.006789\n"
+    image = parse_vasp_neb_observation(_request(outcar=_file("01", "OUTCAR", text))).images[0]
+    assert image.max_force_ev_per_ang == .5
+    assert image.neb_optimizer_max_force_ev_per_ang == .012345
+    image = parse_vasp_neb_observation(_request(
+        outcar=_file("01", "OUTCAR", text + "Iteration 8( 1)\n")
+    )).images[0]
+    assert image.neb_optimizer_max_force_ev_per_ang is None
+
+
+def test_neb_f_must_match_toten_even_if_sigma_zero_matches_instead():
+    text = OUTCAR.replace("-10.500000 eV", "-10.410000 eV\n energy(sigma->0) = -10.500000")
+    image = parse_vasp_neb_observation(_request(outcar=_file("01", "OUTCAR", text))).images[0]
+    assert "oszicar_outcar_energy_mismatch" in image.parser_blockers
+
+
 def test_neb_observation_keeps_absent_tail_markers_unknown_when_truncated() -> None:
     truncated = _file(
         "01",

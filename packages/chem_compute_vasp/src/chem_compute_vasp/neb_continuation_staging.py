@@ -7,11 +7,14 @@ input layout that those later, separately-gated stages consume.
 
 from __future__ import annotations
 
+import errno
 import json
+import math
 import os
 import shutil
 from dataclasses import dataclass
 from hashlib import sha256
+from io import StringIO
 from pathlib import Path, PurePosixPath
 from typing import Any
 from uuid import uuid4
@@ -23,6 +26,8 @@ from chem_compute_vasp.input_compile import VaspPotcarPolicyManifest
 
 class VaspNebContinuationStagingError(ValueError):
     """Raised when a continuation cannot be transformed without ambiguity."""
+
+    geometry_review: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -66,7 +71,8 @@ class _PoscarFingerprint:
     symbols: tuple[str, ...]
     counts: tuple[int, ...]
     lattice: tuple[str, ...]
-    selective_dynamics: bool
+    selective_dynamics: tuple[tuple[bool, bool, bool], ...]
+    fractional: tuple[tuple[float, ...], ...]
 
 
 class VaspNebContinuationStagingService:
@@ -80,9 +86,7 @@ class VaspNebContinuationStagingService:
         source_root = _resolve_directory(checked.source_root, "continuation source root")
         staging_root = _resolve_or_prepare_staging_root(checked.staging_root)
         source_files, lineage = _collect_topology(source_root, checked.neb_images)
-        root_files = _collect_root_inputs(source_root, checked.submit_script_name)
-        _validate_potcar_policy_manifest(root_files["POTCAR.manifest.json"])
-        incar_settings = _parse_incar(root_files["INCAR"])
+        incar_settings = _parse_incar(_require_scoped_file(source_root, "INCAR"))
         _validate_neb_incar(incar_settings, checked.neb_images)
         _validate_geometry_compatibility(source_files, checked.neb_images)
 
@@ -105,10 +109,19 @@ class VaspNebContinuationStagingService:
                 "perform remote staging, submit a scheduler job, or qualify science."
             ),
         }
+        try:
+            root_files = _collect_root_inputs(source_root, checked.submit_script_name)
+            _validate_potcar_policy_manifest(root_files["POTCAR.manifest.json"])
+        except VaspNebContinuationStagingError as exc:
+            # Remote-only POTCARs need not be copied locally to review geometry.
+            exc.geometry_review = {"status": "review", "images": lineage_manifest["images"]}
+            raise
         bindings = [
             SubmissionHashBinding(label=label, sha256=_sha256_file(path))
-            for label, path in sorted({**root_files, **source_files}.items())
+            for label, path in root_files.items()
         ]
+        bindings.extend(SubmissionHashBinding(label=item.target_relative_path, sha256=item.sha256)
+                        for item in lineage)
         bindings.append(
             SubmissionHashBinding(
                 label="NEB_IMAGES.manifest.json",
@@ -163,7 +176,9 @@ class VaspNebContinuationStagingService:
             _validate_staged_readback(plan, temporary)
             try:
                 os.rename(temporary, target)
-            except FileExistsError:
+            except OSError as exc:
+                if exc.errno not in {errno.EEXIST, errno.ENOTEMPTY}:
+                    raise
                 _validate_staged_readback(plan, target)
                 return _receipt(plan, already_materialized=True)
         finally:
@@ -262,20 +277,15 @@ def _require_scoped_file(root: Path, relative: str) -> Path:
     resolved = candidate.resolve(strict=True)
     if not resolved.is_relative_to(root):
         raise VaspNebContinuationStagingError(f"continuation_path_escape:{relative}")
+    if resolved != candidate:
+        raise VaspNebContinuationStagingError(f"continuation_path_alias:{relative}")
     return resolved
 
 
 def _parse_incar(path: Path) -> dict[str, str]:
-    values: dict[str, str] = {}
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.split("!", 1)[0].split("#", 1)[0].strip()
-        if not line or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        normalized_key = key.strip().upper()
-        if normalized_key:
-            values[normalized_key] = value.strip()
-    return values
+    from chem_compute_vasp.calculation_analysis import incar_values
+
+    return incar_values(path.read_text(encoding="utf-8"))
 
 
 def _validate_neb_incar(incar: dict[str, str], neb_images: int) -> None:
@@ -285,7 +295,14 @@ def _validate_neb_incar(incar: dict[str, str], neb_images: int) -> None:
         raise VaspNebContinuationStagingError("continuation_incar_images_missing") from exc
     if observed_images != neb_images:
         raise VaspNebContinuationStagingError("continuation_incar_images_mismatch")
-    required = ("LCLIMB", "SPRING", "IBRION", "POTIM", "IOPT", "EDIFFG", "NSW", "LWAVE", "LCHARG")
+    required = ("SPRING", "IBRION", "POTIM", "EDIFFG", "NSW", "LWAVE", "LCHARG")
+    # IOPT is a VTST extension, not a native VASP NEB parameter.
+    if incar.get("IBRION") == "3" and "POTIM" in incar:
+        try:
+            if float(incar["POTIM"]) == 0:
+                required += ("IOPT",)
+        except ValueError as exc:
+            raise VaspNebContinuationStagingError("continuation_invalid_potim") from exc
     missing = [key for key in required if key not in incar]
     if missing:
         raise VaspNebContinuationStagingError(
@@ -308,24 +325,24 @@ def _validate_geometry_compatibility(source_files: dict[str, Path], neb_images: 
             raise VaspNebContinuationStagingError(
                 f"continuation_selective_dynamics_mismatch:{label}"
             )
+        for flags, start, current in zip(
+            reference.selective_dynamics, reference.fractional, fingerprint.fractional, strict=True
+        ):
+            if any(not free and abs(math.remainder(x - x0, 1.0)) > 2e-6
+                   for free, x0, x in zip(flags, start, current, strict=True)):
+                raise VaspNebContinuationStagingError(f"continuation_fixed_coordinates_changed:{label}")
     if final_label not in fingerprints:
         raise VaspNebContinuationStagingError("continuation_final_endpoint_missing")
 
 
 def _parse_poscar_fingerprint(path: Path) -> _PoscarFingerprint:
-    lines = [line.strip() for line in path.read_text(encoding="utf-8").splitlines()]
+    from ase.io.vasp import read_vasp
+
+    from chem_compute_vasp.force_metrics import poscar_mask_text
+
+    text = path.read_text(encoding="utf-8")
+    lines = [line.strip() for line in text.splitlines()]
     if len(lines) < 8:
-        raise VaspNebContinuationStagingError(f"continuation_poscar_unparseable:{path.name}")
-    try:
-        scale = float(lines[1])
-        lattice_values = tuple(
-            f"{scale * float(value):.12g}" for line in lines[2:5] for value in line.split()
-        )
-    except ValueError as exc:
-        raise VaspNebContinuationStagingError(
-            f"continuation_poscar_unparseable:{path.name}"
-        ) from exc
-    if len(lattice_values) != 9:
         raise VaspNebContinuationStagingError(f"continuation_poscar_unparseable:{path.name}")
     symbols = tuple(lines[5].split())
     try:
@@ -345,11 +362,23 @@ def _parse_poscar_fingerprint(path: Path) -> _PoscarFingerprint:
     coordinate_lines = lines[cursor + 1 : cursor + 1 + sum(counts)]
     if len(coordinate_lines) != sum(counts):
         raise VaspNebContinuationStagingError(f"continuation_poscar_atom_count_invalid:{path.name}")
+    try:
+        atoms = read_vasp(StringIO(text))
+        if not math.isfinite(atoms.cell.volume) or atoms.cell.volume <= 0:
+            raise ValueError("invalid_cell")
+        lattice_values = tuple(f"{v:.12g}" for v in atoms.cell.array.flat)
+        fractional = tuple(tuple(row) for row in atoms.get_scaled_positions(wrap=False))
+        if not all(math.isfinite(v) for row in fractional for v in row):
+            raise ValueError("nonfinite_coordinates")
+        flags = poscar_mask_text(text, project_lattice=True)
+    except (ValueError, IndexError, KeyError, RuntimeError, TypeError, AssertionError) as exc:
+        raise VaspNebContinuationStagingError(f"continuation_poscar_unparseable:{path.name}") from exc
     return _PoscarFingerprint(
         symbols=symbols,
         counts=counts,
         lattice=lattice_values,
-        selective_dynamics=selective_dynamics,
+        selective_dynamics=flags,
+        fractional=fractional,
     )
 
 
@@ -371,9 +400,8 @@ def _validate_staged_readback(plan: VaspNebContinuationStagingPlan, root: Path) 
 def _copy_exact(source: Path, destination: Path) -> None:
     if destination.exists() or destination.is_symlink():
         raise VaspNebContinuationStagingError("staged_destination_already_exists")
-    destination.write_bytes(source.read_bytes())
-    if _sha256_file(source) != _sha256_file(destination):
-        raise VaspNebContinuationStagingError("staged_copy_hash_mismatch")
+    # The readback immediately before publication checks every planned hash.
+    shutil.copyfile(source, destination)
 
 
 def _receipt(

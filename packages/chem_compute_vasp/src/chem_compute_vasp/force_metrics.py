@@ -234,6 +234,24 @@ def _mobile_force_norms(forces: Any, mask: Any, cell: Any) -> list[float]:
     return result
 
 
+def check_hessian_subspace(mask: Sequence[Sequence[bool]], cell: Any, ibrion: str | None) -> None:
+    """Compare relaxation and FD subspaces, not just the POSCAR flags.
+
+    VASP Wiki, Phonons from finite differences: IBRION=5 selects Cartesian
+    Hessian components. Relaxation flags select the corresponding lattice rows.
+    The two spans agree iff each selected row has no frozen Cartesian component.
+    """
+    for flags in {tuple(row) for row in mask}:
+        if all(flags):
+            continue
+        if ibrion == "6":
+            raise ValueError("selective_displacements_require_ibrion5")
+        for axis, movable in zip(cell, flags, strict=True):
+            if movable and any(abs(value) > 1e-10 * math.hypot(*axis)
+                               for value, free in zip(axis, flags, strict=True) if not free):
+                raise ValueError("cartesian_hessian_differs_from_relaxation_subspace")
+
+
 def poscar_free_mask(path: Path, *, project_lattice: bool = False) -> tuple[tuple[bool, bool, bool], ...]:
     # Read only the existing VASP mask contract; geometry remains owned by ASE.
     return poscar_mask_text(path.read_text(encoding="utf-8"), project_lattice=project_lattice)

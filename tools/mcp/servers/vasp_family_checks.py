@@ -841,7 +841,11 @@ def vasp_family_result(
         else None
     )
     common_blockers = []
-    if input_summary["status"] != "ok":
+    if (result["details"].get("saddle", {}).get("potcar_identity")
+            and not (workdir / "POTCAR").exists()
+            and set(input_summary.get("problems", [])) == {"missing_required_files", "potcar_symbol_order_unverified"}):
+        result["warnings"].append("potcar_identity_from_verified_project_inputs_only")
+    elif input_summary["status"] != "ok":
         common_blockers.append("input_set_invalid")
     if (diagnosis.get("stderr_summary") or {}).get("markers"):
         common_blockers.append("stderr_has_error_markers")
@@ -888,6 +892,63 @@ def parse_incar_text(text: str) -> dict[str, str]:
     return incar_values(text)
 
 
+def _project_saddle_runs(root, config, family, mode, options):
+    """Resolve separate jobs in one read. Bind every used byte to its own run."""
+    import hashlib
+
+    from chem_compute_ops.project_task_store import selected_latest_tasks
+
+    names = config.get("project_tasks")
+    if not names:
+        return {}, {}, None
+    if family != "neb" or mode != "acceptance" or "remote_file_metadata" in options:
+        raise ValueError("project_tasks_require_local_neb_acceptance")
+    project = root.parent.parent
+    records = selected_latest_tasks({"project_root": str(project), "task_ids": list(names.values())})
+    runs, outputs, potentials = {}, {}, set()
+    for role, record in zip(names, records, strict=True):
+        record = record or {}
+        context = record.get("context") or {}
+        collection = record.get("retained_vasp_collection") or {}
+        inputs = record.get("input_identity") or {}
+        path = project / collection.get("directory_relative", "")
+        if (not record.get("calculation_id") or record["calculation_id"] != collection.get("calculation_id")
+                or record.get("submission_uncertain") or not record.get("scheduler_terminal_confirmed")
+                or collection.get("task_id") != names[role] or context.get("engine") != "vasp"
+                or context.get("remote_workdir") != collection.get("remote_workdir")
+                or context.get("target") != collection.get("target")
+                or str(path) != context.get("local_bundle_dir") or path.parent != root.parent
+                or path.resolve(strict=True) != path or path in runs.values()
+                or (role == "path") != (root == path)):
+            raise ValueError("unbound_saddle_task:" + role)
+        potential = (inputs.get("POTCAR") or {}).get("sha256")
+        prepared = (record.get("preparation_plan") or {}).get("local_hashes") or {}
+        if not re.fullmatch(r"[a-f0-9]{64}", str(potential)) or prepared.get("POTCAR") != potential:
+            raise ValueError("saddle_potcar_identity_unverified:" + role)
+        potentials.add(potential)
+        files = ["POSCAR", "INCAR", "KPOINTS"]
+        if (path / "POTCAR").exists():
+            files.append("POTCAR")
+        if role == "path":
+            from chem_compute_vasp.neb_image_review import image_sequence
+
+            images, missing, unexpected = image_sequence(path, parse_incar(path / "INCAR").get("IMAGES"))
+            if missing or unexpected:
+                raise ValueError("missing_or_duplicate_image")
+            files.extend(image.name + "/POSCAR" for image in images.values())
+        for name in files:
+            local = path / name
+            if (local.resolve(strict=True) != local or not local.is_file()
+                    or hashlib.sha256(local.read_bytes()).hexdigest() != (inputs.get(name) or {}).get("sha256")):
+                raise ValueError("saddle_task_input_changed:" + role + ":" + name)
+        outputs[role] = {item["name"]: item["sha256"] for item in collection.get("artifacts", [])
+                         if item.get("sha256") and item["sha256"] == item.get("remote_sha256")}
+        runs[role] = path
+    if len(potentials) != 1:
+        raise ValueError("saddle_potcar_identity_mismatch")
+    return runs, outputs, potentials.pop()
+
+
 def _review_saddle(root, family, tags, mode, options, report, *, image_observations):
     import hashlib
     from io import StringIO
@@ -896,7 +957,7 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
     from ase.geometry import find_mic
     from ase.io.vasp import read_vasp
     from chem_compute_vasp.calculation_analysis import _check_relaxation_geometry
-    from chem_compute_vasp.force_metrics import poscar_mask_text
+    from chem_compute_vasp.force_metrics import check_hessian_subspace, poscar_mask_text
     from chem_compute_vasp.neb_image_review import (
         assert_periodic_atom_mapping,
         image_sequence,
@@ -906,6 +967,11 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
     from servers.vasp_campaign_snapshot import read_campaign_outcar_tail
 
     config = options["saddle_review"]
+    runs, outputs, potential = _project_saddle_runs(root, config, family, mode, options)
+    references = ["KPOINTS", "POTCAR"]
+    if runs:
+        references.remove("POTCAR")
+        report["project_tasks"] = config["project_tasks"]
     method = SADDLE_FREQUENCY_METHOD_TAGS
     if family == "neb":
         indexed, missing, unexpected = image_sequence(root, tags.get("IMAGES"))
@@ -917,19 +983,23 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
     geometries = []
     energies = []
     path_mask = None
-    for i, directory in enumerate(directories):
-        label = directory.name
+    for i, image in enumerate(directories):
+        label = image.name
+        internal = 0 < i < len(directories) - 1
+        separate = bool(runs) and not internal
+        directory = runs["initial" if i == 0 else "final"] if separate else image
         local_tags = parse_incar(directory / "INCAR")
+        if separate and (not local_tags or mismatched_saddle_method(tags, local_tags)):
+            raise ValueError("path_method_mismatch:" + label)
         if any(not outcar_method_setting_matches(k, tags[k], local_tags[k])
                for k in method.intersection(local_tags, tags)):
             raise ValueError("path_method_mismatch:" + label)
-        internal = 0 < i < len(directories) - 1
         filename = "CONTCAR" if internal and mode != "preflight" else "POSCAR"
-        if not (directory / filename).is_file():
+        if not (image / filename).is_file():
             raise ValueError("missing_" + filename.lower() + ":" + label)
-        if (directory / filename).is_symlink():
+        if (image / filename).is_symlink():
             raise ValueError("symlink_path_geometry:" + label)
-        geometry = (directory / filename).read_bytes()
+        geometry = (image / filename).read_bytes()
         geometry_text = geometry.decode("utf-8")
         atoms = read_vasp(StringIO(geometry_text))
         mask = poscar_mask_text(geometry_text, project_lattice=True)
@@ -944,9 +1014,9 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
         report["images"].append(row)
         if mode == "preflight":
             continue
-        for key in ("KPOINTS", "POTCAR"):
+        for key in references:
             local = directory / key
-            if local.exists() and local.read_bytes() != (root / key).read_bytes():
+            if (separate or local.exists()) and local.read_bytes() != (root / key).read_bytes():
                 raise ValueError("path_reference_mismatch:" + label)
         out = directory / "OUTCAR"
         if not out.is_file():
@@ -957,11 +1027,18 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
                 raise ValueError("image_convergence_unverified:" + label)
             if hashlib.sha256(geometry).hexdigest() != observation["verified_contcar_sha256"]:
                 raise ValueError("image_geometry_changed_after_review:" + label)
+            if runs and (outputs["path"].get(label + "/OUTCAR") != observation["outcar_sha256"]
+                         or outputs["path"].get(label + "/CONTCAR") != observation["verified_contcar_sha256"]):
+                raise ValueError("unbound_saddle_image:" + label)
             energies.append(observation["final_toten_ev"])
             row.update(energy_ev=energies[-1], outcar_sha256=observation["outcar_sha256"],
                        max_force_ev_ang=observation["active_max_force_ev_per_ang"])
             continue
+        if runs and internal:
+            raise ValueError("unbound_saddle_image:" + label)
         summary = stream_outcar_summary(out, capture_relaxation_step=True, project_lattice_forces=True)
+        if separate and outputs["initial" if i == 0 else "final"].get("OUTCAR") != summary["source_sha256"]:
+            raise ValueError("unbound_saddle_endpoint:" + label)
         tail = read_campaign_outcar_tail(out, 2_000_000)
         cycle = re.split(r"(?im)^\s*vasp\.\d|Iteration\s+\d+\(\s*1\)", tail)[-1]
         if not re.search(r"general timing and accounting informations|voluntary context switches", cycle, re.I):
@@ -974,11 +1051,17 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
         step = summary["final_ionic_step"]
         if not step["force_table_is_final"] or not step["force_table_complete"]:
             raise ValueError("final_force_geometry_unverified:" + label)
-        original = (directory / "POSCAR").read_text() if internal else geometry_text
+        original = (directory / "POSCAR").read_text() if internal or separate else geometry_text
+        if separate and (poscar_mask_text(original, project_lattice=True) != mask
+                         or not np.array_equal(read_vasp(StringIO(original)).numbers, atoms.numbers)):
+            raise ValueError("endpoint_atom_or_constraint_mismatch:" + label)
         if _check_relaxation_geometry(dict(step), original, geometry_text, allow_cell_change=False):
             reason = "saddle_ionic_geometry_mismatch" if internal else "endpoint_ionic_geometry_mismatch"
             raise ValueError(reason + ":" + label)
         energies.append(summary["total_energy_ev"])
+        if separate and (summary["active_max_force_ev_per_ang"] is None
+                         or summary["active_max_force_ev_per_ang"] > config["force_limit_ev_ang"]):
+            raise ValueError("endpoint_force_unverified_or_excessive:" + label)
         row.update(energy_ev=energies[-1], outcar_sha256=summary["source_sha256"],
                    max_force_ev_ang=summary["active_max_force_ev_per_ang"])
     fixed = ~np.asarray(path_mask, dtype=bool)
@@ -1006,15 +1089,17 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
     force = report["images"][peak]["max_force_ev_ang"]
     if force is None or force > config["force_limit_ev_ang"]:
         raise ValueError("saddle_force_unverified_or_excessive")
-    vib = directories[peak] / "vib"
+    vib = runs.get("transition_frequency", directories[peak] / "vib")
     if not (vib / "OUTCAR").is_file():
         raise ValueError("missing_frequency_outcar")
     vib_tags = parse_incar(vib / "INCAR")
     if vib_tags.get("IBRION") not in {"5", "6", "7", "8"}:
         raise ValueError("saddle_frequency_method_missing")
-    if mismatched_saddle_method(tags, vib_tags):
+    if mismatched_saddle_method(tags, vib_tags, allow_tighter_ediff=True):
         raise ValueError("saddle_frequency_method_mismatch")
     freq = stream_outcar_summary(vib / "OUTCAR")
+    if runs and outputs["transition_frequency"].get("OUTCAR") != freq["source_sha256"]:
+        raise ValueError("unbound_transition_frequency")
     if (not freq["completed"] or not freq["source_unchanged"] or freq["truncated"] or freq["error_markers"]
             or freq["run_header_count"] > 1 or not freq["electronic_cycles"]["all_cycles_converged"]):
         raise ValueError("frequency_output_incomplete")
@@ -1026,7 +1111,7 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
     if (not np.array_equal(v.numbers, ts.numbers) or not np.allclose(v.cell, ts.cell, atol=1e-6, rtol=0)
             or np.max(find_mic(v.positions-ts.positions, ts.cell)[1]) > 1e-5
             or poscar_mask_text((vib / "POSCAR").read_text(), project_lattice=True) != path_mask
-            or any((vib / name).read_bytes() != (root / name).read_bytes() for name in ("KPOINTS", "POTCAR"))):
+            or any((vib / name).read_bytes() != (root / name).read_bytes() for name in references)):
         raise ValueError("saddle_frequency_reference_mismatch")
     values = read_imaginary_mode(vib / "OUTCAR", len(ts), expected_sha256=freq["source_sha256"])
     if (values.shape != (len(ts), 6) or not np.isfinite(values).all()
@@ -1036,12 +1121,16 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
     vector = values[:, 3:]
     if np.any(np.abs(ts.cell.scaled_positions(vector)[fixed]) > 1e-7):
         raise ValueError("imaginary_mode_moves_fixed_dof")
+    check_hessian_subspace(path_mask, ts.cell, vib_tags["IBRION"])
+    if runs and options["expected_frequency_modes"] != sum(sum(row) for row in path_mask):
+        raise ValueError("frequency_expected_modes_do_not_match_active_dof")
     norm = np.linalg.norm(vector) * np.linalg.norm(tangent)
     if not 0 < norm < math.inf:
         raise ValueError("undefined_tangent_or_mode")
     overlap = float(abs(np.sum(vector*tangent))/norm)
     report.update(absolute_overlap=overlap, projection="cartesian_central_secant",
-                  frequency_sha256=freq["source_sha256"], thresholds=config)
+                  frequency_sha256=freq["source_sha256"],
+                  thresholds={key: config[key] for key in ("force_limit_ev_ang", "min_overlap")})
     if overlap < config["min_overlap"]:
         raise ValueError("mode_not_aligned")
     projections = [float(np.sum(vector * step) / (np.linalg.norm(vector) * np.linalg.norm(step)))
@@ -1049,6 +1138,51 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
     report["signed_neighbor_projections"] = projections
     if projections[0] * projections[1] <= 0 or min(map(abs, projections)) < config["min_overlap"]:
         raise ValueError("mode_does_not_connect_neighbors")
+    if "initial_frequency" in runs or "final_frequency" in runs:
+        from servers.vasp_neb_observation import _evaluate_harmonic_profile
+
+        if not {"initial_frequency", "final_frequency"} <= runs.keys() or "temperature_k" not in options:
+            raise ValueError("both_endpoint_frequencies_and_temperature_required")
+        settings = {
+            "temperature_k": options["temperature_k"],
+            "expected_mode_count": options["expected_frequency_modes"],
+            "transition_outcar": str(vib / "OUTCAR"),
+            "reuse_frequency_observations": options.get("reuse_observations", False),
+        }
+        for role, endpoint in (("initial", geometries[0]), ("final", geometries[-1])):
+            folder = runs[role + "_frequency"]
+            vib_tags = parse_incar(folder / "INCAR")
+            if (vib_tags.get("IBRION") not in {"5", "6", "7", "8"}
+                    or mismatched_saddle_method(tags, vib_tags, allow_tighter_ediff=True)):
+                raise ValueError("endpoint_frequency_method_mismatch:" + role)
+            source = (folder / "POSCAR").read_text()
+            atoms = read_vasp(StringIO(source))
+            check_hessian_subspace(path_mask, endpoint.cell, vib_tags["IBRION"])
+            if (not np.array_equal(atoms.numbers, endpoint.numbers)
+                    or not np.allclose(atoms.cell, endpoint.cell, atol=1e-6, rtol=0)
+                    or not np.max(find_mic(atoms.positions - endpoint.positions, endpoint.cell)[1]) <= 1e-5
+                    or poscar_mask_text(source, project_lattice=True) != path_mask
+                    or any((folder / name).read_bytes() != (root / name).read_bytes() for name in references)):
+                raise ValueError("endpoint_frequency_reference_mismatch:" + role)
+            settings[role + "_outcar"] = str(folder / "OUTCAR")
+        correction = _evaluate_harmonic_profile({
+            "forward_barrier_ev": report["forward_ev"],
+            "reverse_barrier_ev": report["reverse_ev"],
+            "transition_image_id": report["transition_image"],
+        }, settings)
+        if correction["status"] != "review":
+            report["harmonic"] = correction
+            raise ValueError(correction["reason"])
+        if correction["states"]["transition"]["outcar_sha256"] != report["frequency_sha256"]:
+            raise ValueError("transition_frequency_changed_after_review")
+        for role in ("initial", "final"):
+            if correction["states"][role]["outcar_sha256"] != outputs[role + "_frequency"].get("OUTCAR"):
+                raise ValueError("unbound_endpoint_frequency:" + role)
+        correction["state_frequency_binding"] = "observed_frequency_poscar"
+        correction["can_promote_to_success"] = False
+        report["harmonic"] = correction
+    if runs:
+        report["potcar_identity"] = {"sha256": potential, "source": "matched_project_inputs"}
     report["status"] = "review"
 
 
@@ -1570,12 +1704,18 @@ SADDLE_FREQUENCY_METHOD_TAGS = {
 }
 
 
-def mismatched_saddle_method(parent: dict[str, str], frequency: dict[str, str]) -> list[str]:
-    return sorted(
+def mismatched_saddle_method(
+    parent: dict[str, str], frequency: dict[str, str], *, allow_tighter_ediff: bool = False,
+) -> list[str]:
+    changed = sorted(
         key for key in SADDLE_FREQUENCY_METHOD_TAGS & (parent.keys() | frequency.keys())
         if key not in parent or key not in frequency
         or not outcar_method_setting_matches(key, parent[key], frequency[key])
     )
+    if (allow_tighter_ediff and "EDIFF" in parent and "EDIFF" in frequency and "EDIFF" in changed
+            and 0 < float(frequency["EDIFF"]) <= float(parent["EDIFF"])):
+        changed.remove("EDIFF")
+    return changed
 
 
 def _review_planned_method(planned, incar, details, summary, mode, *, incar_changed):
@@ -1759,15 +1899,21 @@ def method_evidence(
                 pressure_volume = None
                 if grid:
                     from ase.io.vasp import read_vasp
-                    from chem_compute_vasp.force_metrics import poscar_free_mask
+                    from chem_compute_vasp.force_metrics import (
+                        check_hessian_subspace,
+                        poscar_free_mask,
+                    )
                     from scipy.constants import electron_volt
 
                     structure = files["POSCAR"]
-                    dof = sum(sum(flags) for flags in poscar_free_mask(structure, project_lattice=True))
-                    if grid.get("require_active_mode_count") and expected != dof:
-                        raise ValueError("frequency_expected_modes_do_not_match_active_dof")
+                    atoms = read_vasp(structure)
+                    mask = poscar_free_mask(structure, project_lattice=True)
+                    if grid.get("require_active_mode_count"):
+                        if expected != sum(sum(flags) for flags in mask):
+                            raise ValueError("frequency_expected_modes_do_not_match_active_dof")
+                        check_hessian_subspace(mask, atoms.cell, incar.get("IBRION"))
                     if "pressure_gpa" in grid:
-                        pressure_volume = grid["pressure_gpa"] * read_vasp(structure).get_volume() * 1e-21 / electron_volt
+                        pressure_volume = grid["pressure_gpa"] * atoms.get_volume() * 1e-21 / electron_volt
                         if not math.isfinite(pressure_volume):
                             raise ValueError("nonfinite_fixed_cell_pressure_volume")
                 details["thermochemistry"] = outcar_harmonic_thermochemistry(

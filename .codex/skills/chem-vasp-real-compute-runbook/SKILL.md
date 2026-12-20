@@ -542,7 +542,37 @@ Task-family additions:
 | `soc` | `LSORBIT`, `SAXIS`, `MAGMOM`, `GGA_COMPAT` |
 | `hybrid` | `LHFCALC`, `HFSCREEN`, `AEXX`, `ALGO`, `TIME` |
 
+## Native vibration readback
+
+Use `vasp_parse_phonon` on a collected directory. Read `frequency_source` before comparing spectra. The top level uses THz and falls back to OUTCAR when no phonopy frequencies were found. The OUTCAR summary uses signed cm⁻¹. Imaginary counts remain visible if a thermal correction fails. Check the electronic iterations, termination and all expected modes. Set `transition_state=true` only for a candidate first-order saddle and review the mode direction separately.
+
+```json mcp=vasp_parse_phonon case=neb_native_modes
+{"server":"vasp","tool":"vasp_parse_phonon","arguments":{"workdir":"/path/to/project/03_计算/h3-fd-s_01","temperature_k":298.15,"expected_mode_count":3,"transition_state":true}}
+```
+
+For [finite differences](https://www.vasp.at/wiki/index.php/Phonons_from_finite_differences), use `IBRION=5` for a selective Hessian. Selective flags refer to Cartesian displacements there and lattice directions in relaxation. For a skew cell compare the two spans. If they differ, recompute in a compatible subspace before applying vibrational corrections. [NFREE](https://www.vasp.at/wiki/index.php/NFREE) defaults to 2 for `IBRION=5,6`. Set it explicitly for a reproducible displacement plan. DFPT profiles with `IBRION=7,8` need no displacement count.
+
 ## NEB Extra Gate
+
+For [NEB](https://www.vasp.at/wiki/index.php/Nudged_elastic_bands), match ordered atom identities and fixed sites before `vasp_modeling_neb_interpolate`. Retain the reviewed path manifest locally. Project staging verifies the numbered POSCAR files on the target. Set `remote_root` to the actual authorized root for remote reads.
+
+```json mcp=vasp_parse_neb case=remote_indexed_path
+{"server":"vasp","tool":"vasp_parse_neb","arguments":{"backend":"remote","target":"cluster-alias","remote_root":"/authorized/project","remote_workdir":"/authorized/project/calculations/h3-band_01"}}
+```
+
+Check `neb_optimizer_max_force_ev_per_ang` alongside the raw Cartesian maximum. Fixed atoms and the path tangent can contribute to the latter. For a restart, check both endpoint POSCARs and each internal CONTCAR in the new order. A blocked local preview can still provide `geometry_review.images` for a project with a remote-only POTCAR. Keep the PAW data on the authorized machine and resolve the missing inputs before staging. A preview never submits a job.
+
+```json mcp=stage_vasp_neb_continuation case=neb_collected_preview
+{"server":"vasp","tool":"stage_vasp_neb_continuation","arguments":{"source_root":"/path/to/project/03_计算/h3-band_01","staging_root":"/path/to/project/03_计算","task_id":"h3-cont","neb_images":3,"submit_script_name":"submit.sh","dry_run":true,"write":false}}
+```
+
+If the band job only produced internal outputs, keep the two endpoint jobs separate. `endpoint_output_missing` in the standalone analysis is expected. Use the local project task IDs below to review a collected constrained H₃ transfer with one mobile H. Replace the IDs and mode count for the actual project. Each role must resolve to its own latest calculation and verified inputs and collection, with common PAW datasets, k mesh, geometry mapping, constraints and compatible method. Recollect a stale role or select the matching task. For electronic review alone omit both endpoint frequency IDs and the temperature.
+
+```json mcp=vasp_task_family_check case=neb_project_tasks
+{"server":"vasp","tool":"vasp_task_family_check","arguments":{"workdir":"/path/to/project/03_计算/h3-band_01","task_family":"neb","mode":"acceptance","expected_frequency_modes":3,"temperature_k":298.15,"reuse_observations":true,"saddle_review":{"force_limit_ev_ang":0.02,"min_overlap":0.9,"project_tasks":{"path":"h3-band","initial":"h3-a","final":"h3-b","transition_frequency":"h3-fd-s","initial_frequency":"h3-fd-a","final_frequency":"h3-fd-b"}}}}
+```
+
+Read `details.saddle` for the TOTEN barriers, signed projections and fixed-geometry harmonic Helmholtz corrections including ZPE. This supports constrained path review. Gas standard states and downhill connectivity need separate evidence. For `vasp_neb_qualify_barrier` inspect `energy_convention` before comparing endpoints. [OSZICAR](https://www.vasp.at/wiki/index.php/OSZICAR) F corresponds to TOTEN, while E0 corresponds to the zero-smearing extrapolation used by pymatgen NEBAnalysis. Compare the matching endpoint field.
 
 For NEB, require these before submit:
 
@@ -580,7 +610,7 @@ For fixed-cell activation enthalpies, populate this request with the qualified N
 {"server":"vasp","tool":"vasp_neb_qualify_barrier","arguments":{"request":{},"harmonic_correction":{"temperature_k":300,"temperatures_k":[200,300,400],"expected_mode_count":2,"initial_outcar":"/path/to/initial/OUTCAR","transition_outcar":"/path/to/transition/OUTCAR","final_outcar":"/path/to/final/OUTCAR","frequency_structures":{"initial":"/path/to/initial/POSCAR","transition":"/path/to/transition/POSCAR","final":"/path/to/final/POSCAR"},"fixed_cell_enthalpy":{"pressure_gpa":1,"reference_state":"fixture:fixed-cell"}}}}
 ```
 
-The enthalpy uses absolute NEB TOTEN, harmonic vibrational internal energy and the declared common `pV`. At fixed cell the pressure term cancels from activation and reaction differences. This scope covers the supplied fixed geometry and vibrational subspace. For the periodic kinetics handoff, use the `enthalpy_evidence` map at the matching temperature and reference state. It already includes ZPE. A TST estimate with `downhill_evidence_status="unavailable"` carries endpoint closure and any independently reported mode-direction evidence. Review both downhill trajectories for connected-path evidence and inspect the executed cell status.
+The enthalpy uses absolute NEB energies in the reported convention, harmonic vibrational internal energy and the declared common `pV`. At fixed cell the pressure term cancels from activation and reaction differences. This scope covers the supplied fixed geometry and vibrational subspace. For the periodic kinetics handoff, use the `enthalpy_evidence` map at the matching temperature and reference state. It already includes ZPE. A TST estimate with `downhill_evidence_status="unavailable"` carries endpoint closure and any independently reported mode-direction evidence. Review both downhill trajectories for connected-path evidence and inspect the executed cell status.
 
 Set `harmonic_correction.reuse_frequency_observations=true` to reuse validated spectra and the transition mode across temperatures and processes. Read the per-state `frequency_replay` counters. Add `frequency_input_sha256` from the reviewed preparation receipt to require matching collected INCAR, KPOINTS and POTCAR for each state. You can bind only the states with reviewed input digests. Missing state digests and files return `retry_frequency_artifacts` by role and filename, preserving verified spectra while withholding corrected barriers. Review executed method echoes separately if needed.
 

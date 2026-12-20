@@ -1,7 +1,6 @@
 """Stage VASP inputs, materialize remote potentials and verify exact readback identities."""
 from __future__ import annotations
 
-import hashlib
 import re
 
 from chem_mcp_shared import REMOTE_PROJECT_ROOT, JsonDict, remote_project_root_for_target
@@ -118,6 +117,7 @@ def _stage_remote_potcar(intent, potentials, stage_info, *, project_root, target
     local_bundle_path = intent.local_bundle_path
     neb_contents = intent.neb_contents
     candidate_source_path = intent.candidate_source_path
+    from project_neb import neb_input_identity_matches
     from project_vasp import stage_remote_inputs
     from servers.vasp_submit_authorization import validate_vasp_mutation_authorization
 
@@ -237,14 +237,8 @@ def _stage_remote_potcar(intent, potentials, stage_info, *, project_root, target
         staged.get("readback_verified")
         and {"INCAR", "POSCAR", "KPOINTS"} <= set(safe_input_identity)
         and "POTCAR" in safe_input_identity
-        and (
-            not neb_contents
-            or all(
-                safe_input_identity.get(name, {}).get("sha256")
-                == hashlib.sha256(data).hexdigest()
-                for name, data in neb_contents.items()
-            )
-        )
+        # The path manifest is local. Verify every remote image against it.
+        and (not neb_contents or neb_input_identity_matches(safe_input_identity, neb_contents))
         and verification.get("status") == "ok"
     )
     if not stage_info["readback_verified"]:

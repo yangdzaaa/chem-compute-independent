@@ -165,7 +165,7 @@ def validate_incar_profile_text(
         "warnings": warnings,
         "settings_seen": {
             key: incar.get(key)
-            for key in sorted(set(rules.get("required", []) + rules.get("recommended", [])))
+            for key in sorted(set(rules.get("required", []) + rules.get("recommended", []) + rules.get("optional", [])))
         },
         "method_profile_declared": method_declared,
         "declared_profiles": declared_profiles,
@@ -242,9 +242,15 @@ def apply_profile_combination_rules(
     if profile == "phonon":
         if ibrion not in {"5", "6", "7", "8"}:
             blockers.append("phonon_requires_supported_ibrion")
-        nfree = int_or_none(incar.get("NFREE"))
-        if nfree is not None and nfree <= 0:
-            blockers.append("phonon_requires_positive_nfree")
+        if ibrion in {"5", "6"}:
+            # VASP Wiki NFREE: two displacements by default, none for DFPT.
+            nfree = int_or_none(incar.get("NFREE", "2"))
+            if nfree not in {1, 2, 4}:
+                blockers.append("phonon_requires_supported_nfree")
+            elif nfree == 1:
+                warnings.append("one_sided_displacement_discouraged")
+            if "POTIM" not in incar:
+                warnings.append("missing_recommended_potim")
     if profile == "soc" and not truthy(incar.get("LSORBIT")):
         blockers.append("soc_requires_lsorbit_true")
     if profile == "hse" and not truthy(incar.get("LHFCALC")):
@@ -328,10 +334,9 @@ INCAR_PROFILES: dict[str, JsonDict] = {
         "minimum_float": {"POTIM": 0.0},
     },
     "phonon": {
-        "required": ["ENCUT", "EDIFF", "IBRION", "NFREE"],
-        "recommended": ["POTIM"],
+        "required": ["ENCUT", "EDIFF", "IBRION"],
+        "optional": ["NFREE", "POTIM"],
         "allowed_values": {"IBRION": {"5", "6", "7", "8"}},
-        "positive_integer": ["NFREE"],
         "nonnegative_float": ["POTIM"],
     },
     "soc": {

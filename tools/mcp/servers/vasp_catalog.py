@@ -133,6 +133,10 @@ def vasp_neb_parser_schema_properties(_handlers: dict[str, Any]) -> JsonDict:
     return {
         "workdir": {"type": "string"},
         "remote_workdir": {"type": "string"},
+        "remote_root": {
+            "type": "string", "minLength": 1,
+            "description": "Absolute project root for a bounded remote snapshot on this target.",
+        },
         "backend": {"type": "string", "enum": ["local", "remote"]},
         "target": {"type": "string"},
         "fixture_stdout": {"type": "string"},
@@ -450,6 +454,14 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         "properties": {
                             "min_overlap": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
                             "force_limit_ev_ang": {"type": "number", "exclusiveMinimum": 0},
+                            "project_tasks": {
+                                "type": "object", "additionalProperties": False,
+                                "description": "Local NEB acceptance. Use task IDs from one project's calculation directory. Include both endpoint frequency tasks and temperature_k for fixed-geometry vibrational corrections.",
+                                "properties": {name: {"type": "string", "minLength": 1} for name in (
+                                    "path", "initial", "final", "transition_frequency", "initial_frequency", "final_frequency",
+                                )},
+                                "required": ["path", "initial", "final", "transition_frequency"],
+                            },
                         },
                         "required": ["min_overlap", "force_limit_ev_ang"],
                     },
@@ -732,8 +744,8 @@ def neb_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="stage_vasp_neb_continuation",
             description=(
-                "Preview or locally stage a declared CI-NEB continuation as a content-addressed "
-                "NN/POSCAR input layout. It never issues submission authority or submits a job."
+                "Preview or locally stage an NEB continuation as a content-addressed NN/POSCAR "
+                "layout. Reports reviewed geometry even when local root inputs are missing. Never submits."
             ),
             input_schema=object_schema(
                 {
