@@ -24,6 +24,26 @@ def _source_route_request() -> dict[str, object]:
     return json.loads(_FIXTURE_PATH.read_text(encoding="utf-8"))
 
 
+@pytest.mark.parametrize("role", ["claim", " Method ", "Parameter "])
+def test_background_roles_cannot_be_promoted_by_stale_metadata(role: str) -> None:
+    request = _source_route_request()
+    request["source_candidates"][1].update(
+        source_type=" Review ",
+        evidence_role=role,
+        source_class="primary_research",
+        evidence_level="primary",
+        rejection_reason="",
+    )
+    package = build_source_route_package(request)
+    record = package.source_candidates[1]
+    gate = evaluate_source_quality_gate({"route_package": package.model_dump()})
+    assert gate.status == "blocked"
+    assert gate.rejected_source_refs == [record["source_ref"]]
+    assert record["source_class"] == record["evidence_level"] == "background_only"
+    assert record["rejection_reason"]
+    assert f"background_only_{role.strip().lower()}_source_rejected" in gate.quality_flags
+
+
 def test_build_source_route_package_records_candidates_and_no_claim_boundary() -> None:
     request = SourceRouteRequest.model_validate(_source_route_request())
     package = build_source_route_package(request)

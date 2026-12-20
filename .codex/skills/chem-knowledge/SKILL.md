@@ -55,6 +55,12 @@ python3 -B search.py --mode lexical --action get method:VASP.EDIFFG --part 0 --j
 {"server":"literature-source","tool":"literature_local_search","arguments":{"query":"Cu(111) NO","kind":"reaction","limit":3}}
 ```
 
+通过 `literature-source` 核对 DOI 时，Crossref 和 OpenAlex 均接受裸 DOI、`doi:` 前缀和 doi.org 链接。返回的 DOI 必须匹配。遇到标识不符或网络故障，核对原始 DOI 并交叉查询，保留未确认状态。元数据只用于定位文献，综述和社论只作背景。方法、参数和结论需回查原始证据。
+
+```json
+{"server":"literature-source","tool":"literature_crossref_work","arguments":{"doi":"https://doi.org/10.1103/PhysRevLett.77.3865"}}
+```
+
 1. 首次使用或库已更新时，用 `{"action":"status"}` 检查主题、条数、基础版本和快照。库缺失时说明缺口，保留可独立完成的工作。
 2. 用简短关键词、DOI、ASE ID 搜索。中文和英文均可，多个条件用空格分隔。程序参数、结构编号优先用 `mode=lexical`。概念拓展使用 `semantic`，说明相似命中需要复核。本地优先显式使用 `--mode lexical`。用 `kind`、`subject`、`source`、`min_level` 缩小范围。
 3. 查表面反应时用 kind=reaction。完整输入 Cu(111) NO(g) + * → NO* 可按反应式检索。分开核对晶面、方向、计量、方法、相态、结构 ID 和参照，查阅 reaction_selection 的完整分组，按 next_offset 取完各页。different_reference_basis 时分别报告两套定义。

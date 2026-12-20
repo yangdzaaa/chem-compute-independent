@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import ssl
 import urllib.parse
 import urllib.request
@@ -78,18 +79,32 @@ def literature_source_profile(_arguments: JsonDict) -> JsonDict:
     }
 
 
+def _doi(value: object) -> str:
+    raw = str(value or "").strip()
+    if re.match(r"^https?://(?:dx\.)?doi\.org/", raw, re.I):
+        raw = urllib.parse.unquote(urllib.parse.urlsplit(raw).path[1:])
+    raw = re.sub(r"^doi:\s*", "", raw, flags=re.I)
+    if not re.fullmatch(r"10\.\d+(?:\.\d+)*/\S+", raw):
+        raise ValueError("Expected a DOI or doi.org link")
+    return raw
+
+
 def literature_crossref_work(arguments: JsonDict) -> JsonDict:
-    doi = str(arguments["doi"]).strip()
+    doi = _doi(arguments["doi"])
     url = "https://api.crossref.org/works/" + urllib.parse.quote(doi, safe="")
     payload = http_json(url, int(arguments.get("timeout_seconds") or 20))
     message = payload.get("message", {})
+    if not isinstance(message, dict) or _doi(message.get("DOI")).casefold() != doi.casefold():
+        raise ValueError("Crossref returned a different DOI")
     return {
         "status": "ok",
         "source": "crossref",
         "doi": message.get("DOI"),
         "title": first(message.get("title")),
         "type": message.get("type"),
-        "published": message.get("published-print") or message.get("published-online"),
+        "published": message.get("published-print")
+        or message.get("published-online")
+        or message.get("published"),
         "url": message.get("URL"),
     }
 
@@ -98,6 +113,7 @@ def literature_openalex_work(arguments: JsonDict) -> JsonDict:
     doi = optional_string(arguments.get("doi"))
     openalex_id = optional_string(arguments.get("openalex_id"))
     if doi:
+        doi = _doi(doi)
         identifier = "https://doi.org/" + doi
     elif openalex_id:
         identifier = openalex_id
@@ -105,6 +121,8 @@ def literature_openalex_work(arguments: JsonDict) -> JsonDict:
         raise ValueError("doi or openalex_id is required")
     url = "https://api.openalex.org/works/" + urllib.parse.quote(identifier, safe=":/")
     payload = http_json(url, int(arguments.get("timeout_seconds") or 20))
+    if doi and _doi(payload.get("doi")).casefold() != doi.casefold():
+        raise ValueError("OpenAlex returned a different DOI")
     return {
         "status": "ok",
         "source": "openalex",

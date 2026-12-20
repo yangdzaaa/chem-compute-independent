@@ -93,9 +93,7 @@ class SourceRoutePackage(BaseModel):
         if route_id is not None:
             payload.setdefault("route_id", route_id)
             payload.setdefault("source_route_package_id", route_id)
-        query_context_ref = payload.get("query_context_ref") or payload.get(
-            "research_question_ref"
-        )
+        query_context_ref = payload.get("query_context_ref") or payload.get("research_question_ref")
         if query_context_ref is not None:
             payload.setdefault("query_context_ref", query_context_ref)
             payload.setdefault("research_question_ref", query_context_ref)
@@ -171,9 +169,13 @@ def _require_non_empty_mapping_key(
 
 def _with_source_policy_fields(candidate: Mapping[str, object]) -> dict[str, object]:
     payload = dict(candidate)
-    source_type = str(payload["source_type"]).lower()
-    evidence_role = str(payload.get("evidence_role", "background")).lower()
+    source_type = str(payload["source_type"]).strip().lower()
+    evidence_role = str(payload.get("evidence_role", "background")).strip().lower()
     source_class = _source_class(source_type)
+    if source_class == "background_only":
+        payload.update(source_class=source_class, evidence_level="background_only")
+        if reason := _rejection_reason(source_class, evidence_role):
+            payload["rejection_reason"] = reason
     payload.setdefault("source_class", source_class)
     payload.setdefault("access_limit", "metadata_only")
     payload.setdefault("evidence_level", _evidence_level(source_class))

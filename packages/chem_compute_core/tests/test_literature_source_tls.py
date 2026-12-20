@@ -16,6 +16,32 @@ ATOM_XML = b"""<feed xmlns="http://www.w3.org/2005/Atom">
 </feed>"""
 
 
+@pytest.mark.parametrize("source", ["crossref", "openalex"])
+def test_doi_url_roundtrip_and_wrong_record(monkeypatch, source):
+    monkeypatch.syspath_prepend(str(ROOT))
+    monkeypatch.syspath_prepend(str(ROOT / "tools" / "mcp"))
+    from tools.mcp import chem_mcp_server
+
+    module = chem_mcp_server.load_server_module("literature-source")
+    lookup = getattr(module, f"literature_{source}_work")
+    urls = []
+    doi = "10.1234/Example"
+    data = (
+        {"message": {"DOI": doi, "published": {"date-parts": [[2026]]}}}
+        if source == "crossref"
+        else {"doi": "https://doi.org/" + doi, "id": "W123"}
+    )
+    monkeypatch.setattr(module, "http_json", lambda url, timeout: urls.append(url) or data)
+    for prefix in ["", "doi: ", "https://doi.org/", "http://dx.doi.org/"]:
+        result = lookup({"doi": prefix + doi})
+        assert result["status"] == "ok"
+    assert len(set(urls)) == 1
+    if source == "crossref":
+        assert result["published"]["date-parts"] == [[2026]]
+    with pytest.raises(ValueError, match="DOI"):
+        lookup({"doi": "10.1234/other"})
+
+
 class _MockResponse:
     def __init__(self, body: bytes) -> None:
         self.body = body

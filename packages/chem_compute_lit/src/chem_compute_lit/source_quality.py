@@ -64,16 +64,18 @@ def evaluate_source_quality_gate(
     background_only_source_refs: list[str] = []
     method_evidence_source_refs: list[str] = []
     parameter_evidence_source_refs: list[str] = []
+    rejected_roles: set[str] = set()
 
     for candidate in route_package.source_candidates:
         source_ref = str(candidate["source_ref"])
-        source_type = str(candidate["source_type"]).lower()
-        evidence_role = str(candidate.get("evidence_role", "background")).lower()
+        source_type = str(candidate["source_type"]).strip().lower()
+        evidence_role = str(candidate.get("evidence_role", "background")).strip().lower()
         background_only = source_type in BACKGROUND_ONLY_SOURCE_TYPES
         if background_only:
             background_only_source_refs.append(source_ref)
-            if evidence_role in {"method", "parameter"}:
+            if evidence_role in {"method", "parameter", "claim"}:
                 rejected_source_refs.append(source_ref)
+                rejected_roles.add(evidence_role)
             continue
         accepted_source_refs.append(source_ref)
         if evidence_role == "method":
@@ -81,14 +83,13 @@ def evaluate_source_quality_gate(
         if evidence_role == "parameter" and source_type in _PARAMETER_EVIDENCE_SOURCE_TYPES:
             parameter_evidence_source_refs.append(source_ref)
 
-    quality_flags = _quality_flags(
-        rejected_source_refs=rejected_source_refs,
-        background_only_source_refs=background_only_source_refs,
-        parameter_evidence_source_refs=parameter_evidence_source_refs,
+    quality_flags = [f"background_only_{role}_source_rejected" for role in sorted(rejected_roles)]
+    quality_flags.append(
+        "parameter_evidence_available"
+        if parameter_evidence_source_refs
+        else "parameter_evidence_gap"
     )
-    status = "blocked" if "background_only_parameter_source_rejected" in quality_flags else "pass"
-    if "parameter_evidence_gap" in quality_flags:
-        status = "blocked"
+    status = "blocked" if rejected_roles or not parameter_evidence_source_refs else "pass"
     return SourceQualityGate(
         gate_id=f"source-quality.{route_package.route_id}",
         route_package_ref=route_package.route_id,
@@ -100,19 +101,3 @@ def evaluate_source_quality_gate(
         parameter_evidence_source_refs=parameter_evidence_source_refs,
         quality_flags=quality_flags,
     )
-
-
-def _quality_flags(
-    *,
-    rejected_source_refs: list[str],
-    background_only_source_refs: list[str],
-    parameter_evidence_source_refs: list[str],
-) -> list[str]:
-    flags: list[str] = []
-    if rejected_source_refs and background_only_source_refs:
-        flags.append("background_only_parameter_source_rejected")
-    if parameter_evidence_source_refs:
-        flags.append("parameter_evidence_available")
-    else:
-        flags.append("parameter_evidence_gap")
-    return flags

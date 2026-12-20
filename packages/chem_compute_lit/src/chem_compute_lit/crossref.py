@@ -21,6 +21,8 @@ from chem_compute_core.contracts import (
     SourceProvider,
 )
 
+from chem_compute_lit.source_route import BACKGROUND_ONLY_SOURCE_TYPES
+
 CROSSREF_PROVIDER_ID = "provider.crossref"
 CROSSREF_WORKS_URL = "https://api.crossref.org/works"
 
@@ -68,10 +70,10 @@ class CrossrefDryRunAdapter:
 
     def search_works(self, *, query: str, rows: int = 5) -> CrossrefDryRunResult:
         rendered_query = query.strip()
-        rendered_rows = str(int(rows))
-        records = _normalize_fixture_records(_CROSSREF_WORKS_FIXTURE[: int(rows)])
+        rendered_rows = _render_rows(rows)
+        records = _normalize_fixture_records(_CROSSREF_WORKS_FIXTURE[:rows])
         record_summary = _record_summary(records)
-        quality_notes = _quality_notes(record_summary)
+        quality_notes = _quality_notes(records)
         params = {
             "query": rendered_query,
             "rows": rendered_rows,
@@ -154,10 +156,10 @@ class CrossrefRecordedFixtureAdapter:
             items.append(item)
 
         rendered_query = query.strip()
-        rendered_rows = str(int(rows))
-        records = _normalize_fixture_records(items[: int(rows)])
+        rendered_rows = _render_rows(rows)
+        records = _normalize_fixture_records(items[:rows])
         record_summary = _record_summary(records)
-        quality_notes = _quality_notes(record_summary)
+        quality_notes = _quality_notes(records)
         request = DryRunRequest(
             method="GET",
             url=CROSSREF_WORKS_URL,
@@ -258,9 +260,17 @@ def _crossref_provider(*, mailto_env_var: str) -> SourceProvider:
     )
 
 
+def _render_rows(rows: int) -> str:
+    if isinstance(rows, bool) or not isinstance(rows, int) or rows < 0:
+        raise ValueError("rows must be a non-negative integer")
+    return str(rows)
+
+
 def _slug(value: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
-    return slug or "query"
+    if not slug or not value.isascii():
+        return f"{slug or 'query'}-{hashlib.sha256(value.encode()).hexdigest()[:16]}"
+    return slug
 
 
 def _fixture_ref(path: Path) -> str:
@@ -293,18 +303,20 @@ _CROSSREF_WORKS_FIXTURE: tuple[dict[str, object], ...] = (
     },
 )
 
-_BACKGROUND_ONLY_SOURCE_TYPES = {"editorial", "comment", "news", "news-item", "review"}
-
 
 def _normalize_fixture_records(
     records: Sequence[dict[str, object]],
 ) -> list[dict[str, object]]:
     normalized_records: list[dict[str, object]] = []
-    for record in records:
-        doi = str(record["DOI"]).lower()
-        source_type = str(record.get("type", "unknown"))
+    for index, record in enumerate(records):
+        raw_doi = record.get("DOI")
+        if not isinstance(raw_doi, str) or not raw_doi.strip():
+            raise ValueError(f"Crossref fixture items[{index}] requires a DOI")
+        doi = raw_doi.strip().lower()
+        source_type = str(record.get("type") or "unknown").strip().lower()
+        authors = _authors(record.get("author"))
         quality_notes: list[str] = []
-        primary_evidence_candidate = source_type not in _BACKGROUND_ONLY_SOURCE_TYPES
+        primary_evidence_candidate = source_type not in BACKGROUND_ONLY_SOURCE_TYPES
         if not primary_evidence_candidate:
             quality_notes.append(
                 f"Source type {source_type} is background-only and not primary claim evidence."
@@ -316,8 +328,8 @@ def _normalize_fixture_records(
                 "title": _first_string(record.get("title")),
                 "container_title": _first_string(record.get("container-title")),
                 "published_year": _published_year(record.get("published")),
-                "author_count": len(_authors(record.get("author"))),
-                "authors": _authors(record.get("author")),
+                "author_count": len(authors),
+                "authors": authors,
                 "source_type": source_type,
                 "primary_evidence_candidate": primary_evidence_candidate,
                 "quality_notes": quality_notes,
@@ -339,14 +351,15 @@ def _record_summary(records: list[dict[str, object]]) -> dict[str, int]:
     }
 
 
-def _quality_notes(record_summary: dict[str, int]) -> list[str]:
-    return [
-        f"Normalized {record_summary['record_count']} Crossref fixture records without a live provider call.",
-        (
-            f"{record_summary['background_only_record_count']} fixture record is marked "
-            "background-only because its source type is editorial."
-        ),
-    ]
+def _quality_notes(records: list[dict[str, object]]) -> list[str]:
+    notes = [f"Normalized {len(records)} Crossref fixture records without a live provider call."]
+    for record in records:
+        if not record["primary_evidence_candidate"]:
+            notes.append(
+                "1 fixture record is marked background-only because its source type is "
+                f"{record['source_type']}."
+            )
+    return notes
 
 
 def _first_string(value: object) -> str:
@@ -364,9 +377,12 @@ def _authors(value: object) -> list[str]:
     for item in value:
         if not isinstance(item, dict):
             continue
-        given = str(item.get("given", "")).strip()
-        family = str(item.get("family", "")).strip()
-        full_name = " ".join(part for part in (given, family) if part)
+        given = str(item.get("given") or "").strip()
+        family = str(item.get("family") or "").strip()
+        full_name = (
+            " ".join(part for part in (given, family) if part)
+            or str(item.get("name") or "").strip()
+        )
         if full_name:
             authors.append(full_name)
     return authors
@@ -382,4 +398,4 @@ def _published_year(value: object) -> int | None:
     if not isinstance(first, list) or not first:
         return None
     year = first[0]
-    return int(year) if isinstance(year, int) else None
+    return year if isinstance(year, int) and not isinstance(year, bool) else None

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
+import pytest
 from chem_compute_core.contracts import (
     ClaimEligibility,
     EvidenceLevel,
@@ -13,6 +15,31 @@ from chem_compute_lit import CrossrefDryRunAdapter, CrossrefRecordedFixtureAdapt
 _FIXTURE_PATH = (
     Path(__file__).resolve().parents[3] / "fixtures" / "lit" / "crossref_works_recorded.json"
 )
+
+
+def test_fixture_metadata_preserves_organization_and_source_boundary(tmp_path: Path) -> None:
+    path = tmp_path / "record.json"
+    record = {
+        "DOI": " 10.1234/AbC ",
+        "type": " News & Views ",
+        "author": [{"name": "Water Group"}, {"given": None, "family": "Xu"}],
+    }
+    path.write_text(json.dumps({"provider_id": "provider.crossref", "items": [record]}))
+    result = CrossrefRecordedFixtureAdapter().replay_works_fixture(fixture_path=path, query="测试")
+    assert result.records[0]["doi"] == "10.1234/abc"
+    assert result.records[0]["authors"] == ["Water Group", "Xu"]
+    assert not result.records[0]["primary_evidence_candidate"]
+    assert "editorial" not in str(result.quality_notes)
+
+
+def test_query_identity_and_limits() -> None:
+    adapter = CrossrefDryRunAdapter()
+    with pytest.raises(ValueError, match="rows"):
+        adapter.search_works(query="水", rows=-1)
+    assert (
+        adapter.search_works(query="水").evidence.evidence_id
+        != adapter.search_works(query="铜").evidence.evidence_id
+    )
 
 
 def test_crossref_dry_run_adapter_emits_provider_metadata_and_non_claim_evidence() -> None:
