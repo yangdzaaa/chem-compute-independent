@@ -80,6 +80,10 @@ evidence. The exit code reports process outcome. An energy in Hartree or other
 scientific result requires a complete native output and the engine's analysis.
 After a confirmed failed or timed-out run, `chem_compute_project_recover` with
 a new task ID can prepare another run from the verified original inputs.
+The parent script approval belongs to its working directory. For original-input,
+final-geometry and electronic recovery, let the child generate its own Slurm
+script from the resource request, or explicitly supply a newly reviewed script
+and matching digest when preparing or submitting the child.
 
 For one bounded observation across a non-VASP project task, use
 `chem_compute_project_monitor`. It performs one scheduler or local-process

@@ -1472,6 +1472,24 @@ def _save_task_event_locked(arguments: JsonDict, **event: Any) -> str:
     return save(arguments, **event)
 
 
+def _restored_context(record: JsonDict) -> JsonDict:
+    """Discard orphaned parent digests on legacy recoveries before child overrides."""
+    context = record.get("context", {})
+    key = "reviewed_slurm_script_sha256"
+    if key not in context or record.get("job_ids") or record.get("submission_uncertain"):
+        return context
+    plan = record.get("preparation_plan") or {}
+    # Native geometry recovery creates its own plan. Do not disturb a later
+    # independent preparation or a submitted task's script identity.
+    recovered = (
+        (not plan and "recover_inputs" in (record.get("operation_results") or {}))
+        or (plan.get("lineage") or {}).get("recovery_mode") == "final_geometry"
+    )
+    if not recovered:
+        return context
+    return {name: value for name, value in context.items() if name != key}
+
+
 def hydrate_task(
     arguments: JsonDict, *, revise_unsubmitted: bool = False
 ) -> tuple[JsonDict, JsonDict | None]:
@@ -1480,7 +1498,7 @@ def hydrate_task(
     arguments = {**arguments, **{key: value for key, value in references.items() if key != "objective_binding"}}
     if not record:
         return {**arguments, "_project_preparation_plan": None}, None
-    context = record.get("context", {})
+    context = _restored_context(record)
     saved_plan = record.get("preparation_plan") or {}
     scientific_context = {
         field: saved_plan.get(field, context.get(field))

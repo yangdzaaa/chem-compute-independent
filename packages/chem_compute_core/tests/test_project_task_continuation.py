@@ -1264,6 +1264,65 @@ def test_batch_cancel_isolates_missing_task_and_skips_running_jobs(project):
     assert "JOB_OWNER_OR_WORKDIR_MISMATCH" in calls[0]["remote_command"]
 
 
+def test_recovery_drops_parent_script_binding_through_stdio(project):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from project_tasks import latest_task
+
+    _, args, evidence = project
+    tool = "chem_compute_project_recover"
+    request = skill_example("chem-vasp-real-compute-runbook", tool, case="original_auto_script")
+    resources = {**args["resources"], "exclusive": True}
+    key = "reviewed_slurm_script_sha256"
+    parent = seed({
+        **args, "task_id": request["task_id"], "input_file": "POSCAR",
+        "resources": resources, key: "a" * 64,
+    })
+    with start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": args["project_root"],
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+        "CHEM_COMPUTE_EXECUTION_MODE": "assist",
+    }) as process:
+        initialize_mcp(process)
+        recovered = call_mcp_tool(process, tool, {**request, "project_root": args["project_root"]}, 2)
+    assert recovered["status"] == "inputs_recovered", recovered
+    assert not recovered["submission_performed"]
+    child = latest_task({**args, "task_id": request["new_task_id"]})
+    assert child["context"]["resources"] == resources
+    assert key not in child["context"]
+    assert latest_task(parent)["context"][key] == "a" * 64
+
+
+@pytest.mark.parametrize("native_geometry", [False, True])
+def test_legacy_recovery_ignores_only_inherited_script_hash(project, native_geometry):
+    from project_tasks import hydrate_task, latest_task, save_task_event
+
+    _, args, _ = project
+    key = "reviewed_slurm_script_sha256"
+    legacy = {**args, key: "a" * 64}
+    if native_geometry:
+        lineage = {"recovery_mode": "final_geometry", "parent_task_id": "parent"}
+        save_task_event(legacy, action="prepare", result={
+            "status": "prepared", "lineage": lineage, "preparation_plan": {"lineage": lineage},
+        })
+    else:
+        save_task_event(legacy, action="recover_inputs", result={"status": "inputs_recovered"})
+    save_task_event(args, action="prepare", result={
+        "status": "blocked", "blockers": ["reviewed_slurm_script_and_sha256_required"],
+    })
+    restored, _ = hydrate_task(args)
+    assert key not in restored
+    explicit, _ = hydrate_task({**args, key: "b" * 64})
+    assert explicit[key] == "b" * 64
+    save_task_event(restored, action="prepare", result={"status": "planned"})
+    assert key not in latest_task(args)["context"]
+    save_task_event(explicit, action="prepare", result={
+        "status": "prepared", "preparation_plan": {"script_sha256": "b" * 64},
+    })
+    assert hydrate_task(args)[0][key] == "b" * 64
+    save_task_event(explicit, action="submit", result={"status": "submitted", "job_id": "456"})
+    assert hydrate_task(args)[0][key] == "b" * 64
+
+
 def test_recovery_uses_new_directory_and_hash_verified_original_inputs(project):
     from project_tasks import latest_task
 

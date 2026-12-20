@@ -59,8 +59,9 @@ def _event_context(action: Any, arguments: dict[str, Any], result: dict[str, Any
         # A post-run threshold or geometry check cannot change the submitted
         # scientific_spec, which contributes to the calculation identity.
         request = {key: value for key, value in request.items() if key != "scientific_spec"}
+    previous_context = tasks._restored_context(previous)
     context = {
-        **previous.get("context", {}),
+        **previous_context,
         **{key: request[key] for key in tasks.CONTEXT_FIELDS if request.get(key) is not None},
     }
     if previous.get("preparation_plan") and (
@@ -74,7 +75,7 @@ def _event_context(action: Any, arguments: dict[str, Any], result: dict[str, Any
         )
     ):
         # Rejected overrides do not replace the last reviewed submission context.
-        context = dict(previous["context"])
+        context = dict(previous_context)
     if previous.get("context", {}).get("backend") and action not in {
         "submit_intent",
         "recover_inputs",

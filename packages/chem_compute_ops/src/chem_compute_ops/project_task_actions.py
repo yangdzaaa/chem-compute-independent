@@ -1481,6 +1481,11 @@ class _ProjectTaskActions:
         paths = recovery_paths(source, arguments)
         arguments = {**arguments, "new_remote_workdir": paths.get("remote_workdir"),
                      "_recovery_workdir": paths["workdir"]}
+        # A reviewed script targets the parent's workdir. Remote recovery adapters
+        # merge both mappings, so neither may supply the child's script binding.
+        for key in ("reviewed_slurm_script", "reviewed_slurm_script_sha256"):
+            source.pop(key, None)
+            arguments.pop(key, None)
         if arguments.get("recovery_mode", "original") != "original":
             return task_integrations().recover_geometry(arguments, source, record, self.executor)
         new_id = str(arguments.get("new_task_id") or "")
