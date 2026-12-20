@@ -163,6 +163,14 @@ def schema_case():
     )
 
 
+def _patch_artifact_link(monkeypatch, replacement):
+    from chem_compute_core import file_output
+
+    # Scope fault injection to artifact publication. The process-wide os.link
+    # also publishes authorization tickets for legitimate recovery operations.
+    monkeypatch.setattr(file_output, "os", SimpleNamespace(**{**vars(file_output.os), "link": replacement}))
+
+
 def _never_publish(monkeypatch):
     from chem_compute_core import file_output
 
@@ -739,7 +747,7 @@ def test_lost_publication_reply_retains_original_preparation_and_never_republish
         raise OSError("UNVERIFIED_PUBLICATION_REPLY_123")
 
     with monkeypatch.context() as changed:
-        changed.setattr(file_output.os, "link", lost)
+        _patch_artifact_link(changed, lost)
         result = _call(case)
     _assert_blocked(result)
     assert len(links) == 1

@@ -122,7 +122,7 @@ def _lose_reply(case, monkeypatch, payload=None):
         raise OSError("PRIVATE_LOST_PUBLICATION_REPLY")
 
     with monkeypatch.context() as interrupted:
-        interrupted.setattr(file_output.os, "link", lost)
+        cases._patch_artifact_link(interrupted, lost)
         pending = cases._call(case, payload)
     cases._assert_blocked(pending)
     assert pending["publication_pending"]
@@ -136,7 +136,7 @@ def _forbid_publication(case, monkeypatch):
     def forbidden(*a, **kw):
         raise AssertionError("reconciliation attempted publication or remote transport")
 
-    monkeypatch.setattr(file_output.os, "link", forbidden)
+    cases._patch_artifact_link(monkeypatch, forbidden)
     monkeypatch.setattr(LocalArtifactStoreAdapter, "write", forbidden)
     monkeypatch.setattr(case.executor, "run", forbidden)
 
