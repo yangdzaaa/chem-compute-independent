@@ -39,6 +39,20 @@ def test_closure():
     )
 
 
+@pytest.mark.parametrize("bad", ["1.0", False, None, float("nan")])
+def test_electronic_enthalpy_evidence_must_be_numeric_before_conversion(bad):
+    from chem_compute_campaign.bridge_thermochemistry import checked_enthalpy
+
+    evidence = dict(
+        kind="standard_enthalpy", temperature_k=300, reference_state="1atm",
+        source_sha256="a" * 64, evidence_ref="components", unit="eV",
+        components=dict(electronic=bad, zero_point=0.0, thermal_enthalpy_excluding_zpe=0.0),
+    )
+    with pytest.raises(ValueError, match="nonfinite_enthalpy_term"):
+        checked_enthalpy(evidence, temperature=300, reference="1atm", source="a" * 64,
+                         electronic_kj_mol=0.0)
+
+
 def test_enthalpy_components_and_closed_cycle():
     data = case()
     run = data["molecular"]["runs"][0]
@@ -347,6 +361,14 @@ def test_periodic_frequency_receipt_to_directional_rates_stdio(tmp_path, monkeyp
             == (step["forward_activation_enthalpy_kj_mol"])
         )
         assert reverse_rate["reaction_enthalpy_status"] == "source_bound"
+        assert reverse_evidence["thermal_closure"] == checked
+        assert reverse_rate["reaction_entropy_j_mol_k"] == pytest.approx(-checked["reaction_entropy_j_mol_k"])
+        for side, original in (("forward", "reverse"), ("reverse", "forward")):
+            entropy = reverse_rate[side + "_activation_entropy_j_mol_k"]
+            assert entropy == checked[original + "_activation_entropy_j_mol_k"]
+            assert (reverse_rate[side + "_activation_enthalpy_kj_mol"] - 0.3 * entropy) / factor == pytest.approx(
+                reverse_rate[side + "_barrier_ev"]
+            )
         for forward, reverse in zip(
             grid["network_tst"]["rows"], reverse_grid["network_tst"]["rows"], strict=True
         ):

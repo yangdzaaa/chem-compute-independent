@@ -620,8 +620,8 @@ def project_task_call(handler: Any, *, action_name: str | None = None) -> Any:
             mode = active_execution_mode() or normalize_execution_mode(
                 arguments.get("execution_mode"), default=configured_execution_mode()
             )
-            # A reviewed submission must resolve the saved task plan so preview
-            # and execution select the same engine adapter and stale-plan checks.
+            # New, self-contained previews can run offline. A recorded task
+            # must use the same restart and script bindings as real execution.
             offline_preview = (
                 action in {"prepare", "submit"}
                 and not execute
@@ -629,6 +629,13 @@ def project_task_call(handler: Any, *, action_name: str | None = None) -> Any:
                 and tasks._task_authority_dsn()
                 and not arguments.get("reviewed_slurm_script")
                 and not arguments.get("reviewed_slurm_script_sha256")
+                and not (
+                    arguments.get("task_id") and (
+                        tasks.task_directory(arguments)[0].is_dir()
+                        or (action == "submit" and not arguments.get("remote_workdir")
+                            and arguments.get("backend") != "local")
+                    )
+                )
             )
             if offline_preview:
                 hydrated, record = dict(arguments), None

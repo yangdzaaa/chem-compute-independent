@@ -46,6 +46,37 @@ def task_postgres(monkeypatch):
             connection.execute(sql.SQL("drop schema {} cascade").format(sql.Identifier(schema)))
 
 
+def test_postgres_known_task_preview_restores_restart_identity_without_writes(project, task_postgres):
+    from _mcp_test_helpers import start_mcp_server
+    from project_host import project_task_call
+    from project_tasks import latest_task, save_task_event
+
+    _, args, evidence = project
+    digest = {"CHGCAR": {"sha256": "a" * 64, "bytes": 1024}}
+    save_task_event({**args, "restart_identity": digest}, action="prepare",
+                    result={"status": "prepared", "input_identity": digest})
+    record = latest_task(args)
+    preview = project_task_call(lambda values: {
+        "status": "planned", "restart_identity": values.get("restart_identity"),
+        "remote_workdir": values.get("remote_workdir"),
+    }, action_name="submit")
+    key = {"project_root": args["project_root"], "task_id": args["task_id"]}
+    for request in (key, args):
+        result = preview({**request, "execute": False})
+        assert result.get("restart_identity") == digest, result
+        assert result["remote_workdir"] == args["remote_workdir"]
+    tool = "chem_compute_project_submit"
+    with start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": key["project_root"], "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+        "CHEM_COMPUTE_EXECUTION_MODE": "assist",
+    }) as process:
+        initialize_mcp(process)
+        example = skill_example("chem-real-compute-orchestration", tool, case="recorded_restart_preview")
+        rejected = call_mcp_tool(process, tool, {**example, **key, "target": "wrong-cluster"}, 2)
+        assert "task_context_conflict:target" in rejected["blockers"], rejected
+    assert latest_task(args)["event_id"] == record["event_id"]
+
+
 @pytest.mark.parametrize("count", [
     1000,
     pytest.param(10000, marks=pytest.mark.skipif(

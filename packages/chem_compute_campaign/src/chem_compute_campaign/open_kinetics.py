@@ -1031,6 +1031,7 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
             if rate["ts"] in evidence:
                 channel = evidence[rate["ts"]]
                 rate["neb_evidence"] = channel
+                rate.update(channel.get("network_entropy", {}))
                 rate.update(
                     channel.get(
                         "network_enthalpy",

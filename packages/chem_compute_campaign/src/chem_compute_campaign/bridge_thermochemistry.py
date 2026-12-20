@@ -20,9 +20,10 @@ def checked_gibbs_entropy(evidence, enthalpy, *, temperature, reference, source,
         ("gibbs", "standard_gibbs", "kJ/mol"),
         ("entropy", "standard_entropy", "J/mol/K"),
     ):
-        row = evidence[key]
+        row = evidence.get(key) if isinstance(evidence, dict) else None
         if (
-            row.get("kind") != kind
+            not isinstance(row, dict)
+            or row.get("kind") != kind
             or row.get("unit") != unit
             or row.get("temperature_k") != temperature
             or row.get("reference_state") != reference
@@ -56,6 +57,7 @@ def checked_enthalpy(evidence, *, temperature, reference, source, electronic_kj_
         or not re.fullmatch("[a-f0-9]{64}", source)
         or not isinstance(evidence.get("evidence_ref"), str)
         or not evidence["evidence_ref"].strip()
+        or not isinstance(evidence.get("unit"), str)
         or evidence.get("unit") not in _UNIT_TO_KJ_MOL
     ):
         raise ValueError("enthalpy_source_temperature_or_standard_state_mismatch")
@@ -71,15 +73,22 @@ def checked_enthalpy(evidence, *, temperature, reference, source, electronic_kj_
         }:
             raise ValueError("enthalpy_requires_distinct_electronic_zpe_and_thermal_terms")
         parts = list(terms.values())
-        if electronic_kj_mol is None or not math.isclose(
-            terms["electronic"] * factor, electronic_kj_mol, rel_tol=0, abs_tol=1e-5
-        ):
-            raise ValueError("enthalpy_electronic_reference_mismatch")
     else:
         raise ValueError("choose_total_or_component_enthalpy")
     if any(type(value) not in (int, float) or not math.isfinite(value) for value in parts):
         raise ValueError("nonfinite_enthalpy_term")
-    total = math.fsum(parts) * factor
+    if "components" in evidence and (
+        type(electronic_kj_mol) not in (int, float)
+        or not math.isfinite(electronic_kj_mol)
+        or not math.isclose(
+            evidence["components"]["electronic"] * factor, electronic_kj_mol, rel_tol=0, abs_tol=1e-5
+        )
+    ):
+        raise ValueError("enthalpy_electronic_reference_mismatch")
+    try:
+        total = math.fsum(parts) * factor
+    except OverflowError as exc:
+        raise ValueError("nonfinite_enthalpy_total") from exc
     if not math.isfinite(total):
         raise ValueError("nonfinite_enthalpy_total")
     return total

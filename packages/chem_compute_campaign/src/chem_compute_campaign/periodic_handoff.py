@@ -543,6 +543,12 @@ def bind_neb(data):
                     )
                     for name, value in network_gibbs.items()
                 }
+                start, end = ("initial", "final") if direction == "forward" else ("final", "initial")
+                evidence[row["ts"]]["network_entropy"] = dict(
+                    reaction_entropy_j_mol_k=entropies[end] - entropies[start],
+                    forward_activation_entropy_j_mol_k=entropies["transition"] - entropies[start],
+                    reverse_activation_entropy_j_mol_k=entropies["transition"] - entropies[end],
+                )
                 evidence[row["ts"]]["thermal_closure"] = dict(
                     basis="network_free_energy_zero",
                     state_gibbs_ev=network_gibbs,

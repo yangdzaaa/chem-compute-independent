@@ -57,6 +57,14 @@ is unclear or persistence fails, reconcile the same task before taking further
 action. The reconciler only reads local execution evidence and records it in the
 task authority. A missing worker and exit receipt leaves the attempt uncertain.
 
+Preview an indexed restart by its own task ID. A stored child restores its
+directory, resource plan and checkpoint identities. Resolve any context conflict
+against the child record. A preview does not submit or reserve a job.
+
+```json mcp=chem_compute_project_submit case=recorded_restart_preview
+{"task_id":"H2-restart","engine":"vasp","execute":false}
+```
+
 ```json mcp=chem_compute_project_submit case=local_orca_checked_input
 {
   "task_id": "water-local",
@@ -773,6 +781,12 @@ Store the unchanged `vasp_neb_qualify_barrier` result as `handoff.neb_qualificat
 An unmodified molecular analysis or cycle case with `enthalpy_evidence_status=complete` already contains its enthalpy records. Pass it as `molecular` and choose the case when applicable. When mapping a molecular thermal correction, `required_environment` requires the same environment label in the producer conditions. Report the environment and temperature together with the standard state. Keep missing enthalpy visible and resolve conflicting evidence at the source.
 
 If the network writes a reversible NEB channel in the opposite direction from its source receipt, keep `initial` and `final` in source order and set `direction` to `reverse`. The top-level network rate and barrier fields follow network order in s⁻¹ and eV. The producer's temperature grid, downhill checks and enthalpy retain source order. The derived `thermal_grid.network_tst` gives both network directions at the reported temperatures for unit-transmission unimolecular harmonic TST. Unresolved directions leave both rates null. These rows use the same fixed geometry and vibrational model and carry no constant-potential qualification. Check `network_forward_source_direction` and `source_endpoint_species` before comparing directions. A direction mismatch blocks the channel. Correct the endpoint mapping and retry with the original receipt.
+
+When independent G, H and S close at the same standard state, the rate row
+also gives reaction and activation entropies in J/(mol K) in network order.
+For the reverse binding the reaction entropy changes sign and the two
+activation entropies swap. The original thermal_closure keeps source order.
+Check ΔG‡ = ΔH‡ − TΔS‡ with consistent units. Missing entropy is unknown.
 
 ```json mcp=chem_compute_campaign_plan_followups case=reverse-neb-channel
 {
