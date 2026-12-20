@@ -53,6 +53,12 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
             max_file_bytes=int(arguments.get("remote_max_file_bytes") or 2_000_000),
             prefix="chem_compute_vasp_validate_",
             inputs_only=True,
+            bound_input_names=tuple(
+                name
+                for identity in (arguments.get("restart_identity"), arguments.get("expected_input_identity"))
+                if isinstance(identity, dict)
+                for name in identity
+            ),
             remote_root=optional_string(arguments.get("remote_root")),
         )
         if incomplete_snapshot(snapshot):

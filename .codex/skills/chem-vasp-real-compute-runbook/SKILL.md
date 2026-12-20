@@ -199,8 +199,17 @@ For new MCP-managed project work, the task record binds a readable local run und
 - For each newly generated INCAR, write a Chinese `parameter_reasons` entry for every active tag, including any value retained from a template. Explain why the tag is assigned, why this exact value fits this system and stage, and what evidence or prior input supports it. For an exploratory setting, state what makes it a reasonable starting point and which convergence evidence is still missing. Read the annotated preview and fill any missing reasons. For stage advance or recovery, pass the reasons at the top level.
 - Also use `parameter_reasons` for any omitted tag that documents a deliberate decision for this stage or an implicit behavior that materially affects the calculation. Use observed input facts when available, and describe defaults conditionally when they depend on another setting or the input files. The complete Chinese tag reference is available at `docs/usage/VASP_INCAR_TAG_REFERENCE.md` in the source and portable installation.
 - Existing restart files and continuation calculations use their dedicated continuation path. Do not disguise a continuation as a fresh run or fabricate input approvals to unlock it.
+- For an electronic continuation of a static calculation or relaxation, the project stages a geometry-only POSCAR if the original CONTCAR includes a complete velocity block. The checkpoint binds to those exact staged bytes. For molecular dynamics preserve velocities and integrator state in a dedicated dynamics workflow. Resolve unexpected trailing data before staging.
 - For a bound remote continuation, reuse the parent run's remote `POTCAR` by its saved SHA-256 identity when available; do not copy a local collected `POTCAR` into the child just because it exists locally. The child remains a sibling run and inherits only required inputs/checkpoints.
 - Collection and analysis should use the ordinary project entrypoints. Treat previews, submissions, parsed outputs, and scientific qualification as separate results.
+
+Inspect remote [CHGCAR](https://www.vasp.at/wiki/index.php/CHGCAR) and WAVECAR in place before an electronic continuation. Omit these protected files from ordinary download lists.
+
+```json mcp=vasp_restart_plan case=remote_checkpoint_integrity
+{"server":"vasp","tool":"vasp_restart_plan","arguments":{"backend":"remote","target":"cluster-alias","remote_root":"/authorized/project","workdir":"/authorized/project/calculations/h2_static_01","task_family":"static","inspect_electronic_checkpoints":true}}
+```
+
+Review `recovery_evidence.electronic_checkpoints`. For collinear ISPIN=2, expect both charge and magnetization grids with complete augmentation records when present. The probe accommodates VASP 6 inter-grid ion data and hashes the density while reading it. `header_checks_passed` describes file integrity and restart compatibility only. For truncation, invalid cell, grid mismatch or source changes, inspect a stable original or use verified geometry alone. Check the resumed SCF separately.
 
 Deletion, overwrite, cancellation, or work outside the existing scope needs appropriate authorization. Resolve technical blockers using the best available route; MCP-specific blockers do not require pausing an otherwise authorized ordinary calculation. Do not use SSH to bypass a requirement that applies to the selected `controlled` workflow. A missing publication or claim approval does not block an exploratory calculation.
 
@@ -423,6 +432,8 @@ Inspect current schemas for operation-specific resource and write limits.
 
 ## AIMD 轨迹交接
 
+核对 `requested_nsw`、`effective_nsw` 和 `nsw_source`。VASP 6.2.1 实测请求 7 步、NBLOCK=2 的氢分子轨迹只执行了 6 步。完整 OUTCAR 证实生效步数恰好落在 [KBLOCK × NBLOCK](https://vasp.at/wiki/NBLOCK) 的整块边界且输入回显、温度和轨迹一致时，按实际执行长度交接，并报告 `effective_nsw_differs_from_request`。若需要足额采样，按物理时间补跑，勿把截断日志推断为自动调整。
+
 ```json mcp=vasp_parse_aimd case=sampled_nve
 {"server":"vasp","tool":"vasp_parse_aimd","arguments":{"workdir":"/path/to/aimd","drift_window_steps":6}}
 ```
@@ -478,6 +489,8 @@ For remote VASP preparation, a local licensed `POTCAR` is not always required. I
 ```
 
 ## VASPKIT Execution Location
+
+原生输入目录和项目提交都保留显式的 `resources.exclusive=true`。超过一天的有界时限可写成 `1-02:03:04`，与 `26:03:04` 等长。审核脚本按总秒数匹配申请时限。原生目录修改独占选项或时限后重新 prepare，确认脚本哈希更新。参见 [Slurm 的 --time 格式](https://slurm.schedmd.com/sbatch.html#OPT_time)。
 
 自动生成的 VASP 脚本指定 `ntasks` 时服从站点分配策略，不再强制整节点独占。显式 `resources.exclusive=true` 请求独占，`whole_node=true` 仍要求独占并从分配结果获取 MPI 进程数。复核脚本保留其原有指令，明确指定的独占选项必须与脚本一致。分区配置可能依然分配整节点，检查实际 AllocCPUS。参见 [Slurm sbatch 的 exclusive 选项](https://slurm.schedmd.com/sbatch.html#OPT_exclusive)。
 
@@ -561,7 +574,27 @@ Use `vasp_parse_phonon` on a collected directory. Read `frequency_source` before
 
 For [finite differences](https://www.vasp.at/wiki/index.php/Phonons_from_finite_differences), use `IBRION=5` for a selective Hessian. Selective flags refer to Cartesian displacements there and lattice directions in relaxation. For a skew cell compare the two spans. If they differ, recompute in a compatible subspace before applying vibrational corrections. [NFREE](https://www.vasp.at/wiki/index.php/NFREE) defaults to 2 for `IBRION=5,6`. Set it explicitly for a reproducible displacement plan. DFPT profiles with `IBRION=7,8` need no displacement count.
 
+## Native electronic summaries
+
+Use a collected static run for a per-spin band and total DOS summary.
+
+```json mcp=vasp_parse_dos_band case=static_eigenvalues
+{"server":"vasp","tool":"vasp_parse_dos_band","arguments":{"workdir":"/path/to/collected-static","occupancy_cutoff":0.5}}
+```
+
+`vaspkit_band_postprocess` and `vaspkit_dos_postprocess` use the same EIGENVAL and DOSCAR readers. Energies are in eV. For [EIGENVAL](https://www.vasp.at/wiki/index.php/EIGENVAL), use a complete table and check the k-point sampling. By default occupied means occupation > 0.5. An explicit positive cutoff includes equality. `band_gap` takes the smallest available same-spin difference, while `fundamental_band_gap` uses the lowest empty and highest occupied states across channels. A signed overlap, fractional occupation, or a Γ-only molecule cannot establish a bulk insulating gap. For [DOSCAR](https://www.vasp.at/wiki/index.php/DOSCAR), only the initial NEDOS grid is summarized. Restore malformed or truncated data before reusing missing edges or Fermi levels. An intact companion file remains usable. MD output can contain predicted eigenvalues and averaged DOS. Recompute a static spectrum on the selected geometry.
+
+Use `chem_compute_project_collect` with `parse=true`, `analysis_kind="dos"` and `vasprun.xml` in `artifact_names` for DOS curves. Keep CHGCAR and WAVECAR on the cluster. Use a fresh collection directory for a mismatched local file or symlink. `files_written=false` is expected when all local files were reused after matching their remote hashes.
+
 ## NEB Extra Gate
+
+For a local [VTST nebbarrier.pl](https://www.henkelmanlab.org/vtsttools/scripts.html) profile, check both directions against the sampled images.
+
+```json mcp=vtst_neb_summarize case=sampled_profile
+{"server":"vaspkit-vtst","tool":"vtst_neb_summarize","arguments":{"workdir":"/path/to/collected-band"}}
+```
+
+`barrier` and `reverse_barrier` are the sampled maximum minus each endpoint in eV. [Indexed VTST rows](https://cndaqiang.github.io/2018/12/07/NEB/) contain image, distance (Å), energy (eV), tangent force (eV/Å) and optionally a numeric label. Two-column profiles require coordinate then energy (eV). Resolve incomplete, ambiguous or reordered rows from the original path and regenerate the profile before using it. Inspect missing image outputs and `max_force` (raw Cartesian eV/Å from a complete force table) separately. A sampled maximum alone cannot establish convergence, an interpolated peak or a saddle.
 
 For each recovered NEB image, `final_energy_ev` is the free energy (OUTCAR TOTEN, [OSZICAR F](https://www.vasp.at/wiki/index.php/OSZICAR)). `energy_sigma0_ev` holds the OUTCAR zero-smearing extrapolation, checked against E0 when available. Use the reported `energy_convention` for both endpoints and all internal images. If one convention is incomplete, recover that output before forming the corresponding barrier.
 

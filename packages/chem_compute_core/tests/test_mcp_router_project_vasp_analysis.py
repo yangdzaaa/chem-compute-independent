@@ -713,6 +713,7 @@ def test_compute_router_project_vasp_assist_analyze_reads_declared_outputs_per_f
     assert result["status"] == "ok"
     assert result["vasp_collection"]["collection_status"] == "completed"
     assert result["vasp_collection"]["artifacts"][0]["remote_sha256"] == outcar_sha256
+    assert result["files_written"] and result["output_collected"] and result["output_parsed"]
     observation = result["vasp_collection"]["collection_observation"]
     assert observation["source_issuance_authenticated"] is False
     assert observation["manifest_sha256"]
@@ -816,6 +817,23 @@ def test_compute_router_project_vasp_readback_drift_blocks_observation_and_parse
     assert result["status"] == "blocked"
     assert "vasp_artifact_hash_mismatch" in result["blockers"]
     assert "collection_observation" not in result["vasp_collection"]
+
+
+def test_vasp_collection_rejects_symlink_before_local_reuse(tmp_path):
+    module = load_mcp_module("mcp_vasp_collection")
+    source = tmp_path / "other"
+    source.write_bytes(b"unrelated")
+    (tmp_path / "OUTCAR").symlink_to(source)
+    result = module._project_facade_collect_vasp_read_only_outputs(
+        arguments={"target": "fixture", "remote_root": "/validation"},
+        project_root=tmp_path, local_dir=tmp_path, remote_workdir="/validation/test",
+        expected_artifacts=["OUTCAR"],
+        checksum_tool=lambda _: pytest.fail("unsafe reuse"),
+        download=lambda _: pytest.fail("unsafe write"),
+        resolve_source=lambda *args, **kw: pytest.fail("unsafe transfer"),
+    )
+    assert result["result"]["blockers"] == ["collection_existing_file_unsafe:OUTCAR"]
+    assert source.read_bytes() == b"unrelated"
 
 
 def test_vasp_transfer_rejects_changed_remote_source_even_if_current_bytes_match(tmp_path):

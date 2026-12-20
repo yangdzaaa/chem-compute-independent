@@ -27,6 +27,7 @@ class ForceMetrics:
         self.summary_force: float | None = None
         self.atom_count = len(self.mask) if self.mask else None
         self.latest_complete = False
+        self.rejected_table: dict[str, Any] | None = None
         self.history: list[dict[str, float | int | None]] = []
         self.first: dict[str, float | int | None] | None = None
         self.capture_final_step = capture_final_step
@@ -61,7 +62,13 @@ class ForceMetrics:
         rows, self.rows = self.rows, None
         positions, self.positions = self.positions, []
         self.latest_complete = False
-        if rows and (self.atom_count is None or len(rows) == self.atom_count):
+        if rows and self.atom_count is not None and len(rows) != self.atom_count:
+            self.rejected_table = {
+                "row_count": len(rows),
+                "expected": self.atom_count,
+                "max_force_ev_per_ang": max(math.hypot(*row) for row in rows),
+            }
+        elif rows:
             self.last = rows
             self.last_lattice = self.lattice
             self.last_positions = positions
@@ -121,6 +128,7 @@ class ForceMetrics:
             self.rows = []
             self.positions = []
             self.latest_complete = False
+            self.rejected_table = None
             self.summary_force = None
             return
         if self.rows is not None:
@@ -173,6 +181,7 @@ class ForceMetrics:
         active = final.get("active_max_force_ev_per_ang")
         return {
             **({"force_mask_warning": self.mask_warning} if self.mask_warning else {}),
+            **({"rejected_force_table": self.rejected_table} if self.rejected_table else {}),
             "max_force_ev_per_ang": max(values) if values else self.summary_force,
             "active_max_force_ev_per_ang": active,
             "max_force_atom_1based": values.index(max(values)) + 1 if values else None,

@@ -238,6 +238,14 @@ def _native_method_observation(workdir: Path, family: str, prepared: dict[str, A
         "task_family": family, "blockers": blockers, "qualification_ceiling": "not_qualified",
     }
     incar = prepared.get("incar_tags") or {}
+    trajectory: dict[str, Any] = {}
+    if family == "aimd" and contents.get("OUTCAR"):
+        from chem_compute_vasp.aimd_trajectory import aimd_method_tags, analyze_collected_aimd
+
+        trajectory = analyze_collected_aimd(workdir, incar, contents, summary)
+        result["trajectory"] = trajectory
+        blockers.extend(trajectory["blockers"])
+        incar = aimd_method_tags(incar, trajectory)
     if prepared.get("parent_geometry"):
         result["parent_geometry"] = prepared["parent_geometry"]
     if not contents.get("OUTCAR"):
@@ -327,22 +335,16 @@ def _native_method_observation(workdir: Path, family: str, prepared: dict[str, A
             blockers.append("single_saddle_imaginary_mode_required")
         elif imaginary_count and family != "ts_frequency":
             blockers.append("imaginary_modes_require_stability_review")
-    if family == "aimd" and contents.get("OUTCAR"):
-        from chem_compute_vasp.aimd_trajectory import analyze_collected_aimd
-
-        trajectory = analyze_collected_aimd(workdir, incar, contents, summary)
-        result["trajectory"] = trajectory
-        blockers.extend(trajectory["blockers"])
-        if not blockers and trajectory.get("trajectory_segment_parameters"):
-            result["trajectory_handoff"] = {
-                "segment": {
-                    **trajectory["trajectory_segment_parameters"],
-                    "path": str(workdir / "XDATCAR"), "thermo_path": str(workdir / "OSZICAR"),
-                    "log_path": str(workdir / "OUTCAR"),
-                },
-                "source_sha256": {name: hashlib.sha256(contents[name]).hexdigest()
-                                  for name in ("XDATCAR", "OSZICAR", "OUTCAR")},
-            }
+    if family == "aimd" and not blockers and trajectory.get("trajectory_segment_parameters"):
+        result["trajectory_handoff"] = {
+            "segment": {
+                **trajectory["trajectory_segment_parameters"],
+                "path": str(workdir / "XDATCAR"), "thermo_path": str(workdir / "OSZICAR"),
+                "log_path": str(workdir / "OUTCAR"),
+            },
+            "source_sha256": {name: hashlib.sha256(contents[name]).hexdigest()
+                              for name in ("XDATCAR", "OSZICAR", "OUTCAR")},
+        }
     result["status"] = "partial" if blockers else "observed"
     return result
 
@@ -413,7 +415,7 @@ def _static_parent_observation(prepared: dict[str, Any], contents: dict[str, byt
 class VaspProjectEngine(NativeProjectEngine):
     engine_id = "vasp"
     adapter_version = "chem.compute.vasp.native-project.v1"
-    analysis_version = "vasp.output.real_directory.v2.native-method.v5"
+    analysis_version = "vasp.output.real_directory.v2.native-method.v6"
     analysis_reads_bytes = True
     analysis_input_files = ("POSCAR",)
     capabilities: ClassVar[dict[str, Any]] = {
@@ -537,6 +539,7 @@ class VaspProjectEngine(NativeProjectEngine):
             partition=resources["partition"], node="", runtime=resources, module=module, executable=executable)
         script = script.replace("#SBATCH --nodelist=\n", "")
         script = script.replace("set -euo pipefail\n", "\n".join([
+            *(["#SBATCH --exclusive"] if resources.get("exclusive") is True else []),
             f"#SBATCH --mem={str(resources['mem']).upper().removesuffix('B')}", "#SBATCH --output=vasp.out",
             "#SBATCH --error=vasp.err", "set -euo pipefail", ""]))
         if not module:

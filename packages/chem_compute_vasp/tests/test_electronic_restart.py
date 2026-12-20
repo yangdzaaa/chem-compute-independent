@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import struct
 from pathlib import Path
 
 import pytest
 from chem_compute_vasp.electronic_restart import validate_restart
+from chem_compute_vasp.neb_observation import parse_neb_structure_fingerprint
+from chem_compute_vasp.parse import _parse_contcar_text
 
 from chem_compute_vasp import checkpoint_probe
 
@@ -64,6 +67,55 @@ def test_checkpoint_incompatible_settings_rejected(tmp_path, incar, error):
 
 def test_remote_probe_stays_python36_compatible():
     ast.parse(Path(checkpoint_probe.__file__).read_text(), feature_version=(3, 6))
+
+
+@pytest.mark.parametrize("scale,volume", [("-8", 8.0), ("2 3 4", 48.0)])
+def test_scaled_chgcar_and_contcar_match_geometry_with_empty_comment(tmp_path, scale, volume):
+    geometry = f"\n{scale}\n2 1 0\n0 1 0\n0 0 1\nH\n1\nDirect\n0 0 0\n"
+    path = tmp_path / "CHGCAR"
+    path.write_text(geometry + "\n2 1 1\n1 2\n")
+    metadata = {"CHGCAR": checkpoint_probe.inspect_file(str(path), "CHGCAR")}
+    assert _parse_contcar_text(geometry)["cell_volume_angstrom3"] == pytest.approx(volume)
+    assert parse_neb_structure_fingerprint(geometry, source_file="POSCAR") is not None
+    # validate_restart uses ASE's VASP reader, independently of the portable probe.
+    assert validate_restart("ISPIN=1", geometry, metadata, "charge")["ICHARG"] == 1
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        POSCAR.replace("\n1\n5", "\n0\n5"),
+        POSCAR.replace("\n1\n5", "\n1 -1 2\n5"),
+        POSCAR.replace("\n1\n5", "\nnan\n5"),
+        POSCAR.replace("0 0 5", "0 0"),
+        POSCAR.replace("0 0 5", "5 0 0"),
+        POSCAR.replace("0 0 0", "0 0 nan Fe3"),
+        POSCAR.replace("0 0 0", "0 0 1e999"),
+        POSCAR.replace("0 0 0", "0 0"),
+    ],
+)
+def test_invalid_structure_is_not_checkpoint_or_image_evidence(tmp_path, bad):
+    path = tmp_path / "CHGCAR"
+    path.write_text(bad + "\n2 1 1\n1 2\n")
+    assert not _parse_contcar_text(bad)["valid"]
+    assert parse_neb_structure_fingerprint(bad, source_file="POSCAR") is None
+    with pytest.raises(ValueError):
+        checkpoint_probe.inspect_file(str(path), "CHGCAR")
+
+
+def test_spin_grid_ion_values_are_not_charge_or_a_partial_third_grid(tmp_path):
+    first = POSCAR + "\n2 1 1\n1.0 2.0\naugmentation occupancies 1 2\n0.1 0.2\n"
+    second = "2 1 1\n0.0 0.1\naugmentation occupancies 1 2\n0.1 0.1\n"
+    path = tmp_path / "CHGCAR"
+    path.write_text(first + "   -0.0030000\n" + second)
+    details = checkpoint_probe.inspect_file(str(path), "CHGCAR")
+    assert details["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert details["density_grids"] == 2 and details["augmentation_blocks"] == 2
+    assert validate_restart("ISPIN=2", POSCAR, {"CHGCAR": details}, "charge")["ICHARG"] == 1
+    for tail in ("0.0\n", "0.1 0.2\n" + second, "0.0\n2 1 1\n0.1 0.2\n", "nan\n" + second):
+        path.write_text(first + tail)
+        with pytest.raises(ValueError):
+            checkpoint_probe.inspect_file(str(path), "CHGCAR")
 
 
 def test_charge_augmentation_and_magnetization_are_complete(tmp_path):

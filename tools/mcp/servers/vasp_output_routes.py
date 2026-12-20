@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import math
 import re
-from itertools import pairwise
 from pathlib import Path
 
 from chem_compute_vasp.aimd_trajectory import parse_aimd_result, parse_poscar_counts
@@ -16,11 +15,16 @@ from chem_compute_vasp.calculation_analysis import (
     parse_slow_growth_report,
     read_outcar_spectrum,
 )
+from chem_compute_vasp.checkpoint_probe import scaled_lattice
 from chem_compute_vasp.dos import render_vaspkit_pdos_png, vaspkit_projected_dos_sum
+from chem_compute_vasp.electronic_native import parse_doscar as parse_doscar
+from chem_compute_vasp.electronic_native import parse_eigenval as parse_eigenval
 from chem_compute_vasp.force_metrics import parse_force_metrics
 from chem_compute_vasp.input_validation import last_finite_record_float as last_finite_record_float
 from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
 from chem_compute_vasp.input_validation import parse_toten_energy as parse_toten_energy
+from chem_compute_vasp.neb_profile import parse_neb_dat as parse_neb_dat
+from chem_compute_vasp.neb_profile import sampled_neb_profile
 from chem_compute_vasp.text_output import read_bounded
 from chem_mcp_shared import JsonDict
 
@@ -41,21 +45,9 @@ def truthy(value: str | None) -> bool:
 
 def parse_neb_result(workdir: Path) -> JsonDict:
     from servers.vasp_convergence import vasp_parse_outcar_summary
-    from servers.vasp_family_checks import parse_incar
     from servers.vasp_parser_snapshots import vasp_parse_oszicar
 
-    image_dirs = sorted(
-        (
-            path
-            for path in workdir.iterdir()
-            if path.is_dir() and re.fullmatch(r"\d{2,}", path.name)
-        ),
-        key=lambda path: int(path.name),
-    )
-    neb_dat = workdir / "neb.dat"
-    if not neb_dat.exists():
-        neb_dat = workdir / "NEB.dat"
-    neb_points = parse_neb_dat(neb_dat) if neb_dat.exists() else []
+    image_dirs, profile = sampled_neb_profile(workdir, require_incar=True)
     images = []
     broken_images = []
     image_break_reasons: dict[str, list[str]] = {}
@@ -67,16 +59,14 @@ def parse_neb_result(workdir: Path) -> JsonDict:
             if (image_dir / "OSZICAR").exists()
             else None
         )
-        outcar_text = (
-            read_bounded(image_dir / "OUTCAR", 2_000_000) if (image_dir / "OUTCAR").exists() else ""
-        )
-        force_metrics = parse_force_metrics(outcar_text) if outcar_text else {}
-        max_force = force_metrics.get("max_force_ev_per_ang")
         outcar_summary = (
             vasp_parse_outcar_summary({"path": str(image_dir / "OUTCAR"), "max_bytes": 2_000_000})
             if (image_dir / "OUTCAR").exists()
             else None
         )
+        force_metrics = outcar_summary or {}
+        rejected = force_metrics.get("rejected_force_table")
+        max_force = force_metrics.get("max_force_ev_per_ang")
         reasons = []
         if not poscar_path.exists():
             reasons.append("missing_poscar")
@@ -86,7 +76,10 @@ def parse_neb_result(workdir: Path) -> JsonDict:
             reasons.append("missing_outcar")
         if not oszicar or oszicar.get("last_free_energy") is None:
             reasons.append("missing_energy")
-        if max_force is None or not force_metrics.get("latest_force_block_complete"):
+        if rejected:
+            max_force = rejected["max_force_ev_per_ang"]
+            reasons.append("force_table_atom_count_mismatch")
+        elif max_force is None or not force_metrics.get("latest_force_block_complete"):
             reasons.append("missing_max_force")
         if atom_count is None:
             reasons.append("poscar_atom_count_unavailable")
@@ -109,36 +102,7 @@ def parse_neb_result(workdir: Path) -> JsonDict:
                 "outcar_summary": outcar_summary,
             }
         )
-    energies = [point["energy"] for point in neb_points if point.get("energy") is not None]
-    parser_blockers = []
-    if len(image_dirs) < 3:
-        parser_blockers.append("neb_image_set_incomplete")
-    image_ids = [int(path.name) for path in image_dirs]
-    if image_ids != list(range(len(image_dirs))):
-        parser_blockers.append("neb_image_sequence_incomplete")
-    try:
-        incar_images = parse_incar(workdir / "INCAR").get("IMAGES", "")
-    except OSError:
-        incar_images = ""
-    if not re.fullmatch(r"\d{1,6}", incar_images) or int(incar_images) < 1:
-        expected_image_count = None
-    else:
-        expected_image_count = int(incar_images) + 2
-    if expected_image_count != len(image_dirs):
-        parser_blockers.append("neb_image_count_mismatch")
-    if len(energies) != len(image_dirs) or len(energies) < 3:
-        parser_blockers.append("neb_energy_profile_incomplete")
-        barrier = None
-    elif neb_points[0]["reaction_coordinate"] != 0.0 or any(
-        current["reaction_coordinate"] <= previous["reaction_coordinate"]
-        for previous, current in pairwise(neb_points)
-    ):
-        parser_blockers.append("neb_reaction_coordinate_invalid")
-        barrier = None
-    elif expected_image_count != len(image_dirs) or image_ids != list(range(len(image_dirs))):
-        barrier = None
-    else:
-        barrier = max(energies) - energies[0]
+    parser_blockers = profile["parser_blockers"]
     if broken_images:
         parser_blockers.append("neb_image_outputs_incomplete")
     return {
@@ -146,11 +110,9 @@ def parse_neb_result(workdir: Path) -> JsonDict:
         "workdir": str(workdir),
         "image_count": len(image_dirs),
         "images": images,
-        "neb_dat": {"path": str(neb_dat), "exists": neb_dat.exists(), "points": neb_points},
-        "barrier": barrier,
+        **profile,
         "broken_images": broken_images,
         "image_break_reasons": image_break_reasons,
-        "parser_blockers": parser_blockers,
     }
 
 
@@ -163,37 +125,30 @@ def parse_poscar_atom_count(path: Path) -> int | None:
     if not raw or len(raw) > 2_000_000:
         return None
     lines = raw.decode("utf-8", errors="replace").splitlines()
-    if len(lines) < 7 or any(not line for line in lines[:7]):
-        return None
-    scale_fields = lines[1].split()
-    if len(scale_fields) not in {1, 3}:
+    if len(lines) < 7:
         return None
     try:
-        scale = [float(value) for value in scale_fields]
-        lattice = [[float(value) for value in line.split()[:3]] for line in lines[2:5]]
+        scaled_lattice(lines[1], lines[2:5])
     except ValueError:
-        return None
-    if any(not math.isfinite(value) or value == 0 for value in scale) or any(
-        len(row) != 3 or not all(math.isfinite(value) for value in row) for row in lattice
-    ):
         return None
     counts = parse_poscar_counts(lines[5])
     count_index = 5
     if counts is None:
         counts = parse_poscar_counts(lines[6])
         count_index = 6
-    if counts is None:
+    if counts is None or (count_index == 6 and len(counts) != len(lines[5].split())):
         return None
 
     coordinate_index = count_index + 1
     if coordinate_index >= len(lines):
         return None
-    if lines[coordinate_index].strip().lower().startswith("s"):
+    selective = lines[coordinate_index].strip().lower().startswith("s")
+    if selective:
         coordinate_index += 1
     if coordinate_index >= len(lines):
         return None
     mode_fields = lines[coordinate_index].strip().lower().split()
-    if not mode_fields or mode_fields[0] not in {"d", "direct", "c", "cartesian", "k"}:
+    if not mode_fields or mode_fields[0] not in {"d", "direct", "c", "cartesian", "k", "kartesian"}:
         return None
     coordinate_index += 1
     atom_count = sum(counts)
@@ -209,18 +164,9 @@ def parse_poscar_atom_count(path: Path) -> int | None:
             return None
         if not all(math.isfinite(value) for value in coordinates):
             return None
+        if selective and (len(fields) < 6 or any(v.upper() not in {"T", "F"} for v in fields[3:6])):
+            return None
     return atom_count
-
-
-def parse_neb_dat(path: Path) -> list[JsonDict]:
-    points = []
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        values = parse_floats(line)
-        if len(values) >= 2 and math.isfinite(values[0]) and math.isfinite(values[1]):
-            points.append(
-                {"reaction_coordinate": values[0], "energy": values[1], "raw": line.strip()}
-            )
-    return points
 
 
 def parse_max_force(text: str) -> float | None:
@@ -245,10 +191,18 @@ def parse_dos_band_result(workdir: Path, *, occupancy_cutoff: float | None = Non
                 "source": str(band_center_path),
                 "reason": str(exc),
             }
+    blockers = []
+    if doscar and not doscar["total_dos_complete"]:
+        blockers.append("doscar_total_table_incomplete")
+    if eigenval and not eigenval["band_table_complete"]:
+        blockers.append("eigenval_band_table_incomplete")
     return {
-        "status": "ok",
+        "status": "partial" if blockers else "ok",
+        "parser_blockers": blockers,
         "workdir": str(workdir),
+        "energy_unit": "eV",
         "fermi_energy": doscar.get("fermi_energy") if doscar else None,
+        "total_dos_complete": doscar["total_dos_complete"] if doscar else None,
         "dos_nonempty": bool(doscar and doscar["point_count"] > 0),
         "band_gap": eigenval.get("band_gap") if eigenval else None,
         "fundamental_band_gap": eigenval.get("fundamental_band_gap") if eigenval else None,
@@ -266,7 +220,7 @@ def parse_dos_band_result(workdir: Path, *, occupancy_cutoff: float | None = Non
                     )
                 }
             }
-            if eigenval and occupancy_cutoff is not None
+            if eigenval
             else {}
         ),
         **({"band_centers": band_center} if band_center is not None else {}),
@@ -384,155 +338,6 @@ def parse_vaspkit_band_centers(path: Path) -> JsonDict:
         "status": "unavailable",
         "source": str(path),
         "reason": "band_center_average_missing_or_invalid",
-    }
-
-
-def parse_doscar(path: Path) -> JsonDict:
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    header_values = parse_floats(lines[5]) if len(lines) > 5 else []
-    point_count = int(header_values[2]) if len(header_values) >= 3 else max(0, len(lines) - 6)
-    fermi_energy = header_values[3] if len(header_values) >= 4 else None
-    numeric_points = [parse_floats(line) for line in lines[6:] if len(parse_floats(line)) >= 2]
-    return {
-        "path": str(path),
-        "point_count": min(point_count, len(numeric_points))
-        if point_count
-        else len(numeric_points),
-        "fermi_energy": fermi_energy,
-    }
-
-
-def parse_eigenval(path: Path, *, occupancy_cutoff: float | None = None, contents: bytes | None = None) -> JsonDict:
-    lines = (path.read_bytes() if contents is None else contents).decode("utf-8", errors="replace").splitlines()
-    counts = parse_floats(lines[5]) if len(lines) > 5 else []
-    electron_count = int(counts[0]) if len(counts) >= 3 else None
-    kpoint_count = int(counts[1]) if len(counts) >= 3 else None
-    band_count = int(counts[2]) if len(counts) >= 3 else None
-    band_rows: list[list[float]] = []
-    row_kpoints: list[list[float] | None] = []
-    valid_kpoint_headers = 0
-    if kpoint_count and band_count:
-        cursor = 6
-        for _ in range(kpoint_count):
-            kpoint = None
-            while cursor < len(lines) and not parse_floats(lines[cursor]):
-                cursor += 1
-            if cursor < len(lines):
-                coordinates = parse_floats(lines[cursor])
-                if len(coordinates) == 4 and all(map(math.isfinite, coordinates)):
-                    valid_kpoint_headers += 1
-                    kpoint = coordinates[:3]
-            cursor += 1
-            for _ in range(band_count):
-                if cursor >= len(lines):
-                    break
-                values = parse_floats(lines[cursor])
-                cursor += 1
-                if len(values) >= 3:
-                    band_rows.append(values)
-                    row_kpoints.append(kpoint)
-    else:
-        band_rows = [values for line in lines[6:] if len(values := parse_floats(line)) >= 3]
-    spin_channels = 2 if any(len(values) >= 5 for values in band_rows) else 1
-    if occupancy_cutoff is not None and (
-        not math.isfinite(occupancy_cutoff) or not 0 <= occupancy_cutoff <= 2 / spin_channels
-    ):
-        raise ValueError("occupancy_cutoff_exceeds_spin_channel_capacity")
-    band_table_complete = bool(
-        kpoint_count
-        and band_count
-        and valid_kpoint_headers == kpoint_count
-        and len(band_rows) == kpoint_count * band_count
-        and all(
-            len(values) == (5 if spin_channels == 2 else 3)
-            and values[0] == index % band_count + 1
-            and all(map(math.isfinite, values))
-            for index, values in enumerate(band_rows)
-        )
-    )
-    channels = ["up", "down"] if spin_channels == 2 else ["total"]
-    occupied_by_spin: dict[str, list[float]] = {channel: [] for channel in channels}
-    unoccupied_by_spin: dict[str, list[float]] = {channel: [] for channel in channels}
-    occupied_kpoints: dict[str, list[list[float]]] = {channel: [] for channel in channels}
-    empty_kpoints: dict[str, list[list[float]]] = {channel: [] for channel in channels}
-    occupied_edges = dict.fromkeys(channels, -math.inf)
-    empty_edges = dict.fromkeys(channels, math.inf)
-    for index, values in enumerate(band_rows):
-        if spin_channels == 2 and len(values) >= 5:
-            row = {"up": (values[1], values[3]), "down": (values[2], values[4])}
-        elif spin_channels == 1:
-            row = {"total": (values[1], values[2])}
-        else:
-            continue
-        for channel, (energy, occupancy) in row.items():
-            occupied = (
-                occupancy >= occupancy_cutoff
-                if occupancy_cutoff
-                else occupancy > (0.5 if occupancy_cutoff is None else 0.0)
-            )
-            if occupied:
-                occupied_by_spin[channel].append(energy)
-            else:
-                unoccupied_by_spin[channel].append(energy)
-            if occupancy_cutoff is not None and band_table_complete:
-                kpoint = row_kpoints[index]
-                assert kpoint is not None
-                edges, locations = (
-                    (occupied_edges, occupied_kpoints) if occupied else (empty_edges, empty_kpoints)
-                )
-                if energy > edges[channel] if occupied else energy < edges[channel]:
-                    edges[channel] = energy
-                    locations[channel] = [kpoint]
-                elif energy == edges[channel] and kpoint not in locations[channel]:
-                    locations[channel].append(kpoint)
-    spin_edges = {
-        channel: {
-            "vbm": max(occupied) if occupied else None,
-            "cbm": min(unoccupied) if unoccupied else None,
-        }
-        for channel in channels
-        for occupied, unoccupied in [(occupied_by_spin[channel], unoccupied_by_spin[channel])]
-    }
-    spin_band_gaps = {
-        channel: edges["cbm"] - edges["vbm"]
-        for channel, edges in spin_edges.items()
-        if edges["vbm"] is not None and edges["cbm"] is not None
-    }
-    occupied_all = [energy for values in occupied_by_spin.values() for energy in values]
-    unoccupied_all = [energy for values in unoccupied_by_spin.values() for energy in values]
-    vbm = max(occupied_all) if occupied_all else None
-    cbm = min(unoccupied_all) if unoccupied_all else None
-    fundamental_band_gap = cbm - vbm if vbm is not None and cbm is not None else None
-    band_gap = min(spin_band_gaps.values()) if spin_band_gaps else fundamental_band_gap
-    if occupancy_cutoff is not None and not band_table_complete:
-        band_gap = fundamental_band_gap = vbm = cbm = None
-        spin_edges = {}
-        spin_band_gaps = {}
-    return {
-        "path": str(path),
-        "electron_count": electron_count,
-        "kpoint_count": kpoint_count,
-        "band_count": band_count,
-        "vbm": vbm,
-        "cbm": cbm,
-        "band_gap": band_gap,
-        "fundamental_band_gap": fundamental_band_gap,
-        "spin_channels": spin_channels,
-        "spin_edges": spin_edges,
-        "spin_band_gaps": spin_band_gaps,
-        "occupancy_cutoff": 0.5 if occupancy_cutoff is None else occupancy_cutoff,
-        "occupancy_comparison": ">=" if occupancy_cutoff else ">",
-        "band_table_complete": band_table_complete,
-        "observed_band_rows": len(band_rows),
-        "band_edge_kpoints": {
-            channel: {
-                "vbm_fractional": occupied_kpoints[channel],
-                "cbm_fractional": empty_kpoints[channel],
-            }
-            for channel in channels
-        }
-        if occupancy_cutoff is not None and band_table_complete
-        else None,
     }
 
 

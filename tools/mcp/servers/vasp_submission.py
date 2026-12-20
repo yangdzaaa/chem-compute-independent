@@ -264,9 +264,8 @@ def validate_reviewed_slurm_script(
     if is_unlimited_slurm_time(requested_walltime):
         walltime_matches = is_unlimited_slurm_time(script_walltime) or not script_has_walltime
     else:
-        walltime_matches = parse_walltime_seconds(script_walltime) == parse_walltime_seconds(
-            requested_walltime
-        )
+        seconds = parse_walltime_seconds(requested_walltime)
+        walltime_matches = bool(seconds) and parse_walltime_seconds(script_walltime) == seconds
     if not walltime_matches:
         raise ValueError("reviewed_slurm_script_resource_mismatch:time")
     mem = options.pop("mem", "")
@@ -493,7 +492,7 @@ def _normalize_submission_request(arguments, result, *, render_only, plan_only):
             walltime = str(resolved_walltime)
     unlimited_walltime = is_unlimited_slurm_time(walltime)
     if walltime and not unlimited_walltime and (
-        not re.fullmatch(r"[0-9]+(?::[0-9]{1,2}){1,2}", walltime)
+        not re.fullmatch(r"(?:[0-9]+-)?[0-9]+:[0-9]{2}:[0-9]{2}|[0-9]+:[0-9]{2}", walltime)
         or not parse_walltime_seconds(walltime)
     ):
         blockers.append("explicit_walltime_required")
@@ -982,6 +981,7 @@ def _validate_staged_inputs(request, result, arguments, expected_plan):
             required_identity_names.add("candidate-source.json")
         if neb is not None:
             required_identity_names = {*_INPUTS, *neb["input_identity"]}
+        required_identity_names.update({"WAVECAR", "CHGCAR"}.intersection(restart_identity))
         allowed_identity_names = required_identity_names | {"candidate-source.json"}
         actual_metadata = metadata
         for name in sorted(required_identity_names - set(expected_input_identity)):

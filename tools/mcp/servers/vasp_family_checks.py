@@ -772,10 +772,11 @@ def vasp_family_result(
         if family == "aimd":
             from servers.vasp_output_routes import parse_aimd_result
 
-            trajectory = parse_aimd_result(workdir)
+            trajectory = parse_aimd_result(workdir, summary=observed_outcar)
             details["trajectory"] = trajectory
             result["blockers"].extend(trajectory["blockers"])
-            if trajectory["oszicar_steps"] != int_or_none(incar.get("NSW")) or trajectory["temperature_last"] is None:
+            result["warnings"].extend(trajectory["warnings"])
+            if trajectory["oszicar_steps"] != trajectory["effective_nsw"] or trajectory["temperature_last"] is None:
                 result["blockers"].append("aimd_energy_or_temperature_steps_incomplete")
         if family == "phonon" and incar.get("IBRION") in {"5", "6", "7", "8"}:
             details["mode_count"] = summary.get("frequency_mode_count", 0)
@@ -790,7 +791,12 @@ def vasp_family_result(
             result["details"]["ionic_stop"] = check["evidence"]
             result["blockers"].extend(check["evidence"]["blockers"])
     if review_method and observed_outcar.get("source_sha256"):
-        review_outcar_method(effective_settings, incar, result)
+        method_tags = incar
+        if family == "aimd":
+            from chem_compute_vasp.aimd_trajectory import aimd_method_tags
+
+            method_tags = aimd_method_tags(incar, result["details"]["trajectory"])
+        review_outcar_method(effective_settings, method_tags, result)
         if options and "interface_readback" in options:
             from chem_compute_vasp.interface_readback import interface_readback
 

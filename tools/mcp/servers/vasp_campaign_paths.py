@@ -56,6 +56,7 @@ def snapshot_remote_single_vasp_workdir(
     prefix: str,
     remote_root: str | None = None,
     inputs_only: bool = False,
+    bound_input_names: tuple[str, ...] = (),
 ) -> JsonDict:
     import tempfile
 
@@ -71,7 +72,7 @@ def snapshot_remote_single_vasp_workdir(
         max_file_bytes=max_file_bytes,
         read_metadata=read_vasp_metadata,
         collect_dependencies=collect_task_dependencies,
-        arguments={},
+        arguments={"bound_input_names": bound_input_names} if bound_input_names else {},
         remote_root=remote_root,
         inputs_only=inputs_only,
     )

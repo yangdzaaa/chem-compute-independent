@@ -14,6 +14,7 @@ from _mcp_test_helpers import (
     import_vasp_server,
     initialize_mcp,
     mcp_request,
+    skill_example,
     start_mcp_server,
     vasp_submit_input_bundle_refs,
     vasp_submit_structure_package_refs,
@@ -1614,6 +1615,45 @@ def test_vasp_real_family_parsers_extract_core_metrics(tmp_path: Path) -> None:
         process.kill()
 
 
+def test_vtst_profile_columns_and_final_forces_agree_across_routes(tmp_path: Path) -> None:
+    write_neb_parser_fixture(
+        tmp_path,
+        image_energies=(("00", 0.0), ("01", 0.4), ("02", 0.1)),
+        neb_dat="# 2 distance 3 energy\n0 0 0 0 0\n1 1.3 4D-1 -0.04 1\n2 2.7 0.1 0 2\n",
+    )
+    noise = "unrelated 0 0 0 10 20 30\n" * 50000
+    (tmp_path / "01/OUTCAR").write_text(
+        "TOTAL-FORCE (eV/Angst)\n---\n0 0 0 0 0 1.0\n---\n"
+        + noise + "TOTAL-FORCE (eV/Angst)\n---\n0 0 0 0 0 0.02\n---\n" + noise,
+        encoding="utf-8",
+    )
+    (tmp_path / "02/OUTCAR").write_text("0 0 0 10 20 30\n", encoding="utf-8")
+    vasp = import_vasp_server()
+    native = vasp.parse_neb_result(tmp_path)
+    assert native["broken_images"] == ["02"]
+    request = skill_example("chem-vasp-real-compute-runbook", "vtst_neb_summarize",
+                            case="sampled_profile")
+    request["arguments"]["workdir"] = str(tmp_path)
+    with start_mcp_server("compute") as process:
+        initialize_mcp(process)
+        vtst = call_mcp_tool(process, "chem_compute_call_tool", request, 1)["result"]
+        for summary in (native, vtst):
+            assert summary["barrier"] == pytest.approx(0.4)
+            assert summary["reverse_barrier"] == pytest.approx(0.3)
+            assert summary["barrier_unit"] == "eV"
+            assert summary["neb_dat"]["points"][1]["reaction_coordinate"] == 1.3
+            assert summary["neb_dat"]["points"][1]["tangent_force_ev_per_ang"] == -0.04
+            assert summary["images"][1]["max_force"] == pytest.approx(0.02)
+            assert summary["images"][2]["max_force"] is None
+        for index, row in enumerate(("1 1.3 **** -0.04", "1 1.3 NaN 0", "2 1.3 0.4 0",
+                                     "1 1.3 0.4", "1 1.3"), start=2):
+            (tmp_path / "neb.dat").write_text(f"0 0 0 0\n{row}\n2 2.7 0.1 0\n", encoding="utf-8")
+            result = call_mcp_tool(process, "chem_compute_call_tool", request, index)["result"]
+            assert result["status"] == "partial"
+            assert result["barrier"] is None and result["parser_blockers"]
+            assert vasp.parse_neb_result(tmp_path)["barrier"] is None
+
+
 def test_vasp_neb_parser_reports_broken_image_reasons(tmp_path: Path) -> None:
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("IMAGES=1\n", encoding="utf-8")
@@ -1932,6 +1972,51 @@ def test_vasp_neb_acceptance_rejects_image_count_mismatch(tmp_path: Path) -> Non
         assert "neb_image_count_mismatch" in payload["parser_result"]["parser_blockers"]
     finally:
         process.kill()
+
+
+def test_vaspkit_and_native_summaries_require_complete_tables(tmp_path: Path) -> None:
+    eigen = tmp_path / "EIGENVAL"
+    dos = tmp_path / "DOSCAR"
+    header = "header\n" * 5
+    table = header + "2 1 2\n0 0 0 1\n1 -5.0 -4.0 1 1\n2 2.0 3.0 0 0\n"
+    eigen.write_text(table)
+    dos.write_text(header + "10 -10 2 5.5 1\n0 1 2 0 0\n1 2 3 0 0\nprojected\n")
+    args = {"workdir": str(tmp_path)}
+    request = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_dos_band",
+                            case="static_eigenvalues")
+    request["arguments"].update(args)
+    with start_mcp_server("compute") as proc:
+        initialize_mcp(proc)
+
+        def read(tool, index):
+            payload = {"server": "vaspkit-vtst", "tool": tool, "arguments": args} if tool else request
+            return call_mcp_tool(proc, "chem_compute_call_tool", payload, index)["result"]
+
+        native = read(None, 1)
+        kit = read("vaspkit_band_postprocess", 2)["summary"]
+        assert kit["row_count"] == 2
+        for result in (native, kit):
+            assert result["band_gap"] == 7
+            assert result["fundamental_band_gap"] == 6
+            assert result["energy_unit"] == "eV"
+        assert read("vaspkit_dos_postprocess", 3)["summary"]["point_count"] == 2
+        for i, bad in enumerate((table[:-15], table.replace("-4.0", "****"),
+                                 table.replace("2 1 2", "2 1000000000 2")), start=4):
+            eigen.write_text(bad)
+            result = read("vaspkit_band_postprocess", i)
+            assert result["status"] == "partial"
+            assert result["summary"]["band_gap"] is None
+            assert result["summary"]["vbm"] is None
+        assert import_vasp_server().parse_eigenval(eigen)["band_gap"] is None
+        eigen.write_text(table)
+        dos.write_text(header + "10 -10 2 5.5 1\n0 1 2\n10 -10 2 5.5 1\n1 2 3\n")
+        result = read("vaspkit_dos_postprocess", 8)
+        assert result["status"] == "partial"
+        assert result["summary"]["point_count"] == 1
+        assert result["summary"]["fermi_energy"] is None
+        native = read(None, 9)
+        assert native["parser_blockers"] == ["doscar_total_table_incomplete"]
+        assert native["band_gap"] == 7
 
 
 def test_vasp_dos_band_parser_handles_spin_eigenval_and_procar_summary(tmp_path: Path) -> None:

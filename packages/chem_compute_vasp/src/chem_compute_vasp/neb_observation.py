@@ -19,6 +19,8 @@ from chem_compute_core.transport_observation import (
 )
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from chem_compute_vasp.checkpoint_probe import scaled_lattice
+
 NEB_OBSERVATION_CONTRACT_VERSION = "chem_compute_vasp.neb_observation.v1"
 NEB_OBSERVATION_MAX_IMAGES = 32
 NEB_PARSER_FILE_MAX_CHARS = 256 * 1024
@@ -564,8 +566,9 @@ def parse_neb_structure_fingerprint(
     *,
     source_file: Literal["POSCAR", "CONTCAR"],
 ) -> VaspStructureFingerprint | None:
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    lines = [line.strip() for line in text.splitlines()]
     try:
+        scaled_lattice(lines[1], lines[2:5])
         scale = _float_row(lines[1])
         lattice = tuple(_float_row(lines[index])[:3] for index in range(2, 5))
         if len(scale) not in {1, 3} or any(len(row) != 3 for row in lattice):
@@ -575,14 +578,14 @@ def parse_neb_structure_fingerprint(
         if not species or len(species) != len(counts) or any(count <= 0 for count in counts):
             return None
         cursor = 7
-        selective_dynamics = lines[cursor].casefold().startswith("selective")
+        selective_dynamics = lines[cursor].casefold().startswith("s")
         if selective_dynamics:
             cursor += 1
-        raw_mode = lines[cursor].casefold()
-        if not raw_mode.startswith(("direct", "cartesian", "k")):
+        raw_mode = lines[cursor].casefold().split()[0]
+        if raw_mode not in ("d", "direct", "c", "cartesian", "k", "kartesian"):
             return None
         coordinate_mode: Literal["direct", "cartesian"] = (
-            "direct" if raw_mode.startswith("direct") else "cartesian"
+            "direct" if raw_mode.startswith("d") else "cartesian"
         )
         cursor += 1
         atom_count = sum(counts)
@@ -600,7 +603,7 @@ def parse_neb_structure_fingerprint(
                 return None
             coordinates.append(position)
             if selective_dynamics:
-                if len(parts) < 6:
+                if len(parts) < 6 or any(flag.upper() not in ("T", "F") for flag in parts[3:6]):
                     return None
                 selective_flags.append(tuple(value.upper() for value in parts[3:6]))
         species_order = tuple(

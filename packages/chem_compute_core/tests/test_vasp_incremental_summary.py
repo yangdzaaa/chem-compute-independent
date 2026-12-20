@@ -1055,7 +1055,12 @@ def test_readonly_neb_fixture_matches_pymatgen_stdio(tmp_path):
         from pymatgen.io.vasp.outputs import Outcar
 
         independent = NEBAnalysis.from_dir(fixture)
-        assert [image["final_energy_ev"] for image in observed["images"]] == pytest.approx(independent.energies)
+        # NEBAnalysis.read_neb uses energy(sigma->0), while final_fr_energy is TOTEN.
+        images = observed["images"]
+        free_energies = [Outcar(fixture / f"{i:02d}/OUTCAR").final_fr_energy for i in range(len(images))]
+        assert [image["final_energy_ev"] for image in images] == pytest.approx(free_energies)
+        assert [image["energy_sigma0_ev"] for image in images] == pytest.approx(independent.energies)
+        # This image has just one nonzero Cartesian component, parallel to the tangent.
         assert live["max_force_ev_per_ang"] == pytest.approx(abs(independent.forces[1]))
         assert live["total_energy_ev"] == pytest.approx(Outcar(fixture / "01/OUTCAR").final_fr_energy)
         poscar = Poscar.from_file(fixture / "01/CONTCAR", check_for_potcar=False)
