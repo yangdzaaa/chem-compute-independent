@@ -18,9 +18,10 @@ from typing import Any
 
 from chem_compute_core.molecular_spectroscopy import build_infrared_spectrum
 
-from chem_compute_orca.inputs import NUMBER
+from chem_compute_orca.electronic_methods import NORMAL_END, RESULT_LINE, RUN_ERROR
+from chem_compute_orca.inputs import NUMBER, printed_number
 
-PARSER_CONTRACT = "orca.native-output.v6"
+PARSER_CONTRACT = "orca.native-output.v8"
 
 SCAN_STEP = re.compile(r"^[ \t*=-]*RELAXED SURFACE SCAN\s+(?:STEP|POINT)\s*[:#]?\s*(\d+)\b", re.I)
 IRC_POINT = re.compile(r"^[ \t*=\-]*IRC[ \t]+(?:STEP|POINT)[ \t]*[:#]?[ \t]*(\d+)\b", re.I | re.M)
@@ -30,10 +31,11 @@ SCAN_COORDINATE = re.compile(
 )
 SCAN_FAILURE = re.compile(
     r"OPTIMIZATION (?:DID NOT CONVERGE|HAS NOT CONVERGED)|"
-    r"MAXIMUM NUMBER OF OPTIMIZATION CYCLES REACHED|SCF NOT CONVERGED",
+    r"MAXIMUM NUMBER OF OPTIMIZATION CYCLES REACHED|" + RUN_ERROR.pattern,
     re.I,
 )
 FINAL_ENERGY = re.compile(rf"FINAL SINGLE POINT ENERGY[ \t]+({NUMBER})")
+_FINAL_RECORD = re.compile(r"(?m)^[ \t]*(FINAL SINGLE POINT ENERGY\b[^\r\n]*)")
 _JOB_VERSION = re.compile(r"Program Version\s+\S+")
 _JOB_NUMBER = re.compile(r"\*?\s*JOB NUMBER\s+(?:[2-9]|[1-9]\d+)\b")
 _JOB_INPUT_ROUTE = re.compile(r"(?:\|\s*\d+>\s*)?!")
@@ -41,6 +43,28 @@ _JOB_END_MARKERS = ("orca terminated normally", "error termination", "terminated
 _LINE_END = r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]"
 _LINE_CONTENT = r"[^\n\r\v\f\x1c-\x1e\x85\u2028\u2029]"
 _OUTPUT_LINE = re.compile(rf"{_LINE_CONTENT}*(?:{_LINE_END})|{_LINE_CONTENT}+\Z")
+
+
+def final_energy_records(segment: str):
+    """Keep malformed rows in sequence so a broken final row cannot inherit an earlier energy."""
+    for row in _FINAL_RECORD.finditer(segment):
+        match = FINAL_ENERGY.fullmatch(row[1].rstrip())
+        value = printed_number(match[1]) if match else math.nan
+        yield row.end(), value if math.isfinite(value) else None
+
+
+def _last_energy(segment: str) -> float | None:
+    last = None
+    for _, value in final_energy_records(segment):
+        last = value
+    return last
+
+
+def termination_evidence(segment: str) -> tuple[bool, bool]:
+    end = NORMAL_END.search(segment)
+    return end is not None, bool(
+        end and (RESULT_LINE.search(segment, end.end()) or NORMAL_END.search(segment, end.end()))
+    )
 
 
 def scan_coordinate(line):
@@ -139,20 +163,19 @@ def electronic_route(segment):
 def single_point_reference(segment: str) -> dict[str, Any]:
     """Independent complex energy only. Never infer a CP sequence from line order."""
     segment = without_credits(segment)
-    energies = list(re.finditer(rf"(?m)^[ \t]*{FINAL_ENERGY.pattern}[ \t\r]*$", segment))
-    endings = list(re.finditer(r"(?im)^[ \t]*\*+[ \t]*ORCA TERMINATED NORMALLY[ \t]*\*+", segment))
+    energies = list(final_energy_records(segment))
+    endings = list(NORMAL_END.finditer(segment))
     if (
         len(energies) != 1
         or len(endings) != 1
-        or energies[0].end() >= endings[0].start()
-        or re.search(
-            r"BSSE|COUNTERPOISE|QM/?MM|SCF NOT CONVERGED|ERROR TERMINATION|TERMINATED ABNORMALLY|FINISHED BY ERROR",
-            segment, re.I,
-        )
+        or energies[0][0] >= endings[0].start()
+        or RESULT_LINE.search(segment, endings[0].end())
+        or RUN_ERROR.search(segment)
+        or re.search(r"BSSE|COUNTERPOISE|QM/?MM", segment, re.I)
     ):
         raise ValueError("orca_unambiguous_uncorrected_single_point_required")
-    value = float(energies[0][1].replace("D", "E").replace("d", "e"))
-    if not math.isfinite(value):
+    value = energies[0][1]
+    if value is None:
         raise ValueError("orca_finite_single_point_required")
     return {"complex_energy_hartree": value}
 
@@ -163,7 +186,9 @@ def printed_electronic(text: str) -> dict[str, Any]:
     headings = list(re.finditer(r"(?im)^\s*Mayer bond orders[^\n]*", text))
     result = {}
     if spin:
-        result["s2"] = float(spin[-1])
+        value = printed_number(spin[-1])
+        if math.isfinite(value):
+            result["s2"] = value
     if headings:
         rows = []
         for line in text[headings[-1].end() :].strip().splitlines():
@@ -172,7 +197,10 @@ def printed_electronic(text: str) -> dict[str, Any]:
             )
             if not pairs:
                 break
-            rows.extend({"atoms": [int(a), int(b)], "order": float(value)} for a, b, value in pairs)
+            for a, b, raw in pairs:
+                value = printed_number(raw)
+                if math.isfinite(value):
+                    rows.append({"atoms": [int(a), int(b)], "order": value})
         result["mayer"] = {"heading": headings[-1][0].strip(), "pairs": rows}
     return result
 
@@ -186,10 +214,13 @@ def printed_vibrations(text: str) -> dict[str, Any]:
         r"^\s*(?:NORMAL MODES|IR SPECTRUM|THERMOCHEMISTRY.*?)\s*$", section, maxsplit=1, flags=re.M
     )[0]
     modes = {}
-    for match in re.finditer(
-        rf"^\s*(\d+):\s+({NUMBER})\s+cm(?:\*\*|\^)?-1\b[^\n]*", frequency_text, re.M | re.I
-    ):
-        index, frequency = int(match[1]), float(match[2])
+    for row in re.finditer(r"(?m)^[ \t]*\d+:[^\r\n]*", frequency_text):
+        match = re.match(rf"^\s*(\d+):\s+({NUMBER})\s+cm(?:\*\*|\^)?-1\b", row[0], re.I)
+        if not match:
+            return {"modes": [], "vibfreqs": [], "reason": "orca_invalid_or_duplicate_mode"}
+        index, frequency = int(match[1]), printed_number(match[2])
+        if (modes and index != next(reversed(modes)) + 1) or not math.isfinite(frequency):
+            return {"modes": [], "vibfreqs": [], "reason": "orca_invalid_or_duplicate_mode"}
         modes[index] = {
             "mode_index": index,
             "frequency_cm1": frequency,
@@ -201,6 +232,7 @@ def printed_vibrations(text: str) -> dict[str, Any]:
         lines = section[ir.end() :].splitlines()
         column = None
         unit = False
+        seen_indices = set()
         for line in lines:
             tokens = line.split()
             if tokens and tokens[0].lower() == "mode":
@@ -217,17 +249,23 @@ def printed_vibrations(text: str) -> dict[str, Any]:
             row = re.match(rf"^\s*(\d+):\s+({NUMBER})\s+", line)
             if row:
                 index = int(row[1])
+                if index in seen_indices:
+                    if index in modes:
+                        modes[index]["ir_intensity_km_mol"] = None
+                    reason = "orca_duplicate_ir_mode"
+                    continue
+                seen_indices.add(index)
                 if column is None or not unit:
                     if reason != "orca_ir_reports_transition_moment_squared":
                         reason = "ir_km_mol_intensity_column_unavailable"
                     continue
                 if index not in modes or not math.isclose(
-                    float(row[2]), modes[index]["frequency_cm1"], abs_tol=0.02
+                    printed_number(row[2]), modes[index]["frequency_cm1"], abs_tol=0.02
                 ):
                     reason = "ir_frequency_mode_mapping_mismatch"
                     continue
                 try:
-                    intensity = float(tokens[column])
+                    intensity = printed_number(tokens[column])
                 except (ValueError, IndexError):
                     reason = "ir_intensity_row_incomplete"
                     continue
@@ -360,19 +398,17 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
     text = raw.decode("utf-8", errors="replace")
     segment, source = current_segment(text)
     digest = hashlib.sha256(raw).hexdigest()
-    versions = re.findall(r"\bProgram Version\s+(\S+)", text[: len(text) - len(segment)] + segment)
-    energy = re.findall(rf"(?m)^[ \t]*{FINAL_ENERGY.pattern}[ \t\r]*$", segment)
+    versions = re.findall(r"\bProgram Version\s+(\S+)", text)
+    energy = _last_energy(segment)
     vibrations = printed_vibrations(segment)
     steps = list(re.finditer(SCAN_STEP.pattern, segment, re.I | re.M))
     scan_points = []
     for i, step in enumerate(steps):
         block = segment[step.end() : steps[i + 1].start() if i + 1 < len(steps) else None]
-        values = re.findall(rf"(?m)^[ \t]*{FINAL_ENERGY.pattern}[ \t\r]*$", block)
-        value = float(re.sub("[Dd]", "E", values[-1])) if values else math.nan
         row = {
             "point": int(step[1]),
             "converged": "THE OPTIMIZATION HAS CONVERGED" in block and not SCAN_FAILURE.search(block),
-            "energy_hartree": value if math.isfinite(value) else None,
+            "energy_hartree": _last_energy(block),
         }
         coordinates = [coordinate for line in block.splitlines() if (coordinate := scan_coordinate(line))]
         if coordinates:
@@ -386,12 +422,8 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
         after.st_mtime_ns,
         after.st_ctime_ns,
     )
-    errors = re.findall(
-        r"^.*(?:ORCA finished by error termination|ORCA TERMINATED ABNORMALLY|SCF NOT CONVERGED).*$",
-        segment,
-        re.M | re.I,
-    )
-    normal = bool(re.search(r"\*+\s*ORCA TERMINATED NORMALLY\s*\*+", segment))
+    errors = [match[0] for match in RUN_ERROR.finditer(segment)]
+    normal, ambiguous = termination_evidence(segment)
     spectrum = build_infrared_spectrum(
         vibrations,
         source_sha256=digest,
@@ -414,11 +446,12 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
         "current_segment": source,
         "program_version": versions[-1] if versions else None,
         "normal_termination": normal,
+        "results_after_termination": ambiguous,
         "error_markers": errors,
         "optimization_converged": bool(re.search(r"THE OPTIMIZATION HAS CONVERGED", segment)),
         "scan_points": scan_points,
         "irc_converged": bool(re.search(r"(?im)^\s*\**\s*IRC (?:HAS )?CONVERGED\b", segment)),
-        "last_scf_energy_hartree": float(re.sub("[Dd]", "E", energy[-1])) if energy else None,
+        "last_scf_energy_hartree": energy,
         "energy_scope": "qmmm"
         if re.search(r"\bQM/?MM\b", without_credits(segment), re.I)
         else "molecular",
@@ -436,9 +469,11 @@ def assess_output(parsed: dict[str, Any], expected: dict[str, Any]) -> dict[str,
         blockers.append("orca_normal_termination_missing")
     if parsed["error_markers"]:
         blockers.append("orca_error_termination")
+    if parsed.get("results_after_termination"):
+        blockers.append("ambiguous_restart_after_termination")
     if not parsed["source_unchanged"]:
         blockers.append("orca_output_changed_during_parse")
-    if parsed["last_scf_energy_hartree"] is None:
+    if parsed["last_scf_energy_hartree"] is None or not math.isfinite(parsed["last_scf_energy_hartree"]):
         blockers.append("orca_final_energy_missing")
     if expected.get("optimization_requested") and not parsed["optimization_converged"]:
         blockers.append("orca_optimization_not_converged")

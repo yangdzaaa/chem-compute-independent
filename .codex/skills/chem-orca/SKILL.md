@@ -23,6 +23,16 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 
 ## 本地分子轮询与恢复
 
+ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准备回执中核对 `input_audit.input_length_unit`。程序按 Å 核验几何并按原单位写回恢复输入。单独打开 XYZ 时没有关联关键词，须按对应输入确定原始单位。外部文件的单位变更需同步换算数值。若 `quality.method_species_binding` 不是 `verified`，先复查原子顺序、坐标、单位和方法。
+
+以下示例读取完整 HESS。核对 `document.data.vibfreqs` 和 `vibirs` 的模式顺序，区分平动、转动和振动。解析得到的 `unverified_hess_scalars` 保留原始零值。用同一任务的 .out 核实温度和电子能量，不能凭 HESS 零值认定为 0 K 或 0 Hartree。SCF 未收敛时，即使 Slurm 返回 0，也应复查日志与计算参数。原始输入恢复后若需修正参数，使用独立任务目录保存新输入和结果。
+
+```json mcp=visualization_molecular_analysis case=hess_modes
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","engine":"orca","operation":"import","source_path":"water.hess"}}
+```
+
+远端任务用 `chem_compute_project_prepare` 的 `input_path` 指向项目内的 `.inp`，显式给出可用的 ORCA 模块和量化程序路径，核对 `%maxcore` 与进程数。用 `chem_compute_project_status` 读取作业和日志尾部。若 `progress.source_file.truncated=true`，只观察了末段，须回收完整 `.out`，再用 `chem_compute_project_analyze` 检查 `quality.blockers` 和 `input_binding`。最终能量记录损坏或非有限时不可沿用上一迭代的能量。若报 `ambiguous_restart_after_termination`，按作业拆分输出再复查。日志中的 D/d 指数按十进制指数处理。HESS 中的坐标从 Bohr 换算为 Å，IR 表频率按模式号和 cm⁻¹ 对齐，六列表采用 Int 列的 km/mol。若原子行、振动模式或光谱数据不完整，先核对来源与文件完整性。
+
 如用原始 ORCA 单点核对 BSSE 分量中的复合物，向 `fragment_energies` 给出 `source_path`。系统核对同一段的能量、方法、溶剂、电荷、自旋和原子顺序及几何。ghost 单体与弛豫单体仍分别提供，原始与校正能量以 Hartree 保留，并换算 kJ/mol。若复合物几何或层级不符，改填同体系的独立分子单点。以下最小例只计算未校正的电子相互作用能。
 
 ```json mcp=visualization_molecular_analysis case=fragment_reference
@@ -148,6 +158,8 @@ ORCA 4.2 的 Raman 表可按打印模式号回读 `Activity`（Å⁴/Da）和 `D
 ```
 
 最终能量通过段级校验后，`evidence` 给出同段的末帧和振动观察。原子顺序、虚频与科学验收仍按对应项目核对。`full` 回查可绑定 `expected_segment_sha256`，已变更的段将阻断。批次中单项读量超出 `read_budget_bytes` 时，检查其他条目并单独复跑该项。
+
+同一段同时出现正常终止和异常退出或 SCF 未收敛标记时，能量摘要与光谱分析均不能采信该段。先按作业边界拆分重启日志。遇到频率行损坏、模式编号跳号或 IR 模式重复时，复查完整的 `.out` 和同一计算的 `.hess`，保留可单独核验的能量。
 
 用 `export_data` 导出完整摘要到 XLSX，可在 Geometry 和 Vibrations 页按 `output` 行号回查坐标、频率与 IR 强度。振动行号相对于所选段，频率和末帧分别取各自最后可读的记录。Multiwfn 自动产物目录在缓存重建时保留已有版本。若原生日志内容改变，新的路径包含内容摘要，按返回的路径和 SHA-256 回查。
 

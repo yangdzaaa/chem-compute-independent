@@ -24,7 +24,7 @@ from mcp_project_context import (
 )
 from mcp_project_context import _project_facade_result_payload as _project_facade_result_payload
 
-_CONTRACT = "chem.compute.gaussian.text-summary.v3"
+_CONTRACT = "chem.compute.gaussian.text-summary.v4"
 
 
 @lru_cache(maxsize=1)
@@ -44,6 +44,7 @@ def _complete_parse(data, identity):
         isinstance(data, dict)
         and data.get("normal_termination") is True
         and data.get("error_termination") is False
+        and not data.get("results_after_termination")
         and data.get("source_unchanged") is True
         and data.get("truncated") is False
         and data.get("source_sha256") == identity["sha256"]
@@ -205,6 +206,10 @@ def _project_facade_gaussian_analysis_result(
         warnings.append("gaussian_normal_termination_missing")
     if parsed.get("error_termination"):
         warnings.append("gaussian_error_termination")
+    if parsed.get("results_after_termination"):
+        warnings.append("ambiguous_restart_after_termination")
+    if parsed.get("invalid_frequency_count"):
+        warnings.append("frequency_values_invalid_or_nonfinite")
     failure_class = optional_string(parsed.get("failure_class"))
     if failure_class and failure_class != "none":
         warnings.append("gaussian_failure_marker")

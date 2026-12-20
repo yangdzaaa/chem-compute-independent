@@ -416,8 +416,8 @@ def _parse_gaussian_segment(text: str, *, source: str | None = None) -> JsonDict
     errors = classify_error_text(text)
     failure_context = gaussian_failure_context(text)
     spin_diagnostics = parse_spin_diagnostics(text)
-    normal_termination = "normal termination of gaussian" in lower
-    error_termination = "error termination" in lower
+    normal_termination = bool(re.search(r"(?m)^[ \t]*normal termination of gaussian\b", lower))
+    error_termination = bool(re.search(r"(?m)^[ \t]*error termination\b", lower))
     if normal_termination and not error_termination:
         errors = {"failure_class": "none", "markers": []}
     parsed: JsonDict = {
@@ -577,7 +577,7 @@ class GaussianLogScanner:
         current.update(self.metadata.result())
         current["family_evidence"] = self.family.result()
         current["printed_electronic"] = self.electronic.result()
-        if self.electronic.results_after_termination:
+        if self.electronic.results_after_termination or self.electronic.post_termination_energy:
             current["results_after_termination"] = True
         current["geometry_convergence"] = self.geometry.result()
         if current["normal_termination"] and not current["error_termination"]:
@@ -846,6 +846,10 @@ def gate_gaussian_result(gate_kind: str, arguments: JsonDict) -> JsonDict:
         blockers.append("irc_endpoint_identity_requires_irc_endpoints")
     if parsed.get("error_termination"):
         blockers.append("gaussian_error_termination")
+    if parsed.get("results_after_termination") or (parsed.get("printed_electronic") or {}).get(
+        "correlated_after_termination"
+    ):
+        blockers.append("ambiguous_restart_after_termination")
     if parsed.get("truncated"):
         blockers.append("incomplete_log_evidence")
     if parsed.get("invalid_frequency_count"):

@@ -72,6 +72,28 @@ def test_tail_has_bounded_bytes_and_hash_and_preserves_empty_log(tmp_path):
     assert rows[2]["status"] == "missing"
 
 
+def test_mcp_runner_keeps_the_full_bounded_log_frame_only_for_machine_reads(tmp_path):
+    from _mcp_router_helpers import load_mcp_module
+
+    reader = module()
+    names = ["water.out", "stdout", "stderr"]
+    root = tmp_path.resolve()
+    for name in names:
+        (root / name).write_bytes(b"x" * 50000)
+    command = shlex.split(reader.build_remote_log_tail_command(
+        workdir=str(root), names=names, remote_root=str(root.parent)
+    ))
+    command[0] = sys.executable
+    run = load_mcp_module("mcp_process").run_process
+    kwargs = dict(command=command, workdir=str(root), expected_outputs=[], env_id="test",
+                  timeout_seconds=5, side_effect_level="P3_remote_probe")
+    assert len(run(**kwargs, tool_id="display")["stdout"]) == 20000
+    for tool_id in ("project-log-tail", "gaussian-failure-logs"):
+        reply = run(**kwargs, tool_id=tool_id)
+        rows = reader.decode_remote_log_tails(reply["stdout"], names=names)
+        assert [item["captured_bytes"] for item in rows] == [32768] * 3
+
+
 def test_long_valid_engine_prefix_is_supported(tmp_path):
     name = "a" * 120 + ".slurm.err"
     (tmp_path / name).write_text("Segmentation fault")

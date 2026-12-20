@@ -47,9 +47,12 @@ def finite_numbers(text: str) -> list[float]:
 
 def _extract_chunk_evidence(text: str) -> dict[str, Any]:
     lower = text.lower()
-    excited = re.findall(
-        rf"Excited State\s+(\d+)\s*:.*?({NUMBER})\s+eV.*?f=\s*({NUMBER})", text, re.I
-    )
+    excited = [
+        (int(i), float(e.upper().replace("D", "E")), float(f.upper().replace("D", "E")))
+        for i, e, f in re.findall(
+            rf"Excited State\s+(\d+)\s*:.*?({NUMBER})\s+eV.*?f=\s*({NUMBER})", text, re.I
+        )
+    ]
     shieldings = re.findall(rf"\bIsotropic\s*=\s*({NUMBER})", text, re.I)
     tensor_components = re.findall(rf"\b(?:XX|YX|ZX|XY|YY|ZY|XZ|YZ|ZZ)\s*=\s*({NUMBER})", text)
     multiplicity = re.findall(r"Multiplicity\s*=\s*(\d+)", text, re.I)
@@ -57,17 +60,14 @@ def _extract_chunk_evidence(text: str) -> dict[str, Any]:
         "irc_completion_count": len(IRC_COMPLETION.findall(text)),
         "excited_state_count": len(excited),
         "invalid_excited_state_count": sum(
-            not math.isfinite(float(e.replace("D", "E").replace("d", "e")))
-            or not math.isfinite(float(f.replace("D", "E").replace("d", "e")))
-            or float(e.replace("D", "E").replace("d", "e")) <= 0
-            or float(f.replace("D", "E").replace("d", "e")) < 0
+            not math.isfinite(e) or not math.isfinite(f) or e <= 0 or f < 0
             for _, e, f in excited
         ),
         "excited_state_preview": [
             {
-                "state": int(i),
-                "energy_ev": float(e.replace("D", "E")),
-                "oscillator_strength": float(f.replace("D", "E")),
+                "state": i,
+                "energy_ev": e if math.isfinite(e) else None,
+                "oscillator_strength": f if math.isfinite(f) else None,
             }
             for i, e, f in excited[-12:]
         ],

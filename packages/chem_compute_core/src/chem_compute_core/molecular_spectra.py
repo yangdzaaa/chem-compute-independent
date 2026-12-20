@@ -18,6 +18,7 @@ from .molecular_analysis import (
     result_document,
     spectrum,
 )
+from .molecular_log_evidence import GAUSSIAN_FREQUENCY
 
 N = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?"
 ORCA_ABSORPTION = r"(?m)^[ \t]*ABSORPTION SPECTRUM VIA TRANSITION ELECTRIC DIPOLE MOMENTS[ \t]*\r?$"
@@ -325,7 +326,7 @@ def vibrational(text, printed, kind, gaussian):
     key = "vibirs" if kind == "ir" else "vibramans"
     if gaussian:
         freqs, values = [], []
-        for group in re.split(r"(?m)^[ \t]*Frequencies\s+--[ \t]*", text)[1:]:
+        for group in re.split(rf"(?m)^[ \t]*{GAUSSIAN_FREQUENCY.pattern}[ \t]*", text)[1:]:
             fs = list(map(num, group.splitlines()[0].split()))
             label = r"IR Inten" if kind == "ir" else r"Raman Activ"
             line = re.search(rf"(?m)^[ \t]*{label}\s+--[ \t]*(.+)$", group)
@@ -380,8 +381,8 @@ def select_sample(text, segment, s, kind):
     gaussian = s["engine"] == "gaussian"
     step = r"^[ \t]*SCF Done:" if gaussian else r"^[ \t]*FINAL SINGLE POINT ENERGY"
     markers = {
-        "ir": r"Frequencies\s+--" if gaussian else "VIBRATIONAL FREQUENCIES",
-        "raman": r"Frequencies\s+--" if gaussian else "VIBRATIONAL FREQUENCIES",
+        "ir": GAUSSIAN_FREQUENCY.pattern if gaussian else "VIBRATIONAL FREQUENCIES",
+        "raman": GAUSSIAN_FREQUENCY.pattern if gaussian else "VIBRATIONAL FREQUENCIES",
         "uv_vis": r"Excited State\s+\d+:" if gaussian else ORCA_ABSORPTION,
         "nmr": r"Isotropic\s*=" if gaussian else "CHEMICAL SHIELDING SUMMARY",
         "epr": r"g_iso\s*=" if gaussian else r"g\(tot\)",
@@ -436,7 +437,7 @@ def printed_summary(segment, source, engine, printed, geometry_reader, *, observ
         ):
             raise ValueError("ambiguous_orca_vibration_blocks")
         if gaussian:
-            frequencies = [num(v) for line in re.findall(r"(?m)^[ \t]*Frequencies\s+--[ \t]*(.+)$", text)
+            frequencies = [num(v) for line in re.findall(rf"(?m)^[ \t]*{GAUSSIAN_FREQUENCY.pattern}[ \t]*(.+)$", text)
                            for v in line.split()]
         else:
             frequencies = printed.get("vibfreqs", [])

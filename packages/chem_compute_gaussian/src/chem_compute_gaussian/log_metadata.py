@@ -41,13 +41,17 @@ def finite_number(value: str) -> float:
     return number
 
 
+_FREQUENCY_ROW = re.compile(r"^[ \t]*Frequencies[ \t]+--(?!-)[ \t]*(.*)$")
+
+
 def frequency_observations(text: str) -> tuple[list[float], int]:
     values: list[float] = []
     invalid_count = 0
     for line in text.splitlines():
-        if "Frequencies --" not in line:
+        # Freq=HPModes repeats the modes before the regular two-dash table.
+        if not (match := _FREQUENCY_ROW.match(line)):
             continue
-        tokens = line.split("Frequencies --", 1)[1].split()
+        tokens = match[1].split()
         if not tokens:
             invalid_count += 1
             continue
