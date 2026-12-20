@@ -162,7 +162,7 @@ def tools() -> list[ToolSpec]:
                     },
                     "max_lag_frames":{"type":"integer","minimum":1,"description":"All-origin continuous survival within the edges and lateral MSD of all selected atoms, lag measured after subsampling."},
                     "topology": {"type": "string"},
-                    "discard_ps": {"type": "number"},
+                    "discard_ps": {"type": "number", "description": "Inclusive lower time bound in ps. XTC/TRR compare at the decoded timestamp precision before applying stride."},
                     "stride": {"type": "integer", "minimum": 1},
                     "isolate_failures":{"type":"boolean","description":"Retain valid per-seed results after input errors. Keep earlier retry state separately marked for failed replicas; incomplete ensembles have no aggregate."},
                     "native":object_schema({"check_header":{"type":"boolean","description":"Check DCD header frame spacing against dt times step_interval."},"engine":{"enum":["openmm","lammps_real","lammps_metal"]},"dt":{"type":"number","exclusiveMinimum":0,"description":"Integrator timestep in ps for OpenMM DCD or LAMMPS metal, fs for LAMMPS real."},"topology_symbols":{"type":"array","items":{"type":"string"},"description":"LAMMPS only. Explicit element sequence in topology order when GRO names are ambiguous."},"type_symbols":{"type":"array","items":{"type":"string"},"description":"LAMMPS elements in type order starting with type 1. Distinct types with the same element retain their own identity."},"step_interval":{"type":"integer","minimum":1},"first_step":{"type":"integer"}},required=["engine","dt","step_interval","first_step"]),
@@ -361,7 +361,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_rdf_from_distances",
-            description="Count pair distances into a raw histogram; no RDF density/shell normalization.",
+            description="Count pair distances in left-closed, right-open decimal bins below r_max. Raw counts only, no RDF density/shell normalization.",
             input_schema=object_schema(
                 {
                     "distances": {"type": "array", "items": {"type": "number"}},
@@ -960,16 +960,24 @@ def md_analysis_rdf_from_distances(arguments: JsonDict) -> JsonDict:
         raise ValueError("bin_width and r_max must be finite and positive")
     if any(not math.isfinite(value) or value < 0 for value in distances):
         raise ValueError("distances must be finite and nonnegative")
-    ratio = r_max / bin_width
-    if not math.isfinite(ratio) or ratio > 100_000:
+    from bisect import bisect_right
+    from decimal import ROUND_CEILING, Decimal
+
+    # Generate the reported and searched edges from the same decimal grid.
+    # int(0.3 / 0.1) is 2 and ceil(0.14 / 0.01) is 15 in binary floating point.
+    width = Decimal(str(bin_width))
+    ratio = Decimal(str(r_max)) / width
+    if ratio > 100_000:
         raise ValueError("histogram exceeds local bin limit of 100000")
-    bin_count = max(1, math.ceil(ratio))
-    counts = [0 for _ in range(bin_count)]
+    bin_count = int(ratio.to_integral_value(rounding=ROUND_CEILING))
+    edges = [float(i * width) for i in range(bin_count)]
+    counts = [0] * bin_count
     for distance in distances:
         if 0 <= distance < r_max:
-            counts[min(int(distance / bin_width), bin_count - 1)] += 1
+            counts[bisect_right(edges, distance) - 1] += 1
+    edges.append(r_max)
     bins = [
-        {"r_min": i * bin_width, "r_max": min((i + 1) * bin_width, r_max), "count": counts[i]}
+        {"r_min": edges[i], "r_max": edges[i + 1], "count": counts[i]}
         for i in range(bin_count)
     ]
     return md_boundary_payload(

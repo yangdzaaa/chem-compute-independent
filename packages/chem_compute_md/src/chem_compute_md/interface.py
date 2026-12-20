@@ -674,7 +674,7 @@ def analyze_frames(
 def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=None, **options):
     import mdtraj as md
 
-    from chem_compute_md.trajectory_stream import _identity, blocks
+    from chem_compute_md.trajectory_stream import _identity, blocks, xdr_discard_time
 
     if "time_dependent" in options.get("charge_profile", {}) and (
         options.get("detail") == "density" or replicas or "aimd" in options
@@ -1013,8 +1013,9 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     )
     parts = []
     start = total = 0
+    threshold = xdr_discard_time(discard_ps)
     for batch in reader:
-        skip = int(np.searchsorted(batch[1], discard_ps))
+        skip = int(np.searchsorted(batch[1], threshold))
         start += skip
         if skip == len(batch[1]):
             continue

@@ -11,7 +11,7 @@ def series(tmp_path):
         "system\n4\n    1ELE     AU    1   0.000   0.000   0.000\n    2MOL      C    2   0.100   0.100   0.100\n    2MOL      N    3   0.200   0.100   0.100\n    3SOL      O    4   0.200   0.500   0.500\n 2 2 2\n"
     )
 
-    def write(name, idx, bad=False):
+    def write(name, idx, bad=False, spacing=0.25):
         path = str(tmp_path / name)
         ids = np.array(idx)
         xyz = np.array(
@@ -32,7 +32,7 @@ def series(tmp_path):
         with md.open(path, "w") as stream:
             stream.write(
                 xyz,
-                time=ids * 0.25,
+                time=ids * spacing,
                 step=steps.astype(np.int32),
                 box=np.tile(2 * np.eye(3), (len(ids), 1, 1)),
             )
@@ -49,6 +49,39 @@ def series(tmp_path):
         block_frames=2,
     )
     return args, write
+
+
+@pytest.mark.parametrize("suffix", ["xtc", "trr"])
+def test_discard_includes_saved_decimal_time_in_both_readers(series, suffix):
+    import hashlib
+    import json
+
+    from chem_compute_md.trajectory_state import json_state_numbers
+    from chem_compute_md.trajectory_stream import _identity
+
+    args, write = series
+    args.update(discard_ps=0.03, extract=[0], chunk_frames=2)
+    path = write("step." + suffix, range(13), spacing=0.01)
+    for detail in ("full", "density"):
+        result = analyze_segments([path], detail=detail, **args)
+        assert result["frames"] == 10
+        key = "snapshots" if detail == "full" else "indexed_snapshots"
+        assert result[key][0]["step"] == 60
+    state = result["resume_state"]
+    settings = {k: v for k, v in args.items() if k not in ("topology", "discard_ps", "stride", "extract", "chunk_frames")}
+    old = [_identity(args["topology"]), 0.03, 1, None, settings]
+    state["config"] = hashlib.sha256(
+        b"direct_cell_projection_v2:" + json.dumps(json_state_numbers(old), sort_keys=True).encode()
+    ).hexdigest()
+    state.pop("state_sha256")
+    state["state_sha256"] = hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
+    refreshed = analyze_segments([path], detail="density", resume_state=state, **args)
+    assert refreshed["recovery"]["reason"] == "discard_precision_changed"
+    assert refreshed["frames"] == 10
+    warm = analyze_segments([path], detail="density", resume_state=refreshed["resume_state"], **args)
+    assert warm["new_frames"] == 0
+    later = analyze_segments([path], detail="density", **(args | {"discard_ps": 0.030001}))
+    assert later["frames"] == 9
 
 
 def test_density_rebuilds_old_cell_projection_once(series):

@@ -77,6 +77,14 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 先用 `chem_compute_list_tools` 查看 `md-engine` 和 `md-analysis` 的完整输入。确认安装版是否有下列字段。开发分支验收通过本工作树的 stdio MCP 入口。
 
+`md_analysis_interface` 的 `discard_ps` 保留起点帧。XTC/TRR 按解码时间戳的单精度比较，例如每 0.01 ps 保存一次，指定 0.03 ps 时从第三个间隔末开始，再应用 `stride`。旧增量状态若可能漏帧会重读一次，返回 `discard_precision_changed`。请检查起始步、保留帧数和完整分块数。
+
+距离直方图按输入的十进制分箱，含左端、不含右端。下例的 0.3 落入 [0.3, 0.4)，0.4 不计入。输入距离须已应用所需的周期边界处理，所有长度取同一单位。原始计数尚未按球壳体积和粒子密度归一化。
+
+```json mcp=md_analysis_rdf_from_distances case=decimal_edges
+{"distances":[0.29,0.3,0.4],"bin_width":0.1,"r_max":0.4}
+```
+
 1. 用 `md_system_preflight` 的 `parameters.packmol` 指定盒长 nm、容差 Å、种子、各组分电荷和分子数或目标 mol/L。核对实际取整、电中性、拓扑顺序。可用 `openmm_check` 检查本机 GRO/TOP。初始装箱可加 `verify_packmol_positions=true`，查 `openmm.packing_placement` 中各组分与共享离子的原子区间和实际高度。该检查使用原配方和几何区域，适用于尚未平衡和扩散的装箱坐标。固定电极应另外核对其模板绝对位置。用 `gromacs_pipeline` 传 EM、NVT、NPT、生产 MDP 和独立种子。检查平衡区间、实际末步、检查点和日志，再将 `interface_inputs` 中的相对路径对照回收目录解析。
 2. `md_analysis_interface` 接收 `paths`、`topology`、`surface`、`carbon`、`nitrogen`、`edges_nm`、`discard_ps`、`stride`、`block_frames`。索引从零开始，法向为 a×b。原子浓度按瞬时分箱体积计算。XTC/TRR 使用保存的 ps 和晶格。OpenMM DCD 传 `native.engine=openmm`。LAMMPS 周期文本 dump 须包含 id 和 element，或提供 type 列及 `native.type_symbols`。按 ID 排序后必须与拓扑元素顺序匹配。传 `first_step`、`step_interval` 和单步 `dt`，OpenMM 与 lammps_metal 用 ps，lammps_real 用 fs，时间原点按第 0 步为 0。AIMD 的 `frame_interval_fs` 是相邻保存帧的时间。
 3. 同一副本按时间排序文件，检查 `step_interval` 和 `expected_last_step`。不同副本以 `seed` 和 `replicas` 分开。长轨迹用 `detail=density`，可加 RDF 和取向。末段增长时加 `growing=true`，保留历次路径顺序及完整 `resume_state`。核对 pending_bytes、pending_frames、重复帧和新增帧。缓存丢失时省略状态，从原始文件重建。前缀变化须重新确认来源。浓度仅计完整块，RDF 和取向含未满块。
