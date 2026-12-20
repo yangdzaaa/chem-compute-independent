@@ -122,6 +122,13 @@ def tools() -> list[ToolSpec]:
 
     plumed_schema = TypeAdapter(PlumedProtocol | PlumedSurfaceProtocol).json_schema()
     plumed_definitions = plumed_schema.pop("$defs")
+    slurm_resources = {
+        "type": "object",
+        "description": (
+            "Use walltime or time in sbatch format. 05:00 means five minutes, "
+            "05:00:00 means five hours. The plan rounds up to whole minutes."
+        ),
+    }
     return [
         ToolSpec(
             name="md_engine_profile",
@@ -260,7 +267,7 @@ def tools() -> list[ToolSpec]:
                     "module": {"type": "string"},
                     "executable": {"type": "string"},
                     "runtime_prefix": {"type": "string", "minLength": 1},
-                    "resources": {"type": "object"},
+                    "resources": slurm_resources,
                     "artifact_names": {"type": "array", "items": {"type": "string"}},
                     "analysis_kind": {"type": "string", "enum": ["energy", "msd", "rdf"]},
                     **GromacsRdfParameters.model_json_schema()["properties"],
@@ -316,7 +323,7 @@ def tools() -> list[ToolSpec]:
                     "deck": {"type": "string", "minLength": 1, "maxLength": 48_000},
                     "expected_input_identity": {"type": "object"},
                     "first_step": {"type": "integer", "minimum": 0},
-                    "resources": {"type": "object"},
+                    "resources": slurm_resources,
                     "module": {"type": "string"},
                     "executable": {"type": "string"},
                     "job_name": {"type": "string"},

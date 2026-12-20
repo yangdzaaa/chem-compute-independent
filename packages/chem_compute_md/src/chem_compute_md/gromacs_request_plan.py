@@ -448,13 +448,14 @@ def _gromacs_resources(resources: JsonDict) -> tuple[JsonDict, list[str]]:
     cpus = cpu_values[0] if cpu_values else 1
     if len(set(cpu_values)) > 1:
         blockers.append("gromacs_resource_cpus_conflicting")
+    walltime = str(resources.get("walltime", resources.get("time", "00:10:00")))
+    requested = _walltime_seconds(walltime)
     if (
         "time" in resources
         and "walltime" in resources
-        and resources["time"] != resources["walltime"]
+        and _walltime_seconds(str(resources["time"])) != requested
     ):
         blockers.append("gromacs_walltime_conflicting")
-    walltime = str(resources.get("walltime", resources.get("time", "00:10:00")))
     node = resources.get("nodelist")
     if node is not None and (
         not isinstance(node, str) or not re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.-]*", node)
@@ -464,7 +465,12 @@ def _gromacs_resources(resources: JsonDict) -> tuple[JsonDict, list[str]]:
     immediate = resources.get("immediate", False)
     if not isinstance(immediate, bool):
         blockers.append("gromacs_immediate_invalid")
-    seconds = _walltime_seconds(walltime)
+    # Slurm rounds up to whole minutes. Send that same budget to the
+    # authorization, queue and scheduler layers in unambiguous HH:MM:SS.
+    minutes = (requested + 59) // 60
+    seconds = minutes * 60
+    if seconds:
+        walltime = f"{minutes // 60:02d}:{minutes % 60:02d}:00"
     if nodes <= 0:
         blockers.append("gromacs_resource_nodes_invalid")
     elif nodes > GROMACS_MAX_NODES:
@@ -492,6 +498,7 @@ def _gromacs_resources(resources: JsonDict) -> tuple[JsonDict, list[str]]:
             "cpus_per_task": cpus,
             "walltime": walltime,
             "walltime_seconds": seconds,
+            **({"requested_walltime_seconds": requested} if requested != seconds else {}),
             "partition": partition,
             **({"nodelist": node} if node else {}),
             **({"immediate": True} if immediate is True else {}),
@@ -516,18 +523,19 @@ def _positive_resource(value: object, *, default: int) -> int:
 
 
 def _walltime_seconds(value: str) -> int:
-    parts = value.strip().split(":")
-    if len(parts) not in {2, 3} or any(not part.isdigit() for part in parts):
+    """Parse sbatch --time. Only a days prefix makes a two-field clock HH:MM."""
+    match = re.fullmatch(r"(?:([0-9]{1,8})-)?([0-9]{1,8}(?::[0-9]{1,2}){0,2})", value.strip())
+    if not match:
         return 0
-    numbers = [int(part) for part in parts]
-    if len(numbers) == 2:
-        hours, minutes = numbers
-        seconds = 0
-    else:
-        hours, minutes, seconds = numbers
+    days, clock = match.groups()
+    numbers = [int(part) for part in clock.split(":")]
+    if days is None and len(numbers) < 3:
+        minutes, seconds = numbers if len(numbers) == 2 else (numbers[0], 0)
+        return minutes * 60 + seconds if seconds < 60 else 0
+    hours, minutes, seconds = numbers + [0] * (3 - len(numbers))
     if minutes >= 60 or seconds >= 60:
         return 0
-    return hours * 3600 + minutes * 60 + seconds
+    return (int(days or 0) * 24 + hours) * 3600 + minutes * 60 + seconds
 
 
 def _gromacs_resource_scope(plan: JsonDict) -> JsonDict:

@@ -25,6 +25,8 @@ Use `chem_compute_project_*` or the applicable domain tool first for every MD op
 
 独立轨迹和各个已就绪的采样窗口直接排队，不按提交顺序设置 Slurm 依赖。需要上一阶段输出时先核对实际检查点和输入。提交进程会清除登录环境遗留的作业依赖。
 
+在 `md_engine_gromacs_run` 或 `md_engine_lammps_run` 中按 [Slurm sbatch 的时间格式](https://slurm.schedmd.com/sbatch.html#OPT_time) 设置 `resources.walltime` 或 `resources.time`。例如 `"05:00"` 是 5 分钟，5 小时写作 `"05:00:00"`。计划按整分钟向上取整，`"01:15"` 申请 75 秒，`walltime` 为 `"00:02:00"`，`walltime_seconds` 为 120。若因时长冲突被拒绝，核对两个字段是否一致，保留其中一个。已提交的任务按实际 Slurm 时限监控。
+
 For multiple saved MD analyses use `chem_compute_project_tasks` with `view=results` and `task_ids`. Review available sampling and MSD fit diagnostics, units and limitations. A stored candidate diffusion coefficient requires separate scientific review. Reanalyze changed trajectories before comparing them.
 
 Chem Compute MCP is actively improving. Confirm an apparent missing or incomplete capability against live discovery, then use the authorized direct route for ordinary work if it can complete the same operation. Record the exact MCP gap and direct-route outcome as described in `chem-real-compute-orchestration`; keep it separate from MD statistical qualification. `controlled` gates still apply.
