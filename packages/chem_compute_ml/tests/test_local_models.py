@@ -176,11 +176,21 @@ def test_model_scan_matches_reordered_perturbations_and_preserves_unmatched_ids(
 
 def test_local_relaxation_binds_geometry_state_and_protects_output(local_models, monkeypatch):
     import chem_compute_ml.local_runtime as runtime
+    import numpy as np
     from ase import Atoms
+    from ase.calculators.singlepoint import SinglePointCalculator
     from ase.io import read, write
 
     source = local_models / "water.xyz"
-    write(source, Atoms("OH2", positions=[[0, 0, 0], [0.8, 0, 0.6], [-0.8, 0, 0.6]]))
+    water = Atoms("OH2", positions=[[0, 0, 0], [0.8, 0, 0.6], [-0.8, 0, 0.6]])
+    water.calc = SinglePointCalculator(water, energy=-50, forces=np.ones((3, 3)), stress=np.ones(6))
+    water.info.update(
+        REF_energy=-50, REF_stress=np.ones(6), config_weight=2, label_digest="original",
+        parent_id="example", label_status="labeled", mlp_energy_ev=-50,
+    )
+    water.new_array("REF_forces", np.ones((3, 3)))
+    write(source, water)
+    original = source.read_bytes()
     output = local_models / "optimized.extxyz"
     calls = []
 
@@ -222,10 +232,33 @@ def test_local_relaxation_binds_geometry_state_and_protects_output(local_models,
     assert result["records"][0]["active_mask"] == [[True] * 3] * 3
     assert result["status"] == "ok"
     assert result["records"][0]["optimizer_converged"] is False
-    assert read(output).positions[1, 0] == pytest.approx(0.76)
+    endpoint = read(output)
+    assert endpoint.positions[1, 0] == pytest.approx(0.76)
+    assert endpoint.calc is None
+    assert endpoint.info["label_status"] == "unlabeled" and endpoint.info["parent_id"] == "example"
+    assert not {"REF_energy", "REF_stress", "config_weight", "label_digest", "mlp_energy_ev"} & endpoint.info.keys()
+    assert "REF_forces" not in endpoint.arrays and source.read_bytes() == original
     assert calls[0]["charge"] == 0 and calls[0]["multiplicity"] == 1
     assert local_inference(request, relax=True)["blockers"] == ["local_output_exists"]
     assert len(calls) == 1
+
+    dangling = local_models / "link.extxyz"
+    dangling.symlink_to("elsewhere.extxyz")
+    assert local_inference(dict(request, output=str(dangling)), relax=True)["blockers"] == [
+        "local_output_exists"
+    ]
+    assert len(calls) == 1 and not dangling.exists()
+
+    retry = local_models / "retry.extxyz"
+    with monkeypatch.context() as interrupted:
+        def fail_write(stream, *args, **kwargs):
+            stream.write("3\nincomplete\n")
+            raise OSError("interrupted")
+
+        interrupted.setattr("ase.io.write", fail_write)
+        failed = local_inference(dict(request, output=str(retry)), relax=True)
+        assert failed["status"] == "failed" and not retry.exists()
+    assert local_inference(dict(request, output=str(retry)), relax=True)["status"] == "ok"
 
 
 def test_preview_checks_state_and_never_starts_worker(local_models, monkeypatch):
@@ -432,7 +465,8 @@ def test_scan_checkpoint_tracks_geometry_when_indices_move(local_models, monkeyp
     assert [r["candidate_id"] for r in refined["records"]] == [f"frame-{i}" for i in range(4)]
 
 
-def test_exact_score_cache_seeds_relax_only_for_same_ordered_input(tmp_path, monkeypatch):
+@pytest.mark.parametrize("record_stress", [False, True])
+def test_exact_score_cache_seeds_relax_only_for_same_ordered_input(tmp_path, monkeypatch, record_stress):
     from ase import Atoms
     from ase.calculators.emt import EMT
     from ase.constraints import FixAtoms
@@ -448,7 +482,7 @@ def test_exact_score_cache_seeds_relax_only_for_same_ordered_input(tmp_path, mon
     initial.set_constraint(FixAtoms(indices=[0]))
     request = dict(
         model_id="chgnet", checkpoint_dir=str(tmp_path), content_identity=True, optimizer_id="none",
-        max_steps=1, fmax_ev_per_angstrom=0.001, capture_trajectory=True,
+        max_steps=1, fmax_ev_per_angstrom=0.001, capture_trajectory=True, record_stress=record_stress,
     )
 
     def compute(atoms, **options):
@@ -463,6 +497,11 @@ def test_exact_score_cache_seeds_relax_only_for_same_ordered_input(tmp_path, mon
     assert relax["records"][0]["initial_score_reused"]
     assert relax["records"][0]["calculator_evaluations"] == 1
     assert relax["records"][0]["snapshots"][0]["raw_forces"] == score["records"][0]["forces_ev_per_angstrom"]
+    if record_stress:
+        stationary = compute(initial, optimizer_id="FIRE", max_steps=0)
+        row = stationary["records"][0]
+        assert row["calculator_evaluations"] == 0
+        assert row["stress_tensile_ev_per_angstrom3"] == score["records"][0]["stress_tensile_ev_per_angstrom3"]
     reordered = initial[[1, 0]]
     mask = initial.copy()
     mask.set_constraint(FixAtoms(indices=[1]))
@@ -686,7 +725,7 @@ def test_grouped_summary_skill_schema_and_recovery(local_models, monkeypatch):
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 
     request = skill_example("chem-ml-real-compute-runbook", "mlip_score_structure", case="grouped_summary")
-    source = local_models / "CO@surface.xyz"
+    source = local_models / request["arguments"]["structure"]
     write(source, [Atoms(symbol, positions=[[0, 0, 1]], cell=[5, 5, 5], pbc=True)
                    for symbol in ("Cu", "Cu", "Pd")])
     arguments = request["arguments"]

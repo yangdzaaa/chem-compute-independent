@@ -197,7 +197,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="mlip_relax_short",
-            description="Run a bounded CPU MLIP relaxation on the configured target or execution_site=local; local output is an exclusively created extxyz file.",
+            description="Run a bounded MLIP relaxation on the configured target or execution_site=local. Local output is an exclusively created, unlabeled ExtXYZ. Check records for model predictions and optimizer convergence.",
             input_schema=object_schema(
                 {
                     "structure": {"type": "string"},

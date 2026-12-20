@@ -99,6 +99,23 @@ def test_candidate_support(call):
     assert out["summary"]["qualification"]["comparable"] == 0
 
 
+@pytest.mark.parametrize("missing_prediction", [True, False])
+def test_partial_weight_identity_or_null_prediction_excludes_only_affected_group(call, missing_prediction):
+    args = batch()
+    extra = deepcopy(args["aligned_frames"])
+    for row in extra:
+        row["comparison_group"] = "control"
+    if missing_prediction:
+        args["aligned_frames"][0]["ml"] = None
+    else:
+        args["aligned_frames"][0]["ml"]["weights_sha256"] = digest("m1")
+    args["aligned_frames"].extend(extra)
+    out = call(args)
+    assert out["status"] == "partial"
+    assert out["aligned"]["excluded_groups"] == ["CuNO"]
+    assert [g["comparison_group"] for g in out["comparisons"]] == ["control"]
+
+
 def test_uncontrolled_worker_cannot_be_promoted_by_copying_dft_state(call):
     args = batch()
     args["aligned_frames"][0]["ml"]["applicability"] = {

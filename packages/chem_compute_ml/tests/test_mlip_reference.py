@@ -154,6 +154,27 @@ def test_invalid_forces_preserve_energy_rankings_and_other_diagnostics():
     assert [r["candidate_id"] for r in result["physical_agreement"]] == ["1", "2"]
 
 
+def test_identical_weight_aliases_across_score_sources():
+    rows = inputs()["result_rows"]
+    duplicate = dict(rows[0])
+    duplicate["weight_ref"] = duplicate.pop("model_ref")
+    rows[2]["weight_ref"] = rows[2].pop("model_ref")
+    result = mlip_compare_model_agreement(dict(result_rows=[*rows, duplicate]))
+    assert result["status"] == "ok", result["issues"]
+    assert result["comparisons"][0]["expected_models"] == ["A", "B"]
+
+
+@pytest.mark.parametrize("geometry", [None, ["Si"], {"species": ["Si", None]}])
+def test_malformed_geometry_is_local_to_one_row(geometry):
+    rows = inputs()["result_rows"]
+    rows[0].pop("supported_elements")
+    rows[0]["geometry"] = geometry
+    result = mlip_compare_model_agreement(dict(result_rows=rows))
+    assert result["status"] == "partial"
+    assert result["issues"][0]["reason"] == "invalid_geometry"
+    assert result["comparisons"][0]["candidates"][0]["missing_models"] == ["A"]
+
+
 def test_conflict_recovery_through_source_mcp(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server

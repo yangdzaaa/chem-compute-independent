@@ -598,6 +598,8 @@ def align(rows, *, allow_pending_references=False):
                 }
             else:
                 ml, dft = row["ml"], row.get("dft")
+            if not isinstance(ml, dict):
+                raise ValueError("missing_ml_prediction")
             model = report["weight_ref"] = ml.get("weight_ref")
             if not isinstance(model, str) or not model.strip():
                 raise ValueError("missing_comparison_identity")
@@ -609,10 +611,10 @@ def align(rows, *, allow_pending_references=False):
                     or any(c not in "0123456789abcdef" for c in sha)
                 ):
                     raise ValueError("invalid_weights_sha256")
-                if fingerprints.setdefault((name, model), sha) != sha:
-                    raise ValueError("weight_fingerprint_drift")
                 if aliases.setdefault((name, sha), model) != model:
                     raise ValueError("duplicate_weight_alias")
+            if fingerprints.setdefault((name, model), sha) != sha:
+                raise ValueError("weight_fingerprint_drift")
             if dft is None and row.get("reference_pending") is True:
                 if not allow_pending_references or row.get("endpoint"):
                     raise ValueError("pending_reference_requires_paired_plan")

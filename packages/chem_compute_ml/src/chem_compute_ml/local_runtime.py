@@ -15,6 +15,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, cast
 
+from chem_compute_core.file_output import publish_new_bytes
 from chem_compute_core.local_process import local_science_environment, run_local_process
 
 from chem_compute_ml.local_catalog import read_catalog, select_local_model, verify_recipe
@@ -554,7 +555,10 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         raise ValueError("local_relaxation_fmax_out_of_range")
     output = None
     if relax:
-        output = Path(arguments["output"]).expanduser().resolve(strict=False)
+        requested = Path(arguments["output"]).expanduser()
+        if requested.is_symlink():
+            raise ValueError("local_output_exists")
+        output = requested.resolve(strict=False)
         if not output.is_relative_to(root) or not output.parent.is_dir():
             raise ValueError("local_output_must_be_in_existing_project_directory")
         if output.exists():
@@ -888,11 +892,22 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             ]
             result["initial_groups_merged_fraction"] = 1 - len(targets) / len(representatives)
     if output:
-        # Exclusive creation protects existing user work, including a late-arriving output.
-        with output.open("x", encoding="utf-8") as destination:
-            write(destination, frames, format="extxyz")
+        # ASE would otherwise serialize the input SinglePointCalculator at
+        # the *new* coordinates. MACE REF_* labels live outside that calculator.
+        for frame in frames:
+            for name in (
+                "REF_energy", "REF_forces", "REF_stress", "REF_virials",
+                "config_weight", "label_digest", "mlp_energy_ev",
+            ):
+                frame.info.pop(name, None)
+                frame.arrays.pop(name, None)
+            frame.info["label_status"] = "unlabeled"
+        destination = io.StringIO()
+        write(destination, frames, format="extxyz", write_results=False)
+        data = destination.getvalue().encode()
+        publish_new_bytes(output, data)
         result["output"] = str(output)
-        result["output_sha256"] = hashlib.sha256(output.read_bytes()).hexdigest()
+        result["output_sha256"] = hashlib.sha256(data).hexdigest()
     result.update(
         {
             "status": "ok",

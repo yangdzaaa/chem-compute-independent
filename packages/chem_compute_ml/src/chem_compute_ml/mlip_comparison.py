@@ -34,14 +34,22 @@ def _invalid_ranking_option(arguments: JsonDict) -> str | None:
     return None
 
 
+def _weight_identity(row):
+    # Legacy model_ref includes the head. Keep both parts when a score
+    # declares a separate checkpoint name, otherwise accept either spelling.
+    model = row.get("model_ref") or row.get("weight_ref")
+    return model, row.get("weight_ref") or model, row.get("weights_sha256")
+
+
 def _same_prediction(first, other):
     # Absolute energies can be very large. A relative tolerance would hide
     # differences in eV that matter to a within-model ranking.
+    if _weight_identity(first) != _weight_identity(other):
+        return False
     return math.isclose(first["energy_ev"], other["energy_ev"], rel_tol=0, abs_tol=1e-12) and all(
         first.get(field) == other.get(field)
         for field in (
-            "model_ref", "weight_ref", "weights_sha256", "geometry_sha256",
-            "constraints_sha256", "force_basis", "forces_ev_per_angstrom",
+            "geometry_sha256", "constraints_sha256", "force_basis", "forces_ev_per_angstrom",
         )
     )
 
@@ -128,9 +136,19 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
                 }
             )
             continue
+        geometry = row.get("geometry", {})
+        species = geometry.get("species") if isinstance(geometry, dict) else None
+        if not isinstance(geometry, dict) or (
+            "species" in geometry and (
+                not isinstance(species, list) or not species
+                or not all(isinstance(s, str) and s.strip() for s in species)
+            )
+        ):
+            issues.append(dict(comparison_group=group, candidate_id=candidate,
+                               model=model, reason="invalid_geometry"))
+            continue
         if "supported_elements" in row:
             elements = row["supported_elements"]
-            species = (row.get("geometry") or {}).get("species")
             if (
                 not isinstance(elements, list)
                 or not species
@@ -195,8 +213,7 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
         mixed = set()
         for model in models:
             versions = {
-                tuple(str(items[model]["source"].get(field) or "")
-                      for field in ("model_ref", "weight_ref", "weights_sha256"))
+                tuple(map(str, _weight_identity(items[model]["source"])))
                 for items in candidates.values() if model in items
             }
             if len(versions) > 1:

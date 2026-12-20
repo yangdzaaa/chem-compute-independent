@@ -723,6 +723,18 @@ GROMACS 跨阶段使用绝对步号时，设 `require_contiguous_time=true` 并�
 
 AIMD 分析按实际路径读取带 `@` 的 ExtXYZ 或 XDATCAR。若提供 `expected_last_step`，按文件帧数和声明的 `aimd.first_step`、`aimd.step_interval` 核对，不能据此排除文件内部漏帧。分析中源文件变化时，待写入稳定后重读。
 
+以下周期性 Au、C、N 三原子轨迹含四帧。单步 1 fs，每两步保存一帧。提取索引 2 应对应第 14 步，首末帧相距 0.006 ps。
+
+```json mcp=md_analysis_interface case=aimd_literal
+{
+  "paths": ["CN@Au.extxyz"], "topology": "CN@Au.extxyz",
+  "aimd": {"frame_interval_fs": 2, "first_step": 10, "step_interval": 2},
+  "expected_last_step": 16, "discard_ps": 0, "stride": 1, "block_frames": 2,
+  "carbon": [1], "nitrogen": [2], "surface": [0], "edges_nm": [0, 0.5],
+  "extract": [2]
+}
+```
+
 用 `md_engine_gromacs_run(operation="collect", execute=true)` 核对实际目录中的常规文件。符号链接按缺失处理。遇到 `gromacs_artifact_manifest_incomplete`，先核对远端路径、读取错误和输出是否截断，再按 `artifact_names` 分组重查。保留已核实的哈希。清单完整后，下载并核对本地副本，再判断轨迹与科学资格。
 
 OpenMM 原生生产回执的 `interface_inputs.step_clock.first_step` 是首个应保存的步号，在 `discard_ps` 前核对。从生产起点分析时随同有序 `paths` 传给分析入口，首段缺失时按原段清单恢复。明确只读生产的后半段时，用已核验的实际首步调整该字段，保留原始时间轴。
