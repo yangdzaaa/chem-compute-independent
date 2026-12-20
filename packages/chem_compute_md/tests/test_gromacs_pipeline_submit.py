@@ -167,6 +167,8 @@ def test_source_stdio_pipeline(tmp_path):
             assert checked["pipeline"]["stage_timing"]["production"]["end_step"] == 303
             assert follow["step_interval"] == 10
             assert checked["pipeline"]["alchemical_output"]["state_index"] == 1
+            assert checked["pipeline"]["production_max_hours"] == 0.5
+            assert " -maxh 0.5" in checked["pipeline"]["replicas"][0]["bash"]
             assert checked["pipeline"]["replicas"][0]["dhdl_path"] == "r17_production.dhdl.xvg"
             assert follow["step_clock"] == dict(
                 first_step=200, dt_ps=0.002, origin_ps=0, max_step_gap=10

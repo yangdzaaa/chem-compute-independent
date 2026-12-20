@@ -35,6 +35,24 @@ def test_independent_resume():
     assert plan(resume={"999": "npt"})["status"] == "BLOCK"
 
 
+def test_segmented_production_stop_and_resume_rechecks(tmp_path):
+    for value in (0, -1, True, float("inf"), "0.02"):
+        assert plan(production_max_hours=value)["status"] == "BLOCK"
+    checks = {"npt": {"Temperature": [200, 400, 30, 20]}}
+    options = dict(resume={"7": "production", "11": "complete"}, equilibration=checks)
+    result = plan(production_max_hours=0.02, **options)["pipeline"]
+    first, second = (x["bash"] for x in result["replicas"])
+    assert first.count("-maxh 0.02") == 1
+    assert "-cpi r7_production.cpt -append" in first
+    assert first.index("INCOMPLETE_STAGE") < first.index("test -s r7_production.gro")
+    assert "-maxh" not in second
+    for seed, script in zip((7, 11), (first, second), strict=True):
+        assert f"grep -qx 'npt:checks_passed' r{seed}_stages.log" in script
+        assert f"gmx energy -f r{seed}_npt.edr" in script
+        subprocess.run(["bash", "-n"], input=script, text=True, check=True, cwd=tmp_path)
+    assert "-maxh" not in plan()["pipeline"]["replicas"][0]["bash"]
+
+
 def test_fixed_state_dhdl_is_bound_to_each_seed_and_restart():
     from chem_compute_md.stage_chain import stage_plan
 
@@ -183,8 +201,9 @@ def test_pipeline(tmp_path):
               else echo bin > "$2"; fi ;;
           -pp) echo resolved > "$2" ;;
           -deffnm)
-            echo gro > "$2.gro"
+            if [[ "$2" != r7_nvt || $step -eq 100 ]]; then echo gro > "$2.gro"; fi
             echo cpt > "$2.cpt"
+            echo energy > "$2.edr"
             echo 'Finished mdrun' > "$2.log"
             echo "Maximum force = $force" >> "$2.log"
             echo 'Step Time' >> "$2.log"
@@ -212,7 +231,17 @@ def test_pipeline(tmp_path):
             cwd=work,
         )
         assert (status.returncode == 0) == (force == 99)
+        if force == 98:
+            assert status.returncode == 69
         assert (work / "r7_production.xtc").exists() == (force == 99)
+        if force == 99:
+            verify = plan(resume={"7": "complete"}, equilibration=checks)["pipeline"]["replicas"][0]["bash"]
+            cmd = ["bash", "-c", stub + "density=1010\n" + verify]
+            assert subprocess.run(cmd, cwd=work).returncode == 70
+            assert not list(work.glob(".md-check.*"))
+            energy = work / "r7_npt.edr"
+            energy.write_text("replaced")
+            assert subprocess.run(cmd, cwd=work).returncode == 1
         if force == 97:
             resume = plan(resume="npt", equilibration=checks)["pipeline"]["replicas"][0]["bash"]
             cmd = ["bash", "-c", stub + "force=97\nstep=100\ndensity=1000\n" + resume]

@@ -731,7 +731,9 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
   }
 }
 ```
-- `gromacs_pipeline.resume` 可按字符串种子指定不同恢复阶段，未列种子从头开始。保留各阶段原文件和校验文件。OpenMM DCD 用 `native.check_header=true` 复核帧间隔，首步来自声明。用 `expected_last_step` 检查截短。热力学序列 `thermo` 可配对提供 `potential_kj_mol` 和 `potential_limits`，依次为均值下限、上限和半程漂移绝对上限。样本数达标不代表平衡。
+- `gromacs_pipeline.resume` 可按字符串种子指定不同恢复阶段，未列种子从头开始。保留各阶段原文件和校验文件。重用已完成阶段会检查通过标记，并从 EDR 重新核对本次指定的平衡条件。OpenMM DCD 用 `native.check_header=true` 复核帧间隔，首步来自声明。用 `expected_last_step` 检查截短。热力学序列 `thermo` 可配对提供 `potential_kj_mol` 和 `potential_limits`，依次为均值下限、上限和半程漂移绝对上限。样本数达标不代表平衡。
+
+长任务可在 `md_system_preflight` 的 `parameters.gromacs_pipeline` 或 `md_engine_gromacs_run` 的 `pipeline` 设置 `production_max_hours`。此值传入每个种子的生产段 [mdrun -maxh](https://manual.gromacs.org/2022.2/onlinehelp/gmx-mdrun.html)，默认省略。为平衡段、其他副本和检查点写出预留 Slurm 时间。若提前写出检查点，流水线会报告 `INCOMPLETE_STAGE` 和副本退出码 69。核对作业已停止、阶段日志、末步及 CPT、TPR 和原始输出，保留同目录和原 MDP，换用新 `deffnm`，设置 `resume="production"`，按需增加或移除小时上限。核对追加后末步、时间及轨迹连续性。退出码 69 也可能来自时间不符，须先排除此项。
 
 GROMACS 跨阶段使用绝对步号时，设 `require_contiguous_time=true` 并核对 `stage_timing` 的 `init-step`、`tinit` 和 `dt`。全拓扑分析用全体系 XTC 或 TRR。将 `interface_inputs` 的 `step_clock`、`step_interval`、`expected_last_step` 一起传给 `md_analysis_interface`，核对首帧、每帧时间、保存间隔和末帧。完整分析选择能整除保留帧数的块长。密度模式允许不完整的尾块。增长轨迹首段只有一帧时，跨段间隔也参与检查。若确实变频，在核实时间轴后显式给出 `sampling_tick_ps` 和 `max_interval_ps`。
 
@@ -767,6 +769,7 @@ OpenMM 原生生产回执的 `interface_inputs.step_clock.first_step` 是首个�
     "gromacs_pipeline": {
       "seeds": [17],
       "require_contiguous_time": true,
+      "production_max_hours": 0.5,
       "mdp": {
         "em": "integrator=steep\nnsteps=30\nemtol=100",
         "nvt": "integrator=md\nnsteps=100\ndt=0.002\ntcoupl=v-rescale\ngen-vel=yes",

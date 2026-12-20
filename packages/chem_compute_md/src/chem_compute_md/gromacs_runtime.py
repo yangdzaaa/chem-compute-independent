@@ -238,6 +238,10 @@ def tools() -> list[ToolSpec]:
                             "seeds": {"type": "array", "minItems": 1, "maxItems": 64,
                                       "items": {"type": "integer", "minimum": 1, "maximum": 2147483647}},
                             "resume": {"type": ["string", "object"]},
+                            "production_max_hours": {
+                                "type": "number", "exclusiveMinimum": 0,
+                                "description": "Optional per-seed production mdrun -maxh. A checkpoint stop before the target step is incomplete. Use a new deffnm and resume=production after verifying the job.",
+                            },
                             "equilibration": {"type": "object"},
                             "require_contiguous_time": {"type": "boolean", "description": "Check absolute dynamics step and time across NVT, NPT and production."},
                             "plumed": object_schema(
