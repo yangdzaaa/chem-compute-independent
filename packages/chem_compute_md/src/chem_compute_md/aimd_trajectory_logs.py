@@ -1,8 +1,9 @@
 """Extract step-keyed electronic evidence from native MD logs."""
 
+import math
 import re
 
-_SCALAR = r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][-+]?\d+)?)"
+_SCALAR = r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][-+]?\d+)?)(?=\s|$)"
 _CP_STEP = re.compile(r"^\s*(?:MD\| Step number\s+|STEP NUMBER\s*=\s*)(\d+)\s*$")
 _CP_RUN_TYPE = re.compile(r"^\s*GLOBAL\|\s*Run type\s+(\w+)\s*$", re.I)
 _CP_OPT_STEP = re.compile(r"^\s*OPTIMIZATION STEP:\s*(\d+)\s*$")
@@ -12,10 +13,8 @@ _CP_POT = re.compile(
     r"(?:INITIAL )?POTENTIAL ENERGY\s*\[hartree\]\s*=\s*)" + _SCALAR
 )
 _CP_TIME = re.compile(r"^\s*(?:MD\| Time \[fs\]\s+|TIME \[fs\]\s*=\s*)" + _SCALAR)
-_CP_FORCE_EVAL = re.compile(
-    r"^\s*ENERGY\|\s+Total FORCE_EVAL\s*\(\s*QS\s*\)\s+energy\s+"
-    r"(?:\(a\.u\.\):|\[hartree\])\s*" + _SCALAR
-)
+_CP_FORCE_EVAL = re.compile(r"^\s*ENERGY\|\s+Total FORCE_EVAL\s*\(\s*QS\s*\)\s+energy\s+")
+_CP_ENERGY_VALUE = re.compile(r"(?:\(a\.u\.\):|\[hartree\])\s*" + _SCALAR + r"\s*$")
 _CP_FORCE_ROW = re.compile(
     r"^\s*(\d+)\s+\d+\s+([A-Z][a-z]?)\s+" + r"\s+".join([_SCALAR] * 3) + r"\s*$"
 )
@@ -24,12 +23,17 @@ _CP_STRESS_ROW = re.compile(
     r"^\s*(?:STRESS\|\s*)?([XYZ])\s+" + r"\s+".join([_SCALAR] * 3) + r"\s*$", re.I
 )
 _VASP_ITER = re.compile(r"\bIteration\s+(\d+)\s*\(\s*(\d+)\s*\)")
-_VASP_TOTEN = re.compile(r"^\s*free\s+energy\s+TOTEN\s*=\s*" + _SCALAR)
+_VASP_RUN = re.compile(r"^\s*vasp\.\d")
+_VASP_TOTEN = re.compile(r"^\s*free\s+energy\s+TOTEN\s*=\s*")
+_VASP_ENERGY_VALUE = re.compile(_SCALAR + r"(?:\s+eV)?\s*$")
 _VASP_STRESS_KBAR = re.compile(r"^\s*in\s+kB\s+" + r"\s+".join([_SCALAR] * 6) + r"\s*$")
 
 
 def _native_float(value):
-    return float(value.replace("D", "E").replace("d", "e"))
+    result = float(value.replace("D", "E").replace("d", "e"))
+    if not math.isfinite(result):
+        raise ValueError("nonfinite native log value")
+    return result
 
 
 def _log_lines(path, cursor, growing):
@@ -85,7 +89,10 @@ def cp2k_log(path, initial_step, *, cursor=None, growing=False):
         elif match := _CP_FORCE_EVAL.match(line):
             if run_type in single_point and evaluation is not None:
                 raise ValueError("multiple CP2K QS evaluations; split single-point outputs")
-            evaluation = (_native_float(match[1]), status or "unknown")
+            value = _CP_ENERGY_VALUE.match(line, match.end())
+            if value is None:
+                raise ValueError("invalid CP2K QS evaluation energy")
+            evaluation = (_native_float(value[1]), status or "unknown")
             if optimization_step is not None:
                 optimization_evaluations += 1
             status, forces, in_forces = None, [], False
@@ -126,6 +133,8 @@ def cp2k_log(path, initial_step, *, cursor=None, growing=False):
             step, evaluation, time, forces, in_forces = None, None, None, [], False
             stress, reading_stress = {}, False
     if not growing and run_type in single_point and evaluation is not None:
+        if status is not None:
+            raise ValueError("unfinished CP2K evaluation; split single-point outputs")
         yield (
             initial_step,
             _cp2k_observation(evaluation, forces, in_forces, stress, "single_point"),
@@ -146,11 +155,14 @@ def _cp2k_observation(evaluation, forces, in_forces, stress, mode):
 def vasp_log(path, *, cursor=None, growing=False):
     """Bind the native EDIFF exit marker to the ionic step and final electronic TOTEN."""
     step, electronic_step, energy, converged = None, None, None, False
+    malformed_energy = False
     force_rows = []
     force_state = "absent"
     stress_kbar = None
 
     def record():
+        if malformed_energy:
+            raise ValueError(f"invalid VASP final TOTEN at step {step}")
         return dict(
             energy_ev=energy,
             scf_status="converged" if converged else "unknown",
@@ -159,15 +171,19 @@ def vasp_log(path, *, cursor=None, growing=False):
         )
 
     for line, start, _ in _log_lines(path, cursor, growing):
+        if step is not None and _VASP_RUN.match(line):
+            raise ValueError("split concatenated VASP runs before trajectory ingest")
         if match := _VASP_ITER.search(line):
             current, substep = int(match[1]), int(match[2])
-            if step is not None and (current != step or substep < electronic_step):
+            if step is not None and current == step and substep <= electronic_step:
+                raise ValueError("VASP electronic iterations reset; split restarted outputs")
+            if step is not None and current != step:
                 if cursor is not None:
                     cursor["offset"] = start
                 yield step, record()
-                energy, converged = None, False
                 force_rows, force_state = [], "absent"
                 stress_kbar = None
+            energy, converged, malformed_energy = None, False, False
             step, electronic_step = current, substep
         elif step is not None and "TOTAL-FORCE (eV/Angst)" in line:
             force_rows, force_state = [], "reading"
@@ -186,7 +202,9 @@ def vasp_log(path, *, cursor=None, growing=False):
         elif step is not None and "aborting loop because EDIFF is reached" in line:
             converged = True
         elif step is not None and (match := _VASP_TOTEN.match(line)):
-            energy = _native_float(match[1])
+            value = _VASP_ENERGY_VALUE.match(line, match.end())
+            energy = _native_float(value[1]) if value else None
+            malformed_energy = value is None
         elif step is not None and (match := _VASP_STRESS_KBAR.match(line)):
             xx, yy, zz, xy, yz, xz = map(_native_float, match.groups())
             stress_kbar = [xx, yy, zz, yz, xz, xy]

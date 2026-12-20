@@ -99,6 +99,64 @@ def _ok(response):
     return response["result"]
 
 
+def test_native_label_rejects_corrupt_or_concatenated_evidence(tmp_path):
+    async def run():
+        async with _router(tmp_path) as client:
+            spec = _vasp(tmp_path)
+            path = tmp_path / spec["log_path"]
+            original = path.read_text()
+            for suffix in (
+                "free energy TOTEN = -2E*** eV\n",
+                "free energy TOTEN = -2 hartree\n",
+                "vasp.6.4.1\n",
+                "Iteration 1(1)\n",
+            ):
+                path.write_text(original + suffix)
+                rejected = await _call(
+                    client, tmp_path, "ingest", execute=True, store_path="label.db", segments=[spec]
+                )
+                assert rejected["result"]["status"] == "failed", rejected
+                assert rejected["result"]["frame_count"] == 0
+                assert Path(rejected["result"]["error"]["path"]).name == path.name
+            path.write_text(original)
+            _ok(await _call(
+                client, tmp_path, "ingest", execute=True, store_path="label.db", segments=[spec]
+            ))
+            assert _ok(await _call(client, tmp_path, "frame", store_path="label.db", step=1))[
+                "scf"
+            ] == "converged"
+            # Model a sealed index from before the native log checks. The source
+            # bytes have not changed, so comparing hashes alone misses this case.
+            with sqlite3.connect(tmp_path / "label.db") as db:
+                db.execute(
+                    "UPDATE segments SET audit=json_set(audit, '$.parser_version', ?)",
+                    ("chem.compute.md.aimd-trajectory.v1",),
+                )
+            db.close()
+            ingest = dict(execute=True, store_path="label.db", segments=[spec])
+            legacy = _ok(await _call(client, tmp_path, "ingest", **ingest))
+            assert legacy["parser_refresh_from_segment"] == 0
+            assert legacy["normalized_source_frames_read"] == 0
+            label = dict(
+                store_path="label.db", frame_id="a" * 64, label_step=1,
+                energy_kind="electronic_free_energy_ev", source_to_label_atom_index=[0],
+            )
+            stale = await _call(client, tmp_path, "label", **label)
+            assert "replace_changed_suffix" in stale["result"]["message"]
+            refreshed = _ok(await _call(
+                client, tmp_path, "ingest", **ingest, replace_changed_suffix=True
+            ))
+            assert refreshed["normalized_source_frames_read"] == 1
+            assert "parser_refresh_from_segment" not in refreshed
+            _ok(await _call(client, tmp_path, "label", **label))
+            reused = _ok(await _call(
+                client, tmp_path, "ingest", **ingest, replace_changed_suffix=True
+            ))
+            assert reused["normalized_source_frames_read"] == 0
+
+    asyncio.run(run())
+
+
 def test_standalone_label_and_bind_require_same_calculation_mode(tmp_path):
     async def run():
         async with _router(tmp_path) as client:

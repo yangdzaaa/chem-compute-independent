@@ -31,7 +31,8 @@ _START = re.compile(r"^\s*Program PWSCF\b")
 _POSITIONS = re.compile(r"^\s*ATOMIC_POSITIONS\b")
 _CELL = re.compile(r"^\s*CELL_PARAMETERS\b")
 _VERSION = re.compile(r"Program PWSCF\s+v[.\s]*([^\s]+)")
-_ENERGY = re.compile(r"^\s*!\s+total energy\s*=\s*\S+\s+Ry\b")
+_ENERGY = re.compile(r"^\s*!\s+total energy\s*=")
+_FORCE_UNIT = re.compile(r"\(\s*(?:cartesian axes,\s*)?Ry/au\s*\)", re.I)
 _FORCE = re.compile(r"^\s*atom\s+(\d+)\s+type\s+(\d+)\s+force\s*=")
 _SMEARING = re.compile(r"^\s*smearing contrib\.", flags=re.I)
 _TEMPERATURE = re.compile(r"^\s*temperature\s*=\s*(\S+)\s*K\s*$", flags=re.I)
@@ -132,6 +133,15 @@ def normalized_images(segment, evidence):
             raise ValueError("PWscf output exceeds the bounded configuration count")
         footer = [i for i, line in enumerate(lines) if line.strip() == "JOB DONE."]
         complete = len(footer) == 1 and footer[0] > marks[-1]
+        if complete:
+            tail = lines[footer[0] + 1 :]
+            if _status(tail) != "unknown" or any(
+                _ENERGY.match(line) or _FORCE.match(line) or _DYNAMICS.match(line)
+                or _TEMPERATURE.match(line) or _CELL.match(line)
+                or any(marker in line for marker in _RESULT_BLOCKS)
+                for line in tail
+            ):
+                raise ValueError("PWscf evidence after JOB DONE. Split concatenated outputs.")
         runs = [int(match[1]) for line in lines if (match := _DYNAMICS.match(line))]
         if any(left >= right for left, right in pairwise(runs)):
             raise ValueError("PWscf dynamics iterations reset; split the restart")
@@ -287,7 +297,18 @@ def _check_cell_cards(lines, bounds, declared):
 
 
 def _single_evaluation(lines):
-    energy_count = sum(bool(_ENERGY.match(line)) for line in lines)
+    # ASE's espresso reader assumes QE's native units for every parsed value.
+    # A converted block must never be scaled a second time.
+    energy_count = 0
+    for line in lines:
+        if _ENERGY.match(line):
+            if line.split()[-1] != "Ry":
+                raise ValueError("PWscf total energy requires native Ry units")
+            energy_count += 1
+        elif _RESULT_BLOCKS[0] in line and not _FORCE_UNIT.search(line):
+            raise ValueError("PWscf forces require native Cartesian Ry/au units")
+        elif _RESULT_BLOCKS[1] in line and "(Ry/bohr**3)" not in line:
+            raise ValueError("PWscf stress requires native Ry/bohr**3 units")
     signal_count = sum(
         "convergence not achieved" in line or "convergence has been achieved" in line
         for line in map(str.casefold, lines)

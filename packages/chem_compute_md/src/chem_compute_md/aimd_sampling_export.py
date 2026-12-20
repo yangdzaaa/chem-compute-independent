@@ -1244,6 +1244,8 @@ def aimd_dft_label_from_store(
 
 
 def aimd_dft_label_from_frame(frame, frame_id, energy_kind, source_to_label_atom_index) -> dict:
+    if "parser_refresh_from_segment" in frame:
+        raise ValueError("refresh native evidence with replace_changed_suffix before DFT labeling")
     if energy_kind not in {"potential_ev", "electronic_free_energy_ev"}:
         raise ValueError("choose the explicitly parsed potential or electronic free energy")
     source = frame["source"]

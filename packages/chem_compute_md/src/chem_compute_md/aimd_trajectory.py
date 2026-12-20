@@ -19,6 +19,7 @@ from .aimd_models import Segment, TrajectorySourceError
 from .aimd_trajectory_sources import SPARSE_BACKFILL, SourceFrame, indexed_velocity, read_frames
 
 SCHEMA = "chem.compute.md.aimd-trajectory.v1"
+NATIVE_PARSER = "chem.compute.md.native-evidence.v2"
 RESUME_CURSOR_VERSION = 3
 APPLICATION_ID = 0x41494D44
 TAIL_ERRORS = {"truncated_frame", "truncated_xml_tail", "incomplete_companion_tail"}
@@ -45,6 +46,16 @@ UNITS = dict(
     stress_sign="tensile_positive",
     stress_order=["xx", "yy", "zz", "yz", "xz", "xy"],
 )
+
+
+def _parser_version(source: dict) -> str:
+    if (
+        source.get("format") == "qe_pw_output"
+        or source.get("log_path")
+        or (source.get("format") == "cp2k_xyz" and source.get("thermo_path"))
+    ):
+        return NATIVE_PARSER
+    return SCHEMA
 
 
 def _json(value) -> str:
@@ -84,7 +95,7 @@ def _segment_receipts(segment, previous, *, check_path=None, verify_resume=False
         and bool(audit.get("_resume_cursor"))
         and audit.get("_resume_cursor_version") == RESUME_CURSOR_VERSION
         and audit["added_frames"] > 0
-        and audit["parser_version"] == SCHEMA
+        and audit["parser_version"] == _parser_version(segment.model_dump())
         and audit["ase_version"] == ase.__version__
     )
     receipts, stamps = {}, {}
@@ -244,6 +255,10 @@ def trajectory_metadata(connection: sqlite3.Connection, *, extent: bool = True) 
         segments=segments,
         scientific_qualification="not_evaluated",
     )
+    for item in segments:
+        if item.get("parser_version") != _parser_version(item["source"]):
+            metadata["parser_refresh_from_segment"] = item["index"]
+            break
     if extent:
         first, last = connection.execute(
             "SELECT (SELECT step FROM frames ORDER BY step LIMIT 1), "
@@ -287,15 +302,19 @@ def read_aimd_frame(connection: sqlite3.Connection, step: int) -> dict:
         "SELECT spec, receipts, audit FROM segments WHERE idx=?", (frame["segment"],)
     ).fetchone()
     forces = frame.pop("forces")
+    source = json.loads(segment["spec"])
+    audit = json.loads(segment["audit"])
+    if audit.get("parser_version") != _parser_version(source):
+        frame["parser_refresh_from_segment"] = frame["segment"]
     return dict(
         schema_version=SCHEMA,
         units=UNITS,
         atom_index_base=0,
         symbols=symbols,
         pbc=json.loads(identity["pbc"]),
-        source=json.loads(segment["spec"]),
+        source=source,
         artifacts=json.loads(segment["receipts"]),
-        source_calculation_mode=json.loads(segment["audit"]).get("calculation_mode", "unknown"),
+        source_calculation_mode=audit.get("calculation_mode", "unknown"),
         forces_ev_per_angstrom=forces.tolist() if forces is not None else None,
         **frame,
     )
@@ -685,7 +704,7 @@ def _append(connection, index: int, segment: Segment, *, prior_audit=None, meter
                 timestep="fs",
             )
         ),
-        parser_version=SCHEMA,
+        parser_version=_parser_version(segment.model_dump()),
         ase_version=ase.__version__,
         _resume_cursor_version=RESUME_CURSOR_VERSION if resume_cursor else None,
         _resume_cursor=resume_cursor if segment.allow_partial_tail else None,
@@ -853,6 +872,7 @@ def _replay_changed_suffix(connection, sources, start, check_source, meter):
                 previous is None
                 or source != Segment.model_validate_json(previous["spec"])
                 or previous["receipts"] != receipts
+                or json.loads(previous["audit"]).get("parser_version") != _parser_version(source.model_dump())
             ):
                 first_changed = index
                 break

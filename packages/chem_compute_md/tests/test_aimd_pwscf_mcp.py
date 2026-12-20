@@ -220,6 +220,17 @@ def test_pwscf_source_to_static_qe_label_and_mlp(tmp_path):
             rejected = await _example(client, sample)
             assert rejected["result"]["error"]["code"] == "qe_output_unusable"
             assert "JOB DONE" in rejected["result"]["error"]["message"]
+            (project / "md.pwo").write_text(prefix + "\n JOB DONE.\n" + _RESULTS)
+            mismatched = await _example(client, sample)
+            assert "JOB DONE" in mismatched["result"]["error"]["message"]
+            for original, wrong in [
+                ("Ry/au", "eV/Angstrom"),
+                ("Ry/bohr**3", "hartree/bohr**3"),
+                ("-21.2 Ry", "-21.2 Ry\n!    total energy = -41 eV"),
+            ]:
+                (project / "md.pwo").write_text(native.replace(original, wrong))
+                rejected = await _example(client, sample)
+                assert "unit" in rejected["result"]["error"]["message"]
             (project / "md.pwo").write_text(native)
             assert _ok(await _example(client, sample))["frame_count"] == 2
             a = _ok(await _call(client, project, "frame", store_path="qe.db", step=0))

@@ -790,6 +790,13 @@ def test_native_cp2k_small_molecule_through_stdio(tmp_path):
                 np.testing.assert_allclose(tail["positions_angstrom"], atoms.positions, atol=1e-10)
                 if task == "md":
                     assert moved["checkpoint"]["native_step"] == 2
+                    assert moved["ingest_segment"]["expected_last_step"] == 2
+                    assert moved["ingest_segment"]["thermo_path"] == "aimd-1.ener"
+                    assert "aimd-1.ener" in moved["output_artifacts"]
+                    thermo = np.loadtxt(attempt / "aimd-1.ener")
+                    assert tail["thermo"]["temperature_k"] == pytest.approx(thermo[-1, 3])
+                    assert tail["thermo"]["kinetic_ev"] == pytest.approx(thermo[-1, 2] * Hartree)
+                    assert tail["thermo"]["cp2k_conserved_ev"] == pytest.approx(thermo[-1, 5] * Hartree)
                     child = await calculate(
                         "cp2k-md-resume",
                         "md",
@@ -810,6 +817,12 @@ def test_native_cp2k_small_molecule_through_stdio(tmp_path):
                         )
                     )
                     assert combined["frame_count"] == 5
+                    restarted = _ok(await _call(
+                        client, attempt.parent.parent, "frame", store_path="stitched.db", step=4
+                    ))
+                    last = np.loadtxt(Path(child["attempt_path"]) / "aimd-1.ener", ndmin=2)[-1]
+                    assert restarted["thermo"]["temperature_k"] == pytest.approx(last[3])
+                    assert restarted["thermo"]["cp2k_conserved_ev"] == pytest.approx(last[5] * Hartree)
                 else:
                     assert moved["inspection"]["log"]["optimization_termination"] == "converged"
                     assert moved["parsed_trajectory"]["scf"]["converged"] >= 1
