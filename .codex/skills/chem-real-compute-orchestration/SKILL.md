@@ -33,6 +33,12 @@ Use the configured target or specify it explicitly. Replace sample paths and job
 {"server":"remote-cluster","tool":"remote_task_path_audit","arguments":{"engine":"md","remote_root":"/project","workdir":"/project/calculations/water_01"}}
 ```
 
+For SFTP batches specify the authorized absolute remote_root and absolute remote operands. It can narrow a configured scope. Verify real paths and ownership before a change. Use the exact command ticket returned by the authorization workflow. After partial transfer inspect the destination before retrying. Use remote_transfer_get for downloads.
+
+```json mcp=remote_sftp_batch
+{"server":"remote-transfer","tool":"remote_sftp_batch","arguments":{"remote_root":"/project","batch_lines":["put /local/input.dat /project/input.dat"]}}
+```
+
 Query exact array elements together. JobId identifies the requested element and SchedulerJobId preserves the controller allocation number for array elements. A missing element, truncated response or compressed pending range requires a later observation. All jobs in a Slurm monitor poll share its timeout, including subsecond time left for an individual read. Never resubmit from absence alone.
 
 ```json mcp=remote_job_detail

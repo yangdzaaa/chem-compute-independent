@@ -29,7 +29,10 @@ ROOT_FIELDS = {
 
 
 def scoped_remote_tool(spec: ToolSpec) -> ToolSpec:
-    field = ROOT_FIELDS.get(spec.name)
+    # SFTP has multiple remote operands. Its handler checks each one against
+    # this root using sftp_batch_remote_paths after parsing the command lines.
+    batch = spec.name == "remote_sftp_batch"
+    field = "batch_lines" if batch else ROOT_FIELDS.get(spec.name)
     if not field:
         return spec
     properties = dict(spec.input_schema["properties"])
@@ -56,7 +59,7 @@ def scoped_remote_tool(spec: ToolSpec) -> ToolSpec:
             error = "invalid_remote_root"
         if not error and configured:
             error = remote_read_path_blocker(root, remote_root=configured)
-        if not error and path:
+        if not error and path and not batch:
             error = remote_read_path_blocker(path, remote_root=root)
         if error:
             return {

@@ -19,6 +19,18 @@ def test_scoped_contract(monkeypatch):
         assert not calls
 
 
+def test_sftp_explicit_root_keeps_every_operand_in_scope(monkeypatch):
+    catalog = load_mcp_module("mcp_transfer_catalog")
+    monkeypatch.setenv("CHEM_REMOTE_PROJECT_ROOTS", '{"cluster":"/approved"}')
+    tool = next(t for t in catalog.remote_transfer_tools() if t.name == "remote_sftp_batch")
+    assert "remote_root" in tool.input_schema["properties"]
+    args = {"target": "cluster", "remote_root": "/approved/task",
+            "batch_lines": ["mkdir /approved/task/a", "rename /approved/task/a /approved/b"]}
+    assert tool.handler(args)["failure_class"] == "remote_path_policy"
+    assert tool.handler(dict(args, remote_root="/outside"))["side_effects_executed"] is False
+    assert tool.handler(dict(args, batch_lines=args["batch_lines"][:1]))["failure_class"] == "authorization_required"
+
+
 def test_partial_queue_and_dependencies():
     cluster = load_mcp_module("servers.remote_cluster")
     rows = [f"{i}|p|j|u|RUNNING|0:01|1|n|/run/{i}" for i in range(1, 118)]
