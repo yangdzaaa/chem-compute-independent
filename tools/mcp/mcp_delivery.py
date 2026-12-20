@@ -204,6 +204,7 @@ def read_result(arguments: dict) -> dict:
 
 
 _CRITICAL = (
+    "scheduler_timezone", "estimated_start_time",
     "contract_version", "status", "call_status", "result_status", "handler_executed", "server",
     "canonical_tool", "action", "task_id", "engine", "job_id", "job_ids", "run_id", "task_record_ref",
     "submission_uncertain", "submission_attempted", "execution_performed", "scheduler_request_sent",
@@ -228,6 +229,7 @@ _CRITICAL = (
 )
 
 _ROW = (
+    "scheduler_timezone", "estimated_start_time", "StartTime", "SubmitTime",
     "persistence_status", "monitor_recording_error", "submission_uncertain", "submission_attempted",
     "id", "name", "server", "call_with", "schema_version", "site", "task_id", "job_id", "job_ids",
     "JobId", "SchedulerJobId", "JobState", "ExitCode", "NodeList", "WorkDir", "workdir", "identity", "scheduler_state",

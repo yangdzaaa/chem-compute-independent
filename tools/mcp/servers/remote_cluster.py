@@ -487,7 +487,7 @@ def apply_partition_topology(nodes: list[JsonDict], topology: dict[str, list[str
             node["eligible_partitions"] = partitions
 
 
-_ACCOUNTING_COLUMNS = "--format=JobID,JobName,State,ExitCode,NodeList,WorkDir,AllocCPUS,AllocTRES,ElapsedRaw,NTasks,TotalCPU,MaxRSS"
+_ACCOUNTING_COLUMNS = "--format=JobID,JobName,State,ExitCode,NodeList,WorkDir,Start,Submit,AllocCPUS,AllocTRES,ElapsedRaw,NTasks,TotalCPU,MaxRSS"
 
 
 class _JobDetailBatch:
@@ -660,6 +660,7 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
         "status": status,
         "target": normalize_remote_target(optional_string(arguments.get("target"))),
         "job_ids": job_ids,
+        "scheduler_timezone": "site_local",
         "found_job_ids": found_job_ids,
         "missing_job_ids": missing_job_ids,
         "failed_by_job": failed_by_job,

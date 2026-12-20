@@ -83,6 +83,8 @@ The PostgreSQL runner registry uses the queue's configured database profile. A c
 {"server":"remote-cluster","tool":"remote_job_detail","arguments":{"job_ids":["123_0","123_1"]}}
 ```
 
+Read StartTime and SubmitTime in the returned scheduler_timezone (site_local for remote_job_detail), including when only accounting remains. Convert to the same time basis before comparing with UTC observations. A pending StartTime is an estimate and cannot establish that the calculation ran.
+
 A relative Slurm Command such as ./run.sbatch cannot establish an absolute work directory. Compare the reported WorkDir and job identity with the submission receipt before using outputs or cancelling. An absolute script path inconsistent with WorkDir can still signal a wrapper failure.
 
 For repeated observations of exact IDs on one target, group them in a single background monitor with monitor_kind=slurm. It shares the controller connection and requests accounting only for unresolved or inactive allocations. Inspect errors_by_job before acting. A partial read never authorizes resubmission.

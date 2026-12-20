@@ -846,6 +846,7 @@ def test_remote_cluster_job_detail_splits_multiple_job_commands() -> None:
     ]
     assert payload["target"] == "yzw-cluster"
     assert [job["JobId"] for job in payload["jobs"]] == ["40655", "40689"]
+    assert payload["scheduler_timezone"] == "site_local"
 
 
 def test_remote_run_shell_maps_default_target(monkeypatch: Any) -> None:
@@ -2284,8 +2285,8 @@ def test_remote_job_detail_falls_back_to_sacct_and_allows_partial_success() -> N
             )
         if "sacct" in remote_command:
             return (
-                "JobID|JobName|State|ExitCode|NodeList|WorkDir\n"
-                "40761|ni_zn_done|COMPLETED|0:0|cn7|/remote/done\n",
+                "JobID|JobName|State|ExitCode|NodeList|WorkDir|Start|Submit\n"
+                "40761|ni_zn_done|COMPLETED|0:0|cn7|/remote/done|2026-12-02T12:00:00|2026-12-02T11:55:00\n",
                 {"status": "completed", "tool_id": tool_id},
             )
         raise AssertionError(remote_command)
@@ -2310,6 +2311,9 @@ def test_remote_job_detail_falls_back_to_sacct_and_allows_partial_success() -> N
     completed = next(job for job in payload["jobs"] if job["JobId"] == "40761")
     assert completed["JobState"] == "COMPLETED"
     assert completed["WorkDir"] == "/remote/done"
+    assert completed["SubmitTime"] == "2026-12-02T11:55:00"
+    assert completed["StartTime"] == "2026-12-02T12:00:00"
+    assert all("WorkDir,Start,Submit," in cmd for cmd in commands if "sacct" in cmd)
     running = next(job for job in payload["jobs"] if job["JobId"] == "40764")
     assert running["stdout_path"] == "/remote/run/slurm.out"
     assert running["stderr_path"] == "/remote/run/slurm.err"

@@ -68,7 +68,7 @@ def _select_fields(response: JsonDict, fields: list[str]) -> None:
     if response.get("canonical_tool") == "remote_node_status":
         keep.update({"node", "query", "parse_status", "execution_status", "eligible_reason"})
     if response.get("canonical_tool") == "remote_job_detail":
-        keep.update({"SchedulerJobId", "ArrayJobId", "ArrayTaskId"})
+        keep.update({"SchedulerJobId", "ArrayJobId", "ArrayTaskId", "scheduler_timezone"})
     response["result"], response["selection"] = select_result_fields(result, fields, keep)
 
 
