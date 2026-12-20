@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
 from chem_compute_core.contracts import SecretRef, SecretScope
 
 from chem_compute_core import AuthorizationTicketModel, SideEffectLevel
@@ -163,6 +165,67 @@ def test_vector_index_write_rejects_dimension_mismatch(tmp_path: Path) -> None:
     assert receipt.status == VectorIndexWriteStatus.DENIED
     assert "embedding_dimension_mismatch:chunk.bad" in receipt.blockers
     assert not (tmp_path / "vectors.jsonl").exists()
+
+
+def _local_batch(path: Path, *names: str) -> VectorIndexWriteRequest:
+    profile = build_local_vector_index_profile(
+        profile_id="vector.local", index_path=str(path), collection_name="research",
+        dimension=2, provider_id="local", authorization_ref="fixture",
+    ).model_copy(update={"max_vectors": 3})
+    return VectorIndexWriteRequest(
+        profile=profile,
+        records=tuple(VectorIndexRecord(vector_id=n, embedding=(0, 1), source_ref=n) for n in names),
+        authorization_ticket=_ticket(profile.profile_id), operator="test", purpose="test",
+        idempotency_key=",".join(names),
+    )
+
+
+def test_concurrent_vector_batch_replay_is_idempotent(tmp_path: Path) -> None:
+    path = tmp_path / "index.jsonl"
+    requests = [_local_batch(path, "a", other) for other in ("b", "c")] * 3
+    with ProcessPoolExecutor(max_workers=3) as pool:
+        receipts = list(pool.map(write_local_vector_index_records, requests))
+    assert all(r.status == VectorIndexWriteStatus.STORED for r in receipts)
+    assert sorted(r.vector_id for r in read_local_vector_index_records(requests[0].profile)) == ["a", "b", "c"]
+    original = path.read_bytes()
+    assert "vector_count_exceeds_profile_limit" in write_local_vector_index_records(_local_batch(path, "d")).blockers
+    assert path.read_bytes() == original
+
+
+def test_vector_conflict_corrupt_tail_and_bad_embedding_leave_original_intact(tmp_path: Path) -> None:
+    path = tmp_path / "index.jsonl"
+    req = _local_batch(path, "a")
+    write_local_vector_index_records(req)
+    original = path.read_bytes()
+    for embedding in [(0, 2), (float("nan"), 1)]:
+        changed = req.records[0].model_copy(update={"embedding": embedding})
+        batch = req.model_copy(update={"records": (*_local_batch(path, "b").records, changed)})
+        assert write_local_vector_index_records(batch).status == VectorIndexWriteStatus.DENIED
+        assert path.read_bytes() == original
+    path.write_bytes(original + b'{"vector_id":')
+    assert write_local_vector_index_records(_local_batch(path, "b")).status == VectorIndexWriteStatus.DENIED
+    assert path.read_bytes() == original + b'{"vector_id":'
+
+
+def test_interrupted_vector_publication_preserves_snapshot_and_removes_stage(tmp_path, monkeypatch):
+    path = tmp_path / "index.jsonl"
+    write_local_vector_index_records(_local_batch(path, "a"))
+    original = path.read_bytes().rstrip(b"\n")
+    path.write_bytes(original)
+    before = set(tmp_path.iterdir())
+    batch = _local_batch(path, "b")
+
+    def fail_publish(staged, destination):
+        assert destination == path and staged.read_bytes().startswith(original + b"\n")
+        raise OSError("interrupted publish")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("chem_compute_knowledge.vector_index.os.replace", fail_publish)
+        with pytest.raises(OSError, match="interrupted publish"):
+            write_local_vector_index_records(batch)
+    assert set(tmp_path.iterdir()) == before and path.read_bytes() == original
+    assert write_local_vector_index_records(batch).status == VectorIndexWriteStatus.STORED
+    assert [r.vector_id for r in read_local_vector_index_records(batch.profile)] == ["a", "b"]
 
 
 def _ticket(profile_id: str) -> AuthorizationTicketModel:
