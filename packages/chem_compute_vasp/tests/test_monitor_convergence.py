@@ -87,6 +87,23 @@ def test_mixed_direct_flags_match_in_stream_and_stdlib_monitor(tmp_path, flags, 
     assert result["status"] == "converged"
 
 
+def test_live_window_preserves_per_step_basis_for_mixed_direct_constraints(tmp_path):
+    from chem_compute_vasp.run_inspection import _live_metrics
+
+    write_run(tmp_path)
+    (tmp_path / "POSCAR").write_text(POSCAR.replace("T T T", "T F F"))
+    (tmp_path / "OUTCAR").write_text(
+        "NIONS = 2\n"
+        "direct lattice vectors   reciprocal lattice vectors\n"
+        "6 6 0 0 0 0\n-6 6 0 0 0 0\n0 0 10 0 0 0\n" + OUTCAR
+    )
+    live = _read_convergence(str(tmp_path), [], live=True)
+    full = _read_convergence(str(tmp_path), [])
+    observed = _live_metrics(live["input_texts"], live["window"])
+    assert observed["active_max_force_ev_per_ang"] == pytest.approx(0.01 / 2**0.5)
+    assert observed["active_max_force_ev_per_ang"] == full["forces"]["active_max_force_ev_per_ang"]
+
+
 def test_numeric_tables_preserve_hash_force_blocks_and_errors(tmp_path):
     import hashlib
 

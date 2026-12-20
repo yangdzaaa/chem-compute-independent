@@ -225,7 +225,6 @@ class ResolvedEvidenceEnvelope[EvidenceT: BaseModel](BaseModel):
 
     @model_validator(mode="after")
     def validate_evidence_chain(self) -> ResolvedEvidenceEnvelope[EvidenceT]:
-        content = type(self.content).model_validate(self.content.model_dump(mode="python"))
         read = TypedStorageReadReceipt.model_validate(
             self.storage_read_receipt.model_dump(mode="python")
         )
@@ -255,7 +254,9 @@ class ResolvedEvidenceEnvelope[EvidenceT: BaseModel](BaseModel):
             raise ValueError("storage read receipt content hash mismatch")
         if read.manifest_sha256 != self.manifest_sha256:
             raise ValueError("storage read receipt manifest hash mismatch")
-        if canonical_model_sha256(content) != self.content_sha256:
+        # canonical_model_bytes already revalidates the Python dump, including
+        # nested models. Repeating it here multiplies work at every nesting level.
+        if canonical_model_sha256(self.content) != self.content_sha256:
             raise ValueError("typed evidence content hash mismatch")
         if _utc(self.resolved_at) < _utc(read.read_at) or _utc(self.resolved_at) > _utc(
             self.fresh_until

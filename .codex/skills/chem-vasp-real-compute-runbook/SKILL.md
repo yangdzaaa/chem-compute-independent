@@ -386,11 +386,15 @@ Inspect current schemas for operation-specific resource and write limits.
 
 ## 倾斜晶胞的约束和弛豫
 
+变胞弛豫的实时窗口会保留窗口内的晶格矢量和力表。投影随每一步的晶胞变化。窗口从力表中间开始或未覆盖对应晶胞时，请用完整 OUTCAR 复核后再解释活动力。
+
 依据 [VASP POSCAR 的 Selective dynamics 说明](https://www.vasp.at/wiki/index.php/POSCAR)，T/F 始终对应直接晶格矢量。按活动方向张成的直线或平面投影笛卡尔力，单位 eV/Å。以 `active_max_force_ev_per_ang` 对照负 EDIFFG，同时检查完整末步、电子循环和结构身份。原始全原子最大力可用于诊断。缺少约束或电子循环与力表冲突时保留未知，先核实启动配置及原始输出。
 
 ```json mcp=vasp_diagnose_convergence case=tilted_relax
 {"server":"vasp","tool":"vasp_diagnose_convergence","arguments":{"workdir":"/path/to/run","task_type":"relax"}}
 ```
+
+各组的活动力与全体系采用同一投影。变胞时以对应力表之前的晶格为准。遇到坏晶格或 POSCAR 与 NIONS 不符时保留原始力，活动力和跨缺口趋势未知。检查文件身份与最后一张完整的晶格和力表后再分析。显式 EDIFFG 弛豫还需核实末次 SCF，全部固定时不能以零投影判定力收敛。NSW=0 的静态计算可直接按电子判据处理。
 
 项目回收没有重复下载 POSCAR 或 KPOINTS 时，`chem_compute_project_analyze` 只复用同一任务、同一远端计算目录且字节数和哈希均匹配的留存输入。查看 `analysis_input_identity`，与 `output_identity` 区分。无法绑定时重新收回原输入。续算前复核 CONTCAR 的元素、顺序和约束，几何可读不证明数值收敛。
 
@@ -420,6 +424,26 @@ Inspect current schemas for operation-specific resource and write limits.
 
 仅把完整、步号匹配、IBRION=0 的 `trajectory_segment_parameters` 连同同次运行的 XDATCAR 路径、OSZICAR 和轨迹 ID 传给 `md_analysis_aimd`。核对 [NBLOCK](https://www.vasp.at/wiki/index.php/NBLOCK) 与实际写出间隔。例中 NSW=6、NBLOCK=2、POTIM=0.25 fs，应有 2、4、6 三帧，对应 0.5、1、1.5 fs。
 
+### 从 AIMD 末帧准备静态电子计算
+
+用实际 XML 的 SHA-256 替换示例摘要，网格按体系选取。示例中 Γ 点只用于孤立分子的交接检查。查看 `preview.geometry_source`、`inputs` 和 `blockers`。单点采样无法确定材料带隙。
+
+```json mcp=sumo_band_dos_render case=aimd_last_scf
+{
+  "server":"electronic-post","tool":"sumo_band_dos_render",
+  "arguments":{
+    "workdir":"/path/to/aimd","parse_only":true,
+    "analysis_batch":{"persistent_cache":true,"samples":[{
+      "id":"aimd","kind":"bands","path":"vasprun.xml",
+      "source_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "next":{"target":"scf","mesh":[1,1,1]}
+    }]}
+  }
+}
+```
+
+对 IBRION=0 的轨迹，`md_step_count_matches` 只检查计算步数，`ionic_converged` 留空。根据本轮 VASP 6.2.1 实测，XML 的 `finalpos` 可比最后一帧电子计算又推进了一步。静态预览取最后一个 `calculation/structure`，清除动力学控制参数。缺少对应结构时恢复同次完整 XML。续跑动力学则使用配套重启数据。
+
 ## Remote POTCAR Preparation
 
 For remote VASP preparation, a local licensed `POTCAR` is not always required. If the configured remote VASPKIT profile is available, `chem_compute_project_prepare` can stage the other inputs, generate POTCAR on the remote host, and verify safe element order plus redacted hash/size metadata. `execute=false` only previews; `execute=true` performs preparation and still does not submit. POTCAR contents are not returned or copied to the local machine. This route is currently unavailable to `controlled` execution because its remote POTCAR bundle-binding gate is not implemented; do not describe the controlled path as supported.
@@ -447,6 +471,19 @@ For remote VASP preparation, a local licensed `POTCAR` is not always required. I
 ```
 
 ## VASPKIT Execution Location
+
+自动生成的 VASP 脚本指定 `ntasks` 时服从站点分配策略，不再强制整节点独占。显式 `resources.exclusive=true` 请求独占，`whole_node=true` 仍要求独占并从分配结果获取 MPI 进程数。复核脚本保留其原有指令，明确指定的独占选项必须与脚本一致。分区配置可能依然分配整节点，检查实际 AllocCPUS。参见 [Slurm sbatch 的 exclusive 选项](https://slurm.schedmd.com/sbatch.html#OPT_exclusive)。
+
+```json mcp=chem_compute_project_submit case=explicit_ranks
+{
+  "engine":"vasp", "task_id":"h2-scf", "task_family":"static", "backend":"remote",
+  "project_root":"/path/to/project", "target":"my-cluster", "remote_root":"/scratch/project",
+  "remote_workdir":"/scratch/project/calculations/h2-scf_01",
+  "launcher":"mpirun", "executable":"vasp_std", "module":"VASP/6.2.1",
+  "resources":{"nodes":1, "ntasks":4, "partition":"short", "walltime":"00:10:00", "exclusive":false},
+  "execute":false
+}
+```
 
 生成的 Slurm 脚本按每任务分配的 CPU 数设置 OpenMP 线程，未分配额外线程时取 1。VASP 6 的 OUTCAR 首部若报告 MPI 进程数与请求不符，脚本在程序返回后以 97 退出并提示 `vasp_mpi_rank_mismatch`。多进程各自独立写入同一组文件可能破坏输出。核对作业身份、模块和启动器后，在新任务目录用站点验证过的 `launcher="mpirun"` 或配置好 PMI 的 `srun` 重新计算。缺少进程数记录时仍须单独核实输出完整性。参见 [Slurm MPI 指南](https://slurm.schedmd.com/mpi_guide.html)。
 

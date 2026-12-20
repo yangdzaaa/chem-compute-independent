@@ -205,12 +205,17 @@ class BandStream:
             self.selected[key] = value
 
 
+def _is_aimd(parameters):
+    return parameters.get("IBRION") == 0 and parameters.get("NSW", 0) > 0
+
+
 def preview(run, request):
     from pymatgen.io.vasp.inputs import Incar, Kpoints, Poscar
 
     limits = []
     params = run.parameters
-    if not run.converged_electronic or (params.get("NSW", 0) > 0 and not run.converged_ionic):
+    aimd = _is_aimd(params)
+    if not run.converged_electronic or (not aimd and params.get("NSW", 0) > 0 and not run.converged_ionic):
         limits.append("unconverged_parent")
     target = request["target"]
     if target != "scf" and (params.get("NSW", 0) > 0 or params.get("ICHARG", 0) >= 10):
@@ -218,6 +223,23 @@ def preview(run, request):
     if target == "bands" and (params.get("LHFCALC") or params.get("LMETAGGA")):
         limits.append("specialized_band_workflow_required")
     incar = Incar(dict(run.incar))
+    structure = run.final_structure
+    if aimd:
+        # In VASP MD, finalpos/CONTCAR can already contain the NEXT
+        # coordinates. The electronic result belongs to the evaluated frame.
+        structure = run.ionic_steps[-1].get("structure") if run.ionic_steps else None
+        if structure is None or structure.species != run.final_structure.species:
+            limits.append("aimd_last_calculation_structure_unavailable")
+        elif "selective_dynamics" in run.final_structure.site_properties:
+            structure = structure.copy(site_properties={
+                "selective_dynamics": run.final_structure.site_properties["selective_dynamics"],
+            })
+        for key in (
+            "TEBEG", "TEEND", "SMASS", "MDALGO", "NBLOCK", "KBLOCK", "PMASS",
+            "LANGEVIN_GAMMA", "LANGEVIN_GAMMA_L", "ANDERSEN_PROB", "RANDOM_SEED",
+            "NHC_NCHAINS", "NHC_PERIOD", "NHC_NRESPA", "NHC_NS",
+        ):
+            incar.pop(key, None)
     # VASP writes the active plane-wave cutoff as ENMAX in many XML versions.
     cutoff = params.get("ENCUT") or params.get("ENMAX") or incar.get("ENCUT")
     if cutoff is not None and math.isfinite(cutoff) and cutoff > 0:
@@ -291,16 +313,17 @@ def preview(run, request):
             for k in ("ISPIN", "LSORBIT", "LNONCOLLINEAR", "NELECT", "ENCUT", "ENMAX", "LDAU", "LMAXMIX")
         },
         "write_policy": "preview_only_existing_directory_unchanged",
+        **({"geometry_source": "last_calculation_structure"} if aimd else {}),
         "inputs": None
         if limits
         else {
-            "POSCAR": Poscar(run.final_structure).get_str(),
+            "POSCAR": Poscar(structure).get_str(),
             "KPOINTS": str(kp),
             "INCAR": str(incar),
         },
         "submitted": False,
         "mode": "preview",
-        "policy": "static.gamma.v1",
+        "policy": "static.aimd_frame.v1" if aimd else "static.gamma.v1",
     }
 
 
@@ -560,12 +583,18 @@ def bands(path, item):
         "ispin": params.get("ISPIN"),
         "soc": params.get("LSORBIT"),
         "electronic_converged": bool(run.converged_electronic),
-        "ionic_converged": bool(run.converged_ionic),
+        "ionic_converged": None if _is_aimd(params) else bool(run.converged_ionic),
         "fermi_ev": ef,
         "scope": "sampled XML kpoints only",
         "reference": "E-E_F of matched SCF" if "scf" in item else "E-E_F",
         "channels": {},
     }
+    if _is_aimd(params):
+        result.update(
+            md_steps=run.md_n_steps,
+            md_requested_steps=params["NSW"],
+            md_step_count_matches=run.md_n_steps == params["NSW"],
+        )
     if "next" in item:
         try:
             result["preview"] = preview(run, item["next"])
@@ -819,7 +848,9 @@ def batch(root, options, *, cache=None):
                 return parsed(path, item["source_sha256"], recipe, stamps)
 
             version = "analysis_optics.v8" if kind == "optics" else "analysis.v7"
-            if item.get("kind") == "dfpt":
+            if kind == "bands":
+                version = "analysis_bands.v8"
+            elif item.get("kind") == "dfpt":
                 version = "analysis_static_response.v3"
             elif item.get("kind") in {"gw", "bse"}:
                 version = "analysis_many_body.v6"

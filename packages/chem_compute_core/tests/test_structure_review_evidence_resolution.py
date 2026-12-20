@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from typing import get_type_hints
+from unittest.mock import patch
 
 import pytest
 from chem_compute_core.evidence_resolution import canonical_model_sha256
@@ -135,6 +136,20 @@ def test_envelope_rejects_wrong_ref_schema_read_receipt_and_expired_freshness() 
     payload = envelope.model_dump(mode="python")
     payload["storage_read_receipt"]["object_sha256"] = "d" * 64
     with pytest.raises(ValidationError, match="content hash"):
+        ResolvedEvidenceEnvelope[ExampleEvidence].model_validate(payload)
+
+
+def test_envelope_rechecks_typed_content_exactly_once_including_unvalidated_copies() -> None:
+    envelope = _envelope()
+    payload = envelope.model_dump(mode="python")
+    payload["content"] = envelope.content
+    with patch.object(ExampleEvidence, "model_validate", wraps=ExampleEvidence.model_validate) as check:
+        assert ResolvedEvidenceEnvelope[ExampleEvidence].model_validate(payload) == envelope
+        check.assert_called_once_with(envelope.content.model_dump(mode="python"))
+
+    # model_copy(update=...) bypasses validation even on a frozen model.
+    payload["content"] = envelope.content.model_copy(update={"value": None})
+    with pytest.raises(ValidationError, match="valid string"):
         ResolvedEvidenceEnvelope[ExampleEvidence].model_validate(payload)
 
 

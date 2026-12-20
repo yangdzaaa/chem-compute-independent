@@ -31,16 +31,20 @@ class ForceMetrics:
         self.first: dict[str, float | int | None] | None = None
         self.capture_final_step = capture_final_step
         self.lattice = lattice
+        self.cell_rows = None
+        self.last_lattice = None
+        self.last_active: list[float] = []
+        self.mask_warning = None
         self.track_positions = capture_final_step
         self.positions: list[tuple[float, ...]] = []
         self.last_positions: list[tuple[float, ...]] = []
 
     @classmethod
-    def from_poscar(cls, text: str) -> ForceMetrics:
+    def from_poscar(cls, text: str, *, capture_final_step: bool = False) -> ForceMetrics:
         """Set up the direct-coordinate force projection on stdlib-only hosts."""
         mask = poscar_mask_text(text, project_lattice=True)
         if not any(0 < sum(flags) < 3 for flags in mask):
-            return cls(mask)
+            return cls(mask, capture_final_step=capture_final_step)
         lines = text.splitlines()
         scales = [float(v) for v in lines[1].split()]
         # A single scaling factor (including the negative volume convention)
@@ -51,7 +55,7 @@ class ForceMetrics:
             raise ValueError("poscar_lattice_scale_invalid")
         lattice = [[float(v) * scales[i] for i, v in enumerate(row.split()[:3])]
                    for row in lines[2:5]]
-        return cls(mask, lattice=lattice)
+        return cls(mask, lattice=lattice, capture_final_step=capture_final_step)
 
     def finish_block(self) -> None:
         rows, self.rows = self.rows, None
@@ -59,13 +63,14 @@ class ForceMetrics:
         self.latest_complete = False
         if rows and (self.atom_count is None or len(rows) == self.atom_count):
             self.last = rows
+            self.last_lattice = self.lattice
             self.last_positions = positions
             self.latest_complete = True
             self.steps += 1
             values = [math.hypot(*row) for row in rows]
             value = max(values)
             self.peak = max(self.peak or 0, value)
-            active = self._active_norms(rows)
+            self.last_active = active = self.projected_norms(rows, self.lattice)
             if self.capture_final_step:
                 self.history.clear()
             self.history.append(
@@ -86,13 +91,31 @@ class ForceMetrics:
                 self.first = self.history[-1]
 
     def consume(self, text: str) -> None:
-        for line in text.splitlines():
-            self.consume_line(line)
+        start = 0
+        while start < len(text):
+            end = text.find("\n", start + 262144) + 1 or len(text)
+            for line in text[start:end].splitlines():
+                self.consume_line(line)
+            start = end
 
     def consume_line(self, line: str) -> None:
-        count = re.search(r"\bNIONS\s*=\s*(\d+)", line)
-        if count and self.mask is None:
-            self.atom_count = int(count[1])
+        if "NIONS" in line:
+            count = re.search(r"\bNIONS\s*=\s*(\d+)", line)
+            if count:
+                self.atom_count = int(count[1])
+                if self.mask and self.atom_count != len(self.mask):
+                    self.mask_warning = "poscar_nions_mismatch"
+        if self.lattice is not None:
+            if "direct lattice vectors" in line and "reciprocal lattice vectors" in line:
+                self.cell_rows = []
+                self.lattice = []  # incomplete header invalidates the previous basis
+            elif self.cell_rows is not None:
+                try:
+                    self.cell_rows.append([float(v) for v in line.split()[:3]])
+                except ValueError:
+                    self.cell_rows = None
+                if self.cell_rows is not None and len(self.cell_rows) == 3:
+                    self.lattice, self.cell_rows = self.cell_rows, None
         if "TOTAL-FORCE" in line.upper():
             # A new header cannot complete a truncated previous block.
             self.rows = []
@@ -119,6 +142,8 @@ class ForceMetrics:
                 self.finish_block()
             elif not separator:
                 self.rows = None
+        if "FORCES" not in line.upper():
+            return
         match = re.search(r"FORCES\s+max\s+atom\s+([+\-\d.Ee]+)", line, re.I)
         if match:
             try:
@@ -128,11 +153,14 @@ class ForceMetrics:
             if math.isfinite(value):
                 self.summary_force = value
 
-    def _active_norms(self, rows: list[tuple[float, float, float]]) -> list[float]:
-        if self.mask is None or not rows:
+    def projected_norms(self, rows: list[tuple[float, float, float]], lattice: Any) -> list[float]:
+        if not self.mask or len(rows) != len(self.mask) or self.mask_warning:
             return []
-        if self.lattice is not None:
-            return _mobile_force_norms(rows, self.mask, self.lattice)
+        if lattice is not None:
+            try:
+                return _mobile_force_norms(rows, self.mask, lattice)
+            except ValueError:
+                return []
         return [
             math.hypot(*(v if free else 0 for v, free in zip(row, flags, strict=True)))
             for row, flags in zip(rows, self.mask, strict=True)
@@ -144,6 +172,7 @@ class ForceMetrics:
         final = self.history[-1] if self.history else {}
         active = final.get("active_max_force_ev_per_ang")
         return {
+            **({"force_mask_warning": self.mask_warning} if self.mask_warning else {}),
             "max_force_ev_per_ang": max(values) if values else self.summary_force,
             "active_max_force_ev_per_ang": active,
             "max_force_atom_1based": values.index(max(values)) + 1 if values else None,

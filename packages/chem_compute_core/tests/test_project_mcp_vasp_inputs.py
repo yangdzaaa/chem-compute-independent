@@ -109,9 +109,19 @@ def test_tilted_relaxation_and_corrupt_mpi_output_through_mcp(tmp_path):
         assert run(recover, 5)["recovery_evidence"]["contcar_structure_and_constraints_valid"]
         log.write_text(scf + force + "Iteration 2( 1)\n" + force + force + end)
         assert run(diagnose, 6)["convergence"]["status"] == "unknown"
+        log.write_text(force + end)
+        assert run(diagnose, 7)["convergence"]["status"] == "unknown"
         (tmp_path / "POSCAR").unlink()
         log.write_text(scf + force + end)
-        assert run(diagnose, 7)["convergence"]["status"] == "unknown"
+        assert run(diagnose, 8)["convergence"]["status"] == "unknown"
+        (tmp_path / "INCAR").write_text("NSW=0\nEDIFF=1E-6\n")
+        (tmp_path / "OSZICAR").write_text("DAV: 4 -0.123E+01 -0.01E-6 0.02E-6 64 0.01E-5\n")
+        log.write_text("General timing and accounting informations for this job:\n")
+        observed = call_mcp_tool(process, "chem_compute_call_tool", {
+            "server": "vasp", "tool": diagnose, "arguments": {"workdir": str(tmp_path)},
+        }, 9)["result"]["convergence"]
+        assert observed["mode"] == "electronic_only"
+        assert observed["status"] == "converged"
 
 
 def test_vasp_parameter_reason_coverage_blocks_missing_encut_reason() -> None:

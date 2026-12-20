@@ -203,6 +203,7 @@ _QUANTUM_FAILURES = {
     "vasp_launcher_missing": "启动节点的环境找不到计划使用的 MPI 启动器。",
     "vasp_executable_missing": "启动节点的环境找不到计划使用的 VASP 可执行文件。",
     "vasp_mpi_library_missing": "启动节点找不到计划使用的 MPI 库文件。",
+    "vasp_mpi_rank_mismatch": "VASP 报告的 MPI 进程数与作业请求不一致。输出可能被并发写坏。请检查启动器和 PMI 配置后在新目录重算。",
     "vasp_dynamic_library_missing": "启动节点无法加载运行所需的动态库。请核对模块版本和动态库搜索路径。",
     "vasp_shared_library_missing": "启动节点报告动态库加载异常。请核查模块与共享库依赖。",
     "vasp_module_missing": "启动节点的模块环境找不到计划加载的模块。",

@@ -7,7 +7,6 @@ from pathlib import Path
 
 from chem_compute_vasp.diagnostic_trends import summarize_output_trends
 from chem_compute_vasp.input_validation import int_or_none as int_or_none
-from chem_compute_vasp.input_validation import positive_int as positive_int
 from chem_compute_vasp.text_output import (
     ionic_stop_check,
     parse_poscar_summary,
@@ -571,7 +570,7 @@ def classify_vasp_convergence(
     from servers.vasp_incar_profiles import float_or_none, normalize_incar_value, normalize_profile
 
     normalized_task = normalize_profile(task_type) if task_type else ""
-    nsw = positive_int(incar.get("NSW"), default=-1)
+    nsw = float_or_none(incar.get("NSW"))
     is_static = normalized_task in {"static", "single_point", "singlepoint"} or nsw == 0
     ibrion = normalize_incar_value(incar["IBRION"]) if "IBRION" in incar else None
     is_frequency = normalized_task in {"phonon", "frequency", "freq"} or ibrion in {
@@ -596,14 +595,15 @@ def classify_vasp_convergence(
             cycles = outcar_summary.get("electronic_cycles") or {}
             frames = outcar_summary.get("complete_force_blocks", 0)
             status = "not_converged" if check["blockers"] else "converged"
-            if cycles.get("cycles") and (
-                not cycles.get("last_cycle_converged") or frames > cycles["cycles"]
-            ):
+            if not cycles.get("last_cycle_converged") or frames > cycles.get("cycles", 0):
                 # Several singleton MPI writers can leave a valid stop marker
                 # after interleaved force tables and missing SCF cycles.
                 check["blockers"].append("final_force_electronic_cycle_unverified")
                 status = "unknown"
-            if ediffg < 0 and check["active_max_force_ev_per_ang"] is None:
+            if ediffg < 0 and outcar_summary.get("active_degrees_of_freedom") == 0:
+                check["blockers"].append("no_active_degrees_of_freedom")
+                status = "unknown"
+            elif ediffg < 0 and check["active_max_force_ev_per_ang"] is None:
                 status = "unknown"
                 check["blockers"] = [
                     "active_force_unavailable" if reason == "active_force_not_converged" else reason

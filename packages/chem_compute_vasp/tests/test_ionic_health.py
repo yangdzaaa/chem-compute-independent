@@ -71,6 +71,27 @@ def test_force_reference_never_substitutes_a_later_step(tmp_path, converged, ele
     assert not any(ref["active_mask"][0])
 
 
+def test_health_groups_share_projected_force_and_preserve_lattice_gaps(tmp_path):
+    from chem_compute_vasp.diagnostic_trends import summarize_output_trends
+
+    (tmp_path / "POSCAR").write_text(
+        "CuH\n1\n5 0 5\n0 5 0\n0 0 5\nCu H\n1 1\nSelective dynamics\nDirect\n0 0 0 F F F\n0 0 .2 T F F\n"
+    )
+    path = tmp_path / "OUTCAR"
+    options = {"adsorbate_indices_1based": [2]}
+    first = frame(1, 0.04)
+    path.write_text(first)
+    result = stream_outcar_summary(path, 128, health_options=options)
+    row = result["trajectory_health"]["segments"][0]["frames"][0]
+    assert row["adsorbate_active_max_ev_per_ang"] == pytest.approx(0.04 / 2**0.5)
+    assert row["adsorbate_active_max_ev_per_ang"] == row["active_max_force_ev_per_ang"]
+    path.write_text(first + "direct lattice vectors reciprocal lattice vectors\n1 0 0\n" + frame(2, 0.01))
+    result = stream_outcar_summary(path, 128, health_options=options)
+    assert result["active_max_force_ev_per_ang"] is None
+    assert result["trajectory_health"]["segments"][0]["frames"][1]["adsorbate_active_max_ev_per_ang"] is None
+    assert summarize_output_trends(result, {})["force_trend"] is None
+
+
 def test_restarts_and_oscillation(tmp_path):
     path = tmp_path / "OUTCAR"
     path.write_text(

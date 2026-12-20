@@ -926,6 +926,69 @@ def test_generated_mpi_script_checks_native_header(submission_case, tmp_path, la
     assert "1 threads/rank" in (workdir / "OUTCAR").read_text()
     if observed == 1:
         assert "vasp_mpi_rank_mismatch expected=2 observed=1" in run.stderr
+        from chem_compute_vasp.text_output import parse_vasp_stderr
+        from quantum_failure_diagnosis import quantum_failure_diagnosis
+
+        stderr = workdir / "slurm-42.out"
+        stderr.write_text(run.stderr)
+        assert "mpi_rank_mismatch" in parse_vasp_stderr(stderr)["markers"]
+
+        def reader(**kwargs):
+            captured = subprocess.run(["sh", "-c", kwargs["remote_command"]],
+                                      check=True, text=True, capture_output=True)
+            return {"status": "completed", "exit_code": 0, "stdout": captured.stdout}
+
+        diagnosis = quantum_failure_diagnosis(
+            engine="vasp",
+            observation={"jobs": [{
+                "job_id": "42", "status": "failed", "terminal_confirmed": True,
+                "workdir": str(workdir), "source_kind": "remote",
+            }]},
+            arguments={"remote_workdir": str(workdir)},
+            remote_root=str(tmp_path), run_remote=reader,
+        )
+        assert diagnosis["failure_domain"] == "cluster_environment"
+        assert diagnosis["observations"][0]["code"] == "vasp_mpi_rank_mismatch"
+
+
+@pytest.mark.parametrize("exclusive", [None, False, True])
+def test_vasp_explicit_ranks_respect_exclusive_choice(submission_case, exclusive):
+    module, arguments, _, _ = submission_case
+    if exclusive is not None:
+        arguments["resources"]["exclusive"] = exclusive
+    result = module.submit_vasp_job(arguments)
+    assert result["can_submit"], result
+    assert ("#SBATCH --exclusive\n" in result["slurm_script"]) is bool(exclusive)
+    assert "#SBATCH --ntasks=2\n" in result["slurm_script"]
+    assert "--oversubscribe" not in result["slurm_script"]
+
+
+def test_vasp_whole_node_requires_exclusive_and_allocated_ranks(submission_case):
+    module, arguments, _, _ = submission_case
+    resources = arguments["resources"]
+    resources.pop("ntasks")
+    resources.update(whole_node=True, max_ntasks=16)
+    script = module.submit_vasp_job(arguments)["slurm_script"]
+    assert "#SBATCH --exclusive\n" in script
+    assert "SLURM_CPUS_ON_NODE" in script
+    resources.update(exclusive=False)
+    assert "whole_node_requires_exclusive" in module.submit_vasp_job(arguments)["blockers"]
+    resources.update(exclusive="false")
+    assert "exclusive_must_be_boolean" in module.submit_vasp_job(arguments)["blockers"]
+
+
+@pytest.mark.parametrize("exclusive", [True, False])
+def test_reviewed_script_must_match_explicit_exclusive_choice(submission_case, exclusive):
+    module, arguments, _, _ = submission_case
+    resources = arguments["resources"]
+    resources.update(exclusive=exclusive)
+    script = ("#!/bin/bash\n#SBATCH --job-name=submission_case-relax\n#SBATCH --partition=short\n"
+              "#SBATCH --nodes=1\n#SBATCH --ntasks=2\n#SBATCH --nodelist=node-a\n"
+              "#SBATCH --time=00:05:00\n" + ("" if exclusive else "#SBATCH --exclusive\n") + "vasp_std\n")
+    with pytest.raises(ValueError, match="resource_mismatch:exclusive"):
+        module.validate_reviewed_slurm_script(
+            script, hashlib.sha256(script.encode()).hexdigest(), resources, "submission_case-relax"
+        )
 
 
 def test_project_vasp_configures_mpi_after_module_load(submission_case):

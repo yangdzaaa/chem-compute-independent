@@ -32,16 +32,22 @@ def _live_window(handle: Any, size: int) -> str:
     lines = data.split(b"\n")[int(offset > 0):-1]
     selected = []
     table = False
+    lattice_rows = 0
     keep = re.compile(
-        rb"Iteration\s+\d+\(|EDIFF|NELM|TOTAL-FORCE|free  energy|BRMIX|EDDDAV|ZBRENT|VERY BAD NEWS|^\s*vasp\.",
+        rb"Iteration\s+\d+\(|EDIFF|NELM|NIONS|TOTAL-FORCE|free  energy|BRMIX|EDDDAV|ZBRENT|VERY BAD NEWS|^\s*vasp\.",
         re.I,
     )
     for line in lines:
+        # The basis used for selective dynamics can change during relaxation.
+        if b"direct lattice vectors" in line and b"reciprocal lattice vectors" in line:
+            lattice_rows = 4
         if b"TOTAL-FORCE" in line.upper():
             table = True
             separators = 0
-        if table or keep.search(line):
+        if table or lattice_rows or keep.search(line):
             selected.append(line)
+        if lattice_rows:
+            lattice_rows -= 1
         if table and line.strip().startswith(b"---"):
             separators += 1
             if separators == 2:
@@ -98,7 +104,6 @@ def _read_convergence(workdir: str, patterns: list[Any], live: bool = False) -> 
             return dict(result, status="window", input_texts=texts, window=window,
                         outcar_size=before[2], outcar_mtime=before[3] / 1e9)
         forces = ForceMetrics.from_poscar(texts["POSCAR"])
-        cell_rows = None
         cycles = ElectronicCycleTracker()
         ionic_stop = IonicStopTracker()
         digest = hashlib.sha256()
@@ -115,14 +120,8 @@ def _read_convergence(workdir: str, patterns: list[Any], live: bool = False) -> 
                 digest.update(raw)
                 # Numeric band tables dominate long OUTCARs. Keep every byte in the hash
                 # and feed numeric rows and separators inside force blocks to ForceMetrics.
-                if forces.lattice is not None:
-                    if b"direct lattice vectors" in raw and b"reciprocal lattice vectors" in raw:
-                        cell_rows = []
-                    elif cell_rows is not None:
-                        cell_rows.append(tuple(float(v) for v in raw.split()[:3]))
-                        if len(cell_rows) == 3:
-                            forces.lattice, cell_rows = cell_rows, None
-                if forces.rows is None and not raw.strip(b" \t\r\n0123456789.+-EeDd"):
+                if (forces.rows is None and forces.cell_rows is None
+                        and not raw.strip(b" \t\r\n0123456789.+-EeDd")):
                     continue
                 line = raw.decode("utf-8", errors="replace")
                 if line.lstrip().lower().startswith("vasp."):

@@ -256,6 +256,8 @@ def validate_reviewed_slurm_script(
             raise ValueError("reviewed_slurm_script_exclusive_required")
     elif options.pop("ntasks", None) != str(resources["ntasks"]):
         raise ValueError("reviewed_slurm_script_resource_mismatch:ntasks")
+    if "exclusive" in resources and resources["exclusive"] != ("exclusive" in options):
+        raise ValueError("reviewed_slurm_script_resource_mismatch:exclusive")
     script_has_walltime = "time" in options
     script_walltime = options.pop("time", None)
     requested_walltime = str(resources.get("walltime") or "")
@@ -377,7 +379,11 @@ def _normalize_submission_request(arguments, result, *, render_only, plan_only):
     whole_node = resources.get("whole_node") is True
     if "whole_node" in resources and type(resources["whole_node"]) is not bool:
         blockers.append("whole_node_must_be_boolean")
+    if "exclusive" in resources and type(resources["exclusive"]) is not bool:
+        blockers.append("exclusive_must_be_boolean")
     if whole_node:
+        if resources.get("exclusive") is False:
+            blockers.append("whole_node_requires_exclusive")
         if "ntasks" in resources:
             blockers.append("whole_node_uses_max_ntasks_instead_of_ntasks")
         resources["ntasks"] = resources.get("max_ntasks")
@@ -751,7 +757,10 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only):
             script = script.replace(
                 "set -euo pipefail\n", f"#SBATCH --exclude={','.join(excluded)}\nset -euo pipefail\n", 1
             )
-        script = script.replace("set -euo pipefail\n", "#SBATCH --exclusive\nset -euo pipefail\n", 1)
+        # Ordinary ntasks jobs use the site's allocation policy. For dynamic
+        # ranks SLURM_CPUS_ON_NODE must cover an entire dedicated node.
+        if whole_node or resources.get("exclusive") is True:
+            script = script.replace("set -euo pipefail\n", "#SBATCH --exclusive\nset -euo pipefail\n", 1)
         if dependency:
             script = script.replace(
                 "set -euo pipefail\n",

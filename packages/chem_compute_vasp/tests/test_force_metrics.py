@@ -1,7 +1,7 @@
 from pathlib import Path
 
 import pytest
-from chem_compute_vasp.force_metrics import parse_force_metrics
+from chem_compute_vasp.force_metrics import ForceMetrics, _mobile_force_norms, parse_force_metrics
 from chem_compute_vasp.text_output import stream_outcar_summary
 
 
@@ -67,3 +67,44 @@ def test_stream_reads_poscar_constraints_across_chunks(tmp_path: Path):
 
 def test_missing_mask_is_not_an_active_force_measurement():
     assert parse_force_metrics(block((0.04, 0, 0)))["active_max_force_ev_per_ang"] is None
+
+
+def test_native_atom_count_takes_priority_over_foreign_masks():
+    mask = [[True] * 3]
+    damaged = parse_force_metrics("NIONS = 2\n" + block((0.04, 0, 0)), mask)
+    assert not damaged["latest_force_block_complete"]
+    complete = parse_force_metrics("NIONS = 2\n" + block((0.04, 0, 0), (0.5, 0, 0)), mask)
+    assert complete["max_force_ev_per_ang"] == 0.5
+    assert complete["active_max_force_ev_per_ang"] is None
+    assert complete["force_mask_warning"] == "poscar_nions_mismatch"
+
+
+def test_all_direct_constraint_subspaces_match_qr():
+    import itertools
+
+    import numpy as np
+
+    rng = np.random.default_rng(818)
+    mask = np.asarray(list(itertools.product([False, True], repeat=3)))
+    for _ in range(15):
+        cell = rng.normal(size=(3, 3))
+        forces = rng.normal(size=(len(mask), 3))
+        expected = [
+            np.linalg.norm(f @ np.linalg.qr(cell[flags].T)[0])
+            for f, flags in zip(forces, mask, strict=True)
+        ]
+        assert _mobile_force_norms(forces, mask, cell) == pytest.approx(expected)
+
+
+def test_variable_cell_updates_projection_without_moving_last_complete_result():
+    poscar = "H\n1 2 1\n1 1 0\n0 1 0\n0 0 1\nH\n2\nSelective dynamics\nDirect\n0 0 0 F F F\n1 0 0 T F F\n"
+    parser = ForceMetrics.from_poscar(poscar)
+    force = block((1, 0, 0), (0.1, 0, 0))
+    parser.consume(force)
+    assert parser.result()["active_max_force_ev_per_ang"] == pytest.approx(0.1 / 5**0.5)
+    parser.consume("direct lattice vectors reciprocal lattice vectors\n0 1 0\n-1 0 0\n0 0 1\n" + force)
+    assert parser.result()["active_max_force_ev_per_ang"] == 0
+    assert parser.result()["active_max_force_atom_1based"] == 2
+    parser.consume("direct lattice vectors reciprocal lattice vectors\n0 0 0\n-1 0 0\n0 0 1\n" + force)
+    assert parser.result()["active_max_force_ev_per_ang"] is None
+    assert parser.result()["max_force_ev_per_ang"] == 1

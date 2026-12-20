@@ -76,6 +76,48 @@ def test_preparation_bridge(tmp_path):
     assert "destination_exists" in prepare_followup(tmp_path, record)["blockers"]
 
 
+def test_aimd_scf_preview_uses_observed_geometry_not_restart(tmp_path):
+    import hashlib
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from pymatgen.io.vasp.inputs import Incar, Poscar
+    from test_electronic_adsorption import xml
+
+    content = (xml(["H"], -2, 1)
+               .replace('name="NSW">0', 'name="NSW">1')
+               .replace('name="IBRION">-1', 'name="IBRION">0')
+               .replace('<incar/>', '<incar><i type="int" name="MDALGO">0</i>'
+                        '<i type="int" name="NBLOCK">2</i><i name="TEBEG">200</i></incar>'))
+    head, tail = content.split('<structure name="finalpos">')
+    final = tail.replace("<v>0 0 0</v>", "<v>.125 0 0</v>")
+    path = tmp_path / "vasprun.xml"
+    path.write_text(head + '<structure name="finalpos">' + final)
+    call = skill_example("chem-vasp-real-compute-runbook", "sumo_band_dos_render", case="aimd_last_scf")
+    call["arguments"]["workdir"] = str(tmp_path)
+    item = call["arguments"]["analysis_batch"]["samples"][0]
+    item["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    with start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+    }) as process:
+        initialize_mcp(process)
+        assert "electronic-post" in call_mcp_tool(process, "chem_compute_list_servers", {"compact": True})["servers"]
+        tools = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": call["server"], "tools": [call["tool"]], "detail": "index",
+        })
+        assert tools["tools"][0]["name"] == call["tool"]
+        response = call_mcp_tool(process, "chem_compute_call_tool", call)["result"]
+        assert response["records"], response
+        record = response["records"][0]
+        assert record["ionic_converged"] is None and record["md_step_count_matches"]
+        preview = record["preview"]
+        assert preview["geometry_source"] == "last_calculation_structure"
+        poscar = Poscar.from_str(preview["inputs"]["POSCAR"])
+        assert poscar.structure.frac_coords[0].tolist() == [0.0, 0.0, 0.0]
+        incar = Incar.from_str(preview["inputs"]["INCAR"])
+        assert not {"TEBEG", "NBLOCK", "MDALGO"}.intersection(incar)
+        assert incar["IBRION"] == -1 and incar["NSW"] == 0
+
+
 def test_source_mcp_prepares_and_reuses_followups(tmp_path):
     import hashlib
     from concurrent.futures import ThreadPoolExecutor

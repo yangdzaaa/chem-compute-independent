@@ -19,6 +19,7 @@ _CLUSTER_ENVIRONMENT_FAILURES = {
     "vasp_module_missing",
     "vasp_executable_missing",
     "vasp_mpi_library_missing",
+    "vasp_mpi_rank_mismatch",
     "vasp_dynamic_library_missing",
     "vasp_shared_library_missing",
 }
@@ -167,8 +168,6 @@ def quantum_failure_diagnosis(
                 startup["missing_library"] = match[1]
             if context := _START.search(text):
                 startup.update(dict(zip(("node", "launcher", "executable", "module"), context.groups(), strict=True)))
-            if re.search(r"^vasp_module_missing$", text, re.M) and "module_missing" not in markers:
-                markers.append("module_missing")
             if runtime := _RUNTIME.search(text):
                 startup.update(mpi_type=runtime[1], ntasks=int(runtime[2]) if runtime[2].isdigit() else None,
                                pmi_library=runtime[3] if runtime[3] != "unspecified" else None)

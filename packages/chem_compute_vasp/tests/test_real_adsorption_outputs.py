@@ -62,6 +62,21 @@ def _parse_run(root: Path, label: str, energy: float, *, converged: bool = True,
     return _parse_directory(run_dir, label, atom_count=len(atoms))
 
 
+def test_tilted_output_uses_last_lattice_and_complete_forces(tmp_path):
+    run = _write_run(tmp_path, "deflected", -5.0)
+    for name in ("POSCAR", "CONTCAR"):
+        path = run / name
+        text = path.read_text().replace("3.000000 0.000000 0.000000", "3.000000 3.000000 0.000000")
+        path.write_text(text.replace("T T F", "T F F").replace("T T T", "F F F"))
+    key = "outcar_active_max_force_ev_per_ang"
+    summary = _parse_directory(run, "deflected").parsed_result.data["force_summary"]
+    assert summary[key] == pytest.approx(0.01 / 2**0.5)
+    outcar = run / "OUTCAR"
+    outcar.write_text("direct lattice vectors reciprocal lattice vectors\n"
+                      "0 1 0\n-1 0 0\n0 0 1\n" + outcar.read_text())
+    assert _parse_directory(run, "deflected").parsed_result.data["force_summary"][key] == 0.02
+
+
 def _parse_directory(run_dir: Path, label: str, *, atom_count: int = 3):
     contcar_hash = sha256((run_dir / "CONTCAR").read_bytes()).hexdigest()
     poscar_hash = sha256((run_dir / "POSCAR").read_bytes()).hexdigest()

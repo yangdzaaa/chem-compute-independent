@@ -34,7 +34,7 @@ from chem_compute_core.contracts import (
 from pydantic import BaseModel, Field
 
 from chem_compute_vasp.fixture_replay import replay_oszicar_fixture
-from chem_compute_vasp.force_metrics import parse_force_metrics, poscar_mask_text
+from chem_compute_vasp.force_metrics import ForceMetrics
 from chem_compute_vasp.text_output import (
     ElectronicCycleTracker,
     collect_outcar_error_markers,
@@ -415,7 +415,14 @@ def parse_vasp_real_output_directory(
 
     outcar_text = payloads.get("OUTCAR", b"").decode("utf-8", errors="replace")
     poscar_text = payloads.get("POSCAR", b"").decode("utf-8", errors="replace")
-    outcar = _parse_outcar_text(outcar_text)
+    try:
+        constraints = ForceMetrics.from_poscar(poscar_text)
+    except (IndexError, ValueError):
+        constraints = ForceMetrics()
+    # The parser receipt keeps the raw force series. Project only its last
+    # complete table without a second traversal of the entire OUTCAR.
+    forces = ForceMetrics(lattice=constraints.lattice)
+    outcar = _parse_outcar_text(outcar_text, forces=forces)
     xml_modes: dict[str, list[str]] = {}
     vasprun = _parse_vasprun_text(
         payloads.get("vasprun.xml", b"").decode("utf-8", errors="replace"),
@@ -517,9 +524,7 @@ def parse_vasp_real_output_directory(
             "force_summary": {
                 "outcar_max_force_ev_per_ang": outcar["max_force_ev_per_ang"],
                 "vasprun_max_force_ev_per_ang": vasprun["max_force_ev_per_ang"],
-                "outcar_active_max_force_ev_per_ang": _active_outcar_force(
-                    outcar_text, poscar_text, outcar
-                ),
+                "outcar_active_max_force_ev_per_ang": _active_outcar_force(forces, constraints),
                 "selected_max_force_ev_per_ang": outcar["max_force_ev_per_ang"]
                 if outcar["max_force_ev_per_ang"] is not None
                 else vasprun["max_force_ev_per_ang"],
@@ -676,18 +681,16 @@ def _artifact_sha256(artifacts: Mapping[str, ArtifactReceipt], filename: str) ->
     return artifact.sha256.lower() if artifact is not None else None
 
 
-def _parse_outcar_text(text: str) -> dict[str, Any]:
+def _parse_outcar_text(text: str, *, forces: ForceMetrics | None = None) -> dict[str, Any]:
     lower = text.lower()
     run_header_count = len(re.findall(r"^\s*vasp\.\d", text, re.M))
-    forces = parse_force_metrics(text)
+    forces = forces or ForceMetrics()
+    forces.consume(text)
     total_energy_matches = _TOTEN_PATTERN.findall(text)
     total_energy, energy_error = (
         _finite_energy(total_energy_matches[-1]) if total_energy_matches else (None, None)
     )
-    version_line = next(
-        (line.strip() for line in text.splitlines() if "vasp." in line.lower()),
-        None,
-    )
+    version = re.search(r"^.*vasp\..*$", text, re.I | re.M)
     return {
         "completed": (
             "general timing and accounting informations" in lower
@@ -695,24 +698,18 @@ def _parse_outcar_text(text: str) -> dict[str, Any]:
         ),
         "reached_required_accuracy": "reached required accuracy" in lower,
         "nelm_reached": detect_nelm_reached(text),
-        "version_line": version_line,
+        "version_line": version[0].strip() if version else None,
         "total_energy_ev": total_energy,
         "energy_value_error": energy_error,
         **({"run_header_count": run_header_count} if run_header_count > 1 else {}),
-        **forces,
+        **forces.result(),
     }
 
 
-def _active_outcar_force(outcar_text: str, poscar_text: str, outcar: dict[str, Any]) -> float | None:
-    if not outcar["latest_force_block_complete"]:
+def _active_outcar_force(forces: ForceMetrics, constraints: ForceMetrics) -> float | None:
+    if not forces.latest_complete or not forces.last:
         return None
-    try:
-        mask = poscar_mask_text(poscar_text)
-    except (IndexError, ValueError):
-        return None
-    if len(mask) != outcar["force_row_count"]:
-        return None
-    return parse_force_metrics(outcar_text, mask)["active_max_force_ev_per_ang"]
+    return max(constraints.projected_norms(forces.last, forces.last_lattice), default=None)
 
 
 def _parse_vasprun_text(

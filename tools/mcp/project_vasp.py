@@ -1344,6 +1344,7 @@ class _ProjectVaspActions:
                     and diagnosis.get("job_id") in ((record or {}).get("job_ids") or [reply.get("job_id")])
                     and any(item.get("code") in {
                         "vasp_module_missing", "vasp_launcher_missing", "vasp_executable_missing",
+                        "vasp_mpi_rank_mismatch",
                         "vasp_mpi_library_missing", "vasp_dynamic_library_missing", "vasp_shared_library_missing",
                     } for item in diagnosis.get("observations", []))):
                 environment_failures[_launch_profile((record or {}).get("context") or values)] = task["task_id"]
