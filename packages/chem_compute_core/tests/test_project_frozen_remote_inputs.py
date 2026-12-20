@@ -8,7 +8,7 @@ from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module
 
 
 @pytest.mark.parametrize("damage", [None, "changed", "missing", "symlink", "remote_potcar_changed",
-                                    "recompiled", "new_potential"])
+                                    "recompiled", "new_potential", "replanned", "remote_mismatch"])
 def test_frozen_three_file_prepare_reuses_only_hash_verified_remote_plan(tmp_path, monkeypatch, damage):
     load_chem_mcp_server()
     names = ("INCAR", "POSCAR", "KPOINTS")
@@ -36,6 +36,9 @@ def test_frozen_three_file_prepare_reuses_only_hash_verified_remote_plan(tmp_pat
     def recheck(arguments, *, expected_plan):
         calls.append(arguments)
         assert expected_plan["local_hashes"]["POTCAR"] == "a" * 64
+        assert expected_plan["input_sha256"] == previous["input_sha256"]
+        assert expected_plan["script_sha256"] == resource["script_sha256"]
+        assert expected_plan["resource_plan_sha256"] == resource["resource_plan_sha256"]
         return {"status": "blocked", "can_submit": False, "blockers": ["input_hash_mismatch"]} if damage == "remote_potcar_changed" else {"status": "planned", "can_submit": True}
 
     monkeypatch.setattr(load_mcp_module("servers.vasp_submission"), "submit_vasp_job", recheck)
@@ -45,7 +48,13 @@ def test_frozen_three_file_prepare_reuses_only_hash_verified_remote_plan(tmp_pat
         previous_plan=previous, local_bundle_path=tmp_path,
     )
     reuse = load_mcp_module("mcp_vasp_prepare")._reuse_prepared_inputs
-    recompiled = damage in {"recompiled", "new_potential"}
+    if damage in {"replanned", "remote_mismatch"}:
+        previous.update(target="compute", workdir="/scratch/task")
+        resource.update(target="compute", workdir="/scratch/task", script_sha256="f" * 64,
+                        resource_plan_sha256="1" * 64)
+        if damage == "remote_mismatch":
+            resource["target"] = "other"
+    recompiled = damage in {"recompiled", "new_potential", "replanned", "remote_mismatch"}
     if recompiled:
         previous["remote_potential_selection"] = {"potential_family": "PBE"}
         intent.input_bundle_arguments.update(defer_potcar=True, potential_family="PBE")
@@ -53,12 +62,13 @@ def test_frozen_three_file_prepare_reuses_only_hash_verified_remote_plan(tmp_pat
         if damage == "new_potential":
             intent.input_bundle_arguments["potential_mapping"] = {"H": "H_h"}
     result = reuse(intent, resource, recompiled=recompiled)
-    if damage in {"changed", "missing", "symlink", "new_potential"}:
+    if damage in {"changed", "missing", "symlink", "new_potential", "remote_mismatch"}:
         assert result is None and not calls
     else:
         checked, stages, error = result
         assert error is None and len(calls) == 1
-        assert stages["remote_staging"]["reused_existing_inputs"] is True
-        assert stages["readback_verified"] is (damage in {None, "recompiled"})
-        assert checked["can_submit"] is (damage in {None, "recompiled"})
+        assert stages["remote_staging"]["reused_existing_inputs"] is checked["can_submit"]
+        assert stages["readback_verified"] is (damage in {None, "recompiled", "replanned"})
+        assert checked["can_submit"] is (damage in {None, "recompiled", "replanned"})
+        assert previous["script_sha256"] == "c" * 64
     assert not (tmp_path / "POTCAR").exists()

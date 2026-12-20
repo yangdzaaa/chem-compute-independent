@@ -96,8 +96,10 @@ def _reuse_prepared_inputs(intent, resource_plan, *, recompiled=False):
         and previous_plan.get("input_sha256")
         and previous_plan.get("local_bundle_dir") == str(local_bundle_path)
         and previous_plan.get("local_hashes")
-        and resource_plan.get("script_sha256") == previous_plan.get("script_sha256")
-        and resource_plan.get("resource_plan_sha256") == previous_plan.get("resource_plan_sha256")
+        and resource_plan.get("script_sha256")
+        and resource_plan.get("resource_plan_sha256")
+        and resource_plan.get("target") == previous_plan.get("target")
+        and resource_plan.get("workdir") == previous_plan.get("workdir")
         and (
             "authorized_nodes" not in previous_plan
             or resource_plan.get("authorized_nodes") == previous_plan["authorized_nodes"]
@@ -130,9 +132,17 @@ def _reuse_prepared_inputs(intent, resource_plan, *, recompiled=False):
         if local_hashes == expected_local_hashes:
             from servers.vasp_submission import submit_vasp_job
 
+            # Explicit prepare may change the launcher or resources. Pin the
+            # newly rendered script, retaining the previous four input hashes.
+            # Submit still checks the complete persisted plan independently.
+            expected = {
+                **previous_plan,
+                "script_sha256": resource_plan["script_sha256"],
+                "resource_plan_sha256": resource_plan["resource_plan_sha256"],
+            }
             cached = submit_vasp_job(
                 {**nested_preflight, **arguments, "workdir": remote_workdir, "dry_run": True},
-                expected_plan=previous_plan,
+                expected_plan=expected,
             )
             return (
                 cached,
@@ -145,7 +155,10 @@ def _reuse_prepared_inputs(intent, resource_plan, *, recompiled=False):
                     **({"remote_potential_selection": previous_plan["remote_potential_selection"]}
                        if "remote_potential_selection" in previous_plan else {}),
                     "readback_verified": cached.get("can_submit") is True,
-                    "remote_staging": {"status": "skipped", "reused_existing_inputs": True},
+                    "remote_staging": {
+                        "status": "skipped", "files_written": False,
+                        "reused_existing_inputs": cached.get("can_submit") is True,
+                    },
                 },
                 None,
             )

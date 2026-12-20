@@ -488,6 +488,8 @@ For remote VASP preparation, a local licensed `POTCAR` is not always required. I
 }
 ```
 
+同一任务只调整启动器、模块或资源时，再次调用 `chem_compute_project_prepare`。保持授权、主机、远端目录、赝势选择和输入不变。检查 `readback_verified` 与新 `preparation_plan` 后再提交。四份输入哈希均匹配时可复用远端 POTCAR，不能把原脚本哈希当作新脚本的凭据。校验失败时先定位有变化的输入，不覆盖已有目录。
+
 ## VASPKIT Execution Location
 
 原生输入目录和项目提交都保留显式的 `resources.exclusive=true`。超过一天的有界时限可写成 `1-02:03:04`，与 `26:03:04` 等长。审核脚本按总秒数匹配申请时限。原生目录修改独占选项或时限后重新 prepare，确认脚本哈希更新。参见 [Slurm 的 --time 格式](https://slurm.schedmd.com/sbatch.html#OPT_time)。
