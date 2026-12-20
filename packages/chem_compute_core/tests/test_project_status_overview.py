@@ -1152,7 +1152,8 @@ def test_lammps_status_repeated_run_invalidates_previous_thermo(overview):
     assert status(second + "Reading restart file ...\n")["restart_marker_observed"]
 
 
-def test_exact_task_reuses_only_fresh_bound_monitor_evidence(overview, monkeypatch):
+@pytest.mark.parametrize("worker_status", ["running", "monitoring", "event_ready"])
+def test_exact_task_reuses_only_fresh_bound_monitor_evidence(overview, monkeypatch, worker_status):
     from datetime import timedelta
 
     mod, args = overview
@@ -1207,7 +1208,7 @@ def test_exact_task_reuses_only_fresh_bound_monitor_evidence(overview, monkeypat
         calls.append(tool)
         assert server == "remote-cluster" and tool == "remote_vasp_monitor_snapshot"
         assert arguments["status_only"] and arguments["workdirs"] == [path]
-        return {"result": snapshot}
+        return {"result": dict(snapshot, scheduler_timezone="UTC")}
 
     heartbeat_status = "recent"
 
@@ -1217,7 +1218,7 @@ def test_exact_task_reuses_only_fresh_bound_monitor_evidence(overview, monkeypat
             return dict(
                 monitor=dict(
                     project_root=args["project_root"],
-                    status="running",
+                    status=worker_status,
                     settings=dict(
                         target=target,
                         job_ids=["77"],
@@ -1227,8 +1228,12 @@ def test_exact_task_reuses_only_fresh_bound_monitor_evidence(overview, monkeypat
                 worker_heartbeat=dict(status=heartbeat_status, expected_within_seconds=60),
                 latest_snapshot_ref="latest",
             )
+        site_start = (now - timedelta(minutes=1) + timedelta(hours=8)).replace(tzinfo=None)
+        site = dict(allocation, StartTime=site_start.isoformat())
         return dict(
-            snapshot=dict(snapshot, convergence_evidence={path: evidence}), snapshot_sha256="a" * 64
+            snapshot=dict(snapshot, jobs={"lookup_by_job": {"77": site}}, scheduler_timezone="site_local",
+                          convergence_evidence={path: dict(evidence, timezone_offset_seconds=28800)}),
+            snapshot_sha256="a" * 64,
         )
 
     monkeypatch.setattr(mod, "selected_latest_tasks", lambda _: [record])

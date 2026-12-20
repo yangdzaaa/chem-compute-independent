@@ -23,10 +23,11 @@ from mcp_remote_admission import validate_remote_authorization as validate_remot
 from mcp_router_call import lifecycle_delegate_tool
 from quantum_failure_diagnosis import quantum_failure_diagnosis
 from quantum_job_status import allocation_job_id, scheduler_observation
+from servers.remote_slurm_monitor import cancelled_before_start
 
 
 def _slurm_value(value):
-    if isinstance(value, str) and value.strip().lower() in {"", "(null)", "null", "none", "n/a", "unknown"}:
+    if isinstance(value, str) and value.strip().lower() in {"", "(null)", "null", "none", "none assigned", "n/a", "unknown"}:
         return None
     return value
 
@@ -90,6 +91,10 @@ def _job_scheduler(
         minutes, seconds = divmod(int(raw), 60)
         hours, minutes = divmod(minutes, 60)
         elapsed = f"{hours:02}:{minutes:02}:{seconds:02}"
+    never_allocated = status == "cancelled" and identity == "matched" and cancelled_before_start(job)
+    if never_allocated:
+        elapsed = None
+        resources.pop("nodes", None)
     # Slurm's StartTime for a queued allocation is a forecast, not a run identifier.
     estimate = job.get("StartTime") if status == "pending" and identity == "matched" else None
     if estimate is not None:
@@ -99,6 +104,7 @@ def _job_scheduler(
             estimate = None
     return {
         "job_id": job_id,
+        **({"allocation_status": "cancelled_before_start"} if never_allocated else {}),
         **({"estimated_start_time": estimate} if estimate else {}),
         "workdir": workdir,
         "status": status,
@@ -127,6 +133,8 @@ def _project_advice(summary: JsonDict) -> JsonDict:
         action = "只读核对调度记录、作业号和工作目录。"
     elif status in {"pending", "waiting"}:
         action = "检查排队原因和依赖后等待调度。"
+    elif summary.get("allocation_status") == "cancelled_before_start":
+        action = "作业在分配节点前已取消。请核对取消原因和提交记录。目录内旧输出不属于本次执行。"
     elif status in {"failed", "cancelled"} or summary["anomalies"]:
         action = "结合退出码、日志和最后完整输出评估能否恢复。"
     elif status == "completed":
@@ -162,8 +170,13 @@ def job_progress_summary(
     summary = _job_scheduler(
         observation, job, job_id, scheduler_workdir or workdir, snapshot.get("queue") or {}
     )
+    if summary["identity"] == "matched" and snapshot.get("scheduler_timezone") in {"UTC", "site_local"}:
+        summary["scheduler_timezone"] = snapshot["scheduler_timezone"]
     if scheduler_workdir:
         summary.update(scheduler_workdir=scheduler_workdir, workdir=workdir)
+    if summary.get("allocation_status") == "cancelled_before_start":
+        summary["progress_status"] = "not_started"
+        return _project_advice(summary)
     if summary["identity"] != "matched" or summary["status"] in {"pending", "unknown"}:
         return _project_advice(summary)
     tasks = [r for r in snapshot.get("progress") or [] if r.get("workdir") == workdir]
@@ -259,6 +272,9 @@ def _gaussian_job_summary(
         workdir,
         {"jobs": [task.get("scheduler") or {}]},
     )
+    if summary.get("allocation_status") == "cancelled_before_start":
+        summary["progress_status"] = "not_started"
+        return _project_advice(summary)
     if summary["identity"] != "matched" or summary["status"] in {"pending", "unknown"}:
         return _project_advice(summary)
     summary["progress_status"] = "unavailable"

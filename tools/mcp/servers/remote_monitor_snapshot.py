@@ -394,6 +394,7 @@ def _merge_monitor_executions(executions: list[JsonDict]) -> JsonDict:
 
 # Only the project adapter supplies indexed child bindings. Raw snapshot
 # arguments cannot opt into attributing a different directory to a job.
+PROJECT_SNAPSHOT_UTC = contextvars.ContextVar("chem_compute_project_snapshot_utc", default=False)
 ARRAY_DIRECTORIES: contextvars.ContextVar[dict[str, tuple[str, str]] | None] = (
     contextvars.ContextVar("chem_compute_array_directories", default=None)
 )
@@ -670,6 +671,8 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
         include_convergence_evidence=include_convergence_evidence, status_only=status_only,
     )
     result["deadline_exceeded"] = deadline_exceeded
+    if job_ids:
+        result["scheduler_timezone"] = "UTC" if status_only or PROJECT_SNAPSHOT_UTC.get() else "site_local"
     result["timeout_seconds"] = timeout_seconds
     result["tasks"] = _monitor_task_results(frames, workdirs)
     if status_only:
@@ -1130,6 +1133,9 @@ def build_remote_vasp_monitor_snapshot_script(
                 *([f"emit_monitor_skip convergence {quote_linux(workdir)}"] if include_convergence_evidence else []),
                 "else", *commands[start:], "fi"]
     commands = [*shared_commands, *job_commands, *commands] if adaptive_sampling else [*commands, *shared_commands, *job_commands]
+    if PROJECT_SNAPSHOT_UTC.get():
+        # Native follow-up evidence is compared with the status-only UTC receipt.
+        commands.insert(0, "export TZ=UTC0 SLURM_TIME_FORMAT=standard")
     return _framed_script(commands, source_timeout_seconds, convergence_timeout_seconds)
 
 
