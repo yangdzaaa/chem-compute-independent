@@ -62,6 +62,30 @@ def test_construction_preview_then_explicit_save_keeps_parent_and_binds_revision
     ).hexdigest()
 
 
+def test_training_frame_preview_and_save_never_copy_reference_forces(files):
+    path = "labelled.extxyz"
+    raw = (b"2\nProperties=species:S:1:pos:R:3:REF_forces:R:3:tag:I:1 REF_energy=-1\n"
+           b"H 0 0 0 0 0 .1 3\nH 0 0 1 0 0 -.1 7\n")
+    (files.root / path).write_bytes(raw)
+    source = files.get_structure(path)
+    step = {"operation": "translate",
+            "parameters": {"site_ids": source["site_ids"][:1], "vector": [0.2, 0.0, 0.0]}}
+    base = {"base_sha256": source["source_sha256"], "geometry": source}
+    preview = files.preview_structure(path, {**base, **step})
+    request = {**base, "geometry": preview["geometry"],
+               "candidate": {"initial_geometry": source, "steps": [step]},
+               "target_format": "extxyz", "save_as": "unlabelled.extxyz"}
+    losses = files.preview_conversion(path, request)["conversion_losses"]
+    assert "source_calculation_labels_removed" in losses
+    saved = files.save_structure(path, {**request, "acknowledged_losses": losses})
+    assert "reference_calculation_labels" in saved["requires_regeneration"]
+    reread = files.get_structure("unlabelled.extxyz")
+    assert reread["metadata"]["site_properties"] == {"tag": [3, 7]}
+    assert reread["positions"][0][0] == pytest.approx(0.2)
+    assert (files.root / path).read_bytes() == raw
+    assert b"REF_" not in (files.root / "unlabelled.extxyz").read_bytes()
+
+
 def test_candidate_geometry_cannot_claim_a_different_preview_lineage(files):
     _, request = supercell(files)
     request["geometry"]["positions"][0][0] += 0.2

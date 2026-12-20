@@ -189,6 +189,26 @@ def test_conversion_losses_must_be_acknowledged_and_never_keep_stale_ml_labels()
     )
 
 
+def test_mace_training_labels_are_not_mutable_site_properties():
+    from chem_compute_core.project_structure_io import write_xyz_structure
+
+    raw = (b"2\nProperties=species:S:1:pos:R:3:REF_forces:R:3:tag:I:1 REF_energy=-5 "
+           b"label_digest=sha256:old config_weight=2\nH 0 0 0 0 0 .1 8\nH 0 0 1 0 0 -.1 9\n")
+    dto = read_xyz_structure("ml", "training.extxyz", raw)
+    candidate = preview_structure_candidate(
+        dto, None, "translate", {"site_ids": dto["site_ids"][:1], "vector": [0.2, 0.0, 0.0]}
+    )
+    assert candidate["geometry"]["site_properties"] == {"tag": [8, 9]}
+    assert "reference_calculation_labels" in candidate["requires_regeneration"]
+    with pytest.raises(ScientificEditError, match="xyz_geometry_edit_blocked"):
+        write_xyz_structure("ml", "training.extxyz", raw, candidate["geometry"])
+    preview = serialize_structure_candidate(dto, candidate["geometry"], "extxyz", require_ack=False)
+    assert "source_calculation_labels_removed" in preview["conversion_losses"]
+    assert b"REF_" not in preview["content"] and b"label_digest" not in preview["content"]
+    assert preview["structure"]["metadata"]["site_properties"] == {"tag": [8, 9]}
+    assert not preview["structure"]["metadata"]["has_calculation_labels"]
+
+
 def test_xyz_and_constraint_basis_losses_are_explicit_before_saving():
     dto = source()
     geometry = geometry_from_source(dto)

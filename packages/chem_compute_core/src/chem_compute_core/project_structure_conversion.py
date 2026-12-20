@@ -19,6 +19,7 @@ from chem_compute_core.project_scientific import (
     structure_dto,
 )
 from chem_compute_core.project_structure_candidates import _check_source, geometry_from_source
+from chem_compute_core.project_structure_io import XYZ_RESULT_KEYS
 
 
 def serialize_structure_candidate(
@@ -110,6 +111,7 @@ def serialize_structure_candidate(
                 "energy",
                 "free_energy",
             }
+            or key.casefold() in XYZ_RESULT_KEYS
             or not _array_representable(values)
         ]
         if unsupported:

@@ -18,13 +18,22 @@ from chem_compute_core.project_scientific import (
     structure_dto,
 )
 
+# ASE moves standard results to SinglePointCalculator, but leaves the named
+# reference labels emitted by mace_label_extxyz in arrays and info.
+XYZ_RESULT_KEYS = frozenset({
+    "ref_energy", "ref_forces", "ref_stress", "ref_virials", "label_digest", "mlp_energy_ev",
+})
+
 
 def read_xyz_structure(engine: str, path: str, content: bytes) -> dict[str, Any]:
     atoms, frames, plain = _read(content)
     blockers = []
     if frames != 1:
         blockers.append("multiple_structure_frames_require_explicit_frame_selection")
-    if getattr(atoms.calc, "results", {}):
+    labelled = bool(getattr(atoms.calc, "results", {})) or any(
+        key.casefold() in XYZ_RESULT_KEYS for key in (*atoms.info, *atoms.arrays)
+    )
+    if labelled:
         blockers.append("labelled_structure_geometry_requires_explicit_label_removal")
     constraints = constraints_from_ase(atoms, source_site_ids(content, len(atoms)))
     fixed = bool(
@@ -72,11 +81,11 @@ def read_xyz_structure(engine: str, path: str, content: bytes) -> dict[str, Any]
                 {
                     key: value
                     for key, value in atoms.arrays.items()
-                    if key not in {"numbers", "positions"}
+                    if key not in {"numbers", "positions"} and key.casefold() not in XYZ_RESULT_KEYS
                 }
             ),
             "constraints": _plain([constraint.todict() for constraint in atoms.constraints]),
-            "has_calculation_labels": bool(getattr(atoms.calc, "results", {})),
+            "has_calculation_labels": labelled,
         },
     )
 
