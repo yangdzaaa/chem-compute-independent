@@ -146,6 +146,34 @@ def test_repeated_pages_reuse_one_verified_selection_and_recheck_scope(tmp_path,
     assert delivery.read_result(follow)["status"] == "blocked"
 
 
+def test_large_batch_preserves_resume_offset_and_reconciliation_scope(tmp_path, monkeypatch):
+    delivery = load_mcp_module("mcp_delivery")
+    results = load_mcp_module("mcp_results")
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    ids = [f"task-{'x' * 60}-{i}" for i in range(100)]
+    data = {
+        "status": "partial", "failure_policy": "isolate", "retry_permitted": False,
+        "progress": {"offset": 100, "processed": 100, "total": 300, "next_offset": 200,
+                     "scope": "current_page", "reconcile_task_ids": [ids[-1]],
+                     "incomplete_task_ids": ids, "reused_task_ids": []},
+        "tasks": [{"task_id": name, "status": "uncertain",
+                   "submission": {"job_id": str(1234 + i), "submission_uncertain": True,
+                                  "submission_reused": False, "details": "x" * 512}}
+                  for i, name in enumerate(ids)],
+    }
+    result = delivery.bounded_reply(results.mcp_success_call_result(data))
+    assert len(result.model_dump_json(by_alias=True).encode()) <= delivery.WIRE_LIMIT
+    preview = result.structuredContent
+    assert preview["progress"]["next_offset"] == 200
+    assert preview["progress"]["reconcile_task_ids"] == [ids[-1]]
+    assert preview["progress"]["incomplete_task_ids_count"] == len(ids)
+    assert preview["failure_policy"] == "isolate"
+    first = preview["row_previews"]["tasks"]["rows"][0]["submission"]
+    assert first["job_id"] == "1234" and first["submission_uncertain"]
+    args = preview["delivery"]["next_call"]["arguments"]
+    assert delivery.read_result(dict(args, result_path=["progress", "incomplete_task_ids"]))["value"] == ids
+
+
 def test_array_preview_preserves_partial_recording_and_monitor_errors(tmp_path, monkeypatch):
     delivery = load_mcp_module("mcp_delivery")
     results = load_mcp_module("mcp_results")

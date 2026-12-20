@@ -21,6 +21,8 @@ For interpreting scheduler outcomes, retrieve `review:R17` and `review:R18`, or 
 
 ## Core Rule
 
+独立批次和接管批次按 `progress.next_offset` 续页，不能按预览显示的行数跳转。提交时连接中断先按 `progress.reconcile_task_ids` 对账。若摘要只含 `reconcile_task_ids_count`，用原引用和 `result_path=["progress","reconcile_task_ids"]` 取回任务 ID。准备失败与提交回执不明分开处置，其他独立项按 `failure_policy` 继续。
+
 大数组回执中，`job_id` 是调度器父号，各子任务的 `job_id` 和 `persistence_status` 在 `tasks` 或 `row_previews.tasks.rows`。遇到 `reconcile_task_ids` 仅核对对应任务。若摘要只有数量，使用 `result_path=["reconcile_task_ids"]` 读取原列表。监控登记失败单独看 `background_monitor` 和 `monitor_recording_failed_task_ids`，不重提已接收的作业。
 
 在 `remote-cluster` 中核对身份和物理目录时，`remote_run_command` 使用无参数的 `whoami`、`pwd`，保留原目标和授权范围。返回 `recommended_probe` 时仅替换探针字段。其他专用操作先查工具的 `call_with`，不要原样重试受限命令。目录所有权和作业归属仍需独立核实。

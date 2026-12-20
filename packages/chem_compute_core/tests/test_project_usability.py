@@ -635,6 +635,35 @@ def test_batch_retry_uses_existing_submit_identity_check_before_reusing_job(proj
     assert seen[0]["expected_input_identity"]["INCAR"]["sha256"] == "b" * 64
 
 
+def test_batch_lost_submit_response_only_reconciles_the_dispatched_task(project):
+    _, args, _ = project
+    calls = []
+
+    def prepare(task):
+        if task["task_id"] == "before":
+            raise TimeoutError("prepare failed")
+        return {"status": "prepared"}
+
+    def submit(task):
+        calls.append(task["task_id"])
+        if task["task_id"] == "during":
+            raise TimeoutError("lost response")
+        return {"status": "submitted", "job_id": "123"}
+
+    response = tool("batch", None, facade={"prepare": prepare, "submit": submit})({
+        **args, "execute": True, "tasks": [
+            {"task_id": name, "remote_workdir": args["remote_root"] + "/" + name}
+            for name in ("before", "during", "other")
+        ],
+    })
+    assert calls == ["during", "other"]
+    assert response["status"] == "partial"
+    assert response["progress"]["reconcile_task_ids"] == ["during"]
+    assert response["tasks"][1]["submission_uncertain"]
+    assert response["tasks"][1]["next_action"] == "reconcile"
+    assert not response["retry_permitted"]
+
+
 def test_batch_uncertain_submission_never_reports_completion(project):
     _, args, _ = project
     result = tool("batch", None, facade={

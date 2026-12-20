@@ -208,7 +208,7 @@ _CRITICAL = (
     "canonical_tool", "action", "task_id", "engine", "job_id", "job_ids", "run_id", "task_record_ref",
     "submission_uncertain", "submission_attempted", "execution_performed", "scheduler_request_sent",
     "scheduler_accepted", "retry_permitted", "recording_error", "blockers", "error", "warnings",
-    "batch_is_native_slurm_array", "reconcile_task_ids", "monitor_recording_failed_task_ids",
+    "batch_is_native_slurm_array", "reconcile_task_ids", "monitor_recording_failed_task_ids", "failure_policy",
     "scientific_warnings", "scientific_qualification_passed", "observed_at", "source", "units", "unit",
     "next_action", "next_step", "next_call", "counts", "changes", "changes_unavailable", "page_token",
     "next_page_cursor", "next_cursor", "next_offset", "task_version", "tool_count", "schema_version", "not_modified",
@@ -228,7 +228,7 @@ _CRITICAL = (
 )
 
 _ROW = (
-    "persistence_status", "monitor_recording_error",
+    "persistence_status", "monitor_recording_error", "submission_uncertain", "submission_attempted",
     "id", "name", "server", "call_with", "schema_version", "site", "task_id", "job_id", "job_ids",
     "JobId", "SchedulerJobId", "JobState", "ExitCode", "NodeList", "WorkDir", "workdir", "identity", "scheduler_state",
     "node", "state", "cpu_state", "partitions", "eligible_for_full_node_submit", "eligible_reason",
@@ -267,6 +267,12 @@ def _row(row: dict, *, snapshot: bool) -> dict:
         with suppress(KeyError, TypeError):
             row = {**row, **compact(inspection)}
     result = _pick(row, _ROW, 384)
+    for action in ("submission", "adoption"):
+        if isinstance(receipt := row.get(action), dict):
+            result[action] = _pick(
+                receipt, ("job_id", "job_ids", "persistence_status", "submission_uncertain",
+                          "submission_reused", "reused", "blockers", "retry_permitted"), 256
+            )
     progress = row.get("progress")
     if snapshot and row.get("path_status") == "observed" and row.get("workdir") == row.get("resolved_workdir"):
         # Raw snapshot rows are per-directory observations. Do not attribute them to
@@ -282,8 +288,23 @@ def _row(row: dict, *, snapshot: bool) -> dict:
     return result
 
 
+def _batch_progress(data: dict, limit: int) -> dict:
+    progress = data.get("progress")
+    if not isinstance(progress, dict) or "processed" not in progress or "next_offset" not in progress:
+        return {}
+    result = _pick(progress, ("offset", "processed", "total", "scope", "next_offset"), 64)
+    for field in ("reconcile_task_ids", "retry_adoption_task_ids", "incomplete_task_ids", "reused_task_ids"):
+        if isinstance(ids := progress.get(field), list):
+            if len(_json(ids).encode()) <= limit:
+                result[field] = ids
+            else:
+                result[field + "_count"] = len(ids)
+    return {"progress": result}
+
+
 def _preview(data: dict, *, snapshot=False) -> dict:
     preview = _pick(data, _CRITICAL, 1536)
+    preview.update(_batch_progress(data, 1024))
     if isinstance(monitor := data.get("background_monitor"), dict):
         preview["background_monitor"] = _pick(
             monitor, ("status", "reason", "monitor_id", "submission_preserved"), 256
@@ -372,8 +393,10 @@ def bounded_reply(reply: types.CallToolResult, *, full_text=False, full_receipt=
     compact = _short_reply(message, preview, reply.isError)
     if len(compact.model_dump_json(by_alias=True).encode()) > WIRE_LIMIT:
         essential = _pick(data, _CRITICAL, 64)
+        essential.update(_batch_progress(data, 256))
         if isinstance(data.get("result"), dict):
             essential["result"] = _pick(data["result"], _CRITICAL, 64)
+            essential["result"].update(_batch_progress(data["result"], 256))
         essential.update(delivery=delivery, can_promote_to_success=False)
         compact = _short_reply(message, essential, reply.isError)
     return compact

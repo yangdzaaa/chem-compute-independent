@@ -1336,6 +1336,7 @@ class _ProjectVaspActions:
             outcome = {"task_id": task["task_id"]}
             outcomes.append(outcome)
             record = None
+            submitting = False
             try:
                 if values["engine"] not in PROJECT_BATCH_ENGINES:
                     raise ValueError("unsupported_engine")
@@ -1364,6 +1365,7 @@ class _ProjectVaspActions:
                 elif record and record.get("job_ids"):
                     # Keep the facade's identity/configuration checks on retry;
                     # it owns confirmed submission reuse and never needs a new prepare.
+                    submitting = True
                     outcome["submission"] = self.facade["submit"](values)
                     outcome["status"] = outcome["submission"].get("status", "unknown")
                 elif profile in environment_failures:
@@ -1376,10 +1378,14 @@ class _ProjectVaspActions:
                     if not batch_preparation_ready(preparation, execute=values["execute"]):
                         outcome.update(status="blocked", submission_attempted=False)
                     else:
+                        submitting = True
                         outcome["submission"] = self.facade["submit"](values)
                         outcome["status"] = outcome["submission"].get("status", "unknown")
             except (OSError, TypeError, ValueError) as exc:
                 outcome.update(status="blocked", blockers=[str(exc) or "batch_item_failed"])
+                if submitting and values["execute"] and isinstance(exc, OSError):
+                    # The transport may have failed after scheduler acceptance.
+                    outcome.update(status="uncertain", submission_uncertain=True, retry_permitted=False)
             reply = outcome.get("submission") or outcome
             status = str(outcome.get("status") or "unknown").strip().lower()
             if reply.get("next_action") == "retry_when_project_capacity_available":
