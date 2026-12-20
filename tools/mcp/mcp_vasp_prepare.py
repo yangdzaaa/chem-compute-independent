@@ -70,7 +70,16 @@ def _plan_preparation_resources(intent, *, target):
 
 
 
-def _reuse_prepared_inputs(intent, resource_plan):
+def _potential_selection(intent):
+    selection = {}
+    for source in (intent.input_bundle_arguments, intent.nested_preflight, intent.arguments):
+        for key in ("potential_family", "potential_mapping"):
+            if source.get(key) is not None:
+                selection.setdefault(key, source[key])
+    return selection
+
+
+def _reuse_prepared_inputs(intent, resource_plan, *, recompiled=False):
     arguments = intent.arguments
     remote_input_sources = intent.remote_input_sources
     nested_preflight = intent.nested_preflight
@@ -80,6 +89,7 @@ def _reuse_prepared_inputs(intent, resource_plan):
     remote_project_execution = intent.remote_project_execution
     previous_plan = intent.previous_plan
     local_bundle_path = intent.local_bundle_path
+    selection = _potential_selection(intent)
     if (
         execute
         and remote_project_execution
@@ -95,9 +105,9 @@ def _reuse_prepared_inputs(intent, resource_plan):
         and resource_plan.get("lease_scope_sha256") == previous_plan.get("lease_scope_sha256")
         and (resource_plan.get("authorization") or {}).get("lease_id")
         == previous_plan.get("lease_id")
-        and not (
-            input_bundle_arguments or remote_input_sources or arguments.get("materialize_arguments")
-        )
+        and not (remote_input_sources or arguments.get("materialize_arguments"))
+        and (not input_bundle_arguments or recompiled)
+        and (not (recompiled or selection) or previous_plan.get("remote_potential_selection") == selection)
         and not (arguments.get("neb_path") or arguments.get("candidate_source"))
     ):
         # Check local files and re-read the staged inputs before reusing a plan.
@@ -132,6 +142,8 @@ def _reuse_prepared_inputs(intent, resource_plan):
                     "remote_workdir": remote_workdir,
                     "resource_plan": resource_plan,
                     "submission_preflight": cached,
+                    **({"remote_potential_selection": previous_plan["remote_potential_selection"]}
+                       if "remote_potential_selection" in previous_plan else {}),
                     "readback_verified": cached.get("can_submit") is True,
                     "remote_staging": {"status": "skipped", "reused_existing_inputs": True},
                 },
@@ -306,6 +318,13 @@ def _project_facade_vasp_prepare(
     handoff = handoff if isinstance(handoff, dict) else {}
     if potentials.remote_potcar_generation:
         handoff = {}
+        stage_info["remote_potential_selection"] = _potential_selection(intent)
+        if intent.input_bundle_arguments and (reused := _reuse_prepared_inputs(
+            intent, resource_plan, recompiled=True
+        )):
+            cached, verified, error = reused
+            verified["execution_order"] = ["local_input_generation", *verified["execution_order"]]
+            return cached, {**stage_info, **verified}, error
     failure = _stage_prepared_remote_inputs(
         intent, potentials, stage_info, handoff, project_root=project_root, task_id=task_id,
         backend=backend, target=target, delegate=delegate, remote_executor=remote_executor,
@@ -388,6 +407,8 @@ def prepare_vasp_project(arguments, *, project_root, task_id, workdir, backend, 
             )
         }
         preparation_plan["lease_id"] = (preflight.get("authorization") or {}).get("lease_id")
+        if "remote_potential_selection" in prepare_stages:
+            preparation_plan["remote_potential_selection"] = prepare_stages["remote_potential_selection"]
         preparation_plan["lease_scope_sha256"] = preflight.get("lease_scope_sha256")
         for field in (
             "adsorption_scientific_policy", "xy_centering_policy", "xy_centering_reference",

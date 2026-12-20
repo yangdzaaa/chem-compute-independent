@@ -1,5 +1,8 @@
 """Read compact project-task evidence without observing or updating the original task."""
 
+import re
+
+from chem_compute_core.runtime_support import remote_read_path_blocker
 from chem_compute_ops.task_record_storage import task_record_ref
 
 _PROGRESS_FIELDS = {
@@ -30,8 +33,18 @@ def record_context(record, job, engine):
     if not record:
         return {}
     result = {}
+    context = record.get("context") or {}
+    index = context.get("array_task_index")
+    control = context.get("scheduler_workdir")
+    root = context.get("remote_root")
+    if (
+        engine == "vasp" and type(index) is int and index >= 0
+        and re.fullmatch(rf"[0-9]+_{index}", job)
+        and isinstance(control, str) and control.startswith("/")
+        and root and not remote_read_path_blocker(control, remote_root=root)
+    ):
+        result["scheduler_workdir"] = control
     if engine in {"gaussian", "orca", "md", "gromacs"}:
-        context = record.get("context") or {}
         selector = (
             ("input_file", "gaussian_log_name")
             if engine == "gaussian"

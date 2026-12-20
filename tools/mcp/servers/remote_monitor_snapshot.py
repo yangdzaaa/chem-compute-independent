@@ -392,6 +392,11 @@ def _merge_monitor_executions(executions: list[JsonDict]) -> JsonDict:
     return merged
 
 
+# Only the project adapter supplies indexed child bindings. Raw snapshot
+# arguments cannot opt into attributing a different directory to a job.
+ARRAY_DIRECTORIES: contextvars.ContextVar[dict[str, tuple[str, str]] | None] = (
+    contextvars.ContextVar("chem_compute_array_directories", default=None)
+)
 _MONITOR_ROOT: contextvars.ContextVar[str] = contextvars.ContextVar(
     "chem_compute_monitor_root", default=REMOTE_PROJECT_ROOT
 )
@@ -1865,6 +1870,20 @@ def _progress_observations(
 
 def _exclude_unverified_outputs(progress, lookup):
     """Do not attribute a previous allocation's tails or fatal markers to a reused path."""
+    from quantum_job_status import allocation_job_id
+
+    bindings = ARRAY_DIRECTORIES.get() or {}
+    by_directory = {}
+    for job_id, job in lookup.items():
+        if not job:
+            continue
+        directory = job.get("WorkDir")
+        if job_id in bindings:
+            controller, child = bindings[job_id]
+            if directory != controller or allocation_job_id(job) != job_id:
+                continue
+            directory = child
+        by_directory.setdefault(directory, []).append(job)
     fields = {
         "OUTCAR": ("outcar_tail", "latest_outcar_iteration", "latest_outcar_loop",
                    "outcar_nelm", "recent_outcar_forces", "outcar_settings"),
@@ -1874,7 +1893,7 @@ def _exclude_unverified_outputs(progress, lookup):
     }
     for task in progress:
         workdir = task.get("workdir")
-        matches = [job for job in lookup.values() if job and job.get("WorkDir") == workdir]
+        matches = by_directory.get(workdir, [])
         start = None
         if (len(matches) == 1 and task.get("resolved_workdir") == workdir
                 and "T" in str(matches[0].get("StartTime"))):

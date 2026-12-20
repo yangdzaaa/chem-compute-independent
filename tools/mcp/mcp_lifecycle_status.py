@@ -125,17 +125,28 @@ def _project_advice(summary: JsonDict) -> JsonDict:
     return {**summary, "next_step": action}
 
 
-def job_progress_summary(snapshot: JsonDict, job_id: str, workdir: str) -> JsonDict:
+def job_progress_summary(
+    snapshot: JsonDict, job_id: str, workdir: str, *, scheduler_workdir: str | None = None
+) -> JsonDict:
     """One VASP allocation from an existing remote_vasp_monitor_snapshot, no extra I/O."""
     from chem_compute_vasp.diagnostic_trends import bounded_progress_trends
     from project_monitor_events import _vasp_progress_row
+    from servers.remote_monitor_snapshot import ARRAY_DIRECTORIES
+
+    binding = (ARRAY_DIRECTORIES.get() or {}).get(job_id)
+    if binding and binding[1] == workdir:
+        scheduler_workdir = binding[0]
 
     projected = lifecycle_vasp_scheduler_projection(
         {"call_status": "ok", "result": snapshot}, enabled=True, job_ids=[job_id]
     )
     observation = scheduler_observation(projected, [job_id])
     job = ((snapshot.get("jobs") or {}).get("lookup_by_job") or {}).get(job_id) or {}
-    summary = _job_scheduler(observation, job, job_id, workdir, snapshot.get("queue") or {})
+    summary = _job_scheduler(
+        observation, job, job_id, scheduler_workdir or workdir, snapshot.get("queue") or {}
+    )
+    if scheduler_workdir:
+        summary.update(scheduler_workdir=scheduler_workdir, workdir=workdir)
     if summary["identity"] != "matched" or summary["status"] in {"pending", "unknown"}:
         return _project_advice(summary)
     tasks = [r for r in snapshot.get("progress") or [] if r.get("workdir") == workdir]

@@ -752,6 +752,17 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
     progress = args.get("include_progress", True) and engine == "vasp"
     budget = args.get("_inspection_budget") or DetailBudget(args, len(paths))
     want_logs = args.get("include_intermediate") and engine in LOG_ENGINES
+    controls = {
+        job: evidence["scheduler_workdir"]
+        for job, evidence in args.get("_overview_output_arguments", {}).items()
+        if evidence.get("scheduler_workdir")
+    }
+
+    def summarize(snapshot, job, path):
+        if job in controls:
+            return _summary(snapshot, job, path, scheduler_workdir=controls[job])
+        return _summary(snapshot, job, path)
+
     issues = []
     timings = Counter()
     reads = 0
@@ -764,6 +775,13 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
             return {}
         started = time.monotonic()
         reads += 1
+        token = None
+        if controls and tool == "remote_vasp_monitor_snapshot":
+            from servers.remote_monitor_snapshot import ARRAY_DIRECTORIES
+
+            token = ARRAY_DIRECTORIES.set({
+                job: (controls[job], paths[job]) for job in kw.get("job_ids", []) if job in controls
+            })
         try:
             response = lifecycle_delegate_tool(
                 server="remote-cluster",
@@ -781,6 +799,8 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
             )
             return {}
         finally:
+            if token is not None:
+                ARRAY_DIRECTORIES.reset(token)
             timings[tool] += round(time.monotonic() - started, 3)
         if not isinstance(response, dict) or not isinstance(response.get("result") or {}, dict):
             issues.append(tool + "_invalid_payload")
@@ -865,7 +885,7 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
             if job not in paths:
                 continue
             path = paths[job]
-            if job in rows or row.get("workdir") != path:
+            if job in rows or row.get("workdir") != controls.get(job, path):
                 rows[job] = {
                     **_unknown(job, path, "duplicate_or_mismatched_job"),
                     "identity": "mismatch",
@@ -904,7 +924,7 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
                 if (
                     isinstance(account, dict)
                     and queue.get("completeness") == "complete"
-                    and account.get("WorkDir") == paths[job]
+                    and account.get("WorkDir") == controls.get(job, paths[job])
                     and account.get("JobId") == job
                 ):
                     item = SnapshotRows(
@@ -916,7 +936,7 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
                             "queue": {"completeness": "complete", "jobs": []},
                             "jobs": {"lookup_by_job": {job: account}},
                         }
-                    ).summary(_summary, job, paths[job], include_progress=False)
+                    ).summary(summarize, job, paths[job], include_progress=False)
                     if item["identity"] == "matched" and item.get("scheduler_terminal_confirmed"):
                         item.update(progress_status="not_requested", detail_source="sacct")
                         if not want_logs:
@@ -979,7 +999,7 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
         selected_ids = set(selected)
         for job in jobs:
             item = index.summary(
-                _summary, job, paths[job], include_progress=progress and job in selected_ids
+                summarize, job, paths[job], include_progress=progress and job in selected_ids
             )
             if item["identity"] != "matched":
                 item["status"] = "unknown"

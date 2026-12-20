@@ -576,6 +576,18 @@ def test_array_rejects_conflicting_nested_resources_before_preparation(project):
     assert result["blockers"] == ["array_requires_identical_scheduler_context"]
 
 
+def test_batch_accepts_planned_scheduler_check_only_for_verified_preparation(project):
+    from project_vasp import batch_preparation_ready
+
+    stages = {"readback_verified": True, "submission_preflight": {"can_submit": True}}
+    response = {"status": "planned", "input_identity": {"POSCAR": {"sha256": "a" * 64}},
+                "prepare_stages": stages}
+    assert batch_preparation_ready(response, execute=True)
+    for key, override in [("readback_verified", False), ("submission_preflight", {"can_submit": False})]:
+        assert not batch_preparation_ready({**response, "prepare_stages": {**stages, key: override}}, execute=True)
+    assert not batch_preparation_ready({**response, "input_identity": {}}, execute=True)
+
+
 def test_batch_isolates_one_failed_prepare_and_continues_other_tasks(project):
     _, args, _ = project
     submitted = []

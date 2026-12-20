@@ -207,7 +207,23 @@ def _tracked_project_status(arguments: JsonDict) -> JsonDict:
         status_arguments.update({k: arguments[k] for k in inspection_options() if k in arguments})
     if arguments.get("manifest_path") is not None:
         status_arguments["manifest_path"] = arguments["manifest_path"]
-    delegated = chem_compute_real_run_status(status_arguments)
+    if engine == "vasp" and arguments.get("scheduler_workdir") and len(job_ids) == 1:
+        from project_status_overview_records import record_context
+        from project_tasks import latest_task
+        from servers.remote_monitor_snapshot import ARRAY_DIRECTORIES
+
+        record = latest_task(arguments) or {}
+        control = record_context(record, job_ids[0], engine).get("scheduler_workdir")
+        if (not control or record.get("job_ids") != job_ids or record.get("submission_uncertain")
+                or (record.get("context") or {}).get("remote_workdir") != remote_workdir):
+            return {"status": "blocked", "blockers": ["array_child_binding_mismatch"]}
+        token = ARRAY_DIRECTORIES.set({job_ids[0]: (control, remote_workdir)})
+        try:
+            delegated = chem_compute_real_run_status(status_arguments)
+        finally:
+            ARRAY_DIRECTORIES.reset(token)
+    else:
+        delegated = chem_compute_real_run_status(status_arguments)
     status_extra: JsonDict = {"status_executed": observe}
     observation = delegated.get("scheduler_observation")
     if observe and isinstance(observation, dict):

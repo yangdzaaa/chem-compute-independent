@@ -724,10 +724,19 @@ def batch_preparation_ready(outcome, *, execute):
     if outcome.get("persistence_status") == "failed":
         return False
     status = str(outcome.get("status") or "").strip().lower()
-    if not execute and status == "planned":
-        return True
     if execute and outcome.get("can_submit") is False:
         return False
+    if status == "planned":
+        if not execute:
+            return True
+        # Remote VASP returns the dry-run scheduler preflight status even
+        # after the input bundle has been materialized and read back.
+        stages = outcome.get("prepare_stages") or {}
+        preflight = stages.get("submission_preflight") or {}
+        return (
+            stages.get("readback_verified") is True and preflight.get("can_submit") is True
+            and not preflight.get("blockers") and bool(outcome.get("input_identity"))
+        )
     return status in {"ok", "prepared", "ready", "pass", "passed", "success", "completed", "staged"}
 
 

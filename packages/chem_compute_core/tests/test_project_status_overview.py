@@ -98,6 +98,39 @@ def test_task_selection_is_scoped_and_preserves_unknowns(overview, monkeypatch):
     assert result["status"] == "blocked"
 
 
+@pytest.mark.parametrize("index,identity", [(0, "matched"), (1, "mismatch"), (None, "mismatch")])
+def test_array_controller_directory_requires_matching_saved_index(overview, monkeypatch, index, identity):
+    mod, args = overview
+    record = dict(project_root=args["project_root"], task_id="H2-sp", job_ids=["731_0"], context={
+        "engine": "vasp", "target": "default", "remote_workdir": "/calc/H2",
+        "remote_root": "/calc", "scheduler_workdir": "/calc/controller", "array_task_index": index,
+    })
+    monkeypatch.setattr(mod, "selected_latest_tasks", lambda _: [record])
+    def observe(**request):
+        from servers.remote_monitor_snapshot import _exclude_unverified_outputs
+
+        assert request["arguments"]["workdirs"] == ["/calc/H2"]
+        lookup = {"731_0": {"JobId": "731_0", "WorkDir": "/calc/controller",
+                            "JobState": "COMPLETED", "StartTime": "2026-01-01T00:00:00", "ExitCode": "0:0"}}
+        task = {"workdir": "/calc/H2", "resolved_workdir": "/calc/H2", "files": {
+            name: {"path_status": "observed", "resolved_path": "/calc/H2/" + name, "mtime_epoch_seconds": mtime}
+            for name, mtime in (("OUTCAR", 1767225610), ("OSZICAR", 1767225590))
+        }}
+        _exclude_unverified_outputs([task], lookup)
+        assert "OSZICAR" in task["excluded_outputs"]
+        assert ("OUTCAR" not in task["excluded_outputs"]) == (index == 0)
+        return {"result": {"status": "completed", "jobs": {"lookup_by_job": lookup},
+                           "transport_receipt": {"status": "fixture"}}}
+
+    monkeypatch.setattr(mod, "lifecycle_delegate_tool", observe)
+    result = mod.project_status_overview(dict(args, task_ids=["H2-sp"], execute=True))
+    assert result["jobs"][0]["identity"] == identity, result
+    assert result["jobs"][0]["workdir"] == "/calc/H2"
+    from servers.remote_monitor_snapshot import ARRAY_DIRECTORIES
+
+    assert ARRAY_DIRECTORIES.get() is None
+
+
 def test_unavailable_queue_does_not_trigger_mass_directory_queries(overview, monkeypatch):
     mod, args = overview
     tools = []

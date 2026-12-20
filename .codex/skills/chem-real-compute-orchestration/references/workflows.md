@@ -153,6 +153,12 @@ order. Add `execute=true` to refresh the registered local tasks in the same
 request. The batch returns compact rows. Read `last_attempt` for newer
 observation failures, and refresh the individual task before acting on a stale
 recovery card. Missing and unobserved tasks remain visible.
+Preserve case in task IDs. For live VASP arrays call project_status with
+the indexed child task_ids. Slurm reports the array control directory,
+while each child's output must resolve inside its own recorded run directory.
+If either identity or the output timestamp cannot be verified, reconcile the
+child before treating the data as current. Scheduler completion alone does
+not establish electronic or ionic convergence.
 
 ```json mcp=chem_compute_project_monitor case=saved_monitor_batch
 {
@@ -277,6 +283,9 @@ to enforce submission order or a node budget. Native project arrays use VASP.
 Check each preparation and submission result. Missing, denied, uncertain or
 blocked preparation never starts a job. An array requires distinct task and
 control paths and one scheduler configuration after restoring saved tasks.
+For remote VASP a planned scheduler check can accompany real preparation.
+Require verified readback, input identity and a passing submission preflight.
+Only a separate scheduler receipt identifies a submitted job.
 If a concurrent submission wins, reconcile the listed tasks before retry.
 
 ```json mcp=chem_compute_project_batch case=independent_mixed_preview

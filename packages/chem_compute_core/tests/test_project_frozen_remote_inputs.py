@@ -7,7 +7,8 @@ import pytest
 from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module
 
 
-@pytest.mark.parametrize("damage", [None, "changed", "missing", "symlink", "remote_potcar_changed"])
+@pytest.mark.parametrize("damage", [None, "changed", "missing", "symlink", "remote_potcar_changed",
+                                    "recompiled", "new_potential"])
 def test_frozen_three_file_prepare_reuses_only_hash_verified_remote_plan(tmp_path, monkeypatch, damage):
     load_chem_mcp_server()
     names = ("INCAR", "POSCAR", "KPOINTS")
@@ -43,13 +44,21 @@ def test_frozen_three_file_prepare_reuses_only_hash_verified_remote_plan(tmp_pat
         execute=True, remote_workdir="/scratch/task", remote_project_execution=True,
         previous_plan=previous, local_bundle_path=tmp_path,
     )
-    result = load_mcp_module("mcp_vasp_prepare")._reuse_prepared_inputs(intent, resource)
-    if damage in {"changed", "missing", "symlink"}:
+    reuse = load_mcp_module("mcp_vasp_prepare")._reuse_prepared_inputs
+    recompiled = damage in {"recompiled", "new_potential"}
+    if recompiled:
+        previous["remote_potential_selection"] = {"potential_family": "PBE"}
+        intent.input_bundle_arguments.update(defer_potcar=True, potential_family="PBE")
+        assert reuse(intent, resource) is None
+        if damage == "new_potential":
+            intent.input_bundle_arguments["potential_mapping"] = {"H": "H_h"}
+    result = reuse(intent, resource, recompiled=recompiled)
+    if damage in {"changed", "missing", "symlink", "new_potential"}:
         assert result is None and not calls
     else:
         checked, stages, error = result
         assert error is None and len(calls) == 1
         assert stages["remote_staging"]["reused_existing_inputs"] is True
-        assert stages["readback_verified"] is (damage is None)
-        assert checked["can_submit"] is (damage is None)
+        assert stages["readback_verified"] is (damage in {None, "recompiled"})
+        assert checked["can_submit"] is (damage in {None, "recompiled"})
     assert not (tmp_path / "POTCAR").exists()

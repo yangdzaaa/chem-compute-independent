@@ -9,6 +9,7 @@ import re
 import time
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta, timezone
+from functools import partial
 
 from mcp_lifecycle_status import _project_advice
 
@@ -401,7 +402,8 @@ def enrich_native_evidence(rows, target, root, fetch, *, deadline):
         from mcp_lifecycle_status import job_progress_summary
 
         for row in batch:
-            fresh = index.summary(job_progress_summary, row["job_id"], row["workdir"])
+            reducer = partial(job_progress_summary, scheduler_workdir=row.get("scheduler_workdir"))
+            fresh = index.summary(reducer, row["job_id"], row["workdir"])
             evidence = fresh.get("numerical_evidence") or {}
             same_allocation = (
                 fresh["identity"] == "matched"

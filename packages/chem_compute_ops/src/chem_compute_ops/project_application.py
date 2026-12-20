@@ -154,7 +154,7 @@ class ProjectApplication:
     def _monitor_batch(self, arguments: JsonDict) -> JsonDict:
         ids = arguments["task_ids"]
         if not isinstance(ids, list) or not 1 <= len(ids) <= 100 or any(
-            not isinstance(task, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,127}", task)
+            not isinstance(task, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", task)
             for task in ids
         ) or len(set(ids)) != len(ids) or any(
             key in arguments for key in ("task_id", "aimd_run_id", "aimd_attempt", "openmm_seeds")
@@ -185,7 +185,8 @@ class ProjectApplication:
             }
             if live and record:
                 if context.get("engine") == "vasp":
-                    row.update(status="blocked", blockers=["project_monitor_non_vasp_only"], recovery=None)
+                    row.update(status="blocked", blockers=["project_monitor_non_vasp_only"],
+                               recovery=None, next_action="status")
                 elif context.get("backend") != "local":
                     row.update(status="blocked", blockers=["monitor_batch_live_requires_local_task"], recovery=None)
                 else:

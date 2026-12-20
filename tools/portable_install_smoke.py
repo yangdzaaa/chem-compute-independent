@@ -258,6 +258,9 @@ def bind_regression_template(request):
 
 def bind_template(skill, tool, arguments):
     """Fill documented runtime inputs solely to verify JSON Schema binding."""
+    if "server" in arguments and arguments.get("tool") == tool and "arguments" in arguments:
+        return {**arguments, "arguments": bind_template(skill, tool, arguments["arguments"])}
+
     def bind(value):
         if isinstance(value, str) and value.startswith("<") and value.endswith(">"):
             label = value.lower().replace("-", "").replace("_", "")
