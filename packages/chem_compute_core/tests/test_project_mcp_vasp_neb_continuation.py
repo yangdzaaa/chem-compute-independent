@@ -112,6 +112,21 @@ def test_stage_vasp_neb_continuation_preview_is_fail_closed_before_authority(
     assert not (tmp_path / "staging").exists()
 
 
+def test_neb_continuation_preview_retains_geometry_with_remote_only_potcar(tmp_path):
+    source = _continuation_root(tmp_path)
+    (source / "POTCAR").unlink()
+    with start_mcp_server("vasp") as process:
+        initialize_mcp(process)
+        payload = call_mcp_tool(process, "stage_vasp_neb_continuation", {
+            "source_root": str(source), "staging_root": str(tmp_path / "staging"),
+            "task_id": "example", "neb_images": 2, "submit_script_name": "submit.vasp", "dry_run": True,
+        })
+    assert payload["status"] == "BLOCK"
+    assert payload["blockers"] == ["continuation_required_file_missing:POTCAR"]
+    assert payload["geometry_review"]["images"][1]["source_relative_path"] == "01/CONTCAR"
+    assert not payload["can_submit"] and not (tmp_path / "staging").exists()
+
+
 def test_stage_vasp_neb_continuation_rejects_write_without_ticket(tmp_path: Path) -> None:
     source = _continuation_root(tmp_path)
     process = start_mcp_server("vasp")

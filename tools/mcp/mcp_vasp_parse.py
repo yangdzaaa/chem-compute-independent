@@ -251,6 +251,50 @@ def _project_facade_vasp_parse_local_outputs(arguments: JsonDict, *, project_roo
         )
 
 
+def _restore_neb_images(project_root, task_id, collection, snapshot):
+    """Never reinterpret a collection of internal images as an endpoint-to-endpoint path."""
+    from chem_compute_vasp.modeling import NebCandidatePath, review_neb_candidate_path
+    from project_tasks import latest_task
+
+    task = latest_task({"project_root": str(project_root), "task_id": task_id}) or {}
+    context = task.get("context") or {}
+    if not context.get("neb_path"):
+        return {}
+    receipt = task.get("retained_vasp_collection") or {}
+    if (not task.get("calculation_id") or receipt.get("calculation_id") != task["calculation_id"]
+            or receipt.get("task_id") != task_id or receipt.get("target") != context.get("target")
+            or not collection.get("remote_workdir")
+            or receipt.get("remote_workdir") != collection["remote_workdir"]
+            or context.get("remote_workdir") != collection["remote_workdir"]):
+        raise ValueError("neb_collected_path_binding_mismatch")
+    artifacts = {item["name"]: item for item in receipt.get("artifacts", [])}
+    for name, identity in snapshot.identity.items():
+        saved = artifacts.get(name, {})
+        if (saved.get("sha256") != identity["sha256"] or saved.get("bytes") != identity["bytes"]
+                or saved.get("remote_sha256") != identity["sha256"]):
+            raise ValueError("neb_collected_output_binding_mismatch:" + name)
+    reviewed = review_neb_candidate_path(NebCandidatePath.model_validate(context["neb_path"]))
+    if reviewed["status"] != "ok":
+        raise ValueError("neb_collected_path_review_mismatch")
+    actual, restored = task.get("input_identity") or {}, {}
+    for image in reviewed["images"]:
+        name = image["image_id"] + "/POSCAR"
+        source = image["poscar_content"].encode()
+        file = snapshot.directory / name
+        identity = {"sha256": image["sha256"], "bytes": len(source)}
+        if any((actual.get(name) or {}).get(key) != value for key, value in identity.items()):
+            raise ValueError("neb_collected_image_hash_mismatch:" + name)
+        if file.exists():
+            if file_sha256(file) != image["sha256"]:
+                raise ValueError("neb_collected_image_hash_mismatch:" + name)
+        else:
+            file.parent.mkdir(exist_ok=True)
+            with file.open("xb") as stream:
+                stream.write(source)
+            restored[name] = identity
+    return restored
+
+
 def _project_facade_vasp_parse_neb_outputs(arguments: JsonDict, *, project_root: Path, task_id: str, workdir: Path, output_dir: Path, backend: str, execute_requested: bool, collection: JsonDict | None, delegate) -> JsonDict:
     from output_identity import verified_output_snapshot
     from project_neb import safe_neb_artifact_name
@@ -275,6 +319,7 @@ def _project_facade_vasp_parse_neb_outputs(arguments: JsonDict, *, project_root:
         ) as snapshot:
             from chem_compute_vasp.calculation_analysis import incar_values
 
+            prepared = _restore_neb_images(project_root, task_id, collection, snapshot) if collection else {}
             incar_path = snapshot.directory / "INCAR"
             incar = incar_values(incar_path.read_text()) if incar_path.is_file() else {}
             image_ids = sorted(
@@ -283,6 +328,8 @@ def _project_facade_vasp_parse_neb_outputs(arguments: JsonDict, *, project_root:
             )
             if "IMAGES" in incar and incar["IMAGES"] != str(len(image_ids) - 2):
                 raise ValueError("neb_images_incar_mismatch")
+            if image_ids != [f"{index:02d}" for index in range(len(image_ids))]:
+                raise ValueError("neb_collected_path_missing_or_misnumbered_images")
             sidecar = snapshot.directory / "neb-path.json"
             if sidecar.is_file():
                 from chem_compute_vasp.modeling import NebCandidatePath, review_neb_candidate_path
@@ -334,6 +381,7 @@ def _project_facade_vasp_parse_neb_outputs(arguments: JsonDict, *, project_root:
                     "output_identity": snapshot.identity,
                     "output_origin": snapshot.origin,
                     "parser_contract": "chem_compute_vasp.neb_observation.v1",
+                    **({"analysis_input_identity": prepared} if prepared else {}),
                     "parser_parameters": {"analysis_kind": "neb"},
                     "analyze_executed": True,
                     "scientific_qualification_passed": False,

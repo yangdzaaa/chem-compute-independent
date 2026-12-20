@@ -380,8 +380,9 @@ def find_frequency_outcar(workdir: Path, names: tuple[str, ...]) -> Path | None:
     return None
 
 
-def observe_frequency_outcar(outcar: Path) -> JsonDict:
-    summary = stream_outcar_summary(outcar, 2_000_000)
+def observe_frequency_outcar(outcar: Path, *, summary: JsonDict | None = None) -> JsonDict:
+    if summary is None:
+        summary = stream_outcar_summary(outcar, 2_000_000)
     count = summary.get("frequency_mode_count", 0)
     imaginary = summary.get("frequency_imaginary_mode_count", 0)
     tail_only = outcar.name.endswith(".tail")
@@ -399,6 +400,7 @@ def observe_frequency_outcar(outcar: Path) -> JsonDict:
         "source_name": outcar.name.removesuffix(".tail"),
         "tail_only": tail_only,
         "observed_mode_count": count,
+        "min_frequency_cm1": summary.get("frequency_min_cm1"),
         "completed": complete,
         "imaginary_mode_count": imaginary,
         "imaginary_modes_cm1": summary.get("frequency_imaginary_modes_cm1", []),

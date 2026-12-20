@@ -97,18 +97,38 @@ def test_neb_interpolation_preserves_atom_identity_into_path_review() -> None:
     assert review["status"] == "ok"
 
 
-def test_neb_interpolation_preserves_existing_refusal_of_unmapped_constraints() -> None:
+@pytest.mark.parametrize("shortest_cartesian", [False, True])
+def test_neb_interpolation_preserves_stationary_atoms_into_vasp_images(shortest_cartesian):
     request = _request()
     request = request.model_copy(
         update={
+            "shortest_cartesian": shortest_cartesian,
             "initial_structure": request.initial_structure.model_copy(
                 update={"constraints": ((1,),)}
             ),
             "final_structure": request.final_structure.model_copy(update={"constraints": ((1,),)}),
         }
     )
-    with pytest.raises(ValueError, match="constraints cannot be preserved"):
-        interpolate_neb_candidates(request)
+    path = build_neb_candidate_path(request, interpolate_neb_candidates(request))
+    review = review_neb_candidate_path(path)
+    assert review["status"] == "ok"
+    for image in review["images"]:
+        atoms = read(StringIO(image["poscar_content"]), format="vasp")
+        assert atoms.constraints[0].index.tolist() == [1]
+        assert atoms.positions[1] == pytest.approx([4, 4, 4])
+
+
+def test_neb_refuses_moving_fixed_atom_and_different_identity_before_interpolation():
+    request = _request()
+    changed = request.model_copy(update={
+        name: getattr(request, name).model_copy(update={"constraints": ((0,),)})
+        for name in ("initial_structure", "final_structure")
+    })
+    with pytest.raises(ValueError, match="fixed_atom_moved"):
+        interpolate_neb_candidates(changed)
+    changed = request.model_copy(update={"final_structure": _request(custom_identity=True).final_structure})
+    with pytest.raises(ValueError, match="map_endpoint_atom_identities"):
+        interpolate_neb_candidates(changed)
 
 
 @pytest.mark.parametrize(

@@ -21,6 +21,8 @@ Derivation:
 - Minimal `INCAR`, `OSZICAR`, complete force blocks, and completion markers are
   added so the Chem Compute project provider can exercise its input and bounded
   observation contracts without running VASP.
+  Synthetic OSZICAR F follows OUTCAR TOTEN. E0 follows the extrapolated
+  energy used by pymatgen, which differs for all three images.
 
 Expected pymatgen `2026.5.4` replay:
 

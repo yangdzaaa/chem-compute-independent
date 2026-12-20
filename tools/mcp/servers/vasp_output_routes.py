@@ -12,8 +12,9 @@ from chem_compute_vasp.aimd_trajectory import parse_aimd_result, parse_poscar_co
 from chem_compute_vasp.aimd_trajectory import parse_oszicar_md as parse_oszicar_md
 from chem_compute_vasp.aimd_trajectory import parse_xdatcar_steps as parse_xdatcar_steps
 from chem_compute_vasp.calculation_analysis import (
-    outcar_harmonic_thermochemistry,
+    evaluate_outcar_spectrum,
     parse_slow_growth_report,
+    read_outcar_spectrum,
 )
 from chem_compute_vasp.dos import render_vaspkit_pdos_png, vaspkit_projected_dos_sum
 from chem_compute_vasp.force_metrics import parse_force_metrics
@@ -833,14 +834,32 @@ def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
                 workdir,
                 ("vib/OUTCAR", "vib/OUTCAR-", "OUTCAR", "OUTCAR-"),
             )
-        if outcar is not None:
-            result["outcar_frequency_summary"] = observe_frequency_outcar(outcar)
+        if outcar is None:
+            if "temperature_k" not in arguments:
+                return result
+            raise ValueError("frequency_outcar_missing")
+        summary = {}
+        try:
+            if "temperature_k" in arguments:
+                spectrum = read_outcar_spectrum(outcar, summary_out=summary)
+        finally:
+            observation = observe_frequency_outcar(outcar, summary=summary or None)
+            result["outcar_frequency_summary"] = observation
+            if not result["frequency_count"] and observation["observed_mode_count"]:
+                from chem_compute_vasp.text_output import _THZ_TO_CM1
+
+                result.update(
+                    frequency_source=outcar.name,
+                    frequency_count=observation["observed_mode_count"],
+                    imaginary_mode_count=observation["imaginary_mode_count"],
+                    min_frequency=observation["min_frequency_cm1"] / _THZ_TO_CM1,
+                    imaginary_modes=[value / _THZ_TO_CM1 for value in observation["imaginary_modes_cm1"]],
+                    spectrum_review=observation["observation"],
+                )
         if "temperature_k" not in arguments:
             return result
-        if outcar is None:
-            raise ValueError("frequency_outcar_missing")
-        result["harmonic_thermochemistry"] = outcar_harmonic_thermochemistry(
-            outcar,
+        result["harmonic_thermochemistry"] = evaluate_outcar_spectrum(
+            spectrum,
             temperature=arguments["temperature_k"],
             expected_mode_count=arguments["expected_mode_count"],
             transition_state=arguments.get("transition_state", False),
@@ -898,6 +917,7 @@ def parse_phonon_result(workdir: Path) -> JsonDict:
         "force_constants_present": force_constants.exists() and force_constants.stat().st_size > 0,
         "phonopy_yaml": str(phonopy_yaml) if phonopy_yaml.exists() else None,
         "frequency_count": len(frequencies),
+        "frequency_source": phonopy_yaml.name if frequencies else None,
         "frequency_unit": "THz",
         "spectrum_review": "missing" if not frequencies else (
             "imaginary_modes_observed" if imaginary else "no_imaginary_modes_observed"

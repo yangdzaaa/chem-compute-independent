@@ -18,7 +18,11 @@ from chem_compute_core import (
 )
 from chem_compute_vasp.modeling.adapters import snapshot_to_ase
 from chem_compute_vasp.modeling.common import LocalModelCandidate, _hash
-from chem_compute_vasp.modeling.neb import NebInterpolationRequest, NebOptimizationRequest
+from chem_compute_vasp.modeling.neb import (
+    NebInterpolationRequest,
+    NebOptimizationRequest,
+    _check_fixed_atoms,
+)
 from chem_compute_vasp.modeling.structures import LocalStructureSnapshot
 from chem_compute_vasp.neb_structure_review import analyze_vasp_neb_image_sequence
 
@@ -65,6 +69,7 @@ class NebCandidatePath(BaseModel):
             raise ValueError("neb_endpoint_geometry_context_mismatch")
         if initial.constraints != final.constraints or initial.atom_identity != final.atom_identity:
             raise ValueError("neb_endpoint_atom_identity_mismatch")
+        _check_fixed_atoms(initial, final)
         if len(self.candidates) != request.intermediate_image_count:
             raise ValueError("neb_candidate_image_count_mismatch")
         request_sha256 = _hash(request.model_dump(mode="json", exclude={"decision_context"}))
@@ -101,6 +106,7 @@ class NebCandidatePath(BaseModel):
                 or snapshot.atom_identity != initial.atom_identity
             ):
                 raise ValueError("neb_image_atom_identity_mismatch")
+            _check_fixed_atoms(initial, snapshot)
             if candidate.decision_context != request.decision_context:
                 raise ValueError("neb_candidate_decision_context_mismatch")
         if self.content_sha256 != _hash(self.model_dump(mode="json", exclude={"content_sha256"})):

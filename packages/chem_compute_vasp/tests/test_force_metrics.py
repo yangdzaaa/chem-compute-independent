@@ -13,6 +13,18 @@ def block(*forces):
     )
 
 
+def test_hessian_subspace_uses_cartesian_flags_even_for_direct_coordinates():
+    from chem_compute_vasp.force_metrics import check_hessian_subspace
+
+    cell = ((10, 10, 0), (0, 10, 0), (2, 1, 10))
+    check_hessian_subspace([[True, True, False], [False] * 3], cell, "5")
+    check_hessian_subspace([[True] * 3], cell, "6")
+    with pytest.raises(ValueError, match="cartesian_hessian_differs"):
+        check_hessian_subspace([[True, False, False]], cell, "5")
+    with pytest.raises(ValueError, match="require_ibrion5"):
+        check_hessian_subspace([[False] * 3], cell, "6")
+
+
 def test_final_complete_block_preserves_historical_peak_and_mask():
     mask = [[False] * 3, [True, False, True]]
     text = block((1, 0, 0), (0.4, 0, 0)) + block((0.8, 0, 0), (0.03, 0.9, 0.04))

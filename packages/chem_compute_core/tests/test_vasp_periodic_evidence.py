@@ -1017,7 +1017,8 @@ def test_saddle_uses_lattice_direction_for_skew_cell(tmp_path, public_vasp_route
     mode = start + "1 f/i= 2 THz 66.7 cm-1 8.3 meV\n X Y Z dx dy dz\n0 0 0 1 1 0\n" + end
     (vibration / "OUTCAR").write_text(mode)
     details = public_vasp_route(example)["details"]
-    assert details["saddle"]["status"] == "review", details["saddle"]
+    # T F F moves along a=(10,10,0) in the path, but along Cartesian x for IBRION=5.
+    assert details["saddle"]["blockers"] == ["cartesian_hessian_differs_from_relaxation_subspace"]
     observed = details["image_observations"]["01"]
     assert observed["active_max_force_ev_per_ang"] == pytest.approx(.02 / 2**.5)
     assert observed["max_force_ev_per_ang"] > .03
@@ -1366,6 +1367,43 @@ def test_vibration_unit_consistency_stdio(tmp_path, route):
     assert result["zero_point_energy_ev"] == pytest.approx(.0062)
     assert check_mode(.0124)["status"] == "unavailable"
     assert check_mode("1E-12")["status"] == "unavailable"
+
+
+def test_native_outcar_frequency_summary_stdio(tmp_path, route):
+    (tmp_path / "OUTCAR").write_text(
+        "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+        "1 f = 3 THz 100 cm-1 12.4 meV\n2 f/i = 1.5 THz 50 cm-1 6.2 meV\n"
+        "General timing and accounting informations\n"
+    )
+    for settings in ({}, {"temperature_k": 298.15, "expected_mode_count": 2}):
+        report = route("vasp_parse_phonon", tmp_path, **settings)
+        assert report["frequency_count"] == 2
+        assert report["frequency_source"] == "OUTCAR"
+        assert report["frequency_unit"] == "THz"
+        assert report["imaginary_mode_count"] == 1
+        assert report["imaginary_modes"] == pytest.approx([-1.49896229])
+        assert report["min_frequency"] == pytest.approx(-1.49896229)
+        assert report["outcar_frequency_summary"]["imaginary_modes_cm1"] == [-50]
+        if settings:
+            assert report["harmonic_thermochemistry"]["reason"] == "unexpected_imaginary_mode_count"
+    (tmp_path / "band.yaml").write_text("frequency: 5\n")
+    report = route("vasp_parse_phonon", tmp_path)
+    assert report["frequency_count"] == 1
+    assert report["imaginary_mode_count"] == 0
+    assert report["frequency_source"] == "band.yaml"
+    assert report["outcar_frequency_summary"]["observed_mode_count"] == 2
+
+
+def test_phonon_displacement_profile_stdio(tmp_path, route):
+    def check(tags):
+        (tmp_path / "INCAR").write_text(f"ENCUT=450\nEDIFF=1e-8\n{tags}\n")
+        return route("vasp_validate_incar_profile", tmp_path, profile="phonon", require_runbook_profile=False)
+
+    assert check("IBRION=8")["status"] == "ok"
+    assert check("IBRION=7\nNFREE=0")["status"] == "ok"
+    assert check("IBRION=6")["status"] == "ok"
+    assert check("IBRION=5\nNFREE=3")["status"] == "invalid"
+    assert check("IBRION=5\nNFREE=4")["status"] == "ok"
 
 
 def test_output_recovery_stdio(tmp_path, route):

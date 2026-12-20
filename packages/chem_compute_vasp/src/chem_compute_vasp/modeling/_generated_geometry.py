@@ -31,8 +31,11 @@ def _geometry_arrays(
     return cell, positions
 
 
-def _validate_generation_source(snapshot: LocalStructureSnapshot, *, label: str) -> None:
-    if snapshot.constraints:
+def _validate_generation_source(
+    snapshot: LocalStructureSnapshot, *, label: str,
+    mapped_constraints: tuple[tuple[int, ...], ...] = (),
+) -> None:
+    if snapshot.constraints != mapped_constraints:
         raise ValueError(
             f"{label}: constraints cannot be preserved without an explicit constraint mapping; "
             "prescribed geometry generation refused"
@@ -51,6 +54,7 @@ def _validate_generated_geometry(
     expected_displacements_angstrom: Any,
     expected_pbc: tuple[bool, bool, bool],
     label: str,
+    mapped_constraints: tuple[tuple[int, ...], ...] = (),
 ) -> None:
     """Compare actual output to an independently specified Cartesian displacement.
 
@@ -62,7 +66,7 @@ def _validate_generated_geometry(
         raise ValueError(f"{label}: atom count or species ordering changed")
     if snapshot.pbc != expected_pbc:
         raise ValueError(f"{label}: periodic-boundary flags changed")
-    if snapshot.constraints:
+    if snapshot.constraints != mapped_constraints:
         raise ValueError(f"{label}: unexpected constraints in generated structure")
     cell, reference = _geometry_arrays(
         reference_species, reference_cell, reference_fractional, label=f"{label} reference"

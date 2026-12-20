@@ -673,6 +673,7 @@ def test_project_service_qualifies_complete_official_pymatgen_fixture() -> None:
     assert result.status == "internal_review_candidate", result.blockers
     assert result.qualification is not None
     assert result.qualification.forward_barrier_ev == pytest.approx(0.32520181)
+    assert result.qualification.energy_convention == "sigma_to_zero"
     assert result.qualification.scientific_success is False
     assert result.full_artifact_readback_verified is True
     assert len(result.artifact_refs) == 11

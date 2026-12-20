@@ -239,7 +239,13 @@ class VaspNebImageObservation(BaseModel):
     resolved_workdir: str | None = None
     ionic_step: int | float | None = None
     final_energy_ev: float | None = None
+    energy_sigma0_ev: float | None = Field(
+        default=None, allow_inf_nan=False, exclude_if=lambda value: value is None,
+    )
     max_force_ev_per_ang: float | None = None
+    neb_optimizer_max_force_ev_per_ang: float | None = Field(
+        default=None, ge=0, allow_inf_nan=False, exclude_if=lambda value: value is None,
+    )
     required_accuracy: Literal["reached", "not_reached", "unknown"]
     runtime_fatal_markers: tuple[str, ...] = ()
     runtime_fatal_status: Literal["observed", "none_observed", "unknown"]
@@ -394,9 +400,11 @@ def _parse_image(image: VaspNebImageInput) -> VaspNebImageObservation:
     # Old runs and prior ionic cycles cannot supply a restarted image's final forces.
     boundaries = list(re.finditer(r"(?im)^\s*vasp\.\d|Iteration\s+\d+\(\s*1\)", outcar_text))
     final_cycle = outcar_text[boundaries[-1].start():] if boundaries else outcar_text
-    ionic_step, oszicar_energy = _parse_latest_oszicar(oszicar_text)
+    ionic_step, oszicar_energy, oszicar_e0 = _parse_latest_oszicar(oszicar_text)
     outcar_energy = _parse_latest_toten(final_cycle)
-    final_energy = oszicar_energy if oszicar_energy is not None else outcar_energy
+    sigma = re.findall(r"energy\(sigma->0\)\s*=\s*(\S+)", final_cycle)
+    sigma0 = _finite_float(sigma[-1]) if sigma else None
+    final_energy = outcar_energy if outcar_energy is not None else oszicar_energy
     structure = _select_structure(files)
     max_force = _parse_last_complete_force(
         final_cycle,
@@ -421,19 +429,33 @@ def _parse_image(image: VaspNebImageInput) -> VaspNebImageObservation:
         blockers.append("internal_image_accuracy_not_reached")
     if boundaries and outcar_energy is None:
         blockers.append("latest_cycle_energy_missing")
-    sigma = re.findall(rf"energy\(sigma->0\)\s*=\s*({_FLOAT})", final_cycle)
-    candidates = [outcar_energy, _finite_float(sigma[-1]) if sigma else None]
-    if outcar_energy is not None and oszicar_energy is not None and not any(
-        value is not None and math.isclose(value, oszicar_energy, abs_tol=1e-5, rel_tol=1e-7)
-        for value in candidates
+    # OSZICAR F is free energy (TOTEN). E0 is a separate extrapolation.
+    if outcar_energy is not None and oszicar_energy is not None and not math.isclose(
+        outcar_energy, oszicar_energy, abs_tol=1e-5, rel_tol=1e-7
     ):
         blockers.append("oszicar_outcar_energy_mismatch")
+    if sigma and (sigma0 is None or (oszicar_e0 is not None and not math.isclose(
+        sigma0, oszicar_e0, abs_tol=1e-5, rel_tol=1e-7
+    ))):
+        blockers.append("oszicar_outcar_sigma0_mismatch")
     if fatal_status == "unknown":
         blockers.append("outcar_truncated_before_runtime_fatal_evidence")
     if fatal_markers:
         blockers.append("runtime_fatal_markers_observed")
     if structure is None:
         blockers.append("no_complete_poscar_or_contcar_structure")
+    if image.role != "internal" and not outcar_text and not oszicar_text and structure is not None:
+        blockers = ["endpoint_output_missing"]
+    optimizer_max = None
+    if image.role == "internal" and max_force is not None:
+        tail = final_cycle.rsplit("TOTAL-FORCE", 1)[-1]
+        # The optimizer diagnostic follows projection on a native NEB step.
+        # Raw Cartesian forces on fixed atoms and along the path can remain large.
+        if "NEB:" in tail:
+            match = re.search(rf"^\s*FORCES:\s+max atom,\s*RMS\s+({_FLOAT})\s+{_FLOAT}\s*$", tail, re.M)
+            if match:
+                observed = _finite_float(match[1])
+                optimizer_max = observed if observed is not None and observed >= 0 else None
     return VaspNebImageObservation(
         image_id=image.image_id,
         role=image.role,
@@ -441,7 +463,9 @@ def _parse_image(image: VaspNebImageInput) -> VaspNebImageObservation:
         resolved_workdir=image.resolved_workdir,
         ionic_step=ionic_step,
         final_energy_ev=final_energy,
+        energy_sigma0_ev=sigma0,
         max_force_ev_per_ang=max_force,
+        neb_optimizer_max_force_ev_per_ang=optimizer_max,
         required_accuracy=required_accuracy,
         runtime_fatal_markers=fatal_markers,
         runtime_fatal_status=fatal_status,
@@ -452,14 +476,14 @@ def _parse_image(image: VaspNebImageInput) -> VaspNebImageObservation:
     )
 
 
-def _parse_latest_oszicar(text: str) -> tuple[int | float | None, float | None]:
+def _parse_latest_oszicar(text: str) -> tuple[int | float | None, float | None, float | None]:
     matches = list(_IONIC_SUMMARY_PATTERN.finditer(text))
     if not matches:
-        return None, None
+        return None, None, None
     match = matches[-1]
     raw_step = float(match.group(1))
     step: int | float = int(raw_step) if raw_step.is_integer() else raw_step
-    return step, _finite_float(match.group(2))
+    return step, _finite_float(match.group(2)), _finite_float(match.group(3))
 
 
 def _parse_latest_toten(text: str) -> float | None:

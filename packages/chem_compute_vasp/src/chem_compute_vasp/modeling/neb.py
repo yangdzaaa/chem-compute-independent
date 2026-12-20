@@ -8,6 +8,7 @@ import numpy as np
 from pydantic import Field
 
 from chem_compute_vasp.modeling._generated_geometry import (
+    _POSITION_ATOL_ANGSTROM,
     _validate_generated_geometry,
     _validate_generation_source,
 )
@@ -60,6 +61,19 @@ def interpolate_neb_candidates(request: NebInterpolationRequest) -> tuple[LocalM
     return tuple(candidates)
 
 
+def _check_fixed_atoms(initial: LocalStructureSnapshot, other: LocalStructureSnapshot) -> None:
+    """Fixed sites have a one-to-one mapping and cannot drift along the path."""
+    if initial.constraints != other.constraints or initial.atom_identity != other.atom_identity:
+        raise ValueError("map_endpoint_atom_identities_before_interpolation")
+    fixed = [index for group in initial.constraints for index in group]
+    if fixed:
+        delta = (np.asarray(other.fractional_coordinates)[fixed]
+                 - np.asarray(initial.fractional_coordinates)[fixed])
+        displacement = delta @ np.asarray(initial.lattice_angstrom)
+        if not np.all(np.linalg.norm(displacement, axis=1) <= _POSITION_ATOL_ANGSTROM):
+            raise ValueError("neb_fixed_atom_moved")
+
+
 def _validated_interpolation(
     request: NebInterpolationRequest,
 ) -> tuple[list[Any], list[LocalStructureSnapshot]]:
@@ -68,13 +82,16 @@ def _validated_interpolation(
         ("initial", request.initial_structure),
         ("final", request.final_structure),
     ):
-        _validate_generation_source(source, label=f"NEB {label} endpoint")
+        _validate_generation_source(
+            source, label=f"NEB {label} endpoint", mapped_constraints=request.initial_structure.constraints
+        )
     if request.initial_structure.species != request.final_structure.species:
         raise ValueError("NEB endpoints must have identical species ordering")
     if request.initial_structure.lattice_angstrom != request.final_structure.lattice_angstrom:
         raise ValueError("NEB endpoints must have identical cells")
     if request.initial_structure.pbc != request.final_structure.pbc:
         raise ValueError("NEB endpoints must have identical periodic-boundary flags")
+    _check_fixed_atoms(request.initial_structure, request.final_structure)
     from ase.mep import interpolate
 
     images = [snapshot_to_ase(request.initial_structure)]
@@ -85,8 +102,6 @@ def _validated_interpolation(
     if request.shortest_cartesian:
         if request.mic:
             raise ValueError("choose_shortest_cartesian_or_scaled_mic")
-        if request.initial_structure.atom_identity != request.final_structure.atom_identity:
-            raise ValueError("map_endpoint_atom_identities_before_interpolation")
         interpolate(images, mic=True, use_scaled_coord=False, apply_constraint=False)
     else:
         interpolate(images, mic=request.mic, use_scaled_coord=True)  # type: ignore[no-untyped-call]
@@ -118,6 +133,7 @@ def _validated_interpolation(
             constraints=initial.constraints,
         ).model_copy(update={"atom_identity": initial.atom_identity})
         endpoint = index in (0, len(images) - 1)
+        _check_fixed_atoms(initial, snapshot)
         source = initial if index == 0 else request.final_structure
         reference = source.fractional_coordinates if endpoint else start
         displacement = (
@@ -133,6 +149,7 @@ def _validated_interpolation(
             reference_fractional=reference,
             expected_displacements_angstrom=displacement,
             expected_pbc=initial.pbc,
+            mapped_constraints=initial.constraints,
             label=f"NEB initial interpolation image {index}",
         )
         if not endpoint:
@@ -177,6 +194,7 @@ def optimize_neb_path(
             structure_id=f"{request.request_id}.optimized-{index:02d}",
             constraints=request.initial_structure.constraints,
         ).model_copy(update={"atom_identity": request.initial_structure.atom_identity})
+        _check_fixed_atoms(request.initial_structure, snapshot)
         candidates.append(
             LocalModelCandidate.issue(
                 candidate_id=f"{snapshot.structure_id}.candidate",

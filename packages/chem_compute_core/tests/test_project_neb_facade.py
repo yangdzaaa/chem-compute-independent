@@ -82,6 +82,98 @@ def neb_facade(monkeypatch, tmp_path):
     )
 
 
+def _image_data(case):
+    contents = {item["image_id"] + "/POSCAR": item["poscar_content"].encode()
+                for item in case.review["images"]}
+    identity = {name: {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+                for name, data in contents.items()}
+    return contents, identity
+
+
+def test_neb_potcar_verifies_remote_images_without_local_manifest(neb_facade, monkeypatch):
+    case = neb_facade
+    contents, identity = _image_data(case)
+    contents["neb-path.json"] = case.path.model_dump_json().encode()
+    identity.update({name: {"sha256": "a" * 64} for name in ("INCAR", "POSCAR", "KPOINTS")})
+    intent = SimpleNamespace(arguments={"remote_root": "/example"}, nested_preflight={}, input_bundle_arguments={},
+                             remote_workdir="/example/neb", local_bundle_path=case.bundle,
+                             neb_contents=contents, candidate_source_path=None)
+    monkeypatch.setattr("servers.vasp_submit_authorization.validate_vasp_mutation_authorization",
+                        lambda *args, **kw: {"status": "authorized"})
+    monkeypatch.setattr(load_mcp_module("project_vasp"), "stage_remote_inputs",
+                        lambda *_: {"readback_verified": True, "input_identity": identity})
+
+    def generate(**_):
+        return {"status": "ok", "result": {
+            "status": "written", "output": {"sha256": "b" * 64, "byte_size": 4},
+            "verification": {"status": "ok", "potcar_sha256": "b" * 64}}}
+
+    stage = load_mcp_module("mcp_vasp_staging")._stage_remote_potcar
+    options = dict(project_root=case.project, target="example", delegate=generate, remote_executor=None)
+    assert stage(intent, None, {}, **options) is None
+    identity["01/POSCAR"]["sha256"] = "c" * 64
+    assert stage(intent, None, {}, **options)[0]["status"] == "blocked"
+
+
+def test_neb_restore_preserves_endpoint_roles_and_binds_output(neb_facade, monkeypatch):
+    case = neb_facade
+    case.bundle.mkdir()
+    _, identity = _image_data(case)
+    saved = {"name": "01/OUTCAR", "sha256": "a" * 64, "remote_sha256": "a" * 64, "bytes": 4}
+    task = {"calculation_id": "band", "context": dict(case.arguments, target="example", remote_workdir="/example"),
+            "retained_vasp_collection": {"task_id": "facade-neb", "calculation_id": "band", "target": "example",
+                                         "remote_workdir": "/example", "artifacts": [saved]},
+            "input_identity": identity}
+    monkeypatch.setattr(load_mcp_module("project_tasks"), "latest_task", lambda _: task)
+    snapshot = SimpleNamespace(directory=case.bundle, identity={"01/OUTCAR": {"sha256": saved["sha256"], "bytes": 4}})
+    restore = load_mcp_module("mcp_vasp_parse")._restore_neb_images
+    args = (case.project, "facade-neb", {"remote_workdir": "/example"}, snapshot)
+    assert restore(*args) == identity
+    assert (case.bundle / "00/POSCAR").exists() and (case.bundle / "02/POSCAR").exists()
+    task["calculation_id"] = "resubmitted"
+    with pytest.raises(ValueError, match="path_binding_mismatch"):
+        restore(*args)
+    task["calculation_id"] = "band"
+    saved["remote_sha256"] = "b" * 64
+    with pytest.raises(ValueError, match="output_binding_mismatch"):
+        restore(*args)
+    saved["remote_sha256"] = saved["sha256"]
+    identity["02/POSCAR"]["sha256"] = "c" * 64
+    with pytest.raises(ValueError, match="image_hash_mismatch"):
+        restore(*args)
+
+
+def test_neb_saddle_task_binding_rejects_stale_or_unbound_images(neb_facade, monkeypatch):
+    from servers.vasp_family_checks import _project_saddle_runs
+
+    from chem_compute_ops import project_task_store
+
+    case = neb_facade
+    case.bundle.mkdir()
+    contents, identity = _image_data(case)
+    for name, data in {**contents, "POSCAR": contents["00/POSCAR"], "KPOINTS": b"gamma", "INCAR": b"IMAGES=1"}.items():
+        file = case.bundle / name
+        file.parent.mkdir(exist_ok=True)
+        file.write_bytes(data)
+        identity[name] = {"sha256": hashlib.sha256(data).hexdigest()}
+    identity["POTCAR"] = {"sha256": "a" * 64}
+    context = {"engine": "vasp", "target": "sample", "remote_workdir": "/example", "local_bundle_dir": str(case.bundle)}
+    collection = {"task_id": "band", "calculation_id": "one", "target": "sample", "remote_workdir": "/example",
+                  "directory_relative": str(case.bundle.relative_to(case.project))}
+    record = dict(calculation_id="one", scheduler_terminal_confirmed=True, retained_vasp_collection=collection,
+                  context=context, input_identity=identity, preparation_plan={"local_hashes": {"POTCAR": "a" * 64}})
+    monkeypatch.setattr(project_task_store, "selected_latest_tasks", lambda _: [record])
+    args = (case.bundle, {"project_tasks": {"path": "band"}}, "neb", "acceptance", {})
+    assert _project_saddle_runs(*args)[0]["path"] == case.bundle
+    record["calculation_id"] = "two"
+    with pytest.raises(ValueError, match="unbound_saddle_task"):
+        _project_saddle_runs(*args)
+    record["calculation_id"] = "one"
+    del identity["01/POSCAR"]
+    with pytest.raises(ValueError, match="saddle_task_input_changed"):
+        _project_saddle_runs(*args)
+
+
 def test_neb_prepare_preview_runs_real_compiler_and_review_without_input_writes(neb_facade, monkeypatch):
     case = neb_facade
     generated_incar = []

@@ -942,7 +942,7 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
         evaluate_outcar_spectrum,
         read_outcar_spectrum,
     )
-    from chem_compute_vasp.force_metrics import poscar_mask_text
+    from chem_compute_vasp.force_metrics import check_hessian_subspace, poscar_mask_text
 
     report = result["details"]
     if report.get("observable") not in {"surface_energy", "adsorption_energy"}:
@@ -1011,6 +1011,9 @@ def _surface_free_energy(root: Path, result: dict[str, Any], spec: dict[str, Any
                 != mask):
             raise ValueError("frequency_geometry_conflict:" + role)
         active = sum(sum(row) for row in mask)
+        incar_path = path.with_name("INCAR")
+        settings = calculation_analysis.incar_values(incar_path.read_text()) if incar_path.is_file() else {}
+        check_hessian_subspace(mask, frequency.cell, settings.get("IBRION"))
         if spec.get("require_active_mode_count") and binding["expected_mode_count"] != active:
             raise ValueError("frequency_expected_modes_do_not_match_active_dof:" + role)
         geometry_sha256 = hashlib.sha256(frequency_bytes).hexdigest()

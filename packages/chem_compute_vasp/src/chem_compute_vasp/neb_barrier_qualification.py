@@ -332,6 +332,9 @@ class _VaspNebBarrierQualificationPayload(_FrozenModel):
     path_quality_assessment_sha256: str = Field(pattern=_SHA256_PATTERN)
     image_ids: tuple[str, ...]
     absolute_energies_ev: tuple[float, ...] = ()
+    energy_convention: Literal["toten", "sigma_to_zero"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     relative_energies_ev: tuple[float, ...] = ()
     reaction_coordinates_angstrom: tuple[float, ...] = ()
     transition_image_id: str | None = None
@@ -527,11 +530,17 @@ def qualify_vasp_neb_barrier(
 
     observed_energies: list[float] = []
     observed_internal_forces: list[float] = []
+    # pymatgen Outcar.read_neb reads energy(sigma->0). Older observations
+    # carried only F and must still agree with the supplied analysis.
+    use_sigma0 = analysis.backend_id == "pymatgen.analysis.transition_state.NEBAnalysis" and any(
+        image.energy_sigma0_ev is not None for image in observation.images
+    )
     for image in observation.images:
-        if image.final_energy_ev is None or not isfinite(image.final_energy_ev):
+        energy = image.energy_sigma0_ev if use_sigma0 else image.final_energy_ev
+        if energy is None or not isfinite(energy):
             _append(blockers, f"image:{image.image_id}:missing_final_energy")
         else:
-            observed_energies.append(image.final_energy_ev)
+            observed_energies.append(energy)
         if image.structure is None:
             _append(blockers, f"image:{image.image_id}:missing_structure_fingerprint")
         if image.runtime_fatal_status == "observed" or image.runtime_fatal_markers:
@@ -642,6 +651,7 @@ def qualify_vasp_neb_barrier(
         path_quality_assessment_sha256=canonical_model_sha256(path_quality),
         image_ids=observation_ids,
         absolute_energies_ev=energy_tuple,
+        energy_convention="sigma_to_zero" if use_sigma0 else "toten",
         relative_energies_ev=relative_energies,
         reaction_coordinates_angstrom=(
             analysis.reaction_coordinates_angstrom if energy_tuple else ()
