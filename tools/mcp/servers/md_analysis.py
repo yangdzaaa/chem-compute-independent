@@ -462,7 +462,7 @@ def tools() -> list[ToolSpec]:
                         "type": "array", "minItems": 1, "maxItems": 8,
                         "items": {"type": "number", "minimum": 0, "maximum": 1},
                     },
-                    "description": "Native state-index order, with each vector in XVG subtitle component order.",
+                    "description": "Native state-index order, vectors in XVG subtitle component order. TI and BAR report last minus first state, even for decreasing lambda.",
                 },
                 "gromacs_unsampled_target_indices": {
                     "type": "array", "uniqueItems": True, "maxItems": 126,

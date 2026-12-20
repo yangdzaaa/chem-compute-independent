@@ -421,6 +421,22 @@ GROMACS `dhdl.xvg` 可用 `gromacs_dhdl_windows` 直接接入。对只有数值�
 }
 ```
 
+原生 TI 和 BAR 都报告末态减初态的自由能差。以下反向窗口按 1 → 0.5 → 0 积分，核对 `result_state_indices`、`uncertainty.lambda_values` 和导数列 `derivative_column`。带状态标记的 XVG 需按原生方式读取，以免误把势能列当成导数。若导数标签与窗身份不符，检查原始 MDP 和文件来源，必要时重新导出。无状态索引的均值、`ti_windows` 和纯数值 TI 仍从最小 λ 积分到最大 λ。分块区间不涵盖 λ 网格误差，短轨迹只用于流程验证。[GROMACS 自由能积分公式](https://manual.gromacs.org/2022.2/reference-manual/algorithms/free-energy-calculations.html#equation-eqdela)
+
+```json mcp=md_analysis_free_energy case=gromacs_dhdl_reverse_ti
+{
+  "method": "ti",
+  "temperature_k": 300,
+  "blocks": 5,
+  "gromacs_lambda_states": [[1], [0.5], [0]],
+  "gromacs_dhdl_windows": [
+    {"path": "r3300_production.dhdl.xvg", "state_index": 0, "time_range_ps": [5.09, 30.08]},
+    {"path": "r3301_production.dhdl.xvg", "state_index": 1, "time_range_ps": [5.09, 30.08]},
+    {"path": "r3302_production.dhdl.xvg", "state_index": 2, "time_range_ps": [5.09, 30.08]}
+  ]
+}
+```
+
 ```json mcp=md_analysis_free_energy case=ti_timed_windows
 {
   "method": "ti",

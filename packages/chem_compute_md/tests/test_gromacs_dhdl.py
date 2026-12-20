@@ -153,6 +153,43 @@ def test_native_dhdl_mcp_missing_window_bad_identity_and_recovery(tmp_path):
     assert result["scientific_qualification_passed"] is False
 
 
+def test_native_ti_uses_signed_state_order_and_verifies_derivative(tmp_path):
+    from chem_compute_md.free_energy import estimate
+
+    states = [[1], [0.5], [0]]
+    windows = []
+    for state in (2, 0, 1):
+        path = tmp_path / f"{state}.xvg"
+        _write(path, state, states, np.zeros((3, 8)))
+        windows.append(dict(path=str(path), state_index=state))
+    args = dict(
+        method="ti", temperature_k=300, blocks=2,
+        gromacs_lambda_states=states, gromacs_dhdl_windows=windows,
+    )
+    result = estimate_gromacs_dhdl(args)
+    assert result["delta_kj_mol"] == pytest.approx(-2)
+    assert result["uncertainty"]["ci95_kj_mol"] == pytest.approx([-2, -2])
+    assert result["uncertainty"]["lambda_values"] == [1, 0.5, 0]
+    assert result["gromacs_dhdl"]["result_state_indices"] == [0, 1, 2]
+    # Legacy means without native state indices retain the ascending convention.
+    assert estimate({
+        "method": "ti", "temperature_k": 300, "lambda": [1, 0.5, 0], "dudlambda_kj_mol": [1, 2, 3]
+    })["delta_kj_mol"] == pytest.approx(2)
+
+    original = path.read_text()
+    for label in ("vdw-lambda", "fep-lambda = 0.1"):
+        path.write_text(original.replace('fep-lambda"', label + '"'))
+        with pytest.raises(ValueError, match="derivative"):
+            estimate_gromacs_dhdl(args)
+    # A numeric-only reader would integrate the first data column (potential energy).
+    with pytest.raises(ValueError, match="gromacs_lambda_states"):
+        estimate(dict(
+            method="ti", temperature_k=300, gromacs_dhdl_windows=[
+                {"path": w["path"], "lambda": states[w["state_index"]][0]} for w in windows
+            ],
+        ))
+
+
 def test_native_replicas_unsampled_target_and_restart_failure(tmp_path):
     pytest.importorskip("pymbar")
     states = [[0, 0], [0.5, 0.5], [1, 1]]
