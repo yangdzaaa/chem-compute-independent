@@ -1229,7 +1229,8 @@ def classify_submission_wrapper_failure(job: JsonDict) -> None:
 
 def remote_command_workdir(command: str) -> str | None:
     text = command.strip().rstrip("/")
-    if "/" not in text:
+    # A relative submission script does not identify an absolute run directory.
+    if not text.startswith("/"):
         return None
     lowered = text.lower()
     if not lowered.endswith((".sh", ".sbatch", ".slurm")):

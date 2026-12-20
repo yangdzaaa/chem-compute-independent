@@ -39,6 +39,8 @@ Query exact array elements together. JobId identifies the requested element and 
 {"server":"remote-cluster","tool":"remote_job_detail","arguments":{"job_ids":["123_0","123_1"]}}
 ```
 
+A relative Slurm Command such as ./run.sbatch cannot establish an absolute work directory. Compare the reported WorkDir and job identity with the submission receipt before using outputs or cancelling. An absolute script path inconsistent with WorkDir can still signal a wrapper failure.
+
 For repeated observations of exact IDs on one target, group them in a single background monitor with monitor_kind=slurm. It shares the controller connection and requests accounting only for unresolved or inactive allocations. Inspect errors_by_job before acting. A partial read never authorizes resubmission.
 
 Use one row per physical node for planning. Check query counts, parse failures and eligible_for_full_node_submit. Conflicting rows cannot establish availability. Raw rows remain available with dedupe=false. With include_gpu, gres and gres_used are Slurm strings. Missing or incomplete GRES data gives no device count. For a compact view select fields such as nodes.state and nodes.partitions on the outer call. Node names and parse status are retained. Check omitted rows and retrieve the stored result when needed.

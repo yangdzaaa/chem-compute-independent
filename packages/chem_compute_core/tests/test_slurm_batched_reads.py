@@ -159,7 +159,20 @@ def test_default_test_ssh_is_isolated():
 
     stub = Path(__file__).resolve().parents[3] / "fixtures/ops/ssh"
     assert Path(local_command_path("ssh")) == stub
+    assert subprocess.run(["ssh"], capture_output=True).returncode == 255
     assert subprocess.run([str(stub)], capture_output=True).returncode == 255
+
+
+def test_relative_submission_script_is_not_an_absolute_workdir():
+    load_mcp_module("project_status_overview")
+    from servers.remote_cluster import enrich_job_detail_paths
+
+    job = {"Command": "./.chem-compute-gromacs.X.sbatch", "WorkDir": "/project/arg",
+           "StdOut": "/project/arg/log", "StdErr": "/project/arg/log", "JobState": "COMPLETED"}
+    assert enrich_job_detail_paths([job])[0].get("failure_class") is None
+    for command in ["/project/arg/run.sh", "/project/arg/submit/run.sh"]:
+        item = enrich_job_detail_paths([{**job, "Command": command, "StdOut": "/other/log"}])[0]
+        assert item["blockers"] == ["slurm_stdio_outside_command_workdir"]
 
 
 def test_background_mixed_terminal_accounting_and_live(local_commands):
