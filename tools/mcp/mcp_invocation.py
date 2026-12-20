@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from http.client import IncompleteRead
+from ssl import SSLCertVerificationError, SSLEOFError
+from urllib.error import HTTPError, URLError
 
 from chem_compute_core.execution_mode import (
     ExecutionMode,
@@ -417,8 +420,22 @@ def _invocation_failure(request, exc, lifecycle_state):
     lifecycle_error = _record_failed_invocation(lifecycle_state, exc)
     if isinstance(exc, AuthorizationTicketRootPolicyError):
         error = authorization_root_error_payload(exc)
-    elif getattr(exc, "code", None):
-        error = authorization_root_error_payload(exc, request.arguments)
+    elif request.server == "literature-source" and isinstance(exc, HTTPError):
+        error = canonical_mcp_error(
+            code="literature_http_error", message="The metadata provider returned an HTTP error.",
+            retryable=exc.code in {408, 429, 500, 502, 503, 504},
+            details={"http_status": exc.code},
+        )
+    elif request.server == "literature-source" and isinstance(
+        exc, (URLError, ConnectionError, TimeoutError, SSLCertVerificationError, SSLEOFError, IncompleteRead)
+    ):
+        cause = exc.reason if isinstance(exc, URLError) else exc
+        failed_verification = isinstance(cause, SSLCertVerificationError)
+        error = canonical_mcp_error(
+            code="literature_tls_verification_failed" if failed_verification else "literature_transport_error",
+            message="Metadata TLS verification failed." if failed_verification else "Metadata transfer failed.",
+            retryable=isinstance(cause, (ConnectionError, TimeoutError, SSLEOFError, IncompleteRead)),
+        )
     else:
         error = canonical_mcp_error(
             code="handler_exception", message="The MCP tool handler raised an exception.",

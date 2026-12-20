@@ -31,7 +31,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="literature_openalex_work",
-            description="Fetch OpenAlex work metadata by DOI or OpenAlex ID.",
+            description="Fetch a work by DOI, W-number or openalex.org work URL. Supplied IDs must agree.",
             input_schema=object_schema(
                 {
                     "doi": {"type": "string"},
@@ -109,9 +109,18 @@ def literature_crossref_work(arguments: JsonDict) -> JsonDict:
     }
 
 
+def _openalex_work_id(value: object) -> str:
+    match = re.fullmatch(r"(?:https?://openalex\.org/)?(W[0-9]+)/?", str(value or "").strip(), re.I)
+    if not match:
+        raise ValueError("Expected an OpenAlex work ID or work URL")
+    return match[1].upper()
+
+
 def literature_openalex_work(arguments: JsonDict) -> JsonDict:
     doi = optional_string(arguments.get("doi"))
     openalex_id = optional_string(arguments.get("openalex_id"))
+    if openalex_id:
+        openalex_id = _openalex_work_id(openalex_id)
     if doi:
         doi = _doi(doi)
         identifier = "https://doi.org/" + doi
@@ -123,6 +132,8 @@ def literature_openalex_work(arguments: JsonDict) -> JsonDict:
     payload = http_json(url, int(arguments.get("timeout_seconds") or 20))
     if doi and _doi(payload.get("doi")).casefold() != doi.casefold():
         raise ValueError("OpenAlex returned a different DOI")
+    if openalex_id and _openalex_work_id(payload.get("id")) != openalex_id:
+        raise ValueError("OpenAlex returned a different work ID")
     return {
         "status": "ok",
         "source": "openalex",
