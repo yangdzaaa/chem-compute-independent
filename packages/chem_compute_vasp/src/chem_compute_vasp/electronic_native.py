@@ -5,6 +5,7 @@ import math
 import re
 import struct
 from contextlib import contextmanager
+from io import BytesIO
 
 from chem_compute_vasp.electronic_field import open_grid
 
@@ -14,8 +15,8 @@ MAX_SELECTED_POINTS = 200000
 
 
 @contextmanager
-def spectral_lines(path, *, keep_blank_prefix=0):
-    with open_grid(path) as stream:
+def spectral_lines(path, *, keep_blank_prefix=0, contents=None):
+    with (open_grid(path) if contents is None else BytesIO(contents)) as stream:
         def iter_lines():
             line_number = 0
             while line := stream.readline(MAX_LINE_BYTES + 1):
@@ -36,6 +37,124 @@ def numbers(fields):
     if not all(map(math.isfinite, values)):
         raise ValueError("spectral_nonfinite")
     return values
+
+
+def parse_doscar(path):
+    """Summarize only the NEDOS total rows. Projected blocks can be orders of magnitude larger."""
+    nedos = fermi = width = None
+    count = 0
+    previous = -math.inf
+    try:
+        with spectral_lines(path, keep_blank_prefix=6) as lines:
+            for _ in range(5):
+                next(lines)
+            header = next(lines)
+            nedos = int(header[2])
+            fermi = numbers(header[:4])[3]
+            if nedos <= 0:
+                raise ValueError
+            for _ in range(nedos):
+                row = numbers(next(lines))
+                if width is None:
+                    # The legacy summary also accepts energy,DOS pairs.
+                    width = len(row)
+                if width not in (2, 3, 5) or len(row) != width or row[0] <= previous:
+                    raise ValueError
+                previous = row[0]
+                count += 1
+    except (OSError, IndexError, ValueError, StopIteration):
+        complete = False
+    else:
+        complete = True
+    return {
+        "path": str(path), "point_count": count, "declared_point_count": nedos,
+        "fermi_energy": fermi if complete else None, "energy_unit": "eV",
+        "total_dos_complete": complete, "total_dos_columns": width,
+    }
+
+
+def parse_eigenval(path, *, occupancy_cutoff=None, contents=None):
+    """Stream k-point blocks. Never infer edges from a prefix or a shifted column."""
+    cutoff = 0.5 if occupancy_cutoff is None else occupancy_cutoff
+    inclusive = occupancy_cutoff is not None and cutoff > 0
+    nelect = nkpts = nbands = width = None
+    observed = 0
+    extrema = {}
+    locations = {}
+    try:
+        with spectral_lines(path, keep_blank_prefix=6, contents=contents) as lines:
+            first = next(lines)
+            declared_spin = int(first[3]) if len(first) == 4 and first[3] in ("1", "2") else None
+            for _ in range(4):
+                next(lines)
+            count, nk, nb = next(lines)
+            nelect, nkpts, nbands = numbers([count])[0], int(nk), int(nb)
+            if nelect < 0 or nkpts < 1 or nbands < 1:
+                raise ValueError
+            for _ in range(nkpts):
+                kx, ky, kz, _weight = numbers(next(lines))
+                point = (kx, ky, kz)
+                for index in range(1, nbands + 1):
+                    row = numbers(next(lines))
+                    if width is None:
+                        width = len(row)
+                    if len(row) != width or width not in (3, 5) or row[0] != index:
+                        raise ValueError
+                    if declared_spin and width != 1 + 2 * declared_spin:
+                        raise ValueError
+                    channels = ("up", "down") if width == 5 else ("total",)
+                    for j, channel in enumerate(channels, 1):
+                        energy, occupancy = row[j], row[len(channels) + j]
+                        occupied = occupancy >= cutoff if inclusive else occupancy > cutoff
+                        edge = (channel, "vbm" if occupied else "cbm")
+                        current = extrema.get(edge)
+                        if current is None or (energy > current if occupied else energy < current):
+                            extrema[edge] = energy
+                            locations[edge] = {}
+                        if occupancy_cutoff is not None and energy == extrema[edge]:
+                            locations[edge][point] = None
+                    observed += 1
+            if next(lines, None) is not None:
+                raise ValueError
+    except (OSError, ValueError, StopIteration):
+        complete = False
+    else:
+        complete = True
+    channels = ("up", "down") if width == 5 else ("total",)
+    if not math.isfinite(cutoff) or not 0 <= cutoff <= 2 / len(channels):
+        raise ValueError("occupancy_cutoff_exceeds_spin_channel_capacity")
+    edges = {
+        channel: {kind: extrema.get((channel, kind)) for kind in ("vbm", "cbm")}
+        for channel in channels if complete
+    }
+    gaps = {
+        channel: values["cbm"] - values["vbm"]
+        for channel, values in edges.items()
+        if None not in values.values()
+    }
+    vbm = max((e["vbm"] for e in edges.values() if e["vbm"] is not None), default=None)
+    cbm = min((e["cbm"] for e in edges.values() if e["cbm"] is not None), default=None)
+    fundamental = cbm - vbm if cbm is not None and vbm is not None else None
+    if any(v is not None and not math.isfinite(v) for v in (fundamental, *gaps.values())):
+        complete, edges, gaps, vbm, cbm, fundamental = False, {}, {}, None, None, None
+    return {
+        "path": str(path),
+        "electron_count": nelect, "kpoint_count": nkpts, "band_count": nbands,
+        "energy_unit": "eV", "vbm": vbm, "cbm": cbm,
+        "band_gap": min(gaps.values(), default=fundamental),
+        "fundamental_band_gap": fundamental,
+        "spin_channels": len(channels) if width in (3, 5) else None,
+        "spin_edges": edges, "spin_band_gaps": gaps,
+        "occupancy_cutoff": cutoff, "occupancy_comparison": ">=" if inclusive else ">",
+        "band_table_complete": complete, "observed_band_rows": observed,
+        "band_edge_kpoints": {
+            channel: {
+                kind + "_fractional": [list(p) for p in locations.get((channel, kind), {})]
+                for kind in ("vbm", "cbm")
+            }
+            for channel in channels
+        } if complete and occupancy_cutoff is not None else None,
+    }
 
 
 def selected_ions(options, structure, count):

@@ -437,7 +437,9 @@ def vaspkit_dos_postprocess(arguments: JsonDict) -> JsonDict:
     workdir = Path(str(arguments["workdir"])).resolve()
     summary = parse_vaspkit_doscar(workdir / "DOSCAR")
     return {
-        "status": "ok" if summary["exists"] else "missing_input",
+        "status": "missing_input" if not summary["exists"] else (
+            "ok" if summary["total_dos_complete"] else "partial"
+        ),
         "workdir": str(workdir),
         "summary": summary,
         "planned_tools": ["vaspkit DOS menu"],
@@ -449,7 +451,9 @@ def vaspkit_band_postprocess(arguments: JsonDict) -> JsonDict:
     summary = parse_vaspkit_eigenval(workdir / "EIGENVAL")
     procar_exists = (workdir / "PROCAR").exists()
     return {
-        "status": "ok" if summary["exists"] else "missing_input",
+        "status": "missing_input" if not summary["exists"] else (
+            "ok" if summary["band_table_complete"] else "partial"
+        ),
         "workdir": str(workdir),
         "summary": summary,
         "procar_exists": procar_exists,

@@ -574,6 +574,18 @@ Use `vasp_parse_phonon` on a collected directory. Read `frequency_source` before
 
 For [finite differences](https://www.vasp.at/wiki/index.php/Phonons_from_finite_differences), use `IBRION=5` for a selective Hessian. Selective flags refer to Cartesian displacements there and lattice directions in relaxation. For a skew cell compare the two spans. If they differ, recompute in a compatible subspace before applying vibrational corrections. [NFREE](https://www.vasp.at/wiki/index.php/NFREE) defaults to 2 for `IBRION=5,6`. Set it explicitly for a reproducible displacement plan. DFPT profiles with `IBRION=7,8` need no displacement count.
 
+## Native electronic summaries
+
+Use a collected static run for a per-spin band and total DOS summary.
+
+```json mcp=vasp_parse_dos_band case=static_eigenvalues
+{"server":"vasp","tool":"vasp_parse_dos_band","arguments":{"workdir":"/path/to/collected-static","occupancy_cutoff":0.5}}
+```
+
+`vaspkit_band_postprocess` and `vaspkit_dos_postprocess` use the same EIGENVAL and DOSCAR readers. Energies are in eV. For [EIGENVAL](https://www.vasp.at/wiki/index.php/EIGENVAL), use a complete table and check the k-point sampling. By default occupied means occupation > 0.5. An explicit positive cutoff includes equality. `band_gap` takes the smallest available same-spin difference, while `fundamental_band_gap` uses the lowest empty and highest occupied states across channels. A signed overlap, fractional occupation, or a Γ-only molecule cannot establish a bulk insulating gap. For [DOSCAR](https://www.vasp.at/wiki/index.php/DOSCAR), only the initial NEDOS grid is summarized. Restore malformed or truncated data before reusing missing edges or Fermi levels. An intact companion file remains usable. MD output can contain predicted eigenvalues and averaged DOS. Recompute a static spectrum on the selected geometry.
+
+Use `chem_compute_project_collect` with `parse=true`, `analysis_kind="dos"` and `vasprun.xml` in `artifact_names` for DOS curves. Keep CHGCAR and WAVECAR on the cluster. Use a fresh collection directory for a mismatched local file or symlink. `files_written=false` is expected when all local files were reused after matching their remote hashes.
+
 ## NEB Extra Gate
 
 For a local [VTST nebbarrier.pl](https://www.henkelmanlab.org/vtsttools/scripts.html) profile, check both directions against the sampled images.

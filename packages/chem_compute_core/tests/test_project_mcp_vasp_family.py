@@ -1974,6 +1974,51 @@ def test_vasp_neb_acceptance_rejects_image_count_mismatch(tmp_path: Path) -> Non
         process.kill()
 
 
+def test_vaspkit_and_native_summaries_require_complete_tables(tmp_path: Path) -> None:
+    eigen = tmp_path / "EIGENVAL"
+    dos = tmp_path / "DOSCAR"
+    header = "header\n" * 5
+    table = header + "2 1 2\n0 0 0 1\n1 -5.0 -4.0 1 1\n2 2.0 3.0 0 0\n"
+    eigen.write_text(table)
+    dos.write_text(header + "10 -10 2 5.5 1\n0 1 2 0 0\n1 2 3 0 0\nprojected\n")
+    args = {"workdir": str(tmp_path)}
+    request = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_dos_band",
+                            case="static_eigenvalues")
+    request["arguments"].update(args)
+    with start_mcp_server("compute") as proc:
+        initialize_mcp(proc)
+
+        def read(tool, index):
+            payload = {"server": "vaspkit-vtst", "tool": tool, "arguments": args} if tool else request
+            return call_mcp_tool(proc, "chem_compute_call_tool", payload, index)["result"]
+
+        native = read(None, 1)
+        kit = read("vaspkit_band_postprocess", 2)["summary"]
+        assert kit["row_count"] == 2
+        for result in (native, kit):
+            assert result["band_gap"] == 7
+            assert result["fundamental_band_gap"] == 6
+            assert result["energy_unit"] == "eV"
+        assert read("vaspkit_dos_postprocess", 3)["summary"]["point_count"] == 2
+        for i, bad in enumerate((table[:-15], table.replace("-4.0", "****"),
+                                 table.replace("2 1 2", "2 1000000000 2")), start=4):
+            eigen.write_text(bad)
+            result = read("vaspkit_band_postprocess", i)
+            assert result["status"] == "partial"
+            assert result["summary"]["band_gap"] is None
+            assert result["summary"]["vbm"] is None
+        assert import_vasp_server().parse_eigenval(eigen)["band_gap"] is None
+        eigen.write_text(table)
+        dos.write_text(header + "10 -10 2 5.5 1\n0 1 2\n10 -10 2 5.5 1\n1 2 3\n")
+        result = read("vaspkit_dos_postprocess", 8)
+        assert result["status"] == "partial"
+        assert result["summary"]["point_count"] == 1
+        assert result["summary"]["fermi_energy"] is None
+        native = read(None, 9)
+        assert native["parser_blockers"] == ["doscar_total_table_incomplete"]
+        assert native["band_gap"] == 7
+
+
 def test_vasp_dos_band_parser_handles_spin_eigenval_and_procar_summary(tmp_path: Path) -> None:
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "DOSCAR").write_text(

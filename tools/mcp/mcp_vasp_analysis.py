@@ -10,7 +10,7 @@ from chem_compute_core.execution_mode import (
     configured_execution_mode,
     normalize_execution_mode,
 )
-from chem_mcp_shared import JsonDict
+from chem_mcp_shared import JsonDict, is_remote_sensitive_content_name
 from mcp_operation_values import invalid_remote_artifact_pattern as invalid_remote_artifact_pattern
 from mcp_operation_values import optional_string as optional_string
 from mcp_project_context import (
@@ -96,6 +96,17 @@ def _project_facade_vasp_analyze(arguments: JsonDict, *, project_root: Path, tas
         )
 
     if (
+        read_only_remote_collection
+        and normalized_backend in {"remote", "vasp", "vasp-slurm", "vasp_slurm"}
+        and any(map(is_remote_sensitive_content_name, arguments.get("artifact_names") or ()))
+    ):
+        return _project_facade_projection(
+            action="analyze", project_root=project_root, task_id=task_id,
+            engine="vasp", workdir=workdir, backend=backend,
+            delegated={"status": "blocked", "blockers": ["explicit_safe_artifact_names_required"]},
+            execution_allowed=False, execute_requested=execute_requested,
+        )
+    if (
         execute_requested
         and read_only_remote_collection
         and normalized_backend in {"remote", "vasp", "vasp-slurm", "vasp_slurm"}
@@ -128,7 +139,7 @@ def _project_facade_vasp_analyze(arguments: JsonDict, *, project_root: Path, tas
                     mutating_side_effects_executed=False,
                     collect_executed=False,
                 )
-                return parsed
+                return _mark_collected_analysis(parsed, arguments, written=False)
         except (ValueError, OSError) as exc:
             return _project_facade_projection(
                 action="analyze",
@@ -466,6 +477,9 @@ def _collect_and_parse_remote_vasp_outputs(*, arguments, project_root, task_id, 
             execute_requested=execute_requested,
             extra={
                 "vasp_collection": collection,
+                "files_written": collection.get("files_written", False),
+                "output_collected": False,
+                "output_parsed": False,
                 **(
                     {"internal_authorization": internal_authorization}
                     if internal_authorization
@@ -473,7 +487,7 @@ def _collect_and_parse_remote_vasp_outputs(*, arguments, project_root, task_id, 
                 ),
             },
         )
-    return _project_facade_vasp_parse_local_outputs(
+    parsed = _project_facade_vasp_parse_local_outputs(
         arguments,
         project_root=project_root,
         task_id=task_id,
@@ -483,4 +497,17 @@ def _collect_and_parse_remote_vasp_outputs(*, arguments, project_root, task_id, 
         execute_requested=execute_requested,
         collection=collection,
         internal_authorization=project_authorization or internal_authorization,
-    delegate=delegate)
+        delegate=delegate,
+    )
+    return _mark_collected_analysis(parsed, arguments, written=collection.get("files_written", False))
+
+
+def _mark_collected_analysis(parsed, arguments, *, written):
+    parsed["files_written"] = written
+    parsed["output_collected"] = True
+    analysis = parsed.get("analysis_result") or {}
+    parsed["output_parsed"] = (
+        parsed.get("status") in {"ok", "completed"} and bool(analysis)
+        and (arguments.get("analysis_kind") != "dos" or bool(analysis.get("plot_data")))
+    )
+    return parsed

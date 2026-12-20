@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from chem_compute_core.collection_source_attestation import RemoteCollectionObservationV1
+from chem_compute_ops.project_authorization import assert_no_reparse_path
 from chem_mcp_shared import JsonDict, is_remote_sensitive_content_name, remote_read_path_blocker
 from mcp_collection_files import (
     _project_collection_transfer_summary,
@@ -140,7 +141,12 @@ def _project_facade_collect_vasp_outputs(
         raw_path = optional_string(item.get("local_path")) or optional_string(item.get("path"))
         if not raw_path:
             continue
-        path = Path(raw_path).resolve(strict=False)
+        try:
+            assert_no_reparse_path(project_root, Path(raw_path))
+            path = Path(raw_path).resolve(strict=False)
+        except (ValueError, OSError, RuntimeError):
+            blockers.append("vasp_artifact_readback_failed")
+            continue
         if not path.is_relative_to(local_dir) or not path.is_relative_to(project_root):
             blockers.append("vasp_artifact_outside_project")
             continue
@@ -213,8 +219,15 @@ def _project_facade_collect_vasp_outputs(
                 ).model_dump(mode="json")
             except (TypeError, ValueError, ValidationError):
                 blockers.append("vasp_collection_observation_invalid")
+    summary = result.get("transfer_summary")
+    written = (
+        bool(summary.get("transferred_files"))
+        if isinstance(summary, dict) and "transferred_files" in summary
+        else bool(collected and delegated.get("side_effects_executed"))
+    )
     collection = {
         "collection_status": "completed" if not blockers else "failed",
+        "files_written": written,
         "expected": expected_artifacts,
         "missing": sorted(expected - set(collected_names)),
         "artifacts": collected,
@@ -252,6 +265,16 @@ def _project_facade_collect_vasp_read_only_outputs(
         return left
 
     remote_root = optional_string(arguments.get("remote_root"))
+    try:
+        for name in expected_artifacts:
+            assert_no_reparse_path(project_root, local_dir / name)
+    except (ValueError, OSError, RuntimeError):
+        return {
+            "status": "blocked",
+            "result": {"status": "blocked", "blockers": ["collection_existing_file_unsafe:" + name]},
+            "side_effects_executed": False,
+            "mutating_side_effects_executed": False,
+        }
     if remote_root and (
         blocker := remote_read_path_blocker(remote_workdir, remote_root=remote_root)
     ):
@@ -318,7 +341,12 @@ def _project_facade_collect_vasp_read_only_outputs(
             blockers.append(f"remote_sensitive_content_forbidden:{name}")
             continue
 
-        local_path = (local_dir / name).resolve(strict=False)
+        try:
+            assert_no_reparse_path(project_root, local_dir / name)
+            local_path = (local_dir / name).resolve(strict=False)
+        except (ValueError, OSError, RuntimeError):
+            blockers.append("collection_existing_file_unsafe:" + name)
+            continue
         if not local_path.is_relative_to(local_dir) or not local_path.is_relative_to(project_root):
             blockers.append(f"vasp_local_artifact_outside_project:{name}")
             continue
