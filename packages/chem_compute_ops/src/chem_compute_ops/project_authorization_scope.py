@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 
+from chem_compute_core.project_engine import clock_duration_seconds
 from chem_compute_core.runtime_support import JsonDict, optional_string
 
 
@@ -137,10 +138,9 @@ def evaluate_resource_scope(ticket: JsonDict, resources: JsonDict) -> JsonDict:
     text_tasks = parse_int_limit(budget_text, ["max_ntasks", "ntasks", "tasks", "cores", "cpus"])
     text_gpus = parse_int_limit(budget_text, ["max_gpus", "gpus", "gpu"])
     unlimited_authorized = str(ticket.get("walltime_budget") or "").strip().upper() == "UNLIMITED"
-    text_walltime = (
-        parse_walltime_limit_seconds(str(ticket.get("resource_budget") or ""))
-        if unlimited_authorized
-        else parse_walltime_seconds(optional_string(ticket.get("walltime_budget")))
+    resource_walltime = parse_walltime_limit_seconds(str(ticket.get("resource_budget") or ""))
+    text_walltime = None if unlimited_authorized else (
+        parse_walltime_seconds(optional_string(ticket.get("walltime_budget")))
         or parse_walltime_limit_seconds(budget_text)
     )
 
@@ -161,6 +161,7 @@ def evaluate_resource_scope(ticket: JsonDict, resources: JsonDict) -> JsonDict:
         "walltime_seconds": tighter_limit(
             structured_walltime * 60 if structured_walltime is not None else None,
             text_walltime,
+            resource_walltime,
         ),
     }
     blockers: list[str] = []
@@ -183,7 +184,9 @@ def evaluate_resource_scope(ticket: JsonDict, resources: JsonDict) -> JsonDict:
     if not gpu_valid:
         blockers.append("authorization_gpu_scope_invalid")
     unlimited_requested = is_unlimited_slurm_time(resources.get("walltime"))
-    if unlimited_requested and limits["walltime_seconds"] is not None:
+    if resources.get("walltime") is not None and not unlimited_requested and request["walltime_seconds"] is None:
+        blockers.append("authorization_walltime_scope_invalid")
+    elif unlimited_requested and limits["walltime_seconds"] is not None:
         blockers.append("authorization_walltime_budget_exceeded")
     elif (
         not unlimited_authorized
@@ -289,7 +292,7 @@ def parse_int_limit(text: str, names: list[str]) -> int | None:
 
 
 def parse_walltime_limit_seconds(text: str) -> int | None:
-    max_match = re.search(r"\bmax_walltime\b\s*(?:=|<=|:)?\s*([0-9:]+)", text, flags=re.I)
+    max_match = re.search(r"\bmax_walltime\b\s*(?:=|<=|:)?\s*([0-9:-]+)", text, flags=re.I)
     if max_match:
         return parse_walltime_seconds(max_match.group(1))
     minute_match = re.search(r"\b(\d+)\s*(?:minutes?|mins?)\b", text, flags=re.I)
@@ -306,6 +309,7 @@ def is_unlimited_slurm_time(value: object) -> bool:
     return isinstance(value, str) and (
         value.strip().upper() == "UNLIMITED"
         or re.fullmatch(r"0+(?::00){0,2}", value.strip()) is not None
+        or clock_duration_seconds(value.strip()) == 0
     )
 
 
@@ -313,10 +317,9 @@ def parse_walltime_seconds(value: str | None) -> int | None:
     if not value:
         return None
     text = value.strip()
-    if re.fullmatch(r"\d+:\d{2}:\d{2}", text):
-        hours, minutes, seconds = [int(part) for part in text.split(":")]
-        return hours * 3600 + minutes * 60 + seconds
-    if re.fullmatch(r"\d+:\d{2}", text):
+    if (duration := clock_duration_seconds(text)) is not None:
+        return duration
+    if re.fullmatch(r"[0-9]+:[0-5][0-9]", text):
         minutes, seconds = [int(part) for part in text.split(":")]
         return minutes * 60 + seconds
     minute_match = re.search(r"\b(\d+)\s*(?:minutes?|mins?)\b", text, flags=re.I)

@@ -1481,9 +1481,9 @@ class _ProjectTaskActions:
         paths = recovery_paths(source, arguments)
         arguments = {**arguments, "new_remote_workdir": paths.get("remote_workdir"),
                      "_recovery_workdir": paths["workdir"]}
-        # A reviewed script targets the parent's workdir. Remote recovery adapters
-        # merge both mappings, so neither may supply the child's script binding.
-        for key in ("reviewed_slurm_script", "reviewed_slurm_script_sha256"):
+        # Remote adapters merge both mappings. Script approval and scheduler
+        # dependencies belong to the previous submission, not its inputs.
+        for key in ("reviewed_slurm_script", "reviewed_slurm_script_sha256", "scheduler_dependency"):
             source.pop(key, None)
             arguments.pop(key, None)
         if arguments.get("recovery_mode", "original") != "original":

@@ -84,6 +84,9 @@ The parent script approval belongs to its working directory. For original-input,
 final-geometry and electronic recovery, let the child generate its own Slurm
 script from the resource request, or explicitly supply a newly reviewed script
 and matching digest when preparing or submitting the child.
+Recovery also leaves the parent's Slurm dependency behind. Pass an explicit
+`scheduler_dependency` at preparation or submission only if the new run must
+wait for another job. Reuse the returned local and remote paths on retry.
 
 For one bounded observation across a non-VASP project task, use
 `chem_compute_project_monitor`. It performs one scheduler or local-process

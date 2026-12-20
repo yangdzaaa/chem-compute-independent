@@ -16,13 +16,13 @@ from typing import Any
 
 from chem_compute_core.file_output import publish_new_bytes
 from chem_compute_core.local_process import local_science_environment
+from chem_compute_core.project_engine import clock_duration_seconds
 
 from chem_compute_ops._file_lock import project_file_lock
 from chem_compute_ops.project_authorization import assert_no_reparse_path
 from chem_compute_ops.project_task_store import task_directory
 
 _NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,159}")
-_WALLTIME = re.compile(r"(?:(\d+)-)?(\d+):([0-5]\d):([0-5]\d)")
 _LOG_TAIL_BYTES = 32 * 1024
 
 
@@ -82,12 +82,8 @@ def _paths(arguments: dict[str, Any]) -> tuple[Path, Path]:
 
 
 def _walltime(arguments: dict[str, Any]) -> int:
-    match = _WALLTIME.fullmatch(str((arguments.get("resources") or {}).get("walltime") or ""))
-    if not match:
-        raise ValueError("local_run_walltime_required")
-    days, hours, minutes, seconds = (int(value or 0) for value in match.groups())
-    duration = days * 86400 + hours * 3600 + minutes * 60 + seconds
-    if duration < 1:
+    duration = clock_duration_seconds((arguments.get("resources") or {}).get("walltime"))
+    if not duration:
         raise ValueError("local_run_walltime_required")
     return duration
 

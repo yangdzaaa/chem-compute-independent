@@ -93,6 +93,40 @@ def test_project_queue_counts_jobs_running_at_project_root(tmp_path):
     assert result.stdout.strip() == "1"
 
 
+@pytest.mark.parametrize(("field", "value", "code"), [
+    ("walltime", "01:60:00", "explicit_walltime_required"),
+    ("walltime", "1-00:00:60", "explicit_walltime_required"),
+    ("exclusive", "false", "exclusive_must_be_boolean"),
+    ("mem", "00GB", "explicit_memory_required"),
+])
+def test_native_resources_reject_ambiguous_values(project, field, value, code):
+    from chem_compute_core.project_engine import resource_blockers
+
+    _, args, _ = project
+    resources = {**args["resources"], "exclusive": True, "mem": "4GB", "walltime": "1-01:00:00"}
+    assert not resource_blockers({"resources": resources})
+    assert code in resource_blockers({"resources": {**resources, field: value}})
+
+
+def test_walltime_consistent_across_partition_lease_and_local_execution():
+    from chem_compute_ops.job_execution import _partition_time_seconds
+    from chem_compute_ops.project_authorization_scope import evaluate_resource_scope
+    from chem_compute_ops.project_local_run import _walltime
+
+    ticket = {"walltime_budget": "48:00:00", "resource_budget": "max_walltime=1-00:00:00"}
+    resources = {"walltime": "1-00:00:01"}
+    scope = evaluate_resource_scope(ticket, resources)
+    assert scope["request"]["walltime_seconds"] == _partition_time_seconds(resources["walltime"])
+    assert _walltime({"resources": resources}) == 86401
+    assert scope["limits"]["walltime_seconds"] == 86400
+    assert scope["blockers"] == ["authorization_walltime_budget_exceeded"]
+    assert not evaluate_resource_scope(ticket, {"walltime": "24:00:00"})["blockers"]
+    for invalid in ("00:70:01", "1-00:00:60", "wrong"):
+        assert "authorization_walltime_scope_invalid" in evaluate_resource_scope(
+            ticket, {"walltime": invalid}
+        )["blockers"]
+
+
 def test_per_job_nodes_do_not_create_a_project_limit():
     from chem_compute_ops.project_authorization_scope import evaluate_resource_scope
 

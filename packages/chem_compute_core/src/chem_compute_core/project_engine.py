@@ -33,17 +33,32 @@ def project_source(arguments: dict[str, Any], value: str) -> Path:
     return candidate
 
 
+def clock_duration_seconds(value: object) -> int | None:
+    """Parse the shared [days-]hours:minutes:seconds syntax, retaining zero."""
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r"(?:([0-9]+)-)?([0-9]+):([0-5][0-9]):([0-5][0-9])", value)
+    if not match:
+        return None
+    days, hours, minutes, seconds = (int(part or 0) for part in match.groups())
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+
 def resource_blockers(arguments: dict[str, Any]) -> list[str]:
     resources = arguments.get("resources") or {}
+    if not isinstance(resources, dict):
+        return ["resources_object_required"]
     blockers = []
+    if "exclusive" in resources and type(resources["exclusive"]) is not bool:
+        blockers.append("exclusive_must_be_boolean")
     for name in ("nodes", "ntasks"):
         if type(resources.get(name)) is not int or resources[name] < 1:
             blockers.append("explicit_" + name + "_required")
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", str(resources.get("partition") or "")):
         blockers.append("explicit_partition_required")
-    if not re.fullmatch(r"(?:\d+-)?\d+:\d{2}:\d{2}", str(resources.get("walltime") or "")):
+    if clock_duration_seconds(resources.get("walltime")) is None:
         blockers.append("explicit_walltime_required")
-    if not re.fullmatch(r"\d+[KMGT](?:B)?", str(resources.get("mem") or ""), re.I):
+    if not re.fullmatch(r"0*[1-9][0-9]*[KMGT]B?", str(resources.get("mem") or ""), re.I):
         blockers.append("explicit_memory_required")
     for name in ("module", "executable", "mpi_type", "mpi_library"):
         if arguments.get(name) and not re.fullmatch(r"[A-Za-z0-9_./+-]+", str(arguments[name])):

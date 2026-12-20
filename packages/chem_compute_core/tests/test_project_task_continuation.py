@@ -1275,7 +1275,7 @@ def test_recovery_drops_parent_script_binding_through_stdio(project):
     key = "reviewed_slurm_script_sha256"
     parent = seed({
         **args, "task_id": request["task_id"], "input_file": "POSCAR",
-        "resources": resources, key: "a" * 64,
+        "resources": resources, key: "a" * 64, "scheduler_dependency": "afterok:123",
     })
     with start_mcp_server("compute", env_overrides={
         "CHEM_COMPUTE_PROJECT_ROOT": args["project_root"],
@@ -1289,6 +1289,8 @@ def test_recovery_drops_parent_script_binding_through_stdio(project):
     child = latest_task({**args, "task_id": request["new_task_id"]})
     assert child["context"]["resources"] == resources
     assert key not in child["context"]
+    assert "scheduler_dependency" not in child["context"]
+    assert latest_task(parent)["context"]["scheduler_dependency"] == "afterok:123"
     assert latest_task(parent)["context"][key] == "a" * 64
 
 

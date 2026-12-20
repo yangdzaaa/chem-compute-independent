@@ -13,6 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from chem_compute_core.project_engine import clock_duration_seconds
 from chem_compute_core.runtime_support import JsonDict, optional_string, quote_linux
 
 from chem_compute_ops.project_authorization import (
@@ -83,11 +84,7 @@ def resolve_partition_walltime(
 
 
 def _partition_time_seconds(value: str) -> int | None:
-    match = re.fullmatch(r"(?:(\d+)-)?(\d+):([0-5]\d):([0-5]\d)", value)
-    if match is None:
-        return None
-    days, hours, minutes, seconds = (int(part or 0) for part in match.groups())
-    return (days * 86400 + hours * 3600 + minutes * 60 + seconds) or None
+    return clock_duration_seconds(value) or None
 
 
 def record_job_execution(

@@ -293,6 +293,9 @@ def allocate_run(arguments: dict[str, Any], *, persist: bool=True, read_authorit
         used.update(p.name for p in (root / "03_计算").glob("*"))
         sequence = 1
         remote_used = {x.get("remote_name") for x in bindings["runs"].values()}
+        # Imported tasks may have a verified directory but no layout entry.
+        if parent_remote := arguments.get("_recovery_parent_remote"):
+            remote_used.add(PurePosixPath(parent_remote).name)
         while f"{local_base}_{sequence:02d}" in used or (remote_base and f"{remote_base}_{sequence:02d}" in remote_used):
             sequence += 1
         item = {
@@ -396,27 +399,17 @@ def bind_project_paths(arguments: dict[str, Any], *, action: Any, record: Any=No
     )
     if not args.get("workdir"):
         args["workdir"] = binding["local"]
-    if args.get("remote_root") and args.get("backend") != "local":
-        if args.get("remote_workdir"):
-            try:
-                run_path(args["remote_root"], args["remote_workdir"], remote=True)
-            except ValueError as exc:
-                from chem_compute_core.runtime_support import remote_read_path_blocker
+    if args.get("remote_root") and args.get("backend") != "local" and not args.get("remote_workdir"):
+        if bound_path := binding.get("remote_workdir"):
+            from chem_compute_core.runtime_support import remote_read_path_blocker
 
-                if str(exc) == "layout_path_outside_project":
-                    blocker = remote_read_path_blocker(
-                        str(args["remote_workdir"]), remote_root=str(args["remote_root"])
-                    )
-                    if blocker:
-                        raise ValueError(blocker) from exc
-                if str(exc) not in {
-                    "layout_directory_depth_exceeded",
-                    "layout_directory_role_invalid",
-                    "readable_sibling_run_name_required",
-                } or remote_read_path_blocker(
-                    str(args["remote_workdir"]), remote_root=str(args["remote_root"])
-                ):
-                    raise
+            target = args.get("target")
+            if _remote_path_key(binding.get("remote_target", target), bound_path) != _remote_path_key(target, bound_path):
+                raise ValueError("layout_remote_path_already_bound")
+            blocker = remote_read_path_blocker(bound_path, remote_root=args["remote_root"])
+            if blocker:
+                raise ValueError(blocker)
+            args["remote_workdir"] = bound_path
         elif binding.get("remote_name"):
             args["remote_workdir"] = str(PurePosixPath(args["remote_root"]) / "calculations" / binding["remote_name"])
         else:
@@ -517,13 +510,21 @@ def analysis_directory(arguments: dict[str, Any], *, persist: bool=True, remote:
 
 
 def recovery_paths(source: Any, arguments: dict[str, Any]) -> Any:
+    if arguments["new_task_id"] == source.get("task_id"):
+        raise ValueError("new_task_identity_required")
     args = {**source, "task_id": arguments["new_task_id"]}
     args.setdefault("display_name", run_names(source)[0])
     for name in ("workdir", "local_bundle_dir", "remote_workdir", "job_id", "job_ids"):
         args.pop(name, None)
-    if arguments.get("new_remote_workdir"):
-        args["remote_workdir"] = arguments["new_remote_workdir"]
-    return bind_project_paths(args, action="prepare", persist=arguments.get("execute") is True)
+    if source.get("remote_workdir"):
+        args["_recovery_parent_remote"] = source["remote_workdir"]
+    if remote := arguments.get("new_remote_workdir"):
+        if source.get("remote_workdir") and PurePosixPath(remote) == PurePosixPath(source["remote_workdir"]):
+            raise ValueError("new_remote_workdir_in_project_required")
+        args["remote_workdir"] = remote
+    paths = bind_project_paths(args, action="prepare", persist=arguments.get("execute") is True)
+    paths.pop("_recovery_parent_remote", None)
+    return paths
 
 
 def next_stage_paths(source: Any, arguments: dict[str, Any], stage: Any) -> Any:

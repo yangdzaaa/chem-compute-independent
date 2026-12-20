@@ -21,6 +21,12 @@ For interpreting scheduler outcomes, retrieve `review:R17` and `review:R18`, or 
 
 ## Core Rule
 
+For native project runs specify a positive memory amount with units such as
+`4G`, a boolean `exclusive` if needed, and a walltime such as `25:00:00` or
+`1-01:00:00`. Minutes and seconds range from 00 to 59. Check both the project
+walltime budget and any tighter `max_walltime` before retrying. Zero Slurm
+time requests unlimited runtime and needs an explicit unlimited scope.
+
 Prefer project_cancel for indexed jobs. For an exact unindexed Slurm cancellation bind the job ID, actual scheduler working directory and target to the existing authorization. The example without a ticket requests the command candidate only. Check the owner's queue and the resolved directory on the remote host immediately before cancellation. If they differ, reconcile first. A successful request still needs a terminal status read.
 
 ```json mcp=remote_scheduler

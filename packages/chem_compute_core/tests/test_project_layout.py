@@ -207,6 +207,21 @@ def test_depth_checks_include_hidden_dependencies_and_neb(project):
         assert not (root / value).exists()
 
 
+def test_recovery_avoids_unindexed_parent_and_reuses_exact_remote_path(project):
+    from project_layout import recovery_paths
+
+    _, args, _ = project
+    parent = {**args, "display_name": "Cu111_static"}
+    request = {"new_task_id": "retry-auto", "execute": True}
+    auto = recovery_paths(parent, request)
+    assert auto["remote_workdir"].endswith("/Cu111_static_02")
+    assert recovery_paths(parent, request) == auto
+    explicit = {**request, "new_task_id": "retry-legacy",
+                "new_remote_workdir": args["remote_root"] + "/legacy/child_05"}
+    exact = recovery_paths(parent, explicit)
+    assert recovery_paths(parent, {**request, "new_task_id": "retry-legacy"}) == exact
+
+
 def test_three_recoveries_are_siblings_and_only_copy_inputs(project):
     server, args, _ = project
     from project_layout import bind_project_paths
