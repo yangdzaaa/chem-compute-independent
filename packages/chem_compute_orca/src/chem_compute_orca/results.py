@@ -39,7 +39,6 @@ _FINAL_RECORD = re.compile(r"(?m)^[ \t]*(FINAL SINGLE POINT ENERGY\b[^\r\n]*)")
 _JOB_VERSION = re.compile(r"Program Version\s+\S+")
 _JOB_NUMBER = re.compile(r"\*?\s*JOB NUMBER\s+(?:[2-9]|[1-9]\d+)\b")
 _JOB_INPUT_ROUTE = re.compile(r"(?:\|\s*\d+>\s*)?!")
-_JOB_END_MARKERS = ("orca terminated normally", "error termination", "terminated abnormally", "finished by error")
 _LINE_END = r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]"
 _LINE_CONTENT = r"[^\n\r\v\f\x1c-\x1e\x85\u2028\u2029]"
 _OUTPUT_LINE = re.compile(rf"{_LINE_CONTENT}*(?:{_LINE_END})|{_LINE_CONTENT}+\Z")
@@ -85,6 +84,8 @@ def scan_coordinate(line):
 
 
 def starts_job(line, state):
+    if not line:
+        return False
     version = bool(line.startswith("Program Version") and _JOB_VERSION.match(line))
     new = bool(
         (version and state.get("version_seen"))
@@ -97,7 +98,13 @@ def starts_job(line, state):
     if version:
         state["version_seen"] = True
     low = line.lower()
-    if any(marker in low for marker in _JOB_END_MARKERS):
+    # This path also runs once per orbital, gradient and matrix row.
+    if (
+        "orca terminated normally" in low
+        or "error termination" in low
+        or "terminated abnormally" in low
+        or "finished by error" in low
+    ):
         state["ended"] = True
     return new
 
