@@ -228,6 +228,21 @@ def test_interrupted_vector_publication_preserves_snapshot_and_removes_stage(tmp
     assert [r.vector_id for r in read_local_vector_index_records(batch.profile)] == ["a", "b"]
 
 
+def test_historical_repeat_is_one_hit_and_malformed_coordinates_are_rejected(tmp_path):
+    path = tmp_path / "vectors.jsonl"
+    batch = _local_batch(path, "a")
+    line = batch.records[0].model_dump_json() + "\n"
+    path.write_text(line * 2)
+    assert read_local_vector_index_records(batch.profile) == batch.records
+    for embedding in ("[0]", "[1,2]", "[NaN,2]"):
+        original = line + '{"vector_id":"a","source_ref":"a","embedding":' + embedding + '}'
+        path.write_text(original)
+        with pytest.raises(ValueError):
+            read_local_vector_index_records(batch.profile)
+        assert write_local_vector_index_records(batch).status == VectorIndexWriteStatus.DENIED
+        assert path.read_text() == original
+
+
 def _ticket(profile_id: str) -> AuthorizationTicketModel:
     return AuthorizationTicketModel(
         authorization_ticket_id="ticket.sys-t0065.local-vector-index",

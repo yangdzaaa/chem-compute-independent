@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 
 from chem_compute_core.authorization import validate_authorization_ticket_for_side_effect
@@ -49,29 +51,26 @@ def write_local_vector_index_records(
     with project_file_lock(index_path):
         if index_path.is_symlink():
             return _denied_receipt(request, ["vector_index_symlink"], authorization_gate)
-        existing = index_path.read_bytes() if index_path.exists() else b""
-        known: dict[str, VectorIndexRecord] = {}
+        pending = {record.vector_id: record for record in request.records}
+        count = 0
         try:
-            for line in existing.splitlines():
-                if not line.strip():
-                    continue
-                record = VectorIndexRecord.model_validate_json(line)
-                if (len(record.embedding) != request.profile.dimension
-                        or not all(map(math.isfinite, record.embedding))
-                        or known.setdefault(record.vector_id, record) != record):
-                    raise ValueError("invalid existing vector")
+            for record in _validated_records(index_path, request.profile.dimension):
+                count += 1
+                requested = pending.pop(record.vector_id, None)
+                if requested is not None and requested != record:
+                    return _denied_receipt(
+                        request, [f"vector_id_conflict:{record.vector_id}"], authorization_gate,
+                    )
         except ValueError:
             return _denied_receipt(request, ["invalid_existing_vector_index"], authorization_gate)
-        additions = []
-        for record, text in zip(request.records, serialized_records, strict=True):
-            if record.vector_id not in known:
-                additions.append(text)
-            elif known[record.vector_id] != record:
-                return _denied_receipt(request, [f"vector_id_conflict:{record.vector_id}"], authorization_gate)
+        additions = [
+            text for record, text in zip(request.records, serialized_records, strict=True)
+            if record.vector_id in pending
+        ]
         if additions:
-            if len(known) + len(additions) > request.profile.max_vectors:
+            if count + len(additions) > request.profile.max_vectors:
                 return _denied_receipt(request, ["vector_count_exceeds_profile_limit"], authorization_gate)
-            _publish_index(index_path, existing, additions)
+            _publish_index(index_path, additions)
 
     return VectorIndexWriteReceipt(
         status=VectorIndexWriteStatus.STORED,
@@ -86,16 +85,20 @@ def write_local_vector_index_records(
     )
 
 
-def _publish_index(path: Path, existing: bytes, additions: list[str]) -> None:
+def _publish_index(path: Path, additions: list[str]) -> None:
     # Readers see a complete generation. Keep legacy bytes, including metadata
     # outside the current record model, without rewriting their JSON structure.
     staged = None
     try:
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
             staged = Path(handle.name)
-            handle.write(existing)
-            if existing and not existing.endswith(b"\n"):
-                handle.write(b"\n")
+            if path.exists():
+                with path.open("rb") as source:
+                    shutil.copyfileobj(source, handle)
+                    if source.tell():
+                        source.seek(-1, os.SEEK_END)
+                        if source.read(1) != b"\n":
+                            handle.write(b"\n")
             for text in additions:
                 handle.write((text + "\n").encode())
             handle.flush()
@@ -107,15 +110,32 @@ def _publish_index(path: Path, existing: bytes, additions: list[str]) -> None:
 
 
 def read_local_vector_index_records(profile: VectorIndexProfile) -> tuple[VectorIndexRecord, ...]:
-    index_path = _local_index_path(profile)
-    if not index_path.exists():
-        return ()
-    records: list[VectorIndexRecord] = []
-    with index_path.open(encoding="utf-8") as handle:
-        for line in handle:
-            if line.strip():
-                records.append(VectorIndexRecord(**json.loads(line)))
-    return tuple(records)
+    return tuple(_validated_records(_local_index_path(profile), profile.dimension))
+
+
+def _validated_records(path: Path, dimension: int) -> Iterator[VectorIndexRecord]:
+    """Keep only offsets for duplicate checks, even for high-dimensional indexes."""
+    if not path.exists():
+        return
+    offsets: dict[str, int] = {}
+    with path.open("rb") as handle:
+        offset = 0
+        while line := handle.readline():
+            start = offset
+            offset += len(line)
+            if not line.strip():
+                continue
+            record = VectorIndexRecord.model_validate_json(line)
+            if len(record.embedding) != dimension or not all(map(math.isfinite, record.embedding)):
+                raise ValueError(f"invalid embedding: {record.vector_id}")
+            if record.vector_id in offsets:
+                handle.seek(offsets[record.vector_id])
+                if VectorIndexRecord.model_validate_json(handle.readline()) != record:
+                    raise ValueError(f"conflicting vector: {record.vector_id}")
+                handle.seek(offset)
+                continue
+            offsets[record.vector_id] = start
+            yield record
 
 
 def _vector_write_blockers(request: VectorIndexWriteRequest) -> list[str]:
