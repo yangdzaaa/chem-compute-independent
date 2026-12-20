@@ -92,6 +92,26 @@ def test_health_groups_share_projected_force_and_preserve_lattice_gaps(tmp_path)
     assert summarize_output_trends(result, {})["force_trend"] is None
 
 
+@pytest.mark.parametrize("cell,z,matched", [(5, 1.2, True), (5, 0.3, False), (6, 0.2, False)])
+def test_first_force_reference_requires_original_geometry_even_for_same_species(
+    tmp_path, cell, z, matched
+):
+    (tmp_path / "POSCAR").write_text(
+        f"CuH\n1\n{cell} 0 0\n0 5 0\n0 0 5\nCu H\n1 1\n"
+        f"Selective dynamics\nDirect\n0 0 0 F F F\n0 0 {z} T T T\n"
+    )
+    path = tmp_path / "OUTCAR"
+    path.write_text(
+        "VRHFIN =Cu: d\n VRHFIN =H: s\n ions per type = 1 1\n"
+        "direct lattice vectors     reciprocal lattice vectors\n"
+        "5 0 0 .2 0 0\n0 5 0 0 .2 0\n0 0 5 0 0 .2\n"
+        + frame(1, -1.25)
+    )
+    h = stream_outcar_summary(path, health_options={"include_force_reference": True})["trajectory_health"]
+    assert h["complete_steps"] == 1
+    assert (h["first_force_reference"] is not None) == matched
+
+
 def test_restarts_and_oscillation(tmp_path):
     path = tmp_path / "OUTCAR"
     path.write_text(
