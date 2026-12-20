@@ -19,6 +19,17 @@ STATIC = Path(__file__).resolve().parents[3] / "apps" / "research_workbench"
 VIEWER = "vendor/3dmol/3Dmol-min.js"
 
 
+def _copy_report_assets(destination: Path) -> None:
+    # Use the exporter's manifest. A local development install also contains
+    # node_modules and in-progress builds, neither of which belongs in a report.
+    from chem_compute_ops.workbench_report import _ASSETS
+
+    for name in _ASSETS:
+        target = destination / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(STATIC / name, target, follow_symlinks=False)
+
+
 def _source(tmp_path: Path) -> Path:
     path = tmp_path / "projection.json"
     path.write_text(
@@ -298,7 +309,7 @@ def test_missing_snapshot_anchor_refuses_instead_of_exporting_a_demo_page(tmp_pa
 
     source = _source(tmp_path)
     assets = tmp_path / "assets"
-    shutil.copytree(STATIC, assets)
+    _copy_report_assets(assets)
     index = assets / "index.html"
     index.write_text(index.read_text().replace("</head>", ""))
     with pytest.raises(ValueError, match="report_static_template_incompatible"):
@@ -392,7 +403,7 @@ def test_report_refuses_missing_or_changed_structure_runtime(tmp_path: Path, fau
 
     source = _source(tmp_path)
     assets = tmp_path / "assets"
-    shutil.copytree(STATIC, assets)
+    _copy_report_assets(assets)
     if fault == "missing":
         (assets / VIEWER).unlink()
     elif fault == "tampered":
