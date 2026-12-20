@@ -78,4 +78,6 @@ python3 -B search.py --mode lexical --action get method:VASP.EDIFFG --part 0 --j
 
 ### 选定资料后继续核查
 
+本地 JSONL 向量索引要为不同的嵌入提供方和集合分别指定文件。遇到 `vector_index_profile_mismatch` 时先核对 `provider_id` 和 `collection_name`，换模型时从原文重建独立索引。历史无标识行可读，维度相同不能证明向量来自同一模型。
+
 用 `action=workflow`、本 Skill 名和 `other` 中的原问题检索。遇到 `examples_only`，先报告筛选条件、候选数与缺少的标识。候选排序不表示可信度。核实原资料后，在支持该任务选择的 hybrid 模式下使用同一动作和问题，把选定记录原样填进 `requirements`。每项用 `record_id` 对应命中的 `id`，带上 `fingerprint` 和从零开始的 `part`。多类证据合查用 `kind=all`。逐页取完选定项。词法检索仅查候选，不能附带 workflow 的 requirements。在本地词法检索中用 get、tables 或 trace 回查证据。版本或定位失效时重新核对，不能自动替换。

@@ -19,6 +19,7 @@ from chem_compute_core.vector_index import (
     VectorIndexWriteRequest,
     VectorIndexWriteStatus,
 )
+from pydantic_core import from_json
 
 from chem_compute_core import StoragePlane
 
@@ -26,7 +27,7 @@ from chem_compute_core import StoragePlane
 def write_local_vector_index_records(
     request: VectorIndexWriteRequest,
 ) -> VectorIndexWriteReceipt:
-    serialized_records = tuple(_record_json(record) for record in request.records)
+    serialized_records = tuple(_record_json(record, request.profile) for record in request.records)
     storage_bytes = sum(len(line.encode("utf-8")) + 1 for line in serialized_records)
     blockers = _vector_write_blockers(request)
     authorization_gate = validate_authorization_ticket_for_side_effect(
@@ -54,13 +55,15 @@ def write_local_vector_index_records(
         pending = {record.vector_id: record for record in request.records}
         count = 0
         try:
-            for record in _validated_records(index_path, request.profile.dimension):
+            for record in _validated_records(index_path, request.profile):
                 count += 1
                 requested = pending.pop(record.vector_id, None)
                 if requested is not None and requested != record:
                     return _denied_receipt(
                         request, [f"vector_id_conflict:{record.vector_id}"], authorization_gate,
                     )
+        except _ProfileMismatch:
+            return _denied_receipt(request, ["vector_index_profile_mismatch"], authorization_gate)
         except ValueError:
             return _denied_receipt(request, ["invalid_existing_vector_index"], authorization_gate)
         additions = [
@@ -110,10 +113,14 @@ def _publish_index(path: Path, additions: list[str]) -> None:
 
 
 def read_local_vector_index_records(profile: VectorIndexProfile) -> tuple[VectorIndexRecord, ...]:
-    return tuple(_validated_records(_local_index_path(profile), profile.dimension))
+    return tuple(_validated_records(_local_index_path(profile), profile))
 
 
-def _validated_records(path: Path, dimension: int) -> Iterator[VectorIndexRecord]:
+class _ProfileMismatch(ValueError):
+    pass
+
+
+def _validated_records(path: Path, profile: VectorIndexProfile) -> Iterator[VectorIndexRecord]:
     """Keep only offsets for duplicate checks, even for high-dimensional indexes."""
     if not path.exists():
         return
@@ -125,8 +132,14 @@ def _validated_records(path: Path, dimension: int) -> Iterator[VectorIndexRecord
             offset += len(line)
             if not line.strip():
                 continue
-            record = VectorIndexRecord.model_validate_json(line)
-            if len(record.embedding) != dimension or not all(map(math.isfinite, record.embedding)):
+            # Legacy JSONL rows have no binding. Never infer their provenance on append.
+            raw = from_json(line)
+            if isinstance(raw, dict) and "_vector_space" in raw and raw["_vector_space"] != [
+                profile.provider_id, profile.collection_name
+            ]:
+                raise _ProfileMismatch("vector_index_profile_mismatch")
+            record = VectorIndexRecord.model_validate(raw)
+            if len(record.embedding) != profile.dimension or not all(map(math.isfinite, record.embedding)):
                 raise ValueError(f"invalid embedding: {record.vector_id}")
             if record.vector_id in offsets:
                 handle.seek(offsets[record.vector_id])
@@ -195,8 +208,10 @@ def _denied_receipt(
     )
 
 
-def _record_json(record: VectorIndexRecord) -> str:
-    return json.dumps(record.model_dump(mode="json"), sort_keys=True)
+def _record_json(record: VectorIndexRecord, profile: VectorIndexProfile) -> str:
+    payload = record.model_dump(mode="json")
+    payload["_vector_space"] = [profile.provider_id, profile.collection_name]
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
 def _local_index_path(profile: VectorIndexProfile) -> Path:

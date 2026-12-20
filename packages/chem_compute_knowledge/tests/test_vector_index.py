@@ -180,6 +180,34 @@ def _local_batch(path: Path, *names: str) -> VectorIndexWriteRequest:
     )
 
 
+@pytest.mark.parametrize("field", ["provider_id", "collection_name"])
+def test_same_dimension_different_vector_space_cannot_reuse_file(tmp_path, field):
+    path = tmp_path / "index.jsonl"
+    first = _local_batch(path, "a")
+    assert write_local_vector_index_records(first).status == VectorIndexWriteStatus.STORED
+    original = path.read_bytes()
+    other = first.profile.model_copy(update={field: "other"})
+    with pytest.raises(ValueError, match="vector_index_profile_mismatch"):
+        read_local_vector_index_records(other)
+    for name in ("a", "b"):
+        request = _local_batch(path, name).model_copy(update={"profile": other})
+        assert "vector_index_profile_mismatch" in write_local_vector_index_records(request).blockers
+    assert path.read_bytes() == original
+
+
+def test_mixed_age_index_preserves_unknown_origin_and_checks_later_bindings(tmp_path):
+    path = tmp_path / "vectors.jsonl"
+    old = _local_batch(path, "a")
+    original = old.records[0].model_dump_json().encode()
+    path.write_bytes(original)
+    request = _local_batch(path, "b")
+    assert write_local_vector_index_records(request).status == VectorIndexWriteStatus.STORED
+    assert path.read_bytes().startswith(original + b"\n")
+    assert read_local_vector_index_records(old.profile) == old.records + request.records
+    with pytest.raises(ValueError, match="vector_index_profile_mismatch"):
+        read_local_vector_index_records(old.profile.model_copy(update={"provider_id": "other"}))
+
+
 def test_concurrent_vector_batch_replay_is_idempotent(tmp_path: Path) -> None:
     path = tmp_path / "index.jsonl"
     requests = [_local_batch(path, "a", other) for other in ("b", "c")] * 3
