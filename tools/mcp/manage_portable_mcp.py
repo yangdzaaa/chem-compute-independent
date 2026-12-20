@@ -11,6 +11,7 @@ import os
 import shutil
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -842,6 +843,25 @@ def _generated_bytecode(item: Path, root: Path, files: dict) -> bool:
             and int.from_bytes(header[12:16], "little") == info.st_size)
 
 
+def _finder_metadata(item: Path, info: os.stat_result) -> bool:
+    # Finder can create .DS_Store just by opening a managed release. Verify the
+    # buddy header (ds_store/buddy.py) rather than trusting a filename alone.
+    if (
+        sys.platform != "darwin" or item.name != ".DS_Store"
+        or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
+    ):
+        return False
+    with item.open("rb") as stream:
+        header = stream.read(20)
+    if len(header) != 20:
+        return False
+    version, magic, offset, size, repeated = struct.unpack(">I4sIII", header)
+    return (
+        version == 1 and magic == b"Bud1" and offset == repeated
+        and offset >= 32 and size > 0 and offset + 4 + size <= info.st_size
+    )
+
+
 def _verify_retiring_release(root: Path, binding: dict) -> dict[Path, tuple[int, int]]:
     manifest, digest = _load_manifest(root / "install-manifest.json", root.name)
     if (digest != binding["manifest_sha256"] or manifest["release_id"] != binding["release_id"]
@@ -859,7 +879,9 @@ def _verify_retiring_release(root: Path, binding: dict) -> dict[Path, tuple[int,
         if item.is_dir():
             continue
         name = item.relative_to(root).as_posix()
-        if name not in allowed and item.is_file() and _generated_bytecode(item, root, files):
+        if name not in allowed and item.is_file() and (
+            _generated_bytecode(item, root, files) or _finder_metadata(item, info)
+        ):
             continue
         if name not in allowed or not item.is_file():
             raise ValueError("unmanaged_release_entry")

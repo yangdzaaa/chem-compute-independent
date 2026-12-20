@@ -99,6 +99,15 @@ def test_retirement_checks_identity_runtime_and_user_edits(tmp_path, monkeypatch
         manager._retire_one(root, binding)
     program.write_bytes(data)
     py_compile.compile(str(program), doraise=True)
+    if sys.platform == "darwin":
+        import struct
+
+        finder = first / ".DS_Store"
+        finder.write_bytes(b"keep")
+        with pytest.raises(ValueError, match="unmanaged_release_entry"):
+            manager._retire_one(root, binding)
+        assert finder.read_bytes() == b"keep"
+        finder.write_bytes(struct.pack(">I4sIII", 1, b"Bud1", 4096, 2048, 4096) + bytes(6128))
     manager._retire_one(root, binding)
     assert not first.exists() and second.exists()
 
