@@ -76,6 +76,7 @@ def skill_example(
     *,
     case: str | None = None,
     skills_root: Path | None = None,
+    reference: str | None = None,
 ) -> dict[str, Any]:
     """Read only the named JSON arguments. The test chooses the allowed MCP operation."""
     if skills_root is None:
@@ -90,7 +91,8 @@ def skill_example(
     marker = f"```json mcp={example}"
     if case is not None:
         marker += f" case={case}"
-    lines = [line for source in _skill_sources(path)
+    sources = [path / "references" / reference] if reference else _skill_sources(path)
+    lines = [line for source in sources
              for line in source.read_text(encoding="utf-8").splitlines()]
     assert lines.count(marker) == 1, f"{path} needs exactly one {marker} example"
     start = lines.index(marker) + 1

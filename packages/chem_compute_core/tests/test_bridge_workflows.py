@@ -627,14 +627,8 @@ def _mlp_geometry_page(
 
 
 def kinetics_case(case):
-    import json
-
-    from _mcp_test_helpers import ROOT, portable_test_binding
-
-    binding = portable_test_binding()
-    root = binding[1] / "skills" if binding else ROOT / ".codex/skills"
-    text = (root / "chem-reaction-kinetics/references/cases.md").read_text()
-    return json.loads(text.split(f"case={case}\n", 1)[1].split("\n```", 1)[0])["task"]
+    return skill_example("chem-reaction-kinetics", "chem_compute_campaign_plan_followups",
+                         case=case, reference="cases.md")["task"]
 
 
 def test_project_mlp_pages_to_interface_without_full_trajectory(tmp_path, monkeypatch):

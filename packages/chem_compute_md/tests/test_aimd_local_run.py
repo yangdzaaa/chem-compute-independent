@@ -16,8 +16,6 @@ from ase.io import read
 from ase.units import GPa, Hartree
 from mcp.client.stdio import stdio_client
 from packages.chem_compute_core.tests._mcp_test_helpers import (
-    ROOT,
-    portable_test_binding,
     router_stdio_parameters,
     skill_example,
 )
@@ -49,15 +47,8 @@ def _file(path, text):
     return dict(path=path.name, sha256=hashlib.sha256(text.encode()).hexdigest())
 
 
-def _example(tmp, case, tool=TOOL):
-    binding = portable_test_binding()
-    skills = binding[1] / "skills" if binding else ROOT / ".codex" / "skills"
-    skill = "chem-md-real-compute-runbook"
-    copy = tmp / skill
-    copy.mkdir(exist_ok=True)
-    if not (copy / "SKILL.md").exists():
-        (copy / "SKILL.md").symlink_to(skills / skill / "references" / "cases.md")
-    return skill_example(skill, tool, case=case, skills_root=tmp)
+def _example(case, tool=TOOL):
+    return skill_example("chem-md-real-compute-runbook", tool, case=case, reference="cases.md")
 
 
 async def _engine(client, parameters):
@@ -102,8 +93,8 @@ def test_local_aimd_stdio_prepare_execute_and_import(tmp_path, engine, task):
     project.mkdir()
     binaries = root / "bin"
     binaries.mkdir()
-    prepare = _example(root, "local-aimd-prepare")
-    observe = _example(root, "local-aimd-status")
+    prepare = _example("local-aimd-prepare")
+    observe = _example("local-aimd-status")
     prepare["project_root"] = observe["project_root"] = str(project)
     protocol = prepare["protocol"]
     if engine == "cp2k":
@@ -247,7 +238,7 @@ def test_local_aimd_stdio_prepare_execute_and_import(tmp_path, engine, task):
         assert frame["stress_ev_per_angstrom3"] is not None
         if engine == "cp2k":
             assert frame["thermo"]["potential_ev"] == pytest.approx(-1.12 * Hartree)
-        static = _example(root, "local-aimd-static-step", tool="md_analysis_aimd")
+        static = _example("local-aimd-static-step", tool="md_analysis_aimd")
         static_request = static["request"]
         static_request.update(store_path="test.db", destination="static")
         static_request["options"].update(static_steps=[0], static_geometry_format=engine)
@@ -294,7 +285,7 @@ def test_native_qe_small_molecule_through_stdio(tmp_path):
     project = tmp_path.resolve()
     target = project / "H.upf"
     target.write_bytes(Path(pseudo).read_bytes())
-    template = _example(project, "local-aimd-prepare")
+    template = _example("local-aimd-prepare")
     template["project_root"] = str(project)
     template["protocol"].update(
         expected_version=os.environ.get("CHEM_COMPUTE_TEST_QE_VERSION", "7.6"),
@@ -400,8 +391,8 @@ def test_native_qe_stop_resume_and_geometry_only_recovery(tmp_path):
     if not pw or not pseudo:
         pytest.skip("set the native pw.x and public H UPF paths for an isolated integration check")
     project = tmp_path.resolve()
-    prepare = _example(project, "local-qe-md-prepare")
-    stop = _example(project, "local-qe-md-stop")
+    prepare = _example("local-qe-md-prepare")
+    stop = _example("local-qe-md-stop")
     prepare["project_root"] = stop["project_root"] = str(project)
     protocol = prepare["protocol"]
     pseudo_bytes = Path(pseudo).read_bytes()
@@ -667,7 +658,7 @@ def test_native_cp2k_small_molecule_through_stdio(tmp_path):
     if not cp2k or not data:
         pytest.skip("set the native CP2K and its data directory for an isolated integration check")
     project = tmp_path.resolve()
-    template = _example(project, "local-aimd-prepare")
+    template = _example("local-aimd-prepare")
     template["project_root"] = str(project)
     protocol = template["protocol"]
     protocol["expected_version"] = os.environ.get("CHEM_COMPUTE_TEST_CP2K_VERSION", "7.1")
@@ -1022,7 +1013,7 @@ def test_cp2k_checkpoint_lineage_and_concurrent_recovery(tmp_path):
     project = tmp_path.resolve()
     binaries = project / "bin"
     binaries.mkdir()
-    prepare = _example(project, "local-aimd-prepare")
+    prepare = _example("local-aimd-prepare")
     prepare["project_root"] = str(project)
     protocol = _cp2k_protocol(project, prepare)
     protocol.update(task="md", steps=1, timestep_fs=0.5, temperature_k=100, timeout_seconds=4)
@@ -1113,7 +1104,7 @@ def test_cp2k_thermostat_requires_native_restart_state(tmp_path):
     project = tmp_path.resolve()
     binaries = project / "bin"
     binaries.mkdir()
-    prepare = _example(project, "local-aimd-prepare")
+    prepare = _example("local-aimd-prepare")
     prepare["project_root"] = str(project)
     protocol = _cp2k_protocol(project, prepare)
     protocol.update(
@@ -1163,7 +1154,7 @@ def test_qe_native_berendsen_short_track_marks_restart_state_unavailable(tmp_pat
     if not pw or not pseudo:
         pytest.skip("set the native pw.x and public H UPF paths for an isolated integration check")
     project = tmp_path.resolve()
-    template = _example(project, "local-qe-nvt-prepare")
+    template = _example("local-qe-nvt-prepare")
     template["project_root"] = str(project)
     protocol = template["protocol"]
     data = Path(pseudo).read_bytes()
@@ -1222,7 +1213,7 @@ def test_local_aimd_timeout_retains_receipt_and_requires_explicit_retry(tmp_path
     project = tmp_path.resolve()
     binaries = project / "bin"
     binaries.mkdir()
-    prepare = _example(project, "local-aimd-prepare")
+    prepare = _example("local-aimd-prepare")
     prepare["project_root"] = str(project)
     _cp2k_protocol(project, prepare)["timeout_seconds"] = 1
     _stub(binaries, "cp2k", "CP2K version 2025.1", CP_LOG, code="import time\ntime.sleep(20)")

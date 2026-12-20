@@ -1,4 +1,3 @@
-import json
 from copy import deepcopy
 from hashlib import sha256
 
@@ -7,7 +6,6 @@ from _mcp_test_helpers import (
     ROOT,
     call_mcp_tool,
     initialize_mcp,
-    portable_test_binding,
     skill_example,
     start_mcp_server,
 )
@@ -15,12 +13,9 @@ from pytest import approx
 
 
 def test_paired_retry_shared_overhead_and_withdrawal_stdio(tmp_path):
-    binding = portable_test_binding()
-    skills = binding[1] / "skills" if binding else ROOT / ".codex" / "skills"
-    cases = skills / "chem-real-compute-orchestration/references/cases.md"
     tool = "chem_compute_campaign_evidence_matrix"
-    marker = f"```json mcp={tool} case=paired-retry-overhead\n"
-    args = json.loads(cases.read_text(encoding="utf-8").split(marker, 1)[1].split("```", 1)[0])
+    args = skill_example("chem-real-compute-orchestration", tool,
+                         case="paired-retry-overhead", reference="cases.md")
     process = start_mcp_server(
         "compute",
         env_overrides={
@@ -196,11 +191,7 @@ def test_finite_roster_stratified_variance_matches_hand_calculation():
 def test_paired_delivery_and_cross_batch_allocation_stdio(tmp_path):
     tool = "chem_compute_campaign_evidence_matrix"
     skill = "chem-real-compute-orchestration"
-    binding = portable_test_binding()
-    sources = binding[1] / "skills" if binding else ROOT / ".codex" / "skills"
-    (tmp_path / skill).mkdir()
-    (tmp_path / skill / "SKILL.md").symlink_to(sources / skill / "references/decisions.md")
-    args = skill_example(skill, tool, case="paired-delivery-allocation", skills_root=tmp_path)
+    args = skill_example(skill, tool, case="paired-delivery-allocation", reference="decisions.md")
     process = start_mcp_server(
         "compute",
         env_overrides={
