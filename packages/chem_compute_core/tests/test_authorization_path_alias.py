@@ -7,6 +7,28 @@ from chem_compute_ops.project_authorization import (
 )
 
 
+def test_regular_components_checked_once_and_rechecked_on_next_use(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    child = root / "child"
+    child.mkdir()
+    path = child / "new-file"
+    observed = []
+    original = Path.stat
+
+    def observe(name, *args, **kwargs):
+        observed.append(Path(name))
+        return original(name, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", observe)
+        assert_no_reparse_path(root, path)
+    assert observed.count(child) == 1
+    child.rmdir()
+    child.symlink_to(root, target_is_directory=True)
+    with pytest.raises(AuthorizationTicketRootPolicyError, match="path_reparse_forbidden"):
+        assert_no_reparse_path(root, path)
+
+
 def test_ancestor_alias_preserves_approved_project_spelling(tmp_path):
     root = (tmp_path / "project").resolve()
     root.mkdir()

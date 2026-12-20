@@ -1654,13 +1654,17 @@ def assert_confined_ticket_path(
 
 
 def assert_no_reparse_path(approved_root: Path, path: Path) -> None:
-    canonical_approved_root = approved_root.resolve(strict=False)
-    canonical_path = path.resolve(strict=False)
+    # Resolve only for the ancestor-alias exception. Never reuse the result
+    # across calls: a path component can be replaced between operations.
+    canonical_approved_root = canonical_path = None
     current = Path(path.anchor)
     for part in path.parts[1:]:
         current /= part
         if not path_is_reparse_point(current):
             continue
+        if canonical_approved_root is None:
+            canonical_approved_root = approved_root.resolve(strict=False)
+            canonical_path = path.resolve(strict=False)
         resolved_current = current.resolve(strict=False)
         # Permit only a system-level spelling alias such as /var -> /private/var
         # that resolves to an ancestor of the approved root. A reparse point at
@@ -1681,13 +1685,13 @@ def assert_no_reparse_path(approved_root: Path, path: Path) -> None:
 
 
 def path_is_reparse_point(path: Path) -> bool:
-    if path.is_symlink():
-        return True
     try:
-        attributes = getattr(path.lstat(), "st_file_attributes", 0)
+        info = path.lstat()
     except FileNotFoundError:
         return False
-    return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    )
 
 
 
