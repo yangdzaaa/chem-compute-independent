@@ -152,6 +152,8 @@ def _release_decision_blockers(
         return ["negative_evidence_requires_negative_result"]
     if request.rejected_source_refs:
         return ["rejected_source_requires_rejected_decision"]
+    if request.requested_decision == ReleaseDecisionKind.NEGATIVE:
+        return ["negative_result_requires_negative_evidence"]
 
     required_eligibility = _DECISION_REQUIRED_ELIGIBILITY[request.requested_decision.value]
     if ELIGIBILITY_RANK[max_claim_eligibility] < ELIGIBILITY_RANK[required_eligibility]:
@@ -168,7 +170,9 @@ def _decision_for_request(
         return ReleaseDecisionKind.NEGATIVE
     if request.rejected_source_refs or request.requested_decision == ReleaseDecisionKind.REJECTED:
         return ReleaseDecisionKind.REJECTED
-    if request.requested_decision == ReleaseDecisionKind.DRAFT:
+    # An unbound negative request cannot become positive support for the
+    # claim, even when an unrelated record would qualify for internal review.
+    if request.requested_decision in {ReleaseDecisionKind.DRAFT, ReleaseDecisionKind.NEGATIVE}:
         return ReleaseDecisionKind.DRAFT
     if (
         request.requested_decision == ReleaseDecisionKind.PUBLISHABLE
