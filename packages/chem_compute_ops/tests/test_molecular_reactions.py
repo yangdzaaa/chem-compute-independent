@@ -68,6 +68,48 @@ def batch(root, engine):
     )
 
 
+def test_orca_trajectory_revision_propagates_through_parallel_cached_cycles(application):
+    from chem_compute_orca import scientific_reader
+
+    app, _, root, evidence = application
+    service = ProjectAnalysisService(
+        ProjectFileStore(root, evidence, durable_store=app.durable_store),
+        readers={"orca": (scientific_reader.VERSION, scientific_reader.read_scientific)},
+    )
+    args = batch(root, "orca")
+    out = root / "forward.out"
+    out.write_text(
+        out.read_text().split("IRC STEP 1")[0]
+        + "Storing forward trajectory in .... forward_IRC_F_trj.xyz\n"
+        + "Iteration   E(Eh) dE(kcal/mol) max(|G|) RMS(G)\n"
+        + "0 -112.499 0 0.01 0.001\n1 -112.500 -0.6 0.001 0.0003\n"
+        + "*** THE IRC HAS CONVERGED ***\n****ORCA TERMINATED NORMALLY****\n"
+    )
+    trajectory = root / "forward_IRC_F_trj.xyz"
+    data = "".join(
+        f"3\nCoordinates from ORCA-job forward_IRC_F E {energy}\nC 0 0 0\nO 2.8 0 0\nH {x} 0 0\n"
+        for energy, x in [(-112.499, 1.5), (-112.500, 1.85)]
+    )
+    trajectory.write_text(data)
+    expected = hashlib.sha256(data.encode()).hexdigest()
+    forward = args["parameters"]["species"]["ts"]["conformers"][0]["irc"]["sources"]["forward"]
+    forward["expected_trajectory_sha256"] = expected
+    cases = [dict(id=name, engine="orca", parameters=args["parameters"]) for name in ("a", "b")]
+    request = dict(operation="reaction_free_energies", parameters=dict(cases=cases, workers=2))
+    result = service.execute(request)["result"]
+    assert all(row["status"] == "complete" for row in result["runs"]), result["runs"][0]["conformers"][-1]
+    assert service.execute(request)["result"]["reused_sources"] == result["parsed_sources"]
+    trajectory.write_text(data.replace("1.85", "1.86"))
+    revised = service.execute(request)["result"]
+    # A failed forward identity check returns before reading the reverse.
+    assert revised["reused_sources"] == revised["parsed_sources"] - 1
+    assert revised["parsed_sources"] == result["parsed_sources"] - 1
+    assert all(row["status"] != "complete" for row in revised["runs"])
+    assert "trajectory_revision_mismatch" in str(revised["runs"][0])
+    trajectory.unlink()
+    assert all(row["status"] != "complete" for row in service.execute(request)["result"]["runs"])
+
+
 def separate_product_frequency(root, engine, args):
     p = args["parameters"]
     source = root / "product.out"
@@ -318,6 +360,10 @@ def test_composite_barrier(application, engine):
     assert checked["conformers"][-1]["single_point"]["spin_check"]["observed"] == pytest.approx(0.75)
     bad_spin = root / "sp-ts.out"
     spin_text = bad_spin.read_text()
+    if engine == "gaussian":
+        assert checked["conformers"][-1]["single_point"]["spin_check"]["before_annihilation"] == 0.76
+        bad_spin.write_text(spin_text.replace("0.7600", "1.3500"))
+        assert service.execute(args)["result"]["conformers"][-1]["reason"] == "spin_missing_or_outside_tolerance"
     bad_spin.write_text(spin_text.replace("0.7500", "1.3500"))
     blocked_spin = service.execute(args)["result"]
     assert blocked_spin["conformers"][-1]["reason"] == "spin_missing_or_outside_tolerance"

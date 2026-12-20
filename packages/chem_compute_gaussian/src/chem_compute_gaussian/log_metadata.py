@@ -26,6 +26,9 @@ _CONDITIONS = re.compile(
     re.I,
 )
 _CHARGE = re.compile(r"Charge\s*=\s*([+-]?\d+)\s+Multiplicity\s*=\s*(\d+)", re.I)
+ROTATIONAL_OVERFLOW = re.compile(
+    r"^[ \t]*Rotational temperatures?[ \t]+\(Kelvin\)[^\r\n]*\*{3,}", re.I | re.M,
+)
 _METHOD_BASIS = re.compile(r"[A-Za-z][A-Za-z0-9+().,-]*/[A-Za-z0-9+*(),.\-]+")
 _OUTPUT_START = re.compile(
     r"^(?:SCF Done:|Frequencies --|Temperature\b|Charge\s*=|(?:Normal|Error) termination\b|"
@@ -89,6 +92,17 @@ def _route_metadata(route: str) -> dict[str, Any]:
     }
 
 
+def join_route_lines(lines: list[str]) -> str:
+    """Gaussian 16 wraps its route after 70 printed characters, even within tokens."""
+    parts = []
+    for i, line in enumerate(lines):
+        if i and len(lines[i - 1]) == 71 and lines[i - 1].startswith(" ") and line.startswith(" "):
+            parts.append(line[1:])
+        else:
+            parts.append((" " if i else "") + line.lstrip())
+    return "".join(parts).strip()
+
+
 class GaussianMetadataScanner:
     """Consume complete lines; retain the latest route's latest thermal block."""
 
@@ -99,6 +113,7 @@ class GaussianMetadataScanner:
         self.route_size = 0
         self.collecting_route = False
         self.thermal: dict[str, float | None] = dict.fromkeys(THERMAL_LABELS)
+        self.rotational_overflow = False
         self.conditions: dict[str, float | None] = dict.fromkeys(
             ("temperature_kelvin", "pressure_atm")
         )
@@ -108,7 +123,7 @@ class GaussianMetadataScanner:
     def _finish_route(self) -> None:
         if not self.collecting_route:
             return
-        self.history.append(_route_metadata(" ".join(self.route_lines)))
+        self.history.append(_route_metadata(join_route_lines(self.route_lines)))
         if len(self.history) > 64:
             del self.history[0]
             self.history_truncated = True
@@ -117,30 +132,34 @@ class GaussianMetadataScanner:
     def consume(self, text: str) -> None:
         for line in text.splitlines():
             stripped = line.strip()
-            if stripped.startswith("#"):
+            if stripped.startswith("#") and not stripped.startswith("# OF "):
                 self._finish_route()
                 self.route_lines = []
                 self.route_size = 0
                 self.collecting_route = True
                 self.thermal = dict.fromkeys(THERMAL_LABELS)
+                self.rotational_overflow = False
                 self.conditions = dict.fromkeys(self.conditions)
                 self.charge = self.multiplicity = None
             if self.collecting_route:
                 if not stripped or set(stripped) <= {"-"} or _OUTPUT_START.match(stripped):
                     self._finish_route()
                 else:
-                    self.route_size += len(stripped) + 1
+                    self.route_size += len(line) + 1
                     if self.route_size > 16_384:
                         raise ValueError("gaussian_route_metadata_exceeds_limit")
-                    self.route_lines.append(stripped)
+                    self.route_lines.append(line)
                     continue
             lower = stripped.lower()
             if "temperature" in lower and (conditions := _CONDITIONS.search(line)):
                 self.thermal = dict.fromkeys(THERMAL_LABELS)
+                self.rotational_overflow = False
                 self.conditions = {
                     "temperature_kelvin": finite_number(conditions[1]),
                     "pressure_atm": finite_number(conditions[2]),
                 }
+            if lower.startswith("rotational") and ROTATIONAL_OVERFLOW.match(line):
+                self.rotational_overflow = True
             if "charge" in lower and (charge := _CHARGE.search(line)):
                 self.charge, self.multiplicity = int(charge[1]), int(charge[2])
             if lower.startswith(("zero-point correction", "thermal correction", "sum of electronic")):
@@ -159,6 +178,7 @@ class GaussianMetadataScanner:
             "route_history": list(self.history),
             "route_history_truncated": self.history_truncated,
             "thermochemistry": dict(self.thermal),
+            "rotational_temperature_overflow": self.rotational_overflow,
             "thermochemistry_available": any(value is not None for value in self.thermal.values()),
             "thermochemistry_requested": any(
                 re.match(r"^freq(?:\b|=|\()", token, re.I) for token in route["job_keywords"]

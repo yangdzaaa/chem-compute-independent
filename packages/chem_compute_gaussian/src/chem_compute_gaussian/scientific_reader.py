@@ -12,13 +12,19 @@ from chem_compute_core.molecular_analysis import scientific_json
 
 from chem_compute_gaussian.electronic_summary import COMPOSITE_METHODS, route_methods
 from chem_compute_gaussian.log_segments import RESULT_LINE
-from chem_compute_gaussian.toolkit import parse_gaussian_text
+from chem_compute_gaussian.toolkit import parse_gaussian_text, parse_spin_diagnostics
 
-VERSION = "gaussian.scientific-reader.v24"
+VERSION = "gaussian.scientific-reader.v25"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
 _POST_END_RESULT = re.compile(RESULT_LINE.pattern, re.M)
+
+
+def _spin_values(diagnostics):
+    if not diagnostics.get("available"):
+        return {"s2": None}
+    return {"s2": diagnostics["s2_after"], "s2_before": diagnostics["s2_before"]}
 
 
 def _summary_thermochemistry(parsed):
@@ -30,6 +36,8 @@ def _summary_thermochemistry(parsed):
         "temperature_kelvin", "pressure_atm", "sum_electronic_thermal_gibbs_hartree",
         "sum_electronic_thermal_enthalpy_hartree",
     } <= values.keys()
+    if parsed.get("rotational_temperature_overflow"):
+        return dict(status="partial", reason="gaussian_rotational_temperature_overflow", **values)
     return dict(status="available" if complete else "partial" if values else "unavailable", **values)
 
 
@@ -164,6 +172,7 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
             summary.consume(block)
         return summary.result()
     text = raw.decode("utf-8", errors="replace")
+    previous = None
     if Path(path).suffix.lower() in {".fchk", ".fch"}:
         parser, segment, source = FChk, text, {"segment_index": 0, "format": "fchk"}
     elif scoped_segment:
@@ -186,6 +195,8 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         start, first_line = starts[selected]
         stop, end_line = starts[selected + 1] if selected + 1 < len(starts) else (len(text), boundary.line_number)
         segment = text[start:stop]
+        if selected and irc_role and segment.lstrip().startswith("Link1:"):
+            previous = text[starts[selected - 1][0]:start]
         source = {"policy": "current_segment_only", "segment_index": selected,
             "segment_count": len(starts), "start_line": first_line + 1, "end_line": end_line}
         parser = Gaussian
@@ -201,12 +212,11 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
     if ((irc_role in ("forward", "reverse", "transition_state") or irc_seed)
         and summary_level is None and parser is Gaussian and not scoped_segment):
         from .irc import endpoint_record
-        from .toolkit import parse_spin_diagnostics
 
-        record = {**endpoint_record(segment, irc_role),
+        record = {**endpoint_record(segment, irc_role, previous=previous),
                   "segment": {"history": [], "history_truncated": False, **source},
                   "echoed_candidate_id": _candidate_title(segment),
-                  "s2": parse_spin_diagnostics(segment).get("s2_after")}
+                  **_spin_values(parse_spin_diagnostics(segment))}
         if irc_prepare is not None:
             from .irc import render_continuation
 
@@ -228,7 +238,6 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
             if summary_level in COMPOSITE_METHODS:
                 raise ValueError("gaussian_composite_0k_already_includes_zero_point_energy")
             from .irc import endpoint_record
-            from .toolkit import parse_spin_diagnostics
 
             route_echoes = list(re.finditer(r"(?m)^[ \t]*#", segment))
             stage = segment[route_echoes[-1].start():] if len(route_echoes) > 1 else segment
@@ -240,7 +249,7 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
                 "energy_selection": {**_energy_selection(parsed, summary_level),
                                      "level": summary_level, "segment_index": selected},
                 "echoed_candidate_id": _candidate_title(segment),
-                "s2": parse_spin_diagnostics(stage).get("s2_after"),
+                **_spin_values(parse_spin_diagnostics(stage)),
             }
         return _summary(parsed, energy, summary_level, _candidate_title(segment), segment, source, summary_evidence)
     if fragment_energy:
@@ -264,9 +273,9 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
 
         if parser is not Gaussian:
             raise ValueError(irc_role + "_gaussian_termination_invalid")
-        return {**endpoint_record(segment, irc_role, family_evidence=parsed["family_evidence"]), "segment": source,
+        return {**endpoint_record(segment, irc_role, family_evidence=parsed["family_evidence"], previous=previous), "segment": source,
                 "echoed_candidate_id": _candidate_title(segment),
-                "s2": (parsed.get("spin_diagnostics") or {}).get("s2_after")}
+                **_spin_values(parsed.get("spin_diagnostics") or {})}
     data = parser(io.StringIO(segment), loglevel=logging.CRITICAL).parse()
     if data is None:
         raise ValueError("gaussian_scientific_data_unavailable")

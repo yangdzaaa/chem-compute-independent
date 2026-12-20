@@ -47,6 +47,8 @@ def advance(state, raw):
             electronic = ElectronicSummary()
             p = state["progress"] = {"termination": "pending"}
             state.pop("irc_progress_point", None)
+            state.pop("irc_direction", None)
+            state.pop("irc_accepted", None)
             state["start"] = offset
             state.setdefault("starts", [0]).append(offset)
         offset += len(data)
@@ -77,19 +79,25 @@ def advance(state, raw):
         if "point number" in lower or "irc_progress_point" in state:
             previous_point = state.pop("irc_progress_point", None)
             if step := IRC_STEP.match(line):
-                p["irc_" + step[2].lower() + "_point"] = int(step[1])
+                direction = state["irc_direction"] = step[2].lower()
+                p["irc_" + direction + "_point"] = int(step[1])
             elif progress := irc_progress_line(line, previous_point):
                 point, direction = progress
                 if direction is None:
                     state["irc_progress_point"] = point
-                else:
-                    # The older explicit step label may already record the same or a later step.
-                    key = "irc_" + direction + "_point"
+                elif point:
+                    key = "irc_" + state.get("irc_direction", direction) + "_point"
+                    state["irc_accepted"] = point
                     p[key] = max(p.get(key, 0), point)
             if p["termination"] == "normal" and "point number" in lower:
                 p.update(termination="error", reason="ambiguous_restart_after_termination")
-        elif p["termination"] == "normal" and "path" in lower and IRC_COMPLETION.match(line):
-            p.update(termination="error", reason="ambiguous_restart_after_termination")
+        elif "pes minimum detected" in lower and state.get("irc_direction") and state.get("irc_accepted"):
+            p["irc_" + state["irc_direction"] + "_point"] = state["irc_accepted"]
+        elif "path" in lower and IRC_COMPLETION.match(line):
+            state.pop("irc_direction", None)
+            state.pop("irc_accepted", None)
+            if p["termination"] == "normal":
+                p.update(termination="error", reason="ambiguous_restart_after_termination")
         if lower.startswith("error termination") or "convergence failure" in lower:
             p.update(termination="error", reason=line.strip()[:180])
         elif lower.startswith("normal termination of gaussian") and p["termination"] != "error":

@@ -127,14 +127,19 @@ def _graph(numbers, xyz, scale):
 def check_spin(record, tolerance):
     target = (record["state"][1] ** 2 - 1) / 4
     value = record.get("s2")
+    result = dict(expected=target, observed=value, tolerance=tolerance)
+    if "s2_before" in record:
+        result["before_annihilation"] = record["s2_before"]
     if tolerance is not None and (
         not finite(tolerance)
         or tolerance < 0
-        or not finite(value)
-        or abs(value - target) > tolerance
+        or any(
+            not finite(v) or abs(v - target) > tolerance
+            for v in (value, record.get("s2_before", value))
+        )
     ):
         raise ValueError("spin_missing_or_outside_tolerance")
-    return dict(expected=target, observed=value, tolerance=tolerance)
+    return result
 
 
 def check_isotopes(expected, record, mapping):
@@ -282,6 +287,10 @@ def _match(params, read, result):
         result["failed_source"]["sha256"] = data["sha256"]
         if spec.get("expected_sha256", data["sha256"]) != data["sha256"]:
             raise ValueError(role + "_source_revision_mismatch")
+        if "expected_trajectory_sha256" in spec and (
+            data.get("trajectory", {}).get("sha256") != spec["expected_trajectory_sha256"]
+        ):
+            raise ValueError(role + "_trajectory_revision_mismatch")
         expected_optimization = (spec.get("optimization") or {}).get("expected_sha256")
         if expected_optimization and (data.get("optimization") or {}).get("sha256") != expected_optimization:
             raise ValueError(role + "_optimization_revision_mismatch")

@@ -567,7 +567,10 @@ class GaussianLogScanner:
         ):
             if part.get(key) is not None:
                 parsed[key] = part[key]
-        if part["spin_diagnostics"].get("available"):
+        if (
+            part["spin_diagnostics"].get("available") or _SPIN_LINE.search(text)
+            or 0 < part["scf_energy_count"] < parsed["scf_energy_count"]
+        ):
             parsed["spin_diagnostics"] = part["spin_diagnostics"]
         if part["wavefunction_stability"].get("checked"):
             parsed["wavefunction_stability"] = part["wavefunction_stability"]
@@ -864,14 +867,26 @@ def gate_gaussian_result(gate_kind: str, arguments: JsonDict) -> JsonDict:
         blockers.append("stationary_point_missing")
     if expectation.get("require_freq") and not parsed.get("frequency_count"):
         blockers.append("frequencies_missing")
-    if expectation.get("require_thermochemistry") and not parsed.get("thermochemistry_available"):
-        blockers.append("thermochemistry_data_missing")
+    if expectation.get("require_thermochemistry"):
+        thermal = parsed.get("thermochemistry") or {}
+        if not parsed.get("thermochemistry_available"):
+            blockers.append("thermochemistry_data_missing")
+        elif any(thermal.get(key) is None for key in (
+            "sum_electronic_thermal_gibbs_hartree", "sum_electronic_thermal_enthalpy_hartree",
+        )):
+            blockers.append("thermochemistry_data_incomplete")
+        if parsed.get("rotational_temperature_overflow"):
+            blockers.append("gaussian_rotational_temperature_overflow")
     if expectation.get("require_conditions"):
         conditions = parsed.get("conditions") or {}
         if conditions.get("temperature_kelvin") is None:
             blockers.append("temperature_condition_missing")
+        elif conditions["temperature_kelvin"] <= 0:
+            blockers.append("temperature_condition_invalid")
         if conditions.get("pressure_atm") is None:
             blockers.append("pressure_condition_missing")
+        elif conditions["pressure_atm"] <= 0:
+            blockers.append("pressure_condition_invalid")
     if "imaginary" in expectation and parsed.get("frequency_count"):
         expected_imag = int(expectation["imaginary"])
         actual_imag = int(parsed.get("imaginary_frequency_count") or 0)
@@ -1071,15 +1086,26 @@ def gaussian_failure_context(text: str) -> JsonDict:
     return context
 
 
+_SPIN_LINE = re.compile(r"S\*\*2[ \t]+before[ \t]+annihilation\b([^\r\n]*)", re.I)
+
+
 def parse_spin_diagnostics(text: str) -> JsonDict:
-    matches = re.findall(
-        r"S\*\*2\s+before\s+annihilation\s+([+-]?\d+(?:\.\d+)?),\s+after\s+([+-]?\d+(?:\.\d+)?)",
-        text,
-        flags=re.I,
-    )
-    if not matches:
+    last = None
+    for match in _SPIN_LINE.finditer(text):
+        last = match
+    if last is None:
         return {"available": False}
-    before, after = (float(item) for item in matches[-1])
+    if text.find("SCF Done:", last.end()) != -1 and text.find("SCF Done:", 0, last.start()) != -1:
+        return {"available": False}
+    pair = re.fullmatch(
+        rf"\s*({NUMBER_PATTERN})\s*,\s*after\s+({NUMBER_PATTERN})\s*", last[1], re.I,
+    )
+    if pair is None:
+        return {"available": False}
+    try:
+        before, after = map(finite_number, pair.groups())
+    except ValueError:
+        return {"available": False}
     return {
         "available": True,
         "s2_before": before,

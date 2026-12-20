@@ -168,7 +168,8 @@ class ProjectAnalysisService:
                 if spec["path"] not in snapshots:
                     snapshots[spec["path"]] = self._source(spec["path"])
                 raw, digest = snapshots[spec["path"]]
-                record = reader(spec["path"], raw, segment_index=spec.get("segment_index"), irc_role=role)
+                extra = {"irc_source": self._source} if engine == "orca" and role in {"forward", "reverse"} else {}
+                record = reader(spec["path"], raw, segment_index=spec.get("segment_index"), irc_role=role, **extra)
                 return {**record, "path": spec["path"], "sha256": digest, "reader": version}
 
             result = assess_paths(request.get("parameters") or {}, read)

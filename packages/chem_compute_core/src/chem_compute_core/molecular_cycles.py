@@ -131,13 +131,22 @@ def evaluate(p, source, readers, *, cached_parse=None):
 
     def read_engine(engine, version, reader, path, raw, **options):
         # Each case still validates its own requested model and temperature.
-        key = (engine, version, path, read(path)[1], tuple(sorted(options.items())))
+        # The snapshot reader is request-local, not part of the model.
+        # A cached ORCA IRC result also depends on the displaced XYZ frames.
+        settings = tuple(sorted((k, v) for k, v in options.items() if k != "irc_source"))
+        key = (engine, version, path, read(path)[1], settings)
 
         def calculate():
             try:
                 if cached_parse is None:
                     return reader(path, raw, **options), False
-                return cached_parse(identity(key), partial(reader, path, raw, **options))
+                parse = partial(reader, path, raw, **options)
+                result, reused = cached_parse(identity(key), parse)
+                if reused and (trajectory := result.get("trajectory")):
+                    digest = read(trajectory["path"])[1]
+                    if digest != trajectory["sha256"]:
+                        return cached_parse(identity((key, digest)), parse)
+                return result, reused
             except ERRORS as error:
                 return str(error), False
 

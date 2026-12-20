@@ -4,7 +4,7 @@ import re
 from bisect import bisect_left
 from itertools import pairwise
 
-from chem_compute_core.molecular_irc import continuation_seed, printed_path_frames
+from chem_compute_core.molecular_irc import _rmsd, continuation_seed, printed_path_frames
 
 from .family_evidence import (
     IRC_COMPLETION,
@@ -16,7 +16,13 @@ from .family_evidence import (
     extract_family_evidence,
     finite_numbers,
 )
-from .log_metadata import finite_number, frequency_observations
+from .log_metadata import (
+    ROTATIONAL_OVERFLOW,
+    _route_metadata,
+    finite_number,
+    frequency_observations,
+    join_route_lines,
+)
 
 _RESULT_AFTER_END = re.compile(
     r"(?im)^[ \t]*(?:Normal termination of Gaussian|SCF Done:|(?:Standard|Input) orientation:|"
@@ -34,6 +40,10 @@ def _printed_directions(segment, role):
     for end in IRC_COMPLETION.finditer(segment):
         steps = list(IRC_STEP.finditer(segment, start, end.start()))
         named_direction = end[1].lower() if end[1] else None
+        # G16 writes a general footer immediately after the named completion.
+        if not named_direction and directions and not segment[start:end.start()].strip(" .\r\n\t"):
+            start = end.end()
+            continue
         if steps:
             step_directions = {step[2].lower() for step in steps}
             if len(step_directions) != 1:
@@ -42,6 +52,23 @@ def _printed_directions(segment, role):
             if named_direction is not None and direction != named_direction:
                 raise ValueError(blocker)
             points = [int(step[1]) for step in steps]
+            pairs = list(IRC_PROGRESS_PAIR.finditer(segment, start, end.start()))
+            if pairs:
+                # A one-way reverse calculation also uses Path Number 1. The
+                # explicit direction and the accepted point numbers are decisive.
+                if (
+                    len({pair[2] for pair in pairs}) != 1
+                    or len(pairs) != len(IRC_POINT.findall(segment, start, end.start()))
+                    or int(pairs[0][1]) != 0
+                ):
+                    raise ValueError(blocker)
+                if "PES minimum detected" in segment[steps[-1].end():end.start()]:
+                    if len(steps) < 2 or points[-1] != points[-2] + 1:
+                        raise ValueError(blocker)
+                    steps.pop()
+                    points.pop()
+                if points != [int(pair[1]) for pair in pairs[1:]]:
+                    raise ValueError(blocker)
             closes_point = False
         else:
             steps = list(IRC_PROGRESS_PAIR.finditer(segment, start, end.start()))
@@ -66,6 +93,32 @@ def _printed_directions(segment, role):
     if role not in directions or IRC_STEP.search(segment, start) or IRC_POINT.search(segment, start):
         raise ValueError(blocker)
     return directions
+
+
+def _corrected_path(segment, steps, end, frames, role):
+    """Prefer the accepted Cartesian structure over a predictor geometry."""
+    for index, step in enumerate(steps, 1):
+        stop = steps[index].start() if index < len(steps) else end
+        block = segment[step.end():stop]
+        marker = re.search(r"(?im)^[ \t]*CURRENT STRUCTURE[ \t\r]*$", block)
+        if not marker:
+            continue
+        lines = block[marker.end():].strip().splitlines()
+        numbers = frames[0][0]
+        if (
+            len(lines) < len(numbers) + 6
+            or lines[0].strip() != "Cartesian Coordinates (Ang):"
+            or "(Angstroms)" not in lines[2]
+            or not lines[len(numbers) + 5].strip().startswith("-----")
+        ):
+            raise ValueError(role + "_invalid_corrected_frame")
+        positions = []
+        for n, element in enumerate(numbers, 1):
+            tokens = lines[n + 4].split()
+            if len(tokens) != 5 or tokens[:2] != [str(n), str(element)]:
+                raise ValueError(role + "_invalid_corrected_frame")
+            positions.append([finite_number(token) for token in tokens[2:]])
+        frames[index] = (numbers, positions)
 
 
 def _printed_masses(segment, numbers):
@@ -105,7 +158,48 @@ def _printed_masses(segment, numbers):
     return None
 
 
-def endpoint_record(segment, role, *, family_evidence=None):
+def _route_text(segment):
+    routes = []
+    for start in re.finditer(r"(?m)^[ \t]*#(?! OF )[^\r\n]*", segment):
+        lines = [start[0]]
+        end = start.end()
+        while len(lines[-1]) == 71 and len(lines) < 235:
+            continuation = re.compile(r"\r?\n( [^\r\n]+)").match(segment, end)
+            if not continuation or continuation[1].strip().startswith(("-----", "#")):
+                break
+            lines.append(continuation[1])
+            end = continuation.end()
+        routes.append(join_route_lines(lines))
+    return " ".join(routes)
+
+
+def _internal_optimization(previous, route, record):
+    """Attribute a generated AllCheck frequency to its immediately preceding Opt/Freq."""
+    if not previous:
+        raise ValueError("gaussian_internal_frequency_parent_missing")
+    opt = endpoint_record(previous, "optimization")
+    before = _route_metadata(opt["route"])
+    after = _route_metadata(route)
+    method = (before["method"] or "").casefold()
+    allowed = {method}
+    if method and not method.startswith(("u", "r")):
+        allowed.add(("r" if record["state"][1] == 1 else "u") + method)
+    if (
+        not method
+        or (after["method"] or "").casefold() not in allowed
+        or before["basis"].casefold() != after["basis"].casefold()
+        or not re.search(r"(?i)\bfreq\b", opt["route"])
+        or opt["state"] != record["state"]
+        or not record["frames"]
+    ):
+        raise ValueError("gaussian_internal_frequency_parent_mismatch")
+    numbers, xyz = opt["frames"][-1]
+    if any(z != numbers or _rmsd(numbers, xyz, other) > 1e-5 for z, other in record["frames"]):
+        raise ValueError("gaussian_internal_frequency_geometry_mismatch")
+    return opt["route"]
+
+
+def endpoint_record(segment, role, *, family_evidence=None, previous=None):
     termination = re.search(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*", segment)
     if termination is None or re.search(
         r"Error termination|Optimization stopped|Convergence failure", segment, re.I
@@ -153,7 +247,16 @@ def endpoint_record(segment, role, *, family_evidence=None):
     evidence = family_evidence
     if evidence is None and (role not in ("forward", "reverse") or layer_output):
         evidence = extract_family_evidence(segment)
-    route = " ".join(re.findall(r"(?m)^[ \t]*#.*$", segment))
+    route = _route_text(segment)
+    internal = (
+        role in {"stationary", "transition_state", "reactant", "product"}
+        and re.match(r"(?i)\s*Link1:\s+Proceeding to internal job step number\s+\d+", segment)
+        and re.search(r"(?i)\bGeom=AllCheck\s+Guess=TCheck\s+SCRF=Check\s+GenChk\b", route)
+        and re.search(r"(?i)\bFreq\b", route)
+    )
+    if internal:
+        route = _internal_optimization(previous, route, record)
+        record["internal_frequency"] = True
     if role in ("optimization", "frequency"):
         if (
             not frames
@@ -203,12 +306,13 @@ def endpoint_record(segment, role, *, family_evidence=None):
             record["frames"] = printed_path_frames(
                 path_frames, offsets, [step.end() for step in steps], end, role,
             )
+            _corrected_path(segment, steps, end, record["frames"], role)
             record["points"] = points
         if len(directions) == 2:
             record["path_direction"] = role
     else:
-        opt = 0 if role == "frequency" else segment.rfind("Optimization completed.")
-        if role != "frequency" and (
+        opt = 0 if role == "frequency" or internal else segment.rfind("Optimization completed.")
+        if role != "frequency" and not internal and (
             opt < 0
             or "Stationary point found" not in segment[opt:]
             or evidence["irc_completion_count"]
@@ -219,6 +323,10 @@ def endpoint_record(segment, role, *, family_evidence=None):
             raise ValueError("frequency_values_invalid_or_nonfinite")
     record["route"] = route
     if role in ("stationary", "frequency", "reactant", "product"):
+        # A rounded/near-linear rotor can have a printed G but the wrong
+        # rotational partition function. The geometry remains usable for IRC.
+        if role in ("stationary", "frequency") and ROTATIONAL_OVERFLOW.search(segment):
+            raise ValueError("gaussian_rotational_temperature_overflow")
 
         def one(pattern):
             matches = re.findall(pattern, segment, re.I)
@@ -308,6 +416,12 @@ def render_continuation(record, role, settings):
         "", source_route,
     )
     chemistry = method_basis
+    retained = []
+    for token in source_route.split():
+        if re.fullmatch(r"(?i)nosymm(?:etry)?|(?:temperature|pressure)=[0-9]+(?:\.[0-9]+)?", token):
+            retained.append(token)
+    if retained:
+        chemistry += " " + " ".join(retained)
     if model["environment"] != "gas":
         solvent_model = model["solvation_model"].upper()
         if solvent_model not in {"PCM", "CPCM", "SMD"}:
@@ -322,7 +436,13 @@ def render_continuation(record, role, settings):
     jobs = {}
     for direction, stem in settings["stems"].items():
         if role == "transition_state":
-            job = f"IRC=(CalcFC,{direction.title()},MaxPoints={settings['max_steps']})"
+            options = ["CalcFC", direction.title(), f"MaxPoints={settings['max_steps']}"]
+            for name, keyword in (("gaussian_step_size", "StepSize"), ("gaussian_recalc", "ReCalcFC")):
+                if name in settings:
+                    if type(settings[name]) is not int or not settings[name]:
+                        raise ValueError(name + "_nonzero_integer_required")
+                    options.append(f"{keyword}={settings[name]}")
+            job = "IRC=(" + ",".join(options) + ")"
         else:
             job = "Opt Freq"
         input_text = render_gaussian_input("irc" if role == "transition_state" else "opt_freq", {

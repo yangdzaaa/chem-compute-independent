@@ -326,11 +326,18 @@ def test_gaussian_gate_ignores_nonterminal_link9999_when_normal_termination(
     process = start_mcp_server("gaussian")
     try:
         initialize_mcp(process)
-        payload = call_mcp_tool(
+        tight = call_mcp_tool(
             process,
             "gaussian_gate_open_shell",
             {"path": str(log), "max_bytes": 50000000, "spin_tolerance": 0.01},
             1,
+        )
+        assert tight["blockers"] == ["spin_contamination_exceeds_tolerance"]
+        payload = call_mcp_tool(
+            process,
+            "gaussian_gate_open_shell",
+            {"path": str(log), "max_bytes": 50000000, "spin_tolerance": 0.06},
+            2,
         )
     finally:
         process.kill()
