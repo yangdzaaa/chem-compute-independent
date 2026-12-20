@@ -390,6 +390,7 @@ def _submit_project_array(arguments, executor, facade):
                     "backend": "remote",
                     "target": prepared[0]["target"],
                     "project_root": prepared[0]["project_root"],
+                    "scheduler_workdir": control,
                     "task_record_ref": task_record_paths[0] if task_record_paths else None,
                     "task_refs": task_record_paths,
                 },

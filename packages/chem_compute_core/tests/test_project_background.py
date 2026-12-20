@@ -732,6 +732,7 @@ def test_array_submission_registration_passes_all_task_record_paths(
         {
             "status": "submitted",
             "scheduler": "slurm",
+            "job_id": "41544",
             "job_ids": ["41544_0", "41544_1"],
             "task_record_path": task_refs[0],
             "task_record_paths": task_refs,
@@ -740,6 +741,7 @@ def test_array_submission_registration_passes_all_task_record_paths(
     )
 
     assert result["status"] == "registered"
+    assert result["job_ids"] == ["41544_0", "41544_1"]
     assert starts[0]["job_ids"] == ["41544_0", "41544_1"]
     assert starts[0]["task_refs"] == task_refs
 
@@ -769,23 +771,36 @@ def test_slurm_monitor_rejects_duplicate_or_oversized_task_refs(
             )
 
 
+@pytest.mark.parametrize("count", [1, 100])
 def test_slurm_monitor_accepts_full_native_array_child_id_bound(
-    monitor_context, monkeypatch: pytest.MonkeyPatch
+    monitor_context, monkeypatch: pytest.MonkeyPatch, count
 ):
-    project_root, _evidence_root = monitor_context
+    project_root, evidence_root = monitor_context
     monkeypatch.setattr(__import__('project_monitor_config'), "_codex_cli_path", lambda: "/usr/bin/codex")
-    settings = background._validated_start(
+    monkeypatch.setattr(__import__('project_monitor_registration'), "_spawn_worker", lambda directory: 42)
+    children = [f"41544_{index}" for index in range(count)]
+    refs = [f"/project/tasks/array-{index}.json" for index in range(count)]
+    receipt = {"scheduler": "slurm", "job_id": "41544", "job_ids": children, "task_record_refs": refs}
+    result = background.register_submission_monitor(
         {
-            "action": "start",
-            "monitor_kind": "slurm",
+            "execute": True,
             "project_root": str(project_root),
             "target": "yzw-cluster",
-            "job_ids": [str(index) for index in range(100)],
+            "engine": "vasp",
+            "remote_root": "/calc",
+            "remote_workdir": "/calc/first",
+            "scheduler_workdir": "/calc/array",
             "codex_thread_id": "thread.array",
-        }
+        },
+        receipt,
     )
 
-    assert len(settings["job_ids"]) == 100
+    assert result["status"] == "registered"
+    assert receipt["job_id"] == "41544" and len(receipt["job_ids"]) == count
+    saved = background._read_state(evidence_root / "background-monitors" / result["monitor_id"])
+    assert saved["settings"]["monitor_kind"] == "slurm"
+    assert saved["settings"]["job_ids"] == children
+    assert saved["settings"]["task_refs"] == refs
 
 
 def test_intact_adsorbate_monitor_preserves_evidence_and_wakes_after_confirmation(

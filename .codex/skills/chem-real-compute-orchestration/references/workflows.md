@@ -325,6 +325,9 @@ Require verified readback, input identity and a passing submission preflight.
 Only a separate scheduler receipt identifies a submitted job.
 If a concurrent submission wins, reconcile the listed tasks before retry.
 For an accepted array, check each child job ID and persistence status.
+Keep the top-level `job_id` as the array submission receipt. For monitoring
+use the exact element IDs in `tasks[].job_id`. The automatic monitor tracks
+these IDs in `background_monitor.job_ids`, excluding their common parent.
 Reconcile only the children listed in `reconcile_task_ids`.
 `monitor_recording_failed_task_ids` means monitor metadata could not be
 saved. Check the returned monitor ID and exact child job statuses before

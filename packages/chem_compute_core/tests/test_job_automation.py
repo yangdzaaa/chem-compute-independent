@@ -766,6 +766,7 @@ def test_array_uses_real_scoped_tickets_and_strict_transport_signature(
     assert "--array=0-1%1" in scheduler_calls[0]
     assert "--dependency" not in scheduler_calls[0]
     assert ("reserved_nodes=" in scheduler_calls[0]) == (cap is not None)
+    assert result["job_id"] == "999"
     assert [row["job_id"] for row in result["tasks"]] == ["999_0", "999_1"]
     assert terminal_events == [
         ("completed", "submitted", "999_0"),
@@ -774,10 +775,22 @@ def test_array_uses_real_scoped_tickets_and_strict_transport_signature(
     assert len(monitor_calls) == 1
     monitor_arguments, monitor_result = monitor_calls[0]
     assert monitor_arguments["codex_thread_id"] == "thread.array"
+    assert monitor_arguments["scheduler_workdir"] == values["array_workdir"]
     assert monitor_result["job_ids"] == ["999_0", "999_1"]
     assert monitor_arguments["task_record_ref"] == result["task_record_refs"][0]
     assert monitor_arguments["task_refs"] == result["task_record_refs"]
     assert monitor_result["task_record_refs"] == result["task_record_refs"]
+    from project_monitor_registration import _recovery_binding_error
+
+    settings = {
+        "submission_followup": True, "target": args["target"], "task_refs": result["task_record_refs"],
+        "job_ids": [result["job_id"], *monitor_result["job_ids"]],
+    }
+    state = {"project_root": args["project_root"], "settings": settings}
+    assert _recovery_binding_error(state) is None
+    assert settings["job_ids"] == ["999_0", "999_1"]
+    settings["job_ids"] = ["999", "999_0", "999_2"]
+    assert _recovery_binding_error(state) == "monitor_task_identity_mismatch"
     assert result["background_monitor"]["monitor_id"] == "monitor.array"
     from test_project_usability import tool
 
