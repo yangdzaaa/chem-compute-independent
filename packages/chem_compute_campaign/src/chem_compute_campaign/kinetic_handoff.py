@@ -10,6 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from scipy.constants import Boltzmann, Planck, elementary_charge
 from scipy.linalg import expm
 
+from .free_energy_checks import check_elements, check_trajectory
+
 Name = Annotated[str, Field(min_length=1)]
 
 
@@ -37,6 +39,7 @@ class State(Input):
     reference_stoichiometry: dict[Name, float] = Field(min_length=1)
     reference_formulas: dict[Name, Name] = Field(default_factory=dict)
     imaginary_modes: int
+    trajectory: dict
     dissociated: bool = False
     excluded_from_target: bool = False
 
@@ -181,7 +184,7 @@ def _checked_states(network):
     }
     reference = receipt.rows[0].model_dump(include=fields)
     for name, row in states.items():
-        checks = receipt.state_checks[name]
+        checks = receipt.state_checks.get(name, {})
         if (
             checks.get("identity") != "graph_preserved"
             or checks.get("element_balance") != "balanced"
@@ -196,15 +199,11 @@ def _checked_states(network):
             or row.model_dump(include=fields) != reference
         ):
             raise ValueError(f"incompatible_reference:{name}")
-        if (
-            abs(
-                row.delta_static_ev
-                + row.delta_frequency_ev
-                + row.delta_reference_ev
-                - row.delta_g_ev
-            )
-            > 1e-10
-        ):
+        check_trajectory(row.trajectory, name)
+        check_elements(name, row.net_formula, row.reference_formulas,
+                       row.reference_stoichiometry, replay=True)
+        total = math.fsum((row.delta_static_ev, row.delta_frequency_ev, row.delta_reference_ev))
+        if abs(total - row.delta_g_ev) > 1e-10:
             raise ValueError(f"inconsistent_energy_components:{name}")
     return states, reference
 

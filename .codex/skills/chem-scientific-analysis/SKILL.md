@@ -13,6 +13,8 @@ description: Analyze Chem Compute source-bound electronic structure, charges, bo
 
 核对 `state_checks`。省略轨迹时结构身份为 `not_evaluated`，不得用此示例推断过渡态或动力学。轨迹的初末键表使用相同原子编号和无向原子对。确证无键可传空列表，缺测不能填空列表。键表不完整或与端点诊断冲突时，回到原始轨迹核实再交接。
 
+向封闭单中心异构化求解器传递完整结果，保留每一行的 `trajectory` 和元素参考。重读时会复核实际键表和元素守恒，只有旧的 `state_checks` 摘要无法复算。
+
 按需查[实测案例](references/knowledge-protocol.md)或[历史审阅笔记](references/cases.md)。在[项目知识库](../chem-knowledge/SKILL.md)目录用 `python3 -B guide.py --skill chem-scientific-analysis`定位题号，按记录和版本复核。历史案例不代表当前计算。
 
 实际计算、读取任务和回收均遵循[项目 MCP 流程](../chem-real-compute-orchestration/SKILL.md)。下文及参考中的外部版本接口和 `repo:` 路径仅供方法对照，使用前核对当前工具和完整 schema。

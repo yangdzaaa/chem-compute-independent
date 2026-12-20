@@ -1439,6 +1439,8 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                 " handoff.cantera_schema=surface|mapped for native Cantera or"
                 " handoff.catmap_schema=export|readback for an external CatMAP run."
                 " Use schema=external_kinetics_replay for closed-network coverage replay."
+                " Closed isomerization requires the full project_free_energy receipt, including"
+                " each state's trajectory, elemental references and state_checks."
             ),
             input_schema=object_schema({"task": {"type": "object"}}, required=["task"]),
             handler=_handlers['chem_compute_campaign_plan_followups'],

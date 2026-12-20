@@ -189,6 +189,23 @@ def test_free_energy_rechecks_trajectory_and_reference_before_kinetics(kinetics)
     assert plan(kinetics, "microkinetics")["status"] == "ok"
 
 
+@pytest.mark.parametrize("change", ["broken_bond", "wrong_formula", "no_trajectory", "missing_check"])
+def test_kinetics_rechecks_saved_receipt(kinetics, change):
+    receipt = kinetics["free_energy"]
+    if change == "broken_bond":
+        receipt["rows"][0]["trajectory"]["final"]["bonds"] = []
+    elif change == "wrong_formula":
+        for row in receipt["rows"]:
+            row["net_formula"] = "O2"
+    elif change == "no_trajectory":
+        receipt["rows"][0].pop("trajectory")
+    else:
+        del receipt["state_checks"]["TS"]
+    reply = plan(kinetics, "microkinetics")
+    assert reply["status"] == "BLOCK"
+    assert not reply["required_followups"]
+
+
 def test_transient(kinetics):
     import math
 

@@ -5,6 +5,17 @@ description: Design and execute reaction-kinetics models through Chem Compute, d
 
 # Reaction kinetics: MKM and kMC
 
+## Closed single-site isomerization from a project receipt
+
+Pass the full `chem_compute_project_free_energy` result to `chem_compute_campaign_plan_followups` in
+`task.handoff.free_energy` with `task_family=microkinetics` and a passing source gate. Keep the original
+trajectory endpoints, signed references, net formula and state checks for every minimum and saddle.
+For example, use `steps=[{"reactant":"A","product":"B","ts":"TS","verified_endpoints":["A","B"],"connectivity_evidence":"irc.log"}]`,
+`initial={"A":1,"B":0}` and `time_s=1` for an A to B transient only when the named path was verified.
+The solver rechecks the bond pairs and elemental balance on replay. If a saved summary lacks those
+inputs or conflicts with the source, recover the original rows and regenerate the receipt.
+The transient alone does not establish steady state or turnover frequency.
+
 ## Run and resume spatial kMC through MCP
 
 Discover `chem_compute_campaign_plan_followups` on `compute`. Call it directly with `{"task":{"task_family":"microkinetics","schema":"lattice_kmc"}}` for the current model and option definitions. The example below uses synthetic reversible adsorption on four independent sites. Its gate applies only to this fixture. Use the actual upstream gate and sourced rates for research.
