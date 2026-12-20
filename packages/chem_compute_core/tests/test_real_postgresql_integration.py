@@ -374,6 +374,74 @@ class TestRealPostgresqlIntegration:
                 future.result(timeout=15)
         assert [task.spec.task_id for task in queue.get_ready_tasks()] == ["child"]
 
+    def test_registry_dispatch_and_reconnect_with_original_claim(self, queue, monkeypatch):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        from chem_compute_core.in_memory_runner_dispatcher import MockEngineRunner
+        from chem_compute_core.postgresql_runner_registry import PostgresqlRunnerRegistry
+        from chem_compute_core.runner_dispatcher import RunnerDispatchReceipt, RunnerDispatchRequest
+
+        connect = psycopg2.connect
+
+        def isolated_connect(**kwargs):
+            assert kwargs["port"] == int(TEST_PARAMETERS["port"])
+            assert kwargs["database"] == TEST_PARAMETERS["dbname"]
+            assert kwargs["user"] == TEST_PARAMETERS["user"]
+            return connect(**kwargs)
+
+        def registry():
+            return PostgresqlRunnerRegistry(
+                profile=queue._profile, connection_pool_size=0,
+                authorization_ticket_resolver=lambda ref: _queue_ticket(ref).model_copy(update={
+                    "allowed_actions": ["run.submit"], "side_effect_level": SideEffectLevel.P3,
+                }),
+            )
+
+        with monkeypatch.context() as patch:
+            patch.setattr(psycopg2, "connect", isolated_connect)
+            owner, other = registry(), registry()
+            runner = MockEngineRunner(engine_family="vasp", max_concurrent=1)
+            other.register_runner(
+                runner_id="unrelated", engine_family="vasp", runner=MockEngineRunner(engine_family="vasp"),
+            )
+            owner.register_runner(runner_id="local", engine_family="vasp", runner=runner)
+            request = RunnerDispatchRequest(
+                task_id="job", campaign_id="batch", engine_family="vasp", runner_profile_ref="local.mock",
+                task_payload={"input": "test"}, dispatch_claim_id="claim", queue_task_spec_sha256="a" * 64,
+                authorization_ref=DomainRef(ref_type="authorization", ref_id="auth.run"),
+                decision_package_ref=DomainRef(ref_type="research_decision", ref_id="decision.run"),
+            )
+            submit = runner.submit_task
+            started, release = Event(), Event()
+
+            def held_submit(**kwargs):
+                started.set()
+                assert release.wait(10)
+                return submit(**kwargs)
+
+            patch.setattr(runner, "submit_task", held_submit)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(owner.dispatch_task, request)
+                try:
+                    assert started.wait(10)
+                    assert other.dispatch_task(request).failure_kind == "submission_uncertain"
+                finally:
+                    release.set()
+                result = pending.result(timeout=10)
+            assert isinstance(result, RunnerDispatchReceipt)
+            assert other.recover_dispatch(request) == result
+            with pytest.raises(ValueError, match="dispatch_claim_identity_conflict"):
+                other.recover_dispatch(request.model_copy(update={"task_payload": {"input": "changed"}}))
+            assert other.dispatch_task(request) == result
+            assert other.dispatch_task(request.model_copy(update={"task_id": "wrong"})).failure_kind == "submission_uncertain"
+            assert len(runner._runs) == 1
+            runner.advance_to_completed(result.run_id)
+            assert owner.get_runner_status(run_id=result.run_id).is_terminal
+            assert owner.collect_artifacts(run_id=result.run_id)
+            assert owner.get_runner_status(run_id=result.run_id).is_terminal
+            assert any(c.available_capacity == 1 for c in owner.get_capabilities(engine_family="vasp"))
+
     def test_postgresql_queue_metrics(
         self,
         queue: PostgresqlQueueConsumer,

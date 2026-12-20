@@ -28,6 +28,9 @@ class DispatchConnection:
         self.rollbacks = 0
         self.events = []
 
+    def get_transaction_status(self):
+        return 2 if self.active else 0
+
     def cursor(self, **_kwargs):
         if self.fail_at == "cursor":
             raise OSError("synthetic cursor unavailable")

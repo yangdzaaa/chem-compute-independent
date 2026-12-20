@@ -65,10 +65,17 @@ class FakeConnection(_Connection):
         self.commits = 0
         self.rollbacks = 0
         self.cursor_instance.execute = self.execute
+        self.runner_row = self.cursor_instance.row
 
     def execute(self, sql, params):
         self.commands.append((sql, params))
         command = sql.lstrip()
+        if "pg_try_advisory_xact_lock" in command:
+            self.cursor_instance.row = {"acquired": True}
+        elif "WHERE dispatch_claim_id =" in command:
+            self.cursor_instance.row = None
+        elif ".runner_registrations" in command:
+            self.cursor_instance.row = self.runner_row
         stage = (
             "insert"
             if command.startswith("INSERT")

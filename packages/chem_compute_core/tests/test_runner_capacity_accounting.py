@@ -80,6 +80,9 @@ class TransactionConnection:
     def execute(self, sql, params):
         self.commands.append((sql, params))
         statement = " ".join(sql.split())
+        if "pg_try_advisory_xact_lock" in statement:
+            self.row = {"acquired": True}
+            return
         if statement.startswith("SELECT"):
             if ".runner_registrations" in statement and self.database.capacity <= 0:
                 self.working = list(self.database.snapshot())

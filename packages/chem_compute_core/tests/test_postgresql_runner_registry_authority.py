@@ -47,6 +47,11 @@ class _Cursor:
 
 
 class _Connection:
+    closed = False
+
+    def get_transaction_status(self) -> int:
+        return 0
+
     def __init__(self, row: dict[str, Any] | None) -> None:
         self.cursor_instance = _Cursor(row)
 

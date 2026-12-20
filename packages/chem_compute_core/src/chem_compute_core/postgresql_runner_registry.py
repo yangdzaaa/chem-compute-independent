@@ -22,6 +22,7 @@ try:
 except ImportError:
     PSYCOPG2_AVAILABLE = False
 
+from chem_compute_core._postgresql_connections import connect_profile, reusable_connection
 from chem_compute_core.authorization import (
     AuthorizationTicketModel,
     build_compute_authorization_from_ticket,
@@ -41,6 +42,7 @@ from chem_compute_core.runner_dispatcher import (
     _checked_submission_run_id,
     _initial_runner_observation,
     _submission_uncertain,
+    runner_dispatch_request_sha256,
     validate_runner_queue_status,
 )
 
@@ -110,29 +112,15 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
                 self._initialize_schema()
                 self._initialized = True
 
-            if self._connections:
-                return self._connections.pop()
-
-            # Create new connection (credentials from environment via SecretRef)
-            from urllib.parse import urlparse
-
-            parsed = urlparse(self._profile.database_uri)
-
-            conn = psycopg2.connect(
-                host=parsed.hostname,
-                port=parsed.port or 5432,
-                database=parsed.path.lstrip("/"),
-                user="placeholder",  # Will be from env var
-                password="placeholder",  # Will be from env var
-                sslmode=self._profile.ssl_mode,
-                connect_timeout=self._profile.connect_timeout_seconds,
-                options=f"-c search_path={self._profile.schema_name}",
-            )
-            conn.autocommit = False
-            return conn
+            while self._connections:
+                connection = self._connections.pop()
+                if not connection.closed:
+                    return connection
+            return connect_profile(self._profile)
 
     def _return_connection(self, conn: Any) -> None:
-        """Return a connection to the pool."""
+        if not reusable_connection(conn):
+            return
         with self._lock:
             if len(self._connections) < self._pool_size:
                 self._connections.append(conn)
@@ -140,14 +128,7 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
                 conn.close()
 
     def _initialize_schema(self) -> None:
-        """Initialize database schema for runner registry."""
-        conn = psycopg2.connect(
-            host=self._profile.database_uri.split("://")[1].split(":")[0],
-            port=5432,
-            database=self._profile.database_uri.split("/")[-1],
-            user="placeholder",
-            password="placeholder",
-        )
+        conn = connect_profile(self._profile)
 
         try:
             with conn.cursor() as cur:
@@ -199,6 +180,17 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
                     )
                 """)
 
+                cur.execute(
+                    f"ALTER TABLE {self._profile.schema_name}.runner_dispatches "
+                    "ADD COLUMN IF NOT EXISTS dispatch_claim_id TEXT, "
+                    "ADD COLUMN IF NOT EXISTS dispatch_request_sha256 TEXT, "
+                    "ADD COLUMN IF NOT EXISTS dispatch_receipt JSONB"
+                )
+                cur.execute(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS runner_dispatch_claim "
+                    f"ON {self._profile.schema_name}.runner_dispatches(dispatch_claim_id) "
+                    "WHERE dispatch_claim_id IS NOT NULL"
+                )
                 # Create indexes
                 cur.execute(f"""
                     CREATE INDEX IF NOT EXISTS idx_runner_registrations_engine
@@ -289,6 +281,41 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
         finally:
             self._return_connection(conn)
 
+    def _saved_dispatch(
+        self, cur: Any, request: RunnerDispatchRequest, digest: str,
+    ) -> RunnerDispatchReceipt | None:
+        cur.execute(
+            f"SELECT run_id, task_id, dispatch_request_sha256, dispatch_receipt "
+            f"FROM {self._profile.schema_name}.runner_dispatches WHERE dispatch_claim_id = %s",
+            (request.dispatch_claim_id,),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return None
+        receipt = RunnerDispatchReceipt.model_validate(row["dispatch_receipt"])
+        _checked_submission_run_id(receipt.run_id)
+        if (
+            row["dispatch_request_sha256"] != digest
+            or receipt.run_id != row["run_id"]
+            or receipt.task_id != row["task_id"]
+            or any(getattr(receipt, field) != getattr(request, field) for field in (
+                "contract_version", "task_id", "engine_family", "runner_profile_ref",
+                "dispatch_claim_id", "queue_task_spec_sha256",
+            ))
+        ):
+            raise ValueError("dispatch_claim_identity_conflict")
+        return receipt
+
+    def recover_dispatch(self, request: RunnerDispatchRequest) -> RunnerDispatchReceipt | None:
+        """Read one committed receipt. Never infer acceptance from a task ID alone."""
+        digest = runner_dispatch_request_sha256(request)
+        conn = self._get_connection()
+        try:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                return self._saved_dispatch(cur, request, digest)
+        finally:
+            self._return_connection(conn)
+
     def dispatch_task(
         self,
         request: RunnerDispatchRequest,
@@ -357,14 +384,32 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
             operator="campaign_queue_orchestrator",
             purpose=f"Dispatch task {request.task_id} for campaign {request.campaign_id}",
         )
-        dispatch_payload = dict(request.task_payload)
+        request = request.model_copy(deep=True)
+        dispatch_payload = request.model_copy(deep=True).task_payload
         dispatch_payload["authorization"] = resolved_authorization.model_dump(mode="json")
+        digest = runner_dispatch_request_sha256(request) if request.dispatch_claim_id else None
 
         conn = self._get_connection()
         committed = False
         try:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                # Find healthy runner with capacity for this engine family and profile
+                if digest:
+                    # Serialize equal claims across sessions before an external call.
+                    cur.execute(
+                        "SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0)) AS acquired",
+                        (self._profile.schema_name + ":" + request.dispatch_claim_id,),
+                    )
+                    if not cur.fetchone()["acquired"]:
+                        return _submission_uncertain(request)
+                    try:
+                        saved = self._saved_dispatch(cur, request, digest)
+                    except ValueError:
+                        return _submission_uncertain(request)
+                    if saved is not None:
+                        return saved
+                with self._lock:
+                    local_ids = list(self._runner_cache)
+                # A healthy runner in another process cannot execute via this cache.
                 cur.execute(
                     f"""
                     SELECT runner_id, supported_profiles, available_capacity
@@ -373,12 +418,13 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
                         AND healthy = true
                         AND available_capacity > 0
                         AND supported_profiles::jsonb ? %s
+                        AND runner_id = ANY(%s)
                         AND (NOW() - last_heartbeat) < INTERVAL '5 minutes'
                     ORDER BY available_capacity DESC, current_load ASC
                     LIMIT 1
                     FOR UPDATE SKIP LOCKED
                 """,
-                    (request.engine_family, request.runner_profile_ref),
+                    (request.engine_family, request.runner_profile_ref, local_ids),
                 )
 
                 runner_row = cur.fetchone()
@@ -413,7 +459,7 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
                         runner_profile_ref=request.runner_profile_ref,
                         task_payload=dispatch_payload,
                         authorization_ref=request.authorization_ref,
-                        resource_hints=request.resource_hints,
+                        resource_hints=dict(request.resource_hints),
                     )
 
                 except RunnerSubmissionRejectedError:
@@ -434,15 +480,23 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
 
                     now = datetime.now(UTC)
 
+                    receipt = RunnerDispatchReceipt(
+                        task_id=request.task_id, run_id=run_id, engine_family=request.engine_family,
+                        runner_profile_ref=request.runner_profile_ref, initial_state=initial_state,
+                        runner_metadata=metadata, dispatched_at=now,
+                        dispatch_claim_id=request.dispatch_claim_id,
+                        queue_task_spec_sha256=request.queue_task_spec_sha256,
+                    )
                     # Record dispatch
                     cur.execute(
                         f"""
                         INSERT INTO {self._profile.schema_name}.runner_dispatches (
                             run_id, task_id, runner_id, engine_family,
                             runner_profile_ref, state, task_payload,
-                            authorization_ref, resource_hints, dispatched_at
+                            authorization_ref, resource_hints, dispatched_at,
+                            dispatch_claim_id, dispatch_request_sha256, dispatch_receipt
                         ) VALUES (
-                            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                         )
                     """,
                         (
@@ -456,6 +510,9 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
                             json.dumps(authorization_ref.model_dump()),
                             json.dumps(request.resource_hints),
                             now,
+                            request.dispatch_claim_id,
+                            digest,
+                            receipt.model_dump_json() if digest else None,
                         ),
                     )
 
@@ -475,15 +532,7 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
                     conn.commit()
                     committed = True
 
-                    return RunnerDispatchReceipt(
-                        task_id=request.task_id,
-                        run_id=run_id,
-                        engine_family=request.engine_family,
-                        runner_profile_ref=request.runner_profile_ref,
-                        initial_state=initial_state,
-                        runner_metadata=metadata,
-                        dispatched_at=now,
-                    )
+                    return receipt
 
                 except Exception:
                     # Rollback only undoes local SQL. The external task may be

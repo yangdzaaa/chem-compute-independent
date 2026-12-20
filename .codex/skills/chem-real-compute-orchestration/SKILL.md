@@ -51,6 +51,8 @@ For a project submission with `scheduler_identity.submission_received_at_utc`, r
 
 Queue dispatch applies campaign, engine and exact task filters before the batch limit. A later stage can start immediately when all required upstream output receipts already exist. Scheduler completion alone leaves it waiting. For an unresolved claim, recover the accepted run against the original claim and runner profile before considering a new submission.
 
+The PostgreSQL runner registry uses the queue's configured database profile. A committed claim receipt can be read from another session using the original request. Missing or conflicting receipts leave the outcome uncertain. Live status and collection require the corresponding runner to be attached in the current process.
+
 ```json mcp=remote_job_detail
 {"server":"remote-cluster","tool":"remote_job_detail","arguments":{"job_ids":["123_0","123_1"]}}
 ```

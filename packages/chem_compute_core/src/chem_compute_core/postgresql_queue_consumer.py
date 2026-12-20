@@ -7,7 +7,6 @@ persists task state, supports distributed coordination, and enables fault recove
 from __future__ import annotations
 
 import json
-import os
 import threading
 from datetime import UTC, datetime
 from typing import Any
@@ -21,6 +20,7 @@ try:
 except ImportError:
     PSYCOPG2_AVAILABLE = False
 
+from chem_compute_core._postgresql_connections import connect_profile, reusable_connection
 from chem_compute_core._queue_authorization import (
     AuthorizationTicketResolver,
     LocalOperationAuthorization,
@@ -109,47 +109,10 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                 connection = self._connections.pop()
                 if not connection.closed:
                     return connection
-
-            # Create new connection
-            # In production, credentials come from SecretRef environment variables
-            username = (
-                os.getenv(self._profile.username_secret_ref.env_var)
-                if self._profile.username_secret_ref
-                else None
-            )
-            password = (
-                os.getenv(self._profile.password_secret_ref.env_var)
-                if self._profile.password_secret_ref
-                else None
-            )
-
-            # Parse database_uri: postgresql://host:port/database
-            from urllib.parse import urlparse
-
-            parsed = urlparse(self._profile.database_uri)
-
-            conn = psycopg2.connect(
-                host=parsed.hostname,
-                port=parsed.port or 5432,
-                database=parsed.path.lstrip("/"),
-                user=username,
-                password=password,
-                sslmode=self._profile.ssl_mode,
-                connect_timeout=self._profile.connect_timeout_seconds,
-                options=f"-c search_path={self._profile.schema_name}",
-            )
-            conn.autocommit = False
-            return conn
+            return connect_profile(self._profile)
 
     def _return_connection(self, conn: Any) -> None:
-        """Return a connection to the pool."""
-        if conn.closed:
-            return
-        try:
-            if conn.get_transaction_status() != psycopg2.extensions.TRANSACTION_STATUS_IDLE:
-                conn.rollback()
-        except psycopg2.Error:
-            conn.close()
+        if not reusable_connection(conn):
             return
         with self._lock:
             if len(self._connections) < self._pool_size:
@@ -158,32 +121,7 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                 conn.close()
 
     def _initialize_schema(self) -> None:
-        """Initialize database schema for queue consumer."""
-        # Read credentials from environment variables via SecretRef
-        username = (
-            os.getenv(self._profile.username_secret_ref.env_var)
-            if self._profile.username_secret_ref
-            else None
-        )
-        password = (
-            os.getenv(self._profile.password_secret_ref.env_var)
-            if self._profile.password_secret_ref
-            else None
-        )
-
-        # Parse database URI
-        from urllib.parse import urlparse
-
-        parsed = urlparse(self._profile.database_uri)
-
-        conn = psycopg2.connect(
-            host=parsed.hostname,
-            port=parsed.port or 5432,
-            database=parsed.path.lstrip("/"),
-            user=username,
-            password=password,
-            sslmode=self._profile.ssl_mode,
-        )
+        conn = connect_profile(self._profile)
 
         try:
             with conn.cursor() as cur:
