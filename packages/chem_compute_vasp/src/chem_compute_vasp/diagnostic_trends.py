@@ -159,6 +159,8 @@ def _force_trend(
     if not samples:
         return None
     recent = [sample[force_field] for sample in samples]
+    if any(value is None or not math.isfinite(value) for value in recent):
+        return None
     filtered = list(recent)
     for index in range(1, len(recent) - 1):
         filtered[index] = median(recent[index - 1 : index + 2])

@@ -34,11 +34,11 @@ def _segment(frames, parameters):
     count = len(frames)
     field = (
         "active_max_force_ev_per_ang"
-        if frames[0]["active_max_force_ev_per_ang"] is not None
+        if any(frame["active_max_force_ev_per_ang"] is not None for frame in frames)
         else "max_force_ev_per_ang"
     )
     forces = [frame[field] for frame in frames]
-    differences = [b - a for a, b in pairwise(forces)]
+    differences = [b - a for a, b in pairwise(forces)] if None not in forces else []
     turns = sum(a * b < 0 for a, b in pairwise(differences))
     stall = 0
     for change in reversed(differences):
@@ -80,7 +80,7 @@ def _segment(frames, parameters):
         "first_windows": {
             str(n): _force_trend(frames[:n], field) if count >= n else None for n in (5, 10, 20)
         },
-        "turning_fraction": turns / (count - 2) if count > 2 else None,
+        "turning_fraction": turns / (count - 2) if count > 2 and differences else None,
         "trailing_exact_plateau_steps": stall if differences else None,
         "repeated_printed_geometries": sum(
             f["repeated_geometry"] for f in frames if f["repeated_geometry"] is not None
@@ -234,7 +234,7 @@ class IonicHealth:
         if forces.last_positions:
             if (
                 self.capture_reference and self.force_headers == forces.steps == self.ionic == 1
-                and self.converged is True and cell and forces.mask
+                and self.converged is True and cell and forces.mask and not forces.mask_warning
                 and len(self.elements) == len(self.counts) and sum(self.counts) == len(forces.last)
             ):
                 self.reference = {
@@ -248,7 +248,7 @@ class IonicHealth:
                     "force_basis": "raw",
                     "forces_ev_per_angstrom": forces.last,
                 }
-            if self.capture_geometry and self.converged and cell and forces.mask:
+            if self.capture_geometry and self.converged and cell and forces.mask and not forces.mask_warning:
                 self.last_converged_geometry = {
                     "step": forces.steps,
                     "cell_ang": cell,
@@ -272,7 +272,7 @@ class IonicHealth:
         indices = set(range(1, len(forces.last) + 1))
         if not self.ads.issubset(indices):
             raise ValueError("adsorbate_index_out_of_range")
-        if forces.mask:
+        if forces.mask and not forces.mask_warning:
             fixed = [
                 math.hypot(*f) for f, m in zip(forces.last, forces.mask, strict=True) if not any(m)
             ]
@@ -282,20 +282,11 @@ class IonicHealth:
                     ("adsorbate", self.ads),
                     ("substrate", indices - self.ads),
                 ):
-                    active = [
-                        math.hypot(
-                            *(
-                                v
-                                for v, free in zip(
-                                    forces.last[i - 1], forces.mask[i - 1], strict=True
-                                )
-                                if free
-                            )
-                        )
-                        for i in group_ids
-                        if any(forces.mask[i - 1])
-                    ]
-                    row[group + "_active_max_ev_per_ang"] = max(active, default=None)
+                    row[group + "_active_max_ev_per_ang"] = max(
+                        (forces.last_active[i - 1] for i in group_ids
+                         if forces.last_active and any(forces.mask[i - 1])),
+                        default=None,
+                    )
         if self.ads and self.normal:
             row["adsorbate_normal_force_ev_per_ang"] = sum(
                 sum(v * n for v, n in zip(forces.last[i - 1], self.normal, strict=True))

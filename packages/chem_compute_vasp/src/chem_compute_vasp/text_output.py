@@ -340,24 +340,21 @@ def outcar_collector(
     ionic_stop = IonicStopTracker()
     tail = ""
     temperatures = 0
-    mask = None
-    lattice = None
+    forces = ForceMetrics(capture_final_step=capture_relaxation_step)
     try:
-        if structure.is_file():
-            mask = poscar_free_mask(structure, project_lattice=project_lattice_forces)
-        if project_lattice_forces and mask and any(0 < sum(flags) < 3 for flags in mask):
-            from ase.io.vasp import read_vasp
-
-            lattice = read_vasp(structure).cell.array
+        if structure.is_file() and project_lattice_forces:
+            forces = ForceMetrics.from_poscar(
+                structure.read_text(encoding="utf-8"), capture_final_step=capture_relaxation_step
+            )
+        elif structure.is_file():
+            forces = ForceMetrics(poscar_free_mask(structure), capture_final_step=capture_relaxation_step)
     except (ValueError, IndexError, OSError) as exc:
         summary["force_mask_warning"] = str(exc)
-        mask = None
-    forces = ForceMetrics(mask, capture_final_step=capture_relaxation_step, lattice=lattice)
     from chem_compute_vasp.ionic_health import IonicHealth
 
     health = IonicHealth(health_options) if health_options is not None else None
     forces.track_positions = capture_relaxation_step or health is not None
-    relaxation = RelaxationStep() if forces.track_positions or capture_initial_geometry or lattice is not None else None
+    relaxation = RelaxationStep() if forces.track_positions or capture_initial_geometry else None
     if checkpoint:
         summary.update(checkpoint["summary"])
         timing.update(checkpoint["timing"])
@@ -370,8 +367,6 @@ def outcar_collector(
         vars(forces).update(checkpoint["forces"])
         if relaxation is not None and checkpoint.get("relaxation"):
             vars(relaxation).update(checkpoint["relaxation"])
-            if lattice is not None and relaxation.cell is not None:
-                forces.lattice = relaxation.cell
         tail, temperatures = checkpoint["tail"], checkpoint["temperatures"]
 
     def consume(text: str) -> None:
@@ -399,8 +394,6 @@ def outcar_collector(
             ionic_stop.consume_line(line, forces)
             if relaxation is not None:
                 relaxation.consume_line(line, forces)
-                if lattice is not None and relaxation.cell is not None:
-                    forces.lattice = relaxation.cell
                 if health is not None:
                     record = _OUTCAR_TOTAL_ENERGY_RECORD.search(line)
                     health.consume(line, forces, relaxation.cell, ElectronicCycleTracker.ITERATION.search(line),
@@ -518,7 +511,7 @@ def outcar_collector(
                 timing=timing, recent_electronic_seconds=list(recent_electronic_seconds),
                 loop_counts=loop_counts, loop_totals=loop_totals, frequency_modes=frequency_modes,
                 cycles=vars(cycles), ionic_stop=vars(ionic_stop), tail=tail, temperatures=temperatures,
-                forces={key: value for key, value in vars(forces).items() if key not in {"mask", "lattice"}},
+                forces={key: value for key, value in vars(forces).items() if key not in {"mask", "last_active"}},
                 relaxation=vars(relaxation) if relaxation is not None else None,
             )
         return summary
@@ -842,7 +835,7 @@ STDERR_ERROR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "module_missing",
         re.compile(
-            r"\bmodule:\s*command not found\b|"
+            r"\bvasp_module_missing\b|\bmodule:\s*command not found\b|"
             r"\b(?:Lmod|Environment Modules).{0,240}"
             r"\b(?:unknown|not found|cannot locate|is not loaded)\b",
             re.I | re.S,
@@ -850,6 +843,7 @@ STDERR_ERROR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     ("executable_missing", re.compile(r"\bvasp_executable_missing\b", re.I)),
     ("mpi_library_missing", re.compile(r"\bvasp_mpi_library_missing\b", re.I)),
+    ("mpi_rank_mismatch", re.compile(r"\bvasp_mpi_rank_mismatch\b", re.I)),
     ("disk_full", re.compile(r"no space left on device|disk quota exceeded|ENOSPC", re.I)),
     ("shared_library_missing",re.compile(r"error while loading shared libraries|cannot open shared object file",re.I)),
     ("slurm_cancelled", re.compile(r"\bCANCELLED\b|\bDUE TO TIME LIMIT\b", re.I)),
