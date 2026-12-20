@@ -59,8 +59,10 @@ class OszicarSteps:
                     self.first = None
                     self.count = 0
                     self.electronic = self.pending
-                    if not self.pending:
-                        self.last = None
+                # An ionic footer with no electronic rows cannot inherit the
+                # previous cycle's EDIFF evidence, even on a sealed full read.
+                if not self.pending:
+                    self.last = None
                 self.steps.append({
                     "step": index,
                     "free_energy": last_finite_record_float(line, r"\bF[ \t]*="),
