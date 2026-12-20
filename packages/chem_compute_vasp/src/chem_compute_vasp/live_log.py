@@ -24,7 +24,11 @@ from chem_compute_vasp.text_output import outcar_collector
 _HISTORY = 12
 _CACHE_LOCK = Lock()
 _CHECKPOINT_LIMIT = 4 * 1024 * 1024
-_CHECKPOINT_VERSION = "vasp-live-log-v9"
+_CHECKPOINT_VERSION = "vasp-live-log-v10"
+_NUMBER = r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?)"
+_ELECTRONIC_ROW = re.compile(
+    rf"^\s*(?:DAV|RMM|CG)\s*:\s*(\d+)\s+{_NUMBER}\s+{_NUMBER}\s+{_NUMBER}(?=\s|$)"
+)
 _MARKERS = re.compile(
     r"(?im)^[ \t]*(?P<header>vasp\.\d)"
     r"|^.*?\bIteration[ \t]+(?P<ionic>\d+)\([ \t]*1\)"
@@ -76,19 +80,14 @@ class OszicarSteps:
             elif re.match(r"^\s*(DAV|RMM|CG)\s*:", line):
                 self.electronic += 1
                 self.pending += 1
-                match = re.match(
-                    r"^\s*(?:DAV|RMM|CG)\s*:\s*(\d+)\s+\S+\s+"
-                    r"([+-]?(?:\d+\.\d+|\.\d+|\d+)(?:[Ee][+-]?\d+)?)\s+"
-                    r"([+-]?(?:\d+\.\d+|\.\d+|\d+)(?:[Ee][+-]?\d+)?)",
-                    line,
-                )
+                match = _ELECTRONIC_ROW.match(line)
                 if match:
-                    delta_e, delta_eps = float(match[2]), float(match[3])
+                    energy, delta_e, delta_eps = map(float, match.groups()[1:])
                     self.last = ({
                         "iteration": int(match[1]), "delta_energy_ev": delta_e,
                         "delta_eigenvalue_ev": delta_eps, "raw": line.strip(),
-                    } if math.isfinite(delta_e) and math.isfinite(delta_eps) else None)
-                elif self.live:
+                    } if all(map(math.isfinite, (energy, delta_e, delta_eps))) else None)
+                else:
                     self.last = None
 
     def result(self) -> dict:
@@ -101,6 +100,7 @@ class OszicarSteps:
         }
         if self.live:
             result["first_ionic_step"] = self.first
+        if self.live or self.pending:
             result["pending_electronic_steps"] = self.pending
         return result
 

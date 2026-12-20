@@ -400,6 +400,18 @@ They do not submit VASP jobs and do not establish a scientific result. The
 ordinary local modeling adapters do not require persisted research authority.
 Inspect current schemas for operation-specific resource and write limits.
 
+静态计算用同一次运行的 OUTCAR 和 OSZICAR。按 [VASP OSZICAR](https://www.vasp.at/wiki/index.php/OSZICAR) 对照 F 与 TOTEN（eV），按 [EDIFF](https://www.vasp.at/wiki/index.php/EDIFF) 检查末步 dE 与 d eps。若出现 `output_alignment_unverified`，检查 `convergence.evidence.blockers`。先分离拼接的运行记录，或重新回收同一作业的完整文件，再复查收敛。保留单个文件的可用观测，不将不同运行的数值组合用于能量比较。
+
+```json mcp=vasp_diagnose_convergence case=static_alignment
+{"server":"vasp","tool":"vasp_diagnose_convergence","arguments":{"workdir":"/path/to/static","task_type":"static"}}
+```
+
+振动验收按完整频谱统计超过容差的虚频，`imaginary_modes_cm1` 只展示前 20 条，实际数量看 `frequency_review.imaginary_mode_count`。示例为 21 个预期模式的极小值检验，按实际振动自由度和研究目的选择预期模式数、允许虚频数及容差。省略 `task_type` 时依据 INCAR 的 IBRION 识别频率计算。核对振型后再用于热力学校正。
+
+```json mcp=vasp_acceptance_check case=full_spectrum
+{"server":"vasp","tool":"vasp_acceptance_check","arguments":{"backend":"local","workdir":"/path/to/frequency","expected_frequency_modes":21,"allowed_imaginary_mode_count":0,"imaginary_mode_tolerance_cm1":1,"require_contcar":false}}
+```
+
 ## 倾斜晶胞的约束和弛豫
 
 变胞弛豫的实时窗口会保留窗口内的晶格矢量和力表。投影随每一步的晶胞变化。窗口从力表中间开始或未覆盖对应晶胞时，请用完整 OUTCAR 复核后再解释活动力。

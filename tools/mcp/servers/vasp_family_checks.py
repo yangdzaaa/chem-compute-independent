@@ -99,7 +99,6 @@ def vasp_acceptance_check(arguments: JsonDict) -> JsonDict:
     task_type = optional_string(arguments.get("task_type"))
     workdir = Path(str(arguments["workdir"])).resolve()
     normalized_task_type = normalize_profile(task_type) if task_type else ""
-    require_contcar = bool(arguments.get("require_contcar", normalized_task_type not in {"phonon"}))
     input_summary = vasp_validate_input_set(
         {
             "workdir": str(workdir),
@@ -128,6 +127,7 @@ def vasp_acceptance_check(arguments: JsonDict) -> JsonDict:
         else None
     )
     required_outputs = ["OUTCAR", "OSZICAR"]
+    require_contcar = bool(arguments.get("require_contcar", diagnosis.get("frequency_review") is None))
     if require_contcar:
         required_outputs.append("CONTCAR")
     missing_outputs = [name for name in required_outputs if not (workdir / name).exists()]
@@ -145,10 +145,10 @@ def vasp_acceptance_check(arguments: JsonDict) -> JsonDict:
     if diagnosis.get("runbook_summary"):
         runbook_text = diagnosis["runbook_summary"]["lower_text"]
         declared_task_names = {
-            str(arguments["task_type"]).lower(),
+            (task_type or "").lower(),
             normalized_task_type,
         }
-        checks["runbook_mentions_task_type"] = not arguments.get("task_type") or any(
+        checks["runbook_mentions_task_type"] = not task_type or any(
             name in runbook_text for name in declared_task_names
         )
     blockers = [name for name, passed in checks.items() if not passed]
@@ -790,6 +790,8 @@ def vasp_family_result(
         if check.get("criterion") == "EDIFFG":
             result["details"]["ionic_stop"] = check["evidence"]
             result["blockers"].extend(check["evidence"]["blockers"])
+    if mode != "preflight" and diagnosis["convergence"]["mode"] == "output_alignment":
+        result["blockers"].extend(diagnosis["convergence"]["evidence"]["blockers"])
     if review_method and observed_outcar.get("source_sha256"):
         method_tags = incar
         if family == "aimd":

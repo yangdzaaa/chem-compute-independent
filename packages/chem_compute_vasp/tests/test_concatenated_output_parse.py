@@ -20,6 +20,28 @@ BLOCKER = "outcar_multiple_run_headers"
 NEW_HEADER = "\n vasp.6.4.3 19Mar24 (build Mar 19 2024) complex\n"
 
 
+@pytest.mark.parametrize("buffer_bytes", [128, 2_000_000])
+def test_stream_new_run_does_not_retain_old_terminal_evidence(tmp_path, buffer_bytes):
+    from chem_compute_vasp.text_output import stream_outcar_summary
+
+    old = (
+        "vasp.6.2.1\nIteration 1( 1)\naborting loop because EDIFF is reached\n"
+        "TOTAL-FORCE (eV/Angst)\n---\n0 0 0 0 0 0.1\n---\n"
+        " free energy TOTEN = -1.0 eV\nreached required accuracy\n"
+        "General timing and accounting informations\n"
+    )
+    path = tmp_path / "OUTCAR"
+    path.write_text(old + NEW_HEADER + " Iteration 1( 1)\n")
+    result = stream_outcar_summary(path, buffer_bytes, health_options={})
+    assert result["run_header_count"] == 2
+    assert result["source_sha256"] == sha256(path.read_bytes()).hexdigest()
+    assert not result["completed"] and not result["reached_required_accuracy"]
+    assert result["total_energy_ev"] is result["max_force_ev_per_ang"] is None
+    assert result["trajectory_health"]["complete_steps"] == 0
+    path.write_text(old + NEW_HEADER + "free energy TOTEN = -2.0 eV\n")
+    assert stream_outcar_summary(path, buffer_bytes)["total_energy_ev"] == -2
+
+
 def _package(tmp_path, source, suffix):
     if source == "fixture":
         request = _request()

@@ -290,22 +290,39 @@ def stream_outcar_summary(
     include_final_force_vectors: bool = False,
     observe: Callable[[str], None] | None = None,
 ) -> JsonDict:
-    consume, snapshot = outcar_collector(
-        poscar_path or path.parent / "POSCAR",
-        capture_relaxation_step=capture_relaxation_step,
-        capture_initial_geometry=capture_initial_geometry,
-        project_lattice_forces=project_lattice_forces,
-        health_options=health_options,
-        history_limit=history_limit,
-        include_final_force_vectors=include_final_force_vectors,
-    )
+    def start_run():
+        return outcar_collector(
+            poscar_path or path.parent / "POSCAR",
+            capture_relaxation_step=capture_relaxation_step,
+            capture_initial_geometry=capture_initial_geometry,
+            project_lattice_forces=project_lattice_forces,
+            health_options=health_options,
+            history_limit=history_limit,
+            include_final_force_vectors=include_final_force_vectors,
+        )
+
+    consume, snapshot = start_run()
+    headers = 0
+
     def consume_block(text: str) -> None:
-        consume(text)
+        nonlocal headers, consume, snapshot
+        # Blocks end at line boundaries. Preserve the complete source identity
+        # and observer stream, but never merge terminal fields across runs.
+        start = 0
+        if "vasp." in text:
+            previous_headers = headers
+            for header in re.finditer(r"^[ \t]*vasp\.\d", text, re.M):
+                headers += 1
+                if headers > 1:
+                    start = header.start()
+            if headers > 1 and headers > previous_headers:
+                consume, snapshot = start_run()
+        consume(text[start:])
         if observe is not None:
             observe(text)
 
     identity = scan_text_log(path, consume_block, buffer_bytes=buffer_bytes, contents=contents)
-    return {**snapshot(), **identity}
+    return {**snapshot(), **identity, "run_header_count": headers}
 
 
 def outcar_collector(
@@ -525,7 +542,9 @@ def outcar_collector(
         summary["electronic_cycles"] = cycles.result()
         summary["ionic_stop"] = ionic_stop.result()
         summary["frequency_imaginary_mode_count"] = len(imaginary)
-        summary["frequency_imaginary_modes_cm1"] = imaginary[:20]
+        summary["frequency_imaginary_modes_cm1"] = (
+            imaginary if (health_options or {}).get("_all_imaginary_modes") else imaginary[:20]
+        )
         if checkpoint is not None:
             checkpoint.update(
                 summary={key: summary[key] for key in sorted(checkpoint_summary_fields & summary.keys())},
