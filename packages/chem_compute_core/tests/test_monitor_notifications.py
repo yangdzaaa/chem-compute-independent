@@ -18,6 +18,61 @@ from test_project_background import monitor_state, snapshot, start_arguments
 monitor_context = background_fixtures.monitor_context
 
 
+def test_array_poll_stores_one_snapshot_and_reads_history_once_for_append(tmp_path, monkeypatch):
+    import monitor_storage
+
+    writes, scans = [], []
+    write, rows = monitor_storage.write, monitor_storage.rows
+
+    def record_write(directory, component, *args, **kwargs):
+        if component.startswith("snapshot-"):
+            writes.append(component)
+        return write(directory, component, *args, **kwargs)
+
+    def record_scan(directory, component, **kwargs):
+        if component == "event:":
+            scans.append(component)
+        return rows(directory, component, **kwargs)
+
+    monkeypatch.setattr(monitor_storage, "write", record_write)
+    monkeypatch.setattr(monitor_storage, "rows", record_scan)
+    ids = [f"41544_{i}" for i in range(32)]
+    state = monitor_state()
+    state["settings"].update(monitor_kind="slurm", job_ids=ids, workdirs=[])
+    observed = snapshot()
+    observed["progress"] = []
+    observed["jobs"]["lookup_by_job"] = {
+        key: {"JobId": key, "JobState": "COMPLETED"} for key in ids
+    }
+    background.monitor_tick(tmp_path, state, lambda _: observed)
+    assert len(writes) == 1
+    assert len(scans) <= 4
+    events = background._load_events(tmp_path)
+    assert {event["details"]["job_id"] for event in events} == set(ids)
+    assert len({event["snapshot_ref"] for event in events}) == 1
+
+
+def test_late_worker_keeps_completed_state(tmp_path):
+    import project_monitor_worker as worker
+
+    state = monitor_state()
+    state.update(status="completed", source_sha256="older-version")
+    background._atomic_json(tmp_path / "state.json", state)
+    worker.run_worker(tmp_path)
+    assert background._read_state(tmp_path) == state
+
+
+def test_monitor_history_spans_pages_without_losing_the_oldest_event(tmp_path):
+    import monitor_storage
+
+    for n in range(1001):
+        monitor_storage.write(
+            tmp_path, f"event:{n}", {"event_id": str(n), "recorded_at_ns": n, "dedupe_key": str(n)},
+        )
+    assert not background._append_event(tmp_path, {"event_id": "copy", "dedupe_key": "0"})
+    assert [e["event_id"] for e in background._load_events(tmp_path, limit=2)] == ["999", "1000"]
+
+
 def quiet_state(**options):
     state = monitor_state(stall_after=3)
     state["settings"].update(

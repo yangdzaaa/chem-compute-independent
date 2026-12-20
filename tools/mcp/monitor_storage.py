@@ -126,15 +126,22 @@ def write(directory: Path, component: str, payload: dict, *, immutable: bool = F
 
 
 @_retry_database
-def rows(directory: Path, component: str, *, limit: int = 10_000) -> list[dict]:
+def rows(directory: Path, component: str) -> list[dict]:
     if not available(directory):
         return []
-    return [
-        item.payload
-        for item in store(directory, read_only=True).read_scope(
-            SCOPE, entity_prefix=prefix(directory) + component, limit=limit
+    backend = store(directory, read_only=True)
+    entity_prefix = prefix(directory) + component
+    results = []
+    before = None
+    while True:
+        page, _ = backend.read_scope_recent_page(
+            SCOPE, entity_prefix=entity_prefix, limit=1000, before=before, include_total=False,
         )
-    ]
+        results.extend(item.payload for item in page)
+        if len(page) < 1000:
+            return results
+        last = page[-1]
+        before = (last.recorded_at.isoformat(), last.key.entity_id)
 
 
 @_retry_database

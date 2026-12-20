@@ -22,6 +22,7 @@ from project_monitor_observation import (
 from project_monitor_process import _block_changed_worker, _source_fingerprint
 from project_monitor_store import (
     _append_event,
+    _append_events,
     _atomic_json,
     _file_lock,
     _load_events,
@@ -35,6 +36,7 @@ from project_monitor_store import (
 from project_monitor_values import (
     DELIVERY_RETRY_INTERVAL_SECONDS,
     MONITOR_RESUME_VERSION,
+    RECOVERY_ACTIVE_STATES,
     TERMINAL_DELIVERY_GRACE_SECONDS,
     TERMINAL_STATES,
     _json_bytes,
@@ -113,7 +115,9 @@ def monitor_tick(
         return state
     arguments = {
         **state["settings"],
-        "timeout_seconds": min(300, max(30, int(state["settings"]["poll_seconds"]))),
+        "timeout_seconds": min(
+            300, max(30, int(settings["poll_seconds"])), max(1, int(float(state["deadline"]) - now)),
+        ),
     }
     if state["settings"].get("monitor_kind", "vasp") == "vasp":
         arguments.update(
@@ -158,7 +162,6 @@ def monitor_tick(
         state["consecutive_observation_failures"] = int(state.get("consecutive_observation_failures") or 0) + 1
     else:
         state["consecutive_observation_failures"] = 0
-    emitted = []
     candidates = _candidate_events(state, snapshot, snapshot_sha256)
     apply_notification_policy(state, candidates, now=now)
     state["last_summary"] = summary
@@ -179,13 +182,12 @@ def monitor_tick(
     terminal_event_detected = bool(requested_job_ids) and requested_job_ids.issubset(
         terminal_jobs
     )
-    for event in candidates:
-        if _append_event(directory, event, snapshot):
-            emitted.append(event)
-            state["last_event_id"] = event["event_id"]
+    emitted = _append_events(directory, candidates, snapshot)
+    if emitted:
+        state["last_event_id"] = emitted[-1]["event_id"]
     state["updated_at"] = _utc_now()
-    unhandled_events = _load_events(directory, limit=10000)
-    state["suppressed_event_count"] = _suppressed_event_count(directory)
+    unhandled_events = _load_events(directory, limit=None)
+    state["suppressed_event_count"] = _suppressed_event_count(directory, unhandled_events)
     has_unhandled_events = any(not event.get("handled") and (event.get("notification") or {}).get("eligible", True) for event in unhandled_events)
     if terminal_event_detected:
         state["completion_reason"] = "all_jobs_terminal"
@@ -228,6 +230,8 @@ def _sdk_resume_thread(state: JsonDict) -> str | None:
 def run_worker(directory: Path) -> None:
     with _file_lock(directory / "worker.lock"):
         state = _read_state(directory)
+        if state.get("status") not in RECOVERY_ACTIVE_STATES:
+            return
         _write_heartbeat(directory, state)
         fingerprint = _source_fingerprint()
         if fingerprint != state.get("source_sha256"):
@@ -253,15 +257,7 @@ def run_worker(directory: Path) -> None:
                         time.sleep(DELIVERY_RETRY_INTERVAL_SECONDS)
                         continue
                 _save_worker_state(directory, state)
-                if state["status"] in {
-                    "stopped",
-                    "expired",
-                    "completed",
-                    "delivery_failed",
-                    "delivery_uncertain",
-                    "failed",
-                    "blocked",
-                }:
+                if state["status"] not in RECOVERY_ACTIVE_STATES:
                     return
                 interval = int(state["settings"]["poll_seconds"])
                 for _ in range(interval):

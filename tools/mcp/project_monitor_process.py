@@ -13,8 +13,8 @@ from pathlib import Path
 
 from chem_mcp_shared import JsonDict
 from project_monitor_delivery import _dispatch_pending_wakeups
-from project_monitor_store import _append_event, _atomic_json, _stored_json
-from project_monitor_values import _json_bytes, _utc_now
+from project_monitor_store import _append_event, _atomic_json, _file_lock, _read_state, _stored_json
+from project_monitor_values import RECOVERY_ACTIVE_STATES, _json_bytes, _utc_now
 
 
 def _source_fingerprint() -> str:
@@ -149,10 +149,17 @@ def _worker_is_alive(directory: Path) -> bool | None:
 
 
 def _refresh_worker_state(directory: Path, state: JsonDict) -> JsonDict:
-    active_states = {
-        "starting", "monitoring", "running", "event_ready", "delivery_pending", "stop_requested"
-    }
-    if state.get("status") not in active_states or _worker_is_alive(directory) is not False:
+    if state.get("status") not in RECOVERY_ACTIVE_STATES:
+        return state
+    with _file_lock(directory / "recovery.lock"):
+        if _worker_is_alive(directory) is not False:
+            return state
+        # The worker may have published its terminal receipt during the PID probe.
+        return _record_interruption(directory, _read_state(directory))
+
+
+def _record_interruption(directory: Path, state: JsonDict) -> JsonDict:
+    if state.get("status") not in RECOVERY_ACTIVE_STATES:
         return state
     error = "worker_exited_without_terminal_receipt"
     event = {

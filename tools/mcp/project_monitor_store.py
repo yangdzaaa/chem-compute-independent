@@ -72,7 +72,10 @@ def _load_wakeup_receipts(directory: Path) -> list[JsonDict]:
             if isinstance(value, dict):
                 receipts.append(value)
     unique = {hashlib.sha256(_json_bytes(item)).hexdigest(): item for item in receipts}
-    return sorted(unique.values(), key=lambda item: str(item.get("recorded_at") or item.get("attempted_at") or ""))
+    return sorted(unique.values(), key=lambda item: (
+        str(item.get("recorded_at") or item.get("attempted_at") or ""),
+        str(item.get("finished_at") or ""),
+    ))
 
 
 def _append_wakeup_receipt(directory: Path, receipt: JsonDict) -> None:
@@ -122,7 +125,7 @@ def _write_heartbeat(directory: Path, state: JsonDict) -> None:
     _atomic_json(directory / "heartbeat.json", heartbeat)
 
 
-def _load_events(directory: Path, *, limit: int = 100) -> list[JsonDict]:
+def _load_events(directory: Path, *, limit: int | None = 100) -> list[JsonDict]:
     path = directory / "events.jsonl"
     rows = monitor_storage.rows(directory, "event:")
     known = {item.get("event_id") for item in rows}
@@ -152,37 +155,77 @@ def _load_events(directory: Path, *, limit: int = 100) -> list[JsonDict]:
                 item["snapshot_ref"] = (
                     "chem-monitor://" + directory.name + "/" + item["snapshot_sha256"]
                 )
-    return sorted(rows, key=lambda item: (
+    rows.sort(key=lambda item: (
         str(item.get("observed_at") or ""), item.get("recorded_at_ns", 0),
         str(item.get("event_id") or ""),
-    ))[-limit:]
+    ))
+    return rows if limit is None else rows[-limit:]
 
 
-def _suppressed_event_count(directory: Path) -> int:
+def _suppressed_event_count(directory: Path, events: list[JsonDict] | None = None) -> int:
+    if events is None:
+        events = _load_events(directory, limit=None)
     return sum(
         bool((event.get("notification") or {}).get("ever_suppressed"))
-        for event in _load_events(directory, limit=10000)
+        for event in events
     )
 
 
 def _append_event(
     directory: Path, event: JsonDict, snapshot: JsonDict | None = None
 ) -> bool:
+    return bool(_append_events(directory, [event], snapshot))
+
+
+def _append_events(
+    directory: Path, events: list[JsonDict], snapshot: JsonDict | None = None
+) -> list[JsonDict]:
+    """One poll shares one immutable observation, including notification promotions."""
+    if not events:
+        return []
+    if snapshot is not None:
+        digest = hashlib.sha256(_json_bytes(snapshot)).hexdigest()
+        if any(event.get("snapshot_sha256") != digest for event in events):
+            raise ValueError("monitor_event_snapshot_hash_mismatch")
     with _file_lock(directory / "events.lock"):
-        existing = _load_events(directory, limit=10000)
-        dedupe_key = event["dedupe_key"]
-        previous = next((item for item in existing if item.get("dedupe_key") == dedupe_key), None)
+        history = _load_events(directory, limit=None)
+        return _append_locked(directory, history, events, snapshot)
+
+
+def _append_locked(
+    directory: Path, history: list[JsonDict], events: list[JsonDict], snapshot: JsonDict | None
+) -> list[JsonDict]:
+    by_key: dict[str, JsonDict] = {}
+    terminal: dict[tuple[str, str], JsonDict] = {}
+
+    def index(item: JsonDict) -> None:
+        if key := item.get("dedupe_key"):
+            by_key.setdefault(key, item)
+        if item.get("event_type") == "terminal":
+            details = item.get("details") or {}
+            terminal[details.get("job_id"), details.get("scheduler_state")] = item
+
+    for item in history:
+        index(item)
+    emitted = []
+    saved = False
+    for event in events:
+        previous = by_key.get(event["dedupe_key"])
         details = event.get("details") or {}
-        # After a disconnect, accounting can confirm the same terminal job
-        # without scontrol's allocation timestamp. Reuse its notification and
-        # immutable snapshot, while retaining distinct known restart epochs.
+        # Accounting may omit the epoch after reconnect. Keep known restarts distinct.
         if (not previous and event.get("event_type") == "terminal"
                 and details.get("detail_source") == "sacct" and not details.get("allocation_epoch")):
-            previous = next((
-                item for item in reversed(existing) if item.get("event_type") == "terminal"
-                and all((item.get("details") or {}).get(key) == details.get(key)
-                        for key in ("job_id", "scheduler_state"))
-            ), None)
+            previous = terminal.get((details.get("job_id"), details.get("scheduler_state")))
+        if not saved and snapshot is not None and (
+            not previous or (
+                (event.get("notification") or {}).get("eligible")
+                and not (previous.get("notification") or {}).get("eligible")
+            )
+        ):
+            monitor_storage.write(
+                directory, f"snapshot-{event['snapshot_sha256']}.json", snapshot, immutable=True,
+            )
+            saved = True
         notification = event.pop("notification", None)
         previous_notification = (previous or {}).get("notification") or {}
         if previous:
@@ -201,17 +244,7 @@ def _append_event(
                 if first_snapshot:
                     notification["first_snapshot_sha256"] = first_snapshot
                 if snapshot is not None:
-                    qualifying_sha256 = str(event.get("snapshot_sha256") or "")
-                    actual_sha256 = hashlib.sha256(_json_bytes(snapshot)).hexdigest()
-                    if actual_sha256 != qualifying_sha256:
-                        raise ValueError("monitor_event_snapshot_hash_mismatch")
-                    monitor_storage.write(
-                        directory,
-                        f"snapshot-{qualifying_sha256}.json",
-                        snapshot,
-                        immutable=True,
-                    )
-                    notification["qualification_snapshot_sha256"] = qualifying_sha256
+                    notification["qualification_snapshot_sha256"] = event["snapshot_sha256"]
             elif previous_notification.get("qualification_snapshot_sha256"):
                 notification["qualification_snapshot_sha256"] = previous_notification[
                     "qualification_snapshot_sha256"
@@ -224,20 +257,21 @@ def _append_event(
                 ever_suppressed=not notification["eligible"]
                 or bool(previous_notification.get("ever_suppressed")),
             )
-            monitor_storage.write(directory, "notification:" + event["event_id"], notification)
+            if notification != previous_notification:
+                monitor_storage.write(directory, "notification:" + event["event_id"], notification)
+            if previous:
+                previous["notification"] = notification
             event["notification"] = notification
         if previous:
-            return False
+            continue
         event["recorded_at_ns"] = time.time_ns()
+        event.pop("snapshot_path", None)
         if snapshot is not None:
-            actual_sha256 = hashlib.sha256(_json_bytes(snapshot)).hexdigest()
-            if actual_sha256 != event.get("snapshot_sha256"):
-                raise ValueError("monitor_event_snapshot_hash_mismatch")
-            snapshot_name = f"snapshot-{event['snapshot_sha256']}.json"
-            monitor_storage.write(directory, snapshot_name, snapshot, immutable=True)
-            event.pop("snapshot_path", None)
             event["snapshot_ref"] = "chem-monitor://" + directory.name + "/" + event["snapshot_sha256"]
-        else:
-            event.pop("snapshot_path", None)
-        monitor_storage.write(directory, "event:" + event["event_id"], {key: value for key, value in event.items() if key != "notification"}, immutable=True)
-    return True
+        monitor_storage.write(
+            directory, "event:" + event["event_id"],
+            {key: value for key, value in event.items() if key != "notification"}, immutable=True,
+        )
+        index(event)
+        emitted.append(event)
+    return emitted

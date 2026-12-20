@@ -1169,6 +1169,40 @@ def test_startup_recovery_preserves_terminal_state_written_during_pid_probe(
     assert background.recover_background_monitors(evidence_root)["restarted"] == 0
     assert background._read_state(directory)["status"] == "completed"
 
+    for action in ("status", "stop"):
+        background._atomic_json(directory / "state.json", state)
+        background.background_monitor_control({
+            "project_root": str(monitor_context[0]), "monitor_id": directory.name, "action": action,
+        })
+        assert background._read_state(directory)["status"] == "completed"
+        assert not background._load_events(directory)
+
+
+def test_unread_limit_is_applied_after_acknowledgements(monitor_context):
+    project, evidence = monitor_context
+    directory = evidence / "background-monitors" / "monitor.test"
+    directory.mkdir(parents=True)
+    state = monitor_state()
+    state.update(status="completed")
+    background._atomic_json(directory / "state.json", state)
+    for key in ("old", "new"):
+        background._append_event(directory, {"event_id": key, "dedupe_key": key})
+    args = {"project_root": str(project), "monitor_id": directory.name}
+    background.background_monitor_control({**args, "action": "acknowledge", "event_ids": ["new"]})
+    result = background.background_monitor_control({**args, "action": "events", "limit": 1})
+    assert [event["event_id"] for event in result["events"]] == ["old"]
+    assert not result["events"][0]["handled"]
+
+
+def test_poll_budget_respects_remaining_monitor_time(tmp_path):
+    state = monitor_state()
+    budgets = []
+    background.monitor_tick(
+        tmp_path, state, lambda args: budgets.append(args["timeout_seconds"]) or snapshot(),
+        now=state["deadline"] - 3.5,
+    )
+    assert budgets == [3]
+
 
 @pytest.mark.parametrize("binding_kind", ["legacy", "wrong_thread", "incompatible_version"])
 def test_changed_worker_blocks_incompatible_or_untrusted_records(tmp_path, monkeypatch, binding_kind):

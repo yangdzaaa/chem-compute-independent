@@ -37,7 +37,7 @@ def _codex_wakeup_message(
     events: list[JsonDict] | None = None,
 ) -> str:
     if events is None:
-        events = [event for event in _load_events(Path(evidence_directory), limit=10000) if event.get("event_id") in event_ids]
+        events = [event for event in _load_events(Path(evidence_directory), limit=None) if event.get("event_id") in event_ids]
         if not events:
             events = [{"event_id": value, "event_type": event_types[min(index, len(event_types) - 1)], "details": {}} for index, value in enumerate(event_ids) if event_types]
     return readable_wakeup({**state, "monitor_id": monitor_id, "project_root": project_root}, events)
@@ -55,9 +55,11 @@ def _dispatch_pending_wakeups(directory: Path, state: JsonDict) -> JsonDict | No
             if configured_wake_on is None
             else frozenset(str(value) for value in configured_wake_on)
         )
+        if not wake_on:
+            return None
         events = [
             event
-            for event in _load_events(directory, limit=10000)
+            for event in _load_events(directory, limit=None)
             if not event.get("handled")
             and event.get("event_type") in wake_on
             and event.get("event_id")
@@ -65,23 +67,9 @@ def _dispatch_pending_wakeups(directory: Path, state: JsonDict) -> JsonDict | No
         ]
         if not events:
             return None
-        receipts = _load_wakeup_receipts(directory)
         protected: set[str] = set()
         failed_attempts: dict[str, int] = {}
-        latest_by_attempt = {}
-        for receipt in receipts:
-            batch_id = str(receipt.get("batch_id") or "")
-            if not batch_id:
-                continue
-            attempt_id = str(receipt.get("attempt_id") or "")
-            attempted_at = str(receipt.get("attempted_at") or "")
-            key = attempt_id or f"{batch_id}|{attempted_at}"
-            previous = latest_by_attempt.get(key)
-            if previous is None or str(receipt.get("finished_at") or "") >= str(
-                previous.get("finished_at") or ""
-            ):
-                latest_by_attempt[key] = receipt
-        for receipt in latest_by_attempt.values():
+        for receipt in _latest_attempts(directory):
             status = receipt.get("status")
             for value in receipt.get("event_ids", []):
                 event_id = str(value)
@@ -180,7 +168,8 @@ def _dispatch_pending_wakeups(directory: Path, state: JsonDict) -> JsonDict | No
         return receipt
 
 
-def _delivery_attempts_by_event(directory: Path) -> dict[str, list[JsonDict]]:
+def _latest_attempts(directory: Path) -> list[JsonDict]:
+    """An attempt and its final receipt share attempted_at, regardless of DB order."""
     latest_by_attempt: dict[str, JsonDict] = {}
     for receipt in _load_wakeup_receipts(directory):
         batch_id = str(receipt.get("batch_id") or "")
@@ -194,8 +183,12 @@ def _delivery_attempts_by_event(directory: Path) -> dict[str, list[JsonDict]]:
             previous.get("finished_at") or ""
         ):
             latest_by_attempt[key] = receipt
+    return list(latest_by_attempt.values())
+
+
+def _delivery_attempts_by_event(directory: Path) -> dict[str, list[JsonDict]]:
     grouped: dict[str, list[JsonDict]] = {}
-    for receipt in latest_by_attempt.values():
+    for receipt in _latest_attempts(directory):
         for event_id in receipt.get("event_ids") or []:
             grouped.setdefault(str(event_id), []).append(receipt)
     return grouped
@@ -209,9 +202,9 @@ def _finish_delivery_if_settled(
     now = time.time() if now is None else now
     binding = state.get("codex_wakeup") or {}
     wake_on = set((state.get("settings") or {}).get("wake_on") or [])
-    selected = [
+    selected = [] if not wake_on else [
         event
-        for event in _load_events(directory, limit=10000)
+        for event in _load_events(directory, limit=None)
         if event.get("event_type") in wake_on and event.get("event_id")
         and (event.get("notification") or {}).get("eligible", True)
     ]
@@ -254,11 +247,8 @@ def _finish_delivery_if_settled(
 
 
 def _refresh_notification_delivery(directory: Path, state: JsonDict) -> None:
-    latest = {}
-    for receipt in _load_wakeup_receipts(directory):
-        latest[receipt.get("attempt_id") or receipt.get("batch_id")] = receipt
     queued = []
-    for receipt in latest.values():
+    for receipt in _latest_attempts(directory):
         record_delivery(state, receipt)
         if receipt.get("status") == "queued":
             queued.append(receipt)

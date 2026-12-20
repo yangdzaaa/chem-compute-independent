@@ -30,6 +30,7 @@ from project_monitor_store import (
     _suppressed_event_count,
 )
 from project_monitor_values import (
+    RECOVERY_ACTIVE_STATES,
     _json_bytes,
     _parse_utc_timestamp,
     _recoverable_monitor,
@@ -192,13 +193,14 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
                 "latest_snapshot_ref": "chem-monitor://" + monitor_id + "/latest",
                 "can_promote_to_success": False,
             }
-        state["suppressed_event_count"] = _suppressed_event_count(directory)
+        history = _load_events(directory, limit=None)
+        state["suppressed_event_count"] = _suppressed_event_count(directory, history)
         state["effective_notification_profile"] = state["settings"].get("effective_notification_profile", "legacy")
         return {
             "status": "ok",
             "monitor": state,
             "worker_heartbeat": evidence,
-            "recent_events": _load_events(directory, limit=10),
+            "recent_events": history[-10:],
             "recent_wakeups": _load_wakeup_receipts(directory)[-10:],
             "latest_snapshot_ref": "chem-monitor://" + monitor_id + "/latest",
             "can_promote_to_success": False,
@@ -208,9 +210,9 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("monitor_event_limit_out_of_range")
         unhandled_only = arguments.get("unhandled_only", True) is not False
-        events = _load_events(directory, limit=limit)
+        events = _load_events(directory, limit=None if unhandled_only else limit)
         if unhandled_only:
-            events = [event for event in events if not event.get("handled")]
+            events = [event for event in events if not event.get("handled")][-limit:]
         return {"status": "ok", "monitor_id": monitor_id, "events": events, "can_promote_to_success": False}
     if action == "snapshot":
         snapshot_ref = arguments.get("snapshot_ref")
@@ -241,7 +243,7 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
                 "can_promote_to_success": False,
             }
         event_id = str(arguments.get("event_id") or "")
-        events = _load_events(directory, limit=10000)
+        events = _load_events(directory, limit=None)
         event = next((item for item in events if item.get("event_id") == event_id), None)
         if event is None:
             raise ValueError("monitor_event_id_unknown")
@@ -281,13 +283,13 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
         event_ids = [str(value) for value in arguments.get("event_ids") or []]
         if not event_ids or len(event_ids) > 100 or len(event_ids) != len(set(event_ids)):
             raise ValueError("monitor_event_ids_required_or_invalid")
-        known = {str(item.get("event_id")) for item in _load_events(directory, limit=10000)}
-        unknown = sorted(set(event_ids) - known)
-        if unknown:
-            raise ValueError("monitor_event_id_unknown")
         with _file_lock(directory / "handled.lock"):
-            for event in _load_events(directory, limit=10000):
-                if event["event_id"] in event_ids and not event.get("handled"):
+            known = {str(item.get("event_id")): item for item in _load_events(directory, limit=None)}
+            if set(event_ids) - known.keys():
+                raise ValueError("monitor_event_id_unknown")
+            for event_id in event_ids:
+                event = known[event_id]
+                if not event.get("handled"):
                     event.update(handled=True, handled_at=_utc_now())
                     monitor_storage.write(directory, "event:" + event["event_id"], event)
                     if legacy_worker:
@@ -297,17 +299,15 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
                             }) + "\n")
         return {"status": "acknowledged", "monitor_id": monitor_id, "event_ids": event_ids}
     if action == "stop":
-        if state.get("status") in {
-            "stopped", "expired", "completed", "delivery_failed", "delivery_uncertain",
-            "failed", "blocked",
-        }:
-            return {"status": state.get("status"), "monitor_id": monitor_id, "stop_requested": False}
-        legacy_worker = monitor_storage.legacy_worker_storage(directory)
-        state.update(status="stop_requested", stop_requested=True, updated_at=_utc_now())
-        if legacy_worker:
-            (directory / "stop").touch(exist_ok=True)
-        else:
-            _atomic_json(directory / "state.json", state)
+        with _file_lock(directory / "settings.lock"):
+            state = _read_state(directory)
+            if state.get("status") not in RECOVERY_ACTIVE_STATES:
+                return {"status": state.get("status"), "monitor_id": monitor_id, "stop_requested": False}
+            if monitor_storage.legacy_worker_storage(directory):
+                (directory / "stop").touch(exist_ok=True)
+            else:
+                state.update(status="stop_requested", stop_requested=True, updated_at=_utc_now())
+                _atomic_json(directory / "state.json", state)
         return {"status": "stop_requested", "monitor_id": monitor_id, "remote_job_touched": False}
     raise ValueError("monitor_action_invalid")
 
