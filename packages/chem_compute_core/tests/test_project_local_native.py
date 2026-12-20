@@ -221,7 +221,21 @@ def test_project_monitor_reads_local_aimd_attempt_via_skill(native_case):
         changed = call_mcp_tool(first, MONITOR, latest, 9)
         assert changed["blockers"] == ["aimd_input_identity_changed"], changed
         assert "task_record_ref" not in changed
+        mixed = call_mcp_tool(first, MONITOR, {**batch, "execute": True}, 10)
+        rejected_refresh = mixed["tasks"][1]
+        assert rejected_refresh["blockers"] == ["aimd_input_identity_changed"]
+        assert rejected_refresh["stale"] is True
+        for field in ("task_record_ref", "monitor", "monitor_snapshot", "recovery", "receipt_sha256"):
+            assert rejected_refresh.get(field) is None, (field, rejected_refresh)
         (folder / "started.json").write_text(json.dumps(base))
+        with _server(env, "monitor_disconnect") as disconnected:
+            interrupted = call_mcp_tool(disconnected, MONITOR, {**batch, "execute": True}, 11)
+            unsaved = interrupted["tasks"][1]
+            assert unsaved["stale"] is True and unsaved["persistence_status"] == "failed"
+            assert unsaved["next_action"] == "monitor"
+            assert not unsaved.get("task_record_ref") and not unsaved.get("recovery")
+        restored = call_mcp_tool(first, MONITOR, {**batch, "execute": True}, 12)
+        assert not restored["tasks"][1]["stale"] and restored["tasks"][1]["task_record_ref"]
     assert result.get("state") == "exit_unconfirmed", json.dumps(result, default=str)
     assert result["monitor"]["convergence"]["status"] == "unknown"
     assert result["next_action"] == "monitor"

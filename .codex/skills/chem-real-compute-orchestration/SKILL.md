@@ -63,7 +63,13 @@ Concurrent downloads can report `destination_file_busy`. Wait for the existing w
 
 Query exact array elements together. JobId identifies the requested element and SchedulerJobId preserves the controller allocation number for array elements. A missing element, truncated response or compressed pending range requires a later observation. All jobs in a Slurm monitor poll share its timeout, including subsecond time left for an individual read. Never resubmit from absence alone.
 
-For a project submission with `scheduler_identity.submission_received_at_utc`, reconcile, queue adjustment and cancellation compare the recorded SubmitTime in UTC. Historical adoptions retain the site clock. Do not manually offset the receipt or bypass an identity mismatch. Reconcile the exact job, owner and resolved work directory before retrying an uncertain action.
+For submitted jobs with a UTC receipt and jobs recovered from an exact submit lock with `submit_time_clock="UTC"`, compare SubmitTime in UTC. Historical adoptions retain the site clock. A different active time and accounting time for the same ID leave an interrupted submission unresolved. Reconcile the exact job, owner and resolved work directory before retrying. Do not manually offset a timestamp.
+
+For local scheduler logs request just the last lines. A truncated byte window may cut the first line. Read the original artifact before interpreting a missing marker. For remote reads use `backend="remote"`, the configured target and the authorized absolute `remote_root` containing the log.
+
+```json mcp=remote_tail_scheduler_logs
+{"server":"remote-cluster","tool":"remote_tail_scheduler_logs","arguments":{"backend":"local","log_path":"/project/slurm-123.out","lines":2}}
+```
 
 Queue dispatch applies campaign, engine and exact task filters before the batch limit. A later stage can start immediately when all required upstream output receipts already exist. Scheduler completion alone leaves it waiting. For an unresolved claim, recover the accepted run against the original claim and runner profile before considering a new submission.
 
@@ -78,6 +84,8 @@ A relative Slurm Command such as ./run.sbatch cannot establish an absolute work 
 For repeated observations of exact IDs on one target, group them in a single background monitor with monitor_kind=slurm. It shares the controller connection and requests accounting only for unresolved or inactive allocations. Inspect errors_by_job before acting. A partial read never authorizes resubmission.
 
 Use `chem_compute_background_monitor(action="events", monitor_id=..., limit=20, unhandled_only=true)` to read the newest unread events. Acknowledge only processed IDs and repeat until empty. Events from one poll share an immutable snapshot. Fetch each distinct `snapshot_ref` once, checking per-job state and exit code separately. The worker reduces its probe timeout near the monitor deadline. An expired monitor does not cancel a job. A completed monitor stays completed on late status, stop or worker calls.
+
+Startup recovery isolates damaged monitor records. If `worker_status_unknown` appears, check the exact worker process and its recorded PID before restoring monitoring. Other monitors can continue. A missing or damaged heartbeat cannot establish that a job stopped.
 
 Use one row per physical node for planning. Check query counts, parse failures and eligible_for_full_node_submit. Missing partitions stay unknown regardless of CPU count. Conflicting rows cannot establish availability. Raw rows remain available with dedupe=false. With include_gpu, gres and gres_used are Slurm strings. Missing or incomplete GRES data gives no device count. For a compact view select fields such as nodes.state and nodes.partitions on the outer call. Node names and parse status are retained. Check omitted rows and retrieve the stored result when needed.
 

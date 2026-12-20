@@ -271,7 +271,8 @@ class _ProjectTaskActions:
         # for an action, since an ID can belong to a different allocation.
         identity = record.get("scheduler_identity") or {}
         env = ["export LC_ALL=C", "unset SLURM_CLUSTERS"]
-        if identity.get("submission_received_at_utc"):
+        if (identity.get("submission_received_at_utc") or identity.get("submit_time_clock") == "UTC"
+                or not (identity or record.get("historical_job"))):
             env.append("export TZ=UTC SLURM_TIME_FORMAT=standard")
         return env
 
@@ -765,7 +766,7 @@ class _ProjectTaskActions:
                 marker, job, action, receipt["run_id"], expected_status="pre_dispatch"
             ):
                 released.append({"job_id": job, "action": action, "run_id": receipt["run_id"]})
-        execution = self.executor(
+        execution = self._scheduler_request(
             target=arguments.get("target"),
             remote_command="bash -lc " + quote_linux(command),
             timeout_seconds=30,
@@ -812,7 +813,8 @@ class _ProjectTaskActions:
                 if "HISTORICAL_JOB_OWNER_MISMATCH" in str(execution.get("stderr") or "")
                 else "scheduler_reconciliation_failed"
             )
-            return {**self.blocked(reason), "execution": execution, "released_unsent_actions": released}
+            return {**self.blocked(reason), "execution": execution, "released_unsent_actions": released,
+                    "next_action": "reconcile", "submission_uncertain": bool(record.get("submission_uncertain"))}
         if execution.get("stdout_truncated"):
             return {**self.blocked("scheduler_reconciliation_output_truncated"),
                     "next_action": "reconcile", "released_unsent_actions": released}
@@ -882,6 +884,7 @@ class _ProjectTaskActions:
                 "job_ids": conflicting_jobs, "submission_uncertain": True, "next_action": "reconcile",
             }
         replaced_active_jobs = set()
+        queue_times = {}
         for job, raw in queue_rows:
             parts = raw.split("|")
             scheduler_path = parts[0] if parts else ""
@@ -896,7 +899,8 @@ class _ProjectTaskActions:
                 if indexed_jobs:
                     replaced_active_jobs.add(job)
                 continue
-            expected_time = requeue_candidates.get(job) or self.submit_time(record, job)
+            expected_time = (requeue_candidates.get(job) or self.submit_time(record, job)
+                             or accounting_times.get(job) or queue_times.get(job))
             if expected_time and expected_time != submit_time:
                 replaced_active_jobs.add(job)
                 continue
@@ -907,11 +911,14 @@ class _ProjectTaskActions:
                 continue
             if not indexed_jobs and array_index is None and scheduler_workdir != workdir:
                 continue
+            if SLURM_SUBMIT_TIME.fullmatch(submit_time):
+                queue_times[job] = submit_time
             matches.append(job)
         # Slurm resets Submit on requeue. An older terminal row and an active
         # row for the same ID/path cannot identify the current allocation.
         for job in replaced_active_jobs:
             accounting.pop(job, None)
+        matches = list(dict.fromkeys(job for job in matches if job not in replaced_active_jobs))
         queue_unavailable = "QUEUE_UNAVAILABLE" in str(execution.get("stdout") or "").splitlines()
         accounting_unavailable = "ACCOUNTING_UNAVAILABLE" in str(execution.get("stdout") or "").splitlines()
         active_jobs = set(matches)
@@ -929,8 +936,10 @@ class _ProjectTaskActions:
             return {**self.blocked("scheduler_reconciliation_exact_job_evidence_required"),
                     "matching_active_job_ids": matches, "submission_uncertain": True,
                     "next_action": "reconcile", "identity_evidence_required": ["scheduler_receipt_or_submit_lock"]}
-        if indexed_jobs and not record.get("job_ids") and not (matches or accounting):
+        if indexed_jobs and not record.get("job_ids") and (queue_unavailable or not (matches or accounting)):
             return {**self.blocked("scheduler_reconciliation_identity_unconfirmed"), "job_id": indexed_jobs[0],
+                    "queue_unavailable": queue_unavailable,
+                    "allocation_conflict_job_ids": sorted(replaced_active_jobs | accounting_identity_conflicts),
                     "submission_uncertain": True, "next_action": "reconcile"}
         result = {
             "status": "observed",
@@ -958,6 +967,20 @@ class _ProjectTaskActions:
         if matches or accounting:
             identity = record.get("scheduler_identity") or historical_job
             identity_job = str(identity.get("job_id"))
+            # Recover the exact allocation along with the ID. Subsequent
+            # cancellation and observation must reject a later reuse of the
+            # same number, owner and directory. Never invent a receipt time.
+            if (len(indexed_jobs) == 1 and not queue_unavailable and owner and owner == expected_owner
+                    and (not identity or (identity_job == indexed_jobs[0] and identity.get("submission_received_at_utc")))
+                    and not identity.get("submit_time")):
+                job = indexed_jobs[0]
+                stamp = accounting_times.get(job) or queue_times.get(job)
+                if stamp and job not in accounting_identity_conflicts:
+                    result["scheduler_identity"] = {
+                        **identity, "job_id": job, "owner": owner, "target": arguments.get("target"),
+                        "workdir": scheduler_workdir, "submit_time": stamp, "submit_time_clock": "UTC",
+                        **{k: v for k, v in accounting.get(job, {}).items() if k not in {"state", "exit_code"}},
+                    }
             if identity_job in accounting and not queue_unavailable:
                 verified_times = result["verified_requeue_submit_times"]
                 stamp = accounting_times.get(identity_job)

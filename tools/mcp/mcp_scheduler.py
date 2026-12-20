@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import re
+import stat
 from datetime import UTC, datetime
 from pathlib import Path
 
+from chem_compute_core.runtime_support import MAX_REMOTE_SNAPSHOT_FILE_BYTES
 from chem_compute_core.transport_observation import (
     TransportExecutionLocation,
     TransportKind,
@@ -49,11 +51,31 @@ def remote_tail_scheduler_logs(
     lines = int(arguments.get("lines") or 80)
     if backend == "local":
         path = Path(log_path).resolve()
-        content = path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]
-        return {"status": "ok", "backend": backend, "path": str(path), "lines": content}
+        if not stat.S_ISREG(path.stat().st_mode):
+            return {"status": "BLOCK", "blockers": ["scheduler_log_not_regular_file"]}
+        # Read backward to the preceding newline so neither UTF-8 nor CRLF
+        # crossing a chunk boundary can spoil one of the requested lines.
+        chunks = []
+        newlines = 0
+        with path.open("rb") as stream:
+            end = offset = stream.seek(0, 2)
+            floor = max(0, end - MAX_REMOTE_SNAPSHOT_FILE_BYTES)
+            while offset > floor and newlines <= lines:
+                size = min(65536, offset - floor)
+                offset -= size
+                stream.seek(offset)
+                chunk = stream.read(size)
+                if len(chunk) != size:
+                    return {"status": "BLOCK", "blockers": ["scheduler_log_changed_during_read"]}
+                newlines += chunk.count(b"\n")
+                chunks.append(chunk)
+        content = b"".join(reversed(chunks)).decode("utf-8", errors="replace").splitlines()
+        return {"status": "ok", "backend": backend, "path": str(path), "lines": content[-lines:],
+                "bytes_read": end - offset, "truncated": offset > 0 and len(content) <= lines}
     result = remote_tail_file(
         {
             "target": arguments.get("target"),
+            "remote_root": arguments.get("remote_root"),
             "path": log_path,
             "lines": lines,
             "timeout_seconds": arguments.get("timeout_seconds") or 60,

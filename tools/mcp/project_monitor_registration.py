@@ -100,22 +100,11 @@ def recover_background_monitors(evidence_root: str | Path | None = None) -> Json
         candidates.update(monitor_storage.registered_directories(root.parent))
     scanned = restarted = 0
     errors: list[str] = []
-    seen: set[Path] = set()
-    for directories in (sorted(candidates),):
-        for directory in directories:
-            if (
-                directory in seen
-                or not directory.is_dir()
-                or directory.is_symlink()
-                or _stored_json(directory / "state.json") is None
-            ):
-                continue
-            seen.add(directory)
-            try:
-                state = _read_state(directory)
-            except (ValueError, OSError, json.JSONDecodeError) as exc:
-                errors.append(f"{directory.name}:{type(exc).__name__}")
-                continue
+    for directory in sorted(candidates):
+        if not directory.is_dir() or directory.is_symlink():
+            continue
+        try:
+            state = _read_state(directory)
             scanned += 1
             if not _recoverable_monitor(state):
                 continue
@@ -127,15 +116,14 @@ def recover_background_monitors(evidence_root: str | Path | None = None) -> Json
                 # A missing process record is the crash window between the
                 # durable state write and _spawn_worker's PID receipt. During
                 # startup recovery there cannot be a surviving worker to probe.
-                if alive is not False and (
+                if alive:
+                    continue
+                if alive is None and (
                     _stored_json(process_path) is not None or process_path.is_symlink()
                 ):
+                    errors.append(f"{directory.name}:worker_status_unknown")
                     continue
-                try:
-                    state = _read_state(directory)
-                except (ValueError, OSError) as exc:
-                    errors.append(f"{directory.name}:{type(exc).__name__}")
-                    continue
+                state = _read_state(directory)
                 if not _recoverable_monitor(state):
                     continue
                 if reason := _recovery_binding_error(state):
@@ -159,6 +147,14 @@ def recover_background_monitors(evidence_root: str | Path | None = None) -> Json
                         updated_at=_utc_now(),
                     )
                     _atomic_json(directory / "state.json", state)
+        except monitor_storage.DurableStateIntegrityError:
+            # A database outage affects all directories. Defer at the host.
+            raise
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            # Empty directories can precede the first state write. Corrupt
+            # evidence affects only its monitor and must never start a worker.
+            if str(exc) != "monitor_not_found":
+                errors.append(f"{directory.name}:{type(exc).__name__}")
     result: JsonDict = {"status": "ok" if not errors else "partial", "scanned": scanned, "restarted": restarted}
     if errors:
         result["errors"] = errors

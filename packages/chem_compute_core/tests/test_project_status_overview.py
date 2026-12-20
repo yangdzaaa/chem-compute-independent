@@ -918,15 +918,16 @@ def test_status_skill_reads_monitor_evidence_and_recovers_after_corruption(
     )
     try:
         initialize_mcp(process)
-        # Publish the synthetic state after startup recovery has inspected the empty scope.
+        # Initialization may race the asynchronous startup scan. Publish the
+        # live fixture's PID first so recovery never restarts this monitor.
         for name, payload in (
-            ("state.json", state),
-            ("process.json", {"pid": 77}),
+            ("process.json", {"pid": process.pid}),
             (
                 "heartbeat.json",
-                {"monitor_id": args["monitor_id"], "pid": 77, "heartbeat_at": observed.isoformat()},
+                {"monitor_id": args["monitor_id"], "pid": process.pid, "heartbeat_at": observed.isoformat()},
             ),
             (history.name, snapshot),
+            ("state.json", state),
         ):
             storage.write(monitor, name, payload)
         assert (

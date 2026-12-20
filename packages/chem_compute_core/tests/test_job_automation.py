@@ -101,6 +101,52 @@ def test_native_array_dispatch_has_separate_directories_and_startup_hashes(proje
     assert not list(tmp_path.glob("*/.chem-compute-daily-submit.lock"))
 
 
+def test_full_array_streams_one_guarded_request_without_argv_expansion(project, tmp_path):
+    from chem_compute_ops.job_execution import submit_job_script
+    from project_array import render_array
+
+    entries = []
+    for i in range(100):
+        path = tmp_path / f"水分子 {i}"
+        path.mkdir()
+        (path / "INCAR").write_bytes(b"ENCUT=520\n")
+        entries.append((
+            {"remote_root": str(tmp_path), "remote_workdir": str(path)},
+            {"slurm_script": "#!/bin/bash\n#SBATCH --nodes=1\nset -euo pipefail\nprintf '%s' ok > result\n",
+             "input_identity": {"INCAR": {"sha256": hashlib.sha256(b"ENCUT=520\n").hexdigest()}},
+             "protected_outputs": ["result"]},
+        ))
+    script, guards = render_array(entries, 2)
+    control = tmp_path / "control"
+    control.mkdir()
+
+    def execute(*, remote_command, **request):
+        assert len(remote_command.encode()) < 65536
+        assert remote_command == "bash -ls"
+        payload = request["stdin_text"]
+        assert len(payload.encode()) > 131072
+        for source in (payload[:-32], payload):
+            result = subprocess.run(["bash", "--noprofile", "-ls"], input=source, capture_output=True,
+                                    cwd=tmp_path, text=True, timeout=20)
+            if source != payload:
+                assert result.returncode and not (control / "submitted").exists()
+                assert not list(tmp_path.glob("*/.chem-compute-daily-submit.lock"))
+        assert result.returncode == 0, result.stderr
+        return {"status": "completed", "stdout": result.stdout}
+
+    result = submit_job_script(
+        target="test-cluster", workdir=str(control), remote_root=str(tmp_path), new_array_control=True,
+        script=script, input_hashes={}, protected_outputs=[], timeout_seconds=30, executor=execute,
+        pre_submit_guard=("sbatch() { cat > submitted; echo '123;cluster'; }", *guards),
+    )
+    assert result["job_id"] == "123" and result["submission_performed"]
+    assert (control / "submitted").read_text() == result["slurm_script"]
+    subprocess.run(["bash", str(control / "submitted")], cwd=control,
+                   env={**os.environ, "SLURM_ARRAY_TASK_ID": "99"}, check=True)
+    assert (tmp_path / "水分子 99/result").read_text() == "ok"
+    assert not (tmp_path / "水分子 98/result").exists()
+
+
 def initial_task(args):
     from project_tasks import save_task_event
 
@@ -467,6 +513,26 @@ def test_shared_submit_transport_uses_its_actual_signature(submission_case, monk
     assert result["job_id"] == "456"
 
 
+@pytest.mark.parametrize("fault", ["timeout", "transport", "truncated"])
+def test_shared_submit_keeps_ambiguous_dispatch_pending(fault):
+    from chem_compute_ops.job_execution import submit_job_script
+
+    def execute(**request):
+        if fault == "timeout":
+            raise subprocess.TimeoutExpired("ssh", 30)
+        if fault == "transport":
+            raise OSError("lost SSH channel")
+        return {"status": "completed", "stdout": "123\n", "stdout_truncated": True}
+
+    result = submit_job_script(
+        target="test-cluster", workdir="/project/next", remote_root="/project",
+        script="#!/bin/bash\nset -euo pipefail\ntrue\n", input_hashes={}, protected_outputs=[],
+        timeout_seconds=30, executor=execute,
+    )
+    assert result["status"] == "uncertain" and not result["job_id"]
+    assert result["retry_permitted"] is False and result["next_action"] == "reconcile"
+
+
 @pytest.mark.parametrize(
     ("queue_check", "scheduler_reply", "status"),
     [
@@ -550,6 +616,7 @@ def test_job_automation_never_downgrades_controlled_mode(project):
 @pytest.mark.parametrize(("submit_state", "cap"), [
     ("submitted", 1), ("submitted", None), ("blocked", 1), ("uncertain", 1),
     ("creation_blocked", 1), ("start_blocked", 1), ("concurrent_submit", 1),
+    ("start_write_blocked", 1), ("creation_write_blocked", 1),
 ])
 def test_array_uses_real_scoped_tickets_and_strict_transport_signature(
     project, monkeypatch, submit_state, cap
@@ -625,12 +692,16 @@ def test_array_uses_real_scoped_tickets_and_strict_transport_signature(
             scheduler_calls.append(remote_command)
         if submit_state == "creation_blocked":
             return {"status": "failed"}
+        if submit_state == "creation_write_blocked":
+            raise OSError("connection dropped before submitting")
         return {"status": "completed", "stdout": "999\n" if tool_id == "sbatch" else ""}
 
     monkeypatch.setattr(vasp_submission, "submit_vasp_job", preview)
-    if submit_state == "start_blocked":
+    if submit_state in {"start_blocked", "start_write_blocked"}:
         def deny_second_start(record):
             if record["event"] == "started" and record["task_path"].endswith("/Cu111_static_02"):
+                if submit_state == "start_write_blocked":
+                    raise OSError("lost ledger connection")
                 return {"status": "denied"}
             return authorization.record_project_execution(record)
 
@@ -687,7 +758,7 @@ def test_array_uses_real_scoped_tickets_and_strict_transport_signature(
             assert task["status"] == expected_status
             assert task["submission_uncertain"] is (submit_state == "uncertain")
         assert terminal_events == [("failed", expected_status, None)] * (
-            1 if submit_state == "start_blocked" else 2
+            1 if submit_state.startswith("start_") else 2
         )
         return
 
@@ -708,6 +779,18 @@ def test_array_uses_real_scoped_tickets_and_strict_transport_signature(
     assert monitor_arguments["task_refs"] == result["task_record_refs"]
     assert monitor_result["task_record_refs"] == result["task_record_refs"]
     assert result["background_monitor"]["monitor_id"] == "monitor.array"
+    from test_project_usability import tool
+
+    second = latest_task({**args, "task_id": "b"})["operation_results"]
+    assert "slurm_script" not in second["submit"] and "slurm_script" not in second["monitor_registered"]
+    assert second["submit"]["array_submission_record_ref"] == result["task_record_refs"][0]
+    full = tool("tasks", None)({
+        "project_root": args["project_root"], "view": "full",
+        "record_ref": second["submit"]["array_submission_record_ref"],
+    })
+    saved_script = full["task"]["operation_results"]["submit"]["slurm_script"]
+    assert saved_script == result["slurm_script"]
+    assert second["submit"]["slurm_script_sha256"] == hashlib.sha256(saved_script.encode()).hexdigest()
     assert latest_task({**args, "task_id": "a"})["job_ids"] == ["999_0"]
     assert (
         latest_task({**args, "task_id": "a"})["background_monitor"]["monitor_id"]
@@ -724,6 +807,14 @@ def test_array_uses_real_scoped_tickets_and_strict_transport_signature(
     monkeypatch.setattr(
         project_background, "register_submission_monitor", raise_register_monitor
     )
+    original = project_array.save_task_event
+
+    def fail_first_monitor_write(row, **kwargs):
+        if row["task_id"] == "c" and kwargs["action"] == "monitor_registration_failed":
+            raise OSError("ledger unavailable")
+        return original(row, **kwargs)
+
+    monkeypatch.setattr(project_array, "save_task_event", fail_first_monitor_write)
     failed_registration = project_array.submit_project_array(
         {
             **values,
@@ -740,6 +831,11 @@ def test_array_uses_real_scoped_tickets_and_strict_transport_signature(
     assert failed_registration["background_monitor"]["status"] == "failed"
     assert failed_registration["background_monitor"]["submission_preserved"] is True
     assert [row["job_id"] for row in failed_registration["tasks"]] == ["999_0", "999_1"]
+    assert failed_registration["monitor_recording_failed_task_ids"] == ["c"]
+    assert failed_registration["retry_permitted"] is False and len(scheduler_calls) == 2
+    assert all(row["persistence_status"] == "saved" for row in failed_registration["tasks"])
+    assert latest_task({**args, "task_id": "c"})["job_ids"] == ["999_0"]
+    assert latest_task({**args, "task_id": "d"})["action"] == "monitor_registration_failed"
 
 
 def test_array_reconcile_and_cancel_bind_only_recorded_child(project):

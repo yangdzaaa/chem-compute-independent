@@ -7,6 +7,7 @@ import hashlib
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import time
 from collections.abc import Callable
@@ -560,15 +561,22 @@ trap finish_submit EXIT""",
         f'printf "%s\\n" "$job" > {SUBMIT_LOCK}/job-id',
         'printf "%s\\n" "$job"',
     ]
+    body = "\n".join(guard)
+    transport = {"remote_command": "bash -lc " + quote_linux(body)}
+    if new_array_control and len(transport["remote_command"].encode()) > 64 * 1024:
+        # A full array's startup checks can exceed the SSH argv limit.
+        # Parse the entire group before acquiring any lock. An incomplete
+        # stream must never execute a prefix of the submission protocol.
+        transport = {"remote_command": "bash -ls", "stdin_text": "{\n" + body + "\n} </dev/null\n"}
     try:
         execution = executor(
             target=target,
-            remote_command="bash -lc " + quote_linux("\n".join(guard)),
+            **transport,
             timeout_seconds=timeout_seconds,
             tool_id="jobsub-generate" if prepare_only else "sbatch",
             side_effect_level="P4_remote_file_write" if prepare_only else "P5_remote_scheduler_write",
         )
-    except (TimeoutError, ConnectionError) as exc:
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         execution = {"status": "unknown", "error": type(exc).__name__}
     match = re.fullmatch(r"([0-9]+)(?:;[^\s]+)?", str(execution.get("stdout") or "").strip())
     blocked = re.search(
@@ -576,8 +584,9 @@ trap finish_submit EXIT""",
         str(execution.get("stderr") or ""),
         re.MULTILINE,
     )
-    job_id = match.group(1) if execution.get("status") == "completed" and match else None
-    if prepare_only and execution.get("status") == "completed" and str(execution.get("stdout") or "").strip() == "CHEM_COMPUTE_SCRIPT_GENERATED":
+    complete = execution.get("status") == "completed" and not execution.get("stdout_truncated")
+    job_id = match.group(1) if complete and match else None
+    if prepare_only and complete and str(execution.get("stdout") or "").strip() == "CHEM_COMPUTE_SCRIPT_GENERATED":
         status, blockers = "generated", []
     elif prepare_only:
         status, blockers = "blocked", ["jobsub_generation_failed"]

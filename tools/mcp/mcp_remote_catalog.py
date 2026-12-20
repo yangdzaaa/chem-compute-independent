@@ -18,6 +18,7 @@ ROOT_FIELDS = {
     "remote_run_shell": "workdir",
     "remote_run_with_modules": "workdir",
     "remote_scheduler": "workdir",
+    "remote_tail_scheduler_logs": "log_path",
     "remote_checksum": "path",
     "remote_transfer_get": "remote_path",
     "remote_transfer_put": "remote_path",
@@ -514,7 +515,7 @@ def scheduler_observation_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_tail_scheduler_logs",
-            description="Tail scheduler stdout/stderr logs from remote/local workdirs.",
+            description="Tail scheduler logs under remote_root or read a local suffix (up to 8 MiB). Check truncated before interpreting local output.",
             input_schema=object_schema(
                 {
                     "backend": {"type": "string"},

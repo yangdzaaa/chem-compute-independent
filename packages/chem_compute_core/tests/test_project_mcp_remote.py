@@ -18,6 +18,7 @@ from _mcp_test_helpers import (
     call_mcp_tool,
     initialize_mcp,
     mcp_request,
+    skill_example,
     start_mcp_server,
     write_completed_vasp_task,
     write_minimal_vasp_input_set,
@@ -1397,6 +1398,43 @@ def test_remote_job_detail_accepts_role_layout_script_below_workdir() -> None:
     assert "failure_class" not in job
     assert "blockers" not in job
     assert "expected_workdir_from_command" not in job
+
+
+def test_remote_scheduler_log_tail_keeps_explicit_scope(monkeypatch):
+    chem_mcp_server = load_mcp_module("chem_mcp_server")
+
+    target = "local-test"
+    monkeypatch.setenv("CHEM_REMOTE_PROJECT_ROOTS", json.dumps({target: "/projects"}))
+    spec = next(s for s in chem_mcp_server.remote_cluster_tools() if s.name == "remote_tail_scheduler_logs")
+    args = {"target": target, "remote_root": "/projects/allowed", "log_path": "/projects/other/run.log"}
+    calls = []
+
+    def transport(**kw):
+        calls.append(kw["remote_command"])
+        return {"status": "completed", "exit_code": 0, "stdout": "done\n",
+                "stderr": remote_tail_probe_marker(status="observed", resolved_path=args["log_path"])}
+
+    monkeypatch.setattr(load_mcp_module("mcp_remote_operations"), "run_remote_process", transport)
+    assert spec.handler(args)["status"] == "BLOCK" and not calls
+    assert "remote_root" in spec.input_schema["properties"]
+    args["log_path"] = "/projects/allowed/run.log"
+    assert spec.handler(args)["status"] == "completed"
+    assert len(calls) == 1 and "'/projects/allowed'" in calls[0]
+
+
+def test_scheduler_log_tail_reads_suffix_and_keeps_utf8_through_stdio(tmp_path):
+    path = tmp_path / "slurm-123.out"
+    with path.open("wb") as stream:
+        stream.seek(8 * 1024 * 1024)
+        stream.write("\n中间\r\n第一\r\n第二".encode())
+    example = skill_example("chem-real-compute-orchestration", "remote_tail_scheduler_logs")
+    with start_mcp_server("compute") as server:
+        initialize_mcp(server)
+        payload = call_mcp_tool(server, "chem_compute_call_tool", {
+            **example, "arguments": {**example["arguments"], "log_path": str(path)},
+        }, 20)["result"]
+    assert payload["lines"] == ["第一", "第二"]
+    assert payload["bytes_read"] <= 65536 and payload["truncated"] is False
 
 
 def test_remote_tail_file_rejects_paths_with_structured_error() -> None:
