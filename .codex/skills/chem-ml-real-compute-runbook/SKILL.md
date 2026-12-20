@@ -37,6 +37,8 @@ Independent local `ml_train_mlp` requests may share an output directory across s
 
 For `frames.ase_labels` use ASE ExtXYZ in eV, raw eV/Å forces and symmetric tensile-positive eV/Å³ stress. If the tool reports `extxyz_label_convention_mismatch` or `nonsymmetric_extxyz_stress`, check the source tensor, units and signs before re-exporting the affected split and rebinding its digest. Re-import older files with explicit unit overrides before relying on their cached models.
 
+For electrochemical rows, VASP harmonic corrections already include ZPE. Keep each frequency source at its declared temperature and avoid adding the same spectrum to a state and again to the reaction edge. Recompute the label before retrying a rejected import.
+
 Use default `assist` mode for project work. Neither `assist` nor `reproducible` requires a research decision package, task-center admission, state-center snapshot, or signed scientific review merely to score structures, perform a bounded relaxation, train, or analyze an ordinary task.
 
 - Discover current `ml-data`, `ml-train`, and `mlip` schemas through `chem_compute_list_tools`.
