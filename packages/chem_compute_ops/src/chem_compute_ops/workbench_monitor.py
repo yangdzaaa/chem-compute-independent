@@ -52,11 +52,14 @@ def observe_projects(service: WorkbenchService) -> None:
             for task in task_rows(listing):
                 task_id = task.get("task_id")
                 jobs = task.get("job_ids") or ([task["job_id"]] if task.get("job_id") else [])
+                local = task.get("backend") == "local" and task.get("local_run_id")
                 state = str(task.get("scheduler_state") or task.get("state") or "").upper()
                 stage = str(task.get("stage") or task.get("status") or "").lower()
                 if (
                     not task_id
-                    or not jobs
+                    or not (jobs or local)
+                    or task.get("scheduler_terminal_confirmed") is True
+                    or task.get("local_terminal_confirmed") is True
                     or state in _TERMINAL
                     or stage
                     in {
@@ -65,6 +68,7 @@ def observe_projects(service: WorkbenchService) -> None:
                         "scientifically_qualified",
                         "cancelled",
                         "failed",
+                        "timeout",
                         "completed",
                     }
                 ):
@@ -195,7 +199,14 @@ def _observe(service: WorkbenchService, project: Any, task_id: str) -> None:
             else:
                 result = service.call(project, "status", {"task_id": task_id})
                 payload["status"] = "observing"
-            blocked = result.get("status") in {"blocked", "error", "unknown"}
+            # A confirmed solver failure is a successful observation. An
+            # uncertain submission or lost receipt is not a fresh sample.
+            blocked = (
+                str(result.get("status") or "").lower()
+                in {"", "block", "blocked", "error", "unknown", "uncertain", "submission_unknown", "partial"}
+                or result.get("submission_uncertain") is True
+                or result.get("persistence_status") == "failed"
+            )
             payload.update(
                 {
                     "stale": blocked,
@@ -204,6 +215,8 @@ def _observe(service: WorkbenchService, project: Any, task_id: str) -> None:
                 }
             )
             if not blocked:
+                if result.get("local_terminal_confirmed") or result.get("scheduler_terminal_confirmed"):
+                    payload["status"] = "terminal_observed"
                 payload["last_success_at"] = utc_now()
                 service.emit("task.updated", {"project_id": project.id, "task_id": task_id})
         except Exception as exc:

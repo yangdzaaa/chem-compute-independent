@@ -56,6 +56,22 @@ test("a partial task listing cannot silently deselect the active task", async ()
 });
 function all(node) { return [node, ...node.children.flatMap(all)]; }
 
+test("a local process has no Slurm identity and its exit is separate from scientific qualification", async () => {
+  const task = {
+    task_id: "water", backend: "local", status: "collected", phase: "collected", local_run_id: "native.water",
+    local_process_status: "completed", local_terminal_confirmed: true, scientific_qualification: "not_qualified",
+    scheduler: { query_status: "not_observed", identity_verified: false, source: "scontrol/sacct" },
+    logs: { text: "native stdout", source: "remote_file_tail" },
+  };
+  const host = new Element("section");
+  const pane = new TasksPane(host, { get: async () => ({ tasks: [task] }) }, () => {}, () => false, () => {});
+  await pane.selectTask("water");
+  assert.match(host.textContent, /本机运行 · 已回收/);
+  assert.match(host.textContent, /native\.water/);
+  assert.match(host.textContent, /本机日志末尾/);
+  assert.doesNotMatch(host.textContent, /Slurm|尚未查询该作业|远端日志末尾|集群 \/ 作业号|作业 未提供|取消作业/);
+});
+
 test("task action feedback appears before POST resolves and never follows another task", async () => {
   const tasks = ["one", "two"].map(task_id => ({ task_id, title: task_id, status: "submitted", available_actions: ["status", "logs"], scheduler: { state: "UNKNOWN", job_id: "44810", query_status: "failed", diagnostics: [{ source_id: "scontrol", failure_class: "timeout" }] } }));
   let accept, complete;

@@ -89,6 +89,67 @@ def test_global_tasks_are_authority_only_and_same_task_ids_stay_project_scoped(h
     service.close()
 
 
+def test_overview_batches_observations_and_preserves_tasks_during_monitor_failure(hub, tmp_path, monkeypatch):
+    service, _ = hub
+    root = tmp_path / "project"
+    root.mkdir()
+    project_id = service.add_project(str(root))["project_id"]
+    project = service.project(project_id)
+    store = service.operations[project_id].store
+    for i in range(102):
+        _seed_record(project, target="compute", cpu=2, task_id=f"task-{i:03}")
+    store.compare_and_set(DurableStateWriteRequest(
+        key=DurableStateKey(scope="workbench_monitor", entity_id=project_id + ":task-001"),
+        schema_ref="chem_compute.workbench.monitor.v1", expected_revision=0,
+        payload={"task_id": "task-001"}, recorded_at=datetime.now(UTC),
+    ))
+    batches = []
+    read_page = store.read_scope_recent_page
+
+    def read(scope, **options):
+        if scope == "workbench_monitor":
+            batches.append(len(options["entity_ids"]))
+        return read_page(scope, **options)
+
+    monkeypatch.setattr(store, "read_scope_recent_page", read)
+    overview = service.task_overview()
+    assert batches == [100, 2]
+    assert not overview["project_errors"]
+    assert [t["task_id"] for t in overview["tasks"] if t.get("monitor")] == ["task-001"]
+    partial = service.task_overview(limit_per_project=2)
+    assert len(partial["tasks"]) == 2
+    assert partial["project_errors"]
+    assert any(t.get("monitor") for t in partial["tasks"])
+
+    def fail(*args, **kwargs):
+        raise OSError("monitor temporarily unavailable")
+
+    monkeypatch.setattr(store, "read_scope_recent_page", fail)
+    overview = service.task_overview()
+    assert len(overview["tasks"]) == 102
+    assert all(row["monitor"]["stale"] for row in overview["tasks"])
+    assert overview["project_errors"][0]["error"] == "monitor temporarily unavailable"
+    service.close()
+
+
+def test_factory_only_fetches_latest_matching_task_for_defaults(hub, tmp_path, monkeypatch):
+    from chem_compute_cli.workbench import build_project
+
+    service, config = hub
+    root = tmp_path / "large-history"
+    root.mkdir()
+    project = service.project(service.add_project(str(root))["project_id"])
+    _seed_record(project, target="old", cpu=1, task_id="z")
+    _seed_record(project, target="new", cpu=2, task_id="a")
+    store = project.application.durable_store
+    monkeypatch.setattr("chem_compute_ops.project_application._task_authority_store", lambda *a, **k: store)
+    monkeypatch.setattr(store, "read_scope_page", lambda *a, **k: pytest.fail("loaded all task payloads"))
+    rebuilt = build_project(root, configuration=config,
+        catalog_entry={"evidence_root": project.application.authority_context["evidence_root"]})
+    assert rebuilt.defaults["target"] == "new"
+    service.close()
+
+
 def test_discovery_retains_original_evidence_and_missing_project_does_not_break_hub(hub, tmp_path):
     service, config = hub
     root = tmp_path / "existing"
@@ -247,6 +308,20 @@ def test_existing_task_binding_wins_over_later_project_defaults(hub, tmp_path, m
     assert observed[0]["resources"] == {"ntasks": 2}
     assert observed[0]["project_lease_path"] is None
     assert service.arguments(project, {"task_id": "brand-new"})["target"] == "new-task-target"
+    service.close()
+
+
+def test_recheck_routes_input_using_original_engine_after_project_profile_changes(hub, tmp_path, monkeypatch):
+    service, _ = hub
+    root = tmp_path / "mixed"
+    root.mkdir()
+    project = service.project(service.add_project(str(root))["project_id"])
+    project.defaults.update(engine="gaussian")
+    monkeypatch.setattr(project.application, "task", lambda _: {"context": {"engine": "md"}})
+    args = service.arguments(project, {"task_id": "first", "input_path": "system.tpr"})
+    assert args["engine"] == "md"
+    assert args["tpr_path"] == str(root / "system.tpr")
+    assert not args.get("input_file")
     service.close()
 
 

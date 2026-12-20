@@ -468,22 +468,32 @@ class WorkbenchService:
             if item["availability"] != "available":
                 errors.append({"project_id": project_id, "project_root": item["root"], "error": item.get("error")})
                 continue
+            project_rows: list[dict[str, Any]] = []
             try:
                 project = self.project(project_id)
-                store = self.operations[project_id].store
+                operations = self.operations[project_id]
                 prefix = hashlib.sha256(str(project.root).encode()).hexdigest() + ":"
-                entries = _authority_task_entries(store, prefix, limit_per_project)
+                entries = _authority_task_entries(operations.store, prefix, limit_per_project)
                 for entry in entries:
                     row = _task_overview_row(entry.payload, entry.recorded_at.isoformat(), self.monitor_seconds)
                     if row is not None:
-                        monitor = store.read(DurableStateKey(scope="workbench_monitor",
-                            entity_id=project_id + ":" + row["task_id"]))
-                        if monitor is not None:
-                            row["monitor"] = dict(monitor.payload)
-                        rows.append({**row, "project_id": project_id, "project_name": item["name"],
-                                     "project_root": str(project.root)})
+                        project_rows.append({**row, "project_id": project_id, "project_name": item["name"],
+                                             "project_root": str(project.root)})
             except Exception as exc:
                 errors.append({"project_id": project_id, "project_root": item["root"], "error": str(exc)[:300]})
+            if not project_rows:
+                continue
+            # Keep the authority rows usable if optional observations are unavailable.
+            try:
+                monitors = operations.monitor_records([row["task_id"] for row in project_rows])
+                for row in project_rows:
+                    if (monitor := monitors.get(row["task_id"])) is not None:
+                        row["monitor"] = dict(monitor.payload)
+            except Exception as exc:
+                for row in project_rows:
+                    row["monitor"] = {"stale": True, "status": "unknown", "error": "monitor_read_failed"}
+                errors.append({"project_id": project_id, "project_root": item["root"], "error": str(exc)[:300]})
+            rows.extend(project_rows)
         rows.sort(key=lambda row: str(row.get("updated_at") or ""), reverse=True)
         return {"schema_version": "chem_compute.ops.workbench_tasks.v1", "tasks": rows,
                 "project_errors": errors, "observed_at": utc_now()}
@@ -549,15 +559,6 @@ class WorkbenchService:
         if forbidden.intersection(supplied) or any(key.startswith("_") for key in supplied):
             raise ValueError("server_managed_argument")
         supplied = dict(supplied)
-        if supplied.get("input_path"):
-            engine = str(supplied.get("engine") or project.defaults.get("engine") or "").lower()
-            field = {
-                "md": "tpr_path",
-                "gromacs": "tpr_path",
-                "ml": "manifest_path",
-                "mlip": "manifest_path",
-            }.get(engine, "input_file")
-            supplied.setdefault(field, supplied.pop("input_path"))
         defaults = dict(project.defaults)
         task_reader = getattr(project.application, "task", None)
         if supplied.get("task_id") and callable(task_reader):
@@ -567,6 +568,15 @@ class WorkbenchService:
 
                 defaults = {**{key: value for key, value in defaults.items() if key not in CONTEXT_FIELDS},
                     **dict.fromkeys(CONTEXT_FIELDS), **record.get("context", {})}
+        if supplied.get("input_path"):
+            engine = str(supplied.get("engine") or defaults.get("engine") or "").lower()
+            field = {
+                "md": "tpr_path",
+                "gromacs": "tpr_path",
+                "ml": "manifest_path",
+                "mlip": "manifest_path",
+            }.get(engine, "input_file")
+            supplied.setdefault(field, supplied.pop("input_path"))
         arguments = {
             **defaults,
             **supplied,
@@ -742,6 +752,14 @@ class WorkbenchService:
         self._executor.shutdown(wait=True, cancel_futures=False)
 
 
+def observation_is_stale(observed_at: Any, monitor_seconds: float) -> bool:
+    try:
+        age = (datetime.now(UTC) - datetime.fromisoformat(observed_at)).total_seconds()
+    except (ValueError, TypeError):
+        return True
+    return not 0 <= age <= max(90, monitor_seconds * 3)
+
+
 def _task_overview_row(payload: dict[str, Any], recorded_at: str, monitor_seconds: float) -> dict[str, Any] | None:
     """Keep the response small; no input, output, parser-array or log hydration."""
     raw_record = payload.get("record")
@@ -757,10 +775,12 @@ def _task_overview_row(payload: dict[str, Any], recorded_at: str, monitor_second
     resources = (observation.get("scheduler_resources") or record.get("scheduler_resources") or {}).get(first) or {}
     times = resources.get("time") or {}
     observed_at = observation.get("observed_at")
-    try:
-        stale = not observed_at or (datetime.now(UTC) - datetime.fromisoformat(observed_at)).total_seconds() > max(90, monitor_seconds * 3)
-    except (ValueError, TypeError):
-        stale = True
+    attempt = record.get("last_observation_attempt") or {}
+    failed = (
+        attempt.get("status") in {"unknown", "blocked", "error"}
+        and (observation.get("scheduler_identity_verified") is True or not raw_job)
+    )
+    stale = failed or observation_is_stale(observed_at, monitor_seconds)
     stage = record.get("lifecycle_stage") or record.get("stage") or record.get("status") or "unknown"
     state = raw_job.get("JobState") or "Not provided"
     return {"task_id": str(task_id), "title": context.get("display_name") or str(task_id),
@@ -768,6 +788,8 @@ def _task_overview_row(payload: dict[str, Any], recorded_at: str, monitor_second
             "target": context.get("target"), "task_family": context.get("task_family"),
             "status": record.get("status") or stage, "stage": stage, "task_phase": stage,
             "job_ids": jobs, "job_id": first, "input_revision": record.get("input_revision"),
+            **({key: record[key] for key in ("local_run_id", "local_process_status", "local_terminal_confirmed")
+                if key in record} if context.get("backend") == "local" else {}),
             "calculation_id": record.get("calculation_id") or payload.get("calculation_id"),
             "updated_at": recorded_at, "observed_at": observed_at, "stale": stale,
             "state_source": "recorded_task_authority", "recorded_state": stage,

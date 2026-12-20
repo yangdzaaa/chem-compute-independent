@@ -4,6 +4,14 @@ import pytest
 from chem_compute_cli.workbench_profile import resolve_runtime_environment
 
 
+def test_native_molecular_runtime_is_shared_from_explicit_profile():
+    executables = {f"CHEM_COMPUTE_LOCAL_{engine}_EXECUTABLE": "/opt/" + engine.lower()
+                   for engine in ("ORCA", "GAUSSIAN")}
+    assert resolve_runtime_environment(
+        {"environment": executables}, inherit_host_profile=False, environ={}
+    ) == executables
+
+
 def test_existing_host_authority_is_shared_without_loading_model_credentials(tmp_path):
     path = tmp_path / "config.toml"
     path.write_text(

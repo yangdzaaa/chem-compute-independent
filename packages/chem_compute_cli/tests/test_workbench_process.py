@@ -129,10 +129,46 @@ def test_cli_start_accepts_empty_hub_and_open_can_start_it(tmp_path, monkeypatch
     assert calls[-1][0] == [] and calls[-1][1]["detach"] is True
 
 
+def test_reopen_keeps_isolated_profile_and_monitor_interval(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from chem_compute_cli import workbench
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.delenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", raising=False)
+    (tmp_path / "config.toml").write_text(
+        '[mcp_servers.chem-compute.env]\nCHEM_COMPUTE_TASK_AUTHORITY_DSN="host"\n'
+    )
+    state_path = tmp_path / "workbench" / "service.json"
+    states = []
+
+    def serve(path):
+        state = workbench._read_state(path)
+        states.append(state)
+        workbench._write_json(path, dict(state, status="stopped", url="http://127.0.0.1:4173/"))
+
+    monkeypatch.setattr(workbench, "serve_config", serve)
+    monkeypatch.setattr(workbench, "service_health", lambda _: None)
+    monkeypatch.setattr(workbench.webbrowser, "open", lambda _: True)
+    result = CliRunner().invoke(workbench.app, [
+        "start", "--no-host-profile", "--monitor-seconds", "75", "--evidence-root", str(tmp_path)
+    ])
+    assert result.exit_code == 0 and state_path.is_file()
+    original_start = workbench.start_service
+    monkeypatch.setattr(workbench, "start_service", lambda projects, **kw:
+        original_start(projects, **{**kw, "detach": False}))
+    result = CliRunner().invoke(workbench.app, ["open", "--evidence-root", str(tmp_path)])
+    assert result.exit_code == 0
+    assert len(states) == 2
+    assert "CHEM_COMPUTE_TASK_AUTHORITY_DSN" not in states[1]["runtime_environment"]
+    assert states[1]["monitor_seconds"] == 75
+
+
 def test_server_restarts_on_saved_port_after_an_active_connection(tmp_path, monkeypatch):
     import socket
     from types import SimpleNamespace
 
+    import pytest
     import uvicorn
 
     from chem_compute_cli import workbench
@@ -168,6 +204,21 @@ def test_server_restarts_on_saved_port_after_an_active_connection(tmp_path, monk
     assert workbench._read_state(path)["port"] == ports[0]
     workbench.serve_config(path)
     assert ports == [ports[0], ports[0]]
+
+    # Only a saved port is a preference. Never steal a listener or silently
+    # change an explicitly requested port.
+    monkeypatch.setattr(workbench, "_runtime_identity", lambda: "fixture-runtime")
+    evidence = tmp_path / "evidence"
+    state_path = workbench._state_path(evidence)
+    with socket.socket() as other_server:
+        other_server.bind(("127.0.0.1", 0))
+        other_server.listen(1)
+        port = other_server.getsockname()[1]
+        workbench._write_json(state_path, {"port": port, "status": "stopped"})
+        workbench.start_service([], evidence_root=evidence)
+        assert len(ports) == 3 and ports[-1] != port
+        with pytest.raises(OSError):
+            workbench.start_service([], evidence_root=tmp_path / "explicit", port=port)
 
 
 def test_stop_exits_with_a_browser_event_stream_still_connected(tmp_path):

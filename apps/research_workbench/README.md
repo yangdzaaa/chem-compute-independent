@@ -8,6 +8,15 @@ Agent 使用新项目后自动出现在列表；网页也可添加尚无任务�
 Codex、MCP 和浏览器，日常操作不调用模型。安装副本携带已构建资源，运行时不需要
 Node/npm 或公网。
 
+使用 `workbench start --no-host-profile` 启动的隔离工作台，在同一 evidence 目录
+执行 `workbench open` 重新启动时会保留禁用主机配置的设置和监控间隔。显式环境变量
+仍生效。上一次使用的端口已被占用时，自动选择可用的本机端口。显式指定的端口仍按
+原值绑定。通过 `chem-compute project rebuild_projection --request <JSON文件>` 可从现有
+任务重建结果视图，JSON 中提供 `project_root`。结构预筛选入口为
+`chem-compute project structure_screen --request <JSON文件>`，参数与对应项目 MCP 一致。
+`project` 命令遇到 MCP 调用错误时保留 JSON 并以状态码 1 退出，无法解析请求文件时
+返回 2。查询成功仍需检查返回的计算状态和科学资格。提交回执不明时先核对任务记录。
+
 文件页完整使用 JupyterLab 4.5.0 standalone FileBrowser/FileEditor 组件，保留目录
 导航、文本标签页、新建、上传、下载、复制/移动、重命名、删除及检查点。autosave、
 kernel/session 和 Jupyter 网络服务禁用。草稿按项目保留；显式保存才写入真实项目，
