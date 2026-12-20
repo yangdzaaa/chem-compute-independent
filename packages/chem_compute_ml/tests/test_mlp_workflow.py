@@ -3036,6 +3036,38 @@ def test_generation_comparison_keeps_trajectory_regression_and_support_loss():
     assert result["frames"][2]["absolute_error_delta"] == {}
 
 
+def test_independent_receipts_in_same_directory_can_run_together(tmp_path, monkeypatch):
+    from threading import Barrier
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    request = _import(tmp_path, _manifest([2.59]), ["train"], filename="labels.json")
+    evidence = tmp_path / "results"
+    evidence.mkdir()
+    barrier = Barrier(2, timeout=2)
+    perform = mlp_workflow._perform
+
+    def overlap(*args, **kwargs):
+        barrier.wait()
+        return perform(*args, **kwargs)
+
+    monkeypatch.setattr(mlp_workflow, "_perform", overlap)
+
+    def run(reference):
+        return mlp_workflow.run_mlp_workflow({
+            "project_root": str(tmp_path),
+            "output_dir": str(evidence),
+            "request": {**request, "energy_reference": reference},
+        }, project=tmp_path)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a, b = pool.map(run, ["first", "second"])
+    assert a["status"] == b["status"] == "ok", (a, b)
+    assert a["receipt"] != b["receipt"]
+    assert {path.name for path in evidence.iterdir()} == {
+        Path(row["receipt"]["path"]).name for row in (a, b)
+    }
+
+
 def test_recovery_concurrency_and_pinned_scopes(tmp_path, monkeypatch):
     project, evidence = tmp_path / "project", tmp_path / "evidence"
     project.mkdir()

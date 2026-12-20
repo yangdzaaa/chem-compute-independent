@@ -33,6 +33,8 @@ When the submit route supports a background monitor, the Agent selects its notif
 
 The queue filters by the requested campaign, engine and task IDs before applying the result limit. When a claimed task has an uncertain submission receipt, reconcile the existing launch with the scheduler and task directory before considering any retry.
 
+Independent local `ml_train_mlp` requests may share an output directory across sessions. Different fit seeds can run concurrently. Identical requests coordinate by request hash and reuse the published receipt. Dataset revisions and scoring page publications still need exclusive access to the directory. On `mlp_output_busy`, let the active writer finish and retry the same request in place. Keep the original labels and optimizer settings for checkpoint recovery.
+
 Use default `assist` mode for project work. Neither `assist` nor `reproducible` requires a research decision package, task-center admission, state-center snapshot, or signed scientific review merely to score structures, perform a bounded relaxation, train, or analyze an ordinary task.
 
 - Discover current `ml-data`, `ml-train`, and `mlip` schemas through `chem_compute_list_tools`.

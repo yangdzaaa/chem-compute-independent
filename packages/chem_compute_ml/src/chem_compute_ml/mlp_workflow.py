@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import sys
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
@@ -1073,18 +1074,60 @@ def _compact_metrics(metrics):
     return {split: {"overall": strata["overall"]} for split, strata in metrics.items()}
 
 
-def _lock_output(directory):
+@contextmanager
+def _lock_output(directory, request_sha, *, shared_artifacts):
     import fcntl
 
     deadline = perf_counter() + 4
-    while True:
+
+    def acquire(fd, mode):
+        while True:
+            try:
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                return
+            except BlockingIOError as exc:
+                if perf_counter() >= deadline:
+                    raise MlpError("mlp_output_busy") from exc
+                sleep(0.025)
+
+    # Revisions and force indexes can publish shared content-addressed pages.
+    # Other writers only touch files bound to their own request digest.
+    acquire(directory.fd, fcntl.LOCK_EX if shared_artifacts else fcntl.LOCK_SH)
+    if shared_artifacts:
+        yield
+        return
+
+    name = f".mlp-{request_sha}.lock"
+
+    def current(fd):
         try:
-            fcntl.flock(directory.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            entry = os.stat(name, dir_fd=directory.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        return os.path.samestat(entry, os.fstat(fd))
+
+    while perf_counter() < deadline:
+        with suppress(FileExistsError):
+            os.mkdir(name, 0o700, dir_fd=directory.fd)
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory.fd)
+        except FileNotFoundError:
+            continue
+        try:
+            acquire(fd, fcntl.LOCK_EX)
+            # A waiter may still hold the inode retired by the previous writer.
+            if not current(fd):
+                continue
+            directory.verify()
+            try:
+                yield
+            finally:
+                if current(fd):
+                    os.rmdir(name, dir_fd=directory.fd)
             return
-        except BlockingIOError as exc:
-            if perf_counter() >= deadline:
-                raise MlpError("mlp_output_busy") from exc
-            sleep(0.025)
+        finally:
+            os.close(fd)
+    raise MlpError("mlp_output_busy")
 
 
 def _read_sources(project, scope, operation):
@@ -1377,8 +1420,11 @@ def run_mlp_workflow(arguments, *, project: Path):
         filename = f"mlp-{name}-{request_sha}.json"
         shard_bytes_restored = 0
         optimizer_seed = None
-        with PinnedOutputDirectory(output) as directory:
-            _lock_output(directory)
+        with PinnedOutputDirectory(output) as directory, _lock_output(
+            directory,
+            request_sha,
+            shared_artifacts=isinstance(operation, ReviseDatasetOperation) or spec.publish_scoring_pages,
+        ):
             if spec.optimizer_resume is not None:
                 ref = spec.optimizer_resume
                 path = worker_local_input(ref.path, project_root=output, artifact_read_root=scope)
