@@ -31,6 +31,8 @@ For MCP-managed project files, follow the shared layout: local run files in `03_
 
 When the submit route supports a background monitor, the Agent selects its notification profile (normally `auto`) without asking the user. Ordinary progress stays quiet; wake messages lead with readable Chinese status and next steps, with IDs and hash-checked snapshot references below.
 
+The queue filters by the requested campaign, engine and task IDs before applying the result limit. When a claimed task has an uncertain submission receipt, reconcile the existing launch with the scheduler and task directory before considering any retry.
+
 Use default `assist` mode for project work. Neither `assist` nor `reproducible` requires a research decision package, task-center admission, state-center snapshot, or signed scientific review merely to score structures, perform a bounded relaxation, train, or analyze an ordinary task.
 
 - Discover current `ml-data`, `ml-train`, and `mlip` schemas through `chem_compute_list_tools`.
