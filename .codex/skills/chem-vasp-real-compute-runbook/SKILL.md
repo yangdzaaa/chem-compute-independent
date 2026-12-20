@@ -544,6 +544,8 @@ Task-family additions:
 
 ## Native vibration readback
 
+For reaction labels, follow the [CHE reference and frequency checks](../chem-electrocatalysis/SKILL.md#参考态与振动修正). Put a harmonic correction on its state at the relevant temperature. The correction already includes ZPE. A state and an edge that cite the same spectrum will fail both `vasp_electrochemistry_derive_label` and ML dataset replay. Remove the duplicate and regenerate the label from the collected receipts.
+
 Use `vasp_parse_phonon` on a collected directory. Read `frequency_source` before comparing spectra. The top level uses THz and falls back to OUTCAR when no phonopy frequencies were found. The OUTCAR summary uses signed cm⁻¹. Imaginary counts remain visible if a thermal correction fails. Check the electronic iterations, termination and all expected modes. Set `transition_state=true` only for a candidate first-order saddle and review the mode direction separately.
 
 ```json mcp=vasp_parse_phonon case=neb_native_modes
@@ -573,6 +575,8 @@ If the band job only produced internal outputs, keep the two endpoint jobs separ
 ```
 
 Read `details.saddle` for the TOTEN barriers, signed projections and fixed-geometry harmonic Helmholtz corrections including ZPE. This supports constrained path review. Gas standard states and downhill connectivity need separate evidence. For `vasp_neb_qualify_barrier` inspect `energy_convention` before comparing endpoints. [OSZICAR](https://www.vasp.at/wiki/index.php/OSZICAR) F corresponds to TOTEN, while E0 corresponds to the zero-smearing extrapolation used by pymatgen NEBAnalysis. Compare the matching endpoint field.
+
+Use the same task authority as the original collection. If a task cannot be resolved, check the project root, current calculation ID and retained collection with `chem_compute_project_tasks`. When only the PAW file is absent locally, the matched project input hashes can support read-only review with `potcar_identity_from_verified_project_inputs_only`. The standalone local `input_check_status` remains blocked for a fresh launch until its inputs are complete.
 
 For NEB, require these before submit:
 

@@ -98,6 +98,30 @@ def test_rehashed_v2_changes_cannot_reinterpret_or_replace_target(tmp_path, muta
         freeze_dataset_snapshot(_request(tmp_path, [row]))
 
 
+@pytest.mark.parametrize("mutation", ["temperature", "edge_reuse", "extra_zpe"])
+def test_harmonic_corrections_rechecked_even_when_label_rehashed(tmp_path, mutation):
+    row = _row()
+    term = dict(correction_kind="thermal", energy_ev=0.125,
+                evidence_ref="vasp-harmonic:" + "a" * 64 + ":298.15K")
+    data = row["derivation_inputs"]
+    data["states"][1]["correction_terms"] = [term]
+    row["reaction_free_energy_ev"] += 0.125
+    if mutation == "edge_reuse":
+        data["correction_terms"] = [term]
+        row["reaction_free_energy_ev"] += 0.125
+    elif mutation == "temperature":
+        term["evidence_ref"] = term["evidence_ref"].replace("298.15K", "300K")
+    else:
+        data["states"][1]["correction_terms"].append(
+            dict(correction_kind="Zero-Point Energy", evidence_ref="zpe", energy_ev=0.1)
+        )
+        row["evidence_refs"].append("zpe")
+        row["reaction_free_energy_ev"] += 0.1
+    row["evidence_refs"].append(term["evidence_ref"])
+    with pytest.raises(ValueError, match="harmonic_"):
+        freeze_dataset_snapshot(_request(tmp_path, [_rehash(row)]))
+
+
 def _legacy():
     path = (
         Path(__file__).parents[2] / "chem_compute_vasp/tests/fixtures/electrochemical_label_v1.json"

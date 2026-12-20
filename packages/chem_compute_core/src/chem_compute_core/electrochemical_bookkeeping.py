@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import re
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -20,6 +21,43 @@ from chem_compute_core.reaction_bookkeeping import (
     ReactionBookkeepingSpec,
     evaluate_reaction_bookkeeping,
 )
+
+
+def validate_harmonic_corrections(
+    *,
+    temperature_k: float,
+    edge_terms: Sequence[Mapping[str, Any]],
+    state_terms: Iterable[Sequence[Mapping[str, Any]]],
+) -> None:
+    """Apply the same spectrum accounting when deriving and replaying a label.
+
+    A signed difference between two states may share a reference. An additional
+    edge term from the very same spectrum would apply that correction again.
+    """
+    def spectrum(terms: Sequence[Mapping[str, Any]]) -> str | None:
+        source = None
+        competing = False
+        for term in terms:
+            ref = str(term.get("evidence_ref", "")).strip()
+            kind = re.sub(r"[-\s]+", "_", str(term.get("correction_kind", "")).strip().lower())
+            if not ref.startswith("vasp-harmonic:"):
+                competing |= kind in {"zpe", "zero_point", "zero_point_energy", "thermal"}
+                continue
+            if source is not None:
+                raise ValueError("harmonic_correction_includes_zpe_double_count")
+            match = re.fullmatch(r"vasp-harmonic:([0-9a-f]{64}):([0-9.eE+-]+)K", ref)
+            if not match or float(match[2]) != temperature_k:
+                raise ValueError("harmonic_temperature_mismatch")
+            source = match[1]
+        if source is not None and competing:
+            raise ValueError("harmonic_correction_includes_zpe_double_count")
+        return source
+
+    edge_source = spectrum(edge_terms)
+    for terms in state_terms:
+        state_source = spectrum(terms)
+        if edge_source is not None and state_source == edge_source:
+            raise ValueError("harmonic_source_double_count_across_state_and_edge")
 
 
 class ElectrochemicalBaselineConditions(BaseModel):

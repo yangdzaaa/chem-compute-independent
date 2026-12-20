@@ -122,6 +122,20 @@ def test_reaction_edge_label_hash_is_deterministic() -> None:
     assert len(first.input_sha256) == 64
 
 
+def test_harmonic_spectrum_cannot_be_duplicated_at_state_and_edge():
+    term = ElectrochemicalCorrection(correction_kind="thermal", energy_ev=0.125,
+                                    evidence_ref="vasp-harmonic:" + "a" * 64 + ":298.15K")
+    initial = _state("state.reactant", -10.0)
+    product = _state("state.product", -8.0, corrections=(term,))
+    alias = term.model_copy(update={"evidence_ref": term.evidence_ref.replace("298.15", "298.150")})
+    with pytest.raises(ValueError, match="harmonic_source_double_count"):
+        _request(states=(initial, product), correction_terms=(alias,))
+    solvent = ElectrochemicalCorrection(correction_kind="solvation", energy_ev=-0.1, evidence_ref="water")
+    label = derive_electrochemical_reaction_label(_request(states=(initial, product), correction_terms=(solvent,)))
+    assert label.edge_correction_ev == -0.1
+    assert label.state_correction_ev == 0.125
+
+
 @pytest.mark.parametrize(
     ("updates", "message"),
     [

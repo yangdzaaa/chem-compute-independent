@@ -127,6 +127,28 @@ def test_surface_phase_che_stdio(public_vasp_route):
     assert public_vasp_route(example)["status"] == "review"
 
 
+def test_rhe_paired_proton_electron_surface_phase_and_closed_bounds(public_vasp_route):
+    from _mcp_test_helpers import skill_example
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_task_family_check", case="surface_phase_che")
+    spec = example["arguments"]["surface_phase_diagram"]
+    spec["baseline"]["potential_scale"] = spec["potential_scale"] = "RHE"
+    spec["phases"][1]["protons_consumed"] = 1
+    spec["tie_tolerance_ev_per_angstrom2"] = 0
+    spec["potential_bounds_v"] = [-1, .2]
+    spec["conditions"] = [{"potential_v": .2, "ph": 7}, {"potential_v": .20001, "ph": 7}]
+    spec["conditions"].extend({"potential_v": 0, "ph": ph} for ph in [0, 7, 14])
+    result = public_vasp_route(example)
+    assert result["conditions"][0]["lowest_phase_ids"] == ["clean"]
+    assert result["conditions"][1]["status"] == "outside_review_bounds"
+    for row in result["conditions"][2:]:
+        assert row["lowest_phase_ids"] == ["clean", "reduced"]
+    spec["baseline"]["potential_scale"] = "SHE"
+    spec["phases"][1].update(protons_consumed=-1, electrons_consumed=-1)
+    shift = public_vasp_route(example)["conditions"][2]["surface_free_energies_ev_per_angstrom2"]["reduced"]
+    assert shift == pytest.approx(8.617333262145e-5 * 300 * 2.302585092994046 * 7 / 10)
+
+
 def test_explicit_water_candidate(tmp_path):
     write_minimal_vasp_input_set(tmp_path)
     assert "no_water_geometry_candidates" in check(tmp_path, "explicit_water", mode="preflight")["blockers"]

@@ -12,6 +12,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
+_BOLTZMANN_EV_PER_K = 8.617333262145e-5
+
 
 class ElectrochemicalReservoirConvention(BaseModel):
     """Versioned ideal proton/electron reservoir, with both voltage scales explicit."""
@@ -23,6 +25,28 @@ class ElectrochemicalReservoirConvention(BaseModel):
     )
     potential_scale: Literal["SHE", "RHE"]
     potential_reference_scale: Literal["SHE", "RHE"]
+
+
+def che_ph_coefficients(
+    convention: ElectrochemicalReservoirConvention, electrons: float, protons: float,
+) -> tuple[float, float]:
+    """Dimensionless target and baseline pH weights for kT ln(10).
+
+    Counts are signed stoichiometry for surface phases and non-negative for
+    consumption-only reaction labels. Combine counts before applying kT so
+    equal proton and electron numbers cancel exactly on the RHE scale.
+    """
+    return (
+        protons - electrons * (convention.potential_scale == "RHE"),
+        -protons + electrons * (convention.potential_reference_scale == "RHE"),
+    )
+
+
+def nernst_ev_per_ph(temperature_k: float) -> float:
+    """Ideal-reservoir shift per unit pH at the supplied temperature."""
+    if isinstance(temperature_k, bool) or not math.isfinite(temperature_k) or temperature_k <= 0:
+        raise ValueError("positive finite temperature required")
+    return _BOLTZMANN_EV_PER_K * temperature_k * math.log(10.0)
 
 
 def electrochemical_reservoir_corrections(
@@ -62,7 +86,7 @@ def electrochemical_reservoir_corrections(
         raise ValueError("reservoir conditions require finite numeric values")
     if electrons_consumed < 0 or protons_consumed < 0 or temperature_k <= 0:
         raise ValueError("reservoir counts must be non-negative and temperature positive")
-    nernst_ev = 8.617333262145e-5 * temperature_k * math.log(10.0)
+    nernst_ev = nernst_ev_per_ph(temperature_k)
     target_she = potential_v - (nernst_ev * ph if convention.potential_scale == "RHE" else 0.0)
     reference_she = potential_reference_v - (
         nernst_ev * ph_reference if convention.potential_reference_scale == "RHE" else 0.0

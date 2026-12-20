@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping
 from typing import Any
 
 from chem_compute_core.electrochemical_bookkeeping import ElectrochemicalBookkeepingSpec
 from chem_compute_core.electrochemistry import (
     ElectrochemicalReservoirConvention,
+    che_ph_coefficients,
     electrochemical_reservoir_corrections,
+    nernst_ev_per_ph,
 )
 from chem_compute_core.linear_uncertainty import (
     LinearUncertaintyInput,
@@ -95,9 +96,8 @@ def electrochemical_uncertainty_inputs(
             term.coefficient,
         )
     ne, nh = inputs["electrons_consumed"], inputs["protons_consumed"]
-    target_ph = nh - ne * (convention.potential_scale == "RHE")
-    reference_ph = -nh + ne * (convention.potential_reference_scale == "RHE")
-    nernst_per_k = 8.617333262145e-5 * math.log(10.0)
+    target_ph, reference_ph = che_ph_coefficients(convention, ne, nh)
+    nernst_per_k = nernst_ev_per_ph(1.0)
     add("potential_v", edge, inputs["potential_evidence_ref"], ne, "V")
     add("potential_reference_v", edge, inputs["potential_reference_evidence_ref"], -ne, "V")
     add(
