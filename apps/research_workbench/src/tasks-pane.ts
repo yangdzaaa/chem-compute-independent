@@ -14,7 +14,8 @@ interface OperationView { label: string; envelope: Record<string, any>; pending:
 export class TasksPane {
   private tasks: Task[] = [];
   private selectedId: string | null = null;
-  private loadSequence = 0;
+  private loading: Promise<void> | null = null;
+  private refreshRequested = false;
   private readonly operations = new Map<string, OperationView>();
   private readonly logReads = new Map<string, OperationView>();
   private closed = false;
@@ -63,28 +64,63 @@ export class TasksPane {
     this.operationDetails.append(operationDetailsTitle, this.operation); this.operationPanel.append(this.operationSummary, this.operationDetails);
     body.append(toolbar, create, argumentDetails, this.detail);
     host.append(this.list, body);
-    window.addEventListener("pagehide", () => { this.closed = true; for (const operation of this.operations.values()) if (operation.timer) clearTimeout(operation.timer); }, { once: true });
+    window.addEventListener("pagehide", event => {
+      if (event.persisted) return; // polling resumes with the browser's suspended timers
+      this.closed = true;
+      for (const operation of this.operations.values()) if (operation.timer) clearTimeout(operation.timer);
+    });
   }
 
-  selectInput(path: string): void { this.input.value = path; if (/\.(?:gjf|com)$/i.test(path)) this.engine.value = "gaussian"; else if (/\.inp$/i.test(path)) this.engine.value = "orca"; else if (/\.tpr$/i.test(path)) this.engine.value = "gromacs"; }
+  selectInput(path: string): void {
+    this.input.value = path;
+    if (/\.(?:gjf|com)$/i.test(path)) this.engine.value = "gaussian";
+    else if (/\.inp$/i.test(path)) this.engine.value = "orca";
+    else if (/\.(?:tpr|mdp|gro)$/i.test(path)) this.engine.value = "gromacs";
+    else if (/(?:^|\/)(?:POSCAR|CONTCAR|INCAR|KPOINTS|POTCAR)(?:\..*)?$|\.(?:vasp|incar|poscar)$/i.test(path)) this.engine.value = "vasp";
+  }
   get taskId(): string | null { return this.selectedId; }
-  async selectTask(id: string): Promise<void> { this.selectedId = id; await this.refresh(); this.selectResult(this.selectedId); }
+  async selectTask(id: string): Promise<void> {
+    this.selectedId = id;
+    await this.refresh();
+    if (this.selectedId === id) this.selectResult(id);
+  }
 
-  async refresh(): Promise<void> {
-    const sequence = ++this.loadSequence;
+  refresh(): Promise<void> {
+    if (this.loading) { this.refreshRequested = true; return this.loading; }
+    this.loading = (async () => {
+      try {
+        do {
+          this.refreshRequested = false;
+          await this.loadTasks();
+        } while (this.refreshRequested && !this.closed);
+      } finally { this.loading = null; }
+    })();
+    return this.loading;
+  }
+
+  private async loadTasks(): Promise<void> {
+    const requested = this.selectedId;
     try {
       const result = await this.api.get<{ tasks: Task[], status?: string, has_more?: boolean } | Task[]>("tasks");
-      if (this.closed || sequence !== this.loadSequence) return;
+      if (this.closed) return;
       const rows = Array.isArray(result) ? result : result.tasks;
       if (!Array.isArray(rows)) throw new Error("未取得任务列表");
-      if (!Array.isArray(result) && (result.has_more || result.status === "partial")) {
+      if (!Array.isArray(result) && result.status && ["blocked", "error", "failed"].includes(result.status)) {
+        throw new Error(`任务来源不可用 (${result.status})`);
+      }
+      const partial = !Array.isArray(result) && (result.has_more || result.status === "partial");
+      if (partial) {
         this.notify("任务列表读取不完整，请刷新。", true);
-        if (this.tasks.length) return;
+        if (this.tasks.length || !rows.length) return;
       }
       this.tasks = rows;
-      if (this.selectedId && !this.tasks.some(task => this.id(task) === this.selectedId)) this.selectedId = null;
+      if (!partial && this.selectedId && requested === this.selectedId && !this.refreshRequested &&
+          !this.tasks.some(task => this.id(task) === this.selectedId)) {
+        this.selectedId = null;
+        this.selectResult(null);
+      }
       this.render();
-    } catch (error) { if (!this.closed && sequence === this.loadSequence) this.notify(`任务读取失败（保留已显示记录）：${errorText(error)}`, true); }
+    } catch (error) { if (!this.closed) this.notify(`任务读取失败（保留已显示记录）：${errorText(error)}`, true); }
   }
 
   private id(task: Task): string { return task.task_id || task.id || task.logical_task_id; }
