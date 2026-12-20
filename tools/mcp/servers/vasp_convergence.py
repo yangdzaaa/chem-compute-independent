@@ -9,7 +9,7 @@ from chem_compute_vasp.diagnostic_trends import summarize_output_trends
 from chem_compute_vasp.input_validation import int_or_none as int_or_none
 from chem_compute_vasp.text_output import (
     ionic_stop_check,
-    parse_poscar_summary,
+    parse_poscar_summary_text,
     parse_runbook_summary,
     parse_vasp_stderr,
     stream_outcar_summary,
@@ -359,7 +359,7 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
     runbook_path = Path(
         str(arguments.get("runbook") or (Path(workdir) / "runbook.md" if workdir else ""))
     )
-    oszicar = vasp_parse_oszicar({"path": str(oszicar_path)}) if oszicar_path.exists() else None
+    oszicar = vasp_parse_oszicar({"path": str(oszicar_path)}) if oszicar_path.is_file() else None
     outcar = (
         vasp_parse_outcar_summary(
             {
@@ -370,12 +370,24 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
             },
             observe=observe_outcar,
         )
-        if outcar_path.exists()
+        if outcar_path.is_file()
         else None
     )
-    stderr_summary = parse_vasp_stderr(err_path) if err_path.exists() else None
-    contcar_summary = parse_poscar_summary(contcar_path) if contcar_path.exists() else None
-    runbook_summary = parse_runbook_summary(runbook_path) if runbook_path.exists() else None
+    stderr_summary = parse_vasp_stderr(err_path) if err_path.is_file() else None
+    contcar_summary = None
+    structure_issues = []
+    if contcar_path.is_file():
+        from chem_compute_vasp.parse import collected_structure_issues
+
+        poscar = Path(arguments["poscar"]) if arguments.get("poscar") else contcar_path.with_name("POSCAR")
+        text = contcar_path.read_text(encoding="utf-8", errors="replace")
+        structure_issues = collected_structure_issues(
+            text, poscar.read_text(encoding="utf-8", errors="replace") if poscar.is_file() else None
+        )
+        summary = parse_poscar_summary_text(text)
+        if summary and not structure_issues:
+            contcar_summary = {"path": str(contcar_path), **summary}
+    runbook_summary = parse_runbook_summary(runbook_path) if runbook_path.is_file() else None
     incar = parse_incar(Path(workdir) / "INCAR") if workdir else {}
     if not incar and arguments.get("incar_text"):
         incar = parse_incar_text(str(arguments["incar_text"]))
@@ -429,7 +441,7 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
         failure_class = "converged"
         action = "collect final artifacts and run acceptance check"
         if requires_contcar and not contcar_summary:
-            failure_class = "converged_missing_contcar"
+            failure_class = "converged_invalid_contcar" if structure_issues else "converged_missing_contcar"
             action = "verify final structure artifact before accepting the run"
     elif outcar and outcar["completed"] and convergence["status"] == "not_converged":
         failure_class = "completed_without_required_accuracy"
@@ -470,6 +482,7 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
         "outcar_summary": outcar,
         "stderr_summary": stderr_summary,
         "contcar_summary": contcar_summary,
+        "structure_issues": structure_issues,
         "runbook_summary": runbook_summary,
         "frequency_review": frequency_review,
         "output_trends": summarize_output_trends(outcar, oszicar),

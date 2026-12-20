@@ -963,7 +963,7 @@ def parse_poscar_summary_text(text: str) -> JsonDict | None:
         "symbols": symbols,
         "counts": counts,
         "atom_count": sum(counts),
-        "coordinate_mode": lines[7],
+        "coordinate_mode": lines[first_atom - 1],
     }
 
 

@@ -78,6 +78,41 @@ def test_retained_constraints_require_same_remote_run_and_exact_bytes(tmp_path, 
     assert restore("/scratch/h2") == {}
 
 
+def test_output_structure_identity_and_cached_view_through_stdio(tmp_path):
+    project = tmp_path / "project"
+    run = project / "run"
+    write_minimal_vasp_input_set(run)
+    (run / "INCAR").write_text("NSW=0\nEDIFF=1e-5\n")
+    (run / "OSZICAR").write_text("DAV: 15 -10.0 -1E-7 1E-8\n1 F= -10 E0= -10\n")
+    (run / "OUTCAR").write_text("free energy TOTEN = -10 eV\nGeneral timing and accounting informations\n")
+    source = (run / "POSCAR").read_text()
+    evidence = tmp_path / "evidence"
+    tool = "chem_compute_project_analyze"
+    request = skill_example("chem-vasp-real-compute-runbook", tool, case="output_alignment")
+    request.update(project_root=str(project), local_outputs={"probe": str(run)})
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(project), "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence)}
+    with start_mcp_server("compute", env_overrides=env) as process:
+        initialize_mcp(process)
+        for i, (geometry, expected) in enumerate([
+            (source.replace("0 0 0", "nan 0 0"), "unparsed"),
+            (source.replace("\nH\n", "\nO\n"), "unparsed"),
+            (source, "parsed"),
+            (source, "parsed"),
+        ], start=2):
+            (run / "CONTCAR").write_text(geometry)
+            reply = call_mcp_tool(process, tool, request, i)
+            row = reply["results"][0]
+            assert row["metrics"]["diagnostic_summary"]["contcar_status"] == expected
+            assert row["metrics"]["energy_ev"] == -10
+            if expected == "unparsed":
+                assert row["metrics"]["failure_class"] != "converged"
+            else:
+                assert row["metrics"]["failure_class"] == "converged"
+    cache, = (evidence / "vasp-parses").glob("*.json")
+    assert "chem-output-parse-" not in cache.read_text()
+    assert "transport_receipt" not in cache.read_text()
+
+
 def test_frequency_review_counts_beyond_preview_and_optional_task_type(tmp_path):
     tool = "vasp_acceptance_check"
     write_minimal_vasp_input_set(tmp_path)
@@ -135,6 +170,12 @@ def test_static_output_alignment_and_repair_through_stdio(tmp_path):
                 assert reason in result["convergence"]["evidence"]["blockers"]
             else:
                 assert result["convergence"]["status"] == "converged"
+        request["arguments"] = {"outcar": str(run / "OUTCAR"), "task_type": "static"}
+        reply = call_mcp_tool(process, "chem_compute_call_tool", request, 10)
+        assert reply["call_status"] == "ok", reply
+        assert reply["result"]["oszicar_summary"] is None
+        assert reply["result"]["outcar_summary"]["total_energy_ev"] == -10.0000001
+        assert reply["result"]["convergence"]["status"] == "unknown"
 
 
 def test_tilted_relaxation_and_corrupt_mpi_output_through_mcp(tmp_path):

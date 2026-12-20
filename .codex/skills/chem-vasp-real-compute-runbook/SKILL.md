@@ -412,6 +412,12 @@ Inspect current schemas for operation-specific resource and write limits.
 {"server":"vasp","tool":"vasp_acceptance_check","arguments":{"backend":"local","workdir":"/path/to/frequency","expected_frequency_modes":21,"allowed_imaginary_mode_count":0,"imaginary_mode_tolerance_cm1":1,"require_contcar":false}}
 ```
 
+只回收了 OUTCAR 时可单独指定 `outcar` 调用 `vasp_diagnose_convergence`。批量解析按 `local_outputs` 定位原文件。缓存仅复用相同内容的诊断，不复用临时路径和传输回执。若 `diagnostic_summary.contcar_status` 为 `unparsed`，核实 CONTCAR 的晶胞、坐标、元素分组与计数后再传递结构。可独立查看已读取的电子能量与收敛证据。
+
+```json mcp=chem_compute_project_analyze case=output_alignment
+{"project_root":"/path/to/project","engine":"vasp","analysis_kind":"output","local_outputs":{"probe":"/path/to/project/run"},"execute":true}
+```
+
 ## 倾斜晶胞的约束和弛豫
 
 变胞弛豫的实时窗口会保留窗口内的晶格矢量和力表。投影随每一步的晶胞变化。窗口从力表中间开始或未覆盖对应晶胞时，请用完整 OUTCAR 复核后再解释活动力。

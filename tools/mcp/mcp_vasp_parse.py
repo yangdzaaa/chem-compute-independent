@@ -72,6 +72,14 @@ def _restore_prepared_inputs(arguments, task, collection, directory):
     return restored
 
 
+def _snapshot_observation(summary):
+    """Keep content observations, never paths or receipts of the disposable parser view."""
+    if not isinstance(summary, dict):
+        return summary
+    transient = {"path", "transport_receipt", "transport", "execution_location", "target", "client_workdir"}
+    return {key: value for key, value in summary.items() if key not in transient}
+
+
 def _diagnose_snapshot(delegate, options, identity, project_root, task_id):
     """Serialize identical reads. Never replay an authorization, job or collection receipt."""
     from chem_compute_ops._file_lock import project_file_lock
@@ -109,10 +117,10 @@ def _diagnose_snapshot(delegate, options, identity, project_root, task_id):
                 and result["outcar_summary"].get("source_unchanged") is not False
                 and not result["outcar_summary"].get("truncated")
                 and ("OSZICAR" not in identity or result.get("oszicar_summary"))):
-            data = {k: result[k] for k in (
+            data = {k: _snapshot_observation(result[k]) if k.endswith("_summary") else result[k] for k in (
                 "status", "outcar_summary", "oszicar_summary", "contcar_summary", "convergence",
                 "failure_class", "trajectory_health", "output_trends", "iteration_limits",
-                "suggested_next_action",
+                "suggested_next_action", "structure_issues",
             ) if k in result}
             # Retain classified runtime evidence without caching user stderr text.
             if result.get("stderr_summary"):
@@ -473,9 +481,10 @@ def _project_facade_vasp_parse_snapshot(arguments: JsonDict, *, project_root: Pa
         )
         if not _project_facade_delegated_blocked(oszicar_delegated):
             oszicar = _project_facade_result_payload(oszicar_delegated)
+    result = {**result, "outcar_summary": _snapshot_observation(result.get("outcar_summary"))}
     analysis_result, scientific_warnings = _project_facade_vasp_analysis_result(
         result,
-        oszicar=oszicar,
+        oszicar=_snapshot_observation(oszicar),
         output_dir=output_dir,
         collected=collection is not None,
     )
@@ -653,6 +662,7 @@ def _project_facade_vasp_analysis_result(
         warnings.append("vasp_contcar_not_collected" if collected else "vasp_contcar_missing")
     elif summary["contcar_status"] == "unparsed":
         warnings.append("vasp_contcar_unparsed")
+        warnings.extend(diagnosis.get("structure_issues") or [])
     if not files["vasprun.xml"]:
         warnings.append("vasp_vasprun_not_collected" if collected else "vasp_vasprun_missing")
     if energy is None:
