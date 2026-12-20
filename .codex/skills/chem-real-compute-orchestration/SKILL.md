@@ -21,6 +21,32 @@ For interpreting scheduler outcomes, retrieve `review:R17` and `review:R18`, or 
 
 ## Core Rule
 
+Prefer project_cancel for indexed jobs. For an exact unindexed Slurm cancellation bind the job ID, actual scheduler working directory and target to the existing authorization. The example without a ticket requests the command candidate only. Check the owner's queue and the resolved directory on the remote host immediately before cancellation. If they differ, reconcile first. A successful request still needs a terminal status read.
+
+```json mcp=remote_scheduler
+{"server":"remote-cluster","tool":"remote_scheduler","arguments":{"scheduler_command":"scancel","args":["123"],"workdir":"/project/calculations/water_01","remote_root":"/project"}}
+```
+
+Use the configured target or specify it explicitly. Replace sample paths and job IDs with verified values. For an existing run without its original logical ID, inspect the directory layout only. Supply the original logical_task_id, stage_id and run_id to verify the expected name. Missing directories, symlinks and failed inventory probes block confirmation. A layout pass does not validate the inputs.
+
+```json mcp=remote_task_path_audit
+{"server":"remote-cluster","tool":"remote_task_path_audit","arguments":{"engine":"md","remote_root":"/project","workdir":"/project/calculations/water_01"}}
+```
+
+Query exact array elements together. JobId identifies the requested element and SchedulerJobId preserves the controller allocation number for array elements. A missing element, truncated response or compressed pending range requires a later observation. All jobs in a Slurm monitor poll share its timeout, including subsecond time left for an individual read. Never resubmit from absence alone.
+
+```json mcp=remote_job_detail
+{"server":"remote-cluster","tool":"remote_job_detail","arguments":{"job_ids":["123_0","123_1"]}}
+```
+
+For repeated observations of exact IDs on one target, group them in a single background monitor with monitor_kind=slurm. It shares the controller connection and requests accounting only for unresolved or inactive allocations. Inspect errors_by_job before acting. A partial read never authorizes resubmission.
+
+Use one row per physical node for planning. Check query counts, parse failures and eligible_for_full_node_submit. Conflicting rows cannot establish availability. Raw rows remain available with dedupe=false. With include_gpu, gres and gres_used are Slurm strings. Missing or incomplete GRES data gives no device count. For a compact view select fields such as nodes.state and nodes.partitions on the outer call. Node names and parse status are retained. Check omitted rows and retrieve the stored result when needed.
+
+```json mcp=remote_node_status
+{"server":"remote-cluster","tool":"remote_node_status","arguments":{"dedupe":true,"include_gpu":true}}
+```
+
 独立作业不填 `scheduler_dependency` 或 `dependency`。提交先后、同一课题和节点额度都不构成依赖。只有用户明确指定调度依赖时才传入。单作业节点数与项目并发上限分开。显式项目上限已满时，`project_concurrency_limit_reached` 表示未调用 sbatch。等额度释放后仅重试未提交项，不要为排队添加依赖。若已提交但回执不明，先对账。
 
 For several local outputs from one engine, call `chem_compute_project_analyze` with `project_root`, `engine`, and `local_outputs` mapping 1–100 task IDs to VASP directories or Gaussian logs. Preview first when needed, then use `execute=true`. Inspect `recorded_count`, per-task `analysis_recorded` and `retry_task_ids`. For cross-engine comparisons use `chem_compute_project_tasks` with `view=results` and `task_ids`. It reads saved analyses only. Check `missing_task_ids`, `assessment_status` and `source_rechecked` before interpreting the results.

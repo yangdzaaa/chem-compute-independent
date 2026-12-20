@@ -19,6 +19,7 @@ from chem_compute_core.transport_observation import (
 )
 from chem_compute_ops.remote_observation import (
     SLURM_ACCOUNTING_UNAVAILABLE,
+    matching_scontrol_jobs,
     slurm_accounting_unavailable,
 )
 from chem_compute_ops.remote_observation import compact_process_result as compact_process_result
@@ -316,18 +317,25 @@ def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
 
 def remote_node_status(arguments: JsonDict) -> JsonDict:
     requested_nodes = [str(node) for node in arguments.get("nodes") or []]
-    dedupe = bool(arguments.get("dedupe"))
+    dedupe = arguments.get("dedupe", True)
     full_node_only = bool(arguments.get("full_node_only"))
-    command = "sinfo -h -N -o '%N|%t|%c|%C|%E'"
+    # %E is a free-text reason, %R is the partition. Request both in one snapshot.
+    command = "sinfo -h -N -o '%N|%t|%c|%C|%R|%E'"
+    if arguments.get("include_gpu"):
+        command = ("sinfo -h -N -O 'NodeList:64|,StateCompact:16|,CPUs:12|,CPUsState:48|,"
+                   "PartitionName:64|,Gres:256|,GresUsed:512|,Reason:128'")
     stdout, execution = remote_text_or_fixture(
         arguments,
         command,
         tool_id="sinfo",
         side_effect_level="P3_remote_probe",
+        preserve_stdout=True,
     )
-    nodes, parse_failures = parse_sinfo_rows_with_diagnostics(stdout)
+    nodes, parse_failures = parse_sinfo_rows_with_diagnostics(
+        stdout, columns=None if arguments.get("fixture_stdout") is not None else (8 if arguments.get("include_gpu") else 6)
+    )
     raw_node_count = len(nodes)
-    partition_topology = load_partition_topology(arguments)
+    partition_topology = parse_partition_topology(str(arguments.get("fixture_partition_stdout") or ""))
     if requested_nodes:
         wanted = set(requested_nodes)
         nodes = [node for node in nodes if str(node.get("node")) in wanted]
@@ -335,7 +343,9 @@ def remote_node_status(arguments: JsonDict) -> JsonDict:
         nodes = dedupe_sinfo_nodes(nodes)
     apply_partition_topology(nodes, partition_topology)
     if full_node_only:
-        nodes = [node for node in nodes if node_is_full_node_eligible(node)]
+        eligible = {node["node"] for node in (nodes if dedupe else dedupe_sinfo_nodes(nodes))
+                    if node_is_full_node_eligible(node)}
+        nodes = [node for node in nodes if node["node"] in eligible]
     stderr = str(execution.get("stderr") or "").strip()
     raw_lines = [line for line in stdout.splitlines() if line.strip()]
     warnings = [
@@ -349,6 +359,11 @@ def remote_node_status(arguments: JsonDict) -> JsonDict:
         )
         status = classify_queue_transport_status(execution)
         stage = "execution"
+    elif execution.get("stdout_truncated"):
+        execution_status = "completed"
+        status = "parse_warning"
+        stage = "parse"
+        warnings.append("sinfo_stdout_truncated")
     elif not raw_lines:
         execution_status = "completed"
         status = "parse_empty"
@@ -373,7 +388,9 @@ def remote_node_status(arguments: JsonDict) -> JsonDict:
         execution_status = "completed"
         status = "ok"
         stage = "complete"
-    if not raw_lines:
+    if execution.get("stdout_truncated"):
+        parse_status = "partial"
+    elif not raw_lines:
         parse_status = "empty"
     elif parse_failures and not raw_node_count:
         parse_status = "invalid"
@@ -402,23 +419,6 @@ def remote_node_status(arguments: JsonDict) -> JsonDict:
         "boundary": "parsed Slurm node snapshot only",
         "can_promote_to_success": False,
     }
-
-
-def load_partition_topology(arguments: JsonDict) -> dict[str, list[str]]:
-    if arguments.get("fixture_partition_stdout") is not None:
-        return parse_partition_topology(str(arguments.get("fixture_partition_stdout") or ""))
-    if arguments.get("fixture_stdout") is not None:
-        return {}
-    result = run_remote_process(
-        target=normalize_remote_target(optional_string(arguments.get("target"))),
-        remote_command="scontrol show partition -o",
-        timeout_seconds=int(arguments.get("timeout_seconds") or 60),
-        tool_id="scontrol-partitions",
-        side_effect_level="P3_remote_probe",
-    )
-    if result.get("status") != "completed":
-        return {}
-    return parse_partition_topology(str(result.get("stdout") or ""))
 
 
 def parse_partition_topology(stdout: str) -> dict[str, list[str]]:
@@ -532,7 +532,7 @@ class _JobDetailBatch:
                 "status": "failed", "tool_id": tool, "failure_class": frame["failure_class"],
                 "stderr": frame["payload"][-512:],
             }
-        return frame["payload"], {"status": "completed", "tool_id": tool}
+        return frame["payload"], {"status": "completed", "tool_id": tool, "exit_code": 0}
 
 
 def remote_job_detail(arguments: JsonDict) -> JsonDict:
@@ -558,13 +558,18 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
         remaining = deadline - monotonic()
         if not fixture_mode and remaining <= 0 and not (batch and batch.transport is not None):
             return "", {"status": "not_run", "failure_class": "job_detail_deadline_exceeded", "tool_id": tool_id}
-        return remote_text_or_fixture(
+        payload, receipt = remote_text_or_fixture(
             {**arguments, "timeout_seconds": max(1, min(timeout, int(remaining))),
              "_detail_batch": batch, "_probe_id": job},
             command,
             tool_id=tool_id,
             side_effect_level="P3_remote_probe",
         )
+        if receipt.get("stdout_truncated"):
+            return "", {**receipt, "status": "failed", "failure_class": "scheduler_output_truncated"}
+        if receipt.get("status") == "completed" and receipt.get("exit_code") not in {None, 0}:
+            return "", {**receipt, "status": "failed", "failure_class": "scheduler_command_exit_nonzero"}
+        return payload, receipt
 
     for job_id in job_ids:
         command = quote_linux_args(["scontrol", "show", "job", job_id, "-o"])
@@ -573,7 +578,7 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
         failed_by_job.setdefault(job_id, {})["primary"] = execution
         parsed_jobs = []
         if execution.get("status") in {"fixture", "completed"}:
-            parsed_jobs = [j for j in parse_scontrol_jobs(stdout) if j.get("JobId") == job_id]
+            parsed_jobs = matching_scontrol_jobs(stdout, job_id)
         if len(parsed_jobs) > 1:
             execution.update(status="failed", failure_class="scheduler_job_duplicate")
             continue
@@ -1021,17 +1026,17 @@ def parse_sinfo_rows(stdout: str) -> list[JsonDict]:
     return rows
 
 
-def parse_sinfo_rows_with_diagnostics(stdout: str) -> tuple[list[JsonDict], list[str]]:
+def parse_sinfo_rows_with_diagnostics(stdout: str, *, columns: int | None = None) -> tuple[list[JsonDict], list[str]]:
     nodes: list[JsonDict] = []
     failures: list[str] = []
-    keys = ["node", "state", "cpus", "cpu_state", "reason"]
+    keys = ["node", "state", "cpus", "cpu_state"]
     for line in stdout.splitlines():
         if not line.strip():
             continue
-        parts = line.split("|")
+        parts = line.split("|", columns - 1 if columns else -1)
         if line.lstrip().lower().startswith(("warning:", "sinfo:")):
             continue
-        if len(parts) != len(keys) or not parts[0].strip() or not parts[1].strip():
+        if len(parts) not in ({columns} if columns else {5, 6, 8}) or not parts[0].strip() or not parts[1].strip():
             failures.append(line)
             continue
         node_names = expand_sinfo_nodelist(parts[0].strip())
@@ -1042,6 +1047,17 @@ def parse_sinfo_rows_with_diagnostics(stdout: str) -> tuple[list[JsonDict], list
             key: parts[index].strip() if index < len(parts) else ""
             for index, key in enumerate(keys)
         }
+        row["reason"] = parts[-1].strip()
+        # Historical fixtures put the partition in column five.
+        partition = parts[4].strip()
+        if partition and partition.lower() not in {"(null)", "none"} and (len(parts) > 5 or " " not in partition):
+            row["partitions"] = [partition]
+            row["eligible_partitions"] = [partition]
+        if len(parts) == 8:
+            row.update(gres=parts[5].strip(), gres_used=parts[6].strip())
+            if columns and (len(row["gres"]) >= 256 or len(row["gres_used"]) >= 512):
+                row.update(gres=None, gres_used=None)
+                failures.append("incomplete GRES fields: " + parts[0].strip())
         for node_name in node_names:
             expanded = dict(row)
             expanded["node"] = node_name
@@ -1056,20 +1072,20 @@ def dedupe_sinfo_nodes(nodes: list[JsonDict]) -> list[JsonDict]:
         name = str(node.get("node") or "")
         if not name:
             continue
-        partition = str(node.get("reason") or "")
         if name not in merged:
             merged[name] = dict(node)
-            merged[name]["partitions"] = [partition] if partition else []
+            merged[name]["partitions"] = list(node.get("partitions") or [])
             order.append(name)
             continue
         current = merged[name]
-        if partition and partition not in current.setdefault("partitions", []):
-            current["partitions"].append(partition)
-        if "idle" in str(node.get("state") or "").lower():
-            current["state"] = node.get("state")
-            current["cpu_state"] = node.get("cpu_state")
-        if positive_int(node.get("cpus"), default=0) > positive_int(current.get("cpus"), default=0):
-            current["cpus"] = node.get("cpus")
+        for partition in node.get("partitions") or []:
+            if partition not in current["partitions"]:
+                current["partitions"].append(partition)
+        if any(current.get(key) != node.get(key) for key in ("state", "cpus", "cpu_state")):
+            current["state"] = "conflict"
+        for key in ("gres", "gres_used"):
+            if current.get(key) != node.get(key):
+                current[key] = None
         if not current.get("reason") and node.get("reason"):
             current["reason"] = node.get("reason")
     for name in order:
@@ -1111,6 +1127,8 @@ def node_is_full_node_eligible(node: JsonDict) -> bool:
 
 def node_full_node_eligibility(node: JsonDict) -> tuple[bool, str]:
     state = str(node.get("state") or "").strip().lower()
+    if state == "conflict":
+        return False, "conflicting_node_rows"
     if state != "idle":
         return False, "node_not_idle"
     cpu_state = str(node.get("cpu_state") or "")

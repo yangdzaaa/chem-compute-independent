@@ -28,6 +28,8 @@ def test_accounting_split_keeps_steps_under_their_exact_allocation():
 
 @pytest.fixture
 def local_commands(tmp_path, monkeypatch):
+    from chem_compute_ops import remote_observation
+
     mod = load_mcp_module("project_status_overview")
     from servers import remote_cluster
 
@@ -52,10 +54,12 @@ def local_commands(tmp_path, monkeypatch):
             ["bash", "-c", kw["remote_command"]], env=env, check=True, capture_output=True,
             text=True, timeout=10,
         )
-        return dict(status="completed", stdout=result.stdout, stderr=result.stderr)
+        return dict(status="completed", stdout=result.stdout, stderr=result.stderr, exit_code=0)
 
     monkeypatch.setattr(remote_cluster, "run_remote_snapshot_process", emulate)
     monkeypatch.setattr(remote_cluster, "run_remote_process", emulate)
+    monkeypatch.setattr(remote_observation, "run_remote_process", emulate)
+    monkeypatch.setattr(remote_observation, "run_remote_snapshot_process", emulate)
     return mod, remote_cluster, env, transport
 
 
@@ -134,6 +138,49 @@ def test_batch_details_share_transport_and_exact_step_accounting(local_commands)
     assert result["jobs"][0]["accounting"]["steps"][0]["JobId"] == "1.batch"
     assert result["jobs"][1]["accounting"] is None
     assert Path(env["LOG"]).read_text().count("sacct ") == 1
+
+
+def test_background_slurm_monitor_batches_active_jobs(local_commands):
+    _, _, _, transport = local_commands
+    from project_monitor_observation import _snapshot_provider
+
+    ids = [str(i) for i in range(1, 51)]
+    snapshot = _snapshot_provider({"target": "default", "job_ids": ids, "monitor_kind": "slurm"})
+    assert len(transport) == 1
+    assert snapshot["status"] == "completed"
+    assert list(snapshot["jobs"]["lookup_by_job"]) == ids
+    assert all(row["JobState"] == "RUNNING" for row in snapshot["jobs"]["lookup_by_job"].values())
+    assert all(s.get("required") is False for s in snapshot["sources"] if s["source_id"].startswith("sacct:"))
+    assert not any("sacct -j" in command for command in transport)
+
+
+def test_default_test_ssh_is_isolated():
+    from chem_compute_core.runtime_support import local_command_path
+
+    stub = Path(__file__).resolve().parents[3] / "fixtures/ops/ssh"
+    assert Path(local_command_path("ssh")) == stub
+    assert subprocess.run([str(stub)], capture_output=True).returncode == 255
+
+
+def test_background_mixed_terminal_accounting_and_live(local_commands):
+    _, _, env, transport = local_commands
+    from project_monitor_observation import _snapshot_provider
+
+    stubs = Path(env["LOG"]).parent / "bin"
+    (stubs / "scontrol").write_text(
+        '#!/bin/bash\nif [[ $3 != 99 ]]; then echo "Invalid job id specified" >&2; exit 1; fi\n'
+        'echo "JobId=99 JobState=RUNNING"\n'
+    )
+    env["HISTORY"] = ("JobID|JobIDRaw|JobName|State|ExitCode|NodeList|WorkDir\n"
+                      "13_2|18|a|COMPLETED|0:0|n|/a\n13_1|15|b|FAILED|7:0|n|/b\n"
+                      "13_1.batch|15.batch|b|FAILED|7:0|n|/b\n99|99|c|COMPLETED|0:0|n|/c\n")
+    result = _snapshot_provider({"target": "default", "monitor_kind": "slurm",
+                                 "job_ids": ["13_2", "15", "99", "13"]})
+    assert len(transport) == 2 and "13_2,15,13" in transport[-1]
+    rows = result["jobs"]["lookup_by_job"]
+    assert rows["99"]["JobState"] == "RUNNING" and rows["13_2"]["JobState"] == "COMPLETED"
+    assert rows["15"]["ExitCode"] == "7:0" and rows["13"] is None
+    assert result["jobs"]["errors_by_job"]["13"]["failure_class"] == "scheduler_array_parent_unsupported"
 
 
 def test_partial_job_detail_batch_preserves_only_complete_frames(local_commands, monkeypatch):

@@ -52,9 +52,10 @@ def _apply_convergence_evidence(state: JsonDict, snapshot: JsonDict) -> None:
 
 def _snapshot_provider(arguments: JsonDict) -> JsonDict:
     if arguments.get("monitor_kind", "vasp") == "slurm":
+        from servers.remote_cluster import _JobDetailBatch
         from servers.remote_slurm_monitor import remote_slurm_monitor_snapshot
 
-        return remote_slurm_monitor_snapshot(arguments)
+        return remote_slurm_monitor_snapshot(arguments, controller_batch=_JobDetailBatch)
     from servers.remote_monitor_snapshot import remote_vasp_monitor_snapshot
 
     return remote_vasp_monitor_snapshot(arguments)

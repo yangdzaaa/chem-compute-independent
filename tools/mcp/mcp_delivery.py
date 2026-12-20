@@ -184,14 +184,17 @@ _CRITICAL = (
     "files_written", "input_hash", "event_id", "calculation_id", "monitor_id", "selection",
     "quality_status", "parent_task_id", "new_task_id",
     "task_count", "transport_status", "inspection_level", "escalated_task_ids", "deferred_detail_job_ids",
-    "inspection_schema", "classification_counts",
+    "inspection_schema", "classification_counts", "missing_job_ids", "accounting_unavailable",
+    "parse_status", "execution_status", "query",
     "can_submit", "check_passed", "submission_state", "recovery_action", "recovery_status",
     "catalog_version", "match_count", "offset", "unavailable_servers", "catalog_changed",
 )
 
 _ROW = (
     "id", "name", "server", "call_with", "schema_version", "site", "task_id", "job_id", "job_ids",
-    "JobId", "JobState", "ExitCode", "NodeList", "WorkDir", "workdir", "identity", "scheduler_state",
+    "JobId", "SchedulerJobId", "JobState", "ExitCode", "NodeList", "WorkDir", "workdir", "identity", "scheduler_state",
+    "node", "state", "cpu_state", "partitions", "eligible_for_full_node_submit", "eligible_reason",
+    "gres", "gres_used",
     "scheduler_terminal_confirmed", "status", "result_status", "previous_status", "binding_change",
     "updated", "reason", "elapsed", "stage", "next_action", "next_step", "anomalies", "monitor_health",
     "warnings", "errors", "blockers", "path_status", "timed_out", "progress_status", "scientific_status",
@@ -247,7 +250,7 @@ def _preview(data: dict, *, snapshot=False) -> dict:
         for k, v in _pick(card, ("stage", "next_action", "submission_state", "check_stale",
                                  "history_is_authorization"), 128).items():
             preview.setdefault(k, v)
-    groups = {k: data[k] for k in ("jobs", "progress", "tools", "tasks", "items")
+    groups = {k: data[k] for k in ("jobs", "progress", "tools", "tasks", "items", "nodes")
               if isinstance(data.get(k), list)}
     if snapshot:
         if isinstance(data.get("queue"), dict):

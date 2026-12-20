@@ -1017,7 +1017,7 @@ def build_remote_vasp_monitor_snapshot_script(
             "nodes",
             "",
             "monitor_nodes_command_failed",
-            "sinfo -h -N -o '%N|%t|%c|%C|%E'",
+            "sinfo -h -N -o '%N|%t|%c|%C|%R|%E'",
         ),
         _emit_command(
             "partitions",
@@ -1733,11 +1733,10 @@ def _job_observations(
     lookup: dict[str, JsonDict | None] = {}
     accounting: dict[str, JsonDict | None] = {}
     errors: dict[str, TransportObservationError] = {}
+    by_source = {frame["source_id"]: frame for frame in frames}
     for job_id in job_ids:
-        scontrol = next(
-            (frame for frame in frames if frame["source_id"] == f"scontrol:{job_id}"), None
-        )
-        sacct = next((frame for frame in frames if frame["source_id"] == f"sacct:{job_id}"), None)
+        scontrol = by_source.get(f"scontrol:{job_id}")
+        sacct = by_source.get(f"sacct:{job_id}")
         primary = (
             cluster.enrich_job_detail_paths(cluster.parse_scontrol_jobs(scontrol["payload"]))
             if scontrol and scontrol["status"] == "observed"

@@ -72,6 +72,24 @@ SLURM_SUBMIT_TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d")
 SLURM_FEDERATION_FIRST_JOB_ID = 1 << 26
 
 
+def cancellation_scope_guard(job: str) -> list[str]:
+    leader = int(re.split(r"[_+]", job, maxsplit=1)[0])
+    if leader < SLURM_FEDERATION_FIRST_JOB_ID:
+        return []
+    # A federated pending cancel can reach every active sibling. A local
+    # queue match only verifies the sibling at the selected controller.
+    return [
+        'if ! origin=$(squeue --local --noheader --array --jobs="$job" --Format=Origin:128 | '
+        """awk 'NF {print $1}'); then""",
+        '  echo SCHEDULER_ALLOCATION_UNCONFIRMED >&2; exit 65; fi',
+        'case "$origin" in',
+        '  NA|N/A) ;;',
+        '  "") echo SCHEDULER_ALLOCATION_UNCONFIRMED >&2; exit 65;;',
+        '  *) echo FEDERATED_CANCEL_SCOPE_UNVERIFIED >&2; exit 65;;',
+        'esac',
+    ]
+
+
 def scheduler_accounting_format(fields: str) -> str:
     """Request optional columns only when the target's sacct advertises them."""
     requested = " ".join(SLURM_ACCOUNTING_IDENTITY)
@@ -286,24 +304,6 @@ class _ProjectTaskActions:
                 f'test "$sluid" = {quote_linux(sluid)} {failure}',
             ])
         return checks
-
-    @staticmethod
-    def cancellation_scope_guard(job: str) -> list[str]:
-        leader = int(re.split(r"[_+]", job, maxsplit=1)[0])
-        if leader < SLURM_FEDERATION_FIRST_JOB_ID:
-            return []
-        # A federated pending cancel can reach every active sibling. A local
-        # queue match only verifies the sibling at the selected controller.
-        return [
-            'if ! origin=$(squeue --local --noheader --array --jobs="$job" --Format=Origin:128 | '
-            """awk 'NF {print $1}'); then""",
-            '  echo SCHEDULER_ALLOCATION_UNCONFIRMED >&2; exit 65; fi',
-            'case "$origin" in',
-            '  NA|N/A) ;;',
-            '  "") echo SCHEDULER_ALLOCATION_UNCONFIRMED >&2; exit 65;;',
-            '  *) echo FEDERATED_CANCEL_SCOPE_UNVERIFIED >&2; exit 65;;',
-            'esac',
-        ]
 
     @staticmethod
     def submit_time(record: dict[str, Any], job: str) -> str | None:
@@ -1088,7 +1088,7 @@ class _ProjectTaskActions:
                 f'actual=$(squeue --local --noheader --array --jobs="$job" --format="{queue_format}")',
                 f'test "$actual" = {exact_match} || {{ echo JOB_OWNER_OR_WORKDIR_MISMATCH >&2; exit 65; }}',
                 *self.scheduler_action_identity_guard(record, requested),
-                *self.cancellation_scope_guard(requested),
+                *cancellation_scope_guard(requested),
                 *(
                     [
                         'if ! state=$(squeue --local --noheader --jobs="$job" --format="%T") '

@@ -26,7 +26,12 @@ from chem_mcp_shared import (
     remote_project_root_for_target,
     remote_read_path_blocker,
 )
-from mcp_operation_values import normalize_remote_target, optional_string, quote_linux_args
+from mcp_operation_values import (
+    normalize_remote_target,
+    optional_string,
+    quote_linux,
+    quote_linux_args,
+)
 from mcp_paths import PROJECT_ROOT as PROJECT_ROOT
 from mcp_remote_admission import (
     ENGINE_SPECIFIC_SCHEDULER_SUBMIT_COMMANDS,
@@ -60,6 +65,43 @@ def remote_tail_scheduler_logs(
     return result
 
 
+def guarded_scancel(args: list[str], workdir: str) -> str | None:
+    """Check each exact allocation and physical directory in the same SSH request."""
+    from chem_compute_ops.project_task_actions import cancellation_scope_guard
+
+    options, jobs = [], []
+    for arg in args:
+        if re.fullmatch(r"[0-9]{1,20}(?:_[0-9]{1,20})?", arg):
+            jobs.append(arg)
+        elif re.fullmatch(r"--(?:user|name|state|partition|signal)=[\w.-]+", arg):
+            options.append(arg)
+        elif arg != "--":
+            return None
+    if not jobs or len(set(jobs)) != len(jobs) or not workdir.startswith("/"):
+        return None
+    lines = [
+        "set -eu", "unset SLURM_CLUSTERS", "export LC_ALL=C",
+        f"directory={quote_linux(workdir.rstrip('/'))}",
+        'test -d "$directory" && test "$(readlink -f -- "$directory")" = "$directory" '
+        '|| { echo CANCEL_DIRECTORY_UNCONFIRMED >&2; exit 65; }',
+        'owner=$(id -un)',
+    ]
+    for job in jobs:
+        lines.extend([
+            f"job={quote_linux(job)}",
+            'actual=$(squeue --local --noheader --array --jobs="$job" --format="%i|%u|%Z")',
+            'test "$actual" = "$job|$owner|$directory" '
+            '|| { echo JOB_OWNER_OR_WORKDIR_MISMATCH >&2; exit 65; }',
+            *cancellation_scope_guard(job),
+        ])
+    for opt in options:
+        if opt.startswith("--user="):
+            lines.append(f'test "$owner" = {quote_linux(opt.split("=", 1)[1])} || exit 65')
+    filters = [opt for opt in options if not opt.startswith("--user=")]
+    lines.append('scancel --user="$owner" ' + quote_linux_args([*filters, "--", *jobs]))
+    return "\n".join(lines)
+
+
 def remote_scheduler(arguments: JsonDict, *, process_executor, remote_executor) -> JsonDict:
     scheduler_command = str(arguments["scheduler_command"])
     if scheduler_command in ENGINE_SPECIFIC_SCHEDULER_SUBMIT_COMMANDS:
@@ -86,24 +128,6 @@ def remote_scheduler(arguments: JsonDict, *, process_executor, remote_executor) 
             "blockers": ["unsupported_scheduler_command"],
             "supported_commands": sorted(allowed | ENGINE_SPECIFIC_SCHEDULER_SUBMIT_COMMANDS),
             "message": f"unsupported scheduler command: {scheduler_command}",
-            "remote_scheduler_mutation_executed": False,
-            "side_effect_level": "P0_readonly",
-        }
-    if scheduler_command in {"sbatch", "qsub"}:
-        return {
-            "status": "BLOCK",
-            "failure_class": "engine_specific_submit_required",
-            "scheduler_command": scheduler_command,
-            "blockers": ["engine_specific_submit_required"],
-            "recommended_tools": [
-                "submit_canonical_vasp_task",
-                "remote_submit_canonical_vasp_task",
-                "remote_submit_gaussian_slurm",
-            ],
-            "message": (
-                "Generic scheduler submission cannot prove engine input, structure, "
-                "parameter, and provenance gates. Use the matching engine safe-submit tool."
-            ),
             "remote_scheduler_mutation_executed": False,
             "side_effect_level": "P0_readonly",
         }
@@ -173,9 +197,16 @@ def remote_scheduler(arguments: JsonDict, *, process_executor, remote_executor) 
         if block:
             return block
     def execute(command_args: list[str]) -> JsonDict:
+        command = quote_linux_args([scheduler_command, *command_args])
+        if scheduler_command == "scancel":
+            guarded = guarded_scancel(command_args, workdir or "")
+            if not guarded:
+                return {"status": "BLOCK", "blockers": ["exact_slurm_job_ids_and_workdir_required"],
+                        "remote_scheduler_mutation_executed": False}
+            command = guarded
         return remote_executor(
             target=target,
-            remote_command=quote_linux_args([scheduler_command, *command_args]),
+            remote_command=command,
             timeout_seconds=timeout_seconds,
             expected_outputs=[],
             tool_id=scheduler_command,
@@ -183,6 +214,11 @@ def remote_scheduler(arguments: JsonDict, *, process_executor, remote_executor) 
         )
 
     result = execute(args)
+    if scheduler_command == "scancel" and result.get("exit_code") == 65 and any(
+        reason in str(result.get("stderr")) for reason in ("CANCEL_DIRECTORY_UNCONFIRMED", "JOB_OWNER_OR_WORKDIR_MISMATCH")
+    ):
+        return {**result, "status": "BLOCK", "blockers": ["scheduler_cancel_identity_unverified"],
+                "remote_scheduler_mutation_executed": False}
     if scheduler_command != "sstat":
         return result
     has_alloc_cpus = not (

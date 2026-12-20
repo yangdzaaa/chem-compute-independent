@@ -44,7 +44,7 @@ def remote_text_or_fixture(
     call: dict[str, Any] = dict(
         target=normalize_remote_target(optional_string(arguments.get("target"))),
         remote_command=remote_command,
-        timeout_seconds=int(arguments.get("timeout_seconds") or 60),
+        timeout_seconds=arguments.get("timeout_seconds") or 60,
         tool_id=tool_id,
         side_effect_level=side_effect_level,
     )
@@ -78,7 +78,7 @@ def parse_scontrol_jobs(stdout: str) -> list[JsonDict]:
         stripped = line.strip()
         if not stripped:
             continue
-        if "JobId=" in stripped and current:
+        if stripped.startswith("JobId=") and current:
             logical_lines.append(" ".join(current))
             current = [stripped]
         else:
@@ -91,6 +91,24 @@ def parse_scontrol_jobs(stdout: str) -> list[JsonDict]:
         if fields:
             jobs.append(fields)
     return jobs
+
+def matching_scontrol_jobs(stdout: str, job_id: str) -> list[JsonDict]:
+    """Match exact array elements even when Slurm prints a numeric allocation ID."""
+    parent, separator, task = job_id.partition("_")
+    matches = []
+    for row in parse_scontrol_jobs(stdout):
+        actual = row.get("JobId")
+        if separator and ("ArrayJobId" in row or "ArrayTaskId" in row):
+            if not actual or row.get("ArrayJobId") != parent or row.get("ArrayTaskId") != task:
+                continue
+            if actual != job_id and not actual.isdecimal():
+                continue
+            row.update(JobId=job_id, SchedulerJobId=actual)
+        elif actual != job_id:
+            continue
+        matches.append(row)
+    return matches
+
 
 def parse_sacct_jobs(stdout: str) -> list[JsonDict]:
     lines = [line.strip() for line in stdout.splitlines() if line.strip()]

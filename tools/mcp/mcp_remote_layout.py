@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from chem_mcp_shared import (
     REMOTE_DEFAULT_TARGET,
@@ -87,20 +87,30 @@ def remote_task_path_plan(arguments: JsonDict) -> JsonDict:
 
 def remote_task_path_audit(arguments: JsonDict, *, process_executor, remote_executor) -> JsonDict:
     backend = str(arguments.get("backend") or "remote").lower()
-    plan_payload = remote_task_path_plan(arguments)
+    verify_name = bool(optional_string(arguments.get("logical_task_id")))
+    plan_payload = remote_task_path_plan(arguments) if verify_name else remote_task_layout_profile(arguments)
     if plan_payload.get("status") != "ok":
         return plan_payload
-    plan = plan_payload["plan"]
     workdir = str(arguments["workdir"]).rstrip("/")
-    expected = str(plan["workdir"]).rstrip("/")
     findings = []
-    from project_layout import directory_path
+    from project_layout import REMOTE_DIRECTORIES, run_path
+
+    if verify_name:
+        plan = plan_payload["plan"]
+    else:
+        root = plan_payload["remote_root"].rstrip("/")
+        plan = {
+            "project_root": root, "engine": normalize_task_layout_engine(arguments["engine"]),
+            "workdir": workdir, "required_directories": list(REMOTE_DIRECTORIES),
+            "directories": {role: f"{root}/{role}" for role in REMOTE_DIRECTORIES},
+        }
+    expected = str(plan["workdir"]).rstrip("/") if verify_name else None
 
     try:
-        directory_path(plan["project_root"], workdir, role="calculations", remote=True)
+        workdir = str(run_path(plan["project_root"], workdir, remote=True))
     except ValueError as exc:
         findings.append({"code": str(exc), "severity": "BLOCK", "actual": workdir})
-    if workdir != expected:
+    if expected is not None and workdir != expected:
         findings.append(
             {
                 "code": "layout.workdir_mismatch",
@@ -109,26 +119,38 @@ def remote_task_path_audit(arguments: JsonDict, *, process_executor, remote_exec
                 "actual": workdir,
             }
         )
+    if findings:
+        return {"status": "BLOCK", "findings": findings, "workdir": workdir,
+                "expected_workdir": expected, "plan": plan, "inventory": [],
+                "execution": {"status": "not_run"}, "can_promote_to_success": False}
+    run_role = PurePosixPath(workdir).relative_to(plan["project_root"]).as_posix()
+    roles = [*plan["required_directories"], run_role]
     if backend == "local":
-        inventory = local_layout_inventory(Path(plan["project_root"]), plan["required_directories"])
-        for path in Path(workdir).rglob("*"):
-            if path.is_dir() and len(path.relative_to(Path(plan["project_root"])).parts) > 3:
-                findings.append(
-                    {
-                        "code": "layout_directory_depth_exceeded",
-                        "severity": "BLOCK",
-                        "path": str(path),
-                    }
-                )
+        inventory = local_layout_inventory(Path(plan["project_root"]), roles)
+        if inventory[-1]["exists"]:
+            for child in Path(workdir).iterdir():
+                if child.is_symlink():
+                    findings.append({"code": "layout_symlink_directory_forbidden",
+                                     "severity": "BLOCK", "path": str(child)})
+                elif child.is_dir():
+                    for path in child.iterdir():
+                        if path.is_symlink() or path.is_dir():
+                            findings.append({"code": "layout_directory_depth_exceeded",
+                                             "severity": "BLOCK", "path": str(path)})
         execution = {"status": "local"}
     else:
         inventory, execution = remote_layout_inventory(
             arguments,
             plan["project_root"],
-            plan["required_directories"],
+            roles,
             process_executor=process_executor,
             remote_executor=remote_executor,
         )
+        if (execution.get("status") not in {"completed", "fixture"} or execution.get("stdout_truncated")
+                or execution.get("exit_code") not in {None, 0}):
+            findings.append({"code": "layout.inventory_incomplete", "severity": "BLOCK"})
+    if not any(item["path"] == workdir and item["exists"] and item["role"] == run_role for item in inventory):
+        findings.append({"code": "layout.run_directory_unverified", "severity": "BLOCK", "path": workdir})
     observed_roles = {item["role"] for item in inventory}
     for role in set(plan["required_directories"]) - observed_roles:
         inventory.append(
@@ -444,8 +466,8 @@ def local_layout_inventory(workdir: Path, roles: list[str]) -> list[JsonDict]:
     return [
         {
             "role": role,
-            "path": str(workdir / role),
-            "exists": (workdir / role).is_dir(),
+            "path": (workdir / role).as_posix(),
+            "exists": (workdir / role).is_dir() and (workdir / role).resolve() == workdir.resolve() / role,
             "type": "dir",
         }
         for role in roles
@@ -467,7 +489,9 @@ def remote_layout_inventory(
                 '  path="$workdir/$role"',
                 '  if [ -d "$path" ] && [ ! -L "$path" ] && [ "$(readlink -f -- "$path")" = "$path" ]; then printf "%s|dir|1|%s\\n" "$role" "$path"; else printf "%s|dir|0|%s\\n" "$role" "$path"; fi',
                 "done",
-                'find "$workdir" -mindepth 4 -maxdepth 4 -type d -exec printf "depth_violation|dir|1|%s\\n" {} \\;',
+                'if [ -d "$path" ] && [ "$(readlink -f -- "$path")" = "$path" ]; then',
+                '  find "$path" -mindepth 2 -maxdepth 2 -type d -exec printf "depth_violation|dir|1|%s\\n" {} \\;',
+                "fi",
             ]
         )
         execution = remote_executor(

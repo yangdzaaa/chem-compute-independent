@@ -146,7 +146,7 @@ def _state(row: JsonDict | None) -> str:
 def _canonical_job_record(row: JsonDict, job_id: str) -> JsonDict:
     record = dict(row)
     source_job_id = str(record.get("JobId") or record.get("JobID") or "")
-    record["SchedulerJobId"] = str(record.get("JobIdRaw") or source_job_id)
+    record["SchedulerJobId"] = str(record.get("SchedulerJobId") or record.get("JobIdRaw") or source_job_id)
     array = re.fullmatch(r"([0-9]+)_([0-9]+)", source_job_id)
     heterogeneous = re.fullmatch(r"([0-9]+)\+([0-9]+)", source_job_id)
     if array:
@@ -158,18 +158,30 @@ def _canonical_job_record(row: JsonDict, job_id: str) -> JsonDict:
 
 
 def _scontrol_row(stdout: str, job_id: str) -> JsonDict | None:
-    requested_array = _JOB_ID.fullmatch(job_id)
-    matches = []
-    for row in remote_cluster.parse_scontrol_jobs(stdout):
-        matches_id = str(row.get("JobId") or "") == job_id
-        if requested_array and requested_array["task"] is not None:
-            matches_id = matches_id or (
-                str(row.get("ArrayJobId") or "") == requested_array["job"]
-                and str(row.get("ArrayTaskId") or "") == requested_array["task"]
-            )
-        if matches_id:
-            matches.append(_canonical_job_record(row, job_id))
-    return matches[0] if len(matches) == 1 else None
+    matches = remote_cluster.matching_scontrol_jobs(stdout, job_id)
+    return _canonical_job_record(matches[0], job_id) if len(matches) == 1 else None
+
+
+def _group_accounting(stdout: str, job_ids: list[str]) -> dict[str, str]:
+    """Preserve steps, duplicates, numeric aliases and array evidence for each allocation."""
+    lines = stdout.splitlines()
+    if not lines:
+        return {}
+    header = [name.strip().lower() for name in lines[0].split("|")]
+    if "jobid" not in header:
+        return {}
+    columns = [header.index(name) for name in ("jobid", "jobidraw") if name in header]
+    groups = {job: [lines[0]] for job in job_ids}
+    for line in lines[1:]:
+        parts = line.split("|")
+        if len(parts) != len(header):
+            continue
+        identities = {parts[index].strip().partition(".")[0] for index in columns}
+        identities.add(parts[columns[0]].strip().partition("_")[0])
+        for job in identities:
+            if job in groups:
+                groups[job].append(line)
+    return {job: "\n".join(rows) for job, rows in groups.items()}
 
 
 def _sacct_rows(stdout: str, job_id: str) -> tuple[list[JsonDict], bool]:
@@ -383,7 +395,7 @@ def _observe_job(
     return None, None, "scheduler_job_not_found"
 
 
-def remote_slurm_monitor_snapshot(arguments: JsonDict) -> JsonDict:
+def remote_slurm_monitor_snapshot(arguments: JsonDict, *, controller_batch=None) -> JsonDict:
     """Observe only the requested Slurm allocations; never read job directories."""
     try:
         target = normalize_remote_target(str(arguments.get("target") or "").strip() or None)
@@ -412,19 +424,53 @@ def remote_slurm_monitor_snapshot(arguments: JsonDict) -> JsonDict:
 
     def probe(command: str, tool_id: str) -> tuple[str, JsonDict]:
         remaining = deadline - time.monotonic()
-        if not fixture_mode and remaining < 1:
+        if not fixture_mode and remaining <= 0:
             return "", {"status": "failed", "failure_class": "monitor_deadline_exceeded", "tool_id": tool_id}
         return remote_cluster.remote_text_or_fixture(
-            {**arguments, "timeout_seconds": min(120, max(1, int(remaining)))},
+            {**arguments, "timeout_seconds": min(120, remaining) if not fixture_mode else requested_timeout},
             command, tool_id=tool_id, side_effect_level="P3_remote_probe",
+            **({"preserve_stdout": True} if batch is not None else {}),
         )
 
     command_prefix = ["env", "TZ=UTC"] if arguments.get("_scheduler_timezone") == "UTC" else []
     accounting_unavailable = False
 
+    batch = None
+    if (controller_batch and len(job_ids) > 1 and not fixture_mode
+            and not command_prefix and not arguments.get("_executor")):
+        batch = controller_batch(job_ids, include_sacct=False)
+    controllers = {}
+    if batch is not None:
+        for job_id in job_ids:
+            controllers[job_id] = batch.probe(
+                {**arguments, "_probe_id": job_id, "timeout_seconds": requested_timeout}, "scontrol"
+            )
+    accounting_ids = []
+    for job_id, (payload, execution) in controllers.items():
+        row = _scontrol_row(payload, job_id) if _execution_succeeded(execution) else None
+        if row is None or (_state(row) not in _ACTIVE_STATES and not _has_heterogeneous_identity(row)
+                           and not _is_array_parent(job_id, row, False)):
+            accounting_ids.append(job_id)
+    accounting_reads = {}
+
+    def accounting_probe(job_id, columns):
+        # Keep the original JobIDRaw and array-parent evidence in the table.
+        # Each consumer selects its own exact allocation, never a job step.
+        ids = ",".join(accounting_ids) if accounting_ids else job_id
+        key = (ids, columns)
+        if key not in accounting_reads:
+            command = quote_linux_args([*command_prefix, "sacct", "-j", ids, f"--format={columns}", "-P"])
+            output, receipt = probe(command, f"slurm-sacct:{job_id}")
+            if not accounting_ids:
+                return output, receipt
+            groups = _group_accounting(output, accounting_ids) if _execution_succeeded(receipt) else {}
+            accounting_reads[key] = groups, receipt
+        groups, receipt = accounting_reads[key]
+        return groups.get(job_id, ""), dict(receipt)
+
     for job_id in job_ids:
         scontrol_command = quote_linux_args([*command_prefix, "scontrol", "show", "job", job_id, "-o"])
-        scontrol_stdout, scontrol_execution = probe(scontrol_command, f"slurm-scontrol:{job_id}")
+        scontrol_stdout, scontrol_execution = controllers.get(job_id) or probe(scontrol_command, f"slurm-scontrol:{job_id}")
         scontrol_ok = _execution_succeeded(scontrol_execution)
         controller_row = _scontrol_row(scontrol_stdout, job_id) if scontrol_ok else None
         if controller_row is not None and (
@@ -443,19 +489,13 @@ def remote_slurm_monitor_snapshot(arguments: JsonDict) -> JsonDict:
             sacct_stdout = ""
             sacct_execution = {"status": "not_run", "failure_class": remote_cluster.SLURM_ACCOUNTING_UNAVAILABLE}
         else:
-            sacct_command = quote_linux_args(
-                [*command_prefix, "sacct", "-j", job_id, f"--format={_SACCT_FORMAT}", "-P"]
-            )
-            sacct_stdout, sacct_execution = probe(sacct_command, f"slurm-sacct:{job_id}")
+            sacct_stdout, sacct_execution = accounting_probe(job_id, _SACCT_FORMAT)
             if not _execution_succeeded(sacct_execution) and re.search(
                 r"invalid (?:field|format)|unknown field", str(sacct_execution.get("stderr") or ""), re.I
             ):
                 # Retain scheduler identity/state on older Slurm versions. The
                 # omitted resource values remain explicitly unavailable.
-                sacct_stdout, sacct_execution = probe(
-                    quote_linux_args([*command_prefix, "sacct", "-j", job_id, f"--format={_BASE_SACCT_FORMAT}", "-P"]),
-                    f"slurm-sacct:{job_id}",
-                )
+                sacct_stdout, sacct_execution = accounting_probe(job_id, _BASE_SACCT_FORMAT)
                 sacct_execution["resource_fields_available"] = False
             if not _execution_succeeded(sacct_execution) and remote_cluster.slurm_accounting_unavailable(
                 sacct_execution.get("stderr")

@@ -1560,7 +1560,9 @@ def test_remote_cancel_gaussian_job_binds_exact_scheduler_job(
 
     assert allowed["status"] == "cancelled"
     assert len(scheduler_calls) == 1
-    assert scheduler_calls[0]["remote_command"] == "'scancel' '41546'"
+    script = scheduler_calls[0]["remote_command"]
+    assert "squeue --local" in script and "readlink -f" in script
+    assert "scancel" in script and "41546" in script
 
 
 def test_remote_gaussian_scratch_check_is_read_only(monkeypatch: Any) -> None:

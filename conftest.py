@@ -10,6 +10,13 @@ for src in sorted((ROOT / "packages").glob("*/src")):
 
 # Configure historical transport fixtures before any workspace package is imported.
 # Production deliberately has no personal cluster defaults.
+if os.name == "posix":
+    # Keep the test transport local in subprocesses as well. Explicit isolated
+    # transport fixtures can still supply their own CHEM_COMPUTE_COMMAND_SSH.
+    isolated_ssh = ROOT / "fixtures" / "ops" / "ssh"
+    os.environ["CHEM_COMPUTE_COMMAND_SSH"] = str(isolated_ssh)
+    os.environ["PATH"] = os.pathsep.join([str(isolated_ssh.parent), os.environ.get("PATH", "")])
+
 for key, value in {
     "CHEM_REMOTE_PROFILE_ID": "yzw-cluster",
     "CHEM_REMOTE_SSH_TARGET": "yzw-cluster",

@@ -160,7 +160,7 @@ def cluster_and_command_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_scheduler",
-            description="Run audited scheduler observation or cancellation commands. Read-only Slurm sstat accepts one job or step ID and returns structured resource metrics. Generic sbatch/qsub submission is blocked and must use an engine submission service.",
+            description="Observe scheduler or cancel exact jobs. scancel requires exact job or array element IDs in args and their actual scheduler workdir. Read-only Slurm sstat accepts one job or step ID and returns structured resource metrics. Generic sbatch/qsub submission requires an engine submission service.",
             input_schema=object_schema(
                 {
                     "target": {"type": "string"},
@@ -214,12 +214,13 @@ def scheduler_observation_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_node_status",
-            description="Return a stable parsed Slurm node status view.",
+            description="Return physical Slurm nodes. Set dedupe=false for per-partition rows, include_gpu=true for raw GRES and usage.",
             input_schema=object_schema(
                 {
                     "target": {"type": "string"},
                     "nodes": {"type": "array", "items": {"type": "string"}},
-                    "dedupe": {"type": "boolean"},
+                    "dedupe": {"type": "boolean", "default": True},
+                    "include_gpu": {"type": "boolean", "default": False},
                     "full_node_only": {"type": "boolean"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300},
                     "fixture_stdout": {"type": "string"},

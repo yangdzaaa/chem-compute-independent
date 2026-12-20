@@ -31,7 +31,7 @@ def monitor_vasp_campaign_readonly(arguments: JsonDict) -> JsonDict:
     idle_nodes = [
         str(node.get("node"))
         for node in nodes.get("nodes", [])
-        if "idle" in str(node.get("state") or "").lower()
+        if node.get("eligible_for_full_node_submit") is True
     ]
     queue_summary = queue_jobs_to_vasp_task_state_summary(queue.get("jobs", []))
     dag_summary = dict(dag.get("summary") or {})
