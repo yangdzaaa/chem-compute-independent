@@ -19,6 +19,34 @@ def _scf(token):
     return f" SCF Done: E(RHF) = {token} A.U.\n"
 
 
+@pytest.mark.parametrize("trailing", [_scf("-2.0"), " Frequencies --  200.0\n", " EUMP2 = -1.3\n"])
+def test_appended_results_need_a_new_completed_step(trailing):
+    text = PREFIX + NORMAL + trailing
+    scanner = GaussianLogScanner()
+    scanner.consume(PREFIX + NORMAL)
+    scanner.consume(trailing)
+    for parsed in (parse_gaussian_text(text), scanner.result()):
+        result = gate_gaussian_result("single_point", {"parsed": parsed})
+        assert "ambiguous_restart_after_termination" in result["blockers"]
+    assert _fixture_parse(text).parser_quality_gate.status == GateStatus.BLOCKED
+    assert gate_gaussian_result("single_point", {"log_text": text + PREFIX + NORMAL})["status"] == "PASS"
+
+
+def test_hpmodes_precision_repeat_does_not_duplicate_vibrations_across_buffers(tmp_path):
+    # Gaussian 16 A.03 prints the high-precision displacements before its standard table.
+    from chem_compute_gaussian.log_progress import advance
+
+    hp = "       Frequencies ---  2169.8418 4141.3174 4392.4494\n"
+    standard = " Frequencies --   2169.8418   4141.3174   4392.4494\n"
+    log = tmp_path / "hp.log"
+    log.write_text(PREFIX + hp + " padding\n" * 20 + standard + NORMAL)
+    result = parse_gaussian_file({"path": str(log), "use_cclib": False, "max_bytes": 128})["parsed"]
+    assert result["invalid_frequency_count"] == 0
+    assert result["frequencies_cm1"] == [2169.8418, 4141.3174, 4392.4494]
+    assert advance(advance({}, hp.encode()), standard.encode())["progress"]["frequency_count"] == 3
+    assert parse_gaussian_text(PREFIX + hp + NORMAL)["frequency_count"] == 0
+
+
 def _fixture_parse(text):
     artifact = ArtifactReceipt(
         artifact_id="artifact.final-scf",

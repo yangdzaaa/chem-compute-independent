@@ -11,7 +11,7 @@ ORCA_STATE = re.compile(
     r"^\s*(?:Total Charge|Multiplicity)|terminated normally|error termination|NOT CONVERGED|QM/?MM",
     re.I,
 )
-GAUSSIAN_FREQUENCY = re.compile(r"Frequencies\s+--", re.I)
+GAUSSIAN_FREQUENCY = re.compile(r"Frequencies[ \t]+--(?!-)", re.I)
 ORCA_FREQUENCY = "VIBRATIONAL FREQUENCIES"
 GAUSSIAN_OBSERVATIONS = (
     "charge", "normal termination", "error termination", "optimization stopped",

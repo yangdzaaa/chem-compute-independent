@@ -6,6 +6,7 @@ from datetime import timedelta
 from hashlib import sha256
 from types import SimpleNamespace
 
+import pytest
 from chem_compute_orca.inputs import audit_input
 from chem_compute_orca.results import assess_output, current_segment, input_binding, parse_output
 
@@ -46,6 +47,46 @@ def parse(tmp_path, text):
     path = tmp_path / "water.out"
     path.write_text(text)
     return parse_output(path, use_cclib=False)
+
+
+@pytest.mark.parametrize("bad", ["NaN", "*****", "1.2junk", "1D+999", ""])
+def test_bad_final_energy_cannot_reuse_earlier_step(tmp_path, bad):
+    from chem_compute_orca.results import single_point_reference
+
+    text = OUTPUT.replace("THE OPTIMIZATION", f"FINAL SINGLE POINT ENERGY {bad}\nTHE OPTIMIZATION")
+    parsed = parse(tmp_path, text)
+    assert parsed["last_scf_energy_hartree"] is None
+    assert "orca_final_energy_missing" in assess_output(parsed, {})["blockers"]
+    with pytest.raises(ValueError):
+        single_point_reference(text)
+
+
+def test_native_qualification_and_progress_reject_ambiguous_appended_results(tmp_path):
+    from chem_compute_orca.project_engine import OrcaProjectEngine
+
+    text = OUTPUT + "FINAL SINGLE POINT ENERGY -60.0\n"
+    assert "ambiguous_restart_after_termination" in assess_output(parse(tmp_path, text), {})["blockers"]
+    assert assess_output(parse(tmp_path, text + OUTPUT), {})["status"] == "pass"
+    progress = OrcaProjectEngine(None).progress(
+        [{"name": "input.out", "status": "observed", "text": text}], {}
+    )
+    assert progress["phase"] == "error"
+
+
+def test_fortran_exponents_in_progress_and_printed_quantities(tmp_path):
+    from chem_compute_orca.log_progress import advance
+
+    text = OUTPUT.replace("1000.00", "-1d3").replace("42.0", "4.2D1")
+    text = text.replace("FINAL SINGLE", "Expectation value of <S**2> : 7.5d-1\nFINAL SINGLE")
+    parsed = parse(tmp_path, text)
+    assert parsed["printed_electronic"]["s2"] == 0.75
+    assert parsed["vibrations"]["vibirs"] == [42, 0, 84]
+    geometry = "Geometry convergence\n" + "".join(
+        f"{key} 1d-3 2d-3 YES\n" for key in ("RMS gradient", "MAX gradient", "RMS step", "MAX step")
+    )
+    progress = advance({}, (geometry + text).encode())["progress"]
+    assert progress["imaginary_count"] == 1
+    assert progress["max_gradient_ratio_trend"] == [0.5]
 
 
 def test_ts_mode_identity_and_follow_up(tmp_path):
@@ -116,6 +157,33 @@ def test_missing_ir_rows_do_not_become_zero_or_a_complete_spectrum(tmp_path):
         "orca_paired_ir_intensities_missing"
         in assess_output(parsed, {"frequency_requested": True})["blockers"]
     )
+
+
+@pytest.mark.parametrize("bad", ["*****", "NaN", "1d999"])
+def test_broken_frequency_does_not_silently_reduce_mode_count(tmp_path, bad):
+    parsed = parse(tmp_path, OUTPUT.replace("2000.00 cm**-1", bad + " cm**-1"))
+    assert assess_output(parsed, {"frequency_requested": True})["status"] == "blocked"
+    assert parsed["ir_spectrum"]["status"] == "unavailable"
+
+
+def test_duplicate_ir_rows_do_not_overwrite_modes(tmp_path):
+    text = OUTPUT.replace("****ORCA", " 6: 1000.00 0.0001 135.0 0.1 ( 0.0 0.0 0.0 )\n****ORCA")
+    parsed = parse(tmp_path, text)
+    assert parsed["vibrations"]["vibfreqs"] == [1000, 2000, 3000]
+    assert parsed["ir_spectrum"]["status"] == "unavailable"
+
+
+def test_invalid_scan_total_cannot_be_confirmed_by_progress(tmp_path):
+    from chem_compute_orca.log_progress import advance
+
+    text = (
+        "RELAXED SURFACE SCAN STEP 1\nFINAL SINGLE POINT ENERGY -10.0\n"
+        "THE OPTIMIZATION HAS CONVERGED\nFINAL SINGLE POINT ENERGY *****\n"
+        "****ORCA TERMINATED NORMALLY****\n"
+    )
+    assert parse(tmp_path, text)["scan_points"][0]["energy_hartree"] is None
+    progress = advance({}, text.encode())["progress"]
+    assert progress["scan_energy_count"] == 0 and "last_confirmed_scan_point" not in progress
 
 
 def test_transition_dipole_square_is_not_km_per_mole(tmp_path):

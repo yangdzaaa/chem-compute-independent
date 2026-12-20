@@ -106,9 +106,12 @@ def test_native_external_geometry_stays_in_the_same_immutable_bundle(tmp_path):
     )
 
 
-def test_external_final_geometry_recovery_updates_xyz_and_preserves_input(monkeypatch, tmp_path):
+@pytest.mark.parametrize("unit", ["", " Bohrs"])
+def test_external_final_geometry_recovery_updates_xyz_and_preserves_input(monkeypatch, tmp_path, unit):
     import chem_compute_orca.project_engine as module
+    from ase.units import Bohr
 
+    factor = Bohr if unit else 1
     monkeypatch.setattr(
         module,
         "parse_output",
@@ -116,11 +119,11 @@ def test_external_final_geometry_recovery_updates_xyz_and_preserves_input(monkey
             "source_unchanged": True,
             "cclib": {
                 "status": "ok",
-                "metadata": {"keywords": ["HF", "STO-3G"]},
+                "metadata": {"keywords": ("HF STO-3G" + unit).split()},
                 "data": {
                     "atomnos": [1, 1],
                     "atomcoords": [
-                        [[0.0, 0.0, 0.0], [0.0, 0.0, 0.8]],
+                        [[0.0, 0.0, 0.0], [0.0, 0.0, 0.8 * factor]],
                         [[0.0, 0.0, 0.0], [0.0, 0.0, 0.75]],
                     ],
                     "charge": 0,
@@ -130,7 +133,7 @@ def test_external_final_geometry_recovery_updates_xyz_and_preserves_input(monkey
         },
     )
     original = {
-        "h2.inp": b'! HF STO-3G\n* xyzfile 0 1 "h2.xyz"\n',
+        "h2.inp": f'! HF STO-3G{unit}\n* xyzfile 0 1 "h2.xyz"\n'.encode(),
         "h2.xyz": b"2\nH2\nH 0 0 0\nH 0 0 .8\n",
     }
     recovered = OrcaProjectEngine(None).final_geometry_inputs(
@@ -138,7 +141,7 @@ def test_external_final_geometry_recovery_updates_xyz_and_preserves_input(monkey
     )
     assert recovered["h2.inp"] == original["h2.inp"]
     geometry = module.OrcaWorkbenchAdapter().read_structure("h2.xyz", recovered["h2.xyz"])
-    assert geometry["positions"][1][2] == 0.75
+    assert geometry["positions"][1][2] == pytest.approx(0.75 / factor)
 
 
 def test_final_geometry_recovery_rejects_ambiguous_compound_parent(monkeypatch, tmp_path):

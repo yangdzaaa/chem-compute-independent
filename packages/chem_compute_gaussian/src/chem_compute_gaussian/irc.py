@@ -16,6 +16,7 @@ from .family_evidence import (
     extract_family_evidence,
     finite_numbers,
 )
+from .log_metadata import finite_number, frequency_observations
 
 _RESULT_AFTER_END = re.compile(
     r"(?im)^[ \t]*(?:Normal termination of Gaussian|SCF Done:|(?:Standard|Input) orientation:|"
@@ -137,7 +138,7 @@ def endpoint_record(segment, role, *, family_evidence=None):
             if len(fields) != 6 or int(fields[0]) != len(nums) + 1:
                 raise ValueError(role + "_invalid_orientation_row")
             nums.append(int(fields[1]))
-            xyz.append(list(map(float, fields[3:])))
+            xyz.append(list(map(finite_number, fields[3:])))
         else:
             raise ValueError(role + "_unfinished_orientation")
         if not nums:
@@ -213,11 +214,9 @@ def endpoint_record(segment, role, *, family_evidence=None):
             or evidence["irc_completion_count"]
         ):
             raise ValueError(role + "_stationary_point_missing")
-        record["frequencies_cm1"] = [
-            v
-            for row in re.findall(r"(?m)^\s*Frequencies\s+--\s*(.+)$", segment[opt:])
-            for v in finite_numbers(row)
-        ]
+        record["frequencies_cm1"], invalid = frequency_observations(segment[opt:])
+        if invalid:
+            raise ValueError("frequency_values_invalid_or_nonfinite")
     record["route"] = route
     if role in ("stationary", "frequency", "reactant", "product"):
 
@@ -225,7 +224,7 @@ def endpoint_record(segment, role, *, family_evidence=None):
             matches = re.findall(pattern, segment, re.I)
             if len(matches) != 1:
                 raise ValueError("gaussian_single_thermal_block_required")
-            return float(matches[0].replace("D", "E"))
+            return finite_number(matches[0])
 
         if record.get("energy_scope") == "oniom" and role in ("reactant", "product"):
             total = evidence["oniom_extrapolated_energy_hartree"]
@@ -237,18 +236,18 @@ def endpoint_record(segment, role, *, family_evidence=None):
             }
             return record
         thermal_patterns = (
-            r"Temperature\s+([\d.]+)\s+Kelvin",
-            r"Pressure\s+([\d.]+)\s+Atm",
-            r"Sum of electronic and thermal Free Energies\s*=\s*([-\d.D+E]+)",
+            rf"Temperature\s+({NUMBER})\s+Kelvin",
+            rf"Pressure\s+({NUMBER})\s+Atm",
+            rf"Sum of electronic and thermal Free Energies\s*=\s*({NUMBER})(?=\s|$)",
         )
         thermal_matches = [re.findall(pattern, segment, re.I) for pattern in thermal_patterns]
         if role in ("stationary", "frequency") or any(thermal_matches):
             if any(len(matches) != 1 for matches in thermal_matches):
                 raise ValueError("gaussian_single_thermal_block_required")
             record.update(
-                temperature=float(thermal_matches[0][0].replace("D", "E")),
-                pressure=float(thermal_matches[1][0].replace("D", "E")),
-                freeenergy=float(thermal_matches[2][0].replace("D", "E")),
+                temperature=finite_number(thermal_matches[0][0]),
+                pressure=finite_number(thermal_matches[1][0]),
+                freeenergy=finite_number(thermal_matches[2][0]),
             )
         enthalpies = re.findall(rf"(?im)^[ \t]*Sum of electronic and thermal Enthalpies\s*=\s*({NUMBER})[ \t\r]*$", segment)
         enthalpy_corrections = re.findall(
@@ -265,7 +264,7 @@ def endpoint_record(segment, role, *, family_evidence=None):
         elif len(enthalpy_corrections) > 1:
             record.pop("enthalpy", None)
             record["enthalpy_reason"] = "ambiguous_printed_enthalpy_correction"
-        energies = re.findall(r"SCF Done:\s+E\([^)]+\)\s*=\s*([-\d.D+E]+)", segment)
+        energies = re.findall(r"(?m)^[ \t]*SCF Done:([^\r\n]*)", segment)
         if record.get("energy_scope") == "oniom":
             total = evidence["oniom_extrapolated_energy_hartree"]
             correction = one(r"Thermal correction to Gibbs Free Energy\s*=\s*([-\d.D+E]+)")
@@ -275,7 +274,10 @@ def endpoint_record(segment, role, *, family_evidence=None):
             return record
         if not energies or re.search(r"EUMP2|CCSD\(|E\(CORR\)", segment, re.I):
             raise ValueError("gaussian_unambiguous_scf_reference_required")
-        record["electronic"] = float(energies[-1].replace("D", "E"))
+        energy = re.match(rf"\s+E\([^)]+\)\s*=\s*({NUMBER})(?=\s|$)", energies[-1])
+        if not energy:
+            raise ValueError("gaussian_unambiguous_scf_reference_required")
+        record["electronic"] = finite_number(energy[1])
         record["energy_evidence"] = {
             "value_hartree": record["electronic"],
             "source": "SCF Done",

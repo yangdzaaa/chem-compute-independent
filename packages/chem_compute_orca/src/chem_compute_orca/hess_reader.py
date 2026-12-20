@@ -12,6 +12,8 @@ import numpy as np
 from ase.data import atomic_numbers
 from ase.units import Bohr
 
+from .inputs import printed_number
+
 
 def parse_hess(text: str) -> dict[str, Any]:
     sections = {}
@@ -38,30 +40,34 @@ def parse_hess(text: str) -> dict[str, Any]:
     if not atoms or int(atoms[0][1]) != len(atoms) - 1:
         raise ValueError("hess_atoms_missing_or_truncated")
     rows = [line.split() for _, line in atoms[1:]]
+    if not rows or any(len(row) != 5 or row[0].capitalize() not in atomic_numbers for row in rows):
+        raise ValueError("hess_invalid_atom_row")
     count, dim = len(rows), len(rows) * 3
     result: dict[str, Any] = {"atomnos": [atomic_numbers[row[0].capitalize()] for row in rows],
-        "atommasses": [float(row[1]) for row in rows],
-        "atomcoords": [[[float(value) * Bohr for value in row[2:5]] for row in rows]],
+        "atommasses": [printed_number(row[1]) for row in rows],
+        "atomcoords": [[[printed_number(value) * Bohr for value in row[2:5]] for row in rows]],
         "source_lines": {key: lines[0][0] for key, lines in sections.items() if lines},
         "displacement_convention": "cartesian", "normal_termination": None}
     for section, key in (("$charge", "charge"), ("$multiplicity", "mult")):
-        if sections.get(section):
-            value = float(sections[section][0][1])
+        if section in sections:
+            if len(sections[section]) != 1:
+                raise ValueError("hess_invalid_" + key)
+            value = printed_number(sections[section][0][1])
             if not value.is_integer() or (key == "mult" and value < 1):
                 raise ValueError("hess_invalid_" + key)
             result[key] = int(value)
     frequencies = sections.get("$vibrational_frequencies", [])
-    if frequencies:
-        if int(frequencies[0][1]) != dim or len(frequencies) != dim + 1:
+    if "$vibrational_frequencies" in sections:
+        if len(frequencies) != dim + 1 or int(frequencies[0][1]) != dim:
             raise ValueError("hess_frequency_dimension_mismatch")
         pairs = [line.split() for _, line in frequencies[1:]]
-        if [int(row[0]) for row in pairs] != list(range(dim)):
+        if any(len(row) != 2 or int(row[0]) != i for i, row in enumerate(pairs)):
             raise ValueError("hess_frequency_index_mismatch")
-        result["vibfreqs"] = [float(row[1]) for row in pairs]
+        result["vibfreqs"] = [printed_number(row[1]) for row in pairs]
         result["mode_indices"] = list(range(dim))
     modes = sections.get("$normal_modes", [])
-    if modes:
-        if [int(n) for n in modes[0][1].split()] != [dim, dim]:
+    if "$normal_modes" in sections:
+        if not modes or [int(n) for n in modes[0][1].split()] != [dim, dim]:
             raise ValueError("hess_mode_dimension_mismatch")
         if dim * dim > 20_000_000:
             raise ValueError("hess_mode_matrix_limit")
@@ -79,15 +85,23 @@ def parse_hess(text: str) -> dict[str, Any]:
             else:
                 if int(tokens[0]) != next_row or len(tokens) != len(columns) + 1 or seen[next_row, columns].any():
                     raise ValueError("hess_mode_row_invalid_or_duplicate")
-                matrix[next_row, columns] = [float(t.replace("D", "E")) for t in tokens[1:]]
+                matrix[next_row, columns] = [printed_number(t) for t in tokens[1:]]
                 seen[next_row, columns] = True
                 next_row += 1
-        if not seen.all() or not np.isfinite(matrix).all():
+        if next_row != dim or not seen.all() or not np.isfinite(matrix).all():
             raise ValueError("hess_mode_matrix_truncated_or_nonfinite")
         result["vibdisps"] = matrix.T.reshape(dim, count, 3).tolist()
     for key, target in (("$actual_temperature", "temperature"), ("$act_energy", "electronic_energy_hartree")):
-        if key in sections and len(sections[key]) == 1:
-            result[target] = float(sections[key][0][1])
+        if key in sections:
+            if len(sections[key]) != 1:
+                raise ValueError("hess_invalid_" + target)
+            value = printed_number(sections[key][0][1])
+            # ORCA 6.1.1 analytical Freq can print two zeros here even when
+            # the companion output has a finite nonzero total and 298.15 K.
+            if value == 0:
+                result.setdefault("unverified_hess_scalars", {})[key] = value
+            else:
+                result[target] = value
     for section, target in (("$ir_spectrum", "vibirs"), ("$raman_spectrum", "vibramans")):
         if section not in sections or "vibfreqs" not in result:
             continue
@@ -96,13 +110,14 @@ def parse_hess(text: str) -> dict[str, Any]:
             result.setdefault("warnings", []).append("hess_raman_activity_unit_unconfirmed")
             continue
         lines = sections[section]
-        if int(lines[0][1]) != dim or len(lines) != dim + 1:
+        if len(lines) != dim + 1 or int(lines[0][1]) != dim:
             raise ValueError("hess_spectrum_dimension_mismatch")
-        table = [[float(t.replace("D", "E")) for t in line.split()] for _, line in lines[1:]]
-        if any(len(row) < 2 or abs(row[0] - frequency) > .05 or row[1] < 0
+        table = [[printed_number(t) for t in line.split()] for _, line in lines[1:]]
+        if any(len(row) != len(table[0]) or len(row) < 2 or not np.isfinite(row[:2]).all()
+            or abs(row[0] - frequency) > .05 or row[1] < 0
             for row, frequency in zip(table, result["vibfreqs"], strict=True)):
             raise ValueError("hess_spectrum_frequency_pairing_mismatch")
-        # ORCA six-column IR: frequency, T², km/mol, Tx, Ty, Tz.
+        # ORCA 6.1.1 six-column IR: wavenumber, eps, Int (km/mol), Tx, Ty, Tz.
         column = 2 if section == "$ir_spectrum" and all(len(row) == 6 for row in table) else 1
         if any(not np.isfinite(row[column]) or row[column] < 0 for row in table):
             raise ValueError("hess_invalid_spectrum_intensity")
@@ -110,7 +125,8 @@ def parse_hess(text: str) -> dict[str, Any]:
             result["ir_transition_dipole_squared"] = [row[1] for row in table]
         else:
             result[target] = [row[column] for row in table]
-    for key in ("atomcoords", "atommasses", "vibfreqs", "vibirs", "vibramans"):
+    for key in ("atomcoords", "atommasses", "vibfreqs", "vibirs", "vibramans",
+                "temperature", "electronic_energy_hartree"):
         if key in result and not np.isfinite(result[key]).all():
             raise ValueError("hess_nonfinite_quantity:" + key)
     return result

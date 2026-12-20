@@ -70,7 +70,7 @@ def advance(state, raw):
             electronic.consume_correlated(line)
             if electronic.post_termination_energy:
                 p.update(termination="error", reason="ambiguous_restart_after_termination")
-        if "Frequencies --" in line:
+        if "Frequencies" in line:
             values = frequency_values(line)
             p["frequency_count"] = p.get("frequency_count", 0) + len(values)
             p["imaginary_count"] = p.get("imaginary_count", 0) + sum(v < 0 for v in values)

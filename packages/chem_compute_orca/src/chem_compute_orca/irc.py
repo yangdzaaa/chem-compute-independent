@@ -6,7 +6,15 @@ import re
 from ase.data import atomic_numbers
 from chem_compute_core.molecular_irc import continuation_seed, printed_path_frames
 
-from .results import IRC_POINT, NUMBER, electronic_route, printed_vibrations, without_credits
+from .inputs import printed_number
+from .results import (
+    IRC_POINT,
+    NUMBER,
+    electronic_route,
+    final_energy_records,
+    printed_vibrations,
+    without_credits,
+)
 
 
 def render_continuation(record, role, settings, segment):
@@ -166,7 +174,7 @@ def endpoint_record(segment, role):
             if len(fields) != 4:
                 raise ValueError(role + "_invalid_cartesian_row")
             nums.append(atomic_numbers[fields[0].capitalize()])
-            xyz.append(list(map(float, fields[1:])))
+            xyz.append(list(map(printed_number, fields[1:])))
         if not nums:
             raise ValueError(role + "_empty_cartesian_frame")
         frames.append((nums, xyz))
@@ -217,31 +225,31 @@ def endpoint_record(segment, role):
             matches = re.findall(pattern, segment, re.I)
             if len(matches) != 1:
                 raise ValueError("orca_single_thermal_block_required")
-            return float(matches[0].replace("D", "E"))
+            return printed_number(matches[0])
 
         thermal_patterns = (
-            r"Temperature\s+\.+\s*([\d.]+)\s+K\b",
-            r"Pressure\s+\.+\s*([\d.]+)\s+atm\b",
-            r"Final Gibbs free energy\s+\.+\s*([-\d.D+E]+)\s+Eh\b",
+            rf"Temperature\s+\.+\s*({NUMBER})\s+K\b",
+            rf"Pressure\s+\.+\s*({NUMBER})\s+atm\b",
+            rf"Final Gibbs free energy\s+\.+\s*({NUMBER})\s+Eh\b",
         )
         thermal_matches = [re.findall(pattern, segment, re.I) for pattern in thermal_patterns]
         if role in ("stationary", "frequency") or any(thermal_matches):
             if any(len(matches) != 1 for matches in thermal_matches):
                 raise ValueError("orca_single_thermal_block_required")
             record.update(
-                temperature=float(thermal_matches[0][0].replace("D", "E")),
-                pressure=float(thermal_matches[1][0].replace("D", "E")),
-                freeenergy=float(thermal_matches[2][0].replace("D", "E")),
+                temperature=printed_number(thermal_matches[0][0]),
+                pressure=printed_number(thermal_matches[1][0]),
+                freeenergy=printed_number(thermal_matches[2][0]),
             )
         enthalpies = re.findall(rf"(?im)^[ \t]*Total Enthalpy\s+\.+\s*({NUMBER})\s+Eh\b", segment)
         if enthalpies and len(set(enthalpies)) == 1:
             record["enthalpy"] = float(re.sub(r"[dD]", "E", enthalpies[0]))
         elif len(enthalpies) > 1:
             record["enthalpy_reason"] = "ambiguous_printed_enthalpy"
-        energies = re.findall(r"FINAL SINGLE POINT ENERGY\s+([-\d.D+E]+)", segment)
-        if not energies:
+        energies = list(final_energy_records(segment))
+        if not energies or energies[-1][1] is None:
             raise ValueError("orca_final_energy_missing")
-        record["electronic"] = float(energies[-1].replace("D", "E"))
+        record["electronic"] = energies[-1][1]
         record["energy_evidence"] = {
             "value_hartree": record["electronic"],
             "source": "FINAL SINGLE POINT ENERGY",

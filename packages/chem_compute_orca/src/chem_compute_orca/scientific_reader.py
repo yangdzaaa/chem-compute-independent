@@ -28,7 +28,7 @@ from chem_compute_orca.results import (
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v25"
+VERSION = "orca.scientific-reader.v26"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*\*+[ \t]*ORCA TERMINATED NORMALLY[ \t]*\*+")
 THERMAL_FIELDS = {
