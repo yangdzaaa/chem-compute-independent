@@ -7,6 +7,7 @@ import json
 import os
 import re
 import stat
+import sys
 import tempfile
 import zlib
 from collections import OrderedDict
@@ -24,6 +25,9 @@ _MAX_DISK = 128 * 1024 * 1024
 # Leave room for the envelope, two copies of the selection path and the continuation.
 _CHUNK_BYTES = 14 * 1024
 _MEMORY: OrderedDict[str, bytes] = OrderedDict()
+# Keep only immutable JSON text, never the full parsed graph of a large batch.
+_SELECTIONS: OrderedDict[tuple, tuple[str, str, str | None]] = OrderedDict()
+_MAX_SELECTION_MEMORY = 16 * 1024 * 1024
 _LOCK = Lock()
 _REF = re.compile(r"[0-9a-f]{64}")
 _READ = "chem_compute_call_tool"
@@ -103,27 +107,67 @@ def _save(body: bytes) -> tuple[str | None, str]:
     return key, "process_only"
 
 
-def _load(key: str) -> bytes:
+def _select(data: bytes, key: str, path: list) -> tuple[str, str, str | None]:
+    if len(data) > _MAX_DOCUMENT or _key(data) != key:
+        raise ValueError("result_ref_integrity_failed")
+    document = json.loads(data)
+    value = document
+    for part in path:
+        if not (
+            (isinstance(part, str) and isinstance(value, dict) and part in value)
+            or (type(part) is int and isinstance(value, list) and 0 <= part < len(value))
+        ):
+            raise ValueError("result_path_missing")
+        value = value[part]
+    raw = _json(value) if path else data.decode()
+    status = document.get("status")
+    return (
+        raw, hashlib.sha256(raw.encode() if path else data).hexdigest(),
+        status if isinstance(status, str) and len(status) <= 128 else None,
+    )
+
+
+def _version(stream):
+    info = os.fstat(stream.fileno())
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _selection(key: str, path: list) -> tuple[str, str, str | None]:
+    from mcp_discovery import _schema_scope
+    from mcp_read_cache import _open_owned
+
     if not isinstance(key, str) or not _REF.fullmatch(key):
         raise ValueError("result_ref_invalid")
     with _LOCK:
         compressed = _MEMORY.get(key)
-    if compressed is None:
-        from mcp_read_cache import _open_owned
-
-        directory = _directory()
-        if not directory:
-            raise FileNotFoundError
-        with (
-            os.fdopen(_open_owned(directory / (key + ".json.gz"), os.O_RDONLY), "rb") as stream,
-            gzip.GzipFile(fileobj=stream) as zipped,
-        ):
+    if compressed is not None:
+        return _select(gzip.decompress(compressed), key, path)
+    directory = _directory()
+    if not directory:
+        raise FileNotFoundError
+    # Reopen on every page. Pruning, replacement and revoked permissions must
+    # still take effect, even when another client holds the same result ref.
+    with os.fdopen(_open_owned(directory / (key + ".json.gz"), os.O_RDONLY), "rb") as stream:
+        version = _version(stream)
+        identity = (_schema_scope(), key, _json(path), version)
+        with _LOCK:
+            if identity in _SELECTIONS:
+                _SELECTIONS.move_to_end(identity)
+                return _SELECTIONS[identity]
+        with gzip.GzipFile(fileobj=stream) as zipped:
             data = zipped.read(_MAX_DOCUMENT + 1)
-    else:
-        data = gzip.decompress(compressed)
-    if len(data) > _MAX_DOCUMENT or _key(data) != key:
-        raise ValueError("result_ref_integrity_failed")
-    return data
+        if _version(stream) != version:
+            raise ValueError("result_ref_integrity_failed")
+    selected = _select(data, key, path)
+    if 8192 < sys.getsizeof(selected[0]) <= _MAX_SELECTION_MEMORY:
+        with _LOCK:
+            _SELECTIONS[identity] = selected
+            _SELECTIONS.move_to_end(identity)
+            while len(_SELECTIONS) > 16 or sum(
+                sys.getsizeof(item[0]) for item in _SELECTIONS.values()
+            ) > _MAX_SELECTION_MEMORY:
+                _SELECTIONS.popitem(last=False)
+    return selected
 
 
 def read_result(arguments: dict) -> dict:
@@ -135,32 +179,20 @@ def read_result(arguments: dict) -> dict:
         if (type(offset) is not int or offset < 0 or not isinstance(path, list)
                 or len(path) > 24 or len(_json(path).encode()) > 1024):
             raise ValueError("invalid_result_selection")
-        body = _load(key)
-        document = json.loads(body)
-        value = document
-        for part in path:
-            if not (
-                (isinstance(part, str) and isinstance(value, dict) and part in value)
-                or (type(part) is int and isinstance(value, list) and 0 <= part < len(value))
-            ):
-                raise ValueError("result_path_missing")
-            value = value[part]
-        raw = _json(value) if path else body.decode()
+        raw, digest, status = _selection(key, path)
         if offset >= len(raw):
             raise ValueError("result_offset_out_of_range")
-        status = document.get("status")
         result = dict(status="ok", result_ref=key, result_path=path, can_promote_to_success=False)
-        if isinstance(status, str) and len(status) <= 128:
+        if status is not None:
             result["source_status"] = status
-        encoded = raw.encode() if path else body
-        if not offset and len(encoded) <= 8192:
-            return dict(result, value=value)
+        if not offset and len(raw) <= 8192 and len(raw.encode()) <= 8192:
+            return dict(result, value=json.loads(raw))
         chunk = raw[offset:offset + _CHUNK_BYTES]
         # Count the escaped wire representation, but advance in Unicode code points.
         while (size := len(_json(chunk).encode())) > _CHUNK_BYTES + 2:
             chunk = chunk[:len(chunk) * _CHUNK_BYTES // size]
         result.update(json_chunk=chunk, result_offset=offset, total_chars=len(raw),
-                      value_sha256=hashlib.sha256(encoded).hexdigest())
+                      value_sha256=digest)
         if offset + len(chunk) < len(raw):
             result["next_call"] = dict(tool=_READ, arguments=dict(
                 result_ref=key, result_path=path, result_offset=offset + len(chunk)))

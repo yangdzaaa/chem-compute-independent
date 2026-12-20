@@ -172,6 +172,8 @@ This skill applies before any real:
 {"result_ref":"<result_ref_sha256>","result_path":["tools",0,"name"]}
 ```
 
+同一份长结果优先在同一会话沿同一个 `result_path` 续读，避免反复解压和解析。切换会话可在同一项目和证据目录继续使用有效引用。引用失效时从任务记录核对执行结果，勿重发提交。拼接前确认每页的 `value_sha256` 一致。
+
 小字段在 `result.value`。长字段按 `result.next_call` 续读并顺序拼接 `json_chunk`，再解码一次 JSON。每页按转义后的字节数调整长度，使用返回的字符偏移，不自行累加固定步长。引用只读，缓存过期或损坏时回查原任务记录，提交不确定先对账。不得为了取全文重复提交、重启或回收。用 `exec` 编排时只输出判断所需字段，图片通过图像接口展示，避免回传 base64 或整个嵌套对象。跨阶段只保留项目、任务 ID、最近观测时间和版本、异常及下一步。
 
 通过 `chem_compute_project_tasks` 查指定任务时传入有序的 `task_ids`。默认多项返回简短状态卡。单项 `task_id` 提供后续调用，`view=results` 读取已记录的分析结果。需要原始设置时，直接选择 `view=full` 中的路径。根据 `missing_task_ids` 和每行的 `missing_fields` 只补查缺项。未采集的数值保持未知。以下示例读取已保存的任务上下文，无需拉取整份提交记录。

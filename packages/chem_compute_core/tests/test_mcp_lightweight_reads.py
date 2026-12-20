@@ -110,6 +110,42 @@ def test_cached_pages_fit_wire_without_rewrapping_or_excess_calls(tmp_path, monk
             assert len(chunks) <= 8
 
 
+def test_repeated_pages_reuse_one_verified_selection_and_recheck_scope(tmp_path, monkeypatch):
+    delivery = load_mcp_module("mcp_delivery")
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path / "first"))
+    body = delivery._json({"status": "partial", "tasks": ["能量" * 15000, "other"]}).encode()
+    key, _ = delivery._save(body)
+    file = tmp_path / "mcp-replies" / (key + ".json.gz")
+    count = 0
+    original = delivery.gzip.GzipFile
+
+    def opened(*args, **kwargs):
+        nonlocal count
+        count += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(delivery.gzip, "GzipFile", opened)
+    args = {"result_ref": key, "result_path": ["tasks", 0]}
+    page = delivery.read_result(args)
+    follow = page["next_call"]["arguments"]
+    assert delivery.read_result(follow)["value_sha256"] == page["value_sha256"]
+    assert count == 1
+    assert delivery.read_result(dict(args, result_path=["tasks", False]))["status"] == "blocked"
+    assert delivery.read_result(dict(args, result_path=["tasks", 1]))["value"] == "other"
+    with monkeypatch.context() as changed:
+        changed.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path / "other"))
+        assert delivery.read_result(follow)["status"] == "blocked"
+    assert delivery.read_result(follow)["status"] == "ok"
+    file.chmod(0o644)
+    assert delivery.read_result(follow)["status"] == "blocked"
+    file.chmod(0o600)
+    file.write_bytes(b"invalid")
+    assert delivery.read_result(follow)["status"] == "blocked"
+    file.unlink()
+    assert delivery.read_result(follow)["status"] == "blocked"
+
+
 def test_array_preview_preserves_partial_recording_and_monitor_errors(tmp_path, monkeypatch):
     delivery = load_mcp_module("mcp_delivery")
     results = load_mcp_module("mcp_results")
