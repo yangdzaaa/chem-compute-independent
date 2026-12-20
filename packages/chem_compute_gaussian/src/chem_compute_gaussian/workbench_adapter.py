@@ -27,7 +27,7 @@ from chem_compute_core.project_structure_io import read_xyz_structure, write_xyz
 _VERSION = "gaussian-workbench-v1"
 _NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][-+]?\d+)?"
 _ATOM = re.compile(rf"^\s*([A-Za-z]{{1,2}}|\d+)\s+({_NUMBER})\s+({_NUMBER})\s+({_NUMBER})\s*$")
-_CHARGE = re.compile(r"^\s*(-?\d+)\s+([1-9]\d*)\s*$")
+_CHARGE = re.compile(r"^\s*([+-]?\d+)\s+([1-9]\d*)\s*$")
 
 
 class GaussianWorkbenchAdapter:
@@ -338,7 +338,7 @@ def _atoms(container: Mapping[str, Any]) -> Any:
             if matched is None:
                 raise ValueError("unsupported atom row")
             label = matched.group(1)
-            symbol = chemical_symbols[int(label)] if label.isdigit() else label
+            symbol = chemical_symbols[int(label)] if label.isdigit() else label.capitalize()
             if symbol not in atomic_numbers:
                 raise ValueError("unknown atom")
             rows.append(

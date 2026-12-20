@@ -32,6 +32,8 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 
 ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准备回执中核对 `input_audit.input_length_unit`。程序按 Å 核验几何并按原单位写回恢复输入。单独打开 XYZ 时没有关联关键词，须按对应输入确定原始单位。外部文件的单位变更需同步换算数值。若 `quality.method_species_binding` 不是 `verified`，先复查原子顺序、坐标、单位和方法。
 
+电荷可带正号，例如 `* xyzfile +1 3 oh-bohr.xyz` 表示三重态阳离子。进程数和每进程内存需用正整数。工作台修改简写 PAL 的核数时，可直接编辑 nprocs，程序改用 `%pal nprocs N end`，避免不受支持的简写。修改关键词时检查有无与并行块冲突的 PAL 指令。参见 [ORCA 6.1 并行运行手册](https://www.faccts.de/docs/orca/6.1/manual/_static/pdf/orca.pdf#page=62)。
+
 以下示例读取完整 HESS。核对 `document.data.vibfreqs` 和 `vibirs` 的模式顺序，区分平动、转动和振动。解析得到的 `unverified_hess_scalars` 保留原始零值。用同一任务的 .out 核实温度和电子能量，不能凭 HESS 零值认定为 0 K 或 0 Hartree。SCF 未收敛时，即使 Slurm 返回 0，也应复查日志与计算参数。原始输入恢复后若需修正参数，使用独立任务目录保存新输入和结果。
 
 ```json mcp=visualization_molecular_analysis case=hess_modes

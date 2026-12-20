@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from hashlib import sha256
 from pathlib import PurePosixPath
@@ -18,7 +17,12 @@ from chem_compute_core.project_scientific import (
 )
 from chem_compute_core.project_structure_io import read_xyz_structure, write_xyz_structure
 
-from chem_compute_orca.inputs import angstrom_per_unit, inspect_input, replace_positions
+from chem_compute_orca.inputs import (
+    PAL_SHORTHAND,
+    angstrom_per_unit,
+    inspect_input,
+    replace_positions,
+)
 
 
 class OrcaWorkbenchAdapter:
@@ -162,9 +166,23 @@ class OrcaWorkbenchAdapter:
                     match = parsed["nprocs_matches"][0]
                     offset = parsed["pal_matches"][0].start()
                     edits.append((offset + match.start(1), offset + match.end(1), str(value)))
-                elif re.search(r"\bPAL\d+\b", parsed["keywords"], re.I):
-                    raise ScientificEditError("orca_pal_shorthand_requires_raw_edit")
                 else:
+                    if "keywords" in updates:
+                        requested = str(updates["keywords"])
+                        if PAL_SHORTHAND.search(requested):
+                            if PAL_SHORTHAND.findall(requested) != [str(value)]:
+                                raise ScientificEditError("orca_parallel_resource_conflict")
+                            continue
+                    elif PAL_SHORTHAND.search(parsed["keywords"]):
+                        if value == parsed["nprocs"]:
+                            continue
+                        # ORCA only supports shorthand for selected counts.
+                        # Use the general block syntax for arbitrary counts.
+                        for match in parsed["keyword_matches"]:
+                            if token := PAL_SHORTHAND.search(match[1]):
+                                offset = match.start(1)
+                                start = offset + token.start() if match[1].strip() != token[0] else offset - 1
+                                edits.append((start, offset + token.end(), ""))
                     edits.append((0, 0, f"%pal nprocs {value} end{newline}"))
             else:
                 raise ScientificEditError("orca_parameter_key_not_supported")
@@ -181,8 +199,10 @@ class OrcaWorkbenchAdapter:
             text = text[:start] + value + text[end:]
         if "keywords" in updates:
             changed = inspect_input(text)
-            if "orca_conflicting_coordinate_units" in changed["blockers"]:
-                raise ScientificEditError("orca_conflicting_coordinate_units")
+            for blocker in ("orca_conflicting_coordinate_units", "orca_parallel_resource_conflict",
+                            "orca_nprocs_invalid"):
+                if blocker in changed["blockers"]:
+                    raise ScientificEditError(blocker)
             if changed["input_length_unit"] != parsed["input_length_unit"]:
                 if parsed["geometry_source"]:
                     raise ScientificEditError("orca_unit_change_requires_matching_xyzfile")

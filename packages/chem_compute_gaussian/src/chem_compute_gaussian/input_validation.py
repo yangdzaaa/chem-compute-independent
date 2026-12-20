@@ -110,13 +110,10 @@ def _input_checks(
             if inherited_geometry == "allcheck":
                 if payload:
                     blockers.append("geom_allcheck_requires_empty_molecule_section")
-            elif not re.fullmatch(r".+?\n[ \t]*\n[ \t]*-?\d+[ \t]+[1-9]\d*", payload, re.S):
+            elif not re.fullmatch(r".+?\n[ \t]*\n[ \t]*[+-]?\d+[ \t]+[1-9]\d*", payload, re.S):
                 blockers.append("geom_check_requires_title_charge_and_multiplicity")
             return audit, blockers, [checkpoint] if checkpoint else []
-    charge_index = next(
-        (index for index, line in enumerate(lines) if re.fullmatch(r"\s*-?\d+\s+\d+\s*", line)),
-        None,
-    )
+    charge_index = toolkit.cartesian_charge_index(lines)
     geometry: list[str] = []
     if charge_index is not None:
         charge, multiplicity = map(int, lines[charge_index].split())
@@ -137,7 +134,7 @@ def _input_checks(
     ):
         blockers.append("project_explicit_cartesian_geometry_required")
     elif charge_index is not None:
-        from ase.data import atomic_numbers
+        from ase.data import atomic_numbers, chemical_symbols
 
         rows = [line.split() for line in geometry]
         if not all(math.isfinite(float(value)) for row in rows for value in row[1:]):
@@ -145,10 +142,11 @@ def _input_checks(
         # Plain Cartesian labels include X (dummy) and Bq (ghost), neither
         # of which supplies nuclear charge. Do not infer checkpoint geometry.
         elements = [row[0].capitalize() for row in rows if row[0].lower() not in {"x", "bq"}]
-        if any(symbol not in atomic_numbers for symbol in elements):
+        numbers = [int(symbol) if symbol.isdigit() else atomic_numbers.get(symbol, 0) for symbol in elements]
+        if any(not 0 < number < len(chemical_symbols) for number in numbers):
             blockers.append("gaussian_unknown_element")
         elif elements and multiplicity > 0:
-            electrons = sum(atomic_numbers[symbol] for symbol in elements) - charge
+            electrons = sum(numbers) - charge
             unpaired = multiplicity - 1
             if electrons < unpaired or (electrons - unpaired) % 2:
                 blockers.append("charge_multiplicity_electron_parity_mismatch")

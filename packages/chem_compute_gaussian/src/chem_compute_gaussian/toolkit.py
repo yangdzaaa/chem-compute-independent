@@ -388,7 +388,7 @@ def audit_input_text(arguments: JsonDict) -> JsonDict:
     if not route_lines and len(sections) == 1:
         blockers.append("route_missing")
     if len(sections) == 1 and not checkpoint_charge_multiplicity and not re.search(
-        r"^\s*-?\d+\s+\d+\s*$", text, flags=re.MULTILINE
+        r"^[ \t]*[+-]?\d+[ \t]+\d+[ \t\r]*$", text, flags=re.MULTILINE
     ):
         blockers.append("charge_multiplicity_missing")
     if "counterpoise" in lower and "fragment" not in lower:
@@ -1063,13 +1063,20 @@ def parse_wavefunction_stability(lower_text: str) -> JsonDict:
     }
 
 
+def cartesian_charge_index(lines: list[str]) -> int | None:
+    # A title (even a pair of numbers) ends at a blank line. The state
+    # record for an explicit Cartesian molecule must be followed by atoms.
+    return next(
+        (index for index, line in enumerate(lines[:-1]) if
+         re.fullmatch(r"\s*[+-]?\d+\s+\d+\s*", line) and lines[index + 1].strip()),
+        None,
+    )
+
+
 def gaussian_cartesian_atom_count(text: str) -> int:
     lines = text.splitlines()
-    charge_line_index = next(
-        (index for index, line in enumerate(lines) if re.fullmatch(r"\s*-?\d+\s+\d+\s*", line)),
-        -1,
-    )
-    if charge_line_index < 0:
+    charge_line_index = cartesian_charge_index(lines)
+    if charge_line_index is None:
         return 0
     count = 0
     for line in lines[charge_line_index + 1 :]:
@@ -1077,7 +1084,7 @@ def gaussian_cartesian_atom_count(text: str) -> int:
         if not stripped:
             break
         parts = stripped.split()
-        if len(parts) >= 4 and re.match(r"^[A-Za-z]{1,3}$", parts[0]):
+        if len(parts) >= 4 and re.fullmatch(r"[A-Za-z]{1,3}|\d{1,3}", parts[0]):
             count += 1
     return count
 
