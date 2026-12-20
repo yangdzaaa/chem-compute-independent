@@ -185,6 +185,16 @@ def safe_snapshot_dir_name(name: str) -> str:
     return safe or "task"
 
 
+def _snapshot_names(inputs_only: bool, arguments: JsonDict | None) -> list[str]:
+    if not inputs_only:
+        return REMOTE_VASP_AUDIT_FILES
+    # Electronic restart metadata is an input. Keep the input-only snapshot
+    # bounded and never export the contents of a checkpoint.
+    bound = (arguments or {}).get("bound_input_names") or ()
+    extras = ("CHGCAR", "WAVECAR", "candidate-source.json")
+    return [*REMOTE_VASP_INPUT_FILES, *(name for name in extras if name in bound)]
+
+
 def snapshot_remote_vasp_workdir(
     *,
     source_workdir: str,
@@ -198,7 +208,7 @@ def snapshot_remote_vasp_workdir(
     remote_root: str | None = None,
     inputs_only: bool = False,
 ) -> JsonDict:
-    filenames = REMOTE_VASP_INPUT_FILES if inputs_only else REMOTE_VASP_AUDIT_FILES
+    filenames = _snapshot_names(inputs_only, arguments)
     local_workdir = snapshot_root
     local_workdir.mkdir(parents=True, exist_ok=True)
     execution: JsonDict
@@ -343,11 +353,12 @@ def copy_vasp_snapshot_tree(
         target_dir = destination_parent / task_dir.name
         target_dir.mkdir(parents=True, exist_ok=True)
         file_metadata: JsonDict = {}
-        for name in REMOTE_VASP_INPUT_FILES if inputs_only else REMOTE_VASP_AUDIT_FILES:
+        for name in _snapshot_names(inputs_only, arguments):
             src = task_dir / name
             if src.exists() and src.is_file():
                 size = src.stat().st_size
-                sha256 = hashlib.sha256(src.read_bytes()).hexdigest()
+                with src.open("rb") as stream:
+                    sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
                 if is_remote_sensitive_content_name(name):
                     file_metadata[name] = {
                         "exists": True,

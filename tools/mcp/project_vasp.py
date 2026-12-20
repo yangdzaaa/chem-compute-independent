@@ -502,6 +502,22 @@ def recover_remote_geometry(arguments, source, record, executor):
             vasp_version=arguments.get("vasp_version"),
         )
         missing = list(missing_task_parameter_reasons(incar, reasons))
+        from servers.structure_poscar import strip_poscar_velocity_block
+        from servers.vasp_audit_utils import parse_poscar
+
+        # Static VASP jobs can append zero velocities to CONTCAR. Keep geometry
+        # bytes verbatim and bind the checkpoint to the exact POSCAR we stage.
+        # Never discard a dynamics state on an electronic-only restart.
+        nsw = int(incar.get("NSW", "0"))
+        if nsw <= 0 or int(incar.get("IBRION", "0")) != 0:
+            data = strip_poscar_velocity_block(data)
+        target_geometry = parse_poscar(snapshot_dir / "POSCAR", text=data.decode("utf-8"))
+        if not target_geometry.get("parseable"):
+            return {
+                "status": "blocked",
+                "blockers": target_geometry["problems"],
+                "submission_performed": False,
+            }
         local = Path(next_args["local_bundle_dir"])
         if arguments.get("execute") is not True or missing:
             return {

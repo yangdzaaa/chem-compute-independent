@@ -9,11 +9,50 @@ import sys
 from typing import Any
 
 
+def scaled_lattice(scale_line: str, rows: "list[str]") -> "tuple[list[list[float]], float]":
+    """POSCAR scaling shared with the standalone probe. Negative scale gives volume."""
+    scale = [float(v) for v in scale_line.split()]
+    matrix = [[float(v) for v in row.split()[:3]] for row in rows]
+    if (
+        len(scale) not in (1, 3)
+        or not all(math.isfinite(v) and v != 0 for v in scale)
+        or (len(scale) == 3 and min(scale) < 0)
+        or len(matrix) != 3
+        or any(len(row) != 3 or not all(map(math.isfinite, row)) for row in matrix)
+    ):
+        raise ValueError("poscar_lattice_invalid")
+    a, b, c = matrix
+    volume = abs(
+        a[0] * (b[1] * c[2] - b[2] * c[1])
+        - a[1] * (b[0] * c[2] - b[2] * c[0])
+        + a[2] * (b[0] * c[1] - b[1] * c[0])
+    )
+    if not math.isfinite(volume) or volume <= 0:
+        raise ValueError("poscar_lattice_invalid")
+    if scale[0] < 0:
+        target = -scale[0]
+        scale = [(target / volume) ** (1.0 / 3)] * 3
+        volume = target
+    else:
+        if len(scale) == 1:
+            scale *= 3
+        volume *= scale[0] * scale[1] * scale[2]
+    # Three factors multiply Cartesian components, not the three lattice vectors.
+    cell = [[v * scale[i] for i, v in enumerate(row)] for row in matrix]
+    if (
+        not math.isfinite(volume) or volume <= 0 or min(scale) <= 0
+        or any(not all(map(math.isfinite, row)) for row in cell)
+    ):
+        raise ValueError("poscar_lattice_invalid")
+    return cell, volume
+
+
 def inspect_file(path: str, name: str) -> "dict[str, Any]":
     if os.path.islink(path) or not os.path.isfile(path):
         raise ValueError("checkpoint_missing_or_symlink:" + name)
     before = os.stat(path)
     result: dict[str, Any] = {"bytes": before.st_size}
+    digest = hashlib.sha256()
     with open(path, "rb") as stream:
         if name == "WAVECAR":
             record, spin, tag = struct.unpack("<3d", stream.read(24))
@@ -42,20 +81,26 @@ def inspect_file(path: str, name: str) -> "dict[str, Any]":
             result.update(
                 nkpts=int(nk), nbands=int(nb), encut_ev=cutoff, ispin=spin, cell=list(values[3:])
             )
-        else:
             stream.seek(0)
-            # Validate the POSCAR header and complete first charge-density grid.
-            text = (line.decode("ascii") for line in stream)
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        else:
+            # Validate and hash the same bytes in one pass through every density grid.
+            def records():
+                for line in stream:
+                    digest.update(line)
+                    yield line.decode("utf-8", errors="replace")
+
+            text = records()
             next(text)
-            scale = float(next(text).split()[0])
-            cell = [[float(v) for v in next(text).split()[:3]] for _ in range(3)]
+            cell, _ = scaled_lattice(next(text), [next(text) for _ in range(3)])
             count_tokens = next(text).split()
             symbols: list[str] = []
             if not all(v.isdigit() for v in count_tokens):
                 symbols = count_tokens
                 count_tokens = next(text).split()
             counts = [int(v) for v in count_tokens]
-            if not counts or min(counts) < 1 or scale <= 0:
+            if not counts or min(counts) < 1 or (symbols and len(symbols) != len(counts)):
                 raise ValueError("chgcar_header_invalid")
             mode = next(text).strip().lower()
             if mode.startswith("s"):
@@ -63,7 +108,8 @@ def inspect_file(path: str, name: str) -> "dict[str, Any]":
             if not mode.startswith(("d", "c", "k")):
                 raise ValueError("chgcar_coordinates_invalid")
             for _ in range(sum(counts)):
-                if not all(math.isfinite(float(v)) for v in next(text).split()[:3]):
+                coords = next(text).split()[:3]
+                if len(coords) != 3 or not all(math.isfinite(float(v)) for v in coords):
                     raise ValueError("chgcar_coordinates_nonfinite")
             grid = next(line.split() for line in text if line.strip())
             if len(grid) != 3 or not all(v.isdigit() and int(v) > 0 for v in grid):
@@ -80,7 +126,9 @@ def inspect_file(path: str, name: str) -> "dict[str, Any]":
                 if consumed != number:
                     raise ValueError("chgcar_grid_invalid_length")
 
-            grids, augmentation = 1, 0
+            grids, augmentation, extra = 1, 0, 0
+            atoms = sum(counts)
+            augmented: set[int] = set()
             try:
                 consume_numbers(expected)
                 for line in text:
@@ -89,33 +137,48 @@ def inspect_file(path: str, name: str) -> "dict[str, Any]":
                         continue
                     if tokens[:2] == ["augmentation", "occupancies"] and len(tokens) == 4:
                         atom, number = int(tokens[2]), int(tokens[3])
-                        if not 1 <= atom <= sum(counts) or number < 0:
+                        if not 1 <= atom <= atoms or number < 0 or extra:
                             raise ValueError("chgcar_augmentation_invalid")
                         consume_numbers(number)
+                        if atom in augmented:
+                            raise ValueError("chgcar_augmentation_duplicate")
+                        augmented.add(atom)
                         augmentation += 1
                     elif tokens == grid:
+                        if extra not in (0, atoms):
+                            raise ValueError("chgcar_intergrid_record_invalid")
+                        if augmented and len(augmented) != atoms:
+                            raise ValueError("chgcar_augmentation_incomplete")
+                        augmented.clear()
+                        extra = 0
                         consume_numbers(expected)
                         grids += 1
+                    elif all("." in token and math.isfinite(float(token)) for token in tokens):
+                        # VASP 6 can write one value per ion before the spin grid.
+                        # As in pymatgen's VolumetricData.parse_file, this is not FFT data.
+                        extra += len(tokens)
+                        if extra > atoms:
+                            raise ValueError("chgcar_intergrid_record_invalid")
                     else:
                         raise ValueError("chgcar_unrecognized_trailing_content")
             except StopIteration as exc:
                 raise ValueError("chgcar_grid_or_augmentation_truncated") from exc
+            if extra:
+                raise ValueError("chgcar_unrecognized_trailing_content")
+            if augmentation and (augmentation != grids * atoms or len(augmented) != atoms):
+                raise ValueError("chgcar_augmentation_incomplete")
             result.update(
                 atom_counts=counts,
                 symbols=symbols,
-                cell=[v * scale for row in cell for v in row],
+                cell=[v for row in cell for v in row],
                 grid=[int(v) for v in grid],
                 density_grids=grids,
                 augmentation_blocks=augmentation,
             )
-        stream.seek(0)
-        digest = hashlib.sha256()
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
     after = os.stat(path)
-    if (before.st_size, before.st_mtime, before.st_ino) != (
+    if (before.st_size, before.st_mtime_ns, before.st_ino) != (
         after.st_size,
-        after.st_mtime,
+        after.st_mtime_ns,
         after.st_ino,
     ):
         raise ValueError("checkpoint_changed_during_inspection")
@@ -143,4 +206,18 @@ def inspect_directory(directory: str, names: "list[str]") -> "dict[str, dict[str
 
 
 if __name__ == "__main__":
-    print(json.dumps(inspect_directory(sys.argv[1], sys.argv[2:])))
+    diagnostic = sys.argv[1] == "--diagnostics"
+    args = sys.argv[2:] if diagnostic else sys.argv[1:]
+    try:
+        data = inspect_directory(args[0], args[1:])
+    except (ValueError, struct.error, OverflowError, StopIteration) as exc:
+        # Never send tokens, coordinates or binary headers back in a traceback.
+        import re
+
+        reason = str(exc)
+        if not re.fullmatch(r"(?:wavecar|chgcar|checkpoint|poscar)_[a-z_]+", reason):
+            reason = "checkpoint_invalid_or_truncated"
+        if not diagnostic:
+            sys.exit(reason)
+        data = {name: {"failure": reason} for name in args[1:]}
+    print(json.dumps(data))

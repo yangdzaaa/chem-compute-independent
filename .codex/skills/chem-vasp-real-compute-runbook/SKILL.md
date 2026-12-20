@@ -199,8 +199,17 @@ For new MCP-managed project work, the task record binds a readable local run und
 - For each newly generated INCAR, write a Chinese `parameter_reasons` entry for every active tag, including any value retained from a template. Explain why the tag is assigned, why this exact value fits this system and stage, and what evidence or prior input supports it. For an exploratory setting, state what makes it a reasonable starting point and which convergence evidence is still missing. Read the annotated preview and fill any missing reasons. For stage advance or recovery, pass the reasons at the top level.
 - Also use `parameter_reasons` for any omitted tag that documents a deliberate decision for this stage or an implicit behavior that materially affects the calculation. Use observed input facts when available, and describe defaults conditionally when they depend on another setting or the input files. The complete Chinese tag reference is available at `docs/usage/VASP_INCAR_TAG_REFERENCE.md` in the source and portable installation.
 - Existing restart files and continuation calculations use their dedicated continuation path. Do not disguise a continuation as a fresh run or fabricate input approvals to unlock it.
+- For an electronic continuation of a static calculation or relaxation, the project stages a geometry-only POSCAR if the original CONTCAR includes a complete velocity block. The checkpoint binds to those exact staged bytes. For molecular dynamics preserve velocities and integrator state in a dedicated dynamics workflow. Resolve unexpected trailing data before staging.
 - For a bound remote continuation, reuse the parent run's remote `POTCAR` by its saved SHA-256 identity when available; do not copy a local collected `POTCAR` into the child just because it exists locally. The child remains a sibling run and inherits only required inputs/checkpoints.
 - Collection and analysis should use the ordinary project entrypoints. Treat previews, submissions, parsed outputs, and scientific qualification as separate results.
+
+Inspect remote [CHGCAR](https://www.vasp.at/wiki/index.php/CHGCAR) and WAVECAR in place before an electronic continuation. Omit these protected files from ordinary download lists.
+
+```json mcp=vasp_restart_plan case=remote_checkpoint_integrity
+{"server":"vasp","tool":"vasp_restart_plan","arguments":{"backend":"remote","target":"cluster-alias","remote_root":"/authorized/project","workdir":"/authorized/project/calculations/h2_static_01","task_family":"static","inspect_electronic_checkpoints":true}}
+```
+
+Review `recovery_evidence.electronic_checkpoints`. For collinear ISPIN=2, expect both charge and magnetization grids with complete augmentation records when present. The probe accommodates VASP 6 inter-grid ion data and hashes the density while reading it. `header_checks_passed` describes file integrity and restart compatibility only. For truncation, invalid cell, grid mismatch or source changes, inspect a stable original or use verified geometry alone. Check the resumed SCF separately.
 
 Deletion, overwrite, cancellation, or work outside the existing scope needs appropriate authorization. Resolve technical blockers using the best available route; MCP-specific blockers do not require pausing an otherwise authorized ordinary calculation. Do not use SSH to bypass a requirement that applies to the selected `controlled` workflow. A missing publication or claim approval does not block an exploratory calculation.
 

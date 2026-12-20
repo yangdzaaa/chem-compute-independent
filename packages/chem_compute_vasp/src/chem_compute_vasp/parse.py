@@ -33,6 +33,7 @@ from chem_compute_core.contracts import (
 )
 from pydantic import BaseModel, Field
 
+from chem_compute_vasp.checkpoint_probe import scaled_lattice
 from chem_compute_vasp.fixture_replay import replay_oszicar_fixture
 from chem_compute_vasp.force_metrics import ForceMetrics
 from chem_compute_vasp.text_output import (
@@ -864,13 +865,9 @@ def _energy_summary(outcar: dict[str, object], vasprun: dict[str, object]) -> di
 def _parse_contcar_text(text: str) -> dict[str, Any]:
     raw_lines = text.splitlines()
     # The comment is positional and may be empty. Do not shift the header.
-    lines = [raw_lines[0].strip()] if raw_lines else []
-    lines.extend(line.strip() for line in raw_lines[1:] if line.strip())
+    lines = [line.strip() for line in raw_lines]
     try:
-        scale = float(lines[1])
-        lattice = [
-            [float(value) * scale for value in lines[index].split()] for index in range(2, 5)
-        ]
+        _, volume = scaled_lattice(lines[1], lines[2:5])
         species = lines[5].split()
         counts = [int(value) for value in lines[6].split()]
         if len(species) != len(counts):
@@ -878,19 +875,25 @@ def _parse_contcar_text(text: str) -> dict[str, Any]:
         if not counts or any(count < 0 for count in counts) or sum(counts) <= 0:
             raise ValueError("ion counts must be nonnegative with a positive total")
         cursor = 7
-        selective_dynamics = lines[cursor].lower().startswith("selective")
+        selective_dynamics = lines[cursor].lower().startswith("s")
         if selective_dynamics:
             cursor += 1
-        coordinate_mode = lines[cursor].lower()
-        if not coordinate_mode.startswith(("direct", "cartesian")):
+        coordinate_mode = lines[cursor].lower().split()[0]
+        if coordinate_mode not in ("d", "direct", "c", "cartesian", "k", "kartesian"):
             raise ValueError("coordinate mode missing")
         cursor += 1
         atom_count = sum(counts)
         coordinates = lines[cursor : cursor + atom_count]
-        if len(coordinates) != atom_count or any(
-            len(_FLOAT_PATTERN.findall(line)) < 3 for line in coordinates
-        ):
+        if len(coordinates) != atom_count:
             raise ValueError("coordinate rows incomplete")
+        for line in coordinates:
+            fields = line.split()
+            if len(fields) < 3 or not all(math.isfinite(float(v)) for v in fields[:3]):
+                raise ValueError("coordinate rows incomplete")
+            if selective_dynamics and (
+                len(fields) < 6 or any(v.upper() not in {"T", "F"} for v in fields[3:6])
+            ):
+                raise ValueError("selective dynamics flags incomplete")
     except (IndexError, ValueError) as error:
         return {
             "valid": False,
@@ -909,8 +912,8 @@ def _parse_contcar_text(text: str) -> dict[str, Any]:
         "species": species,
         "counts": counts,
         "selective_dynamics": selective_dynamics,
-        "coordinate_mode": "direct" if coordinate_mode.startswith("direct") else "cartesian",
-        "cell_volume_angstrom3": abs(_triple_product(*lattice)),
+        "coordinate_mode": "direct" if coordinate_mode.startswith("d") else "cartesian",
+        "cell_volume_angstrom3": volume,
     }
 
 
@@ -996,15 +999,3 @@ def _parser_blockers(
     ):
         blockers.append("outcar_vasprun_free_energy_mismatch")
     return blockers
-
-
-def _triple_product(
-    first: list[float],
-    second: list[float],
-    third: list[float],
-) -> float:
-    return (
-        first[0] * (second[1] * third[2] - second[2] * third[1])
-        - first[1] * (second[0] * third[2] - second[2] * third[0])
-        + first[2] * (second[0] * third[1] - second[1] * third[0])
-    )

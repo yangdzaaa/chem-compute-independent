@@ -167,7 +167,9 @@ def parse_poscar(path: Path, *, text: str | None = None) -> JsonDict:
             problems.append("poscar_invalid_scale")
             return _poscar_parse_failure(path, problems)
         scale_values = [float(value) for value in scale_fields]
-        if any(not math.isfinite(value) or value == 0 for value in scale_values):
+        if any(not math.isfinite(value) or value == 0 for value in scale_values) or (
+            len(scale_values) == 3 and min(scale_values) < 0
+        ):
             problems.append("poscar_invalid_scale")
             return _poscar_parse_failure(path, problems)
         raw_lattice = [

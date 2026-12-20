@@ -101,6 +101,58 @@ def _write_squeue_fixture(bindir: Path, steps: str = "") -> None:
     squeue.chmod(0o755)
 
 
+def test_recovered_checkpoint_is_a_required_hash_bound_input(submission_case):
+    from chem_compute_vasp.checkpoint_probe import inspect_file
+
+    module, arguments, workdir, snapshot = submission_case
+    with (workdir / "INCAR").open("a") as handle:
+        handle.write("ISTART=0\nICHARG=1\n")
+    checkpoint = workdir / "CHGCAR"
+    checkpoint.write_text((workdir / "POSCAR").read_text() + "\n1 1 1\n0.0\n")
+    for name in ("INCAR", "CHGCAR"):
+        _update_snapshot_identity(snapshot, workdir, name)
+    expected = _prepared_input_identity(workdir)
+    identity = inspect_file(str(checkpoint), "CHGCAR")
+    identity["target_input_sha256"] = {name: expected[name]["sha256"] for name in module._INPUTS}
+    request = dict(
+        arguments,
+        expected_input_identity=expected,
+        restart_identity={"CHGCAR": identity},
+        electronic_restart_mode="charge",
+    )
+    assert "prepared_input_identity_missing:CHGCAR" in module.submit_vasp_job(request)["blockers"]
+    expected["CHGCAR"] = {"sha256": identity["sha256"], "bytes": identity["bytes"]}
+    result = module.submit_vasp_job(request)
+    assert result["status"] == "planned", result
+    assert result["input_identity"]["CHGCAR"]["sha256"] == identity["sha256"]
+    checkpoint.write_text("changed")
+    _update_snapshot_identity(snapshot, workdir, "CHGCAR")
+    result = module.submit_vasp_job(request)
+    assert "restart_checkpoint_identity_changed:CHGCAR" in result["blockers"]
+    assert not result["submission_attempted"]
+
+
+def test_input_only_remote_snapshot_keeps_bound_checkpoint_metadata(tmp_path):
+    vasp = import_vasp_server()
+    workdir = tmp_path / "restart"
+    write_minimal_vasp_input_set(workdir)
+    (workdir / "CHGCAR").write_text("density")
+    (workdir / "WAVECAR").write_text("unused")
+    (workdir / "candidate-source.json").write_text("{}")
+    args = {
+        "backend": "remote", "workdir": str(workdir), "target": "test-cluster",
+        "remote_root": str(tmp_path), "remote_fixture_mode": "local_snapshot",
+        "restart_identity": {"CHGCAR": {}},
+        "expected_input_identity": {"candidate-source.json": {}, "unauthorized": {}},
+    }
+    result = vasp.vasp_validate_input_set(args)
+    files = {row["name"]: row for row in result["remote"]["files"]}
+    assert set(files) == {"INCAR", "POSCAR", "KPOINTS", "POTCAR", "CHGCAR", "candidate-source.json"}
+    assert files["CHGCAR"]["sha256"] == hashlib.sha256(b"density").hexdigest()
+    assert not files["CHGCAR"]["fetched"]
+    assert not (Path(result["snapshot_workdir"]) / "CHGCAR").exists()
+
+
 def test_project_vasp_preview_needs_no_decision_or_signature_services(submission_case) -> None:
     module, arguments, _, _ = submission_case
     result = module.submit_vasp_job(arguments)

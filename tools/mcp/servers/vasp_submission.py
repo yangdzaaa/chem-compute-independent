@@ -981,6 +981,7 @@ def _validate_staged_inputs(request, result, arguments, expected_plan):
             required_identity_names.add("candidate-source.json")
         if neb is not None:
             required_identity_names = {*_INPUTS, *neb["input_identity"]}
+        required_identity_names.update({"WAVECAR", "CHGCAR"}.intersection(restart_identity))
         allowed_identity_names = required_identity_names | {"candidate-source.json"}
         actual_metadata = metadata
         for name in sorted(required_identity_names - set(expected_input_identity)):

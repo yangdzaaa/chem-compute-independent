@@ -12,6 +12,7 @@ from typing import Any, TextIO
 from chem_compute_core.runtime_support import JsonDict
 
 from chem_compute_vasp.calculation_analysis import incar_values
+from chem_compute_vasp.checkpoint_probe import scaled_lattice
 from chem_compute_vasp.diagnostic_trends import analyze_md_temperature
 from chem_compute_vasp.input_validation import int_or_none, last_finite_record_float
 from chem_compute_vasp.text_output import collect_ionic_settings, stream_outcar_summary
@@ -252,15 +253,8 @@ def _drift_segments(steps: list[JsonDict], dt: float, window: int) -> list[JsonD
 
 def _trajectory_header(handle: TextIO) -> tuple[tuple[str, ...], list[int]] | None:
     try:
-        scale = [float(v) for v in handle.readline().split()]
-        cell = [[float(v) for v in handle.readline().split()] for _ in range(3)]
+        cell, _ = scaled_lattice(handle.readline(), [handle.readline() for _ in range(3)])
     except ValueError:
-        return None
-    if not (len(scale) == 1 or (len(scale) == 3 and min(scale) > 0)):
-        return None
-    if not all(math.isfinite(v) and v for v in scale) or any(
-        len(row) != 3 or not all(map(math.isfinite, row)) for row in cell
-    ):
         return None
     from numpy.linalg import matrix_rank
 

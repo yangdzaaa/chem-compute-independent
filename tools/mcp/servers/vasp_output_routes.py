@@ -15,6 +15,7 @@ from chem_compute_vasp.calculation_analysis import (
     parse_slow_growth_report,
     read_outcar_spectrum,
 )
+from chem_compute_vasp.checkpoint_probe import scaled_lattice
 from chem_compute_vasp.dos import render_vaspkit_pdos_png, vaspkit_projected_dos_sum
 from chem_compute_vasp.force_metrics import parse_force_metrics
 from chem_compute_vasp.input_validation import last_finite_record_float as last_finite_record_float
@@ -122,37 +123,30 @@ def parse_poscar_atom_count(path: Path) -> int | None:
     if not raw or len(raw) > 2_000_000:
         return None
     lines = raw.decode("utf-8", errors="replace").splitlines()
-    if len(lines) < 7 or any(not line for line in lines[:7]):
-        return None
-    scale_fields = lines[1].split()
-    if len(scale_fields) not in {1, 3}:
+    if len(lines) < 7:
         return None
     try:
-        scale = [float(value) for value in scale_fields]
-        lattice = [[float(value) for value in line.split()[:3]] for line in lines[2:5]]
+        scaled_lattice(lines[1], lines[2:5])
     except ValueError:
-        return None
-    if any(not math.isfinite(value) or value == 0 for value in scale) or any(
-        len(row) != 3 or not all(math.isfinite(value) for value in row) for row in lattice
-    ):
         return None
     counts = parse_poscar_counts(lines[5])
     count_index = 5
     if counts is None:
         counts = parse_poscar_counts(lines[6])
         count_index = 6
-    if counts is None:
+    if counts is None or (count_index == 6 and len(counts) != len(lines[5].split())):
         return None
 
     coordinate_index = count_index + 1
     if coordinate_index >= len(lines):
         return None
-    if lines[coordinate_index].strip().lower().startswith("s"):
+    selective = lines[coordinate_index].strip().lower().startswith("s")
+    if selective:
         coordinate_index += 1
     if coordinate_index >= len(lines):
         return None
     mode_fields = lines[coordinate_index].strip().lower().split()
-    if not mode_fields or mode_fields[0] not in {"d", "direct", "c", "cartesian", "k"}:
+    if not mode_fields or mode_fields[0] not in {"d", "direct", "c", "cartesian", "k", "kartesian"}:
         return None
     coordinate_index += 1
     atom_count = sum(counts)
@@ -167,6 +161,8 @@ def parse_poscar_atom_count(path: Path) -> int | None:
         except ValueError:
             return None
         if not all(math.isfinite(value) for value in coordinates):
+            return None
+        if selective and (len(fields) < 6 or any(v.upper() not in {"T", "F"} for v in fields[3:6])):
             return None
     return atom_count
 

@@ -52,7 +52,7 @@ def probe_snapshot_checkpoints(snapshot: JsonDict, target: str, workdir: str) ->
             + quote_linux(directory)
             + " && test ! -L OUTCAR && python3 -c "
             + quote_linux(probe)
-            + " . "
+            + " --diagnostics . "
             + name
         )
         observed = run_remote_process(
@@ -67,11 +67,13 @@ def probe_snapshot_checkpoints(snapshot: JsonDict, target: str, workdir: str) ->
             continue
         try:
             data = json.loads(observed["stdout"])[name]
-            if data["sha256"] != row["sha256"] or data["bytes"] != row["size"]:
+            if data.get("failure"):
+                results[name] = {"failure": data["failure"]}
+            elif data["sha256"] != row["sha256"] or data["bytes"] != row["size"]:
                 results[name] = {"failure": "checkpoint_changed_since_snapshot"}
             else:
                 results[name] = data
-        except (ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, KeyError, AttributeError):
             results[name] = {"failure": "invalid_checkpoint_probe_response"}
     return results
 
