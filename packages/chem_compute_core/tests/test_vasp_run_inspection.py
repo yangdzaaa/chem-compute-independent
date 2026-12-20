@@ -174,11 +174,49 @@ def test_pending_projection_excludes_placeholder_allocation(stamp):
     assert row.get("allocation_epoch") is None and row.get("exit_code") is None
 
 
+@pytest.mark.parametrize("override,unallocated", [
+    ({}, True),
+    ({"NodeList": "cn1"}, False),
+    ({"BatchHost": "cn1"}, False),
+    ({"ElapsedRaw": "1"}, False),
+    ({"BatchExitCode": "0:15"}, False),
+    ({"NodeList": "(null)"}, False),
+])
+def test_cancelled_accounting_preserves_real_runs_and_prestart_receipt(override, unallocated):
+    from chem_compute_vasp.run_inspection import inspect_job
+
+    lifecycle = load_mcp_module("mcp_lifecycle_status")
+    overview = load_mcp_module("project_status_overview_evidence")
+    job = dict(JobId="7", JobState="CANCELLED", WorkDir="/calc/7", NodeList="None assigned",
+               ElapsedRaw="0", AllocCPUS="0", StartTime="2026-12-20T12:00:00", ExitCode="0:0")
+    job.update(override)
+    data = dict(status="completed", scheduler_timezone="UTC", queue=dict(completeness="complete", jobs=[]),
+                transport_receipt=dict(status="fixture"), jobs=dict(lookup_by_job={"7": job}))
+    row = overview.SnapshotRows(data).summary(lifecycle.job_progress_summary, "7", job["WorkDir"])
+    assert row["status"] == "cancelled" and row["scheduler_terminal_confirmed"], row
+    inspected = inspect_job(row, dict(path_status="observed", resolved_workdir=job["WorkDir"]), job)
+    scheduler = inspected["scheduler"]
+    assert scheduler["state"] == "CANCELLED"
+    if unallocated:
+        assert row["allocation_status"] == "cancelled_before_start"
+        assert row.get("allocation_epoch") is None and row.get("exit_code") is None
+        assert scheduler["allocation_status"] == "cancelled_before_start"
+        assert scheduler["unallocated_receipt"]["StartTime"] == job["StartTime"]
+        assert scheduler["unallocated_receipt"]["ExitCode"] == "0:0"
+        assert all(scheduler[k] is None for k in ("node", "start_time", "elapsed_seconds", "allocation_epoch", "exit_code"))
+        assert not row.get("numerical_evidence")
+    else:
+        assert scheduler["start_time"] == row["allocation_epoch"] == job["StartTime"]
+        assert scheduler["exit_code"] == "0:0"
+
+
 def test_live_and_final(probe):
     inspect, calls = probe
     result = inspect(range(1, 9))
     rows = result["tasks"]
     assert len(calls) == 2
+    assert rows[0]["scheduler"]["scheduler_timezone"] == "UTC"
+    assert rows[6]["scheduler"]["scheduler_timezone"] == "UTC"
     assert rows[0]["ionic"]["active_fmax_ev_per_angstrom"] == 0.01, str(rows[0])
     assert rows[0]["ionic"]["raw_fmax_ev_per_angstrom"] == 3
     assert rows[0]["ionic"]["max_force_atom"] == 2

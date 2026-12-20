@@ -75,6 +75,19 @@ _NO_VALUE = {
 }
 
 
+def cancelled_before_start(row: JsonDict) -> bool:
+    """A zero-duration batch can have run. Require explicit lack of an allocation."""
+    if _state(row) != "CANCELLED" or str(row.get("NodeList") or "").strip().lower() != "none assigned":
+        return False
+    if any(str(row.get(key) or "").strip().upper() not in _NO_VALUE
+           for key in ("BatchHost", "BatchExitCode")):
+        return False
+    if str(row.get("AllocCPUS") or "0") != "0":
+        return False
+    elapsed = [str(row[key]) for key in ("RunTime", "Elapsed", "ElapsedRaw") if row.get(key) not in (None, "")]
+    return bool(elapsed) and all(re.fullmatch(r"(?:0+-)?0+(?::00){0,2}", stamp) for stamp in elapsed)
+
+
 def _allocation_epoch(row: JsonDict) -> str | None:
     """Return a stable identity for one scheduler allocation incarnation.
 
@@ -84,6 +97,8 @@ def _allocation_epoch(row: JsonDict) -> str | None:
     counters and numeric array allocation IDs must not change the identity
     when controller retention expires and accounting becomes the source.
     """
+    if _state(row) in {"PENDING", "REQUEUED", "REQUEUE_FED", "REQUEUE_HOLD"} or cancelled_before_start(row):
+        return None  # The projected StartTime may change at every poll.
     identity = {
         name: str(row.get(name) or "").strip()
         for name in (
@@ -574,6 +589,7 @@ def remote_slurm_monitor_snapshot(arguments: JsonDict, *, controller_batch=None)
     result: JsonDict = {
         "status": status,
         "snapshot_id": f"slurm-monitor:{observed_at}",
+        "scheduler_timezone": "UTC" if command_prefix else "site_local",
         "observed_at": observed_at,
         "target": target,
         "queue": {"jobs": [], "query": {"raw_match_count": 0, "parsed_job_count": 0}},

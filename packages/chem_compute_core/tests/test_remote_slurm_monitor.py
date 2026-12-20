@@ -123,6 +123,7 @@ def test_normal_terminal_snapshot_keeps_scheduler_identity(monkeypatch: pytest.M
     assert accounting["EndTime"] == "2026-11-17T10:02:00"
     assert accounting["JobIdRaw"] == "123"
     assert result["transport_receipt"]["status"] == "completed"
+    assert result["scheduler_timezone"] == "site_local"
     assert result["progress"] == []
     assert result["logs"] == []
     assert row["allocation_epoch"].startswith("slurm-allocation:")
@@ -149,6 +150,10 @@ def test_requeue_start_time_changes_allocation_epoch():
     assert first is not None
     assert requeued is not None
     assert requeued != first
+    assert monitor._allocation_epoch({
+        "JobId": "123", "SubmitTime": "2026-11-17T10:00:00", "JobState": "PENDING",
+        "StartTime": "2027-11-17T10:10:00",
+    }) is None
 
 
 def test_missing_accounting_does_not_override_active_controller(monkeypatch: pytest.MonkeyPatch):

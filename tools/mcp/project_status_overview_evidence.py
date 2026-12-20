@@ -52,7 +52,7 @@ class SnapshotRows:
     def summary(self, reducer, job, path, *, include_progress=True):
         local = {
             k: self.snapshot.get(k)
-            for k in ("status", "snapshot_id", "observed_at", "target", "transport_receipt")
+            for k in ("status", "snapshot_id", "observed_at", "target", "transport_receipt", "scheduler_timezone")
         }
         local["queue"] = dict(
             completeness=self.queue.get("completeness"), jobs=self.queue_rows.get(job, [])
@@ -64,6 +64,8 @@ class SnapshotRows:
         }
         allocation = local["jobs"]["lookup_by_job"].get(job) or {}
         candidate = (self.snapshot.get("convergence_evidence") or {}).get(path)
+        if self.snapshot.get("scheduler_timezone") == "UTC":
+            allocation = dict(allocation, scheduler_utc_offset_seconds=0)
         pending = _state(allocation) in _PENDING
         progress = self.progress.get(path, []) if include_progress and not pending else []
         outdated = []
@@ -80,6 +82,7 @@ class SnapshotRows:
         row.setdefault("workdir", path)
         row["observed_at"] = self.snapshot.get("observed_at")
         row["scheduler_source"] = "slurm_snapshot"
+        not_started = pending or row.get("status") == "pending" or row.get("allocation_status") == "cancelled_before_start"
         if row.get("scheduler_terminal_confirmed") is not True and str(
             allocation.get("JobState") or allocation.get("State") or ""
         ).split(" ", 1)[0] in {
@@ -95,7 +98,12 @@ class SnapshotRows:
         }:
             row["terminal_unconfirmed"] = True
         if row.get("identity") == "matched":
-            if not pending and row["status"] != "pending":
+            if (row.get("scheduler_timezone") == "site_local" and isinstance(candidate, dict)
+                    and candidate.get("workdir") == path
+                    and type(offset := candidate.get("timezone_offset_seconds")) is int
+                    and abs(offset) < 86400):
+                row["scheduler_utc_offset_seconds"] = offset
+            if not not_started:
                 row["allocation_epoch"] = allocation.get("allocation_epoch") or allocation.get(
                     "StartTime"
                 )
@@ -103,12 +111,12 @@ class SnapshotRows:
                     row["exit_code"] = allocation["ExitCode"]
             if allocation.get("SubmitTime") not in (None, "Unknown", "N/A"):
                 row["allocation_submit_time"] = allocation["SubmitTime"]
-            if outdated:
+            if outdated and not not_started:
                 row.setdefault("anomalies", []).append("progress_output_predates_allocation")
                 row["stale_progress_files"] = outdated
         if not include_progress:
             row.update(progress_status="not_requested")
-        elif row.get("identity") == "matched" and row["status"] not in {"pending", "unknown"}:
+        elif row.get("identity") == "matched" and row["status"] != "unknown" and not not_started:
             task = progress[0] if len(progress) == 1 else {}
             try:
                 row["numerical_evidence"] = _vasp_evidence(row, task, candidate, allocation)
@@ -176,16 +184,44 @@ def _vasp_tail_iteration(task, path):
     )
 
 
-def _allocation_started(allocation, evidence):
+def _instant(value, offset):
     try:
-        started = datetime.fromisoformat(allocation["StartTime"])
+        started = datetime.fromisoformat(value)
         if started.tzinfo is None:
-            started = started.replace(
-                tzinfo=timezone(timedelta(seconds=evidence["timezone_offset_seconds"]))
-            )
+            if type(offset) is not int:
+                return None
+            started = started.replace(tzinfo=timezone(timedelta(seconds=offset)))
         return started.timestamp()
     except (KeyError, TypeError, ValueError, OverflowError, OSError):
         return None
+
+
+def _allocation_started(allocation, evidence):
+    return _instant(
+        allocation.get("StartTime"),
+        allocation.get("scheduler_utc_offset_seconds", evidence.get("timezone_offset_seconds")),
+    )
+
+
+def allocation_matches(current, saved):
+    """Bind a site-local monitor observation to a UTC status probe only with an offset."""
+    if not current.get("allocation_epoch"):
+        return False
+    keys = ("allocation_epoch", "allocation_submit_time")
+    if current.get("scheduler_timezone") == saved.get("scheduler_timezone"):
+        return all(current.get(key) == saved.get(key) for key in keys)
+
+    def stamp(row, key):
+        offset = 0 if row.get("scheduler_timezone") == "UTC" else row.get("scheduler_utc_offset_seconds")
+        return _instant(row.get(key), offset)
+
+    for key in keys:
+        if not current.get(key) and not saved.get(key):
+            continue
+        value = stamp(current, key)
+        if value is None or value != stamp(saved, key):
+            return False
+    return True
 
 
 def _exclude_stale_progress(task, allocation, evidence):
@@ -378,6 +414,7 @@ def enrich_native_evidence(rows, target, root, fetch, *, deadline):
         row
         for row in rows.values()
         if row.get("identity") == "matched"
+        and row.get("allocation_status") != "cancelled_before_start"
         and (row.get("scheduler_terminal_confirmed") or row["status"] == "running")
         and (row.get("numerical_evidence") or {}).get("active_max_force_ev_per_ang") is None
     ]
@@ -408,12 +445,7 @@ def enrich_native_evidence(rows, target, root, fetch, *, deadline):
             reducer = partial(job_progress_summary, scheduler_workdir=row.get("scheduler_workdir"))
             fresh = index.summary(reducer, row["job_id"], row["workdir"])
             evidence = fresh.get("numerical_evidence") or {}
-            same_allocation = (
-                fresh["identity"] == "matched"
-                and row.get("allocation_epoch")
-                and row["allocation_epoch"] == fresh.get("allocation_epoch")
-                and row.get("allocation_submit_time") == fresh.get("allocation_submit_time")
-            )
+            same_allocation = fresh["identity"] == "matched" and allocation_matches(row, fresh)
             if same_allocation and evidence.get("active_max_force_ev_per_ang") is not None:
                 row["numerical_evidence"] = dict(evidence, observed_at=fresh["observed_at"])
                 row["native_read_status"] = "observed"
@@ -439,6 +471,7 @@ def status_row(row, *, full, target, root):
         root
         and target
         and row.get("identity") == "matched"
+        and row.get("allocation_status") != "cancelled_before_start"
         and (
             (row["status"] == "running" and evidence.get("missing"))
             or (

@@ -146,7 +146,14 @@ def inspect_job(
     state = summary.get("status", "unknown")
     matched = summary.get("identity") == "matched" and state != "unknown"
     pending = state == "pending"
-    if pending or not matched:
+    cancelled_before_start = matched and summary.get("allocation_status") == "cancelled_before_start"
+    unallocated = pending or cancelled_before_start
+    receipt = {}
+    if cancelled_before_start:
+        receipt = {key: job[key] for key in (
+            "NodeList", "StartTime", "EndTime", "ExitCode", "ElapsedRaw", "RunTime", "AllocCPUS",
+        ) if key in job}
+    if unallocated or not matched:
         # A queued job may carry a future StartTime, placeholder ExitCode and
         # files from an earlier allocation in the same directory.
         job = {}
@@ -158,7 +165,7 @@ def inspect_job(
         blockers.append("allocation_unverified")
     if (
         not matched
-        or pending
+        or unallocated
         or task.get("path_status") != "observed"
         or task.get("resolved_workdir") != path
     ):
@@ -201,7 +208,7 @@ def inspect_job(
     detailed = False
     texts = {}
     metrics = {}
-    if evidence is not None and task and not pending:
+    if evidence is not None and task and not unallocated:
         stamp = _number(native.get("outcar_mtime"))
         if (
             native.get("schema") == EVIDENCE_SCHEMA
@@ -351,7 +358,7 @@ def inspect_job(
         "unknown"
         if not matched
         else "partial"
-        if not pending and (not task or (evidence is not None and not detailed))
+        if not unallocated and (not task or (evidence is not None and not detailed))
         else "observed"
     )
     return dict(
@@ -361,13 +368,17 @@ def inspect_job(
         evidence_level="detailed" if detailed else "summary",
         scheduler=dict(
             state=summary.get("scheduler_state"),
+            **({"allocation_status": "cancelled_before_start", "unallocated_receipt": receipt}
+               if cancelled_before_start else {}),
             node=job.get("NodeList"),
             dependency=summary.get("dependency"),
             exit_code=job.get("ExitCode"),
             **({"batch_exit_code": job["BatchExitCode"]} if matched and job.get("BatchExitCode") else {}),
-            elapsed_seconds=parse_slurm_duration(summary.get("elapsed") if matched and not pending else None)
+            elapsed_seconds=parse_slurm_duration(summary.get("elapsed") if matched and not unallocated else None)
             or _number(job.get("ElapsedRaw"), int),
             start_time=job.get("StartTime"),
+            **({"scheduler_timezone": summary["scheduler_timezone"]}
+               if matched and summary.get("scheduler_timezone") else {}),
             **({"estimated_start_time": summary["estimated_start_time"]}
                if matched and pending and summary.get("estimated_start_time") else {}),
             reason=summary.get("reason"),

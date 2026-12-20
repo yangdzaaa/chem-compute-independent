@@ -45,6 +45,7 @@ from project_monitor_values import _json_bytes, _parse_utc_timestamp
 from project_status_overview_anomalies import ANOMALY_REASONS, anomaly_reasons, reason_unconfirmed
 from project_status_overview_evidence import (
     SnapshotRows,
+    allocation_matches,
     enrich_native_evidence,
     local_vasp_status,
     status_row,
@@ -601,7 +602,7 @@ def _monitor(args):
     monitor_status = state["monitor"].get("status")
     age = _age(stamp)
     expected_window = heartbeat.get("expected_within_seconds")
-    if monitor_status in {"active", "running", "starting"}:
+    if monitor_status in {"active", "running", "starting", "monitoring", "event_ready"}:
         if heartbeat.get("status") == "overdue":
             issues.append("monitor_heartbeat_overdue")
         elif heartbeat.get("status") != "recent":
@@ -683,7 +684,7 @@ def _include_monitor_health(args, target, rows, *, include_evidence=False):
         if (
             include_evidence
             and settings.get("monitor_kind", "vasp") == "vasp"
-            and monitor.get("status") in {"running", "active"}
+            and monitor.get("status") in {"running", "active", "monitoring", "event_ready"}
             and row.get("allocation_epoch")
             and row["status"] == "running"
             and (row.get("numerical_evidence") or {}).get("missing")
@@ -734,8 +735,7 @@ def _recent_monitor_evidence(row, snapshot, digest):
     evidence = saved.get("numerical_evidence") or {}
     if (
         saved["identity"] == "matched"
-        and row["allocation_epoch"] == saved.get("allocation_epoch")
-        and row.get("allocation_submit_time") == saved.get("allocation_submit_time")
+        and allocation_matches(row, saved)
         and evidence.get("active_max_force_ev_per_ang") is not None
     ):
         row["numerical_evidence"] = dict(
@@ -777,12 +777,14 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
         started = time.monotonic()
         reads += 1
         token = None
-        if controls and tool == "remote_vasp_monitor_snapshot":
-            from servers.remote_monitor_snapshot import ARRAY_DIRECTORIES
+        timezone_token = None
+        if tool == "remote_vasp_monitor_snapshot":
+            from servers.remote_monitor_snapshot import ARRAY_DIRECTORIES, PROJECT_SNAPSHOT_UTC
 
             token = ARRAY_DIRECTORIES.set({
                 job: (controls[job], paths[job]) for job in kw.get("job_ids", []) if job in controls
-            })
+            } if controls else None)
+            timezone_token = PROJECT_SNAPSHOT_UTC.set(True)
         try:
             response = lifecycle_delegate_tool(
                 server="remote-cluster",
@@ -802,6 +804,8 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
         finally:
             if token is not None:
                 ARRAY_DIRECTORIES.reset(token)
+            if timezone_token is not None:
+                PROJECT_SNAPSHOT_UTC.reset(timezone_token)
             timings[tool] += round(time.monotonic() - started, 3)
         if not isinstance(response, dict) or not isinstance(response.get("result") or {}, dict):
             issues.append(tool + "_invalid_payload")
@@ -938,6 +942,7 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
                             "status": queue["status"],
                             "target": target,
                             "observed_at": queue_stamp,
+                            "scheduler_timezone": "UTC",
                             "transport_receipt": queue.get("execution"),
                             "queue": {"completeness": "complete", "jobs": []},
                             "jobs": {"lookup_by_job": {job: account}},
@@ -1033,7 +1038,8 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
                 rows[job] = item
             if item["identity"] == "matched":
                 allocation = (index.jobs.get("lookup_by_job") or {}).get(job) or {}
-                if want_logs and item["status"] != "pending" and allocation.get("StartTime"):
+                if (want_logs and item["status"] != "pending" and allocation.get("StartTime")
+                        and item.get("allocation_status") != "cancelled_before_start"):
                     item["allocation_start_time"] = allocation["StartTime"]
                 rechecked.add(job)
             if item["status"] == "unknown" or (
@@ -1292,6 +1298,8 @@ def _changed_fields(row):
                 "partition",
                 "scheduler_state",
                 "estimated_start_time",
+                "scheduler_timezone",
+                "allocation_status",
                 "allocation_epoch",
                 "exit_code",
                 "native_read_status",
