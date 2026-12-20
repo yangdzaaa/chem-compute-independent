@@ -21,6 +21,10 @@ Keep the MCP `task_id` and `task_record_ref`; query existing receipts through `c
 
 ## Core Rule
 
+普通笛卡尔输入按元素核电荷总和减去总电荷计算电子数，并核对多重度与坐标有限性。若出现 `charge_multiplicity_electron_parity_mismatch`，先复核元素、缺失的氢、离子电荷和拟研究的自旋态。电子数奇偶相符不能证明基态。检查点几何仍需结合输出复核。单步输入自定义的 %chk 文件名由准备记录保存，回收时按该名称读取。旧版准备记录没有自定义输出名时应先核对实际产物。
+
+工作台更改 Units 时保持第一段笛卡尔构型不变，界面坐标按 Å 解释。若改变长度单位涉及 Z 矩阵或检查点，需自行明确单位并编辑原始输入。核对 [Gaussian Units](https://bohr.chem.gac.edu/docs/g03man/g_ur/k_units.htm) 的适用范围，另行检查附加参数的单位。
+
 原生单作业用 `resources.exclusive=true` 申请独占，省略或设为 `false` 时沿用站点共享策略。`resources.ntasks` 与 `%NProcShared` 一致，Slurm 脚本使用一个任务及相应的每任务核数。指定 `job_name` 只改变调度名称。时间可写 `D-HH:MM:SS`。已有准备记录与新版脚本不符时，先核实未提交并重新准备。以下示例对已准备的任务预览脚本，不会提交。
 
 ```json mcp=chem_compute_project_submit case=gaussian_exclusive_preview

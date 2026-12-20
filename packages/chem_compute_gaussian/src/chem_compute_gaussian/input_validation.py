@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 
@@ -121,10 +122,6 @@ def _input_checks(
         charge, multiplicity = map(int, lines[charge_index].split())
         if multiplicity < 1:
             blockers.append("invalid_multiplicity")
-        spin = toolkit.audit_charge_multiplicity(
-            {"charge": charge, "multiplicity": multiplicity}
-        )
-        blockers.extend(spin.get("blockers") or [])
         for line in lines[charge_index + 1 :]:
             if not line.strip():
                 break
@@ -139,6 +136,22 @@ def _input_checks(
         )
     ):
         blockers.append("project_explicit_cartesian_geometry_required")
+    elif charge_index is not None:
+        from ase.data import atomic_numbers
+
+        rows = [line.split() for line in geometry]
+        if not all(math.isfinite(float(value)) for row in rows for value in row[1:]):
+            blockers.append("gaussian_nonfinite_coordinate")
+        # Plain Cartesian labels include X (dummy) and Bq (ghost), neither
+        # of which supplies nuclear charge. Do not infer checkpoint geometry.
+        elements = [row[0].capitalize() for row in rows if row[0].lower() not in {"x", "bq"}]
+        if any(symbol not in atomic_numbers for symbol in elements):
+            blockers.append("gaussian_unknown_element")
+        elif elements and multiplicity > 0:
+            electrons = sum(atomic_numbers[symbol] for symbol in elements) - charge
+            unpaired = multiplicity - 1
+            if electrons < unpaired or (electrons - unpaired) % 2:
+                blockers.append("charge_multiplicity_electron_parity_mismatch")
     if any(
         len(line.split()) == 4 and toolkit.token_is_int(line.split()[1])
         for line in geometry

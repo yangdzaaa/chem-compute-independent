@@ -176,6 +176,8 @@ def submit_gaussian_job(arguments: JsonDict) -> JsonDict:
             blockers.append("gaussian_input_not_utf8")
             return result
         audit, input_blockers, checkpoints = _input_checks(text, resources)
+        if input_blockers:
+            audit.update(status="BLOCK", blockers=list(dict.fromkeys(input_blockers)))
         result["input_audit"] = audit
         blockers.extend(input_blockers)
     queue = remote_cluster.remote_slurm_queue({"target": target})

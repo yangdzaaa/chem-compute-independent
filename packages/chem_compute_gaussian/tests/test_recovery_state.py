@@ -5,6 +5,40 @@ from chem_compute_gaussian.project_engine import GaussianProjectEngine
 from chem_compute_gaussian.toolkit import render_gaussian_input
 
 
+@pytest.mark.parametrize(("state", "atom", "blocker"), [
+    ("0 1", "H 0.0 0 0", "charge_multiplicity_electron_parity_mismatch"),
+    ("0 4", "H 0.0 0 0", "charge_multiplicity_electron_parity_mismatch"),
+    ("0 2", "Xx 0.0 0 0", "gaussian_unknown_element"),
+    ("0 2", "H 1e400 0 0", "gaussian_nonfinite_coordinate"),
+    ("0 2", "H 0.0 0 0", None),
+    ("-1 1", "H 0.0 0 0", None),
+])
+def test_single_job_checks_cartesian_charge_parity_and_finiteness(state, atom, blocker):
+    text = f"%nprocshared=1\n%mem=1GB\n#p HF/STO-3G SP\n\natom\n\n{state}\n{atom}\n\n"
+    result = GaussianProjectEngine(None).check({"atom.gjf": text.encode()}, {
+        "resources": {"nodes": 1, "ntasks": 1, "mem": "1GB", "partition": "test",
+                      "walltime": "00:05:00"},
+    })
+    if blocker:
+        assert blocker in result["blockers"]
+        assert blocker in result["input_audit"]["blockers"]
+        assert result["input_audit"]["status"] == "BLOCK"
+    assert result["can_submit"] is (blocker is None)
+
+
+def test_single_job_tracks_custom_checkpoint_for_collection_and_protection():
+    engine = GaussianProjectEngine(None)
+    text = b"%chk=result.chk\n%nprocshared=1\n%mem=1GB\n#p UHF/STO-3G SP\n\nH\n\n0 2\nH 0.0 0 0\n\n"
+    args = {"resources": {"nodes": 1, "ntasks": 1, "mem": "1GB", "partition": "test",
+                          "walltime": "00:05:00"}}
+    result = engine.check({"h.gjf": text}, args)
+    assert result["can_submit"]
+    names = engine.output_names({"input_file": "h.gjf", "_project_preparation_plan": {"check": result}})
+    assert "result.chk" in names and "h.log" in names
+    conflict = engine.check({"h.gjf": text, "result.chk": b"prior"}, args)
+    assert "gaussian_new_checkpoint_conflicts_with_staged_file" in conflict["blockers"]
+
+
 @pytest.mark.parametrize("exclusive", [True, False])
 def test_gaussian_single_job_preserves_scheduler_options(exclusive):
     resources = {"nodes": 1, "ntasks": 2, "mem": "1GB", "partition": "test",

@@ -241,6 +241,19 @@ class GaussianWorkbenchAdapter:
             lines[start:end] = replacement
         output = "".join(lines).encode()
         self.read_parameters(path, output)
+        if "route" in updates:
+            changed = _container(output.decode())
+            for code in ("gaussian_conflicting_coordinate_units", "gaussian_coordinate_units_not_supported"):
+                if code in changed["blockers"] or code in original["blockers"]:
+                    raise ScientificEditError(code)
+            if original["unit"] != changed["unit"]:
+                if original["blockers"] or changed["blockers"]:
+                    raise ScientificEditError("gaussian_unit_change_requires_explicit_cartesian_geometry")
+                # write_structure expects angstrom values and converts back to
+                # the new route's declared unit while preserving the container.
+                geometry = self.read_structure(path, output)
+                geometry["positions"] = self.read_structure(path, content)["positions"]
+                return self.write_structure(path, output, geometry)
         return output
 
 
@@ -262,14 +275,18 @@ def _container(text: str) -> dict[str, Any]:
     while route_end < first_link and lines[route_end].strip():
         route_end += 1
     route = "".join(lines[route_start:route_end]).rstrip("\r\n")
-    unit_match = re.search(r"\bunits\s*=\s*(?:\(([^)]*)\)|([a-z]+))", route, re.IGNORECASE)
+    settings = re.findall(r"\bunits\s*(?:=?\s*\(([^)]*)\)|=\s*([a-z]+))", route, re.I)
     unit, factor = "angstrom", 1.0
     blockers = []
-    if unit_match:
-        setting = (unit_match.group(1) or unit_match.group(2)).lower()
-        if re.search(r"\b(?:au|bohr)\b", setting):
+    if settings:
+        setting = " ".join(group or single for group, single in settings).lower()
+        bohr = re.search(r"\b(?:au|bohrs?)\b", setting)
+        ang = re.search(r"\b(?:ang|angstroms?)\b", setting)
+        if bohr and ang:
+            blockers.append("gaussian_conflicting_coordinate_units")
+        elif bohr:
             unit, factor = "bohr", Bohr
-        elif not re.search(r"\bangstroms?\b", setting):
+        elif not ang and not re.search(r"\b(?:deg|rad|degrees?|radians?)\b", setting):
             blockers.append("gaussian_coordinate_units_not_supported")
     result: dict[str, Any] = {
         "lines": lines,

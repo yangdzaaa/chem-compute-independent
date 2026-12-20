@@ -140,8 +140,12 @@ class OrcaWorkbenchAdapter:
                 ):
                     raise ScientificEditError("orca_keywords_parameter_invalid")
                 matches = parsed["keyword_matches"]
-                edits.append((matches[0].start(1), matches[0].end(1), " " + value.strip()))
-                edits.extend((m.start(1), m.end(1), "") for m in matches[1:])
+                # inspect_input masks comments with spaces to retain offsets.
+                # Edit only the keyword spans, keeping annotations and CRLF.
+                for index, match in enumerate(matches):
+                    end = match.start(1) + len(match[1].rstrip())
+                    start = match.start(1) if index == 0 else match.start(1) - 1
+                    edits.append((start, end, " " + value.strip() if index == 0 else ""))
             elif key in {"charge", "multiplicity"}:
                 continue
             elif key in {"nprocs", "maxcore_mb"}:

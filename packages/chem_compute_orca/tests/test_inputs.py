@@ -31,6 +31,17 @@ def test_parameter_edits_preserve_unknown_blocks_and_geometry():
     assert values["keywords"] == "HF def2-SVP Opt Freq"
 
 
+def test_keyword_edits_preserve_inline_annotations_and_do_not_create_empty_commands():
+    source = INPUT.replace("! HF STO-3G Opt Freq", "! HF STO-3G  # basis\r\n! Opt Freq # job")
+    changed = OrcaWorkbenchAdapter().write_parameters("water.inp", source.encode(), {
+        "updates": {"keywords": "PBE def2-SVP Opt Freq"},
+    })
+    assert b"! PBE def2-SVP Opt Freq  # basis\r\n" in changed
+    assert b"# job\r\n" in changed
+    assert changed.count(b"!") == 1
+    assert audit_input(changed.decode())["keywords"] == "PBE def2-SVP Opt Freq"
+
+
 def test_bohrs_input_and_geometry_edits_round_trip_in_angstrom():
     from ase.units import Bohr
     from chem_compute_orca.inputs import conformer_input

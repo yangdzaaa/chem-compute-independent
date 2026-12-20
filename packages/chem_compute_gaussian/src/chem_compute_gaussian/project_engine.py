@@ -79,11 +79,14 @@ class GaussianProjectEngine(NativeProjectEngine):
                 text, arguments["resources"], allow_checkpoint_input=True
             )
             blockers = list(native_blockers)
-            if audit.get("link1_steps"):
-                if checkpoints and checkpoints != [Path(name).stem + ".chk"]:
-                    blockers.append("gaussian_link1_checkpoint_must_match_input_stem")
-                if any(checkpoint in contents for checkpoint in checkpoints):
+            if checkpoints:
+                staged = {item.casefold() for item in contents}
+                if any(checkpoint.casefold() in staged for checkpoint in checkpoints):
                     blockers.append("gaussian_new_checkpoint_conflicts_with_staged_file")
+                if len(checkpoints) == 1 and toolkit.checkpoint_basename(checkpoints[0]):
+                    audit["checkpoint_output"] = checkpoints[0]
+            if audit.get("link1_steps") and checkpoints and checkpoints != [Path(name).stem + ".chk"]:
+                blockers.append("gaussian_link1_checkpoint_must_match_input_stem")
             old = self._old_checkpoint(text)
             if old:
                 audit["checkpoint_source"] = old
@@ -93,16 +96,17 @@ class GaussianProjectEngine(NativeProjectEngine):
                     audit["checkpoint_source_sha256"] = hashlib.sha256(contents[old]).hexdigest()
                 if checkpoints != [Path(name).stem + ".chk"]:
                     blockers.append("gaussian_new_checkpoint_must_match_input_stem")
-                if any(checkpoint in contents for checkpoint in checkpoints):
-                    blockers.append("gaussian_new_checkpoint_conflicts_with_staged_file")
         if arguments.get("resources", {}).get("nodes", 1) != 1:
             resources.append("gaussian_requires_one_explicit_node")
+        blockers = list(dict.fromkeys(blockers))
+        if blockers:
+            audit.update(status="BLOCK", blockers=blockers)
         script = (
             self.script({**arguments, "input_file": name})
             if not resources and arguments.get("remote_workdir")
             else None
         )
-        return {"blockers": list(dict.fromkeys(blockers)), "warnings": audit.get("warnings", []),
+        return {"blockers": blockers, "warnings": audit.get("warnings", []),
                 "can_submit": not blockers and not resources, "configuration_blockers": resources,
                 "input_file": name, "input_audit": audit, "engine_adapter_version": self.adapter_version,
                 "slurm_script_sha256": hashlib.sha256(script.encode()).hexdigest() if script else None}
@@ -124,7 +128,12 @@ class GaussianProjectEngine(NativeProjectEngine):
 
     def output_names(self, arguments: Any) -> Any:
         stem = Path(arguments.get("input_file") or "input.gjf").stem
-        return [stem + ".log", stem + ".chk", stem + ".fchk", "stdout", "stderr"]
+        plan = arguments.get("_project_preparation_plan") or {}
+        audit = (plan.get("check") or {}).get("input_audit") or {}
+        checkpoint = audit.get("checkpoint_output")
+        if not isinstance(checkpoint, str) or not toolkit.checkpoint_basename(checkpoint):
+            checkpoint = stem + ".chk"
+        return [stem + ".log", checkpoint, stem + ".fchk", "stdout", "stderr"]
 
     def log_names(self, arguments: Any) -> Any:
         return [self.output_names(arguments)[0], "stdout", "stderr"]
