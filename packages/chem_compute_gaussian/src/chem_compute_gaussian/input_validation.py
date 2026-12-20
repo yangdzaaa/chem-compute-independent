@@ -19,10 +19,34 @@ def _memory_mb(value: str) -> int:
     )
 
 def _input_checks(
-    text: str, resources: JsonDict, *, allow_checkpoint_input: bool = False
+    text: str, resources: JsonDict, *, allow_checkpoint_input: bool = False,
+    previous_checkpoint: str | None = None,
 ) -> tuple[JsonDict, list[str], list[str]]:
     audit = toolkit.audit_input_text({"text": text})
     blockers = list(audit.get("blockers") or [])
+    sections = toolkit.LINK1_SEPARATOR.split(text)
+    if len(sections) > 1 and allow_checkpoint_input:
+        # Each job has its own Link 0 namespace. A checkpoint created in an
+        # earlier step of this file can be read without an external %oldchk.
+        checkpoints = []
+        steps = []
+        previous = None
+        for index, section in enumerate(sections):
+            step, issues, names = _input_checks(
+                section, resources, allow_checkpoint_input=True, previous_checkpoint=previous,
+            )
+            if re.search(r"(?im)^[ \t]*%oldchk\b", section):
+                issues.append("gaussian_link1_external_checkpoint_requires_specialized_path")
+            if len(step["route_lines"]) != 1:
+                issues.append("gaussian_link1_requires_one_route_per_step")
+            blockers.extend(issues)
+            previous = names[0] if names else None
+            checkpoints.extend(names)
+            steps.append(dict(index=index, checkpoint=previous, blockers=issues))
+        audit["link1_steps"] = steps
+        audit["blockers"] = list(dict.fromkeys(blockers))
+        audit["status"] = "BLOCK" if blockers else "ok"
+        return audit, audit["blockers"], list(dict.fromkeys(checkpoints))
     directives: dict[str, str] = {}
     for line in text.splitlines():
         if line.strip().startswith("%"):
@@ -71,7 +95,9 @@ def _input_checks(
         blockers.append("gaussian_oldchk_without_explicit_checkpoint_inheritance")
     if allow_checkpoint_input and (inherited_geometry or guess_read):
         old = directives.get("oldchk")
-        if not old or not toolkit.checkpoint_basename(old):
+        if previous_checkpoint is not None and checkpoint != previous_checkpoint:
+            blockers.append("gaussian_link1_checkpoint_not_produced_by_previous_step")
+        if previous_checkpoint is None and (not old or not toolkit.checkpoint_basename(old)):
             blockers.append("gaussian_checkpoint_input_requires_task_local_oldchk")
         if not checkpoint or not toolkit.checkpoint_basename(checkpoint):
             blockers.append("gaussian_checkpoint_input_requires_task_local_chk")

@@ -49,6 +49,25 @@ def parse(tmp_path, text):
     return parse_output(path, use_cclib=False)
 
 
+def test_cclib_missing_convergence_and_excitation_values_are_not_json_nan(tmp_path, monkeypatch):
+    from chem_compute_orca import results
+
+    def missing_first_change(_segment):
+        return {"status": "ok", "data": {
+            "geovalues": [[float("nan"), 0.0002]],
+            "etenergies": [float("inf")],
+        }}
+
+    monkeypatch.setattr(results, "_cclib", missing_first_change)
+    path = tmp_path / "ts.out"
+    path.write_text(OUTPUT)
+    parsed = parse_output(path)
+    assert parsed["cclib"]["data"]["geovalues"] == [[None, 0.0002]]
+    json.dumps(parsed, allow_nan=False)
+    check = assess_output(parsed, {"excited_states_requested": True})
+    assert "orca_excitation_energy_invalid" in check["blockers"]
+
+
 @pytest.mark.parametrize("bad", ["NaN", "*****", "1.2junk", "1D+999", ""])
 def test_bad_final_energy_cannot_reuse_earlier_step(tmp_path, bad):
     from chem_compute_orca.results import single_point_reference

@@ -21,11 +21,16 @@ from chem_compute_core.molecular_spectroscopy import build_infrared_spectrum
 from chem_compute_orca.electronic_methods import NORMAL_END, RESULT_LINE, RUN_ERROR
 from chem_compute_orca.inputs import NUMBER, printed_number
 
-PARSER_CONTRACT = "orca.native-output.v9"
+PARSER_CONTRACT = "orca.native-output.v10"
 
 SCAN_STEP = re.compile(r"^[ \t*=-]*RELAXED SURFACE SCAN\s+(?:STEP|POINT)\s*[:#]?\s*(\d+)\b", re.I)
 IRC_POINT = re.compile(r"^[ \t*=\-]*IRC[ \t]+(?:STEP|POINT)[ \t]*[:#]?[ \t]*(\d+)\b", re.I | re.M)
 IRC_CONVERGED = re.compile(r"(?im)^[ \t*-]*(?:THE )?IRC (?:HAS )?CONVERGED\b")
+ROTATIONAL_ENTROPY = re.compile(
+    rf"(?im)^[ \t]*Rotational entropy[ \t]+\.+[ \t]*({NUMBER})[ \t]+Eh\b"
+)
+
+
 SCAN_COORDINATE = re.compile(
     rf"^[ \t*]*(Bond|Angle|Dihedral)\s*\(\s*([0-9, \t]+)\)\s*:\s*({NUMBER})[ \t*]*$",
     re.I,
@@ -43,6 +48,10 @@ _JOB_INPUT_ROUTE = re.compile(r"(?:\|\s*\d+>\s*)?!")
 _LINE_END = r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]"
 _LINE_CONTENT = r"[^\n\r\v\f\x1c-\x1e\x85\u2028\u2029]"
 _OUTPUT_LINE = re.compile(rf"{_LINE_CONTENT}*(?:{_LINE_END})|{_LINE_CONTENT}+\Z")
+
+
+def negative_rotational_entropy(text: str) -> bool:
+    return any(printed_number(m[1]) < 0 for m in ROTATIONAL_ENTROPY.finditer(text))
 
 
 def final_energy_records(segment: str):
@@ -422,7 +431,14 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
         if coordinates:
             row["coordinates"] = coordinates
         scan_points.append(row)
-    enrichment = _cclib(segment) if use_cclib else {"status": "not_requested"}
+    # Missing first-step gradients/energy changes are NaN in cclib arrays.
+    # Retain their positions as null for strict JSON clients and cached results.
+    if use_cclib:
+        from chem_compute_core.molecular_analysis import scientific_json
+
+        enrichment = scientific_json(_cclib(segment))
+    else:
+        enrichment = {"status": "not_requested"}
     after = path.stat()
     unchanged = (before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) == (
         after.st_ino,
@@ -492,7 +508,7 @@ def assess_output(parsed: dict[str, Any], expected: dict[str, Any]) -> dict[str,
         energies = data.get("etenergies", [])
         if len(energies) < (expected.get("requested_roots") or 1):
             blockers.append("orca_excited_states_incomplete")
-        if any(not math.isfinite(e) or e <= 0 for e in energies):
+        if any(e is None or not math.isfinite(e) or e <= 0 for e in energies):
             blockers.append("orca_excitation_energy_invalid")
     if expected.get("irc_requested") and not parsed.get("irc_converged"):
         blockers.append("orca_irc_convergence_unverified")
@@ -588,7 +604,7 @@ def input_binding(
     elif len(positions) != len(geometry["positions"]) or any(
         len(left) != 3
         or any(
-            not math.isclose(float(a), float(b), abs_tol=1e-6, rel_tol=0)
+            a is None or not math.isclose(float(a), float(b), abs_tol=1e-6, rel_tol=0)
             for a, b in zip(left, right, strict=True)
         )
         for left, right in zip(positions, geometry["positions"], strict=True)

@@ -269,8 +269,12 @@ def endpoint_record(segment, role, *, family_evidence=None, previous=None):
             if not converged or not re.search(r"\bopt(?:[\s=(]|$)", route, re.I):
                 raise ValueError("gaussian_optimized_reference_unavailable")
             return {**record, "route": route}
-        if "Optimization completed." in segment or not re.search(
-            r"\bfreq(?:[\s=(]|$)", route, re.I
+        # G16 may repeat the stationarity message after its frequency table
+        # even for an explicit Freq Geom=AllCheck step with no optimization.
+        if (
+            "Optimization completed." in segment.partition("Frequencies --")[0]
+            or re.search(r"\bopt(?:[\s=(]|$)", route, re.I)
+            or not re.search(r"\bfreq(?:[\s=(]|$)", route, re.I)
         ):
             raise ValueError("independent_gaussian_frequency_required")
     if role == "single_point":

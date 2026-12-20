@@ -16,6 +16,7 @@ from .results import (
     NUMBER,
     electronic_route,
     final_energy_records,
+    negative_rotational_entropy,
     printed_vibrations,
     without_credits,
 )
@@ -303,19 +304,17 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
         record["frequencies_cm1"] = printed_vibrations(vibration_text)["vibfreqs"]
     record["route"] = route
     if role in ("stationary", "frequency", "reactant", "product"):
-
-        def one(pattern):
-            matches = re.findall(pattern, segment, re.I)
-            if len(matches) != 1:
-                raise ValueError("orca_single_thermal_block_required")
-            return printed_number(matches[0])
-
+        # OptTS Calc_Hess can print a complete thermal analysis at the starting
+        # structure too. Only the post-convergence block describes this endpoint.
+        thermal = vibration_text
+        if role in ("stationary", "frequency") and negative_rotational_entropy(thermal):
+            raise ValueError("orca_negative_rotational_entropy")
         thermal_patterns = (
             rf"Temperature\s+\.+\s*({NUMBER})\s+K\b",
             rf"Pressure\s+\.+\s*({NUMBER})\s+atm\b",
             rf"Final Gibbs free energy\s+\.+\s*({NUMBER})\s+Eh\b",
         )
-        thermal_matches = [re.findall(pattern, segment, re.I) for pattern in thermal_patterns]
+        thermal_matches = [re.findall(pattern, thermal, re.I) for pattern in thermal_patterns]
         if role in ("stationary", "frequency") or any(thermal_matches):
             if any(len(matches) != 1 for matches in thermal_matches):
                 raise ValueError("orca_single_thermal_block_required")
@@ -324,7 +323,7 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
                 pressure=printed_number(thermal_matches[1][0]),
                 freeenergy=printed_number(thermal_matches[2][0]),
             )
-        enthalpies = re.findall(rf"(?im)^[ \t]*Total Enthalpy\s+\.+\s*({NUMBER})\s+Eh\b", segment)
+        enthalpies = re.findall(rf"(?im)^[ \t]*Total Enthalpy\s+\.+\s*({NUMBER})\s+Eh\b", thermal)
         if enthalpies and len(set(enthalpies)) == 1:
             record["enthalpy"] = float(re.sub(r"[dD]", "E", enthalpies[0]))
         elif len(enthalpies) > 1:
@@ -344,7 +343,7 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
             "source": "VIBRATIONAL FREQUENCIES",
         }
         thermochemical_energies = re.findall(
-            rf"(?im)^[ \t]*Electronic energy[ \t]+\.+[ \t]*({NUMBER})[ \t]+Eh\b", segment,
+            rf"(?im)^[ \t]*Electronic energy[ \t]+\.+[ \t]*({NUMBER})[ \t]+Eh\b", thermal,
         )
         if thermochemical_energies and (
             len(set(thermochemical_energies)) != 1
@@ -352,14 +351,15 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
         ):
             raise ValueError("orca_thermal_electronic_reference_mismatch")
         inner_energies = re.findall(
-            rf"(?im)^[ \t]*Total thermal energy[ \t.]+({NUMBER})[ \t]+Eh\b", segment,
+            rf"(?im)^[ \t]*Total thermal energy[ \t.]+({NUMBER})[ \t]+Eh\b", thermal,
         )
         enthalpy_corrections = re.findall(
             rf"(?im)^[ \t]*Thermal Enthalpy correction[ \t]+\.+[ \t]*({NUMBER})[ \t]+Eh\b",
-            segment,
+            thermal,
         )
         if inner_energies and enthalpy_corrections:
-            if len(inner_energies) == len(enthalpy_corrections) == 1:
+            # ORCA 6.1 repeats the same inner energy in the enthalpy table.
+            if len(set(inner_energies)) == len(enthalpy_corrections) == 1:
                 inner, correction = (
                     float(re.sub(r"[dD]", "E", value))
                     for value in (inner_energies[0], enthalpy_corrections[0])
@@ -368,7 +368,7 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
             else:
                 record.pop("enthalpy", None)
                 record["enthalpy_reason"] = "ambiguous_printed_enthalpy_correction"
-        corrections = re.findall(rf"(?im)^\s*G-E\(el\)\s*\.+\s*({NUMBER})\s+Eh\b", segment)
+        corrections = re.findall(rf"(?im)^\s*G-E\(el\)\s*\.+\s*({NUMBER})\s+Eh\b", thermal)
         if corrections:
             if len(corrections) != 1:
                 raise ValueError("orca_single_gibbs_correction_required")
@@ -377,7 +377,7 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
             re.search(
                 r"quasi[- ]?rrho\s*(?:\.+|:)\s*(?:true|yes|on)|"
                 r"^[ \t]*Vibrational entropy computed according to the QRRHO\b",
-                segment, re.I | re.M,
+                thermal, re.I | re.M,
             )
         )
     return record

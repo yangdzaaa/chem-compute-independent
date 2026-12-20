@@ -37,6 +37,14 @@ Use `gaussian_parse_log_summary` with `checks=["minimum","thermochemistry"]` for
 
 开壳层用 `gaussian_gate_open_shell`，按方法和研究问题设置 `spin_tolerance`。同时比较湮灭前后打印的 ⟨S²⟩ 与 S(S+1)，检查湮灭前的波函数是否已受其他自旋态污染。双重态示例中的 0.01 仅为示例容差。反应计算的 `spin_check.before_annihilation` 对应原始值，`observed` 保留湮灭后读数。超界时核对多重度、轨道占据和波函数稳定性。[Chen 与 Schlegel 的自旋污染研究](https://schlegelgroup.wayne.edu/Pub_folder/169.pdf)
 
+对显式多步作业，用 `gaussian_render_link1` 分段提供完整输入，每段独立给出匹配 Slurm 的内存和核数。以下例子先优化 OH，再从同一作业刚生成的 `oh-chain.chk` 读几何和轨道做频率。各段之间及末尾均保留空行。用 `gaussian_audit_link1` 后交 `chem_compute_project_prepare` 逐段核对资源、路径及输入，检查 `input_audit.link1_steps`。项目内多步输入使用与输入文件同名前缀的单个任务内检查点。跨任务续算则先回收旧文件，用 `gaussian_pop_from_chk` 或 `gaussian_freq_from_chk` 创建新的单步输入及不同的检查点，旧文件可通过 `input_paths` 一并传入。切勿覆盖父任务。
+
+```json mcp=gaussian_render_link1 case=oh_chain
+{"server":"gaussian","tool":"gaussian_render_link1","arguments":{"sections":["%chk=oh-chain.chk\n%mem=1GB\n%nprocshared=1\n#p UHF/STO-3G Opt=Tight NoSymm\n\nOH Link1\n\n0 2\nO 0.0 0.0 0.0\nH 0.0 0.0 0.97","%chk=oh-chain.chk\n%mem=1GB\n%nprocshared=1\n#p UHF/STO-3G Geom=AllCheck Guess=Read Freq NoSymm"],"output_path":"/path/to/project/oh-chain.gjf"}}
+```
+
+`Geom=AllCheck` 从检查点继承标题、电荷与多重度，`Geom=Check` 只读几何，仍需写入标题及明确的电荷和多重度。反应自由能使用显式独立频率时将构象和 `optimization` 的路径均指向该日志，分别选择频率段 1 与优化段 0，并提供 `optimization.max_rmsd_angstrom`。先核对两段的正常结束、原子顺序、电荷、自旋和几何。cclib 输出中未提供的收敛量用 `null` 保留位置，不能视为残差等于零。[Gaussian 多步输入](https://gaussian.com/input/) · [Geom](https://gaussian.com/geom/)
+
 ```json mcp=gaussian_gate_open_shell case=radical
 {"server":"gaussian","tool":"gaussian_gate_open_shell","arguments":{"path":"/path/to/project/oh.log","spin_tolerance":0.01,"use_cclib":false}}
 ```

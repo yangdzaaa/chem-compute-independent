@@ -1,4 +1,5 @@
 import hashlib
+import json
 import math
 from pathlib import Path
 
@@ -17,6 +18,7 @@ def test_compact_bridge_matches_explicit_full_cclib_projection():
     full = parse_with_cclib_bridge(ARCHIVE, {"include_cclib_arrays": True})
     compact = parse_with_cclib_bridge(ARCHIVE)
     assert full["status"] == compact["status"] == "ok"
+    json.dumps(full, allow_nan=False)
     assert compact["data"] == summarize_cclib_data(full["data"])
 
 
