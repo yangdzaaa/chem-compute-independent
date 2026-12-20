@@ -193,7 +193,12 @@ def _transfer_process(**kwargs):
     if scope is not None and kwargs["tool_id"] in (_GUARDED_READ_TOOLS | _TRANSFER_CLIENT_TOOLS):
         options = _ssh_transfer_options(kwargs["timeout_seconds"], scope[1])
         kwargs["command"] = [command[0], *options, *command[1:]]
-    return run_process(**kwargs)
+    result = run_process(**kwargs)
+    if kwargs["tool_id"] in _TRANSFER_CLIENT_TOOLS and "command_preview" in result:
+        # Keep the client invocation, without the supervising interpreter,
+        # watchdog source, PID and per-call control socket.
+        result["command_preview"] = command
+    return result
 
 
 @contextmanager

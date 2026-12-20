@@ -236,7 +236,7 @@ def _collect_small_files(target, root, destination, candidates, remote_executor,
             for name, snapshot in group:
                 path = destination / name
                 try:
-                    locks.enter_context(project_file_lock(_download_lock(path), blocking=False))
+                    locks.enter_context(project_file_lock(_download_lock(path), blocking=False, transient=True))
                 except (OSError, ValueError):
                     # The normal per-file path reports lock conflicts and I/O errors.
                     continue
@@ -473,7 +473,7 @@ def collect_transfer_plan(
             separators=(",", ":"),
         ).encode()
     ).hexdigest()
-    lock = project_file_lock(destination / f".chem-plan-{plan_key}", blocking=False)
+    lock = project_file_lock(destination / f".chem-plan-{plan_key}", blocking=False, transient=True)
     try:
         with lock:
             result = _collect(

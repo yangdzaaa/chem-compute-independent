@@ -41,6 +41,8 @@ Use an existing absolute workdir with local_run_python_env and local_run_tool. A
 
 For SFTP batches specify the authorized absolute remote_root and absolute remote operands. It can narrow a configured scope. Verify real paths and ownership before a change. Use the exact command ticket returned by the authorization workflow. After partial transfer inspect the destination before retrying. Use remote_transfer_get for downloads.
 
+Concurrent downloads can report `destination_file_busy`. Wait for the existing writer and verify its output before retrying. POSIX downloads remove their own temporary lock markers on release and keep resumable bytes. A marker left by an older session is not proof that a transfer is active. The command preview shows the transfer client invocation without internal watchdog code and temporary socket options.
+
 ```json mcp=remote_sftp_batch
 {"server":"remote-transfer","tool":"remote_sftp_batch","arguments":{"remote_root":"/project","batch_lines":["put /local/input.dat /project/input.dat"]}}
 ```

@@ -21,6 +21,25 @@ from _mcp_router_helpers import load_mcp_module
 from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process supervision")
+def test_transfer_preview_keeps_client_but_omits_watchdog_and_private_socket(monkeypatch):
+    ports = load_mcp_module("mcp_transfer_ports")
+    command = ["/usr/bin/scp", "-C", "fixture:/file", "/tmp/file"]
+
+    def capture(**kwargs):
+        assert ports._WATCH_CLIENT in kwargs["command"]
+        assert "-oControlPath=/private/control" in kwargs["command"]
+        return {"status": "completed", "command_preview": kwargs["command"]}
+
+    monkeypatch.setattr(ports, "run_process_group", capture)
+    token = ports._snapshot_socket.set(("fixture", "/private/control"))
+    try:
+        result = ports._transfer_process(command=command, tool_id="scp", timeout_seconds=10)
+        assert result["command_preview"] == command
+    finally:
+        ports._snapshot_socket.reset(token)
+
+
 def test_read_retry_budget_and_permissions(monkeypatch):
     retry = load_mcp_module("mcp_transfer_retry")
     clock = [0.0]

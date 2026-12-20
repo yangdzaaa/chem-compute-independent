@@ -308,7 +308,7 @@ def _resume_output(
 
     with ExitStack() as locks:
         try:
-            locks.enter_context(project_file_lock(_download_lock(destination), blocking=False))
+            locks.enter_context(project_file_lock(_download_lock(destination), blocking=False, transient=True))
         except BlockingIOError:
             progress = None
             with suppress(FileNotFoundError):
@@ -873,7 +873,7 @@ def remote_transfer_get(
     with ExitStack() as locks:
         try:
             locks.enter_context(
-                project_file_lock(_download_lock(local_path_object), blocking=False)
+                project_file_lock(_download_lock(local_path_object), blocking=False, transient=True)
             )
         except BlockingIOError:
             return {

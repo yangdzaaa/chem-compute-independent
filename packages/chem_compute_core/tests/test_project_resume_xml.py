@@ -141,15 +141,41 @@ def test_verified_suffix_and_retry_after_interruption(growing_output):
     changes.append(lambda _, data: data[:1])
     partial = run()
     assert partial["status"] == "timeout" and not dest.exists()
+    if os.name == "posix":
+        assert not list(dest.parent.glob(".chem-download-*.lock"))
     done = run()
     assert done["status"] == "completed", done
     assert done["bytes_received"] == len(b"tep two\n")
     assert sent == [9, 10]
+    if os.name == "posix":
+        assert not list(dest.parent.glob(".chem-download-*.lock"))
     assert dest.read_bytes() == source.read_bytes()
     assert previous.read_bytes() == b"step one\n"
     assert done["source_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
     assert run()["bytes_received"] == 0
     assert sent == [9, 10]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX transient lock lifecycle")
+def test_transient_transfer_lock_does_not_enter_on_a_replaced_inode(tmp_path, monkeypatch):
+    from chem_compute_core import file_lock
+
+    path = tmp_path / "transfer"
+    marker = tmp_path / "transfer.lock"
+    original = file_lock._lock_file
+
+    def replace_while_open(handle, blocking):
+        marker.unlink()
+        marker.write_text("different holder")
+        original(handle, blocking)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(file_lock, "_lock_file", replace_while_open)
+        with pytest.raises(BlockingIOError), file_lock.project_file_lock(path, blocking=False, transient=True):
+            pytest.fail("stale lock descriptor")
+    with file_lock.project_file_lock(path, blocking=False, transient=True):
+        assert marker.read_text() == "different holder"
+    assert marker.read_text() == "different holder"
 
 
 @pytest.mark.parametrize("new", [b"short", b"a different run with a new identity"])
