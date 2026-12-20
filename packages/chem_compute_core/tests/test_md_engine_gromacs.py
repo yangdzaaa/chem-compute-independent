@@ -312,12 +312,13 @@ def test_gromacs_assist_submit_uses_bounded_project_record_without_ticket(
             gromacs_request(
                 operation="submit",
                 execute=True,
-                resources={"nodes": 1, "cpus_per_task": 4, "walltime": "00:10:00"},
+                resources={"nodes": 1, "cpus_per_task": 4, "walltime": "00:10:00", "exclusive": True},
             )
         )
 
     assert payload["status"] == "submitted", payload
     assert payload["authorization"]["status"] == "not_required"
+    assert calls[0]["remote_command"].count("#SBATCH --exclusive") == 1
     assert payload["job_id"] == "12345"
     assert [item["status"] for item in records] == ["started", "submitted"]
     assert {item["execution_mode"] for item in records} == {mode}

@@ -465,6 +465,8 @@ def _gromacs_resources(resources: JsonDict) -> tuple[JsonDict, list[str]]:
     immediate = resources.get("immediate", False)
     if not isinstance(immediate, bool):
         blockers.append("gromacs_immediate_invalid")
+    if "exclusive" in resources and not isinstance(resources["exclusive"], bool):
+        blockers.append("gromacs_exclusive_invalid")
     # Slurm rounds up to whole minutes. Send that same budget to the
     # authorization, queue and scheduler layers in unambiguous HH:MM:SS.
     minutes = (requested + 59) // 60
@@ -502,6 +504,7 @@ def _gromacs_resources(resources: JsonDict) -> tuple[JsonDict, list[str]]:
             "partition": partition,
             **({"nodelist": node} if node else {}),
             **({"immediate": True} if immediate is True else {}),
+            **({"exclusive": resources["exclusive"]} if isinstance(resources.get("exclusive"), bool) else {}),
             **({"mem": memory} if memory else {}),
         },
         blockers,

@@ -27,6 +27,12 @@ Use `chem_compute_project_*` or the applicable domain tool first for every MD op
 
 在 `md_engine_gromacs_run` 或 `md_engine_lammps_run` 中按 [Slurm sbatch 的时间格式](https://slurm.schedmd.com/sbatch.html#OPT_time) 设置 `resources.walltime` 或 `resources.time`。例如 `"05:00"` 是 5 分钟，5 小时写作 `"05:00:00"`。计划按整分钟向上取整，`"01:15"` 申请 75 秒，`walltime` 为 `"00:02:00"`，`walltime_seconds` 为 120。若因时长冲突被拒绝，核对两个字段是否一致，保留其中一个。已提交的任务按实际 Slurm 时限监控。
 
+单个 TPR、GROMACS 流水线及 LAMMPS 作业均支持 `resources.exclusive=true`，向 Slurm 申请[独占节点](https://slurm.schedmd.com/sbatch.html#OPT_exclusive)。仍按程序并行方式指定核数和内存。省略或设为布尔值 `false` 时沿用分区共享策略。核对实际目录后可先预览，`planned` 只说明参数检查通过。已准备的 LAMMPS 项目改变独占设置后应重新准备，若提交回执不明先用 `reconcile` 核对。
+
+```json mcp=md_engine_gromacs_run case=exclusive_tpr
+{"operation":"preview","remote_root":"/scratch/project","remote_workdir":"/scratch/project/calculations/md_01","tpr_path":"md.tpr","resources":{"nodes":1,"cpus_per_task":4,"exclusive":true,"walltime":"00:05:00"}}
+```
+
 For multiple saved MD analyses use `chem_compute_project_tasks` with `view=results` and `task_ids`. Review available sampling and MSD fit diagnostics, units and limitations. A stored candidate diffusion coefficient requires separate scientific review. Reanalyze changed trajectories before comparing them.
 
 Chem Compute MCP is actively improving. Confirm an apparent missing or incomplete capability against live discovery, then use the authorized direct route for ordinary work if it can complete the same operation. Record the exact MCP gap and direct-route outcome as described in `chem-real-compute-orchestration`; keep it separate from MD statistical qualification. `controlled` gates still apply.

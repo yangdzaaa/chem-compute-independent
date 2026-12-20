@@ -126,8 +126,10 @@ def tools() -> list[ToolSpec]:
         "type": "object",
         "description": (
             "Use walltime or time in sbatch format. 05:00 means five minutes, "
-            "05:00:00 means five hours. The plan rounds up to whole minutes."
+            "05:00:00 means five hours. The plan rounds up to whole minutes. "
+            "Set exclusive=true for an exclusive node allocation with the specified CPU count."
         ),
+        "properties": {"exclusive": {"type": "boolean"}},
     }
     return [
         ToolSpec(
@@ -559,7 +561,7 @@ GROMACS_ASSIST_MAX_NODES = 1
 GROMACS_ASSIST_MAX_CPUS = 16
 GROMACS_ASSIST_MAX_WALLTIME_SECONDS = 30 * 60
 GROMACS_ASSIST_RESOURCE_KEYS = frozenset(
-    {"nodes", "cpus_per_task", "cpus", "ntasks", "mem", "walltime", "time", "partition", "nodelist", "immediate"}
+    {"nodes", "cpus_per_task", "cpus", "ntasks", "mem", "walltime", "time", "partition", "nodelist", "immediate", "exclusive"}
 )
 
 

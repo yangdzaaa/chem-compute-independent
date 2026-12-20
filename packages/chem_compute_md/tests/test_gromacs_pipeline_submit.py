@@ -37,6 +37,7 @@ def test_pipeline_submits_with_no_tpr_and_checks_hashes(tmp_path):
     work = tmp_path / "run"
     work.mkdir()
     params = request(work.parent, work)
+    params["resources"]["exclusive"] = True
     plan, blockers = _gromacs_run_plan(params, run_id="test")
     assert not blockers
     assert plan["pipeline"]["interface_inputs"]["expected_last_step"] == 100
@@ -58,6 +59,7 @@ def test_pipeline_submits_with_no_tpr_and_checks_hashes(tmp_path):
     staged = work / "staged.bash"
     subprocess.run(["bash", "-n", str(staged)], check=True)
     content = staged.read_text()
+    assert content.count("#SBATCH --exclusive\n") == 1
     assert "#SBATCH --nodelist=cn9" in content
     assert "gmx grompp" in content
     assert "r9_production.tpr" in content
