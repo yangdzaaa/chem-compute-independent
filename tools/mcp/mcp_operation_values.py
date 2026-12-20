@@ -100,12 +100,16 @@ def normalize_remote_path_text(value: str) -> str:
 
 
 def execution_status_ok(execution: JsonDict) -> bool:
-    if execution.get("status") in {"fixture", "completed", "ok"}:
-        return True
-    return all(
-        isinstance(item, dict) and item.get("status") in {"fixture", "completed", "ok"}
-        for item in execution.get("results") or []
-    )
+    if "queue" in execution:
+        if execution.get("queue_complete") is False:
+            return False
+        execution = execution.get("queue") or {}
+    if not isinstance(execution, dict) or execution.get("stdout_truncated") or execution.get("exit_code") not in (0, None):
+        return False
+    if "status" in execution:
+        return execution["status"] in {"fixture", "completed", "ok"}
+    results = execution.get("results")
+    return bool(results) and all(isinstance(item, dict) and execution_status_ok(item) for item in results)
 
 
 def path_basename(path: str) -> str:

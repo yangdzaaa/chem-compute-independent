@@ -248,7 +248,8 @@ def vasp_canonical_directory_check(arguments: JsonDict) -> JsonDict:
 
 
 def select_vasp_submit_node(
-    arguments: JsonDict, *, backend: str, target: str | None, family: str
+    arguments: JsonDict, *, backend: str, target: str | None, family: str,
+    scheduler_snapshot: tuple[list[JsonDict], list[JsonDict], JsonDict] | None = None,
 ) -> JsonDict:
     resource_policy = vasp_submit_resource_policy(family)
     resources = dict(arguments.get("resources") or {})
@@ -268,32 +269,28 @@ def select_vasp_submit_node(
             "reason": "submission requires an explicit authorized node whitelist",
             "resource_policy": resource_policy,
         }
-    node_rows, queue_rows, execution = collect_vasp_scheduler_snapshot(arguments, backend, target)
+    node_rows, queue_rows, execution = scheduler_snapshot or collect_vasp_scheduler_snapshot(arguments, backend, target)
     authorized = {node for node in authorized_nodes}
-    active_by_node: dict[str, int] = {}
-    for job in queue_rows:
-        state = str(job.get("state") or "").upper()
-        if state not in {"RUNNING", "PENDING", "CONFIGURING", "COMPLETING"}:
-            continue
-        for node in authorized:
-            if node in str(job.get("reason") or "") or node in str(job.get("workdir") or ""):
-                active_by_node[node] = active_by_node.get(node, 0) + 1
+    from servers.remote_cluster import active_jobs_by_node
+
+    active_by_node = active_jobs_by_node(queue_rows, authorized)
+    requested = (arguments.get("resources") or {}).get("partition")
+    partitions = set(str(requested).split(",") if requested else arguments.get("partition_candidates") or [])
     candidates = []
     for row in node_rows:
         node = str(row.get("node") or "")
         if node not in authorized:
             continue
         state = str(row.get("state") or "").lower()
-        if any(blocked in state for blocked in ["down", "drain", "fail", "alloc"]):
+        if state not in {"idle", "mixed", "mix"}:
             continue
         cpus = positive_int(row.get("cpus"), default=0)
         if required_cpus_per_node and cpus < required_cpus_per_node:
             continue
-        requested_partition = optional_string(resources.get("partition"))
         row_partitions = {
             str(item) for item in row.get("eligible_partitions", row.get("partitions", [])) or []
         }
-        if requested_partition and row_partitions and requested_partition not in row_partitions:
+        if partitions and row_partitions and partitions.isdisjoint(row_partitions):
             continue
         state_score = 0 if "idle" in state else 1 if "mix" in state else 2
         queue_penalty = active_by_node.get(node, 0)
@@ -377,7 +374,9 @@ def collect_vasp_scheduler_snapshot(
     return (
         list(node_payload.get("nodes") or []),
         list(queue_payload.get("jobs") or []),
-        {"node_status": node_payload.get("execution"), "queue": queue_payload.get("execution")},
+        {"node_status": node_payload.get("execution"), "queue": queue_payload.get("execution"),
+         "queue_complete": queue_payload.get("status") in {"ok", "no_jobs"}
+         and queue_payload.get("completeness") == "complete"},
     )
 
 
@@ -390,6 +389,8 @@ def vasp_active_submit_conflict(
     logical_task_id: str,
     scheduler_snapshot: tuple[list[JsonDict], list[JsonDict], JsonDict] | None = None,
 ) -> JsonDict:
+    from mcp_operation_values import execution_status_ok
+
     from servers.vasp_campaign_paths import normalize_scheduler_workdir
 
     _nodes, jobs, execution = (
@@ -415,12 +416,14 @@ def vasp_active_submit_conflict(
             conflict["match_reason"] = "same_workdir" if same_workdir else "same_logical_task_id"
             conflicts.append(conflict)
     blockers = []
+    if not execution_status_ok(execution):
+        blockers.append("queue_snapshot_unavailable")
     if any(job.get("match_reason") == "same_workdir" for job in conflicts):
         blockers.append("existing_active_job_same_workdir")
     if any(job.get("match_reason") == "same_logical_task_id" for job in conflicts):
         blockers.append("existing_active_job_same_logical_task_id")
     return {
-        "status": "PASS" if not conflicts else "BLOCK",
+        "status": "PASS" if not blockers else "BLOCK",
         "workdir": workdir,
         "logical_task_id": logical_task_id,
         "jobs": conflicts,
@@ -431,6 +434,12 @@ def vasp_active_submit_conflict(
 
 def select_vasp_partition(arguments: JsonDict, selected: JsonDict, family: str) -> str:
     resources = dict(arguments.get("resources") or {})
+    eligible = selected.get("eligible_partitions") or []
+    if eligible:
+        if resources.get("partition"):
+            return ",".join(p for p in str(resources["partition"]).split(",") if p in eligible)
+        choices = arguments.get("partition_candidates") or vasp_submit_resource_policy(family)["partition_preferences"]
+        return next((p for p in choices if p in eligible), eligible[0])
     if resources.get("partition"):
         partition = str(resources["partition"])
         cpus = positive_int(selected.get("cpus"), default=0)

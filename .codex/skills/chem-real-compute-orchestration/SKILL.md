@@ -49,7 +49,9 @@ A relative Slurm Command such as ./run.sbatch cannot establish an absolute work 
 
 For repeated observations of exact IDs on one target, group them in a single background monitor with monitor_kind=slurm. It shares the controller connection and requests accounting only for unresolved or inactive allocations. Inspect errors_by_job before acting. A partial read never authorizes resubmission.
 
-Use one row per physical node for planning. Check query counts, parse failures and eligible_for_full_node_submit. Conflicting rows cannot establish availability. Raw rows remain available with dedupe=false. With include_gpu, gres and gres_used are Slurm strings. Missing or incomplete GRES data gives no device count. For a compact view select fields such as nodes.state and nodes.partitions on the outer call. Node names and parse status are retained. Check omitted rows and retrieve the stored result when needed.
+Use one row per physical node for planning. Check query counts, parse failures and eligible_for_full_node_submit. Missing partitions stay unknown regardless of CPU count. Conflicting rows cannot establish availability. Raw rows remain available with dedupe=false. With include_gpu, gres and gres_used are Slurm strings. Missing or incomplete GRES data gives no device count. For a compact view select fields such as nodes.state and nodes.partitions on the outer call. Node names and parse status are retained. Check omitted rows and retrieve the stored result when needed.
+
+VASP strategy and canonical Gaussian preflight use one scheduler snapshot per check. They filter by requested partitions before ranking, and match active allocations by exact hostname. If queue_snapshot_unavailable appears, repeat the observation and reconcile existing jobs in the work directory before retrying. A failed or truncated queue cannot establish that a submission is safe.
 
 ```json mcp=remote_node_status
 {"server":"remote-cluster","tool":"remote_node_status","arguments":{"dedupe":true,"include_gpu":true}}

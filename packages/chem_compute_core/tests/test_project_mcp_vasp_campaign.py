@@ -520,8 +520,9 @@ def test_monitor_vasp_campaign_readonly_relative_task_dirs_do_not_contradict_que
         process.kill()
 
 
+@pytest.mark.parametrize("reported, expected", [("", "52cores"), ("short|none", "short")])
 def test_preflight_vasp_submission_strategy_unifies_checks_and_node_policy(
-    tmp_path: Path,
+    tmp_path: Path, reported: str, expected: str,
 ) -> None:
     parent = tmp_path / "campaign" / "relax_parent"
     static_task = tmp_path / "campaign" / "static_child"
@@ -546,7 +547,7 @@ def test_preflight_vasp_submission_strategy_unifies_checks_and_node_policy(
                 "parent_workdir": str(parent),
                 "parent_accepted": True,
                 "authorized_nodes": ["cn7", "cn9"],
-                "fixture_sinfo_stdout": "cn7|idle|52|0/52/0/52|\ncn9|mixed|64|32/0/32/64|\n",
+                "fixture_sinfo_stdout": f"cn7|idle|52|0/52/0/52|{reported}\ncn9|mixed|64|32/0/32/64|\n",
             },
         )
 
@@ -554,7 +555,7 @@ def test_preflight_vasp_submission_strategy_unifies_checks_and_node_policy(
         assert payload["can_submit"] is True
         assert payload["blocking_reasons"] == []
         assert payload["selected_node"] == "cn7"
-        assert payload["selected_partition"] == "52cores"
+        assert payload["selected_partition"] == expected
         assert payload["script_edits_needed"] == [
             "write_or_update_slurm_script",
             "write_provenance",

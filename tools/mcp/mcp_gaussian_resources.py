@@ -109,7 +109,8 @@ def validate_gaussian_resource_contract(resources_value: object) -> JsonDict:
 
 
 def select_gaussian_submit_node(
-    arguments: JsonDict, *, backend: str, target: str, family: str
+    arguments: JsonDict, *, backend: str, target: str, family: str,
+    scheduler_snapshot: tuple[list[JsonDict], list[JsonDict], JsonDict] | None = None,
 ) -> JsonDict:
     resource_policy = gaussian_submit_resource_policy(family)
     authorized_nodes = [str(node) for node in arguments.get("authorized_nodes") or [] if str(node)]
@@ -120,18 +121,15 @@ def select_gaussian_submit_node(
             "reason": "Gaussian submission requires an explicit authorized node whitelist",
             "resource_policy": resource_policy,
         }
-    node_rows, queue_rows, execution = collect_gaussian_scheduler_snapshot(
+    node_rows, queue_rows, execution = scheduler_snapshot or collect_gaussian_scheduler_snapshot(
         arguments, backend, target
     )
     authorized = set(authorized_nodes)
-    active_by_node: dict[str, int] = {}
-    for job in queue_rows:
-        state = str(job.get("state") or "").upper()
-        if state not in {"RUNNING", "PENDING", "CONFIGURING", "COMPLETING"}:
-            continue
-        for node in authorized:
-            if node in str(job.get("reason") or "") or node in str(job.get("workdir") or ""):
-                active_by_node[node] = active_by_node.get(node, 0) + 1
+    from servers.remote_cluster import active_jobs_by_node
+
+    active_by_node = active_jobs_by_node(queue_rows, authorized)
+    requested = (arguments.get("resources") or {}).get("partition")
+    partitions = set(str(requested).split(",") if requested else arguments.get("partition_candidates") or [])
     candidates = []
     queue_allowed = bool(arguments.get("queue_allowed") or arguments.get("allow_pending"))
     for row in node_rows:
@@ -139,9 +137,7 @@ def select_gaussian_submit_node(
         if node not in authorized:
             continue
         state = str(row.get("state") or "").lower()
-        if any(blocked in state for blocked in ["down", "drain", "fail"]):
-            continue
-        if "alloc" in state and not queue_allowed:
+        if state not in {"idle", "mix", "mixed"} and not (queue_allowed and state in {"alloc", "allocated"}):
             continue
         cpus = positive_int(row.get("cpus"), default=0)
         state_score = 0 if "idle" in state else 1 if "mix" in state else 2
@@ -154,13 +150,8 @@ def select_gaussian_submit_node(
             for partition in (row.get("eligible_partitions") or row.get("partitions") or [])
             if str(partition).strip()
         ]
-        fixture_partition = str(row.get("reason") or "").strip()
-        if (
-            not eligible_partitions
-            and fixture_partition
-            and fixture_partition.lower() not in {"none", "(null)"}
-        ):
-            eligible_partitions = [fixture_partition]
+        if partitions and eligible_partitions and partitions.isdisjoint(eligible_partitions):
+            continue
         candidates.append(
             {
                 "node": node,
@@ -174,7 +165,7 @@ def select_gaussian_submit_node(
             }
         )
     if not candidates:
-        if queue_allowed:
+        if queue_allowed and not node_rows and execution.get("status") in {"fixture", "missing_fixture"}:
             fallback_node = authorized_nodes[0]
             resources = dict(arguments.get("resources") or {})
             cpus = positive_int(
@@ -249,7 +240,9 @@ def collect_gaussian_scheduler_snapshot(
     return (
         list(node_payload.get("nodes") or []),
         list(queue_payload.get("jobs") or []),
-        {"node_status": node_payload.get("execution"), "queue": queue_payload.get("execution")},
+        {"node_status": node_payload.get("execution"), "queue": queue_payload.get("execution"),
+         "queue_complete": queue_payload.get("status") in {"ok", "no_jobs"}
+         and queue_payload.get("completeness") == "complete"},
     )
 
 
@@ -278,11 +271,11 @@ def select_gaussian_partition(arguments: JsonDict, selected: JsonDict, policy: J
     ]
     if resources.get("partition"):
         requested = str(resources["partition"])
-        if eligible and requested not in eligible:
+        if eligible and set(requested.split(",")).isdisjoint(eligible):
             raise ValueError(
                 f"selected node {selected.get('node')} is not eligible for partition {requested}"
             )
-        return requested
+        return ",".join(p for p in requested.split(",") if p in eligible) if eligible else requested
     candidates = [str(partition) for partition in arguments.get("partition_candidates") or []]
     if candidates:
         if eligible:
@@ -296,6 +289,8 @@ def select_gaussian_partition(arguments: JsonDict, selected: JsonDict, policy: J
     for partition in policy["partition_preferences"]:
         if partition in eligible:
             return partition
+    if eligible:
+        return eligible[0]
     cpus = positive_int(selected.get("cpus"), default=0)
     for partition in policy["partition_preferences"]:
         if partition == "104cores" and cpus >= 104:
@@ -308,11 +303,12 @@ def select_gaussian_partition(arguments: JsonDict, selected: JsonDict, policy: J
 
 
 def gaussian_active_workdir_conflict(
-    arguments: JsonDict, *, backend: str, target: str, resolved_workdir: str
+    arguments: JsonDict, *, backend: str, target: str, resolved_workdir: str,
+    scheduler_snapshot: tuple[list[JsonDict], list[JsonDict], JsonDict] | None = None,
 ) -> JsonDict:
     if backend not in {"remote", "local"}:
         return {"status": "PASS", "blockers": [], "reason": "unsupported_backend_skipped"}
-    _, queue_rows, execution = collect_gaussian_scheduler_snapshot(arguments, backend, target)
+    _, queue_rows, execution = scheduler_snapshot or collect_gaussian_scheduler_snapshot(arguments, backend, target)
     if execution.get("status") == "missing_fixture":
         return {"status": "PASS", "blockers": [], "execution": execution}
     active_states = {"RUNNING", "PENDING", "CONFIGURING", "COMPLETING"}

@@ -2066,10 +2066,9 @@ def test_remote_node_status_marks_slurm_idle_all_cpus_free_as_full_node_eligible
         assert all(node["eligible_for_full_node_submit"] is True for node in payload["nodes"])
         assert all(node["eligible_reason"] == "idle_all_cpus_free" for node in payload["nodes"])
         assert payload["nodes"][0]["node_class"] == 52
-        assert payload["nodes"][0]["eligible_partitions"]
-        assert payload["nodes"][0]["eligible_partitions"] != ["none"]
+        assert payload["nodes"][0]["eligible_partitions"] == []
         assert payload["nodes"][-1]["node_class"] == 104
-        assert payload["nodes"][-1]["eligible_partitions"] == ["104cores"]
+        assert payload["nodes"][-1]["eligible_partitions"] == []
         assert "52" in payload["groups"]
         assert "64" in payload["groups"]
         assert "104" in payload["groups"]

@@ -46,7 +46,11 @@ def preflight_vasp_submission_strategy(arguments: JsonDict) -> JsonDict:
 
 def _preflight_vasp_submission_strategy(arguments: JsonDict) -> JsonDict:
     from servers.vasp_compute_audit import read_vasp_metadata
-    from servers.vasp_submission_nodes import select_vasp_submit_node, vasp_active_submit_conflict
+    from servers.vasp_submission_nodes import (
+        collect_vasp_scheduler_snapshot,
+        select_vasp_submit_node,
+        vasp_active_submit_conflict,
+    )
     from servers.vasp_values import is_remote_backend, path_display, path_name, resolve_vasp_backend
 
     backend = resolve_vasp_backend(arguments)
@@ -75,11 +79,13 @@ def _preflight_vasp_submission_strategy(arguments: JsonDict) -> JsonDict:
         if remote_backend
         else None
     )
+    snapshot = collect_vasp_scheduler_snapshot(arguments, backend, target)
     node_strategy = select_vasp_submit_node(
-        arguments, backend=backend, target=target, family=family
+        arguments, backend=backend, target=target, family=family, scheduler_snapshot=snapshot
     )
     active_conflict = vasp_active_submit_conflict(
         arguments,
+        scheduler_snapshot=snapshot,
         backend=backend,
         target=target,
         workdir=workdir_raw,

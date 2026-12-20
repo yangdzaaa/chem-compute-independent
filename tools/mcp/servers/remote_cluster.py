@@ -459,6 +459,21 @@ def split_slurm_nodelist(value: str) -> list[str]:
     return chunks
 
 
+def active_jobs_by_node(queue_rows: list[JsonDict], authorized: set[str]) -> dict[str, int]:
+    """Slurm %R lists allocated nodes, or a parenthesized pending reason."""
+    counts: dict[str, int] = {}
+    for job in queue_rows:
+        if str(job.get("state") or "").upper() not in {"RUNNING", "PENDING", "CONFIGURING", "COMPLETING"}:
+            continue
+        hosts = str(job.get("reason") or "").strip()
+        if not hosts or hosts.startswith("("):
+            continue
+        allocated = {node for part in split_slurm_nodelist(hosts) for node in expand_sinfo_nodelist(part)}
+        for node in authorized & allocated:
+            counts[node] = counts.get(node, 0) + 1
+    return counts
+
+
 def apply_partition_topology(nodes: list[JsonDict], topology: dict[str, list[str]]) -> None:
     if not topology:
         return
@@ -1106,18 +1121,7 @@ def eligible_partitions_for_node(node: JsonDict) -> list[str]:
         for partition in node.get("partitions") or []
         if str(partition).strip() and str(partition).strip().lower() not in {"none", "(null)"}
     ]
-    if partitions:
-        return partitions
-    cpus = positive_int(node.get("cpus"), default=0)
-    if cpus == 104:
-        return ["104cores"]
-    if cpus == 64:
-        return ["64cores"]
-    if cpus == 52:
-        return ["52cores1", "52cores2"]
-    if cpus == 48:
-        return ["48cores"]
-    return []
+    return partitions
 
 
 def node_is_full_node_eligible(node: JsonDict) -> bool:
@@ -1254,7 +1258,7 @@ def remote_path_under(path: str, parent: str) -> bool:
 def positive_int(value: object, *, default: int = 0) -> int:
     try:
         text = str(value).strip()
-        match = re.match(r"(\d+)", text)
+        match = re.fullmatch(r"(\d+)", text)
         return int(match.group(1)) if match else default
     except (TypeError, ValueError):
         return default

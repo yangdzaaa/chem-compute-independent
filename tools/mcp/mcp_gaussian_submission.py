@@ -36,6 +36,7 @@ from mcp_gaussian_recovery import (
     write_remote_gaussian_provenance_job_id,
 )
 from mcp_gaussian_resources import (
+    collect_gaussian_scheduler_snapshot,
     gaussian_active_workdir_conflict,
     select_gaussian_submit_node,
     validate_gaussian_resource_contract,
@@ -500,9 +501,12 @@ def _check_canonical_gaussian_submit(arguments, admission):
             "failure_class": type(exc).__name__,
             "error": str(exc),
         }
+    snapshot = ([], [], {"status": "failed"})
     try:
+        snapshot = collect_gaussian_scheduler_snapshot(arguments, admission.backend, admission.target)
         node_strategy = select_gaussian_submit_node(
-            arguments, backend=admission.backend, target=admission.target, family=admission.family
+            arguments, backend=admission.backend, target=admission.target, family=admission.family,
+            scheduler_snapshot=snapshot,
         )
     except Exception as exc:
         node_strategy = {
@@ -523,6 +527,7 @@ def _check_canonical_gaussian_submit(arguments, admission):
         blockers.append("resource_contract_failed")
     active_conflict = gaussian_active_workdir_conflict(
         arguments,
+        scheduler_snapshot=snapshot,
         backend=admission.backend,
         target=admission.target,
         resolved_workdir=str(preflight.get("resolved_workdir") or admission.raw_workdir),

@@ -48,6 +48,41 @@ def test_partial_queue_and_dependencies():
     assert [j["dependency_status"] for j in result["jobs"][:3]] == ["unknown", "none", "present"]
 
 
+def test_chemistry_scheduler_uses_exact_nodes_and_observed_partitions():
+    gaussian = load_mcp_module("mcp_gaussian_resources")
+    vasp = load_mcp_module("servers.vasp_submission_nodes")
+    args = dict(
+        authorized_nodes=["cn1", "cn10", "cn2"],
+        fixture_sinfo_stdout="cn1|idle|64|0/64/0/64|short|none\ncn10|idle|64|0/64/0/64|short|none\n"
+                             "cn2|idle|104|0/104/0/104|long|none\n",
+        fixture_squeue_stdout="4|short|a|u|RUNNING|0|2|cn[10-11]|/dir/cn1\n"
+                              "5|short|b|u|PENDING|0|1|(Resources)|/dir/cn1\n",
+        partition_candidates=["short"],
+    )
+    for select in [gaussian.select_gaussian_submit_node, vasp.select_vasp_submit_node]:
+        result = select(args, backend="local", target="default", family="opt")
+        assert (result["node"], result["partition"]) == ("cn1", "short")
+        assert {r["node"]: r["active_jobs"] for r in result["candidates"]} == {"cn1": 0, "cn10": 1}
+        single = {**args, "partition_candidates": [], "authorized_nodes": ["cn2"]}
+        assert select(single, backend="local", target="default", family="opt")["partition"] == "long"
+        single.update(resources={"partition": "short"}, queue_allowed=True)
+        assert select(single, backend="local", target="default", family="opt")["status"] == "blocked"
+
+
+def test_partial_or_failed_queue_is_not_a_clear_workdir(monkeypatch):
+    gaussian = load_mcp_module("mcp_gaussian_resources")
+    vasp = load_mcp_module("servers.vasp_submission_nodes")
+    for execution in ({"status": "failed"}, {"queue": {"status": "failed"}},
+                      {"queue": {"status": "completed", "stdout_truncated": True}}, {}):
+        snapshot = ([], [], execution)
+        monkeypatch.setattr(gaussian, "collect_gaussian_scheduler_snapshot", lambda *a, data=snapshot: data)
+        result = gaussian.gaussian_active_workdir_conflict({}, backend="remote", target="default", resolved_workdir="/a")
+        assert "queue_snapshot_unavailable" in result["blockers"]
+        result = vasp.vasp_active_submit_conflict({}, backend="remote", target="default", workdir="/a",
+                                                 logical_task_id="x", scheduler_snapshot=snapshot)
+        assert "queue_snapshot_unavailable" in result["blockers"]
+
+
 def test_queue_recheck(monkeypatch):
     cluster = load_mcp_module("servers.remote_cluster")
     outputs = iter(["1|p|j|u|RUNNING|0:01|1|n|/run/1|", "2|q|j|u|PENDING|0:00|1|n|/run/2|(null)"])

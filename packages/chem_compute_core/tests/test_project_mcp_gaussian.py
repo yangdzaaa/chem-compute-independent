@@ -1365,13 +1365,14 @@ def test_remote_canonical_gaussian_submit_selects_authorized_node_and_writes_pro
                 "logical_task_id": "h2_sp",
                 "task_family": "sp",
                 "authorized_nodes": ["cn7", "cn9"],
-                "fixture_sinfo_stdout": "cn7|idle|52|0/52/0/52|\ncn9|mixed|64|32/0/32/64|\n",
+                "fixture_sinfo_stdout": "cn7|idle|52|0/52/0/52|short|none\ncn9|mixed|64|32/0/32/64|long|none\n",
             },
             1,
         )
         assert blocked["status"] == "BLOCK"
         assert blocked["blockers"] == ["authorization_ticket_required"]
         assert blocked["preflight"]["status"] == "PASS"
+        assert blocked["node_strategy"]["partition"] == "short"
 
         payload = call_mcp_tool(
             process,
