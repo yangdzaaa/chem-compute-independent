@@ -530,6 +530,8 @@ def _electronic_checks(ml, dft):
         else "matched" if left_charge == right_charge else "mismatched"
     )
     applicability = ml.get("applicability") or {}
+    if not isinstance(applicability, dict):
+        raise ValueError("invalid_prediction_applicability")
     spin = (
         "uncontrolled" if "magnetic_state_uncontrolled" in applicability.get("limitations", ())
         else "unverified" if left_spin in unknown or right_spin in unknown

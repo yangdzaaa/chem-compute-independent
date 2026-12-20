@@ -154,6 +154,7 @@ def tools() -> list[ToolSpec]:
                 "Variable-cell relax requires a fully periodic system, a stress-trained fitted artifact, no fixed atoms, and explicit stress_fmax_ev_per_angstrom3; it stops at the model's trained volume or minimum-distance boundary. "
                 "Dynamics can record stress and capture a rejected support-boundary geometry. "
                 "Score a saved step with trajectory_frame and the matching segment model and state. "
+                "Keep each score record's ordered_geometry_sha256 and model_sha256 for aligned force comparisons. "
                 "Score batches reuse exact ordered geometries with one CPU model load. "
                 "Use file and model SHA-256 values returned by prior calls. Exact repeat calls "
                 "reuse the verified receipt. Compact replies omit arrays and weights. "

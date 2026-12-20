@@ -90,6 +90,10 @@ Call `mlip_compare_model_agreement` with `result_rows=[]` and `aligned_frames`. 
 
 Run the example with the fixture's aligned frames and original A/B/C plan. Replace the example model and settings with the values in your receipts. Set `pair_plan.abc_structures_sha256` to the earlier `abc.structures_sha256` and replay `abc_plan` in the same call. The branch, mother structure, geometry, mask and weight are checked before branch review flags augment the energy-based retained set. Use full scored scan records, recovered from the verified details file if the score receipt was compact.
 
+For a scored MD candidate, use `trajectory_reference={candidate,label,state,score,expected_sha256}` in place of `ml` and `dft`. Pair `relabel_candidates` with the returned label and its DFT `state` (active_mask, charge, magnetic_state). Keep the source's electronic state and energy convention. Use the matching `score={model_sha256,record}` from the `trajectory_frame` example below, with the full record from `mlp_read_receipt`. Pin the bundle excluding `expected_sha256` with SHA-256 of Python's `json.dumps(bundle, sort_keys=True, allow_nan=False).encode()`.
+
+`geometry_sha256` permits permutations and periodic images for duplicate detection. Per-atom force comparisons also need the original `ordered_geometry_sha256` and `model_sha256` on the prediction. If either is missing or mismatched, run `score` again for the candidate in its original order and use the new receipt. Never copy identifiers between records. For `trajectory_label_electronic_state_mismatch`, verify the label's charge, multiplicity and magnetic state against its source before retrying. The derived model observation lacks magnetic control and remains outside the comparable panel.
+
 ```json mcp=mlip_compare_model_agreement case=paired
 {
   "server": "mlip",

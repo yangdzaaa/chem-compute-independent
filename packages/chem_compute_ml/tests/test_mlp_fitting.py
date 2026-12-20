@@ -358,6 +358,22 @@ def test_digest_and_payload_tampering_and_domain_rejections(fitted):
     ]
 
 
+def test_score_binds_force_order_and_isolates_duplicate_vectors(fitted):
+    geom = frame(13, 2.69)["geometry"]
+    reverse = deepcopy(geom)
+    for key in ("species", "positions_angstrom"):
+        reverse[key].reverse()
+    result = score_mlp_frames(fitted["artifact"], fitted["model_sha256"], [geom, reverse, geom])
+    assert (result["loads"], result["evaluated_frames"], result["reused_frames"]) == (1, 2, 1)
+    a, b, duplicate = result["records"]
+    assert a["geometry_sha256"] == b["geometry_sha256"]
+    np.testing.assert_allclose(a["forces_ev_per_angstrom"], b["forces_ev_per_angstrom"][::-1], atol=2e-6)
+    assert a["forces_ev_per_angstrom"][0] is not duplicate["forces_ev_per_angstrom"][0]
+    assert a["model_sha256"] == b["model_sha256"] == fitted["model_sha256"]
+    assert a["ordered_geometry_sha256"] != b["ordered_geometry_sha256"]
+    assert a["ordered_geometry_sha256"] == duplicate["ordered_geometry_sha256"]
+
+
 def test_upstream_force_receipt_contract():
     sample = frame(0, 2.64)
     raw = {

@@ -7,6 +7,7 @@ import binascii
 import importlib.metadata
 import math
 from collections import Counter, defaultdict
+from copy import deepcopy
 from threading import Lock
 from time import perf_counter
 from typing import Annotated, ClassVar, Literal
@@ -1129,17 +1130,21 @@ def score_mlp_frames(artifact, expected_sha256, geometries):
         try:
             spec = MlpGeometry.model_validate(geometry)
             if spec in predictions:
-                row = predictions[spec]
+                row = deepcopy(predictions[spec])
                 reused += 1
             else:
                 atoms = spec.to_ase()
                 evaluated += 1
                 row = {
                     "status": "ok",
+                    "model_sha256": expected_sha256,
                     "geometry_sha256": geometry_key(atoms),
                     **_prediction(atoms, calculator),
                 }
                 predictions[spec] = row
+            # The split key ignores atom order. Bind each force array to the
+            # actual ordered input, even for equal specs with signed zeros.
+            row["ordered_geometry_sha256"] = digest(spec.model_dump(mode="json"))
         except (ValueError, RuntimeError, OverflowError) as exc:
             row = _failure(exc, "predict")
         records.append({"index": index, **row})

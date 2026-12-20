@@ -1388,6 +1388,9 @@ def run_mlp_workflow(arguments, *, project: Path):
             request_data["ase_label_revision"] = 2
         if isinstance(operation, EvaluateOperation) and operation.previous_evaluation:
             request_data["generation_comparison_revision"] = 2
+        if isinstance(operation, ScoreOperation):
+            # Old predictions do not bind force order or weights per record.
+            request_data["score_identity_revision"] = 2
 
         def decode_sources():
             for ref, source in sources.items():

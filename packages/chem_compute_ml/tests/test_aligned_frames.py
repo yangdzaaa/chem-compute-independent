@@ -3,6 +3,8 @@ from pathlib import Path
 
 import pytest
 from chem_compute_ml.aligned_validation import digest
+from chem_compute_ml.mlp_fitting_data import MlpGeometry, geometry_key
+from chem_compute_ml.mlp_fitting_data import digest as label_digest
 
 
 def batch():
@@ -126,9 +128,21 @@ def test_uncontrolled_worker_cannot_be_promoted_by_copying_dft_state(call):
     assert result["summary"]["qualification"]["comparable"] == 0
 
 
-def test_trajectory_candidate_label_receipt(call):
-    from chem_compute_ml.mlp_fitting_data import MlpGeometry, geometry_key
+def test_missing_trajectory_or_invalid_applicability_isolated_from_other_groups(call):
+    args = batch()
+    incomplete = dict(comparison_group="missing", candidate_id="missing", trajectory_reference=None)
+    corrupt = deepcopy(args["aligned_frames"][0])
+    corrupt["comparison_group"] = "invalid"
+    corrupt["ml"]["applicability"] = "unknown"
+    args["aligned_frames"].extend([incomplete, corrupt])
+    out = call(args)
+    assert out["status"] == "partial"
+    assert out["aligned"]["excluded_groups"] == ["invalid", "missing"]
+    assert [g["comparison_group"] for g in out["comparisons"]] == ["CuNO"]
+    assert out["aligned"]["summary"]["qualification"]["comparable"] == 3
 
+
+def test_trajectory_candidate_label_receipt(call):
     row = deepcopy(batch()["aligned_frames"][0])
     ml, dft = row["ml"], row.pop("dft")
     ml["geometry"]["pbc"] = dft["geometry"]["pbc"] = [True] * 3
@@ -166,6 +180,12 @@ def test_trajectory_candidate_label_receipt(call):
     assert result["summary"]["qualification"]["comparable"] == 0
     label["source"]["evidence_kind"] = "native"
     assert invoke()["summary"]["qualification"]["comparable"] == 1
+    label["source"]["electronic_state"] = dict(charge=2, multiplicity=1)
+    assert invoke()["frames"][0]["reason"] == "trajectory_label_electronic_state_mismatch"
+    label["source"]["electronic_state"] = dict(charge=0, multiplicity=3)
+    assert invoke()["frames"][0]["reason"] == "trajectory_label_electronic_state_mismatch"
+    label["source"]["electronic_state"] = dict(charge=0, multiplicity=1, magnetic_state="nonmagnetic")
+    assert invoke()["summary"]["qualification"]["comparable"] == 1
     label["trajectory_id"] = "wrong"
     assert invoke()["frames"][0]["reason"] == "trajectory_candidate_or_label_identity_mismatch"
     label["trajectory_id"] = "t0"
@@ -175,6 +195,20 @@ def test_trajectory_candidate_label_receipt(call):
         record=dict(status="ok", geometry_sha256=candidate["geometry_sha256"],
                     energy_ev=ml["energy_ev"], forces_ev_per_angstrom=ml["forces_ev_per_angstrom"]),
     )
+    assert invoke()["frames"][0]["reason"] == "trajectory_score_identity_unverified"
+    record = score["record"]
+    record["model_sha256"] = candidate["model_sha256"]
+    reverse = deepcopy(ml["geometry"])
+    for field in ("species", "positions_angstrom"):
+        reverse[field].reverse()
+    wrong = MlpGeometry.model_validate(reverse)
+    assert geometry_key(wrong.to_ase()) == record["geometry_sha256"]
+    record["ordered_geometry_sha256"] = label_digest(wrong.model_dump(mode="json"))
+    assert invoke()["frames"][0]["reason"] == "trajectory_prediction_atom_order_mismatch"
+    record["ordered_geometry_sha256"] = label_digest(MlpGeometry.model_validate(ml["geometry"]).model_dump(mode="json"))
+    record["model_sha256"] = "b" * 64
+    assert invoke()["frames"][0]["reason"] == "trajectory_prediction_score_mismatch"
+    record["model_sha256"] = candidate["model_sha256"]
     direct = invoke()
     assert direct["frames"][0]["reason"] == "unverified_magnetic_state"
     assert direct["frames"][0]["weight_ref"] == candidate["model_sha256"]
@@ -794,6 +828,8 @@ def test_skill_paired_branch_replay_through_stdio(tmp_path, monkeypatch):
             state=dict(active_mask=[[False] * 3, [True] * 3], charge=0, magnetic_state="nonmagnetic"),
             score=dict(model_sha256=candidate["model_sha256"], record=dict(
                 status="ok", energy_ev=energy, forces_ev_per_angstrom=forces,
+                model_sha256=candidate["model_sha256"],
+                ordered_geometry_sha256=label_digest(MlpGeometry.model_validate(candidate["geometry"]).model_dump(mode="json")),
                 geometry_sha256=candidate["geometry_sha256"])),
         )
         trajectory = dict(

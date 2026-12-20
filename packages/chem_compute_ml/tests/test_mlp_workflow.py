@@ -17,6 +17,7 @@ from time import perf_counter
 
 import pytest
 from ase.io import read
+from chem_compute_ml.aligned_validation import digest as comparison_digest
 from chem_compute_ml.mlp_aimd import AIMD_SCHEMA, _aimd_digest
 from chem_compute_ml.mlp_fitting import GenerationTolerance, _compare_generations
 from chem_compute_ml.mlp_fitting_data import (
@@ -899,6 +900,48 @@ async def _wire_flow(project, evidence, import_req):
         recomputed = records["value"]["items"][0]
         assert len(recomputed["forces_ev_per_angstrom"]) == 2
         assert len(recomputed["stress_ev_per_angstrom3"]) == 6
+        candidates = await call(
+            {"operation": "inspect", "receipt": first["receipt"], "section": "relabel_candidates"},
+            inspect=True,
+        )
+        candidate = next(row for row in candidates["value"]["items"] if row["step"] == 5)
+        assert recomputed["model_sha256"] == candidate["model_sha256"]
+        assert recomputed["ordered_geometry_sha256"] == mlp_workflow.digest(candidate["geometry"])
+        # Independent, synthetic x-only harmonic reference in the original atom order.
+        x, y = candidate["geometry"]["positions_angstrom"]
+        delta = y[0] - x[0] - 2.56
+        label = dict(
+            frame_id=candidate["candidate_id"], parent_id=candidate["parent_id"],
+            trajectory_id=candidate["trajectory_id"], split="test", geometry=candidate["geometry"],
+            energy=0.25 * delta**2, energy_unit="eV", force_basis="raw", force_unit="eV/angstrom",
+            forces=[[0.5 * delta, 0, 0], [-0.5 * delta, 0, 0]],
+            source=dict(
+                evidence_kind="synthetic", source_ref="harmonic-x", source_version="v1",
+                source_sha256=comparison_digest(candidate), source_frame_index=5,
+                method_ref="harmonic", energy_reference="minimum", energy_kind="total_energy",
+                electronic_converged=True, electronic_state=STATE,
+            ),
+        )
+        bundle = dict(
+            candidate=candidate, label=label,
+            state=dict(charge=0, magnetic_state="nonmagnetic", active_mask=[[False] * 3, [True] * 3]),
+            score=dict(model_sha256=candidate["model_sha256"], record=recomputed),
+        )
+        mapped = dict(
+            comparison_group="NaCl", candidate_id=candidate["candidate_id"],
+            trajectory_reference=dict(bundle, expected_sha256=comparison_digest(bundle)),
+            atom_map=[0, 1], normal=[1, 0, 0], near_zero_ev_per_angstrom=1e-5,
+            geometry_tolerance_angstrom=1e-6,
+        )
+        measured = await client.call_tool(
+            "chem_compute_call_tool",
+            dict(server="mlip", tool="mlip_compare_model_agreement",
+                 arguments=dict(result_rows=[], aligned_frames=[mapped])),
+        )
+        comparison = measured.structuredContent["result"]["aligned"]
+        assert comparison["frames"][0]["geometry_checked"]
+        assert comparison["frames"][0]["reason"] == "unverified_magnetic_state"
+        assert comparison["summary"]["qualification"]["comparable"] == 0
 
         plan = await call(
             {
