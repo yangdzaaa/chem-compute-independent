@@ -24,6 +24,8 @@ from project_monitor_values import (
     _state_name,
     _utc_now,
 )
+from quantum_job_status import _PENDING
+from servers.remote_slurm_monitor import cancelled_before_start
 
 
 def _vasp_scientific_progress(snapshot: JsonDict, settings: JsonDict) -> list[JsonDict]:
@@ -33,7 +35,7 @@ def _vasp_scientific_progress(snapshot: JsonDict, settings: JsonDict) -> list[Js
     for job_id in settings["job_ids"]:
         job = jobs.get(job_id) or {}
         workdir = job.get("WorkDir")
-        if not workdir:
+        if not workdir or _state_name(job) in _PENDING or cancelled_before_start(job):
             continue
         matches = [
             item
@@ -278,7 +280,7 @@ def _scheduler_events(state, snapshot, summary, queue, status, add):
             continue
         workdir = str(record.get("WorkDir") or record.get("workdir") or "")
         if workdir and (scheduler_state := _state_name(record)):
-            if scheduler_state in TERMINAL_STATES:
+            if scheduler_state in TERMINAL_STATES or scheduler_state in _PENDING:
                 terminal_workdirs.add(workdir)
             else:
                 active_workdirs.add(workdir)
@@ -297,6 +299,7 @@ def _scheduler_events(state, snapshot, summary, queue, status, add):
             ):
                 continue
             event_type = "terminal"
+            unallocated = cancelled_before_start(record)
             severity = "error" if scheduler_state in FAILED_TERMINAL_STATES else "info"
             restart_identity = (
                 str(record.get("allocation_epoch") or "")
@@ -313,8 +316,9 @@ def _scheduler_events(state, snapshot, summary, queue, status, add):
                     "job_id": job_id,
                     "scheduler_state": scheduler_state,
                     "detail_source": record.get("detail_source"),
-                    "allocation_epoch": (record.get("allocation_epoch") or record.get("StartTime")) if isinstance(record, dict) else None,
-                    "exit_code": record.get("ExitCode") if isinstance(record, dict) else None,
+                    "allocation_epoch": None if unallocated else record.get("allocation_epoch") or record.get("StartTime"),
+                    "exit_code": None if unallocated else record.get("ExitCode"),
+                    **({"allocation_status": "cancelled_before_start"} if unallocated else {}),
                     "scientific_success": False,
                     "scientific_converged": (snapshot.get("scientific_convergence") or {}).get(job_id, {}).get("status") == "converged",
                 },
@@ -466,6 +470,12 @@ def _stall_events(state, snapshot, snapshot_sha256, observed_at, ended_workdirs,
     )
 
     histories = state.setdefault("trend_history", {})
+    allocations = state.setdefault("trend_allocations", {})
+    # Adaptive polling omits the file probe for queued jobs. Also forget the
+    # previous series when a fast requeue goes straight back to RUNNING.
+    for path in ended_workdirs:
+        histories.pop(path, None)
+        allocations.pop(path, None)
     # A progress directory can exist before Slurm allocates the job.  Missing
     # output during PENDING/DEPENDENCY is expected queue behavior, so the
     # generic stall window is valid only after scheduler identity confirms an
@@ -484,6 +494,11 @@ def _stall_events(state, snapshot, snapshot_sha256, observed_at, ended_workdirs,
         scheduler_state = _state_name(record)
         if record_workdir and scheduler_state:
             scheduler_by_workdir[record_workdir] = scheduler_state
+            epoch = record.get("allocation_epoch") or record.get("StartTime")
+            if scheduler_state == "RUNNING" and epoch:
+                if allocations.get(record_workdir) != epoch:
+                    histories.pop(record_workdir, None)
+                allocations[record_workdir] = epoch
     for progress in snapshot.get("progress") or []:
         if not isinstance(progress, dict):
             continue
@@ -549,14 +564,19 @@ def _stall_events(state, snapshot, snapshot_sha256, observed_at, ended_workdirs,
                 for item in previous[-127:]
             ),
         )
-        window = append_observation(
-            window,
-            ObservationSample(
-                observed_at=observed_at,
-                observation_sha256=snapshot_sha256,
-                progress_marker=marker,
-            ),
+        sample = ObservationSample(
+            observed_at=observed_at,
+            observation_sha256=snapshot_sha256,
+            progress_marker=marker,
         )
+        if window.samples:
+            latest = window.samples[-1].observed_at
+            if sample.observed_at == latest:
+                continue
+            if sample.observed_at < latest:
+                # A corrected system clock breaks the consecutive window.
+                window = window.model_copy(update={"samples": ()})
+        window = append_observation(window, sample)
         histories[workdir] = [sample.model_dump(mode="json") for sample in window.samples]
         decision = evaluate_stall(window, threshold=int(state["settings"]["stall_after"]))
         if decision.severity == StallSeverity.STALLED:

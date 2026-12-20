@@ -614,6 +614,27 @@ def test_vasp_submission_registers_scientific_monitor_at_bound_workdir(monitor_c
     assert len(calls) == 1
 
 
+def test_duplicate_task_alias_and_repeat_registration_preserve_spawn_failure(monitor_context, monkeypatch):
+    project, _ = monitor_context
+    args = {"project_root": str(project), "target": "site", "execute": True, "codex_thread_id": "thread.one"}
+    submission = {"status": "submitted", "scheduler": "slurm", "job_id": "123",
+                  "task_record_ref": "task://t1", "task_record_path": "task://t1"}
+    monkeypatch.setattr("project_monitor_config._codex_cli_path", lambda: "/usr/bin/codex")
+    launches = []
+
+    def failed(directory):
+        launches.append(directory)
+        raise OSError("worker unavailable")
+
+    monkeypatch.setattr("project_monitor_registration._spawn_worker", failed)
+    for _ in range(2):
+        receipt = background.register_submission_monitor(args, submission)
+        assert receipt["submission_preserved"]
+        assert receipt["reason"] == "worker_start_failed:OSError"
+        assert receipt["status"] == "failed" and receipt["next_wait_point"] == "monitor_recovery"
+    assert len(launches) == 1
+
+
 def test_simultaneous_registration_joins_pending_state_write(monitor_context, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
@@ -1139,6 +1160,23 @@ def test_monitor_storage_retries_database_disconnect_without_changing_state_key(
     assert len(attempted) == 2 and attempted[0] == attempted[1]
 
 
+def test_live_worker_lock_prevents_duplicate_spawn_after_pid_receipt_loss(monitor_context, monkeypatch):
+    project, evidence = monitor_context
+    directory = evidence / "background-monitors" / "monitor.test"
+    directory.mkdir(parents=True)
+    background._atomic_json(directory / "state.json", monitor_state())
+    launches = []
+    for module in ("project_monitor_registration", "project_monitor_control"):
+        monkeypatch.setattr(f"{module}._spawn_worker", lambda path: launches.append(path) or 4242)
+    request = {"action": "recover", "project_root": str(project), "monitor_id": "monitor.test"}
+    with background._file_lock(directory / "worker.lock"):
+        assert background.recover_background_monitors(evidence)["restarted"] == 0
+        assert background.background_monitor_control(request)["status"] == "already_running"
+        assert not launches
+    assert background.background_monitor_control(request)["status"] == "recovered"
+    assert launches == [directory]
+
+
 def test_startup_recovery_restarts_active_state_without_process_receipt(
     monitor_context, monkeypatch
 ):
@@ -1552,6 +1590,110 @@ def test_monitor_overdue_heartbeat_is_not_worker_or_engine_exit(monitor_context,
     assert not result["recent_events"]
 
 
+@pytest.mark.parametrize("last_status", ["monitoring", "failed", "stop_requested"])
+def test_stop_dead_worker_prevents_startup_recovery(monitor_context, monkeypatch, last_status):
+    project, evidence = monitor_context
+    directory = evidence / "background-monitors" / "monitor.test"
+    directory.mkdir(parents=True)
+    state = monitor_state()
+    state.update(status=last_status, stop_requested=last_status == "stop_requested")
+    if last_status == "failed":
+        state["error"] = "worker_crash:OSError"
+    background._atomic_json(directory / "state.json", state)
+    background._atomic_json(directory / "process.json", {"pid": 4242})
+    for module in ("project_monitor_registration", "project_monitor_control", "project_monitor_process"):
+        monkeypatch.setattr(f"{module}._worker_is_alive", lambda _: False)
+    monkeypatch.setattr("project_monitor_registration._spawn_worker", lambda _: 4243)
+    if last_status != "stop_requested":
+        result = background.background_monitor_control({
+            "action": "stop", "project_root": str(project), "monitor_id": state["monitor_id"],
+        })
+        assert result["status"] == "stopped"
+        assert result["remote_job_touched"] is False
+    assert background.recover_background_monitors(evidence)["restarted"] == 0
+    assert background._read_state(directory)["status"] == "stopped"
+    assert not background._load_events(directory)
+
+
+def test_recovery_registry_failure_cannot_overwrite_live_worker_receipt(monitor_context, monkeypatch):
+    _, evidence = monitor_context
+    directory = evidence / "background-monitors" / "monitor.test"
+    directory.mkdir(parents=True)
+    background._atomic_json(directory / "state.json", monitor_state())
+
+    def finished(path):
+        state = background._read_state(path)
+        background._atomic_json(path / "state.json", dict(state, status="completed"))
+        return 4243
+
+    def offline(*_args, **_kwargs):
+        raise OSError("registry unavailable")
+
+    monkeypatch.setattr("project_monitor_registration._spawn_worker", finished)
+    monkeypatch.setattr("project_monitor_registration._append_registry_event", offline)
+    result = background.recover_background_monitors(evidence)
+    assert result["status"] == "partial" and result["restarted"] == 1
+    assert background._read_state(directory)["status"] == "completed"
+
+
+def test_acknowledged_worker_failure_does_not_hide_a_second_failure_after_recovery(monitor_context, monkeypatch):
+    project, evidence = monitor_context
+    directory = evidence / "background-monitors" / "monitor.test"
+    directory.mkdir(parents=True)
+    background._atomic_json(directory / "state.json", monitor_state())
+    for module in ("project_monitor_process", "project_monitor_control"):
+        monkeypatch.setattr(f"{module}._worker_is_alive", lambda _: False)
+    monkeypatch.setattr("project_monitor_control._spawn_worker", lambda _: 4243)
+    key = {"project_root": str(project), "monitor_id": "monitor.test"}
+    control = background.background_monitor_control
+    first, = control(dict(key, action="events"))["events"]
+    assert first["event_type"] == "worker_failed"
+    control(dict(key, action="acknowledge", event_ids=[first["event_id"]]))
+    assert not control(dict(key, action="events"))["events"]
+    assert control(dict(key, action="recover"))["status"] == "recovered"
+    second, = control(dict(key, action="events"))["events"]
+    assert second["event_type"] == "worker_failed" and second["event_id"] != first["event_id"]
+    assert control(dict(key, action="events"))["events"] == [second]
+
+
+def test_recovery_spawn_error_keeps_delivery_phase_retryable(monitor_context, monkeypatch):
+    project, evidence = monitor_context
+    directory = evidence / "background-monitors" / "monitor.test"
+    directory.mkdir(parents=True)
+    state = monitor_state()
+    state.update(status="delivery_pending", delivery_deadline=time.time() + 60)
+    background._atomic_json(directory / "state.json", state)
+
+    def no_slots(_directory):
+        raise OSError("cannot launch yet")
+
+    monkeypatch.setattr("project_monitor_control._spawn_worker", no_slots)
+    request = {"action": "recover", "project_root": str(project), "monitor_id": state["monitor_id"]}
+    assert background.background_monitor_control(request)["status"] == "failed"
+    monkeypatch.setattr("project_monitor_control._spawn_worker", lambda _: 4243)
+    assert background.background_monitor_control(request)["status"] == "recovered"
+    restored = background._read_state(directory)
+    assert restored["status"] == "delivery_pending" and "error" not in restored
+
+
+def test_stop_during_probe_never_notifies_late_terminal_result(monitor_context, monkeypatch):
+    project, evidence = monitor_context
+    directory = evidence / "background-monitors" / "monitor.test"
+    directory.mkdir(parents=True)
+    state = monitor_state()
+    background._atomic_json(directory / "state.json", state)
+
+    def stop_while_polling(_args):
+        background.background_monitor_control({
+            "action": "stop", "monitor_id": state["monitor_id"], "project_root": str(project),
+        })
+        return snapshot(job_state="COMPLETED")
+
+    background.monitor_tick(directory, state, stop_while_polling)
+    assert state["status"] == "stopped"
+    assert not background._load_events(directory)
+
+
 def test_worker_exception_receipt_can_resume_same_monitor(monitor_context, monkeypatch):
     import project_monitor_control
     import project_monitor_worker
@@ -1582,14 +1724,17 @@ def test_worker_exception_receipt_can_resume_same_monitor(monitor_context, monke
     assert restored["status"] == "starting" and "error" not in restored
 
 
-def test_terminal_accounting_replay_after_disconnect_does_not_renotify(monitor_context):
+@pytest.mark.parametrize("replay_start", [None, "2026-10-01T01:00:00", "2026-10-01T02:00:00"])
+def test_terminal_accounting_replay_after_disconnect_does_not_renotify(monitor_context, replay_start):
     project, evidence = monitor_context
     directory = evidence / "background-monitors" / "monitor.test"
     directory.mkdir(parents=True)
     state = monitor_state()
     state["settings"]["job_ids"].append("41545")
     first = snapshot(job_state="COMPLETED")
-    first["jobs"]["lookup_by_job"]["41544"].update(StartTime="2026-10-01T01:00:00", detail_source="scontrol")
+    first["jobs"]["lookup_by_job"]["41544"].update(
+        StartTime="2026-10-01T01:00:00", detail_source="scontrol", Restarts="1",
+    )
     background.monitor_tick(directory, state, lambda _: first)
     background._atomic_json(directory / "state.json", state)
     event = next(item for item in background._load_events(directory) if item["event_type"] == "terminal")
@@ -1604,10 +1749,11 @@ def test_terminal_accounting_replay_after_disconnect_does_not_renotify(monitor_c
     background.monitor_tick(directory, state, disconnected)
     assert state["terminal_jobs"] == {}
     accounting = snapshot(job_state="COMPLETED")
-    accounting["jobs"]["lookup_by_job"]["41544"]["detail_source"] = "sacct"
+    accounting["jobs"]["lookup_by_job"]["41544"].update(detail_source="sacct", StartTime=replay_start)
     background.monitor_tick(directory, state, lambda _: accounting)
     events = [item for item in background._load_events(directory) if item["event_type"] == "terminal"]
-    assert len(events) == 1 and events[0]["handled"]
+    assert len(events) == (2 if replay_start == "2026-10-01T02:00:00" else 1)
+    assert events[0]["handled"]
     assert state["terminal_jobs"] == {"41544": "COMPLETED"}
     assert state["status"] != "completed"
 
@@ -1663,6 +1809,7 @@ def test_unknown_scheduler_observation_clears_cached_terminal_and_emits_event(
 
     assert result["status"] == "event_ready"
     assert result["terminal_jobs"] == {"41545": "COMPLETED"}
+    assert "last_status_sampled_at" not in result
     events = background._load_events(directory)
     assert {event["event_type"] for event in events} == {"scheduler_mismatch", "terminal"}
 

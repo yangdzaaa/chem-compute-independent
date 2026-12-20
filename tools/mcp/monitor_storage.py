@@ -126,16 +126,18 @@ def write(directory: Path, component: str, payload: dict, *, immutable: bool = F
 
 
 @_retry_database
-def rows(directory: Path, component: str) -> list[dict]:
-    if not available(directory):
+def rows(directory: Path, component: str, *, event_ids: list[str] | None = None) -> list[dict]:
+    if event_ids == [] or not available(directory):
         return []
     backend = store(directory, read_only=True)
     entity_prefix = prefix(directory) + component
+    keys = [entity_prefix + key for key in event_ids] if event_ids else None
     results = []
     before = None
     while True:
         page, _ = backend.read_scope_recent_page(
-            SCOPE, entity_prefix=entity_prefix, limit=1000, before=before, include_total=False,
+            SCOPE, entity_prefix=entity_prefix, entity_ids=keys,
+            limit=1000, before=before, include_total=False,
         )
         results.extend(item.payload for item in page)
         if len(page) < 1000:
@@ -166,9 +168,17 @@ def registered_directories(root: Path) -> list[Path]:
     directory = root / "background-monitors" / "_lookup"
     if not available(directory):
         return []
-    records = store(directory, read_only=True).read_scope(REGISTRY_SCOPE, limit=10_000)
-    return [
-        Path(item.payload["monitor_dir"])
-        for item in records
-        if Path(item.payload["monitor_dir"]).is_relative_to(root)
-    ]
+    backend = store(directory, read_only=True)
+    results = []
+    after = None
+    while True:
+        records = backend.read_scope_page(REGISTRY_SCOPE, after_entity_id=after, limit=1000)
+        for item in records:
+            raw = item.payload.get("monitor_dir")
+            if isinstance(raw, str):
+                path = Path(raw)
+                if path.is_relative_to(root) and ".." not in path.parts:
+                    results.append(path)
+        if len(records) < 1000:
+            return results
+        after = records[-1].key.entity_id

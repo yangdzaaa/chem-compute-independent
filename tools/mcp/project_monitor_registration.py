@@ -13,7 +13,12 @@ import monitor_storage
 from chem_mcp_shared import JsonDict, remote_read_path_blocker
 from monitor_notifications import NOTIFICATION_FIELDS, POLICY_VERSION, WAKEUP_EVENT_TYPES
 from project_monitor_config import _monitor_directory, _validated_start
-from project_monitor_process import _source_fingerprint, _spawn_worker, _worker_is_alive
+from project_monitor_process import (
+    _finalize_requested_stop,
+    _source_fingerprint,
+    _spawn_worker,
+    _worker_is_alive,
+)
 from project_monitor_store import (
     _append_registry_event,
     _atomic_json,
@@ -114,13 +119,16 @@ def recover_background_monitors(evidence_root: str | Path | None = None) -> Json
     candidates = set(monitor_storage.registered_directories(evidence_path))
     for root in roots:
         candidates.update(root.iterdir())
-        candidates.update(monitor_storage.registered_directories(root.parent))
+        # All projects share one PostgreSQL registry. SQLite registries are local.
+        if root.parent != evidence_path and not os.environ.get("CHEM_COMPUTE_TASK_AUTHORITY_DSN"):
+            candidates.update(monitor_storage.registered_directories(root.parent))
     scanned = restarted = 0
     errors: list[str] = []
     for directory in sorted(candidates):
-        if not directory.is_dir() or directory.is_symlink():
-            continue
         try:
+            if (not directory.is_relative_to(evidence_path) or not directory.is_dir()
+                    or directory.resolve() != directory):
+                continue
             state = _read_state(directory)
             scanned += 1
             if not _recoverable_monitor(state):
@@ -132,7 +140,7 @@ def recover_background_monitors(evidence_root: str | Path | None = None) -> Json
                 process_path = directory / "process.json"
                 # A missing process record is the crash window between the
                 # durable state write and _spawn_worker's PID receipt. During
-                # startup recovery there cannot be a surviving worker to probe.
+                # this interval a live worker can already hold worker.lock.
                 if alive:
                     continue
                 if alive is None and (
@@ -142,6 +150,8 @@ def recover_background_monitors(evidence_root: str | Path | None = None) -> Json
                     continue
                 state = _read_state(directory)
                 if not _recoverable_monitor(state):
+                    continue
+                if _finalize_requested_stop(directory, state):
                     continue
                 if reason := _recovery_binding_error(state):
                     errors.append(f"{directory.name}:{reason}")
@@ -154,16 +164,19 @@ def recover_background_monitors(evidence_root: str | Path | None = None) -> Json
                     )
                     _atomic_json(directory / "state.json", state)
                     pid = _spawn_worker(directory)
-                    _append_registry_event(directory, action="recovered", pid=pid)
-                    restarted += 1
                 except (OSError, ValueError) as exc:
                     errors.append(f"{directory.name}:worker_restart:{type(exc).__name__}")
                     state.update(
+                        interrupted_monitor_status=state["status"],
                         status="failed",
                         error=f"worker_restart_failed:{type(exc).__name__}",
                         updated_at=_utc_now(),
                     )
                     _atomic_json(directory / "state.json", state)
+                else:
+                    # A failed registry refresh cannot undo a live worker.
+                    restarted += 1
+                    _append_registry_event(directory, action="recovered", pid=pid)
         except monitor_storage.DurableStateIntegrityError:
             # A database outage affects all directories. Defer at the host.
             raise
@@ -246,6 +259,25 @@ def _start(arguments: JsonDict) -> JsonDict:
                         or _stored_json(directory / "process.json") is not None):
                     raise
             else:
+                current = existing["settings"]
+                if (set(current.get("job_ids", ())) != set(settings["job_ids"])
+                        or current.get("monitor_kind", "vasp") != settings["monitor_kind"]
+                        or set(current.get("workdirs", ())) != set(settings["workdirs"])):
+                    return {
+                        "status": "failed",
+                        "reason": "monitor_registration_binding_changed",
+                        "monitor_id": monitor_id,
+                        "registration_reused": False,
+                        "can_promote_to_success": False,
+                    }
+                if existing.get("status") == "failed" and _recoverable_monitor(existing):
+                    return {
+                        "status": "failed",
+                        "reason": existing["error"],
+                        "monitor_id": monitor_id,
+                        "registration_reused": True,
+                        "can_promote_to_success": False,
+                    }
                 return {
                     "status": "already_registered",
                     "monitor_id": monitor_id,
@@ -345,9 +377,9 @@ def register_submission_monitor(arguments: JsonDict, result: JsonDict) -> JsonDi
         "target": arguments.get("target"),
         "job_ids": job_ids,
         "task_ref": result.get("task_record_ref") or result.get("task_record_path"),
-        "task_refs": result.get("task_record_refs") or result.get("task_record_paths") or [
-            result[key] for key in ("task_record_ref", "task_record_path") if result.get(key)
-        ],
+        # Singular ref/path are aliases. Only the plural array fields describe
+        # multiple tasks. The validator uses task_ref when task_refs is absent.
+        "task_refs": result.get("task_record_refs") or result.get("task_record_paths") or None,
         "codex_thread_id": arguments.get("codex_thread_id") or current_sdk_monitor_thread() or "",
         "poll_seconds": arguments.get("monitor_poll_seconds", min(180, arguments.get("monitor_max_seconds", 86400)) if type(arguments.get("monitor_max_seconds", 86400)) is int else 180),
         "max_seconds": arguments.get("monitor_max_seconds", 86400),
@@ -385,5 +417,6 @@ def register_submission_monitor(arguments: JsonDict, result: JsonDict) -> JsonDi
         "effective_notification_profile": receipt.get("effective_notification_profile"),
         "notification_reason": receipt.get("notification_reason"),
         "submission_preserved": True,
-        "next_wait_point": "background_monitor_events",
+        **({"reason": receipt.get("reason") or receipt.get("error"), "next_wait_point": "monitor_recovery"}
+           if receipt.get("status") == "failed" else {"next_wait_point": "background_monitor_events"}),
     }
