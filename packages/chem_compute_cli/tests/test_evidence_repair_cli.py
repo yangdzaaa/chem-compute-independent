@@ -61,6 +61,35 @@ def test_claim_review_cli_preserves_negative_evidence_without_release() -> None:
     assert payload["scientific_success_claimed"] is False
 
 
+def test_claim_review_does_not_promote_uncited_or_rejected_evidence() -> None:
+    binding = _claim_binding_payload()
+    binding["claim"]["evidence_record_refs"] = ["evidence.cli.positive.001"]
+    binding["negative_evidence_record_refs"] = []
+    binding["rejected_source_refs"] = []
+    binding["evidence_records"][1].update(
+        evidence_level="authorized_real_compute", claim_eligibility="internal_review",
+        quality_flags=[], content_summary="Valid result for a different calculation.",
+    )
+    runner = CliRunner()
+    for excluded in ("uncited", "rejected", "negative"):
+        if excluded == "rejected":
+            binding["rejected_source_refs"] = ["source.cli.fixture.positive"]
+        elif excluded == "negative":
+            binding["rejected_source_refs"] = []
+            binding["negative_evidence_record_refs"] = ["evidence.cli.positive.001"]
+        result = runner.invoke(app, ["claim", "review", "--binding", json.dumps(binding)])
+        assert result.exit_code == 0, result.output
+        response = json.loads(result.output)
+        assert response["release_eligible"] is False
+        assert len(response["evidence_refs"]) == 2
+        assert response["max_claim_eligibility"] == (
+            "engineering_validation" if excluded == "uncited" else "background_only"
+        )
+        assert response["positive_evidence_record_refs"] == (
+            ["evidence.cli.positive.001"] if excluded == "uncited" else []
+        )
+
+
 def test_repair_cli_admit_verify_and_reenter_path_outputs() -> None:
     runner = CliRunner()
 

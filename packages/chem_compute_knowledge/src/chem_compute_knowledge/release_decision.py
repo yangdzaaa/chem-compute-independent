@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from enum import StrEnum
 from typing import Final
 
@@ -62,9 +63,7 @@ class ReleaseDecisionRequest(BaseModel):
     @model_validator(mode="after")
     def validate_release_decision_request(self) -> ReleaseDecisionRequest:
         record_ids = [record.evidence_record_id for record in self.evidence_records]
-        duplicate_record_ids = sorted(
-            record_id for record_id in set(record_ids) if record_ids.count(record_id) > 1
-        )
+        duplicate_record_ids = sorted(key for key, count in Counter(record_ids).items() if count > 1)
         if duplicate_record_ids:
             raise ValueError(
                 "duplicate evidence record refs: " + ", ".join(duplicate_record_ids)
@@ -96,10 +95,12 @@ class ReleaseDecisionModel(ReleaseDecisionRequest):
 
 
 def decide_release_decision(request: ReleaseDecisionRequest) -> ReleaseDecisionModel:
+    negative = set(request.negative_evidence_record_refs)
+    rejected = set(request.rejected_source_refs)
     positive_records = [
         record
         for record in request.evidence_records
-        if record.evidence_record_id not in set(request.negative_evidence_record_refs)
+        if record.evidence_record_id not in negative and record.source_ref not in rejected
     ]
     max_claim_eligibility = _max_claim_eligibility(positive_records)
     strongest_evidence_level = _strongest_evidence_level(request.evidence_records)
@@ -167,6 +168,8 @@ def _decision_for_request(
         return ReleaseDecisionKind.NEGATIVE
     if request.rejected_source_refs or request.requested_decision == ReleaseDecisionKind.REJECTED:
         return ReleaseDecisionKind.REJECTED
+    if request.requested_decision == ReleaseDecisionKind.DRAFT:
+        return ReleaseDecisionKind.DRAFT
     if (
         request.requested_decision == ReleaseDecisionKind.PUBLISHABLE
         and ELIGIBILITY_RANK[max_claim_eligibility]

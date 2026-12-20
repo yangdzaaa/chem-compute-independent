@@ -113,6 +113,24 @@ def test_release_decision_routes_negative_and_rejected_inputs_away_from_publisha
     assert rejected_decision.blockers == ["rejected_source_requires_rejected_decision"]
 
 
+def test_rejected_sources_cannot_raise_support_or_promote_a_draft() -> None:
+    high = _evidence("primary", EvidenceLevel.PRIMARY_LITERATURE, ClaimEligibility.EXTERNAL_RELEASE)
+    request = ReleaseDecisionRequest(
+        release_decision_id="review", target_ref="claim",
+        evidence_records=[
+            _evidence("probe", EvidenceLevel.DRY_RUN, ClaimEligibility.ENGINEERING_VALIDATION),
+            high,
+        ],
+        rejected_source_refs=[high.source_ref],
+    )
+    decision = decide_release_decision(request)
+    assert decision.max_claim_eligibility == ClaimEligibility.ENGINEERING_VALIDATION
+    assert decision.decision == ReleaseDecisionKind.REJECTED
+    draft = decide_release_decision(request.model_copy(update={"rejected_source_refs": []}))
+    assert draft.max_claim_eligibility == ClaimEligibility.EXTERNAL_RELEASE
+    assert draft.decision == ReleaseDecisionKind.DRAFT
+
+
 def _evidence(
     evidence_record_id: str,
     evidence_level: EvidenceLevel,

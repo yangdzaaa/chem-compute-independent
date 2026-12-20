@@ -95,6 +95,17 @@ def test_dry_run_projection_binds_hypothesis_evidence_and_draft_claim() -> None:
     ]
 
 
+def test_unbound_evidence_does_not_create_a_support_edge() -> None:
+    projection = build_dry_run_claim_evidence_projection(
+        hypothesis_ref=DomainRef(ref_id="hypothesis.alpha", ref_type="hypothesis"),
+        evidence_record=_evidence().model_copy(update={"evidence_id": "different-run"}),
+        claim=_claim(),
+        policy=_policy(),
+    )
+    assert "claim_missing_evidence_ref" in projection.claim_support_gate.blockers
+    assert "supports_draft_claim" not in {edge.edge_type for edge in projection.edges}
+
+
 def test_dry_run_projection_blocks_non_draft_claim_state() -> None:
     projection = build_dry_run_claim_evidence_projection(
         hypothesis_ref=DomainRef(ref_id="hypothesis.alpha", ref_type="hypothesis"),
@@ -104,6 +115,7 @@ def test_dry_run_projection_blocks_non_draft_claim_state() -> None:
     )
 
     assert projection.claim_support_gate.status == GateStatus.FAIL
+    assert "supports_draft_claim" not in {edge.edge_type for edge in projection.edges}
     assert projection.claim_support_gate.blockers == [
         "projection_requires_draft_claim",
         "claim_state_exceeds_evidence_eligibility",
