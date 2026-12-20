@@ -88,6 +88,24 @@ def test_cp2k_stream_aligned_thermo_geometry_and_forces(tmp_path):
     assert "aligned energy" in conflict["error"]["message"]
 
 
+@pytest.mark.parametrize("column", ["Kin.[eV]", "Pot.[eV]", "Cons Qty[eV]"])
+@pytest.mark.parametrize("restart", [False, True])
+def test_cp2k_mixed_thermo_units_rejected_on_initial_and_restarted_table(tmp_path, column, restart):
+    xyz, thermo = tmp_path / "a.xyz", tmp_path / "a.ener"
+    atoms = [("H", [1, 2, 3])]
+    _positions(xyz, [(0, 0, -2, atoms), (1, 1, -2, atoms)])
+    header = "# Step Nr. Time[fs] Kin.[a.u.] Temp[K] Pot.[a.u.] Cons Qty[a.u.] UsedTime[s]\n"
+    broken = header.replace(column.replace("eV", "a.u."), column)
+    row = "0 0 0.1 300 -2 -1.9 0.1\n"
+    thermo.write_text((header + row + broken if restart else broken + row) + "1 1 0.1 300 -2 -1.9 0.1\n")
+    result = ingest_aimd_trajectory(
+        tmp_path / "mixed.db", [_cp2k(xyz, last=1, thermo_path=str(thermo))]
+    )
+    assert result["status"] == "failed" and result["frame_count"] == 0
+    assert "energy header" in result["error"]["message"]
+    assert result["error"]["path"] == str(thermo)
+
+
 def test_resume_cross_process_restart_overlap_and_failed_segment_rollback(tmp_path):
     first, second, third = (tmp_path / name for name in ("first.xyz", "second.xyz", "third.xyz"))
     _positions(first, [(0, 0, -2, [("H", [1, 0, 0])]), (1, 1, -2, [("H", [2, 0, 0])])])
@@ -556,6 +574,25 @@ def test_cp2k_energy_force_log_labels_the_matching_single_point(tmp_path):
     log.write_text(log.read_text().replace("[hartree] -2", "[hartree] -3"))
     rejected = ingest_aimd_trajectory(tmp_path / "mismatched.db", [spec])
     assert "aligned energy" in rejected["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    "suffix", [
+        "E***",
+        "\n *** SCF run NOT converged ***",
+        "\n ENERGY| Total FORCE_EVAL ( QS ) energy [hartree] ******",
+        "\n ENERGY| Total FORCE_EVAL ( QS ) energy [eV] -2",
+    ]
+)
+def test_cp2k_single_point_rejects_corrupted_or_unfinished_energy(tmp_path, suffix):
+    source, log = tmp_path / "cp2k-pos.xyz", tmp_path / "cp2k.out"
+    _positions(source, [(0, 0, -2, [("H", [1, 0, 0])])])
+    log.write_text(
+        " GLOBAL| Run type ENERGY_FORCE\n *** SCF run converged in 8 steps ***\n"
+        f" ENERGY| Total FORCE_EVAL ( QS ) energy [hartree] -2{suffix}\n"
+    )
+    result = ingest_aimd_trajectory(tmp_path / "broken.db", [_cp2k(source, last=0, log_path=str(log))])
+    assert result["status"] == "failed" and result["frame_count"] == 0
 
 
 @pytest.mark.parametrize("second_header", [False, True])

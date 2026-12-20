@@ -564,8 +564,11 @@ def _handoff(path, protocol, input_artifacts, parent, *, qe_status):
     )
     if protocol.timestep_fs is not None:
         segment["timestep_fs"] = protocol.timestep_fs
-    if parent is not None:
-        segment["expected_last_step"] = parent["native_step"] + protocol.steps
+    if protocol.task == "md":
+        first = parent["native_step"] if parent is not None else 0
+        segment["expected_last_step"] = first + protocol.steps
+        if (path / "aimd-1.ener").is_file():
+            segment["thermo_path"] = "aimd-1.ener"
     if forces is not None and (path / forces).is_file():
         segment["force_path"] = forces
     return inspection, inspect_request, segment

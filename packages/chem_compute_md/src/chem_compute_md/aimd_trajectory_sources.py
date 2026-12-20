@@ -586,6 +586,23 @@ def _cp2k_xyz(path: Path, *, growing: bool = False, cursor=None):
             index += 1
 
 
+_CP2K_ENERGY_HEADER = re.compile(
+    r"#Step(?:Nr\.?)?Time\[fs\]Kin\.?\[a\.u\.\]Temp\[K\]Pot\.?\[a\.u\.\]"
+    r"Cons(?:Qty)?(?:\[a\.u\.\])?UsedTime\[s\]",
+    re.I,
+)
+
+
+def _check_cp2k_header(header, cell, path):
+    if cell:
+        if not header.lstrip().startswith("#") or not all(
+            token in header for token in ("[fs]", "[angstrom]", "Ax", "Cz")
+        ):
+            raise ValueError(f"unrecognized CP2K cell header in {path}")
+    elif not _CP2K_ENERGY_HEADER.fullmatch("".join(header.split())):
+        raise ValueError(f"unrecognized CP2K energy header or units in {path}")
+
+
 def _cp2k_table(path: Path, *, cell: bool, growing: bool = False, cursor=None):
     with path.open() as handle:
         if cursor and "offset" in cursor:
@@ -593,13 +610,15 @@ def _cp2k_table(path: Path, *, cell: bool, growing: bool = False, cursor=None):
             header = cursor["header"]
         else:
             header = next((line for line in iter(handle.readline, "") if line.strip()), "")
-        expected = ("[fs]", "[angstrom]", "Ax", "Cz") if cell else ("[fs]", "[a.u.]", "[K]", "Cons")
+        _check_cp2k_header(header, cell, path)
         if cursor is not None:
             cursor["header"] = header
-        if not header.lstrip().startswith("#") or not all(token in header for token in expected):
-            raise ValueError(f"unrecognized CP2K {'cell' if cell else 'energy'} header in {path}")
         for line in iter(handle.readline, ""):
             if not line.strip() or line.lstrip().startswith("#"):
+                if re.match(r"^\s*#\s*Step\b", line, re.I):
+                    if growing and not line.endswith("\n"):
+                        raise EOFError("CP2K companion table header is incomplete")
+                    _check_cp2k_header(line, cell, path)
                 continue
             if growing and not line.endswith("\n"):
                 raise EOFError("CP2K companion table row is incomplete")
@@ -653,6 +672,10 @@ class _Companion:
             raise TrajectorySourceError(
                 "incomplete_companion_tail", str(exc), path=self.path
             ) from exc
+        except TrajectorySourceError:
+            raise
+        except ValueError as exc:
+            raise TrajectorySourceError("invalid_source", str(exc), path=self.path) from exc
         if self.current is not None:
             step, _ = self.current
             if step <= self.previous:
