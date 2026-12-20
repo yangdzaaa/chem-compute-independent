@@ -47,6 +47,8 @@ For SFTP batches specify the authorized absolute remote_root and absolute remote
 
 Query exact array elements together. JobId identifies the requested element and SchedulerJobId preserves the controller allocation number for array elements. A missing element, truncated response or compressed pending range requires a later observation. All jobs in a Slurm monitor poll share its timeout, including subsecond time left for an individual read. Never resubmit from absence alone.
 
+For a project submission with `scheduler_identity.submission_received_at_utc`, reconcile, queue adjustment and cancellation compare the recorded SubmitTime in UTC. Historical adoptions retain the site clock. Do not manually offset the receipt or bypass an identity mismatch. Reconcile the exact job, owner and resolved work directory before retrying an uncertain action.
+
 ```json mcp=remote_job_detail
 {"server":"remote-cluster","tool":"remote_job_detail","arguments":{"job_ids":["123_0","123_1"]}}
 ```

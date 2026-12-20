@@ -265,6 +265,16 @@ class _ProjectTaskActions:
         result["resume_tool"] = "chem_compute_project_" + action
         return result
 
+    def scheduler_environment(self, record: dict[str, Any]) -> list[str]:
+        # ProjectExecution captures SubmitTime with TZ=UTC. Historical jobs
+        # adopted via squeue/sacct use the site's clock. Never try both times
+        # for an action, since an ID can belong to a different allocation.
+        identity = record.get("scheduler_identity") or {}
+        env = ["export LC_ALL=C", "unset SLURM_CLUSTERS"]
+        if identity.get("submission_received_at_utc"):
+            env.append("export TZ=UTC SLURM_TIME_FORMAT=standard")
+        return env
+
     def historical_owner_guard(self, record: Any) -> Any:
         owner = (record.get("historical_job") or {}).get("owner") or (
             record.get("scheduler_identity") or {}
@@ -656,8 +666,7 @@ class _ProjectTaskActions:
         command = "\n".join(
             [
                 "set -euo pipefail",
-                "export LC_ALL=C",
-                "unset SLURM_CLUSTERS",
+                *self.scheduler_environment(record),
                 *self.historical_owner_guard(record),
                 f"path=$(readlink -f -- {quote_linux(workdir)})",
                 'test -d "$path"',
@@ -1076,8 +1085,7 @@ class _ProjectTaskActions:
         command = "\n".join(
             [
                 "set -euo pipefail",
-                "export LC_ALL=C",
-                "unset SLURM_CLUSTERS",
+                *self.scheduler_environment(record),
                 *self.historical_owner_guard(record),
                 f"root=$(readlink -f -- {quote_linux(remote_root)})",
                 f"path=$(readlink -f -- {quote_linux(workdir)})",
@@ -1324,8 +1332,7 @@ class _ProjectTaskActions:
         command = "\n".join(
             [
                 "set -euo pipefail",
-                "export LC_ALL=C",
-                "unset SLURM_CLUSTERS",
+                *self.scheduler_environment(record),
                 *self.historical_owner_guard(record),
                 f"root=$(readlink -f -- {quote_linux(remote_root)})",
                 f"path=$(readlink -f -- {quote_linux(workdir)})",

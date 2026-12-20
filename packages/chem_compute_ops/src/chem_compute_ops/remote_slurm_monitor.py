@@ -432,7 +432,10 @@ def remote_slurm_monitor_snapshot(arguments: JsonDict, *, controller_batch=None)
             **({"preserve_stdout": True} if batch is not None else {}),
         )
 
-    command_prefix = ["env", "TZ=UTC"] if arguments.get("_scheduler_timezone") == "UTC" else []
+    command_prefix = (
+        ["env", "TZ=UTC", "SLURM_TIME_FORMAT=standard"]
+        if arguments.get("_scheduler_timezone") == "UTC" else []
+    )
     accounting_unavailable = False
 
     batch = None

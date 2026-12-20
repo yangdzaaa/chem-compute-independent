@@ -957,12 +957,14 @@ def test_scheduler_mutation_requires_the_live_cluster_and_sluid(project, tmp_pat
     save_task_event(args, action="submit", result={
         "status": "submitted", "job_id": job, "scheduler_identity": {
             "job_id": job, "owner": owner, "submit_time": stamp, "cluster": "site-a", "sluid": "s-123",
+            "submission_received_at_utc": stamp + "+00:00",
         },
     })
     mock_bin = tmp_path / "bin"
     mock_bin.mkdir()
     for name, script in {
         "squeue": (
+            'test "$TZ" = UTC && test "$SLURM_TIME_FORMAT" = standard || exit 64\n'
             'for arg in "$@"; do case "$arg" in '
             '--format=%T) printf "%s\\n" "$OBSERVED_STATE"; exit;; '
             '--format=*%T*) state="|PENDING";; '
@@ -987,6 +989,7 @@ def test_scheduler_mutation_requires_the_live_cluster_and_sluid(project, tmp_pat
             env={**os.environ, "PATH": str(mock_bin) + os.pathsep + os.environ["PATH"],
                  "OBSERVED_CLUSTER": cluster, "OBSERVED_SLUID": sluid, "OBSERVED_STATE": state,
                  "OBSERVED_ORIGIN": origin,
+                 "TZ": "Asia/Shanghai", "SLURM_TIME_FORMAT": "relative",
                  "ACTION_COUNT": str(tmp_path / "actions")},
             text=True, capture_output=True, timeout=10,
         )
