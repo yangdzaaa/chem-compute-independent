@@ -134,6 +134,7 @@ class FamilyEvidenceScanner:
         self._irc_progress_point: int | None = None
         self._irc_progress_points: dict[str, set[int]] = {}
         self._irc_explicit_step = False
+        self._irc_attempt = None
         self._cp_energy: float | None = None
         self._bsse: float | None = None
         self._fragment_sum: float | None = None
@@ -150,6 +151,7 @@ class FamilyEvidenceScanner:
             if (
                 self._irc_progress_point is not None or "point number" in lower
                 or "path complete" in lower or "path calculation complete" in lower
+                or "pes minimum detected" in lower
             ):
                 self._irc_line(line)
             if "oniom:" in lower:
@@ -209,8 +211,13 @@ class FamilyEvidenceScanner:
         if step := IRC_STEP.match(line):
             direction = step[2].lower()
             self._irc_points[direction].add(int(step[1]))
+            self._irc_attempt = (direction, int(step[1]))
             self._irc_pending.add(direction)
             self._irc_explicit_step = True
+        elif self._irc_attempt and "pes minimum detected" in line.lower():
+            direction, number = self._irc_attempt
+            self._irc_points[direction].discard(number)
+            self._irc_attempt = None
         elif progress := irc_progress_line(line, previous_point):
             point, direction = progress
             if direction is None:
@@ -220,6 +227,7 @@ class FamilyEvidenceScanner:
                 if point:
                     points.add(point)
         elif complete := IRC_COMPLETION.match(line):
+            self._irc_attempt = None
             if complete[1]:
                 direction = complete[1].lower()
                 if not self._irc_explicit_step and self._irc_progress_points.keys() == {direction}:
@@ -527,6 +535,10 @@ def family_blockers(kind: str, parsed: dict[str, Any], arguments: dict[str, Any]
                 blockers.append("spin_tolerance_required")
             elif not math.isfinite(float(tolerance)) or float(tolerance) < 0:
                 blockers.append("spin_tolerance_invalid")
-            elif abs(float(spin["s2_after"]) - expected) > float(tolerance):
+            elif any(
+                spin.get(key) is None or not math.isfinite(float(spin[key]))
+                or abs(float(spin[key]) - expected) > float(tolerance)
+                for key in ("s2_before", "s2_after")
+            ):
                 blockers.append("spin_contamination_exceeds_tolerance")
     return blockers

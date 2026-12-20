@@ -291,7 +291,7 @@ def test_gaussian_submission_analysis_uses_current_step_for_facts_and_structure(
     assert result["status"] == "ok", result
     data = result["analysis_result"]
     assert data["log_scope"]["segment_count"] == (3 if current == "restarted" else 2)
-    assert result["parser_contract"] == "chem.compute.gaussian.text-summary.v4"
+    assert result["parser_contract"] == "chem.compute.gaussian.text-summary.v5"
     assert (
         result["output_identity"]["input.log"]["sha256"]
         == hashlib.sha256(path.read_bytes()).hexdigest()

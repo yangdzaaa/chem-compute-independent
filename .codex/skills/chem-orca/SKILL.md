@@ -97,7 +97,13 @@ ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准�
 
 沿用[双向 IRC 身份示例](../chem-gaussian-real-compute-runbook/SKILL.md#scans-and-fragment-spins)，将 `engine` 设为 `orca`，用 `expected_assignment` 锁定端点顺序。约束方向、段不完整或来源摘要变化时查 `failed_source`，准备新路径时保留原输出。
 
-若同一段打印 `FORWARD IRC` 和 `BACKWARD IRC` 标题、各向起点与逐点坐标及收敛标志，两向可引用同一个段号。分别按各向实际原子顺序填写映射，结果中的 `path_direction` 回指所用分支。若返回 `orca_trajectory_evidence_required`，先回收同任务的 `_IRC_F_trj.xyz` 或 `_IRC_B_trj.xyz` 供核验。当前自动匹配及 Opt/Freq 准备要求选定原始输出段同时包含方向、逐点坐标和收敛证据。 [ORCA 6.0 IRC 示例](https://www.faccts.de/docs/orca/6.0/tutorials/react/irc.html)
+若同一段分别打印正反向 IRC 标题和收敛标志，两向可引用同一个段号。按各向实际原子顺序填写映射，`path_direction` 回指所用分支。可用逐点坐标输出，或 ORCA 6.1 的迭代表和同任务方向轨迹。后者以输出中的 TS 为起点，XYZ 的第 0 帧已发生位移。核对轨迹文件名、逐帧原子顺序、帧数及其与同方向能量表的一致性。遇到 `orca_trajectory_evidence_required` 时，在原始输出旁回收同名前缀的 `_IRC_F_trj.xyz` 或 `_IRC_B_trj.xyz`。切勿混用合并轨迹或另一方向的文件。[ORCA 6.1 IRC 输出说明](https://www.faccts.de/docs/orca/6.1/manual/contents/structurereactivity/irc.html)
+
+以下示例读取 `path-forward.out` 和 `path-forward_IRC_F_trj.xyz`，从已收敛方向的末帧生成 Opt/Freq。检查 `source.trajectory` 的摘要及帧数。路径复核时在该方向的来源中用 `expected_trajectory_sha256` 锁定轨迹版本。单方向可先准备端点，判定反应连接关系需要双向和独立极小值。
+
+```json mcp=visualization_molecular_analysis case=irc_trajectory
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","engine":"orca","source_path":"path-forward.out","output_stem":"minimum","parameters":{"prepare":{"phase":"endpoint","electronic_model":{"method":"HF","basis":"STO-3G","environment":"gas"},"min_imaginary_cm1":50,"max_steps":30,"nprocs":1,"maxcore_mb":600,"direction":"forward"}}}}
+```
 
 ```json mcp=visualization_molecular_analysis case=irc_same_job
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","engine":"orca","parameters":{"charge":0,"multiplicity":2,"atomnos":[6,8,1],"bond_scale":1.2,"max_rmsd_angstrom":0.1,"sources":{"forward":{"path":"both.out","segment_index":0,"atom_map":[0,1,2]},"reverse":{"path":"both.out","segment_index":0,"atom_map":[0,1,2]},"reactant":{"path":"reactant.out","atom_map":[0,1,2]},"product":{"path":"product.out","atom_map":[0,1,2]}},"expected_bonds":{"reactant":[[0,2]],"product":[[1,2]]},"expected_assignment":{"forward":"product","reverse":"reactant"}}}}

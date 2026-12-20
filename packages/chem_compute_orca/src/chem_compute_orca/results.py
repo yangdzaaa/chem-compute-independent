@@ -21,10 +21,11 @@ from chem_compute_core.molecular_spectroscopy import build_infrared_spectrum
 from chem_compute_orca.electronic_methods import NORMAL_END, RESULT_LINE, RUN_ERROR
 from chem_compute_orca.inputs import NUMBER, printed_number
 
-PARSER_CONTRACT = "orca.native-output.v8"
+PARSER_CONTRACT = "orca.native-output.v9"
 
 SCAN_STEP = re.compile(r"^[ \t*=-]*RELAXED SURFACE SCAN\s+(?:STEP|POINT)\s*[:#]?\s*(\d+)\b", re.I)
 IRC_POINT = re.compile(r"^[ \t*=\-]*IRC[ \t]+(?:STEP|POINT)[ \t]*[:#]?[ \t]*(\d+)\b", re.I | re.M)
+IRC_CONVERGED = re.compile(r"(?im)^[ \t*-]*(?:THE )?IRC (?:HAS )?CONVERGED\b")
 SCAN_COORDINATE = re.compile(
     rf"^[ \t*]*(Bond|Angle|Dihedral)\s*\(\s*([0-9, \t]+)\)\s*:\s*({NUMBER})[ \t*]*$",
     re.I,
@@ -457,7 +458,7 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
         "error_markers": errors,
         "optimization_converged": bool(re.search(r"THE OPTIMIZATION HAS CONVERGED", segment)),
         "scan_points": scan_points,
-        "irc_converged": bool(re.search(r"(?im)^\s*\**\s*IRC (?:HAS )?CONVERGED\b", segment)),
+        "irc_converged": bool(IRC_CONVERGED.search(segment)),
         "last_scf_energy_hartree": energy,
         "energy_scope": "qmmm"
         if re.search(r"\bQM/?MM\b", without_credits(segment), re.I)

@@ -91,11 +91,19 @@ def _read_output(service, engine, version, reader, snapshot, spec, role, setting
         origin.append(optimization_identity)
     title = "IRC-origin-" + identity(origin)
     options = {"irc_prepare": {**settings, "stems": names, "title": title}} if names is not None else {}
+    if engine == "orca" and role in {"forward", "reverse"}:
+        options["irc_source"] = snapshot
     record = reader(
         path, source_bytes, segment_index=selected, irc_role=role,
         **options,
     )
     source["segment"] = record["segment"]
+    if trajectory := record.get("trajectory"):
+        if task_id:
+            _task_source(service, engine, task_id, trajectory["path"], trajectory["sha256"], trajectory["bytes"])
+        if spec.get("expected_trajectory_sha256", trajectory["sha256"]) != trajectory["sha256"]:
+            raise ValueError(role + "_trajectory_revision_mismatch")
+        source["trajectory"] = trajectory
     return record, source, title
 
 
@@ -353,6 +361,7 @@ def _checked_frames(record, mapping, numbers, direction, state, model, masses, s
 def _handoff_source(source, mapping):
     return {"path": source["path"], "expected_sha256": source["sha256"],
             "segment_index": source["segment"]["segment_index"], "atom_map": mapping,
+            **({"expected_trajectory_sha256": source["trajectory"]["sha256"]} if "trajectory" in source else {}),
             **({"optimization": source["optimization"]} if "optimization" in source else {})}
 
 

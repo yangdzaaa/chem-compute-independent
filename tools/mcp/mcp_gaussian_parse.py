@@ -24,7 +24,7 @@ from mcp_project_context import (
 )
 from mcp_project_context import _project_facade_result_payload as _project_facade_result_payload
 
-_CONTRACT = "chem.compute.gaussian.text-summary.v4"
+_CONTRACT = "chem.compute.gaussian.text-summary.v5"
 
 
 @lru_cache(maxsize=1)
@@ -216,6 +216,8 @@ def _project_facade_gaussian_analysis_result(
     if int(parsed.get("imaginary_frequency_count") or 0) > 0:
         warnings.append("imaginary_frequencies")
     thermochemistry = parsed.get("thermochemistry")
+    if parsed.get("rotational_temperature_overflow"):
+        warnings.append("gaussian_rotational_temperature_overflow")
     if parsed.get("thermochemistry_requested"):
         thermal_count = (
             sum(value is not None for value in thermochemistry.values())

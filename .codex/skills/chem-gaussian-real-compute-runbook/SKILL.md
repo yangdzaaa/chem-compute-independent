@@ -33,6 +33,14 @@ For repeated analyses of the same verified log, native text parsing (`analyze_ar
 
 Use `gaussian_parse_log_summary` with `checks=["minimum","thermochemistry"]` for a combined frequency and thermochemistry review. Read each check separately. Pass the same fields in `analyze_arguments` for project log analysis. Set `use_cclib=false` only when the native summary is sufficient.
 
+热化学资格要求正的温度、压力及最终 H、G。仅有零点能时仍可单独使用该项。出现 `gaussian_rotational_temperature_overflow` 时检查转动温度星号、结构线性和模式数。对预期线性分子，从共线初猜重新优化并核查 3N−5 个振动模式。弯曲分子使用 3N−6 个模式，勿强制拉直。[Gaussian 热化学推导](https://gaussian.com/wp-content/uploads/dl/thermo.pdf)
+
+开壳层用 `gaussian_gate_open_shell`，按方法和研究问题设置 `spin_tolerance`。同时比较湮灭前后打印的 ⟨S²⟩ 与 S(S+1)，检查湮灭前的波函数是否已受其他自旋态污染。双重态示例中的 0.01 仅为示例容差。反应计算的 `spin_check.before_annihilation` 对应原始值，`observed` 保留湮灭后读数。超界时核对多重度、轨道占据和波函数稳定性。[Chen 与 Schlegel 的自旋污染研究](https://schlegelgroup.wayne.edu/Pub_folder/169.pdf)
+
+```json mcp=gaussian_gate_open_shell case=radical
+{"server":"gaussian","tool":"gaussian_gate_open_shell","arguments":{"path":"/path/to/project/oh.log","spin_tolerance":0.01,"use_cclib":false}}
+```
+
 Use `chem_compute_project_*` or the applicable domain tool first for every Gaussian operation. Discover the live `gaussian` and `remote-cluster` schemas with `chem_compute_list_tools` and invoke domain tools through `chem_compute_call_tool`. Follow the same-operation SSH fallback rule in `chem-real-compute-orchestration` when the applicable call cannot complete the task.
 
 Chem Compute MCP is actively improving. Confirm an apparent missing or incomplete capability against live discovery, then use the authorized direct route for ordinary work if it can complete the same operation. Record the exact MCP gap and direct-route outcome as described in `chem-real-compute-orchestration`; keep this separate from Gaussian termination and scientific qualification. `controlled` gates still apply.
@@ -258,6 +266,14 @@ QST3 依次提供反应物、产物和 TS 猜测。后两个结构各给一个�
 
 ```json mcp=visualization_molecular_analysis case=irc_prepare
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","engine":"gaussian","source_path":"ts.out","segment_index":0,"output_stem":"path","parameters":{"prepare":{"phase":"paths","electronic_model":{"method":"HF","basis":"def2-SVP","environment":"gas"},"min_imaginary_cm1":50,"max_steps":30,"nprocshared":1,"memory":"1GB"}}}}
+```
+
+Gaussian 16 自动接续的 Opt/Freq 可省略 `segment_index` 选末段。程序核对紧前优化、内部 Link1 标记、几何和方法基组。独立频率任务仍需另给优化来源。单向 IRC 的 Path Number 1 可能是反向，按方向标题和连续确认点判读。有 `CURRENT STRUCTURE` 时取校正坐标，排除检测到势能面极小值时未确认的最后预测点。
+
+校正迭代用尽时先检查失败点和两向记录，再从原鞍点只重算失败方向。以下示例将步长降到 0.05 Bohr，每 8 个预测步重算 Hessian，需方法支持解析二阶导数。两个可选字段都取非零整数。`gaussian_step_size` 的正值单位为 0.01 Bohr，负值按绝对值取 0.01 amu¹ᐟ² Bohr。`gaussian_recalc` 负值表示每隔指定数目的校正步更新。省略时保留引擎默认设置。[Gaussian IRC 选项](https://gaussian.com/irc/)
+
+```json mcp=visualization_molecular_analysis case=irc_retry
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","engine":"gaussian","source_path":"ts.log","output_stem":"hcn-retry","parameters":{"prepare":{"phase":"paths","electronic_model":{"method":"HF","basis":"6-31G(d)","environment":"gas"},"min_imaginary_cm1":50,"max_steps":90,"nprocshared":1,"memory":"1GB","directions":["reverse"],"gaussian_step_size":5,"gaussian_recalc":8}}}}
 ```
 
 ```json mcp=visualization_molecular_analysis case=irc_identity

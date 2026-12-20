@@ -1,7 +1,9 @@
 """ORCA path and optimized endpoint output evidence."""
 
 import itertools
+import math
 import re
+from pathlib import Path
 
 from ase.data import atomic_numbers
 from chem_compute_core.molecular_irc import continuation_seed, printed_path_frames
@@ -9,6 +11,7 @@ from chem_compute_core.molecular_irc import continuation_seed, printed_path_fram
 from .electronic_methods import NORMAL_END, RUN_ERROR
 from .inputs import printed_number
 from .results import (
+    IRC_CONVERGED,
     IRC_POINT,
     NUMBER,
     electronic_route,
@@ -29,10 +32,17 @@ def render_continuation(record, role, settings, segment):
             raise ValueError("orca_irc_seed_solvation_model_unsupported")
         method_basis += f" CPCM({model['environment']})"
     task_words = {"opt", "optts", "freq", "anfreq", "numfreq", "irc", "noautostart"}
+    # Preserve explicit SCF accuracy while replacing only the job directives.
+    if "tightscf" in record["route"].casefold().split():
+        method_basis += " TightSCF"
     model_words = [word for word in record["route"].casefold().split() if word not in task_words]
     if sorted(model_words) != sorted(method_basis.casefold().split()):
         raise ValueError("orca_irc_seed_route_contains_additional_options")
-    echoed_blocks = set(re.findall(r"(?im)^[ \t]*(?:\|[ \t]*\d+>[ \t]*)?%(\w+)", segment))
+    echo = re.sub(r"(?m)^[ \t]*\|[ \t]*\d+>", "", segment)
+    # The initial Hessian is specific to OptTS. Never discard constraints,
+    # scans or other geometry settings when constructing path inputs.
+    echo = re.sub(r"(?im)^[ \t]*%geom\s+Calc_Hess\s+true\s+end[ \t\r]*$", "", echo)
+    echoed_blocks = set(re.findall(r"(?im)^[ \t]*%(\w+)", echo))
     if {name.casefold() for name in echoed_blocks} - {"pal", "maxcore", "irc"}:
         raise ValueError("orca_irc_seed_has_unhandled_input_blocks")
     jobs = {}
@@ -60,12 +70,11 @@ _DIRECTION = re.compile(
     r"(FORWARD|REVERSE|BACKWARD)|(FORWARD|REVERSE|BACKWARD)[ \t]+IRC)"
     r"[ \t*=\r-]*$"
 )
-_CONVERGED = re.compile(r"(?im)^[ *-]*IRC (?:HAS )?CONVERGED\b")
 _ITERATION = re.compile(r"(?im)^[ \t]*(?:Iteration|Step)[ \t]+(\d+)\b")
 _ITERATION_TABLE = re.compile(r"(?im)^[ \t]*Iteration[ \t]+E\(Eh\)[ \t]+dE\(kcal/mol\)")
 
 
-def _path_section(segment, directions, role, termination):
+def _path_section(segment, directions, role, termination, trajectory):
     labels = [(match[1] or match[2]).lower().replace("backward", "reverse") for match in directions]
     if len(labels) != len(set(labels)) or role not in labels:
         raise ValueError(role + "_incomplete_or_mixed_path")
@@ -78,9 +87,15 @@ def _path_section(segment, directions, role, termination):
     steps = list(IRC_POINT.finditer(segment, start, end))
     if not steps:
         steps = list(_ITERATION.finditer(segment, start, end))
-        if not steps and _ITERATION_TABLE.search(segment, directions[index].end(), end):
-            raise ValueError(role + "_orca_trajectory_evidence_required")
-    completions = list(_CONVERGED.finditer(segment, start, end))
+        table = _ITERATION_TABLE.search(segment, directions[index].end(), end)
+        if not steps and table:
+            if not trajectory:
+                raise ValueError(role + "_orca_trajectory_evidence_required")
+            completions = list(IRC_CONVERGED.finditer(segment, table.end(), end))
+            if len(completions) != 1:
+                raise ValueError(role + "_incomplete_or_mixed_path")
+            return 0, completions[0].start(), None, table.end()
+    completions = list(IRC_CONVERGED.finditer(segment, start, end))
     points = [int(step[1]) for step in steps]
     if (
         len(points) < 2
@@ -91,6 +106,64 @@ def _path_section(segment, directions, role, termination):
     ):
         raise ValueError(role + "_incomplete_or_mixed_path")
     return start, completions[0].start(), steps, points
+
+
+def _direction_trajectory(segment, role, path, read_source):
+    """Only load the expected sibling, never a path supplied by the log."""
+    label, suffix = ("forward", "F") if role == "forward" else ("backward", "B")
+    reported = re.findall(
+        rf"(?im)^[ \t]*Storing {label} trajectory in[ \t]+\.+[ \t]+([^\r\n]+)", segment
+    )
+    if read_source is None or not reported:
+        return None
+    expected = Path(path).with_suffix("").name + f"_IRC_{suffix}_trj.xyz"
+    if len(reported) != 1 or reported[0].strip() != expected:
+        raise ValueError(role + "_trajectory_name_mismatch")
+    sibling = str(Path(path).with_name(expected))
+    try:
+        raw, digest = read_source(sibling)
+    except FileNotFoundError:
+        return None
+    return raw, dict(path=sibling, sha256=digest, bytes=len(raw))
+
+
+def _table_frames(role, table, origin, trajectory):
+    """ORCA 6.1 writes the displaced point 0, not the TS, as the first XYZ."""
+    raw, source = trajectory
+    lines = iter(raw.decode("utf-8").splitlines())
+    numbers, _ = origin
+    frames = [origin]
+    energies = []
+    stem = Path(source["path"]).name.removesuffix("_trj.xyz")
+    for line in table.splitlines():
+        fields = line.split()
+        if not fields or not fields[0].isdecimal():
+            continue
+        if len(fields) != 5 or int(fields[0]) != len(energies):
+            raise ValueError(role + "_irc_iteration_table_invalid")
+        energy = printed_number(fields[1])
+        if next(lines, "").strip() != str(len(numbers)):
+            raise ValueError(role + "_trajectory_frame_count_or_size_mismatch")
+        title = next(lines, "").split()
+        if len(title) != 6 or title[:5] != ["Coordinates", "from", "ORCA-job", stem, "E"]:
+            raise ValueError(role + "_trajectory_source_mismatch")
+        value = printed_number(title[-1])
+        if not math.isfinite(value) or not math.isclose(value, energy, rel_tol=0, abs_tol=5.1e-7):
+            raise ValueError(role + "_trajectory_energy_mismatch")
+        coords = []
+        for number in numbers:
+            row = next(lines, "").split()
+            if len(row) != 4 or atomic_numbers.get(row[0].capitalize()) != number:
+                raise ValueError(role + "_trajectory_atom_order_mismatch")
+            xyz = list(map(printed_number, row[1:]))
+            if not all(map(math.isfinite, xyz)):
+                raise ValueError(role + "_invalid_frame")
+            coords.append(xyz)
+        frames.append((numbers, coords))
+        energies.append(value)
+    if len(energies) < 2 or any(line.strip() for line in lines):
+        raise ValueError(role + "_trajectory_frame_count_or_size_mismatch")
+    return frames, {**source, "frame_count": len(energies), "unit": "angstrom"}
 
 
 def _printed_masses(segment, numbers):
@@ -125,7 +198,7 @@ def _printed_masses(segment, numbers):
     return tables[0] if tables and all(table == tables[0] for table in tables) else None
 
 
-def endpoint_record(segment, role):
+def endpoint_record(segment, role, *, path=None, irc_source=None):
     segment = without_credits(segment)
     if re.search(r"\bQM/?MM\b", segment, re.I):
         raise ValueError(role + "_orca_molecular_energy_scope_required")
@@ -155,7 +228,10 @@ def endpoint_record(segment, role):
             segment,
         ):
             raise ValueError(role + "_unconstrained_irc_required")
-        start, completion, steps, points = _path_section(segment, directions, role, termination.start())
+        trajectory = None
+        if _ITERATION_TABLE.search(segment) and not IRC_POINT.search(segment):
+            trajectory = _direction_trajectory(segment, role, path, irc_source)
+        start, completion, steps, points = _path_section(segment, directions, role, termination.start(), trajectory)
         headers = [header for header in headers if start <= header.start() < completion]
     if role == "observation":
         headers = headers[-1:]
@@ -202,11 +278,19 @@ def endpoint_record(segment, role):
         if opt or not re.search(r"\b(?:freq|anfreq|numfreq)\b", route, re.I):
             raise ValueError("independent_orca_frequency_required")
     if role in ("forward", "reverse"):
-        record["frames"] = printed_path_frames(
-            frames, [header.start() for header in headers], [step.end() for step in steps],
-            completion, role,
-        )
-        record["points"] = points
+        if steps is None:
+            if len(frames) != 1:
+                raise ValueError(role + "_orca_unique_ts_frame_required")
+            record["frames"], record["trajectory"] = _table_frames(
+                role, segment[points:completion], frames[0], trajectory,
+            )
+            record["points"] = list(range(record["trajectory"]["frame_count"]))
+        else:
+            record["frames"] = printed_path_frames(
+                frames, [header.start() for header in headers], [step.end() for step in steps],
+                completion, role,
+            )
+            record["points"] = points
         if len(directions) == 2:
             record["path_direction"] = role
     else:

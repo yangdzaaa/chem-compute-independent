@@ -422,7 +422,8 @@ def reaction_batch(engine, version, p, source, reader):
             if "optimization" in spec
             else "stationary"
         )
-        key = (digest, segment, kind)
+        has_trajectory = engine == "orca" and kind in {"forward", "reverse"}
+        key = (digest, segment, kind, path if has_trajectory else None)
         if key not in cache:
             try:
                 if kind == "counterpoise":
@@ -450,7 +451,8 @@ def reaction_batch(engine, version, p, source, reader):
                     ):
                         raise ValueError("single_point_energy_geometry_segment_mismatch")
                 else:
-                    rec = reader(path, raw, segment_index=segment, irc_role=kind)
+                    extra = {"irc_source": source} if has_trajectory else {}
+                    rec = reader(path, raw, segment_index=segment, irc_role=kind, **extra)
                     check_model(rec["route"], p)
                     if rec.get("energy_scope", "molecular") != p.get("energy_scope", "molecular"):
                         raise ValueError("incompatible_energy_scope")

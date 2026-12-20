@@ -30,7 +30,7 @@ from chem_compute_orca.results import (
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v27"
+VERSION = "orca.scientific-reader.v28"
 
 THERMAL_FIELDS = {
     "temperature_kelvin": ("Temperature", "K"),
@@ -219,7 +219,7 @@ class _SummaryStream:
                         observations=self.observations)
 
 
-def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, irc_prepare=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False, summary_evidence=False, scoped_segment=False, review_blocks=None, review_stream=False) -> dict[str, Any] | _SummaryStream:
+def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, irc_prepare=None, irc_source=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False, summary_evidence=False, scoped_segment=False, review_blocks=None, review_stream=False) -> dict[str, Any] | _SummaryStream:
     if progress_state is not None:
         from .log_progress import advance
 
@@ -280,7 +280,7 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
     if irc_role:
         from .irc import endpoint_record
 
-        record = {**endpoint_record(segment, irc_role), "segment": source,
+        record = {**endpoint_record(segment, irc_role, path=path, irc_source=irc_source), "segment": source,
                   "echoed_candidate_id": _candidate_title(segment),
                   "s2": printed_electronic(segment).get("s2")}
         if irc_prepare is not None:

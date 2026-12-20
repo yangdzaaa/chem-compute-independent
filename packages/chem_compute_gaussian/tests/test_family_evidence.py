@@ -144,6 +144,22 @@ def test_hidden_middle_error_is_not_lost(tmp_path):
     assert gate_gaussian_result("single_point", {"parsed": parsed})["status"] == "BLOCK"
 
 
+def test_open_shell_checks_both_spin_values_and_keeps_last_invalid_record(tmp_path):
+    base = "Charge = 0 Multiplicity = 2\n SCF Done: E(UHF) = -74.3\n"
+    spin = " S**2 before annihilation .7544D+00, after 7.5d-1\n"
+    text = base + spin + " Normal termination of Gaussian\n"
+    assert gate_gaussian_result("open_shell", {"log_text": text, "spin_tolerance": 0.01})["status"] == "PASS"
+    tight = gate_gaussian_result("open_shell", {"log_text": text, "spin_tolerance": 0.001})
+    assert tight["blockers"] == ["spin_contamination_exceeds_tolerance"]
+    stale = gate_gaussian_result("open_shell", {"log_text": base + spin + END, "spin_tolerance": 0.01})
+    assert stale["blockers"] == ["open_shell_multiplicity_or_spin_missing"]
+    path = tmp_path / "spin.log"
+    for invalid in ("***", "7.5d999", "7.5d-1garbage"):
+        path.write_text(base + spin + "\n" * 1024 + spin.replace("7.5d-1", invalid) + END)
+        parsed = parse_gaussian_file({"path": str(path), "max_bytes": 128, "use_cclib": False})["parsed"]
+        assert parsed["spin_diagnostics"]["available"] is False
+
+
 def test_spin_tolerance_is_explicit_and_scan_header_alone_does_not_pass():
     assert (
         "spin_tolerance_required"
