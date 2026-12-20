@@ -21,6 +21,20 @@ Keep the MCP `task_id` and `task_record_ref`; query existing receipts through `c
 
 ## Core Rule
 
+普通笛卡尔输入按元素核电荷总和减去总电荷计算电子数，并核对多重度与坐标有限性。若出现 `charge_multiplicity_electron_parity_mismatch`，先复核元素、缺失的氢、离子电荷和拟研究的自旋态。电子数奇偶相符不能证明基态。检查点几何仍需结合输出复核。单步输入自定义的 %chk 文件名由准备记录保存，回收时按该名称读取。旧版准备记录没有自定义输出名时应先核对实际产物。
+
+工作台更改 Units 时保持第一段笛卡尔构型不变，界面坐标按 Å 解释。若改变长度单位涉及 Z 矩阵或检查点，需自行明确单位并编辑原始输入。核对 [Gaussian Units](https://bohr.chem.gac.edu/docs/g03man/g_ur/k_units.htm) 的适用范围，另行检查附加参数的单位。
+
+[Gaussian 分子输入](https://www.tau.ac.il/~ephraim/Gaussian_manual.pdf#page=15)可用元素符号或原子序数，电荷可显式带正号。例如 OH⁺ 的三重态可写成 `+1 3`，随后按顺序给出以 `8` 和 `1` 开头的两行笛卡尔坐标。跨引擎传递时核对 charge、multiplicity、元素顺序和实际键长。
+
+`resources` 用对象传入，核对 %mem 与 Slurm 节点内存。K 单位的正整数请求保留原值，避免向下截断成 0M 并意外请求整节点内存。见 [Slurm sbatch 内存选项](https://slurm.schedmd.com/sbatch.html#OPT_mem)。
+
+原生单作业用 `resources.exclusive=true` 申请独占，省略或设为 `false` 时沿用站点共享策略。`resources.ntasks` 与 `%NProcShared` 一致，Slurm 脚本使用一个任务及相应的每任务核数。指定 `job_name` 只改变调度名称。时间可写 `D-HH:MM:SS`。已有准备记录与新版脚本不符时，先核实未提交并重新准备。以下示例对已准备的任务预览脚本，不会提交。
+
+```json mcp=chem_compute_project_submit case=gaussian_exclusive_preview
+{"engine":"gaussian","task_id":"oh-gaussian","execute":false,"background_monitor":false}
+```
+
 已完成的项目任务用 `chem_compute_project_status` 核对作业号、工作目录和 Slurm 终态。作业离开活动队列后，`progress_status=unavailable` 仅表示没有实时进度，继续回收日志并检查目标步骤。出现真实目录冲突时先按原作业号对账。
 
 对已回收的极小值候选日志，以下检查读取末段正常终止、SCF 能量、优化与频率记录。Gaussian 16 的 `Freq=HPModes` 还会打印三连字符的高精度位移表，频率与 IR 强度只按常规双连字符表计数。仅有位移表时应回收完整输出。仍须核对几何、模式和方法适用性。若正常终止之后出现无新作业边界的能量或振动结果，`ambiguous_restart_after_termination` 要求分离日志并核实末步。能量单位为 Hartree，频率为 cm⁻¹。
@@ -152,6 +166,22 @@ Use scheduler state for ordinary status requests. Diagnose Gaussian progress or 
 - `remote_gaussian_tail_log`
 - `remote_gaussian_progress`
 - checkpoint/fchk state when relevant
+
+项目状态设 `include_progress=true` 时，远端任务按提交回执读取同名的 `.log`、`.<job_id>.out` 和 `.<job_id>.err`，回收也遵循此规则。`remote_gaussian_progress` 中 `stderr_empty=null` 表示缺少该作业的标准错误证据。Opt Freq 路由同时请求两步，不能据此判断正在计算频率。
+
+回收后按文件名与作业号核对批量结果。同一目录有多份输入时，需保持输入和日志同名。`gaussian_index_workfiles` 读取 .gjf 与 .com，只依据最近一次计算段判断状态。目录中的年份或分子编号不能作为作业号。`SUBMITTED` 或 `REVIEW` 时先核对调度记录和完整日志，再考虑恢复。
+
+```json mcp=gaussian_index_workfiles case=collected_logs
+{"server":"gaussian","tool":"gaussian_index_workfiles","arguments":{"work_root":"/path/to/project/03_计算"}}
+```
+
+沿用旧版清单提交时，每项 `local_dir` 相对清单位置解析，`remote_dir` 必须唯一。目录中有多份 .gjf 或 .com 时显式填写 `input_file` 文件名。核对 `cpus`、`mem` 与 Link 0 一致，缺省时读取输入中的 %nprocshared 和 %mem。各项可指定 `walltime`、`module` 和布尔型 `exclusive`，默认仍为独占。未指定 scratch_root 时使用任务目录下的 .scratch。外部 %oldchk 改用项目准备与提交，传入已核对的检查点文件。
+
+执行前检查预览，已有授权时可将 `dry_run` 设为 false。分项读取 `job_id` 和 `submit_execution`。若 `submission_uncertain=true`，先按原目录核对提交锁和调度记录，禁止重复提交。其他目录已取得的作业号仍然有效。
+
+```json mcp=remote_submit_gaussian_batch_from_manifest case=manifest_preview
+{"server":"gaussian","tool":"remote_submit_gaussian_batch_from_manifest","arguments":{"target":"cluster","manifest_path":"/path/to/project/manifest.json","authorization_ticket_path":"/path/to/authorization.yaml","dry_run":true,"max_submissions":1,"canonical_molecule_ref":"molecule:oh","charge_spin_readiness_ref":"state:neutral-doublet","charge_spin_readiness_status":"PASS"}}
+```
 
 Report these states separately:
 

@@ -1997,8 +1997,9 @@ def test_remote_canonical_gaussian_submit_allows_authorized_pending_queue_with_s
     assert lineage["entries"][0]["replacement_job_id"] == "40870"
 
 
+@pytest.mark.parametrize("walltime", ["0-00:10:00", "1-00:00:00"])
 def test_remote_canonical_gaussian_submit_accepts_equivalent_memory_aliases(
-    tmp_path: Path,
+    tmp_path: Path, walltime: str,
 ) -> None:
     workdir = "/home/gengzi/yzw/gaussian/test/h2_alias"
     process = start_mcp_server("remote-cluster")
@@ -2026,7 +2027,7 @@ def test_remote_canonical_gaussian_submit_accepts_equivalent_memory_aliases(
                     "gaussian_nprocshared": 52,
                     "mem": "120G",
                     "memory": "120GB",
-                    "walltime": "1-00:00:00",
+                    "walltime": walltime,
                     "partition": "52cores2",
                     "exclusive": True,
                 },
@@ -2046,8 +2047,12 @@ def test_remote_canonical_gaussian_submit_accepts_equivalent_memory_aliases(
     finally:
         process.kill()
 
-    assert payload["status"] == "submitted"
     assert "conflicting_memory_aliases" not in payload["resource_contract"]["blockers"]
+    if walltime == "1-00:00:00":
+        assert payload["status"] == "BLOCK"
+        assert "authorization_walltime_budget_exceeded" in payload["authorization"]["blockers"]
+        return
+    assert payload["status"] == "submitted"
     assert payload["runtime"]["memory"] == "120GB"
 
 

@@ -5,6 +5,99 @@ from chem_compute_gaussian.project_engine import GaussianProjectEngine
 from chem_compute_gaussian.toolkit import render_gaussian_input
 
 
+@pytest.mark.parametrize(("state", "atom", "blocker"), [
+    ("0 1", "H 0.0 0 0", "charge_multiplicity_electron_parity_mismatch"),
+    ("0 4", "H 0.0 0 0", "charge_multiplicity_electron_parity_mismatch"),
+    ("0 2", "Xx 0.0 0 0", "gaussian_unknown_element"),
+    ("0 2", "H 1e400 0 0", "gaussian_nonfinite_coordinate"),
+    ("0 2", "H 0.0 0 0", None),
+    ("-1 1", "H 0.0 0 0", None),
+    ("+1 2", "2 0.0 0 0", None),
+    ("+1 1", "2 0.0 0 0", "charge_multiplicity_electron_parity_mismatch"),
+    ("+1 1", "999 0.0 0 0", "gaussian_unknown_element"),
+])
+def test_single_job_checks_cartesian_charge_parity_and_finiteness(state, atom, blocker):
+    text = f"%nprocshared=1\n%mem=1GB\n#p HF/STO-3G SP\n\natom\n\n{state}\n{atom}\n\n"
+    result = GaussianProjectEngine(None).check({"atom.gjf": text.encode()}, {
+        "resources": {"nodes": 1, "ntasks": 1, "mem": "1GB", "partition": "test",
+                      "walltime": "00:05:00"},
+    })
+    if blocker:
+        assert blocker in result["blockers"]
+        assert blocker in result["input_audit"]["blockers"]
+        assert result["input_audit"]["status"] == "BLOCK"
+    assert result["can_submit"] is (blocker is None)
+
+
+def test_numeric_title_is_not_the_cartesian_charge_and_atomic_numbers_keep_their_identity():
+    from chem_compute_gaussian.workbench_adapter import GaussianWorkbenchAdapter
+
+    text = b"%nprocshared=1\n%mem=1GB\n#p UHF/STO-3G SP\n\n0 1\n\n+1 3\n8 0.0 0 0\n1 0.0 0 1\n\n"
+    geometry = GaussianWorkbenchAdapter().read_structure("ion.gjf", text)
+    assert geometry["symbols"] == ["O", "H"]
+    assert geometry["metadata"]["charge"] == 1
+    result = GaussianProjectEngine(None).check({"ion.gjf": text}, {
+        "resources": {"nodes": 1, "ntasks": 1, "mem": "1GB", "partition": "test",
+                      "walltime": "00:05:00"},
+    })
+    assert result["can_submit"], result["blockers"]
+
+
+def test_single_job_tracks_custom_checkpoint_for_collection_and_protection():
+    engine = GaussianProjectEngine(None)
+    text = b"%chk=result.chk\n%nprocshared=1\n%mem=1GB\n#p UHF/STO-3G SP\n\nH\n\n0 2\nH 0.0 0 0\n\n"
+    args = {"resources": {"nodes": 1, "ntasks": 1, "mem": "1GB", "partition": "test",
+                          "walltime": "00:05:00"}}
+    result = engine.check({"h.gjf": text}, args)
+    assert result["can_submit"]
+    names = engine.output_names({"input_file": "h.gjf", "_project_preparation_plan": {"check": result}})
+    assert "result.chk" in names and "h.log" in names
+    conflict = engine.check({"h.gjf": text, "result.chk": b"prior"}, args)
+    assert "gaussian_new_checkpoint_conflicts_with_staged_file" in conflict["blockers"]
+
+
+def test_remote_logs_follow_the_script_and_only_the_bound_slurm_job():
+    engine = GaussianProjectEngine(None)
+    args = {"input_file": "ion.gjf", "backend": "remote", "job_ids": ["34567"]}
+    assert engine.log_names(args) == ["ion.log", "ion.34567.out", "ion.34567.err"]
+    assert set(engine.log_names(args)) <= set(engine.output_names(args))
+    assert "ion.34568.err" not in engine.output_names(args)
+    assert engine.log_names({**args, "backend": "local"}) == ["ion.log", "stdout", "stderr"]
+    assert engine.log_names({**args, "job_ids": ["../unknown"]}) == ["ion.log", "stdout", "stderr"]
+
+
+def test_malformed_resources_return_structured_configuration_errors():
+    text = b"# HF/STO-3G\n\nHydrogen\n\n0 2\nH 0.0 0 0\n\n"
+    result = GaussianProjectEngine(None).check({"h.gjf": text}, {"resources": ["invalid"]})
+    assert not result["can_submit"] and "resources_object_required" in result["configuration_blockers"]
+
+
+def test_kilobyte_memory_never_turns_into_zero_or_matches_a_different_request():
+    engine = GaussianProjectEngine(None)
+    args = {"input_file": "h.gjf", "remote_workdir": "/test/h",
+            "resources": {"nodes": 1, "ntasks": 1, "partition": "test", "walltime": "00:01:00",
+                          "mem": "512KB"}}
+    assert "#SBATCH --mem=512K\n" in engine.script(args)
+    args["resources"]["mem"] = "1048577K"
+    text = b"%mem=1GB\n%nprocshared=1\n# HF/STO-3G\n\nHydrogen\n\n0 2\nH 0.0 0 0\n\n"
+    assert "link0_memory_mismatch" in engine.check({"h.gjf": text}, args)["blockers"]
+
+
+@pytest.mark.parametrize("exclusive", [True, False])
+def test_gaussian_single_job_preserves_scheduler_options(exclusive):
+    resources = {"nodes": 1, "ntasks": 2, "mem": "1GB", "partition": "test",
+                 "walltime": "1-01:00:00", "exclusive": exclusive}
+    script = GaussianProjectEngine(None).script({
+        "input_file": "oh.gjf", "resources": resources, "remote_workdir": "/scratch/oh",
+        "job_name": "oh_freq",
+    })
+    assert script.count("#SBATCH --exclusive\n") == int(exclusive)
+    assert "#SBATCH --time=1-01:00:00\n" in script
+    assert "#SBATCH --job-name=oh_freq\n" in script
+    assert "#SBATCH --cpus-per-task=2\n" in script
+    assert "oh.log" in script
+
+
 def test_link1_steps_own_their_resources_and_share_only_the_generated_checkpoint():
     from chem_compute_gaussian.toolkit import audit_input_text
 

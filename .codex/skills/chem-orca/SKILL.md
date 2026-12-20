@@ -5,6 +5,16 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 
 # ORCA 计算核对
 
+工作台修改关键词时会合并多行关键词并保留各行注释。单位切换会换算内嵌原子坐标，外部 xyzfile 需同步检查文件中的长度单位。
+
+单点计算可让 `sample.inp` 引用同名 `sample.xyz`，该坐标文件只属于输入。优化和 IRC 可能生成同名输出，须给初始 XYZ 使用独立文件名。回收将保留存在的 .carthess 和 .bibtex。前者不能直接当作驻点频率证明。资源用对象传入，Slurm 正整数 K 单位保持原值，不能截断为 0M。检查每进程 %maxcore 与进程总数的乘积。
+
+原生单节点作业使用 `resources.ntasks` 匹配 ORCA 进程数，`resources.exclusive=true` 另向 Slurm 申请独占，省略时保留站点调度策略。指定 `job_name` 只改变调度名称。时间可写 `D-HH:MM:SS`。检查脚本与准备记录是否一致，发生变化先核实未提交并重新准备。以下示例对已准备的任务预览脚本，不会提交。
+
+```json mcp=chem_compute_project_submit case=orca_exclusive_preview
+{"engine":"orca","task_id":"oh-orca","execute":false,"background_monitor":false}
+```
+
 按需查[实测案例](references/knowledge-protocol.md)或[历史审阅笔记](references/cases.md)。在[项目知识库](../chem-knowledge/SKILL.md)目录用 `python3 -B guide.py --skill chem-orca`定位题号，按记录和版本复核。历史案例不代表当前计算。
 
 实际计算、读取任务和回收均遵循[项目 MCP 流程](../chem-real-compute-orchestration/SKILL.md)。下文及参考中的外部版本接口和 `repo:` 路径仅供方法对照，使用前核对当前工具和完整 schema。
@@ -24,6 +34,8 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 ## 本地分子轮询与恢复
 
 ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准备回执中核对 `input_audit.input_length_unit`。程序按 Å 核验几何并按原单位写回恢复输入。单独打开 XYZ 时没有关联关键词，须按对应输入确定原始单位。外部文件的单位变更需同步换算数值。若 `quality.method_species_binding` 不是 `verified`，先复查原子顺序、坐标、单位和方法。
+
+电荷可带正号，例如 `* xyzfile +1 3 oh-bohr.xyz` 表示三重态阳离子。进程数和每进程内存需用正整数。工作台修改简写 PAL 的核数时，可直接编辑 nprocs，程序改用 `%pal nprocs N end`，避免不受支持的简写。修改关键词时检查有无与并行块冲突的 PAL 指令。参见 [ORCA 6.1 并行运行手册](https://www.faccts.de/docs/orca/6.1/manual/_static/pdf/orca.pdf#page=62)。
 
 以下示例读取完整 HESS。核对 `document.data.vibfreqs` 和 `vibirs` 的模式顺序，区分平动、转动和振动。解析得到的 `unverified_hess_scalars` 保留原始零值。用同一任务的 .out 核实温度和电子能量，不能凭 HESS 零值认定为 0 K 或 0 Hartree。SCF 未收敛时，即使 Slurm 返回 0，也应复查日志与计算参数。原始输入恢复后若需修正参数，使用独立任务目录保存新输入和结果。
 
@@ -58,6 +70,8 @@ ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准�
 `printed_electronic.multireference.root_inventory` 核对各打印块的多重度和根数。`root_inventory_mismatch` 时回查输入与完整 CASSCF 结果。仅打印了部分设置时，`observed` 表示保留了观测清单。ORCA 紧凑摘要也保留 `energy_selection`。追加了无作业边界的频率、相关能或热化学行时，按 `ambiguous_restart_after_termination` 回查独立输出后重试。读取合并文件时，可用段内起止行与摘要核对所选作业。
 
 末态恢复需要能绑定父输入的单作业输出。若出现 `orca_final_geometry_requires_single_job_output`，先查各段的输入与坐标证据，再用核对过的几何新建输入。复合输出的末段可能属于另一个计算任务。
+
+[ORCA 6.1 的几何优化](https://www.faccts.de/docs/orca/6.1/manual/contents/structurereactivity/optimizations.html)达到 MaxIter 后仍可能正常退出。遇到 `orca_optimization_not_converged`，项目解析仍保留最后打印的电子能与几何，`output_summaries` 会阻止该行作为独立单点能或驻点总能使用。检查最后完整梯度和步长，从核实过的构型恢复，并按需要调整迭代上限再提交。`orca_stationary_frequencies_missing` 表示只见优化前的振动表，需在最终几何补算频率。IR 表出现找不到对应频率的模式时，先核对两套表是否完整。末步 ⟨S²⟩ 损坏时不得沿用前一步数值。
 
 用 Gaussian 技能中的 `thermal_reference` 示例时可将 `engine` 改为 `orca`，填写 ORCA 输出。热化学段如同时打印电子能、内能和焓增量，会核对它们与所选电子能及总焓的一致性。电子参考冲突时修复所选频率段。仅焓不一致时回查 `enthalpy_reason`，已核对的 G 仍可用于自由能比较。ORCA 旧输出明确打印 Grimme QRRHO 振动熵时，须去掉外加准谐或受阻转子替换，或改用确认采用 RRHO 的频率输出。[ORCA 4.2 热化学输出](https://github.com/cclib/cclib-data/blob/master/ORCA/ORCA4.2/dvb_raman.out)
 

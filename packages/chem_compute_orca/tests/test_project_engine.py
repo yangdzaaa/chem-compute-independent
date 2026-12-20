@@ -9,6 +9,19 @@ INPUT = b"! HF STO-3G Opt Freq\n%pal nprocs 2 end\n%maxcore 256\n* xyz 0 1\nH 0 
 RESOURCES = {"nodes": 1, "ntasks": 2, "mem": "1GB", "partition": "test", "walltime": "00:05:00"}
 
 
+@pytest.mark.parametrize("exclusive", [True, False])
+def test_orca_preserves_scheduler_options(exclusive):
+    script = OrcaProjectEngine(None).script({
+        "input_file": "oh.inp", "job_name": "oh_freq",
+        "resources": {**RESOURCES, "exclusive": exclusive, "walltime": "1-01:00:00"},
+    })
+    assert script.count("#SBATCH --exclusive\n") == int(exclusive)
+    assert "#SBATCH --time=1-01:00:00\n" in script
+    assert "#SBATCH --job-name=oh_freq\n" in script
+    assert "#SBATCH --ntasks=2\n" in script
+    assert "oh.out" in script
+
+
 def test_geometry_dependency_cannot_double_as_an_orbital_restart():
     inp = b'! HF STO-3G MOREAD Opt\n%moinp "START.coords"\n%maxcore 256\n* xyzfile 0 1 "start.coords"\n'
     xyz = b"2\nhydrogen\nH 0 0 0\nH 0 0 .8\n"
@@ -70,6 +83,8 @@ def test_native_orca_resources_and_launch_contract():
             "h2.opt",
             "h2.densities",
             "h2.densitiesinfo",
+            "h2.carthess",
+            "h2.bibtex",
         ]
     )
 
@@ -99,11 +114,33 @@ def test_native_external_geometry_stays_in_the_same_immutable_bundle(tmp_path):
     result = engine.check(contents, {"resources": RESOURCES})
     assert result["can_submit"], result
     assert result["input_audit"]["atom_count"] == 2
+    plan = {"input_file": source.name, "_project_preparation_plan": {"check": result}}
+    assert "h2.xyz" not in engine.output_names(plan)
+    assert "h2.out" in engine.output_names(plan)
     contents.pop("h2.xyz")
     assert (
         "orca_input_dependency_missing:h2.xyz"
         in engine.check(contents, {"resources": RESOURCES})["blockers"]
     )
+
+
+@pytest.mark.parametrize("suffix", [".carthess", ".opt", ".property.txt", ".densities", ".bibtex"])
+def test_immutable_input_cannot_share_an_orca_generated_name(suffix):
+    result = OrcaProjectEngine(None).check(
+        {"h2.inp": INPUT, "h2" + suffix: b"existing"}, {"resources": RESOURCES}
+    )
+    assert "orca_restart_dependency_conflicts_with_output:h2" + suffix in result["blockers"]
+
+
+def test_malformed_resources_return_structured_configuration_errors():
+    result = OrcaProjectEngine(None).check({"h2.inp": INPUT}, {"resources": ["not a mapping"]})
+    assert not result["can_submit"] and "resources_object_required" in result["configuration_blockers"]
+
+
+@pytest.mark.parametrize("memory", ["512K", "1048577KB"])
+def test_kilobyte_allocations_are_not_truncated_to_integer_megabytes(memory):
+    script = OrcaProjectEngine(None).script({"input_file": "o.inp", "resources": {**RESOURCES, "mem": memory}})
+    assert "#SBATCH --mem=" + memory.removesuffix("B") + "\n" in script
 
 
 @pytest.mark.parametrize("unit", ["", " Bohrs"])

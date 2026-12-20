@@ -9,8 +9,10 @@ import tempfile
 import uuid
 from pathlib import Path, PurePosixPath
 
+from chem_compute_core.project_engine import clock_duration_seconds
 from chem_compute_gaussian.input_validation import _input_checks as _input_checks
 from chem_compute_gaussian.input_validation import _memory_mb as _memory_mb
+from chem_compute_gaussian.input_validation import slurm_memory
 from chem_compute_ops.job_execution import (
     resolve_partition_walltime,
     submission_receipt_owned_by_caller,
@@ -21,7 +23,6 @@ from chem_mcp_shared import JsonDict, fetch_remote_file_snapshot, run_remote_pro
 
 from servers import gaussian, remote_cluster
 from servers.authorization import (
-    parse_walltime_seconds,
     record_project_execution,
     validate_authorization_ticket_scope,
     validate_project_lease_scope,
@@ -60,6 +61,8 @@ def gaussian_request_blockers(arguments: JsonDict) -> list[str]:
         blockers.append("explicit_input_basename_required")
     if resources.get("nodes") != 1 or isinstance(resources.get("nodes"), bool):
         blockers.append("gaussian_requires_one_explicit_node")
+    if "exclusive" in resources and type(resources["exclusive"]) is not bool:
+        blockers.append("exclusive_must_be_boolean")
     if (
         not isinstance(resources.get("ntasks"), int)
         or isinstance(resources.get("ntasks"), bool)
@@ -67,9 +70,7 @@ def gaussian_request_blockers(arguments: JsonDict) -> list[str]:
     ):
         blockers.append("explicit_ntasks_required")
     walltime = str(resources.get("walltime") or "").strip()
-    if walltime and not is_unlimited_slurm_time(walltime) and (
-        not re.fullmatch(r"\d+:\d{2}:\d{2}", walltime) or not parse_walltime_seconds(walltime)
-    ):
+    if walltime and not is_unlimited_slurm_time(walltime) and clock_duration_seconds(walltime) is None:
         blockers.append("explicit_walltime_required")
     if not _memory_mb(str(resources.get("mem") or "")):
         blockers.append("explicit_memory_required")
@@ -176,6 +177,8 @@ def submit_gaussian_job(arguments: JsonDict) -> JsonDict:
             blockers.append("gaussian_input_not_utf8")
             return result
         audit, input_blockers, checkpoints = _input_checks(text, resources)
+        if input_blockers:
+            audit.update(status="BLOCK", blockers=list(dict.fromkeys(input_blockers)))
         result["input_audit"] = audit
         blockers.extend(input_blockers)
     queue = remote_cluster.remote_slurm_queue({"target": target})
@@ -197,11 +200,11 @@ def submit_gaussian_job(arguments: JsonDict) -> JsonDict:
         partition=str(resources["partition"]),
         node=None,
         cpus=resources["ntasks"],
-        mem=f"{_memory_mb(str(resources['mem']))}M",
+        mem=slurm_memory(str(resources["mem"])),
         scratch_root=workdir + "/.scratch",
+        exclusive=resources.get("exclusive") is True,
+        walltime="0" if resources["walltime"] == "UNLIMITED" else resources["walltime"],
     )
-    scheduler_time = "0" if resources["walltime"] == "UNLIMITED" else resources["walltime"]
-    script = script.replace("#SBATCH --exclusive\n", f"#SBATCH --time={scheduler_time}\n")
     script = script.replace(
         "set -euo pipefail",
         "set -euo pipefail\nset -o noclobber" + (f"\nmodule load {module}" if module else ""),

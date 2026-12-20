@@ -21,6 +21,8 @@ from chem_compute_orca.inputs import (
     inspect_input,
 )
 from chem_compute_orca.results import (
+    OPTIMIZATION_CONVERGED,
+    OPTIMIZATION_FAILURE,
     PARSER_CONTRACT,
     assess_output,
     current_segment,
@@ -50,11 +52,12 @@ def _external_geometry(container, content):
     return geometry
 
 
-def memory_mb(value: str) -> int:
+def memory_mb(value: str) -> int | float:
     match = re.fullmatch(r"(\d+)([KMGT])B?", value, re.I)
-    if not match:
+    if not match or not int(match[1]):
         raise ValueError("explicit_memory_required")
-    return int(int(match[1]) * {"K": 1 / 1024, "M": 1, "G": 1024, "T": 1024**2}[match[2].upper()])
+    amount, unit = int(match[1]), match[2].upper()
+    return amount / 1024 if unit == "K" else amount * {"M": 1, "G": 1024, "T": 1048576}[unit]
 
 
 class OrcaProjectEngine(NativeProjectEngine):
@@ -113,7 +116,9 @@ class OrcaProjectEngine(NativeProjectEngine):
         audit = audit_input(text)
         blockers = audit["blockers"].copy()
         configuration = resource_blockers(arguments)
-        resources = arguments.get("resources") or {}
+        resources = arguments.get("resources")
+        if not isinstance(resources, dict):
+            resources = {}
         warnings = []
         if resources.get("nodes", 1) != 1:
             configuration.append("orca_native_requires_one_node")
@@ -147,15 +152,8 @@ class OrcaProjectEngine(NativeProjectEngine):
         base = re.search(r'(?im)^\s*%base\s+"?([^"\s]+)"?', text)
         if base and base[1] != Path(name).stem:
             blockers.append("orca_base_must_match_input_stem")
-        output_stem = Path(name).stem
         staged_names = {dependency.casefold() for dependency in contents}
-        output_suffixes = [".out", ".gbw", ".hess"]
-        if audit["optimization_requested"] or audit["irc_requested"]:
-            output_suffixes.extend((".xyz", "_trj.xyz"))
-        if audit["irc_requested"]:
-            output_suffixes.extend(_IRC_OUTPUT_SUFFIXES)
-        for suffix in output_suffixes:
-            output = output_stem + suffix
+        for output in self._outputs(Path(name).stem, audit):
             if output.casefold() in staged_names:
                 blockers.append("orca_restart_dependency_conflicts_with_output:" + output)
         script = self.script({**arguments, "input_file": name}) if not configuration else None
@@ -172,6 +170,10 @@ class OrcaProjectEngine(NativeProjectEngine):
 
     def script(self, arguments: dict[str, Any]) -> str:
         resources = arguments["resources"]
+        memory = resources["mem"].upper().removesuffix("B")
+        megabytes = memory_mb(memory)
+        if not memory.endswith("K"):
+            memory = f"{megabytes}M"
         name = Path(arguments["input_file"]).name
         module = str(arguments.get("module") or os.environ.get("CHEM_COMPUTE_ORCA_MODULE") or "")
         executable = str(
@@ -184,12 +186,13 @@ class OrcaProjectEngine(NativeProjectEngine):
         return "\n".join(
             [
                 "#!/bin/bash",
-                f"#SBATCH --job-name={Path(name).stem}",
+                f"#SBATCH --job-name={arguments.get('job_name') or Path(name).stem}",
                 f"#SBATCH --partition={resources['partition']}",
                 "#SBATCH --nodes=1",
                 f"#SBATCH --ntasks={resources['ntasks']}",
                 "#SBATCH --cpus-per-task=1",
-                f"#SBATCH --mem={memory_mb(resources['mem'])}M",
+                f"#SBATCH --mem={memory}",
+                *(["#SBATCH --exclusive"] if resources.get("exclusive") is True else []),
                 f"#SBATCH --time={resources['walltime']}",
                 "#SBATCH --output=stdout",
                 "#SBATCH --error=stderr",
@@ -211,6 +214,18 @@ class OrcaProjectEngine(NativeProjectEngine):
 
     def output_names(self, arguments: dict[str, Any]) -> list[str]:
         stem = Path(arguments.get("input_file") or "input.inp").stem
+        plan = arguments.get("_project_preparation_plan") or {}
+        audit = (plan.get("check") or {}).get("input_audit") or {}
+        return self._outputs(stem, audit)
+
+    @staticmethod
+    def _outputs(stem: str, audit: dict[str, Any]) -> list[str]:
+        # Same-stem xyzfile is a common single-point input. Do not guard it
+        # as an absent output or collect it as a newly generated geometry.
+        static_xyz = (
+            not audit.get("optimization_requested") and not audit.get("irc_requested")
+            and str(audit.get("geometry_source") or "").casefold() == (stem + ".xyz").casefold()
+        )
         return [
             stem + suffix
             for suffix in (
@@ -225,8 +240,11 @@ class OrcaProjectEngine(NativeProjectEngine):
                 ".opt",
                 ".densities",
                 ".densitiesinfo",
+                ".carthess",
+                ".bibtex",
                 *_IRC_OUTPUT_SUFFIXES,
             )
+            if suffix != ".xyz" or not static_xyz
         ] + ["stdout", "stderr"]
 
     def log_names(self, arguments: dict[str, Any]) -> list[str]:
@@ -257,7 +275,9 @@ class OrcaProjectEngine(NativeProjectEngine):
             "percentage": None,
             "phase": phase,
             "normal_termination_observed": normal,
-            "optimization_convergence_observed": "THE OPTIMIZATION HAS CONVERGED" in text,
+            "optimization_convergence_observed": (
+                OPTIMIZATION_CONVERGED in text and not OPTIMIZATION_FAILURE.search(text)
+            ),
             "source_file": {
                 key: item[key]
                 for key in ("name", "tail_sha256", "mtime_ns", "truncated")

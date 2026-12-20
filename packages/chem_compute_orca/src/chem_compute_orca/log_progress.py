@@ -9,6 +9,8 @@ from .results import (
     FINAL_ENERGY,
     IRC_POINT,
     NUMBER,
+    OPTIMIZATION_CONVERGED,
+    OPTIMIZATION_FAILURE,
     SCAN_FAILURE,
     SCAN_STEP,
     scan_coordinate,
@@ -70,7 +72,9 @@ def advance(state, raw):
             state["scan_step"] = {"point": p["scan_point"]}
         if "scan_step" in state and (coordinate := scan_coordinate(line)):
             state["scan_step"].setdefault("coordinates", []).append(coordinate)
-        if "THE OPTIMIZATION HAS CONVERGED" in line:
+        if OPTIMIZATION_FAILURE.search(line):
+            p["optimization_converged"] = False
+        if OPTIMIZATION_CONVERGED in line:
             p["optimization_converged"] = True
             if "scan_step" in state:
                 state["scan_step"]["converged"] = True

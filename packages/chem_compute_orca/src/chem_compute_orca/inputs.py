@@ -12,7 +12,11 @@ from typing import Any
 
 NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][-+]?\d+)?"
 ATOM = re.compile(rf"^\s*([A-Za-z]{{1,2}})\s+({NUMBER})\s+({NUMBER})\s+({NUMBER})\s*(?:#.*)?$")
-GEOMETRY = re.compile(r"^\s*\*\s*(xyzfile|xyz)\s+(-?\d+)\s+([1-9]\d*)([^\r\n]*)", re.M | re.I)
+GEOMETRY = re.compile(
+    r"^[ \t]*\*[ \t]*(xyzfile|xyz)[ \t]+([+-]?\d+)[ \t]+([1-9]\d*)(?=\s|$)([^\r\n]*)",
+    re.M | re.I,
+)
+PAL_SHORTHAND = re.compile(r"(?<!\S)PAL(\d+)(?=\s|$)", re.I)
 
 
 def printed_number(raw: str) -> float:
@@ -68,9 +72,9 @@ def inspect_input(text: str) -> dict[str, Any]:
     visible = re.sub(r"#[^\r\n]*", lambda m: " " * len(m[0]), text)
     keywords = list(re.finditer(r"^[ \t]*!([^\r\n]*)", visible, re.M))
     geometries = list(GEOMETRY.finditer(visible))
-    pal = list(re.finditer(r"%pal\b.*?\bend\b", visible, re.I | re.S))
-    nprocs = list(re.finditer(r"\bnprocs\s+(\d+)\b", pal[0][0], re.I)) if len(pal) == 1 else []
-    maxcore = list(re.finditer(r"%maxcore\s+(\d+)\b", visible, re.I))
+    pal = list(re.finditer(r"%pal\b[^%]*?\bend\b", visible, re.I))
+    nprocs = list(re.finditer(r"\bnprocs\s+(\d+)(?=\s|$)", pal[0][0], re.I)) if len(pal) == 1 else []
+    maxcore = list(re.finditer(r"%maxcore\s+(\d+)(?=\s|$)", visible, re.I))
     blockers = []
     if not keywords:
         blockers.append("orca_explicit_keywords_required")
@@ -80,8 +84,12 @@ def inspect_input(text: str) -> dict[str, Any]:
         blockers.append("orca_multiple_jobs_require_separate_tasks")
     if len(pal) > 1 or len(nprocs) > 1 or len(maxcore) > 1:
         blockers.append("orca_duplicate_resource_blocks")
+    if len(re.findall(r"%pal\b", visible, re.I)) != len(pal):
+        blockers.append("orca_pal_block_unterminated")
+    if len(re.findall(r"%maxcore\b", visible, re.I)) != len(maxcore):
+        blockers.append("orca_maxcore_invalid")
     words = " ".join(m[1].strip() for m in keywords)
-    shorthand = re.findall(r"\bPAL(\d+)\b", words, re.I)
+    shorthand = PAL_SHORTHAND.findall(words)
     if (shorthand and pal) or len(shorthand) > 1:
         blockers.append("orca_parallel_resource_conflict")
     cores = int(nprocs[0][1]) if nprocs else int(shorthand[0]) if shorthand else 1
@@ -101,6 +109,8 @@ def inspect_input(text: str) -> dict[str, Any]:
                 geometry_source = filename[1] or filename[2]
                 dependencies.append(geometry_source)
         else:
+            if geometry[4].strip():
+                blockers.append("orca_xyz_state_line_invalid")
             closing = re.search(r"^[ \t]*\*[ \t\r]*$", visible[geometry.end() :], re.M)
             if not closing:
                 blockers.append("orca_xyz_geometry_unterminated")
@@ -115,7 +125,7 @@ def inspect_input(text: str) -> dict[str, Any]:
                             blockers.append("orca_cartesian_atom_invalid")
                         else:
                             values = [printed_number(v) for v in match.groups()[1:]]
-                            atoms.append((match[1], values))
+                            atoms.append((match[1].capitalize(), values))
                             rows.append((offset, offset + len(line)))
                     offset += len(line)
                 if not atoms:

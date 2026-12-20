@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 
@@ -10,13 +11,22 @@ from chem_compute_core.runtime_support import JsonDict, quote_linux
 from chem_compute_gaussian import toolkit
 
 
-def _memory_mb(value: str) -> int:
+def _memory_mb(value: str) -> int | float:
     match = re.fullmatch(r"(\d+)([KMGT])B?", value.strip(), re.I)
-    return (
-        int(int(match[1]) * {"K": 1 / 1024, "M": 1, "G": 1024, "T": 1048576}[match[2].upper()])
-        if match
-        else 0
-    )
+    if not match:
+        return 0
+    amount, unit = int(match[1]), match[2].upper()
+    return amount / 1024 if unit == "K" else amount * {"M": 1, "G": 1024, "T": 1048576}[unit]
+
+
+def slurm_memory(value: str) -> str:
+    """Preserve K units. Truncating a positive request to 0M asks for all memory."""
+    mb = _memory_mb(value)
+    if not mb:
+        raise ValueError("explicit_memory_required")
+    normalized = value.strip().upper().removesuffix("B")
+    return normalized if normalized.endswith("K") else f"{mb}M"
+
 
 def _input_checks(
     text: str, resources: JsonDict, *, allow_checkpoint_input: bool = False,
@@ -109,22 +119,15 @@ def _input_checks(
             if inherited_geometry == "allcheck":
                 if payload:
                     blockers.append("geom_allcheck_requires_empty_molecule_section")
-            elif not re.fullmatch(r".+?\n[ \t]*\n[ \t]*-?\d+[ \t]+[1-9]\d*", payload, re.S):
+            elif not re.fullmatch(r".+?\n[ \t]*\n[ \t]*[+-]?\d+[ \t]+[1-9]\d*", payload, re.S):
                 blockers.append("geom_check_requires_title_charge_and_multiplicity")
             return audit, blockers, [checkpoint] if checkpoint else []
-    charge_index = next(
-        (index for index, line in enumerate(lines) if re.fullmatch(r"\s*-?\d+\s+\d+\s*", line)),
-        None,
-    )
+    charge_index = toolkit.cartesian_charge_index(lines)
     geometry: list[str] = []
     if charge_index is not None:
         charge, multiplicity = map(int, lines[charge_index].split())
         if multiplicity < 1:
             blockers.append("invalid_multiplicity")
-        spin = toolkit.audit_charge_multiplicity(
-            {"charge": charge, "multiplicity": multiplicity}
-        )
-        blockers.extend(spin.get("blockers") or [])
         for line in lines[charge_index + 1 :]:
             if not line.strip():
                 break
@@ -139,6 +142,23 @@ def _input_checks(
         )
     ):
         blockers.append("project_explicit_cartesian_geometry_required")
+    elif charge_index is not None:
+        from ase.data import atomic_numbers, chemical_symbols
+
+        rows = [line.split() for line in geometry]
+        if not all(math.isfinite(float(value)) for row in rows for value in row[1:]):
+            blockers.append("gaussian_nonfinite_coordinate")
+        # Plain Cartesian labels include X (dummy) and Bq (ghost), neither
+        # of which supplies nuclear charge. Do not infer checkpoint geometry.
+        elements = [row[0].capitalize() for row in rows if row[0].lower() not in {"x", "bq"}]
+        numbers = [int(symbol) if symbol.isdigit() else atomic_numbers.get(symbol, 0) for symbol in elements]
+        if any(not 0 < number < len(chemical_symbols) for number in numbers):
+            blockers.append("gaussian_unknown_element")
+        elif elements and multiplicity > 0:
+            electrons = sum(numbers) - charge
+            unpaired = multiplicity - 1
+            if electrons < unpaired or (electrons - unpaired) % 2:
+                blockers.append("charge_multiplicity_electron_parity_mismatch")
     if any(
         len(line.split()) == 4 and toolkit.token_is_int(line.split()[1])
         for line in geometry
@@ -160,16 +180,20 @@ def render_gaussian_batch_sbatch(
     cpus: int,
     mem: str,
     scratch_root: str,
+    exclusive: bool = True,
+    walltime: str | None = None,
+    job_name: str | None = None,
 ) -> str:
     lines = [
         "#!/bin/bash",
-        f"#SBATCH --job-name={task_name}",
+        f"#SBATCH --job-name={job_name or task_name}",
         f"#SBATCH --partition={partition}" if partition else None,
         "#SBATCH --nodes=1",
         "#SBATCH --ntasks=1",
         f"#SBATCH --cpus-per-task={cpus}",
         f"#SBATCH --mem={mem}" if mem and mem != "0" else None,
-        "#SBATCH --exclusive",
+        "#SBATCH --exclusive" if exclusive else None,
+        f"#SBATCH --time={walltime}" if walltime else None,
         f"#SBATCH --nodelist={node}" if node else None,
         f"#SBATCH --output={task_name}.%j.out",
         f"#SBATCH --error={task_name}.%j.err",

@@ -16,6 +16,30 @@ def _geometry(dto):
     }
 
 
+def test_route_edit_changes_units_without_moving_atoms_or_later_steps():
+    adapter = GaussianWorkbenchAdapter()
+    original = adapter.read_structure("oh.gjf", INPUT)
+    converted = adapter.write_parameters("oh.gjf", INPUT, {
+        "updates": {"route": original["metadata"]["route"] + " Units=(AU,Deg)"},
+    })
+    assert converted.split(b"--Link1--")[1] == INPUT.split(b"--Link1--")[1]
+    view = adapter.read_structure("oh.gjf", converted)
+    assert view["metadata"]["source_length_unit"] == "bohr"
+    np.testing.assert_allclose(view["positions"], original["positions"], atol=1e-10)
+    restored = adapter.write_parameters("oh.gjf", converted, {
+        "updates": {"route": original["metadata"]["route"] + " Units=Ang"},
+    })
+    np.testing.assert_allclose(
+        adapter.read_structure("oh.gjf", restored)["positions"], original["positions"], atol=1e-10
+    )
+
+
+def test_conflicting_gaussian_length_units_do_not_rescale_input():
+    adapter = GaussianWorkbenchAdapter()
+    with pytest.raises(ScientificEditError, match="gaussian_conflicting_coordinate_units"):
+        adapter.write_parameters("oh.gjf", INPUT, {"updates": {"route": "#p HF/STO-3G Units=(AU,Ang)"}})
+
+
 def test_geometry_edit_preserves_full_route_charge_connectivity_gen_and_link1():
     adapter = GaussianWorkbenchAdapter()
     dto = adapter.read_structure("radical.gjf", INPUT)

@@ -31,6 +31,17 @@ def test_parameter_edits_preserve_unknown_blocks_and_geometry():
     assert values["keywords"] == "HF def2-SVP Opt Freq"
 
 
+def test_keyword_edits_preserve_inline_annotations_and_do_not_create_empty_commands():
+    source = INPUT.replace("! HF STO-3G Opt Freq", "! HF STO-3G  # basis\r\n! Opt Freq # job")
+    changed = OrcaWorkbenchAdapter().write_parameters("water.inp", source.encode(), {
+        "updates": {"keywords": "PBE def2-SVP Opt Freq"},
+    })
+    assert b"! PBE def2-SVP Opt Freq  # basis\r\n" in changed
+    assert b"# job\r\n" in changed
+    assert changed.count(b"!") == 1
+    assert audit_input(changed.decode())["keywords"] == "PBE def2-SVP Opt Freq"
+
+
 def test_bohrs_input_and_geometry_edits_round_trip_in_angstrom():
     from ase.units import Bohr
     from chem_compute_orca.inputs import conformer_input
@@ -91,3 +102,38 @@ def test_input_audit_keeps_multi_job_and_spin_errors_visible():
         "orca_electron_multiplicity_parity_mismatch"
         in audit_input(INPUT.replace("xyz 0 1", "xyz 0 2"))["blockers"]
     )
+
+
+def test_explicitly_positive_charge_in_inline_and_external_inputs():
+    inline = audit_input("! UHF STO-3G\n* xyz +1 3\nO 0 0 0\nH 0 0 1\n*\n")
+    assert inline["charge"] == 1 and not inline["blockers"]
+    external = audit_input("! UHF STO-3G\n* xyzfile +1 3 test.xyz\n")
+    assert external["charge"] == 1 and external["dependencies"] == ["test.xyz"]
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    ("xyz 0 1", "xyz 0 1.5"),
+    ("xyz 0 1", "xyz 0 1 trailing"),
+    ("nprocs 2", "nprocs 2.5"),
+    ("%maxcore 256", "%maxcore 256.5"),
+    ("%pal nprocs 2 end", "%pal nprocs 2"),
+])
+def test_no_truncated_resource_or_multiplicity_tokens(before, after):
+    assert audit_input(INPUT.replace(before, after))["blockers"]
+
+
+@pytest.mark.parametrize("cores", [1, 4, 12])
+def test_pal_shorthand_can_be_edited_without_creating_duplicate_parallel_directives(cores):
+    raw = b"! UHF PAL2 STO-3G # PAL2 in the comment\r\n* xyz 0 2\r\nH 0 0 0\r\n*\r\n"
+    result = OrcaWorkbenchAdapter().write_parameters("h.inp", raw, {"updates": {"nprocs": cores}})
+    parsed = audit_input(result.decode())
+    assert not parsed["blockers"] and parsed["nprocs"] == cores
+    assert b"# PAL2 in the comment\r\n" in result
+    assert b"PAL2" not in result.partition(b"#")[0]
+
+
+def test_keyword_edit_cannot_conflict_with_an_existing_pal_block():
+    with pytest.raises(ScientificEditError, match="orca_parallel_resource_conflict"):
+        OrcaWorkbenchAdapter().write_parameters(
+            "water.inp", INPUT.encode(), {"updates": {"keywords": "HF STO-3G PAL4"}}
+        )

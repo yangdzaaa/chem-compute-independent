@@ -14,6 +14,7 @@ from .results import (
     IRC_CONVERGED,
     IRC_POINT,
     NUMBER,
+    OPTIMIZATION_FAILURE,
     electronic_route,
     final_energy_records,
     negative_rotational_entropy,
@@ -204,6 +205,8 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
     if re.search(r"\bQM/?MM\b", segment, re.I):
         raise ValueError(role + "_orca_molecular_energy_scope_required")
     termination = NORMAL_END.search(segment)
+    if role != "observation" and OPTIMIZATION_FAILURE.search(segment):
+        raise ValueError("orca_optimization_not_converged")
     if termination is None or RUN_ERROR.search(segment) or re.search(r"NOT CONVERGED", segment, re.I):
         raise ValueError(role + "_orca_termination_or_layer_invalid")
     directions = list(_DIRECTION.finditer(segment, 0, termination.start()))

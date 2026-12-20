@@ -22,17 +22,20 @@ from chem_compute_orca.electronic_methods import (
 from chem_compute_orca.hess_reader import parse_hess
 from chem_compute_orca.results import (
     NUMBER,
+    OPTIMIZATION_CONVERGED,
+    OPTIMIZATION_FAILURE,
     ROTATIONAL_ENTROPY,
     _cclib,
     current_segment,
     electronic_route,
+    initial_frequencies_only,
     negative_rotational_entropy,
     printed_electronic,
     printed_vibrations,
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v29"
+VERSION = "orca.scientific-reader.v30"
 
 THERMAL_FIELDS = {
     "temperature_kelvin": ("Temperature", "K"),
@@ -47,7 +50,7 @@ THERMAL_LINE = re.compile(
 
 
 def _summary_thermochemistry(segment):
-    segment = segment.rpartition(_CONVERGED)[2]
+    segment = segment.rpartition(OPTIMIZATION_CONVERGED)[2]
     if len(re.findall(r"(?im)^[ \t]*THERMOCHEMISTRY\s+AT\b", segment)) > 1:
         return dict(status="unavailable", reason="ambiguous_printed_thermochemistry")
     printed = {}
@@ -77,13 +80,12 @@ def _candidate_title(segment):
 
 
 _ROUTE = re.compile(r"^[ \t]*(?:\|[ \t]*\d+>[ \t]*)?!([^#\r\n]*)")
-_CONVERGED = "THE OPTIMIZATION HAS CONVERGED"
 _STATIONARY = "FINAL ENERGY EVALUATION AT THE STATIONARY POINT"
 _OPTIMIZATION_DONE = "OPTIMIZATION RUN DONE"
 _REVIEW_MARKER = re.compile(
-    RUN_ERROR.pattern + r"|FINAL SINGLE POINT ENERGY|BSSE|COUNTERPOISE|QM/?MM|"
+    OPTIMIZATION_FAILURE.pattern + "|" + RUN_ERROR.pattern + r"|FINAL SINGLE POINT ENERGY|BSSE|COUNTERPOISE|QM/?MM|"
     r"RELAXED SURFACE SCAN|ORCA TERMINATED NORMALLY|Expectation value of <S\*\*2>|Mayer bond orders|"
-    r"THERMOCHEMISTRY\s+AT\b|" + STREAM_MARKER + "|" + "|".join((_CONVERGED, _STATIONARY, _OPTIMIZATION_DONE)),
+    r"THERMOCHEMISTRY\s+AT\b|" + STREAM_MARKER + "|" + "|".join((OPTIMIZATION_CONVERGED, _STATIONARY, _OPTIMIZATION_DONE)),
     re.I,
 )
 
@@ -107,11 +109,13 @@ def _accepted_energy(segment, level, route):
         raise ValueError("orca_single_root_casscf_request_required")
     if re.search(r"(?im)^[ \t*=-]*RELAXED SURFACE SCAN\s+(?:STEP|POINT)\b", segment):
         raise ValueError("orca_relaxed_scan_requires_point_qualification")
-    markers = (_CONVERGED, _STATIONARY, _OPTIMIZATION_DONE)
+    if OPTIMIZATION_FAILURE.search(segment):
+        raise ValueError("orca_optimization_not_converged")
+    markers = (OPTIMIZATION_CONVERGED, _STATIONARY, _OPTIMIZATION_DONE)
     if any(marker in segment for marker in markers):
         if (
             any(segment.count(marker) != 1 for marker in markers)
-            or not segment.index(_CONVERGED) < segment.index(_STATIONARY) < segment.index(_OPTIMIZATION_DONE)
+            or not segment.index(OPTIMIZATION_CONVERGED) < segment.index(_STATIONARY) < segment.index(_OPTIMIZATION_DONE)
             or RUN_ERROR.search(segment)
             or re.search(r"BSSE|COUNTERPOISE|QM/?MM|RELAXED SURFACE SCAN", segment, re.I)
         ):
@@ -172,6 +176,8 @@ def _summary(segment, route, selected, tag, source, include_evidence, *, origina
             vibrations["vibration_table_count"] = observations.vibration_table_count
         evidence = printed_summary(original_segment, source, "orca", vibrations, endpoint_record,
                                    observations=observations)
+        if initial_frequencies_only(segment):
+            evidence["vibrations"] = dict(status="unavailable", reason="orca_stationary_frequencies_missing")
         evidence["thermochemistry"] = _summary_thermochemistry(segment)
         result["evidence"] = evidence
     return result
