@@ -282,6 +282,32 @@ def test_single_element_split_identity_matches_persisted_key():
     assert split_geometry_key(atoms[::-1]) == key
 
 
+@pytest.mark.parametrize("formula", ["Cu64", "Cu8O56", "O8Cu56", "Cu32O32", "Si7O14"])
+def test_split_identity_keeps_lexicographic_ties_and_periodic_rounding(formula):
+    from collections import Counter
+
+    from ase import Atoms
+
+    atoms = Atoms(formula, cell=[[9, 0, 0], [1, 8, 0], [0, 1, 9]], pbc=True)
+    rng = np.random.default_rng(215)
+    for xs in (None, [0, 0.25, 0.5], [0, -1e-8, 0.99999996, 1.00000005]):
+        coords = rng.normal(size=(len(atoms), 3))
+        if xs is not None:
+            coords[:, 0] = rng.choice(xs, len(atoms))
+        atoms.set_scaled_positions(coords)
+        atoms = atoms[rng.permutation(len(atoms))]
+        scaled = atoms.get_scaled_positions(wrap=False)
+        numbers = atoms.numbers.tolist()
+        counts = Counter(numbers)
+        anchor = min(counts, key=lambda n: (counts[n], n))
+        candidates = (
+            sorted(zip(numbers, (((scaled - point) % 1).round(7) % 1).tolist(), strict=True))
+            for point in scaled[atoms.numbers == anchor]
+        )
+        expected = digest(["rigid_motion_invariant", (atoms.cell.array @ atoms.cell.array.T).tolist(), min(candidates)])
+        assert split_geometry_key(atoms) == expected
+
+
 def test_force_energy_and_stress_finite_differences(fitted):
     row = MlpLabeledFrame.model_validate(frame(15, 2.51))
     atoms = row.geometry.to_ase()
@@ -372,6 +398,33 @@ def test_score_binds_force_order_and_isolates_duplicate_vectors(fitted):
     assert a["model_sha256"] == b["model_sha256"] == fitted["model_sha256"]
     assert a["ordered_geometry_sha256"] != b["ordered_geometry_sha256"]
     assert a["ordered_geometry_sha256"] == duplicate["ordered_geometry_sha256"]
+
+
+def test_duplicate_support_failures_reuse_only_deterministic_checks(fitted, monkeypatch):
+    import chem_compute_ml.mlp_fitting as mlp_fitting
+    from chem_compute_ml.mlp_workflow import _summary
+
+    bad = frame(11, 0.9)["geometry"]
+    good = frame(12, 2.69)["geometry"]
+    original = mlp_fitting._prediction
+    calls = []
+
+    def intermittent(atoms, calculator):
+        calls.append(len(atoms))
+        if len(calls) == 1:
+            raise RuntimeError("intermittent error")
+        return original(atoms, calculator)
+
+    monkeypatch.setattr(mlp_fitting, "_prediction", intermittent)
+    result = score_mlp_frames(fitted["artifact"], fitted["model_sha256"], [good, good, bad, good, bad])
+    assert result["status"] == "partial"
+    assert len(calls) == result["evaluated_frames"] == 3
+    assert result["reused_frames"] == 2 and result["reused_rejections"] == 1
+    assert [row["status"] for row in result["records"]] == ["failed", "ok", "blocked", "ok", "blocked"]
+    assert _summary(result)["frame_failures"] == {
+        "backend_failure": {"count": 1, "first_offset": 0},
+        "distance_below_support_limit": {"count": 2, "first_offset": 2},
+    }
 
 
 def test_upstream_force_receipt_contract():

@@ -643,7 +643,7 @@ def fit_mlp(
                 raise MlpError("sevennet_fine_tune_elements_mismatch")
             if lineage != _lineage(prior) or references != prior.atomic_reference_ev:
                 raise MlpError("fine_tune_reference_mismatch")
-            _check_independence(prior, [frame for frame, _ in canonical if frame.split != "train"])
+            _check_independence(prior, held_out)
             prior_holdout_groups = set(prior.held_out_groups)
             prior_holdout_keys = set(prior.held_out_geometry_sha256)
             for protected in protected_holdouts:
@@ -816,10 +816,9 @@ def _lineage(payload):
     return label_lineage(payload)
 
 
-def _check_independence(payload, frames):
+def _check_independence(payload, labeled):
     seen, geometries = set(payload.seen_groups), set(payload.seen_geometry_sha256)
-    for frame in frames:
-        atoms = frame.geometry.to_ase()
+    for frame, (atoms, *_) in labeled:
         if (
             any(group in seen for group in frame_groups(frame))
             or geometry_key(atoms) in geometries
@@ -844,7 +843,10 @@ def validate_mlp(
         rows = [MlpLabeledFrame.model_validate(frame) for frame in frames]
         if any(row.split == "train" for row in rows):
             raise MlpError("validation_must_exclude_training_split")
-        lineage, groups, geometries = check_dataset(rows, require_train=False)
+        labeled = [(row, canonical_labels(row)) for row in rows]
+        lineage, groups, geometries = check_dataset(
+            rows, require_train=False, geometries_in_order=(values[0] for _, values in labeled)
+        )
         payload = PotentialArtifact.model_validate(artifact)
         if lineage != _lineage(payload):
             raise MlpError("evaluation_reference_mismatch")
@@ -856,18 +858,19 @@ def validate_mlp(
         protected_keys = set(payload.held_out_geometry_sha256)
         protected_groups = set(payload.held_out_groups)
         # A pinned ancestor evaluation can be repeated on explicitly protected holdouts.
-        _check_independence(
-            payload,
-            [
-                row
-                for row in rows
-                if previous is None
-                or not set(frame_groups(row)) <= protected_groups
-                or split_geometry_key(row.geometry.to_ase()) not in protected_keys
-            ],
-        )
+        # The dataset already computed both geometry keys. Only localize
+        # individual overlaps when the sets actually intersect.
+        if not groups.isdisjoint(payload.seen_groups) or not geometries.isdisjoint(payload.seen_geometry_sha256):
+            _check_independence(
+                payload,
+                (
+                    (row, values) for row, values in labeled
+                    if previous is None
+                    or not set(frame_groups(row)) <= protected_groups
+                    or split_geometry_key(values[0]) not in protected_keys
+                ),
+            )
         calculator = load_mlp_calculator(artifact, expected_sha256)
-        labeled = [(row, canonical_labels(row)) for row in rows]
         result = _evaluate(calculator, labeled)
         if calibration is not None:
             result["force_calibration"] = summarize_force_calibration(
@@ -1002,6 +1005,15 @@ def _prediction(atoms, calculator):
     }
 
 
+def _outside_support(code):
+    return code.endswith("_outside_training_domain") or code in {
+        "element_outside_backend",
+        "cell_too_dense_for_backend",
+        "distance_below_support_limit",
+        "isolated_atom_outside_backend",
+    }
+
+
 def _evaluate(calculator, rows):
     import numpy as np
     from ase.stress import full_3x3_to_voigt_6_stress
@@ -1030,23 +1042,9 @@ def _evaluate(calculator, rows):
             coverage[row.split][stratum]["attempted"] += 1
         try:
             pred = _prediction(atoms, calculator)
-        except (ValueError, RuntimeError) as exc:
+        except (ValueError, RuntimeError, OverflowError) as exc:
             failure = _failure(exc, "predict")
-            code = failure["code"]
-            category = (
-                "outside_support"
-                if (
-                    code.endswith("_outside_training_domain")
-                    or code
-                    in {
-                        "element_outside_backend",
-                        "cell_too_dense_for_backend",
-                        "distance_below_support_limit",
-                        "isolated_atom_outside_backend",
-                    }
-                )
-                else "failed"
-            )
+            category = "outside_support" if _outside_support(failure["code"]) else "failed"
             for stratum in strata:
                 coverage[row.split][stratum][category] += 1
             records.append({**record, **failure, "support": category})
@@ -1125,13 +1123,15 @@ def score_mlp_frames(artifact, expected_sha256, geometries):
 
     loaded = perf_counter()
     records, predictions = [], {}
-    evaluated = reused = 0
+    evaluated = reused = reused_rejections = 0
     for index, geometry in enumerate(geometries):
+        spec = None
         try:
             spec = MlpGeometry.model_validate(geometry)
             if spec in predictions:
                 row = deepcopy(predictions[spec])
                 reused += 1
+                reused_rejections += row["status"] != "ok"
             else:
                 atoms = spec.to_ase()
                 evaluated += 1
@@ -1144,9 +1144,14 @@ def score_mlp_frames(artifact, expected_sha256, geometries):
                 predictions[spec] = row
             # The split key ignores atom order. Bind each force array to the
             # actual ordered input, even for equal specs with signed zeros.
-            row["ordered_geometry_sha256"] = digest(spec.model_dump(mode="json"))
+            if row["status"] == "ok":
+                row["ordered_geometry_sha256"] = digest(spec.model_dump(mode="json"))
         except (ValueError, RuntimeError, OverflowError) as exc:
             row = _failure(exc, "predict")
+            # A fixed model's support checks are deterministic. Allow later
+            # copies to retry transient errors and numerical failures.
+            if spec is not None and _outside_support(row["code"]):
+                predictions[spec] = row
         records.append({"index": index, **row})
     elapsed = perf_counter() - loaded
     successful = sum(row["status"] == "ok" for row in records)
@@ -1157,6 +1162,7 @@ def score_mlp_frames(artifact, expected_sha256, geometries):
         "loads": 1,
         "evaluated_frames": evaluated,
         "reused_frames": reused,
+        "reused_rejections": reused_rejections,
         "device": "cpu",
         "torch_threads": torch.get_num_threads(),
         "load_seconds": loaded - started,

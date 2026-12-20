@@ -718,6 +718,14 @@ async def _wire_flow(project, evidence, import_req):
         )
         assert independent["status"] == "partial", independent
         assert independent["records_count"] == 2
+        issue = independent["frame_failures"]["neighbor_distance_outside_training_domain"]
+        assert issue["count"] == 1
+        failure = await call(
+            dict(operation="inspect", receipt=independent["receipt"], section="records",
+                 offset=issue["first_offset"], limit=1),
+            inspect=True,
+        )
+        assert failure["value"]["items"][0]["code"] == "neighbor_distance_outside_training_domain"
         stratified = await call(
             {
                 "operation": "inspect",

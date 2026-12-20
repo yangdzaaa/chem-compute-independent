@@ -1019,6 +1019,16 @@ def _runtime(operation, sources, decoded):
     return {name: importlib.metadata.version(name) for name in names}
 
 
+def _frame_failures(result):
+    failures = {}
+    for offset, row in enumerate(result.get("records", ())):
+        if row.get("status") == "ok":
+            continue
+        code = row.get("code", "unknown")
+        failures.setdefault(code, {"count": 0, "first_offset": offset})["count"] += 1
+    return failures
+
+
 def _summary(result):
     hidden = {
         "artifact",
@@ -1044,6 +1054,8 @@ def _summary(result):
     for name in ("frames", "records", "relabel_candidates"):
         if name in result:
             summary[f"{name}_count"] = len(result[name])
+    if failures := _frame_failures(result):
+        summary["frame_failures"] = failures
     if "manifest" in result:
         manifest = result["manifest"]
         summary["manifest"] = {
@@ -1055,6 +1067,8 @@ def _summary(result):
             key: value for key, value in result["validation"].items() if key != "records"
         }
         summary["validation"]["metrics"] = _compact_metrics(result["validation"]["metrics"])
+        if failures := _frame_failures(result["validation"]):
+            summary["validation"]["frame_failures"] = failures
     if "metrics" in summary:
         summary["metrics"] = _compact_metrics(result["metrics"])
     if comparison := result.get("generation_comparison"):

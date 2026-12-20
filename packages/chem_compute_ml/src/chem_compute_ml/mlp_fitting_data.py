@@ -188,11 +188,27 @@ def split_geometry_key(atoms):
         wrapped = (((scaled - origin) % 1).round(7) % 1).tolist()
         return sorted(zip(numbers, wrapped, strict=True))
 
-    # Retain only the current minimum instead of a full O(n²) list of
-    # Python coordinate triples for single-element trajectories.
-    canonical = min(
-        representative(scaled[i]) for i, number in enumerate(numbers) if number == anchor_species
-    )
+    origins = [i for i, number in enumerate(numbers) if number == anchor_species]
+    if len(origins) >= 8:
+        # A representative starts with the lowest atomic number, then x,y,z.
+        # Ignore the common (0, 0, 0) anchor if it is in that first species.
+        # Only tied minima can still win the full lexicographic comparison.
+        first = min(counts)
+        tied = None
+        for axis in range(3):
+            delta = scaled[atoms.numbers == first, axis] - scaled[origins, axis, None]
+            delta %= 1
+            delta.round(7, out=delta)
+            delta %= 1
+            if tied is not None:
+                delta[~tied] = np.inf
+            elif first == anchor_species:
+                np.fill_diagonal(delta, np.inf)
+            tied = delta == delta.min()
+            if np.count_nonzero(tied) == 1:
+                break
+        origins = np.asarray(origins)[tied.any(axis=1)]
+    canonical = min(representative(scaled[i]) for i in origins)
     gram = np.round(atoms.cell.array @ atoms.cell.array.T, 7)
     gram[gram == 0] = 0.0
     return digest(["rigid_motion_invariant", gram.tolist(), canonical])
