@@ -4,9 +4,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from chem_compute_core.runtime_support import run_process
 from chem_mcp_shared import JsonDict, ToolSpec
 from mcp_operation_values import optional_string as optional_string
-from mcp_process import run_process
 from mcp_runtime_inventory import local_tool_registry as local_tool_registry
 from mcp_runtime_inventory import python_env_registry as python_env_registry
 from mcp_support_catalog import local_runtime_tools as catalog_local_runtime_tools
@@ -53,7 +53,7 @@ def local_run_tool(arguments: JsonDict) -> JsonDict:
         raise ValueError(f"unknown registered local tool: {tool_id}")
     entry = registry[tool_id]
     command = Path(str(entry["command"]))
-    if not command.exists() and not str(entry["command"]):
+    if not command.is_file():
         raise ValueError(f"tool has no resolved command path: {tool_id}")
     args = [str(arg) for arg in arguments.get("args") or []]
     return run_process(

@@ -454,6 +454,23 @@ def test_design_kb_mcp_query_defaults_to_fast_local_mode(tmp_path: Path) -> None
         process.kill()
 
 
+def test_local_runtime_timeout_retains_output_and_server(tmp_path):
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        args = {"env_id": "main-python", "workdir": str(tmp_path), "timeout_seconds": 1,
+                "code": "import time; print(123, flush=True); time.sleep(10)"}
+        call = {"server": "local-runtime", "tool": "local_run_python_env", "arguments": args}
+        failed = call_mcp_tool(process, "chem_compute_call_tool", call, 2)
+        assert failed["result"]["failure_class"] == "timeout"
+        assert failed["result"]["stdout"].strip() == "123"
+        args.update(code="print(456)", timeout_seconds=10)
+        assert call_mcp_tool(process, "chem_compute_call_tool", call, 3)["result"]["stdout"].strip() == "456"
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+
+
 def test_direct_controlled_local_runtime_requires_router_authority() -> None:
     process = start_mcp_server("local-runtime")
     try:

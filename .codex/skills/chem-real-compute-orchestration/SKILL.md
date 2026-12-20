@@ -33,6 +33,12 @@ Use the configured target or specify it explicitly. Replace sample paths and job
 {"server":"remote-cluster","tool":"remote_task_path_audit","arguments":{"engine":"md","remote_root":"/project","workdir":"/project/calculations/water_01"}}
 ```
 
+Use an existing absolute workdir with local_run_python_env and local_run_tool. A timeout returns failure_class=timeout and any captured output tail. Check partial files and remaining detached workers before resuming. An exit code alone cannot establish convergence.
+
+```json mcp=local_run_python_env
+{"server":"local-runtime","tool":"local_run_python_env","arguments":{"env_id":"main-python","workdir":"/project","code":"import sys; print(sys.version)","timeout_seconds":10}}
+```
+
 For SFTP batches specify the authorized absolute remote_root and absolute remote operands. It can narrow a configured scope. Verify real paths and ownership before a change. Use the exact command ticket returned by the authorization workflow. After partial transfer inspect the destination before retrying. Use remote_transfer_get for downloads.
 
 ```json mcp=remote_sftp_batch

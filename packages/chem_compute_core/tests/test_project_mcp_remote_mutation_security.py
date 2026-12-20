@@ -2361,6 +2361,25 @@ def test_posix_run_process_starts_isolated_process_session(
     assert killed == [42]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX session and inherited pipe")
+def test_local_process_timeout_bounds_inherited_pipe_drain(tmp_path):
+    from chem_compute_core.runtime_support import run_process
+
+    child = "import time; time.sleep(4)"
+    script = (
+        "import subprocess, sys, time; "
+        f"subprocess.Popen([sys.executable, '-c', {child!r}], start_new_session=True); "
+        "print('parent started', flush=True); time.sleep(10)"
+    )
+    result = run_process(
+        command=[sys.executable, "-c", script], workdir=str(tmp_path), timeout_seconds=1,
+        tool_id="local-timeout", env_id="test", side_effect_level="P2_local_science_tool",
+    )
+    assert result["failure_class"] == "timeout"
+    assert "parent started" in result["stdout"]
+    assert result["duration_seconds"] < 3.5
+
+
 def test_run_process_rejects_implicit_workdir() -> None:
     mcp_path = str(ROOT / "tools" / "mcp")
     if mcp_path not in sys.path:

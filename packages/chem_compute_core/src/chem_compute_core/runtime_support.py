@@ -777,27 +777,23 @@ def run_process(
                     input=stdin_text.encode("utf-8") if stdin_text is not None else None,
                     timeout=timeout_seconds,
                 )
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as expired:
                 _kill_process_tree(process.pid)
-                stdout, stderr = process.communicate()
-                return finalize(
-                    {
-                        "status": "failed",
-                        "failure_class": "timeout",
-                        "tool_id": tool_id,
-                        "env_id": env_id,
-                        "workdir": str(cwd),
-                        "command_preview": command,
-                        "side_effect_level": side_effect_level,
-                        "exit_code": None,
-                        "stdout": _tail_text(stdout),
-                        "stderr": _tail_text(stderr),
-                        "duration_seconds": round(time.time() - started, 3),
-                        "artifacts": [],
-                        "qualification_boundary": qualification_boundary,
-                        "can_promote_to_success": False,
-                    }
-                )
+                # A detached descendant can keep either pipe open long after the
+                # process group exits. Preserve partial logs without waiting for EOF.
+                try:
+                    expired.stdout, expired.stderr = process.communicate(timeout=1)
+                except subprocess.TimeoutExpired as drain:
+                    expired.stdout = drain.stdout or expired.stdout
+                    expired.stderr = drain.stderr or expired.stderr
+                    if os.name != "nt":  # Windows reader threads may still hold the pipe locks.
+                        for stream in (process.stdout, process.stderr):
+                            if stream is not None:
+                                with suppress(OSError):
+                                    stream.close()
+                    with suppress(subprocess.TimeoutExpired):
+                        process.wait(timeout=0.1)
+                raise
     except subprocess.TimeoutExpired as exc:
         return finalize(
             {
