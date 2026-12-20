@@ -4,7 +4,7 @@ import hashlib
 
 import numpy as np
 
-from chem_compute_md.layer_pairs import combine
+from chem_compute_md.layer_pairs import combine, layer_populations
 from chem_compute_md.sampling_diagnostics import sampling_diagnostics
 from chem_compute_md.time_statistics import (
     elapsed_blocks,
@@ -142,6 +142,7 @@ def observables(
                 block,
                 t if diagnostics else None,
                 elapsed_times=t if elapsed else None,
+                counts=layer_populations(bins, len(edges) - 1),
             ),
             layers=[],
         )

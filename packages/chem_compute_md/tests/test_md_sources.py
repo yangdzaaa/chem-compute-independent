@@ -42,6 +42,34 @@ def test_aimd_decimal_grid_includes_exact_first_time(tmp_path):
     assert result["frames"] == 6 and result["snapshots"][0]["step"] == 8
 
 
+def test_aimd_joint_blocks_read_embedded_topology_once_without_mdtraj(tmp_path, monkeypatch):
+    import hashlib
+    import sys
+
+    from ase import Atoms
+    from ase.io import write
+
+    path = tmp_path / "embedded.extxyz"
+    write(path, [Atoms("AuCN", positions=[[0, 0, 0], [2, 0, 1], [3, 0, 2]], cell=[20] * 3, pbc=True)] * 4)
+    calls = []
+    original = hashlib.file_digest
+
+    def observe(file, algorithm):
+        calls.append(file.name)
+        return original(file, algorithm)
+
+    monkeypatch.setattr(hashlib, "file_digest", observe)
+    monkeypatch.setitem(sys.modules, "mdtraj", None)
+    result = analyze_segments(
+        [str(path)], str(path), 0, 1, block_frames=2, surface=[0], carbon=[1],
+        nitrogen=[2], edges_nm=[0, 0.5], joint_blocks=True,
+        aimd=dict(frame_interval_fs=1, first_step=0, step_interval=1),
+    )["joint_blocks"]
+    assert result["topology"] == result["segments"][0]
+    assert calls == [str(path)]
+    assert result["blocks"][0]["joint_occupied_frames"] == [2]
+
+
 @pytest.mark.parametrize("name", ["aimd.extxyz", "CO@Cu.extxyz"])
 def test_aimd(tmp_path, name, monkeypatch):
     import ase.io

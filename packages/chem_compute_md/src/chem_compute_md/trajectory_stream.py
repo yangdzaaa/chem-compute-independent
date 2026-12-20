@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
+from chem_compute_md.layer_pairs import layer_populations
 from chem_compute_md.trajectory_state import json_state_numbers
 
 CHECKPOINT_BYTES = 2 * 1024**2
@@ -369,12 +370,7 @@ def _integrate_density(bins, area, widths, split, times, elapsed):
 def _integrate_joint(bins, area, widths, split, times, state, residence=None):
     """Integrate simultaneous C/N moments with one carried observation at each join."""
     layers = len(widths)
-    populations = []
-    for group in (bins[:, :split], bins[:, split:]):
-        rows, cols = np.where((group >= 0) & (group < layers))
-        index = rows * layers + group[rows, cols]
-        populations.append(np.bincount(index, minlength=len(times) * layers).reshape(-1, layers))
-    carbon, nitrogen = populations
+    carbon, nitrogen = (layer_populations(group, layers) for group in (bins[:, :split], bins[:, split:]))
     product = carbon * nitrogen / (area[:, None] * widths) ** 2
     occupied = (carbon > 0) & (nitrogen > 0)
     if residence is not None:

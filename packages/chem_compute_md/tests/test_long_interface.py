@@ -84,6 +84,19 @@ def test_discard_includes_saved_decimal_time_in_both_readers(series, suffix):
     assert later["frames"] == 9
 
 
+def test_layer_histograms_match_numpy_on_edges_and_across_chunks():
+    from chem_compute_md.double_layer import _bins
+    from chem_compute_md.layer_pairs import layer_populations
+
+    z = np.random.default_rng(4812).uniform(-1, 1, (1051, 257))
+    edges = np.array([-0.8, -0.5, -0.02, 0, 0.234, 0.85])
+    z[:30] = 2
+    z[30:35, :len(edges)] = edges
+    z[-1] = edges[-1]
+    expected = np.array([np.histogram(row, edges)[0] for row in z])
+    np.testing.assert_array_equal(layer_populations(_bins(z, edges), len(edges) - 1), expected)
+
+
 def test_density_rebuilds_old_cell_projection_once(series):
     import hashlib
     import json

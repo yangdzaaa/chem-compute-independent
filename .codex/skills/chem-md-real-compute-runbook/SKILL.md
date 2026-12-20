@@ -765,11 +765,12 @@ AIMD 分析按实际路径读取带 `@` 的 ExtXYZ 或 XDATCAR，使用内嵌拓
 
 独立副本合并前核对每个索引。AIMD 对照元素序列，含类型的 LAMMPS dump 按 ID 排序后对照类型序列，同时提供 element 与 type 时须与 `type_symbols` 一致。元素或类型相同的原子仍需另核对具体身份。若副本冲突，先按原始结构重建映射。可设 `isolate_failures=true` 保留与首份可用序列一致的结果，缺失副本时不计算总体均值。
 
-以下周期性 Au、C、N 三原子轨迹含四帧。单步 1 fs，每两步保存一帧。提取索引 2 应对应第 14 步，首末帧相距 0.006 ps。
+以下周期性 Au、C、N 三原子轨迹含四帧。单步 1 fs，每两步保存一帧。提取索引 2 应对应第 14 步，首末帧相距 0.006 ps。使用 ASE 读取内嵌拓扑时无需 MDTraj。设置 `joint_blocks=true` 且 `stride=1` 可按与浓度剖面相同的分层计数核对每块的原子观测次数。分层包含左边界，最后一层也包含右端点。同一 AIMD 文件兼作拓扑和轨迹时，两个来源字段共用一次内容校验结果。
 
 ```json mcp=md_analysis_interface case=aimd_literal
 {
   "paths": ["CN@Au.extxyz"],
+  "joint_blocks": true,
   "aimd": {"frame_interval_fs": 2, "first_step": 10, "step_interval": 2},
   "expected_last_step": 16, "discard_ps": 0, "stride": 1, "block_frames": 2,
   "carbon": [1], "nitrogen": [2], "surface": [0], "edges_nm": [0, 0.5],
