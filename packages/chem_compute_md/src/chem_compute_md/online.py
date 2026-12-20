@@ -340,6 +340,11 @@ def report(stats, options, result):
         )
 
 
+def _msd_moment(state, name, shape):
+    # A JSON round trip can represent an all-zero M2 or covariance as integers.
+    return np.asarray(state[name], dtype=float) if name in state else np.zeros(shape)
+
+
 def observe_msd(state, coords, cell, time, width, lag_count, unwrap, *, direction=None):
     """Use only origin pairs inside a complete frame block."""
     if not np.isfinite(coords).all():
@@ -363,8 +368,8 @@ def observe_msd(state, coords, cell, time, width, lag_count, unwrap, *, directio
     else:
         coords, cell, time = np.asarray(coords), np.asarray(cell), np.asarray(time)
     complete = len(time) // width
-    mean = np.asarray(state.get("mean", np.zeros((2, lag_count))))
-    m2 = np.asarray(state.get("m2", np.zeros_like(mean)))
+    mean = _msd_moment(state, "mean", (2, lag_count))
+    m2 = _msd_moment(state, "m2", mean.shape)
     block_count = state.get("blocks", 0)
     adjacent = state.get("adjacent", {})
     flagged = state.get("flagged_intervals", 0)
@@ -374,8 +379,8 @@ def observe_msd(state, coords, cell, time, width, lag_count, unwrap, *, directio
         directional = state.setdefault("directional", {})
         mobile -= len(direction.get("drift_atoms", []))
         state["mobile_atoms"] = mobile
-        directional_mean = np.asarray(directional.get("mean", np.zeros((2, 3, lag_count))))
-        directional_m2 = np.asarray(directional.get("m2", np.zeros_like(directional_mean)))
+        directional_mean = _msd_moment(directional, "mean", (2, 3, lag_count))
+        directional_m2 = _msd_moment(directional, "m2", directional_mean.shape)
         fit = direction.get("fit_ps")
         if fit is not None and "dt" in state:
             times = state["dt"] * np.arange(1, lag_count + 1)
@@ -387,8 +392,8 @@ def observe_msd(state, coords, cell, time, width, lag_count, unwrap, *, directio
                 )
             centered = times[fit_lags] - times[fit_lags].mean()
             slope_weights = centered / (centered @ centered)
-            slope_mean = np.asarray(directional.get("slope_mean", np.zeros((2, 3))))
-            slope_m2 = np.asarray(directional.get("slope_m2", np.zeros_like(slope_mean)))
+            slope_mean = _msd_moment(directional, "slope_mean", (2, 3))
+            slope_m2 = _msd_moment(directional, "slope_m2", slope_mean.shape)
             slope_adjacent = directional.get("slope_adjacent", {})
     for block in range(complete):
         block_slice = slice(block * width, (block + 1) * width)
@@ -465,9 +470,9 @@ def _observe_adjacent_msd(state, current):
     last = state.get("last")
     if last is not None:
         pair = np.stack((last, current))
-        mean = np.asarray(state.get("mean", np.zeros_like(pair)))
-        m2 = np.asarray(state.get("m2", np.zeros_like(pair)))
-        covariance = np.asarray(state.get("covariance", np.zeros_like(current)))
+        mean = _msd_moment(state, "mean", pair.shape)
+        m2 = _msd_moment(state, "m2", pair.shape)
+        covariance = _msd_moment(state, "covariance", current.shape)
         count = state.get("count", 0) + 1
         delta = pair - mean
         mean += delta / count

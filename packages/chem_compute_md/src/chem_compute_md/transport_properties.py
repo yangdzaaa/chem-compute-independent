@@ -9,6 +9,8 @@ import math
 import numpy as np
 from scipy.constants import Boltzmann, elementary_charge
 
+from chem_compute_md.trajectory_state import json_state_numbers
+
 
 def _series(values, name, minimum=16):
     data = np.asarray(values, dtype=float)
@@ -271,6 +273,7 @@ def _gk_stream_correlation(spec, values, time, max_lag):
         sum=sums.tolist(),
         products=products.tolist(),
     )
+    state = json_state_numbers(state)
     return correlation, dt, state | {"sha256": _gk_digest(state)}, len(values), int(repeat)
 
 

@@ -6,6 +6,8 @@ from pathlib import Path
 
 import numpy as np
 
+from chem_compute_md.trajectory_state import json_state_numbers
+
 COLVAR_CACHE_ROWS = 100_000
 
 
@@ -125,7 +127,9 @@ def _cached_colvar_segment(spec, path, columns, cache, identity):
             cache["entries"].clear()
         else:
             cache["entries"][key] = (
-                entry if reused else dict(identity=identity, rows=data.tolist(), sha256=digest)
+                entry
+                if reused
+                else dict(identity=identity, rows=json_state_numbers(data.tolist()), sha256=digest)
             )
     return data, digest, reused
 
@@ -299,8 +303,8 @@ def _cache_digest(entries):
 
 
 def export_colvar_segment_cache(cache):
-    histograms = cache["histograms"]
-    sampling = cache["sampling"]
+    histograms = json_state_numbers(cache["histograms"])
+    sampling = json_state_numbers(cache["sampling"])
     out = dict(
         histograms=histograms,
         histograms_sha256=_cache_digest(histograms),

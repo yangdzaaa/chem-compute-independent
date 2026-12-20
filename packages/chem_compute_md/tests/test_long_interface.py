@@ -76,6 +76,53 @@ def test_density_rebuilds_old_cell_projection_once(series):
         analyze_segments(paths[:1], detail="density", resume_state=old, **args)
 
 
+def test_mcp_stream_states_preserve_whole_numbers_through_json(series, tmp_path):
+    import json
+
+    from chem_compute_md.trajectory_sources import (
+        colvar_data,
+        colvar_segment_cache,
+        export_colvar_segment_cache,
+    )
+    from chem_compute_md.transport_properties import green_kubo
+
+    def roundtrip(state):
+        # JavaScript JSON.stringify writes 1.0 as 1, including in nested arrays.
+        def parse(value):
+            x = float(value)
+            return int(x) if x.is_integer() else x
+
+        return json.loads(json.dumps(state), parse_float=parse)
+
+    args, write = series
+    args.update(paths=[write("whole.trr", range(8))], detail="density", discard_ps=0.0)
+    prior = analyze_segments(**args)["resume_state"]
+    warm = analyze_segments(**roundtrip(args | dict(resume_state=prior)))
+    assert warm["new_frames"] == 0
+
+    source = tmp_path / "COLVAR"
+    source.write_text("#! FIELDS time phi metad.rbias\n0 -90 1\n1 90 2\n")
+    colvar = dict(
+        path=str(source), cv="phi", bias="metad.rbias", time_unit="ps", energy_unit="kJ/mol"
+    )
+    cache = colvar_segment_cache({})
+    colvar_data(colvar, cache=cache)
+    restored = colvar_segment_cache(roundtrip(export_colvar_segment_cache(cache)))
+    _, info = colvar_data(colvar, cache=restored)
+    assert info["reused_segments"] == 1
+
+    settings = dict(
+        property="viscosity", observable_unit="bar", temperature_k=300, volume_nm3=8, max_lag=1
+    )
+    state = green_kubo(
+        dict(settings, time_ps=list(range(16)), observable=[-1, 1] * 8, gk_stream_state={})
+    )["gk_stream_state"]
+    result = green_kubo(
+        dict(settings, time_ps=[15, 16], observable=[1, -1], gk_stream_state=roundtrip(state))
+    )
+    assert result["stream_samples"] == dict(total=17, appended=1, boundary_duplicates=1)
+
+
 def test_closed_segment_replaced(series):
     import os
     from pathlib import Path
@@ -555,6 +602,37 @@ def test_block_msd_matches_independent_displacements(series, tmp_path, random_wa
             )
     assert online["adjacent_block_dependence"]["pairs"] == 11
     assert online["diffusion_status"] == "unassessed"
+
+
+@pytest.mark.parametrize("stride", [1, 2])
+def test_directional_msd_uses_validated_step_clock_on_resume(series, tmp_path, stride):
+    md = pytest.importorskip("mdtraj")
+    args, _ = series
+    steps = np.arange(80, 400, 10, dtype=np.int32)
+    paths = []
+    for i, indices in enumerate((steps[: 8 * stride], steps[8 * stride :])):
+        path = str(tmp_path / f"clock-{i}.xtc")
+        with md.open(path, "w") as stream:
+            stream.write(
+                np.zeros((len(indices), 4, 3), np.float32),
+                time=indices * 0.001,
+                step=indices,
+                box=np.tile(2 * np.eye(3), (len(indices), 1, 1)),
+            )
+        paths.append(path)
+    settings = args | dict(
+        stride=stride,
+        step_interval=10,
+        step_clock=dict(first_step=80, max_step_gap=10, dt_ps=0.001, origin_ps=0),
+        detail="density",
+        block_frames=8,
+        msd_block_max_lag_frames=3,
+        msd_directional=dict(fit_ps=[0.01 * stride, 0.03 * stride]),
+    )
+    prefix = analyze_segments(paths[:1], **settings)
+    joined = analyze_segments(paths, **settings, resume_state=prefix["resume_state"])["block_msd"]
+    assert joined["lag_ps"] == [0.01 * stride, 0.02 * stride, 0.03 * stride]
+    assert joined == analyze_segments(paths, **settings)["block_msd"]
 
 
 def test_directional_block_msd_resolves_rotated_plane_and_affine_motion(series, tmp_path):
