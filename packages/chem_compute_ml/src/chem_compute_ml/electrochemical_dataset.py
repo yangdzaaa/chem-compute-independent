@@ -18,6 +18,7 @@ from chem_compute_core.electrochemical_bookkeeping import (
     ElectrochemicalBookkeepingSpec,
     evaluate_electrochemical_bookkeeping,
     evaluate_electrochemical_correction_accounting,
+    validate_harmonic_corrections,
 )
 from chem_compute_core.electrochemical_uncertainty import evaluate_electrochemical_uncertainty
 from chem_compute_core.electrochemistry import (
@@ -258,6 +259,11 @@ def _rederive_reaction_free_energy(
     temperature = _finite_number(inputs.get("temperature_k"), "temperature_k")
     if temperature <= 0:
         raise ValueError("electrochemical temperature_k must be positive")
+    validate_harmonic_corrections(
+        temperature_k=temperature,
+        edge_terms=edge_terms,
+        state_terms=(state.get("correction_terms", []) for state in states),
+    )
     if inputs.get("reservoir_convention") is None:
         potential_correction = -electrons * (potential - potential_reference)
         ph_correction = protons * _BOLTZMANN_EV_PER_K * temperature * _LN_10 * (ph - ph_reference)
