@@ -49,8 +49,10 @@ def _projection(x, box, surface, edges_nm):
     area_vector = np.cross(box[:, 0], box[:, 1])
     area = np.linalg.norm(area_vector, axis=1)
     normal = area_vector / area[:, None]
-    volume = np.linalg.det(box)
-    period = (volume / area)[:, None]
+    # Project c directly. det(box) / area can turn a 2 nm period into
+    # 1.9999999999999996 and wrap a point on the upper edge to the other side.
+    period = np.einsum("fj,fj->f", box[:, 2], normal)[:, None]
+    volume = period[:, 0] * area
     edges = _bins(edges_nm, period.min() / 2)
     projected = np.einsum("faj,fj->fa", x, normal)
     anchor = projected[:, surface[:1]]

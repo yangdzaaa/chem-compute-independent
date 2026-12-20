@@ -1045,7 +1045,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         settings.append("hydrogen_residence_bounds_v2")
     if shell:
         settings.append("shell_exchange_bounds_v2")
-    config = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
+    encoded_settings = json.dumps(settings, sort_keys=True).encode()
+    config = hashlib.sha256(b"direct_cell_projection_v2:" + encoded_settings).hexdigest()
     files = [_identity(p) for p in paths]
     state = dict(state or {})
     rebuilt = False
@@ -1056,7 +1057,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             rebuilt = True
     done = len(state.get("files", []))
     growing = options.get("growing", False)
-    if state and state["config"] != config:
+    previous_projection = bool(state and state["config"] != config)
+    if previous_projection and state["config"] != hashlib.sha256(encoded_settings).hexdigest():
         raise ValueError("resume state does not match analysis settings")
     old_files = state.get("files", [])
     old_segments = state.get("segments", [])
@@ -1083,7 +1085,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     prechecked_bytes = 0
     prefix_digest = None
     prefix_changed = False
-    if rebuild_changed and grows_in_place:
+    if (rebuild_changed or previous_projection) and grows_in_place:
         prechecked_bytes = state["cursor"]["bytes"]
         prefix_digest = hashlib.sha256()
         with Path(paths[matching]).open("rb") as handle:
@@ -1095,11 +1097,17 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     changed = matching < done and not grows_in_place
     reason = "corrupt_state" if rebuilt else "cold"
     checkpoints = dict(state.get("checkpoints", {}))
-    if changed:
-        if not rebuild_changed:
-            raise ValueError(
-                "resume state does not match closed segments; confirm sources before rebuilding"
-            )
+    if changed and not rebuild_changed:
+        raise ValueError(
+            "resume state does not match closed segments; confirm sources before rebuilding"
+        )
+    if previous_projection:
+        # Old moments and segment checkpoints can assign exact bin edges
+        # differently. Retain the source checks above, then replay only once.
+        reason = "cell_projection_changed"
+        state, checkpoints, done = {}, {}, 0
+        grows_in_place, prefix_digest = False, None
+    elif changed:
         done = max((int(i) for i in checkpoints if int(i) <= matching), default=0)
         state = json.loads(checkpoints[str(done)]) if done else {}
         if done:

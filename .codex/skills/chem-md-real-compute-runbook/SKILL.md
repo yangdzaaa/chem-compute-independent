@@ -81,6 +81,8 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID–type SHA-256。多个力场类型可以对应同一元素，type 变更仍视为不同的轨迹身份，应核对原输入后重新分析适用区间。若只保存 element，原子类型证据留缺。下例用三个粒子及 1 fs 的积分步长核验时间与原子映射。
 
+原生 LAMMPS、OpenMM DCD 和 AIMD 用 `detail="full"`，省略 `resume_state`。若收到 `md_native_full_analysis_required`，按此修正后可用 `response_detail="compact"` 缩短回复。分箱边界可达各帧中最小法向高度的一半，法向高度为晶格矢量 c 在 a×b 单位法向上的投影。旧版 XTC/TRR 密度统计在首次恢复时会从已核对的源轨迹重算一次，此时 `recovery.reason="cell_projection_changed"`。下次沿用返回的新 `resume_state`。
+
 ```json mcp=md_analysis_interface case=lammps_atom_types
 {
   "paths": ["types.lammpstrj"],

@@ -888,6 +888,9 @@ def test_router(tmp_path):
                 for step in (0, 10, 20, 30)
             )
             path.write_text(dump)
+            blocked = await stream(lammps | dict(detail="density"), expected="blocked")
+            assert blocked["blockers"] == ["md_native_full_analysis_required"]
+            lammps["edges_nm"] = [0, 0.5, 1]
             lmp = await stream(lammps)
             assert lmp["lammps_ids"] == [1, 2, 3]
             assert lmp["lammps_type_evidence"]["status"] == "validated_constant"
