@@ -614,6 +614,43 @@ def test_vasp_submission_registers_scientific_monitor_at_bound_workdir(monitor_c
     assert len(calls) == 1
 
 
+def test_simultaneous_registration_joins_pending_state_write(monitor_context, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    import project_monitor_registration as registration
+
+    project_root, _ = monitor_context
+    arguments = {"project_root": str(project_root), "target": "yzw-cluster",
+                 "execute": True, "codex_thread_id": "thread.bound"}
+    submitted = {"status": "submitted", "scheduler": "slurm", "job_id": "123"}
+    monkeypatch.setattr(__import__("project_monitor_config"), "_codex_cli_path", lambda: "/usr/bin/codex")
+    spawns = []
+    monkeypatch.setattr(registration, "_spawn_worker", lambda path: spawns.append(path) or 42)
+    writing, release = Event(), Event()
+    write = registration._atomic_json
+
+    def stalled_write(path, value):
+        writing.set()
+        assert release.wait(5)
+        write(path, value)
+
+    monkeypatch.setattr(registration, "_atomic_json", stalled_write)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(background.register_submission_monitor, arguments, submitted)
+        assert writing.wait(5)
+        try:
+            duplicate = pool.submit(background.register_submission_monitor, arguments, submitted)
+            with pytest.raises(TimeoutError):
+                duplicate.result(timeout=0.25)
+        finally:
+            release.set()
+        started, joined = first.result(), duplicate.result()
+    assert started["status"] == "registered"
+    assert joined["registration_reused"] and joined["monitor_id"] == started["monitor_id"]
+    assert len(spawns) == 1
+
+
 @pytest.mark.parametrize("advancing", [True, False])
 def test_running_vasp_monitor_reports_scf_diagnosis_without_qualifying(tmp_path, advancing):
     state = monitor_state()

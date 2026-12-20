@@ -196,22 +196,7 @@ def _start(arguments: JsonDict) -> JsonDict:
     else:
         monitor_id = uuid.uuid4().hex
     directory = _monitor_directory(arguments, monitor_id)
-    try:
-        directory.mkdir(parents=True, exist_ok=False)
-    except FileExistsError:
-        if not deduplicate:
-            raise
-        existing = _read_state(directory)
-        return {
-            "status": "already_registered",
-            "monitor_id": monitor_id,
-            "monitor_status": existing.get("status"),
-            "monitor_dir": str(directory),
-            "job_ids": settings["job_ids"],
-            "thread_id": settings["codex_thread_id"],
-            "registration_reused": True,
-            "can_promote_to_success": False,
-        }
+    directory.mkdir(parents=True, exist_ok=deduplicate)
     state = {
         "schema_version": MONITOR_SCHEMA,
         "monitor_id": monitor_id,
@@ -219,7 +204,6 @@ def _start(arguments: JsonDict) -> JsonDict:
         "created_at": _utc_now(),
         "updated_at": _utc_now(),
         "deadline": time.time() + settings["max_seconds"],
-        "source_sha256": _source_fingerprint(),
         "settings": settings,
         "project_root": project_root,
         "codex_wakeup": {
@@ -248,11 +232,31 @@ def _start(arguments: JsonDict) -> JsonDict:
             "version": MONITOR_RESUME_VERSION,
             "thread_id": bound_thread,
         }
-    # Serialize the state-to-process receipt window with startup recovery. If
-    # this process dies after state.json is durable but before process.json is
-    # written, the next recovery scan can safely restart the active monitor;
-    # while this start is live, recovery cannot race it into a duplicate worker.
+    # The directory alone does not prove registration. Let competing callers
+    # join the first durable registration under the same lock as recovery.
     with _file_lock(directory / "recovery.lock"):
+        if deduplicate:
+            try:
+                existing = _read_state(directory)
+            except ValueError as exc:
+                # Only an empty registration can be claimed. A process receipt
+                # or old artifacts with missing state need explicit recovery.
+                if (str(exc) != "monitor_not_found"
+                        or any(path.name != "recovery.lock" for path in directory.iterdir())
+                        or _stored_json(directory / "process.json") is not None):
+                    raise
+            else:
+                return {
+                    "status": "already_registered",
+                    "monitor_id": monitor_id,
+                    "monitor_status": existing.get("status"),
+                    "monitor_dir": str(directory),
+                    "job_ids": settings["job_ids"],
+                    "thread_id": settings["codex_thread_id"],
+                    "registration_reused": True,
+                    "can_promote_to_success": False,
+                }
+        state["source_sha256"] = _source_fingerprint()
         _atomic_json(directory / "state.json", state)
         try:
             child_pid = _spawn_worker(directory)
