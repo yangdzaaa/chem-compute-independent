@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -343,12 +344,33 @@ def call_mcp_tool(
     return json.loads(response["result"]["content"][0]["text"])
 
 
+class _FixtureServer(subprocess.Popen[bytes]):
+    _owned_paths: ExitStack | None = None
+
+    def wait(self, timeout=None):
+        # A timeout leaves the server running and its files in use.
+        code = super().wait(timeout=timeout)
+        if self._owned_paths is not None:
+            self._owned_paths.close()
+        return code
+
+
 def start_mcp_server(
     server: str,
     *,
     env_overrides: dict[str, str] | None = None,
     fixture_evidence_root: Path | None = None,
 ) -> subprocess.Popen[bytes]:
+    with ExitStack() as owned:
+        process = _launch_server(server, env_overrides, fixture_evidence_root, owned)
+        process._owned_paths = owned.pop_all()
+        return process
+
+
+def _launch_server(server, env_overrides, fixture_evidence_root, owned: ExitStack) -> _FixtureServer:
+    def scratch(prefix, parent=None):
+        return owned.enter_context(tempfile.TemporaryDirectory(prefix=prefix, dir=parent))
+
     portable = portable_test_binding() if server == "compute" else None
     env = os.environ.copy()
     if portable is not None:
@@ -378,7 +400,7 @@ def start_mcp_server(
         env.pop("PYTHONPATH", None)
         env.pop("CHEM_COMPUTE_REPO_ROOT", None)
     if "CHEM_COMPUTE_PROJECT_ROOT" not in env:
-        env["CHEM_COMPUTE_PROJECT_ROOT"] = tempfile.mkdtemp(prefix="chem-mcp-project-")
+        env["CHEM_COMPUTE_PROJECT_ROOT"] = scratch("chem-mcp-project-")
     authority_context: dict[str, object] | None = None
     explicit_authority = env_overrides and "CHEM_COMPUTE_AUTHORITY_DB" in env_overrides
     if server in {"gaussian", "remote-cluster", "remote-transfer"} and not explicit_authority:
@@ -386,9 +408,9 @@ def start_mcp_server(
             evidence_root = fixture_evidence_root.resolve(strict=True)
             # Keep the test's explicitly scoped ticket/evidence boundary, with
             # a fresh authority database for each subprocess under that root.
-            authority_root = Path(tempfile.mkdtemp(prefix="chem-mcp-authority-", dir=evidence_root))
+            authority_root = Path(scratch("chem-mcp-authority-", evidence_root))
         else:
-            fixture_dir = Path(tempfile.mkdtemp(prefix="chem-mcp-authority-"))
+            fixture_dir = Path(scratch("chem-mcp-authority-"))
             evidence_root = fixture_dir / "evidence"
             evidence_root.mkdir()
             authority_root = evidence_root
@@ -424,7 +446,7 @@ def start_mcp_server(
             str(ROOT / "tools" / "mcp"),
             server,
         ]
-    process = subprocess.Popen(
+    process = _FixtureServer(
         command,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,

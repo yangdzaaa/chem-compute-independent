@@ -12,6 +12,28 @@ from tools.mcp.runtime_parity import (
 )
 
 
+def test_server_reclaims_only_owned_paths_after_exit(tmp_path, monkeypatch):
+    import tempfile
+
+    from _mcp_test_helpers import initialize_mcp, start_mcp_server
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    marker = evidence / "retain"
+    marker.touch()
+    with start_mcp_server("remote-transfer", fixture_evidence_root=evidence) as process:
+        try:
+            initialize_mcp(process)
+            assert list(tmp_path.glob("chem-mcp-project-*"))
+            assert list(evidence.glob("chem-mcp-authority-*"))
+        finally:
+            process.terminate()
+            process.communicate(timeout=10)
+    assert list(evidence.iterdir()) == [marker]
+    assert not list(tmp_path.glob("chem-mcp-project-*"))
+
+
 def test_source_has_one_unified_mcp_wrapper() -> None:
     wrapper_root = Path(__file__).parents[3] / "tools" / "mcp" / "wrappers"
     wrapper_names = {
