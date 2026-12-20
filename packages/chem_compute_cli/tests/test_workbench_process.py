@@ -59,6 +59,28 @@ def test_state_writes_preserve_complete_json_and_refuse_symlinks(tmp_path):
     assert _read_state(path)["instance_id"] == "two"
 
 
+def test_failed_workbench_launch_and_atomic_write_can_retry_in_same_process(tmp_path, monkeypatch):
+    import pytest
+
+    from chem_compute_cli import workbench
+
+    path = workbench._state_path(tmp_path)
+    with pytest.raises(TypeError):
+        workbench._write_json(path, {"invalid": object()})
+    assert not list(path.parent.glob(".workbench-*"))
+    monkeypatch.setattr(workbench, "_runtime_identity", lambda: "runtime")
+
+    def fail(*args, **kwargs):
+        raise OSError("test launch failure")
+
+    monkeypatch.setattr(workbench.subprocess, "Popen", fail)
+    monkeypatch.setattr(workbench, "build_service", fail)
+    for detached in (True, False):
+        with pytest.raises(OSError, match="test launch failure"):
+            workbench.start_service([], evidence_root=tmp_path, detach=detached)
+        assert workbench._read_state(path)["status"] == "stopped"
+
+
 def test_running_hub_accepts_new_project_seeds_over_http_without_restart(tmp_path, monkeypatch):
     from chem_compute_cli import workbench
 
@@ -98,6 +120,11 @@ def test_running_hub_accepts_new_project_seeds_over_http_without_restart(tmp_pat
             result = workbench.start_service([root], evidence_root=evidence, detach=True)
             assert result["status"] == "already_running" and result["pid"] == os.getpid()
         assert added == [{"path": str(tmp_path / name)} for name in ("project-a", "project-b")]
+        import pytest
+
+        with pytest.raises(ValueError, match="port"):
+            workbench.start_service([root], evidence_root=evidence, port=server.server_port + 1)
+        assert len(added) == 2
     finally:
         server.shutdown()
         server.server_close()

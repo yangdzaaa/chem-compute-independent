@@ -74,17 +74,19 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink():
         raise ValueError("workbench_state_symlink")
-    with tempfile.NamedTemporaryFile(
-        mode="w", dir=path.parent, prefix=".workbench-", encoding="utf-8", delete=False
-    ) as handle:
-        temporary = Path(handle.name)
-        json.dump(payload, handle, ensure_ascii=False, indent=2)
-        handle.flush()
-        os.fsync(handle.fileno())
+    temporary = None
     try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=path.parent, prefix=".workbench-", encoding="utf-8", delete=False
+        ) as handle:
+            temporary = Path(handle.name)
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(temporary, path)
     finally:
-        temporary.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def _read_state(path: Path) -> dict[str, Any] | None:
@@ -235,7 +237,7 @@ def build_service(configuration: dict[str, Any]) -> Any:
         static_root=Path(configuration["static_root"]),
         instance_id=configuration["instance_id"],
         monitor_seconds=configuration.get("monitor_seconds", 30),
-        runtime_identity=configuration.get("runtime_identity", _runtime_identity()),
+        runtime_identity=configuration.get("runtime_identity") or _runtime_identity(),
         project_factory=lambda row: build_project(Path(row.get("root") or row["project_root"]),
             configuration=configuration, catalog_entry=row),
         project_discovery=discover_catalog,
@@ -252,10 +254,23 @@ def build_service(configuration: dict[str, Any]) -> Any:
     return service
 
 
+def _mark_stopped(config_path: Path, instance_id: str) -> None:
+    current = _read_state(config_path)
+    if current and current.get("instance_id") == instance_id and current.get("status") != "stopped":
+        _write_json(config_path, {**current, "status": "stopped"})
+
+
 def serve_config(config_path: Path) -> None:
     configuration = _read_state(config_path)
     if configuration is None:
         raise ValueError("workbench_configuration_missing")
+    try:
+        _serve(config_path, configuration)
+    finally:
+        _mark_stopped(config_path, configuration["instance_id"])
+
+
+def _serve(config_path: Path, configuration: dict[str, Any]) -> None:
     from chem_compute_cli.workbench_profile import apply_runtime_environment
 
     apply_runtime_environment(configuration.get("runtime_environment", {}))
@@ -312,9 +327,6 @@ def serve_config(config_path: Path) -> None:
         server.run(sockets=[sock])
     finally:
         sock.close()
-        final_state = _read_state(config_path)
-        if final_state and final_state.get("instance_id") == service.instance_id:
-            _write_json(config_path, {**final_state, "status": "stopped"})
 
 
 def start_service(
@@ -341,6 +353,8 @@ def start_service(
         previous = _read_state(state_path)
         health = service_health(previous)
         if health and previous is not None:
+            if port and previous.get("port") != port:
+                raise ValueError("workbench_running_on_different_port")
             if previous.get("runtime_identity") != _runtime_identity():
                 raise ValueError("workbench_runtime_changed_stop_and_restart_required")
             if (
@@ -356,9 +370,7 @@ def start_service(
         if (
             previous
             and previous.get("status") != "stopped"
-            and (
-                _process_alive(previous.get("pid")) or _process_alive(previous.get("launcher_pid"))
-            )
+            and _process_alive(previous.get("pid") or previous.get("launcher_pid"))
         ):
             raise ValueError("workbench_process_identity_unconfirmed_or_still_starting")
         saved_port = previous.get("port", 0) if previous else 0
@@ -382,32 +394,46 @@ def start_service(
             "inherit_host_profile": inherit_host_profile,
         }
         _write_json(state_path, configuration)
-        if not detach:
-            child = None
-        else:
+        if detach:
+            # Keep the launch lock through readiness. Concurrent open/start
+            # clients should attach to this instance rather than observe a
+            # transient launcher state or start a second service.
             log_path = state_path.parent / (configuration["instance_id"] + ".log")
-            with log_path.open("xb") as log:
-                child = subprocess.Popen(
-                    [sys.executable, "-I", "-c", _CHILD, str(_RUNTIME_ROOT), str(state_path)],
-                    stdin=subprocess.DEVNULL,
-                    stdout=log,
-                    stderr=log,
-                    start_new_session=True,
-                    cwd=evidence_root,
-                    env={
-                        **os.environ,
-                        **(runtime_environment or {}),
-                        "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence_root),
-                    },
-                )
-    if child is None:
-        serve_config(state_path)
-        return {"status": "stopped"}
+            try:
+                with log_path.open("xb") as log:
+                    child = subprocess.Popen(
+                        [sys.executable, "-I", "-c", _CHILD, str(_RUNTIME_ROOT), str(state_path)],
+                        stdin=subprocess.DEVNULL,
+                        stdout=log,
+                        stderr=log,
+                        start_new_session=True,
+                        cwd=evidence_root,
+                        env={
+                            **os.environ,
+                            **(runtime_environment or {}),
+                            "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence_root),
+                        },
+                    )
+            except OSError:
+                _mark_stopped(state_path, configuration["instance_id"])
+                raise
+            try:
+                return _await_service(child, state_path, log_path)
+            finally:
+                if child.poll() is not None:
+                    _mark_stopped(state_path, configuration["instance_id"])
+    serve_config(state_path)
+    return {"status": "stopped"}
+
+
+def _await_service(
+    child: subprocess.Popen[bytes], state_path: Path, log_path: Path,
+) -> dict[str, Any]:
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         state = _read_state(state_path)
         health = service_health(state)
-        if health and state is not None:
+        if health and state is not None and state.get("pid") == child.pid:
             return {
                 "status": "running",
                 "url": state["url"],
