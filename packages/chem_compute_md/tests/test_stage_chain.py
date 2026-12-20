@@ -149,6 +149,21 @@ def test_production_resume_preserves_and_appends_existing_dhdl():
     assert "DHDL_TRUNCATED_ON_RESUME" in script
 
 
+@pytest.mark.parametrize("option", ["nstxout", "nstxout-compressed"])
+def test_output_schedule_uses_absolute_steps_for_both_formats(option):
+    from chem_compute_md.stage_chain import _trajectory
+
+    _, _, layout = _trajectory(
+        {option: "10", "tinit": "1.5"},
+        dict(start_step=84, end_step=128, dt_ps=0.001),
+    )
+    assert layout == dict(
+        step_interval=10,
+        expected_last_step=120,
+        step_clock=dict(first_step=90, origin_ps=1.5, max_step_gap=10, dt_ps=0.001),
+    )
+
+
 def test_pipeline(tmp_path):
     checks = {"npt": {"Density": [990, 1010, 5, 4]}}
     result = plan(equilibration=checks)["pipeline"]

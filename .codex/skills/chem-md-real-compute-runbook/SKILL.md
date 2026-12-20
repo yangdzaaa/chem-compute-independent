@@ -717,7 +717,13 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 ```
 - `gromacs_pipeline.resume` 可按字符串种子指定不同恢复阶段，未列种子从头开始。保留各阶段原文件和校验文件。OpenMM DCD 用 `native.check_header=true` 复核帧间隔，首步来自声明。用 `expected_last_step` 检查截短。热力学序列 `thermo` 可配对提供 `potential_kj_mol` 和 `potential_limits`，依次为均值下限、上限和半程漂移绝对上限。样本数达标不代表平衡。
 
-GROMACS 跨阶段使用绝对步号时，设 `require_contiguous_time=true` 并核对 `stage_timing` 的 `init-step`、`tinit` 和 `dt` 衔接。全拓扑分析要求全体系 XTC 或 TRR。若压缩组只含部分原子，设置全体系压缩组或开启全坐标 TRR。TRR 在常规步长之外额外保存末步时，沿用 `interface_inputs` 给出的 `sampling_tick_ps`、`max_interval_ps`、`expected_last_step` 和 `step_clock`。后者独立核对每个时间戳与积分步号、重启重复步的身份及最大步号间隔。时间符合但步号错位时，核对源段的积分时间原点和步号后重试。回收后还要核验源文件；预检只核对输入约定。[GROMACS 2022 MDP 选项](https://manual.gromacs.org/2022/user-guide/mdp-options.html)
+GROMACS 跨阶段使用绝对步号时，设 `require_contiguous_time=true` 并核对 `stage_timing` 的 `init-step`、`tinit` 和 `dt`。全拓扑分析用全体系 XTC 或 TRR。将 `interface_inputs` 的 `step_clock`、`step_interval`、`expected_last_step` 一起传给 `md_analysis_interface`，核对首帧、每帧时间、保存间隔和末帧。完整分析选择能整除保留帧数的块长。密度模式允许不完整的尾块。增长轨迹首段只有一帧时，跨段间隔也参与检查。若确实变频，在核实时间轴后显式给出 `sampling_tick_ps` 和 `max_interval_ps`。
+
+[GROMACS 2022 手册](https://manual.gromacs.org/2022/user-guide/mdp-options.html#mdp-nstxout)称 TRR 会写末步坐标。[2022.2 的轨迹写出实现](https://github.com/gromacs/gromacs/blob/v2022.2/src/gromacs/mdlib/trajectory_writing.cpp)及实测均按绝对步号取模，最终构型单独保存。下面的算例积分到 303 步，常规轨迹从 200 到 300 步。先核对日志中的实际末步和轨迹步号。只有确认另存了第 303 步的完整坐标时，去掉固定 `step_interval`，保留 `step_clock`，改用 `expected_last_step=303`、`sampling_tick_ps=0.002` 和 `max_interval_ps=0.02`。缺失计划帧时先找回正确源段。
+
+AIMD 分析按实际路径读取带 `@` 的 ExtXYZ 或 XDATCAR。若提供 `expected_last_step`，按文件帧数和声明的 `aimd.first_step`、`aimd.step_interval` 核对，不能据此排除文件内部漏帧。分析中源文件变化时，待写入稳定后重读。
+
+用 `md_engine_gromacs_run(operation="collect", execute=true)` 核对实际目录中的常规文件。符号链接按缺失处理。遇到 `gromacs_artifact_manifest_incomplete`，先核对远端路径、读取错误和输出是否截断，再按 `artifact_names` 分组重查。保留已核实的哈希。清单完整后，下载并核对本地副本，再判断轨迹与科学资格。
 
 OpenMM 原生生产回执的 `interface_inputs.step_clock.first_step` 是首个应保存的步号，在 `discard_ps` 前核对。从生产起点分析时随同有序 `paths` 传给分析入口，首段缺失时按原段清单恢复。明确只读生产的后半段时，用已核验的实际首步调整该字段，保留原始时间轴。
 

@@ -784,6 +784,23 @@ def test_irregular_density_resume_uses_elapsed_intervals(series, growing):
         analyze_segments(paths, **(options | dict(sampling_tick_ps=0.2)))
 
 
+@pytest.mark.parametrize("growing", [False, True])
+@pytest.mark.parametrize("chunk_frames", [1, 2, 64])
+def test_stream_cadence_starts_at_single_frame_boundary(series, growing, chunk_frames):
+    args, write = series
+    options = args | dict(detail="density", growing=growing, chunk_frames=chunk_frames)
+    initial = write("initial.xtc", [0])
+    skips = write("skips.trr", [1, 3, 5, 7, 9])
+    with pytest.raises(ValueError, match="time"):
+        analyze_segments([initial, skips], **options)
+    regular = write("regular.trr", range(1, 6))
+    assert analyze_segments([initial, regular], **options)["new_frames"] == 6
+    irregular = analyze_segments(
+        [initial, skips], sampling_tick_ps=0.25, max_interval_ps=0.5, **options
+    )
+    assert irregular["observed_duration_ps"] == 2.25
+
+
 def test_stream_resume(series):
     args, write = series
     full = write("whole.trr", range(12))

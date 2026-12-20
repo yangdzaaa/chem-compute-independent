@@ -163,12 +163,14 @@ def test_source_stdio_pipeline(tmp_path):
             checked = await preflight()
             assert checked["status"] == "PASS"
             follow = checked["pipeline"]["interface_inputs"]
-            assert follow["expected_last_step"] == 303
-            assert follow["max_interval_ps"] == 0.02 and follow["sampling_tick_ps"] == 0.002
-            assert "step_interval" not in follow
+            assert follow["expected_last_step"] == 300
+            assert checked["pipeline"]["stage_timing"]["production"]["end_step"] == 303
+            assert follow["step_interval"] == 10
             assert checked["pipeline"]["alchemical_output"]["state_index"] == 1
             assert checked["pipeline"]["replicas"][0]["dhdl_path"] == "r17_production.dhdl.xvg"
-            assert follow["step_clock"] == dict(dt_ps=0.002, origin_ps=0, max_step_gap=10)
+            assert follow["step_clock"] == dict(
+                first_step=200, dt_ps=0.002, origin_ps=0, max_step_gap=10
+            )
             assert follow["paths"] == ["r17_production.trr"]
             assert "test -s r17_production.trr" in checked["pipeline"]["replicas"][0]["bash"]
             topology = tmp_path / follow["topology"]
@@ -218,9 +220,19 @@ def test_source_stdio_pipeline(tmp_path):
                         dict(server="md-analysis", tool="md_analysis_interface", arguments=args),
                     )
                 ).structuredContent
-                assert reply["status"] == status, reply
+                assert reply["status"] == status, reply.get("error") or reply
                 return reply["result"] if status == "ok" else str(reply["error"])
 
+            assert "missing saved frame" in await analyze(analysis, "error")
+            write(trajectory, steps[1:-1], steps[1:-1] * 0.002)
+            assert "first integrator step" in await analyze(analysis, "error")
+            write(trajectory, steps[:-1], steps[:-1] * 0.002)
+            assert (await analyze(analysis | dict(block_frames=1)))["time_ps"][-1] == pytest.approx(0.600)
+            # A separately verified file with an off-grid terminal record
+            # requires an explicit variable-cadence handoff.
+            write(trajectory, steps, steps * 0.002)
+            analysis.pop("step_interval")
+            analysis.update(expected_last_step=303, sampling_tick_ps=0.002, max_interval_ps=0.02)
             checked = await analyze(analysis)
             assert checked["time_ps"][-1] == pytest.approx(0.606)
             assert checked["validated_step_clock"] == follow["step_clock"]
@@ -304,6 +316,59 @@ def test_plumed_requires_bound_single_replica_inputs(tmp_path):
     script = plan["pipeline"]["replicas"][0]["bash"]
     assert script.count("-plumed plumed.dat") == 1
     assert "sha256sum r7_production.xtc COLVAR HILLS" in script
+
+
+def test_collect_checks_every_digest_and_stops_on_missing_directory(tmp_path, monkeypatch):
+    import shlex
+
+    from chem_compute_md import gromacs_runtime
+
+    work = tmp_path / "run"
+    names = ["nvt.log", "nvt.xtc"]
+    args = dict(
+        remote_root=str(tmp_path), remote_workdir=str(work),
+        operation="collect", tpr_path="nvt.tpr", execute=True, artifact_names=names,
+        execution_mode="assist",
+    )
+    (tmp_path / "nvt.log").write_text("wrong folder")
+
+    def execute(**kwargs):
+        script = shlex.split(kwargs["remote_command"])[-1]
+        result = subprocess.run(
+            ["bash", "-c", script], cwd=tmp_path, text=True, capture_output=True, check=False
+        )
+        return dict(
+            status="completed" if not result.returncode else "failed",
+            stdout=result.stdout, stderr=result.stderr, exit_code=result.returncode,
+        )
+
+    monkeypatch.setattr(gromacs_runtime, "run_remote_process", execute)
+    missing = gromacs_runtime.md_engine_gromacs_run(args)
+    assert not missing["collection_performed"]
+    assert not missing["artifact_manifest"]["present"]
+    work.mkdir()
+    (work / "nvt.log").write_text("actual log")
+    (work / "nvt.xtc").symlink_to(tmp_path / "nvt.log")
+    linked = gromacs_runtime.md_engine_gromacs_run(args)
+    assert linked["artifact_manifest"]["missing"] == ["nvt.xtc"]
+    (work / "nvt.xtc").unlink()
+    (work / "nvt.xtc").write_bytes(b"test trajectory")
+    complete = gromacs_runtime.md_engine_gromacs_run(args)
+    assert complete["collection_performed"]
+    rows = complete["artifact_manifest"]["present"]
+    assert [row["name"] for row in rows] == names
+    assert [row["remote_sha256"] for row in rows] == [
+        hashlib.sha256((work / name).read_bytes()).hexdigest() for name in names
+    ]
+    for damaged in (
+        "", "invalid  nvt.log", f"{'a' * 64}  nvt.log",
+        complete["artifact_manifest"]["stdout"] + f"{'f' * 64}  nvt.log\n",
+    ):
+        monkeypatch.setattr(gromacs_runtime, "run_remote_process",
+                            lambda stdout=damaged, **kwargs: dict(status="completed", stdout=stdout))
+        result = gromacs_runtime.md_engine_gromacs_run(args)
+        assert not result["collection_performed"]
+        assert "gromacs_artifact_manifest_incomplete" in result["blockers"]
 
 
 def test_pipeline_collect_propagates_partial_replica(tmp_path, monkeypatch):

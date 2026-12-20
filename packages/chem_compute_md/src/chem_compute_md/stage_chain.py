@@ -100,19 +100,19 @@ def _trajectory(mdp, timing):
         raise ValueError(
             "production: enable full-system XTC or TRR coordinate output within nsteps"
         )
-    final = timing["end_step"]
-    step_remainder = final % interval
-    dt = timing["dt_ps"]
-    if suffix == "trr" and step_remainder:
-        # GROMACS also writes the final TRR coordinates beyond the regular cadence.
-        contract = dict(
-            expected_last_step=final,
-            sampling_tick_ps=math.gcd(interval, step_remainder) * dt,
-            max_interval_ps=interval * dt,
-            step_clock=dict(dt_ps=dt, origin_ps=float(mdp.get("tinit", 0)), max_step_gap=interval),
-        )
-    else:
-        contract = dict(step_interval=interval, expected_last_step=final - step_remainder)
+    # GROMACS v2022.2 mdlib/trajectory_writing.cpp uses do_per_step for both
+    # MDOF_X and MDOF_X_COMPRESSED. The final configuration is separate.
+    start, final = timing["start_step"], timing["end_step"]
+    contract = dict(
+        step_interval=interval,
+        expected_last_step=final - final % interval,
+        step_clock=dict(
+            first_step=start + (-start) % interval,
+            dt_ps=timing["dt_ps"],
+            origin_ps=float(mdp.get("tinit", 0)),
+            max_step_gap=interval,
+        ),
+    )
     return suffix, interval, contract
 
 

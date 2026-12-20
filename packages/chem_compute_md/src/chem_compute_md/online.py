@@ -133,6 +133,7 @@ def growing_blocks(
     prefix_digest=None,
     start_at=0,
     step_clock=None,
+    previous_time=None,
 ):
     from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
 
@@ -150,7 +151,10 @@ def growing_blocks(
     if pos > limit or pos < 0:
         raise ValueError("trajectory prefix truncated")
     digest = hashlib.sha256() if prefix_digest is None else prefix_digest
-    previous, dt, last = old.get("time"), state.get("interval"), state.get("last_step")
+    # On a new segment there is no byte cursor. Include the join in the very
+    # first batch so even a one-frame prefix establishes the save cadence.
+    previous = old.get("time", previous_time)
+    dt, last = state.get("interval"), state.get("last_step")
     size = min(chunk, max(1, 500000 // atoms))
 
     def checked_batch(frames):

@@ -624,7 +624,7 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze):
     xyz = []
     cells = []
     symbols = None
-    for frame in iread(source, index=":", format=fmt):
+    for frame in iread(source, index=":", format=fmt, do_not_split_by_at_sign=True):
         labels = frame.get_chemical_symbols()
         if not frame.pbc.all() or (symbols and labels != symbols):
             raise ValueError("need consistent atom order and periodic boundary conditions")
@@ -633,6 +633,9 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze):
             raise ValueError("AIMD frame limit exceeded")
         xyz.append(frame.positions * 0.1)
         cells.append(frame.cell.array * 0.1)
+    target = options.pop("expected_last_step", None)
+    if target is not None and (not xyz or first + (len(xyz) - 1) * step != target):
+        raise ValueError("AIMD frame count differs from the declared final step")
     times = spec.get("first_time_ps", 0) + np.arange(len(xyz)) * interval
     start = int(np.searchsorted(times, discard))
     result = analyze(

@@ -180,7 +180,7 @@ def blocks(
                 if len(delta):
                     if dt is None:
                         dt = delta[0]
-                    tol = max(1e-7, 2 * float(np.spacing(np.float32(abs(times).max()))))
+                    tol = np.maximum(1e-7, 2 * np.spacing(np.abs(times[1:]).astype(np.float32)))
                     valid = (
                         np.all(delta <= max_interval_ps + tol)
                         if max_interval_ps is not None
@@ -286,24 +286,13 @@ def _rolling(
             prefix_digest=prefix_digest,
             start_at=overlap_end,
             step_clock=step_clock,
+            previous_time=previous,
         ):
             times = batch[1]
             if first is None:
                 first = float(times[0])
-            if previous is not None:
-                delta = float(times[0]) - previous
-                if dt is None:
-                    dt = delta
-                tolerance = max(1e-7, 2 * float(np.spacing(np.float32(abs(times[0])))))
-                valid = (
-                    delta <= max_interval_ps + tolerance
-                    if max_interval_ps is not None
-                    else np.isclose(delta, dt, atol=tolerance)
-                )
-                if delta <= 0 or not valid:
-                    raise ValueError("time gap in growing segments")
-                if interval and batch[2][0] - last != interval:
-                    raise ValueError("step gap in growing segments")
+            if dt is None and previous is not None:
+                dt = float(times[0]) - previous
             if dt is None and len(times) > 1:
                 dt = float(times[1] - times[0])
             last = int(batch[2][-1])

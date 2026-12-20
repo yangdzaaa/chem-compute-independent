@@ -733,9 +733,9 @@ def _evaluate(payload: Any) -> Any:
             path = candidate["path"]
             if path not in frames:
                 frames[path] = (
-                    read(path, index=":")
+                    read(path, index=":", do_not_split_by_at_sign=True)
                     if candidate.get("frame", -1) != -1
-                    else [read(path, index=-1)]
+                    else [read(path, index=-1, do_not_split_by_at_sign=True)]
                 )
             atoms = frames[path][candidate.get("frame", -1)].copy()
             if candidate.get("frame_sha256") and (

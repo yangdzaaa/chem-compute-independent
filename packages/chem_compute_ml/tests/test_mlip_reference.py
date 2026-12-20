@@ -106,3 +106,80 @@ def test_unsupported_and_incomplete():
     result = mlip_compare_model_agreement(args)
     assert result["comparisons"][0]["dft_check"]["status"] == "not_evaluated"
     assert result["issues"][0]["reason"] == "unsupported_elements"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(energy_ev=-1000000.0001),
+        dict(geometry_sha256="c" * 64),
+        dict(constraints_sha256="b" * 64),
+        dict(weights_sha256="a" * 64),
+        dict(forces_ev_per_angstrom=[[0, 0, 1]]),
+    ],
+)
+def test_conflicting_duplicates_do_not_leave_an_empty_rank(change):
+    rows = inputs()["result_rows"][::2]
+    rows[0]["energy_ev"] = -1000000
+    result = mlip_compare_model_agreement(
+        dict(result_rows=[*rows, rows[0] | change, rows[0]])
+    )
+    assert result["status"] == "partial"
+    assert result["issues"][0]["reason"] == "conflicting_duplicate_model_result"
+    assert result["comparisons"][0]["candidate_count"] == 2
+    assert [r["candidate_id"] for r in result["comparisons"][0]["candidates"]] == ["1", "2"]
+
+
+def test_mixed_digests_do_not_invalidate_independent_model_rankings():
+    args = inputs()
+    for row in args["result_rows"]:
+        row["weights_sha256"] = "c" * 64
+    args["result_rows"][0]["weights_sha256"] = "d" * 64
+    result = mlip_compare_model_agreement(args)
+    assert result["status"] == "partial"
+    assert result["issues"][0]["reason"] == "mixed_weight_versions_for_one_model"
+    comparison = result["comparisons"][0]
+    assert comparison["expected_models"] == ["B"]
+    assert comparison["dft_check"]["status"] == "not_evaluated"
+    assert not result["physical_agreement"]
+
+
+def test_invalid_forces_preserve_energy_rankings_and_other_diagnostics():
+    rows = inputs()["result_rows"]
+    rows[0]["forces_ev_per_angstrom"] = [[1, 2]]
+    result = mlip_compare_model_agreement(dict(result_rows=rows))
+    assert result["status"] == "partial"
+    assert result["issues"][0]["reason"] == "invalid_physical_comparison"
+    assert result["comparisons"][0]["candidate_count"] == 3
+    assert [r["candidate_id"] for r in result["physical_agreement"]] == ["1", "2"]
+
+
+def test_conflict_recovery_through_source_mcp(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    request = skill_example(
+        "chem-ml-real-compute-runbook", "mlip_compare_model_agreement", case="score_conflict"
+    )
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        assert "mlip" in call_mcp_tool(process, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        catalog = call_mcp_tool(process, "chem_compute_list_tools", dict(
+            server=request["server"], tool=request["tool"]
+        ), 3)
+        assert "result_rows" in catalog["tools"][0]["inputSchema"]["required"]
+        excluded = call_mcp_tool(process, "chem_compute_call_tool", request, 4)["result"]
+        assert excluded["status"] == "partial"
+        assert excluded["comparisons"][0]["candidate_count"] == 2
+        rows = request["arguments"]["result_rows"]
+        rows.pop()
+        assert call_mcp_tool(process, "chem_compute_call_tool", request, 5)["result"]["status"] == "ok"
+        for i, row in enumerate(rows):
+            row["weights_sha256"] = str(i) * 64
+        rejected = call_mcp_tool(process, "chem_compute_call_tool", request, 6)["result"]
+        assert rejected["status"] == "blocked"
+        assert rejected["issues"][0]["reason"] == "mixed_weight_versions_for_one_model"
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
