@@ -1028,15 +1028,9 @@ class ReviewerAuthorityResolutionReceipt(_StrictModel):
         authority_snapshot_evidence: ResolvedEvidenceEnvelope[ReviewerAuthoritySnapshot],
         issued_at: datetime,
     ) -> ReviewerAuthorityResolutionReceipt:
-        attestation_env = _checked_envelope(
-            attestation_evidence, "reviewer_attestation", ReviewerAttestation
+        values = _reviewer_authority_values(
+            attestation_evidence, authority_snapshot_evidence, issued_at
         )
-        snapshot_env = _checked_envelope(
-            authority_snapshot_evidence,
-            "reviewer_authority_snapshot",
-            ReviewerAuthoritySnapshot,
-        )
-        values = _reviewer_authority_values(attestation_env, snapshot_env, issued_at)
         digest = _sha256_json(_normalized_payload(values))
         return cls(
             receipt_id=f"reviewer-authority.{digest}",
@@ -1046,23 +1040,16 @@ class ReviewerAuthorityResolutionReceipt(_StrictModel):
 
     @model_validator(mode="after")
     def validate_receipt(self) -> ReviewerAuthorityResolutionReceipt:
-        attestation_env = _checked_envelope(
-            self.attestation_evidence, "reviewer_attestation", ReviewerAttestation
+        # The derivation validates both typed envelopes on every invocation.
+        expected_values = _reviewer_authority_values(
+            self.attestation_evidence, self.authority_snapshot_evidence, self.issued_at
         )
-        snapshot_env = _checked_envelope(
-            self.authority_snapshot_evidence,
-            "reviewer_authority_snapshot",
-            ReviewerAuthoritySnapshot,
+        actual_values = _normalized_payload(
+            self.model_dump(mode="python", exclude={"receipt_id", "content_sha256"})
         )
-        expected_values = _reviewer_authority_values(attestation_env, snapshot_env, self.issued_at)
-        actual_values = self.model_dump(mode="python", exclude={"receipt_id", "content_sha256"})
-        if _normalized_payload(actual_values) != _normalized_payload(expected_values):
+        if actual_values != _normalized_payload(expected_values):
             raise ValueError("snapshot-derived reviewer authority mismatch")
-        expected = _sha256_json(
-            _normalized_payload(
-                self.model_dump(mode="python", exclude={"receipt_id", "content_sha256"})
-            )
-        )
+        expected = _sha256_json(actual_values)
         if self.content_sha256 != expected:
             raise ValueError("reviewer authority content hash mismatch")
         if self.receipt_id != f"reviewer-authority.{expected}":

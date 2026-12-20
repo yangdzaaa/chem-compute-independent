@@ -758,6 +758,26 @@ def test_reviewer_authority_cannot_accept_caller_trust_decision_or_revocation_fl
         )
 
 
+def test_reviewer_rechecks_each_envelope_once_and_rejects_nested_drift(monkeypatch) -> None:
+    from chem_compute_core import structure_review
+
+    _, authority = _reviewer("geometry")
+    receipt = authority.content
+    original = structure_review._checked_envelope
+    checked = []
+
+    def check(envelope, kind, model):
+        checked.append(kind)
+        return original(envelope, kind, model)
+
+    monkeypatch.setattr(structure_review, "_checked_envelope", check)
+    assert receipt.validate_receipt() == receipt
+    assert checked == ["reviewer_attestation", "reviewer_authority_snapshot"]
+    stale = receipt.authority_snapshot_evidence.model_copy(update={"content_sha256": "0" * 64})
+    with pytest.raises(ValidationError):
+        receipt.model_copy(update={"authority_snapshot_evidence": stale}).validate_receipt()
+
+
 def test_reviewer_authority_accepts_equivalent_nested_timezone_offsets() -> None:
     _review_evidence, authority_evidence = _reviewer(
         "geometry",
