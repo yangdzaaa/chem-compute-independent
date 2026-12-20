@@ -152,6 +152,7 @@ def inspect_job(
     if cancelled_before_start:
         receipt = {key: job[key] for key in (
             "NodeList", "StartTime", "EndTime", "ExitCode", "ElapsedRaw", "RunTime", "AllocCPUS",
+            "AllocTRES", "TotalCPU",
         ) if key in job}
     if unallocated or not matched:
         # A queued job may carry a future StartTime, placeholder ExitCode and

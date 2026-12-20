@@ -82,7 +82,15 @@ def cancelled_before_start(row: JsonDict) -> bool:
     if any(str(row.get(key) or "").strip().upper() not in _NO_VALUE
            for key in ("BatchHost", "BatchExitCode")):
         return False
-    if str(row.get("AllocCPUS") or "0") != "0":
+    if row.get("steps") or str(row.get("AllocTRES") or "").strip():
+        return False
+    total_cpu = str(row.get("TotalCPU") or "").strip()
+    if total_cpu and not re.fullmatch(r"(?:0+-)?0+(?::00){0,2}(?:\.0+)?", total_cpu):
+        return False
+    # Some sacct records copy ReqCPUS into AllocCPUS even for unstarted jobs.
+    # Require measured zero CPU and an explicitly empty allocation in that case.
+    cpus = str(row.get("AllocCPUS") or "0")
+    if not cpus.isdigit() or (cpus != "0" and (not total_cpu or row.get("AllocTRES") != "")):
         return False
     elapsed = [str(row[key]) for key in ("RunTime", "Elapsed", "ElapsedRaw") if row.get(key) not in (None, "")]
     return bool(elapsed) and all(re.fullmatch(r"(?:0+-)?0+(?::00){0,2}", stamp) for stamp in elapsed)

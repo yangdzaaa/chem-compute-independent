@@ -180,6 +180,11 @@ def test_pending_projection_excludes_placeholder_allocation(stamp):
     ({"BatchHost": "cn1"}, False),
     ({"ElapsedRaw": "1"}, False),
     ({"BatchExitCode": "0:15"}, False),
+    ({"AllocCPUS": "4", "AllocTRES": "", "TotalCPU": "00:00:00"}, True),
+    ({"AllocCPUS": "4"}, False),
+    ({"AllocTRES": "cpu=4", "TotalCPU": "00:00:00"}, False),
+    ({"TotalCPU": "00:00:00.008"}, False),
+    ({"steps": [{"JobId": "7.batch"}]}, False),
     ({"NodeList": "(null)"}, False),
 ])
 def test_cancelled_accounting_preserves_real_runs_and_prestart_receipt(override, unallocated):
@@ -198,6 +203,7 @@ def test_cancelled_accounting_preserves_real_runs_and_prestart_receipt(override,
     scheduler = inspected["scheduler"]
     assert scheduler["state"] == "CANCELLED"
     if unallocated:
+        assert "cpus" not in row["resources"]
         assert row["allocation_status"] == "cancelled_before_start"
         assert row.get("allocation_epoch") is None and row.get("exit_code") is None
         assert scheduler["allocation_status"] == "cancelled_before_start"

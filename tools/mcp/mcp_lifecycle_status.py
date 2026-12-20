@@ -95,6 +95,7 @@ def _job_scheduler(
     if never_allocated:
         elapsed = None
         resources.pop("nodes", None)
+        resources.pop("cpus", None)
     # Slurm's StartTime for a queued allocation is a forecast, not a run identifier.
     estimate = job.get("StartTime") if status == "pending" and identity == "matched" else None
     if estimate is not None:
