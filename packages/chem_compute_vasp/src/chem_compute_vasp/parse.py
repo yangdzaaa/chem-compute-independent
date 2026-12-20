@@ -917,6 +917,14 @@ def _parse_contcar_text(text: str) -> dict[str, Any]:
     }
 
 
+def collected_structure_issues(contcar_text: str, poscar_text: str | None) -> list[str]:
+    """Check structure usability separately from the numerical SCF result."""
+    final = _parse_contcar_text(contcar_text)
+    if not final["valid"]:
+        return ["contcar_structure_incomplete"]
+    return _structure_identity_blockers(poscar_text, final) if poscar_text is not None else []
+
+
 def _structure_identity_blockers(poscar_text: str, contcar: dict[str, Any]) -> list[str]:
     """Compare declared ordered groups from the same buffers as file hashes.
 
