@@ -13,19 +13,34 @@ from chem_compute_core.project_engine import NativeProjectEngine, project_source
 from chem_compute_core.project_structure_io import read_xyz_structure, write_xyz_structure
 from chem_compute_core.runtime_support import quote_linux
 
-from chem_compute_orca.inputs import audit_input, geometry_blockers, inspect_input
+from chem_compute_orca.electronic_methods import RUN_ERROR
+from chem_compute_orca.inputs import (
+    angstrom_per_unit,
+    audit_input,
+    geometry_blockers,
+    inspect_input,
+)
 from chem_compute_orca.results import (
     PARSER_CONTRACT,
     assess_output,
     current_segment,
     input_binding,
     parse_output,
+    termination_evidence,
 )
 from chem_compute_orca.workbench_adapter import OrcaWorkbenchAdapter
 
 _IRC_OUTPUT_SUFFIXES = (
     "_IRC_F.xyz", "_IRC_B.xyz", "_IRC_F_trj.xyz", "_IRC_B_trj.xyz", "_IRC_Full_trj.xyz",
 )
+
+
+def _external_geometry(container, content):
+    geometry = read_xyz_structure("orca", container["geometry_source"], content)
+    factor = angstrom_per_unit(container["input_length_unit"])
+    if factor != 1:
+        geometry["positions"] = [[v * factor for v in row] for row in geometry["positions"]]
+    return geometry
 
 
 def memory_mb(value: str) -> int:
@@ -112,7 +127,9 @@ class OrcaProjectEngine(NativeProjectEngine):
             elif not contents[dependency]:
                 blockers.append("orca_input_dependency_empty:" + dependency)
             elif dependency == audit["geometry_source"]:
-                geometry = read_xyz_structure("orca", dependency, contents[dependency])
+                geometry = _external_geometry(audit, contents[dependency])
+                if audit["input_length_unit"] == "bohr":
+                    warnings.append("orca_xyzfile_interpreted_in_bohr")
                 blockers.extend(geometry["blockers"])
                 if not geometry["blockers"]:
                     atoms = list(zip(geometry["symbols"], geometry["positions"], strict=True))
@@ -215,15 +232,13 @@ class OrcaProjectEngine(NativeProjectEngine):
         name = self.output_names(arguments)[0]
         item = next((entry for entry in logs if entry["name"] == name), {})
         text, _ = current_segment(str(item.get("text") or ""))
-        normal = bool(re.search(r"\*+\s*ORCA TERMINATED NORMALLY\s*\*+", text))
-        error = bool(
-            re.search(r"ORCA finished by error termination|ORCA TERMINATED ABNORMALLY", text)
-        )
+        normal, ambiguous = termination_evidence(text)
+        error = ambiguous or bool(RUN_ERROR.search(text))
         phase = (
-            "terminated"
-            if normal
-            else "error"
+            "error"
             if error
+            else "terminated"
+            if normal
             else "frequencies"
             if "VIBRATIONAL FREQUENCIES" in text
             else "optimization"
@@ -262,7 +277,7 @@ class OrcaProjectEngine(NativeProjectEngine):
         external = container["geometry_source"]
         geometry_name = external or name
         original = (
-            read_xyz_structure(self.engine_id, external, inputs[external])
+            _external_geometry(container, inputs[external])
             if external
             else adapter.read_structure(name, inputs[name])
         )
@@ -276,6 +291,9 @@ class OrcaProjectEngine(NativeProjectEngine):
             len(row) != 3 or not all(math.isfinite(value) for value in row) for row in positions
         ):
             raise ValueError("orca_complete_final_geometry_unavailable")
+        if external and container["input_length_unit"] == "bohr":
+            factor = angstrom_per_unit(container["input_length_unit"])
+            positions = [[v / factor for v in row] for row in positions]
         geometry = {
             **original,
             "positions": positions,
@@ -305,7 +323,7 @@ class OrcaProjectEngine(NativeProjectEngine):
         container = inspect_input(input_text)
         external = container["geometry_source"]
         geometry = (
-            read_xyz_structure(self.engine_id, external, read(workdir / external))
+            _external_geometry(container, read(workdir / external))
             if external
             else OrcaWorkbenchAdapter().read_structure(input_path.name, read(input_path))
         )

@@ -18,7 +18,7 @@ from chem_compute_core.project_scientific import (
 )
 from chem_compute_core.project_structure_io import read_xyz_structure, write_xyz_structure
 
-from chem_compute_orca.inputs import inspect_input
+from chem_compute_orca.inputs import angstrom_per_unit, inspect_input, replace_positions
 
 
 class OrcaWorkbenchAdapter:
@@ -31,6 +31,7 @@ class OrcaWorkbenchAdapter:
         if PurePosixPath(path).suffix.lower() in {".xyz", ".extxyz"}:
             return read_xyz_structure(self.engine, path, content)
         parsed = inspect_input(content.decode("utf-8"))
+        factor = angstrom_per_unit(parsed["input_length_unit"])
         blockers = parsed["blockers"].copy()
         if not parsed["atoms"]:
             blockers.append("orca_inline_cartesian_geometry_required_for_edit")
@@ -40,7 +41,7 @@ class OrcaWorkbenchAdapter:
             content=content,
             format="orca-input",
             symbols=[atom[0] for atom in parsed["atoms"]],
-            positions=[atom[1] for atom in parsed["atoms"]],
+            positions=[[value * factor for value in atom[1]] for atom in parsed["atoms"]],
             cell=[[0.0, 0.0, 0.0] for _ in range(3)],
             pbc=[False, False, False],
             blockers=blockers,
@@ -60,6 +61,7 @@ class OrcaWorkbenchAdapter:
             metadata={
                 "adapter_version": "orca-workbench-v1",
                 "length_unit": "angstrom",
+                "input_length_unit": parsed["input_length_unit"],
                 "charge": parsed["charge"],
                 "multiplicity": parsed["multiplicity"],
                 "site_mapping_policy": "fixed_order_and_elements",
@@ -82,19 +84,7 @@ class OrcaWorkbenchAdapter:
             return content
         text = content.decode("utf-8")
         parsed = inspect_input(text)
-        for (start, end), position in reversed(
-            list(zip(parsed["atom_rows"], proposed["positions"], strict=True))
-        ):
-            line = text[start:end]
-            tokens = list(re.finditer(r"\S+", line))
-            text = (
-                text[:start]
-                + line[: tokens[1].start()]
-                + "  ".join(f"{v:.15f}" for v in position)
-                + line[tokens[3].end() :]
-                + text[end:]
-            )
-        output = text.encode()
+        output = replace_positions(parsed, proposed["positions"]).encode()
         if not same_geometry(self.read_structure(path, output), proposed, atol=1e-10):
             raise ScientificEditError("orca_geometry_round_trip_mismatch")
         return output
@@ -185,4 +175,14 @@ class OrcaWorkbenchAdapter:
             edits.append((match.start(2), match.end(3), f"{charge} {multiplicity}"))
         for start, end, value in sorted(edits, reverse=True):
             text = text[:start] + value + text[end:]
+        if "keywords" in updates:
+            changed = inspect_input(text)
+            if "orca_conflicting_coordinate_units" in changed["blockers"]:
+                raise ScientificEditError("orca_conflicting_coordinate_units")
+            if changed["input_length_unit"] != parsed["input_length_unit"]:
+                if parsed["geometry_source"]:
+                    raise ScientificEditError("orca_unit_change_requires_matching_xyzfile")
+                geometry = self.read_structure(path, text.encode())
+                geometry["positions"] = self.read_structure(path, content)["positions"]
+                return self.write_structure(path, text.encode(), geometry)
         return text.encode()

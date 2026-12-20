@@ -28,21 +28,20 @@ def test_colvar(tmp_path):
         profile(**opts)
 
 
-def test_aimd(tmp_path):
+@pytest.mark.parametrize("name", ["aimd.extxyz", "CO@Cu.extxyz"])
+def test_aimd(tmp_path, name, monkeypatch):
+    import ase.io
     from ase import Atoms
     from ase.io import write
 
-    path = tmp_path / "aimd.extxyz"
+    path = tmp_path / name
     frames = [
         Atoms("AuCN", positions=[[0, 0, 0], [19 + i, 0, 2], [1 + i, 0, 3]], cell=[20] * 3, pbc=True)
         for i in range(4)
     ]
     write(path, frames)
-    result = analyze_segments(
-        [str(path)],
-        str(path),
-        0,
-        1,
+    options = dict(
+        paths=[str(path)], topology=str(path), discard_ps=0, stride=1,
         aimd=dict(frame_interval_fs=2, first_step=10, step_interval=2),
         carbon=[1],
         nitrogen=[2],
@@ -51,6 +50,18 @@ def test_aimd(tmp_path):
         block_frames=2,
         extract=[2],
     )
+    with pytest.raises(ValueError, match="declared final step"):
+        analyze_segments(**options, expected_last_step=18)
+    result = analyze_segments(**options, expected_last_step=16)
     assert result["snapshots"][0]["step"] == 14
     assert result["lag_ps"][-1] == pytest.approx(0.006)
     assert result["mobile_msd_nm2"][-1] == pytest.approx(0.09)
+    original = ase.io.iread
+
+    def changed(*args, **kwargs):
+        yield from original(*args, **kwargs)
+        write(path, frames[:2])
+
+    monkeypatch.setattr(ase.io, "iread", changed)
+    with pytest.raises(ValueError, match="source changed"):
+        analyze_segments(**options)

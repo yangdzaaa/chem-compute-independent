@@ -16,6 +16,18 @@ EVIDENCE = {
 }
 
 
+def test_tddft_fortran_lowercase_exponents_and_overflow_are_serializable():
+    import json
+
+    text = "Excited State 1: Singlet-A 3.20d+00 eV 387.4 nm f=1.0d-01"
+    result = gate_gaussian_result("tddft", {"log_text": text + END})
+    assert result["status"] == "PASS"
+    assert result["parsed"]["family_evidence"]["excited_state_preview"][0]["oscillator_strength"] == 0.1
+    bad = gate_gaussian_result("tddft", {"log_text": text.replace("d+00", "D+999") + END})
+    assert bad["status"] == "BLOCK"
+    json.dumps(bad, allow_nan=False)
+
+
 @pytest.mark.parametrize("kind", EVIDENCE)
 def test_specialized_gate_requires_actual_family_data(kind, tmp_path):
     path = tmp_path / "family.log"

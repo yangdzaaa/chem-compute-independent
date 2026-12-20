@@ -375,6 +375,42 @@ def test_single_status_returns_bounded_progress(project, monkeypatch, engine):
         assert "longlong" in str(full)
 
 
+def test_terminal_gaussian_job_does_not_need_an_active_queue_entry(project, monkeypatch):
+    server, args, _ = project
+    calls = []
+
+    def observe(**request):
+        calls.append(request["tool"])
+        if request["tool"] == "remote_gaussian_status":
+            return gaussian(row(state="COMPLETED", WorkDir=args["remote_workdir"]))
+        return {"call_status": "ok", "result": {"status": "ok", "jobs": [
+            {"job_id": "123", "workdir": None, "log_path": None, "scheduler": {}}
+        ]}}
+
+    monkeypatch.setattr(load_mcp_module("mcp_lifecycle_status"), "lifecycle_delegate_tool", observe)
+    payload = server.chem_compute_project_status({**args, "engine": "gaussian", "job_ids": ["123"]})
+    result = server.mcp_success_call_result(payload).structuredContent["job_summary"]
+    assert result["status"] == "completed"
+    assert not result["anomalies"] and result["progress_status"] == "unavailable"
+    assert "engine_progress_evidence_missing" not in payload["blockers"]
+    assert result["scientific_status"] == "not_evaluated"
+    assert calls == ["remote_gaussian_status"]
+
+
+@pytest.mark.parametrize("directory", [None, "/project/other"])
+def test_gaussian_missing_progress_path_is_distinct_from_a_conflict(directory):
+    status = load_mcp_module("mcp_lifecycle_status")
+    scheduler = gaussian(row(state="RUNNING", WorkDir="/project/water"))
+    observation = status.scheduler_observation(scheduler, ["123"])
+    task = {"job_id": "123", "workdir": directory, "log_stage": {"scf_cycle": 3}}
+    progress = {"call_status": "ok", "result": {"status": "ok", "jobs": [task]}}
+    summary = status._gaussian_job_summary(
+        scheduler, observation, progress, "123", "/project/water"
+    )
+    assert summary["progress_status"] == "unavailable" and summary["progress"] == {}
+    assert ("progress_directory_mismatch" in summary["anomalies"]) == bool(directory)
+
+
 def test_compact_collection_keeps_reuse_and_diagnosis(project):
     server, _, _ = project
     analysis = {

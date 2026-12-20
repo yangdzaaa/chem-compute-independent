@@ -124,6 +124,12 @@ def run_process(
                 "size": path.stat().st_size if path.exists() and path.is_file() else None,
             }
         )
+    # Log consumers verify the complete base64 frame; display clipping breaks its JSON.
+    stdout_limit = 20000
+    if tool_id in {"project-log-tail", "gaussian-failure-logs", "vasp-failure-logs", "orca-failure-logs"}:
+        from chem_compute_ops.remote_log_tail import LOG_TAIL_FRAME_LIMIT
+
+        stdout_limit = LOG_TAIL_FRAME_LIMIT
     return {
         "status": "completed" if completed.returncode == 0 else "failed",
         "tool_id": tool_id,
@@ -133,7 +139,7 @@ def run_process(
         "side_effect_level": side_effect_level,
         "authorization_ref": None,
         "exit_code": completed.returncode,
-        "stdout": completed.stdout[-20000:],
+        "stdout": completed.stdout[-stdout_limit:],
         "stderr": completed.stderr[-20000:],
         "duration_seconds": round(time.time() - started, 3),
         "artifacts": artifacts,

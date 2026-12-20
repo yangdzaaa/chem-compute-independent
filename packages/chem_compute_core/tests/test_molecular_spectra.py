@@ -496,6 +496,45 @@ def test_orca_legacy_nmr_separator_allows_blank_lines_but_rejects_partial_sites(
         magnetic(text.replace("117.720 132.276", "117.720"), request, False)
 
 
+def test_gaussian_hpmodes_skill_through_source_stdio(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from jsonschema import validate
+
+    path = tmp_path / "minimum.log"
+    original = (
+        "#p HF/STO-3G Freq=HPModes\n SCF Done: E(RHF) = -74.9659011875\n"
+        " Optimization completed.\n -- Stationary point found.\n"
+        "       Frequencies ---  2169.8418 4141.3174 4392.4494\n"
+        " Frequencies --   2169.8418   4141.3174   4392.4494\n Normal termination of Gaussian 16\n"
+    )
+    path.write_text(original)
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+    })
+    tool = "gaussian_gate_minimum"
+    try:
+        initialize_mcp(process)
+        assert "gaussian" in call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["servers"]
+        schema = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "gaussian", "tool": tool, "detail": "full",
+        }, 3)["tools"][0]["inputSchema"]
+        request = skill_example("chem-gaussian-real-compute-runbook", tool, case="hpmodes")
+        request["arguments"]["path"] = str(path)
+        validate(request["arguments"], schema)
+        gate = call_mcp_tool(process, "chem_compute_call_tool", request, 4)["result"]
+        assert gate["status"] == "PASS" and gate["parsed"]["frequency_count"] == 3
+        path.write_text(original + " SCF Done: E(RHF) = -10.0\n")
+        bad = call_mcp_tool(process, "chem_compute_call_tool", request, 5)["result"]
+        assert "ambiguous_restart_after_termination" in bad["blockers"]
+        path.write_text(original + "--Link1--\n" + original)
+        recovered = call_mcp_tool(process, "chem_compute_call_tool", request, 6)["result"]
+        assert recovered["status"] == "PASS" and recovered["parsed"]["frequency_count"] == 3
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
 def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):
     import json
 
@@ -507,7 +546,8 @@ def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):
     project = tmp_path / "project"
     project.mkdir()
     gaussian = (
-        "#p HF/STO-3G Freq\n SCF Done: E(RHF) = -1.0\n Frequencies -- 1250.0\n"
+        "#p HF/STO-3G Freq=HPModes\n SCF Done: E(RHF) = -1.0\n"
+        "       Frequencies ---  1250.0\n    IR Intensities ---  2.5\n Frequencies -- 1250.0\n"
         " IR Inten -- 2.5\n Normal termination of Gaussian\n"
         "--Link1--\n SCF Done: E(RHF) = -1.2\n Frequencies -- 1500.0\n"
     )
@@ -531,6 +571,24 @@ def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):
             {"server": "visualization", "tool": tool, "detail": "full"},
             3,
         )["tools"][0]["inputSchema"]
+        hess = skill_example("chem-orca", tool, case="hess_modes")
+        hess["arguments"]["project_root"] = str(project)
+        validate(hess["arguments"], schema)
+        (project / "water.hess").write_text(
+            "$act_energy\n0\n$actual_temperature\n0\n$atoms\n3\n"
+            "O 15.999 0 0 0\nH 1.008 0 -1.432 -1.2\nH 1.008 0 1.432 -1.2\n"
+            "$vibrational_frequencies\n9\n"
+            + "".join(f"{n} 0\n" for n in range(6))
+            + "6 2.16962d3\n7 4140.94\n8 4392.04\n$ir_spectrum\n9\n"
+            + "0 0 0 0 0 0\n" * 6
+            + "2169.62 .00143 7.24426 0 0 0\n4140.94 .00876 44.25876 0 0 0\n"
+            "4392.04 .00592 29.90640 0 0 0\n$end\n"
+        )
+        imported = call_mcp_tool(process, "chem_compute_call_tool", hess, 1000)
+        data = imported["result"]["document"]["data"]
+        assert data["vibfreqs"][6] == 2169.62 and data["vibirs"][6] == 7.24426
+        assert data["unverified_hess_scalars"] == {"$actual_temperature": 0, "$act_energy": 0}
+        assert "temperature" not in data and "electronic_energy_hartree" not in data
         examples = (("chem-orca", "uv_vis"), ("chem-gaussian-real-compute-runbook", "ir"))
         for number, (skill, case) in enumerate(examples, 4):
             request = skill_example(skill, tool, case=case)
@@ -595,6 +653,7 @@ def test_molecular_skill_spectrum_examples_through_source_stdio(tmp_path):
                 complete = witness("gaussian", "reactant")
                 complete = complete.replace(
                     " Frequencies -- 100 200 300\n Frequencies -- 400\n",
+                    "       Frequencies ---  100 200 300 400\n    IR Intensities ---  1 2 3 4\n"
                     " Frequencies -- 100 200 300\n IR Inten -- 1 2 3\n Frequencies -- 400\n IR Inten -- 4\n",
                 )
                 complete = complete.replace(

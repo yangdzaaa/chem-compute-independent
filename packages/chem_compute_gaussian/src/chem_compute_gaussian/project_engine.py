@@ -25,7 +25,7 @@ from chem_compute_gaussian.workbench_adapter import GaussianWorkbenchAdapter
 class GaussianProjectEngine(NativeProjectEngine):
     engine_id = "gaussian"
     adapter_version = "chem.compute.gaussian.native-project.v2"
-    analysis_version = "gaussian.toolkit.native.v3"
+    analysis_version = "gaussian.toolkit.native.v4"
     analysis_reads_bytes = True
     capabilities: ClassVar[dict[str, Any]] = {
         "input_mode": "existing_cartesian_or_checkpoint_gjf_com",
@@ -169,5 +169,5 @@ class GaussianProjectEngine(NativeProjectEngine):
                 "structure_preview_unavailable": not bool(geometry),
                 "visualization_structures": [{"role": "observed", "format": "xyz", "source_name": name,
                                                "data": geometry}] if geometry else [],
-                "output_parsed": True, "parser_contract": "gaussian.toolkit.native.v3",
+                "output_parsed": True, "parser_contract": self.analysis_version,
                 "warnings": parsed.get("parsed", {}).get("warnings", [])}

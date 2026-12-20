@@ -593,8 +593,24 @@ def classify_vasp_convergence(
         ediffg = float_or_none(incar.get("EDIFFG"))
         if not is_static and not is_frequency and ediffg is not None:
             check = ionic_stop_check(ediffg, outcar_summary.get("ionic_stop", {}), outcar_summary)
+            cycles = outcar_summary.get("electronic_cycles") or {}
+            frames = outcar_summary.get("complete_force_blocks", 0)
+            status = "not_converged" if check["blockers"] else "converged"
+            if cycles.get("cycles") and (
+                not cycles.get("last_cycle_converged") or frames > cycles["cycles"]
+            ):
+                # Several singleton MPI writers can leave a valid stop marker
+                # after interleaved force tables and missing SCF cycles.
+                check["blockers"].append("final_force_electronic_cycle_unverified")
+                status = "unknown"
+            if ediffg < 0 and check["active_max_force_ev_per_ang"] is None:
+                status = "unknown"
+                check["blockers"] = [
+                    "active_force_unavailable" if reason == "active_force_not_converged" else reason
+                    for reason in check["blockers"]
+                ]
             return {
-                "status": "not_converged" if check["blockers"] else "converged",
+                "status": status,
                 "mode": "ionic_and_electronic",
                 "criterion": "EDIFFG",
                 "thresholds": {"EDIFF": ediff, "EDIFFG": ediffg},

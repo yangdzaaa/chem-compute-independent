@@ -21,6 +21,14 @@ Keep the MCP `task_id` and `task_record_ref`; query existing receipts through `c
 
 ## Core Rule
 
+已完成的项目任务用 `chem_compute_project_status` 核对作业号、工作目录和 Slurm 终态。作业离开活动队列后，`progress_status=unavailable` 仅表示没有实时进度，继续回收日志并检查目标步骤。出现真实目录冲突时先按原作业号对账。
+
+对已回收的极小值候选日志，以下检查读取末段正常终止、SCF 能量、优化与频率记录。Gaussian 16 的 `Freq=HPModes` 还会打印三连字符的高精度位移表，频率与 IR 强度只按常规双连字符表计数。仅有位移表时应回收完整输出。仍须核对几何、模式和方法适用性。若正常终止之后出现无新作业边界的能量或振动结果，`ambiguous_restart_after_termination` 要求分离日志并核实末步。能量单位为 Hartree，频率为 cm⁻¹。
+
+```json mcp=gaussian_gate_minimum case=hpmodes
+{"server":"gaussian","tool":"gaussian_gate_minimum","arguments":{"path":"/path/to/project/minimum.log","use_cclib":false}}
+```
+
 For repeated analyses of the same verified log, native text parsing (`analyze_arguments.use_cclib=false`) can reuse complete normal-termination observations across sessions. Checks are reevaluated. Keep cclib enabled when required by the question. Confirm `parse_reused` or set `reuse_parsed=false` to force a fresh parse.
 
 Use `gaussian_parse_log_summary` with `checks=["minimum","thermochemistry"]` for a combined frequency and thermochemistry review. Read each check separately. Pass the same fields in `analyze_arguments` for project log analysis. Set `use_cclib=false` only when the native summary is sufficient.

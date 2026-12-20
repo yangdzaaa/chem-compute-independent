@@ -709,7 +709,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     if "step_clock" in options and ("native" in options or "aimd" in options):
         raise ValueError("step_clock is only supported for classical XTC/TRR")
     analyzed_sources = ()
-    if "aimd" not in options:
+    if "aimd" in options:
+        # AIMD embeds topology in the coordinate source itself.
+        if not replicas:
+            analyzed_sources = tuple(paths)
+    else:
         analyzed_sources = (topology,)
         if not replicas and options.get("detail") != "density":
             analyzed_sources = (topology, *paths)
@@ -964,9 +968,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             or options.pop("resume_state", None)
         ):
             raise ValueError("one full AIMD file per replica required")
-        return aimd_frames(
+        result = aimd_frames(
             paths[0], options.pop("aimd"), discard_ps, stride, seed, options, analyze_frames
         )
+        verify_sources()
+        return result
     from chem_compute_md.joint_blocks import bind_block_sources, observe_block_sources
 
     top = md.load_topology(str(topology))

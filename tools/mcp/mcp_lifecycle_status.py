@@ -237,6 +237,8 @@ def _gaussian_job_summary(
     if not task or not lifecycle_status_call_has_evidence(progress):
         return _project_advice(summary)
     log_path = task.get("log_path")
+    if not task.get("workdir") and not log_path:
+        return _project_advice(summary)
     if task.get("workdir") != workdir or (log_path and posixpath.dirname(log_path) != workdir):
         summary["anomalies"].append("progress_directory_mismatch")
         return _project_advice(summary)
@@ -755,9 +757,13 @@ def chem_compute_real_run_status(arguments: JsonDict) -> JsonDict:
         )
         if arguments.get("status_only") and include_scheduler and len(job_ids) == 1:
             observed = scheduler_observation(scheduler, job_ids)["jobs"][0]
-            if observed.get("status") in {"pending", "unknown"} or observed.get(
-                "workdir"
-            ) != arguments.get("remote_workdir"):
+            # remote_gaussian_progress discovers logs via squeue only. A finished
+            # allocation has no active entry, even with a verified accounting path.
+            if (
+                (observed.get("terminal_confirmed") and not arguments.get("progress_arguments"))
+                or observed.get("status") in {"pending", "unknown"}
+                or observed.get("workdir") != arguments.get("remote_workdir")
+            ):
                 progress_args["job_ids"] = []
         progress = (
             lifecycle_delegate_tool(
@@ -800,7 +806,11 @@ def chem_compute_real_run_status(arguments: JsonDict) -> JsonDict:
             )
             if monitoring["monitoring_evidence_status"] == "PASS":
                 monitoring.update(status="REVIEW", monitoring_evidence_status="REVIEW")
-            if progress_summary["status"] == "pending":
+            if progress_summary["status"] == "pending" or (
+                engine == "gaussian"
+                and progress_summary["scheduler_terminal_confirmed"]
+                and progress.get("status") == "SKIP"
+            ):
                 monitoring["status_evidence_blockers"] = [
                     blocker for blocker in monitoring["status_evidence_blockers"]
                     if blocker != "engine_progress_evidence_missing"

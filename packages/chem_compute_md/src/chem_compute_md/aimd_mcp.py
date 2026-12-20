@@ -678,7 +678,7 @@ def _reused_bindings(paths, request, selection, previous):
         if backfill.require_stress_tensor:
             from ase.io import read
 
-            atoms = read(path, format="extxyz")
+            atoms = read(path, format="extxyz", do_not_split_by_at_sign=True)
             if atoms.calc is None or "stress" not in atoms.calc.results:
                 raise ValueError("reused label lacks tensor stress evidence")
         results.append(

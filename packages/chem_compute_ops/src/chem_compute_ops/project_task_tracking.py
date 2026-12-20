@@ -636,6 +636,11 @@ def project_task_call(handler: Any, *, action_name: str | None = None) -> Any:
                 hydrated, record = tasks.hydrate_task(arguments, revise_unsubmitted=True)
             else:
                 hydrated, record = tasks.hydrate_task(arguments)
+            if (
+                action == "assess" and "scientific_spec" not in arguments
+                and record and "vasp_assessment_spec" in record
+            ):
+                hydrated["scientific_spec"] = record["vasp_assessment_spec"]
         except AuthorizationTicketRootPolicyError as exc:
             if exc.code == "evidence_root_not_configured":
                 return _finish(action, arguments, handler(arguments))

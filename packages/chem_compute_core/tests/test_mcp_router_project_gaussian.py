@@ -62,6 +62,11 @@ def test_gaussian_project_rechecks_gates_on_verified_parse_reuse(tmp_path, monke
     log.write_text(" Error termination\n")
     assert not run()["parse_reused"] and not run()["parse_reused"]
     assert len(reads) == 8
+    log.write_text(original + " SCF Done: E(RHF) = -84.12 A.U.\n")
+    for _ in range(2):
+        ambiguous = run()
+        assert not ambiguous["parse_reused"]
+        assert "ambiguous_restart_after_termination" in ambiguous["analysis_result"]["scientific_warnings"]
 
 
 def test_gaussian_reuse_requires_verified_native_parse_outside_controlled_mode(tmp_path, monkeypatch):

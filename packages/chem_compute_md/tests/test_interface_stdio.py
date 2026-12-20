@@ -308,6 +308,25 @@ def test_router(tmp_path):
             example["paths"] = [str(tmp_path / name) for name in example["paths"]]
             example["topology"] = str(tmp_path / example["topology"])
             documented = await stream(example)
+            # Validate even when the first source has just one frame and
+            # the first chunk of the next source already spans a cadence change.
+            joined = []
+            for name, indices in (("prefix", [0]), ("tail", [1, 3, 5])):
+                path = str(tmp_path / f"{name}.xtc")
+                with md.open(path, "w") as sink:
+                    sink.write(
+                        xyz[indices], time=t[indices], step=(t[indices] * 100).astype(np.int32),
+                        box=cells[indices],
+                    )
+                joined.append(path)
+            cadence = {key: example[key] for key in (
+                "topology", "surface", "carbon", "nitrogen", "edges_nm", "discard_ps",
+                "stride", "block_frames", "expected_last_step",
+            )}
+            cadence.update(paths=joined, detail="density", growing=True, chunk_frames=64)
+            await stream(cadence, expected="error")
+            recovered = await stream(cadence | dict(sampling_tick_ps=1, max_interval_ps=2))
+            assert recovered["observed_duration_ps"] == 5
             assert documented["duplicates_removed"] == 2
             assert [snapshot["step"] for snapshot in documented["snapshots"]] == [0, 500]
             assert documented["joint_blocks"]["elapsed"]["joint_occupied_time_fraction"] == [1]

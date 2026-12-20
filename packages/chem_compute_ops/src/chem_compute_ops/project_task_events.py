@@ -55,6 +55,10 @@ def _has_prepared_inputs(action: Any, arguments: dict[str, Any], result: dict[st
 
 def _event_context(action: Any, arguments: dict[str, Any], result: dict[str, Any], previous: Any, prepared_inputs: Any) -> Any:
     request = tasks._submission_request_arguments(arguments) if action == "submit" else arguments
+    if action == "assess" and previous.get("context", {}).get("engine") == "vasp":
+        # A post-run threshold or geometry check cannot change the submitted
+        # scientific_spec, which contributes to the calculation identity.
+        request = {key: value for key, value in request.items() if key != "scientific_spec"}
     context = {
         **previous.get("context", {}),
         **{key: request[key] for key in tasks.CONTEXT_FIELDS if request.get(key) is not None},
@@ -373,7 +377,11 @@ def _qualification_values(record: Any, previous: Any, result: dict[str, Any], *,
     previous_stage = tasks._canonical_task_stage(
         previous.get("lifecycle_stage") or tasks._observed_task_stage(previous, {})
     )
-    if same_calculation and tasks._assessment_matches_record(record, previous.get("assessment")):
+    if (
+        same_calculation
+        and record["action"] != "assess"
+        and tasks._assessment_matches_record(record, previous.get("assessment"))
+    ):
         record["assessment"] = deepcopy(previous.get("assessment"))
     else:
         record["assessment"] = None
@@ -401,6 +409,7 @@ def _qualification_values(record: Any, previous: Any, result: dict[str, Any], *,
     stage = tasks._observed_task_stage(record, result)
     if (
         same_calculation
+        and (previous_stage != "scientifically_qualified" or persisted_assessment is not None)
         and (
             (
                 stage in {"planned", "submitted", "running"}
@@ -574,6 +583,14 @@ def _save_task_event_locked(
     )
     if retained is not None:
         record["retained_vasp_collection"] = retained
+    if same_attempt and context.get("engine") == "vasp":
+        # Keep the latest evaluated criteria (including a stricter failed
+        # check) for the next review/advance, only within this attempt.
+        criteria = previous.get("vasp_assessment_spec")
+        if action == "assess" and result.get("summary") and "scientific_spec" in arguments:
+            criteria = arguments["scientific_spec"]
+        if criteria is not None:
+            record["vasp_assessment_spec"] = deepcopy(criteria)
     _observation_values(record, previous, result, action=action, same_calculation=same_calculation,
                         same_attempt=same_attempt)
     _analysis_values(record, previous, result, action=action, same_calculation=same_attempt)

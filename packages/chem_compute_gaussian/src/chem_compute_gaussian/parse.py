@@ -168,6 +168,8 @@ def _parser_quality_gate(
     data = parsed_result.data
     if not data.get("normal_termination"):
         blockers.append("gaussian_normal_termination_missing")
+    if data.get("results_after_termination"):
+        blockers.append("ambiguous_restart_after_termination")
     if data.get("failure_class") not in {None, "none"}:
         blockers.append(f"gaussian_failure_marker:{data['failure_class']}")
     if data.get("invalid_frequency_count"):

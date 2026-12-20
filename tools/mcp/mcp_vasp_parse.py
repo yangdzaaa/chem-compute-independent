@@ -40,6 +40,38 @@ def _digest(value):
     return hashlib.sha256(data).hexdigest()
 
 
+def _restore_prepared_inputs(arguments, task, collection, directory):
+    """Add pinned inputs to the private parser view, never to the output receipt."""
+    from project_tasks import task_directory
+
+    remote = (collection or {}).get("remote_workdir")
+    if not remote or remote != (task.get("context") or {}).get("remote_workdir"):
+        return {}
+    root, _ = task_directory(arguments)
+    restored = {}
+    for name in ("POSCAR", "KPOINTS"):
+        item = (task.get("input_identity") or {}).get(name) or {}
+        digest = item.get("sha256")
+        if (directory / name).exists() or not re.fullmatch(r"[0-9a-f]{64}", str(digest)):
+            continue
+        source = root / "inputs" / digest / name
+        if item.get("snapshot_path") != str(source):
+            continue
+        try:
+            if not source.is_file() or source.resolve() != source or source.stat().st_size > 2_000_000:
+                continue
+            with source.open("rb") as stream:
+                data = stream.read(2_000_001)
+        except OSError:
+            continue
+        if (len(data) <= 2_000_000 and len(data) == item.get("bytes")
+                and hashlib.sha256(data).hexdigest() == digest):
+            with (directory / name).open("xb") as stream:
+                stream.write(data)
+            restored[name] = {"sha256": digest, "bytes": len(data)}
+    return restored
+
+
 def _diagnose_snapshot(delegate, options, identity, project_root, task_id):
     """Serialize identical reads. Never replay an authorization, job or collection receipt."""
     from chem_compute_ops._file_lock import project_file_lock
@@ -334,12 +366,17 @@ def _project_facade_vasp_parse_snapshot(arguments: JsonDict, *, project_root: Pa
     )
     from project_tasks import latest_task
 
+    reference = {"project_root": str(project_root), "task_id": task_id}
     task_context = (
-        latest_task({"project_root": str(project_root), "task_id": task_id})
+        latest_task(reference)
         if os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT")
         else None
     )
     saved_incar = ((task_context or {}).get("input_identity", {}).get("INCAR") or {}).get("text")
+    prepared = (
+        _restore_prepared_inputs(reference, task_context, collection, output_dir)
+        if task_context and collection and identity and "OUTCAR" in identity else {}
+    )
     mode = normalize_execution_mode(
         arguments.get("execution_mode"), default=active_execution_mode() or configured_execution_mode()
     )
@@ -356,7 +393,7 @@ def _project_facade_vasp_parse_snapshot(arguments: JsonDict, *, project_root: Pa
                 if optional_string(arguments.get("task_family"))
                 else {}
             ),
-        }, identity if reusable else None, project_root, task_id,
+        }, {**(identity or {}), **prepared} if reusable else None, project_root, task_id,
     )
     if _project_facade_delegated_blocked(diagnosis):
         return _project_facade_projection(
@@ -453,6 +490,7 @@ def _project_facade_vasp_parse_snapshot(arguments: JsonDict, *, project_root: Pa
     }
     extra: JsonDict = {
         "parse_reused": reused,
+        **({"analysis_input_identity": prepared} if prepared else {}),
         "analysis_result": analysis_result,
         "analysis_feedback": _project_facade_vasp_analysis_feedback(
             analysis_result,
@@ -568,6 +606,8 @@ def _project_facade_vasp_analysis_result(
         or diagnosis.get("failure_class") == "completed_without_required_accuracy"
     ):
         warnings.append("vasp_not_converged")
+    elif convergence.get("status") == "unknown" and convergence.get("mode") == "ionic_and_electronic":
+        warnings.append("vasp_ionic_convergence_unverified")
     if health.get("endpoint_scf_converged") is False:
         warnings.append("vasp_electronic_not_converged")
     elif any(s.get("nonconverged_steps") for s in health.get("segments", [])):

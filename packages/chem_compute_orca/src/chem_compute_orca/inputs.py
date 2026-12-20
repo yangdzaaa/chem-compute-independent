@@ -15,6 +15,33 @@ ATOM = re.compile(rf"^\s*([A-Za-z]{{1,2}})\s+({NUMBER})\s+({NUMBER})\s+({NUMBER}
 GEOMETRY = re.compile(r"^\s*\*\s*(xyzfile|xyz)\s+(-?\d+)\s+([1-9]\d*)([^\r\n]*)", re.M | re.I)
 
 
+def printed_number(raw: str) -> float:
+    """Decode a Fortran token. Callers decide whether nonfinite values are admissible."""
+    return float(raw.replace("D", "E").replace("d", "e"))
+
+
+def angstrom_per_unit(unit: str) -> float:
+    if unit == "bohr":
+        from ase.units import Bohr
+
+        return Bohr
+    return 1.0
+
+
+def replace_positions(parsed, positions_angstrom):
+    """Replace only the coordinate fields, retaining comments and line endings."""
+    text = parsed["text"]
+    factor = angstrom_per_unit(parsed["input_length_unit"])
+    parts, cursor = [], 0
+    for (start, end), position in zip(parsed["atom_rows"], positions_angstrom, strict=True):
+        tokens = list(re.finditer(r"\S+", text[start:end]))
+        parts.append(text[cursor : start + tokens[1].start()])
+        parts.append("  ".join(f"{v / factor:.15f}" for v in position))
+        cursor = start + tokens[3].end()
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
 def conformer_input(candidate, settings):
     cores, memory = settings["nprocs"], settings["maxcore_mb"]
     if any(type(v) is not int or v < 1 for v in (cores, memory)):
@@ -27,6 +54,10 @@ def conformer_input(candidate, settings):
     audit = audit_input(text)
     if audit["blockers"]:
         raise ValueError(",".join(audit["blockers"]))
+    if audit["input_length_unit"] == "bohr":
+        # Candidate and IRC geometries are supplied in angstrom irrespective of route.
+        parsed = inspect_input(text)
+        return replace_positions(parsed, (row for _, row in parsed["atoms"]))
     return text
 
 
@@ -83,10 +114,7 @@ def inspect_input(text: str) -> dict[str, Any]:
                         if not match:
                             blockers.append("orca_cartesian_atom_invalid")
                         else:
-                            values = [
-                                float(v.replace("D", "E").replace("d", "e"))
-                                for v in match.groups()[1:]
-                            ]
+                            values = [printed_number(v) for v in match.groups()[1:]]
                             atoms.append((match[1], values))
                             rows.append((offset, offset + len(line)))
                     offset += len(line)
@@ -105,6 +133,8 @@ def inspect_input(text: str) -> dict[str, Any]:
     solvents = re.findall(r"(?i)\b(CPCM|SMD)\(([^)]+)\)", words)
     solvents.extend(("SMD", m[1]) for m in re.finditer(r'(?i)\bSMDsolvent\s+"([^"]+)"', visible))
     task_words = set(words.lower().split())
+    if "bohrs" in task_words and "angs" in task_words:
+        blockers.append("orca_conflicting_coordinate_units")
     reads_orbitals = "moread" in task_words or bool(re.search(r"(?i)\bguess\s+moread\b", visible))
     if reads_orbitals and not moinp:
         blockers.append("orca_moread_requires_explicit_moinp")
@@ -130,6 +160,7 @@ def inspect_input(text: str) -> dict[str, Any]:
     return {
         "text": text,
         "keywords": words,
+        "input_length_unit": "bohr" if "bohrs" in task_words else "angstrom",
         "keyword_matches": keywords,
         "geometry_match": geometry,
         "pal_matches": pal,
@@ -190,6 +221,7 @@ def audit_input(text: str) -> dict[str, Any]:
         key: parsed[key]
         for key in (
             "keywords",
+            "input_length_unit",
             "nprocs",
             "maxcore_mb",
             "charge",

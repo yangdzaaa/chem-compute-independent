@@ -1009,6 +1009,8 @@ class _ProjectVaspActions:
         values, record = hydrate_task(arguments)
         if not record:
             raise ValueError("task_record_missing")
+        if "scientific_spec" not in arguments and "vasp_assessment_spec" in record:
+            values["scientific_spec"] = record["vasp_assessment_spec"]
         assessment, source, input_directory, binding, previous_stage = self.assess_source(
             values, record, required_inputs=("INCAR", "POSCAR", "KPOINTS")
         )

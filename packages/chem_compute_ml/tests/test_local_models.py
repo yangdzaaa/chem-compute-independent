@@ -686,7 +686,7 @@ def test_grouped_summary_skill_schema_and_recovery(local_models, monkeypatch):
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 
     request = skill_example("chem-ml-real-compute-runbook", "mlip_score_structure", case="grouped_summary")
-    source = local_models / "candidates.extxyz"
+    source = local_models / "CO@surface.xyz"
     write(source, [Atoms(symbol, positions=[[0, 0, 1]], cell=[5, 5, 5], pbc=True)
                    for symbol in ("Cu", "Cu", "Pd")])
     arguments = request["arguments"]
@@ -717,7 +717,7 @@ def test_grouped_summary_skill_schema_and_recovery(local_models, monkeypatch):
         assert all(m["blockers"] == ["local_structure_fingerprint_mismatch"] for m in stale["models"])
         arguments["expected_input_sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
         assert call_mcp_tool(process, "chem_compute_call_tool", request, 7)["result"]["status"] == "preview"
-        frames = read(source, index=":")
+        frames = read(source, index=":", do_not_split_by_at_sign=True)
         frames[-1].info["spin"] = 2
         write(source, frames)
         arguments["expected_input_sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
@@ -777,6 +777,28 @@ def test_indexed_extxyz_window_matches_ase_and_invalidates_on_rewrite(tmp_path):
     pin = hashlib.sha256(path.read_bytes()).hexdigest()
     assert not _extxyz_offsets(path, pin)
     assert list(map(encode, _read_frames(path, index, pin))) == actual
+
+
+@pytest.mark.parametrize("index", [-1, slice(0, 2)])
+def test_local_score_reads_the_hashed_file_with_literal_at_sign(tmp_path, index):
+    from ase import Atoms
+    from ase.io import write
+    from chem_compute_ml.local_runtime import _source_window
+
+    source = tmp_path / "slab.xyz@CO.xyz"
+    write(tmp_path / "slab.xyz", Atoms("Cu"))
+    write(source, [Atoms("Si"), Atoms("Pd")], format="extxyz")
+    pin = hashlib.sha256(source.read_bytes()).hexdigest()
+    digest, frames = _source_window(source, index, {"expected_input_sha256": pin}, None)
+    assert digest == pin
+    expected = ["Pd"] if index == -1 else ["Si", "Pd"]
+    assert [str(frame.symbols) for frame in frames] == expected
+
+    # An unsupported literal suffix must not redirect to an existing trajectory.
+    alias = source.rename(tmp_path / "slab.xyz@0")
+    result = local_inference(dict(structure=str(alias), dry_run=True))
+    assert result["status"] == "failed"
+    assert result["blockers"] == ["unsupported_local_structure_format"]
 
 
 def test_model_panel_shares_post_worker_hash_and_rejects_later_change(tmp_path, monkeypatch):

@@ -30,9 +30,9 @@ _NEVPT2_HEADER = re.compile(r"(?im)^[ \t]*NEVPT2 TOTAL ENERGIES[ \t\r]*$")
 _NEVPT2_ROOT = re.compile(
     rf"(?im)^[ \t]*(\d+):[ \t]+(\d+)[ \t]+(\d+)[ \t]+({NUMBER})[ \t]+EDIAG\[\d+\]",
 )
-_NORMAL_END = re.compile(r"(?im)^[ \t]*\*+[ \t]*ORCA TERMINATED NORMALLY\b")
-_FAILURE = re.compile(
-    r"(?i)SCF NOT CONVERGED|TERMINATED ABNORMALLY|FINISHED BY ERROR|ERROR TERMINATION",
+NORMAL_END = re.compile(r"(?im)^[ \t]*\*+[ \t]*ORCA TERMINATED NORMALLY[ \t]*\*+")
+RUN_ERROR = re.compile(
+    r"SCF (?:HAS )?NOT CONVERGED|TERMINATED ABNORMALLY|FINISHED BY ERROR|ERROR TERMINATION", re.I,
 )
 _ENERGY_LABELS = {label for labels in CORRELATED_METHODS.values() for label in labels}
 CORRELATION_MARKER = "|".join(re.escape(label) for label in sorted(_ENERGY_LABELS))
@@ -45,7 +45,7 @@ RESULT_LINE = re.compile(
 )
 STREAM_MARKER = (
     CORRELATION_MARKER + r"|CAS-SCF STATES FOR BLOCK|THE CAS-SCF|^[ \t]*ROOT[ \t]+\d+:"
-    r"|THE COUPLED-CLUSTER ITERATIONS HAVE|ITERATIVE TRIPLES|TERMINATED ABNORMALLY|FINISHED BY ERROR"
+    r"|THE COUPLED-CLUSTER ITERATIONS HAVE|ITERATIVE TRIPLES"
     r"|NEVPT2 TOTAL ENERGIES|NEVPT2 TRANSITION ENERGIES|EDIAG\["
     r"|^[ \t]*(?:\|[ \t]*\d+>[ \t]*)?%casscf\b"
     r"|DOING ONE FINAL ITERATION FOR PRINTING|CASSCF RESULTS|N\(occ\)"
@@ -92,9 +92,9 @@ def _value(raw):
 
 def corroborate_total(segment, level, energy):
     """Tie a requested post-HF energy to its printed total before job termination."""
-    ending = _NORMAL_END.search(segment)
+    ending = NORMAL_END.search(segment)
     stop = ending.start() if ending else len(segment)
-    if _FAILURE.search(segment):
+    if RUN_ERROR.search(segment):
         raise ValueError("orca_electronic_termination_invalid")
     labels = CORRELATED_METHODS[level]
     if level not in {"MP2", "RI-MP2"}:
@@ -120,7 +120,7 @@ def corroborate_total(segment, level, energy):
 
 def casscf_states(segment):
     """Read printed converged CI roots, separate from iterative E(CAS)."""
-    ending = _NORMAL_END.search(segment)
+    ending = NORMAL_END.search(segment)
     limit = ending.start() if ending else len(segment)
     convergence = list(re.compile(_CAS_CONVERGED, re.I).finditer(segment, 0, limit))
     if not convergence:
@@ -191,8 +191,8 @@ def multireference_evidence(segment, route):
     method = echoed_methods(segment, route)
     if not method["multireference_methods"]:
         return None
-    ending = _NORMAL_END.search(segment)
-    if ending is None or _FAILURE.search(segment):
+    ending = NORMAL_END.search(segment)
+    if ending is None or RUN_ERROR.search(segment):
         return {"status": "unverified_termination", "request": method}
     scoped = segment[:ending.start()]
     roots = casscf_states(scoped)

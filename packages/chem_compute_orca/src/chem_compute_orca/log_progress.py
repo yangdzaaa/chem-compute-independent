@@ -3,7 +3,8 @@
 import math
 import re
 
-from .electronic_methods import RESULT_LINE
+from .electronic_methods import NORMAL_END, RESULT_LINE, RUN_ERROR
+from .inputs import printed_number
 from .results import (
     FINAL_ENERGY,
     IRC_POINT,
@@ -13,8 +14,6 @@ from .results import (
     scan_coordinate,
     starts_job,
 )
-
-_RUN_ERROR = re.compile(r"error termination|terminated abnormally|SCF NOT CONVERGED|finished by error", re.I)
 
 
 def _finish_scan_point(state, progress):
@@ -39,8 +38,10 @@ def advance(state, raw):
         offset += len(data)
         if p["termination"] == "normal" and RESULT_LINE.match(line):
             p.update(termination="error", reason="ambiguous_restart_after_termination")
+        if "scan_step" in state and line.startswith("FINAL SINGLE POINT ENERGY"):
+            state["scan_step"].pop("energy_hartree", None)
         if m := FINAL_ENERGY.fullmatch(line):
-            value = float(m[1].replace("D", "E").replace("d", "e"))
+            value = printed_number(m[1])
             if math.isfinite(value):
                 trend = p.setdefault("energy_trend_hartree", [])
                 trend.append(value)
@@ -53,9 +54,11 @@ def advance(state, raw):
         if "VIBRATIONAL FREQUENCIES" in line:
             state["frequencies"] = True
             p.update(frequency_count=0, imaginary_count=0)
-        if state.get("frequencies") and (m := re.match(rf"\d+:\s*({NUMBER})\s*cm\*\*-1", line)):
-            p["frequency_count"] += 1
-            p["imaginary_count"] += int(m[1].startswith("-") and float(m[1].replace("D", "E")) < 0)
+        if state.get("frequencies") and (m := re.match(rf"\d+:\s*({NUMBER})\s*cm(?:\*\*|\^)?-1\b", line)):
+            frequency = printed_number(m[1])
+            if math.isfinite(frequency):
+                p["frequency_count"] += 1
+                p["imaginary_count"] += int(frequency < 0)
         if m := IRC_POINT.match(line):
             p["irc_point"] = int(m[1])
         if p["termination"] == "normal" and re.match(r"[ *=\-]*IRC\b", line, re.I):
@@ -83,13 +86,14 @@ def advance(state, raw):
                 re.I,
             )
         ):
-            value, threshold = (float(x.replace("D", "E")) for x in m.group(2, 3))
+            value, threshold = map(printed_number, m.group(2, 3))
             table = state["table"]
             key = m[1].lower()
             if (
                 key in table
                 or not value >= 0
                 or not threshold > 0
+                or not math.isfinite(threshold)
                 or not math.isfinite(value / threshold)
             ):
                 del state["table"]
@@ -105,9 +109,9 @@ def advance(state, raw):
                     ratios = p.setdefault("max_gradient_ratio_trend", [])
                     ratios.append(table["max gradient"]["ratio"])
                     del ratios[:-5]
-        if _RUN_ERROR.search(line):
+        if RUN_ERROR.search(line):
             p.update(termination="error", reason=line[:180])
-        elif "ORCA TERMINATED NORMALLY" in line and p["termination"] != "error":
+        elif NORMAL_END.match(line) and p["termination"] != "error":
             _finish_scan_point(state, p)
             p["termination"] = "normal"
     state["offset"] = offset
