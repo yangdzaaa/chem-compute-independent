@@ -78,6 +78,65 @@ def test_retained_constraints_require_same_remote_run_and_exact_bytes(tmp_path, 
     assert restore("/scratch/h2") == {}
 
 
+def test_frequency_review_counts_beyond_preview_and_optional_task_type(tmp_path):
+    tool = "vasp_acceptance_check"
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("IBRION=5\nEDIFF=1E-6\n")
+    (tmp_path / "runbook.md").write_text("frequency")
+    (tmp_path / "OSZICAR").write_text("1 F= -2.0 E0= -2.0\n")
+    (tmp_path / "OUTCAR").write_text(
+        "".join(f" {i} f/i= 0.010000 THz 0.333564 cm-1\n" for i in range(1, 21))
+        + " 21 f/i= 1.000000 THz 33.356410 cm-1\nGeneral timing and accounting informations\n"
+    )
+    with start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}) as process:
+        initialize_mcp(process)
+        req = skill_example("chem-vasp-real-compute-runbook", tool, case="full_spectrum")
+        req["arguments"]["workdir"] = str(tmp_path)
+        result = call_mcp_tool(process, "chem_compute_call_tool", req, 2)
+        assert result["call_status"] == "ok", result
+        review = result["result"]["frequency_review"]
+        assert review["imaginary_mode_count"] == 1
+        assert review["imaginary_modes_cm1"] == [-33.35641]
+        assert "frequency_imaginary_mode_limit_exceeded" in result["result"]["blockers"]
+        req["arguments"]["imaginary_mode_tolerance_cm1"] = 0
+        review = call_mcp_tool(process, "chem_compute_call_tool", req, 3)["result"]["frequency_review"]
+        assert review["imaginary_mode_count"] == 21
+        assert len(review["imaginary_modes_cm1"]) == 20
+
+
+def test_static_output_alignment_and_repair_through_stdio(tmp_path):
+    tool = "vasp_diagnose_convergence"
+    project = tmp_path / "project"
+    run = project / "static"
+    run.mkdir(parents=True)
+    outcar = "vasp.6.2.1\nfree energy TOTEN = -10.0000001 eV\nGeneral timing and accounting informations\n"
+    dav = "DAV:  15  -0.1E+02 -0.60E-05 -0.26E-07 16 0.15E-03\n"
+    oszicar = dav + "  1 F= -10.0 E0= -10.0 d E =-.35E-12\n"
+    (run / "INCAR").write_text("NSW=0\nEDIFF=1e-5\n")
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(project), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence")}
+    with start_mcp_server("compute", env_overrides=env) as process:
+        initialize_mcp(process)
+        request = skill_example("chem-vasp-real-compute-runbook", tool, case="static_alignment")
+        request["arguments"]["workdir"] = str(run)
+        for number, (raw, steps, reason) in enumerate([
+            (outcar, oszicar, None),
+            (outcar, oszicar.replace("F= -10", "F= -11"), "oszicar_outcar_energy_mismatch"),
+            (outcar, oszicar + dav, "oszicar_newer_electronic_cycle_pending"),
+            (outcar, dav + "DAV: 16 ***** 1E-7 -1E-8****\n", "oszicar_last_electronic_step_invalid"),
+            (outcar + "vasp.6.4.3\nIteration 1( 1)\n", oszicar, "outcar_multiple_run_headers"),
+            (outcar, oszicar, None),
+        ], start=2):
+            (run / "OUTCAR").write_text(raw)
+            (run / "OSZICAR").write_text(steps)
+            result = call_mcp_tool(process, "chem_compute_call_tool", request, number)["result"]
+            if reason:
+                assert result["convergence"]["status"] == "unknown"
+                assert result["failure_class"] == "output_alignment_unverified"
+                assert reason in result["convergence"]["evidence"]["blockers"]
+            else:
+                assert result["convergence"]["status"] == "converged"
+
+
 def test_tilted_relaxation_and_corrupt_mpi_output_through_mcp(tmp_path):
     skill = "chem-vasp-real-compute-runbook"
     diagnose, recover = "vasp_diagnose_convergence", "vasp_recovery_advice"

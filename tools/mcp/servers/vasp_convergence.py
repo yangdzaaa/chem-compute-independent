@@ -365,7 +365,7 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
             {
                 "path": str(outcar_path),
                 "max_bytes": 2_000_000,
-                "_health_options": arguments,
+                "_health_options": {**arguments, "_all_imaginary_modes": True},
                 "_poscar_path": Path(arguments["poscar"]) if arguments.get("poscar") else None,
             },
             observe=observe_outcar,
@@ -402,6 +402,9 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
         outcar or {},
         is_frequency=normalized_task_type in {"phonon", "frequency", "freq"} or inferred_frequency,
     )
+    # The public preview is bounded. Threshold counts above use the entire spectrum.
+    if outcar and outcar.get("frequency_imaginary_modes_cm1"):
+        outcar["frequency_imaginary_modes_cm1"] = outcar["frequency_imaginary_modes_cm1"][:20]
     requires_contcar = normalized_task_type not in {"phonon"} and not inferred_frequency
     failure_class = "unknown"
     action = "inspect OUTCAR/OSZICAR and rerun parser with full files"
@@ -416,6 +419,9 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
     elif outcar and outcar["error_markers"]:
         failure_class = "runtime_error_marker"
         action = "open repair branch and inspect OUTCAR error markers"
+    elif convergence["mode"] == "output_alignment":
+        failure_class = "output_alignment_unverified"
+        action = "separate concatenated runs or recollect matching OUTCAR and OSZICAR before comparison"
     elif outcar and outcar["nelm_reached"]:
         failure_class = "electronic_nonconvergence"
         action = "inspect NELM/ALGO/MIXING/EDIFF settings and restart policy"
@@ -587,6 +593,30 @@ def classify_vasp_convergence(
             "status": "unknown",
             "mode": "incomplete_log",
             "reason": "OUTCAR was sampled; full evidence is required for qualification.",
+        }
+    issues = []
+    if outcar_summary.get("run_header_count", 0) > 1:
+        issues.append("outcar_multiple_run_headers")
+    if completed and is_static and not is_frequency:
+        import math
+
+        # Use the same OSZICAR print tolerance as the XML cross-check.
+        toten = outcar_summary.get("total_energy_ev")
+        free = oszicar_summary.get("last_free_energy")
+        if toten is not None and free is not None and not math.isclose(
+            toten, free, abs_tol=5e-5, rel_tol=5e-8
+        ):
+            issues.append("oszicar_outcar_energy_mismatch")
+        if oszicar_summary.get("ionic_step_count") and oszicar_summary.get("pending_electronic_steps"):
+            issues.append("oszicar_newer_electronic_cycle_pending")
+        if oszicar_summary.get("electronic_step_count") and not oszicar_summary.get("last_electronic_step"):
+            issues.append("oszicar_last_electronic_step_invalid")
+    if issues:
+        return {
+            "status": "unknown",
+            "mode": "output_alignment",
+            "evidence": {"blockers": issues, "outcar_completed": completed},
+            "reason": ", ".join(issues),
         }
     if ionic_marker and completed and not outcar_summary.get("nelm_reached"):
         ediffg = float_or_none(incar.get("EDIFFG"))

@@ -26,7 +26,7 @@ from mcp_project_context import _project_facade_result_payload as _project_facad
 def _parser_version():
     from mcp_identity import runtime_server_version
 
-    versions = [runtime_server_version()]
+    versions = [runtime_server_version(), "vasp.output-alignment.v1"]
     for lib in ("ase", "pymatgen", "pymatgen-core", "numpy"):
         try:
             versions.append(version(lib))
@@ -638,12 +638,15 @@ def _project_facade_vasp_analysis_result(
         for name in ("OUTCAR", "OSZICAR", "CONTCAR", "vasprun.xml", "vasp.err")
     }
     energy = outcar.get("total_energy_ev")
-    if energy is None:
+    if energy is None and outcar.get("run_header_count", 0) <= 1:
         energy = oszicar.get("last_free_energy")
     max_force = outcar.get("max_force_ev_per_ang")
     health = diagnosis.get("trajectory_health") or {}
     summary = _diagnostic_summary(diagnosis, outcar, health, files)
     warnings: list[str] = []
+    if convergence.get("mode") == "output_alignment":
+        warnings.append("vasp_output_alignment_unverified")
+        warnings.extend(convergence["evidence"]["blockers"])
     if not files["OUTCAR"] and not files["OSZICAR"]:
         warnings.append("vasp_output_missing")
     if not files["CONTCAR"]:
