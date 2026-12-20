@@ -163,6 +163,19 @@ def test_source_stdio_deployed_scoring_and_recovery(deployed_model):
     asyncio.run(_deployed_stdio(deployed_model))
 
 
+def test_cell_determinant_preserves_signed_volume_and_derivatives():
+    torch = pytest.importorskip("torch")
+    from chem_compute_ml.local_worker import _cell_determinant
+
+    cell = torch.tensor([[3.0, 0.1, 1.0], [1.5, 4.0, 0.2], [0.4, -0.5, 5.0]], dtype=torch.float32)
+    batch = torch.stack([cell, cell.flip(0)]).requires_grad_()
+    observed, reference = _cell_determinant(batch), torch.linalg.det(batch)
+    torch.testing.assert_close(observed, reference)
+    torch.testing.assert_close(
+        torch.autograd.grad(observed.sum(), batch)[0], torch.autograd.grad(reference.sum(), batch)[0],
+    )
+
+
 def test_registered_mace_and_sevennet_cpu_smoke_via_stdio(tmp_path):
     from chem_compute_ml.local_catalog import read_catalog
 
@@ -219,7 +232,7 @@ async def _registered_model_stdio(tmp_path, refs):
             async def score(device, mps_fallback=False, *, ref=ref, base=base):
                 options = (
                     {"dtype": "float32"}
-                    if ref == "mace/mpa-existing" and device == "mps"
+                    if device == "mps"
                     else {}
                 )
                 return await client.call_tool("chem_compute_call_tool", {
@@ -263,40 +276,20 @@ async def _registered_model_stdio(tmp_path, refs):
             accelerated = await score("mps")
             assert not accelerated.isError, accelerated
             accelerated_result = accelerated.structuredContent["result"]
-            assert accelerated_result["status"] in {"ok", "failed"}
+            if (accelerated_result.get("worker_error") or {}).get("error") == "local_mlip_mps_device_unavailable":
+                continue
+            assert accelerated_result["status"] == "ok", accelerated_result
             assert accelerated_result["selection"]["mps_fallback"] is False
-            if accelerated_result["status"] == "ok":
-                assert accelerated_result["device"] == "mps"
-                assert len(accelerated_result["records"]) == 1
-                assert accelerated_result["runtime_resources"]["environment"]["PYTORCH_ENABLE_MPS_FALLBACK"] == "0"
-                accelerator_outcome = "ok"
-            else:
-                assert accelerated_result["selection"]["device"] == "mps"
-                assert accelerated_result.get("execution_completed") is False
-                if accelerated_result["worker_error"]["error"] == "local_mlip_mps_device_unavailable":
-                    continue
-                if ref == "7net-0-11jul2024":
-                    assert "scatter_reduce" in accelerated_result["worker_error"]["error"]
-                accelerator_outcome = json.dumps(accelerated_result.get("worker_error", {}), default=str)
-                assert accelerator_outcome
-            if ref == "mace/mpa-existing":
-                if accelerated_result["status"] == "ok":
-                    assert accelerated_result["device"] == "mps"
-                    native_energy_delta = abs(
-                        accelerated_result["records"][0]["energy_ev"]
-                        - precision_score["records"][0]["energy_ev"]
-                    )
-                    native_force_delta = np.asarray(
-                        accelerated_result["records"][0]["forces_ev_per_angstrom"], dtype=float
-                    ) - np.asarray(
-                        precision_score["records"][0]["forces_ev_per_angstrom"], dtype=float
-                    )
-                    assert native_energy_delta < 1e-4
-                    assert float(np.sqrt(np.mean(native_force_delta**2))) < 1e-4
-                else:
-                    native_error = accelerated_result["worker_error"]
-                    assert native_error["error_type"] == "NotImplementedError"
-                    assert "linalg_det" in native_error["error"]
+            assert accelerated_result["device"] == "mps"
+            assert accelerated_result["runtime_resources"]["environment"]["PYTORCH_ENABLE_MPS_FALLBACK"] == "0"
+            cpu = (precision_score if ref == "mace/mpa-existing" else result)["records"][0]
+            gpu = accelerated_result["records"][0]
+            assert gpu["evaluated_device"] == "mps"
+            assert gpu["energy_ev"] == pytest.approx(cpu["energy_ev"], abs=1e-4)
+            for field, tolerance in (
+                ("forces_ev_per_angstrom", 1e-4), ("stress_tensile_ev_per_angstrom3", 3e-6),
+            ):
+                np.testing.assert_allclose(gpu[field], cpu[field], rtol=0, atol=tolerance)
             if ref == "mace/mpa-existing":
                 fallback_args = {
                     **mace_mps_example, "structure": str(source), "project_root": str(tmp_path),
@@ -345,7 +338,7 @@ async def _registered_model_stdio(tmp_path, refs):
                         precision_score["records"][0]["stress_tensile_ev_per_angstrom3"], atol=3e-6,
                     )
                     print(
-                        f"MACE CPU-f32-vs-MPS with operator fallback |dE|="
+                        f"MACE CPU-f32-vs-MPS with fallback allowed |dE|="
                         f"{fallback_energy_delta:.3g} eV, force RMSE="
                         f"{fallback_force_rmse:.3g} eV/angstrom"
                     )
@@ -362,7 +355,7 @@ async def _registered_model_stdio(tmp_path, refs):
                         cpu["stress_tensile_ev_per_angstrom3"], atol=3e-6,
                     )
                     print(
-                        f"SevenNet CPU/MPS hybrid dE={abs(mixed['energy_ev'] - cpu['energy_ev']):.3g} eV, "
+                        f"SevenNet MPS with fallback allowed dE={abs(mixed['energy_ev'] - cpu['energy_ev']):.3g} eV, "
                         f"CPU/MPS model load {result['model_load_seconds']:.3f}/"
                         f"{fallback_result['model_load_seconds']:.3f}s, "
                         f"RSS {result['worker_peak_rss_bytes']}/{fallback_result['worker_peak_rss_bytes']} B"
@@ -371,7 +364,7 @@ async def _registered_model_stdio(tmp_path, refs):
             else:
                 fallback_outcome = json.dumps(fallback_result.get("worker_error", {}), default=str)
             assert fallback_result["status"] == "ok", fallback_result
-            print(f"{ref}: cpu=ok mps_no_fallback={accelerator_outcome} mps_cpu_fallback={fallback_outcome}")
+            print(f"{ref}: cpu=ok mps_no_fallback=ok mps_fallback_allowed={fallback_outcome}")
 
 
 async def _deployed_stdio(case):

@@ -131,11 +131,30 @@ def test_explicit_local_device_is_bound_without_silent_fallback(local_models):
         symbols=["Cu"], pbc=[True] * 3,
     )
     assert precision["device"] == "mps" and precision["dtype"] == "float32"
+    for options in ({}, {"dtype": "float64", "mps_fallback": True}):
+        with pytest.raises(ValueError, match="local_mace_mps_requires_float32_calculator"):
+            select_local_model(
+                {"weight_ref": "mace/mh-1", "device": "mps", **options}, symbols=["Cu"], pbc=[True] * 3,
+            )
     with pytest.raises(ValueError, match="local_model_dtype_override_not_supported"):
         select_local_model(
             {"weight_ref": "chgnet-0.3.0", "dtype": "float32"},
             symbols=["Cu"], pbc=[True] * 3,
         )
+
+
+def test_sevennet_explicit_precision_must_match_registration(local_models, monkeypatch):
+    catalog = read_catalog()
+    catalog["models"]["sevennet-test"] = dict(
+        catalog["models"]["mace/mh-1"], model_id="sevennet", weight_ref="sevennet-test",
+        variant="generic", dtype="float32", head=None, available_heads=[],
+    )
+    monkeypatch.setattr("chem_compute_ml.local_catalog.read_catalog", lambda: catalog)
+    args = {"weight_ref": "sevennet-test", "device": "mps"}
+    system = dict(symbols=["Si"], pbc=[True] * 3)
+    assert select_local_model(dict(args, dtype="float32"), **system) == select_local_model(args, **system)
+    with pytest.raises(ValueError, match="local_model_dtype_override_not_supported"):
+        select_local_model(dict(args, dtype="float64"), **system)
 
 
 def test_surface_applicability_limits(local_models):

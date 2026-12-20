@@ -57,29 +57,51 @@ def _observed_graph_cutoffs(calculator, model_id):
             if type(value) in (float, int) and value > 0 and math.isfinite(value)}
 
 
-def _mace_mps_node_energy(calculator, torch):
-    """Keep ScaleShiftMACE 0.3.16's per-atom diagnostic in float32 on MPS."""
+def _cell_determinant(cell):
+    """Scalar triple product, retaining batch dimensions, handedness and gradients."""
+    a, b, c = cell.unbind(-2)
+    ax, ay, az = a.unbind(-1)
+    bx, by, bz = b.unbind(-1)
+    cx, cy, cz = c.unbind(-1)
+    return ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)
+
+
+def _mps_calculation(calculator, torch, family):
+    """Use equivalent MPS tensor operations only inside the selected calculator."""
     from torch.overrides import TorchFunctionMode
 
-    class NodeEnergyDtype(TorchFunctionMode):
+    class MpsOperations(TorchFunctionMode):
         def __torch_function__(self, func, types, args=(), kwargs=None):
+            kwargs = kwargs or {}
+            if (
+                family == "sevennet" and func is torch.Tensor.scatter_reduce_
+                and len(args) == 4 and kwargs.get("reduce") == "sum"
+                and kwargs.get("include_self", True) is True and args[0].device.type == "mps"
+            ):
+                return args[0].scatter_add_(*args[1:])
+            if (
+                family == "mace" and func is torch.linalg.det and len(args) == 1 and not kwargs
+                and args[0].device.type == "mps" and args[0].shape[-2:] == (3, 3)
+            ):
+                return _cell_determinant(args[0])
             # ScaleShiftMACE.forward explicitly calls .double() on copies
             # used for node_energy. The E/F/stress derivatives use inter_e.
             if (
-                func is torch.Tensor.double and args[0].device.type == "mps"
+                family == "mace" and func is torch.Tensor.double and args[0].device.type == "mps"
                 and args[0].dtype == torch.float32 and args[0].ndim == 1
             ):
                 return args[0]
-            return func(*args, **(kwargs or {}))
+            return func(*args, **kwargs)
 
     calculate = calculator.calculate
 
     def calculate_on_mps(*args, **kwargs):
-        with NodeEnergyDtype():
+        with MpsOperations():
             return calculate(*args, **kwargs)
 
     calculator.calculate = calculate_on_mps
-    calculator._chem_compute_mace_node_energy_dtype = "float32"
+    if family == "mace":
+        calculator._chem_compute_mace_node_energy_dtype = "float32"
 
 
 def _calculator(payload: Any) -> Any:
@@ -112,6 +134,8 @@ def _calculator(payload: Any) -> Any:
             device=device,
             modal=payload["model_modal"],
         )
+        if device == "mps" and _package_version("sevennet") == "0.12.1":
+            _mps_calculation(calculator, torch, "sevennet")
     elif model_id == "chgnet":
         CHGNet = importlib.import_module("chgnet.model").CHGNet
         CHGNetCalculator = importlib.import_module("chgnet.model.dynamics").CHGNetCalculator
@@ -187,7 +211,7 @@ def _calculator(payload: Any) -> Any:
                 calculator.models = [model.to(dtype=torch.float32, device=device) for model in calculator.models]
                 calculator.device = torch.device(device)
                 if node_energy_compat:
-                    _mace_mps_node_energy(calculator, torch)
+                    _mps_calculation(calculator, torch, "mace")
     elif model_id == "matgl":
         matgl = importlib.import_module("matgl")
         PESCalculator = importlib.import_module("matgl.ext.ase").PESCalculator

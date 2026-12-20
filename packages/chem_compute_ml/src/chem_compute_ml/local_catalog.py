@@ -276,12 +276,15 @@ def select_local_model(
     if mps_fallback and device != "mps":
         raise ValueError("local_mps_fallback_requires_mps_device")
     if "dtype" in arguments:
-        if recipe["model_id"] not in {"mace", "orb", "upet"}:
+        fixed_sevennet = recipe["model_id"] == "sevennet" and arguments["dtype"] == recipe.get("dtype")
+        if recipe["model_id"] not in {"mace", "orb", "upet"} and not fixed_sevennet:
             raise ValueError("local_model_dtype_override_not_supported")
         dtype = arguments["dtype"]
         if dtype not in {"float32", "float64"}:
             raise ValueError("local_model_dtype_not_supported")
         recipe["dtype"] = dtype
+    if device == "mps" and recipe["model_id"] == "mace" and recipe["dtype"] != "float32":
+        raise ValueError("local_mace_mps_requires_float32_calculator")
     recipe.update({
         "device": device,
         "mps_fallback": mps_fallback,

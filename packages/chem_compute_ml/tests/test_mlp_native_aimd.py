@@ -685,7 +685,11 @@ async def _mace_serving(python, work, model_sha, energy, forces, stress):
             error = native["worker_error"]["error"]
             if error == "local_mlip_mps_device_unavailable":
                 return
-            assert "linalg_det" in error, native
+            pytest.fail(str(native))
+        assert native["device"] == "mps"
+        np.testing.assert_allclose(
+            native["records"][0]["stress_tensile_ev_per_angstrom3"], stress, rtol=0, atol=2e-7,
+        )
         mixed, elapsed = await score(device="mps", dtype="float32", mps_fallback=True)
         assert mixed["status"] == "ok", mixed
         assert mixed["device"] == mixed["requested_device"] == "mps"
@@ -697,7 +701,7 @@ async def _mace_serving(python, work, model_sha, energy, forces, stress):
         np.testing.assert_allclose(
             accelerated["stress_tensile_ev_per_angstrom3"], stress, rtol=0, atol=2e-7,
         )
-        print(f"MACE MPS with operator fallback {elapsed:.3f}s, load {mixed['model_load_seconds']:.3f}s, "
+        print(f"MACE MPS with fallback allowed {elapsed:.3f}s, load {mixed['model_load_seconds']:.3f}s, "
               f"RSS {mixed['worker_peak_rss_bytes']} B, |dE|={abs(accelerated['energy_ev'] - energy):.3g} eV")
 
 

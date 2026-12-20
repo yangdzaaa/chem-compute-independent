@@ -255,11 +255,15 @@ results/run deployed.pth` on your own training directory. Use that
 deployed artifact and its digest for ASE scoring on the test split.
 [NequIP 0.6.2 native configuration](https://github.com/mir-group/nequip/blob/v0.6.2/configs/example.yaml)
 
-For the locally registered MACE 0.3.16 ScaleShiftMACE model, the Apple
-GPU option below runs the model on MPS at float32. The ASE worker uses
-float32 for MACE's per-atom energy diagnostic on MPS. PyTorch may run
-unsupported operators on CPU. The tested stress path uses CPU fallback
-for the cell determinant. Compare against the same CPU weights with
+For MACE 0.3.16 ScaleShiftMACE the ASE worker loads the checkpoint on CPU,
+then evaluates in float32 on MPS, including the per-atom diagnostic.
+The cell volume uses the absolute scalar triple product. SevenNet 0.12.1
+uses [scatter addition](https://docs.pytorch.org/docs/stable/generated/torch.Tensor.scatter_add_.html)
+for [sum reductions that include the destination](https://docs.pytorch.org/docs/stable/generated/torch.Tensor.scatter_reduce_.html).
+These operations work with `mps_fallback=false` in scoring, short relaxation,
+registered NVT and NEB. The example below permits CPU fallback for other
+unsupported operations. Other MACE model classes may run entirely on CPU
+when fallback is allowed. Compare against the same CPU weights with
 explicit float32 and report `device`, `requested_device`, `mps_fallback`
 and `runtime_resources.mace_node_energy_dtype`. When a score is reused
 without loading the model, `records[].evaluated_device` identifies where it

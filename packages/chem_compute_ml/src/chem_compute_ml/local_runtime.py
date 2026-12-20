@@ -32,7 +32,7 @@ LOCAL_FIELDS = {
     },
     "dtype": {
         "type": "string", "enum": ["float32", "float64"],
-        "description": "Optional inference precision override for MACE, Orb or UPET. Precision is never changed automatically for a requested device.",
+        "description": "Optional precision override for MACE, Orb or UPET. MACE on MPS requires explicit float32. SevenNet accepts only the registered precision.",
     },
     "system_kind": {"type": "string", "enum": ["molecule", "material"]},
     "purpose": {

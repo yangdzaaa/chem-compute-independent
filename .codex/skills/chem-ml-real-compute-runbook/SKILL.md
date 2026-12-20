@@ -391,7 +391,28 @@ If the trajectory records dissociation followed by recombination, check `endpoin
 
 For local `mlip_score_structure` and `mlip_relax_short`, choose `cpu` (default), `mps` or `cuda`. Check `requested_device`, actual `device` and `mps_fallback`. For cached scores check `records[].evaluated_device`. Leave fallback disabled for native-device timing. A device error does not authorize changing numerical precision.
 
-For `mace/mpa-existing`, explicitly select `dtype="float32"` for MPS. The worker loads the checkpoint on CPU. With MACE 0.3.16 ScaleShiftMACE the model then runs on MPS and the per-atom diagnostic uses float32. With `mps_fallback=true` some operators may run on CPU, including the stress path's cell determinant. Other MACE models can fall back to CPU for the entire calculation. Compare with the same weight and precision on CPU. See [the MPS example](references/methods.md) for the receipt fields. SevenNet 0.12.1 can also require CPU fallback for `scatter_reduce`.
+For `mace/mpa-existing` and `mace/mh-1`, select `dtype="float32"` explicitly on MPS.
+Keep the same head on CPU and MPS (for example `omat_pbe` for MH-1).
+SevenNet accepts its registered precision, including explicit float32 for
+`7net-0-11jul2024` and `7net-omni-i12`. Compare forces and stress on the
+same geometry with fallback disabled. For float64 MACE use CPU. If a model
+fails on MPS, check the unsupported operator and weight identity, then
+request CPU or explicitly allow fallback. See [MPS execution](references/methods.md).
+
+```json mcp=mlip_score_structure case=registered_mh1_mps
+{
+  "structure": "silicon.extxyz",
+  "execution_site": "local",
+  "weight_ref": "mace/mh-1",
+  "head": "omat_pbe",
+  "device": "mps",
+  "dtype": "float32",
+  "mps_fallback": false,
+  "record_stress": true,
+  "threads": 1,
+  "dry_run": false
+}
+```
 
 ```json mcp=mlip_score_structure case=registered_mace_float32
 {

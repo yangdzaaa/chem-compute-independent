@@ -256,12 +256,13 @@ async def _run(root, recipe, *, catalog=None, stressless=False):
             restored, _ = await run(neb)
             assert restored["receipt"] == whole["receipt"] and restored["reused"]
             return
-        mixed = {**request, "model": {**model, "device": "mps", "mps_fallback": True}}
-        on_mps, elapsed = await run({**mixed, "steps": 4})
+        strict = {**request, "model": {**model, "device": "mps", "mps_fallback": False}}
+        on_mps, elapsed = await run({**strict, "steps": 4})
         if on_mps["status"] != "ok" and "local_mlip_mps_device_unavailable" in str(on_mps):
             return
         assert on_mps["status"] == "ok" and on_mps["device"] == "mps", on_mps
         assert on_mps["model_identity"]["requested_device"] == "mps"
+        assert not on_mps["cpu_fallback_operators"]
         accelerated = (await detail(on_mps["receipt"], "frames"))["items"]
         for cpu, gpu in zip(samples, accelerated, strict=True):
             assert gpu["potential_energy_ev"] == pytest.approx(cpu["potential_energy_ev"], abs=1e-4)
@@ -272,11 +273,11 @@ async def _run(root, recipe, *, catalog=None, stressless=False):
                 gpu["stress_tensile_ev_per_angstrom3"], cpu["stress_tensile_ev_per_angstrom3"],
                 atol=2e-6,
             )
-        crossed, _ = await run({**mixed, "previous": md_first["receipt"]})
+        crossed, _ = await run({**strict, "previous": md_first["receipt"]})
         assert crossed["code"] == "checkpoint_run_mismatch", crossed
-        mixed_neb = {**neb, "model": mixed["model"]}
-        gpu_band, gpu_time = await run(mixed_neb)
+        gpu_band, gpu_time = await run({**neb, "model": strict["model"]})
         assert gpu_band["status"] == "ok" and gpu_band["device"] == "mps", gpu_band
+        assert not gpu_band["cpu_fallback_operators"]
         gpu_path = (await detail(gpu_band["receipt"], "neb_path"))["items"]
         for cpu, gpu in zip(whole_path, gpu_path, strict=True):
             assert gpu["energy_ev"] == pytest.approx(cpu["energy_ev"], abs=1e-4)
@@ -284,10 +285,6 @@ async def _run(root, recipe, *, catalog=None, stressless=False):
                 gpu["raw_forces_ev_per_angstrom"], cpu["raw_forces_ev_per_angstrom"],
                 rtol=0, atol=1e-4,
             )
-        if family == "mace":
-            strict, _ = await run({**mixed, "model": {**mixed["model"], "mps_fallback": False}})
-            if strict["status"] != "ok":
-                assert "linalg_det" in str(strict), strict
         print(f"{family}: MPS NVT {elapsed:.3f}s, "
               f"{on_mps['cpu_fallback_operators']}, CPU {cold:.3f}s; "
               f"NEB model evaluation {whole['inference_seconds']:.3f}/"
