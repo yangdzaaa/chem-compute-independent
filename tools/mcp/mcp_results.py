@@ -450,7 +450,9 @@ def mcp_success_call_result(
         "claim_release_allowed",
     }
     if stage_fields.intersection(structured_content):
-        structured_content["stage_response"] = stage_response_projection(structured_content)
+        # Summaries omit evidence fields. Derive the stage from the same
+        # original facts for compact and full receipts.
+        structured_content["stage_response"] = stage_response_projection(payload)
     rich_content = structured_content.pop("__mcp_content__", ())
     nested_result = structured_content.get("result")
     if isinstance(nested_result, dict) and "__mcp_content__" in nested_result:
@@ -649,6 +651,14 @@ def _project_collect_parse_receipt(payload: JsonDict) -> JsonDict:
             "status",
             "engine",
             "task_id",
+            "backend",
+            "source_mode",
+            "files_written",
+            "collect_executed",
+            "analysis_id",
+            "task_record_ref",
+            "calculation_id",
+            "output_origin",
             "execution_mode",
             "run_id",
             "execute_requested",
@@ -678,6 +688,7 @@ def _project_collect_parse_receipt(payload: JsonDict) -> JsonDict:
             for key in (
                 "status",
                 "parser_status",
+                "analysis_kind",
                 "energy_ev",
                 "max_force_ev_per_ang",
                 "normal_termination",
@@ -698,4 +709,18 @@ def _project_collect_parse_receipt(payload: JsonDict) -> JsonDict:
         images = analysis.get("images")
         if isinstance(images, list):
             receipt["analysis_result"]["image_count"] = len(images)
+        parameters = payload.get("parser_parameters")
+        if isinstance(parameters, dict) and parameters.get("analysis_kind"):
+            receipt["analysis_result"].setdefault("analysis_kind", parameters["analysis_kind"])
+        if receipt["analysis_result"].get("analysis_kind") == "dos" or "plot_data" in analysis:
+            available = bool(analysis.get("plot_data"))
+            receipt["analysis_result"]["plot_data_available"] = available
+            reference = payload.get("task_record_ref")
+            if available and payload.get("project_root") and str(reference).startswith("chem-task://"):
+                receipt["details_call"] = {
+                    "tool": "chem_compute_project_tasks",
+                    "arguments": {
+                        "project_root": payload["project_root"], "record_ref": reference, "view": "full",
+                    },
+                }
     return receipt

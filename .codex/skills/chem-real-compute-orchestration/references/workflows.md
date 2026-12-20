@@ -101,6 +101,8 @@ Discover monitoring actions with `chem_compute_list_tools` using
 `chem-compute project monitor --request request.json` with the same project
 arguments. A partial snapshot can include jobs without current observations.
 Read the per-task results before deciding which tasks require a new query.
+Keep each array child ID and its original work directory, including non-ASCII
+characters. Batch status frames measure payloads in bytes.
 
 For one bounded observation across a non-VASP project task, use
 `chem_compute_project_monitor`. It performs one scheduler or local-process
@@ -140,6 +142,15 @@ the selected hashes and existing local paths. Use the returned `ingest_segment`
 for trajectory analysis. QE files with native nested paths travel through
 that engine handoff. If collection reports changed output, monitor again
 before choosing a continuation or using any previously recorded output.
+
+For VASP use `chem_compute_project_collect` with `parse=true` and the verified
+artifact names. The compact receipt retains the task and analysis references.
+Read `backend` for the calculation location and `source_mode` for the parser
+source. A local parse can reuse a remote job's collected files. Check
+`files_written` separately. For DOS, follow `details_call` when
+`plot_data_available` is true to read the saved curves without resubmission.
+If unavailable, check the XML, requested projection and parser warnings.
+An observed DOS or parsed NEB path alone does not establish convergence.
 
 For local OpenMM, use a lowercase task ID and pass the original seeds to the
 monitor. Call with `execute=false` to get the project's `output_dir` for the
