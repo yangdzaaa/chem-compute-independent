@@ -146,6 +146,34 @@ def test_enriched_progress_stays_bounded_and_preserves_truncation():
     assert result["trends"] == row["trends"]
 
 
+@pytest.mark.parametrize("stamp", [None, "Unknown", "(null)", "not-a-time", "2027-12-20T12:05:37"])
+def test_pending_projection_excludes_placeholder_allocation(stamp):
+    from chem_compute_vasp.run_inspection import inspect_job
+
+    lifecycle = load_mcp_module("mcp_lifecycle_status")
+    overview = load_mcp_module("project_status_overview_evidence")
+    job = dict(JobId="7", JobState="PENDING", WorkDir="/calc/7", NodeList="(null)",
+               ExitCode="0:0", Reason="Resources", StartTime=stamp, allocation_epoch=stamp)
+    queue = dict(jobs=[dict(job_id="7", state="PENDING", workdir="/calc/7", dependency="(null)")])
+    observation = dict(jobs=[dict(job_id="7", status="pending", raw_state="PENDING", workdir="/calc/7")])
+    expected = stamp if stamp and stamp.startswith("2027-") else None
+
+    def reduce(_snapshot, job_id, path):
+        return lifecycle._job_scheduler(observation, job, job_id, path, queue)
+
+    summary = reduce({}, "7", "/calc/7")
+    assert "node_list" not in summary["resources"] and summary["dependency"] is None
+    assert summary["reason"] == "Resources"
+    scheduler = inspect_job(summary, {}, job)["scheduler"]
+    assert scheduler.get("estimated_start_time") == expected
+    assert all(scheduler[k] is None for k in ("start_time", "allocation_epoch", "node", "exit_code"))
+    row = overview.SnapshotRows(dict(jobs=dict(lookup_by_job={"7": job}))).summary(
+        reduce, "7", "/calc/7"
+    )
+    assert row.get("estimated_start_time") == expected
+    assert row.get("allocation_epoch") is None and row.get("exit_code") is None
+
+
 def test_live_and_final(probe):
     inspect, calls = probe
     result = inspect(range(1, 9))
@@ -309,7 +337,8 @@ def test_bounded_delivery_keeps_anomalies_and_detail_reference(probe):
         assert len(probe[1]) == 2
 
 
-def test_inspection_skill_stdio(tmp_path):
+@pytest.mark.parametrize("state", ["RUNNING", "PENDING"])
+def test_inspection_skill_stdio(tmp_path, state):
     from _mcp_router_helpers import router_vasp_snapshot_fixture
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 
@@ -319,7 +348,7 @@ def test_inspection_skill_stdio(tmp_path):
         fixture_stdout=router_vasp_snapshot_fixture(
             job_id=args["job_ids"][0],
             workdir=args["workdirs"][0],
-            state="RUNNING",
+            state=state,
         )
     )
     process = start_mcp_server(
@@ -330,7 +359,11 @@ def test_inspection_skill_stdio(tmp_path):
         result = call_mcp_tool(process, tool, args, 2)
         assert result["monitoring_evidence_status"] == "PASS"
         assert not result["can_promote_to_success"]
-        assert result["tasks"][0]["classification"]["state"] == "running"
+        assert result["tasks"][0]["classification"]["state"] == state.lower()
+        if state == "PENDING":
+            row = result["tasks"][0]["scheduler"]
+            assert row["node"] is None and row["exit_code"] is None
+            assert row.get("estimated_start_time") is None and row["start_time"] is None
         assert not (result.keys() & {"scheduler", "progress", "monitor_snapshot"})
     finally:
         process.terminate()

@@ -4,6 +4,7 @@ from __future__ import annotations
 import posixpath
 import re
 import time
+from datetime import datetime
 from pathlib import Path
 
 from chem_mcp_shared import REMOTE_PROJECT_ROOT, JsonDict, remote_project_root_for_target
@@ -22,6 +23,12 @@ from mcp_remote_admission import validate_remote_authorization as validate_remot
 from mcp_router_call import lifecycle_delegate_tool
 from quantum_failure_diagnosis import quantum_failure_diagnosis
 from quantum_job_status import allocation_job_id, scheduler_observation
+
+
+def _slurm_value(value):
+    if isinstance(value, str) and value.strip().lower() in {"", "(null)", "null", "none", "n/a", "unknown"}:
+        return None
+    return value
 
 
 def _job_scheduler(
@@ -72,7 +79,9 @@ def _job_scheduler(
         "cpus": job.get("NumCPUs") or job.get("AllocCPUS"),
         "partition": job.get("Partition") or current.get("partition"),
         "nodes": job.get("NumNodes") or job.get("NNodes") or current.get("nodes"),
-        "node_list": job.get("NodeList") or job.get("BatchHost"),
+        "node_list": None if status == "pending" else (
+            _slurm_value(job.get("NodeList")) or _slurm_value(job.get("BatchHost"))
+        ),
         "time_limit": job.get("TimeLimit") or job.get("Timelimit"),
     }
     elapsed = job.get("RunTime") or job.get("Elapsed") or current.get("time")
@@ -81,20 +90,28 @@ def _job_scheduler(
         minutes, seconds = divmod(int(raw), 60)
         hours, minutes = divmod(minutes, 60)
         elapsed = f"{hours:02}:{minutes:02}:{seconds:02}"
+    # Slurm's StartTime for a queued allocation is a forecast, not a run identifier.
+    estimate = job.get("StartTime") if status == "pending" and identity == "matched" else None
+    if estimate is not None:
+        try:
+            datetime.fromisoformat(estimate)
+        except (TypeError, ValueError):
+            estimate = None
     return {
         "job_id": job_id,
+        **({"estimated_start_time": estimate} if estimate else {}),
         "workdir": workdir,
         "status": status,
         "identity": identity,
         "scheduler_state": row.get("raw_state"),
         "dependency_status": current.get("dependency_status") if identity == "matched" else None,
-        "dependency": current.get("dependency") if identity == "matched" else None,
+        "dependency": _slurm_value(current.get("dependency")) if identity == "matched" else None,
         "scheduler_terminal_confirmed": status != "unknown"
         and row.get("terminal_confirmed") is True,
         "resources": {k: v for k, v in resources.items() if v is not None}
         if identity != "mismatch"
         else {},
-        "elapsed": elapsed if identity != "mismatch" else None,
+        "elapsed": elapsed if identity != "mismatch" and status != "pending" else None,
         "reason": job.get("Reason") or current.get("reason") if status == "pending" else None,
         "progress": {},
         "progress_status": "unknown",
