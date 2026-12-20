@@ -163,8 +163,11 @@ class ProjectApplication:
         live = arguments.get("execute") is True
         rows = []
         for task, record in zip(ids, selected_latest_tasks(arguments), strict=True):
-            observation = (record or {}).get("last_observation") or {}
-            attempt = (record or {}).get("last_observation_attempt")
+            # A live read must not inherit an old receipt, recovery action or
+            # task reference when this particular row cannot be refreshed.
+            saved = {} if live else record or {}
+            observation = saved.get("last_observation") or {}
+            attempt = saved.get("last_observation_attempt")
             monitor = observation.get("monitor")
             context = (record or {}).get("context") or {}
             stale = bool(attempt and attempt.get("status") in {"blocked", "unknown", "error"}
@@ -178,10 +181,10 @@ class ProjectApplication:
                 "recovery": None if stale else observation.get("recovery"),
                 "receipt_sha256": observation.get("receipt_sha256"),
                 "observed_at": observation.get("observed_at"),
-                "stale": stale,
+                "stale": live or stale,
                 "next_action": ("monitor" if attempt and attempt.get("status") in {"blocked", "unknown", "error"}
                                 else observation.get("next_action")),
-                "task_record_ref": task_record_ref(record, current=True) if record else None,
+                "task_record_ref": task_record_ref(saved, current=True) if saved else None,
             }
             if live and record:
                 if context.get("engine") == "vasp":
@@ -190,20 +193,26 @@ class ProjectApplication:
                 elif context.get("backend") != "local":
                     row.update(status="blocked", blockers=["monitor_batch_live_requires_local_task"], recovery=None)
                 else:
-                    result = self.call("monitor", {
-                        "task_id": task, "execute": True,
-                        "execution_mode": arguments.get("execution_mode", "assist"),
-                        "include_progress": arguments.get("include_progress", True),
-                        "include_logs": False,
-                    })
+                    try:
+                        result = self.call("monitor", {
+                            "task_id": task, "execute": True,
+                            "execution_mode": arguments.get("execution_mode", "assist"),
+                            "include_progress": arguments.get("include_progress", True),
+                            "include_logs": False,
+                        })
+                    except (ValueError, OSError) as exc:
+                        result = {"status": "error", "blockers": [str(exc) or "monitor_failed"],
+                                  "next_action": "monitor"}
                     row.update({key: result[key] for key in (
                         "status", "monitor", "monitor_snapshot", "recovery", "receipt_sha256", "next_action",
-                        "task_record_ref", "blockers", "recording_error", "observed_at",
+                        "task_record_ref", "blockers", "recording_error", "observed_at", "persistence_status",
                     ) if key in result})
-                    row.update(source="live", stale=bool(result.get("recording_error")))
-                    if "monitor" not in result or result.get("recording_error"):
-                        row.update(monitor=result.get("monitor"), monitor_snapshot=result.get("monitor_snapshot"),
-                                   recovery=None, receipt_sha256=None)
+                    row.update(source="live", stale=bool(
+                        not result.get("monitor") or result.get("recording_error")
+                        or result.get("persistence_status") == "failed"
+                    ))
+                    if row["stale"]:
+                        row.update(recovery=None, receipt_sha256=None, task_record_ref=None)
             rows.append(row)
         incomplete = {"missing", "blocked", "unknown", "uncertain", "unobserved", "error",
                       "output_unverified", "evidence_changed"}

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import subprocess
 import sys
@@ -93,10 +92,11 @@ def _worker_is_alive(directory: Path) -> bool | None:
     process = _stored_json(process_path)
     if process is None or process_path.is_symlink():
         return None
-    try:
-        pid = int(process["pid"])
-    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
-        return False
+    pid = process.get("pid") if isinstance(process, dict) else None
+    if isinstance(pid, str) and pid.isascii() and pid.isdecimal() and len(pid) <= 10:
+        pid = int(pid)
+    if type(pid) is not int or not 0 < pid < 2**31:
+        return None
     if os.name == "nt":
         return _windows_pid_is_alive(pid)
     try:

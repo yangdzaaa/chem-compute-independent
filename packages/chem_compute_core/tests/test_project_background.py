@@ -1015,6 +1015,26 @@ def test_status_marks_exited_running_worker_failed(monitor_context, monkeypatch)
     assert restored["settings"] == result["monitor"]["settings"]
 
 
+def test_startup_recovery_isolates_bad_receipts_and_restores_other_workers(monitor_context, monkeypatch):
+    _, root = monitor_context
+    started = []
+    monkeypatch.setattr(__import__("project_monitor_registration"), "_spawn_worker",
+                        lambda folder: started.append(folder.name) or 123)
+    for name in ("a-corrupt", "b-bad-process", "c-invalid-pid", "d-valid"):
+        directory = root / "background-monitors" / name
+        directory.mkdir(parents=True)
+        state = {**monitor_state(), "monitor_id": name}
+        (directory / "state.json").write_text("{" if name == "a-corrupt" else json.dumps(state))
+        if name == "b-bad-process":
+            (directory / "process.json").write_text("{")
+        elif name == "c-invalid-pid":
+            (directory / "process.json").write_text('{"pid": "invalid"}')
+    result = background.recover_background_monitors(root)
+    assert result["status"] == "partial" and result["restarted"] == 1
+    assert started == ["d-valid"]
+    assert {message.split(":")[0] for message in result["errors"]} == {"a-corrupt", "b-bad-process", "c-invalid-pid"}
+
+
 def test_startup_recovery_restarts_dead_active_worker(monitor_context, monkeypatch):
     _project_root, evidence_root = monitor_context
     directory = evidence_root / "background-monitors" / "monitor.recover"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from pathlib import PurePosixPath
 
@@ -267,11 +268,15 @@ def _submit_project_array(arguments, executor, facade):
     started_count = 0
     for record in records:
         if record.get("project_lease_path"):
-            started = record_project_execution({**record, "event": "started", "status": "started"})
+            started = record_scheduler_outcome(
+                record_project_execution, {**record, "event": "started", "status": "started"}
+            )
         else:
-            started = authorization_record_execution({**record, "status": "started"})
+            started = record_scheduler_outcome(authorization_record_execution, {**record, "status": "started"})
         if started.get("status") != "ok":
             result["blockers"] = ["array_execution_record_failed"]
+            if started.get("error"):
+                result["start_recording_error"] = started["error"]
             break
         started_count += 1
     else:
@@ -309,6 +314,8 @@ def _submit_project_array(arguments, executor, facade):
     result["submission_uncertain"] = result["status"] == "uncertain"
     job = result.get("job_id")
     children = []
+    recording_error = None
+    script_hash = hashlib.sha256(result["slurm_script"].encode()).hexdigest() if result.get("slurm_script") else None
     for index, ((values, preview), record) in enumerate(zip(entries, records, strict=True)):
         child = f"{job}_{index}" if job else None
         event = {
@@ -317,12 +324,22 @@ def _submit_project_array(arguments, executor, facade):
             "job_ids": [child] if child else [],
             "input_identity": preview["input_identity"],
         }
+        if script_hash:
+            event["slurm_script_sha256"] = script_hash
+            # Keep the complete array dispatch once, on the first durable
+            # child revision. Each other child keeps its own ID and inputs.
+            if task_record_paths and task_record_paths[0].startswith("chem-task://"):
+                event["array_submission_record_ref"] = task_record_paths[0]
+                event.pop("slurm_script")
+                if isinstance(event.get("execution"), dict):
+                    event["execution"] = {key: value for key, value in event["execution"].items()
+                                          if key != "command_preview"}
         try:
             task_record_paths.append(save_task_event(values, action="submit", result=event))
             persistence = "saved"
         except Exception as exc:
             persistence = "failed"
-            result.update(next_action="reconcile", recording_error=type(exc).__name__)
+            recording_error = type(exc).__name__
         children.append(
             {
                 "task_id": values["task_id"],
@@ -349,7 +366,10 @@ def _submit_project_array(arguments, executor, facade):
                 {**record, "status": result["status"], "job_id": child})
         if recorded.get("status") != "ok":
             children[-1]["persistence_status"] = "failed"
-            result.update(next_action="reconcile", recording_error="execution_record_failed")
+            recording_error = "execution_record_failed"
+    if recording_error:
+        result.update(next_action="reconcile", recording_error=recording_error,
+                      reconcile_task_ids=[row["task_id"] for row in children if row["persistence_status"] == "failed"])
     monitor_result = {
         **result,
         "scheduler": "slurm",
@@ -386,18 +406,25 @@ def _submit_project_array(arguments, executor, facade):
                 "job_ids": monitor_result["job_ids"],
             }
         for values, child in zip(prepared, children, strict=True):
-            save_task_event(
-                values,
-                action="monitor_registered" if background_monitor.get("status") in {
-                    "registered", "started", "already_registered"
-                } else "monitor_registration_failed",
-                result={
-                    **monitor_result,
-                    "job_ids": [child["job_id"]],
-                    "job_id": child["job_id"],
-                    "background_monitor": background_monitor,
-                },
-            )
+            try:
+                save_task_event(
+                    values,
+                    action="monitor_registered" if background_monitor.get("status") in {
+                        "registered", "started", "already_registered"
+                    } else "monitor_registration_failed",
+                    result={
+                        "status": monitor_result["status"],
+                        "scheduler": monitor_result["scheduler"],
+                        "job_ids": [child["job_id"]],
+                        "job_id": child["job_id"],
+                        "background_monitor": background_monitor,
+                    },
+                )
+            except Exception as exc:
+                # Monitoring metadata is a separate write after dispatch.
+                # Preserve the job receipt and still link the remaining tasks.
+                child["monitor_recording_error"] = type(exc).__name__
+                result.setdefault("monitor_recording_failed_task_ids", []).append(child["task_id"])
     return {
         **result,
         "tasks": children,

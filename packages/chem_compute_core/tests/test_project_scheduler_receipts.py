@@ -512,6 +512,24 @@ raise SystemExit(chem_mcp_server.main([]))
         verified = call_mcp_tool(process, name, example, 7)
         assert verified["scheduler_terminal_confirmed"] and verified["persistence_status"] == "saved"
         assert not tasks.latest_task(args)["scientific_qualification_passed"]
+        lost = {**args, "task_id": "lost-reply"}
+        tasks.save_task_event(lost, action="submit_intent", result={
+            "status": "started", "submission_uncertain": True,
+        })
+        request = {**example, "task_id": lost["task_id"]}
+        lock = header + "LOCK_JOB=123\n"
+        evidence_row.write_text(lock + account + "QUEUE_UNAVAILABLE\n")
+        uncertain = call_mcp_tool(process, name, request, 8)
+        assert uncertain["submission_uncertain"] and uncertain["next_action"] == "reconcile"
+        assert not tasks.latest_task(lost)["job_ids"]
+        evidence_row.write_text(lock + account + replacement)
+        conflict = call_mcp_tool(process, name, request, 9)
+        assert conflict["submission_uncertain"] and not tasks.latest_task(lost)["job_ids"]
+        evidence_row.write_text(lock + replacement)
+        recovered = call_mcp_tool(process, name, request, 10)
+        assert recovered["persistence_status"] == "saved"
+        identity = tasks.latest_task(lost)["scheduler_identity"]
+        assert identity["submit_time"] == "2026-12-15T09:30:01" and identity["submit_time_clock"] == "UTC"
     finally:
         process.terminate()
         process.wait(timeout=10)
@@ -1123,6 +1141,14 @@ def test_unbound_lock_job_without_matching_observation_remains_unknown(project):
     assert result["job_id"] == "123"
     assert tasks.latest_task(args)["job_ids"] == []
 
+    def timeout(**kwargs):
+        raise subprocess.TimeoutExpired("ssh", 30)
+
+    interrupted = tool("reconcile", timeout)({**args, "execute": True})
+    assert interrupted["status"] == "blocked" and interrupted["next_action"] == "reconcile"
+    assert interrupted["retry_permitted"] is False and interrupted["submission_uncertain"]
+    assert tasks.latest_task(args)["job_ids"] == []
+
 
 def test_single_active_job_in_directory_without_receipt_cannot_bind_uncertain_submit(project):
     from chem_compute_ops.project_task_store import latest_task, save_task_event
@@ -1140,6 +1166,59 @@ def test_single_active_job_in_directory_without_receipt_cannot_bind_uncertain_su
     seen += "LOCK_JOB=123\n"
     assert reconcile(request)["persistence_status"] == "saved"
     assert latest_task(args)["job_ids"] == ["123"]
+    saved = latest_task(args)["scheduler_identity"]
+    assert saved["submit_time"] == "2026-12-16T10:05:01" and saved["owner"] == "fixture"
+    preview = tool("cancel", lambda **_: pytest.fail("preview only"))(args)
+    assert saved["submit_time"] in preview["remote_command"] and "TZ=UTC" in preview["remote_command"]
+    seen = seen.replace("10:05:01", "11:05:01")
+    assert reconcile(request)["allocation_conflict_job_ids"] == ["123"]
+
+
+@pytest.mark.parametrize("conflict", ["account", "second_queue", "wrong_directory"])
+def test_lost_reply_does_not_splice_another_allocation(project, conflict):
+    from chem_compute_ops.project_task_store import latest_task, save_task_event
+
+    _, args, _ = project
+    save_task_event(args, action="submit_intent", result={"status": "started", "submission_uncertain": True})
+    path = args["remote_workdir"]
+    old, new = "2026-12-16T10:05:01", "2026-12-16T11:05:01"
+    other = {
+        "account": f"ACCOUNT|123|FAILED|1:0|fixture|{path}|{old}",
+        "second_queue": f"123|{path}|{old}",
+        "wrong_directory": f"123|{path}/stale|{new}",
+    }[conflict]
+    seen = f"WORKDIR={path}\nACCOUNT_USER=fixture\nLOCK_JOB=123\n123|{path}|{new}\n{other}\n"
+    reconcile = tool("reconcile", lambda **_: {"status": "completed", "stdout": seen})
+    result = reconcile({**args, "execute": True})
+    assert result["submission_uncertain"] and result["next_action"] == "reconcile"
+    assert not latest_task(args)["job_ids"]
+
+
+def test_postgres_racing_reconciliation_preserves_first_verified_allocation(project, task_postgres):
+    from chem_compute_ops.project_task_store import latest_task, save_task_event
+
+    _, args, _ = project
+    save_task_event(args, action="submit_intent", result={"status": "started", "submission_uncertain": True})
+    path = args["remote_workdir"]
+    header = f"WORKDIR={path}\nACCOUNT_USER=fixture\nLOCK_JOB=123\n"
+    barrier = Barrier(2)
+
+    def recover(stamp):
+        def scheduler(**kwargs):
+            barrier.wait(timeout=10)
+            return {"status": "completed", "stdout": header + (
+                "ACCOUNT_FIELDS=JobID,State,ExitCode,User,WorkDir,Submit,Cluster,SLUID\n"
+                f"ACCOUNT|123|COMPLETED|0:0|fixture|{path}|{stamp}|site|run-{stamp[-1]}\n"
+            )}
+        return tool("reconcile", scheduler)({**args, "execute": True})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        replies = list(pool.map(recover, ("2026-12-16T10:05:01", "2026-12-16T10:05:02")))
+    assert sorted(reply["persistence_status"] for reply in replies) == ["failed", "saved"]
+    saved = next(reply for reply in replies if reply["persistence_status"] == "saved")
+    identity = latest_task(args)["scheduler_identity"]
+    assert identity == saved["scheduler_identity"]
+    assert identity["cluster"] == "site" and identity["sluid"] == "run-" + identity["submit_time"][-1]
 
 
 @pytest.mark.parametrize("after_intent", [False, True])

@@ -87,7 +87,7 @@ def _read_state(directory: Path) -> JsonDict:
     state = _stored_json(state_path)
     if state is None or state_path.is_symlink():
         raise ValueError("monitor_not_found")
-    if state.get("schema_version") != MONITOR_SCHEMA:
+    if not isinstance(state, dict) or state.get("schema_version") != MONITOR_SCHEMA:
         raise ValueError("monitor_state_version_unsupported")
     _reload_monitor_settings(directory, state)
     return state
@@ -96,6 +96,8 @@ def _read_state(directory: Path) -> JsonDict:
 def _reload_monitor_settings(directory: Path, state: JsonDict) -> bool:
     """Read only the independent settings component, avoiding worker/update lost writes."""
     update = _stored_json(directory / "settings.json")
+    if update is not None and not isinstance(update, dict):
+        raise ValueError("monitor_settings_invalid")
     if not update or int(update["revision"]) <= int(state.get("settings_revision") or 0):
         return False
     state.update(settings=update["settings"], settings_revision=update["revision"])

@@ -178,6 +178,10 @@ order. Add `execute=true` to refresh the registered local tasks in the same
 request. The batch returns compact rows. Read `last_attempt` for newer
 observation failures, and refresh the individual task before acting on a stale
 recovery card. Missing and unobserved tasks remain visible.
+Live rows use only the current call. A failed refresh or failed write marks
+that row stale and omits the saved reference and recovery action. Retry the
+affected task after checking its input identity or restoring the connection.
+Omit execute to inspect the last saved observation separately.
 Preserve case in task IDs. For live VASP arrays call project_status with
 the indexed child task_ids. Slurm reports the array control directory,
 while each child's output must resolve inside its own recorded run directory.
@@ -269,7 +273,11 @@ accounting against the owner and scheduler work directory. A recorded submission
 time also distinguishes reused job IDs. Slurm can reset that time when requeuing.
 An active allocation with a different submission time leaves the older terminal
 record unresolved for the task. Queue and accounting probes are local to the
-task's recorded site. A truncated response leaves reconciliation pending. If the
+task's recorded site. A truncated response leaves reconciliation pending.
+Treat a truncated submit reply as unknown even if the visible part is numeric.
+After a lost submission reply, wait for a complete queue probe before
+attaching an accounting row to the task. The same ID in an older accounting
+row can belong to a previous run. If the
 result is `submission_not_dispatched`, the local reservation proves dispatch had
 not begun. A fresh submission can then use the same task. Cancel and queue
 adjustment share the same task/job reservation while either outcome is pending.
@@ -308,10 +316,23 @@ to enforce submission order or a node budget. Native project arrays use VASP.
 Check each preparation and submission result. Missing, denied, uncertain or
 blocked preparation never starts a job. An array requires distinct task and
 control paths and one scheduler configuration after restoring saved tasks.
+Large array requests stream the guarded shell group through SSH standard
+input. The script sent to [sbatch](https://slurm.schedmd.com/sbatch.html)
+retains the individual startup checks. A lost SSH response still requires
+reconciliation with the array control lock and each child ID.
 For remote VASP a planned scheduler check can accompany real preparation.
 Require verified readback, input identity and a passing submission preflight.
 Only a separate scheduler receipt identifies a submitted job.
 If a concurrent submission wins, reconcile the listed tasks before retry.
+For an accepted array, check each child job ID and persistence status.
+Reconcile only the children listed in `reconcile_task_ids`.
+`monitor_recording_failed_task_ids` means monitor metadata could not be
+saved. Check the returned monitor ID and exact child job statuses before
+restoring monitoring. Do not submit the array again.
+To read a shared array script, pass the child's `array_submission_record_ref`
+as `record_ref` to `chem_compute_project_tasks` with `view="full"`.
+Verify `operation_results.submit.slurm_script` against the child's
+`slurm_script_sha256`. Each child retains its own job ID and input identity.
 
 ```json mcp=chem_compute_project_batch case=independent_mixed_preview
 {
