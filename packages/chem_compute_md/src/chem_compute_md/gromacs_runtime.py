@@ -1052,11 +1052,26 @@ def _md_reconcile(plan):
     for name in names:
         lock = quote_linux(name)
         receipt = quote_linux(name + "/job-id")
+        bind_prefix = ""
+        if name == ".chem-compute-gromacs-submit.lock":
+            # Older standalone TPR submissions only saved job-id. New receipts
+            # bind the prefix because this lock is shared across the workspace.
+            marker = quote_linux(name + "/deffnm")
+            bind_prefix = (
+                f"elif [ -L {marker} ]; then exit 64; "
+                f"elif [ -e {marker} ] && {{ [ ! -f {marker} ] || "
+                f"! printf '%s\\n' {quote_linux(prefix)} | cmp -s - {marker}; }}; "
+                "then printf 'ATTEMPT_PREFIX_MISMATCH\\n'; "
+            )
         lines.append(
             f"if [ -L {lock} ] || [ -L {receipt} ]; then exit 64; "
+            f"{bind_prefix}"
             f"elif [ -f {receipt} ]; then "
-            f"IFS= read -r receipt < {receipt} && printf 'JOB_ID=%s\\n' \"$receipt\"; "
-            f"elif [ -d {lock} ]; then printf 'ATTEMPT_WITHOUT_RECEIPT\\n'; fi"
+            f"if IFS= read -r -n 129 receipt < {receipt} && "
+            f'test "${{#receipt}}" -lt 129 && test "$(wc -c < {receipt})" -eq "$((${{#receipt}} + 1))"; '
+            "then printf 'JOB_ID=%s\\n' \"$receipt\"; "
+            "else printf 'ATTEMPT_INVALID_RECEIPT\\n'; fi; "
+            f"elif [ -e {lock} ]; then printf 'ATTEMPT_WITHOUT_RECEIPT\\n'; fi"
         )
     execution = run_remote_process(
         target=plan["target"], remote_command="bash -lc " + quote_linux("\n".join(lines)),

@@ -295,11 +295,50 @@ def test_reconcile_lost_submit_reply(tmp_path, monkeypatch):
         ("ATTEMPT_WITHOUT_RECEIPT\n", "attempt_uncertain"),
         ("", "receipt_absent"),
         ("JOB_ID=102\nJOB_ID=104\n", "attempt_uncertain"),
+        ("JOB_ID=102broken\n", "attempt_uncertain"),
+        ("OLD_JOB_ID=102\n", "attempt_uncertain"),
     ):
         observation["stdout"] = stdout
         result = gromacs_runtime.md_engine_gromacs_run(args)
         assert result["receipt_status"] == state
         assert result["retry_permitted"] is False
+
+
+def test_standalone_tpr_receipt_matches_launch_name_and_is_complete(tmp_path, monkeypatch):
+    import shlex
+
+    from chem_compute_md.gromacs_output_observation import _parse_job_id
+
+    from chem_compute_md import gromacs_runtime
+
+    assert _parse_job_id("JOB_ID=42\nJOB_ID=43\n") is None
+    assert _parse_job_id("module loaded\nJOB_ID=42;cluster-a\n") == "42"
+
+    work = tmp_path / "one"
+    lock = work / ".chem-compute-gromacs-submit.lock"
+    lock.mkdir(parents=True)
+    args = dict(remote_root=str(tmp_path), remote_workdir=str(work), operation="reconcile",
+                deffnm="sample", tpr_path="sample.tpr")
+
+    def execute(**kwargs):
+        script = shlex.split(kwargs["remote_command"])[-1]
+        result = subprocess.run(["bash", "-c", script], cwd=tmp_path, text=True, capture_output=True)
+        return dict(status="completed" if not result.returncode else "failed",
+                    stdout=result.stdout, stderr=result.stderr, exit_code=result.returncode)
+
+    monkeypatch.setattr(gromacs_runtime, "run_remote_process", execute)
+    receipt = lock / "job-id"
+    for damaged in ("", "42", "42\n43\n", "42\n43", "42;bad cluster\n"):
+        receipt.write_text(damaged)
+        result = gromacs_runtime.md_engine_gromacs_run(args)
+        assert result["receipt_status"] == "attempt_uncertain", result
+        assert result["job_id"] is None and not result["retry_permitted"]
+    receipt.write_text("42;cluster-a\n")
+    assert gromacs_runtime.md_engine_gromacs_run(args)["job_id"] == "42"
+    (lock / "deffnm").write_text("sample\n")
+    assert gromacs_runtime.md_engine_gromacs_run(args)["job_id"] == "42"
+    mismatch = gromacs_runtime.md_engine_gromacs_run(args | dict(deffnm="other"))
+    assert mismatch["job_id"] is None and mismatch["receipt_status"] == "attempt_uncertain"
 
 
 def test_plumed_requires_bound_single_replica_inputs(tmp_path):

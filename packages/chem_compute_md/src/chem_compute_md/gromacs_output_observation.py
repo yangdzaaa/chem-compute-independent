@@ -58,7 +58,12 @@ def _parse_gromacs_artifact_manifest(stdout: str, *, remote_workdir: str) -> lis
 
 
 def _parse_job_id(stdout: str) -> str | None:
-    match = re.search(r"JOB_ID=([0-9]+(?:_[0-9]+)?)", stdout)
+    # sbatch --parsable may append a cluster after a semicolon. A banner
+    # containing another job number must not be mistaken for this launch.
+    lines = [line for line in stdout.splitlines() if line.startswith("JOB_ID=")]
+    if len(lines) != 1:
+        return None
+    match = re.fullmatch(r"JOB_ID=([1-9][0-9]*(?:_[0-9]+)?)(?:;[A-Za-z0-9_.-]+)?", lines[0])
     return match.group(1) if match else None
 
 

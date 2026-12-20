@@ -1565,6 +1565,8 @@ For large growing trajectories use `md_analysis_interface` with `detail="density
 
 For an uncertain GROMACS submission, discover `md_engine_gromacs_run` on `md-engine` and use `operation="reconcile"` with the existing run identity and work directory. Check the returned job identity before resuming status checks. Do not submit again while identity remains uncertain.
 
+Standalone TPR submissions record `deffnm` in the workspace lock and set the OpenMP thread count from `resources.cpus_per_task`. Use the original prefix for reconciliation. Truncated, malformed, conflicting or wrong-prefix receipts leave the launch uncertain. Match the Slurm user, work directory and job name before acting. Older standalone receipts may lack the prefix record.
+
 For XVG energy data give `md_analysis_energy_table` the file path and explicit column. Inspect `sampling_diagnostics`, the time span, unit labels, gaps and correlation. A 21-sample readback establishes readability only. For `md_analysis_diffusion_from_msd` supply dimensions, time and MSD units and the explicit lag interval. Verify unwrapping, drift and stability across fit windows before using an estimate. Keep thermodynamic and transport conclusions pending when uncertainty or equilibration is unresolved.
 
 ## Controlled Work Only

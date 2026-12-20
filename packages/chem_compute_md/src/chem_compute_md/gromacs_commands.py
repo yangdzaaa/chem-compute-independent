@@ -46,6 +46,7 @@ def _gromacs_submit_command(plan: JsonDict) -> str:
         "#!/usr/bin/env bash",
         f"#SBATCH --job-name={plan['job_name']}",
         f"#SBATCH --nodes={resources['nodes']}",
+        *(["#SBATCH --ntasks=1"] if resources["nodes"] == 1 else []),
         *([f"#SBATCH --nodelist={resources['nodelist']}"] if resources.get("nodelist") else []),
         f"#SBATCH --cpus-per-task={resources['cpus_per_task']}",
         f"#SBATCH --time={resources['walltime']}",
@@ -58,6 +59,7 @@ def _gromacs_submit_command(plan: JsonDict) -> str:
         f"test ! -L {quote_linux(tpr_path)}",
         f"printf '%s  %s\\n' CHEM_TPR_SHA256_PLACEHOLDER {quote_linux(tpr_path)} | sha256sum --status -c -",
         f"module load {plan['module']}",
+        f"export OMP_NUM_THREADS={resources['cpus_per_task']}",
         f"test -s {quote_linux(tpr_path)}",
         f"{quote_linux(str(plan['executable']))} mdrun -s {quote_linux(tpr_path)} "
         f"-deffnm {quote_linux(str(plan['deffnm']))}"
@@ -85,6 +87,7 @@ def _gromacs_submit_command(plan: JsonDict) -> str:
                 for suffix in (".slurm.out", ".slurm.err")
             ],
             "mkdir -- .chem-compute-gromacs-submit.lock || { echo SUBMISSION_ALREADY_ATTEMPTED >&2; exit 65; }",
+            f"printf '%s\\n' {quote_linux(plan['deffnm'])} > .chem-compute-gromacs-submit.lock/deffnm",
             f"expected_tpr_sha256=$(sha256sum -- {quote_linux(tpr_path)} | cut -d ' ' -f 1)",
             "script_path=$(mktemp --tmpdir=. .chem-compute-gromacs.XXXXXX.sbatch)",
             "trap 'rm -f -- \"$script_path\"' EXIT",
