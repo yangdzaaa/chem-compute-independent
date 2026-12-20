@@ -259,6 +259,51 @@ def test_local_relaxation_binds_geometry_state_and_protects_output(local_models,
         failed = local_inference(dict(request, output=str(retry)), relax=True)
         assert failed["status"] == "failed" and not retry.exists()
     assert local_inference(dict(request, output=str(retry)), relax=True)["status"] == "ok"
+    extra = local_models / "full-evidence.extxyz"
+    with monkeypatch.context() as interrupted:
+        def full(*args, **kwargs):
+            raise OSError("no space for optional details")
+
+        interrupted.setattr(runtime, "_compact_records", full)
+        partial = local_inference(dict(request, output=str(extra), compact=True), relax=True)
+    assert partial["status"] == "partial" and partial["execution_completed"]
+    assert partial["records"][0]["energy_ev"] == -5.0
+    assert "no space" in partial["compact_error"]
+    assert partial["output_sha256"] == hashlib.sha256(extra.read_bytes()).hexdigest()
+
+
+def test_concurrent_summary_reuses_science_and_preserves_run_totals(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+
+    from chem_compute_ml.local_runtime import _compact_records
+
+    def publish(index, energy=-1.5):
+        record = dict(
+            candidate_id="first", weight_ref="M", weights_sha256="1" * 64,
+            energy_ev=energy, forces_ev_per_angstrom=[[0, 0, 1]],
+            calculator_evaluations=int(not index), wall_seconds=index, cpu_seconds=index * 2,
+        )
+        if index:
+            record.update(reused=True, original_wall_seconds=3, initial_score_reused=False)
+        result = dict(records=[record], ranking=[0])
+        _compact_records(result, tmp_path, summary=True)
+        return result
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(publish, range(16)))
+    paths = {r["details_path"] for r in results}
+    assert len(paths) == 1
+    path = Path(paths.pop())
+    assert list(tmp_path.iterdir()) == [path]
+    assert [r["frame_cpu_seconds"] for r in results] == [i * 2 for i in range(16)]
+    assert [r["frame_wall_seconds"] for r in results] == list(range(16))
+    assert {r["details_sha256"] for r in results} == {hashlib.sha256(path.read_bytes()).hexdigest()}
+    assert json.loads(path.read_bytes())[0]["forces_ev_per_angstrom"] == [[0, 0, 1]]
+    assert publish(1, energy=-1.4)["details_path"] != str(path)
+    path.write_bytes(b"incomplete")
+    repaired = publish(2)
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == repaired["details_sha256"]
 
 
 def test_preview_checks_state_and_never_starts_worker(local_models, monkeypatch):

@@ -443,7 +443,7 @@ def tools() -> list[ToolSpec]:
             specification.input_schema["properties"]["result_view"] = {
                 "type": "string",
                 "enum": ["summary"],
-                "description": "Local only. Return counters and verified detail receipts with compact output.",
+                "description": "Local only. Return counters, frame timing totals and digest-pinned details. Summary files omit per-frame timing and reuse flags to share identical predictions across runs.",
             }
             frame_range = object_schema(
                 {
