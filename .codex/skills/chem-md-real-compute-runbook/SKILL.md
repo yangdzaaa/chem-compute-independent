@@ -83,6 +83,8 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 
 原生 LAMMPS、OpenMM DCD 和 AIMD 用 `detail="full"`，省略 `resume_state`。若收到 `md_native_full_analysis_required`，按此修正后可用 `response_detail="compact"` 缩短回复。分箱边界可达各帧中最小法向高度的一半，法向高度为晶格矢量 c 在 a×b 单位法向上的投影。旧版 XTC/TRR 密度统计在首次恢复时会从已核对的源轨迹重算一次，此时 `recovery.reason="cell_projection_changed"`。下次沿用返回的新 `resume_state`。
 
+跨客户端续算时，将 `resume_state`、`colvar_segment_state` 或 `gk_stream_state` 原样传回各自的工具。新回执会按 [JavaScript JSON 序列化](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON/stringify)习惯写出可精确表示的整数值，避免 `1.0` 转成 `1` 触发全量重读。通过 `new_frames`、`reused_segments` 或 `stream_samples` 核对复用情况。旧回执若在转发时失去精度，应从原始数据重建，保留数值精度和来源校验。
+
 ```json mcp=md_analysis_interface case=lammps_atom_types
 {
   "paths": ["types.lammpstrj"],
@@ -740,6 +742,8 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 长任务可在 `md_system_preflight` 的 `parameters.gromacs_pipeline` 或 `md_engine_gromacs_run` 的 `pipeline` 设置 `production_max_hours`。此值传入每个种子的生产段 [mdrun -maxh](https://manual.gromacs.org/2022.2/onlinehelp/gmx-mdrun.html)，默认省略。为平衡段、其他副本和检查点写出预留 Slurm 时间。若提前写出检查点，流水线会报告 `INCOMPLETE_STAGE` 和副本退出码 69。核对作业已停止、阶段日志、末步及 CPT、TPR 和原始输出，保留同目录和原 MDP，换用新 `deffnm`，设置 `resume="production"`，按需增加或移除小时上限。核对追加后末步、时间及轨迹连续性。退出码 69 也可能来自时间不符，须先排除此项。
 
 GROMACS 跨阶段使用绝对步号时，设 `require_contiguous_time=true` 并核对 `stage_timing` 的 `init-step`、`tinit` 和 `dt`。全拓扑分析用全体系 XTC 或 TRR。将 `interface_inputs` 的 `step_clock`、`step_interval`、`expected_last_step` 一起传给 `md_analysis_interface`，核对首帧、每帧时间、保存间隔和末帧。完整分析选择能整除保留帧数的块长。密度模式允许不完整的尾块。增长轨迹首段只有一帧时，跨段间隔也参与检查。若确实变频，在核实时间轴后显式给出 `sampling_tick_ps` 和 `max_interval_ps`。
+
+恒定保存间隔的分块 MSD 同时提供 `step_clock` 和 `step_interval` 时，以核验后的 `dt_ps × step_interval × stride` 计算滞后时间。检查 `block_msd.lag_ps` 后选取至少三个滞后点用于方向拟合。若时钟冲突，核对原始步号、积分步长和输出间隔，避免通过扩大拟合区间掩盖缺帧。
 
 [GROMACS 2022 手册](https://manual.gromacs.org/2022/user-guide/mdp-options.html#mdp-nstxout)称 TRR 会写末步坐标。[2022.2 的轨迹写出实现](https://github.com/gromacs/gromacs/blob/v2022.2/src/gromacs/mdlib/trajectory_writing.cpp)及实测均按绝对步号取模，最终构型单独保存。下面的算例积分到 303 步，常规轨迹从 200 到 300 步。先核对日志中的实际末步和轨迹步号。只有确认另存了第 303 步的完整坐标时，去掉固定 `step_interval`，保留 `step_clock`，改用 `expected_last_step=303`、`sampling_tick_ps=0.002` 和 `max_interval_ps=0.02`。缺失计划帧时先找回正确源段。
 

@@ -8,6 +8,8 @@ from pathlib import Path
 
 import numpy as np
 
+from chem_compute_md.trajectory_state import json_state_numbers
+
 CHECKPOINT_BYTES = 2 * 1024**2
 JOIN_TAIL_FRAMES = 8
 
@@ -1045,7 +1047,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         settings.append("hydrogen_residence_bounds_v2")
     if shell:
         settings.append("shell_exchange_bounds_v2")
-    encoded_settings = json.dumps(settings, sort_keys=True).encode()
+    encoded_settings = json.dumps(json_state_numbers(settings), sort_keys=True).encode()
     config = hashlib.sha256(b"direct_cell_projection_v2:" + encoded_settings).hexdigest()
     files = [_identity(p) for p in paths]
     state = dict(state or {})
@@ -1058,8 +1060,10 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     done = len(state.get("files", []))
     growing = options.get("growing", False)
     previous_projection = bool(state and state["config"] != config)
-    if previous_projection and state["config"] != hashlib.sha256(encoded_settings).hexdigest():
-        raise ValueError("resume state does not match analysis settings")
+    if previous_projection:
+        legacy = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
+        if state["config"] != legacy:
+            raise ValueError("resume state does not match analysis settings")
     old_files = state.get("files", [])
     old_segments = state.get("segments", [])
     matching = 0
@@ -1139,6 +1143,10 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     cursor = {}
     stats = dict(state.get("observables", {}))
     msd_state = dict(state.get("block_msd", {}))
+    if lag is not None and interval and step_clock:
+        # XDR timestamps are rounded. Use the verified integration clock for
+        # lag labels and fit endpoints while still checking all saved times.
+        msd_state.setdefault("dt", step_clock["dt_ps"] * interval * stride)
     elapsed = dict(state.get("elapsed", {}))
     joint_state = dict(state.get("joint", {}))
     contact_state = dict(state.get("contact", {}))
@@ -1228,7 +1236,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             for key, value in cursor.items()
             if key not in {"frame_anchors", "anchor_spacing_frames"}
         }
-        saved = json.dumps(saved_state, separators=(",", ":"))
+        saved = json.dumps(json_state_numbers(saved_state), separators=(",", ":"))
         if checkpoint_size + len(saved) <= CHECKPOINT_BYTES:
             checkpoints[key] = saved
             checkpoint_size += len(saved)
@@ -1449,6 +1457,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     )
     if queried is not None and files != [_identity(p) for p in paths]:
         raise ValueError("segments changed during window read")
+    summary = json_state_numbers(summary)
     encoded_state = json.dumps(summary, sort_keys=True).encode()
     summary["state_sha256"] = hashlib.sha256(encoded_state).hexdigest()
     result = dict(
