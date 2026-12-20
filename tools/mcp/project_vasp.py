@@ -775,6 +775,20 @@ def _launch_profile(values):
     }, sort_keys=True)
 
 
+def _endpoint_bonds(endpoint, name):
+    if (not isinstance(endpoint, dict) or not isinstance(endpoint.get("bonds"), list)
+            or not isinstance(endpoint.get("incomplete", []), list)
+            or "bonds" in endpoint.get("incomplete", [])):
+        raise ValueError(f"target_connectivity_unverified:{name}")
+    bonds = set()
+    for edge in endpoint["bonds"]:
+        if (not isinstance(edge, (list, tuple)) or len(edge) != 2
+                or any(type(i) is not int or i < 0 for i in edge) or edge[0] == edge[1]):
+            raise ValueError(f"target_connectivity_unverified:{name}")
+        bonds.add(tuple(sorted(edge)))
+    return bonds
+
+
 class _ProjectVaspActions:
     def __init__(self, executor, *, facade=None):
         self.executor = executor
@@ -1248,8 +1262,10 @@ class _ProjectVaspActions:
                 raise ValueError("project_facade_not_available")
             preparation = self.facade["prepare"](next_values)
             result["preparation"] = preparation
-            if preparation.get("status", "").lower() in {"blocked", "block", "failed", "error"}:
+            if not batch_preparation_ready(preparation, execute=True):
                 result["status"] = "blocked"
+                result["blockers"] = preparation.get("blockers") or ["stage_preparation_unverified"]
+                result["next_action"] = "reconcile" if preparation.get("submission_uncertain") else "prepare"
                 return result
             submission = self.facade["submit"](next_values)
             result.update(
@@ -1430,6 +1446,12 @@ class _ProjectVaspActions:
     def free_energy(self, arguments):
         from chem_compute_vasp.calculation_analysis import free_energy_components
 
+        result = free_energy_components(
+            arguments["states"],
+            arguments["reference_stoichiometry"],
+            method_profile=arguments["method_profile"],
+            temperature_k=arguments["temperature_k"],
+        )
         checks = {}
         for state in arguments["states"]:
             name = state["state_id"]
@@ -1437,9 +1459,12 @@ class _ProjectVaspActions:
             if state.get("excluded_from_target") or state.get("dissociated"):
                 raise ValueError(f"target_species_changed:{name}")
             if health is not None:
-                if health.get("identity") != "graph_preserved" or health.get("retain_original_label") is not True:
+                if (not isinstance(health, dict) or health.get("identity") != "graph_preserved"
+                        or health.get("retain_original_label") is not True):
                     raise ValueError(f"target_species_not_confirmed:{name}")
-                if health["initial"]["bonds"] != health["final"]["bonds"]:
+                if (health.get("endpoint_graph_matches_initial", True) is not True
+                        or health.get("endpoint_has_more_fragments", False) is not False
+                        or _endpoint_bonds(health.get("initial"), name) != _endpoint_bonds(health.get("final"), name)):
                     raise ValueError(f"target_connectivity_changed:{name}")
             formula = state.get("net_formula")
             if formula is not None:
@@ -1449,21 +1474,20 @@ class _ProjectVaspActions:
 
                 balance = {}
                 terms = [(formula, 1)]
+                formulas = state.get("reference_formulas", {})
+                if not isinstance(formulas, dict):
+                    raise ValueError(f"target_reference_formulas_invalid:{name}")
                 for ref, coefficient in arguments["reference_stoichiometry"][name].items():
-                    terms.append((state.get("reference_formulas", {}).get(ref, ref), coefficient))
+                    terms.append((formulas.get(ref, ref), coefficient))
                 for species, coefficient in terms:
+                    if not isinstance(species, str) or not species.strip():
+                        raise ValueError(f"target_formula_invalid:{name}")
                     for element, count in Formula(species, strict=True).count().items():
                         balance[element] = balance.get(element, 0) + Fraction(str(coefficient))*count
                 if any(balance.values()):
                     raise ValueError(f"target_atom_balance_mismatch:{name}")
             checks[name] = {"identity": "graph_preserved" if health else "not_evaluated",
                             "element_balance": "balanced" if formula else "not_evaluated"}
-        result = free_energy_components(
-            arguments["states"],
-            arguments["reference_stoichiometry"],
-            method_profile=arguments["method_profile"],
-            temperature_k=float(arguments["temperature_k"]),
-        )
         result["state_checks"] = checks
         return result
 
@@ -1579,7 +1603,7 @@ def _project_vasp_action_tools(actions):
         ),
         ToolSpec(
             "chem_compute_project_advance",
-            "Assess collected outputs and prepare/optionally submit the next static or local-frequency stage; failed science never advances.",
+            "Assess collected outputs and prepare/optionally submit the next static or local-frequency stage. A failed assessment prevents advancement. An unverified preparation retains the child without submitting it.",
             object_schema(
                 {
                     **common,
@@ -1629,7 +1653,7 @@ def _project_vasp_action_tools(actions):
         ),
         ToolSpec(
             "chem_compute_project_free_energy",
-            "Sum VASP eV components. Pass each state's trajectory for target graph checks and net_formula (products minus bare support) plus reference_formulas to verify signed elemental balance. Missing checks remain not_evaluated.",
+            "Sum three signed finite VASP eV components with evidence references. Any per-state reference_stoichiometry must match the supplied reference coefficients. Pass trajectory with complete initial and final undirected bond pairs for identity checks and net_formula plus reference_formulas for elemental balance. Omitted checks remain not_evaluated.",
             object_schema(
                 {
                     "states": {"type": "array", "items": {"type": "object"}},

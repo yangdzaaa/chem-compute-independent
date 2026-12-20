@@ -1217,6 +1217,29 @@ def test_advance_prepares_and_submits_only_after_independent_science_gate(projec
     ).read_text()
 
 
+@pytest.mark.parametrize("preparation", [
+    {"status": "planned"},
+    {"status": "prepared", "persistence_status": "failed"},
+    {"status": "prepared", "blockers": ["input_identity_changed"]},
+    {"status": "uncertain", "submission_uncertain": True},
+])
+def test_advance_does_not_submit_an_unverified_child(project, preparation):
+    _, args, _ = project
+    args, _ = scientific_source(args)
+    result = tool("advance", None, {
+        "prepare": lambda values: preparation,
+        "submit": lambda values: pytest.fail("child preparation was not verified"),
+    })({
+        **args, "new_task_id": "static-next", "execute": True, "submit_next": True,
+        "new_remote_workdir": "/scratch/project/calculations/static_next_01",
+        "stage_incar_overrides": {"IBRION": -1, "NSW": 0, "ISTART": 0, "ICHARG": 2},
+        "parameter_reasons": STATIC_PARAMETER_REASONS,
+    })
+    assert result["status"] == "blocked" and result["preparation"] == preparation
+    assert result["next_task"]["task_id"] == "static-next"
+    assert not result["submission_performed"]
+
+
 def test_advance_failed_science_creates_no_next_task(project):
     _, args, _ = project
     args, path = scientific_source(args)

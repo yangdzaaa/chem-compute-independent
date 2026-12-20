@@ -5,6 +5,14 @@ description: Analyze Chem Compute source-bound electronic structure, charges, bo
 
 # Source-bound scientific analysis
 
+自由能交接使用同一方法和温度下的三个带符号 eV 分量。下面的演示按 1/2 H₂ 平衡 H，结果应为 −0.08 eV。替换为实算来源后再用于研究。参考项的能量已含符号，不能按计量系数再次加权。显式传入的行内参考系数应与顶层一致。
+
+```json mcp=chem_compute_project_free_energy case=signed_components
+{"method_profile":"example-v1","temperature_k":300,"reference_stoichiometry":{"H*":{"H2":-0.5}},"states":[{"state_id":"H*","unit":"eV","temperature_k":300,"method_profile":"example-v1","delta_static_ev":-0.12,"delta_frequency_ev":0.03,"delta_reference_ev":0.01,"net_formula":"H","evidence":["example-static","example-frequency","example-H2"]}]}
+```
+
+核对 `state_checks`。省略轨迹时结构身份为 `not_evaluated`，不得用此示例推断过渡态或动力学。轨迹的初末键表使用相同原子编号和无向原子对。确证无键可传空列表，缺测不能填空列表。键表不完整或与端点诊断冲突时，回到原始轨迹核实再交接。
+
 按需查[实测案例](references/knowledge-protocol.md)或[历史审阅笔记](references/cases.md)。在[项目知识库](../chem-knowledge/SKILL.md)目录用 `python3 -B guide.py --skill chem-scientific-analysis`定位题号，按记录和版本复核。历史案例不代表当前计算。
 
 实际计算、读取任务和回收均遵循[项目 MCP 流程](../chem-real-compute-orchestration/SKILL.md)。下文及参考中的外部版本接口和 `repo:` 路径仅供方法对照，使用前核对当前工具和完整 schema。

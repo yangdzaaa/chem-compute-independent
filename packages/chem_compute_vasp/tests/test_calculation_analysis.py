@@ -373,6 +373,19 @@ def test_free_energy_is_three_signed_ev_components():
         )
 
 
+@pytest.mark.parametrize("change", [
+    {"delta_frequency_ev": True}, {"delta_reference_ev": None}, {"delta_static_ev": "0.5 Ha"},
+    {"evidence": [" "]}, {"delta_reference_ev": 1e308, "delta_static_ev": 1e308},
+    {"reference_stoichiometry": {"H2": 0.5}},
+])
+def test_free_energy_rejects_malformed_components_and_reference_drift(change):
+    state = dict(state_id="s", unit="eV", method_profile="m", temperature_k=300,
+                 delta_static_ev=0.5, delta_frequency_ev=-0.1, delta_reference_ev=0.2,
+                 evidence=["static", "frequency"])
+    with pytest.raises(ValueError, match="free_energy"):
+        free_energy_components([state | change], {"s": {"H2": -0.5}}, method_profile="m", temperature_k=300)
+
+
 def test_stage_overrides_remove_semicolon_and_comment_duplicates():
     text = render_incar_stage(
         "NSW = 800; IBRION = 2 # original\nNSW = 5\n", {"NSW": 0, "IBRION": -1}

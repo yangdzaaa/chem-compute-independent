@@ -5,6 +5,8 @@ description: Use for periodic DFT preparation, VASP job execution, monitoring, r
 
 # Chem VASP Real Compute Runbook
 
+`chem_compute_project_advance` 在上游通过检查后才创建下游输入。若返回 `stage_preparation_unverified`，保留 `next_task.task_id`，按 `next_action` 复查该子任务的预检或对账。仅有 planned 回执不能证明远端已准备好。勿另建同一阶段或重复提交。
+
 ## 科学判断与证据
 
 独立弛豫、静态和频率任务按要求的先后顺序提交，默认不设置 Slurm 依赖。转阶段先核对上游结果、结构和输入身份，不自动继承父作业号。只有用户明确指定时才填写调度依赖。若返回 `project_concurrency_limit_reached`，保留已准备输入，额度释放后重试该未提交项。

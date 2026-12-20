@@ -146,6 +146,49 @@ def kinetics():
     )
 
 
+def test_signed_free_energy_skill_through_stdio(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    name = "chem_compute_project_free_energy"
+    args = skill_example("chem-scientific-analysis", name, case="signed_components")
+    with start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path), "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+    }) as process:
+        initialize_mcp(process)
+        receipt = call_mcp_tool(process, name, args, 2)
+        assert receipt["rows"][0]["delta_g_ev"] == pytest.approx(-0.08)
+        assert receipt["state_checks"]["H*"] == {"identity": "not_evaluated", "element_balance": "balanced"}
+        args["states"][0]["delta_frequency_ev"] = True
+        assert call_mcp_tool(process, name, args, 3)["status"] == "blocked"
+
+
+def test_free_energy_rechecks_trajectory_and_reference_before_kinetics(kinetics):
+    import copy
+
+    action = load_mcp_module("project_vasp")._ProjectVaspActions(None)
+    original = kinetics["free_energy"]
+    state = original["rows"][0]
+    args = dict(states=[state], reference_stoichiometry={"A": {"H2": -1}},
+                method_profile="test", temperature_k=300)
+    for initial, final in [(None, None), ([[1, 1]], [[1, 1]]), ([[0, 1]], [])]:
+        bad = copy.deepcopy(state)
+        bad["trajectory"].update(initial={"bonds": initial}, final={"bonds": final})
+        with pytest.raises(ValueError, match="target_"):
+            action.free_energy({**args, "states": [bad]})
+    for flag in ({"endpoint_graph_matches_initial": False}, {"endpoint_has_more_fragments": True},
+                 {"final": {"bonds": [[0, 1]], "incomplete": ["bonds"]}}):
+        bad = dict(state, trajectory={**state["trajectory"], **flag})
+        with pytest.raises(ValueError, match="target_"):
+            action.free_energy({**args, "states": [bad]})
+    with pytest.raises(ValueError, match="reference"):
+        action.free_energy({**args, "states": [dict(state, reference_stoichiometry={"H2": 1})]})
+    state["trajectory"]["final"]["bonds"] = [[1, 0]]
+    checked = action.free_energy(args)
+    assert checked["state_checks"]["A"]["identity"] == "graph_preserved"
+    original["rows"][0] = checked["rows"][0]
+    assert plan(kinetics, "microkinetics")["status"] == "ok"
+
+
 def test_transient(kinetics):
     import math
 

@@ -8,6 +8,7 @@ import json
 import math
 import re
 from collections.abc import Iterable
+from fractions import Fraction
 from importlib.resources import files
 from itertools import pairwise
 from pathlib import Path
@@ -864,6 +865,24 @@ def assess_directory(
     }
 
 
+def _reference_coefficients(value: object) -> dict[str, Fraction]:
+    if not isinstance(value, dict) or not value:
+        raise ValueError("free_energy_reference_and_evidence_required")
+    result = {}
+    for ref, amount in value.items():
+        if not isinstance(ref, str) or not ref.strip():
+            raise ValueError("free_energy_reference_invalid")
+        try:
+            coefficient = Fraction(str(amount))
+            numeric = float(coefficient)
+        except (ValueError, OverflowError, ZeroDivisionError) as exc:
+            raise ValueError("free_energy_reference_invalid") from exc
+        if not math.isfinite(numeric) or (coefficient and not numeric):
+            raise ValueError("free_energy_reference_invalid")
+        result[ref] = coefficient
+    return result
+
+
 def free_energy_components(
     states: list[dict[str, Any]],
     stoichiometry: dict[str, Any],
@@ -872,29 +891,45 @@ def free_energy_components(
     temperature_k: float,
 ) -> dict[str, Any]:
     """Explicit VASP eV components; reference coefficients carry their own signs."""
-    if not states or not method_profile or not math.isfinite(temperature_k) or temperature_k <= 0:
+    if (not states or not isinstance(method_profile, str) or not method_profile.strip()
+            or not isinstance(stoichiometry, dict) or type(temperature_k) not in (int, float)
+            or not math.isfinite(temperature_k) or temperature_k <= 0):
         raise ValueError("free_energy_context_required")
     rows, ids = [], set()
     for state in states:
-        name = str(state["state_id"])
+        name = state.get("state_id")
         if (
-            name in ids
+            not isinstance(name, str) or not name.strip() or name in ids
+            or isinstance(state.get("temperature_k"), bool)
             or state.get("unit") != "eV"
             or state.get("method_profile") != method_profile
             or state.get("temperature_k") != temperature_k
         ):
             raise ValueError("free_energy_comparability_or_unit_mismatch")
         ids.add(name)
-        parts = [
-            float(state[key])
-            for key in ("delta_static_ev", "delta_frequency_ev", "delta_reference_ev")
-        ]
-        if not all(math.isfinite(v) for v in parts):
+        keys = ("delta_static_ev", "delta_frequency_ev", "delta_reference_ev")
+        if any(type(state.get(key)) not in (int, float, str) for key in keys):
+            raise ValueError("free_energy_numeric_components_required")
+        try:
+            parts = {key: float(state[key]) for key in keys}
+            total = math.fsum(parts.values())
+        except (ValueError, OverflowError) as exc:
+            raise ValueError("free_energy_numeric_components_required") from exc
+        if not math.isfinite(total):
             raise ValueError("free_energy_nonfinite")
-        if name not in stoichiometry or not stoichiometry[name] or not state.get("evidence"):
+        evidence = state.get("evidence")
+        if isinstance(evidence, str):
+            evidence = [evidence]
+        if (not isinstance(evidence, list) or not evidence
+                or any(not isinstance(item, str) or not item.strip() for item in evidence)):
             raise ValueError("free_energy_reference_and_evidence_required")
+        refs = _reference_coefficients(stoichiometry.get(name))
+        if ("reference_stoichiometry" in state
+                and _reference_coefficients(state["reference_stoichiometry"]) != refs):
+            raise ValueError(f"free_energy_reference_conflict:{name}")
         rows.append(
-            {**state, "reference_stoichiometry": stoichiometry[name], "delta_g_ev": sum(parts)}
+            {**state, **parts, "evidence": evidence,
+             "reference_stoichiometry": {ref: float(v) for ref, v in refs.items()}, "delta_g_ev": total}
         )
     return {
         "status": "ok",
