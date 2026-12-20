@@ -6,6 +6,7 @@ import re
 from ase.data import atomic_numbers
 from chem_compute_core.molecular_irc import continuation_seed, printed_path_frames
 
+from .electronic_methods import NORMAL_END, RUN_ERROR
 from .inputs import printed_number
 from .results import (
     IRC_POINT,
@@ -128,10 +129,8 @@ def endpoint_record(segment, role):
     segment = without_credits(segment)
     if re.search(r"\bQM/?MM\b", segment, re.I):
         raise ValueError(role + "_orca_molecular_energy_scope_required")
-    termination = re.search(r"(?im)^[ \t]*\*+[ \t]*ORCA TERMINATED NORMALLY[ \t]*\*+", segment)
-    if termination is None or re.search(
-        r"error termination|NOT CONVERGED", segment, re.I
-    ):
+    termination = NORMAL_END.search(segment)
+    if termination is None or RUN_ERROR.search(segment) or re.search(r"NOT CONVERGED", segment, re.I):
         raise ValueError(role + "_orca_termination_or_layer_invalid")
     directions = list(_DIRECTION.finditer(segment, 0, termination.start()))
     if role != "observation" and re.search(

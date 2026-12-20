@@ -13,6 +13,7 @@ from chem_compute_core.project_engine import NativeProjectEngine, project_source
 from chem_compute_core.project_structure_io import read_xyz_structure, write_xyz_structure
 from chem_compute_core.runtime_support import quote_linux
 
+from chem_compute_orca.electronic_methods import RUN_ERROR
 from chem_compute_orca.inputs import (
     angstrom_per_unit,
     audit_input,
@@ -21,7 +22,6 @@ from chem_compute_orca.inputs import (
 )
 from chem_compute_orca.results import (
     PARSER_CONTRACT,
-    RUN_ERROR,
     assess_output,
     current_segment,
     input_binding,

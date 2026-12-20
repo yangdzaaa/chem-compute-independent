@@ -9,7 +9,9 @@ from typing import Any
 
 from chem_compute_orca.electronic_methods import (
     CORRELATED_METHODS,
+    NORMAL_END,
     RESULT_LINE,
+    RUN_ERROR,
     STREAM_MARKER,
     active_occupations,
     casscf_states,
@@ -28,9 +30,8 @@ from chem_compute_orca.results import (
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v26"
+VERSION = "orca.scientific-reader.v27"
 
-_NORMAL_END = re.compile(r"(?im)^[ \t]*\*+[ \t]*ORCA TERMINATED NORMALLY[ \t]*\*+")
 THERMAL_FIELDS = {
     "temperature_kelvin": ("Temperature", "K"),
     "pressure_atm": ("Pressure", "atm"),
@@ -75,7 +76,7 @@ _CONVERGED = "THE OPTIMIZATION HAS CONVERGED"
 _STATIONARY = "FINAL ENERGY EVALUATION AT THE STATIONARY POINT"
 _OPTIMIZATION_DONE = "OPTIMIZATION RUN DONE"
 _REVIEW_MARKER = re.compile(
-    r"FINAL SINGLE POINT ENERGY|BSSE|COUNTERPOISE|QM/?MM|SCF NOT CONVERGED|ERROR TERMINATION|"
+    RUN_ERROR.pattern + r"|FINAL SINGLE POINT ENERGY|BSSE|COUNTERPOISE|QM/?MM|"
     r"RELAXED SURFACE SCAN|ORCA TERMINATED NORMALLY|Expectation value of <S\*\*2>|Mayer bond orders|"
     r"THERMOCHEMISTRY\s+AT\b|" + STREAM_MARKER + "|" + "|".join((_CONVERGED, _STATIONARY, _OPTIMIZATION_DONE)),
     re.I,
@@ -87,7 +88,7 @@ def _accepted_energy(segment, level, route):
 
     if level not in {*CORRELATED_METHODS, "CASSCF", "FINAL"}:
         raise ValueError("unsupported_orca_total")
-    if (ending := _NORMAL_END.search(segment)) and RESULT_LINE.search(segment, ending.end()):
+    if (ending := NORMAL_END.search(segment)) and RESULT_LINE.search(segment, ending.end()):
         raise ValueError("ambiguous_restart_after_termination")
     methods = echoed_methods(segment, route) if level != "FINAL" else {}
     if level in CORRELATED_METHODS and (
@@ -106,7 +107,8 @@ def _accepted_energy(segment, level, route):
         if (
             any(segment.count(marker) != 1 for marker in markers)
             or not segment.index(_CONVERGED) < segment.index(_STATIONARY) < segment.index(_OPTIMIZATION_DONE)
-            or re.search(r"BSSE|COUNTERPOISE|QM/?MM|SCF NOT CONVERGED|ERROR TERMINATION|RELAXED SURFACE SCAN", segment, re.I)
+            or RUN_ERROR.search(segment)
+            or re.search(r"BSSE|COUNTERPOISE|QM/?MM|RELAXED SURFACE SCAN", segment, re.I)
         ):
             raise ValueError("orca_unambiguous_optimization_required")
         segment = segment.split(_STATIONARY, 1)[1]
@@ -132,7 +134,7 @@ def _accepted_energy(segment, level, route):
             raise ValueError("orca_casscf_active_space_spin_incompatible")
         if not math.isclose(root["energy_hartree"], energy, rel_tol=0, abs_tol=5e-8):
             raise ValueError("orca_casscf_root_energy_mismatch")
-        before_end = _NORMAL_END.search(segment).start()
+        before_end = NORMAL_END.search(segment).start()
         if active_occupations(segment[:before_end], space)["status"] == "inconsistent":
             raise ValueError("orca_casscf_active_occupation_mismatch")
         return energy, {"method": level, "label": "CAS-SCF STATES FOR BLOCK", "root": root,
@@ -239,10 +241,10 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
     else:
         segment, source = current_segment(text, segment_index)
     if spectral:
-        ending = _NORMAL_END.search(segment)
-        if ending is None or re.search(r"error termination|SCF NOT CONVERGED", segment, re.I):
+        ending = NORMAL_END.search(segment)
+        if ending is None or RUN_ERROR.search(segment):
             raise ValueError("complete_orca_output_required")
-        if RESULT_LINE.search(segment, ending.end()) or _NORMAL_END.search(segment, ending.end()):
+        if RESULT_LINE.search(segment, ending.end()) or NORMAL_END.search(segment, ending.end()):
             raise ValueError("orca_spectral_data_after_termination")
         return segment, source, printed_vibrations(segment)
     if summary_level is not None:

@@ -159,6 +159,8 @@ ORCA 4.2 的 Raman 表可按打印模式号回读 `Activity`（Å⁴/Da）和 `D
 
 最终能量通过段级校验后，`evidence` 给出同段的末帧和振动观察。原子顺序、虚频与科学验收仍按对应项目核对。`full` 回查可绑定 `expected_segment_sha256`，已变更的段将阻断。批次中单项读量超出 `read_budget_bytes` 时，检查其他条目并单独复跑该项。
 
+同一段同时出现正常终止和异常退出或 SCF 未收敛标记时，能量摘要与光谱分析均不能采信该段。先按作业边界拆分重启日志。遇到频率行损坏、模式编号跳号或 IR 模式重复时，复查完整的 `.out` 和同一计算的 `.hess`，保留可单独核验的能量。
+
 用 `export_data` 导出完整摘要到 XLSX，可在 Geometry 和 Vibrations 页按 `output` 行号回查坐标、频率与 IR 强度。振动行号相对于所选段，频率和末帧分别取各自最后可读的记录。Multiwfn 自动产物目录在缓存重建时保留已有版本。若原生日志内容改变，新的路径包含内容摘要，按返回的路径和 SHA-256 回查。
 
 用 `io.read_bytes` 和 `io.final_review_bytes` 区分总源读取与审查重读。`io.inline_review_bytes` 统计随源读取一并审查的字节，包含随后被重启替换的旧段。正常结束后出现新的 IRC 点或能量、且无作业边界时，确认是否拼接了另一份输出再重查。收到 `compressed_log_requires_plain_text` 时，给该行改填同一日志的解压文本，单独重跑。混合引擎分页、失败重试和变化行导出沿用[分子轮询示例](../chem-gaussian-real-compute-runbook/SKILL.md#末段失败与逐步复核)。

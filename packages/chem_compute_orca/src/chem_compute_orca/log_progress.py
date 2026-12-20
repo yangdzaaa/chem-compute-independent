@@ -3,13 +3,12 @@
 import math
 import re
 
-from .electronic_methods import RESULT_LINE
+from .electronic_methods import NORMAL_END, RESULT_LINE, RUN_ERROR
 from .inputs import printed_number
 from .results import (
     FINAL_ENERGY,
     IRC_POINT,
     NUMBER,
-    RUN_ERROR,
     SCAN_FAILURE,
     SCAN_STEP,
     scan_coordinate,
@@ -112,7 +111,7 @@ def advance(state, raw):
                     del ratios[:-5]
         if RUN_ERROR.search(line):
             p.update(termination="error", reason=line[:180])
-        elif "ORCA TERMINATED NORMALLY" in line and p["termination"] != "error":
+        elif NORMAL_END.match(line) and p["termination"] != "error":
             _finish_scan_point(state, p)
             p["termination"] = "normal"
     state["offset"] = offset

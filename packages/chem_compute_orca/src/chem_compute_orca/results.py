@@ -18,10 +18,10 @@ from typing import Any
 
 from chem_compute_core.molecular_spectroscopy import build_infrared_spectrum
 
-from chem_compute_orca.electronic_methods import RESULT_LINE
+from chem_compute_orca.electronic_methods import NORMAL_END, RESULT_LINE, RUN_ERROR
 from chem_compute_orca.inputs import NUMBER, printed_number
 
-PARSER_CONTRACT = "orca.native-output.v7"
+PARSER_CONTRACT = "orca.native-output.v8"
 
 SCAN_STEP = re.compile(r"^[ \t*=-]*RELAXED SURFACE SCAN\s+(?:STEP|POINT)\s*[:#]?\s*(\d+)\b", re.I)
 IRC_POINT = re.compile(r"^[ \t*=\-]*IRC[ \t]+(?:STEP|POINT)[ \t]*[:#]?[ \t]*(\d+)\b", re.I | re.M)
@@ -31,13 +31,11 @@ SCAN_COORDINATE = re.compile(
 )
 SCAN_FAILURE = re.compile(
     r"OPTIMIZATION (?:DID NOT CONVERGE|HAS NOT CONVERGED)|"
-    r"MAXIMUM NUMBER OF OPTIMIZATION CYCLES REACHED|SCF NOT CONVERGED",
+    r"MAXIMUM NUMBER OF OPTIMIZATION CYCLES REACHED|" + RUN_ERROR.pattern,
     re.I,
 )
 FINAL_ENERGY = re.compile(rf"FINAL SINGLE POINT ENERGY[ \t]+({NUMBER})")
 _FINAL_RECORD = re.compile(r"(?m)^[ \t]*(FINAL SINGLE POINT ENERGY\b[^\r\n]*)")
-NORMAL_END = re.compile(r"(?im)^[ \t]*\*+[ \t]*ORCA TERMINATED NORMALLY[ \t]*\*+")
-RUN_ERROR = re.compile(r"error termination|terminated abnormally|SCF NOT CONVERGED|finished by error", re.I)
 _JOB_VERSION = re.compile(r"Program Version\s+\S+")
 _JOB_NUMBER = re.compile(r"\*?\s*JOB NUMBER\s+(?:[2-9]|[1-9]\d+)\b")
 _JOB_INPUT_ROUTE = re.compile(r"(?:\|\s*\d+>\s*)?!")
@@ -172,10 +170,8 @@ def single_point_reference(segment: str) -> dict[str, Any]:
         or len(endings) != 1
         or energies[0][0] >= endings[0].start()
         or RESULT_LINE.search(segment, endings[0].end())
-        or re.search(
-            r"BSSE|COUNTERPOISE|QM/?MM|SCF NOT CONVERGED|ERROR TERMINATION|TERMINATED ABNORMALLY|FINISHED BY ERROR",
-            segment, re.I,
-        )
+        or RUN_ERROR.search(segment)
+        or re.search(r"BSSE|COUNTERPOISE|QM/?MM", segment, re.I)
     ):
         raise ValueError("orca_unambiguous_uncorrected_single_point_required")
     value = energies[0][1]
@@ -223,7 +219,7 @@ def printed_vibrations(text: str) -> dict[str, Any]:
         if not match:
             return {"modes": [], "vibfreqs": [], "reason": "orca_invalid_or_duplicate_mode"}
         index, frequency = int(match[1]), printed_number(match[2])
-        if index in modes or not math.isfinite(frequency):
+        if (modes and index != next(reversed(modes)) + 1) or not math.isfinite(frequency):
             return {"modes": [], "vibfreqs": [], "reason": "orca_invalid_or_duplicate_mode"}
         modes[index] = {
             "mode_index": index,

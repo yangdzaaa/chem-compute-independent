@@ -397,6 +397,20 @@ def test_terminal_gaussian_job_does_not_need_an_active_queue_entry(project, monk
     assert calls == ["remote_gaussian_status"]
 
 
+@pytest.mark.parametrize("directory", [None, "/project/other"])
+def test_gaussian_missing_progress_path_is_distinct_from_a_conflict(directory):
+    status = load_mcp_module("mcp_lifecycle_status")
+    scheduler = gaussian(row(state="RUNNING", WorkDir="/project/water"))
+    observation = status.scheduler_observation(scheduler, ["123"])
+    task = {"job_id": "123", "workdir": directory, "log_stage": {"scf_cycle": 3}}
+    progress = {"call_status": "ok", "result": {"status": "ok", "jobs": [task]}}
+    summary = status._gaussian_job_summary(
+        scheduler, observation, progress, "123", "/project/water"
+    )
+    assert summary["progress_status"] == "unavailable" and summary["progress"] == {}
+    assert ("progress_directory_mismatch" in summary["anomalies"]) == bool(directory)
+
+
 def test_compact_collection_keeps_reuse_and_diagnosis(project):
     server, _, _ = project
     analysis = {

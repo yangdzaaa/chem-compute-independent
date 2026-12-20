@@ -173,6 +173,25 @@ def test_duplicate_ir_rows_do_not_overwrite_modes(tmp_path):
     assert parsed["ir_spectrum"]["status"] == "unavailable"
 
 
+def test_frequency_index_gap_cannot_hide_a_missing_mode(tmp_path):
+    text = "\n".join(line for line in OUTPUT.splitlines() if not line.startswith(" 7:"))
+    parsed = parse(tmp_path, text)
+    assert assess_output(parsed, {"frequency_requested": True})["status"] == "blocked"
+    assert parsed["ir_spectrum"]["status"] == "unavailable"
+
+
+@pytest.mark.parametrize("failure", ["ORCA TERMINATED ABNORMALLY", "SCF HAS NOT CONVERGED"])
+def test_error_markers_apply_to_spectral_and_streaming_results(tmp_path, failure):
+    from chem_compute_orca.scientific_reader import read_scientific
+
+    text = OUTPUT.replace("THE OPTIMIZATION HAS CONVERGED", failure)
+    assert "orca_error_termination" in assess_output(parse(tmp_path, text), {})["blockers"]
+    with pytest.raises(ValueError, match="complete_orca_output_required"):
+        read_scientific("water.out", text.encode(), spectral=True)
+    with pytest.raises(ValueError, match="orca_unambiguous_uncorrected_single_point_required"):
+        read_scientific("water.out", b"", review_blocks=[text.encode()], summary_level="FINAL")
+
+
 def test_invalid_scan_total_cannot_be_confirmed_by_progress(tmp_path):
     from chem_compute_orca.log_progress import advance
 
