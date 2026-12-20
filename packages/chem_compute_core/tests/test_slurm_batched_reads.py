@@ -1,5 +1,6 @@
 """Exercise queue and accounting shell composition without accessing Slurm or SSH."""
 import os
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -7,6 +8,23 @@ import pytest
 from _mcp_router_helpers import load_mcp_module
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="local Bash stubs")
+
+
+def test_monitor_bash_frames_preserve_byte_lengths_and_arbitrary_keys():
+    load_mcp_module("project_status_overview")
+    from servers.remote_monitor_snapshot import _framed_script, parse_remote_vasp_monitor_frames
+
+    keys = ["42_1|a'b%\\", "/项目/构型", "x" * 120, "43"]
+    commands = [
+        f"emit_monitor_frame scontrol {shlex.quote(key)} failed echo '计算中 | ΔE'"
+        for key in keys
+    ]
+    result = subprocess.run(
+        ["bash", "-c", _framed_script(commands, 30, 30)], capture_output=True, check=True
+    )
+    frames = parse_remote_vasp_monitor_frames(result.stdout)
+    assert [row["key"] for row in frames] == keys
+    assert all(row["payload"] == "计算中 | ΔE" and row["status"] == "observed" for row in frames)
 
 
 def test_accounting_split_keeps_steps_under_their_exact_allocation():

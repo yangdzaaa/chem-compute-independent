@@ -384,6 +384,8 @@ def test_neb_nested_collection_reaches_actual_parser_and_reuses_retained_bytes(n
         assert result["status"] == "ok", result
         assert result["output_origin"] == "collected"
         assert result["parser_contract"] == "chem_compute_vasp.neb_observation.v1"
+        assert result["source_mode"] == "real.local"
+        assert result["output_parsed"] is True
         assert result["analysis_result"]["status"] == "completed"
         assert len(result["analysis_result"]["images"]) == 3
         assert set(result["output_identity"]) == set(case.contents)

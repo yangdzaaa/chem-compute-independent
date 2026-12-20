@@ -1303,7 +1303,21 @@ def _framed_script(commands, source_timeout_seconds, convergence_timeout_seconds
             'monitor_workdir_pending() { local item; for item in "${pending_workdirs[@]}"; do [[ "$item" != "$1" ]] || return 0; done; return 1; }',
             "hex_text() { printf '%s' \"$1\" | od -An -v -tx1 | tr -d ' \\n'; }",
             "emit_monitor_skip() { printf '__CHEM_MONITOR_FRAME__|v1|%s|%s|not_applicable||||0\\n\\n' \"$1\" \"$(hex_text \"$2\")\"; }",
+            # Avoid a pipeline and subshell for every short frame header.
+            # Keep the streaming encoder for long paths and non-ASCII bytes.
+            "frame_hex() {",
+            '  local input=$1 i byte',
+            '  frame_encoded=',
+            '  if (( ${#input} > 96 )) || [[ "$input" == *[![:print:]]* ]]; then',
+            '    frame_encoded=$(hex_text "$input"); return',
+            '  fi',
+            '  for ((i=0; i<${#input}; i++)); do',
+            "    printf -v byte '%02x' \"'${input:i:1}\"",
+            '    frame_encoded+=$byte',
+            '  done',
+            "}",
             "emit_monitor_frame() {",
+            "  local frame_encoded key_hex start_hex end_hex",
             "  source=$1; key=$2; failure_class=$3; shift 3",
             "  started=$(date -u +%Y-%m-%dT%H:%M:%SZ)",
             '  if [ "$source" = sacct ] && [ "$accounting_unavailable" -eq 1 ]; then',
@@ -1325,11 +1339,14 @@ def _framed_script(commands, source_timeout_seconds, convergence_timeout_seconds
             'elif [ "$rc" -eq 44 ]; then status=missing; failure=; '
             'elif [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then status=failed; failure=monitor_source_timeout; '
             "else status=failed; failure=$failure_class; fi",
-            "  size=$(printf '%s' \"$payload\" | wc -c | tr -d ' ')",
+            # LC_ALL=C makes the payload length a byte count.
+            '  size=${#payload}',
+            '  frame_hex "$key"; key_hex=$frame_encoded',
+            '  frame_hex "$started"; start_hex=$frame_encoded',
+            '  frame_hex "$completed"; end_hex=$frame_encoded',
+            '  frame_hex "$failure"',
             "  printf '__CHEM_MONITOR_FRAME__|v1|%s|%s|%s|%s|%s|%s|%s\\n' "
-            '"$source" "$(hex_text "$key")" "$status" '
-            '"$(hex_text "$started")" "$(hex_text "$completed")" '
-            '"$(hex_text "$failure")" "$size"',
+            '"$source" "$key_hex" "$status" "$start_hex" "$end_hex" "$frame_encoded" "$size"',
             "  printf '%s\\n' \"$payload\"",
             "}",
             *commands,

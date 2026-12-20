@@ -214,14 +214,18 @@ def _project_facade_vasp_parse_local_outputs(arguments: JsonDict, *, project_roo
                     ),
                 },
             )
-            if (
-                execute_requested
-                and result.get("status") == "ok"
-                and (optional_string(arguments.get("analysis_kind")) or "output")
-                in {"output", "convergence"}
+            kind = optional_string(arguments.get("analysis_kind")) or "output"
+            analysis = result.get("analysis_result") or {}
+            parsed = (
+                kind in {"output", "convergence"}
                 and snapshot.identity.get("OUTCAR", {}).get("bytes", 0) > 0
-                and result.get("analysis_result", {}).get("outcar_summary")
-            ):
+                and analysis.get("outcar_summary")
+            ) or (
+                kind == "dos"
+                and snapshot.identity.get("vasprun.xml", {}).get("bytes", 0) > 0
+                and analysis.get("plot_data")
+            )
+            if execute_requested and result.get("status") == "ok" and parsed:
                 # The parser consumed a local snapshot and its source bytes
                 # were rechecked after parsing. No execution or scientific
                 # qualification is inferred from that observation.
@@ -384,6 +388,9 @@ def _project_facade_vasp_parse_neb_outputs(arguments: JsonDict, *, project_root:
                     **({"analysis_input_identity": prepared} if prepared else {}),
                     "parser_parameters": {"analysis_kind": "neb"},
                     "analyze_executed": True,
+                    "source_mode": "real.local",
+                    "output_collected": True,
+                    "output_parsed": complete,
                     "scientific_qualification_passed": False,
                     "publication_ready": False,
                     **({"vasp_collection": collection} if collection is not None else {}),

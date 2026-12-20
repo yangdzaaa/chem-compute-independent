@@ -208,6 +208,13 @@ def test_collect_and_parse_binds_one_transfer_and_one_parse_to_task(retained_cas
     assert "task_record_path" not in receipt
     full_receipt = case.server.mcp_success_call_result(result, full_receipt=True)
     assert full_receipt.structuredContent["output_identity"] == result["output_identity"]
+    assert receipt["stage_response"] == full_receipt.structuredContent["stage_response"]
+    assert receipt["analysis_id"] == record["analysis_id"]
+    assert receipt["task_record_ref"] == result["task_record_ref"]
+    dos = dict(result, analysis_result={"analysis_kind": "dos", "plot_data": {"x": list(range(100))}})
+    compact = case.server.mcp_success_call_result(dos).structuredContent
+    assert compact["analysis_result"] == {"analysis_kind": "dos", "plot_data_available": True}
+    assert compact["details_call"]["arguments"]["record_ref"] == result["task_record_ref"]
 
 
 def test_collect_and_parse_preview_does_not_transfer_parse_or_record(retained_case):
