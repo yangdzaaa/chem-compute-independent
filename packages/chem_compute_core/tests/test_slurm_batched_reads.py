@@ -157,7 +157,7 @@ def test_background_slurm_monitor_batches_active_jobs(local_commands):
 def test_default_test_ssh_is_isolated():
     from chem_compute_core.runtime_support import local_command_path
 
-    stub = Path(__file__).resolve().parents[3] / "fixtures/ops/ssh"
+    stub = Path(__file__).resolve().parent / "fixtures/ssh"
     assert Path(local_command_path("ssh")) == stub
     assert subprocess.run(["ssh"], capture_output=True).returncode == 255
     assert subprocess.run([str(stub)], capture_output=True).returncode == 255

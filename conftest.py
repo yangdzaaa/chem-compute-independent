@@ -13,7 +13,7 @@ for src in sorted((ROOT / "packages").glob("*/src")):
 if os.name == "posix":
     # Keep the test transport local in subprocesses as well. Explicit isolated
     # transport fixtures can still supply their own CHEM_COMPUTE_COMMAND_SSH.
-    isolated_ssh = ROOT / "fixtures" / "ops" / "ssh"
+    isolated_ssh = ROOT / "packages/chem_compute_core/tests/fixtures/ssh"
     if not os.access(isolated_ssh, os.X_OK):
         raise RuntimeError(f"Cannot isolate test SSH. Restore execute permission on {isolated_ssh}")
     os.environ["CHEM_COMPUTE_COMMAND_SSH"] = str(isolated_ssh)

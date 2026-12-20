@@ -1,4 +1,4 @@
 #!/bin/sh
-# A missing transport mock must never contact a real scheduler from pytest.
+# An unmocked transport must never contact a real scheduler from pytest.
 echo 'Chem Compute fixture: unmocked SSH call blocked' >&2
 exit 255
