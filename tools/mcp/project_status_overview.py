@@ -950,6 +950,10 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
                     ).summary(summarize, job, paths[job], include_progress=False)
                     if item["identity"] == "matched" and item.get("scheduler_terminal_confirmed"):
                         item.update(progress_status="not_requested", detail_source="sacct")
+                        if item.get("allocation_status") == "cancelled_before_start":
+                            item["progress_status"] = "not_started"
+                            rows[job] = item
+                            continue
                         if not want_logs:
                             rows[job] = item
                             continue
@@ -1082,6 +1086,7 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
             row
             for row in candidates
             if row.get("identity") == "matched"
+            and row.get("allocation_status") != "cancelled_before_start"
             and (row["status"] == "running" or row.get("scheduler_terminal_confirmed"))
         ]
         started = time.monotonic()
@@ -1109,6 +1114,10 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
             if job not in rows:
                 rows[job] = _unknown(job, path, "unresolved_job")
             row = rows[job]
+            if row.get("allocation_status") == "cancelled_before_start":
+                row.update(classification_state="cancelled_before_start", evidence_level="summary",
+                           inspection_status="observed", progress_status="not_started")
+                continue
             if "classification_state" not in row:
                 row["classification_state"] = {
                     "completed": "completed_unverified", "pending": "pending",
@@ -1904,6 +1913,7 @@ def _row_for_page(row, by_anomalous_job, changed, *, args, result):
         and target
         and engine in LOG_ENGINES
         and row.get("identity") == "matched"
+        and row.get("allocation_status") != "cancelled_before_start"
         and (row["status"] == "running" or row.get("scheduler_terminal_confirmed"))
         and row.get("progress_status") != "observed"
     ):

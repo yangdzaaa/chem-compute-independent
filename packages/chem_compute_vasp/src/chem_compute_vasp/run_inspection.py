@@ -23,6 +23,7 @@ _ACTION = {
     "pending": "wait_for_allocation",
     "unknown": "recheck_allocation_and_paths",
     "runtime_failed": "inspect_exit_and_error_log",
+    "cancelled_before_start": "review_cancellation",
     "scf_unhealthy": "review_electronic_iterations_and_mixing",
     "ionic_stalled": "review_optimizer_and_constraints",
     "structure_review": "review_geometry_and_species",
@@ -303,7 +304,10 @@ def inspect_job(
         blockers.append("force_" + label)
     classification = state
     final = {}
-    if state in {"failed", "cancelled"}:
+    if cancelled_before_start:
+        classification = "cancelled_before_start"
+        blockers.append("scheduler_cancelled")
+    elif state in {"failed", "cancelled"}:
         classification = "runtime_failed"
         blockers.append("scheduler_" + state)
     elif state == "completed":

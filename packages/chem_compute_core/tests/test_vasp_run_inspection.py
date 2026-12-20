@@ -207,12 +207,15 @@ def test_cancelled_accounting_preserves_real_runs_and_prestart_receipt(override,
         assert row["allocation_status"] == "cancelled_before_start"
         assert row.get("allocation_epoch") is None and row.get("exit_code") is None
         assert scheduler["allocation_status"] == "cancelled_before_start"
+        assert inspected["classification"]["state"] == "cancelled_before_start"
+        assert inspected["classification"]["recommended_action"] == "review_cancellation"
         assert scheduler["unallocated_receipt"]["StartTime"] == job["StartTime"]
         assert scheduler["unallocated_receipt"]["ExitCode"] == "0:0"
         assert all(scheduler[k] is None for k in ("node", "start_time", "elapsed_seconds", "allocation_epoch", "exit_code"))
         assert not row.get("numerical_evidence")
     else:
         assert scheduler["start_time"] == row["allocation_epoch"] == job["StartTime"]
+        assert inspected["classification"]["state"] == "runtime_failed"
         assert scheduler["exit_code"] == "0:0"
 
 
