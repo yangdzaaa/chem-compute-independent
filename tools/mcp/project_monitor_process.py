@@ -33,6 +33,7 @@ def _source_fingerprint() -> str:
         root / "project_monitor_catalog.py",
         root / "monitor_storage.py",
         root / "monitor_notifications.py",
+        root / "quantum_job_status.py",
         root / "chem_mcp_shared.py",
         root / "servers" / "authorization.py",
         root / "servers" / "remote_monitor_snapshot.py",
@@ -88,6 +89,15 @@ def _spawn_worker(directory: Path) -> int:
 
 
 def _worker_is_alive(directory: Path) -> bool | None:
+    # Popen and the durable PID receipt are separate operations. The worker
+    # may already hold its lifetime lock when the parent exits between them.
+    worker_lock = directory / "worker.lock"
+    if worker_lock.is_file() and not worker_lock.is_symlink():
+        try:
+            with _file_lock(worker_lock, blocking=False):
+                pass
+        except BlockingIOError:
+            return True
     process_path = directory / "process.json"
     process = _stored_json(process_path)
     if process is None or process_path.is_symlink():
@@ -138,8 +148,19 @@ def _refresh_worker_state(directory: Path, state: JsonDict) -> JsonDict:
         return _record_interruption(directory, _read_state(directory))
 
 
+def _worker_failure_key(state: JsonDict, error: str) -> str:
+    # Repeated probes of one exit share a receipt. A replacement worker can
+    # fail in the same way after that receipt has already been acknowledged.
+    key = f"{state['monitor_id']}|worker_failed|{error}"
+    if attempt := state.get("recovery_count"):
+        key += f"|recovery:{attempt}"
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
 def _record_interruption(directory: Path, state: JsonDict) -> JsonDict:
     if state.get("status") not in RECOVERY_ACTIVE_STATES:
+        return state
+    if _finalize_requested_stop(directory, state):
         return state
     error = "worker_exited_without_terminal_receipt"
     event = {
@@ -148,9 +169,7 @@ def _record_interruption(directory: Path, state: JsonDict) -> JsonDict:
         "event_type": "worker_failed",
         "severity": "error",
         "observed_at": _utc_now(),
-        "dedupe_key": hashlib.sha256(
-            f"{state['monitor_id']}|worker_failed|{error}".encode()
-        ).hexdigest(),
+        "dedupe_key": _worker_failure_key(state, error),
         "snapshot_sha256": state.get("last_snapshot_sha256"),
         "snapshot_path": "latest_snapshot.json",
         "details": {"failure_class": error},
@@ -176,6 +195,16 @@ def _record_interruption(directory: Path, state: JsonDict) -> JsonDict:
         state["last_wakeup"] = wakeup
     _atomic_json(directory / "state.json", state)
     return state
+
+
+def _finalize_requested_stop(directory: Path, state: JsonDict) -> bool:
+    """The caller holds recovery.lock and has ruled out an active worker."""
+    if not (state.get("stop_requested") or state.get("status") == "stop_requested"
+            or (directory / "stop").exists()):
+        return False
+    state.update(status="stopped", stop_requested=True, updated_at=_utc_now())
+    _atomic_json(directory / "state.json", state)
+    return True
 
 
 def _block_changed_worker(directory: Path, state: JsonDict) -> None:

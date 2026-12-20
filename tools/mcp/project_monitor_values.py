@@ -119,7 +119,9 @@ def _json_bytes(value: object) -> bytes:
 
 def _worker_interrupted(state: JsonDict) -> bool:
     error = str(state.get("error") or "")
-    return error == "worker_exited_without_terminal_receipt" or error.startswith("worker_crash:")
+    return error == "worker_exited_without_terminal_receipt" or error.startswith(
+        ("worker_crash:", "worker_start_failed:", "worker_restart_failed:")
+    )
 
 
 def _recoverable_monitor(state: JsonDict) -> bool:

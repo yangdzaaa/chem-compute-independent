@@ -19,7 +19,7 @@ from project_monitor_observation import (
     _apply_scientific_profile,
     _snapshot_provider,
 )
-from project_monitor_process import _block_changed_worker, _source_fingerprint
+from project_monitor_process import _block_changed_worker, _source_fingerprint, _worker_failure_key
 from project_monitor_store import (
     _append_event,
     _append_events,
@@ -133,6 +133,16 @@ def monitor_tick(
             raise TypeError("monitor_snapshot_result_invalid")
     except Exception as exc:
         snapshot = {"status": "failed", "error": {"failure_class": type(exc).__name__}}
+    # The remote read may span a control request. Never publish stale evidence
+    # or declare the new job set terminal from a poll of the previous set.
+    if (directory / "stop").exists() or (_stored_json(directory / "state.json") or {}).get("stop_requested"):
+        state.update(status="stopped", stop_requested=True, updated_at=_utc_now())
+        return state
+    if _reload_monitor_settings(directory, state) and any(
+        settings.get(key) != state["settings"].get(key)
+        for key in ("job_ids", "workdirs", "remote_root", "queue_workdir_prefix", "scientific_profile")
+    ):
+        return state
     if state["settings"].get("monitor_kind", "vasp") == "vasp":
         _apply_scientific_profile(state, snapshot)
         snapshot["scientific_progress"] = _vasp_scientific_progress(snapshot, state["settings"])
@@ -146,17 +156,18 @@ def monitor_tick(
     state["last_snapshot_sha256"] = snapshot_sha256
     state["last_observed_at"] = snapshot.get("observed_at") or _utc_now()
     state["last_sampled_at"] = state["last_observed_at"]
-    if snapshot.get("status") == "completed":
-        state["last_valid_sampled_at"] = state["last_sampled_at"]
     summary = _snapshot_summary(snapshot)
     # Scientific evidence can be partial while every exact scheduler state is
     # readable. Keep that useful observation independently of full-snapshot health.
     if (
         summary.get("transport_status") == "completed"
         and state["settings"]["job_ids"]
-        and all(summary["job_states"].get(job_id) for job_id in state["settings"]["job_ids"])
+        and all(summary["job_states"].get(job_id) not in {None, "", "UNKNOWN"}
+                for job_id in state["settings"]["job_ids"])
     ):
         state["last_status_sampled_at"] = state["last_sampled_at"]
+        if snapshot.get("status") == "completed":
+            state["last_valid_sampled_at"] = state["last_sampled_at"]
     state["last_snapshot_status"] = snapshot.get("status")
     if snapshot.get("status") in {"failed", "partial", "blocked"}:
         state["consecutive_observation_failures"] = int(state.get("consecutive_observation_failures") or 0) + 1
@@ -248,24 +259,27 @@ def run_worker(directory: Path) -> None:
                 return
         try:
             while True:
+                revision = state.get("settings_revision")
                 state = monitor_tick(directory, state, _snapshot_provider)
                 _write_heartbeat(directory, state)
                 if state.get("status") == "delivery_pending":
                     delivery_status = _finish_delivery_if_settled(directory, state)
                     if delivery_status == "delivery_pending":
                         _save_worker_state(directory, state)
+                        if state["status"] == "stopped":
+                            return
                         time.sleep(DELIVERY_RETRY_INTERVAL_SECONDS)
                         continue
                 _save_worker_state(directory, state)
                 if state["status"] not in RECOVERY_ACTIVE_STATES:
                     return
+                if revision != state.get("settings_revision"):
+                    continue
                 interval = int(state["settings"]["poll_seconds"])
                 for _ in range(interval):
                     if (
                         _reload_monitor_settings(directory, state)
-                        or
-                        (directory / "stop").exists()
-                        or (_stored_json(directory / "state.json") or {}).get("stop_requested")
+                        or (directory / "stop").exists()
                         or time.time() >= float(state["deadline"])
                     ):
                         break
@@ -280,9 +294,7 @@ def run_worker(directory: Path) -> None:
                 "event_type": "worker_failed",
                 "severity": "error",
                 "observed_at": _utc_now(),
-                "dedupe_key": hashlib.sha256(
-                    f"{state['monitor_id']}|worker_failed|{error}".encode()
-                ).hexdigest(),
+                "dedupe_key": _worker_failure_key(state, error),
                 "snapshot_sha256": hashlib.sha256(_json_bytes(latest_snapshot)).hexdigest()
                 if latest_snapshot is not None
                 else None,

@@ -136,6 +136,11 @@ def notification_schema() -> JsonDict:
 def _scope(event: JsonDict) -> str:
     details = event.get("details") or {}
     source = next((str(details[key]) for key in ("job_id", "workdir", "source_ref") if details.get(key)), "monitor")
+    # A requeue may finish within the previous allocation's notification
+    # cooldown. Separate timing records from the once-only delivery flags.
+    if event["event_type"] in {"scientific_converged", "terminal"}:
+        marker = details.get("allocation_epoch") or ""
+        return f"{event['event_type']}|{source}|attempt:{marker}|state:{details.get('scheduler_state') or ''}"
     marker = details.get("marker") or details.get("failure_class") or ""
     return f"{event['event_type']}|{source}|{marker}"
 
@@ -252,7 +257,7 @@ EVENT_TEXT = {
     "scientific_identity_violation_persistent": "结构连续不满足已设置的身份检查，需要检查模型",
     "scientific_identity_suspect": "结构身份出现一次可疑观察，尚需确认",
     "scientific_monitor_unavailable": "结构检查缺少有效证据",
-    "scientific_progress_needs_diagnosis": "输出仍在增长，但暂未出现新的离子步或检查点",
+    "scientific_progress_needs_diagnosis": "首个电子自洽阶段连续多次未观察到新输出，需要核对计算进度",
     "stalled": "计算进度连续多次未推进，需要检查是否停滞",
     "walltime_budget_risk": "剩余运行时间可能不足，需要评估后续安排",
     "scientific_converged": "已确认本阶段的科学收敛条件",
@@ -290,9 +295,14 @@ def readable_wakeup(state: JsonDict, events: list[JsonDict]) -> str:
     summary = state.get("last_summary") or {}
     states = summary.get("job_states") or {}
     terminal = [e for e in events if e["event_type"] == "terminal"]
+    unallocated = {e["details"]["job_id"] for e in terminal
+                   if (e.get("details") or {}).get("allocation_status") == "cancelled_before_start"}
     convergence = state.get("scientific_convergence") or {}
     readable_states = []
     for job_id in job_ids:
+        if job_id in unallocated:
+            readable_states.append(f"{job_id}：未启动")
+            continue
         scheduler = STATE_TEXT.get(str(states.get(job_id)), str(states.get(job_id) or "暂时未知"))
         science = "本阶段收敛已确认" if (convergence.get(job_id) or {}).get("status") == "converged" else "科学收敛尚未确认"
         readable_states.append(f"{job_id}：{scheduler}（{science}）")
@@ -302,7 +312,9 @@ def readable_wakeup(state: JsonDict, events: list[JsonDict]) -> str:
         details = event.get("details") or {}
         if kind == "terminal":
             reason = str(details.get("job_id") or "作业") + "：" + STATE_TEXT.get(str(details.get("scheduler_state")), "计算已终止")
-            if details.get("scientific_converged") is not True:
+            if details.get("allocation_status") == "cancelled_before_start":
+                reason = str(details.get("job_id") or "作业") + "：分配节点前已取消"
+            elif details.get("scientific_converged") is not True:
                 reason += "，科学收敛尚未确认，需检查输出"
         elif kind == "monitor_observation_failed" and details.get("source_failures") and all(
             str(item.get("source_id") or "").startswith("convergence:")
@@ -317,7 +329,9 @@ def readable_wakeup(state: JsonDict, events: list[JsonDict]) -> str:
             reasons.append(reason)
     urgent = any(e.get("severity") == "error" or e["event_type"] in {"stalled", "walltime_budget_risk"} for e in events)
     action = (
-        "Agent 将检查异常证据，并按既有授权处理；需要用户决定时再说明具体事项。"
+        "请核对取消原因和调度记录。"
+        if unallocated and len(unallocated) == len(events)
+        else "Agent 将检查异常证据，并按既有授权处理；需要用户决定时再说明具体事项。"
         if urgent else "Agent 将核验终态输出并按原计划收集、解析结果。"
         if terminal else "Agent 将按原计划继续；当前无需用户操作。"
     )

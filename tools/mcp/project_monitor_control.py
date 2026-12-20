@@ -12,7 +12,12 @@ from chem_mcp_shared import JsonDict
 from monitor_notifications import NOTIFICATION_FIELDS
 from project_monitor_config import _monitor_directory, _validated_start
 from project_monitor_delivery import _refresh_notification_delivery
-from project_monitor_process import _refresh_worker_state, _spawn_worker, _worker_is_alive
+from project_monitor_process import (
+    _finalize_requested_stop,
+    _refresh_worker_state,
+    _spawn_worker,
+    _worker_is_alive,
+)
 from project_monitor_registration import (
     _recovery_binding_error,
     _start,
@@ -30,7 +35,6 @@ from project_monitor_store import (
     _suppressed_event_count,
 )
 from project_monitor_values import (
-    RECOVERY_ACTIVE_STATES,
     _json_bytes,
     _parse_utc_timestamp,
     _recoverable_monitor,
@@ -59,17 +63,29 @@ def _update_monitor(directory: Path, arguments: JsonDict) -> JsonDict:
         raise ValueError("monitor_update_immutable_fields:" + ",".join(sorted(unexpected)))
     with _file_lock(directory / "wakeup.lock"), _file_lock(directory / "settings.lock"):
         state = _read_state(directory)
+        if state.get("stop_requested"):
+            return {"status": state["status"], "monitor_id": state["monitor_id"], "stop_requested": True}
         if not state.get("notification_policy_version") and _worker_is_alive(directory) is not False:
             return {"status": "worker_upgrade_required", "monitor_id": state["monitor_id"],
                     "reason": "正在运行的旧版进程不支持热更新; 保留其控制与读取, 升级工作进程后可使用同一监视器 ID。"}
         changes = {key: value for key, value in arguments.items() if key in allowed}
         merged = {**state["settings"], **changes}
+        # Persisted options include VASP defaults even for Slurm-only workers.
+        # Validate explicit overrides but do not replay those derived fields.
+        if merged.get("monitor_kind") == "slurm":
+            for field in ("stall_after", "walltime_minimum_loops"):
+                if field not in changes:
+                    merged.pop(field, None)
+        # An explicitly unbound registration must not adopt the updating process's chat.
+        merged["codex_thread_id"] = merged.get("codex_thread_id") or ""
         for field in ("job_ids", "workdirs"):
             values = merged.get(field)
             if isinstance(values, list):
                 merged[field] = list(dict.fromkeys(str(value).strip() for value in values))
         # Re-select profile defaults only when policy selection changes, never replay old events.
-        if {"notification_profile", "monitoring_intent"} & changes.keys() and "wake_on" not in changes:
+        if ("notification_profile" in changes or (
+            "monitoring_intent" in changes and merged.get("notification_profile") != "custom"
+        )) and "wake_on" not in changes:
             merged.pop("wake_on", None)
             for field in ("abnormal_min_consecutive", "stalled_min_consecutive", "identity_violation_min_consecutive", "cooldown_seconds", "notification_reason"):
                 if field not in changes:
@@ -82,26 +98,18 @@ def _update_monitor(directory: Path, arguments: JsonDict) -> JsonDict:
         settings["max_seconds"] = original_max
         if state["settings"].get("submission_followup"):
             settings["submission_followup"] = True
+        if any(settings.get(k) != state["settings"].get(k) for k in ("job_ids", "workdirs", "remote_root")):
+            if state["status"] not in {"starting", "monitoring", "running", "event_ready"}:
+                raise ValueError("monitor_membership_inactive")
+            if reason := _recovery_binding_error({**state, "settings": settings}):
+                raise ValueError(reason)
         revision = int(state.get("settings_revision") or 0) + 1
         _atomic_json(directory / "settings.json", {
             "revision": revision, "settings": settings, "updated_at": _utc_now(),
         })
-        # Preserve observations for jobs that remain watched, while dropping
-        # stale terminal entries so newly attached jobs must be observed from
-        # the current scheduler snapshot.
-        requested = set(settings.get("job_ids") or [])
-        terminal_jobs = state.get("terminal_jobs")
-        if isinstance(terminal_jobs, dict):
-            state["terminal_jobs"] = {
-                str(job_id): value
-                for job_id, value in terminal_jobs.items()
-                if str(job_id) in requested
-            }
-        state["settings"] = settings
-        state["settings_revision"] = revision
+        _reload_monitor_settings(directory, state)
         state["updated_at"] = _utc_now()
         _atomic_json(directory / "state.json", state)
-        _reload_monitor_settings(directory, state)
         _append_registry_event(directory, action="updated")
         return {
             "status": "updated", "monitor_id": state["monitor_id"], "settings_revision": revision,
@@ -124,7 +132,9 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
     state = _read_state(directory)
     if action == "update":
         return _update_monitor(directory, arguments)
-    if action != "recover" and not read_only:
+    # Detecting a dead worker can dispatch pending wakeups. Acknowledge
+    # under the delivery lock before any later status check can send them.
+    if action not in {"recover", "stop", "acknowledge"} and not read_only:
         state = _refresh_worker_state(directory, state)
     if action == "recover":
         if not _recoverable_monitor(state):
@@ -144,13 +154,15 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
                     "monitor_status": state.get("status"),
                     "can_promote_to_success": False,
                 }
-            if alive is not False and _stored_json(directory / "process.json") is not None:
+            if alive or (alive is None and _stored_json(directory / "process.json") is not None):
                 return {
                     "status": "already_running" if alive else "worker_status_unknown",
                     "monitor_id": monitor_id,
                     "monitor_status": state.get("status"),
                     "can_promote_to_success": False,
                 }
+            if _finalize_requested_stop(directory, state):
+                return {"status": "stopped", "monitor_id": monitor_id, "remote_job_touched": False}
             if reason := _recovery_binding_error(state):
                 return {"status": "blocked", "monitor_id": monitor_id, "reason": reason,
                         "can_promote_to_success": False}
@@ -163,7 +175,8 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
                 _atomic_json(directory / "state.json", state)
                 pid = _spawn_worker(directory)
             except OSError as exc:
-                state.update(status="failed", error=f"worker_restart_failed:{type(exc).__name__}", updated_at=_utc_now())
+                state.update(interrupted_monitor_status=state["status"], status="failed",
+                             error=f"worker_restart_failed:{type(exc).__name__}", updated_at=_utc_now())
                 _atomic_json(directory / "state.json", state)
                 return {"status": "failed", "monitor_id": monitor_id, "error": state["error"]}
             _append_registry_event(directory, action="recovered", pid=pid)
@@ -194,6 +207,10 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
                 "can_promote_to_success": False,
             }
         history = _load_events(directory, limit=None)
+        # These samples are private input to the stall detector. Retain them
+        # in storage and send just the per-directory counts over MCP.
+        series = state.pop("trend_history", {})
+        state["trend_sample_counts"] = {path: len(samples) for path, samples in series.items()}
         state["suppressed_event_count"] = _suppressed_event_count(directory, history)
         state["effective_notification_profile"] = state["settings"].get("effective_notification_profile", "legacy")
         return {
@@ -243,7 +260,7 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
                 "can_promote_to_success": False,
             }
         event_id = str(arguments.get("event_id") or "")
-        events = _load_events(directory, limit=None)
+        events = _load_events(directory, event_ids=[event_id])
         event = next((item for item in events if item.get("event_id") == event_id), None)
         if event is None:
             raise ValueError("monitor_event_id_unknown")
@@ -283,8 +300,8 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
         event_ids = [str(value) for value in arguments.get("event_ids") or []]
         if not event_ids or len(event_ids) > 100 or len(event_ids) != len(set(event_ids)):
             raise ValueError("monitor_event_ids_required_or_invalid")
-        with _file_lock(directory / "handled.lock"):
-            known = {str(item.get("event_id")): item for item in _load_events(directory, limit=None)}
+        with _file_lock(directory / "wakeup.lock"), _file_lock(directory / "handled.lock"):
+            known = {str(item.get("event_id")): item for item in _load_events(directory, event_ids=event_ids)}
             if set(event_ids) - known.keys():
                 raise ValueError("monitor_event_id_unknown")
             for event_id in event_ids:
@@ -299,15 +316,29 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
                             }) + "\n")
         return {"status": "acknowledged", "monitor_id": monitor_id, "event_ids": event_ids}
     if action == "stop":
-        with _file_lock(directory / "settings.lock"):
-            state = _read_state(directory)
-            if state.get("status") not in RECOVERY_ACTIVE_STATES:
-                return {"status": state.get("status"), "monitor_id": monitor_id, "stop_requested": False}
-            if monitor_storage.legacy_worker_storage(directory):
-                (directory / "stop").touch(exist_ok=True)
-            else:
-                state.update(status="stop_requested", stop_requested=True, updated_at=_utc_now())
-                _atomic_json(directory / "state.json", state)
+        with _file_lock(directory / "recovery.lock"):
+            alive = _worker_is_alive(directory)
+            with _file_lock(directory / "wakeup.lock"), _file_lock(directory / "settings.lock"):
+                state = _read_state(directory)
+                if not _recoverable_monitor(state):
+                    return {"status": state.get("status"), "monitor_id": monitor_id, "stop_requested": False}
+                if state["status"] == "failed" or alive is False:
+                    state["stop_requested"] = True
+                    _finalize_requested_stop(directory, state)
+                    return {"status": "stopped", "monitor_id": monitor_id, "remote_job_touched": False}
+                if monitor_storage.legacy_worker_storage(directory):
+                    (directory / "stop").touch(exist_ok=True)
+                else:
+                    # Wake sleepers through the same small component as setting
+                    # changes. Older workers continue to watch the state receipt.
+                    _atomic_json(directory / "settings.json", {
+                        "revision": state.get("settings_revision", 0),
+                        "settings": state["settings"],
+                        "stop_requested": True,
+                        "updated_at": _utc_now(),
+                    })
+                    state.update(status="stop_requested", stop_requested=True, updated_at=_utc_now())
+                    _atomic_json(directory / "state.json", state)
         return {"status": "stop_requested", "monitor_id": monitor_id, "remote_job_touched": False}
     raise ValueError("monitor_action_invalid")
 

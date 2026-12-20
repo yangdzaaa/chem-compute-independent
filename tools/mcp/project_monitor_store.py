@@ -26,20 +26,25 @@ def _stored_json(path: Path):
 
 
 @contextlib.contextmanager
-def _file_lock(path: Path):
+def _file_lock(path: Path, *, blocking: bool = True):
     with path.open("a+b") as stream:
         if os.name == "nt":
             import msvcrt
 
+            if not os.fstat(stream.fileno()).st_size:
+                stream.write(b"0")
+                stream.flush()
             stream.seek(0)
-            stream.write(b"0")
-            stream.flush()
-            stream.seek(0)
-            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
+            except PermissionError as exc:
+                if not blocking:
+                    raise BlockingIOError("monitor_lock_busy") from exc
+                raise
         else:
             import fcntl
 
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         try:
             yield
         finally:
@@ -98,11 +103,32 @@ def _reload_monitor_settings(directory: Path, state: JsonDict) -> bool:
     update = _stored_json(directory / "settings.json")
     if update is not None and not isinstance(update, dict):
         raise ValueError("monitor_settings_invalid")
-    if not update or int(update["revision"]) <= int(state.get("settings_revision") or 0):
+    if not update:
         return False
-    state.update(settings=update["settings"], settings_revision=update["revision"])
+    if update.get("stop_requested"):
+        state["stop_requested"] = True
+    if int(update["revision"]) <= int(state.get("settings_revision") or 0):
+        return bool(update.get("stop_requested"))
+    old, new = state["settings"], update["settings"]
+    requested = set(new["job_ids"])
+    if set(old["job_ids"]) != requested:
+        for field in ("terminal_jobs", "job_miss_counts", "first_scf_observations", "scientific_convergence"):
+            if field in state:
+                state[field] = {job: v for job, v in state[field].items() if job in requested}
+        if (state.get("completion_reason") == "all_jobs_terminal"
+                and not requested.issubset(state.get("terminal_jobs", {}))):
+            state.pop("completion_reason", None)
+            state.pop("delivery_deadline", None)
+            state.pop("delivery_finished_at", None)
+            state["status"] = "monitoring"
+    if any(old.get(k) != new.get(k) for k in ("scientific_profile", "workdirs", "job_ids")):
+        state.pop("scientific_monitoring", None)
+        state.pop("trend_history", None)
+        state.pop("trend_allocations", None)
+    state.update(settings=new, settings_revision=update["revision"])
     state["notification_policy_version"] = POLICY_VERSION
-    state["codex_wakeup"]["wake_on"] = update["settings"]["wake_on"]
+    if isinstance(state.get("codex_wakeup"), dict):
+        state["codex_wakeup"]["wake_on"] = update["settings"]["wake_on"]
     return True
 
 
@@ -111,7 +137,7 @@ def _save_worker_state(directory: Path, state: JsonDict) -> None:
         _reload_monitor_settings(directory, state)
         persisted = _stored_json(directory / "state.json") or {}
         if persisted.get("stop_requested"):
-            state["stop_requested"] = True
+            state.update(status="stopped", stop_requested=True)
         _atomic_json(directory / "state.json", state)
 
 
@@ -127,17 +153,22 @@ def _write_heartbeat(directory: Path, state: JsonDict) -> None:
     _atomic_json(directory / "heartbeat.json", heartbeat)
 
 
-def _load_events(directory: Path, *, limit: int | None = 100) -> list[JsonDict]:
+def _load_events(
+    directory: Path, *, limit: int | None = 100, event_ids: list[str] | None = None,
+) -> list[JsonDict]:
     path = directory / "events.jsonl"
-    rows = monitor_storage.rows(directory, "event:")
+    selected = set(event_ids) if event_ids is not None else None
+    rows = monitor_storage.rows(directory, "event:", event_ids=event_ids)
     known = {item.get("event_id") for item in rows}
     for line in (path.read_text(encoding="utf-8", errors="replace").splitlines() if path.is_file() else []):
         try:
             item = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(item, dict) and item.get("event_id") not in known:
+        if (isinstance(item, dict) and item.get("event_id") not in known
+                and (selected is None or item.get("event_id") in selected)):
             rows.append(item)
+            known.add(item.get("event_id"))
     handled = set()
     receipts = directory / "handled.jsonl"
     if receipts.is_file():
@@ -146,7 +177,10 @@ def _load_events(directory: Path, *, limit: int | None = 100) -> list[JsonDict]:
                 item = json.loads(line)
                 if isinstance(item, dict) and item.get("event_id"):
                     handled.add(str(item["event_id"]))
-    decisions = {str(row["event_id"]): row for row in monitor_storage.rows(directory, "notification:")}
+    decisions = {
+        str(row["event_id"]): row
+        for row in monitor_storage.rows(directory, "notification:", event_ids=event_ids)
+    }
     for item in rows:
         item["handled"] = item.get("handled", False) or item.get("event_id") in handled
         if decision := decisions.get(str(item.get("event_id"))):
@@ -216,8 +250,13 @@ def _append_locked(
         details = event.get("details") or {}
         # Accounting may omit the epoch after reconnect. Keep known restarts distinct.
         if (not previous and event.get("event_type") == "terminal"
-                and details.get("detail_source") == "sacct" and not details.get("allocation_epoch")):
-            previous = terminal.get((details.get("job_id"), details.get("scheduler_state")))
+                and details.get("detail_source") == "sacct"):
+            prior = terminal.get((details.get("job_id"), details.get("scheduler_state")))
+            # sacct commonly lacks the controller's Restarts counter. A known
+            # start from another allocation still takes precedence over source.
+            if prior and (not details.get("allocation_epoch") or
+                          details["allocation_epoch"] == prior["details"].get("allocation_epoch")):
+                previous = prior
         if not saved and snapshot is not None and (
             not previous or (
                 (event.get("notification") or {}).get("eligible")

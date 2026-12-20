@@ -16,6 +16,7 @@ from project_monitor_store import (
     _load_events,
     _load_wakeup_receipts,
     _reload_monitor_settings,
+    _stored_json,
 )
 from project_monitor_values import (
     MAX_WAKEUP_ATTEMPTS,
@@ -48,6 +49,8 @@ def _dispatch_pending_wakeups(directory: Path, state: JsonDict) -> JsonDict | No
     if not isinstance(binding, dict) or not binding.get("enabled"):
         return None
     with _file_lock(directory / "wakeup.lock"):
+        if (directory / "stop").exists() or (_stored_json(directory / "state.json") or {}).get("stop_requested"):
+            return None
         _reload_monitor_settings(directory, state)
         configured_wake_on = (state.get("settings") or {}).get("wake_on")
         wake_on = (
@@ -205,7 +208,7 @@ def _finish_delivery_if_settled(
     selected = [] if not wake_on else [
         event
         for event in _load_events(directory, limit=None)
-        if event.get("event_type") in wake_on and event.get("event_id")
+        if not event.get("handled") and event.get("event_type") in wake_on and event.get("event_id")
         and (event.get("notification") or {}).get("eligible", True)
     ]
     if not binding.get("enabled"):
@@ -241,7 +244,10 @@ def _finish_delivery_if_settled(
                 else "completed"
             )
     state["status"] = outcome
-    state["delivery_finished_at"] = _utc_now()
+    if outcome == "delivery_pending":
+        state.pop("delivery_finished_at", None)
+    else:
+        state["delivery_finished_at"] = _utc_now()
     state["updated_at"] = _utc_now()
     return outcome
 

@@ -110,6 +110,33 @@ When available, `batch_exit_code` reports the separate, uniquely matched
 Use the transport source for observation provenance only. Collect partial
 outputs for diagnosis and check completeness before choosing a restart.
 
+For an existing Slurm monitor, update the poll interval in place. This example
+disables wakeups. Omit `wake_on` to preserve the current notification policy.
+
+```json mcp=chem_compute_background_monitor case=update_slurm_poll
+{"action":"update","monitor_id":"monitor.test","project_root":"/project","poll_seconds":45,"wake_on":[]}
+```
+
+Keep the original project and thread binding. A settings update preserves the
+deadline. A replacement worker can resume an interrupted monitor on startup.
+Expiry ends monitoring only. Read the final events, acknowledge their IDs and
+verify the scheduler independently before continuing. An explicit stop remains
+in effect after restart and leaves the scheduler job untouched.
+If a later registration reports `monitor_registration_binding_changed`, read
+the current job IDs before reusing the monitor. Requeued jobs need fresh
+output. A provisional Slurm start time or earlier convergence in the same
+directory does not establish progress. For `cancelled_before_start`, inspect
+`scheduler.unallocated_receipt` for the original accounting fields.
+Compare scheduler times using `scheduler_timezone`. Status probes use UTC
+and full worker snapshots may use `site_local`. Only reuse cross-zone evidence
+when the site offset is known and the allocation timestamps agree.
+`action="status"` summarizes the stall detector's history as
+`trend_sample_counts` per directory. Use `latest_snapshot_ref` or a specific
+event ID with `action="snapshot"` to inspect a calculation observation.
+Acknowledgement is idempotent and removes handled events from pending delivery.
+If the worker exited unexpectedly, use `action="recover"` with the original
+monitor ID. A failed worker launch does not invalidate a submission receipt.
+
 For one bounded observation across a non-VASP project task, use
 `chem_compute_project_monitor`. It performs one scheduler or local-process
 observation, keeps the latest parser step and explicit convergence markers

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -13,9 +14,78 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
 
 import project_background as background
 import test_project_background as background_fixtures
+import test_project_scheduler_receipts as receipts
 from test_project_background import monitor_state, snapshot, start_arguments
 
 monitor_context = background_fixtures.monitor_context
+task_postgres = receipts.task_postgres
+
+
+@pytest.mark.parametrize("postgres", [False, True])
+def test_stdio_recovers_expired_monitor_and_acknowledges_once(tmp_path, monkeypatch, request, postgres):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    if postgres:
+        request.getfixturevalue("task_postgres")
+    project = tmp_path / "project"
+    evidence = tmp_path / "evidence"
+    project.mkdir()
+    evidence.mkdir()
+    env = {
+        "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+        "CODEX_APP_RUNTIME_CLI_PATH": sys.executable,
+        "CHEM_COMPUTE_TASK_AUTHORITY_DSN": os.environ["CHEM_COMPUTE_TASK_AUTHORITY_DSN"] if postgres else "",
+        "CHEM_COMPUTE_TASK_AUTHORITY_SCHEMA": os.environ["CHEM_COMPUTE_TASK_AUTHORITY_SCHEMA"] if postgres else "",
+    }
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    tool = "chem_compute_background_monitor"
+    args = skill_example("chem-real-compute-orchestration", tool, case="update_slurm_poll")
+    args.update(project_root=str(project))
+    state = monitor_state()
+    state.update(
+        deadline=time.time() - 60, project_root=str(project),
+        source_sha256=background._source_fingerprint(), settings_revision=0, notification_policy_version=1,
+        settings=background._validated_start({
+            "target": "default", "monitor_kind": "slurm", "job_ids": ["100_0"],
+            "codex_thread_id": "thread.test", "wake_on": [],
+        }),
+        codex_wakeup={"enabled": True, "thread_id": "thread.test", "cli_path": sys.executable, "wake_on": []},
+    )
+    directory = background._monitor_directory(args, state["monitor_id"])
+    directory.mkdir(parents=True)
+    background._atomic_json(directory / "state.json", state)
+    background._atomic_json(directory / "process.json", {"pid": os.getpid()})
+    # Simulate the live legacy PID record. The replacement worker's deadline
+    # has already expired, so it can never poll a real site or send a wakeup.
+    with start_mcp_server("compute", env_overrides=env) as process:
+        background._atomic_json(directory / "process.json", {"pid": process.pid})
+        initialize_mcp(process)
+        result = call_mcp_tool(process, tool, args, 2)
+        assert result["status"] == "updated", result
+        assert background._read_state(directory)["settings"]["poll_seconds"] == 45
+    base = {"project_root": str(project), "monitor_id": state["monitor_id"]}
+    with (start_mcp_server("compute", env_overrides=env) as process,
+          start_mcp_server("compute", env_overrides=env) as peer):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(initialize_mcp, (process, peer)))
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            latest = background._read_state(directory)
+            if latest["status"] in {"expired", "failed"}:
+                break
+            time.sleep(0.1)
+        assert latest["status"] == "expired", latest
+        assert latest["recovery_count"] == 1
+        assert not latest["task_complete"] and not latest["poll_count"]
+        pending = {**base, "action": "events", "unhandled_only": True}
+        events = call_mcp_tool(process, tool, pending, 2)["events"]
+        assert len(events) == 1
+        ack = {**base, "action": "acknowledge", "event_ids": [events[0]["event_id"]]}
+        for server in (peer, process):
+            assert call_mcp_tool(server, tool, ack, 3)["status"] == "acknowledged"
+        assert call_mcp_tool(process, tool, pending, 5)["events"] == []
 
 
 def test_array_poll_stores_one_snapshot_and_reads_history_once_for_append(tmp_path, monkeypatch):
@@ -71,6 +141,8 @@ def test_monitor_history_spans_pages_without_losing_the_oldest_event(tmp_path):
         )
     assert not background._append_event(tmp_path, {"event_id": "copy", "dedupe_key": "0"})
     assert [e["event_id"] for e in background._load_events(tmp_path, limit=2)] == ["999", "1000"]
+    exact = background._load_events(tmp_path, event_ids=["0", "999"])
+    assert [e["event_id"] for e in exact] == ["0", "999"]
 
 
 def quiet_state(**options):
@@ -316,6 +388,175 @@ def test_suppressed_event_count_includes_acknowledged_events(monitor_context):
     assert after["suppressed_event_count"] == 1
 
 
+def test_slurm_updates_accept_stored_defaults_without_enabling_vasp(monitor_context, monkeypatch):
+    project, evidence = monitor_context
+    monkeypatch.setattr("project_monitor_registration._spawn_worker", lambda _: 99999)
+    monkeypatch.setattr("project_monitor_config._codex_cli_path", lambda: "/usr/bin/codex")
+    args = {"action": "start", "monitor_kind": "slurm", "project_root": str(project),
+            "target": "site-a", "job_ids": ["41544"], "codex_thread_id": "thread.test"}
+    first = background.background_monitor_control(args)
+    directory = evidence / "background-monitors" / first["monitor_id"]
+    request = {"action": "update", "project_root": str(project), "monitor_id": first["monitor_id"]}
+    result = background.background_monitor_control({**request, "poll_seconds": 40, "wake_on": []})
+    assert result["status"] == "updated"
+    state = background._read_state(directory)
+    assert state["settings"]["poll_seconds"] == 40
+    assert state["codex_wakeup"]["wake_on"] == state["settings"]["wake_on"] == []
+    with pytest.raises(ValueError, match="slurm_monitor_does_not_accept_vasp_progress_options"):
+        background.background_monitor_control({**request, "stall_after": 5})
+    background.background_monitor_control({**request, "job_ids": ["41545"]})
+    conflict = background.background_monitor_control(args)
+    assert conflict["status"] == "failed" and conflict["reason"] == "monitor_registration_binding_changed"
+    assert conflict["monitor_id"] == first["monitor_id"]
+
+
+def test_monitor_does_not_complete_metadata_for_new_jobs_from_inflight_poll(monitor_context, monkeypatch):
+    project, evidence = monitor_context
+    monkeypatch.setattr("project_monitor_registration._spawn_worker", lambda _: 99999)
+    started = background.background_monitor_control(start_arguments(project, codex_thread_id=""))
+    directory = evidence / "background-monitors" / started["monitor_id"]
+    state = background._read_state(directory)
+    monkeypatch.setenv("CODEX_THREAD_ID", "thread.other")
+    monkeypatch.setattr("project_monitor_config._codex_cli_path", lambda: "/usr/bin/codex")
+
+    def update_while_sampling(_args):
+        background.background_monitor_control({
+            "action": "update", "project_root": str(project), "monitor_id": started["monitor_id"],
+            "job_ids": ["41545"], "workdirs": ["/home/gengzi/yzw/zzh/relax-2"],
+        })
+        return snapshot(job_state="COMPLETED")
+
+    background.monitor_tick(directory, state, update_while_sampling)
+    background._save_worker_state(directory, state)
+    updated = background._read_state(directory)
+    assert updated["settings"]["job_ids"] == ["41545"]
+    assert not updated["settings"]["codex_thread_id"]
+    assert not updated.get("terminal_jobs")
+    assert updated["status"] in {"monitoring", "running", "starting"}
+    assert not background._load_events(directory)
+
+
+def test_acknowledged_delivery_is_not_pending_or_failed(tmp_path):
+    state = quiet_state()
+    state.update(status="delivery_pending", delivery_deadline=time.time() + 60)
+    background._append_event(tmp_path, {"event_id": "a", "event_type": "terminal",
+                                        "dedupe_key": "a", "handled": True})
+    assert background._finish_delivery_if_settled(tmp_path, state) == "completed"
+
+
+def test_acknowledging_after_worker_loss_does_not_send_the_event_first(monitor_context, monkeypatch, queue_calls):
+    project, evidence = monitor_context
+    state = quiet_state()
+    directory = evidence / "background-monitors" / state["monitor_id"]
+    directory.mkdir(parents=True)
+    background._atomic_json(directory / "state.json", state)
+    monkeypatch.setattr("project_monitor_process._worker_is_alive", lambda _: False)
+    background._append_event(directory, {"event_id": "old", "event_type": "terminal", "dedupe_key": "old"})
+    receipt = background.background_monitor_control({
+        "action": "acknowledge", "project_root": str(project), "monitor_id": state["monitor_id"],
+        "event_ids": ["old"],
+    })
+    assert receipt["status"] == "acknowledged" and not queue_calls
+    assert background._load_events(directory)[0]["handled"] is True
+
+
+def test_retry_window_only_reports_a_finish_timestamp_when_settled(tmp_path):
+    state = quiet_state()
+    state.update(status="delivery_pending", delivery_deadline=time.time() + 60)
+    background._append_event(tmp_path, {"event_id": "retry", "event_type": "terminal", "dedupe_key": "retry"})
+    assert background._finish_delivery_if_settled(tmp_path, state) == "delivery_pending"
+    assert not state.get("delivery_finished_at")
+
+
+def test_status_summarizes_large_trends_without_discarding_worker_history(monitor_context):
+    project, evidence = monitor_context
+    directory = evidence / "background-monitors" / "monitor.test"
+    directory.mkdir(parents=True)
+    state = monitor_state()
+    state.update(status="completed", trend_history={"/calc": [{"observation_sha256": "a" * 64}] * 128})
+    background._atomic_json(directory / "state.json", state)
+    receipt = background.background_monitor_control({
+        "project_root": str(project), "monitor_id": "monitor.test", "action": "status",
+    })["monitor"]
+    assert receipt.get("trend_sample_counts") == {"/calc": 128}
+    assert "trend_history" not in receipt
+    assert background._read_state(directory)["trend_history"] == state["trend_history"]
+
+
+def test_idle_worker_sees_stop_without_loading_full_state_each_second(monitor_context, monkeypatch):
+    import project_monitor_worker as worker
+
+    project, evidence = monitor_context
+    state = monitor_state()
+    state.update(source_sha256=background._source_fingerprint(), settings_revision=0)
+    directory = evidence / "background-monitors" / state["monitor_id"]
+    directory.mkdir(parents=True)
+    background._atomic_json(directory / "state.json", state)
+    intervals = []
+    reads = []
+    read = worker._stored_json
+
+    def inspect(path):
+        if intervals and path.name == "state.json":
+            reads.append(path)
+        return read(path)
+
+    def step(seconds):
+        intervals.append(seconds)
+        if len(intervals) == 5:
+            result = background.background_monitor_control({
+                "action": "stop", "project_root": str(project), "monitor_id": state["monitor_id"],
+            })
+            assert result["status"] == "stop_requested"
+
+    monkeypatch.setattr(worker, "_snapshot_provider", lambda _: snapshot())
+    monkeypatch.setattr(worker, "_stored_json", inspect)
+    monkeypatch.setattr(worker, "time", SimpleNamespace(time=time.time, sleep=step))
+    worker.run_worker(directory)
+    persisted = background._read_state(directory)
+    assert persisted["status"] == "stopped" and persisted["poll_count"] == 1
+    assert intervals == [1] * 5 and len(reads) <= 1
+
+
+def test_recovery_does_not_follow_a_registry_parent_symlink(tmp_path, monkeypatch):
+    import monitor_storage
+
+    root = tmp_path / "evidence"
+    root.mkdir()
+    other = tmp_path / "outside" / "background-monitors" / "monitor.test"
+    other.mkdir(parents=True)
+    (root / "linked").symlink_to(other.parents[1], target_is_directory=True)
+    background._atomic_json(other / "state.json", monitor_state())
+    paths = [root / "linked" / "background-monitors" / "monitor.test"]
+    monkeypatch.setattr(monitor_storage, "registered_directories", lambda _: paths)
+    spawns = []
+    monkeypatch.setattr("project_monitor_registration._spawn_worker", lambda d: spawns.append(d) or 42)
+    assert background.recover_background_monitors(root)["scanned"] == 0
+    assert not spawns
+
+
+def test_unallocated_cancellation_alert_has_no_scientific_success_or_old_output(tmp_path, queue_calls):
+    state = quiet_state()
+    value = convergence_snapshot(tmp_path, state, job_state="CANCELLED")
+    value["jobs"]["lookup_by_job"]["41544"].update(NodeList="None assigned", ElapsedRaw="0", ExitCode="0:0")
+    background.monitor_tick(tmp_path, state, lambda _: value)
+    assert len(queue_calls) == 1
+    assert "分配节点前" in queue_calls[0][5] and "需检查输出" not in queue_calls[0][5]
+    event, = background._load_events(tmp_path)
+    assert event["details"]["allocation_status"] == "cancelled_before_start"
+    assert event["details"]["allocation_epoch"] is None and event["details"]["exit_code"] is None
+
+
+def test_requeued_job_failure_is_not_cooled_by_previous_allocation(tmp_path, queue_calls):
+    state = quiet_state()
+    state["settings"]["job_ids"].append("41545")
+    for epoch in ("attempt1", "attempt2"):
+        observed = snapshot(job_state="FAILED")
+        observed["jobs"]["lookup_by_job"]["41544"]["allocation_epoch"] = epoch
+        background.monitor_tick(tmp_path, state, lambda _, s=observed: s)
+    assert len(queue_calls) == 2
+
+
 def test_update_keeps_identity_deadline_snapshot_and_delivery_state(monitor_context, monkeypatch):
     project, evidence = monitor_context
     monkeypatch.setattr(__import__('project_monitor_control'), "_spawn_worker", lambda _: 99999)
@@ -411,6 +652,74 @@ def convergence_snapshot(tmp_path, state, *, job_state="RUNNING"):
         "normal_termination": True, "error_markers": [],
     }}
     return observed
+
+
+@pytest.mark.parametrize("pending", ["PENDING", "REQUEUED", "REQUEUE_HOLD"])
+def test_queued_retry_cannot_inherit_previous_run_evidence(tmp_path, queue_calls, pending):
+    state = quiet_state(abnormal_min_consecutive=1)
+    path = state["settings"]["workdirs"][0]
+    value = convergence_snapshot(tmp_path, state, job_state=pending)
+    value["fatal_markers"] = [{"marker": "BRMIX", "source_refs": [f"progress:{path}:OUTCAR"]}]
+    value["progress"] = [dict(snapshot()["progress"][0], resolved_workdir=path)]
+    background.monitor_tick(tmp_path, state, lambda _: value)
+    assert state["scientific_convergence"]["41544"]["status"] == "unknown"
+    assert state["scientific_convergence"]["41544"]["allocation_epoch"] is None
+    assert not state["last_summary"]["scientific_progress"]
+    assert not background._load_events(tmp_path) and not queue_calls
+
+
+@pytest.mark.parametrize("postgres", [False, True])
+def test_long_monitor_does_not_accumulate_stalls_across_restarts_or_clock_rewind(tmp_path, queue_calls, postgres, request):
+    from datetime import UTC, datetime, timedelta
+
+    if postgres:
+        request.getfixturevalue("task_postgres")
+    tmp_path = tmp_path / "background-monitors" / "monitor.test"
+    tmp_path.mkdir(parents=True)
+    state = quiet_state(stalled_min_consecutive=3)
+    path = state["settings"]["workdirs"][0]
+    start = datetime.now(UTC)
+
+    def sample(step, epoch, size):
+        data = snapshot(observed_at=(start + timedelta(seconds=step)).isoformat())
+        data["jobs"]["lookup_by_job"]["41544"]["allocation_epoch"] = epoch
+        data["progress"][0]["files"]["OUTCAR"]["size"] = size
+        background.monitor_tick(tmp_path, state, lambda _: data)
+
+    for step in range(150):
+        sample(step, "old", step)
+    assert len(state["trend_history"][path]) == 128
+    sample(150, "old", 149)
+    sample(151, "new", 149)
+    assert len(state["trend_history"][path]) == 1
+    sample(151, "new", 149)
+    sample(120, "new", 149)
+    assert len(state["trend_history"][path]) == 1
+    assert not queue_calls
+    sample(121, "new", 149)
+    sample(122, "new", 149)
+    assert len(queue_calls) == 1
+
+
+def test_registry_scanned_once_across_projects_and_pages(tmp_path, monkeypatch):
+    import monitor_storage
+
+    for index in range(3):
+        (tmp_path / "projects" / str(index) / "background-monitors").mkdir(parents=True)
+    calls = []
+
+    def page(scope, *, after_entity_id, limit):
+        assert scope == monitor_storage.REGISTRY_SCOPE
+        calls.append(after_entity_id)
+        offset = int(after_entity_id or -1) + 1
+        return [SimpleNamespace(key=SimpleNamespace(entity_id=str(i)),
+                                payload={"monitor_dir": str(tmp_path / "background-monitors" / str(i))})
+                for i in range(offset, min(offset + limit, 1001))]
+
+    monkeypatch.setenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", "test-registry")
+    monkeypatch.setattr(monitor_storage, "store", lambda *_a, **_kw: SimpleNamespace(read_scope_page=page))
+    result = background.recover_background_monitors(str(tmp_path))
+    assert result["status"] == "ok" and calls == [None, "999"]
 
 
 @pytest.mark.parametrize("ending", ["COMPLETED", "FAILED", "TIMEOUT"])

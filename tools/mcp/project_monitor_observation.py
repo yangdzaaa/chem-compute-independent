@@ -15,7 +15,9 @@ from chem_compute_vasp.scientific_monitor import (
     observe_intact_adsorbate,
 )
 from chem_mcp_shared import JsonDict
-from project_monitor_values import _json_bytes
+from project_monitor_values import _json_bytes, _state_name
+from quantum_job_status import _PENDING
+from servers.remote_slurm_monitor import cancelled_before_start
 
 
 def _apply_convergence_evidence(state: JsonDict, snapshot: JsonDict) -> None:
@@ -25,6 +27,10 @@ def _apply_convergence_evidence(state: JsonDict, snapshot: JsonDict) -> None:
     results = {}
     for job_id in settings["job_ids"]:
         job = ((snapshot.get("jobs") or {}).get("lookup_by_job") or {}).get(job_id) or {}
+        if _state_name(job) in _PENDING or cancelled_before_start(job):
+            reason = "pending_allocation" if _state_name(job) in _PENDING else "cancelled_before_start"
+            results[job_id] = {"status": "unknown", "blockers": [reason], "allocation_epoch": None}
+            continue
         workdir = job.get("WorkDir")
         evidence = (snapshot.get("convergence_evidence") or {}).get(workdir) or {}
         result = {"status": "unknown", "blockers": ["exact_allocation_evidence_unavailable"]}
@@ -102,6 +108,18 @@ def _apply_scientific_profile(state: JsonDict, snapshot: JsonDict) -> None:
         }
         return
 
+    lookup = (snapshot.get("jobs") or {}).get("lookup_by_job") or {}
+    if any(isinstance(job, dict) and job.get("WorkDir") == profile.workdir
+           and (_state_name(job) in _PENDING or cancelled_before_start(job)) for job in lookup.values()):
+        state.pop("scientific_monitoring", None)
+        snapshot["scientific_classification"] = {
+            "profile_id": ADSORBATE_IDENTITY_PROFILE_ID,
+            "profile_version": ADSORBATE_IDENTITY_PROFILE_VERSION,
+            "status": "unknown",
+            "blocker": "no_execution_allocation",
+            "can_promote_to_success": False,
+        }
+        return
     poscar_text, poscar_truncated, poscar_error = _structure_evidence(
         snapshot, workdir=profile.workdir, filename="POSCAR"
     )
