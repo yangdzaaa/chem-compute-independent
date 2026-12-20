@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from pathlib import PurePosixPath
 
 from chem_compute_ops.job_execution import (
     require_project_execution_mode,
@@ -11,8 +12,8 @@ from chem_compute_ops.job_execution import (
 )
 from chem_compute_ops.project_authorization_records import record_scheduler_outcome
 from chem_mcp_shared import quote_linux
-from project_tasks import hydrate_task, save_task_event
-from project_vasp import scoped_paths
+from project_tasks import _submission_request_arguments, hydrate_task, save_task_event
+from project_vasp import batch_preparation_ready, scoped_paths
 from servers.authorization import (
     authorization_record_execution,
     issue_project_operation_ticket,
@@ -66,6 +67,38 @@ def submit_project_array(arguments, executor, facade):
         return _submit_project_array(arguments, executor, facade)
 
 
+def _reserve_array(entries, snapshots, control):
+    pending = []
+    for index, (values, preview) in enumerate(entries):
+        values["scheduler_workdir"] = control
+        values["array_task_index"] = index
+        try:
+            ref = save_task_event(
+                values,
+                action="submit_intent",
+                expected_record=snapshots[index],
+                result={"status": "pending", "submission_uncertain": True,
+                        "input_identity": preview["input_identity"]},
+            )
+        except (OSError, ValueError) as exc:
+            # No scheduler call yet. Release only this attempt's durable intents.
+            reconcile = [values["task_id"]]
+            for reserved, event_id in pending:
+                try:
+                    save_task_event(
+                        reserved, action="submit", expected_event_id=event_id,
+                        result={"status": "blocked", "submission_attempted": False,
+                                "submission_uncertain": False, "blockers": ["array_not_dispatched"]},
+                    )
+                except (OSError, ValueError):
+                    reconcile.append(reserved["task_id"])
+            return {"status": "blocked", "blockers": [str(exc)], "submission_performed": False,
+                    "submission_attempted": False, "next_action": "reconcile",
+                    "reconcile_task_ids": reconcile}
+        pending.append((values, ref.rsplit("/", 1)[-1]))
+    return None
+
+
 def _submit_project_array(arguments, executor, facade):
     from servers.vasp_submission import _NO_OVERWRITE, submit_vasp_job
 
@@ -85,6 +118,11 @@ def _submit_project_array(arguments, executor, facade):
         values = {**arguments, **task, "engine": "vasp", "backend": "remote", "execute": execute}
         values.pop("tasks", None)
         values.pop("submission_mode", None)
+        if "submit_arguments" in values:
+            if not isinstance(values["submit_arguments"], dict):
+                raise ValueError("batch_submit_arguments_invalid")
+            values = _submission_request_arguments(values)
+            values.pop("submit_arguments", None)
         from project_tasks import latest_task, task_directory
 
         task_directory(values)
@@ -99,10 +137,11 @@ def _submit_project_array(arguments, executor, facade):
         ):
             raise ValueError("array_task_already_submitted_or_uncertain")
         scoped_paths(values, values["remote_workdir"])
-        if values["task_id"] in ids or values["remote_workdir"] in paths:
+        path = PurePosixPath(values["remote_workdir"])
+        if values["task_id"] in ids or path in paths:
             raise ValueError("batch_independent_task_directories_required")
         ids.add(values["task_id"])
-        paths.add(values["remote_workdir"])
+        paths.add(path)
         prepared.append(values)
     common = (
         "target",
@@ -125,14 +164,20 @@ def _submit_project_array(arguments, executor, facade):
     scoped_paths(prepared[0], str(control or ""))
     from project_layout import run_path
 
-    run_path(prepared[0]["remote_root"], str(control), remote=True)
-    if control in paths:
+    control_path = run_path(prepared[0]["remote_root"], str(control), remote=True)
+    if control_path in paths:
         raise ValueError("array_control_directory_must_be_distinct")
+    snapshots = []
     for values in prepared:
         outcome = facade["prepare"](values)
-        if str(outcome.get("status")).lower() in {"blocked", "block", "failed", "error", "invalid"}:
+        if not batch_preparation_ready(outcome, execute=execute):
             return {"status": "blocked", "preparation": outcome, "submission_performed": False}
-        values, _ = hydrate_task(values)
+        values, snapshot = hydrate_task(values)
+        if execute and snapshot and (snapshot.get("job_ids") or snapshot.get("submission_uncertain")):
+            raise ValueError("array_task_already_submitted_or_uncertain")
+        if entries and any(values.get(key) != entries[0][0].get(key) for key in common):
+            raise ValueError("array_requires_identical_scheduler_context")
+        snapshots.append(snapshot or {})
         with project_authorization_scope(values["project_root"]):
             submit_arguments = {**values, "workdir": values["remote_workdir"], "dry_run": not execute}
             project_lease = bool(
@@ -200,7 +245,7 @@ def _submit_project_array(arguments, executor, facade):
     cap = (entries[0][1].get("authorization", {}).get("resource_limits") or {}).get(
         "max_concurrent_nodes"
     )
-    nodes = prepared[0]["resources"]["nodes"]
+    nodes = entries[0][0]["resources"]["nodes"]
     if execute and cap is not None and concurrency * nodes > cap:
         raise ValueError("array_exceeds_project_concurrency_budget")
     script, guards = render_array(entries, concurrency)
@@ -212,18 +257,8 @@ def _submit_project_array(arguments, executor, facade):
             "submission_performed": False,
         }
     task_record_paths = []
-    for index, (values, preview) in enumerate(entries):
-        values["scheduler_workdir"] = control
-        values["array_task_index"] = index
-        save_task_event(
-            values,
-            action="submit_intent",
-            result={
-                "status": "pending",
-                "submission_uncertain": True,
-                "input_identity": preview["input_identity"],
-            },
-        )
+    if failure := _reserve_array(entries, snapshots, control):
+        return failure
     result = {
         "status": "blocked",
         "submission_attempted": False,
@@ -265,7 +300,7 @@ def _submit_project_array(arguments, executor, facade):
                 executor=lambda **values: executor(**values, expected_outputs=[]),
                 maximum_project_nodes=cap,
                 requested_nodes=concurrency * nodes,
-                scheduler_dependency=prepared[0].get("scheduler_dependency", ""),
+                scheduler_dependency=entries[0][0].get("scheduler_dependency", ""),
                 pre_submit_guard=tuple(guards),
             )
         else:

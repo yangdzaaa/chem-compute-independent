@@ -43,6 +43,61 @@ def seed(args, *, job=True):
     return args
 
 
+def test_revised_recovery_main_input_keeps_only_dependencies(project):
+    from project_tasks import hydrate_task, save_task_event
+
+    _, args, _ = project
+    prior = "03_计算/water_01/water.inp"
+    dependency = "03_计算/water_01/coords.xyz"
+    args = {**args, "engine": "orca", "input_file": "water.inp"}
+    save_task_event(
+        {**args, "input_path": prior, "input_paths": [prior, dependency]},
+        action="prepare", result={"status": "prepared"},
+    )
+    request = {**args, "input_path": "02_模型/water.inp", "input_revision_reason": "raise MaxIter"}
+    values, _ = hydrate_task(request, revise_unsubmitted=True)
+    assert values["input_paths"] == [dependency]
+    assert hydrate_task(request)[0]["input_paths"] == [prior, dependency]
+    assert hydrate_task({**request, "input_paths": []}, revise_unsubmitted=True)[0]["input_paths"] == []
+
+
+def test_revised_recovery_input_via_stdio_preserves_the_sealed_bundle(project):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from project_tasks import latest_task
+
+    _, args, evidence = project
+    name = "chem_compute_project_prepare"
+    example = skill_example("chem-real-compute-orchestration", name, case="revised_orca_input")
+    root = Path(args["project_root"])
+    revised = root / example["input_path"]
+    revised.parent.mkdir()
+    original = root / revised.name
+    molecule = "! HF STO-3G SP\n%maxcore 64\n* xyz 0 1\nO 0 0 0\nH 0 0 0.95\nH 0.9 0 -0.3\n*\n"
+    original.write_text(molecule)
+    revised.write_text(molecule)
+    key = {"task_id": example["task_id"], "project_root": str(root)}
+    with start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(root), "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+        "CHEM_COMPUTE_EXECUTION_MODE": "assist",
+    }) as process:
+        initialize_mcp(process)
+        initial = call_mcp_tool(process, name, {
+            **key, "engine": "orca", "backend": "local", "execute": True,
+            "input_path": str(original), "input_paths": [str(original)], "task_family": "single_point",
+            "resources": {"nodes": 1, "ntasks": 1, "mem": "256M", "partition": "local",
+                          "walltime": "00:00:10"},
+        }, 2)
+        assert initial["status"] == "prepared", initial
+        updated = call_mcp_tool(process, name, {**key, **example}, 3)
+        assert updated["status"] == "prepared", updated
+        record = latest_task(key)
+        assert record["context"]["input_paths"] == []
+        revised.write_text(molecule.replace("64", "80"))
+        changed = call_mcp_tool(process, name, {**key, **example}, 4)
+        assert "sealed_bundle_changed_create_next_run" in changed["blockers"], changed
+        assert (Path(record["context"]["workdir"]) / revised.name).read_text() == molecule
+
+
 def test_calculation_identity_survives_operations_and_changes_with_recorded_inputs(project):
     _, args, _ = project
     from project_tasks import latest_task, read_task_authority, save_task_event

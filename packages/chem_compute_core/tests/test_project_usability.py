@@ -522,6 +522,60 @@ def test_public_batch_requires_independent_task_directories(project):
     assert result["status"] == "blocked"
 
 
+@pytest.mark.parametrize("response", [
+    {}, {"status": None}, {"status": "denied"}, {"status": "uncertain"},
+    {"status": "ok", "blockers": ["missing_input"]}, {"status": "prepared", "can_submit": False},
+    {"status": "planned"}, {"status": "prepared", "persistence_status": "failed"},
+])
+@pytest.mark.parametrize("mode", ["independent", "array"])
+def test_batch_does_not_submit_incomplete_preparations(project, monkeypatch, response, mode):
+    _, args, _ = project
+    from servers import vasp_submission
+
+    def submit(*args, **kwargs):
+        pytest.fail("preparation did not authorize submission")
+
+    monkeypatch.setattr(vasp_submission, "submit_vasp_job", submit)
+    result = tool("batch", None, facade={"prepare": lambda _: response, "submit": submit})({
+        **args, "tasks": [args], "execute": True, "submission_mode": mode,
+        "array_concurrency": 1, "array_workdir": args["remote_root"] + "/calculations/control_01",
+    })
+    assert result["status"] == ("blocked" if mode == "array" else "partial"), result
+    row = result if mode == "array" else result["tasks"][0]
+    assert row["preparation"] == response
+
+
+def test_native_array_rejects_control_path_alias_before_preparing(project):
+    _, args, _ = project
+    result = tool("batch", None, facade={"prepare": lambda _: pytest.fail("control alias")})({
+        **args, "tasks": [args], "execute": False, "submission_mode": "array",
+        "array_concurrency": 1, "array_workdir": args["remote_workdir"] + "/.",
+    })
+    assert "array_control_directory_must_be_distinct" in result["blockers"]
+
+
+@pytest.mark.parametrize("status", ["denied", "invalid", "cancelled", "timeout", "partial", None])
+def test_failed_submission_receipts_are_incomplete(project, status):
+    _, args, _ = project
+    result = tool("batch", None, facade={
+        "prepare": lambda _: {"status": "prepared"}, "submit": lambda _: {"status": status},
+    })({**args, "tasks": [args], "execute": True})
+    assert result["status"] == "partial"
+    assert result["progress"]["incomplete_task_ids"] == [args["task_id"]]
+
+
+def test_array_rejects_conflicting_nested_resources_before_preparation(project):
+    _, args, _ = project
+    result = tool("batch", None, facade={"prepare": lambda _: pytest.fail("conflicting resources")})({
+        **args, "tasks": [args, {
+            "task_id": "another", "remote_workdir": args["remote_root"] + "/calculations/another_01",
+            "submit_arguments": {"resources": {**args["resources"], "ntasks": 7}},
+        }], "execute": False, "submission_mode": "array", "array_concurrency": 1,
+        "array_workdir": args["remote_root"] + "/calculations/control_01",
+    })
+    assert result["blockers"] == ["array_requires_identical_scheduler_context"]
+
+
 def test_batch_isolates_one_failed_prepare_and_continues_other_tasks(project):
     _, args, _ = project
     submitted = []

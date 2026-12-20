@@ -1542,6 +1542,19 @@ def hydrate_task(
         "_project_preparation_plan": record.get("preparation_plan"),
         "_project_local_run_id": record.get("local_run_id"),
     }
+    if (
+        revise_unsubmitted and arguments.get("input_path") and "input_paths" not in arguments
+        and context.get("input_path") and context.get("input_paths")
+        and not record.get("job_ids") and not record.get("submission_uncertain")
+    ):
+        # A recovery inventory includes the main file as well as dependencies.
+        # Replace only that exact source. A conflicting third file must still fail.
+        root = Path(hydrated["project_root"])
+        previous_main = root / context["input_path"]
+        if root / arguments["input_path"] != previous_main:
+            hydrated["input_paths"] = [
+                path for path in context["input_paths"] if root / path != previous_main
+            ]
     if not arguments.get("job_ids") and not arguments.get("job_id"):
         hydrated["job_ids"] = record.get("job_ids", [])
         if len(hydrated["job_ids"]) == 1:

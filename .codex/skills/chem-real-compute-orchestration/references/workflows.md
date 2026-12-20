@@ -274,6 +274,10 @@ engine preparation and submission contract. Input order controls dispatch.
 Leave `scheduler_dependency` unset unless the user explicitly requests a scheduler dependency.
 Check parent outputs before preparing a downstream calculation. Do not chain jobs
 to enforce submission order or a node budget. Native project arrays use VASP.
+Check each preparation and submission result. Missing, denied, uncertain or
+blocked preparation never starts a job. An array requires distinct task and
+control paths and one scheduler configuration after restoring saved tasks.
+If a concurrent submission wins, reconcile the listed tasks before retry.
 
 ```json mcp=chem_compute_project_batch case=independent_mixed_preview
 {
@@ -286,6 +290,16 @@ to enforce submission order or a node budget. Native project arrays use VASP.
      "remote_root": "/scratch/project", "remote_workdir": "/scratch/project/orca-relax"}
   ]
 }
+```
+
+For an unsubmitted task, supply the new primary source with a revision reason.
+The old primary entry is removed from inherited input_paths. Supply input_paths
+explicitly to change dependencies. A sealed bundle is immutable. If the file
+contents changed, prepare a fresh task ID with the revised inputs and original
+scientific settings, leaving the sealed run intact.
+
+```json mcp=chem_compute_project_prepare case=revised_orca_input
+{"task_id":"water-sp","engine":"orca","backend":"local","input_path":"02_模型/water.inp","input_revision_reason":"Move primary input to the model folder","execute":true}
 ```
 
 ```json mcp=chem_compute_project_reconcile case=scheduler_receipt

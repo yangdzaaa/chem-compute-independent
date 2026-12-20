@@ -549,7 +549,7 @@ def test_job_automation_never_downgrades_controlled_mode(project):
 
 @pytest.mark.parametrize(("submit_state", "cap"), [
     ("submitted", 1), ("submitted", None), ("blocked", 1), ("uncertain", 1),
-    ("creation_blocked", 1), ("start_blocked", 1),
+    ("creation_blocked", 1), ("start_blocked", 1), ("concurrent_submit", 1),
 ])
 def test_array_uses_real_scoped_tickets_and_strict_transport_signature(
     project, monkeypatch, submit_state, cap
@@ -646,6 +646,24 @@ def test_array_uses_real_scoped_tickets_and_strict_transport_signature(
                 "job_id": None,
             },
         )
+    if submit_state == "concurrent_submit":
+        original = project_array.save_task_event
+
+        def interleaved_save(row, **kwargs):
+            if row["task_id"] == "b" and kwargs["action"] == "submit_intent":
+                original(row, action="submit", result={"status": "submitted", "job_id": "411"})
+            return original(row, **kwargs)
+
+        monkeypatch.setattr(project_array, "save_task_event", interleaved_save)
+        result = project_array.submit_project_array(
+            values, executor, {"prepare": lambda _: {"status": "prepared"}}
+        )
+        assert result["submission_performed"] is False
+        assert result["status"] == "blocked"
+        assert scheduler_calls == []
+        assert latest_task({**args, "task_id": "a"})["submission_uncertain"] is False
+        assert latest_task({**args, "task_id": "b"})["job_ids"] == ["411"]
+        return
     result = project_array.submit_project_array(
         values, executor, {"prepare": lambda _: {"status": "prepared"}}
     )

@@ -718,6 +718,19 @@ def guarded(handler):
     return call
 
 
+def batch_preparation_ready(outcome, *, execute):
+    if not isinstance(outcome, dict) or outcome.get("blockers") or outcome.get("submission_uncertain"):
+        return False
+    if outcome.get("persistence_status") == "failed":
+        return False
+    status = str(outcome.get("status") or "").strip().lower()
+    if not execute and status == "planned":
+        return True
+    if execute and outcome.get("can_submit") is False:
+        return False
+    return status in {"ok", "prepared", "ready", "pass", "passed", "success", "completed", "staged"}
+
+
 def _launch_profile(values):
     nested = values.get("submit_arguments") or {}
     if not isinstance(nested, dict):
@@ -1243,8 +1256,12 @@ class _ProjectVaspActions:
         if failure_policy not in {"stop", "isolate"}:
             raise ValueError("batch_failure_policy_invalid")
         ids, paths, jobs = set(), set(), set()
+        from chem_compute_core.runtime_support import normalize_remote_target
+
         for task in tasks:
             target = task.get("target", arguments.get("target"))
+            if target:
+                target = normalize_remote_target(target)
             workdir = task.get("remote_workdir")
             path_key = (target, str(PurePosixPath(workdir))) if isinstance(workdir, str) else None
             if mode == "adopt":
@@ -1278,7 +1295,9 @@ class _ProjectVaspActions:
                 pass
         environment_failures = {}
         reconcile, incomplete, reused, retry_adoption = [], [], [], []
-        failures = {"blocked", "block", "failed", "error", "uncertain", "unknown", ""}
+        failures = {"blocked", "block", "failed", "error", "uncertain", "unknown", "",
+                    "denied", "invalid", "cancelled", "canceled", "timeout", "partial", "missing",
+                    "out_of_memory", "node_fail", "preempted"}
         for task in page:
             values = {
                 **arguments,
@@ -1329,14 +1348,15 @@ class _ProjectVaspActions:
                 else:
                     preparation = self.facade["prepare"](values)
                     outcome["preparation"] = preparation
-                    if preparation.get("status", "").lower() in {"blocked", "block", "failed", "error"}:
-                        outcome["status"] = "blocked"
+                    if not batch_preparation_ready(preparation, execute=values["execute"]):
+                        outcome.update(status="blocked", submission_attempted=False)
                     else:
                         outcome["submission"] = self.facade["submit"](values)
                         outcome["status"] = outcome["submission"].get("status", "unknown")
             except (OSError, TypeError, ValueError) as exc:
                 outcome.update(status="blocked", blockers=[str(exc) or "batch_item_failed"])
             reply = outcome.get("submission") or outcome
+            status = str(outcome.get("status") or "unknown").strip().lower()
             if reply.get("next_action") == "retry_when_project_capacity_available":
                 outcome["next_action"] = reply["next_action"]
             diagnosis = reply.get("failure_diagnosis") or (record or {}).get("failure_diagnosis") or {}
@@ -1352,10 +1372,11 @@ class _ProjectVaspActions:
             if reply.get("submission_reused"):
                 reused.append(task["task_id"])
             if (reply.get("persistence_status") == "failed" or reply.get("next_action") == "reconcile"
-                    or reply.get("submission_uncertain") or outcome["status"].lower() in {"unknown", "uncertain"}):
+                    or reply.get("submission_uncertain") or status in {"unknown", "uncertain"}):
                 outcome["next_action"] = "reconcile"
                 reconcile.append(task["task_id"])
-            if outcome.get("next_action") or outcome["status"].lower() in failures:
+            if (outcome.get("next_action") or status in failures or reply.get("blockers")
+                    or (values["execute"] and status == "planned")):
                 incomplete.append(task["task_id"])
                 if failure_policy == "stop":
                     break
