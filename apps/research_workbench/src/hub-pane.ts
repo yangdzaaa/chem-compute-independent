@@ -88,13 +88,31 @@ export class HubPane {
   connection(error?: string): void { this.readError = error || ""; this.status.textContent = error ? `读取未完成，保留上次总览：${error}` : `自动发现已启用 · 每 4 秒刷新 · 最近读取 ${formatLocalTime(this.overview.observed_at)}`; this.status.title = rawValue(this.overview.observed_at) || ""; this.status.classList.toggle("wb-hub-stale", !!error); this.render(); }
 
   private render(force = false): void {
-    const signature = JSON.stringify([this.projects, this.overview, this.filter, this.search.value, this.readError]);
+    // The response timestamp advances even when every task is unchanged.
+    // Keep cards, focus and open disclosure widgets during idle polling.
+    const signature = JSON.stringify([this.projects, this.overview.tasks, this.overview.project_errors, this.filter, this.search.value, this.readError]);
     if (!force && signature === this.signature) return; this.signature = signature;
     const focused = (document.activeElement as HTMLElement)?.dataset?.hubKey;
     const query = this.search.value.trim().toLocaleLowerCase(), contains = (value: string) => !query || value.toLocaleLowerCase().includes(query);
-    const available = (task: HubTask) => this.projects.some(project => project.id === task.project_id && project.root === task.project_root && project.availability !== "unavailable");
+    // Index by both identities. A remounted project may share an ID with history.
+    const projectIndex = new Map(this.projects.map(project => [JSON.stringify([project.id, project.root]), project]));
+    const source = new Map<HubTask, Project>();
+    const recent = new Map<Project, HubTask[]>();
+    const filters = new Map<HubTask, Filter[]>();
+    for (const task of this.overview.tasks) {
+      filters.set(task, categories(task));
+      const project = projectIndex.get(JSON.stringify([task.project_id, task.project_root]));
+      if (!project) continue;
+      source.set(task, project);
+      const latest = recent.get(project) || [];
+      latest.push(task);
+      latest.sort((a, b) => taskTime(b).localeCompare(taskTime(a)));
+      if (latest.length > 3) latest.pop();
+      recent.set(project, latest);
+    }
+    const available = (task: HubTask) => source.has(task) && source.get(task)?.availability !== "unavailable";
     const liveTasks = this.overview.tasks.filter(available);
-    const counts = Object.fromEntries(filterLabels.map(([key]) => [key, key === "all" ? liveTasks.length : liveTasks.filter(task => categories(task).includes(key)).length]));
+    const counts = Object.fromEntries(filterLabels.map(([key]) => [key, key === "all" ? liveTasks.length : liveTasks.filter(task => filters.get(task)?.includes(key)).length]));
     for (const [key, button] of this.filters) { button.textContent = `${filterLabels.find(item => item[0] === key)![1]} ${counts[key]}`; button.setAttribute("aria-pressed", String(this.filter === key)); }
     this.errors.replaceChildren();
     if (this.overview.project_errors?.length) {
@@ -103,24 +121,24 @@ export class HubPane {
     }
     this.tasksNode.replaceChildren();
     const sorted = [...this.overview.tasks].sort((a, b) => {
-      const priority = (task: HubTask) => { const type = categories(task); return type.includes("running") ? 0 : type.includes("pending") ? 1 : type.includes("attention") ? 2 : type.includes("failed") ? 3 : 4; };
+      const priority = (task: HubTask) => { const type = filters.get(task)!; return type.includes("running") ? 0 : type.includes("pending") ? 1 : type.includes("attention") ? 2 : type.includes("failed") ? 3 : 4; };
       return priority(a) - priority(b) || taskTime(b).localeCompare(taskTime(a));
     });
-    const matches = sorted.filter(task => (this.filter === "all" || categories(task).includes(this.filter)) && contains([task.project_name, task.project_root, task.title, taskId(task), task.engine].join(" ")));
-    for (const task of matches.filter(available)) this.tasksNode.append(this.taskCard(task));
+    const matches = sorted.filter(task => (this.filter === "all" || filters.get(task)?.includes(this.filter)) && contains([task.project_name, task.project_root, task.title, taskId(task), task.engine].join(" ")));
+    for (const task of matches.filter(available)) this.tasksNode.append(this.taskCard(task, source.get(task)));
     if (!this.tasksNode.childElementCount) { const note = document.createElement("p"); note.className = "wb-hub-empty"; note.textContent = this.readError ? "本次读取未完成，尚不能确定项目或任务是否为空。可刷新重试，已打开的草稿继续保留。" : this.projects.length ? this.overview.project_errors?.length ? "可读取项目中暂无匹配任务；上方列出了未完成的项目读取。" : "暂无匹配任务。进入项目可查看文件或准备新计算。" : "尚未发现项目。添加本机已有目录后即可使用，Agent 的新项目也会自动出现。"; this.tasksNode.append(note); }
     const historical = matches.filter(task => !available(task));
-    if (historical.length) { const details = document.createElement("details"), title = document.createElement("summary"); title.textContent = `不可用项目中的已记录任务 ${historical.length} 项`; details.open = this.historicalTasksOpen || !!query; details.ontoggle = () => { this.historicalTasksOpen = details.open; }; details.append(title); historical.forEach(task => details.append(this.taskCard(task))); this.tasksNode.append(details); }
+    if (historical.length) { const details = document.createElement("details"), title = document.createElement("summary"); title.textContent = `不可用项目中的已记录任务 ${historical.length} 项`; details.open = this.historicalTasksOpen || !!query; details.ontoggle = () => { this.historicalTasksOpen = details.open; }; details.append(title); historical.forEach(task => details.append(this.taskCard(task, source.get(task)))); this.tasksNode.append(details); }
     this.projectsNode.replaceChildren();
     const unavailable = document.createElement("details"), unavailableTitle = document.createElement("summary"); unavailableTitle.textContent = `不可用目录 / 历史项目 ${this.projects.filter(project => project.availability === "unavailable").length} 项`; unavailable.open = this.unavailableOpen || !!query; unavailable.ontoggle = () => { this.unavailableOpen = unavailable.open; }; unavailable.append(unavailableTitle); unavailable.className = "wb-hub-unavailable-projects";
-    const projectTime = (project: Project) => this.overview.tasks.filter(task => task.project_id === project.id && task.project_root === project.root).map(taskTime).sort().slice(-1)[0] || "";
+    const projectTime = (project: Project) => recent.has(project) ? taskTime(recent.get(project)![0]) : "";
     for (const project of this.projects.filter(item => contains(`${item.name} ${item.root}`)).sort((a, b) => projectTime(b).localeCompare(projectTime(a)))) {
       const card = document.createElement("article"); card.className = "wb-hub-project"; card.dataset.projectId = project.id; card.dataset.projectRoot = project.root;
       const button = document.createElement("button"); button.className = "wb-hub-project-open"; button.textContent = projectLabel(project); button.title = project.root; button.dataset.hubKey = `project:${project.id}:${project.root}`;
       button.onclick = () => this.open(project); button.disabled = project.availability === "unavailable";
       const root = document.createElement("p"); root.className = "wb-hub-root"; root.textContent = project.root; root.title = project.root; card.append(button, root);
       if (project.availability === "unavailable") { const error = document.createElement("p"); error.className = "wb-hub-unavailable"; error.textContent = `目录不可用：${project.error || project.blockers?.join(" · ") || "Not provided"}`; card.append(error); }
-      const latest = [...this.overview.tasks].filter(task => task.project_id === project.id && task.project_root === project.root).sort((a, b) => taskTime(b).localeCompare(taskTime(a))).slice(0, 3);
+      const latest = recent.get(project) || [];
       if (!latest.length) { const note = document.createElement("p"); note.textContent = this.readError || project.availability === "unavailable" || this.overview.project_errors?.some(error => error.project_id === project.id) ? "任务历史本次未能读取。" : "暂无已登记任务"; card.append(note); }
       for (const task of latest) { const link = document.createElement("button"); link.className = "wb-hub-recent-task"; link.textContent = `${task.title || taskId(task)} · ${missing(task.engine)} · ${formatStatus(task.status || task.stage || task.phase)}`; link.title = rawValue(task.status || task.stage || task.phase) || ""; link.dataset.hubKey = `recent:${taskKey(task)}`; link.onclick = () => this.open(project, taskId(task)); link.disabled = project.availability === "unavailable"; card.append(link); }
       (project.availability === "unavailable" ? unavailable : this.projectsNode).append(card);
@@ -128,10 +146,9 @@ export class HubPane {
     if (unavailable.childElementCount > 1) this.projectsNode.append(unavailable);
     if (focused) [...this.node.querySelectorAll<HTMLElement>("[data-hub-key]")].find(node => node.dataset.hubKey === focused)?.focus({ preventScroll: true });
   }
-  private taskCard(task: HubTask): HTMLElement {
+  private taskCard(task: HubTask, project?: Project): HTMLElement {
     const card = document.createElement("article"); card.className = "wb-hub-task"; card.dataset.projectId = task.project_id; card.dataset.projectRoot = task.project_root; card.dataset.taskId = taskId(task);
     const title = document.createElement("button"); title.className = "wb-hub-task-open"; title.textContent = `${task.title || taskId(task)} · ${missing(task.engine)}`; title.dataset.hubKey = taskKey(task);
-    const project = this.projects.find(item => item.id === task.project_id && item.root === task.project_root);
     title.onclick = () => { if (project) this.open(project, taskId(task)); }; title.disabled = !project || project.availability === "unavailable";
     const source = document.createElement("p"); source.className = "wb-hub-root"; source.textContent = `${task.project_name || project?.name || task.project_id} · ${task.project_root}`; source.title = task.project_root;
     const record = observation(task), schedulerEvidence = hasSchedulerEvidence(task), unsubmitted = !schedulerEvidence && !task.submission_uncertain && ["prepared", "preparing", "draft", "checked"].includes(String(task.stage || task.phase || task.status));

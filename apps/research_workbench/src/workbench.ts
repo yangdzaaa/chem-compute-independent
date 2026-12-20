@@ -50,6 +50,7 @@ class Workbench {
   private readonly availability = document.createElement("p");
   private overview: TaskOverview = { tasks: [] };
   private refreshing: Promise<void> | null = null;
+  private refreshRequested = false;
   private refreshTimer: ReturnType<typeof setInterval>;
   private active: Workspace | null = null;
   private view: View = "hub";
@@ -91,8 +92,18 @@ class Workbench {
     } else this.show("hub");
     this.hub.update(this.catalog, this.overview); this.hub.connection(initialError);
     this.connectEvents();
-    void this.refreshHub(); this.refreshTimer = setInterval(() => void this.refreshHub(), 4000);
-    window.addEventListener("pagehide", () => { clearInterval(this.refreshTimer); this.eventStream?.close(); }, { once: true });
+    const pollHub = () => { if (!this.refreshing) void this.refreshHub(); };
+    pollHub(); this.refreshTimer = setInterval(pollHub, 4000);
+    window.addEventListener("pagehide", () => {
+      clearInterval(this.refreshTimer);
+      this.eventStream?.close(); this.eventStream = null;
+    });
+    window.addEventListener("pageshow", event => {
+      if (event.persisted && !this.eventStream) {
+        this.connectEvents();
+        this.refreshTimer = setInterval(pollHub, 4000);
+      }
+    });
   }
 
   private notify = (text: string, error = false): void => {
@@ -291,7 +302,17 @@ class Workbench {
     const keepUnavailable = (id: string) => { const workspace = this.workspaces.get(id); return !!workspace && (workspace === this.active || this.dirty(workspace)); };
     const all = [{ id: "", name: "全部项目 / 任务总览", root: "" } as Project, ...projects.filter(project => project.availability !== "unavailable" || keepUnavailable(project.id))];
     for (const workspace of this.workspaces.values()) if (keepUnavailable(workspace.api.project.id) && !projects.some(project => project.id === workspace.api.project.id)) all.push({ ...workspace.api.project, availability: "unavailable", error: "本次发现未返回该目录；已保留打开的工作区与草稿" });
-    for (const project of all) { const option = existing.get(project.id) || document.createElement("option"); option.value = project.id; option.textContent = project.id ? projectLabel(project) : project.name; option.title = project.root; option.disabled = project.availability === "unavailable" && !this.workspaces.has(project.id); this.projects.append(option); existing.delete(project.id); }
+    for (const [index, project] of all.entries()) {
+      const option = existing.get(project.id) || document.createElement("option");
+      const label = project.id ? projectLabel(project) : project.name;
+      const disabled = project.availability === "unavailable" && !this.workspaces.has(project.id);
+      if (!existing.has(project.id)) option.value = project.id;
+      if (option.textContent !== label) option.textContent = label;
+      if (option.title !== project.root) option.title = project.root;
+      if (option.disabled !== disabled) option.disabled = disabled;
+      if (this.projects.options[index] !== option) this.projects.insertBefore(option, this.projects.options.item(index));
+      existing.delete(project.id);
+    }
     existing.forEach(option => option.remove()); this.projects.value = selected; this.updateAvailability(); this.updateFileStatus();
   }
   private updateAvailability(): void {
@@ -304,8 +325,19 @@ class Workbench {
     for (const [id, button] of this.tabs) button.disabled = id !== "hub" && !this.active;
   }
   private refreshHub(): Promise<void> {
-    if (this.refreshing) return this.refreshing;
+    if (this.refreshing) { this.refreshRequested = true; return this.refreshing; }
     this.refreshing = (async () => {
+      try {
+        do {
+          this.refreshRequested = false;
+          await this.loadHub();
+        } while (this.refreshRequested);
+      } finally { this.refreshing = null; }
+    })();
+    return this.refreshing;
+  }
+
+  private async loadHub(): Promise<void> {
       const [catalog, tasks] = await Promise.allSettled([requestJson<ProjectCatalog>("/api/projects"), requestJson<TaskOverview>("/api/tasks")]);
       const failures: string[] = [];
       if (catalog.status === "fulfilled" && Array.isArray(catalog.value.projects)) {
@@ -319,34 +351,57 @@ class Workbench {
         const issues = tasks.value.project_errors || [], globalIssues = issues.filter(issue => !issue.project_id);
         if (globalIssues.length) failures.push(`任务来源读取未完成：${globalIssues.map(issueText).join("；")}`);
         const rows = [...tasks.value.tasks], failedIds = new Set(issues.map(issue => issue.project_id));
-        for (const old of this.overview.tasks) if ((globalIssues.length || failedIds.has(old.project_id)) && !rows.some(task => task.project_id === old.project_id && task.project_root === old.project_root && task.task_id === old.task_id)) rows.push(old);
+        if (issues.length) {
+          const key = (task: TaskOverview["tasks"][number]) => JSON.stringify([task.project_id, task.project_root, task.task_id]);
+          const seen = new Set(rows.map(key));
+          for (const old of this.overview.tasks) if ((globalIssues.length || failedIds.has(old.project_id)) && !seen.has(key(old))) rows.push({ ...old, stale: true });
+        }
         this.overview = { ...tasks.value, tasks: rows };
       }
       else failures.push(`跨项目任务：${tasks.status === "rejected" ? errorText(tasks.reason) : "响应缺少任务列表"}`);
       this.hub.update(this.catalog, this.overview); this.hub.connection(failures.join(" · ") || undefined);
-    })().finally(() => { this.refreshing = null; });
-    return this.refreshing;
   }
 
   private connectEvents(): void {
     const stream = new EventSource("/api/events"); this.eventStream = stream;
-    stream.onopen = () => {
+    const resync = () => {
       if (this.eventStream !== stream) return;
       this.connection.textContent = "本地服务已连接";
       void this.refreshHub();
       // Reconnect reads fresh snapshots; no editor buffers are reloaded.
       for (const workspace of this.workspaces.values()) {
         void workspace.tasks.refresh(); void workspace.files.browser.model.refresh();
-        void workspace.files.drive.refreshDocumentMetadata();
+        void workspace.files.drive.refreshDocumentMetadata([workspace.structure, workspace.parameters]);
       }
+    };
+    let justOpened = false;
+    stream.onopen = () => { justOpened = true; resync(); };
+    stream.addEventListener("snapshot", () => {
+      // The first snapshot accompanies onopen. Later ones signal a cursor gap.
+      if (!justOpened) resync();
+      justOpened = false;
+    });
+    // Coalesce event bursts without delaying per-file conflict notifications.
+    const pending = new Set<Workspace>();
+    let updateHub = false, scheduled = false;
+    const flush = () => {
+      if (this.eventStream !== stream) return;
+      scheduled = false;
+      if (updateHub) void this.refreshHub();
+      updateHub = false;
+      for (const workspace of pending) void workspace.tasks.refresh();
+      pending.clear();
     };
     const dispatch = (event: MessageEvent, type?: string) => {
       if (this.eventStream !== stream) return;
+      justOpened = false;
       let data: Record<string, any>;
       try { data = JSON.parse(event.data); } catch { return; }
       const eventType = type || data.type || data.event;
-      if (["projects.updated", "task.updated", "operation.updated"].includes(eventType)) void this.refreshHub();
+      if (["projects.updated", "task.updated", "operation.updated", "monitor.error"].includes(eventType)) updateHub = true;
       const workspace = this.workspaces.get(data.project_id);
+      if (workspace && ["task.updated", "operation.updated", "file.changed", "monitor.error"].includes(eventType)) pending.add(workspace);
+      if (!scheduled && (updateHub || pending.size)) { scheduled = true; window.setTimeout(flush, 50); }
       if (!workspace) return;
       if (eventType === "file.changed" && typeof data.path === "string") {
         workspace.files.drive.externalChange(data.path, data.hash || data.sha256);
@@ -354,10 +409,9 @@ class Workbench {
         workspace.parameters.externalChange(data.path, data.hash || data.sha256);
         if (workspace === this.active) this.updateFileStatus();
       }
-      if (["task.updated", "operation.updated", "file.changed"].includes(eventType)) void workspace.tasks.refresh();
     };
     stream.onmessage = event => dispatch(event);
-    for (const name of ["projects.updated", "file.changed", "task.updated", "operation.updated"]) stream.addEventListener(name, event => dispatch(event as MessageEvent, name));
+    for (const name of ["projects.updated", "file.changed", "task.updated", "operation.updated", "monitor.error"]) stream.addEventListener(name, event => dispatch(event as MessageEvent, name));
     stream.onerror = () => { if (this.eventStream === stream) this.connection.textContent = `连接中断 / 数据可能过期 · ${new Date().toLocaleTimeString()}`; };
   }
 }

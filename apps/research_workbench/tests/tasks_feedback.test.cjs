@@ -31,6 +31,55 @@ const { TasksPane } = compile("tasks-pane", name => {
 });
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
+test("a burst of status changes refreshes once more after the active read without racing", async () => {
+  let reads = 0, release;
+  const pane = new TasksPane(new Element("section"), { get: async () => {
+    const n = ++reads;
+    if (n === 1) await new Promise(resolve => { release = resolve; });
+    return { tasks: [{ task_id: "one", status: n === 1 ? "running" : "completed" }] };
+  } }, () => {}, () => false, () => {});
+  const calls = Array.from({ length: 80 }, () => pane.refresh());
+  const concurrent = reads;
+  release();
+  await Promise.all(calls);
+  assert.equal(concurrent, 1);
+  assert.equal(reads, 2);
+  assert.equal(pane.tasks[0].status, "completed");
+});
+
+test("switching input families and losing a selection cannot reuse the previous task", async () => {
+  let data = [{ task_id: "one", status: "prepared" }];
+  const selection = [];
+  const pane = new TasksPane(new Element("section"), { get: async () => data }, () => {}, () => false, id => selection.push(id));
+  pane.selectInput("water.gjf");
+  pane.selectInput("sandbox/POSCAR");
+  assert.equal(pane.engine.value, "vasp");
+  pane.selectInput("water.mdp");
+  assert.equal(pane.engine.value, "gromacs");
+  await pane.selectTask("one");
+  data = [];
+  await pane.refresh();
+  assert.equal(pane.taskId, null);
+  assert.deepEqual(selection, ["one", null]);
+});
+
+test("unavailable and partial task reads cannot clear selection or masquerade as an empty project", async () => {
+  let result = { status: "ok", tasks: [{task_id: "one"}] };
+  const selection = [], errors = [];
+  const pane = new TasksPane(new Element("section"), { get: async () => result }, message => errors.push(message), () => false, id => selection.push(id));
+  await pane.selectTask("one");
+  for (const status of ["blocked", "partial"]) {
+    result = { status, tasks: [] };
+    await pane.refresh();
+    assert.equal(pane.taskId, "one");
+    assert.equal(pane.tasks.length, 1);
+  }
+  assert.equal(errors.length, 2);
+  result = {status: "ok", tasks: []};
+  await pane.selectTask("missing");
+  assert.deepEqual(selection, ["one", null]);
+});
+
 test("poll only the selected project and stop when the operation receipt is missing", async () => {
   let url;
   const api = { project: {id: "project.one"}, request: async path => {url = path; throw {status: 404};} };

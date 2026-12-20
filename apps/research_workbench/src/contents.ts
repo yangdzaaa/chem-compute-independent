@@ -216,8 +216,20 @@ export class ProjectDrive implements Contents.IDrive {
     this.documentChanged.emit(path);
   }
 
-  async refreshDocumentMetadata(): Promise<void> {
-    await Promise.allSettled([...this.documents.keys()].map(path => this.get(path, { content: false, hash: true })));
+  async refreshDocumentMetadata(panes: { path: string | null; externalChange(path: string, hash?: string): void }[] = []): Promise<void> {
+    const paths = new Set(this.documents.keys());
+    for (const pane of panes) if (pane.path) paths.add(pane.path);
+    await Promise.allSettled([...paths].map(async path => {
+      try {
+        const metadata = await this.get(path, { content: false, hash: true });
+        for (const pane of panes) pane.externalChange(path, metadata.hash ?? undefined);
+      } catch (error) {
+        if ((error as { status?: number }).status === 404) {
+          this.externalChange(path);
+          for (const pane of panes) pane.externalChange(path);
+        }
+      }
+    }));
   }
 }
 

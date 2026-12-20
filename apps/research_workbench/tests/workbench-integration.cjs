@@ -67,7 +67,7 @@ const server = http.createServer(async (request, response) => {
     if (["/api/events", "/events"].includes(url.pathname)) { response.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" }); response.write(": connected\n\n"); sse.add(response); request.on("close", () => sse.delete(response)); return; }
     if (["/api/health", "/health"].includes(url.pathname)) return json(response, { status: "ok" });
     if (url.pathname === "/api/projects") return hubOutage ? json(response, { error: "deliberate_hub_outage" }, 503) : hubAuthorityOutage ? json(response, { projects: [], catalog_errors: [{ source: "postgresql", error: "catalog_authority_unavailable" }] }) : json(response, { projects: [...projects, ...unavailableProjects] });
-    if (url.pathname === "/api/tasks") return hubOutage ? json(response, { error: "deliberate_hub_outage" }, 503) : hubAuthorityOutage ? json(response, { tasks: [], project_errors: [{ source: "postgresql", error: "catalog_authority_unavailable" }] }) : json(response, { tasks: [...projects.map(project => ({ ...task, project_id: project.id, project_name: project.name, project_root: project.root })), { task_id: "local-prepared", title: "正常本地准备", status: "prepared", engine: "gaussian", job_ids: [], stale: true, scheduler: { state: "Not provided", observed_at: null, stale: true }, project_id: projectId, project_name: projects[0].name, project_root: projects[0].root }], project_errors: [] });
+    if (url.pathname === "/api/tasks") return hubOutage ? json(response, { error: "deliberate_hub_outage" }, 503) : hubAuthorityOutage ? json(response, { tasks: [], project_errors: [{ source: "postgresql", error: "catalog_authority_unavailable" }] }) : json(response, { observed_at: now(), tasks: [...projects.map(project => ({ ...task, project_id: project.id, project_name: project.name, project_root: project.root })), { task_id: "local-prepared", title: "正常本地准备", status: "prepared", engine: "gaussian", job_ids: [], stale: true, scheduler: { state: "Not provided", observed_at: null, stale: true }, project_id: projectId, project_name: projects[0].name, project_root: projects[0].root }], project_errors: [] });
     if (url.pathname === "/projects") return json(response, { schema_version: "chem_compute.ops.workbench_projects.v1", default_project: projectId, projects: projects.map(project => ({ project_id: project.id, title: project.name })) });
     if (url.pathname === "/projection.json") return json(response, { schema_version: "chem_compute.ops.research_workbench.v1", workspace_id: projectId, title: "阶段0已有结果组件", projection_state: "live", result_state: "unavailable", qualification_ceiling: "not_evaluated", updated_at: now(), tasks: [{ task_id: task.task_id, title: task.title, status: "running", stages: [] }], raw_results: [], figures: [], structures: [], energy_path: [], energy_series: [], blockers: [], warnings: [] });
     if (url.pathname.startsWith("/api/operations/")) return json(response, { operation_id: "fixture-op", status: "completed", result: { stage_0_mock: true } });
@@ -254,6 +254,10 @@ async function run() {
     assert.equal(await page.locator('.wb-hub-task[data-task-id="ui-fixture"]').count(), 2, "same task ID is scoped to each project in the hub");
     const taskCard = page.locator(`.wb-hub-task[data-project-id="${projectId}"][data-task-id="ui-fixture"]`);
     const cardText = await taskCard.innerText();
+    const originalCard = await taskCard.elementHandle();
+    await Promise.all([page.waitForResponse(response => response.url().endsWith("/api/tasks")), page.getByRole("button", { name: "刷新总览" }).click()]);
+    await page.waitForTimeout(75);
+    assert.equal(await taskCard.evaluate((card, original) => card === original, originalCard), true, "a poll timestamp alone must not remount task cards");
     assert.match(cardText, /已准备/);
     assert.match(cardText, /运行中/);
     assert.match(cardText, /CPU 8/);
@@ -649,7 +653,6 @@ async function run() {
     assert.match(await parameterRegressionStatus.innerText(), /retry\.in 读取失败/);
     assert.match(await parameterRegressionStatus.innerText(), /仍保留 INCAR 及其草稿/);
     assert.equal(await parameterRegressionView.getByLabel("参数引擎", { exact: true }).inputValue(), "vasp");
-
     parameterOutage = false;
     const saveOldSource = page.waitForResponse(response => response.request().method() === "PUT" && response.url().includes("/parameters/INCAR"));
     await parameterRegressionView.getByRole("button", { name: "保存字段修改", exact: true }).click();
@@ -657,6 +660,17 @@ async function run() {
     await page.waitForFunction(() => document.querySelector(".wb-message")?.textContent.includes("参数已保存"));
     assert.match(files.get("INCAR"), /ENCUT = 460/);
     assert.doesNotMatch(await parameterRegressionStatus.innerText(), /读取失败/);
+    // Simulate a persisted history entry losing events during the suspension.
+    const previous = files.get("INCAR");
+    await page.evaluate(() => dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })));
+    files.set("INCAR", previous.replace("460", "490"));
+    await Promise.all([
+      page.waitForResponse(response => response.url().endsWith("/api/events"), { timeout: 5000 }),
+      page.evaluate(() => dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })))
+    ]);
+    await page.waitForFunction(() => document.querySelector('.wb-view-parameters:not([hidden]) .wb-input-status')?.textContent.includes("磁盘已修改"), null, { timeout: 5000 });
+    assert.equal(await parameterRegressionView.getByLabel("ENCUT", { exact: true }).inputValue(), "460");
+    files.set("INCAR", previous);
 
     // A clean successful switch loads the new source.  If that source is then
     // edited, cancelling a second switch keeps its draft; confirming the
