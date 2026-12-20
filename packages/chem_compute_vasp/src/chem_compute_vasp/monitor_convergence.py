@@ -32,16 +32,22 @@ def _live_window(handle: Any, size: int) -> str:
     lines = data.split(b"\n")[int(offset > 0):-1]
     selected = []
     table = False
+    lattice_rows = 0
     keep = re.compile(
-        rb"Iteration\s+\d+\(|EDIFF|NELM|TOTAL-FORCE|free  energy|BRMIX|EDDDAV|ZBRENT|VERY BAD NEWS|^\s*vasp\.",
+        rb"Iteration\s+\d+\(|EDIFF|NELM|NIONS|TOTAL-FORCE|free  energy|BRMIX|EDDDAV|ZBRENT|VERY BAD NEWS|^\s*vasp\.",
         re.I,
     )
     for line in lines:
+        # The basis used for selective dynamics can change during relaxation.
+        if b"direct lattice vectors" in line and b"reciprocal lattice vectors" in line:
+            lattice_rows = 4
         if b"TOTAL-FORCE" in line.upper():
             table = True
             separators = 0
-        if table or keep.search(line):
+        if table or lattice_rows or keep.search(line):
             selected.append(line)
+        if lattice_rows:
+            lattice_rows -= 1
         if table and line.strip().startswith(b"---"):
             separators += 1
             if separators == 2:

@@ -386,6 +386,8 @@ Inspect current schemas for operation-specific resource and write limits.
 
 ## 倾斜晶胞的约束和弛豫
 
+变胞弛豫的实时窗口会保留窗口内的晶格矢量和力表。投影随每一步的晶胞变化。窗口从力表中间开始或未覆盖对应晶胞时，请用完整 OUTCAR 复核后再解释活动力。
+
 依据 [VASP POSCAR 的 Selective dynamics 说明](https://www.vasp.at/wiki/index.php/POSCAR)，T/F 始终对应直接晶格矢量。按活动方向张成的直线或平面投影笛卡尔力，单位 eV/Å。以 `active_max_force_ev_per_ang` 对照负 EDIFFG，同时检查完整末步、电子循环和结构身份。原始全原子最大力可用于诊断。缺少约束或电子循环与力表冲突时保留未知，先核实启动配置及原始输出。
 
 ```json mcp=vasp_diagnose_convergence case=tilted_relax
