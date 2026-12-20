@@ -5,6 +5,56 @@ from chem_compute_gaussian.project_engine import GaussianProjectEngine
 from chem_compute_gaussian.toolkit import render_gaussian_input
 
 
+def test_link1_steps_own_their_resources_and_share_only_the_generated_checkpoint():
+    from chem_compute_gaussian.toolkit import audit_input_text
+
+    header = "%chk=oh.chk\n%mem=1GB\n%nprocshared=1\n"
+    first = header + "#p UHF/STO-3G Opt\n\nOH\n\n0 2\nO 0.0 0.0 0.0\nH 0.0 0.0 0.97"
+    second = header + "#p UHF/STO-3G Freq\n Geom=AllCheck Guess=Read"
+    rendered = render_gaussian_input("link1", {"sections": [first, second]})
+    assert rendered.text == first + "\n\n--Link1--\n" + second + "\n\n"
+    assert rendered.route == ""
+    engine = GaussianProjectEngine(None)
+
+    def check(text, **extra):
+        return engine.check(
+            {"oh.gjf": text.encode(), **extra},
+            {"resources": {"nodes": 1, "ntasks": 1, "mem": "1GB", "partition": "test",
+                           "walltime": "00:05:00"}},
+        )
+
+    text = rendered.text
+    assert check(text)["can_submit"]
+    assert check(text.replace("\n", "\r\n"))["can_submit"]
+    assert not check(text, **{"oh.chk": b"unrelated"})["can_submit"]
+    assert not check(text.replace("oh.chk", "../other.chk"))["can_submit"]
+    for original, replacement, reason in (
+        ("oh.chk", "wrong.chk", "gaussian_link1_checkpoint_not_produced_by_previous_step"),
+        ("1GB", "2GB", "link0_memory_mismatch"),
+        ("shared=1", "shared=2", "link0_cpu_mismatch"),
+        ("%mem", "%mem=1GB\n%mem", "invalid_or_duplicate_link0"),
+        ("Freq", "Freq External=other", "project_external_or_restart_input_requires_specialized_path"),
+    ):
+        assert reason in check(text.replace(second, second.replace(original, replacement)))["blockers"]
+    assert "gaussian_link1_step_missing_blank_line" in audit_input_text({"text": text[:-1]})["blockers"]
+    assert "route_missing" in audit_input_text({"text": text + "--Link1--\n"})["blockers"]
+
+
+def test_generic_geometry_from_checkpoint_requires_only_the_correct_state_fields():
+    from chem_compute_gaussian.toolkit import audit_charge_multiplicity
+
+    route = "#p UHF/STO-3G Geom=Checkpoint"
+    args = dict(route=route, charge=0, multiplicity=2, title="OH")
+    assert render_gaussian_input("freq", args).text.endswith("\n\nOH\n\n0 2\n\n")
+    with pytest.raises(ValueError, match="explicit_charge"):
+        render_gaussian_input("freq", {"route": route})
+    with pytest.raises(ValueError, match="conflicts_with_coordinates"):
+        render_gaussian_input("freq", dict(args, coordinates="O 0.0 0.0 0.0"))
+    route = "#p UHF/STO-3G Freq Geom=AllCheck"
+    assert render_gaussian_input("freq", {"route": route}).text == route + "\n\n"
+    assert "invalid_multiplicity" in audit_charge_multiplicity({"multiplicity": 0})["blockers"]
+
+
 def test_checkpoint_continuation_stages_previous_chk_and_protects_destination(tmp_path):
     engine = GaussianProjectEngine(None)
     arguments = {

@@ -35,6 +35,13 @@ _IRC_OUTPUT_SUFFIXES = (
 )
 
 
+def _complete_coordinates(positions, symbols):
+    return len(positions) == len(symbols) and all(
+        len(row) == 3 and all(value is not None and math.isfinite(value) for value in row)
+        for row in positions
+    )
+
+
 def _external_geometry(container, content):
     geometry = read_xyz_structure("orca", container["geometry_source"], content)
     factor = angstrom_per_unit(container["input_length_unit"])
@@ -287,9 +294,7 @@ class OrcaProjectEngine(NativeProjectEngine):
         if binding["status"] != "verified":
             raise ValueError("orca_final_geometry_input_binding_unverified")
         positions = data["atomcoords"][-1]
-        if len(positions) != len(original["symbols"]) or any(
-            len(row) != 3 or not all(math.isfinite(value) for value in row) for row in positions
-        ):
+        if not _complete_coordinates(positions, original["symbols"]):
             raise ValueError("orca_complete_final_geometry_unavailable")
         if external and container["input_length_unit"] == "bohr":
             factor = angstrom_per_unit(container["input_length_unit"])
@@ -335,7 +340,8 @@ class OrcaProjectEngine(NativeProjectEngine):
             parsed["quality"]["status"] = "blocked"
         structures = []
         data = parsed["cclib"].get("data", {})
-        if data.get("atomcoords") and data.get("atomnos"):
+        if (data.get("atomcoords") and data.get("atomnos")
+                and _complete_coordinates(data["atomcoords"][-1], data["atomnos"])):
             from ase.data import chemical_symbols
 
             rows = [

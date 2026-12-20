@@ -162,14 +162,25 @@ def render_gaussian_input(kind: str, arguments: JsonDict) -> RenderedInput:
         text = str(arguments["raw_text"])
         return RenderedInput(text=text if text.endswith("\n") else text + "\n", route="", title="")
 
+    if kind == "link1":
+        sections = [section.strip() for section in arguments.get("sections") or []]
+        if len(sections) < 2 or any(not s or LINK1_SEPARATOR.search(s) for s in sections):
+            raise ValueError("gaussian_link1_requires_separate_complete_steps")
+        body = "\n\n--Link1--\n".join(sections) + "\n\n"
+        # The sections supply their own methods. Do not invent a default route.
+        return RenderedInput(text=body, route="", title="")
+
+    if arguments.get("sections") and kind not in {"qst2", "qst3"}:
+        return render_gaussian_input("link1", {"sections": arguments["sections"]})
     route = route_for_kind(kind, arguments)
     title = _optional_string(arguments.get("title")) or f"Chem Compute Gaussian {kind}"
     charge = int(arguments.get("charge") or 0)
-    multiplicity = int(arguments.get("multiplicity") or 1)
+    multiplicity = int(arguments.get("multiplicity", 1))
+    if multiplicity < 1:
+        raise ValueError("invalid_multiplicity")
     coordinates = str(arguments.get("coordinates") or "").strip()
-    route_lower = route.lower()
-    uses_checkpoint_geometry = "geom=check" in route_lower
-    if not coordinates and kind not in {"link1"} and not uses_checkpoint_geometry:
+    geometry_mode = checkpoint_geometry_mode(route)
+    if not coordinates and not geometry_mode:
         raise ValueError("coordinates are required unless raw_text is supplied")
 
     header: list[str] = []
@@ -194,19 +205,15 @@ def render_gaussian_input(kind: str, arguments: JsonDict) -> RenderedInput:
             if arguments.get(key):
                 lines.extend([str(arguments[key]).strip(),""])
         return RenderedInput(text="\n".join(lines)+"\n",route=route,title=title)
-    if sections:
-        body = "\n--Link1--\n".join(section + "\n" for section in sections)
-        return RenderedInput(
-            text=body if body.endswith("\n") else body + "\n", route=route, title=title
-        )
-
     lines: list[str] = []
     lines.extend(header)
-    lines.extend([route, "", title, ""])
-    if uses_checkpoint_geometry and not coordinates:
-        lines.append("")
+    lines.extend([route, ""])
+    if geometry_mode:
+        if coordinates:
+            raise ValueError("checkpoint_geometry_conflicts_with_coordinates")
+        title = _checkpoint_state(lines, geometry_mode, arguments)
     else:
-        lines.append(f"{charge} {multiplicity}")
+        lines.extend([title, "", f"{charge} {multiplicity}"])
         lines.extend(coordinates.splitlines())
         lines.append("")
 
@@ -221,8 +228,8 @@ def render_gaussian_input(kind: str, arguments: JsonDict) -> RenderedInput:
 
 
 def checkpoint_geometry_mode(route: str) -> str | None:
-    match = re.search(r"\bgeom\s*=\s*\(?\s*(allcheck|check)\b", route, re.I)
-    return match[1].lower() if match else None
+    match = re.search(r"\bgeom\s*=\s*\(?\s*(allcheck|check(?:point)?)\b", route, re.I)
+    return match[1].lower().removesuffix("point") if match else None
 
 
 def checkpoint_basename(name: str) -> bool:
@@ -268,6 +275,11 @@ def render_checkpoint_input(kind: str, arguments: JsonDict) -> RenderedInput:
         lines.append(f"%nprocshared={nproc}")
     lines.extend([route, ""])
 
+    title = _checkpoint_state(lines, mode, arguments)
+    return RenderedInput(text="\n".join(lines) + "\n", route=route, title=title)
+
+
+def _checkpoint_state(lines: list[str], mode: str, arguments: JsonDict) -> str:
     title = ""
     if mode == "check":
         charge, multiplicity = arguments.get("charge"), arguments.get("multiplicity")
@@ -279,7 +291,7 @@ def render_checkpoint_input(kind: str, arguments: JsonDict) -> RenderedInput:
         lines.extend([title, "", f"{charge} {multiplicity}", ""])
     elif arguments.get("charge") is not None or arguments.get("multiplicity") is not None:
         raise ValueError("geom_allcheck_inherits_charge_and_multiplicity")
-    return RenderedInput(text="\n".join(lines) + "\n", route=route, title=title)
+    return title
 
 
 def write_gaussian_input(kind: str, arguments: JsonDict) -> JsonDict:
@@ -342,17 +354,40 @@ def audit_route(arguments: JsonDict) -> JsonDict:
     )
 
 
+LINK1_SEPARATOR = re.compile(r"^[ \t]*--Link1--[ \t]*\r?(?:\n|$)", re.I | re.M)
+
+
 def audit_input_text(arguments: JsonDict) -> JsonDict:
     text = _load_text_from_args(arguments)
     lower = text.lower()
     warnings: list[str] = []
     blockers: list[str] = []
-    route_lines = [line.strip() for line in text.splitlines() if line.strip().startswith("#")]
+    sections = LINK1_SEPARATOR.split(text)
+    if len(sections) > 1:
+        for section in sections:
+            step = audit_input_text({"text": section})
+            blockers.extend(step["blockers"])
+            warnings.extend(step["warnings"])
+            if not re.search(r"\n[ \t]*\r?\n[ \t]*\Z", section):
+                blockers.append("gaussian_link1_step_missing_blank_line")
+        warnings = list(dict.fromkeys(warnings))
+        blockers = list(dict.fromkeys(blockers))
+    route_lines = []
+    for section in sections:
+        lines = iter(section.splitlines())
+        for line in lines:
+            if line.strip().startswith("#"):
+                route = [line.strip()]
+                for continuation in lines:
+                    if not continuation.strip():
+                        break
+                    route.append(continuation.strip())
+                route_lines.append(" ".join(route))
     checkpoint_geometry = uses_checkpoint_geometry(lower)
     checkpoint_charge_multiplicity = checkpoint_geometry_mode(" ".join(route_lines)) == "allcheck"
-    if not route_lines:
+    if not route_lines and len(sections) == 1:
         blockers.append("route_missing")
-    if not checkpoint_charge_multiplicity and not re.search(
+    if len(sections) == 1 and not checkpoint_charge_multiplicity and not re.search(
         r"^\s*-?\d+\s+\d+\s*$", text, flags=re.MULTILINE
     ):
         blockers.append("charge_multiplicity_missing")
@@ -366,6 +401,7 @@ def audit_input_text(arguments: JsonDict) -> JsonDict:
     return boundary_payload(
         {
             "route_lines": route_lines,
+            "section_count": len(sections),
             "electronic_model_requests": [route_methods(route) for route in route_lines],
             "warnings": warnings,
             "blockers": blockers,
@@ -382,7 +418,7 @@ def audit_input_text(arguments: JsonDict) -> JsonDict:
 
 def audit_charge_multiplicity(arguments: JsonDict) -> JsonDict:
     charge = int(arguments.get("charge") or 0)
-    multiplicity = int(arguments.get("multiplicity") or 1)
+    multiplicity = int(arguments.get("multiplicity", 1))
     electron_count = arguments.get("electron_count")
     warnings: list[str] = []
     blockers: list[str] = []
@@ -682,9 +718,13 @@ def parse_with_cclib_bridge(
         return {"status": "BLOCK", "blockers": ["cclib_python_missing"], "python": python}
     code = r"""
 import json
+import math
 import sys
 
 def jsonable(value):
+    # cclib may insert NaN for an unavailable first-cycle SCF residual.
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     if hasattr(value, "total_seconds"):
         return {"seconds": value.total_seconds()}
     if hasattr(value, "tolist"):
@@ -752,7 +792,7 @@ try:
             attrs["geometry_xyz"] = "\n".join(lines) + "\n"
         except (AttributeError, ValueError, IndexError, TypeError):
             attrs["geometry_diagnostic"] = "complete_geometry_unavailable"
-        print(json.dumps({"status": "ok", "version": getattr(cclib, "__version__", "unknown"), "data": attrs, "counts": counts}))
+        print(json.dumps({"status": "ok", "version": getattr(cclib, "__version__", "unknown"), "data": attrs, "counts": counts}, allow_nan=False))
 except Exception as exc:
     print(json.dumps({"status": "BLOCK", "blockers": ["cclib_exception"], "error": type(exc).__name__ + ": " + str(exc)}))
 """
@@ -1187,9 +1227,7 @@ def render_recovery_input(arguments: JsonDict) -> JsonDict:
 
 def split_link1_sections(arguments: JsonDict) -> JsonDict:
     text = _load_text_from_args(arguments)
-    sections = [
-        section.strip() for section in re.split(r"^\s*--Link1--\s*$", text, flags=re.MULTILINE)
-    ]
+    sections = [section.strip() for section in LINK1_SEPARATOR.split(text)]
     sections = [section for section in sections if section]
     return boundary_payload(
         {"section_count": len(sections), "sections": sections},

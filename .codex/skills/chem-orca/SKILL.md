@@ -123,6 +123,8 @@ ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准�
 
 同一温度的 ORCA 同位素案例可复用 [IRC 同位素速率示例](../chem-gaussian-real-compute-runbook/SKILL.md#scans-and-fragment-spins)。检查每个方向与端点输出的同位素质量。已打印 QRRHO 时保留原修正，避免重复应用熵频率下限。
 
+使用 OptTS 和 `Calc_Hess true` 时，起始 Hessian 可能另带一套热化学。反应计算只取优化收敛后与最终频率对应的一套数据。遇到 `orca_negative_rotational_entropy` 先检查线性、点群、转动常数和振动模式数。方向身份仍可单独核对。若预期为线性分子，按共线初猜独立优化并复核 3N−5 个模式。跨引擎比较时逐向检查成键关系，两个引擎的正向不一定落在同一个极小值。查看 cclib 收敛数组时，`null` 表示该步缺少可用数值。[ORCA 6.1 热化学](https://www.faccts.de/docs/orca/6.1/manual/contents/structurereactivity/thermochemistry.html)
+
 默认使用经典 Eyring。显式选择 `rate_model="wigner"` 时，每个 ORCA TS 构象需要完整频率、一个负虚频和独立双向 IRC。有效因子按该同位素同温度的 TS 构象 Gibbs 自由能和简并度加权。工具上限为 1000 cm⁻¹ 和 `h*c*100*abs(nu_imag)/(k*T) <= 2`，其中 `c` 用 m/s。检查 `wigner_boundary`、每个构象的源段，以及正逆速率的共同修正因子。缺证或超界时按比较项的 `reason` 核对频率、IRC 和端点并重新生成报告。弱隧穿的低阶近似及回包字段见 [Gaussian/ORCA 共用速率说明](../chem-gaussian-real-compute-runbook/SKILL.md#本地分子轮询与恢复)。
 
 ```json mcp=reaction_profile_isotope_rates case=irc_isotopes_wigner

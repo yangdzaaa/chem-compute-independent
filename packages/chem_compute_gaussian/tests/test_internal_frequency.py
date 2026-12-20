@@ -130,3 +130,11 @@ def test_thermal_gate_protects_missing_and_unphysical_conditions():
     result = gate_gaussian_result("thermochemistry", {"log_text": output})
     assert {"temperature_condition_invalid", "pressure_condition_invalid",
             "thermochemistry_data_incomplete"} <= set(result["blockers"])
+
+
+def test_explicit_link1_frequency_can_repeat_stationarity_below_the_vibrations():
+    text = FREQ.replace("Guess=TCheck SCRF=Check GenChk", "Guess=Read")
+    row = read_scientific("ts.log", text.encode(), irc_role="frequency")
+    assert row["frequencies_cm1"][0] == -1081
+    with pytest.raises(ValueError, match="independent_gaussian_frequency_required"):
+        read_scientific("ts.log", text.replace(" Freq", " Opt Freq", 1).encode(), irc_role="frequency")

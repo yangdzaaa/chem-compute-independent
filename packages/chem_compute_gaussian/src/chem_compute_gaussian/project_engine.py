@@ -24,8 +24,8 @@ from chem_compute_gaussian.workbench_adapter import GaussianWorkbenchAdapter
 
 class GaussianProjectEngine(NativeProjectEngine):
     engine_id = "gaussian"
-    adapter_version = "chem.compute.gaussian.native-project.v2"
-    analysis_version = "gaussian.toolkit.native.v5"
+    adapter_version = "chem.compute.gaussian.native-project.v3"
+    analysis_version = "gaussian.toolkit.native.v6"
     analysis_reads_bytes = True
     capabilities: ClassVar[dict[str, Any]] = {
         "input_mode": "existing_cartesian_or_checkpoint_gjf_com",
@@ -33,7 +33,7 @@ class GaussianProjectEngine(NativeProjectEngine):
         "recovery_modes": ["original", "final_geometry"],
         "limitations": ["The existing project audit requires explicit Cartesian geometry and matching Link0 resources.",
             "Single-job restart requires explicit task-local old and new checkpoint names.",
-            "Multi-job Link1 and external inputs need their specialized route.",
+            "Link1 supports matching per-step resources and one in-job checkpoint named after the input stem.",
             "Registration does not confirm a configured Gaussian executable or scientific qualification."],
     }
 
@@ -71,13 +71,19 @@ class GaussianProjectEngine(NativeProjectEngine):
         name = names[0]
         text = contents[name].decode("utf-8")
         resources = resource_blockers(arguments)
-        audit = toolkit.audit_input_text({"text": text})
-        blockers = list(audit.get("blockers") or [])
-        if not resources:
+        if resources:
+            audit = toolkit.audit_input_text({"text": text})
+            blockers = list(audit.get("blockers") or [])
+        else:
             audit, native_blockers, checkpoints = _input_checks(
                 text, arguments["resources"], allow_checkpoint_input=True
             )
-            blockers.extend(native_blockers)
+            blockers = list(native_blockers)
+            if audit.get("link1_steps"):
+                if checkpoints and checkpoints != [Path(name).stem + ".chk"]:
+                    blockers.append("gaussian_link1_checkpoint_must_match_input_stem")
+                if any(checkpoint in contents for checkpoint in checkpoints):
+                    blockers.append("gaussian_new_checkpoint_conflicts_with_staged_file")
             old = self._old_checkpoint(text)
             if old:
                 audit["checkpoint_source"] = old

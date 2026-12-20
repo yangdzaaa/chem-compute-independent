@@ -22,15 +22,17 @@ from chem_compute_orca.electronic_methods import (
 from chem_compute_orca.hess_reader import parse_hess
 from chem_compute_orca.results import (
     NUMBER,
+    ROTATIONAL_ENTROPY,
     _cclib,
     current_segment,
     electronic_route,
+    negative_rotational_entropy,
     printed_electronic,
     printed_vibrations,
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v28"
+VERSION = "orca.scientific-reader.v29"
 
 THERMAL_FIELDS = {
     "temperature_kelvin": ("Temperature", "K"),
@@ -45,6 +47,7 @@ THERMAL_LINE = re.compile(
 
 
 def _summary_thermochemistry(segment):
+    segment = segment.rpartition(_CONVERGED)[2]
     if len(re.findall(r"(?im)^[ \t]*THERMOCHEMISTRY\s+AT\b", segment)) > 1:
         return dict(status="unavailable", reason="ambiguous_printed_thermochemistry")
     printed = {}
@@ -60,6 +63,8 @@ def _summary_thermochemistry(segment):
             number, unit = next(iter(matches))
             if unit == expected_unit.casefold() and math.isfinite(number):
                 values[key] = number
+    if negative_rotational_entropy(segment):
+        return dict(status="partial", reason="orca_negative_rotational_entropy", **values)
     return dict(
         status="available" if values.keys() == THERMAL_FIELDS.keys() else "partial" if values else "unavailable",
         **values,
@@ -199,7 +204,7 @@ class _SummaryStream:
             if self.observations is not None:
                 self.observations.consume(line if self.credit_start is None else "\n")
             if _REVIEW_MARKER.search(line) or RESULT_LINE.match(line) or (
-                self.observations is not None and THERMAL_LINE.search(line)
+                self.observations is not None and (THERMAL_LINE.search(line) or ROTATIONAL_ENTROPY.search(line))
             ):
                 self.review_lines.append(line)
                 self.mayer = self.mayer or stripped.casefold().startswith("mayer bond orders")

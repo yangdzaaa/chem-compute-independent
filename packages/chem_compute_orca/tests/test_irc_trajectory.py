@@ -79,3 +79,37 @@ def test_trajectory_keeps_ts_and_branches_separate():
 def test_incomplete_or_unrelated_trajectory_is_not_an_endpoint(out, xyz, reason):
     with pytest.raises(ValueError, match=reason):
         _read(out, xyz)
+
+
+def test_optts_initial_hessian_is_separate_from_final_thermochemistry():
+    from chem_compute_orca.scientific_reader import _summary_thermochemistry
+
+    thermal = """VIBRATIONAL FREQUENCIES
+0:  0.00 cm**-1
+1:  300.00 cm**-1
+NORMAL MODES
+THERMOCHEMISTRY AT 298.15K
+Temperature ... 298.15 K
+Pressure ... 1.00 atm
+Electronic energy ... -5.123 Eh
+Total thermal energy     -5.113 Eh
+Total thermal energy ... -5.113 Eh
+Thermal Enthalpy correction ... 0.001 Eh
+Total Enthalpy ... -5.112 Eh
+Rotational entropy ... 0.007 Eh
+Final Gibbs free energy ... -5.120 Eh
+"""
+    text = (
+        OUTPUT.split("Storing")[0].replace("IRC", "OptTS Freq")
+        + thermal.replace("-5.", "-4.") + "THE OPTIMIZATION HAS CONVERGED\n"
+        + thermal + "FINAL SINGLE POINT ENERGY -5.123\n****ORCA TERMINATED NORMALLY****\n"
+    )
+    record = endpoint_record(text, "stationary")
+    assert record["freeenergy"] == -5.120
+    assert record["printed_enthalpy_correction_hartree"] == pytest.approx(0.011)
+    assert _summary_thermochemistry(text)["sum_electronic_thermal_gibbs_hartree"] == record["freeenergy"]
+    invalid = text.replace("0.007 Eh", "-0.001 Eh")
+    assert _summary_thermochemistry(invalid)["reason"] == "orca_negative_rotational_entropy"
+    with pytest.raises(ValueError, match="negative_rotational_entropy"):
+        endpoint_record(invalid, "stationary")
+    assert endpoint_record(invalid, "product")["frames"]
