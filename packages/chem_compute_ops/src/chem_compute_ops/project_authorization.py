@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from functools import wraps
 from pathlib import Path, PurePosixPath
 from typing import Any
+from uuid import uuid4
 
 import yaml
 from chem_compute_core.runtime_support import (
@@ -212,6 +213,8 @@ _AUTHORIZATION_ROOT_ERROR_MESSAGES = {
     "authorization_ticket_root_not_directory": "Authorization ticket root is not a directory.",
     "authorization_ticket_path_not_file": "Authorization ticket path is not a file.",
     "authorization_ticket_invalid": "Authorization ticket is invalid.",
+    "authorization_ticket_id_already_exists": "Ticket already exists. Reuse its path or choose a new ID for a changed scope.",
+    "project_lease_id_already_exists": "Project lease already exists. Reuse its path or choose a new ID for a changed scope.",
     "authorization_ticket_root_binding_missing": "Authorization ticket root binding is missing.",
     "authorization_ticket_root_policy_mismatch": "Authorization ticket root policy does not match.",
     "authorization_ticket_root_binding_mismatch": "Authorization ticket root binding does not match.",
@@ -360,16 +363,32 @@ def authorization_profile(arguments: JsonDict) -> JsonDict:
     }
 
 
+def _publish_authorization(path: Path, document: JsonDict) -> None:
+    """Publish a complete, immutable scope without replacing a concurrent writer."""
+    payload = yaml.safe_dump(document, allow_unicode=True, sort_keys=False).encode("utf-8")
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".auth-", delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(temporary, path, follow_symlinks=False)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def authorization_create_ticket(arguments: JsonDict) -> JsonDict:
     root, ticket_root_policy_id = resolve_requested_ticket_root(
         arguments.get("ticket_root"), arguments
     )
     root.mkdir(parents=True, exist_ok=True)
     assert_confined_ticket_path(root, approved_root=root, require_directory=True)
-    ticket_id = optional_string(arguments.get("ticket_id")) or "auth." + datetime.now(UTC).strftime(
-        "%Y%m%d%H%M%S"
-    )
     created_at = datetime.now(UTC)
+    ticket_id = optional_string(arguments.get("ticket_id")) or (
+        f"auth.{created_at:%Y%m%d%H%M%S}.{uuid4().hex}"
+    )
     expires_at = created_at + timedelta(seconds=int(arguments.get("ttl_seconds") or 3600))
     ticket = {
         "authorization_id": ticket_id,
@@ -391,7 +410,10 @@ def authorization_create_ticket(arguments: JsonDict) -> JsonDict:
     path = assert_confined_ticket_path(
         root / f"{safe_filename(ticket_id)}.yaml", approved_root=root
     )
-    path.write_text(yaml.safe_dump(ticket, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    try:
+        _publish_authorization(path, ticket)
+    except FileExistsError as error:
+        raise AuthorizationTicketRootPolicyError("authorization_ticket_id_already_exists") from error
     return {
         "status": "ok",
         "ticket_id": ticket_id,
@@ -497,7 +519,7 @@ def authorization_create_project_lease(arguments: JsonDict) -> JsonDict:
     ]
     project_digest = hashlib.sha256(str(project_root).encode("utf-8")).hexdigest()[:10]
     lease_id = optional_string(arguments.get("lease_id")) or (
-        f"lease.project.{created_at.strftime('%Y%m%d%H%M%S')}.{project_digest}"
+        f"lease.project.{created_at:%Y%m%d%H%M%S}.{project_digest}.{uuid4().hex}"
     )
     lease = {
         "schema_version": PROJECT_LEASE_VERSION,
@@ -538,20 +560,10 @@ def authorization_create_project_lease(arguments: JsonDict) -> JsonDict:
     path = assert_confined_ticket_path(
         root / f"{safe_filename(lease_id)}.lease.yaml", approved_root=root
     )
-    payload = yaml.safe_dump(lease, allow_unicode=True, sort_keys=False).encode("utf-8")
-    temporary_path = None
     try:
-        with tempfile.NamedTemporaryFile(dir=root, prefix=".lease-", delete=False) as handle:
-            temporary_path = Path(handle.name)
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.link(temporary_path, path, follow_symlinks=False)
+        _publish_authorization(path, lease)
     except FileExistsError as error:
         raise AuthorizationTicketRootPolicyError("project_lease_id_already_exists") from error
-    finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
     return {
         "status": "ok",
         "lease_id": lease_id,
@@ -982,9 +994,12 @@ def issue_project_operation_ticket(
             "created_at": now.isoformat().replace("+00:00", "Z"),
             "expires_at": lease.get("expires_at"),
         }
-        ticket_path.write_text(
-            yaml.safe_dump(ticket, allow_unicode=True, sort_keys=False), encoding="utf-8"
-        )
+        try:
+            _publish_authorization(ticket_path, ticket)
+        except FileExistsError:
+            # Concurrent derivations of the same content-addressed operation share one ticket.
+            if not ticket_path.is_file():
+                raise
     return {
         **checked,
         "status": "authorized",

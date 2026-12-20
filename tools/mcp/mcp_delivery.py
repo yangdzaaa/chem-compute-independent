@@ -21,7 +21,8 @@ import mcp.types as types
 WIRE_LIMIT = 24 * 1024
 _MAX_DOCUMENT = 64 * 1024 * 1024
 _MAX_DISK = 128 * 1024 * 1024
-_MAX_CHARS = 3072
+# Leave room for the envelope, two copies of the selection path and the continuation.
+_CHUNK_BYTES = 14 * 1024
 _MEMORY: OrderedDict[str, bytes] = OrderedDict()
 _LOCK = Lock()
 _REF = re.compile(r"[0-9a-f]{64}")
@@ -154,7 +155,10 @@ def read_result(arguments: dict) -> dict:
         encoded = raw.encode() if path else body
         if not offset and len(encoded) <= 8192:
             return dict(result, value=value)
-        chunk = raw[offset:offset + _MAX_CHARS]
+        chunk = raw[offset:offset + _CHUNK_BYTES]
+        # Count the escaped wire representation, but advance in Unicode code points.
+        while (size := len(_json(chunk).encode())) > _CHUNK_BYTES + 2:
+            chunk = chunk[:len(chunk) * _CHUNK_BYTES // size]
         result.update(json_chunk=chunk, result_offset=offset, total_chars=len(raw),
                       value_sha256=hashlib.sha256(encoded).hexdigest())
         if offset + len(chunk) < len(raw):

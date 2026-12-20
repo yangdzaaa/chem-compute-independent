@@ -259,6 +259,13 @@ def remote_generic_probe_admission_block(
     *, workdir: str | None, argv: list[str], remote_root: str | None = None
 ) -> JsonDict | None:
     if not remote_generic_probe_argv_allowed(argv):
+        alternative = {("id", "-un"): "whoami", ("pwd", "-P"): "pwd"}.get(tuple(argv))
+        if alternative:
+            return {
+                **remote_generic_probe_policy_denial("remote_probe_arguments_not_allowed"),
+                "recommended_probe": {"executable": alternative, "args": []},
+                "next_step": "Keep the same target, root and workdir. Use remote_run_command with recommended_probe.",
+            }
         denial = remote_generic_probe_policy_denial()
         if argv:
             route = {
@@ -412,8 +419,9 @@ def remote_generic_probe_policy_denial(
 ) -> JsonDict:
     next_step = {
         "dedicated_remote_tool_required": (
-            "Use chem_compute_list_tools for the remote-cluster server, then call the matching "
-            "dedicated remote tool directly; do not retry this operation through chem_compute_call_tool."
+            "This command or argument list is outside the read-only probe allowlist. "
+            "Find the matching domain tool with chem_compute_list_tools and follow its call_with field. "
+            "Do not repeat the same probe."
         ),
         "remote_root_not_configured": (
             "Pass the exact absolute remote_root already authorized for this project and target; "

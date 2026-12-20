@@ -551,7 +551,13 @@ def test_remote_run_command_allows_bounded_readonly_probe_without_ticket_or_root
         assert payload["status"] == "BLOCK"
         assert payload["failure_class"] == "remote_command_policy"
         assert payload["blockers"] == ["dedicated_remote_tool_required"]
-        assert "matching dedicated remote tool directly" in payload["next_step"]
+        assert "call_with" in payload["next_step"]
+    for executable, args, expected in [("id", ["-un"], "whoami"), ("pwd", ["-P"], "pwd")]:
+        payload = chem_mcp_server.remote_run_command(
+            {"target": "yzw-cluster", "executable": executable, "args": args}
+        )
+        assert payload["blockers"] == ["remote_probe_arguments_not_allowed"]
+        assert payload["recommended_probe"] == {"executable": expected, "args": []}
     payload = chem_mcp_server.remote_run_command(
         {"target": "-oProxyCommand=touch /tmp/chem-probe-injection", "executable": "hostname"}
     )

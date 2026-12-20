@@ -110,7 +110,10 @@ def cluster_and_command_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_run_command",
-            description="Run a bounded read-only probe through SSH. The built-in command allowlist does not need a ticket or project root; workdir is optional and is root-checked when supplied.",
+            description=(
+                "Run a bounded read-only SSH probe. Use whoami or pwd with no args for account or physical directory. "
+                "No ticket is needed. Supply remote_root when setting workdir."
+            ),
             input_schema=object_schema(
                 {
                     "target": {"type": "string"},

@@ -88,6 +88,28 @@ def test_overflow_preserves_uncertainty_and_recovers_by_path(tmp_path, monkeypat
     assert json.loads("".join(chunks)) == raw.structuredContent
 
 
+def test_cached_pages_fit_wire_without_rewrapping_or_excess_calls(tmp_path, monkeypatch):
+    delivery = load_mcp_module("mcp_delivery")
+    results = load_mcp_module("mcp_results")
+    router = load_mcp_module("mcp_router_call")
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    for unit in ("energy,eV ", "测量🧪", '"\\\n'):
+        original = unit * 8000
+        key, _ = delivery._save(delivery._json({"status": "partial", "log": original}).encode())
+        args = {"result_ref": key, "result_path": ["log"]}
+        chunks = []
+        while args:
+            wire = delivery.bounded_reply(results.mcp_success_call_result(router.chem_compute_call_tool(args)))
+            assert len(wire.model_dump_json(by_alias=True).encode()) <= delivery.WIRE_LIMIT
+            page = wire.structuredContent["result"]
+            assert page["source_status"] == "partial" and page["result_ref"] == key
+            chunks.append(page["json_chunk"])
+            args = page.get("next_call", {}).get("arguments")
+        assert json.loads("".join(chunks)) == original
+        if unit.isascii() and unit.isprintable():
+            assert len(chunks) <= 8
+
+
 def test_monitor_delivery_preserves_identity_uncertainty_and_queue_scope(tmp_path, monkeypatch):
     delivery = load_mcp_module("mcp_delivery")
     results = load_mcp_module("mcp_results")

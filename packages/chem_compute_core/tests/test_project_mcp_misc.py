@@ -51,6 +51,35 @@ def ticket_arguments(ticket_root: Path, *, ticket_id: str) -> dict[str, object]:
     }
 
 
+@pytest.mark.parametrize("kind", ["ticket", "lease"])
+def test_parallel_authorization_creation_preserves_every_receipt(tmp_path, monkeypatch, kind):
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import UTC, datetime
+    from unittest.mock import Mock
+
+    from chem_compute_ops import project_authorization as auth
+
+    monkeypatch.setenv("CHEM_COMPUTE_AUTHORIZATION_TICKET_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = datetime.now(UTC)
+    monkeypatch.setattr(auth, "datetime", clock)
+    create = auth.authorization_create_ticket if kind == "ticket" else auth.authorization_create_project_lease
+    args = ticket_arguments(tmp_path, ticket_id="unused")
+    args.pop("ticket_id")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        receipts = list(pool.map(create, [dict(args, purpose=f"run {i}") for i in range(8)]))
+    assert len({item[f"{kind}_id"] for item in receipts}) == 8
+    for i, item in enumerate(receipts):
+        path = Path(item[f"{kind}_path"])
+        assert yaml.safe_load(path.read_bytes())["purpose"] == f"run {i}"
+    original = path.read_bytes()
+    with pytest.raises(auth.AuthorizationTicketRootPolicyError, match="id_already_exists"):
+        create({**args, f"{kind}_id": item[f"{kind}_id"], "purpose": "replacement"})
+    assert path.read_bytes() == original
+
+
 def test_authorization_mcp_can_create_and_check_ticket(tmp_path: Path) -> None:
     approved_root = tmp_path / "approved"
     approved_root.mkdir()

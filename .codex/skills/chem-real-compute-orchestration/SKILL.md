@@ -21,6 +21,14 @@ For interpreting scheduler outcomes, retrieve `review:R17` and `review:R18`, or 
 
 ## Core Rule
 
+在 `remote-cluster` 中核对身份和物理目录时，`remote_run_command` 使用无参数的 `whoami`、`pwd`，保留原目标和授权范围。返回 `recommended_probe` 时仅替换探针字段。其他专用操作先查工具的 `call_with`，不要原样重试受限命令。目录所有权和作业归属仍需独立核实。
+
+```json mcp=remote_run_command case=physical_directory
+{"server":"remote-cluster","tool":"remote_run_command","arguments":{"target":"cluster-alias","remote_root":"/project","workdir":"/project","executable":"pwd","args":[]}}
+```
+
+并发创建项目授权或单次票据时，省略 `lease_id` 或 `ticket_id` 即可生成独立标识。相同授权继续使用已返回的路径。显式 ID 冲突时先核对现有记录，范围变化时用新 ID，保留已绑定的历史记录。
+
 For native project runs specify a positive memory amount with units such as
 `4G`, a boolean `exclusive` if needed, and a walltime such as `25:00:00` or
 `1-01:00:00`. Minutes and seconds range from 00 to 59. Check both the project
@@ -154,7 +162,7 @@ This skill applies before any real:
 {"result_ref":"<result_ref_sha256>","result_path":["tools",0,"name"]}
 ```
 
-小字段在 `result.value`。长字段按 `result.next_call` 续读并顺序拼接 `json_chunk`，再解码一次 JSON。引用只读，缓存过期或损坏时回查原任务记录，提交不确定先对账。不得为了取全文重复提交、重启或回收。用 `exec` 编排时只输出判断所需字段，图片通过图像接口展示，避免回传 base64 或整个嵌套对象。跨阶段只保留项目、任务 ID、最近观测时间和版本、异常及下一步。
+小字段在 `result.value`。长字段按 `result.next_call` 续读并顺序拼接 `json_chunk`，再解码一次 JSON。每页按转义后的字节数调整长度，使用返回的字符偏移，不自行累加固定步长。引用只读，缓存过期或损坏时回查原任务记录，提交不确定先对账。不得为了取全文重复提交、重启或回收。用 `exec` 编排时只输出判断所需字段，图片通过图像接口展示，避免回传 base64 或整个嵌套对象。跨阶段只保留项目、任务 ID、最近观测时间和版本、异常及下一步。
 
 通过 `chem_compute_project_tasks` 查指定任务时传入有序的 `task_ids`。默认多项返回简短状态卡。单项 `task_id` 提供后续调用，`view=results` 读取已记录的分析结果。需要原始设置时，直接选择 `view=full` 中的路径。根据 `missing_task_ids` 和每行的 `missing_fields` 只补查缺项。未采集的数值保持未知。以下示例读取已保存的任务上下文，无需拉取整份提交记录。
 
