@@ -156,6 +156,8 @@ def test_static_output_alignment_and_repair_through_stdio(tmp_path):
         for number, (raw, steps, reason) in enumerate([
             (outcar, oszicar, None),
             (outcar, oszicar.replace("F= -10", "F= -11"), "oszicar_outcar_energy_mismatch"),
+            (outcar, oszicar.replace("F= -10", "F= ***"), "oszicar_last_free_energy_invalid"),
+            (outcar, oszicar + "  1 F= -10 E0= -10\n", "oszicar_last_electronic_step_invalid"),
             (outcar, oszicar + dav, "oszicar_newer_electronic_cycle_pending"),
             (outcar, dav + "DAV: 16 ***** 1E-7 -1E-8****\n", "oszicar_last_electronic_step_invalid"),
             (outcar + "vasp.6.4.3\nIteration 1( 1)\n", oszicar, "outcar_multiple_run_headers"),
@@ -171,7 +173,7 @@ def test_static_output_alignment_and_repair_through_stdio(tmp_path):
             else:
                 assert result["convergence"]["status"] == "converged"
         request["arguments"] = {"outcar": str(run / "OUTCAR"), "task_type": "static"}
-        reply = call_mcp_tool(process, "chem_compute_call_tool", request, 10)
+        reply = call_mcp_tool(process, "chem_compute_call_tool", request, 12)
         assert reply["call_status"] == "ok", reply
         assert reply["result"]["oszicar_summary"] is None
         assert reply["result"]["outcar_summary"]["total_energy_ev"] == -10.0000001

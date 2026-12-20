@@ -400,7 +400,7 @@ They do not submit VASP jobs and do not establish a scientific result. The
 ordinary local modeling adapters do not require persisted research authority.
 Inspect current schemas for operation-specific resource and write limits.
 
-静态计算用同一次运行的 OUTCAR 和 OSZICAR。按 [VASP OSZICAR](https://www.vasp.at/wiki/index.php/OSZICAR) 对照 F 与 TOTEN（eV），按 [EDIFF](https://www.vasp.at/wiki/index.php/EDIFF) 检查末步 dE 与 d eps。若出现 `output_alignment_unverified`，检查 `convergence.evidence.blockers`。先分离拼接的运行记录，或重新回收同一作业的完整文件，再复查收敛。保留单个文件的可用观测，不将不同运行的数值组合用于能量比较。
+静态计算用同一次运行的 OUTCAR 和 OSZICAR。按 [VASP OSZICAR](https://www.vasp.at/wiki/index.php/OSZICAR) 对照 F 与 TOTEN（eV），按 [EDIFF](https://www.vasp.at/wiki/index.php/EDIFF) 检查末步 dE 与 d eps。若出现 `output_alignment_unverified`，检查 `convergence.evidence.blockers`。末行 F 不可读或缺少对应电子步时，不沿用前一轮收敛结论。先分离拼接的运行记录，或重新回收同一作业的完整文件，再复查收敛。保留单个文件的可用观测，不将不同运行的数值组合用于能量比较。
 
 ```json mcp=vasp_diagnose_convergence case=static_alignment
 {"server":"vasp","tool":"vasp_diagnose_convergence","arguments":{"workdir":"/path/to/static","task_type":"static"}}

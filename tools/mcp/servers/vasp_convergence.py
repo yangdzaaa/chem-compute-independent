@@ -616,6 +616,8 @@ def classify_vasp_convergence(
         # Use the same OSZICAR print tolerance as the XML cross-check.
         toten = outcar_summary.get("total_energy_ev")
         free = oszicar_summary.get("last_free_energy")
+        if oszicar_summary.get("ionic_step_count") and free is None:
+            issues.append("oszicar_last_free_energy_invalid")
         if toten is not None and free is not None and not math.isclose(
             toten, free, abs_tol=5e-5, rel_tol=5e-8
         ):
