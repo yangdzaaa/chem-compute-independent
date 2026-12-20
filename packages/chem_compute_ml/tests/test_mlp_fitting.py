@@ -544,6 +544,14 @@ def test_vasp_parser_same_step_free_energy_and_raw_force(tmp_path):
     ("energy_unit=Ha", "energy_unit"),
     ("force_unit=Ha/bohr", "force_unit"),
     ("force_basis=constrained", "force_basis"),
+    ("scf_status=failed", "scf_status"),
+    ("electronic_converged=F", "electronic_converged"),
+    ("aimd_frame_id=other", "aimd_frame_id"),
+    ("dft_source_kind=native_output", "dft_source_kind"),
+    ("energy_kind=free_energy", "energy_kind"),
+    ("force_units=Ha/bohr", "force_units"),
+    ("energy_units=Ry", "energy_units"),
+    ('stress="1 0 0 0 1 0 0 0 1" stress_units=kbar', "stress_units"),
 ])
 def test_ase_label_metadata_must_match_training_conventions(extra, reason):
     text = (

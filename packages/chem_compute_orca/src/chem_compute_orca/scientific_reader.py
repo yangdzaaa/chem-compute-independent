@@ -35,7 +35,7 @@ from chem_compute_orca.results import (
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v30"
+VERSION = "orca.scientific-reader.v31"
 
 THERMAL_FIELDS = {
     "temperature_kelvin": ("Temperature", "K"),

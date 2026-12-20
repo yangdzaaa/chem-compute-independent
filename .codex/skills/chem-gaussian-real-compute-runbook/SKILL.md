@@ -43,6 +43,8 @@ Keep the MCP `task_id` and `task_record_ref`; query existing receipts through `c
 {"server":"gaussian","tool":"gaussian_gate_minimum","arguments":{"path":"/path/to/project/minimum.log","use_cclib":false}}
 ```
 
+正常终止后若又出现无明确作业边界的坐标、力表或优化状态，末段结果及自动几何恢复均不可用。按实际调用或 Link1 分段核实原始输出，使用目标段重新分析。
+
 For repeated analyses of the same verified log, native text parsing (`analyze_arguments.use_cclib=false`) can reuse complete normal-termination observations across sessions. Checks are reevaluated. Keep cclib enabled when required by the question. Confirm `parse_reused` or set `reuse_parsed=false` to force a fresh parse.
 
 Use `gaussian_parse_log_summary` with `checks=["minimum","thermochemistry"]` for a combined frequency and thermochemistry review. Read each check separately. Pass the same fields in `analyze_arguments` for project log analysis. Set `use_cclib=false` only when the native summary is sufficient.

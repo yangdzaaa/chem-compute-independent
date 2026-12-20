@@ -354,13 +354,25 @@ class IonicHealth:
         grid = self.verify_grid(directory / "KPOINTS")
         reference = None
         if self.reference and grid["status"] != "mismatch":
+            import numpy as np
+            from ase.geometry import find_mic
             from ase.io import read
 
             try:
-                atoms = read(structure or directory / "POSCAR", format="vasp")
-                if atoms.get_chemical_symbols() == self.reference["geometry"]["species"]:
-                    reference = self.reference
-            except (OSError, ValueError, IndexError, KeyError, RuntimeError, StopIteration):
+                atoms = read(
+                    structure or directory / "POSCAR", format="vasp", do_not_split_by_at_sign=True
+                )
+                geometry = self.reference["geometry"]
+                # Bind the input mask to the first printed geometry. A restart
+                # POSCAR often has identical species but different coordinates.
+                if (
+                    atoms.get_chemical_symbols() == geometry["species"]
+                    and np.allclose(atoms.cell, geometry["cell_angstrom"], rtol=0, atol=2e-5)
+                ):
+                    _, distances = find_mic(atoms.positions - geometry["positions_angstrom"], atoms.cell)
+                    if np.all(distances <= 2e-5):
+                        reference = self.reference
+            except (OSError, ValueError, IndexError, KeyError, RuntimeError, StopIteration, np.linalg.LinAlgError):
                 pass
         return {
             "schema_version": "vasp.ionic-health.v1",

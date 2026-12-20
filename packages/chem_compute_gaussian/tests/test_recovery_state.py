@@ -196,3 +196,17 @@ def test_collected_h2_singlet_cannot_restart_different_state(state, field):
         GaussianProjectEngine(None).final_geometry_inputs(
             {"h2.gjf": inp}, path, {"input_file": "h2.gjf"}
         )
+
+
+def test_recovery_excludes_appended_geometry_after_termination(tmp_path):
+    source = (
+        Path(__file__).resolve().parents[2]
+        / "chem_compute_core/tests/fixtures/reference_state_calibration/h2_thermo_41472.log"
+    )
+    output = tmp_path / "h2.log"
+    output.write_text(source.read_text() + "\n Standard orientation:\n")
+    inp = b"#p hf/sto-3g sp\n\nH2\n\n0 1\nH 0 0 0\nH 0 0 0.8\n\n"
+    with pytest.raises(ValueError, match="ambiguous_restart_after_termination"):
+        GaussianProjectEngine(None).final_geometry_inputs(
+            {"h2.gjf": inp}, output, {"input_file": "h2.gjf"}
+        )

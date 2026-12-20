@@ -2157,11 +2157,23 @@ async def _sevennet_workflow(project, evidence, import_request):
         invalid_fit = await call({**fit, "frames": {"ase_labels": wrong}})
         assert invalid_fit["code"] == "extxyz_label_convention_mismatch"
         assert invalid_fit["detail"] == "stress_sign"
+        incorrect = deepcopy(ase_labels)
+        conflicting = project / "wrong-source.extxyz"
+        conflicting.write_text(source.read_text().replace("energy=", "aimd_frame_id=other energy=", 1))
+        checksum = hashlib.sha256(conflicting.read_bytes()).hexdigest()
+        incorrect[0].update(path=str(conflicting), sha256=checksum)
+        for binding in incorrect[0]["bindings"]:
+            binding["source"].update(source_sha256=checksum)
+        mismatch = await call({**fit, "frames": {"ase_labels": incorrect}})
+        assert mismatch["code"] == "extxyz_label_provenance_mismatch"
+        assert mismatch["detail"] == "aimd_frame_id"
         assert (await call({
             **from_ase, "frames": {"ase_labels": [{**ase_labels[0], "sha256": "a" * 64}, *ase_labels[1:]]},
         }))["code"] == "mlp_source_digest_mismatch"
         with_ase = await call(from_ase)
         assert with_ase["status"] == "ok", with_ase
+        repeat_ase = await call(from_ase)
+        assert repeat_ase["reused"] and repeat_ase["receipt"] == with_ase["receipt"]
         checkpoint = await _kill_after_weight_publication(
             server, project, evidence, fit, prefix="mlp-fit-step-",
         )

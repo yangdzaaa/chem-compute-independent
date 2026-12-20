@@ -704,14 +704,6 @@ def _bound_label(frame, item, energy_kind):
         role: receipt["sha256"] for role, receipt in frame["artifacts"].items()
     }:
         raise ValueError("DFT source artifact manifest differs from the requested receipt")
-    source_kind = frame["source"]["source_kind"]
-    if source_kind == "unknown":
-        raise ValueError("DFT label source kind is unknown")
-    mode = frame["source_calculation_mode"]
-    if mode not in {"single_point", "unknown"} or (
-        mode == "unknown" and source_kind == "native_output"
-    ):
-        raise ValueError("DFT label requires verified single-point output")
     label = aimd_dft_label_from_frame(
         frame, item.frame_id, energy_kind, item.source_to_label_atom_index
     )

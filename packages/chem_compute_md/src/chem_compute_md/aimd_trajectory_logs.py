@@ -56,9 +56,13 @@ def cp2k_log(path, initial_step, *, cursor=None, growing=False):
     reading_stress = False
     optimization_step = None
     optimization_evaluations = 0
+    single_point = {"ENERGY", "ENERGY_FORCE"}
     for line, _, end in _log_lines(path, cursor, growing):
         if match := _CP_RUN_TYPE.match(line):
-            run_type = match[1].upper()
+            new_type = match[1].upper()
+            if run_type is not None and (run_type in single_point or new_type in single_point):
+                raise ValueError("CP2K log contains multiple runs; split single-point outputs")
+            run_type = new_type
         elif run_type == "GEO_OPT" and not growing and (
             (marker := _CP_OPT_STEP.match(line)) or _CP_OPT_END.match(line)
         ):
@@ -79,6 +83,8 @@ def cp2k_log(path, initial_step, *, cursor=None, growing=False):
         elif "SCF run converged" in line:
             status = "converged"
         elif match := _CP_FORCE_EVAL.match(line):
+            if run_type in single_point and evaluation is not None:
+                raise ValueError("multiple CP2K QS evaluations; split single-point outputs")
             evaluation = (_native_float(match[1]), status or "unknown")
             if optimization_step is not None:
                 optimization_evaluations += 1
@@ -119,7 +125,7 @@ def cp2k_log(path, initial_step, *, cursor=None, growing=False):
                 )
             step, evaluation, time, forces, in_forces = None, None, None, [], False
             stress, reading_stress = {}, False
-    if not growing and run_type in {"ENERGY", "ENERGY_FORCE"} and evaluation is not None:
+    if not growing and run_type in single_point and evaluation is not None:
         yield (
             initial_step,
             _cp2k_observation(evaluation, forces, in_forces, stress, "single_point"),

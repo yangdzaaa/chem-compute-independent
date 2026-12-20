@@ -33,6 +33,8 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 
 ## 本地分子轮询与恢复
 
+若正常终止后继续出现没有新作业边界的坐标、梯度或优化记录，`ambiguous_restart_after_termination` 表示无法确认末段归属。按作业拆分原始输出并核实对应输入，再分析或恢复末帧几何。
+
 ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准备回执中核对 `input_audit.input_length_unit`。程序按 Å 核验几何并按原单位写回恢复输入。单独打开 XYZ 时没有关联关键词，须按对应输入确定原始单位。外部文件的单位变更需同步换算数值。若 `quality.method_species_binding` 不是 `verified`，先复查原子顺序、坐标、单位和方法。
 
 电荷可带正号，例如 `* xyzfile +1 3 oh-bohr.xyz` 表示三重态阳离子。进程数和每进程内存需用正整数。工作台修改简写 PAL 的核数时，可直接编辑 nprocs，程序改用 `%pal nprocs N end`，避免不受支持的简写。修改关键词时检查有无与并行块冲突的 PAL 指令。参见 [ORCA 6.1 并行运行手册](https://www.faccts.de/docs/orca/6.1/manual/_static/pdf/orca.pdf#page=62)。

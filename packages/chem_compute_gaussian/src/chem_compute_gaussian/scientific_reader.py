@@ -14,7 +14,7 @@ from chem_compute_gaussian.electronic_summary import COMPOSITE_METHODS, route_me
 from chem_compute_gaussian.log_segments import RESULT_LINE
 from chem_compute_gaussian.toolkit import parse_gaussian_text, parse_spin_diagnostics
 
-VERSION = "gaussian.scientific-reader.v26"
+VERSION = "gaussian.scientific-reader.v27"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")

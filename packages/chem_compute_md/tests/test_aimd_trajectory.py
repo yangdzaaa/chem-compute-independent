@@ -558,6 +558,23 @@ def test_cp2k_energy_force_log_labels_the_matching_single_point(tmp_path):
     assert "aligned energy" in rejected["error"]["message"]
 
 
+@pytest.mark.parametrize("second_header", [False, True])
+def test_cp2k_single_point_cannot_take_last_of_multiple_evaluations(tmp_path, second_header):
+    source, log = tmp_path / "cp2k-pos.xyz", tmp_path / "cp2k.out"
+    _positions(source, [(0, 0, -2, [("H", [1, 0, 0])])])
+    header = " GLOBAL| Run type ENERGY_FORCE\n"
+    block = (
+        " *** SCF run converged in 8 steps ***\n"
+        " ENERGY| Total FORCE_EVAL ( QS ) energy [hartree] -2\n"
+        " ATOMIC FORCES in [a.u.]\n 1 1 H 0.01 0 0\n SUM OF ATOMIC FORCES\n"
+    )
+    log.write_text(header + block + (header if second_header else "") + block.replace("0.01", "0.02"))
+    spec = _cp2k(source, last=0, log_path=str(log))
+    result = ingest_aimd_trajectory(tmp_path / "single.db", [spec])
+    assert result["status"] == "failed"
+    assert "split" in result["error"]["message"]
+
+
 def test_vasp_variable_time_and_indexed_stress(tmp_path):
     source, times, stress = (tmp_path / name for name in ("XDATCAR", "time.csv", "stress.csv"))
     source.write_text(

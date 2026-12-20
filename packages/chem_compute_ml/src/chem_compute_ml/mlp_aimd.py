@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
 import io
-import json
 import math
 from collections import Counter, defaultdict
 from decimal import Decimal
@@ -21,6 +19,7 @@ from chem_compute_ml.mlp_fitting_data import (
     MlpLabeledFrame,
     Name,
     Voigt,
+    _aimd_digest,
     canonical_labels,
     digest,
     frame_groups,
@@ -39,12 +38,6 @@ ENERGY_KINDS = {
 EVIDENCE_KINDS = {"native_output": "native", "synthetic": "synthetic", "replay": "replay"}
 OPTIONAL_HOLDOUT_GROUPS = {"metal": "metal_group", "rotation": "rotation_group"}
 _VOIGT_VALUES = TypeAdapter(Voigt)
-
-
-def _aimd_digest(value):
-    # AIMD v1 uses ensure_ascii=True, including for non-ASCII task references.
-    text = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(text.encode()).hexdigest()
 
 
 class AimdStressLabel(MlpInput):

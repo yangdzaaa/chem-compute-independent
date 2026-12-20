@@ -1398,8 +1398,8 @@ def run_mlp_workflow(arguments, *, project: Path):
         if ase_files and ase_files & {ref.file_ref() for ref in frames.imports}:
             raise MlpError("mlp_conflicting_label_file_formats")
         if ase_files:
-            # Old receipts may have accepted mismatched units or asymmetric stress.
-            request_data["ase_label_revision"] = 2
+            # Earlier receipts may predate SCF, unit and AIMD binding checks.
+            request_data["ase_label_revision"] = 3
         if isinstance(operation, EvaluateOperation) and operation.previous_evaluation:
             request_data["generation_comparison_revision"] = 2
         if isinstance(operation, ScoreOperation):

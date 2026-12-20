@@ -158,6 +158,12 @@ def digest(value):
     return hashlib.sha256(json_bytes(value)).hexdigest()
 
 
+def _aimd_digest(value):
+    # AIMD v1 uses ensure_ascii=True, including for non-ASCII task references.
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
 def composition(atoms):
     return dict(sorted(Counter(atoms.get_chemical_symbols()).items()))
 
@@ -297,12 +303,39 @@ def _ase_label_properties(line):
             stress_unit={"ev/angstrom^3", "ev/a^3", "ev/ang^3", "evangstrom^-3"},
             stress_sign={"tensile_positive"},
         )
+    for key in ("energy", "force", "stress"):
+        if f"{key}_unit" in conventions:
+            conventions[f"{key}_units"] = conventions[f"{key}_unit"]
+    conventions.update(scf_status={"converged"}, electronic_converged={"true", "1"})
     for key, allowed in conventions.items():
         if key in info:
             value = str(info[key]).casefold().replace(" ", "").replace("å", "angstrom")
             if value.replace("³", "^3").replace("**", "^") not in allowed:
                 raise MlpError("extxyz_label_convention_mismatch", key)
     return info
+
+
+def _check_extxyz_provenance(info, binding):
+    source = binding.source
+    expected = {
+        "aimd_frame_id": binding.frame_id,
+        "dft_source_kind": "native_output" if source.evidence_kind == "native" else source.evidence_kind,
+        "energy_kind": source.energy_kind,
+    }
+    if "aimd_binding_sha256" in info:
+        # Preserve optional MLP-only annotations, such as electronic_state and
+        # sample_weight. Only the fields published by MD are part of this pin.
+        expected["aimd_binding_sha256"] = _aimd_digest(binding.model_dump(include={
+            "frame_id": True, "parent_id": True, "trajectory_id": True, "split": True,
+            "source": {
+                "evidence_kind", "source_ref", "source_frame_index", "source_version",
+                "electronic_converged", "origin_trajectory_ref", "method_ref",
+                "energy_kind", "energy_reference",
+            },
+        }))
+    for key, value in expected.items():
+        if key in info and str(info[key]) != value:
+            raise MlpError("extxyz_label_provenance_mismatch", key)
 
 
 def labeled_frames_from_extxyz(text, expected_sha256, bindings):
@@ -349,6 +382,7 @@ def labeled_frames_from_extxyz(text, expected_sha256, bindings):
             or "forces" not in results
         ):
             raise MlpError("extxyz_energy_or_raw_forces_missing", binding.frame_id)
+        _check_extxyz_provenance(atoms.info, binding)
         stress_options = {}
         if "stress" in results:
             stress = np.asarray(results["stress"])

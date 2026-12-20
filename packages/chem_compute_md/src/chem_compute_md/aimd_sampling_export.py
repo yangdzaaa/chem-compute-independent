@@ -740,6 +740,16 @@ def _write_new_bundle(destination: Path, files, manifest, *, max_bytes=None) -> 
                 elif filename.endswith(".xyz"):
                     write(handle, payload, format="xyz")
                 else:
+                    if binding := manifest.get("mlp_bindings", {}).get(filename):
+                        # Bind the training identity before computing the file digest.
+                        # ASE's JSON comment reader can lose non-ASCII escape sequences.
+                        payload.info["aimd_binding_sha256"] = _digest({
+                            **{key: value.strip() for key, value in binding.items() if key != "source"},
+                            "source": {
+                                key: value.strip() if isinstance(value, str) else value
+                                for key, value in binding["source"].items()
+                            },
+                        })
                     write(handle, payload, format="extxyz", write_results=True)
             with path.open("rb") as handle:
                 manifest["file_sha256"][filename] = hashlib.file_digest(
@@ -1236,17 +1246,21 @@ def aimd_dft_label_from_store(
 def aimd_dft_label_from_frame(frame, frame_id, energy_kind, source_to_label_atom_index) -> dict:
     if energy_kind not in {"potential_ev", "electronic_free_energy_ev"}:
         raise ValueError("choose the explicitly parsed potential or electronic free energy")
-    if (
-        frame["source"]["format"] == "qe_pw_output"
-        and frame["source_calculation_mode"] != "single_point"
-    ):
+    source = frame["source"]
+    mode = frame["source_calculation_mode"]
+    if source["source_kind"] == "unknown":
+        raise ValueError("DFT label source kind is unknown")
+    if source["format"] == "qe_pw_output" and mode != "single_point":
         raise ValueError(
             "PWscf labels require an aligned SCF input and confirmed single-point output"
         )
+    if mode not in {"single_point", "unknown"} or (
+        mode == "unknown" and source["source_kind"] == "native_output"
+    ):
+        raise ValueError("DFT label requires verified single-point output")
     energy = frame["thermo"].get(energy_kind)
     if energy is None or frame["forces_ev_per_angstrom"] is None:
         raise ValueError("the label step requires the chosen energy convention and native forces")
-    source = frame["source"]
     scf = {"limit_reached": "failed", "failed": "failed", "converged": "converged"}.get(
         frame["scf"], "unknown"
     )

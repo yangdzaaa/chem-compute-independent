@@ -1,4 +1,4 @@
-"""Source stdio MCP workflow and handoff to the unmodified MLP reader."""
+"""Source stdio MCP workflow and handoff to the MLP reader."""
 
 import asyncio
 import hashlib
@@ -97,6 +97,30 @@ def _segment(path, *, last, **updates):
 def _ok(response):
     assert response["status"] == "ok", response
     return response["result"]
+
+
+def test_standalone_label_and_bind_require_same_calculation_mode(tmp_path):
+    async def run():
+        async with _router(tmp_path) as client:
+            for mode in ("0", "2"):
+                segment = _vasp(tmp_path, name=f"moving-{mode}")
+                xml = tmp_path / segment["path"]
+                xml.write_text(xml.read_text().replace(">-1</i>", f">{mode}</i>"))
+                store = f"moving-{mode}.db"
+                _ok(await _call(
+                    client, tmp_path, "ingest", execute=True, store_path=store, segments=[segment]
+                ))
+                frame = _ok(await _call(client, tmp_path, "frame", store_path=store, step=1))
+                assert frame["scf"] == "converged"
+                result = await _call(
+                    client, tmp_path, "label", store_path=store, frame_id="a" * 64,
+                    label_step=1, energy_kind="electronic_free_energy_ev",
+                    source_to_label_atom_index=[0],
+                )
+                assert result["status"] != "ok"
+                assert "single-point" in result["result"]["message"]
+
+    asyncio.run(run())
 
 
 def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
@@ -342,6 +366,19 @@ def test_aimd_tool_selection_to_mlp_and_project_scope(tmp_path):
             assert binding["trajectory_id"] == "mother-1"
             trained_text = (project / "training" / filename).read_text()
             loaded = labeled_frames_from_extxyz(trained_text, source["source_sha256"], [binding])
+            for replacement in (
+                {"frame_id": "other-frame"},
+                {"split": "test"},
+                {"trajectory_id": "other-mother"},
+                {"source": {**source, "energy_reference": "other-reference"}},
+                {"source": {**source, "method_ref": "other-method"}},
+                {"source": {**source, "energy_kind": "total_energy"}},
+                {"source": {**source, "evidence_kind": "native"}},
+            ):
+                with pytest.raises(MlpError, match="extxyz_label_provenance_mismatch"):
+                    labeled_frames_from_extxyz(
+                        trained_text, source["source_sha256"], [binding | replacement]
+                    )
             assert loaded[0]["energy"] == -2
             assert loaded[0]["forces"] == [[0.1, -0.2, 0.3]]
             assert loaded[0]["stress_sign"] == "tensile_positive"
