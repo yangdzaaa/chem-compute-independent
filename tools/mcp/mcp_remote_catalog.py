@@ -254,7 +254,7 @@ def scheduler_observation_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_project_tree",
-            description="List a bounded local or remote project directory tree for task discovery.",
+            description="List a bounded project tree including the root. Only status=ok and truncated=false indicate a complete listing to max_depth. Symlinks are leaves.",
             input_schema=object_schema(
                 {
                     "backend": {"type": "string"},

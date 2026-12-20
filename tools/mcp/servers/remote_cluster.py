@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import posixpath
 import re
+import stat
 from datetime import datetime
+from heapq import nsmallest
 from pathlib import Path
 from time import monotonic
 
@@ -678,36 +680,54 @@ def remote_project_tree(arguments: JsonDict) -> JsonDict:
     max_depth = int(arguments.get("max_depth", 3))
     max_entries = int(arguments.get("max_entries") or 300)
     if backend == "local":
-        entries = local_project_tree(
-            Path(project_root), max_depth=max_depth, max_entries=max_entries
-        )
+        root = Path(project_root).absolute()
+        try:
+            entries = local_project_tree(root, max_depth=max_depth, max_entries=max_entries + 1)
+        except OSError as exc:
+            return {
+                "status": "failed", "backend": backend, "project_root": str(root),
+                "entries": [], "truncated": False, "failure_class": type(exc).__name__,
+                "can_promote_to_success": False,
+            }
         return {
             "status": "ok",
             "backend": backend,
-            "project_root": str(Path(project_root).resolve()),
-            "entries": entries,
-            "truncated": len(entries) >= max_entries,
+            "project_root": str(root),
+            "entries": entries[:max_entries],
+            "truncated": len(entries) > max_entries,
             "boundary": "bounded project tree snapshot only",
             "can_promote_to_success": False,
         }
+    if not project_root or project_root.startswith(("-", "!", "(")):
+        raise ValueError("remote_project_tree_requires_directory_path")
     find_script = (
-        f"find {quote_linux(project_root)} -maxdepth {max_depth} "
-        f"-printf '%y:%u|%s|%p\\n' 2>/dev/null | head -n {max_entries}"
+        f"set -o pipefail; find {quote_linux(project_root)} -maxdepth {max_depth} "
+        f"-printf '%y:%u|%s|%p\\0' | head -z -n {max_entries + 1}"
     )
     stdout, execution = remote_text_or_fixture(
         arguments,
         "bash -lc " + quote_linux(find_script),
         tool_id="find",
         side_effect_level="P3_remote_read",
+        preserve_stdout=True,
     )
     entries = parse_find_rows(stdout, project_root)
+    capped = len(entries) > max_entries
+    clipped = bool(execution.get("stdout_truncated"))
+    # Only head closing a full pipe can legitimately stop find early.
+    if capped and execution.get("exit_code") == 141 and not execution.get("stderr"):
+        execution = dict(execution, status="completed", failure_class=None, limit_reached=True)
+    complete = execution.get("status") in {"fixture", "completed"} and not clipped
+    if execution.get("status") != "fixture":
+        complete = complete and bool(entries) and entries[0]["relative_path"] == "."
+        complete = complete and stdout.endswith("\0") and len(entries) == stdout.count("\0")
     return {
-        "status": "ok" if execution.get("status") in {"fixture", "completed"} else "failed",
+        "status": "ok" if complete else "failed",
         "backend": backend,
         "target": optional_string(arguments.get("target")) or REMOTE_DEFAULT_TARGET,
         "project_root": project_root,
-        "entries": entries,
-        "truncated": len(entries) >= max_entries,
+        "entries": entries[:max_entries],
+        "truncated": capped or clipped,
         "execution": execution,
         "boundary": "bounded remote project tree snapshot only",
         "can_promote_to_success": False,
@@ -1265,41 +1285,47 @@ def positive_int(value: object, *, default: int = 0) -> int:
 
 
 def local_project_tree(root: Path, *, max_depth: int, max_entries: int) -> list[JsonDict]:
-    root = root.resolve()
-    if not root.exists():
-        return []
     entries: list[JsonDict] = []
-    for path in sorted([root, *root.rglob("*")]):
-        relative = path.relative_to(root)
-        depth = 0 if str(relative) == "." else len(relative.parts)
-        if depth > max_depth:
-            continue
-        entries.append(project_tree_entry(path, root))
-        if len(entries) >= max_entries:
-            break
+
+    def visit(path: Path, depth: int) -> None:
+        row = project_tree_entry(path, root)
+        entries.append(row)
+        if row["type"] != "dir" or depth >= max_depth or len(entries) >= max_entries:
+            return
+        for child in nsmallest(max_entries - len(entries), path.iterdir()):
+            visit(child, depth + 1)
+            if len(entries) >= max_entries:
+                break
+
+    visit(root, 0)
     return entries
 
 
 def project_tree_entry(path: Path, root: Path) -> JsonDict:
-    relative = path.relative_to(root)
+    info = path.lstat()
+    kind = {stat.S_IFDIR: "dir", stat.S_IFREG: "file", stat.S_IFLNK: "l"}.get(
+        stat.S_IFMT(info.st_mode), "other"
+    )
     return {
         "path": str(path),
-        "relative_path": "." if str(relative) == "." else str(relative).replace("\\", "/"),
-        "type": "dir" if path.is_dir() else "file",
-        "size": path.stat().st_size if path.is_file() else None,
+        "relative_path": path.relative_to(root).as_posix(),
+        "type": kind,
+        "size": info.st_size if kind == "file" else None,
     }
 
 
 def parse_find_rows(stdout: str, root: str) -> list[JsonDict]:
     entries: list[JsonDict] = []
     root_text = root.rstrip("/")
-    for line in stdout.splitlines():
+    # Legacy fixtures use newlines. Live output uses NUL separators.
+    rows = stdout.split("\0")[:-1] if "\0" in stdout else stdout.splitlines()
+    for line in rows:
         parts = line.split("|", 2)
         if len(parts) != 3:
             continue
         raw_type, raw_size, path = parts
         raw_type, _, owner = raw_type.partition(":")
-        relative = "." if path == root_text else path.removeprefix(root_text + "/")
+        relative = "." if path.rstrip("/") == root_text else path.removeprefix(root_text + "/")
         entries.append(
             {
                 "path": path,

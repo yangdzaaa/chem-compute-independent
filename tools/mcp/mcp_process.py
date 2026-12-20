@@ -141,6 +141,8 @@ def run_process(
         "exit_code": completed.returncode,
         "stdout": completed.stdout[-stdout_limit:],
         "stderr": completed.stderr[-20000:],
+        "stdout_truncated": len(completed.stdout) > stdout_limit,
+        "stderr_truncated": len(completed.stderr) > 20000,
         "duration_seconds": round(time.time() - started, 3),
         "artifacts": artifacts,
         "qualification_boundary": qualification_boundary,

@@ -130,6 +130,8 @@ This skill applies before any real:
 
 ## 任务查询与按需读取
 
+用 `remote-cluster.remote_project_tree` 查看目录时先传已确认的 `project_root`、`backend="remote"`、`max_depth=0`、`max_entries=1` 核对根目录及属主。根目录计一项，符号链接不展开。只有 `status="ok"` 且 `truncated=false` 才能判断指定深度内的清单完整。截断时按子目录分批读取，失败时核对路径和权限，不依据部分清单判断产物缺失或清理目录。
+
 实时监控时首次用 `chem_compute_project_status` 传 `task_ids` 或 `status_scope="project"`。后续直接用返回的 `next_observation` 查询变化，保留原项目与执行模式，无需再发整批映射。当前快照翻页用 `next_page_cursor` 作为 `page_cursor`。也可带原筛选条件和上次的 `page_token` 值作为 `since_token`。单个 `task_id` 带增量条件时走单项概览。基线失效时按原选择重查，先核对 `source`、`issues`、计数和变化是否可判定。空变化列表不表示作业结束。
 
 项目状态回执在 assist/reproducible 下会压缩 VASP、Gaussian、ORCA、MD、GROMACS 和 ML 的监控细节，保留调度状态、进度、错误和下一步。需要原始监控快照时显式传 `receipt_detail="full"`。

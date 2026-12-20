@@ -1931,7 +1931,7 @@ def test_remote_project_tree_can_verify_root_owner_without_reading_children(monk
 
     def observe(arguments, command, **kwargs):
         commands.append(command)
-        return "d:test-owner|4096|/scratch/project\n", {"status": "completed"}
+        return "d:test-owner|4096|/scratch/project\0", {"status": "completed"}
 
     monkeypatch.setattr(remote_cluster, "remote_text_or_fixture", observe)
     result = remote_cluster.remote_project_tree(
@@ -1939,6 +1939,58 @@ def test_remote_project_tree_can_verify_root_owner_without_reading_children(monk
     )
     assert result["entries"][0]["owner"] == "test-owner"
     assert "-maxdepth 0" in commands[0]
+
+
+def test_remote_tree_complete_records_limit_and_transport_failures(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "tools" / "mcp"))
+    remote = importlib.import_module("servers.remote_cluster")
+    tree = {"backend": "remote", "project_root": "/test/", "max_entries": 301}
+    records = ["d:me|0|/test/"] + [f"f:me|1|/test/{i}-{'x' * 88}\n|" for i in range(300)]
+    output = "\0".join(records) + "\0"
+    execution = {"status": "completed", "exit_code": 0}
+
+    def observe(arguments, command, **kwargs):
+        assert kwargs["preserve_stdout"] and "head -z" in command and "pipefail" in command
+        return output, execution
+
+    monkeypatch.setattr(remote, "remote_text_or_fixture", observe)
+    result = remote.remote_project_tree(tree)
+    assert result["status"] == "ok" and not result["truncated"]
+    assert len(result["entries"]) == 301 and result["entries"][0]["relative_path"] == "."
+    assert result["entries"][-1]["relative_path"].endswith("\n|")
+    execution.update(status="failed", exit_code=141)
+    limited = remote.remote_project_tree(dict(tree, max_entries=300))
+    assert limited["status"] == "ok" and limited["truncated"] and len(limited["entries"]) == 300
+    execution.update(status="completed", exit_code=0, stdout_truncated=True)
+    assert remote.remote_project_tree(tree)["status"] == "failed"
+    execution["stdout_truncated"] = False
+    output = output[-20000:]
+    assert remote.remote_project_tree(tree)["status"] == "failed"
+    output = ""
+    assert remote.remote_project_tree(tree)["status"] == "failed"
+
+
+def test_local_tree_limits_traversal_and_does_not_follow_links(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "tools" / "mcp"))
+    remote = importlib.import_module("servers.remote_cluster")
+    tree = {"backend": "local", "project_root": str(tmp_path), "max_entries": 1}
+    child = tmp_path / "child"
+    child.mkdir()
+    (child / "deep").touch()
+    (tmp_path / "link").symlink_to(child, target_is_directory=True)
+    original = Path.iterdir
+
+    def listing(path):
+        assert path == tmp_path
+        return original(path)
+
+    monkeypatch.setattr(Path, "iterdir", listing)
+    assert not remote.remote_project_tree(dict(tree, max_depth=0))["truncated"]
+    assert remote.remote_project_tree(tree)["truncated"]
+    result = remote.remote_project_tree(dict(tree, max_depth=1, max_entries=3))
+    assert [row["type"] for row in result["entries"]] == ["dir", "dir", "l"]
+    assert not result["truncated"]
+    assert remote.remote_project_tree(dict(tree, project_root=str(tmp_path / "absent")))["status"] == "failed"
 
 
 def test_remote_cluster_backend_schema_is_enum_and_router_handler_fails_closed() -> None:
