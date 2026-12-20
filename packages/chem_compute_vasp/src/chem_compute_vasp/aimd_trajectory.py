@@ -89,6 +89,9 @@ def _review(workdir: Path, incar: dict[str, str], frame_evidence: XdatcarCoverag
     if trajectory_broken:
         blockers.append("incomplete_trajectory")
     dt = _number(incar.get("POTIM"))
+    valid_md = dt is not None and dt > 0 and int_or_none(incar.get("IBRION")) == 0
+    if not valid_md:
+        blockers.append("aimd_requires_ibrion_zero_and_positive_timestep")
     segments = {}
     handoff = {}
     if not trajectory_broken and not blockers and dt is not None and dt > 0 and stride:
@@ -107,26 +110,31 @@ def _review(workdir: Path, incar: dict[str, str], frame_evidence: XdatcarCoverag
                 "expected_last_step": xdat_steps * stride,
             }
     continuous = "md_step_discontinuity" not in blockers
-    if window:
-        if dt is None or not 0 < dt < math.inf or incar.get("IBRION") != "0":
-            blockers.append("aimd_requires_ibrion_zero_and_positive_timestep")
-        else:
-            segments = dict(
-                timestep_fs=dt, segments=_drift_segments(md_steps, dt / 1000, window),
-                conditions={k: incar.get(k) for k in ("MDALGO", "SMASS", "TEBEG", "TEEND", "NBLOCK")},
-                scope="OSZICAR.E trend only; thermostat work and equilibration not verified",
-            )
-            if outcar is not None:
-                history = outcar["aimd_temperature_history"]
-                cross = dict(status="unavailable", observations=len(history), tolerance_k=0.1)
-                if history and len(history) == len(temperatures) == len(md_steps):
-                    delta = max(abs(r["temperature_k"] - t) for r,t in zip(history, temperatures, strict=True))
-                    cross.update(max_difference_k=delta, status="consistent" if delta <= 0.1 else "conflict")
-                    if delta > 0.1:
-                        blockers.append("temperature_source_conflict")
-                elif history:
-                    blockers.append("temperature_history_length_mismatch")
-                segments["temperature_crosscheck"] = cross
+    if window and valid_md:
+        segments = dict(
+            timestep_fs=dt, segments=_drift_segments(md_steps, dt / 1000, window),
+            conditions={k: incar.get(k) for k in ("MDALGO", "SMASS", "TEBEG", "TEEND", "NBLOCK")},
+            scope="OSZICAR.E trend only; thermostat work and equilibration not verified",
+        )
+        if outcar is not None:
+            history = outcar["aimd_temperature_history"]
+            cross = dict(status="unavailable", observations=len(history), tolerance_k=0.1)
+            if history and len(history) == len(temperatures) == len(md_steps):
+                peak, consistent = 0.0, True
+                for row, step in zip(history, md_steps, strict=True):
+                    # VASP 6 can round to whole K in OSZICAR and 0.01 K in
+                    # OUTCAR. Apply that allowance only to the affected row.
+                    tolerance = 0.505 if step.get("whole_kelvin") else 0.1
+                    delta = abs(row["temperature_k"] - step["temperature"])
+                    peak = max(peak, delta)
+                    consistent &= delta <= tolerance + 1e-12
+                    cross["tolerance_k"] = max(cross["tolerance_k"], tolerance)
+                cross.update(max_difference_k=peak, status="consistent" if consistent else "conflict")
+                if not consistent:
+                    blockers.append("temperature_source_conflict")
+            elif history:
+                blockers.append("temperature_history_length_mismatch")
+            segments["temperature_crosscheck"] = cross
     return {
         **segments,
         **({"trajectory_segment_parameters": handoff} if handoff and not blockers else {}),
@@ -188,21 +196,50 @@ def _drift_segments(steps: list[JsonDict], dt: float, window: int) -> list[JsonD
     return rows
 
 
+def _trajectory_header(handle: TextIO) -> tuple[tuple[str, ...], list[int]] | None:
+    try:
+        scale = [float(v) for v in handle.readline().split()]
+        cell = [[float(v) for v in handle.readline().split()] for _ in range(3)]
+    except ValueError:
+        return None
+    if not (len(scale) == 1 or (len(scale) == 3 and min(scale) > 0)):
+        return None
+    if not all(math.isfinite(v) and v for v in scale) or any(
+        len(row) != 3 or not all(map(math.isfinite, row)) for row in cell
+    ):
+        return None
+    species = handle.readline()
+    if counts := parse_poscar_counts(species):
+        return (), counts
+    counts = parse_poscar_counts(handle.readline())
+    names = tuple(species.split())
+    return (names, counts) if counts and len(names) == len(counts) else None
+
+
 def _trajectory_frames(handle: TextIO) -> XdatcarCoverage:
-    header = [handle.readline() for _ in range(6)]
-    counts = parse_poscar_counts(header[5]) or parse_poscar_counts(handle.readline())
-    if not counts:
+    handle.readline()  # comment
+    header = _trajectory_header(handle)
+    if not header:
         return XdatcarCoverage()
-    atoms = sum(counts)
+    atoms = sum(header[1])
     count = 0
     last_configuration = 0
     first_configuration = None
     interval = None
     regular = True
+    marker = re.compile(r"\s*Direct\s+configuration\s*=\s*(\d+)\s*", re.I)
     for line in handle:
-        match = re.fullmatch(r"\s*Direct\s+configuration=\s*(\d+)\s*", line, re.I)
-        if not match:
+        if not line.strip():
             continue
+        match = marker.fullmatch(line)
+        if not match:
+            # Variable-cell trajectories may repeat the header before each
+            # frame. Arbitrary lines or a partial next header are not EOF.
+            if not count or _trajectory_header(handle) != header:
+                return XdatcarCoverage(count=count)
+            match = marker.fullmatch(handle.readline())
+            if not match:
+                return XdatcarCoverage(count=count)
         configuration = int(match[1])
         if configuration <= last_configuration:
             return XdatcarCoverage(count=count)
@@ -216,7 +253,7 @@ def _trajectory_frames(handle: TextIO) -> XdatcarCoverage:
         for _ in range(atoms):
             tokens = handle.readline().split()
             try:
-                if len(tokens) < 3 or not all(math.isfinite(float(x)) for x in tokens[:3]):
+                if len(tokens) != 3 or not all(math.isfinite(float(x)) for x in tokens):
                     return XdatcarCoverage(count=count)
             except ValueError:
                 return XdatcarCoverage(count=count)
@@ -238,6 +275,7 @@ def _oszicar_steps(stream: TextIO) -> list[JsonDict]:
             steps.append({
                 "step": int(step_match.group(1)),
                 "temperature": last_finite_record_float(line, r"\bT\s*="),
+                "whole_kelvin": bool(re.search(r"\bT\s*=\s*\d+\.(?=\s|$)", line)),
                 "energy": last_finite_record_float(line, r"\bE\s*="),
                 "magnetization": last_finite_record_float(line, r"\bmag\s*=")
                 if re.search(r"\bmag\s*=\s*\S+\s*$", line, re.I) else None,

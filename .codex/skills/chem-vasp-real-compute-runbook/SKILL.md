@@ -384,11 +384,71 @@ They do not submit VASP jobs and do not establish a scientific result. The
 ordinary local modeling adapters do not require persisted research authority.
 Inspect current schemas for operation-specific resource and write limits.
 
+## 倾斜晶胞的约束和弛豫
+
+依据 [VASP POSCAR 的 Selective dynamics 说明](https://www.vasp.at/wiki/index.php/POSCAR)，T/F 始终对应直接晶格矢量。按活动方向张成的直线或平面投影笛卡尔力，单位 eV/Å。以 `active_max_force_ev_per_ang` 对照负 EDIFFG，同时检查完整末步、电子循环和结构身份。原始全原子最大力可用于诊断。缺少约束或电子循环与力表冲突时保留未知，先核实启动配置及原始输出。
+
+```json mcp=vasp_diagnose_convergence case=tilted_relax
+{"server":"vasp","tool":"vasp_diagnose_convergence","arguments":{"workdir":"/path/to/run","task_type":"relax"}}
+```
+
+项目回收没有重复下载 POSCAR 或 KPOINTS 时，`chem_compute_project_analyze` 只复用同一任务、同一远端计算目录且字节数和哈希均匹配的留存输入。查看 `analysis_input_identity`，与 `output_identity` 区分。无法绑定时重新收回原输入。续算前复核 CONTCAR 的元素、顺序和约束，几何可读不证明数值收敛。
+
+```json mcp=vasp_recovery_advice case=tilted_relax
+{"server":"vasp","tool":"vasp_recovery_advice","arguments":{"workdir":"/path/to/run"}}
+```
+
+在已回收的同一弛豫中执行 `chem_compute_project_vasp_assess` 可按新容差复核。保留提交时的 `scientific_spec` 和计算 ID。完成复核后，后续复核与 `chem_compute_project_advance` 默认沿用最近一次实际计算过的标准，包括未通过的标准。替换条件时给出完整 `scientific_spec`。新输入或重提后重新回收，不能沿用上一作业的资格。
+
+```json mcp=chem_compute_project_vasp_assess case=tilted_relax
+{
+  "project_root": "/path/to/project", "task_id": "h2-mpi", "stage": "relax", "execute": true,
+  "scientific_spec": {
+    "method_profile":"h2-mpi-check", "method_version":"1", "force_threshold_ev_per_ang":0.02,
+    "bonds":[{"i_1based":1,"j_1based":2,"min_ang":0.65,"max_ang":0.9}], "require_vasprun_xml":true
+  }
+}
+```
+
+## AIMD 轨迹交接
+
+```json mcp=vasp_parse_aimd case=sampled_nve
+{"server":"vasp","tool":"vasp_parse_aimd","arguments":{"workdir":"/path/to/aimd","drift_window_steps":6}}
+```
+
+给出 `drift_window_steps` 时将 OUTCAR 的 EKIN_LAT 温度与 [OSZICAR](https://www.vasp.at/wiki/index.php/OSZICAR) 逐步核对。保留 0.1 K 判据，VASP 整数格式 `T= 183.` 按两侧取整幅度合计容许 0.505 K。检查 `temperature_crosscheck` 和阻断原因，修复缺帧或来源冲突后再交接。漂移来自 E（含离子动能及适用的恒温器项），不能据此确认热平衡。
+
+仅把完整、步号匹配、IBRION=0 的 `trajectory_segment_parameters` 连同同次运行的 XDATCAR 路径、OSZICAR 和轨迹 ID 传给 `md_analysis_aimd`。核对 [NBLOCK](https://www.vasp.at/wiki/index.php/NBLOCK) 与实际写出间隔。例中 NSW=6、NBLOCK=2、POTIM=0.25 fs，应有 2、4、6 三帧，对应 0.5、1、1.5 fs。
+
 ## Remote POTCAR Preparation
 
 For remote VASP preparation, a local licensed `POTCAR` is not always required. If the configured remote VASPKIT profile is available, `chem_compute_project_prepare` can stage the other inputs, generate POTCAR on the remote host, and verify safe element order plus redacted hash/size metadata. `execute=false` only previews; `execute=true` performs preparation and still does not submit. POTCAR contents are not returned or copied to the local machine. This route is currently unavailable to `controlled` execution because its remote POTCAR bundle-binding gate is not implemented; do not describe the controlled path as supported.
 
+本地提供 POSCAR、远端生成 POTCAR 时，显式传 `input_bundle_arguments.defer_potcar=true`。预览检查 `prepare_stages.remote_potcar_source`。实际写入先替换路径和主机，按实际参数给出 `parameter_reasons`，确认远端回读哈希及元素顺序。与已有本地 POTCAR 冲突时保留原文件，改用干净的输入目录。以下倾斜晶轴 H₂ 仅验证输入传递。
+
+```json mcp=chem_compute_project_prepare case=deferred_potcar
+{
+  "project_root": "/path/to/project",
+  "task_id": "h2-relax",
+  "engine": "vasp",
+  "task_family": "relax",
+  "backend": "remote",
+  "target": "my-cluster",
+  "remote_root": "/scratch/project",
+  "remote_workdir": "/scratch/project/calculations/h2-relax_01",
+  "input_bundle_arguments": {
+    "defer_potcar": true,
+    "poscar_content": "H2\n1\n6 6 0\n-6 6 0\n0 0 8.5\nH\n2\nSelective dynamics\nDirect\n0.45 0.5 0.5 F F F\n0.55 0.5 0.5 T F F\n",
+    "kpoints_strategy":"gamma",
+    "kpoints":[1,1,1]
+  },
+  "execute": false
+}
+```
+
 ## VASPKIT Execution Location
+
+生成的 Slurm 脚本按每任务分配的 CPU 数设置 OpenMP 线程，未分配额外线程时取 1。VASP 6 的 OUTCAR 首部若报告 MPI 进程数与请求不符，脚本在程序返回后以 97 退出并提示 `vasp_mpi_rank_mismatch`。多进程各自独立写入同一组文件可能破坏输出。核对作业身份、模块和启动器后，在新任务目录用站点验证过的 `launcher="mpirun"` 或配置好 PMI 的 `srun` 重新计算。缺少进程数记录时仍须单独核实输出完整性。参见 [Slurm MPI 指南](https://slurm.schedmd.com/mpi_guide.html)。
 
 For a user-requested relaxation from CONTCAR, call `chem_compute_project_recover` once with `recovery_mode="final_geometry"`, a fresh `new_task_id`, and `execute=true` when creation is authorized. Put only explicitly requested `IBRION` (1, 2, 3) and/or positive `NSW` integers in `incar_overrides` and give the scientific reasons in `parameter_reasons`. Omit overrides to preserve the original INCAR. Read `recovery_report` or the child task's `lineage.recovery_report` for changes, parent and child hashes, CONTCAR identity and readback. Reuse the receipt instead of rereading files, hashing them individually or transcribing a report. Submission remains separate.
 

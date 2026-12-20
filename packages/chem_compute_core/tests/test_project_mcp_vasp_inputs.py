@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import tempfile
 from pathlib import Path
@@ -12,6 +13,7 @@ from _mcp_test_helpers import (
     initialize_mcp,
     mcp_request,
     parameter_decision_refs,
+    skill_example,
     start_mcp_server,
     vasp_parameter_reasons_for,
     vasp_submit_input_bundle_refs,
@@ -20,6 +22,96 @@ from _mcp_test_helpers import (
     write_completed_vasp_task,
     write_minimal_vasp_input_set,
 )
+
+
+def test_deferred_potcar_preview_through_project_mcp(tmp_path):
+    tool = "chem_compute_project_prepare"
+    args = skill_example("chem-vasp-real-compute-runbook", tool, case="deferred_potcar")
+    args["project_root"] = str(tmp_path)
+    with start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}) as process:
+        initialize_mcp(process)
+        servers = call_mcp_tool(process, "chem_compute_list_servers", {"compact": True}, 2)
+        assert "vasp" in servers["servers"]
+        catalog = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "chem-compute", "tools": [tool], "detail": "input",
+        }, 3)
+        assert "input_bundle_arguments" in catalog["tools"][0]["inputSchema"]["properties"]
+        reply = call_mcp_tool(process, tool, args, 4)
+        assert reply["prepare_stages"].get("remote_potcar_source") == "vaspkit_default", reply
+        assert reply["status"] == "planned" and not reply["prepare_stages"]["readback_verified"]
+        assert not list(tmp_path.rglob("POTCAR"))
+        args["input_bundle_arguments"]["potcar_root"] = str(tmp_path / "library")
+        conflict = call_mcp_tool(process, tool, args, 5)
+        assert "deferred_potcar_conflicts_with_local_source" in conflict["blockers"]
+
+
+def test_retained_constraints_require_same_remote_run_and_exact_bytes(tmp_path, monkeypatch):
+    import_vasp_server()
+    import mcp_vasp_parse
+    import project_tasks
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    project = tmp_path / "project"
+    project.mkdir()
+    args = {"project_root": str(project), "task_id": "h2"}
+    directory, _ = project_tasks.task_directory(args)
+    data = b"saved structure"
+    digest = hashlib.sha256(data).hexdigest()
+    path = directory / "inputs" / digest / "POSCAR"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(data)
+    identity = {"sha256": digest, "bytes": len(data), "snapshot_path": str(path)}
+    task = {"context": {"remote_workdir": "/scratch/h2"}, "input_identity": {"POSCAR": identity}}
+    output = tmp_path / "verified"
+    output.mkdir()
+    def restore(remote):
+        return mcp_vasp_parse._restore_prepared_inputs(
+            args, task, {"remote_workdir": remote}, output,
+        )
+    assert restore("/scratch/other") == {}
+    path.write_bytes(b"other structure")
+    assert restore("/scratch/h2") == {}
+    assert not (output / "POSCAR").exists()
+    path.write_bytes(data)
+    assert restore("/scratch/h2") == {"POSCAR": {"sha256": digest, "bytes": len(data)}}
+    assert (output / "POSCAR").read_bytes() == data
+    assert restore("/scratch/h2") == {}
+
+
+def test_tilted_relaxation_and_corrupt_mpi_output_through_mcp(tmp_path):
+    skill = "chem-vasp-real-compute-runbook"
+    diagnose, recover = "vasp_diagnose_convergence", "vasp_recovery_advice"
+    structure = skill_example(skill, "chem_compute_project_prepare", case="deferred_potcar")
+    for name in ("POSCAR", "CONTCAR"):
+        (tmp_path / name).write_text(structure["input_bundle_arguments"]["poscar_content"])
+    (tmp_path / "INCAR").write_text("EDIFF=1e-6\nEDIFFG=-0.02\nIBRION=2\nNSW=15\n")
+    force = "TOTAL-FORCE (eV/Angst)\n---\n0 0 0 0.1 0 0\n1 1 1 0.1 -0.08 0\n---\n"
+    scf = "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
+    end = "reached required accuracy\nGeneral timing and accounting informations\n"
+    log = tmp_path / "OUTCAR"
+    log.write_text(scf + force + end)
+    with start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}) as process:
+        initialize_mcp(process)
+        assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        catalog = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "vasp", "tools": [diagnose, recover], "detail": "input",
+        }, 3)
+        assert all("workdir" in row["inputSchema"]["properties"] for row in catalog["tools"])
+
+        def run(tool, number):
+            request = skill_example(skill, tool, case="tilted_relax")
+            request["arguments"]["workdir"] = str(tmp_path)
+            return call_mcp_tool(process, "chem_compute_call_tool", request, number)["result"]
+
+        result = run(diagnose, 4)
+        assert result["convergence"]["status"] == "converged"
+        assert result["outcar_summary"]["active_max_force_ev_per_ang"] == pytest.approx(0.02 / 2**0.5)
+        assert run(recover, 5)["recovery_evidence"]["contcar_structure_and_constraints_valid"]
+        log.write_text(scf + force + "Iteration 2( 1)\n" + force + force + end)
+        assert run(diagnose, 6)["convergence"]["status"] == "unknown"
+        (tmp_path / "POSCAR").unlink()
+        log.write_text(scf + force + end)
+        assert run(diagnose, 7)["convergence"]["status"] == "unknown"
 
 
 def test_vasp_parameter_reason_coverage_blocks_missing_encut_reason() -> None:

@@ -13,7 +13,7 @@ from textwrap import dedent
 from typing import Any
 
 from chem_compute_vasp.calculation_analysis import compare_geometry_text, incar_values
-from chem_compute_vasp.force_metrics import ForceMetrics, poscar_mask_text
+from chem_compute_vasp.force_metrics import ForceMetrics, _mobile_force_norms, poscar_mask_text
 from chem_compute_vasp.text_output import (
     OUTCAR_ERROR_PATTERNS,
     ElectronicCycleTracker,
@@ -97,8 +97,8 @@ def _read_convergence(workdir: str, patterns: list[Any], live: bool = False) -> 
                 raise ValueError("progress_changed_during_read")
             return dict(result, status="window", input_texts=texts, window=window,
                         outcar_size=before[2], outcar_mtime=before[3] / 1e9)
-        mask = poscar_mask_text(texts["POSCAR"])
-        forces = ForceMetrics(mask)
+        forces = ForceMetrics.from_poscar(texts["POSCAR"])
+        cell_rows = None
         cycles = ElectronicCycleTracker()
         ionic_stop = IonicStopTracker()
         digest = hashlib.sha256()
@@ -115,6 +115,13 @@ def _read_convergence(workdir: str, patterns: list[Any], live: bool = False) -> 
                 digest.update(raw)
                 # Numeric band tables dominate long OUTCARs. Keep every byte in the hash
                 # and feed numeric rows and separators inside force blocks to ForceMetrics.
+                if forces.lattice is not None:
+                    if b"direct lattice vectors" in raw and b"reciprocal lattice vectors" in raw:
+                        cell_rows = []
+                    elif cell_rows is not None:
+                        cell_rows.append(tuple(float(v) for v in raw.split()[:3]))
+                        if len(cell_rows) == 3:
+                            forces.lattice, cell_rows = cell_rows, None
                 if forces.rows is None and not raw.strip(b" \t\r\n0123456789.+-EeDd"):
                     continue
                 line = raw.decode("utf-8", errors="replace")
@@ -182,7 +189,8 @@ def remote_convergence_program() -> str:
             return node
 
     source = "\n".join(inspect.getsource(parser) for parser in (
-        ElectronicCycleTracker, IonicStopTracker, ForceMetrics, poscar_mask_text, _live_window, _read_convergence,
+        ElectronicCycleTracker, IonicStopTracker, ForceMetrics, _mobile_force_norms,
+        poscar_mask_text, _live_window, _read_convergence,
     ))
     source = ast.unparse(ast.fix_missing_locations(ClusterSource().visit(ast.parse(source))))
     patterns = [(name, pattern.pattern, pattern.flags) for name, pattern in OUTCAR_ERROR_PATTERNS]
@@ -245,10 +253,12 @@ def assess_monitor_convergence(evidence: dict[str, Any], *, identity: dict[str, 
             ediffg = float(values.get("EDIFFG", "0"))
             if not math.isfinite(ediffg) or ediffg == 0:
                 raise ValueError("explicit_nonzero_ediffg_required")
-            mask = poscar_mask_text(texts["POSCAR"])
+            mask = poscar_mask_text(texts["POSCAR"], project_lattice=True)
             if not any(any(row) for row in mask):
                 blockers.append("no_active_degrees_of_freedom")
             check = ionic_stop_check(ediffg, evidence.get("ionic_stop", {}), evidence["forces"])
+            if evidence["forces"].get("complete_force_blocks", 0) > electronic.get("cycles", 0):
+                blockers.append("final_force_electronic_cycle_unverified")
             blockers.extend(check.pop("blockers"))
             geometry = compare_geometry_text(texts["POSCAR"], texts["CONTCAR"], {})
             blockers.extend(geometry["blockers"])

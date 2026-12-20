@@ -52,7 +52,22 @@ def render_vasp_slurm_script(
             "test -s KPOINTS",
             "test -s POTCAR",
             f"module load {module}",
+            'export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-1}"',
             f"srun {executable}",
+            # A misconfigured MPI launch can start several singletons in one directory.
+            # VASP may exit zero even when their writes to OUTCAR are interleaved.
+            'if [[ -f OUTCAR && ! -L OUTCAR && ${SLURM_NTASKS:-} =~ ^[1-9][0-9]*$ ]]; then',
+            '  for ((i=0; i<16; i++)); do',
+            '    read -r label observed unit _ || break',
+            '    if [[ $label == running && $unit == mpi-ranks* && $observed =~ ^[0-9]+$ ]]; then',
+            '      if [[ $observed != "$SLURM_NTASKS" ]]; then',
+            '        echo "vasp_mpi_rank_mismatch expected=$SLURM_NTASKS observed=$observed" >&2',
+            '        exit 97',
+            '      fi',
+            '      break',
+            '    fi',
+            '  done < OUTCAR',
+            'fi',
             "",
         ]
     )

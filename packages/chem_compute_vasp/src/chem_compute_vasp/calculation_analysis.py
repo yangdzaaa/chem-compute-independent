@@ -270,7 +270,7 @@ def compare_geometry_text(
     parent = _read_single_vasp(io.StringIO(reference))
     atoms = _read_single_vasp(io.StringIO(current))
     blockers: list[str] = []
-    if poscar_mask_text(reference) != poscar_mask_text(current):
+    if poscar_mask_text(reference, project_lattice=True) != poscar_mask_text(current, project_lattice=True):
         blockers.append("selective_dynamics_mask_changed")
     if parent.get_chemical_symbols() != atoms.get_chemical_symbols():
         return {"blockers": ["structure_species_or_order_changed"]}
@@ -389,7 +389,8 @@ def align_endpoint(final: str, spec: dict[str, Any]) -> dict[str, Any]:
         or normal.shape != (3,)
         or not 0 < np.linalg.norm(normal) < math.inf
         or not np.array_equal(candidate.numbers[order], dft.numbers)
-        or not np.array_equal(np.asarray(poscar_mask_text(text))[order], poscar_mask_text(final))
+        or not np.array_equal(np.asarray(poscar_mask_text(text, project_lattice=True))[order],
+                              poscar_mask_text(final, project_lattice=True))
         or not np.allclose(candidate.cell, dft.cell, atol=cell_tol, rtol=0)
         or not np.isfinite([candidate.positions, dft.positions]).all()
     ):
@@ -734,6 +735,8 @@ def assess_directory(
         blockers.append("final_static_energy_missing_or_nonfinite")
     if stage == "relax":
         threshold = float(spec["force_threshold_ev_per_ang"])
+        if summary["complete_force_blocks"] > electronic["cycles"]:
+            blockers.append("final_force_electronic_cycle_unverified")
         if "EDIFFG" in values:
             stop = ionic_stop_check(float(values["EDIFFG"]), summary["ionic_stop"], summary)
             blockers.extend(stop["blockers"])
@@ -741,7 +744,7 @@ def assess_directory(
             raise ValueError("force_threshold_invalid")
         force = summary["active_max_force_ev_per_ang"]
         step = summary["final_ionic_step"]
-        if not any(any(row) for row in poscar_free_mask(original_poscar)):
+        if not any(any(row) for row in poscar_free_mask(original_poscar, project_lattice=True)):
             blockers.append("relaxation_has_no_active_degrees_of_freedom")
         if (
             force is None
@@ -780,7 +783,7 @@ def assess_directory(
     if stage == "frequency":
         if values.get("IBRION") != "5":
             blockers.append("local_frequency_requires_ibrion_5")
-        mask = poscar_free_mask(inputs_directory / "POSCAR")
+        mask = poscar_free_mask(inputs_directory / "POSCAR", project_lattice=True)
         expected = sum(sum(row) for row in mask)
         if not expected or len(electronic["modes"]) != expected:
             blockers.append("frequency_mode_count_mismatch")

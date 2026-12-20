@@ -52,7 +52,6 @@ def _plan_potential_inputs(intent, *, backend):
     local_poscar_source = bool(
         explicit_local_poscar or inline_poscar is not None or local_poscar_exists
     )
-    local_pbe_library = local_vaspkit_pbe_library()
     requested_potential_family = next(
         (
             optional_string(source.get("potential_family"))
@@ -79,7 +78,18 @@ def _plan_potential_inputs(intent, *, backend):
         and all((local_bundle_path / name).is_file() and not (local_bundle_path / name).is_symlink()
                 for name in ("INCAR", "POSCAR", "KPOINTS"))
     )
-    local_potcar_generation = local_poscar_source and potcar_needed and not frozen_remote_bundle
+    defer_remote = backend != "local" and input_bundle_arguments.get("defer_potcar") is True
+    if defer_remote and not potcar_needed and "POTCAR" not in remote_input_sources:
+        return None, (
+            {"status": "blocked", "blockers": ["deferred_potcar_conflicts_with_local_source"]},
+            {"local_potcar_materialized": False},
+            None,
+        )
+    remote_potcar_generation = backend != "local" and potcar_needed and (
+        defer_remote or not local_poscar_source or frozen_remote_bundle
+    )
+    local_potcar_generation = local_poscar_source and potcar_needed and not remote_potcar_generation
+    local_pbe_library = local_vaspkit_pbe_library() if local_potcar_generation else {}
     if local_potcar_generation and (
         normalized_potential_family != "PBE"
         or not local_pbe_library.get("available")
@@ -97,7 +107,6 @@ def _plan_potential_inputs(intent, *, backend):
             {"poscar_source": "local", "potcar_execution_location": "local_process"},
             None,
         )
-    remote_potcar_generation = backend != "local" and (not local_poscar_source or frozen_remote_bundle) and potcar_needed
     if remote_potcar_generation and execute and not remote_workdir:
         return None, (
             {"status": "blocked", "blockers": ["remote_workdir_required"]},

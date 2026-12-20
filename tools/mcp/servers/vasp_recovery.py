@@ -683,7 +683,8 @@ def valid_contcar(workdir: Path) -> bool:
             start.get_chemical_symbols() == final.get_chemical_symbols()
             and np.isfinite(final.positions).all()
             and abs(np.linalg.det(final.cell.array)) > 0
-            and poscar_free_mask(workdir / "POSCAR") == poscar_free_mask(workdir / "CONTCAR")
+            and poscar_free_mask(workdir / "POSCAR", project_lattice=True)
+            == poscar_free_mask(workdir / "CONTCAR", project_lattice=True)
         )
     except (ValueError, IndexError, KeyError, OSError, RuntimeError, StopIteration, TypeError):
         return False

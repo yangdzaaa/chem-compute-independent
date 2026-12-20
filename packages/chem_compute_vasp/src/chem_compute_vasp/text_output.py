@@ -22,7 +22,11 @@ JsonDict = dict[str, Any]
 AIMD_TEMPERATURE_HISTORY_SCHEMA_VERSION = "chem.compute.vasp.outcar-aimd-temperature.v1"
 AIMD_TEMPERATURE_PATTERN = re.compile(
     r"^\s*(?:\d+\s+)?(?:temperature\s+)?T\s*=\s*"
-    r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?)\s*(?:K\b)?",
+    r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?)(?=\s|K\b|$)",
+    re.IGNORECASE,
+)
+_LATTICE_TEMPERATURE = re.compile(
+    r"^\s*kin\.\s+lattice\s+EKIN_LAT\s*=\s*\S+\s+\(temperature\s+(\S+)\s+K\)",
     re.IGNORECASE,
 )
 _OUTCAR_TOTAL_ENERGY_RECORD = re.compile(r"free[ \t]+energy[ \t]+TOTEN[ \t]*=[ \t]*(\S*)")
@@ -263,7 +267,7 @@ def stream_outcar_summary(
     poscar_path: Path | None = None,
     capture_relaxation_step: bool = False,
     capture_initial_geometry: bool = False,
-    project_lattice_forces: bool = False,
+    project_lattice_forces: bool = True,
     health_options: JsonDict | None = None,
     contents: bytes | None = None,
     history_limit: int | None = None,
@@ -293,7 +297,7 @@ def outcar_collector(
     *,
     capture_relaxation_step: bool = False,
     capture_initial_geometry: bool = False,
-    project_lattice_forces: bool = False,
+    project_lattice_forces: bool = True,
     health_options: JsonDict | None = None,
     history_limit: int | None = None,
     checkpoint: JsonDict | None = None,
@@ -447,7 +451,10 @@ def outcar_collector(
             for key, pattern in _OUTCAR_OTHER_ENERGIES.items():
                 for energy in pattern.finditer(line):
                     summary[key] = _finite_outcar_energy_number(energy[1])
-            temperature = AIMD_TEMPERATURE_PATTERN.search(line)
+            temperature = (
+                _LATTICE_TEMPERATURE.match(line)
+                if "EKIN_LAT" in line else AIMD_TEMPERATURE_PATTERN.match(line)
+            )
             if temperature:
                 try:
                     value = float(temperature[1])
