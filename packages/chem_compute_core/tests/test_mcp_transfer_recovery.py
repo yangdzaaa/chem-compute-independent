@@ -1474,9 +1474,12 @@ def test_verified_plan_recovers_one_neb_image_and_preserves_parser_identity(
             )
         images = analysis["analysis_result"]["images"]
         assert [row["image_id"] for row in images] == ["00", "01", "02"]
-        assert [row["final_energy_ev"] for row in images] == pytest.approx(
-            [-255.97992669, -255.65472488, -255.98097765]
-        )
+        free = [row["final_energy_ev"] for row in images]
+        extrapolated = [row["energy_sigma0_ev"] for row in images]
+        assert free == pytest.approx([-256.31451612, -255.97297811, -256.31561198], abs=1e-8)
+        assert extrapolated == pytest.approx([-255.97992669, -255.65472488, -255.98097765], abs=1e-8)
+        assert max(free) - free[0] == pytest.approx(0.34153801, abs=1e-8)
+        assert max(extrapolated) - extrapolated[0] == pytest.approx(0.32520181, abs=1e-8)
         assert analysis["scientific_qualification_passed"] is False
     finally:
         process.kill()

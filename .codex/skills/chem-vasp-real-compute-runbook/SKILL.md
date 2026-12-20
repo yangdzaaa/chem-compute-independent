@@ -556,6 +556,8 @@ For [finite differences](https://www.vasp.at/wiki/index.php/Phonons_from_finite_
 
 ## NEB Extra Gate
 
+For each recovered NEB image, `final_energy_ev` is the free energy (OUTCAR TOTEN, [OSZICAR F](https://www.vasp.at/wiki/index.php/OSZICAR)). `energy_sigma0_ev` holds the OUTCAR zero-smearing extrapolation, checked against E0 when available. Use the reported `energy_convention` for both endpoints and all internal images. If one convention is incomplete, recover that output before forming the corresponding barrier.
+
 For [NEB](https://www.vasp.at/wiki/index.php/Nudged_elastic_bands), match ordered atom identities and fixed sites before `vasp_modeling_neb_interpolate`. Retain the reviewed path manifest locally. Project staging verifies the numbered POSCAR files on the target. Set `remote_root` to the actual authorized root for remote reads.
 
 ```json mcp=vasp_parse_neb case=remote_indexed_path
