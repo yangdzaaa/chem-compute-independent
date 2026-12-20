@@ -34,6 +34,16 @@ from project_monitor_values import (
 from servers.authorization import EVIDENCE_ROOT_ENV
 
 
+def _submission_elements(job_ids: list[str]) -> list[str]:
+    """An array's sbatch ID is a receipt, not another element to poll."""
+    parents = set()
+    for job in job_ids:
+        parent, _, index = job.partition("_")
+        if parent.isdecimal() and index.isdecimal():
+            parents.add(parent)
+    return [job for job in job_ids if job not in parents]
+
+
 def _recovery_binding_error(state: JsonDict) -> str | None:
     """Recheck the current task binding before resuming a submission monitor."""
     from chem_compute_ops.project_task_store import latest_task, read_task_record
@@ -61,8 +71,15 @@ def _recovery_binding_error(state: JsonDict) -> str | None:
             return "monitor_task_identity_mismatch"
         jobs.update(record.get("job_ids") or [])
         paths.add(context.get("remote_workdir"))
-    if jobs != set(settings.get("job_ids") or []) or (settings.get("workdirs") and set(settings["workdirs"]) != paths):
+    watched = settings.get("job_ids") or []
+    if not isinstance(watched, list) or not all(isinstance(job, str) for job in watched):
         return "monitor_task_identity_mismatch"
+    elements = _submission_elements(watched)
+    if jobs != set(elements) or (settings.get("workdirs") and set(settings["workdirs"]) != paths):
+        return "monitor_task_identity_mismatch"
+    # Older auto-registrations also watched the array parent. Repair only
+    # after checking every exact element against its current task binding.
+    settings["job_ids"] = elements
     return None
 
 
@@ -303,6 +320,7 @@ def register_submission_monitor(arguments: JsonDict, result: JsonDict) -> JsonDi
     job_id = result.get("job_id") or result.get("scheduler_job_id")
     if isinstance(job_id, (str, int)) and str(job_id) not in job_ids:
         job_ids.insert(0, str(job_id))
+    job_ids = _submission_elements(job_ids)
     if not job_ids:
         return {"status": "skipped", "reason": "slurm_job_id_missing"}
     remote_root = str(arguments.get("remote_root") or "")
