@@ -176,6 +176,7 @@ _CRITICAL = (
     "canonical_tool", "action", "task_id", "engine", "job_id", "job_ids", "run_id", "task_record_ref",
     "submission_uncertain", "submission_attempted", "execution_performed", "scheduler_request_sent",
     "scheduler_accepted", "retry_permitted", "recording_error", "blockers", "error", "warnings",
+    "batch_is_native_slurm_array", "reconcile_task_ids", "monitor_recording_failed_task_ids",
     "scientific_warnings", "scientific_qualification_passed", "observed_at", "source", "units", "unit",
     "next_action", "next_step", "next_call", "counts", "changes", "changes_unavailable", "page_token",
     "next_page_cursor", "next_cursor", "next_offset", "task_version", "tool_count", "schema_version", "not_modified",
@@ -195,6 +196,7 @@ _CRITICAL = (
 )
 
 _ROW = (
+    "persistence_status", "monitor_recording_error",
     "id", "name", "server", "call_with", "schema_version", "site", "task_id", "job_id", "job_ids",
     "JobId", "SchedulerJobId", "JobState", "ExitCode", "NodeList", "WorkDir", "workdir", "identity", "scheduler_state",
     "node", "state", "cpu_state", "partitions", "eligible_for_full_node_submit", "eligible_reason",
@@ -250,6 +252,13 @@ def _row(row: dict, *, snapshot: bool) -> dict:
 
 def _preview(data: dict, *, snapshot=False) -> dict:
     preview = _pick(data, _CRITICAL, 1536)
+    if isinstance(monitor := data.get("background_monitor"), dict):
+        preview["background_monitor"] = _pick(
+            monitor, ("status", "reason", "monitor_id", "submission_preserved"), 256
+        )
+    for field in ("reconcile_task_ids", "monitor_recording_failed_task_ids"):
+        if field not in preview and isinstance(data.get(field), list):
+            preview[field + "_count"] = len(data[field])
     if isinstance(card := data.get("task_card"), dict):
         for k, v in _pick(card, ("stage", "next_action", "submission_state", "check_stale",
                                  "history_is_authorization"), 128).items():

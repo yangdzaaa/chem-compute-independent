@@ -110,6 +110,27 @@ def test_cached_pages_fit_wire_without_rewrapping_or_excess_calls(tmp_path, monk
             assert len(chunks) <= 8
 
 
+def test_array_preview_preserves_partial_recording_and_monitor_errors(tmp_path, monkeypatch):
+    delivery = load_mcp_module("mcp_delivery")
+    results = load_mcp_module("mcp_results")
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    payload = {
+        "status": "submitted", "job_id": "123", "batch_is_native_slurm_array": True,
+        "slurm_script": "x" * 35000, "retry_permitted": False, "next_action": "reconcile",
+        "reconcile_task_ids": ["t0"], "monitor_recording_failed_task_ids": ["t1"],
+        "background_monitor": {"status": "failed", "reason": "registration_error:OSError",
+                               "job_ids": [f"123_{i}" for i in range(1000)]},
+        "tasks": [{"task_id": "t0", "job_id": "123_0", "persistence_status": "failed"},
+                  {"task_id": "t1", "job_id": "123_1", "monitor_recording_error": "OSError"}],
+    }
+    preview = delivery.bounded_reply(results.mcp_success_call_result(payload)).structuredContent
+    assert preview["batch_is_native_slurm_array"] and not preview["retry_permitted"]
+    assert preview["background_monitor"] == {"status": "failed", "reason": "registration_error:OSError"}
+    assert preview["reconcile_task_ids"] == ["t0"]
+    assert preview["monitor_recording_failed_task_ids"] == ["t1"]
+    assert preview["row_previews"]["tasks"]["rows"] == payload["tasks"]
+
+
 def test_monitor_delivery_preserves_identity_uncertainty_and_queue_scope(tmp_path, monkeypatch):
     delivery = load_mcp_module("mcp_delivery")
     results = load_mcp_module("mcp_results")
