@@ -28,6 +28,20 @@ def test_colvar(tmp_path):
         profile(**opts)
 
 
+def test_aimd_decimal_grid_includes_exact_first_time(tmp_path):
+    from ase import Atoms
+    from ase.io import write
+
+    path = tmp_path / "restart.extxyz"
+    write(path, [Atoms("AuCN", positions=[[0, 0, 0], [2, 0, 1], [3, 0, 2]], cell=[20] * 3, pbc=True)] * 8)
+    result = analyze_segments(
+        [str(path)], str(path), 0.0012, 1, block_frames=2, surface=[0], carbon=[1],
+        nitrogen=[2], edges_nm=[0, 0.5], extract=[0],
+        aimd=dict(frame_interval_fs=0.3, first_step=4, step_interval=2, first_time_ps=0.0006),
+    )
+    assert result["frames"] == 6 and result["snapshots"][0]["step"] == 8
+
+
 @pytest.mark.parametrize("name", ["aimd.extxyz", "CO@Cu.extxyz"])
 def test_aimd(tmp_path, name, monkeypatch):
     import ase.io

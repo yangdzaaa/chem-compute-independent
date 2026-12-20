@@ -761,13 +761,15 @@ GROMACS 跨阶段使用绝对步号时，设 `require_contiguous_time=true` 并�
 
 [GROMACS 2022 手册](https://manual.gromacs.org/2022/user-guide/mdp-options.html#mdp-nstxout)称 TRR 会写末步坐标。[2022.2 的轨迹写出实现](https://github.com/gromacs/gromacs/blob/v2022.2/src/gromacs/mdlib/trajectory_writing.cpp)及实测均按绝对步号取模，最终构型单独保存。下面的算例积分到 303 步，常规轨迹从 200 到 300 步。先核对日志中的实际末步和轨迹步号。只有确认另存了第 303 步的完整坐标时，去掉固定 `step_interval`，保留 `step_clock`，改用 `expected_last_step=303`、`sampling_tick_ps=0.002` 和 `max_interval_ps=0.02`。缺失计划帧时先找回正确源段。
 
-AIMD 分析按实际路径读取带 `@` 的 ExtXYZ 或 XDATCAR。若提供 `expected_last_step`，按文件帧数和声明的 `aimd.first_step`、`aimd.step_interval` 核对，不能据此排除文件内部漏帧。分析中源文件变化时，待写入稳定后重读。
+AIMD 分析按实际路径读取带 `@` 的 ExtXYZ 或 XDATCAR，使用内嵌拓扑。若提供 `expected_last_step`，按文件帧数和声明的 `aimd.first_step`、`aimd.step_interval` 核对，不能据此排除文件内部漏帧。顶层 `step_interval` 如有须与内部声明一致。续跑时声明首帧的 `first_time_ps`（默认 0）。AIMD 和原生轨迹按声明的十进制时间网格保留 `discard_ps` 边界帧。分析中源文件变化时，待写入稳定后重读。
+
+独立副本合并前核对每个索引。AIMD 对照元素序列，含类型的 LAMMPS dump 按 ID 排序后对照类型序列，同时提供 element 与 type 时须与 `type_symbols` 一致。元素或类型相同的原子仍需另核对具体身份。若副本冲突，先按原始结构重建映射。可设 `isolate_failures=true` 保留与首份可用序列一致的结果，缺失副本时不计算总体均值。
 
 以下周期性 Au、C、N 三原子轨迹含四帧。单步 1 fs，每两步保存一帧。提取索引 2 应对应第 14 步，首末帧相距 0.006 ps。
 
 ```json mcp=md_analysis_interface case=aimd_literal
 {
-  "paths": ["CN@Au.extxyz"], "topology": "CN@Au.extxyz",
+  "paths": ["CN@Au.extxyz"],
   "aimd": {"frame_interval_fs": 2, "first_step": 10, "step_interval": 2},
   "expected_last_step": 16, "discard_ps": 0, "stride": 1, "block_frames": 2,
   "carbon": [1], "nitrogen": [2], "surface": [0], "edges_nm": [0, 0.5],

@@ -1407,6 +1407,20 @@ def test_engine_units(series, tmp_path):
     )
     typed = analyze_segments([str(dump)], native=native, **args)
     assert typed["time_ps"] == reference["time_ps"]
+    for engine, dt in (("lammps_real", 0.3), ("lammps_metal", 0.0003)):
+        sample = analyze_segments(
+            [str(dump)], native=native | dict(engine=engine, dt=dt),
+            extract=[0], **(args | dict(discard_ps=0.012)),
+        )
+        assert sample["frames"] == 6 and sample["snapshots"][0]["step"] == 40
+    conflict = tmp_path / "typed-element.dump"
+    conflict.write_text(
+        dump.read_text().replace("id type", "id type element")
+        .replace("1 1 ", "1 1 Au ").replace("2 2 ", "2 2 C ")
+        .replace("3 3 ", "3 3 N ").replace("4 4 ", "4 4 O ")
+    )
+    with pytest.raises(ValueError, match="type_symbols"):
+        analyze_segments([str(conflict)], native=native | dict(type_symbols=["Au", "O", "N", "C"]), **args)
     frames = ["ITEM: TIMESTEP" + block for block in dump.read_text().split("ITEM: TIMESTEP")[1:]]
     left, right = tmp_path / "left.dump", tmp_path / "right.dump"
     left.write_text("".join(frames[:5]))

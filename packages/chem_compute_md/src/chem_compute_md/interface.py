@@ -676,6 +676,12 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
     from chem_compute_md.trajectory_stream import _identity, blocks, xdr_discard_time
 
+    if "native" in options and "aimd" in options:
+        raise ValueError("choose either native or aimd trajectory input")
+    if ("native" in options or "aimd" in options) and (
+        options.pop("growing", False) or "chunk_frames" in options
+    ):
+        raise ValueError("growing and chunk_frames require an XTC/TRR source")
     if "time_dependent" in options.get("charge_profile", {}) and (
         options.get("detail") == "density" or replicas or "aimd" in options
     ):
@@ -773,6 +779,21 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 outcomes = list(pool.map(analyze_group, groups))
         else:
             outcomes = [analyze_group(g) for g in groups]
+        # Each trajectory may be internally consistent but refer to a different
+        # element or type at the same selected index. Never average such runs.
+        orders = {}
+        for i, run in enumerate(outcomes):
+            for label, identity in (
+                ("AIMD element order", run.get("ordered_symbols_sha256")),
+                ("LAMMPS atom types", run.get("lammps_type_evidence", {}).get("ordered_types_sha256")),
+            ):
+                if identity is None or orders.setdefault(label, identity) == identity:
+                    continue
+                error = f"inconsistent {label} across replicas at seed {run['seed']}"
+                if not isolate:
+                    raise ValueError(error)
+                outcomes[i] = dict(seed=run["seed"], error=error)
+                break
         runs = [run for run in outcomes if "error" not in run]
         failures = [run for run in outcomes if "error" in run]
         if failures:

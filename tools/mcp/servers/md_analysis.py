@@ -161,7 +161,7 @@ def tools() -> list[ToolSpec]:
                         "description": "Density only for parallel reads. Process independent replicas with up to this many workers. Default 1.",
                     },
                     "max_lag_frames":{"type":"integer","minimum":1,"description":"All-origin continuous survival within the edges and lateral MSD of all selected atoms, lag measured after subsampling."},
-                    "topology": {"type": "string"},
+                    "topology": {"type": "string", "description": "Required except for AIMD with embedded topology. Replicas must preserve element order and declared LAMMPS atom types."},
                     "discard_ps": {"type": "number", "description": "Inclusive lower time bound in ps. XTC/TRR compare at the decoded timestamp precision before applying stride."},
                     "stride": {"type": "integer", "minimum": 1},
                     "isolate_failures":{"type":"boolean","description":"Retain valid per-seed results after input errors. Keep earlier retry state separately marked for failed replicas; incomplete ensembles have no aggregate."},
@@ -310,7 +310,6 @@ def tools() -> list[ToolSpec]:
                 },
                 required=[
                     "paths",
-                    "topology",
                     "discard_ps",
                     "stride",
                     "block_frames",
@@ -319,7 +318,7 @@ def tools() -> list[ToolSpec]:
                     "nitrogen",
                     "edges_nm",
                 ],
-            ),
+            ) | {"anyOf": [{"required": ["topology"]}, {"required": ["aimd"]}]},
             handler=md_analysis_interface,
         ),
         ToolSpec(
@@ -707,6 +706,8 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     from chem_compute_md.interface import analyze_segments
 
     options={k: v for k, v in arguments.items() if not k.endswith("_ref")}
+    if "aimd" in options:
+        options.setdefault("topology", options["paths"][0])
     response=options.pop("response_detail","auto")
     encoding = options.pop("resume_encoding", "json")
     resume_response = options.pop("resume_response", "full")
