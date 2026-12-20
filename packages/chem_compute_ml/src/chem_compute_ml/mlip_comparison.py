@@ -46,6 +46,8 @@ def _same_prediction(first, other):
     # differences in eV that matter to a within-model ranking.
     if _weight_identity(first) != _weight_identity(other):
         return False
+    if first.get("geometry", {}).get("species") != other.get("geometry", {}).get("species"):
+        return False
     return math.isclose(first["energy_ev"], other["energy_ev"], rel_tol=0, abs_tol=1e-12) and all(
         first.get(field) == other.get(field)
         for field in (
@@ -556,6 +558,11 @@ def _check_reference(comparison, candidates, rows, tolerance):
                 or not species
             ):
                 raise ValueError("missing_model_reference_or_species")
+            reference_geometry = ref.get("geometry", {})
+            if not isinstance(reference_geometry, dict) or (
+                "species" in reference_geometry and reference_geometry["species"] != species
+            ):
+                raise ValueError("ordered_species_mismatch")
             for field in ("geometry_sha256", "constraints_sha256"):
                 if (
                     not re.fullmatch("[0-9a-fA-F]{64}", ref.get(field, ""))
@@ -670,14 +677,17 @@ def _agreement(rows, arguments):
         and all(r.get("forces_ev_per_angstrom") for r in rows)
     ):
         return data
+    # Copied digests must not override an explicit contradiction in atom order.
+    orders = {
+        tuple(row["geometry"]["species"])
+        for row in rows if row.get("geometry", {}).get("species")
+    }
+    if len(orders) > 1:
+        raise ValueError("ordered_species_mismatch")
     f = np.array([r["forces_ev_per_angstrom"] for r in rows], dtype=float)
     if (
         f.ndim != 3 or f.shape[2] != 3 or not np.isfinite(f).all()
-        or any(
-            row.get("geometry", {}).get("species")
-            and len(row["geometry"]["species"]) != f.shape[1]
-            for row in rows
-        )
+        or any(len(order) != f.shape[1] for order in orders)
     ):
         raise ValueError("expected_aligned_finite_atomic_vectors")
     std = f.std(axis=0, ddof=1)

@@ -76,6 +76,8 @@ The following illustrative eV scores leave only b and c ranked until a is reconc
 
 ## Compare against a DFT reference
 
+Check `geometry.species` in atom order before pairing raw force arrays. A copied geometry digest cannot resolve contradictory species orders. For `ordered_species_mismatch`, recover the source geometries and use `aligned_frames` with the verified atom map. Preserve separate energy rankings while the force comparison is unresolved.
+
 Call `mlip_compare_model_agreement` with `result_rows=[]` and `aligned_frames`. Use full MLIP score records and forces from a matching DFT frame, such as `trajectory_health.first_force_reference`. Supply the DFT convergence, charge, magnetic state, method and energy convention separately from the force array. Map each DFT atom to its zero-based ML index in `atom_map`. Give groups in DFT order and match the cells, periodicity, constraint masks and force basis. Position tolerances use Å, force and near-zero thresholds use eV/Å, energies and torques use eV. Review raw and active rigid-force components separately. Unverified electronic states limit the result to geometry and force observations.
 
 Run the example with the fixture's aligned frames and original A/B/C plan. Replace the example model and settings with the values in your receipts. Set `pair_plan.abc_structures_sha256` to the earlier `abc.structures_sha256` and replay `abc_plan` in the same call. The branch, mother structure, geometry, mask and weight are checked before branch review flags augment the energy-based retained set. Use full scored scan records, recovered from the verified details file if the score receipt was compact.

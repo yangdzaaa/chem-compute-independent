@@ -154,6 +154,23 @@ def test_invalid_forces_preserve_energy_rankings_and_other_diagnostics():
     assert [r["candidate_id"] for r in result["physical_agreement"]] == ["1", "2"]
 
 
+@pytest.mark.parametrize("changed", ["dft_rows", "result_rows"])
+def test_species_order_contradiction_invalidates_stale_digest(changed):
+    args = inputs()
+    for row in [*args["result_rows"], *args["dft_rows"]]:
+        row.update(geometry={"species": ["Si", "H"]}, supported_elements=["Si", "H"])
+        row["forces_ev_per_angstrom"].append([0, 1, 0])
+    args[changed][0]["geometry"]["species"].reverse()
+    result = mlip_compare_model_agreement(args)
+    assert result["status"] == "partial"
+    assert result["comparisons"][0]["dft_check"]["status"] == "not_evaluated"
+    if changed == "result_rows":
+        assert result["issues"][0]["detail"] == "ordered_species_mismatch"
+        assert [r["candidate_id"] for r in result["physical_agreement"]] == ["1", "2"]
+    else:
+        assert result["issues"][0]["reason"] == "ordered_species_mismatch"
+
+
 def test_identical_weight_aliases_across_score_sources():
     rows = inputs()["result_rows"]
     duplicate = dict(rows[0])
@@ -201,6 +218,13 @@ def test_conflict_recovery_through_source_mcp(monkeypatch):
         rejected = call_mcp_tool(process, "chem_compute_call_tool", request, 6)["result"]
         assert rejected["status"] == "blocked"
         assert rejected["issues"][0]["reason"] == "mixed_weight_versions_for_one_model"
+        full = inputs()
+        request["arguments"] = full
+        full["dft_rows"][0]["geometry"] = {"species": ["H"]}
+        stale = call_mcp_tool(process, "chem_compute_call_tool", request, 7)["result"]
+        assert stale["issues"][0]["reason"] == "ordered_species_mismatch"
+        full["dft_rows"][0]["geometry"] = {"species": ["Si"]}
+        assert call_mcp_tool(process, "chem_compute_call_tool", request, 8)["result"]["status"] == "ok"
     finally:
         process.terminate()
         process.communicate(timeout=10)
