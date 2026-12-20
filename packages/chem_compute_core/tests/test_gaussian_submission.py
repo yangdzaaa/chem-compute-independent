@@ -11,6 +11,79 @@ from _mcp_test_helpers import import_vasp_server
 _INPUT = "%chk=water.chk\n%mem=1GB\n%nprocshared=2\n#p hf/sto-3g sp\n\nWater\n\n0 1\nO 0.0 0.0 0.0\nH 0.0 0.0 1.0\nH 0.0 1.0 0.0\n\n"
 
 
+def test_batch_index_maps_job_logs_by_input_stem_without_reading_whole_files(tmp_path, monkeypatch):
+    import_vasp_server()
+    module = importlib.import_module("servers.gaussian_progress_tools")
+    directory = tmp_path / "2026"
+    directory.mkdir()
+    for name in ("old.gjf", "new.COM", "pending.com"):
+        (directory / name).write_text(_INPUT)
+    (directory / "review.json").write_text("{}")
+    (directory / "old.log").write_text(" Normal termination of Gaussian 16\n")
+    (directory / "new.34567.err").write_text("Error\n")
+    (directory / "new.log").write_text(
+        "X" * 250000 + "\n Normal termination of Gaussian 16\n--Link1--\n Error termination\n"
+    )
+    (directory / "pending.log").write_text(
+        " Normal termination of Gaussian 16\n Entering Gaussian System\n SCF Done: E(RHF) = -10.0\n"
+    )
+    (directory / "pending.34568.out").write_text("")
+
+    def no_full_read(*args, **kwargs):
+        raise AssertionError("progress/index must use bounded tail reads")
+
+    monkeypatch.setattr(type(tmp_path), "read_text", no_full_read)
+    result = module.gaussian_index_workfiles({"work_root": str(tmp_path)})
+    tasks = {module.Path(t["local_input"]).stem: t for t in result["tasks"]}
+    assert tasks["old"]["latest_state"] == "COMPLETED"
+    assert tasks["old"]["submitted_job_ids"] == []
+    assert tasks["new"]["latest_state"] == "FAILED"
+    assert tasks["new"]["submitted_job_ids"] == ["34567"]
+    assert tasks["pending"]["latest_state"] == "SUBMITTED"
+    assert not any(t["ready_to_submit"] for t in tasks.values())
+    assert module.read_tail_text(directory / "new.log", max_chars=12) == "termination\n"
+
+
+def test_latest_incomplete_log_cannot_inherit_older_success(tmp_path):
+    import_vasp_server()
+    module = importlib.import_module("servers.gaussian_progress_tools")
+    older, newest = tmp_path / "z.log", tmp_path / "a.log"
+    older.write_text(" Normal termination of Gaussian 16\n")
+    newest.write_text(" SCF Done: E(UHF) = -10.0\n")
+    os.utime(older, (10, 10))
+    assert module.infer_gaussian_index_state(logs=[newest, older], outs=[], errs=[]) == "SUBMITTED"
+
+
+def test_progress_distinguishes_requested_frequency_from_current_optimization(tmp_path):
+    import_vasp_server()
+    module = importlib.import_module("servers.gaussian_progress_tools")
+    log = tmp_path / "oh.log"
+    log.write_text(
+        " Entering Link 1 = /software/gaussian/g16/l1.exe PID= 10388.\n #p UHF/STO-3G Opt Freq\n"
+        " (Enter /software/gaussian/g16/l502.exe)\n Cycle   1  Pass 1  IDiag  1:\n"
+        " Step number   4 out of a maximum of   20\n"
+    )
+    (tmp_path / "oh.123.err").write_text("")
+    (tmp_path / "other.log").write_text(" Error termination\n")
+    (tmp_path / "other.456.err").write_text("other job failure")
+    rows = module.remote_gaussian_progress({
+        "target": "fixture", "job_ids": ["123", "789"],
+        "fixture_squeue_stdout": "".join(
+            f"{job}|test|oh|owner|RUNNING|0:03|1|node|{tmp_path}\n" for job in ("123", "789")
+        ),
+    })["jobs"]
+    assert rows[0]["log_stage"] == {
+        "current_link": "l502.exe", "scf_cycle": 1, "opt_step": 4,
+        "in_frequency": False, "error_markers": [],
+    }
+    assert rows[0]["stderr_empty"] is True
+    assert rows[1]["stderr_empty"] is None and rows[1]["log_path"] is None
+    step = module.parse_gaussian_progress_log_stage(
+        " Link1:  Proceeding to internal job step number  2.\n #P Geom=AllCheck UHF/STO-3G Freq\n"
+    )
+    assert step["opt_step"] is None and step["in_frequency"]
+
+
 @pytest.fixture
 def submission_case(monkeypatch, tmp_path):
     import_vasp_server()

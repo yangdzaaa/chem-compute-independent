@@ -56,6 +56,16 @@ def test_single_job_tracks_custom_checkpoint_for_collection_and_protection():
     assert "gaussian_new_checkpoint_conflicts_with_staged_file" in conflict["blockers"]
 
 
+def test_remote_logs_follow_the_script_and_only_the_bound_slurm_job():
+    engine = GaussianProjectEngine(None)
+    args = {"input_file": "ion.gjf", "backend": "remote", "job_ids": ["34567"]}
+    assert engine.log_names(args) == ["ion.log", "ion.34567.out", "ion.34567.err"]
+    assert set(engine.log_names(args)) <= set(engine.output_names(args))
+    assert "ion.34568.err" not in engine.output_names(args)
+    assert engine.log_names({**args, "backend": "local"}) == ["ion.log", "stdout", "stderr"]
+    assert engine.log_names({**args, "job_ids": ["../unknown"]}) == ["ion.log", "stdout", "stderr"]
+
+
 @pytest.mark.parametrize("exclusive", [True, False])
 def test_gaussian_single_job_preserves_scheduler_options(exclusive):
     resources = {"nodes": 1, "ntasks": 2, "mem": "1GB", "partition": "test",

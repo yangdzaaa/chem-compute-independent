@@ -133,10 +133,19 @@ class GaussianProjectEngine(NativeProjectEngine):
         checkpoint = audit.get("checkpoint_output")
         if not isinstance(checkpoint, str) or not toolkit.checkpoint_basename(checkpoint):
             checkpoint = stem + ".chk"
-        return [stem + ".log", checkpoint, stem + ".fchk", "stdout", "stderr"]
+        return [stem + ".log", checkpoint, stem + ".fchk", *self.log_names(arguments)[1:]]
 
     def log_names(self, arguments: Any) -> Any:
-        return [self.output_names(arguments)[0], "stdout", "stderr"]
+        stem = Path(arguments.get("input_file") or "input.gjf").stem
+        ids = arguments.get("job_ids") or [arguments.get("job_id")]
+        # The native sbatch script writes <stem>.%j.{out,err}. Only the
+        # scheduler receipt can identify this invocation's diagnostic files.
+        if (
+            arguments.get("backend") == "remote" and isinstance(ids, list)
+            and len(ids) == 1 and re.fullmatch(r"[0-9]+", str(ids[0]))
+        ):
+            return [stem + ".log", f"{stem}.{ids[0]}.out", f"{stem}.{ids[0]}.err"]
+        return [stem + ".log", "stdout", "stderr"]
 
     def recovery_artifact_name(self, arguments: Any) -> Any:
         return self.output_names(arguments)[0]

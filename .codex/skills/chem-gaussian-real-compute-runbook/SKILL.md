@@ -165,6 +165,14 @@ Use scheduler state for ordinary status requests. Diagnose Gaussian progress or 
 - `remote_gaussian_progress`
 - checkpoint/fchk state when relevant
 
+项目状态设 `include_progress=true` 时，远端任务按提交回执读取同名的 `.log`、`.<job_id>.out` 和 `.<job_id>.err`，回收也遵循此规则。`remote_gaussian_progress` 中 `stderr_empty=null` 表示缺少该作业的标准错误证据。Opt Freq 路由同时请求两步，不能据此判断正在计算频率。
+
+回收后按文件名与作业号核对批量结果。同一目录有多份输入时，需保持输入和日志同名。`gaussian_index_workfiles` 读取 .gjf 与 .com，只依据最近一次计算段判断状态。目录中的年份或分子编号不能作为作业号。`SUBMITTED` 或 `REVIEW` 时先核对调度记录和完整日志，再考虑恢复。
+
+```json mcp=gaussian_index_workfiles case=collected_logs
+{"server":"gaussian","tool":"gaussian_index_workfiles","arguments":{"work_root":"/path/to/project/03_计算"}}
+```
+
 Report these states separately:
 
 ```text

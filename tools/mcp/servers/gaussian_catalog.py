@@ -258,7 +258,7 @@ def remote_execution_tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_gaussian_progress",
-            description="Summarize remote Gaussian scheduler/log progress for one or more jobs.",
+            description="Read Gaussian progress for bound scheduler jobs. Missing stderr is unknown. An Opt Freq route alone does not indicate frequency progress.",
             input_schema=object_schema(
                 {
                     "target": {"type": "string"},
@@ -365,7 +365,7 @@ def remote_execution_tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="gaussian_index_workfiles",
-            description="Index Gaussian workfiles and derive readiness from staged inputs and evidence.",
+            description="Index Gaussian .gjf/.com inputs and the current log segment. Job IDs come from scheduler evidence or matching diagnostic filenames.",
             input_schema=object_schema(
                 {
                     "work_root": {"type": "string"},
