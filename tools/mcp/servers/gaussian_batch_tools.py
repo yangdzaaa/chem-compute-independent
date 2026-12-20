@@ -15,6 +15,7 @@ from chem_compute_gaussian.input_validation import (
     _input_checks,
     _memory_mb,
     render_gaussian_batch_sbatch,
+    slurm_memory,
 )
 from chem_compute_ops.job_execution import submit_job_script
 from chem_mcp_shared import (
@@ -192,7 +193,7 @@ def remote_submit_gaussian_batch_from_manifest(arguments: JsonDict) -> JsonDict:
             partition=partition,
             node=node,
             cpus=cpus,
-            mem=f"{_memory_mb(mem)}M" if mem else "",
+            mem=slurm_memory(mem) if mem else "",
             scratch_root=scratch_root,
             exclusive=exclusive,
             walltime=walltime,

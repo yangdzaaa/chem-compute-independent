@@ -11,13 +11,22 @@ from chem_compute_core.runtime_support import JsonDict, quote_linux
 from chem_compute_gaussian import toolkit
 
 
-def _memory_mb(value: str) -> int:
+def _memory_mb(value: str) -> int | float:
     match = re.fullmatch(r"(\d+)([KMGT])B?", value.strip(), re.I)
-    return (
-        int(int(match[1]) * {"K": 1 / 1024, "M": 1, "G": 1024, "T": 1048576}[match[2].upper()])
-        if match
-        else 0
-    )
+    if not match:
+        return 0
+    amount, unit = int(match[1]), match[2].upper()
+    return amount / 1024 if unit == "K" else amount * {"M": 1, "G": 1024, "T": 1048576}[unit]
+
+
+def slurm_memory(value: str) -> str:
+    """Preserve K units. Truncating a positive request to 0M asks for all memory."""
+    mb = _memory_mb(value)
+    if not mb:
+        raise ValueError("explicit_memory_required")
+    normalized = value.strip().upper().removesuffix("B")
+    return normalized if normalized.endswith("K") else f"{mb}M"
+
 
 def _input_checks(
     text: str, resources: JsonDict, *, allow_checkpoint_input: bool = False,

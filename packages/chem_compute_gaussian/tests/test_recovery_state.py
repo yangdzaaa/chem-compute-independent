@@ -66,6 +66,23 @@ def test_remote_logs_follow_the_script_and_only_the_bound_slurm_job():
     assert engine.log_names({**args, "job_ids": ["../unknown"]}) == ["ion.log", "stdout", "stderr"]
 
 
+def test_malformed_resources_return_structured_configuration_errors():
+    text = b"# HF/STO-3G\n\nHydrogen\n\n0 2\nH 0.0 0 0\n\n"
+    result = GaussianProjectEngine(None).check({"h.gjf": text}, {"resources": ["invalid"]})
+    assert not result["can_submit"] and "resources_object_required" in result["configuration_blockers"]
+
+
+def test_kilobyte_memory_never_turns_into_zero_or_matches_a_different_request():
+    engine = GaussianProjectEngine(None)
+    args = {"input_file": "h.gjf", "remote_workdir": "/test/h",
+            "resources": {"nodes": 1, "ntasks": 1, "partition": "test", "walltime": "00:01:00",
+                          "mem": "512KB"}}
+    assert "#SBATCH --mem=512K\n" in engine.script(args)
+    args["resources"]["mem"] = "1048577K"
+    text = b"%mem=1GB\n%nprocshared=1\n# HF/STO-3G\n\nHydrogen\n\n0 2\nH 0.0 0 0\n\n"
+    assert "link0_memory_mismatch" in engine.check({"h.gjf": text}, args)["blockers"]
+
+
 @pytest.mark.parametrize("exclusive", [True, False])
 def test_gaussian_single_job_preserves_scheduler_options(exclusive):
     resources = {"nodes": 1, "ntasks": 2, "mem": "1GB", "partition": "test",

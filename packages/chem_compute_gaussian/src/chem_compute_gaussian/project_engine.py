@@ -16,8 +16,8 @@ from chem_compute_core.runtime_support import quote_linux
 from chem_compute_gaussian import toolkit
 from chem_compute_gaussian.input_validation import (
     _input_checks,
-    _memory_mb,
     render_gaussian_batch_sbatch,
+    slurm_memory,
 )
 from chem_compute_gaussian.workbench_adapter import GaussianWorkbenchAdapter
 
@@ -96,7 +96,8 @@ class GaussianProjectEngine(NativeProjectEngine):
                     audit["checkpoint_source_sha256"] = hashlib.sha256(contents[old]).hexdigest()
                 if checkpoints != [Path(name).stem + ".chk"]:
                     blockers.append("gaussian_new_checkpoint_must_match_input_stem")
-        if arguments.get("resources", {}).get("nodes", 1) != 1:
+        requested = arguments.get("resources")
+        if isinstance(requested, dict) and requested.get("nodes", 1) != 1:
             resources.append("gaussian_requires_one_explicit_node")
         blockers = list(dict.fromkeys(blockers))
         if blockers:
@@ -118,7 +119,7 @@ class GaussianProjectEngine(NativeProjectEngine):
         executable = str(arguments.get("executable") or os.environ.get("CHEM_COMPUTE_GAUSSIAN_EXECUTABLE") or "g16")
         script = render_gaussian_batch_sbatch(task_name=Path(name).stem, input_file=name,
             partition=resources["partition"], node=None, cpus=resources["ntasks"],
-            mem=f"{_memory_mb(str(resources['mem']))}M", scratch_root=arguments["remote_workdir"] + "/.scratch",
+            mem=slurm_memory(str(resources["mem"])), scratch_root=arguments["remote_workdir"] + "/.scratch",
             exclusive=resources.get("exclusive") is True, walltime=resources["walltime"],
             job_name=arguments.get("job_name"))
         script = script.replace("set -euo pipefail\n", "set -euo pipefail\nset -o noclobber\n" +

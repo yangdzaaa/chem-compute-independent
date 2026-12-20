@@ -27,6 +27,8 @@ Keep the MCP `task_id` and `task_record_ref`; query existing receipts through `c
 
 [Gaussian 分子输入](https://www.tau.ac.il/~ephraim/Gaussian_manual.pdf#page=15)可用元素符号或原子序数，电荷可显式带正号。例如 OH⁺ 的三重态可写成 `+1 3`，随后按顺序给出以 `8` 和 `1` 开头的两行笛卡尔坐标。跨引擎传递时核对 charge、multiplicity、元素顺序和实际键长。
 
+`resources` 用对象传入，核对 %mem 与 Slurm 节点内存。K 单位的正整数请求保留原值，避免向下截断成 0M 并意外请求整节点内存。见 [Slurm sbatch 内存选项](https://slurm.schedmd.com/sbatch.html#OPT_mem)。
+
 原生单作业用 `resources.exclusive=true` 申请独占，省略或设为 `false` 时沿用站点共享策略。`resources.ntasks` 与 `%NProcShared` 一致，Slurm 脚本使用一个任务及相应的每任务核数。指定 `job_name` 只改变调度名称。时间可写 `D-HH:MM:SS`。已有准备记录与新版脚本不符时，先核实未提交并重新准备。以下示例对已准备的任务预览脚本，不会提交。
 
 ```json mcp=chem_compute_project_submit case=gaussian_exclusive_preview

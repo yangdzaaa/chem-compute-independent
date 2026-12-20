@@ -6,6 +6,9 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 # ORCA 计算核对
 
 工作台修改关键词时会合并多行关键词并保留各行注释。单位切换会换算内嵌原子坐标，外部 xyzfile 需同步检查文件中的长度单位。
+
+单点计算可让 `sample.inp` 引用同名 `sample.xyz`，该坐标文件只属于输入。优化和 IRC 可能生成同名输出，须给初始 XYZ 使用独立文件名。回收将保留存在的 .carthess 和 .bibtex。前者不能直接当作驻点频率证明。资源用对象传入，Slurm 正整数 K 单位保持原值，不能截断为 0M。检查每进程 %maxcore 与进程总数的乘积。
+
 原生单节点作业使用 `resources.ntasks` 匹配 ORCA 进程数，`resources.exclusive=true` 另向 Slurm 申请独占，省略时保留站点调度策略。指定 `job_name` 只改变调度名称。时间可写 `D-HH:MM:SS`。检查脚本与准备记录是否一致，发生变化先核实未提交并重新准备。以下示例对已准备的任务预览脚本，不会提交。
 
 ```json mcp=chem_compute_project_submit case=orca_exclusive_preview

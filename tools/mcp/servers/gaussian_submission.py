@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 from chem_compute_core.project_engine import clock_duration_seconds
 from chem_compute_gaussian.input_validation import _input_checks as _input_checks
 from chem_compute_gaussian.input_validation import _memory_mb as _memory_mb
+from chem_compute_gaussian.input_validation import slurm_memory
 from chem_compute_ops.job_execution import (
     resolve_partition_walltime,
     submission_receipt_owned_by_caller,
@@ -199,7 +200,7 @@ def submit_gaussian_job(arguments: JsonDict) -> JsonDict:
         partition=str(resources["partition"]),
         node=None,
         cpus=resources["ntasks"],
-        mem=f"{_memory_mb(str(resources['mem']))}M",
+        mem=slurm_memory(str(resources["mem"])),
         scratch_root=workdir + "/.scratch",
         exclusive=resources.get("exclusive") is True,
         walltime="0" if resources["walltime"] == "UNLIMITED" else resources["walltime"],
