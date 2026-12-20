@@ -113,6 +113,20 @@ def test_release_decision_routes_negative_and_rejected_inputs_away_from_publisha
     assert rejected_decision.blockers == ["rejected_source_requires_rejected_decision"]
 
 
+def test_negative_request_without_a_counterexample_cannot_promote_a_claim() -> None:
+    decision = decide_release_decision(ReleaseDecisionRequest(
+        release_decision_id="release.unbound-negative",
+        target_ref="claim.unbound-negative",
+        evidence_records=[
+            _evidence("strong", EvidenceLevel.AUTHORIZED_REAL_COMPUTE, ClaimEligibility.EXTERNAL_RELEASE)
+        ],
+        requested_decision=ReleaseDecisionKind.NEGATIVE,
+    ))
+    assert decision.decision == ReleaseDecisionKind.DRAFT
+    assert decision.release_eligible is False
+    assert decision.blockers == ["negative_result_requires_negative_evidence"]
+
+
 def test_rejected_sources_cannot_raise_support_or_promote_a_draft() -> None:
     high = _evidence("primary", EvidenceLevel.PRIMARY_LITERATURE, ClaimEligibility.EXTERNAL_RELEASE)
     request = ReleaseDecisionRequest(
