@@ -55,6 +55,8 @@ For model-quality claims, assess leakage, independent validation, uncertainty, s
 
 When merging independent score files, retain each row's `weight_ref`, `weights_sha256`, ordered geometry and constraint hashes. Mixed versions under the same model are excluded within that group. A conflicting duplicate excludes that model's prediction for that candidate, even if a later copy repeats the first score. Inspect `issues`, `missing_candidates` and `missing_models` before interpreting partial ranks. Repair the conflicting source and rerun the comparison with a single verified row per key. Invalid force arrays leave energy ranks available but cannot establish force agreement.
 
+For a given model and head, a single reference may be recorded as either `model_ref` or `weight_ref`. Preserve both if they differ. Use one consistent digest across the compared candidates. In `aligned_frames`, partial digest coverage or a missing prediction excludes its comparison group. Restore the original score records and check `aligned.excluded_groups` before interpreting the reference check. Omit `geometry` for energy-only rows without geometry metadata. If present it must be an object, with any `species` given as an ordered array of element symbols.
+
 The following illustrative eV scores leave only b and c ranked until a is reconciled.
 
 ```json mcp=mlip_compare_model_agreement case=score_conflict
@@ -73,6 +75,8 @@ The following illustrative eV scores leave only b and c ranked until a is reconc
 ```
 
 ## Compare against a DFT reference
+
+Check `geometry.species` in atom order before pairing raw force arrays. A copied geometry digest cannot resolve contradictory species orders. For `ordered_species_mismatch`, recover the source geometries and use `aligned_frames` with the verified atom map. Preserve separate energy rankings while the force comparison is unresolved.
 
 Call `mlip_compare_model_agreement` with `result_rows=[]` and `aligned_frames`. Use full MLIP score records and forces from a matching DFT frame, such as `trajectory_health.first_force_reference`. Supply the DFT convergence, charge, magnetic state, method and energy convention separately from the force array. Map each DFT atom to its zero-based ML index in `atom_map`. Give groups in DFT order and match the cells, periodicity, constraint masks and force basis. Position tolerances use Å, force and near-zero thresholds use eV/Å, energies and torques use eV. Review raw and active rigid-force components separately. Unverified electronic states limit the result to geometry and force observations.
 
@@ -268,6 +272,8 @@ Local scoring and relaxation read the exact hashed path, including a literal `@`
 
 For a local multi-weight score, `model_workers=2` runs at most two isolated workers and preserves the input weight order. Set `threads` per weight and allow for both models' peak memory. A total fresh-frame budget requires `model_workers=1`. Retry failed weights with the same input and checkpoint setting.
 
+In `result_view="summary"`, identical score details reuse a file by SHA-256. Treat shared details as read-only. The receipt retains `calculator_evaluations`, `reused_frames`, `initial_scores_reused` and sums of per-frame worker times (`frame_wall_seconds`, `frame_cpu_seconds`) for that invocation. These times exclude model loading and do not measure total elapsed time. Use the ordinary result view for per-frame timings and reuse flags. A `compact_error` leaves available records in the reply. Check the output hash before retrying a relaxation. Correct the evidence storage issue before requesting a new archive.
+
 SevenNet, CHGNet and MatterSim score records report `graph_cutoffs_angstrom` when the native calculator exposes these values. For a force disagreement compare the observed weight digest, model version, dtype, graph cutoffs, atom map and periodic geometry. A cutoff identifies graph construction scope. Force comparisons can still differ because the models were trained separately.
 
 Use the same weight, electronic state and thread count with `checkpoint=true` to share exact ordered inputs between a scan and a short relaxation. The bare zero-height point preserves the original coordinates and atom order. For rotations, the scan unwraps the adsorbate before moving it and then restores each atom's original periodic image convention. The relaxation reports `initial_scores_reused` and the number of native `calculator_evaluations`. If the first score is missing, stale or damaged, the calculator evaluates the starting geometry. After interruption, repeat the same request to reuse completed frame checkpoints and recreate the remaining frames from their original inputs. Subsequent relaxation steps use the requested optimizer and forces.
@@ -315,6 +321,22 @@ Use `atomic_delta_page` for two receipts with the same scoring scope and candida
 ```
 
 ## Preoptimization Handoff
+
+Local relaxation exports an unlabeled ExtXYZ. ASE calculator results and the training fields `REF_energy`, `REF_forces`, `REF_stress`, `REF_virials`, `label_digest`, `config_weight` and `mlp_energy_ev` belong to the input geometry. Keep the original file and obtain fresh labels for the endpoint. Check any custom columns before reuse. For earlier exports, compare coordinates and source labels before accepting training data.
+
+This periodic Si example uses an intentionally short FIRE run. Score the same input with `mlip_score_structure` first, omitting `output`, `steps` and `fmax`. Matching checkpoints can seed relaxation even when recording tensile stress in eV/Å³. Inspect `initial_scores_reused`, `optimizer_converged` and the active force in eV/Å. The output is created exclusively. If publication fails, inspect any existing file before choosing a fresh path on a filesystem supporting hard links.
+
+```json mcp=mlip_relax_short case=unlabeled_endpoint
+{
+  "server": "mlip",
+  "tool": "mlip_relax_short",
+  "arguments": {
+    "execution_site": "local", "structure": "Labeled@Si.extxyz", "output": "relaxed.xyz",
+    "weight_ref": "chgnet-0.3.0", "threads": 1, "checkpoint": true,
+    "record_stress": true, "steps": 2, "fmax": 0.01, "dry_run": false
+  }
+}
+```
 
 For a local adsorption screen use `mlip_runtime_profile(execution_site="local",live_probe=true)` to check weight digests. This does not load calculators. In `mlip_score_structure` or `mlip_relax_short` pass `threads`, `checkpoint=true` and, for large responses, `compact=true` (read `details_path` and verify `details_sha256`). Set `adsorption` with zero-based `adsorbate_indices`, optional `layers` from bottom to top, `surface_indices`, outward `normal`, `axis` and `site_A`. Supply project-specific `ranges` keyed by sorted element pair, such as Cu-O, as [lower,upper] in distance / ASE covalent radii sum. Per-index `pair_ranges` override the pair rule. Use reviewed force `limits` for normal, parallel, internal and slab (eV/Å) and torque_eV. Unspecified chemistry remains unverified. For coadsorption, partition all adsorbate indices with `fragments`. The detailed forces give each fragment's net and torque about its own center of mass in both force bases. A far-field plateau also requires weak forces on every fragment when they are declared.
 

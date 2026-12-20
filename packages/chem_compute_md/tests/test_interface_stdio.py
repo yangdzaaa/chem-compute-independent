@@ -308,6 +308,23 @@ def test_router(tmp_path):
             example["paths"] = [str(tmp_path / name) for name in example["paths"]]
             example["topology"] = str(tmp_path / example["topology"])
             documented = await stream(example)
+            from ase import Atoms
+            from ase.io import write
+
+            aimd = skill_example(
+                "chem-md-real-compute-runbook", "md_analysis_interface", case="aimd_literal"
+            )
+            source = tmp_path / aimd["paths"][0]
+            write(source, [
+                Atoms("AuCN", positions=frame * 10, cell=[20] * 3, pbc=True)
+                for frame in xyz[:4]
+            ])
+            aimd.update(paths=[str(source)], topology=str(source))
+            await stream(aimd | dict(expected_last_step=18), expected="error")
+            trajectory = await stream(aimd)
+            assert trajectory["snapshots"][0]["step"] == 14
+            assert trajectory["lag_ps"][-1] == pytest.approx(0.006)
+            assert trajectory["mobile_msd_nm2"][-1] == pytest.approx(0.09)
             # Validate even when the first source has just one frame and
             # the first chunk of the next source already spans a cadence change.
             joined = []

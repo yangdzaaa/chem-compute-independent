@@ -197,7 +197,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="mlip_relax_short",
-            description="Run a bounded CPU MLIP relaxation on the configured target or execution_site=local; local output is an exclusively created extxyz file.",
+            description="Run a bounded MLIP relaxation on the configured target or execution_site=local. Local output is an exclusively created, unlabeled ExtXYZ. Check records for model predictions and optimizer convergence.",
             input_schema=object_schema(
                 {
                     "structure": {"type": "string"},
@@ -443,7 +443,7 @@ def tools() -> list[ToolSpec]:
             specification.input_schema["properties"]["result_view"] = {
                 "type": "string",
                 "enum": ["summary"],
-                "description": "Local only. Return counters and verified detail receipts with compact output.",
+                "description": "Local only. Return counters, frame timing totals and digest-pinned details. Summary files omit per-frame timing and reuse flags to share identical predictions across runs.",
             }
             frame_range = object_schema(
                 {

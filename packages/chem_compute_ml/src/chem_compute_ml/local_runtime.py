@@ -15,6 +15,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, cast
 
+from chem_compute_core.file_output import publish_new_bytes
 from chem_compute_core.local_process import local_science_environment, run_local_process
 
 from chem_compute_ml.local_catalog import read_catalog, select_local_model, verify_recipe
@@ -554,7 +555,10 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         raise ValueError("local_relaxation_fmax_out_of_range")
     output = None
     if relax:
-        output = Path(arguments["output"]).expanduser().resolve(strict=False)
+        requested = Path(arguments["output"]).expanduser()
+        if requested.is_symlink():
+            raise ValueError("local_output_exists")
+        output = requested.resolve(strict=False)
         if not output.is_relative_to(root) or not output.parent.is_dir():
             raise ValueError("local_output_must_be_in_existing_project_directory")
         if output.exists():
@@ -888,11 +892,22 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             ]
             result["initial_groups_merged_fraction"] = 1 - len(targets) / len(representatives)
     if output:
-        # Exclusive creation protects existing user work, including a late-arriving output.
-        with output.open("x", encoding="utf-8") as destination:
-            write(destination, frames, format="extxyz")
+        # ASE would otherwise serialize the input SinglePointCalculator at
+        # the *new* coordinates. MACE REF_* labels live outside that calculator.
+        for frame in frames:
+            for name in (
+                "REF_energy", "REF_forces", "REF_stress", "REF_virials",
+                "config_weight", "label_digest", "mlp_energy_ev",
+            ):
+                frame.info.pop(name, None)
+                frame.arrays.pop(name, None)
+            frame.info["label_status"] = "unlabeled"
+        destination = io.StringIO()
+        write(destination, frames, format="extxyz", write_results=False)
+        data = destination.getvalue().encode()
+        publish_new_bytes(output, data)
         result["output"] = str(output)
-        result["output_sha256"] = hashlib.sha256(output.read_bytes()).hexdigest()
+        result["output_sha256"] = hashlib.sha256(data).hexdigest()
     result.update(
         {
             "status": "ok",
@@ -924,8 +939,14 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         }
     )
     if arguments.get("compact"):
-        _compact_records(result, evidence, atomic_archive=arguments.get("atomic_archive", False),
-                         summary=summary)
+        try:
+            _compact_records(
+                result, evidence, atomic_archive=arguments.get("atomic_archive", False), summary=summary
+            )
+        except (OSError, ValueError) as exc:
+            # Preserve parsed scores and an already published relaxation when
+            # the optional details file could not be saved.
+            result.update(status="partial", compact_error=str(exc))
     return result
 
 
@@ -1014,43 +1035,50 @@ def _compact_agreement(agreement: dict[str, Any], *, evidence: Path) -> dict[str
 
 
 def _compact_records(result: dict[str, Any], evidence: Path, *, atomic_archive=False, summary=False) -> None:
+    from chem_compute_ml.atomic_results import _publish, write_atomic_results
+
     rows = result["records"]
     evidence.mkdir(exist_ok=True, parents=True)
     if atomic_archive:
-        from chem_compute_ml.atomic_results import write_atomic_results
-
         result["atomic_archive"] = write_atomic_results(rows, evidence, scope={
             k: result[k] for k in (
                 "model_identity", "requested_threads", "optimizer", "charge", "multiplicity", "external_field",
             )
             if k in result
         })
+    # Summary replays differ in worker timing and cache hits. Keep those
+    # counters on the invocation so the scientific detail file can be shared.
+    transient = {
+        "wall_seconds", "cpu_seconds", "original_wall_seconds", "reused",
+        "calculator_evaluations", "initial_score_reused",
+    }
     digest = hashlib.sha256()
-    with tempfile.NamedTemporaryFile(
-        dir=evidence, prefix="mlip-", suffix=".json", delete=False
-    ) as stream:
-        try:
-            stream.write(b"[")
-            digest.update(b"[")
-            for index, row in enumerate(rows):
-                payload = (b"," if index else b"") + json.dumps(
-                    row, allow_nan=False, separators=(",", ":")
-                ).encode()
-                stream.write(payload)
-                digest.update(payload)
-            stream.write(b"]")
-            digest.update(b"]")
-        except (OSError, ValueError, TypeError):
-            Path(stream.name).unlink(missing_ok=True)
-            raise
+    with tempfile.NamedTemporaryFile(dir=evidence, prefix="mlip-", suffix=".pending") as stream:
+        stream.write(b"[")
+        digest.update(b"[")
+        for index, row in enumerate(rows):
+            if summary:
+                row = {k: v for k, v in row.items() if k not in transient}
+            payload = (b"," if index else b"") + json.dumps(
+                row, allow_nan=False, separators=(",", ":"), sort_keys=summary,
+            ).encode()
+            stream.write(payload)
+            digest.update(payload)
+        stream.write(b"]")
+        digest.update(b"]")
+        path = evidence / f"mlip-scores-{digest.hexdigest()}.json"
+        _publish(stream, path, digest.hexdigest())
     result.update(
         {
-            "details_path": stream.name,
+            "details_path": str(path),
             "details_sha256": digest.hexdigest(),
             "files_written": True,
         }
     )
     if summary:
+        for key in ("wall_seconds", "cpu_seconds"):
+            if all(key in row for row in rows):
+                result[f"frame_{key}"] = math.fsum(row[key] for row in rows)
         if "atomic_archive" in result:
             archive = result["atomic_archive"]
             archive["frame_count"] = len(archive.pop("frames"))

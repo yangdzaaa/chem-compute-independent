@@ -649,15 +649,18 @@ def _evaluate(payload: Any) -> Any:
         if payload.get("checkpoint_dir"):
             if payload.get("content_identity"):
                 # The native calculator sees this exact ordered geometry, arrays and state.
-                score_key = _checkpoint_key([package_version, score_identity, "score"])
+                score_mode = ["score", "tensile_stress"] if payload.get("record_stress") else "score"
+                score_key = _checkpoint_key([package_version, score_identity, score_mode])
                 score_checkpoint = Path(payload["checkpoint_dir"]) / score_key
-                mode = "score" if optimizer_id == "none" else [
-                    optimizer_id, payload["max_steps"], payload["fmax_ev_per_angstrom"],
-                    payload.get("capture_trajectory", False),
-                ]
-                if payload.get("record_stress"):
-                    mode = [mode, "tensile_stress"]
-                key = _checkpoint_key([package_version, score_identity, mode])
+                key = score_key
+                if optimizer_id != "none":
+                    mode = [
+                        optimizer_id, payload["max_steps"], payload["fmax_ev_per_angstrom"],
+                        payload.get("capture_trajectory", False),
+                    ]
+                    if payload.get("record_stress"):
+                        mode = [mode, "tensile_stress"]
+                    key = _checkpoint_key([package_version, score_identity, mode])
             else:
                 legacy_identity = candidate
                 if candidate.get("frame_sha256"):
@@ -760,11 +763,16 @@ def _evaluate(payload: Any) -> Any:
                     raise ValueError("invalid_initial_score_dtype")
                 forces = np.asarray(previous["forces_ev_per_angstrom"], dtype=dtype)
                 props = {"energy": energy, "forces": forces}
+                if payload.get("record_stress"):
+                    tensor = np.asarray(previous["stress_tensile_ev_per_angstrom3"], dtype=float)
+                    if tensor.shape != (6,) or not np.isfinite(tensor).all():
+                        raise ValueError("invalid_initial_stress")
+                    props["stress"] = tensor
                 if previous.get("free_energy_ev") is not None:
                     props["free_energy"] = float(previous["free_energy_ev"])
                 if (
                     forces.shape != (len(atoms), 3) or not np.isfinite(forces).all()
-                    or not all(np.isfinite(v) for k, v in props.items() if k != "forces")
+                    or not all(np.isfinite(v) for k, v in props.items() if k in ("energy", "free_energy"))
                 ):
                     raise ValueError("invalid_initial_score")
             except (OSError, ValueError, TypeError, KeyError):

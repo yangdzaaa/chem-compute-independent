@@ -118,23 +118,30 @@ def fitted(spec):
     return result
 
 
-def test_sevennet_fit_and_optimizer_step_resume(spec):
+def test_sevennet_fit_and_optimizer_step_resume(spec, request):
     pytest.importorskip("sevenn")
-    request = {
+    import torch
+
+    # Mirror the single-thread worker for this two-atom restart comparison.
+    # Avoid a machine-wide OpenMP pool per parallel pytest worker.
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    request.addfinalizer(lambda: torch.set_num_threads(threads))
+    fit_request = {
         **spec, "backend": "sevennet", "epochs": 3,
         "learning_rate_decay": {"step_size_epochs": 1, "gamma": 0.8},
     }
     snapshots = {}
-    full = fit_mlp(request, on_step=(2, lambda step, state: snapshots.update({step: state})))
+    full = fit_mlp(fit_request, on_step=(2, lambda step, state: snapshots.update({step: state})))
     assert full["status"] == "ok", full
     assert snapshots[2]["offset"] == 2 and snapshots[2]["losses"] == []
-    resumed = fit_mlp(request, snapshot=snapshots[6], on_step=(2, lambda *_: None))
+    resumed = fit_mlp(fit_request, snapshot=snapshots[6], on_step=(2, lambda *_: None))
     assert resumed["status"] == "ok", resumed
     assert resumed["training_recovery"]["resumed_optimizer_steps"] == 6
     assert resumed["model_sha256"] == full["model_sha256"]
     assert resumed["epoch_weighted_mse"] == full["epoch_weighted_mse"]
     assert resumed["validation"] == full["validation"]
-    charged = deepcopy(request)
+    charged = deepcopy(fit_request)
     # NaCl has 28 electrons when neutral, so the charged configuration is a doublet.
     for row in charged["frames"]:
         row["source"]["electronic_state"] = {"charge": 1, "multiplicity": 2}
