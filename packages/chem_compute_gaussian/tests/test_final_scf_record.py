@@ -19,9 +19,17 @@ def _scf(token):
     return f" SCF Done: E(RHF) = {token} A.U.\n"
 
 
-@pytest.mark.parametrize("trailing", [_scf("-2.0"), " Frequencies --  200.0\n", " EUMP2 = -1.3\n"])
+@pytest.mark.parametrize("trailing", [
+    _scf("-2.0"), " Frequencies --  200.0\n", " EUMP2 = -1.3\n",
+    " Standard orientation:\n", " Input orientation:\n", " Optimization completed.\n",
+    " Center     Atomic                   Forces (Hartrees/Bohr)\n",
+])
 def test_appended_results_need_a_new_completed_step(trailing):
+    from chem_compute_gaussian.log_progress import advance
+
     text = PREFIX + NORMAL + trailing
+    live = advance(advance({}, (PREFIX + NORMAL).encode()), trailing.encode())
+    assert live["progress"]["reason"] == "ambiguous_restart_after_termination"
     scanner = GaussianLogScanner()
     scanner.consume(PREFIX + NORMAL)
     scanner.consume(trailing)

@@ -80,10 +80,17 @@ def test_bad_final_energy_cannot_reuse_earlier_step(tmp_path, bad):
         single_point_reference(text)
 
 
-def test_native_qualification_and_progress_reject_ambiguous_appended_results(tmp_path):
+@pytest.mark.parametrize("tail", [
+    "FINAL SINGLE POINT ENERGY -60.0", "CARTESIAN COORDINATES (ANGSTROEM)",
+    "CARTESIAN GRADIENT", "THE OPTIMIZATION HAS CONVERGED",
+])
+def test_native_qualification_and_progress_reject_ambiguous_appended_results(tmp_path, tail):
+    from chem_compute_orca.log_progress import advance
     from chem_compute_orca.project_engine import OrcaProjectEngine
 
-    text = OUTPUT + "FINAL SINGLE POINT ENERGY -60.0\n"
+    text = OUTPUT + tail + "\n"
+    live = advance(advance({}, OUTPUT.encode()), (tail + "\n").encode())
+    assert live["progress"]["reason"] == "ambiguous_restart_after_termination"
     assert "ambiguous_restart_after_termination" in assess_output(parse(tmp_path, text), {})["blockers"]
     assert assess_output(parse(tmp_path, text + OUTPUT), {})["status"] == "pass"
     progress = OrcaProjectEngine(None).progress(

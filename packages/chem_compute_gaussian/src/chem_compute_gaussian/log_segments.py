@@ -12,6 +12,8 @@ _BOUNDARY = re.compile(
 _TERMINATION = re.compile(r"^\s*(?:Normal termination of Gaussian|Error termination\b)", re.I)
 RESULT_LINE = re.compile(
     r"(?i)^[ \t]*(?:SCF Done:|Frequencies[ \t]+--|Excited State[ \t]+\d+|"
+    r"(?:Standard|Input|Z-Matrix)[ \t]+orientation:|Optimization (?:completed|stopped)\b|"
+    r"Center[ \t]+Atomic[ \t]+Forces[ \t]+\(Hartrees/Bohr\)|"
     r"\d+[ \t]+[A-Z][a-z]?[ \t]+Isotropic[ \t]*=|g_iso[ \t]*=|"
     r"Thermal correction to|Sum of electronic and|Zero-point correction[ \t]*=|"
     r"Counterpoise corrected energy|BSSE energy|ONIOM:[ \t]*(?:gridpoint|extrapolated energy))"

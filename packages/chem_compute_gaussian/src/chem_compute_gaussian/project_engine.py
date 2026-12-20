@@ -25,7 +25,7 @@ from chem_compute_gaussian.workbench_adapter import GaussianWorkbenchAdapter
 class GaussianProjectEngine(NativeProjectEngine):
     engine_id = "gaussian"
     adapter_version = "chem.compute.gaussian.native-project.v3"
-    analysis_version = "gaussian.toolkit.native.v6"
+    analysis_version = "gaussian.toolkit.native.v7"
     analysis_reads_bytes = True
     capabilities: ClassVar[dict[str, Any]] = {
         "input_mode": "existing_cartesian_or_checkpoint_gjf_com",
@@ -161,6 +161,8 @@ class GaussianProjectEngine(NativeProjectEngine):
             raise ValueError("gaussian_final_geometry_link1_requires_specialized_route")
         parsed = toolkit.parse_gaussian_file({"path": str(output),
             "python": sys.executable, "use_cclib": True})["parsed"]
+        if parsed.get("results_after_termination"):
+            raise ValueError("ambiguous_restart_after_termination")
         geometry = (parsed.get("cclib") or {}).get("geometry_xyz")
         if parsed.get("cclib_status", {}).get("status") != "ok" or not geometry or parsed.get("source_unchanged") is False:
             raise ValueError("gaussian_complete_final_geometry_unavailable")

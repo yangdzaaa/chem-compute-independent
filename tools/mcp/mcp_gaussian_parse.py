@@ -24,7 +24,7 @@ from mcp_project_context import (
 )
 from mcp_project_context import _project_facade_result_payload as _project_facade_result_payload
 
-_CONTRACT = "chem.compute.gaussian.text-summary.v5"
+_CONTRACT = "chem.compute.gaussian.text-summary.v6"
 
 
 @lru_cache(maxsize=1)

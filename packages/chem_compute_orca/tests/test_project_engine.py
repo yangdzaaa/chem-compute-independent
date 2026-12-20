@@ -233,6 +233,12 @@ def test_geometry_recovery_requires_verified_initial_binding_and_complete_final_
     data["atomcoords"].append([[0, 0, 0], [0, 0, float("nan")]])
     with pytest.raises(ValueError, match="complete_final_geometry_unavailable"):
         engine.final_geometry_inputs({"h2.inp": INPUT}, tmp_path / "h2.out", args)
+    data["atomcoords"].pop()
+    monkeypatch.setattr(module, "parse_output", lambda path: {
+        "source_unchanged": True, "cclib": reader, "results_after_termination": True,
+    })
+    with pytest.raises(ValueError, match="ambiguous_restart_after_termination"):
+        engine.final_geometry_inputs({"h2.inp": INPUT}, tmp_path / "h2.out", args)
 
 
 def test_progress_observes_the_current_output_tail_without_inventing_percentage():

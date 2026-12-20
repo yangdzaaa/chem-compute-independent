@@ -38,6 +38,8 @@ _ENERGY_LABELS = {label for labels in CORRELATED_METHODS.values() for label in l
 CORRELATION_MARKER = "|".join(re.escape(label) for label in sorted(_ENERGY_LABELS))
 RESULT_LINE = re.compile(
     r"(?im)^[ \t]*(?:FINAL SINGLE POINT ENERGY|VIBRATIONAL FREQUENCIES|IR SPECTRUM|RAMAN SPECTRUM|"
+    r"CARTESIAN (?:COORDINATES|GRADIENT)\b|(?:\*+[ \t]*)?THE OPTIMIZATION HAS CONVERGED\b|"
+    r"(?:\*+[ \t]*)?GEOMETRY OPTIMIZATION CYCLE\b|"
     r"ABSORPTION SPECTRUM|CHEMICAL SHIELDING SUMMARY|ELECTRONIC G-MATRIX|g\(tot\)|Raw HFC matrix|A\(Tot\)|"
     r"THERMOCHEMISTRY[ \t]+AT\b|Total Enthalpy[ \t]+\.|Final Gibbs free energy[ \t]+\.|"
     r"CAS-SCF STATES FOR BLOCK|NEVPT2 TOTAL ENERGIES|(?:"
