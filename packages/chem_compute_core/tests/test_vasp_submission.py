@@ -653,6 +653,29 @@ def test_project_vasp_explicit_unlimited_overrides_scheduler_default(submission_
     assert result["resources"]["walltime"] == "UNLIMITED"
 
 
+def test_day_walltime_survives_preview_and_review(submission_case):
+    module, args, _, _ = submission_case
+    resources = args["resources"]
+    resources["walltime"] = "1-02:03:04"
+    preview = module.submit_vasp_job(args, plan_only=True)
+    assert preview["status"] == "planned", preview["blockers"]
+    assert "#SBATCH --time=1-02:03:04\n" in preview["slurm_script"]
+    script = (
+        "#!/bin/bash\n#SBATCH --job-name=submission_case-relax\n#SBATCH --partition=short\n"
+        "#SBATCH --nodelist=node-a\n#SBATCH --nodes=1\n#SBATCH --ntasks=2\n"
+        "#SBATCH --time=26:03:04\nvasp_std\n"
+    )
+    assert module.validate_reviewed_slurm_script(
+        script, hashlib.sha256(script.encode()).hexdigest(), resources, "submission_case-relax"
+    ) == ["node-a"]
+    for other in ["02:03:04", "1-02:03:05", "bad"]:
+        changed = script.replace("26:03:04", other)
+        with pytest.raises(ValueError, match="resource_mismatch:time"):
+            module.validate_reviewed_slurm_script(
+                changed, hashlib.sha256(changed.encode()).hexdigest(), resources, "submission_case-relax"
+            )
+
+
 def test_reviewed_script_accepts_only_unlimited_or_omitted_time(submission_case) -> None:
     module, arguments, _, _ = submission_case
     resources = {**arguments["resources"], "walltime": "UNLIMITED"}

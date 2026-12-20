@@ -30,6 +30,22 @@ _LATTICE_TEMPERATURE = re.compile(
     re.IGNORECASE,
 )
 _OUTCAR_TOTAL_ENERGY_RECORD = re.compile(r"free[ \t]+energy[ \t]+TOTEN[ \t]*=[ \t]*(\S*)")
+
+
+def collect_ionic_settings(line: str, settings: JsonDict) -> None:
+    """Separate VASP's effective ionic parameters from the INCAR echo."""
+    if "NSW" in line:
+        match = re.fullmatch(r"\s*NSW\s*=\s*(\d+)\s*(number of steps for IOM)?\s*", line)
+        if match:
+            settings["NSW" if match[2] else "requested_nsw"] = int(match[1])
+    elif "NBLOCK" in line and (match := re.match(r"\s*NBLOCK\s*=\s*(\d+);\s*KBLOCK\s*=\s*(\d+)", line)):
+        settings.update(NBLOCK=int(match[1]), KBLOCK=int(match[2]))
+    elif "IBRION" in line and (match := re.match(r"\s*IBRION\s*=\s*(-?\d+)\s+ionic relax", line)):
+        settings["IBRION"] = int(match[1])
+    elif "POTIM" in line and (match := re.match(r"\s*POTIM\s*=\s*(\S+)\s+time-step for ionic-motion", line)):
+        settings["POTIM"] = match[1]
+
+
 _OUTCAR_OTHER_ENERGIES = {
     "energy_without_entropy_ev": re.compile(r"energy\s+without\s+entropy\s*=\s*(\S*)"),
     "energy_sigma0_ev": re.compile(r"energy\(sigma->0\)\s*=\s*(\S*)"),
@@ -325,6 +341,7 @@ def outcar_collector(
         "max_force_ev_per_ang": None,
         "aimd_temperature_history_schema_version": AIMD_TEMPERATURE_HISTORY_SCHEMA_VERSION,
         "aimd_temperature_history": [],
+        "ionic_settings": {},
         "nions": None,
         "frequency_mode_count": 0,
         "frequency_imaginary_mode_count": 0,
@@ -387,6 +404,9 @@ def outcar_collector(
         for line in text.splitlines():
             if re.match(r"^\s*vasp\.\d", line):
                 summary["run_header_count"] += 1
+                summary["ionic_settings"].clear()
+            if "=" in line:
+                collect_ionic_settings(line, summary["ionic_settings"])
             cycles.consume_line(line)
             if history_limit and (moment := _OUTCAR_MAGNETIZATION_RECORD.search(line)):
                 summary["last_reported_total_moment_mu_b"] = _finite_outcar_energy_number(moment[1])

@@ -9,6 +9,23 @@ KPOINTS = "Gamma\n0\nGamma\n1 1 1\n0 0 0\n"
 BAND_KPOINTS = "Path\n8\nLine-mode\nReciprocal\n0 0 0 ! G\n0.5 0 0 ! X\n"
 
 
+@pytest.mark.parametrize("exclusive", [None, False, True])
+def test_native_slurm_matches_explicit_resources(exclusive):
+    from chem_compute_vasp.project_engine import VaspProjectEngine
+
+    resources = {"partition": "short", "nodes": 1, "ntasks": 4, "walltime": "1-02:03:04", "mem": "4GB"}
+    if exclusive is not None:
+        resources["exclusive"] = exclusive
+    script = VaspProjectEngine(None).script({
+        "resources": resources, "task_id": "md", "remote_workdir": "/scratch/md",
+        "launcher": "mpirun", "executable": "vasp_std",
+    })
+    assert script.count("#SBATCH --exclusive\n") == int(bool(exclusive))
+    assert "#SBATCH --time=1-02:03:04\n" in script
+    assert "#SBATCH --mem=4G\n" in script
+    assert "'mpirun' '-np' '4' 'vasp_std'" in script
+
+
 def test_native_static_artifacts_feed_band_preparation(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[3]
     monkeypatch.syspath_prepend(str(root / "packages" / "chem_compute_core" / "tests"))

@@ -1511,7 +1511,7 @@ def output_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_parse_aimd",
-            description="Summarize AIMD trajectory and temperature, with optional Slow Growth REPORT integration.",
+            description="Check AIMD trajectory coverage against requested and effective NSW, temperature and POTIM. Return handoff parameters only for consistent evidence. Optional Slow Growth REPORT integration.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},

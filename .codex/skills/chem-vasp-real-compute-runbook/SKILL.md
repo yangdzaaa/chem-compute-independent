@@ -423,6 +423,8 @@ Inspect current schemas for operation-specific resource and write limits.
 
 ## AIMD 轨迹交接
 
+核对 `requested_nsw`、`effective_nsw` 和 `nsw_source`。VASP 6.2.1 实测请求 7 步、NBLOCK=2 的氢分子轨迹只执行了 6 步。完整 OUTCAR 证实生效步数恰好落在 [KBLOCK × NBLOCK](https://vasp.at/wiki/NBLOCK) 的整块边界且输入回显、温度和轨迹一致时，按实际执行长度交接，并报告 `effective_nsw_differs_from_request`。若需要足额采样，按物理时间补跑，勿把截断日志推断为自动调整。
+
 ```json mcp=vasp_parse_aimd case=sampled_nve
 {"server":"vasp","tool":"vasp_parse_aimd","arguments":{"workdir":"/path/to/aimd","drift_window_steps":6}}
 ```
@@ -478,6 +480,8 @@ For remote VASP preparation, a local licensed `POTCAR` is not always required. I
 ```
 
 ## VASPKIT Execution Location
+
+原生输入目录和项目提交都保留显式的 `resources.exclusive=true`。超过一天的有界时限可写成 `1-02:03:04`，与 `26:03:04` 等长。审核脚本按总秒数匹配申请时限。原生目录修改独占选项或时限后重新 prepare，确认脚本哈希更新。参见 [Slurm 的 --time 格式](https://slurm.schedmd.com/sbatch.html#OPT_time)。
 
 自动生成的 VASP 脚本指定 `ntasks` 时服从站点分配策略，不再强制整节点独占。显式 `resources.exclusive=true` 请求独占，`whole_node=true` 仍要求独占并从分配结果获取 MPI 进程数。复核脚本保留其原有指令，明确指定的独占选项必须与脚本一致。分区配置可能依然分配整节点，检查实际 AllocCPUS。参见 [Slurm sbatch 的 exclusive 选项](https://slurm.schedmd.com/sbatch.html#OPT_exclusive)。
 
