@@ -63,8 +63,7 @@ def _projection(x, box, surface, edges_nm):
     return z, edges, area, normal, period, volume
 
 
-def _profile(z, edges, area, block, times=None, elapsed_times=None):
-    counts = np.array([np.histogram(row, edges)[0] for row in z])
+def _profile(z, edges, area, block, times=None, elapsed_times=None, *, counts):
     density = counts / (area[:, None] * np.diff(edges))
     blocks = density.reshape(-1, block, len(edges) - 1).mean(axis=1) / 0.602214076
     inside = (z >= edges[0]) & (z <= edges[-1])
@@ -281,6 +280,20 @@ def analyze_frames(
     mobile = indices(indices(carbon) + indices(nitrogen))
     indices(indices(surface) + mobile)
     z, edges, area, normal, period, volume = _projection(x, box, surface, edges_nm)
+    from chem_compute_md.double_layer import _bins as layer_bins
+    from chem_compute_md.layer_pairs import layer_populations
+
+    profiles, populations = {}, []
+    for label, sites in (("C", carbon), ("N", nitrogen)):
+        heights = z[:, sites]
+        counts = layer_populations(layer_bins(heights, edges), len(edges) - 1)
+        profiles[label] = _profile(
+            heights, edges, area, block_frames, t if sampling_diagnostics else None,
+            elapsed_times=t if tick else None, counts=counts,
+        )
+        if joint_blocks:
+            populations.append(counts)
+        del heights, counts
     result = dict(
         frames=n,
         molecules=molecular,
@@ -297,22 +310,7 @@ def analyze_frames(
         lag_ps=(t - t[0]).tolist(),
         edges_nm=edges.tolist(),
         blocks=n // block_frames,
-        C=_profile(
-            z[:, carbon],
-            edges,
-            area,
-            block_frames,
-            t if sampling_diagnostics else None,
-            elapsed_times=t if tick else None,
-        ),
-        N=_profile(
-            z[:, nitrogen],
-            edges,
-            area,
-            block_frames,
-            t if sampling_diagnostics else None,
-            elapsed_times=t if tick else None,
-        ),
+        **profiles,
         scientific_qualification_passed=False,
         limitations=[
             "Atomic molarity along a cross b. Laboratory MSD includes cell motion; nonaffine MSD integrates minimum-image increments after mapping the preceding frame into the current cell. Assumes continuous lattice basis.",
@@ -388,8 +386,9 @@ def analyze_frames(
         if stride != 1:
             raise ValueError("joint_blocks requires stride=1")
         result["joint_blocks"] = exposure_blocks(
-            t, z, edges, area, carbon, nitrogen, block_frames, elapsed=bool(tick)
+            t, edges, area, populations, block_frames, elapsed=bool(tick)
         )
+        del populations
     if surface_motion:
         from chem_compute_md.surface_motion import observe_motion, report_motion
 
@@ -402,7 +401,6 @@ def analyze_frames(
         if not joint_blocks or not tick:
             raise ValueError("joint_contact_nm requires joint_blocks and the explicit time grid")
         from chem_compute_md.contact_exposure import attach_contact_blocks, contact_moments
-        from chem_compute_md.double_layer import _bins as layer_bins
 
         contact = contact_moments(
             x[:, carbon],
@@ -455,7 +453,6 @@ def analyze_frames(
         sem = np.std(block_cos, axis=0, ddof=1) / np.sqrt(len(block_cos))
         result["orientation_block_sem"] = [float(v) if np.isfinite(v) else None for v in sem]
         if tick:
-            from chem_compute_md.double_layer import _bins as layer_bins
             from chem_compute_md.time_statistics import elapsed_orientation
 
             bins = layer_bins(z[:, a], edges)
@@ -672,10 +669,14 @@ def analyze_frames(
 
 
 def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=None, **options):
-    import mdtraj as md
+    from chem_compute_md.trajectory_stream import _identity, blocks, xdr_discard_time
 
-    from chem_compute_md.trajectory_stream import _identity, blocks
-
+    if "native" in options and "aimd" in options:
+        raise ValueError("choose either native or aimd trajectory input")
+    if ("native" in options or "aimd" in options) and (
+        options.pop("growing", False) or "chunk_frames" in options
+    ):
+        raise ValueError("growing and chunk_frames require an XTC/TRR source")
     if "time_dependent" in options.get("charge_profile", {}) and (
         options.get("detail") == "density" or replicas or "aimd" in options
     ):
@@ -773,6 +774,21 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 outcomes = list(pool.map(analyze_group, groups))
         else:
             outcomes = [analyze_group(g) for g in groups]
+        # Each trajectory may be internally consistent but refer to a different
+        # element or type at the same selected index. Never average such runs.
+        orders = {}
+        for i, run in enumerate(outcomes):
+            for label, identity in (
+                ("AIMD element order", run.get("ordered_symbols_sha256")),
+                ("LAMMPS atom types", run.get("lammps_type_evidence", {}).get("ordered_types_sha256")),
+            ):
+                if identity is None or orders.setdefault(label, identity) == identity:
+                    continue
+                error = f"inconsistent {label} across replicas at seed {run['seed']}"
+                if not isolate:
+                    raise ValueError(error)
+                outcomes[i] = dict(seed=run["seed"], error=error)
+                break
         runs = [run for run in outcomes if "error" not in run]
         failures = [run for run in outcomes if "error" in run]
         if failures:
@@ -975,6 +991,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         )
         verify_sources()
         return result
+    import mdtraj as md
+
     from chem_compute_md.joint_blocks import bind_block_sources, observe_block_sources
 
     top = md.load_topology(str(topology))
@@ -1013,8 +1031,9 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     )
     parts = []
     start = total = 0
+    threshold = xdr_discard_time(discard_ps)
     for batch in reader:
-        skip = int(np.searchsorted(batch[1], discard_ps))
+        skip = int(np.searchsorted(batch[1], threshold))
         start += skip
         if skip == len(batch[1]):
             continue

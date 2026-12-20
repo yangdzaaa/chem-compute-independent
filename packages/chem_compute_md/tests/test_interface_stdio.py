@@ -319,12 +319,26 @@ def test_router(tmp_path):
                 Atoms("AuCN", positions=frame * 10, cell=[20] * 3, pbc=True)
                 for frame in xyz[:4]
             ])
-            aimd.update(paths=[str(source)], topology=str(source))
+            aimd.update(paths=[str(source)])
             await stream(aimd | dict(expected_last_step=18), expected="error")
             trajectory = await stream(aimd)
             assert trajectory["snapshots"][0]["step"] == 14
             assert trajectory["lag_ps"][-1] == pytest.approx(0.006)
             assert trajectory["mobile_msd_nm2"][-1] == pytest.approx(0.09)
+            assert len(trajectory["ordered_symbols_sha256"]) == 64
+            await stream(aimd | dict(step_interval=3), expected="error")
+            await stream(aimd | dict(step_interval=2, topology=str(source)))
+            reordered = tmp_path / "NC@Au.extxyz"
+            write(reordered, [
+                Atoms("AuNC", positions=frame[[0, 2, 1]] * 10, cell=[20] * 3, pbc=True)
+                for frame in xyz[:4]
+            ])
+            paired = aimd | dict(seed=11, replicas=[dict(paths=[str(reordered)], seed=12)])
+            await stream(paired, expected="error")
+            isolated = await stream(paired | dict(isolate_failures=True), expected="partial")
+            assert "ensemble" not in isolated
+            assert isolated["failed_replicas"][0]["seed"] == 12
+            assert isolated["replicas"][0]["seed"] == 11
             # Validate even when the first source has just one frame and
             # the first chunk of the next source already spans a cadence change.
             joined = []
@@ -901,6 +915,14 @@ def test_router(tmp_path):
             await stream(lammps, expected="error")
             path.write_text(dump)
             assert (await stream(lammps))["lammps_type_evidence"] == lmp["lammps_type_evidence"]
+            other = tmp_path / "other-types.lammpstrj"
+            other.write_text(dump.replace("2 2 1", "2 4 1"))
+            typed_pair = lammps | dict(seed=21, replicas=[dict(paths=[str(other)], seed=22)])
+            await stream(typed_pair, expected="error")
+            isolated = await stream(typed_pair | dict(isolate_failures=True), expected="partial")
+            assert "ensemble" not in isolated
+            assert "atom types" in isolated["failed_replicas"][0]["error"]
+            await stream(lammps | dict(aimd=aimd["aimd"]), expected="error")
             event_args = online_example | dict(
                 residence_events={"kind": "hydrogen", "index": 0},
                 residence_event_page={"offset": 0, "limit": 1},

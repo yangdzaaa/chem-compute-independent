@@ -27,6 +27,12 @@ Use `chem_compute_project_*` or the applicable domain tool first for every MD op
 
 在 `md_engine_gromacs_run` 或 `md_engine_lammps_run` 中按 [Slurm sbatch 的时间格式](https://slurm.schedmd.com/sbatch.html#OPT_time) 设置 `resources.walltime` 或 `resources.time`。例如 `"05:00"` 是 5 分钟，5 小时写作 `"05:00:00"`。计划按整分钟向上取整，`"01:15"` 申请 75 秒，`walltime` 为 `"00:02:00"`，`walltime_seconds` 为 120。若因时长冲突被拒绝，核对两个字段是否一致，保留其中一个。已提交的任务按实际 Slurm 时限监控。
 
+单个 TPR、GROMACS 流水线及 LAMMPS 作业均支持 `resources.exclusive=true`，向 Slurm 申请[独占节点](https://slurm.schedmd.com/sbatch.html#OPT_exclusive)。仍按程序并行方式指定核数和内存。省略或设为布尔值 `false` 时沿用分区共享策略。核对实际目录后可先预览，`planned` 只说明参数检查通过。已准备的 LAMMPS 项目改变独占设置后应重新准备，若提交回执不明先用 `reconcile` 核对。
+
+```json mcp=md_engine_gromacs_run case=exclusive_tpr
+{"operation":"preview","remote_root":"/scratch/project","remote_workdir":"/scratch/project/calculations/md_01","tpr_path":"md.tpr","resources":{"nodes":1,"cpus_per_task":4,"exclusive":true,"walltime":"00:05:00"}}
+```
+
 For multiple saved MD analyses use `chem_compute_project_tasks` with `view=results` and `task_ids`. Review available sampling and MSD fit diagnostics, units and limitations. A stored candidate diffusion coefficient requires separate scientific review. Reanalyze changed trajectories before comparing them.
 
 Chem Compute MCP is actively improving. Confirm an apparent missing or incomplete capability against live discovery, then use the authorized direct route for ordinary work if it can complete the same operation. Record the exact MCP gap and direct-route outcome as described in `chem-real-compute-orchestration`; keep it separate from MD statistical qualification. `controlled` gates still apply.
@@ -70,6 +76,14 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 ## 界面轨迹与自由能调用
 
 先用 `chem_compute_list_tools` 查看 `md-engine` 和 `md-analysis` 的完整输入。确认安装版是否有下列字段。开发分支验收通过本工作树的 stdio MCP 入口。
+
+`md_analysis_interface` 的 `discard_ps` 保留起点帧。XTC/TRR 按解码时间戳的单精度比较，例如每 0.01 ps 保存一次，指定 0.03 ps 时从第三个间隔末开始，再应用 `stride`。旧增量状态若可能漏帧会重读一次，返回 `discard_precision_changed`。请检查起始步、保留帧数和完整分块数。
+
+距离直方图按输入的十进制分箱，含左端、不含右端。下例的 0.3 落入 [0.3, 0.4)，0.4 不计入。输入距离须已应用所需的周期边界处理，所有长度取同一单位。原始计数尚未按球壳体积和粒子密度归一化。
+
+```json mcp=md_analysis_rdf_from_distances case=decimal_edges
+{"distances":[0.29,0.3,0.4],"bin_width":0.1,"r_max":0.4}
+```
 
 1. 用 `md_system_preflight` 的 `parameters.packmol` 指定盒长 nm、容差 Å、种子、各组分电荷和分子数或目标 mol/L。核对实际取整、电中性、拓扑顺序。可用 `openmm_check` 检查本机 GRO/TOP。初始装箱可加 `verify_packmol_positions=true`，查 `openmm.packing_placement` 中各组分与共享离子的原子区间和实际高度。该检查使用原配方和几何区域，适用于尚未平衡和扩散的装箱坐标。固定电极应另外核对其模板绝对位置。用 `gromacs_pipeline` 传 EM、NVT、NPT、生产 MDP 和独立种子。检查平衡区间、实际末步、检查点和日志，再将 `interface_inputs` 中的相对路径对照回收目录解析。
 2. `md_analysis_interface` 接收 `paths`、`topology`、`surface`、`carbon`、`nitrogen`、`edges_nm`、`discard_ps`、`stride`、`block_frames`。索引从零开始，法向为 a×b。原子浓度按瞬时分箱体积计算。XTC/TRR 使用保存的 ps 和晶格。OpenMM DCD 传 `native.engine=openmm`。LAMMPS 周期文本 dump 须包含 id 和 element，或提供 type 列及 `native.type_symbols`。按 ID 排序后必须与拓扑元素顺序匹配。传 `first_step`、`step_interval` 和单步 `dt`，OpenMM 与 lammps_metal 用 ps，lammps_real 用 fs，时间原点按第 0 步为 0。AIMD 的 `frame_interval_fs` 是相邻保存帧的时间。
@@ -747,13 +761,16 @@ GROMACS 跨阶段使用绝对步号时，设 `require_contiguous_time=true` 并�
 
 [GROMACS 2022 手册](https://manual.gromacs.org/2022/user-guide/mdp-options.html#mdp-nstxout)称 TRR 会写末步坐标。[2022.2 的轨迹写出实现](https://github.com/gromacs/gromacs/blob/v2022.2/src/gromacs/mdlib/trajectory_writing.cpp)及实测均按绝对步号取模，最终构型单独保存。下面的算例积分到 303 步，常规轨迹从 200 到 300 步。先核对日志中的实际末步和轨迹步号。只有确认另存了第 303 步的完整坐标时，去掉固定 `step_interval`，保留 `step_clock`，改用 `expected_last_step=303`、`sampling_tick_ps=0.002` 和 `max_interval_ps=0.02`。缺失计划帧时先找回正确源段。
 
-AIMD 分析按实际路径读取带 `@` 的 ExtXYZ 或 XDATCAR。若提供 `expected_last_step`，按文件帧数和声明的 `aimd.first_step`、`aimd.step_interval` 核对，不能据此排除文件内部漏帧。分析中源文件变化时，待写入稳定后重读。
+AIMD 分析按实际路径读取带 `@` 的 ExtXYZ 或 XDATCAR，使用内嵌拓扑。若提供 `expected_last_step`，按文件帧数和声明的 `aimd.first_step`、`aimd.step_interval` 核对，不能据此排除文件内部漏帧。顶层 `step_interval` 如有须与内部声明一致。续跑时声明首帧的 `first_time_ps`（默认 0）。AIMD 和原生轨迹按声明的十进制时间网格保留 `discard_ps` 边界帧。分析中源文件变化时，待写入稳定后重读。
 
-以下周期性 Au、C、N 三原子轨迹含四帧。单步 1 fs，每两步保存一帧。提取索引 2 应对应第 14 步，首末帧相距 0.006 ps。
+独立副本合并前核对每个索引。AIMD 对照元素序列，含类型的 LAMMPS dump 按 ID 排序后对照类型序列，同时提供 element 与 type 时须与 `type_symbols` 一致。元素或类型相同的原子仍需另核对具体身份。若副本冲突，先按原始结构重建映射。可设 `isolate_failures=true` 保留与首份可用序列一致的结果，缺失副本时不计算总体均值。
+
+以下周期性 Au、C、N 三原子轨迹含四帧。单步 1 fs，每两步保存一帧。提取索引 2 应对应第 14 步，首末帧相距 0.006 ps。使用 ASE 读取内嵌拓扑时无需 MDTraj。设置 `joint_blocks=true` 且 `stride=1` 可按与浓度剖面相同的分层计数核对每块的原子观测次数。分层包含左边界，最后一层也包含右端点。同一 AIMD 文件兼作拓扑和轨迹时，两个来源字段共用一次内容校验结果。
 
 ```json mcp=md_analysis_interface case=aimd_literal
 {
-  "paths": ["CN@Au.extxyz"], "topology": "CN@Au.extxyz",
+  "paths": ["CN@Au.extxyz"],
+  "joint_blocks": true,
   "aimd": {"frame_interval_fs": 2, "first_step": 10, "step_interval": 2},
   "expected_last_step": 16, "discard_ps": 0, "stride": 1, "block_frames": 2,
   "carbon": [1], "nitrogen": [2], "surface": [0], "edges_nm": [0, 0.5],

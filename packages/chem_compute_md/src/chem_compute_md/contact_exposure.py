@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from chem_compute_md.layer_pairs import nullable
+from chem_compute_md.layer_pairs import layer_populations, nullable
 from chem_compute_md.time_statistics import elapsed_blocks
 
 
@@ -17,14 +17,7 @@ def contact_moments(c_xyz, n_xyz, cell, bins, area, edges, cutoff, vectors, char
             "joint_contact_nm must be positive and within half the shortest cell height"
         )
     layers_c, layers_n = bins[:, :c_count], bins[:, c_count:]
-    populations = []
-    for layers in (layers_c, layers_n):
-        frame, atom = np.nonzero((layers >= 0) & (layers < layer_count))
-        index = frame * layer_count + layers[frame, atom]
-        populations.append(
-            np.bincount(index, minlength=len(cell) * layer_count).reshape(-1, layer_count)
-        )
-    c, n = populations
+    c, n = (layer_populations(group, layer_count) for group in (layers_c, layers_n))
     pairs = np.zeros_like(c)
     batch = max(1, 32768 // pair_count)
     for start in range(0, len(cell), batch):

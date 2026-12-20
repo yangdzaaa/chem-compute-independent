@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+from fractions import Fraction
+from math import ceil
 from pathlib import Path
 
 import numpy as np
@@ -389,6 +391,11 @@ def distance_windows(specs, topology, pair, time_range):
     return rows, sources
 
 
+def _declared_start(discard_ps, first_ps, interval_ps):
+    """Use the declared decimal grid once, before subsampling the floating trace."""
+    return max(0, ceil((Fraction(str(discard_ps)) - first_ps) / interval_ps))
+
+
 def native_frames(paths, topology, spec, discard, stride, seed, options, analyze):
     import mdtraj as md
 
@@ -436,7 +443,8 @@ def native_frames(paths, topology, spec, discard, stride, seed, options, analyze
     if options.pop("step_interval", step) != step:
         raise ValueError("inconsistent native step interval")
     time = (first + step * np.arange(len(x))) * dt
-    start = int(np.searchsorted(time, discard))
+    grid_dt = Fraction(str(spec["dt"])) / (1000 if engine == "lammps_real" else 1)
+    start = _declared_start(discard, first * grid_dt, step * grid_dt)
     result = analyze(
         times_ps=time[start:], boxes_nm=cells[start:], xyz_nm=x[start:], stride=stride, **options
     )
@@ -557,6 +565,9 @@ def _join_lammps(paths, top, spec):
         checked_frames=all_frames,
     )
     if type_identity is not None:
+        evidence["ordered_types_sha256"] = hashlib.sha256(
+            json.dumps(type_identity, separators=(",", ":")).encode()
+        ).hexdigest()
         evidence["id_type_sha256"] = hashlib.sha256(
             json.dumps([identity, type_identity], separators=(",", ":")).encode()
         ).hexdigest()
@@ -592,6 +603,7 @@ def _lammps_identities(stream, n_atoms, types):
                 raise ValueError("LAMMPS requires atom IDs and element or type_symbols")
             id_col = cols.index("id")
             type_col = cols.index("type") if "type" in cols else None
+            element_col = cols.index("element") if "element" in cols else None
             mapping = {}
             for _ in range(n_atoms):
                 row = stream.readline().split()
@@ -603,6 +615,11 @@ def _lammps_identities(stream, n_atoms, types):
                 atom_type = int(row[type_col]) if type_col is not None else None
                 if atom_type is not None and (atom_type <= 0 or (types and atom_type > len(types))):
                     raise ValueError("LAMMPS type missing from type_symbols")
+                if (
+                    types and atom_type is not None and element_col is not None
+                    and row[element_col] != types[atom_type - 1]
+                ):
+                    raise ValueError(f"LAMMPS element conflicts with type_symbols at ID {key}")
                 mapping[key] = atom_type
             ids = sorted(mapping)
             yield timestep, ids, [mapping[key] for key in ids] if type_col is not None else None
@@ -625,6 +642,8 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze):
     first = spec["first_step"]
     if interval <= 0 or step <= 0 or not np.isfinite(interval):
         raise ValueError("positive frame and step intervals required")
+    if options.pop("step_interval", step) != step:
+        raise ValueError("inconsistent AIMD step interval")
     xyz = []
     cells = []
     symbols = None
@@ -641,7 +660,11 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze):
     if target is not None and (not xyz or first + (len(xyz) - 1) * step != target):
         raise ValueError("AIMD frame count differs from the declared final step")
     times = spec.get("first_time_ps", 0) + np.arange(len(xyz)) * interval
-    start = int(np.searchsorted(times, discard))
+    start = _declared_start(
+        discard,
+        Fraction(str(spec.get("first_time_ps", 0))),
+        Fraction(str(spec["frame_interval_fs"])) / 1000,
+    )
     result = analyze(
         times_ps=times[start:], xyz_nm=xyz[start:], boxes_nm=cells[start:], stride=stride, **options
     )
@@ -661,5 +684,6 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze):
     if sources is not None:
         bind_block_sources(result, sources, first + np.arange(start, len(xyz)) * step, seed)
     return dict(
-        seed=seed, duplicates_removed=0, source_format=fmt, declared_time_grid=spec, **result
+        seed=seed, duplicates_removed=0, source_format=fmt, declared_time_grid=spec,
+        ordered_symbols_sha256=hashlib.sha256(" ".join(symbols).encode()).hexdigest(), **result
     )

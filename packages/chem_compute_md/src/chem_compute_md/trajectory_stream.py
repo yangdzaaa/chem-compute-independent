@@ -8,10 +8,20 @@ from pathlib import Path
 
 import numpy as np
 
+from chem_compute_md.layer_pairs import layer_populations
 from chem_compute_md.trajectory_state import json_state_numbers
 
 CHECKPOINT_BYTES = 2 * 1024**2
 JOIN_TAIL_FRAMES = 8
+
+
+def xdr_discard_time(discard_ps):
+    """Match MDTraj's single-precision XTC/TRR times before promotion for analysis."""
+    if not np.isfinite(discard_ps):
+        raise ValueError("require a finite trajectory discard time")
+    if abs(discard_ps) > float(np.finfo(np.float32).max):
+        return discard_ps
+    return float(np.float32(discard_ps)) or discard_ps
 
 
 def _read(stream, count, atoms, read_stats=None):
@@ -360,12 +370,7 @@ def _integrate_density(bins, area, widths, split, times, elapsed):
 def _integrate_joint(bins, area, widths, split, times, state, residence=None):
     """Integrate simultaneous C/N moments with one carried observation at each join."""
     layers = len(widths)
-    populations = []
-    for group in (bins[:, :split], bins[:, split:]):
-        rows, cols = np.where((group >= 0) & (group < layers))
-        index = rows * layers + group[rows, cols]
-        populations.append(np.bincount(index, minlength=len(times) * layers).reshape(-1, layers))
-    carbon, nitrogen = populations
+    carbon, nitrogen = (layer_populations(group, layers) for group in (bins[:, :split], bins[:, split:]))
     product = carbon * nitrogen / (area[:, None] * widths) ** 2
     occupied = (carbon > 0) & (nitrogen > 0)
     if residence is not None:
@@ -1048,7 +1053,14 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     if shell:
         settings.append("shell_exchange_bounds_v2")
     encoded_settings = json.dumps(json_state_numbers(settings), sort_keys=True).encode()
-    config = hashlib.sha256(b"direct_cell_projection_v2:" + encoded_settings).hexdigest()
+    old_config = hashlib.sha256(b"direct_cell_projection_v2:" + encoded_settings).hexdigest()
+    threshold = xdr_discard_time(discard)
+    # Only a time rounded down can recover a frame previously skipped by
+    # searchsorted, changing the stride phase and all subsequent blocks.
+    config = (
+        hashlib.sha256(b"xdr_discard_v3:" + encoded_settings).hexdigest()
+        if threshold < discard else old_config
+    )
     files = [_identity(p) for p in paths]
     state = dict(state or {})
     rebuilt = False
@@ -1059,10 +1071,14 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             rebuilt = True
     done = len(state.get("files", []))
     growing = options.get("growing", False)
-    previous_projection = bool(state and state["config"] != config)
-    if previous_projection:
+    replay_reason = None
+    if state and state["config"] != config:
         legacy = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
-        if state["config"] != legacy:
+        if state["config"] == old_config:
+            replay_reason = "discard_precision_changed"
+        elif state["config"] == legacy:
+            replay_reason = "cell_projection_changed"
+        else:
             raise ValueError("resume state does not match analysis settings")
     old_files = state.get("files", [])
     old_segments = state.get("segments", [])
@@ -1089,7 +1105,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     prechecked_bytes = 0
     prefix_digest = None
     prefix_changed = False
-    if (rebuild_changed or previous_projection) and grows_in_place:
+    if (rebuild_changed or replay_reason) and grows_in_place:
         prechecked_bytes = state["cursor"]["bytes"]
         prefix_digest = hashlib.sha256()
         with Path(paths[matching]).open("rb") as handle:
@@ -1105,10 +1121,10 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         raise ValueError(
             "resume state does not match closed segments; confirm sources before rebuilding"
         )
-    if previous_projection:
-        # Old moments and segment checkpoints can assign exact bin edges
-        # differently. Retain the source checks above, then replay only once.
-        reason = "cell_projection_changed"
+    if replay_reason:
+        # Old moments can differ at a cell or time boundary. Retain the
+        # source checks above, then replay only once.
+        reason = replay_reason
         state, checkpoints, done = {}, {}, 0
         grows_in_place, prefix_digest = False, None
     elif changed:
@@ -1300,7 +1316,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         total += len(t)
         if total > 1:
             dt = (float(t[-1]) - first) / (total - 1)
-        skip = int(np.searchsorted(t, discard))
+        skip = int(np.searchsorted(t, threshold))
         take = slice(skip + (-raw) % stride, None, stride)
         raw += len(t) - skip
         if not len(t[take]):

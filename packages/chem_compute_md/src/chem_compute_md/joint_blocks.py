@@ -45,13 +45,9 @@ def _joint_residence(times, occupied, width, boundaries):
     return rows, evidence
 
 
-def exposure_blocks(t, z, edges, area, carbon, nitrogen, width, *, elapsed=False):
+def exposure_blocks(t, edges, area, counts, width, *, elapsed=False):
     if (len(t) // width) * (len(edges) - 1) > 100_000:
         raise ValueError("joint block output exceeds 100,000 block-layer values")
-    counts = [
-        np.array([np.histogram(frame, edges)[0] for frame in z[:, ids]])
-        for ids in (carbon, nitrogen)
-    ]
     carbon_counts, nitrogen_counts = counts
     volumes = area[:, None] * np.diff(edges)
     conversion = volumes * 0.602214076
@@ -148,11 +144,15 @@ def observe_block_sources(topology, paths):
 
 def bind_block_sources(result, sources, steps, seed):
     identities = []
+    digests = {}
     for path, before in sources:
         if _stamp(path) != before:
             raise ValueError(f"joint block source changed during analysis: {path}")
-        with path.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        # An AIMD file is both the embedded topology and the trajectory.
+        if (path, before) not in digests:
+            with path.open("rb") as stream:
+                digests[path, before] = hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = digests[path, before]
         if _stamp(path) != before:
             raise ValueError(f"joint block source changed during hashing: {path}")
         identities.append({"path": str(path.resolve()), "sha256": digest, "bytes": before[2]})

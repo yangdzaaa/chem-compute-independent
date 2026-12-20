@@ -416,6 +416,7 @@ class LammpsProjectEngine(NativeProjectEngine):
                     f"#SBATCH --job-name={arguments.get('job_name') or Path(name).stem}",
                     f"#SBATCH --partition={resources['partition']}",
                     f"#SBATCH --nodes={resources['nodes']}",
+                    *(["#SBATCH --exclusive"] if resources.get("exclusive") is True else []),
                     f"#SBATCH --ntasks={resources['ntasks']}",
                     f"#SBATCH --time={resources['walltime']}",
                     f"#SBATCH --mem={resources['mem']}",

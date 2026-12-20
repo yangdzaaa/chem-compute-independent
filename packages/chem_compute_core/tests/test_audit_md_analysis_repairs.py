@@ -45,6 +45,22 @@ def test_ordinary_statistics_need_no_research_refs(tmp_path, mode):
         assert not result["can_promote_to_claim_evidence"]
 
 
+def test_distance_histogram_preserves_decimal_boundaries():
+    import math
+
+    with execution_mode_scope("assist"):
+        data = analysis.md_analysis_rdf_from_distances(
+            {"distances": [math.nextafter(0.3, 0), 0.3, 0.4], "bin_width": 0.1, "r_max": 0.4}
+        )
+        assert [b["count"] for b in data["bins"]] == [0, 0, 1, 1]
+        assert data["bins"][3]["r_min"] == 0.3
+        exact = analysis.md_analysis_rdf_from_distances(
+            {"distances": [0.07], "bin_width": 0.01, "r_max": 0.14}
+        )
+        assert len(exact["bins"]) == 14
+        assert all(b["r_max"] > b["r_min"] for b in exact["bins"])
+
+
 def test_controlled_ref_presence_is_not_scientific_validation():
     with execution_mode_scope("controlled"):
         missing = analysis.md_analysis_readiness_gate({})

@@ -3,6 +3,21 @@
 import numpy as np
 
 
+def layer_populations(bins, layers):
+    """Count sites by frame and layer without retaining an atom-by-layer grid."""
+    counts = np.empty((len(bins), layers), dtype=np.int64)
+    # Bound temporary indices in full analyses while preserving streaming chunks.
+    chunk = max(1, 262_144 // max(layers, bins.shape[1]))
+    for start in range(0, len(bins), chunk):
+        part = bins[start : start + chunk]
+        frames, sites = np.nonzero((part >= 0) & (part < layers))
+        index = frames * layers + part[frames, sites]
+        counts[start : start + chunk] = np.bincount(
+            index, minlength=len(part) * layers
+        ).reshape(-1, layers)
+    return counts
+
+
 def nullable(a):
     return np.where(np.isfinite(a), a, None).tolist()
 

@@ -11,7 +11,7 @@ def series(tmp_path):
         "system\n4\n    1ELE     AU    1   0.000   0.000   0.000\n    2MOL      C    2   0.100   0.100   0.100\n    2MOL      N    3   0.200   0.100   0.100\n    3SOL      O    4   0.200   0.500   0.500\n 2 2 2\n"
     )
 
-    def write(name, idx, bad=False):
+    def write(name, idx, bad=False, spacing=0.25):
         path = str(tmp_path / name)
         ids = np.array(idx)
         xyz = np.array(
@@ -32,7 +32,7 @@ def series(tmp_path):
         with md.open(path, "w") as stream:
             stream.write(
                 xyz,
-                time=ids * 0.25,
+                time=ids * spacing,
                 step=steps.astype(np.int32),
                 box=np.tile(2 * np.eye(3), (len(ids), 1, 1)),
             )
@@ -49,6 +49,52 @@ def series(tmp_path):
         block_frames=2,
     )
     return args, write
+
+
+@pytest.mark.parametrize("suffix", ["xtc", "trr"])
+def test_discard_includes_saved_decimal_time_in_both_readers(series, suffix):
+    import hashlib
+    import json
+
+    from chem_compute_md.trajectory_state import json_state_numbers
+    from chem_compute_md.trajectory_stream import _identity
+
+    args, write = series
+    args.update(discard_ps=0.03, extract=[0], chunk_frames=2)
+    path = write("step." + suffix, range(13), spacing=0.01)
+    for detail in ("full", "density"):
+        result = analyze_segments([path], detail=detail, **args)
+        assert result["frames"] == 10
+        key = "snapshots" if detail == "full" else "indexed_snapshots"
+        assert result[key][0]["step"] == 60
+    state = result["resume_state"]
+    settings = {k: v for k, v in args.items() if k not in ("topology", "discard_ps", "stride", "extract", "chunk_frames")}
+    old = [_identity(args["topology"]), 0.03, 1, None, settings]
+    state["config"] = hashlib.sha256(
+        b"direct_cell_projection_v2:" + json.dumps(json_state_numbers(old), sort_keys=True).encode()
+    ).hexdigest()
+    state.pop("state_sha256")
+    state["state_sha256"] = hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
+    refreshed = analyze_segments([path], detail="density", resume_state=state, **args)
+    assert refreshed["recovery"]["reason"] == "discard_precision_changed"
+    assert refreshed["frames"] == 10
+    warm = analyze_segments([path], detail="density", resume_state=refreshed["resume_state"], **args)
+    assert warm["new_frames"] == 0
+    later = analyze_segments([path], detail="density", **(args | {"discard_ps": 0.030001}))
+    assert later["frames"] == 9
+
+
+def test_layer_histograms_match_numpy_on_edges_and_across_chunks():
+    from chem_compute_md.double_layer import _bins
+    from chem_compute_md.layer_pairs import layer_populations
+
+    z = np.random.default_rng(4812).uniform(-1, 1, (1051, 257))
+    edges = np.array([-0.8, -0.5, -0.02, 0, 0.234, 0.85])
+    z[:30] = 2
+    z[30:35, :len(edges)] = edges
+    z[-1] = edges[-1]
+    expected = np.array([np.histogram(row, edges)[0] for row in z])
+    np.testing.assert_array_equal(layer_populations(_bins(z, edges), len(edges) - 1), expected)
 
 
 def test_density_rebuilds_old_cell_projection_once(series):
@@ -1374,6 +1420,20 @@ def test_engine_units(series, tmp_path):
     )
     typed = analyze_segments([str(dump)], native=native, **args)
     assert typed["time_ps"] == reference["time_ps"]
+    for engine, dt in (("lammps_real", 0.3), ("lammps_metal", 0.0003)):
+        sample = analyze_segments(
+            [str(dump)], native=native | dict(engine=engine, dt=dt),
+            extract=[0], **(args | dict(discard_ps=0.012)),
+        )
+        assert sample["frames"] == 6 and sample["snapshots"][0]["step"] == 40
+    conflict = tmp_path / "typed-element.dump"
+    conflict.write_text(
+        dump.read_text().replace("id type", "id type element")
+        .replace("1 1 ", "1 1 Au ").replace("2 2 ", "2 2 C ")
+        .replace("3 3 ", "3 3 N ").replace("4 4 ", "4 4 O ")
+    )
+    with pytest.raises(ValueError, match="type_symbols"):
+        analyze_segments([str(conflict)], native=native | dict(type_symbols=["Au", "O", "N", "C"]), **args)
     frames = ["ITEM: TIMESTEP" + block for block in dump.read_text().split("ITEM: TIMESTEP")[1:]]
     left, right = tmp_path / "left.dump", tmp_path / "right.dump"
     left.write_text("".join(frames[:5]))

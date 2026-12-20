@@ -54,6 +54,7 @@ def test_project_route_reuses_prepared_contract(tmp_path):
             "nodes": 1,
             "ntasks": 1,
             "partition": "64cores",
+            "exclusive": True,
             "walltime": "00:05:00",
             "mem": "1G",
         },
@@ -65,6 +66,7 @@ def test_project_route_reuses_prepared_contract(tmp_path):
             return check({k: v.read_bytes() for k, v in sources.items()}, arguments)
 
         def submit(self, arguments, script, outputs):
+            assert script.count("#SBATCH --exclusive\n") == 1
             assert "srun 'lmp' -in 'input.in' -log log.lammps" in script
             assert outputs == ["log.lammps", "final.restart", "trace.lammpstrj", "stdout", "stderr"]
             return {"status": "planned", "submit_executed": False}
@@ -85,6 +87,8 @@ def test_project_route_reuses_prepared_contract(tmp_path):
         engine="lammps_real", dt=1.0, step_interval=10, first_step=0
     )
     plan = {"engine_adapter_version": checked["engine_adapter_version"], "check": checked}
+    shared = args | dict(_project_preparation_plan=plan, resources=args["resources"] | {"exclusive": False})
+    assert engine.call("submit", shared)["blockers"] == ["submission_script_changed_check_stale"]
     assert engine.call("submit", args | dict(_project_preparation_plan=plan))["status"] == "planned"
     edited = args | dict(_project_preparation_plan=plan, module="LAMMPS/other")
     assert engine.call("submit", edited)["blockers"] == ["submission_script_changed_check_stale"]
@@ -149,6 +153,15 @@ def test_lammps_source_stdio(tmp_path):
         async with stdio_client(server) as streams, ClientSession(*streams) as session:
             await session.initialize()
             await session.call_tool("chem_compute_list_servers", {})
+            name = "md_engine_gromacs_run"
+            request = skill_example("chem-md-real-compute-runbook", name, case="exclusive_tpr")
+            reply = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(server="md-engine", tool=name, arguments=request),
+            )
+            planned = reply.structuredContent["result"]
+            assert planned["status"] == "planned" and not planned["submission_performed"]
+            assert planned["plan"]["resources"]["exclusive"] is True
             schema = await session.call_tool(
                 "chem_compute_list_tools",
                 dict(server="md-engine", detail="full", tool="md_engine_lammps_protocol_preview"),
@@ -279,7 +292,11 @@ def test_dedicated_lammps_binds_hash_and_renders_script(tmp_path):
     )
     plan, blockers = lammps_run_plan(args, run_id="test")
     assert not blockers
+    assert "#SBATCH --exclusive" not in _gromacs_submit_command(plan)
+    plan, blockers = lammps_run_plan(args | {"resources": {"exclusive": True}}, run_id="test")
+    assert not blockers
     command = _gromacs_submit_command(plan)
+    assert command.count("#SBATCH --exclusive") == 1
     assert ".chem-compute-lammps-md.submit" in command
     assert "srun --ntasks=1" in command
     assert "PIPELINE_INPUT_CHANGED" in command
