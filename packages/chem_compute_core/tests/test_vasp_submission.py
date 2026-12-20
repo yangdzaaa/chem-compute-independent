@@ -132,6 +132,19 @@ def test_recovered_checkpoint_is_a_required_hash_bound_input(submission_case):
     assert not result["submission_attempted"]
 
 
+def test_remote_only_potcar_keeps_identity_without_fictional_snapshot(submission_case):
+    module, arguments, workdir, snapshot = submission_case
+    expected = _prepared_input_identity(workdir)
+    (workdir / "POTCAR.symbols").write_text("TITEL = PAW_PBE H 01Jan2000\nVRHFIN =H: s1\n")
+    (workdir / "POTCAR").unlink()
+    row = next(row for row in snapshot["remote"]["files"] if row["name"] == "POTCAR")
+    row.update(fetched=False, exists=True, dataset_end_count=1)
+    result = module.submit_vasp_job({**arguments, "expected_input_identity": expected})
+    assert result["status"] == "planned", result
+    assert result["input_identity"]["POTCAR"] == expected["POTCAR"]
+    assert result["input_identity"]["INCAR"]["snapshot_path"] == str(workdir / "INCAR")
+
+
 def test_input_only_remote_snapshot_keeps_bound_checkpoint_metadata(tmp_path):
     vasp = import_vasp_server()
     workdir = tmp_path / "restart"

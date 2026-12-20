@@ -1405,6 +1405,37 @@ def test_legacy_recovery_ignores_only_inherited_script_hash(project, native_geom
     assert hydrate_task(args)[0][key] == "b" * 64
 
 
+@pytest.mark.parametrize("legacy", [True, False])
+def test_original_recovery_pins_remote_only_potcar_without_reading_probe_paths(project, legacy):
+    from project_tasks import latest_task, save_task_event
+
+    server, args, _ = project
+    args = seed(args)
+    identity = latest_task(args)["input_identity"]
+    identity["POTCAR"] = {"sha256": "a" * 64, "bytes": 512}
+    if legacy:
+        identity["POTCAR"]["snapshot_path"] = "/not-a-task-snapshot/expired/POTCAR"
+    save_task_event(args, action="submit", result={"status": "submitted", "job_id": "123",
+                                                   "input_identity": identity})
+    recover = task_tool(server, "recover", lambda **kw: pytest.fail("local recovery must not submit"))
+    request = {**args, "new_task_id": "original-retry", "execute": True,
+               "new_remote_workdir": "/scratch/project/calculations/Cu111_static_02"}
+    result = recover(request)
+    assert result["status"] == "inputs_recovered", result
+    child = latest_task({**args, "task_id": "original-retry"})
+    assert child["context"]["remote_input_sources"] == {"POTCAR": args["remote_workdir"] + "/POTCAR"}
+    assert child["context"]["expected_remote_hashes"] == {"POTCAR": "a" * 64}
+    assert child["input_identity"]["POTCAR"] == {"bytes": 512, "sha256": "a" * 64}
+    assert not (Path(result["workdir"]) / "POTCAR").exists()
+    assert recover(request)["recovery_reused"]
+    extra = Path(result["workdir"]) / "POTCAR"
+    extra.write_bytes(b"different local potential")
+    assert recover(request)["blockers"] == ["recovery_destination_content_mismatch"]
+    extra.unlink()
+    (Path(args["workdir"]) / "POTCAR").symlink_to("unavailable")
+    assert recover(request)["blockers"] == ["recovery_input_symlink_forbidden"]
+
+
 def test_recovery_uses_new_directory_and_hash_verified_original_inputs(project):
     from project_tasks import latest_task
 

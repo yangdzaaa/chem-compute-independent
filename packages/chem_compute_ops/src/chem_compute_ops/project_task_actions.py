@@ -1535,15 +1535,41 @@ class _ProjectTaskActions:
             return self.blocked("recovery_source_outside_project")
         names = list(record.get("input_identity") or {})
         inputs: list[tuple[str, bytes]] = []
+        remote_potential = None
         for name in names:
             if Path(name).name != name:
                 continue
             path = original / name
+            if path.is_symlink():
+                return self.blocked("recovery_input_symlink_forbidden")
             snapshot = record["input_identity"][name].get("snapshot_path")
+            remote_only_candidate = (
+                name == "POTCAR" and source.get("engine") == "vasp"
+                and source.get("backend") == "remote"
+            )
             allowed_root = original
             if not path.exists() and snapshot:
-                allowed_root = Path(configured_authorization_context(source)["evidence_root"])
-                path = Path(snapshot)
+                evidence = Path(configured_authorization_context(source)["evidence_root"])
+                # Retain valid, durable snapshots. A remote-only POTCAR may
+                # instead have an obsolete path outside the evidence tree.
+                if not remote_only_candidate or Path(snapshot).is_relative_to(evidence):
+                    allowed_root = evidence
+                    path = Path(snapshot)
+            if remote_only_candidate and not path.exists() and not path.is_symlink():
+                # Older submissions recorded a disposable validation path even
+                # for remote-only potentials. Bind to the actual parent run and
+                # let staging verify its digest before creating the child.
+                remote_potential = _safe_input_identity(record).get(name)
+                if not remote_potential or remote_potential["bytes"] == 0:
+                    return self.blocked("recovery_input_identity_changed")
+                if (
+                    not old_remote.startswith(root.rstrip("/") + "/")
+                    or ".." in Path(old_remote).parts
+                    or root != record["context"].get("remote_root")
+                    or old_remote != record["context"].get("remote_workdir")
+                ):
+                    return self.blocked("recovery_source_outside_project")
+                continue
             if path.is_symlink() or not path.resolve().is_relative_to(allowed_root):
                 return self.blocked("recovery_input_symlink_forbidden")
             if path.is_file():
@@ -1588,6 +1614,12 @@ class _ProjectTaskActions:
                 next_args[key] = str(destination / Path(source[key]).name)
         recovered_identity = {name: {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
                               for name, data in inputs}
+        if remote_potential:
+            if (destination / "POTCAR").is_symlink() or (destination / "POTCAR").exists():
+                return self.blocked("recovery_destination_content_mismatch")
+            next_args["remote_input_sources"] = {"POTCAR": old_remote.rstrip("/") + "/POTCAR"}
+            next_args["expected_remote_hashes"] = {"POTCAR": remote_potential["sha256"]}
+            recovered_identity["POTCAR"] = remote_potential
         existing_child = latest_task(next_args)
         if existing_child:
             lineage = existing_child.get("lineage") or {}
@@ -1612,6 +1644,7 @@ class _ProjectTaskActions:
                 "new_workdir": str(destination),
                 "new_remote_workdir": remote,
                 "input_files": [name for name, _ in inputs],
+                **({"remote_input_sources": next_args["remote_input_sources"]} if remote_potential else {}),
                 "submission_performed": False,
             }
         destination.mkdir(parents=True, exist_ok=True)
@@ -1639,6 +1672,7 @@ class _ProjectTaskActions:
             "workdir": str(destination),
             "remote_workdir": remote,
             **task_record_receipt(receipt),
+            **({"remote_input_sources": next_args["remote_input_sources"]} if remote_potential else {}),
             "submission_performed": False,
             "message": "已在新目录恢复原始输入。提交时仍会重新检查许可、资源和远端输入。",
         }

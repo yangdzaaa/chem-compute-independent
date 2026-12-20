@@ -946,7 +946,9 @@ def _validate_staged_inputs(request, result, arguments, expected_plan):
         name: {
             "sha256": digest,
             "bytes": (metadata.get(name) or {}).get("size"),
-            "snapshot_path": str(snapshot / name),
+            # POTCAR and restart binaries may be checked entirely on the host.
+            # Never advertise a nonexistent temporary file as a local snapshot.
+            **({"snapshot_path": str(snapshot / name)} if (snapshot / name).is_file() else {}),
             **(
                 {"text": (snapshot / name).read_text(encoding="utf-8", errors="replace")}
                 if name == "INCAR" and (snapshot / name).is_file()
