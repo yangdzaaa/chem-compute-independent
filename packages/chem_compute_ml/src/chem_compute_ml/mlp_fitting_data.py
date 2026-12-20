@@ -183,14 +183,19 @@ def split_geometry_key(atoms):
     numbers = atoms.numbers.tolist()
     counts = Counter(numbers)
     anchor_species = min(counts, key=lambda number: (counts[number], number))
-    representatives = []
-    for i, number in enumerate(numbers):
-        if number == anchor_species:
-            wrapped = (((scaled - scaled[i]) % 1).round(7) % 1).tolist()
-            representatives.append(sorted(zip(numbers, wrapped, strict=True)))
+
+    def representative(origin):
+        wrapped = (((scaled - origin) % 1).round(7) % 1).tolist()
+        return sorted(zip(numbers, wrapped, strict=True))
+
+    # Retain only the current minimum instead of a full O(n²) list of
+    # Python coordinate triples for single-element trajectories.
+    canonical = min(
+        representative(scaled[i]) for i, number in enumerate(numbers) if number == anchor_species
+    )
     gram = np.round(atoms.cell.array @ atoms.cell.array.T, 7)
     gram[gram == 0] = 0.0
-    return digest(["rigid_motion_invariant", gram.tolist(), min(representatives)])
+    return digest(["rigid_motion_invariant", gram.tolist(), canonical])
 
 
 def frame_from_force_reference(

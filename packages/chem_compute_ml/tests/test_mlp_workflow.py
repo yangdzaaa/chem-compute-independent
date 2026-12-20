@@ -2766,6 +2766,24 @@ def test_dataset_revision_large_single_label_change_and_leakage(tmp_path):
         )
 
 
+def test_repartition_keeps_unchanged_neighbors_of_withdrawn_labels():
+    from chem_compute_ml.mlp_dataset import _prepare_dataset_shards, dataset_bucket
+
+    entries = {f"f{i}": {"frame": {"split": "train"}} for i in range(1024)}
+    document = {"entries": entries, "retired": {}}
+    refs, _ = _prepare_dataset_shards(document, None, entries)
+    same_bucket = [key for key in entries if dataset_bucket(key) == dataset_bucket("f0")]
+    assert len(same_bucket) > 1
+    document["retired"]["f0"] = entries.pop("f0")
+    revised, pending = _prepare_dataset_shards(document, {"shards": refs}, ["f0"])
+    assert len(pending) == 1
+    shard = json.loads(next(iter(pending.values())))
+    assert set(shard["entries"]) == set(same_bucket) - {"f0"}
+    assert set(shard["retired"]) == {"f0"}
+    rebuilt, _ = _prepare_dataset_shards(document, None, entries.keys() | {"f0"})
+    assert revised == rebuilt
+
+
 def test_indexed_revision_at_100000_frames(tmp_path):
     from chem_compute_ml.mlp_dataset import read_dataset_shards, revise_published_dataset
 

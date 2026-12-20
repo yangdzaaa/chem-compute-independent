@@ -31,6 +31,7 @@ from chem_compute_ml.mlp_fitting_data import (
     canonical_labels,
     digest,
     mace_label_extxyz,
+    split_geometry_key,
 )
 
 
@@ -267,6 +268,18 @@ def test_reordered_periodic_duplicate_is_rejected(spec, translation, angle):
         duplicate[key] = (np.asarray(duplicate[key]) @ rotation).tolist()
     request["frames"][-1]["geometry"] = duplicate
     assert fit_mlp(request)["code"] == "cross_split_duplicate_geometry"
+
+
+def test_single_element_split_identity_matches_persisted_key():
+    from ase import Atoms
+
+    atoms = Atoms(
+        "Cu128", positions=np.random.default_rng(128).normal(size=(128, 3)),
+        cell=[9, 9, 9], pbc=True,
+    )
+    key = split_geometry_key(atoms)
+    assert key == "bbf1e7a9050711dbff06ec5eff23a39ca9d6a2c88d533e41a83c6576cd3a068a"
+    assert split_geometry_key(atoms[::-1]) == key
 
 
 def test_force_energy_and_stress_finite_differences(fitted):

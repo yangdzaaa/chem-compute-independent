@@ -136,16 +136,18 @@ def _prepare_dataset_shards(revision, previous, changed_ids):
     """Write affected immutable shards before the caller publishes the new revision."""
     refs = dict(previous["shards"]) if previous else {}
     touched = {dataset_bucket(frame_id) for frame_id in changed_ids}
+    # An initial publication normally touches all 256 buckets. Partition once,
+    # retaining references to existing entries instead of rehashing every ID
+    # for each bucket. Include unchanged neighbors of edited or retired labels.
+    grouped = {bucket: {"entries": {}, "retired": {}} for bucket in touched}
+    if touched:
+        for field in ("entries", "retired"):
+            for frame_id, row in revision[field].items():
+                bucket = dataset_bucket(frame_id)
+                if bucket in grouped:
+                    grouped[bucket][field][frame_id] = row
     pending = {}
-    for bucket in sorted(touched):
-        shard = {
-            field: {
-                frame_id: row
-                for frame_id, row in revision[field].items()
-                if dataset_bucket(frame_id) == bucket
-            }
-            for field in ("entries", "retired")
-        }
+    for bucket, shard in sorted(grouped.items()):
         if not (shard["entries"] or shard["retired"]):
             refs.pop(bucket, None)
             continue
