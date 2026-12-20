@@ -21,6 +21,8 @@ from chem_compute_orca.inputs import (
     inspect_input,
 )
 from chem_compute_orca.results import (
+    OPTIMIZATION_CONVERGED,
+    OPTIMIZATION_FAILURE,
     PARSER_CONTRACT,
     assess_output,
     current_segment,
@@ -258,7 +260,9 @@ class OrcaProjectEngine(NativeProjectEngine):
             "percentage": None,
             "phase": phase,
             "normal_termination_observed": normal,
-            "optimization_convergence_observed": "THE OPTIMIZATION HAS CONVERGED" in text,
+            "optimization_convergence_observed": (
+                OPTIMIZATION_CONVERGED in text and not OPTIMIZATION_FAILURE.search(text)
+            ),
             "source_file": {
                 key: item[key]
                 for key in ("name", "tail_sha256", "mtime_ns", "truncated")

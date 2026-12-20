@@ -21,7 +21,7 @@ from chem_compute_core.molecular_spectroscopy import build_infrared_spectrum
 from chem_compute_orca.electronic_methods import NORMAL_END, RESULT_LINE, RUN_ERROR
 from chem_compute_orca.inputs import NUMBER, printed_number
 
-PARSER_CONTRACT = "orca.native-output.v10"
+PARSER_CONTRACT = "orca.native-output.v11"
 
 SCAN_STEP = re.compile(r"^[ \t*=-]*RELAXED SURFACE SCAN\s+(?:STEP|POINT)\s*[:#]?\s*(\d+)\b", re.I)
 IRC_POINT = re.compile(r"^[ \t*=\-]*IRC[ \t]+(?:STEP|POINT)[ \t]*[:#]?[ \t]*(\d+)\b", re.I | re.M)
@@ -35,11 +35,16 @@ SCAN_COORDINATE = re.compile(
     rf"^[ \t*]*(Bond|Angle|Dihedral)\s*\(\s*([0-9, \t]+)\)\s*:\s*({NUMBER})[ \t*]*$",
     re.I,
 )
-SCAN_FAILURE = re.compile(
+# ORCA 6.1 may terminate normally at MaxIter. Do not match the intermediate
+# "has not yet converged" line from ordinary optimization cycles.
+OPTIMIZATION_CONVERGED = "THE OPTIMIZATION HAS CONVERGED"
+OPTIMIZATION_FAILURE = re.compile(
+    r"(?m:^[ \t*=-]*(?:WARNING[ \t:!]+)?(?:THE )?(?:"
     r"OPTIMIZATION (?:DID NOT CONVERGE|HAS NOT CONVERGED)|"
-    r"MAXIMUM NUMBER OF OPTIMIZATION CYCLES REACHED|" + RUN_ERROR.pattern,
+    r"MAXIMUM NUMBER OF OPTIMIZATION CYCLES REACHED)\b)",
     re.I,
 )
+SCAN_FAILURE = re.compile(OPTIMIZATION_FAILURE.pattern + "|" + RUN_ERROR.pattern, re.I)
 FINAL_ENERGY = re.compile(rf"FINAL SINGLE POINT ENERGY[ \t]+({NUMBER})")
 _FINAL_RECORD = re.compile(r"(?m)^[ \t]*(FINAL SINGLE POINT ENERGY\b[^\r\n]*)")
 _JOB_VERSION = re.compile(r"Program Version\s+\S+")
@@ -177,9 +182,16 @@ def electronic_route(segment):
     return " ".join(route)
 
 
+def initial_frequencies_only(segment: str) -> bool:
+    # Calc_Hess can print a complete table at the starting geometry.
+    return 0 <= segment.rfind("VIBRATIONAL FREQUENCIES") < segment.rfind(OPTIMIZATION_CONVERGED)
+
+
 def single_point_reference(segment: str) -> dict[str, Any]:
     """Independent complex energy only. Never infer a CP sequence from line order."""
     segment = without_credits(segment)
+    if OPTIMIZATION_FAILURE.search(segment):
+        raise ValueError("orca_optimization_not_converged")
     energies = list(final_energy_records(segment))
     endings = list(NORMAL_END.finditer(segment))
     if (
@@ -199,11 +211,11 @@ def single_point_reference(segment: str) -> dict[str, Any]:
 
 def printed_electronic(text: str) -> dict[str, Any]:
     """Last printed spin expectation and thresholded Mayer pairs, zero-based."""
-    spin = re.findall(rf"(?im)^\s*Expectation value of <S\*\*2>\s*[:=]\s*({NUMBER})", text)
+    spin = re.findall(r"(?im)^[ \t]*Expectation value of <S\*\*2>[ \t]*[:=]([^\r\n]*)", text)
     headings = list(re.finditer(r"(?im)^\s*Mayer bond orders[^\n]*", text))
     result = {}
-    if spin:
-        value = printed_number(spin[-1])
+    if spin and re.fullmatch(NUMBER, spin[-1].strip()):
+        value = printed_number(spin[-1].strip())
         if math.isfinite(value):
             result["s2"] = value
     if headings:
@@ -305,7 +317,10 @@ def printed_vibrations(text: str) -> dict[str, Any]:
         "mode_indices": [m["mode_index"] for m in selected],
         "vibfreqs": [m["frequency_cm1"] for m in selected],
     }
-    if selected and all(m["ir_intensity_km_mol"] is not None for m in selected):
+    if (
+        selected and reason not in {"ir_frequency_mode_mapping_mismatch", "orca_duplicate_ir_mode"}
+        and all(m["ir_intensity_km_mol"] is not None for m in selected)
+    ):
         result["vibirs"] = [m["ir_intensity_km_mol"] for m in selected]
     else:
         result["reason"] = reason
@@ -424,7 +439,7 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
         block = segment[step.end() : steps[i + 1].start() if i + 1 < len(steps) else None]
         row = {
             "point": int(step[1]),
-            "converged": "THE OPTIMIZATION HAS CONVERGED" in block and not SCAN_FAILURE.search(block),
+            "converged": OPTIMIZATION_CONVERGED in block and not SCAN_FAILURE.search(block),
             "energy_hartree": _last_energy(block),
         }
         coordinates = [coordinate for line in block.splitlines() if (coordinate := scan_coordinate(line))]
@@ -448,6 +463,7 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
     )
     errors = [match[0] for match in RUN_ERROR.finditer(segment)]
     normal, ambiguous = termination_evidence(segment)
+    failed_optimization = bool(OPTIMIZATION_FAILURE.search(segment))
     spectrum = build_infrared_spectrum(
         vibrations,
         source_sha256=digest,
@@ -472,7 +488,9 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
         "normal_termination": normal,
         "results_after_termination": ambiguous,
         "error_markers": errors,
-        "optimization_converged": bool(re.search(r"THE OPTIMIZATION HAS CONVERGED", segment)),
+        "optimization_converged": OPTIMIZATION_CONVERGED in segment and not failed_optimization,
+        "optimization_failed": failed_optimization,
+        "initial_frequencies_only": initial_frequencies_only(segment),
         "scan_points": scan_points,
         "irc_converged": bool(IRC_CONVERGED.search(segment)),
         "last_scf_energy_hartree": energy,
@@ -499,7 +517,9 @@ def assess_output(parsed: dict[str, Any], expected: dict[str, Any]) -> dict[str,
         blockers.append("orca_output_changed_during_parse")
     if parsed["last_scf_energy_hartree"] is None or not math.isfinite(parsed["last_scf_energy_hartree"]):
         blockers.append("orca_final_energy_missing")
-    if expected.get("optimization_requested") and not parsed["optimization_converged"]:
+    if parsed.get("optimization_failed") or (
+        expected.get("optimization_requested") and not parsed["optimization_converged"]
+    ):
         blockers.append("orca_optimization_not_converged")
     data = parsed.get("cclib", {}).get("data", {})
     if expected.get("nmr_requested") and not data.get("nmrtensors"):
@@ -535,7 +555,9 @@ def assess_output(parsed: dict[str, Any], expected: dict[str, Any]) -> dict[str,
             "observed_s2": observed,
             "deviation": observed - target if observed is not None else None,
         }
-    if expected.get("frequency_requested"):
+    if expected.get("frequency_requested") and parsed.get("initial_frequencies_only"):
+        blockers.append("orca_stationary_frequencies_missing")
+    elif expected.get("frequency_requested"):
         frequencies = parsed["vibrations"]["vibfreqs"]
         if not frequencies:
             blockers.append("orca_vibrational_frequencies_missing")

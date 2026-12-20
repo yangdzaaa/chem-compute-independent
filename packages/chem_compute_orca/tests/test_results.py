@@ -199,6 +199,72 @@ def test_frequency_index_gap_cannot_hide_a_missing_mode(tmp_path):
     assert parsed["ir_spectrum"]["status"] == "unavailable"
 
 
+def test_ir_mode_after_truncated_frequency_list_cannot_complete_the_spectrum(tmp_path):
+    parsed = parse(tmp_path, OUTPUT.replace(" 8: 3000.00 cm**-1\n", ""))
+    assert parsed["vibrations"]["vibfreqs"] == [1000, 2000]
+    assert parsed["vibrations"]["reason"] == "ir_frequency_mode_mapping_mismatch"
+    assert parsed["ir_spectrum"]["status"] == "unavailable"
+    assert assess_output(parsed, {"frequency_requested": True})["status"] == "blocked"
+
+
+@pytest.mark.parametrize("bad", ["NaN", "1.23junk", "", "*****", "1D999"])
+def test_invalid_endpoint_spin_never_selects_an_earlier_geometry(tmp_path, bad):
+    text = f"Expectation value of <S**2> : 0.75\nExpectation value of <S**2> : {bad}\n" + OUTPUT
+    parsed = parse(tmp_path, text)
+    spin = assess_output(parsed, {"multiplicity": 2})["spin_diagnostics"]
+    assert spin == {"expected_s2": 0.75, "observed_s2": None, "deviation": None}
+
+
+@pytest.mark.parametrize("prior", ["", "THE OPTIMIZATION HAS CONVERGED\n"])
+def test_maxiter_is_normal_termination_but_never_an_independent_total(tmp_path, prior):
+    from chem_compute_orca.log_progress import advance
+    from chem_compute_orca.project_engine import OrcaProjectEngine
+    from chem_compute_orca.results import single_point_reference
+    from chem_compute_orca.scientific_reader import read_scientific
+
+    # ORCA 6.1 can still return 0 after %geom MaxIter 1.
+    text = (
+        prior + "FINAL SINGLE POINT ENERGY -74.355082762473\n"
+        "       The optimization did not converge but reached the maximum number of\n"
+        "       optimization cycles.\n****ORCA TERMINATED NORMALLY****\n"
+    )
+    parsed = parse(tmp_path, text)
+    assert parsed["normal_termination"] and parsed["last_scf_energy_hartree"] == -74.355082762473
+    assert not parsed["optimization_converged"]
+    assert assess_output(parsed, {})["blockers"] == ["orca_optimization_not_converged"]
+    progress = advance({}, text.encode())["progress"]
+    assert progress["termination"] == "normal" and progress["optimization_converged"] is False
+    observed = OrcaProjectEngine(None).progress(
+        [{"name": "input.out", "status": "observed", "text": text}], {}
+    )
+    assert observed["phase"] == "terminated" and not observed["optimization_convergence_observed"]
+    with pytest.raises(ValueError, match="orca_optimization_not_converged"):
+        single_point_reference(text)
+    for blocks in (None, text.encode().splitlines(keepends=True)):
+        with pytest.raises(ValueError, match="orca_optimization_not_converged"):
+            read_scientific("oh.out", text.encode(), summary_level="FINAL", review_blocks=blocks)
+
+
+def test_starting_hessian_is_not_stationary_point_evidence(tmp_path):
+    from chem_compute_orca.scientific_reader import read_scientific
+
+    text = OUTPUT.replace("THE OPTIMIZATION HAS CONVERGED\n", "").replace(
+        "****ORCA", "THE OPTIMIZATION HAS CONVERGED\n"
+        "FINAL ENERGY EVALUATION AT THE STATIONARY POINT\nFINAL SINGLE POINT ENERGY -76\n"
+        "OPTIMIZATION RUN DONE\n****ORCA",
+    )
+    parsed = parse(tmp_path, text)
+    assert parsed["vibrations"]["vibfreqs"] == [1000, 2000, 3000]
+    expected = {"optimization_requested": True, "frequency_requested": True}
+    assert "orca_stationary_frequencies_missing" in assess_output(parsed, expected)["blockers"]
+    for blocks in (None, text.encode().splitlines(keepends=True)):
+        summary = read_scientific(
+            "water.out", text.encode(), summary_level="FINAL", review_blocks=blocks, summary_evidence=True,
+        )
+        assert summary["energy_hartree"] == -76
+        assert summary["evidence"]["vibrations"]["reason"] == "orca_stationary_frequencies_missing"
+
+
 @pytest.mark.parametrize("failure", ["ORCA TERMINATED ABNORMALLY", "SCF HAS NOT CONVERGED"])
 def test_error_markers_apply_to_spectral_and_streaming_results(tmp_path, failure):
     from chem_compute_orca.scientific_reader import read_scientific
