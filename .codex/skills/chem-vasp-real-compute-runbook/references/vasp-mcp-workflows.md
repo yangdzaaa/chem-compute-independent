@@ -4,6 +4,8 @@ Use `chem_compute_list_tools` with the named domain and tool to read the current
 
 ## Audit and queue
 
+- In `chem_compute_real_run_status` and `chem_compute_project_status`, [Slurm StartTime](https://slurm.schedmd.com/squeue.html) for a pending job is an estimate. Read `estimated_start_time` when available. A changing forecast does not establish a restart. Wait for an actual allocation before attributing node, elapsed time or calculation output to the new attempt. Check the pending reason and dependency status independently.
+
 - Use `vasp.vasp_compute_task_audit` for one calculation or supply `task_directories` for explicit local or collected directories under `workdir`. A single remote task audit can include `vib/OUTCAR` or `vib/OUTCAR-`. A tail-only frequency observation is partial evidence. Read `output_trends` and `iteration_limits` from `vasp.vasp_diagnose_convergence` or project analysis when investigating force, energy, timing and NELM contacts.
 - Use `chem_compute_project_adjust_queue` for a registered pending Slurm job in the current project task. Preview the requested `priority`, `nice` or `partition` change. Supply the applicable project authorization before `execute=true`. Priority and Nice are mutually exclusive.
 

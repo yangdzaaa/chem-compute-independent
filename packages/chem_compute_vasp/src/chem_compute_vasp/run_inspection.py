@@ -146,6 +146,10 @@ def inspect_job(
     state = summary.get("status", "unknown")
     matched = summary.get("identity") == "matched" and state != "unknown"
     pending = state == "pending"
+    if pending or not matched:
+        # A queued job may carry a future StartTime, placeholder ExitCode and
+        # files from an earlier allocation in the same directory.
+        job = {}
     terminal = state == "completed" and summary.get("scheduler_terminal_confirmed") is True
     progress = summary.get("progress") or {}
     blockers = list(summary.get("anomalies") or [])
@@ -361,9 +365,11 @@ def inspect_job(
             dependency=summary.get("dependency"),
             exit_code=job.get("ExitCode"),
             **({"batch_exit_code": job["BatchExitCode"]} if matched and job.get("BatchExitCode") else {}),
-            elapsed_seconds=parse_slurm_duration(summary.get("elapsed"))
+            elapsed_seconds=parse_slurm_duration(summary.get("elapsed") if matched and not pending else None)
             or _number(job.get("ElapsedRaw"), int),
             start_time=job.get("StartTime"),
+            **({"estimated_start_time": summary["estimated_start_time"]}
+               if matched and pending and summary.get("estimated_start_time") else {}),
             reason=summary.get("reason"),
             identity=summary.get("identity"),
             allocation_epoch=job.get("allocation_epoch") or job.get("StartTime"),

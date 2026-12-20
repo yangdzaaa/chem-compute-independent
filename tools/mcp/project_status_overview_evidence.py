@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from functools import partial
 
 from mcp_lifecycle_status import _project_advice
+from quantum_job_status import _PENDING, _state
 
 
 def _index(rows, key):
@@ -63,7 +64,8 @@ class SnapshotRows:
         }
         allocation = local["jobs"]["lookup_by_job"].get(job) or {}
         candidate = (self.snapshot.get("convergence_evidence") or {}).get(path)
-        progress = self.progress.get(path, []) if include_progress else []
+        pending = _state(allocation) in _PENDING
+        progress = self.progress.get(path, []) if include_progress and not pending else []
         outdated = []
         if len(progress) == 1:
             task, outdated = _exclude_stale_progress(progress[0], allocation, candidate or {})
@@ -93,13 +95,14 @@ class SnapshotRows:
         }:
             row["terminal_unconfirmed"] = True
         if row.get("identity") == "matched":
-            row["allocation_epoch"] = allocation.get("allocation_epoch") or allocation.get(
-                "StartTime"
-            )
+            if not pending and row["status"] != "pending":
+                row["allocation_epoch"] = allocation.get("allocation_epoch") or allocation.get(
+                    "StartTime"
+                )
+                if allocation.get("ExitCode") is not None:
+                    row["exit_code"] = allocation["ExitCode"]
             if allocation.get("SubmitTime") not in (None, "Unknown", "N/A"):
                 row["allocation_submit_time"] = allocation["SubmitTime"]
-            if allocation.get("ExitCode") is not None:
-                row["exit_code"] = allocation["ExitCode"]
             if outdated:
                 row.setdefault("anomalies", []).append("progress_output_predates_allocation")
                 row["stale_progress_files"] = outdated

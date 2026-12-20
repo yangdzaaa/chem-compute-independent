@@ -35,6 +35,7 @@ from chem_mcp_shared import (
     snapshot_connection_scope,
 )
 from mcp_identity import runtime_server_version
+from mcp_lifecycle_status import _slurm_value
 from mcp_lifecycle_status import job_progress_summary as _summary
 from mcp_profiles import PROJECT_FACADE_CONTRACT_VERSION
 from mcp_project_context import _project_facade_resolve_local_path, normalize_engine_name
@@ -910,7 +911,12 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
                 else "not_requested",
             )
             for field in ("reason", "dependency_status", "dependency", "partition", "time"):
-                if (value := row.get(field)) is not None:
+                if field == "time" and status == "pending":
+                    continue
+                value = row.get(field)
+                if field == "dependency":
+                    value = _slurm_value(value)
+                if value is not None:
                     rows[job]["elapsed" if field == "time" else field] = value
             if status == "unknown":
                 rows[job]["warnings"] = ["scheduler_state_requires_confirmation"]
@@ -1027,7 +1033,7 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
                 rows[job] = item
             if item["identity"] == "matched":
                 allocation = (index.jobs.get("lookup_by_job") or {}).get(job) or {}
-                if want_logs and allocation.get("StartTime"):
+                if want_logs and item["status"] != "pending" and allocation.get("StartTime"):
                     item["allocation_start_time"] = allocation["StartTime"]
                 rechecked.add(job)
             if item["status"] == "unknown" or (
@@ -1285,6 +1291,7 @@ def _changed_fields(row):
                 "resources",
                 "partition",
                 "scheduler_state",
+                "estimated_start_time",
                 "allocation_epoch",
                 "exit_code",
                 "native_read_status",
