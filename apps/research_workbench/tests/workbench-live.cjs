@@ -91,7 +91,10 @@ async function main() {
     await page.getByLabel("任务输入相对路径").fill("water.gjf");
     await page.getByRole("button", { name: "检查并准备任务", exact: true }).click();
     await page.waitForFunction(() => document.querySelector(".wb-operation:not([hidden])")?.textContent.includes('"completed"'));
-    const op = JSON.parse(await page.locator(".wb-operation").innerText());
+    await page.locator(".wb-task-operation summary").click();
+    const receipt = page.locator(".wb-operation");
+    await receipt.waitFor({ state: "visible" });
+    const op = JSON.parse(await receipt.innerText());
     assert.equal(op.result.status, "prepared");
     assert.equal(op.result.prepare_stages.remote_inputs_staged, false);
     assert.equal(op.result.can_submit, false);
