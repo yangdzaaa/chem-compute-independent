@@ -14,6 +14,7 @@ from _mcp_test_helpers import (
     import_vasp_server,
     initialize_mcp,
     mcp_request,
+    skill_example,
     start_mcp_server,
     vasp_submit_input_bundle_refs,
     vasp_submit_structure_package_refs,
@@ -1612,6 +1613,45 @@ def test_vasp_real_family_parsers_extract_core_metrics(tmp_path: Path) -> None:
         assert payloads["vasp_parse_elastic_eos"]["fit_input"][0]["volume"] == 10.0
     finally:
         process.kill()
+
+
+def test_vtst_profile_columns_and_final_forces_agree_across_routes(tmp_path: Path) -> None:
+    write_neb_parser_fixture(
+        tmp_path,
+        image_energies=(("00", 0.0), ("01", 0.4), ("02", 0.1)),
+        neb_dat="# 2 distance 3 energy\n0 0 0 0 0\n1 1.3 4D-1 -0.04 1\n2 2.7 0.1 0 2\n",
+    )
+    noise = "unrelated 0 0 0 10 20 30\n" * 50000
+    (tmp_path / "01/OUTCAR").write_text(
+        "TOTAL-FORCE (eV/Angst)\n---\n0 0 0 0 0 1.0\n---\n"
+        + noise + "TOTAL-FORCE (eV/Angst)\n---\n0 0 0 0 0 0.02\n---\n" + noise,
+        encoding="utf-8",
+    )
+    (tmp_path / "02/OUTCAR").write_text("0 0 0 10 20 30\n", encoding="utf-8")
+    vasp = import_vasp_server()
+    native = vasp.parse_neb_result(tmp_path)
+    assert native["broken_images"] == ["02"]
+    request = skill_example("chem-vasp-real-compute-runbook", "vtst_neb_summarize",
+                            case="sampled_profile")
+    request["arguments"]["workdir"] = str(tmp_path)
+    with start_mcp_server("compute") as process:
+        initialize_mcp(process)
+        vtst = call_mcp_tool(process, "chem_compute_call_tool", request, 1)["result"]
+        for summary in (native, vtst):
+            assert summary["barrier"] == pytest.approx(0.4)
+            assert summary["reverse_barrier"] == pytest.approx(0.3)
+            assert summary["barrier_unit"] == "eV"
+            assert summary["neb_dat"]["points"][1]["reaction_coordinate"] == 1.3
+            assert summary["neb_dat"]["points"][1]["tangent_force_ev_per_ang"] == -0.04
+            assert summary["images"][1]["max_force"] == pytest.approx(0.02)
+            assert summary["images"][2]["max_force"] is None
+        for index, row in enumerate(("1 1.3 **** -0.04", "1 1.3 NaN 0", "2 1.3 0.4 0",
+                                     "1 1.3 0.4", "1 1.3"), start=2):
+            (tmp_path / "neb.dat").write_text(f"0 0 0 0\n{row}\n2 2.7 0.1 0\n", encoding="utf-8")
+            result = call_mcp_tool(process, "chem_compute_call_tool", request, index)["result"]
+            assert result["status"] == "partial"
+            assert result["barrier"] is None and result["parser_blockers"]
+            assert vasp.parse_neb_result(tmp_path)["barrier"] is None
 
 
 def test_vasp_neb_parser_reports_broken_image_reasons(tmp_path: Path) -> None:

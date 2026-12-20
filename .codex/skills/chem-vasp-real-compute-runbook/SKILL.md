@@ -567,6 +567,14 @@ For [finite differences](https://www.vasp.at/wiki/index.php/Phonons_from_finite_
 
 ## NEB Extra Gate
 
+For a local [VTST nebbarrier.pl](https://www.henkelmanlab.org/vtsttools/scripts.html) profile, check both directions against the sampled images.
+
+```json mcp=vtst_neb_summarize case=sampled_profile
+{"server":"vaspkit-vtst","tool":"vtst_neb_summarize","arguments":{"workdir":"/path/to/collected-band"}}
+```
+
+`barrier` and `reverse_barrier` are the sampled maximum minus each endpoint in eV. [Indexed VTST rows](https://cndaqiang.github.io/2018/12/07/NEB/) contain image, distance (Å), energy (eV), tangent force (eV/Å) and optionally a numeric label. Two-column profiles require coordinate then energy (eV). Resolve incomplete, ambiguous or reordered rows from the original path and regenerate the profile before using it. Inspect missing image outputs and `max_force` (raw Cartesian eV/Å from a complete force table) separately. A sampled maximum alone cannot establish convergence, an interpolated peak or a saddle.
+
 For each recovered NEB image, `final_energy_ev` is the free energy (OUTCAR TOTEN, [OSZICAR F](https://www.vasp.at/wiki/index.php/OSZICAR)). `energy_sigma0_ev` holds the OUTCAR zero-smearing extrapolation, checked against E0 when available. Use the reported `energy_convention` for both endpoints and all internal images. If one convention is incomplete, recover that output before forming the corresponding barrier.
 
 For [NEB](https://www.vasp.at/wiki/index.php/Nudged_elastic_bands), match ordered atom identities and fixed sites before `vasp_modeling_neb_interpolate`. Retain the reviewed path manifest locally. Project staging verifies the numbered POSCAR files on the target. Set `remote_root` to the actual authorized root for remote reads.

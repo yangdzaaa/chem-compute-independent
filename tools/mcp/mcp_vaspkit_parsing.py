@@ -1,7 +1,6 @@
 """Pure parsing of existing VASPKIT and VTST text outputs."""
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 from chem_mcp_shared import JsonDict
@@ -35,33 +34,37 @@ def parse_vaspkit_eigenval(path: Path) -> JsonDict:
     return {"exists": True, "path": str(path), "row_count": len(rows), "band_gap": band_gap}
 
 
+def parse_max_force_from_text(text: str) -> float | None:
+    from chem_compute_vasp.force_metrics import ForceMetrics
+
+    metrics = ForceMetrics(capture_final_step=True)
+    metrics.consume(text)
+    return metrics.result()["max_force_ev_per_ang"] if metrics.latest_complete else None
+
+
 def parse_vtst_neb(workdir: Path) -> JsonDict:
-    image_dirs = sorted(
-        path for path in workdir.iterdir() if path.is_dir() and re.fullmatch(r"\d{2}", path.name)
-    )
-    neb_path = workdir / "neb.dat"
-    if not neb_path.exists():
-        neb_path = workdir / "NEB.dat"
-    neb_points = []
-    if neb_path.exists():
-        for line in neb_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            values = parse_float_values(line)
-            if len(values) >= 2:
-                neb_points.append({"reaction_coordinate": values[0], "energy": values[1]})
-    energies = [point["energy"] for point in neb_points]
-    barrier = max(energies) - energies[0] if energies else None
+    from chem_compute_vasp.force_metrics import ForceMetrics
+    from chem_compute_vasp.neb_profile import sampled_neb_profile
+
+    image_dirs, profile = sampled_neb_profile(workdir, require_incar=False)
     images = []
     for image_dir in image_dirs:
-        force = None
         outcar = image_dir / "OUTCAR"
-        if outcar.exists():
-            force = parse_max_force_from_text(outcar.read_text(encoding="utf-8", errors="replace"))
+        force = None
+        if outcar.is_file():
+            # Ignore unrelated six-column tables, early peaks and unfinished force blocks.
+            metrics = ForceMetrics(capture_final_step=True)
+            with outcar.open(encoding="utf-8", errors="replace") as stream:
+                for line in stream:
+                    metrics.consume_line(line)
+            if metrics.latest_complete:
+                force = metrics.result()["max_force_ev_per_ang"]
         images.append(
             {
                 "image": image_dir.name,
-                "has_poscar": (image_dir / "POSCAR").exists(),
-                "has_oszicar": (image_dir / "OSZICAR").exists(),
-                "has_outcar": outcar.exists(),
+                "has_poscar": (image_dir / "POSCAR").is_file(),
+                "has_oszicar": (image_dir / "OSZICAR").is_file(),
+                "has_outcar": outcar.is_file(),
                 "max_force": force,
             }
         )
@@ -69,17 +72,5 @@ def parse_vtst_neb(workdir: Path) -> JsonDict:
         "workdir": str(workdir),
         "image_count": len(image_dirs),
         "images": images,
-        "neb_dat": {"path": str(neb_path), "exists": neb_path.exists(), "points": neb_points},
-        "barrier": barrier,
+        **profile,
     }
-
-
-def parse_max_force_from_text(text: str) -> float | None:
-    max_force = None
-    for line in text.splitlines():
-        values = parse_float_values(line)
-        if len(values) >= 6:
-            fx, fy, fz = values[-3:]
-            norm = (fx * fx + fy * fy + fz * fz) ** 0.5
-            max_force = norm if max_force is None else max(max_force, norm)
-    return max_force

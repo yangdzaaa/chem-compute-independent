@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import math
 import re
-from itertools import pairwise
 from pathlib import Path
 
 from chem_compute_vasp.aimd_trajectory import parse_aimd_result, parse_poscar_counts
@@ -21,6 +20,8 @@ from chem_compute_vasp.force_metrics import parse_force_metrics
 from chem_compute_vasp.input_validation import last_finite_record_float as last_finite_record_float
 from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
 from chem_compute_vasp.input_validation import parse_toten_energy as parse_toten_energy
+from chem_compute_vasp.neb_profile import parse_neb_dat as parse_neb_dat
+from chem_compute_vasp.neb_profile import sampled_neb_profile
 from chem_compute_vasp.text_output import read_bounded
 from chem_mcp_shared import JsonDict
 
@@ -41,21 +42,9 @@ def truthy(value: str | None) -> bool:
 
 def parse_neb_result(workdir: Path) -> JsonDict:
     from servers.vasp_convergence import vasp_parse_outcar_summary
-    from servers.vasp_family_checks import parse_incar
     from servers.vasp_parser_snapshots import vasp_parse_oszicar
 
-    image_dirs = sorted(
-        (
-            path
-            for path in workdir.iterdir()
-            if path.is_dir() and re.fullmatch(r"\d{2,}", path.name)
-        ),
-        key=lambda path: int(path.name),
-    )
-    neb_dat = workdir / "neb.dat"
-    if not neb_dat.exists():
-        neb_dat = workdir / "NEB.dat"
-    neb_points = parse_neb_dat(neb_dat) if neb_dat.exists() else []
+    image_dirs, profile = sampled_neb_profile(workdir, require_incar=True)
     images = []
     broken_images = []
     image_break_reasons: dict[str, list[str]] = {}
@@ -67,16 +56,14 @@ def parse_neb_result(workdir: Path) -> JsonDict:
             if (image_dir / "OSZICAR").exists()
             else None
         )
-        outcar_text = (
-            read_bounded(image_dir / "OUTCAR", 2_000_000) if (image_dir / "OUTCAR").exists() else ""
-        )
-        force_metrics = parse_force_metrics(outcar_text) if outcar_text else {}
-        max_force = force_metrics.get("max_force_ev_per_ang")
         outcar_summary = (
             vasp_parse_outcar_summary({"path": str(image_dir / "OUTCAR"), "max_bytes": 2_000_000})
             if (image_dir / "OUTCAR").exists()
             else None
         )
+        force_metrics = outcar_summary or {}
+        rejected = force_metrics.get("rejected_force_table")
+        max_force = force_metrics.get("max_force_ev_per_ang")
         reasons = []
         if not poscar_path.exists():
             reasons.append("missing_poscar")
@@ -86,7 +73,10 @@ def parse_neb_result(workdir: Path) -> JsonDict:
             reasons.append("missing_outcar")
         if not oszicar or oszicar.get("last_free_energy") is None:
             reasons.append("missing_energy")
-        if max_force is None or not force_metrics.get("latest_force_block_complete"):
+        if rejected:
+            max_force = rejected["max_force_ev_per_ang"]
+            reasons.append("force_table_atom_count_mismatch")
+        elif max_force is None or not force_metrics.get("latest_force_block_complete"):
             reasons.append("missing_max_force")
         if atom_count is None:
             reasons.append("poscar_atom_count_unavailable")
@@ -109,36 +99,7 @@ def parse_neb_result(workdir: Path) -> JsonDict:
                 "outcar_summary": outcar_summary,
             }
         )
-    energies = [point["energy"] for point in neb_points if point.get("energy") is not None]
-    parser_blockers = []
-    if len(image_dirs) < 3:
-        parser_blockers.append("neb_image_set_incomplete")
-    image_ids = [int(path.name) for path in image_dirs]
-    if image_ids != list(range(len(image_dirs))):
-        parser_blockers.append("neb_image_sequence_incomplete")
-    try:
-        incar_images = parse_incar(workdir / "INCAR").get("IMAGES", "")
-    except OSError:
-        incar_images = ""
-    if not re.fullmatch(r"\d{1,6}", incar_images) or int(incar_images) < 1:
-        expected_image_count = None
-    else:
-        expected_image_count = int(incar_images) + 2
-    if expected_image_count != len(image_dirs):
-        parser_blockers.append("neb_image_count_mismatch")
-    if len(energies) != len(image_dirs) or len(energies) < 3:
-        parser_blockers.append("neb_energy_profile_incomplete")
-        barrier = None
-    elif neb_points[0]["reaction_coordinate"] != 0.0 or any(
-        current["reaction_coordinate"] <= previous["reaction_coordinate"]
-        for previous, current in pairwise(neb_points)
-    ):
-        parser_blockers.append("neb_reaction_coordinate_invalid")
-        barrier = None
-    elif expected_image_count != len(image_dirs) or image_ids != list(range(len(image_dirs))):
-        barrier = None
-    else:
-        barrier = max(energies) - energies[0]
+    parser_blockers = profile["parser_blockers"]
     if broken_images:
         parser_blockers.append("neb_image_outputs_incomplete")
     return {
@@ -146,11 +107,9 @@ def parse_neb_result(workdir: Path) -> JsonDict:
         "workdir": str(workdir),
         "image_count": len(image_dirs),
         "images": images,
-        "neb_dat": {"path": str(neb_dat), "exists": neb_dat.exists(), "points": neb_points},
-        "barrier": barrier,
+        **profile,
         "broken_images": broken_images,
         "image_break_reasons": image_break_reasons,
-        "parser_blockers": parser_blockers,
     }
 
 
@@ -210,17 +169,6 @@ def parse_poscar_atom_count(path: Path) -> int | None:
         if not all(math.isfinite(value) for value in coordinates):
             return None
     return atom_count
-
-
-def parse_neb_dat(path: Path) -> list[JsonDict]:
-    points = []
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        values = parse_floats(line)
-        if len(values) >= 2 and math.isfinite(values[0]) and math.isfinite(values[1]):
-            points.append(
-                {"reaction_coordinate": values[0], "energy": values[1], "raw": line.strip()}
-            )
-    return points
 
 
 def parse_max_force(text: str) -> float | None:

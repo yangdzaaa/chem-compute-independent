@@ -461,7 +461,7 @@ def vaspkit_neb_postprocess(arguments: JsonDict) -> JsonDict:
     workdir = Path(str(arguments["workdir"])).resolve()
     neb = parse_vtst_neb(workdir)
     return {
-        "status": "ok" if neb["image_count"] else "missing_input",
+        "status": _neb_profile_status(neb),
         **neb,
         "planned_tools": ["nebresults.pl", "nebbarrier.pl", "vaspkit NEB menu"],
     }
@@ -473,6 +473,10 @@ def vtst_neb_check(arguments: JsonDict) -> JsonDict:
     blockers = []
     if neb["image_count"] < 3:
         blockers.append("neb_requires_at_least_three_images")
+    blockers.extend(
+        reason for reason in neb["parser_blockers"]
+        if neb["neb_dat"]["exists"] or reason.startswith(("neb_image_", "neb_incar_"))
+    )
     for image in neb["images"]:
         if not image["has_poscar"]:
             blockers.append(f"image_{image['image']}_missing_poscar")
@@ -489,4 +493,10 @@ def vtst_neb_check(arguments: JsonDict) -> JsonDict:
 def vtst_neb_summarize(arguments: JsonDict) -> JsonDict:
     workdir = Path(str(arguments["workdir"])).resolve()
     neb = parse_vtst_neb(workdir)
-    return {"status": "ok" if neb["barrier"] is not None else "missing_input", **neb}
+    return {"status": _neb_profile_status(neb), **neb}
+
+
+def _neb_profile_status(neb: JsonDict) -> str:
+    if not neb["neb_dat"]["exists"]:
+        return "missing_input"
+    return "partial" if neb["parser_blockers"] else "ok"

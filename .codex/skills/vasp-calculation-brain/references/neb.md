@@ -16,6 +16,8 @@ Return every image's energy and maximum force, path ordering, endpoint energies,
 
 ## Diagnostics
 
+For `vtst_neb_summarize`, distinguish the second column (distance) from the third (energy) in indexed [VTST profiles](https://www.henkelmanlab.org/vtsttools/scripts.html). Check the forward and reverse sampled barriers in eV against the corresponding endpoint. If either is missing, inspect `parser_blockers`, restore the complete image sequence and re-run the profile generation. A missing force table leaves the force unknown. Use optimizer forces to assess band convergence.
+
 - An image below an endpoint, discontinuous path, or kinked atom mapping indicates interpolation or endpoint problems.
 - If the barrier changes with image count or constraints, report the sensitivity rather than selecting a preferred number without evidence.
 - Keep the cell fixed unless a variable-cell transition state is explicitly justified; the external executor decides how images are submitted.
