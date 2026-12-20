@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import ssl
+from http.client import IncompleteRead
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -40,6 +42,25 @@ def test_doi_url_roundtrip_and_wrong_record(monkeypatch, source):
         assert result["published"]["date-parts"] == [[2026]]
     with pytest.raises(ValueError, match="DOI"):
         lookup({"doi": "10.1234/other"})
+
+
+def test_openalex_work_requires_matching_id_even_with_doi(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT))
+    monkeypatch.syspath_prepend(str(ROOT / "tools" / "mcp"))
+    from tools.mcp import chem_mcp_server
+
+    module = chem_mcp_server.load_server_module("literature-source")
+    urls = []
+    data = {"doi": "10.1234/example", "id": "https://openalex.org/W123"}
+    monkeypatch.setattr(module, "http_json", lambda url, timeout: urls.append(url) or data)
+    for value in ("w123", data["id"]):
+        assert module.literature_openalex_work({"openalex_id": value})["id"] == data["id"]
+    assert urls == ["https://api.openalex.org/works/W123"] * 2
+    with pytest.raises(ValueError, match="OpenAlex"):
+        module.literature_openalex_work({"doi": data["doi"], "openalex_id": "W999"})
+    with pytest.raises(ValueError, match="OpenAlex"):
+        module.literature_openalex_work({"openalex_id": "W123?filter=xyz"})
+    assert len(urls) == 3
 
 
 class _MockResponse:
@@ -137,7 +158,28 @@ def test_arxiv_tls_failure_becomes_mcp_error_not_ok(
     assert outcome["payload"] is None
     assert envelope["status"] == "error"
     assert envelope["result"] is None
+    assert outcome["error"]["code"] == "literature_tls_verification_failed"
+    assert outcome["error"]["retryable"] is False
     context = captured["context"]
     assert isinstance(context, ssl.SSLContext)
     assert context.verify_mode == ssl.CERT_REQUIRED
     assert context.check_hostname is True
+
+
+@pytest.mark.parametrize(("error", "code", "retryable"), [
+    (HTTPError("https://example.org", 429, "Too many requests", {}, None), "literature_http_error", True),
+    (HTTPError("https://example.org", 404, "Not found", {}, None), "literature_http_error", False),
+    (URLError(ssl.SSLEOFError("EOF")), "literature_transport_error", True),
+    (URLError(ssl.SSLCertVerificationError("invalid")), "literature_tls_verification_failed", False),
+    (IncompleteRead(b"partial", 32), "literature_transport_error", True),
+])
+def test_literature_transport_failures_have_actionable_mcp_errors(monkeypatch, error, code, retryable):
+    def fail(*args, **kwargs):
+        raise error
+
+    _, outcome = _invoke_arxiv(monkeypatch, fail)
+    assert outcome["payload"] is None
+    assert outcome["error"]["code"] == code
+    assert outcome["error"]["retryable"] is retryable
+    if isinstance(error, HTTPError):
+        assert outcome["error"]["details"]["http_status"] == error.code
