@@ -225,6 +225,17 @@ def _tracked_project_status(arguments: JsonDict) -> JsonDict:
     else:
         delegated = chem_compute_real_run_status(status_arguments)
     status_extra: JsonDict = {"status_executed": observe}
+    if observe and engine == "vasp" and backend == "remote":
+        snapshot = (delegated.get("monitor_snapshot") or {}).get("result") or {}
+        receipt = snapshot.get("transport_receipt") or {}
+        if receipt.get("transport") == "fixture":
+            status_extra["source_mode"] = "fixture"
+        elif (
+            receipt.get("transport") == "ssh_command"
+            and receipt.get("execution_location") == "remote_target"
+            and receipt.get("status") in {"completed", "partial"}
+        ):
+            status_extra["source_mode"] = "real.remote"
     observation = delegated.get("scheduler_observation")
     if observe and isinstance(observation, dict):
         if delegated.get("job_summary"):

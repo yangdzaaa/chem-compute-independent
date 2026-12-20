@@ -682,6 +682,7 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
             "BatchHost", "NumNodes", "NNodes", "NumCPUs", "AllocCPUS", "NumTasks", "NTasks", "CPUs/Task",
             "SubmitTime", "StartTime", "EndTime", "RunTime", "ElapsedRaw", "TimeLimit", "Restarts",
             "RestartCnt", "detail_source", "allocation_epoch", "AllocTRES", "TotalCPU", "MaxRSS",
+            "BatchExitCode",
         }
         for field in ("lookup_by_job", "accounting_by_job"):
             for job, row in result["jobs"][field].items():
@@ -1775,6 +1776,15 @@ def _job_observations(
         account_matches = [row for row in account_rows if allocation_job_id(row) == job_id]
         duplicate = len(primary_matches) > 1 or len(account_matches) > 1
         account = account_matches[0] if len(account_matches) == 1 else None
+        if account and not duplicate:
+            # A cancelled allocation can report 0:0 while its .batch step
+            # records the signal. Never replace the allocation's exit code.
+            batch = [
+                step.get("ExitCode") for step in account.get("steps", ())
+                if step.get("JobId") == f"{job_id}.batch"
+            ]
+            if len(batch) == 1 and re.fullmatch(r"[0-9]+:[0-9]+", batch[0] or ""):
+                account["BatchExitCode"] = batch[0]
         found = None if duplicate else (primary_matches[0] if primary_matches else account)
         lookup[job_id] = found
         accounting[job_id] = account

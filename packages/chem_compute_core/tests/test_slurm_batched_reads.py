@@ -158,6 +158,30 @@ def test_batch_details_share_transport_and_exact_step_accounting(local_commands)
     assert Path(env["LOG"]).read_text().count("sacct ") == 1
 
 
+@pytest.mark.parametrize("copies", [0, 1, 2])
+def test_cancelled_job_reports_exact_batch_signal_separately(local_commands, copies):
+    _, cluster, env, _ = local_commands
+    from chem_compute_vasp.run_inspection import inspect_job
+
+    env["ROWS"] = ""
+    env["HISTORY"] = (
+        "JobID|JobName|State|ExitCode|NodeList|WorkDir|Start|Submit\n"
+        "33|vasp|CANCELLED by 1000|0:0|n1|/calc/33|2026-01-02T01:00:00|2026-01-01T00:00:00\n"
+        "33.extern|extern|COMPLETED|0:0|n1|||\n"
+        "331.batch|batch|FAILED|1:0|n2|||\n"
+        + "33.batch|batch|CANCELLED|0:15|n1|||\n" * copies
+    )
+    result = cluster.remote_vasp_monitor_snapshot(dict(
+        target="default", remote_root="/calc", job_ids=["33"], status_only=True,
+    ))
+    job = result["jobs"]["lookup_by_job"]["33"]
+    summary = dict(job_id="33", workdir="/calc/33", status="cancelled", identity="matched",
+                   scheduler_state="CANCELLED")
+    scheduler = inspect_job(summary, {}, job)["scheduler"]
+    assert scheduler["exit_code"] == "0:0"
+    assert scheduler.get("batch_exit_code") == ("0:15" if copies == 1 else None)
+
+
 def test_background_slurm_monitor_batches_active_jobs(local_commands):
     _, _, _, transport = local_commands
     from project_monitor_observation import _snapshot_provider

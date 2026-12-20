@@ -247,6 +247,31 @@ def test_new_session_status_restores_engine_target_job_and_input_context(project
     assert latest_task(args)["input_identity"]["INCAR"]["text"].startswith("NSW = 0")
 
 
+@pytest.mark.parametrize(("transport", "expected"), [
+    ("fixture", "fixture"), ("ssh_command", "real.remote"), ("unknown", "unknown"),
+])
+def test_status_source_uses_snapshot_transport_without_claiming_execution(
+    project, monkeypatch, transport, expected
+):
+    server, args, _ = project
+    args = seed(args)
+    receipt = dict(transport=transport, execution_location="remote_target", status="completed")
+    monkeypatch.setattr(
+        load_mcp_module("mcp_project_observation"), "chem_compute_real_run_status",
+        lambda values: {
+            "status": "ok", "scheduler_observation": {"status": "pending"},
+            "monitor_snapshot": {"result": {"transport_receipt": receipt}},
+            "job_summary": {"status": "pending", "next_step": "monitor"},
+        },
+    )
+    result = server.chem_compute_project_status(
+        {"project_root": args["project_root"], "task_id": args["task_id"], "execute": True}
+    )
+    compact = server.mcp_success_call_result(result).structuredContent
+    assert compact["stage_response"]["source_mode"] == expected
+    assert compact["stage_response"]["execution_completed"] is False
+
+
 def test_status_with_only_task_id_restores_project_root_for_scheduler_observation(project, monkeypatch):
     server, args, _ = project
     args = seed(args)

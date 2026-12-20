@@ -103,6 +103,12 @@ arguments. A partial snapshot can include jobs without current observations.
 Read the per-task results before deciding which tasks require a new query.
 Keep each array child ID and its original work directory, including non-ASCII
 characters. Batch status frames measure payloads in bytes.
+For a VASP task, read `job_summary.inspection.scheduler.state` first.
+Slurm accounting can show a cancelled allocation with `exit_code="0:0"`.
+When available, `batch_exit_code` reports the separate, uniquely matched
+`.batch` step. A zero allocation code cannot override cancellation.
+Use the transport source for observation provenance only. Collect partial
+outputs for diagnosis and check completeness before choosing a restart.
 
 For one bounded observation across a non-VASP project task, use
 `chem_compute_project_monitor`. It performs one scheduler or local-process

@@ -360,6 +360,7 @@ def inspect_job(
             node=job.get("NodeList"),
             dependency=summary.get("dependency"),
             exit_code=job.get("ExitCode"),
+            **({"batch_exit_code": job["BatchExitCode"]} if matched and job.get("BatchExitCode") else {}),
             elapsed_seconds=parse_slurm_duration(summary.get("elapsed"))
             or _number(job.get("ElapsedRaw"), int),
             start_time=job.get("StartTime"),
