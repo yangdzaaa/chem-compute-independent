@@ -331,6 +331,7 @@ def _extxyz_offsets(path: Path, source_hash: str) -> tuple[int, ...]:
 
 def _read_frames(source, index, source_hash):
     from ase.io import read
+    from ase.io.formats import UnknownFileTypeError
 
     if isinstance(index, slice) and source.suffix.lower() == ".extxyz":
         offsets = _extxyz_offsets(source, source_hash)
@@ -347,7 +348,12 @@ def _read_frames(source, index, source_hash):
                 if len(content) != size:
                     raise ValueError("local_inference_inputs_changed")
                 return read(io.StringIO(content.decode()), index=":", format="extxyz")
-    return read(source, index=index)
+    # The verified path is literal. ASE otherwise interprets a suffix such as
+    # @0 as an index into a different file without the suffix.
+    try:
+        return read(source, index=index, do_not_split_by_at_sign=True)
+    except UnknownFileTypeError as exc:
+        raise ValueError("unsupported_local_structure_format") from exc
 
 
 def _check_frame_state(frames, arguments):

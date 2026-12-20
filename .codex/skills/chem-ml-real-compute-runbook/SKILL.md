@@ -51,6 +51,27 @@ Use default `assist` mode for project work. Neither `assist` nor `reproducible` 
 
 For model-quality claims, assess leakage, independent validation, uncertainty, seed variation, subgroup error, and out-of-distribution behavior. Missing independent evaluation prevents a validated-performance claim; it does not prohibit exploratory training or scoring. MLIP-relaxed structures remain screening/input proposals until independently validated. Preserve `publication_ready=false` unless a separate product claim gate passes.
 
+## Merge score files
+
+When merging independent score files, retain each row's `weight_ref`, `weights_sha256`, ordered geometry and constraint hashes. Mixed versions under the same model are excluded within that group. A conflicting duplicate excludes that model's prediction for that candidate, even if a later copy repeats the first score. Inspect `issues`, `missing_candidates` and `missing_models` before interpreting partial ranks. Repair the conflicting source and rerun the comparison with a single verified row per key. Invalid force arrays leave energy ranks available but cannot establish force agreement.
+
+The following illustrative eV scores leave only b and c ranked until a is reconciled.
+
+```json mcp=mlip_compare_model_agreement case=score_conflict
+{
+  "server": "mlip",
+  "tool": "mlip_compare_model_agreement",
+  "arguments": {
+    "result_rows": [
+      {"comparison_group":"Si","candidate_id":"a","model":"M","weight_ref":"v1","status":"ok","energy_ev":-2.1},
+      {"comparison_group":"Si","candidate_id":"b","model":"M","weight_ref":"v1","status":"ok","energy_ev":-2.0},
+      {"comparison_group":"Si","candidate_id":"c","model":"M","weight_ref":"v1","status":"ok","energy_ev":-1.9},
+      {"comparison_group":"Si","candidate_id":"a","model":"M","weight_ref":"v1","status":"ok","energy_ev":-1.8}
+    ]
+  }
+}
+```
+
 ## Compare against a DFT reference
 
 Call `mlip_compare_model_agreement` with `result_rows=[]` and `aligned_frames`. Use full MLIP score records and forces from a matching DFT frame, such as `trajectory_health.first_force_reference`. Supply the DFT convergence, charge, magnetic state, method and energy convention separately from the force array. Map each DFT atom to its zero-based ML index in `atom_map`. Give groups in DFT order and match the cells, periodicity, constraint masks and force basis. Position tolerances use Å, force and near-zero thresholds use eV/Å, energies and torques use eV. Review raw and active rigid-force components separately. Unverified electronic states limit the result to geometry and force observations.
@@ -223,12 +244,14 @@ The example uses a Materials Project–trained SevenNet-0 checkpoint and the sma
 
 If ExtXYZ carries electronic metadata passed to a calculator, declare the matching charge, multiplicity or field in the request. Correct a conflicting declaration at its source or score it separately with a supported model. Periodic charge, spin and field support are checked on selection.
 
+Local scoring and relaxation read the exact hashed path, including a literal `@` in the basename. Keep a recognizable extension such as `CO@surface.xyz`. Use `frame_range` for zero-based frame selection. If an older run used a path containing `@`, verify its geometry before reuse. ASE can otherwise interpret the suffix as a frame selector.
+
 ```json mcp=mlip_score_structure case=grouped_summary
 {
   "server": "mlip",
   "tool": "mlip_score_structure",
   "arguments": {
-    "structure": "candidates.extxyz",
+    "structure": "CO@surface.xyz",
     "execution_site": "local",
     "weight_refs": ["7net-0-11jul2024", "mattersim-v1.0.0-1M"],
     "all_frames": true,

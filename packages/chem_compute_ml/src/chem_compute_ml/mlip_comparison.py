@@ -34,6 +34,18 @@ def _invalid_ranking_option(arguments: JsonDict) -> str | None:
     return None
 
 
+def _same_prediction(first, other):
+    # Absolute energies can be very large. A relative tolerance would hide
+    # differences in eV that matter to a within-model ranking.
+    return math.isclose(first["energy_ev"], other["energy_ev"], rel_tol=0, abs_tol=1e-12) and all(
+        first.get(field) == other.get(field)
+        for field in (
+            "model_ref", "weight_ref", "weights_sha256", "geometry_sha256",
+            "constraints_sha256", "force_basis", "forces_ev_per_angstrom",
+        )
+    )
+
+
 def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
     from chem_compute_ml.dft_validation import top_k_with_ties
 
@@ -156,9 +168,7 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
         if model in candidate_rows:
             if "dft_rows" in arguments:
                 issues.append(dict(comparison_group=group, reason="duplicate_prediction"))
-            if not math.isclose(
-                float(candidate_rows[model]["energy_ev"]), float(energy), abs_tol=1e-12
-            ):
+            if not _same_prediction(candidate_rows[model]["source"], row):
                 issues.append(
                     {
                         "comparison_group": group,
@@ -168,6 +178,8 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
                     }
                 )
                 del candidate_rows[model]
+                if not candidate_rows:
+                    del grouped[group][candidate]
                 conflicted_results.add(result_key)
             continue
         candidate_rows[model] = {
@@ -180,13 +192,26 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
     diagnostics = []
     for group, candidates in sorted(grouped.items()):
         models = sorted({model for result in candidates.values() for model in result})
-        if any(
-            len({str(row[model]["weight_ref"]) for row in candidates.values() if model in row}) > 1
-            for model in models
-        ):
-            issues.append(
-                {"comparison_group": group, "reason": "mixed_weight_versions_for_one_model"}
-            )
+        mixed = set()
+        for model in models:
+            versions = {
+                tuple(str(items[model]["source"].get(field) or "")
+                      for field in ("model_ref", "weight_ref", "weights_sha256"))
+                for items in candidates.values() if model in items
+            }
+            if len(versions) > 1:
+                mixed.add(model)
+                issues.append(dict(
+                    comparison_group=group, model=model, reason="mixed_weight_versions_for_one_model"
+                ))
+        if mixed:
+            for key in list(candidates):
+                for model in mixed:
+                    candidates[key].pop(model, None)
+                if not candidates[key]:
+                    del candidates[key]
+            models = [model for model in models if model not in mixed]
+        if not candidates:
             continue
         compositions = {
             tuple(sorted(item["source"]["geometry"]["species"]))
@@ -199,13 +224,15 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
             continue
         for candidate, results in candidates.items():
             if len(results) > 1:
-                diagnostics.append(
-                    {
-                        "comparison_group": group,
-                        "candidate_id": candidate,
-                        **_agreement([item["source"] for item in results.values()], arguments),
-                    }
-                )
+                try:
+                    detail = _agreement([item["source"] for item in results.values()], arguments)
+                except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+                    issues.append(dict(
+                        comparison_group=group, candidate_id=candidate,
+                        reason="invalid_physical_comparison", detail=str(exc)[:200],
+                    ))
+                else:
+                    diagnostics.append(dict(comparison_group=group, candidate_id=candidate, **detail))
         if len(candidates) < 2 and "abc_structures_sha256" not in arguments.get("pair_plan", {}):
             issues.append({"comparison_group": group, "reason": "fewer_than_two_candidates"})
             continue
@@ -243,6 +270,8 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
                 top_k_with_ties(relative, top_k, float(tie_tolerance))
             )
         candidate_ids = sorted(candidates)
+        if any(len(values) != len(models) for values in candidates.values()):
+            issues.append(dict(comparison_group=group, reason="incomplete_model_coverage"))
         consensus_values: dict[str, float] = {}
         candidate_summaries: list[JsonDict] = []
         for candidate in candidate_ids:
@@ -306,10 +335,11 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
             references.setdefault(key, []).append(ref)
         for key in references.keys() - grouped.keys():
             issues.append(dict(comparison_group=key, reason="unmatched_dft_group"))
+        invalid_groups = {issue["comparison_group"] for issue in issues}
         for comparison in comparisons:
             group = comparison["comparison_group"]
             try:
-                if any(i["comparison_group"] == group for i in issues):
+                if group in invalid_groups:
                     raise ValueError("invalid_model_rows")
                 comparison["dft_check"] = _check_reference(
                     comparison, grouped[group], references.get(group, []), tie_tolerance
@@ -624,7 +654,14 @@ def _agreement(rows, arguments):
     ):
         return data
     f = np.array([r["forces_ev_per_angstrom"] for r in rows], dtype=float)
-    if f.ndim != 3 or f.shape[2] != 3 or not np.isfinite(f).all():
+    if (
+        f.ndim != 3 or f.shape[2] != 3 or not np.isfinite(f).all()
+        or any(
+            row.get("geometry", {}).get("species")
+            and len(row["geometry"]["species"]) != f.shape[1]
+            for row in rows
+        )
+    ):
         raise ValueError("expected_aligned_finite_atomic_vectors")
     std = f.std(axis=0, ddof=1)
     data.update(

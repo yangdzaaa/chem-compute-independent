@@ -1159,24 +1159,21 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
             },
             evidence_ceiling="developer_tool_md_gromacs_collection_plan_only",
         )
+    names = list(dict.fromkeys(plan["artifact_names"]))
     lines = [
-        "set -u",
-        f"cd {quote_linux(str(plan['remote_workdir']))}",
+        "set -euo pipefail",
         f"resolved_root=$(readlink -f -- {quote_linux(plan.get('remote_root') or REMOTE_PROJECT_ROOT)})",
         f"resolved_workdir=$(readlink -f -- {quote_linux(str(plan['remote_workdir']))})",
         'case "$resolved_workdir" in "$resolved_root"|"$resolved_root"/*) ;; *) exit 64 ;; esac',
+        'cd -P -- "$resolved_workdir"',
+        'test "$PWD" = "$resolved_workdir" || exit 64',
+        "artifacts=()",
+        "for name in " + " ".join(map(quote_linux, names)) + "; do",
+        '  if [[ -f "$name" && ! -L "$name" ]]; then artifacts+=("$name")',
+        """  else printf 'MISSING %s\\n' "$name"; fi""",
+        "done",
+        'if (( ${#artifacts[@]} )); then sha256sum -- "${artifacts[@]}"; fi',
     ]
-    for name in plan["artifact_names"]:
-        lines.append(
-            "if [ -f "
-            + quote_linux(name)
-            + (" ] && [ ! -L " + quote_linux(name) if plan.get("pipeline") else "")
-            + " ]; then sha256sum "
-            + quote_linux(name)
-            + "; else printf 'MISSING %s\\n' "
-            + quote_linux(name)
-            + "; fi"
-        )
     if plan.get("pipeline"):
         manifest = quote_linux(f"{plan['deffnm']}.replicas.tsv")
         lines.append(
@@ -1218,6 +1215,11 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
     )
     status = "BLOCK" if missing else ("ok" if execution.get("status") == "completed" else "failed")
     blockers = ["gromacs_expected_artifact_missing"] if missing else []
+    observed = [row["name"] for row in present] + missing
+    if len(observed) != len(names) or set(observed) != set(names):
+        blockers.append("gromacs_artifact_manifest_incomplete")
+        if status == "ok":
+            status = "BLOCK"
     replica_results = []
     if plan.get("pipeline"):
         outputs = {}
