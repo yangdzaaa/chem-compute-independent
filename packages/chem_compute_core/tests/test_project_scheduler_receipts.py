@@ -636,10 +636,11 @@ def test_independent_batch_preserves_engine_target_without_dependencies_through_
     submits = []
     batch = tool("batch", None, facade={
         "prepare": lambda _: {"status": "prepared"},
-        "submit": lambda task: submits.append(task) or {"status": "submitted"},
+        "submit": lambda task: submits.append(task) or {"status": "submitted", "job_id": str(700 + len(submits))},
     })
     result = batch({**args, **example, "execute": True})
     assert result["status"] == "completed"
+    assert [item["submission"]["job_id"] for item in result["tasks"]] == ["701", "702"]
     assert [(row["engine"], row["target"], row.get("scheduler_dependency")) for row in submits] == [
         ("vasp", "site-a", None), ("orca", "site-b", None),
     ]

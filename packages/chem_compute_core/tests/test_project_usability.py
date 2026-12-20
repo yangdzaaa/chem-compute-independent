@@ -664,6 +664,49 @@ def test_batch_lost_submit_response_only_reconciles_the_dispatched_task(project)
     assert not response["retry_permitted"]
 
 
+@pytest.mark.parametrize("invalid", [{"task_id": ["B"]}, {"task_id": " "}, {"remote_workdir": ["path"]}])
+def test_batch_rejects_invalid_identity_before_dispatch(project, invalid):
+    _, args, _ = project
+    row = dict(task_id="B", remote_workdir=args["remote_root"] + "/B")
+    run = tool("batch", None, facade={"prepare": lambda _: pytest.fail("dispatched invalid manifest")})
+    result = run({**args, "tasks": [args, {**row, **invalid}], "execute": True})
+    assert result["status"] == "blocked"
+
+
+@pytest.mark.parametrize("policy", ["stop", "isolate"])
+def test_batch_preserves_receipts_across_adapter_failures(project, policy):
+    import subprocess
+
+    _, args, _ = project
+    def prepare(task):
+        if task["task_id"] == "dependency":
+            raise ImportError("engine module missing")
+        return {"status": "prepared"}
+
+    def submit(task):
+        if task["task_id"] == "empty":
+            return None
+        if task["task_id"] == "timeout":
+            raise subprocess.TimeoutExpired("scheduler", 30)
+        if task["task_id"] == "missing":
+            return {"status": "submitted"}
+        return {"status": "submitted", "job_id": task["task_id"] + "123"}
+
+    result = tool("batch", None, facade={"prepare": prepare, "submit": submit})({
+        **args, "execute": True, "failure_policy": policy, "tasks": [
+            {"task_id": name, "remote_workdir": args["remote_root"] + "/" + name}
+            for name in ("1", "dependency", "empty", "timeout", "missing", "2")
+        ],
+    })
+    assert result["tasks"][0]["submission"]["job_id"] == "1123"
+    if policy == "stop":
+        assert result["progress"]["next_offset"] == 1 and len(result["tasks"]) == 2
+    else:
+        assert result["progress"]["reconcile_task_ids"] == ["empty", "timeout", "missing"]
+        assert result["tasks"][-1]["submission"]["job_id"] == "2123"
+        assert result["status"] == "partial"
+
+
 def test_batch_uncertain_submission_never_reports_completion(project):
     _, args, _ = project
     result = tool("batch", None, facade={

@@ -7,6 +7,7 @@ import hashlib
 import json
 import posixpath
 import re
+import subprocess
 from functools import wraps
 from pathlib import Path, PurePosixPath
 
@@ -756,6 +757,27 @@ def batch_preparation_ready(outcome, *, execute):
     return status in {"ok", "prepared", "ready", "pass", "passed", "success", "completed", "staged"}
 
 
+def _batch_submission(submit, values):
+    reply = submit(values)
+    dispatched = values["execute"] and values.get("backend") != "local"
+    if not isinstance(reply, dict):
+        reply = {}
+    status = str(reply.get("status") or "").strip().lower()
+    if not status:
+        reason = "batch_submission_receipt_missing"
+    elif dispatched and status == "submitted" and not (reply.get("job_id") or reply.get("job_ids")):
+        reason = "batch_submission_job_id_missing"
+    else:
+        return reply
+    return {
+        **reply,
+        "status": "uncertain" if dispatched else "blocked",
+        "submission_uncertain": dispatched,
+        "retry_permitted": False,
+        "blockers": [*(reply.get("blockers") or []), reason],
+    }
+
+
 def _launch_profile(values):
     nested = values.get("submit_arguments") or {}
     if not isinstance(nested, dict):
@@ -1266,6 +1288,8 @@ class _ProjectVaspActions:
         if mode not in {"array", "independent", "adopt"}:
             raise ValueError("batch_mode_invalid")
         tasks = arguments.get("tasks") or []
+        if not isinstance(tasks, list) or not all(isinstance(row, dict) for row in tasks):
+            raise ValueError("batch_tasks_invalid")
         if mode != "adopt" and any(key in row for row in [arguments, *tasks] for key in ("job_id", "job_ids")):
             raise ValueError("existing_jobs_require_adopt_mode")
         if mode == "array":
@@ -1286,23 +1310,23 @@ class _ProjectVaspActions:
         from chem_compute_core.runtime_support import normalize_remote_target
 
         for task in tasks:
+            if any(
+                not isinstance(task.get(key), str) or not task[key].strip()
+                for key in ("task_id", "remote_workdir")
+            ):
+                raise ValueError("batch_independent_task_directories_required")
             target = task.get("target", arguments.get("target"))
             if target:
                 target = normalize_remote_target(target)
             workdir = task.get("remote_workdir")
-            path_key = (target, str(PurePosixPath(workdir))) if isinstance(workdir, str) else None
+            path_key = (target, str(PurePosixPath(workdir)))
             if mode == "adopt":
                 engine = task.get("engine", arguments.get("engine") or "vasp")
                 job = (target, str(task.get("job_id") or ""))
                 if not target or not job[1] or job in jobs or (engine == "vasp" and not task.get("input_hashes")):
                     raise ValueError("unique_job_and_input_hashes_required")
                 jobs.add(job)
-            if (
-                task.get("task_id") in ids
-                or path_key in paths
-                or not task.get("task_id")
-                or not task.get("remote_workdir")
-            ):
+            if task["task_id"] in ids or path_key in paths:
                 raise ValueError("batch_independent_task_directories_required")
             ids.add(task["task_id"])
             paths.add(path_key)
@@ -1368,7 +1392,7 @@ class _ProjectVaspActions:
                     # Keep the facade's identity/configuration checks on retry;
                     # it owns confirmed submission reuse and never needs a new prepare.
                     submitting = True
-                    outcome["submission"] = self.facade["submit"](values)
+                    outcome["submission"] = _batch_submission(self.facade["submit"], values)
                     outcome["status"] = outcome["submission"].get("status", "unknown")
                 elif profile in environment_failures:
                     outcome.update(status="blocked", blockers=["prior_launcher_failure_in_batch"],
@@ -1381,11 +1405,12 @@ class _ProjectVaspActions:
                         outcome.update(status="blocked", submission_attempted=False)
                     else:
                         submitting = True
-                        outcome["submission"] = self.facade["submit"](values)
+                        outcome["submission"] = _batch_submission(self.facade["submit"], values)
                         outcome["status"] = outcome["submission"].get("status", "unknown")
-            except (OSError, TypeError, ValueError) as exc:
-                outcome.update(status="blocked", blockers=[str(exc) or "batch_item_failed"])
-                if submitting and values["execute"] and isinstance(exc, OSError):
+            except (ImportError, KeyError, OSError, subprocess.TimeoutExpired, TypeError, ValueError) as exc:
+                message = "batch_adapter_timeout" if isinstance(exc, subprocess.TimeoutExpired) else str(exc)
+                outcome.update(status="blocked", blockers=[message or "batch_item_failed"])
+                if submitting and values["execute"] and isinstance(exc, (OSError, subprocess.TimeoutExpired, KeyError)):
                     # The transport may have failed after scheduler acceptance.
                     outcome.update(status="uncertain", submission_uncertain=True, retry_permitted=False)
             reply = outcome.get("submission") or outcome
@@ -1607,6 +1632,8 @@ def _project_vasp_action_tools(actions):
                         "minItems": 1,
                         "maxItems": 10000,
                         "items": {"type": "object", "properties": {
+                            "task_id": {"type": "string", "minLength": 1},
+                            "remote_workdir": {"type": "string", "minLength": 1},
                             "engine": {"enum": list(PROJECT_BATCH_ENGINES)},
                             "target": {"type": "string"},
                         }},
