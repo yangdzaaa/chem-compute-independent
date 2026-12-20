@@ -2095,6 +2095,17 @@ async def _sevennet_workflow(project, evidence, import_request):
         ase_labels = _ase_partitions(project, label_page["value"]["items"])
         fit = {**example["arguments"]["request"], "frames": {"imports": [imported["receipt"]]}}
         from_ase = {**fit, "frames": {"ase_labels": ase_labels}}
+        wrong = deepcopy(ase_labels)
+        source = Path(wrong[0]["path"])
+        invalid = project / "pressure-sign.extxyz"
+        invalid.write_text(source.read_text().replace("stress=", "stress_sign=pressure_positive stress=", 1))
+        checksum = hashlib.sha256(invalid.read_bytes()).hexdigest()
+        wrong[0].update(path=str(invalid), sha256=checksum)
+        for binding in wrong[0]["bindings"]:
+            binding["source"].update(source_sha256=checksum)
+        invalid_fit = await call({**fit, "frames": {"ase_labels": wrong}})
+        assert invalid_fit["code"] == "extxyz_label_convention_mismatch"
+        assert invalid_fit["detail"] == "stress_sign"
         assert (await call({
             **from_ase, "frames": {"ase_labels": [{**ase_labels[0], "sha256": "a" * 64}, *ase_labels[1:]]},
         }))["code"] == "mlp_source_digest_mismatch"
@@ -3034,6 +3045,16 @@ def test_generation_comparison_keeps_trajectory_regression_and_support_loss():
     }
     assert short["error_changes"]["stress_rmse_ev_per_angstrom3"]["pairs"] == 0
     assert result["frames"][2]["absolute_error_delta"] == {}
+
+    partial = [{**base, "stress_rmse_ev_per_angstrom3": 0.01}, second]
+    prior = {**previous, "records": partial}
+    mixed = _compare_generations(partial, prior, GenerationTolerance(stress_ev_per_angstrom3=0))
+    assert mixed["diagnosis"] == "incomplete_comparison"
+    assert mixed["paired_frames"] == {
+        "stress_ev_per_angstrom3": 1, "energy_ev_per_atom": 2, "force_ev_per_angstrom": 2
+    }
+    energy = _compare_generations(partial, prior, GenerationTolerance(energy_ev_per_atom=0))
+    assert energy["diagnosis"] == "within_declared_tolerances"
 
 
 def test_independent_receipts_in_same_directory_can_run_together(tmp_path, monkeypatch):

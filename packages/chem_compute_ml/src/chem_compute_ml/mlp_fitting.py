@@ -958,17 +958,21 @@ def _compare_generations(records, previous, tolerance):
         for row in trajectory_diagnostics
     )
     common = sum(row["common_supported_frames"] for row in trajectory_diagnostics)
-    incomplete = common < len(compared) or any(
-        row["error_changes"][metric]["pairs"] == 0
-        for row in trajectory_diagnostics
+    # Two supported predictions need not have a paired reference for every
+    # quantity. A single stress-labelled frame cannot qualify a whole trajectory.
+    paired_frames = {
+        quantity: sum(row["error_changes"][metric]["pairs"] for row in trajectory_diagnostics)
         for metric, quantity in metrics.items()
-        if quantity in limits
+    }
+    incomplete = common < len(compared) or any(
+        paired_frames[quantity] < len(compared) for quantity in limits
     )
     return {
         "previous_model_sha256": previous["model_sha256"],
         "tolerances": limits,
         "regressed_trajectories": regressed,
         "common_supported_frames": common,
+        "paired_frames": paired_frames,
         "diagnosis": (
             "regression_detected"
             if regressed

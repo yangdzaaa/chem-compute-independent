@@ -255,6 +255,35 @@ def frame_from_vasp_ionic_health(health, *, source, frame_id, parent_id, traject
     )
 
 
+def _ase_label_properties(line):
+    import numpy as np
+    from ase.io.extxyz import key_val_str_to_dict
+
+    info = key_val_str_to_dict(line)
+    # ASE 3.29 set_calc_and_arrays keeps only the upper triangle on conversion
+    # to Voigt form. Check the tensor while both triangles still exist.
+    if "stress" in info:
+        stress = np.asarray(info["stress"], dtype=float)
+        if stress.shape == (3, 3) and not np.allclose(stress, stress.T, rtol=0, atol=1e-10):
+            raise MlpError("nonsymmetric_extxyz_stress")
+    conventions = {
+        "energy_unit": {"ev"},
+        "force_unit": {"ev/angstrom", "ev/a", "ev/ang", "evangstrom^-1"},
+        "force_basis": {"raw"},
+    }
+    if "stress" in info:
+        conventions.update(
+            stress_unit={"ev/angstrom^3", "ev/a^3", "ev/ang^3", "evangstrom^-3"},
+            stress_sign={"tensile_positive"},
+        )
+    for key, allowed in conventions.items():
+        if key in info:
+            value = str(info[key]).casefold().replace(" ", "").replace("å", "angstrom")
+            if value.replace("³", "^3").replace("**", "^") not in allowed:
+                raise MlpError("extxyz_label_convention_mismatch", key)
+    return info
+
+
 def labeled_frames_from_extxyz(text, expected_sha256, bindings):
     """Read ASE extxyz labels with explicit per-frame provenance and canonical ASE units.
 
@@ -264,7 +293,7 @@ def labeled_frames_from_extxyz(text, expected_sha256, bindings):
     the label fields and are rejected here.
     """
     import numpy as np
-    from ase.io.extxyz import read_extxyz
+    from ase.io.extxyz import XYZError, read_extxyz
     from ase.stress import full_3x3_to_voigt_6_stress
 
     if not isinstance(text, str) or len(text) > 8_000_000 or not 1 <= len(bindings) <= 128:
@@ -276,8 +305,12 @@ def labeled_frames_from_extxyz(text, expected_sha256, bindings):
         raise MlpError("cross_split_source_leakage")
     _check_extxyz_headers(text, len(metadata))
     try:
-        parsed = list(read_extxyz(io.StringIO(text), index=slice(None)))
-    except (ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
+        parsed = list(read_extxyz(
+            io.StringIO(text), index=slice(None), properties_parser=_ase_label_properties
+        ))
+    except MlpError:
+        raise
+    except (XYZError, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
         raise MlpError("invalid_extxyz", str(exc)) from exc
     if len(parsed) != len(metadata):
         raise MlpError("extxyz_frame_count_mismatch")

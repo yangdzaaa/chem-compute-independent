@@ -455,6 +455,28 @@ def test_vasp_parser_same_step_free_energy_and_raw_force(tmp_path):
         frame_from_vasp_ionic_health(health, **args)
 
 
+@pytest.mark.parametrize(("extra", "reason"), [
+    ('stress="1 7 0 0 1 0 0 0 1"', "nonsymmetric_extxyz_stress"),
+    ('stress="1 0 0 0 1 0 0 0 1" stress_sign=pressure_positive', "stress_sign"),
+    ('stress="1 0 0 0 1 0 0 0 1" stress_unit=GPa', "stress_unit"),
+    ("energy_unit=Ha", "energy_unit"),
+    ("force_unit=Ha/bohr", "force_unit"),
+    ("force_basis=constrained", "force_basis"),
+])
+def test_ase_label_metadata_must_match_training_conventions(extra, reason):
+    text = (
+        "2\n"
+        'Lattice="9 0 0 0 9 0 0 0 9" Properties=species:S:1:pos:R:3:forces:R:3 '
+        f"energy=-3 {extra}\nNa 0 0 0 0 0 0\nCl 2.6 0 0 0 0 0\n"
+    )
+    checksum = sha256(text.encode()).hexdigest()
+    row = frame(3, 2.6)
+    binding = {key: row[key] for key in ("frame_id", "source", "split", "trajectory_id", "parent_id")}
+    binding["source"]["source_sha256"] = checksum
+    with pytest.raises(MlpError, match=reason):
+        labeled_frames_from_extxyz(text, checksum, [binding])
+
+
 def test_labeled_extxyz_roundtrip_and_fail_closed():
     rows = [frame(3, 2.5), frame(4, 2.6)]
     binding_fields = ("frame_id", "source", "split", "trajectory_id", "parent_id")
