@@ -171,7 +171,7 @@ def tools() -> list[ToolSpec]:
                     "growing":{"type":"boolean","description":"For density, append ordered XTC/TRR segments per replica. Only the last may grow. Its consumed prefix is verified by SHA-256. Omit missing state to rebuild."},
                     "precision":object_schema({"min_blocks":{"type":"integer","minimum":2},"max_sem_mol_L":{"type":"number","minimum":0},"max_half_drift_mol_L":{"type":"number","minimum":0}},required=["min_blocks","max_sem_mol_L","max_half_drift_mol_L"]),
                     "transport_fit_ps":{**edges,"maxItems":2,"description":"Start/end lag ps for continuous residence and descriptive survivor-conditioned lateral MSD slopes. Paired slope differences require matching observed lag support. Uses saved frames before stride."},
-                    "detail":{"type":"string","enum":["full","density"],"description":"Default full. Density streams only C/N profiles with complete-block SEM, pending counts and resume_state."},
+                    "detail":{"type":"string","enum":["full","density"],"description":"Default full. Use full for native LAMMPS, OpenMM or AIMD. Density streams XTC/TRR with complete-block SEM, pending counts and resume_state."},
                     "resume_state":{"type":"object","description":"Density only. Pass the prior state with the ordered paths, either unpacked or as the prior packed receipt."},
                     "resume_encoding":{"enum":["json","gzip_base64"],"description":"Density only. Set to gzip_base64 to pack the outgoing resume state for transport. Default json."},
                     "resume_response": {
@@ -711,6 +711,19 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     encoding = options.pop("resume_encoding", "json")
     resume_response = options.pop("resume_response", "full")
     state = options.get("resume_state") or {}
+    if ("native" in options or "aimd" in options) and (
+        options.get("detail") == "density" or state
+    ):
+        return md_boundary_payload({
+            "status": "blocked",
+            "readiness": readiness,
+            "blockers": ["md_native_full_analysis_required"],
+            "diagnostic": (
+                "Use detail=full and omit resume_state for native or AIMD trajectories. "
+                "For smaller replies use response_detail=compact."
+            ),
+            "scientific_qualification_passed": False,
+        })
     if resume_response == "delta" and options.get("detail") != "density":
         raise ValueError("resume_response=delta requires density detail")
     if encoding != "json" or "encoding" in state:

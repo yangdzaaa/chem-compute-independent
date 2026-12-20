@@ -32,6 +32,21 @@ def test_boundary():
     assert result["C"]["continuous_survival"] == [1] * 4
 
 
+@pytest.mark.parametrize("tilt", [0.0, 0.4])
+def test_profile_reaches_half_cell_height_including_terminal_bin(tilt):
+    data = frames()
+    data.update(
+        boxes_nm=[[[2, 0, 0], [0, 2, 0], [tilt, 0, 2]]] * 4,
+        edges_nm=[0, 0.5, 1.0],
+        xyz_nm=[[[0, 0, 0], [0, 0, 1], [0, 0, 1.01]]] * 4,
+    )
+    result = analyze_frames(**data)
+    assert result["C"]["number_nm3"] == [0, 0.5]
+    assert result["N"]["number_nm3"] == [0, 0]
+    with pytest.raises(ValueError, match="half the shortest"):
+        analyze_frames(**(data | dict(edges_nm=[0, 1.000000001])))
+
+
 def test_alignment_snapshots_and_network():
     data = frames()
     for frame in data["xyz_nm"]:

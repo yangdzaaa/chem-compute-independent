@@ -51,6 +51,31 @@ def series(tmp_path):
     return args, write
 
 
+def test_density_rebuilds_old_cell_projection_once(series):
+    import hashlib
+    import json
+
+    from chem_compute_md.trajectory_stream import _identity
+
+    args, write = series
+    paths = [write("before.trr", range(4)), write("after.trr", range(4, 8))]
+    first = analyze_segments(paths, detail="density", **args)
+    old = dict(first["resume_state"])
+    settings = {k: v for k, v in args.items() if k not in ("topology", "discard_ps", "stride")}
+    previous = [_identity(args["topology"]), 0, 1, None, settings]
+    old["config"] = hashlib.sha256(json.dumps(previous, sort_keys=True).encode()).hexdigest()
+    old.pop("state_sha256")
+    old["state_sha256"] = hashlib.sha256(json.dumps(old, sort_keys=True).encode()).hexdigest()
+    upgraded = analyze_segments(paths, detail="density", resume_state=old, **args)
+    assert upgraded["recovery"]["reason"] == "cell_projection_changed"
+    assert upgraded["new_frames"] == 8
+    assert upgraded["C"] == first["C"]
+    again = analyze_segments(paths, detail="density", resume_state=upgraded["resume_state"], **args)
+    assert again["new_frames"] == 0
+    with pytest.raises(ValueError, match="closed segments"):
+        analyze_segments(paths[:1], detail="density", resume_state=old, **args)
+
+
 def test_closed_segment_replaced(series):
     import os
     from pathlib import Path
