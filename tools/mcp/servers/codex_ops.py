@@ -9,12 +9,15 @@ CODEX_HOME = Path.home() / ".codex"
 CODEX_CONFIG = CODEX_HOME / "config.toml"
 CODEX_MCP_ROOT = CODEX_HOME / "mcp"
 SKILL_ROOTS = [
+    CODEX_HOME / "skills",
     Path.home() / ".codex-switcher" / "skills",
     Path.home() / ".agents" / "skills",
     Path.home() / ".cc-switch" / "skills",
 ]
 if (shared_skills := os.environ.get("CHEM_COMPUTE_SHARED_SKILLS_ROOT")) and Path(shared_skills).is_absolute():
     SKILL_ROOTS.insert(0, Path(shared_skills))
+elif (source_skills := Path(__file__).resolve().parents[3] / ".codex" / "skills").is_dir():
+    SKILL_ROOTS.insert(0, source_skills)
 
 
 def tools() -> list[ToolSpec]:
@@ -33,7 +36,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="codex_ops_list_skills",
-            description="List Codex skills, searching the managed installation's shared skills first.",
+            description="List distinct Codex skill files. Search managed shared or source skills first, then user skills.",
             input_schema=object_schema(
                 {
                     "filter": {"type": "string"},
@@ -98,6 +101,7 @@ def codex_ops_list_skills(arguments: JsonDict) -> JsonDict:
     filter_text = str(arguments.get("filter") or "").lower()
     limit = int(arguments.get("limit") or 100)
     skills = []
+    seen = set()
     for root in SKILL_ROOTS:
         if not root.exists():
             continue
@@ -109,9 +113,16 @@ def codex_ops_list_skills(arguments: JsonDict) -> JsonDict:
                 and filter_text not in str(skill_file).lower()
             ):
                 continue
-            skills.append({"name": name, "path": str(skill_file)})
+            try:
+                resolved = skill_file.resolve(strict=True)
+            except (OSError, RuntimeError):
+                continue
+            if resolved in seen or not resolved.is_file():
+                continue
+            seen.add(resolved)
             if len(skills) >= limit:
                 return {"status": "ok", "skills": skills, "truncated": True}
+            skills.append({"name": name, "path": str(skill_file)})
     return {"status": "ok", "skills": skills, "truncated": False}
 
 

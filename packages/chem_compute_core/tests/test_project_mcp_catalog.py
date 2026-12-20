@@ -1004,6 +1004,23 @@ def test_fifth_wave_mcp_servers_list_expected_tools() -> None:
             process.kill()
 
 
+def test_skill_discovery_counts_distinct_files_before_truncating(tmp_path, monkeypatch):
+    from _mcp_router_helpers import load_mcp_module
+
+    ops = load_mcp_module("servers.codex_ops")
+    first = tmp_path / "one" / "SKILL.md"
+    first.parent.mkdir()
+    first.write_text("skill")
+    monkeypatch.setattr(ops, "SKILL_ROOTS", [tmp_path, first.parent])
+    result = ops.codex_ops_list_skills({"limit": 1})
+    assert result["skills"] == [{"name": "one", "path": str(first)}]
+    assert result["truncated"] is False
+    second = tmp_path / "two" / "SKILL.md"
+    second.parent.mkdir()
+    second.write_text("second")
+    assert ops.codex_ops_list_skills({"limit": 1})["truncated"] is True
+
+
 def test_sixth_wave_mcp_servers_list_expected_tools() -> None:
     expected = {
         "codex-ops": {

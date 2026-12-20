@@ -17,6 +17,8 @@ description: Use for Chem Compute method and workflow research, local literature
 
 本机托管安装的各个版本共用一份资料。需要定位时，用 `chem_compute_call_tool` 调用 `codex-ops` 的 `codex_ops_list_skills`，参数为 `{"filter":"chem-knowledge","limit":1}`。从返回的 `skills[0].path` 所在目录进入 `assets/chemexpert-73`，用共享 Python 运行下方查询。若未命中，核对当前发行清单的 `shared_skills_root` 和项目技能路径。安装目录本身不存放个人索引，无需向各版本复制资料。
 
+源码运行时优先从源码树的 `.codex/skills` 查找，托管安装优先使用共享目录。相同文件的路径别名只列一次。`truncated=true` 表示还有其他匹配文件，需要核对多个来源时再提高 `limit`。
+
 从本技能文件的实际位置进入 [ChemExpert 目录](assets/chemexpert-73/)，其中的脚本按自身位置定位资料。在项目根可运行以下命令。只选与问题相关的一个入口，按需追溯。
 
 ```sh
