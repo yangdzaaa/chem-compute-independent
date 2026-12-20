@@ -35,6 +35,24 @@ class ForceMetrics:
         self.positions: list[tuple[float, ...]] = []
         self.last_positions: list[tuple[float, ...]] = []
 
+    @classmethod
+    def from_poscar(cls, text: str) -> ForceMetrics:
+        """Set up the direct-coordinate force projection on stdlib-only hosts."""
+        mask = poscar_mask_text(text, project_lattice=True)
+        if not any(0 < sum(flags) < 3 for flags in mask):
+            return cls(mask)
+        lines = text.splitlines()
+        scales = [float(v) for v in lines[1].split()]
+        # A single scaling factor (including the negative volume convention)
+        # cannot affect vector direction. Three factors scale Cartesian axes.
+        if len(scales) == 1 and math.isfinite(scales[0]) and scales[0]:
+            scales = [1.0] * 3
+        if len(scales) != 3 or not all(math.isfinite(v) and v > 0 for v in scales):
+            raise ValueError("poscar_lattice_scale_invalid")
+        lattice = [[float(v) * scales[i] for i, v in enumerate(row.split()[:3])]
+                   for row in lines[2:5]]
+        return cls(mask, lattice=lattice)
+
     def finish_block(self) -> None:
         rows, self.rows = self.rows, None
         positions, self.positions = self.positions, []
@@ -56,7 +74,10 @@ class ForceMetrics:
                     "max_force_ev_per_ang": value,
                     "max_force_atom_1based": values.index(value) + 1,
                     "active_max_force_ev_per_ang": max(active) if active else None,
-                    "active_max_force_atom_1based": active.index(max(active)) + 1
+                    "active_max_force_atom_1based": max(
+                        (i for i, flags in enumerate(self.mask or (), 1) if any(flags)),
+                        key=lambda i: active[i - 1], default=None,
+                    )
                     if active
                     else None,
                 }
@@ -152,15 +173,36 @@ def max_mobile_force(forces: Any, mask: Any, cell: Any) -> float:
 
 
 def _mobile_force_norms(forces: Any, mask: Any, cell: Any) -> list[float]:
-    import numpy as np
+    # At most six mixed flag combinations per cell. Reuse the allowed line
+    # or the normal of the allowed plane instead of factoring per atom.
+    def cross(a, b):
+        return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
 
-    projected = np.asarray(forces, dtype=float).copy()
-    flags = np.asarray(mask, dtype=bool)
-    projected[~flags.any(axis=1)] = 0
-    for index in np.flatnonzero(flags.any(axis=1) & ~flags.all(axis=1)):
-        basis = np.linalg.qr(np.asarray(cell)[flags[index]].T)[0]
-        projected[index] = basis @ (basis.T @ projected[index])
-    return np.linalg.norm(projected, axis=1).tolist()
+    if len(cell) != 3 or any(len(row) != 3 or not all(map(math.isfinite, row)) for row in cell):
+        raise ValueError("force_projection_cell_invalid")
+    volume = sum(a * b for a, b in zip(cell[0], cross(cell[1], cell[2]), strict=True))
+    if not math.isfinite(volume) or not volume:
+        raise ValueError("force_projection_cell_invalid")
+    axes = {}
+    result = []
+    for row, flags in zip(forces, mask, strict=True):
+        key = tuple(flags)
+        if all(key):
+            result.append(math.hypot(*row))
+        elif not any(key):
+            result.append(0.0)
+        else:
+            if key not in axes:
+                vectors = [axis for axis, free in zip(cell, key, strict=True) if free]
+                axis = vectors[0] if len(vectors) == 1 else cross(*vectors)
+                norm = math.hypot(*axis)
+                axes[key] = tuple(v / norm for v in axis)
+            unit = axes[key]
+            if sum(key) == 1:
+                result.append(abs(sum(v * u for v, u in zip(row, unit, strict=True))))
+            else:
+                result.append(math.hypot(*cross(row, unit)))
+    return result
 
 
 def poscar_free_mask(path: Path, *, project_lattice: bool = False) -> tuple[tuple[bool, bool, bool], ...]:

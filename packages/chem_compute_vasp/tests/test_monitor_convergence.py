@@ -5,6 +5,7 @@ import json
 import subprocess
 import sys
 
+import pytest
 from chem_compute_vasp.monitor_convergence import (
     _read_convergence,
     assess_monitor_convergence,
@@ -56,6 +57,34 @@ def test_remote_stdlib_scanner_reuses_active_force_and_electronic_parsers(tmp_pa
     assert len(evidence["outcar_sha256"]) == 64
     assert len(execution.stdout) < 4096
     assert {p.name for p in tmp_path.iterdir()} == {"INCAR", "POSCAR", "CONTCAR", "OUTCAR"}
+
+
+@pytest.mark.parametrize(("flags", "force", "expected"), [
+    ("T F F", "0.12 -0.08 0.4", 0.04 / 2**0.5),
+    ("T F T", "0.12 -0.08 0.01", 0.03),
+])
+def test_mixed_direct_flags_match_in_stream_and_stdlib_monitor(tmp_path, flags, force, expected):
+    from chem_compute_vasp.text_output import stream_outcar_summary
+
+    write_run(tmp_path)
+    (tmp_path / "INCAR").write_text("EDIFF=1e-5\nEDIFFG=-0.04\nIBRION=2\nNSW=100\nISIF=2\n")
+    cell = POSCAR.replace("10 0 0\n0 10 0", "6 6 0\n-6 6 0").replace("T T T", flags)
+    for name in ("POSCAR", "CONTCAR"):
+        (tmp_path / name).write_text(cell)
+    log = tmp_path / "OUTCAR"
+    log.write_text(OUTCAR.replace("0.01 0 0", force))
+    summary = stream_outcar_summary(log)
+    assert summary["active_max_force_ev_per_ang"] == pytest.approx(expected)
+    execution = subprocess.run(
+        [sys.executable, "-S", "-c", remote_convergence_program(), str(tmp_path)],
+        check=True, capture_output=True, text=True, timeout=30,
+    )
+    evidence = json.loads(execution.stdout)
+    assert evidence["forces"]["active_max_force_ev_per_ang"] == pytest.approx(expected)
+    assert evidence["forces"]["active_max_force_atom_1based"] == 2
+    assert evidence["forces"]["max_force_ev_per_ang"] == 3
+    result = assess_monitor_convergence(evidence)
+    assert result["status"] == "converged"
 
 
 def test_numeric_tables_preserve_hash_force_blocks_and_errors(tmp_path):

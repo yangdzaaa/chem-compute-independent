@@ -903,6 +903,31 @@ def test_project_vasp_multi_node_preserves_explicit_resources(submission_case, m
     assert "#SBATCH --nodelist=" not in result["slurm_script"]
 
 
+@pytest.mark.parametrize("launcher", ["srun", "mpirun"])
+@pytest.mark.parametrize("observed", [1, 2])
+def test_generated_mpi_script_checks_native_header(submission_case, tmp_path, launcher, observed):
+    module, args, workdir, _ = submission_case
+    script = module.submit_vasp_job({**args, "launcher": launcher})["slurm_script"]
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name, command in {
+        "vasp_std": "exit 0",
+        launcher: f'echo " running    {observed} mpi-ranks, with   $OMP_NUM_THREADS threads/rank" > OUTCAR',
+    }.items():
+        path = bindir / name
+        path.write_text("#!/bin/sh\n" + command + "\n")
+        path.chmod(0o755)
+    run = subprocess.run(
+        ["bash", "-c", script], cwd=workdir, text=True, capture_output=True,
+        env={**os.environ, "PATH": str(bindir) + ":" + os.environ["PATH"], "OMP_NUM_THREADS": "64",
+             "SLURM_NTASKS": "2", "SLURM_CPUS_PER_TASK": "1"},
+    )
+    assert (run.returncode == 0) == (observed == 2)
+    assert "1 threads/rank" in (workdir / "OUTCAR").read_text()
+    if observed == 1:
+        assert "vasp_mpi_rank_mismatch expected=2 observed=1" in run.stderr
+
+
 def test_project_vasp_configures_mpi_after_module_load(submission_case):
     module, arguments, _, _ = submission_case
     arguments.update(

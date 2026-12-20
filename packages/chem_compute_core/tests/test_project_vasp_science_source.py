@@ -257,6 +257,51 @@ def test_public_assessment_revalidates_declared_model_in_prepared_task(project):
     assert changed_input["blockers"] == ["assessed_scientific_input_changed"]
 
 
+@pytest.mark.parametrize("revision", ["inputs", "job"])
+def test_reassessment_preserves_only_this_runs_evidence(science_source_case, monkeypatch, revision):
+    from project_tasks import latest_task, save_task_event
+
+    case = science_source_case
+    _collect(case, monkeypatch)
+    minimal = {key: case.arguments[key] for key in ("project_root", "task_id")}
+    collected = latest_task(minimal)
+    submitted = case.arguments["scientific_spec"]
+    relaxed = {**submitted, "force_threshold_ev_per_ang": 0.06}
+    strict = {**submitted, "force_threshold_ev_per_ang": 0.01}
+
+    def reassess(spec):
+        return _public(case, "vasp_assess", {**minimal, "execute": True, "scientific_spec": spec})
+
+    assert reassess(relaxed)["status"] == "accepted"
+    accepted = latest_task(minimal)
+    assert accepted["calculation_id"] == collected["calculation_id"]
+    assert accepted["context"]["scientific_spec"] == submitted
+    assert accepted["retained_vasp_collection"] == collected["retained_vasp_collection"]
+    assert accepted["scientific_qualification_passed"] is True
+    assert "ionic_or_active_force_not_converged" in reassess(strict)["blockers"]
+    rejected = latest_task(minimal)
+    assert rejected["assessment"] is None
+    assert rejected["scientific_qualification_passed"] is False
+    assert rejected["lifecycle_stage"] != "scientifically_qualified"
+    save_task_event(minimal, action="status", result={"status": "completed"})
+    assert _public(case, "vasp_assess", minimal)["status"] == "blocked"
+    blocked = _public(case, "advance", minimal | {"new_task_id": "strict-static"})
+    assert "ionic_or_active_force_not_converged" in blocked["blockers"]
+    assert reassess(submitted)["status"] == "accepted"
+    if revision == "inputs":
+        save_task_event(minimal, action="prepare", result={
+            "status": "prepared", "input_identity": {"POSCAR": {"sha256": "e" * 64, "bytes": 1}},
+        })
+    else:
+        save_task_event(minimal, action="submit", result={"status": "submitted", "job_id": "456"})
+    changed = latest_task(minimal)
+    assert changed["calculation_id"] != collected["calculation_id"]
+    assert not changed.get("retained_vasp_collection")
+    assert not changed.get("vasp_assessment_spec")
+    assert changed["assessment"] is None and not changed["scientific_qualification_passed"]
+    assert not changed["output_identity"]
+
+
 def test_mismatched_collected_force_geometry_cannot_advance(science_source_case, monkeypatch):
     case = science_source_case
     case.payloads["OUTCAR"] = case.payloads["OUTCAR"].replace(

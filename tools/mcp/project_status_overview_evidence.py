@@ -228,7 +228,7 @@ def _native_evidence(evidence, path, allocation):
 
 def _vasp_evidence(row, task, candidate, allocation):
     from chem_compute_vasp.calculation_analysis import incar_values
-    from chem_compute_vasp.force_metrics import ForceMetrics, poscar_mask_text
+    from chem_compute_vasp.force_metrics import ForceMetrics
     from chem_compute_vasp.text_output import ElectronicCycleTracker
 
     path = row.get("workdir")
@@ -242,7 +242,7 @@ def _vasp_evidence(row, task, candidate, allocation):
         # With a visible run header, require a complete table in the current segment.
         forces = {}
         if inputs.get("POSCAR"):
-            tracker = ForceMetrics(poscar_mask_text(inputs["POSCAR"]))
+            tracker = ForceMetrics.from_poscar(inputs["POSCAR"])
             for line in lines:
                 tracker.consume_line(line)
             forces = tracker.result()

@@ -139,6 +139,19 @@ def test_active_force_and_chemical_identity_are_independent(tmp_path):
     assert "chemical_bond_changed:1:2" in assess_directory(root, spec())["blockers"]
 
 
+def test_tilted_constraint_is_preserved_and_projected_in_assessment(tmp_path):
+    root = directory(tmp_path)
+    tilted = structure().replace("10 0 0\n0 10 0", "6 6 0\n-6 6 0").replace("T T T", "T F F")
+    for name in ("POSCAR", "CONTCAR"):
+        (root / name).write_text(tilted)
+    (root / "OUTCAR").write_text(outcar().replace(".04 0 0", ".1 -.05 0"))
+    result = assess_directory(root, spec())
+    assert result["status"] == "accepted", result
+    assert result["summary"]["active_max_force_ev_per_ang"] == pytest.approx(0.05 / 2**0.5)
+    broken = tilted.replace("1.0 0 0 T F F", "1.0 0 0 T T T")
+    assert "selective_dynamics_mask_changed" in compare_geometry_text(tilted, broken, {})["blockers"]
+
+
 def test_relaxation_blocks_force_table_for_different_geometry(tmp_path):
     root = directory(tmp_path)
     log = root / "OUTCAR"

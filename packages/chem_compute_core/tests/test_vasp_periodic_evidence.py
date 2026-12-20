@@ -690,6 +690,47 @@ def test_defect_substitution_uses_shared_dataset_identity_and_new_species_refere
     assert "defect_reference_potential_dataset_mismatch" in run()["blockers"]
 
 
+def test_sampled_aimd_native_temperature_and_handoff(tmp_path, public_vasp_route):
+    from _mcp_test_helpers import skill_example
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_aimd", case="sampled_nve")
+    write_minimal_vasp_input_set(tmp_path)
+    incar = tmp_path / "INCAR"
+    incar.write_text("IBRION=0;POTIM=0.25;NSW=6;NBLOCK=2;SMASS=-3")
+    header = (tmp_path / "POSCAR").read_text().split("Cartesian")[0]
+    frames = [f"Direct configuration= {i}\n0 0 0\n" for i in (2, 4, 6)]
+    path = tmp_path / "XDATCAR"
+    path.write_text(header + "".join(frames))
+    oszicar = tmp_path / "OSZICAR"
+    log = "".join(f"{i} T= {t}. E= -6.7\n" for i, t in enumerate([200, 198, 192, 183, 171, 161], 1))
+    oszicar.write_text(log)
+    (tmp_path / "OUTCAR").write_text("".join(
+        f"  kin. lattice  EKIN_LAT=         0.000000  (temperature  {t:.2f} K)\n"
+        for t in [200.28, 198.43, 192.12, 182.50, 171.34, 160.70]))
+    result = public_vasp_route(example)
+    assert result["temperature_crosscheck"]["status"] == "consistent"
+    assert result["temperature_crosscheck"]["max_difference_k"] == 0.5
+    assert result["trajectory_segment_parameters"] == dict(
+        format="vasp_xdatcar", first_native_step=2, expected_last_step=6,
+        step_interval=2, xdatcar_step_scale=1, timestep_fs=0.25,
+    )
+    for invalid in ["200.0", "201."]:
+        oszicar.write_text(log.replace("200.", invalid))
+        rejected = public_vasp_route(example)
+        assert "temperature_source_conflict" in rejected["blockers"]
+        assert "trajectory_segment_parameters" not in rejected
+    oszicar.write_text(log)
+    path.write_text("".join(header + frame for frame in frames))
+    assert public_vasp_route(example)["status"] == "ok"
+    for bad in ["0.1 0.2 0.3\n", "Direct config", header, header.replace("H\n", "N\n") + frames[1]]:
+        path.write_text(header + "".join(frames) + bad)
+        assert "incomplete_trajectory" in public_vasp_route(example)["blockers"]
+    path.write_text(header + "".join(frames))
+    incar.write_text(incar.read_text().replace("IBRION=0", "IBRION=2"))
+    bare = {**example, "arguments": {}}
+    assert "trajectory_segment_parameters" not in public_vasp_route(bare)
+
+
 def test_md_segments_stdio(tmp_path, route):
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "INCAR").write_text("IBRION=0;POTIM=2;NSW=6;TEBEG=300;SMASS=-3")
