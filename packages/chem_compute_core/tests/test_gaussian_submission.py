@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import shlex
 import subprocess
@@ -52,6 +53,85 @@ def test_latest_incomplete_log_cannot_inherit_older_success(tmp_path):
     newest.write_text(" SCF Done: E(UHF) = -10.0\n")
     os.utime(older, (10, 10))
     assert module.infer_gaussian_index_state(logs=[newest, older], outs=[], errs=[]) == "SUBMITTED"
+
+
+def test_manifest_never_picks_an_unrelated_input_or_silently_changes_resources(tmp_path, monkeypatch):
+    import_vasp_server()
+    module = importlib.import_module("servers.gaussian_batch_tools")
+    monkeypatch.setenv("CHEM_REMOTE_PROJECT_ROOT", "/test")
+    monkeypatch.setattr(module, "remote_validate_compute_authorization", lambda _: {"authorized": True})
+    (tmp_path / "a.gjf").write_text(_INPUT)
+    (tmp_path / "b.com").write_text(_INPUT.replace("water.chk", "b.chk"))
+    manifest = tmp_path / "batch.json"
+    task = {"name": "sample", "local_dir": str(tmp_path), "remote_dir": "/test/b",
+            "partition": "normal", "cpus": 2, "mem": "1GB", "walltime": "1-02:00:00",
+            "exclusive": False}
+    selected = {**task, "input_file": "b.com"}
+
+    def preview(*tasks):
+        manifest.write_text(json.dumps({"tasks": list(tasks)}))
+        return module.remote_submit_gaussian_batch_from_manifest({
+            "manifest_path": str(manifest), "target": "fixture", "dry_run": True,
+            "canonical_molecule_ref": "water", "charge_spin_readiness_ref": "water-singlet",
+            "charge_spin_readiness_status": "PASS",
+        })["submissions"]
+
+    assert "ambiguous_gaussian_input" in preview(task)[0]["blockers"]
+    row = preview(selected)[0]
+    assert row["status"] == "planned" and row["input_file"].endswith("b.com")
+    assert "#SBATCH --time=1-02:00:00" in row["slurm_script"]
+    assert "#SBATCH --mem=1024M" in row["slurm_script"]
+    assert "#SBATCH --exclusive" not in row["slurm_script"]
+    assert not row["resource_contract"]["exclusive"]
+    assert row["resource_contract"]["scratch_root"] == "/test/b/.scratch"
+    assert "invalid_cpu_count" in preview({**selected, "cpus": "2.7"})[0]["blockers"]
+    assert "link0_cpu_mismatch" in preview({**selected, "cpus": 4})[0]["blockers"]
+    assert "invalid_memory" in preview({**selected, "mem": "0M"})[0]["blockers"]
+    assert "invalid_walltime" in preview({**selected, "walltime": "00:76:08"})[0]["blockers"]
+    assert all("duplicate_manifest_workdir" in item["blockers"] for item in preview(selected, selected))
+
+
+@pytest.mark.parametrize("receipt", ["1234;cluster", "warning 32768\n", ""])
+def test_manifest_submission_uses_common_lock_and_strict_receipt(tmp_path, monkeypatch, receipt):
+    import_vasp_server()
+    module = importlib.import_module("servers.gaussian_batch_tools")
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.setenv("CHEM_REMOTE_PROJECT_ROOT", str(root))
+    source = tmp_path / "water.gjf"
+    source.write_text(_INPUT)
+    target = root / "water"
+    calls = []
+
+    def transport(**kwargs):
+        if kwargs["tool_id"] == "sbatch":
+            calls.append(kwargs["remote_command"])
+            return {"status": "completed", "exit_code": 0, "stdout": receipt}
+        # Exercise actual staging and preservation using the test directory.
+        result = subprocess.run(
+            shlex.split(kwargs["remote_command"]), capture_output=True, text=True,
+            input=kwargs.get("stdin_text"), cwd=tmp_path,
+        )
+        return {"status": "completed" if not result.returncode else "failed",
+                "exit_code": result.returncode, "stdout": result.stdout}
+
+    monkeypatch.setattr(module, "run_remote_process", transport)
+    arguments = {
+        "target": "fixture", "task": {"remote_dir": str(target)}, "local_dir": tmp_path,
+        "input_file": source, "script_text": "#!/bin/bash\nset -euo pipefail\ng16 < water.gjf > water.log\n",
+        "timeout_seconds": 10,
+    }
+    response = module.stage_and_submit_gaussian_manifest_task(**arguments)
+    assert len(calls) == 1 and ".chem-compute-daily-submit.lock" in calls[0]
+    assert (target / "water.gjf").read_bytes() == source.read_bytes()
+    if receipt == "1234;cluster":
+        assert response["job_id"] == "1234" and response["submission_performed"]
+    else:
+        assert response["job_id"] is None and response["submission_uncertain"]
+        assert not response["retry_permitted"]
+    source.write_text("different input")
+    assert not module.stage_and_submit_gaussian_manifest_task(**arguments).get("job_id")
+    assert len(calls) == 1 and (target / "water.gjf").read_text() == _INPUT
 
 
 def test_progress_distinguishes_requested_frequency_from_current_optimization(tmp_path):

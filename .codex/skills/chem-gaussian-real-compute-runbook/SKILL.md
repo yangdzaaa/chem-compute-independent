@@ -173,6 +173,14 @@ Use scheduler state for ordinary status requests. Diagnose Gaussian progress or 
 {"server":"gaussian","tool":"gaussian_index_workfiles","arguments":{"work_root":"/path/to/project/03_计算"}}
 ```
 
+沿用旧版清单提交时，每项 `local_dir` 相对清单位置解析，`remote_dir` 必须唯一。目录中有多份 .gjf 或 .com 时显式填写 `input_file` 文件名。核对 `cpus`、`mem` 与 Link 0 一致，缺省时读取输入中的 %nprocshared 和 %mem。各项可指定 `walltime`、`module` 和布尔型 `exclusive`，默认仍为独占。未指定 scratch_root 时使用任务目录下的 .scratch。外部 %oldchk 改用项目准备与提交，传入已核对的检查点文件。
+
+执行前检查预览，已有授权时可将 `dry_run` 设为 false。分项读取 `job_id` 和 `submit_execution`。若 `submission_uncertain=true`，先按原目录核对提交锁和调度记录，禁止重复提交。其他目录已取得的作业号仍然有效。
+
+```json mcp=remote_submit_gaussian_batch_from_manifest case=manifest_preview
+{"server":"gaussian","tool":"remote_submit_gaussian_batch_from_manifest","arguments":{"target":"cluster","manifest_path":"/path/to/project/manifest.json","authorization_ticket_path":"/path/to/authorization.yaml","dry_run":true,"max_submissions":1,"canonical_molecule_ref":"molecule:oh","charge_spin_readiness_ref":"state:neutral-doublet","charge_spin_readiness_status":"PASS"}}
+```
+
 Report these states separately:
 
 ```text

@@ -2,22 +2,26 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import json
 import os
 import re
-import tempfile
-from pathlib import Path
+from collections import Counter
+from pathlib import Path, PurePosixPath
 
-from chem_compute_core.slurm_queue import CLEAR_SLURM_DEPENDENCY_ENV
-from chem_compute_core.text_hygiene import write_text_lf
+from chem_compute_core.project_engine import clock_duration_seconds
 from chem_compute_gaussian.input_validation import (
-    render_gaussian_batch_sbatch as render_gaussian_batch_sbatch,
+    _input_checks,
+    _memory_mb,
+    render_gaussian_batch_sbatch,
 )
+from chem_compute_ops.job_execution import submit_job_script
 from chem_mcp_shared import (
     REMOTE_PROJECT_ROOT,
     JsonDict,
     optional_string,
     quote_linux,
-    run_process,
     run_remote_process,
 )
 
@@ -26,24 +30,60 @@ from servers.gaussian_remote_authorization import remote_validate_compute_author
 from servers.gaussian_toolkit_runtime import _gaussian_remote_path_blocker, toolkit
 
 
+def _manifest_input(directory: Path, task: JsonDict, blockers: list[str]) -> Path | None:
+    if not task.get("local_dir") or not directory.is_dir():
+        blockers.append("missing_local_dir")
+        return None
+    selected = optional_string(task.get("input_file"))
+    if selected:
+        path = directory / selected
+        if path.parent != directory:
+            blockers.append("manifest_input_outside_task")
+            return None
+    else:
+        inputs = [file for file in directory.iterdir() if file.suffix.lower() in {".gjf", ".com"}]
+        if len(inputs) != 1:
+            blockers.append("ambiguous_gaussian_input" if inputs else "missing_gaussian_input")
+            return None
+        path = inputs[0]
+    if (
+        path.is_symlink() or not path.is_file() or not path.stat().st_size
+        or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:gjf|com)", path.name, re.I)
+    ):
+        blockers.append("invalid_gaussian_input")
+        return None
+    return path
+
+
 def remote_submit_gaussian_batch_from_manifest(arguments: JsonDict) -> JsonDict:
     manifest_path = Path(str(arguments["manifest_path"])).resolve()
-    if not manifest_path.exists():
+    if not manifest_path.is_file():
         return toolkit.boundary_payload(
             {"blockers": ["missing_manifest"], "manifest_path": str(manifest_path)},
             status="BLOCK",
             scientific_gate_status="not_evaluated",
             side_effect_level="P0_readonly",
         )
-    import json as _json
-
-    manifest = _json.loads(manifest_path.read_text(encoding="utf-8")) or {}
-    tasks = list(manifest.get("tasks") or [])
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        manifest = None
+    tasks = manifest.get("tasks") if isinstance(manifest, dict) else []
+    if not isinstance(tasks, list):
+        tasks = []
     max_submissions = int(arguments.get("max_submissions") or len(tasks) or 0)
     dry_run = bool(arguments.get("dry_run", True))
     target = optional_string(arguments.get("target"))
-    scratch_root = optional_string(arguments.get("scratch_root")) or "/tmp"
     selected_tasks = tasks[:max_submissions]
+    destinations = Counter(
+        str(PurePosixPath(str(task.get("remote_dir")))) for task in selected_tasks
+        if isinstance(task, dict) and task.get("remote_dir")
+    )
+    if not selected_tasks or not all(isinstance(task, dict) for task in selected_tasks):
+        return toolkit.boundary_payload(
+            {"blockers": ["invalid_manifest_tasks"], "submissions": []}, status="BLOCK",
+            scientific_gate_status="not_evaluated", side_effect_level="P0_readonly",
+        )
     molecule_readiness = build_gaussian_molecule_readiness_gate(arguments)
     auth = remote_validate_compute_authorization(
         {
@@ -69,18 +109,37 @@ def remote_submit_gaussian_batch_from_manifest(arguments: JsonDict) -> JsonDict:
     submissions: list[JsonDict] = []
     blockers: list[str] = []
     for task in selected_tasks:
+        task_blockers: list[str] = []
         task_name = str(task.get("name") or task.get("id") or "task")
         review = optional_string(task.get("pre_submit_review"))
-        local_dir = Path(str(task.get("local_dir") or "")).resolve()
-        inputs = sorted(local_dir.glob("*.gjf")) if local_dir.exists() else []
+        local_dir = (manifest_path.parent / str(task.get("local_dir") or "")).resolve()
+        source = _manifest_input(local_dir, task, task_blockers)
         node = optional_string(task.get("node"))
-        cpus = positive_int(
-            task.get("cpus"), default=positive_int(task.get("nprocshared"), default=1)
-        )
-        mem = optional_string(task.get("mem")) or optional_string(task.get("memory")) or "0"
+        cpus = positive_int(task.get("cpus", task.get("nprocshared", 1)))
+        mem = optional_string(task.get("mem")) or optional_string(task.get("memory"))
         partition = optional_string(task.get("partition"))
         remote_dir = optional_string(task.get("remote_dir"))
-        task_blockers = []
+        scratch_root = optional_string(arguments.get("scratch_root")) or (
+            (remote_dir or "").rstrip("/") + "/.scratch"
+        )
+        exclusive = task.get("exclusive", True)
+        walltime = task.get("walltime")
+        module = task.get("module") or os.environ.get("CHEM_COMPUTE_GAUSSIAN_MODULE")
+        if remote_dir and destinations[str(PurePosixPath(remote_dir))] > 1:
+            task_blockers.append("duplicate_manifest_workdir")
+        if not cpus:
+            task_blockers.append("invalid_cpu_count")
+        if type(exclusive) is not bool:
+            task_blockers.append("exclusive_must_be_boolean")
+        if walltime is not None and clock_duration_seconds(walltime) is None:
+            task_blockers.append("invalid_walltime")
+        if any(value and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", value)
+               for value in (task_name, partition, node)):
+            task_blockers.append("invalid_scheduler_directive")
+        if module and not re.fullmatch(r"[A-Za-z0-9_./+-]+", str(module)):
+            task_blockers.append("invalid_module")
+        if not scratch_root.startswith("/") or any(c in scratch_root for c in "\r\n\0"):
+            task_blockers.append("invalid_scratch_root")
         remote_path_blocker = _gaussian_remote_path_blocker(remote_dir)
         if remote_path_blocker:
             task_blockers.append(remote_path_blocker)
@@ -88,43 +147,79 @@ def remote_submit_gaussian_batch_from_manifest(arguments: JsonDict) -> JsonDict:
             task_blockers.extend(
                 molecule_readiness.get("blockers") or ["molecule_readiness_refs_missing"]
             )
-        if review and not Path(review).exists():
+        if review and not (manifest_path.parent / review).is_file():
             task_blockers.append("missing_review")
-        if not local_dir.exists():
-            task_blockers.append("missing_local_dir")
-        if not inputs:
-            task_blockers.append("missing_gaussian_input")
+        try:
+            raw = source.read_bytes() if source else b""
+        except OSError:
+            task_blockers.append("gaussian_input_unreadable")
+            raw = b""
+        if source and not raw:
+            task_blockers.append("invalid_gaussian_input")
+        if source and raw:
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                task_blockers.append("gaussian_input_not_utf8")
+            else:
+                link0 = {k.lower(): v for k, v in re.findall(
+                    r"(?im)^[ \t]*%(nprocshared|mem)[ \t]*=[ \t]*(\S+)", text,
+                )}
+                if not {"cpus", "nprocshared"}.intersection(task) and "nprocshared" in link0:
+                    cpus = positive_int(link0["nprocshared"])
+                if mem is None:
+                    mem = link0.get("mem")
+                if link0 or not dry_run:
+                    _, issues, _ = _input_checks(
+                        text, {"ntasks": cpus, "mem": mem or ""}, allow_checkpoint_input=True
+                    )
+                    task_blockers.extend(issues)
+                if re.search(r"(?im)^[ \t]*%oldchk\b", text):
+                    task_blockers.append("gaussian_external_checkpoint_requires_project_prepare")
+        if mem is not None and not _memory_mb(mem):
+            task_blockers.append("invalid_memory")
+        if "cpus" in task and "nprocshared" in task and cpus != positive_int(task["nprocshared"]):
+            task_blockers.append("link0_cpu_mismatch")
         if not remote_dir:
             task_blockers.append("missing_remote_dir")
         if eligible_nodes is not None and node not in eligible_nodes:
             task_blockers.append("node_not_idle_full_node")
         if node in avoided_nodes:
             task_blockers.append("node_has_avoided_running_job")
-        script_text = render_gaussian_batch_sbatch(
+        script_text = "" if task_blockers or not source else render_gaussian_batch_sbatch(
             task_name=task_name,
-            input_file=inputs[0].name if inputs else "input.gjf",
+            input_file=source.name,
             partition=partition,
             node=node,
             cpus=cpus,
-            mem=mem,
+            mem=f"{_memory_mb(mem)}M" if mem else "",
             scratch_root=scratch_root,
+            exclusive=exclusive,
+            walltime=walltime,
         )
+        if module and script_text:
+            script_text = script_text.replace(
+                "set -euo pipefail\n", "set -euo pipefail\nmodule load " + quote_linux(str(module)) + "\n"
+            )
         job_id = None
         submit_execution = None
-        status_value = "BLOCK" if task_blockers else "planned" if dry_run else "ready_to_submit"
-        if not dry_run and not task_blockers and auth.get("authorized"):
+        status_value = "BLOCK" if task_blockers or not auth.get("authorized") else "planned"
+        if not dry_run and not task_blockers and auth.get("authorized") and source:
             submit_execution = stage_and_submit_gaussian_manifest_task(
-                target=target,
+                target=target or auth.get("target"),
                 task=task,
                 local_dir=local_dir,
-                input_file=inputs[0],
+                input_file=source,
+                input_bytes=raw,
                 script_text=script_text,
                 timeout_seconds=int(arguments.get("timeout_seconds") or 300),
             )
             job_id = submit_execution.get("job_id")
-            status_value = "submitted" if job_id else "BLOCK"
+            status_value = (
+                "submitted" if job_id else "uncertain" if submit_execution.get("submission_uncertain") else "BLOCK"
+            )
             if not job_id:
-                task_blockers.append("sbatch_failed")
+                task_blockers.extend(submit_execution.get("blockers") or ["sbatch_failed"])
         submissions.append(
             {
                 "task_id": task.get("id"),
@@ -134,21 +229,22 @@ def remote_submit_gaussian_batch_from_manifest(arguments: JsonDict) -> JsonDict:
                 "partition": partition,
                 "cpus": cpus,
                 "mem": mem,
-                "input_file": str(inputs[0]) if inputs else None,
+                "input_file": str(source) if source else None,
                 "slurm_script": script_text,
                 "resource_contract": {
                     "cpus_per_task": cpus,
                     "nprocshared": cpus,
                     "mem": mem,
                     "partition": partition,
-                    "exclusive": True,
+                    "exclusive": exclusive,
+                    "walltime": walltime,
                     "scratch_root": scratch_root,
-                    "full_node": bool(cpus and node),
+                    "full_node": bool(exclusive and cpus and node),
                 },
                 "status": status_value,
                 "job_id": job_id,
                 "submit_execution": submit_execution,
-                "blockers": task_blockers,
+                "blockers": list(dict.fromkeys(task_blockers)),
                 "molecule_readiness": molecule_readiness,
             }
         )
@@ -165,11 +261,12 @@ def remote_submit_gaussian_batch_from_manifest(arguments: JsonDict) -> JsonDict:
             "eligible_nodes": sorted(eligible_nodes) if eligible_nodes is not None else None,
             "avoided_nodes": sorted(avoided_nodes),
             "submissions": submissions,
+            "submission_uncertain": any(row["status"] == "uncertain" for row in submissions),
             "blockers": sorted(set(blockers)),
         },
         status=status,
         scientific_gate_status="not_evaluated",
-        side_effect_level="P0_readonly" if dry_run else "P4_remote_file_write",
+        side_effect_level="P0_readonly" if dry_run else "P5_remote_scheduler_write",
         evidence_ceiling="developer_tool_gaussian_submit_readiness_only",
     )
 
@@ -380,7 +477,7 @@ def remote_rehome_own_pending_gaussian_job(arguments: JsonDict) -> JsonDict:
 
 def positive_int(value: object, *, default: int = 0) -> int:
     try:
-        match = re.match(r"(\d+)", str(value).strip())
+        match = re.fullmatch(r"(\d+)", str(value).strip())
         return int(match.group(1)) if match else default
     except (TypeError, ValueError):
         return default
@@ -434,62 +531,68 @@ def stage_and_submit_gaussian_manifest_task(
     input_file: Path,
     script_text: str,
     timeout_seconds: int,
+    input_bytes: bytes | None = None,
 ) -> JsonDict:
+    """Reuse an identical staged input. The shared submit lock owns the receipt."""
     remote_dir = optional_string(task.get("remote_dir"))
     path_blocker = _gaussian_remote_path_blocker(remote_dir)
-    if path_blocker:
-        return {"status": "failed", "failure_class": path_blocker, "job_id": None}
     remote_root = optional_string(os.environ.get("CHEM_REMOTE_PROJECT_ROOT")) or REMOTE_PROJECT_ROOT
-    with tempfile.TemporaryDirectory(prefix="chem_compute_gaussian_submit_") as temp_dir:
-        script_path = Path(temp_dir) / "chem_compute_gaussian_submit.sbatch"
-        write_text_lf(script_path, script_text)
-        guard_script = "\n".join(
-            [
-                "set -euo pipefail",
-                f"root=$(readlink -f -- {quote_linux(remote_root)})",
-                f"path=$(readlink -m -- {quote_linux(remote_dir)})",
-                '[ "$path" = "$root" ] || case "$path" in "$root"/*) ;; *) echo REMOTE_PATH_OUTSIDE_ROOT >&2; exit 64;; esac',
-                'mkdir -p -- "$path"',
-                'resolved=$(readlink -f -- "$path")',
-                '[ "$resolved" = "$root" ] || case "$resolved" in "$root"/*) ;; *) echo REMOTE_PATH_RESOLUTION_OUTSIDE_ROOT >&2; exit 64;; esac',
-            ]
-        )
-        mkdir_result = run_remote_process(
+
+    def blocked(reason: str) -> JsonDict:
+        return {"status": "blocked", "blockers": [reason], "failure_class": reason, "job_id": None}
+
+    if path_blocker or not remote_dir or not remote_root or not target:
+        return blocked(path_blocker or "explicit_remote_target_and_root_required")
+    relative = PurePosixPath(remote_dir).relative_to(remote_root)
+    if not relative.parts or any(c in remote_dir for c in "\r\n"):
+        return blocked("remote_workdir_must_be_separate_task")
+    if input_file.is_symlink() or input_file.resolve().parent != local_dir.resolve():
+        return blocked("manifest_input_outside_task")
+    raw = input_file.read_bytes() if input_bytes is None else input_bytes
+    digest = hashlib.sha256(raw).hexdigest()
+    name = quote_linux(input_file.name)
+    # Use stdin to avoid local argument length limits. Never let scp replace
+    # a previous input, follow an output symlink, or deploy over a prior run.
+    guard = "\n".join([
+        "set -euo pipefail",
+        f"root=$(readlink -f -- {quote_linux(remote_root)})",
+        'cd -P -- "$root"',
+        "for part in " + " ".join(quote_linux(part) for part in relative.parts) + "; do",
+        '  test ! -L "$part"',
+        '  if [ ! -d "$part" ]; then mkdir -- "$part"; fi',
+        '  cd -P -- "$part"',
+        "done",
+        f'test "$(pwd -P)" = "$root"/{quote_linux(str(relative))}',
+        "shopt -s dotglob nullglob",
+        f'for item in *; do test "$item" = {name} || exit 66; done',
+        f"test ! -L {name}",
+        f"if [ ! -e {name} ]; then",
+        "  set -o noclobber",
+        f"  base64 --decode > {name}",
+        "fi",
+        f"test -f {name}",
+        f"printf '%s  %s\\n' {digest} {name} | sha256sum --status -c -",
+    ])
+    try:
+        staged = run_remote_process(
             target=target,
-            remote_command="bash -lc " + quote_linux(guard_script),
+            remote_command="bash -lc " + quote_linux(guard),
+            stdin_text=base64.b64encode(raw).decode("ascii"),
             timeout_seconds=timeout_seconds,
-            tool_id="mkdir",
+            tool_id="gaussian-stage-input",
             side_effect_level="P4_remote_file_write",
         )
-        if mkdir_result.get("status") != "completed":
-            return {**mkdir_result, "job_id": None}
-        scp_result = run_process(
-            command=[
-                "scp",
-                str(input_file),
-                str(script_path),
-                f"{target}:{remote_dir.rstrip('/')}/",
-            ],
-            timeout_seconds=timeout_seconds,
-            workdir=temp_dir,
-            tool_id="scp",
-            env_id=f"remote:{target}",
-            side_effect_level="P4_remote_file_write",
-            qualification_boundary="authorized Gaussian manifest staging only",
-        )
-        if scp_result.get("status") != "completed":
-            return {**scp_result, "job_id": None}
-        submit_result = run_remote_process(
-            target=target,
-            remote_command=(
-                f"{CLEAR_SLURM_DEPENDENCY_ENV} && sbatch --parsable --chdir={quote_linux(remote_dir)} "
-                "chem_compute_gaussian_submit.sbatch"
-            ),
-            timeout_seconds=timeout_seconds,
-            tool_id="sbatch",
-            side_effect_level="P5_remote_scheduler_write",
-        )
-        stdout = str(submit_result.get("stdout") or "").strip()
-        match = re.search(r"(\d+)", stdout)
-        submit_result["job_id"] = match.group(1) if match else None
-        return submit_result
+    except (OSError, TimeoutError):
+        return blocked("gaussian_staging_failed_check_existing_workdir")
+    if staged.get("status") != "completed" or staged.get("exit_code") != 0:
+        return blocked("gaussian_staging_failed_check_existing_workdir")
+    outputs = [input_file.stem + ".log"]
+    outputs.extend(re.findall(r"(?im)^[ \t]*%chk[ \t]*=[ \t]*(\S+)", raw.decode("utf-8")))
+    result = submit_job_script(
+        target=target, workdir=remote_dir, remote_root=remote_root, script=script_text,
+        input_hashes={input_file.name: digest}, protected_outputs=outputs,
+        protected_symlink_paths=(".scratch",), timeout_seconds=timeout_seconds,
+        executor=run_remote_process,
+    )
+    result.pop("slurm_script", None)
+    return result

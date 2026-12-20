@@ -277,7 +277,7 @@ def remote_execution_tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_submit_gaussian_batch_from_manifest",
-            description="Dry-run or submit Gaussian tasks described by a staged manifest.",
+            description="Plan or submit Gaussian manifest tasks. Select input_file in multi-input directories. Each task uses a separate workdir, its own resources and a durable submission lock.",
             input_schema=object_schema(
                 {
                     "target": {"type": "string"},
@@ -286,6 +286,7 @@ def remote_execution_tools() -> list[ToolSpec]:
                     "authorization_ticket": {"type": "string"},
                     "dry_run": {"type": "boolean"},
                     "max_submissions": {"type": "integer", "minimum": 1, "maximum": 1000},
+                    "scratch_root": {"type": "string", "description": "Default is .scratch under each task directory."},
                     "canonical_molecule_ref": {"type": "string"},
                     "charge_spin_readiness_ref": {"type": "string"},
                     "charge_spin_readiness_status": {"type": "string"},
