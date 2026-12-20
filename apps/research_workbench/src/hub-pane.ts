@@ -8,18 +8,20 @@ const taskId = (task: HubTask) => task.task_id || task.id || task.logical_task_i
 const taskKey = (task: HubTask) => JSON.stringify([task.project_id, task.project_root, taskId(task)]);
 function observation(task: HubTask): Record<string, any> { return task.scheduler || task.scheduler_observation || task.observation || {}; }
 function hasSchedulerEvidence(task: HubTask): boolean {
+  if (task.backend === "local") return false;
   const record = observation(task), known = (value: unknown) => value !== undefined && value !== null && value !== "" && value !== "Not provided";
   return (Array.isArray(task.job_ids) && task.job_ids.length > 0) || known(task.job_id) || known(record.job_id) || known(record.observed_at || record.updated_at || task.observed_at)
     || known(record.state || record.scheduler_state);
 }
 function categories(task: HubTask): Filter[] {
   const record = observation(task), schedulerState = record.state || record.scheduler_state;
-  const state = String(schedulerState && schedulerState !== "Not provided" ? schedulerState : task.status || task.stage || task.phase || "").split("+")[0].toLowerCase();
+  const state = String(task.backend === "local" ? task.local_process_status || task.stage || task.status :
+    schedulerState && schedulerState !== "Not provided" ? schedulerState : task.status || task.stage || task.phase || "").split("+")[0].toLowerCase();
   const result: Filter[] = [];
   if (["running", "completing", "r", "cg"].includes(state)) result.push("running");
   if (["pending", "queued", "submitted", "prepared", "preparing", "pd", "configuring"].includes(state)) result.push("pending");
   if (["failed", "failure", "timeout", "out_of_memory", "node_fail", "boot_fail", "cancelled", "f", "to", "oom", "nf"].includes(state)) result.push("failed");
-  if (task.submission_uncertain || task.check_stale || hasSchedulerEvidence(task) && (task.stale === true || record.stale === true || task.monitor?.stale === true) || task.blockers?.length || task.configuration_blockers?.length || ["blocked", "uncertain", "attention", "needs_attention"].includes(state)) result.push("attention");
+  if (task.submission_uncertain || task.check_stale || task.backend === "local" && task.monitor?.stale === true || hasSchedulerEvidence(task) && (task.stale === true || record.stale === true || task.monitor?.stale === true) || task.blockers?.length || task.configuration_blockers?.length || ["blocked", "uncertain", "attention", "needs_attention"].includes(state)) result.push("attention");
   return result;
 }
 export function projectLabel(project: Project): string {
@@ -136,12 +138,16 @@ export class HubPane {
     const stage = task.stage || task.phase || task.status;
     const requested = record.requested || record.requested_resources || task.resources, allocated = record.allocated || record.allocated_resources;
     const qualification = task.scientific_qualification || task.qualification_ceiling || task.qualification;
+    const local = task.backend === "local";
     const values: [string, unknown, unknown?][] = [
-      ["状态", formatStatus(stage), stage], ["调度器 / 作业", unsubmitted ? "尚未提交 / 尚无调度器采样" : schedulerEvidence ? [formatStatus(record.state || record.scheduler_state || task.scheduler_state), record.job_id || task.job_id || task.job_ids].map(missing).join(" / ") : "尚无已记录作业 / 尚无调度器采样", { state: record.state || record.scheduler_state || task.scheduler_state, job_id: record.job_id || task.job_id || task.job_ids }],
+      ["状态", formatStatus(stage), stage],
+      local ? ["本机运行", [formatStatus(task.local_process_status), task.local_run_id].map(missing).join(" / "), task.local_run_id] :
+        ["调度器 / 作业", unsubmitted ? "尚未提交 / 尚无调度器采样" : schedulerEvidence ? [formatStatus(record.state || record.scheduler_state || task.scheduler_state), record.job_id || task.job_id || task.job_ids].map(missing).join(" / ") : "尚无已记录作业 / 尚无调度器采样", { state: record.state || record.scheduler_state || task.scheduler_state, job_id: record.job_id || task.job_id || task.job_ids }],
       ["最近更新", formatLocalTime(task.updated_at), task.updated_at],
       ["申请 / 分配资源", `${formatResource(requested)} / ${formatResource(allocated)}`, { requested, allocated }],
       ["运行时长 / 时限", [formatDuration(record.elapsed ?? record.run_time), formatDuration(record.time_limit)].map(missing).join(" / "), { elapsed: record.elapsed ?? record.run_time, time_limit: record.time_limit }],
-      ["采样时间", [formatSource(record.source || task.state_source), formatLocalTime(record.observed_at || record.updated_at)].map(missing).join(" / "), { source: record.source || task.state_source, observed_at: record.observed_at || record.updated_at }],
+      local ? ["最近监控成功时间", formatLocalTime(task.monitor?.last_success_at), task.monitor?.last_success_at] :
+        ["采样时间", [formatSource(record.source || task.state_source), formatLocalTime(record.observed_at || record.updated_at)].map(missing).join(" / "), { source: record.source || task.state_source, observed_at: record.observed_at || record.updated_at }],
       ["输入 / 科学资格", [task.input_revision, qualification ? formatStatus(qualification) : task.scientific_qualification_passed === undefined ? undefined : task.scientific_qualification_passed ? "已记录通过" : "未记录通过"].map(missing).join(" / "), { input_revision: task.input_revision, scientific_qualification: qualification, scientific_qualification_passed: task.scientific_qualification_passed }]
     ];
     const fields = document.createElement("dl");
@@ -149,7 +155,7 @@ export class HubPane {
     card.append(title, source, fields);
     if (categories(task).includes("attention")) { const attention = document.createElement("p"); attention.className = "wb-hub-attention"; attention.textContent = `需处理${schedulerEvidence && (record.stale === true || task.stale === true || task.monitor?.stale) ? " · 观察已过期" : ""}${task.submission_uncertain ? " · 提交待核对" : ""}${task.blockers?.length ? " · " + task.blockers.join(" · ") : ""}`; card.append(attention); }
     const failure = task.failure || task.diagnostics || record.error || record.reason;
-    if (failure) { const note = document.createElement("p"); note.textContent = `原因 / 诊断：${missing(failure)}`; note.title = rawValue(failure) || ""; card.append(note); }
+    if (failure && missing(failure) !== "未提供") { const note = document.createElement("p"); note.textContent = `原因 / 诊断：${missing(failure)}`; note.title = rawValue(failure) || ""; card.append(note); }
     return card;
   }
 }

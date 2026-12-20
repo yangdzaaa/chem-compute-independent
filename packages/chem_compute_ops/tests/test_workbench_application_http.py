@@ -284,6 +284,32 @@ def test_task_list_batches_monitor_reads_by_project(setup, monkeypatch):
     assert batches == [100, 100, 5]
 
 
+def test_task_monitor_preserves_last_failed_observation_on_list_and_detail(setup, monkeypatch):
+    service, project, app = setup
+    now = datetime.now(UTC)
+    backend = service.operations[project.id].store
+    backend.compare_and_set(DurableStateWriteRequest(
+        key=DurableStateKey(scope="workbench_monitor", entity_id=project.id + ":one"),
+        schema_ref="chem_compute.workbench.monitor.v1", expected_revision=0,
+        payload={"task_id": "one", "stale": True, "last_attempt_at": now.isoformat()}, recorded_at=now,
+    ))
+
+    def listing(action, arguments):
+        row = {"task_id": "one", "scheduler": {
+            "observed_at": now.isoformat(), "query_status": "failed", "stale": True,
+        }}
+        return {"task": row} if arguments.get("task_id") else {"tasks": [row]}
+
+    monkeypatch.setattr(app, "call", listing)
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        base = f"/api/projects/{project.id}/tasks/"
+        detail = client.get(base + "one").json()["task"]
+        row = client.get(base).json()["tasks"][0]
+        assert detail["monitor"] == row["monitor"]
+        assert detail["scheduler"] == row["scheduler"]
+        assert row["scheduler"]["stale"] is True
+
+
 def test_sse_cursor_gap_requests_snapshot_and_keeps_project_identity(setup):
     service, project, _ = setup
     initial = service.event_snapshot(None)[0]
@@ -296,3 +322,24 @@ def test_sse_cursor_gap_requests_snapshot_and_keeps_project_identity(setup):
     assert service.event_snapshot(initial["id"])[0]["event"] == "snapshot"
     assert service.event_snapshot("previous-instance:1")[0]["event"] == "snapshot"
     service.close()
+
+
+def test_monitor_outage_does_not_hide_authoritative_tasks(setup, monkeypatch):
+    service, project, app = setup
+
+    def listing(action, arguments):
+        row = {"task_id": "one", "stage": "running", "scheduler": {"job_id": "35"}}
+        return {"task": row} if arguments.get("task_id") else {"tasks": [row]}
+
+    def unavailable(ids):
+        raise OSError("database offline")
+
+    monkeypatch.setattr(app, "call", listing)
+    monkeypatch.setattr(service.operations[project.id], "monitor_records", unavailable)
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        base = f"/api/projects/{project.id}/tasks/"
+        detail = client.get(base + "one").json()["task"]
+        assert client.get(base).json()["tasks"] == [detail]
+        assert detail["task_id"] == "one"
+        assert detail["stage"] == "running"
+        assert detail["monitor"]["stale"] and detail["monitor"]["status"] == "unknown"

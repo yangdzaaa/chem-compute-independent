@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -155,6 +156,7 @@ def build_project(root: Path, *, configuration: dict[str, Any], catalog_entry: d
     from chem_compute_ops.project_execution import ProjectExecutionRuntime
     from chem_compute_ops.project_field_store import ProjectFieldStore
     from chem_compute_ops.project_file_store import ProjectFileStore
+    from chem_compute_ops.task_record_storage import TASK_SCOPE
     from chem_compute_ops.workbench_service import (
         TASK_ACTIONS,
         WorkbenchProject,
@@ -182,14 +184,18 @@ def build_project(root: Path, *, configuration: dict[str, Any], catalog_entry: d
     # selected directory never becomes a source of defaults for another root.
     prefix = hashlib.sha256(str(root).encode()).hexdigest() + ":"
     latest, defaults_warning = None, None
-    try:
-        for record in _authority_task_entries(application.durable_store, prefix, 10000):
-            if latest is None or record.recorded_at > latest.recorded_at:
-                latest = record
-    except ValueError as exc:
-        if not str(exc).startswith("project_task_overview_truncated_at_"):
-            raise
-        latest, defaults_warning = None, "project_defaults_history_exceeds_10000_use_explicit_profile"
+    recent = getattr(application.durable_store, "read_scope_recent_page", None)
+    if recent is not None:
+        records, _ = recent(TASK_SCOPE, entity_prefix=prefix, limit=1, include_total=False)
+        latest = records[0] if records else None
+    else:
+        try:
+            latest = max(_authority_task_entries(application.durable_store, prefix, 10000),
+                         key=lambda entry: entry.recorded_at, default=None)
+        except ValueError as exc:
+            if not str(exc).startswith("project_task_overview_truncated_at_"):
+                raise
+            defaults_warning = "project_defaults_history_exceeds_10000_use_explicit_profile"
     if latest is not None:
         context = (latest.payload.get("record") or {}).get("context") or {}
         defaults = {**{key: context[key] for key in ("engine", "backend", "target", "remote_root", "resources") if key in context}, **defaults}
@@ -260,7 +266,14 @@ def serve_config(config_path: Path) -> None:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("127.0.0.1", int(configuration.get("port", 0))))
+        try:
+            sock.bind(("127.0.0.1", int(configuration.get("port", 0))))
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE or not configuration.get("reuse_saved_port"):
+                raise
+            # A saved preference can expire while the hub is stopped.
+            # Keep the listener loopback-only and let the OS reserve a free port.
+            sock.bind(("127.0.0.1", 0))
         host, port = sock.getsockname()
         state = {
             **configuration,
@@ -314,6 +327,7 @@ def start_service(
     monitor_seconds: float = 30,
     static_root: Path | None = None,
     runtime_environment: dict[str, str] | None = None,
+    inherit_host_profile: bool = True,
 ) -> dict[str, Any]:
     from chem_compute_ops._file_lock import project_file_lock
 
@@ -332,6 +346,7 @@ def start_service(
             if (
                 previous.get("profile", {}) == (profile or {})
                 and previous.get("runtime_environment", {}) == (runtime_environment or {})
+                and previous.get("inherit_host_profile", True) == inherit_host_profile
             ):
                 for root in roots:
                     _add_running_project(previous, root)
@@ -347,7 +362,8 @@ def start_service(
         ):
             raise ValueError("workbench_process_identity_unconfirmed_or_still_starting")
         saved_port = previous.get("port", 0) if previous else 0
-        if not port and type(saved_port) is int and 0 < saved_port < 65536:
+        reuse_saved_port = not port and type(saved_port) is int and 0 < saved_port < 65536
+        if reuse_saved_port:
             port = saved_port
         configuration: dict[str, Any] = {
             "projects": roots,
@@ -355,6 +371,7 @@ def start_service(
             "profile": profile or {},
             "instance_id": uuid.uuid4().hex,
             "port": port,
+            "reuse_saved_port": reuse_saved_port,
             "monitor_seconds": monitor_seconds,
             "static_root": str(static_root or _RUNTIME_ROOT / "apps" / "research_workbench"),
             "status": "configured",
@@ -362,6 +379,7 @@ def start_service(
             "launcher_pid": os.getpid(),
             "runtime_identity": _runtime_identity(),
             "runtime_environment": runtime_environment or {},
+            "inherit_host_profile": inherit_host_profile,
         }
         _write_json(state_path, configuration)
         if not detach:
@@ -456,6 +474,7 @@ def start(
                 detach=detach,
                 monitor_seconds=monitor_seconds,
                 runtime_environment=runtime_environment,
+                inherit_host_profile=not no_host_profile,
             )
         )
     except (ValueError, OSError, RuntimeError) as exc:
@@ -488,10 +507,14 @@ def open_workbench(evidence_root: Annotated[Path | None, typer.Option()] = None)
     if not service_health(state):
         from chem_compute_cli.workbench_profile import resolve_runtime_environment
 
-        profile = (state or {}).get("profile", {})
-        environment = resolve_runtime_environment(profile)
+        saved = state or {}
+        profile = saved.get("profile", {})
+        inherit = saved.get("inherit_host_profile", True)
+        environment = resolve_runtime_environment(profile, inherit_host_profile=inherit)
         environment["CHEM_COMPUTE_EVIDENCE_ROOT"] = str(evidence)
-        start_service([], evidence_root=evidence, profile=profile, detach=True, runtime_environment=environment)
+        start_service([], evidence_root=evidence, profile=profile, detach=True,
+                      monitor_seconds=saved.get("monitor_seconds", 30), runtime_environment=environment,
+                      inherit_host_profile=inherit)
         state = _read_state(_state_path(evidence))
     if state is None:
         raise ValueError("workbench_state_missing_after_start")

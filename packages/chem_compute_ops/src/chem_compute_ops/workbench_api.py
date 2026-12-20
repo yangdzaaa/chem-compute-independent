@@ -19,7 +19,12 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Route
 
 from .workbench_runtime import ProjectionFileStore, ProjectionReadError
-from .workbench_service import WorkbenchService, list_project_tasks, sse_encode
+from .workbench_service import (
+    WorkbenchService,
+    list_project_tasks,
+    observation_is_stale,
+    sse_encode,
+)
 
 _WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 _MAX_REQUEST_BYTES = 24 * 1024 * 1024
@@ -272,27 +277,34 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
         else:
             result = await run_in_threadpool(list_project_tasks, service, project)
         rows = [task for task in result.get("tasks", []) if isinstance(task, dict) and task.get("task_id")]
-        observations = await run_in_threadpool(
-            service.operations[project.id].monitor_records, [task["task_id"] for task in rows],
-        )
+        detail = result.get("task")
+        if isinstance(detail, dict) and detail.get("task_id"):
+            rows.append(detail)
+        try:
+            observations = await run_in_threadpool(
+                service.operations[project.id].monitor_records, [task["task_id"] for task in rows],
+            )
+        except Exception as exc:
+            # The observation store is supplementary. Keep authoritative task
+            # records visible even when this second query fails.
+            result["monitor_error"] = type(exc).__name__
+            observations = {}
+            for task in rows:
+                task["monitor"] = {"stale": True, "status": "unknown", "error": "monitor_read_failed"}
         for task in rows:
             record = observations.get(task["task_id"])
+            scheduler = task.setdefault("scheduler", {})
+            observed_at = scheduler.get("observed_at")
+            if observed_at or scheduler.get("job_id"):
+                # Query failures may retain an older record. A fresh sample
+                # with unverified identity still has its own valid timestamp.
+                scheduler["stale"] = scheduler.get("query_status") == "failed" or observation_is_stale(
+                    observed_at, service.monitor_seconds
+                )
             if record:
                 task["monitor"] = record.payload
-                scheduler = task.setdefault("scheduler", {})
-                # Sampling freshness is independent of whether a historical
-                # allocation's identity has been verified by the monitor.
-                observed_at = scheduler.get("observed_at")
-                try:
-                    age = (
-                        (datetime.now(UTC) - datetime.fromisoformat(observed_at)).total_seconds()
-                        if observed_at else float("inf")
-                    )
-                except (TypeError, ValueError):
-                    age = float("inf")
                 scheduler.update(
                     {
-                        "stale": age > max(90, service.monitor_seconds * 3),
                         "last_attempt_at": record.payload.get("last_attempt_at"),
                         "last_success_at": record.payload.get("last_success_at"),
                     }

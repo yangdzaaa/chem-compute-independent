@@ -100,6 +100,8 @@ def call_project_action(
         "adopt",
         "route",
         "free_energy",
+        "structure_screen",
+        "rebuild_projection",
     }:
         raise ValueError("unsupported_project_action")
     root = resolve_manager_root(manager_root)

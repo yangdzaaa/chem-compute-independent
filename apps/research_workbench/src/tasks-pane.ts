@@ -96,7 +96,8 @@ export class TasksPane {
       const button = document.createElement("button"); button.type = "button";
       button.dataset.taskId = this.id(task);
       const schedulerState = task.scheduler?.state || task.scheduler_observation?.state || task.scheduler_state;
-      const listedState = schedulerState && !["unknown", "not provided", "n/a", ""].includes(String(schedulerState).trim().toLowerCase()) ? schedulerState : task.status || task.phase;
+      const listedState = task.backend === "local" ? task.phase || task.local_process_status || task.status :
+        schedulerState && !["unknown", "not provided", "n/a", ""].includes(String(schedulerState).trim().toLowerCase()) ? schedulerState : task.status || task.phase;
       button.textContent = `${task.title || this.id(task)} · ${task.engine || "未提供"} · ${formatStatus(listedState)}`;
       button.title = rawValue(listedState) || "";
       button.setAttribute("aria-pressed", String(this.id(task) === this.selectedId));
@@ -117,6 +118,7 @@ export class TasksPane {
     const unavailable = new Map<string, string[]>();
     const pending = this.operations.get(this.id(task));
     for (const [action, label] of actions) {
+      if (action === "cancel" && task.backend === "local") continue;
       const button = document.createElement("button"); button.textContent = label;
       const reason = pending?.pending ? `正在${pending.label}，完成后可继续操作。` : taskActionReason(task, action);
       button.disabled = !!reason; if (reason) button.title = reason;
@@ -129,7 +131,8 @@ export class TasksPane {
     const actionReasons = document.createElement("div"); actionReasons.className = "wb-task-action-reasons";
     for (const [reason, labels] of unavailable) { const note = document.createElement("p"); note.textContent = `${labels.join("、")}：${reason}`; actionReasons.append(note); }
     const observation = task.scheduler || task.scheduler_observation || task.observation || {};
-    const scheduler = document.createElement("section"); const schedulerTitle = document.createElement("h3"); schedulerTitle.textContent = "真实调度器观察"; scheduler.append(schedulerTitle);
+    const local = task.backend === "local";
+    const scheduler = document.createElement("section"); const schedulerTitle = document.createElement("h3"); schedulerTitle.textContent = local ? "本机运行记录" : "真实调度器观察"; scheduler.append(schedulerTitle);
     const queryDiagnostics = observation.diagnostics || observation.query_errors || observation.source_errors || observation.errors || observation.error || task.diagnostics;
     const observationNotice = document.createElement("p"); observationNotice.className = "wb-scheduler-notice";
     if (observation.query_status === "failed") observationNotice.textContent = "本次 Slurm 查询失败，暂未取得有效状态。";
@@ -137,8 +140,17 @@ export class TasksPane {
     else if (observation.query_status === "unverified" || observation.identity_verified === false) observationNotice.textContent = "已读到调度器记录，尚未核实是否属于本次计算；回收、取消等操作仍按原任务条件限制。";
     else if (["unknown", "not provided", ""].includes(String(observation.state || observation.scheduler_state || task.scheduler_state || "").toLowerCase()) && (observation.job_id || task.job_id)) observationNotice.textContent = "尚未取得该作业的有效调度器状态。";
     if (queryDiagnostics && formatDiagnostic(queryDiagnostics) !== "未提供") observationNotice.textContent += ` ${formatDiagnostic(queryDiagnostics)}`;
-    if (observationNotice.textContent) scheduler.append(observationNotice);
-    const schedulerFields: [string, unknown, unknown?][] = [
+    if (!local && observationNotice.textContent) scheduler.append(observationNotice);
+    const schedulerFields: [string, unknown, unknown?][] = local ? [
+      ["本机运行标识", task.local_run_id],
+      ["进程状态", formatStatus(task.local_process_status), task.local_process_status],
+      ["退出确认", task.local_terminal_confirmed ? "已确认退出" : task.local_run_id ? "尚未确认退出" : "未提供"],
+      ["最近监控成功时间", formatLocalTime(task.monitor?.last_success_at), task.monitor?.last_success_at],
+      ["监控服务", formatMonitor(task.monitor), task.monitor],
+      ["申请资源", observation.requested || task.resources],
+      ["退出码", task.exit_code], ["程序进度及来源", task.progress],
+      ["查询 / 失败诊断", formatDiagnostic(task.failure || task.diagnostics || task.monitor?.error)]
+    ] : [
       ["集群 / 作业号", [observation.cluster || task.cluster, observation.job_id || task.job_id].map(missing).join(" / ")],
       ["状态 / 原因", [formatStatus(observation.state || observation.scheduler_state || task.scheduler_state), observation.reason].map(missing).join(" / "), { state: observation.state || observation.scheduler_state || task.scheduler_state, reason: observation.reason }],
       ["来源 / 采样时间", [formatSource(observation.source), formatLocalTime(observation.observed_at || observation.updated_at)].join(" / "), { source: observation.source, observed_at: observation.observed_at || observation.updated_at }],
@@ -162,7 +174,7 @@ export class TasksPane {
     if (unavailableFields.length) {
       const unavailableDetails = document.createElement("details"), unavailableSummary = document.createElement("summary");
       unavailableSummary.textContent = `本次尚无数据的字段（${unavailableFields.length} 项）`;
-      const unavailableNote = document.createElement("p"); unavailableNote.textContent = "调度器或任务记录未返回这些值；它们没有被当作 0 或运行成功。";
+      const unavailableNote = document.createElement("p"); unavailableNote.textContent = "任务记录尚未提供这些值。缺失值不表示 0 或运行成功。";
       unavailableDetails.append(unavailableSummary, unavailableNote); this.addFields(unavailableDetails, unavailableFields); scheduler.append(unavailableDetails);
     }
     const logs = document.createElement("section"); const logsTitle = document.createElement("h3"); logsTitle.textContent = "日志与产物";
@@ -177,7 +189,7 @@ export class TasksPane {
     }
     const logDetails = document.createElement("details"), logSummary = document.createElement("summary"); logSummary.textContent = "日志来源"; logDetails.append(logSummary);
     this.addFields(logDetails, [
-      ["来源", formatSource(logRecord.source), logRecord.source], ["采样时间", formatLocalTime(logRecord.observed_at), logRecord.observed_at],
+      ["来源", local && logRecord.source === "remote_file_tail" ? "本机日志末尾" : formatSource(logRecord.source), logRecord.source], ["采样时间", formatLocalTime(logRecord.observed_at), logRecord.observed_at],
       ["显示范围", logRecord.truncated === true ? "仅显示日志末尾" : logRecord.truncated === false ? "完整日志" : "未提供"],
     ]);
     const artifactText = document.createElement("pre"); artifactText.textContent = JSON.stringify(task.artifacts || task.outputs || [], null, 2);
@@ -187,7 +199,10 @@ export class TasksPane {
     history.ontoggle = () => { if (history.open) void this.api.get<unknown>("tasks", `${this.id(task)}/history`).then(value => { historyText.textContent = JSON.stringify(value, null, 2); }).catch(error => { historyText.textContent = errorText(error); }); };
     const blockers = document.createElement("pre"); blockers.textContent = [...(task.blockers || []), ...(task.configuration_blockers || [])].join("\n"); blockers.hidden = !blockers.textContent;
     const headline = document.createElement("p"); headline.className = "wb-task-headline";
-    headline.textContent = `${formatStatus(observation.state || observation.scheduler_state || task.scheduler_state || task.phase || task.status)} · 作业 ${missing(observation.job_id || task.job_id)} · ${formatLocalTime(observation.observed_at || observation.updated_at)}${observation.query_status === "unverified" ? " · 记录身份待核对" : ""}`;
+    const jobId = observation.job_id || task.job_id;
+    headline.textContent = local ? `本机运行 · ${formatStatus(task.phase || task.local_process_status || task.status)}` :
+      !jobId ? formatStatus(task.phase || task.status) :
+      `${formatStatus(observation.state || observation.scheduler_state || task.scheduler_state || task.phase || task.status)} · 作业 ${missing(jobId)} · ${formatLocalTime(observation.observed_at || observation.updated_at)}${observation.query_status === "unverified" ? " · 记录身份待核对" : ""}`;
     const stageDetails = document.createElement("details"), stageSummary = document.createElement("summary"); stageSummary.textContent = "输入、运行阶段与科学资格"; stageDetails.append(stageSummary, stages, blockers);
     const provenance = document.createElement("details"), provenanceSummary = document.createElement("summary"); provenanceSummary.textContent = "计算标识与输入版本详情";
     const provenanceText = document.createElement("pre"); provenanceText.textContent = JSON.stringify({ calculation_id: task.calculation_id || task.run_id, input_revision: task.input_revision, input_files: task.input_files || task.input_hashes }, null, 2); provenance.append(provenanceSummary, provenanceText);

@@ -116,6 +116,43 @@ def test_known_jobs_round_robin_reuse_and_deadline_do_not_submit(tmp_path):
     service2.close()
 
 
+def test_monitor_polls_bound_local_and_skips_terminal_runs_without_claiming_uncertain_success(tmp_path):
+    calls = []
+
+    def call(action, arguments):
+        if action == "tasks":
+            return {"tasks": [
+                {"task_id": "active", "backend": "local", "local_run_id": "r1", "stage": "submitted"},
+                {"task_id": "ended", "backend": "local", "local_run_id": "r2", "local_terminal_confirmed": True},
+                {"task_id": "not-bound", "backend": "local", "stage": "submitted"},
+                {"task_id": "timed-out", "job_ids": ["45"], "stage": "timeout",
+                 "scheduler_terminal_confirmed": True},
+                {"task_id": "failed-job", "job_ids": ["46"], "stage": "running"},
+            ]}
+        assert action == "status"
+        calls.append(arguments["task_id"])
+        if arguments["task_id"] == "failed-job":
+            return {"status": "failed", "scheduler_terminal_confirmed": True}
+        return {"status": "uncertain", "submission_uncertain": True, "blockers": ["missing_receipt"]}
+
+    root, evidence = tmp_path / "project", tmp_path / "evidence"
+    root.mkdir()
+    evidence.mkdir()
+    store = SqliteDurableStateStore(database_path=evidence / "test.sqlite3")
+    project = WorkbenchProject(root, ProjectFileStore(root, evidence, durable_store=store),
+                               SimpleNamespace(call=call))
+    service = WorkbenchService([project], stores={project.id: store}, evidence_root=evidence, static_root=root)
+    observe_projects(service)
+    assert calls == ["active", "failed-job"]
+    rows = service.operations[project.id].monitor_records(calls)
+    uncertain = rows["active"].payload
+    assert uncertain["stale"] and uncertain["failures"] == 1 and uncertain["error"] == ["missing_receipt"]
+    assert "last_success_at" not in uncertain
+    assert rows["failed-job"].payload["last_success_at"]
+    assert not rows["failed-job"].payload["stale"]
+    service.close()
+
+
 def test_only_fresh_heartbeat_and_live_pid_defer_to_existing_worker(tmp_path):
     project = SimpleNamespace(application=SimpleNamespace(
         authority_context={"evidence_root": str(tmp_path)}))

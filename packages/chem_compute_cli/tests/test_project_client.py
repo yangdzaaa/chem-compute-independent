@@ -25,6 +25,31 @@ def test_project_cli_calls_installed_facade_without_development_import(monkeypat
     assert captured[0][0] == "status" and captured[0][1]["task_id"] == "one"
 
 
+@pytest.mark.parametrize(("payload", "code"), [
+    ({"call_status": "error", "status": "error", "handler_executed": False}, 1),
+    ({"isError": True, "content": []}, 1),
+    ({"status": "failed", "scheduler_terminal_confirmed": True}, 0),
+    ({"status": "partial", "tasks": []}, 0),
+])
+def test_project_cli_distinguishes_protocol_errors_from_job_outcomes(monkeypatch, tmp_path, payload, code):
+    import chem_compute_cli.project_client as client
+
+    monkeypatch.setattr(client, "call_project_action", lambda *args, **kw: payload)
+    path = tmp_path / "request.json"
+    path.write_text("{}")
+    result = CliRunner().invoke(app, ["project", "status", "--request", str(path)])
+    assert result.exit_code == code
+    assert json.loads(result.stdout) == payload
+
+
+def test_project_cli_reports_malformed_json_location(tmp_path):
+    path = tmp_path / "request.json"
+    path.write_text("{\n]")
+    result = CliRunner().invoke(app, ["project", "status", "--request", str(path)])
+    assert result.exit_code == 2
+    assert "line 2" in result.output
+
+
 def test_project_cli_flag_overrides_manager_environment(monkeypatch, tmp_path):
     import chem_compute_cli.project_client as client
 
@@ -130,7 +155,8 @@ def test_project_client_uses_temporary_home_default_manager(monkeypatch, tmp_pat
 
 
 @pytest.mark.parametrize(
-    "action", ["status", "batch", "workflow", "recover", "advance", "vasp_assess", "monitor", "adjust_queue"]
+    "action", ["status", "batch", "workflow", "recover", "advance", "vasp_assess", "monitor",
+               "adjust_queue", "structure_screen", "rebuild_projection"]
 )
 def test_project_client_keeps_current_virtualenv_interpreter_and_routes_installed_runtime(
     monkeypatch, tmp_path, action

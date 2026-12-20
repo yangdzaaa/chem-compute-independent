@@ -376,7 +376,7 @@ def project_action(
         str,
         typer.Argument(
             help="prepare, submit, status, monitor, collect, analyze, tasks, cancel, adjust_queue, reconcile, recover, "
-            "batch, workflow, advance, vasp_assess, adopt, route or free_energy"
+            "batch, workflow, advance, vasp_assess, adopt, route, free_energy, structure_screen or rebuild_projection"
         ),
     ],
     request: Annotated[
@@ -387,11 +387,21 @@ def project_action(
     """Use the installed project MCP runtime; all existing project/authorization checks apply."""
     from chem_compute_cli.project_client import call_project_action
 
-    arguments = json.loads(request.read_text(encoding="utf-8"))
+    try:
+        arguments = json.loads(request.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise typer.BadParameter(
+            f"invalid JSON at line {exc.lineno}, column {exc.colno}", param_hint="--request"
+        ) from exc
+    except (OSError, UnicodeError) as exc:
+        raise typer.BadParameter("cannot read UTF-8 JSON file", param_hint="--request") from exc
     if not isinstance(arguments, dict):
         raise typer.BadParameter("request must contain a JSON object")
     result = call_project_action(action, arguments, manager_root=manager_root)
     typer.echo(json.dumps(result, indent=2, ensure_ascii=False))
+    if result.get("isError") is True or result.get("call_status") == "error":
+        # A query can succeed while reporting a failed calculation.
+        raise typer.Exit(1)
 
 
 @run_app.command("submit")
