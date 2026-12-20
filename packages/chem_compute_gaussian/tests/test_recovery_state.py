@@ -5,6 +5,21 @@ from chem_compute_gaussian.project_engine import GaussianProjectEngine
 from chem_compute_gaussian.toolkit import render_gaussian_input
 
 
+@pytest.mark.parametrize("exclusive", [True, False])
+def test_gaussian_single_job_preserves_scheduler_options(exclusive):
+    resources = {"nodes": 1, "ntasks": 2, "mem": "1GB", "partition": "test",
+                 "walltime": "1-01:00:00", "exclusive": exclusive}
+    script = GaussianProjectEngine(None).script({
+        "input_file": "oh.gjf", "resources": resources, "remote_workdir": "/scratch/oh",
+        "job_name": "oh_freq",
+    })
+    assert script.count("#SBATCH --exclusive\n") == int(exclusive)
+    assert "#SBATCH --time=1-01:00:00\n" in script
+    assert "#SBATCH --job-name=oh_freq\n" in script
+    assert "#SBATCH --cpus-per-task=2\n" in script
+    assert "oh.log" in script
+
+
 def test_link1_steps_own_their_resources_and_share_only_the_generated_checkpoint():
     from chem_compute_gaussian.toolkit import audit_input_text
 

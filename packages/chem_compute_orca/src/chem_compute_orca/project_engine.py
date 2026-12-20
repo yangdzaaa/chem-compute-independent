@@ -184,12 +184,13 @@ class OrcaProjectEngine(NativeProjectEngine):
         return "\n".join(
             [
                 "#!/bin/bash",
-                f"#SBATCH --job-name={Path(name).stem}",
+                f"#SBATCH --job-name={arguments.get('job_name') or Path(name).stem}",
                 f"#SBATCH --partition={resources['partition']}",
                 "#SBATCH --nodes=1",
                 f"#SBATCH --ntasks={resources['ntasks']}",
                 "#SBATCH --cpus-per-task=1",
                 f"#SBATCH --mem={memory_mb(resources['mem'])}M",
+                *(["#SBATCH --exclusive"] if resources.get("exclusive") is True else []),
                 f"#SBATCH --time={resources['walltime']}",
                 "#SBATCH --output=stdout",
                 "#SBATCH --error=stderr",

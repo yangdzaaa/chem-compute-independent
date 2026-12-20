@@ -5,6 +5,12 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 
 # ORCA 计算核对
 
+原生单节点作业使用 `resources.ntasks` 匹配 ORCA 进程数，`resources.exclusive=true` 另向 Slurm 申请独占，省略时保留站点调度策略。指定 `job_name` 只改变调度名称。时间可写 `D-HH:MM:SS`。检查脚本与准备记录是否一致，发生变化先核实未提交并重新准备。以下示例对已准备的任务预览脚本，不会提交。
+
+```json mcp=chem_compute_project_submit case=orca_exclusive_preview
+{"engine":"orca","task_id":"oh-orca","execute":false,"background_monitor":false}
+```
+
 按需查[实测案例](references/knowledge-protocol.md)或[历史审阅笔记](references/cases.md)。在[项目知识库](../chem-knowledge/SKILL.md)目录用 `python3 -B guide.py --skill chem-orca`定位题号，按记录和版本复核。历史案例不代表当前计算。
 
 实际计算、读取任务和回收均遵循[项目 MCP 流程](../chem-real-compute-orchestration/SKILL.md)。下文及参考中的外部版本接口和 `repo:` 路径仅供方法对照，使用前核对当前工具和完整 schema。

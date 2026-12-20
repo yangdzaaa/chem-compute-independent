@@ -9,6 +9,19 @@ INPUT = b"! HF STO-3G Opt Freq\n%pal nprocs 2 end\n%maxcore 256\n* xyz 0 1\nH 0 
 RESOURCES = {"nodes": 1, "ntasks": 2, "mem": "1GB", "partition": "test", "walltime": "00:05:00"}
 
 
+@pytest.mark.parametrize("exclusive", [True, False])
+def test_orca_preserves_scheduler_options(exclusive):
+    script = OrcaProjectEngine(None).script({
+        "input_file": "oh.inp", "job_name": "oh_freq",
+        "resources": {**RESOURCES, "exclusive": exclusive, "walltime": "1-01:00:00"},
+    })
+    assert script.count("#SBATCH --exclusive\n") == int(exclusive)
+    assert "#SBATCH --time=1-01:00:00\n" in script
+    assert "#SBATCH --job-name=oh_freq\n" in script
+    assert "#SBATCH --ntasks=2\n" in script
+    assert "oh.out" in script
+
+
 def test_geometry_dependency_cannot_double_as_an_orbital_restart():
     inp = b'! HF STO-3G MOREAD Opt\n%moinp "START.coords"\n%maxcore 256\n* xyzfile 0 1 "start.coords"\n'
     xyz = b"2\nhydrogen\nH 0 0 0\nH 0 0 .8\n"

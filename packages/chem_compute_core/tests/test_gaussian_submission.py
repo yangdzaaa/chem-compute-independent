@@ -64,6 +64,17 @@ def test_gaussian_submission_preview_without_molecule_or_research_tickets(submis
     assert not result["publication_ready"]
 
 
+def test_single_job_honors_exclusive_and_rejects_ambiguous_flag(submission_case):
+    module, args, _ = submission_case
+    args["resources"]["exclusive"] = True
+    args["resources"]["walltime"] = "1-02:03:04"
+    result = module.submit_gaussian_job(args)
+    assert result["slurm_script"].count("#SBATCH --exclusive\n") == 1
+    assert "#SBATCH --time=1-02:03:04\n" in result["slurm_script"]
+    args["resources"]["exclusive"] = "false"
+    assert "exclusive_must_be_boolean" in module.submit_gaussian_job(args)["blockers"]
+
+
 @pytest.mark.parametrize("walltime", [None, "UNLIMITED"])
 def test_gaussian_submission_plans_unlimited_partition_or_explicit_request(submission_case, walltime):
     module, args, _ = submission_case

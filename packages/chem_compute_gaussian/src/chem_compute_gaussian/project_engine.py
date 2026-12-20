@@ -114,8 +114,9 @@ class GaussianProjectEngine(NativeProjectEngine):
         executable = str(arguments.get("executable") or os.environ.get("CHEM_COMPUTE_GAUSSIAN_EXECUTABLE") or "g16")
         script = render_gaussian_batch_sbatch(task_name=Path(name).stem, input_file=name,
             partition=resources["partition"], node=None, cpus=resources["ntasks"],
-            mem=f"{_memory_mb(str(resources['mem']))}M", scratch_root=arguments["remote_workdir"] + "/.scratch")
-        script = script.replace("#SBATCH --exclusive\n", f"#SBATCH --time={resources['walltime']}\n")
+            mem=f"{_memory_mb(str(resources['mem']))}M", scratch_root=arguments["remote_workdir"] + "/.scratch",
+            exclusive=resources.get("exclusive") is True, walltime=resources["walltime"],
+            job_name=arguments.get("job_name"))
         script = script.replace("set -euo pipefail\n", "set -euo pipefail\nset -o noclobber\n" +
                                 ("module load " + quote_linux(module) + "\n" if module else ""))
         script = script.replace("\ng16 <", "\n" + quote_linux(executable) + " <")
