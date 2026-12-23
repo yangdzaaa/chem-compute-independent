@@ -58,6 +58,17 @@ _FINGERPRINT = r"""
 
 def launch_fingerprint(text: str) -> dict:
     fields = {}
+    for key, pattern in {
+        "vasp_version": r"^\s*vasp\.([0-9.]+)",
+        "stack_limit": r"^CHEM_LIMITS stack_kib=(unlimited|\d+)",
+        "threads": r"^CHEM_LIMITS .* threads=(\d+)",
+        "ranks_per_image": r"^\s*each image running on\s+(\d+) cores",
+        "ranks": r"^\s*running\s+(\d+) mpi-ranks",
+        "ranks_per_band": r"^\s*distr:\s+one band on\s+(\d+) cores",
+        "ranks_per_kpoint": r"^\s*distrk:\s+each k-point on\s+(\d+) cores",
+    }.items():
+        if match := re.search(pattern, text, re.M):
+            fields[key] = match[1]
     for name, value in re.findall(r"(?m)^CHEM_FP (\w+)=([^\r\n]{1,320})$", text):
         if name == "library":
             fields.setdefault(name, set()).add(value)

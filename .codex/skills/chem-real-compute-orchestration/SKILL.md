@@ -217,6 +217,8 @@ This skill applies before any real:
 
 ## Output Standard
 
+NEB 后台监控可在 wake_on 中显式选择 neb_images_advanced 与 neb_stall_suspected。前者要求同一分配内全部图像迭代推进，后者提示持续静默的图像。默认通知频率保持不变，静默不会触发自动取消。
+
 When using this skill, return:
 
 - selected engine and task family

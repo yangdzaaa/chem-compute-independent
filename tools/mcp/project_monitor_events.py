@@ -181,7 +181,10 @@ def _progress_marker(item: JsonDict) -> str:
         },
     }
     if item.get("neb_progress"):
-        payload["neb_progress"] = item["neb_progress"]
+        payload["neb_progress"] = [
+            {k: v for k, v in row.items() if k != "age_seconds"}
+            for row in item["neb_progress"].get("images", [])
+        ]
     if (checkpoint.get("size") or 0) > 0:
         payload["checkpoint"] = {
             "size": checkpoint["size"],
@@ -209,6 +212,17 @@ def _progress_events(state, snapshot, summary, add):
             continue
         previous = previous_progress.get(job) or {}
         same_allocation = bool(previous) and progress["allocation_epoch"] == previous.get("allocation_epoch")
+        band = progress.get("neb_progress") or {}
+        if band.get("image_sequence_verified") and same_allocation and progress.get("allocation_epoch"):
+            from chem_compute_vasp.neb_progress import advancement
+
+            measured = advancement(previous.get("neb_progress") or {}, band)
+            if measured["all_advanced"] or measured["quiet_without_progress"]:
+                advancing = measured["all_advanced"]
+                add("neb_images_advanced" if advancing else "neb_stall_suspected",
+                    "info" if advancing else "warning",
+                    f"{job}:{progress['allocation_epoch']}:{measured['quiet_without_progress']}",
+                    {"job_id": job, **measured})
         checkpoint = progress["checkpoint_mtime_epoch_seconds"]
         last_checkpoint = previous.get("checkpoint_mtime_epoch_seconds")
         if same_allocation and type(checkpoint) is int and (

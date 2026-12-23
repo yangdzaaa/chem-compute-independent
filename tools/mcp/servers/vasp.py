@@ -449,6 +449,7 @@ from servers.vasp_neb_preparation import stage_vasp_neb_continuation as stage_va
 from servers.vasp_neb_preparation import (
     vasp_neb_input_consistency_gate as vasp_neb_input_consistency_gate,
 )
+from servers.vasp_neb_retry import vasp_neb_runtime_recovery as vasp_neb_runtime_recovery
 from servers.vasp_output_routes import build_postprocess_route as build_postprocess_route
 from servers.vasp_output_routes import parse_aimd_result as parse_aimd_result
 from servers.vasp_output_routes import parse_dos_band_result as parse_dos_band_result
@@ -702,6 +703,7 @@ def tools() -> list[ToolSpec]:
             "vasp_materialize_input_bundle": vasp_materialize_input_bundle,
             "vasp_neb_check": vasp_neb_check,
             "vasp_neb_input_consistency_gate": vasp_neb_input_consistency_gate,
+            "vasp_neb_runtime_recovery": vasp_neb_runtime_recovery,
             "vasp_neb_qualify_barrier": vasp_neb_qualify_barrier,
             "vasp_neb_qualify_project": vasp_neb_qualify_project,
             "vasp_parameter_reason_coverage": vasp_parameter_reason_coverage,

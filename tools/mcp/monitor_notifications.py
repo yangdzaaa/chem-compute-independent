@@ -22,6 +22,7 @@ BALANCED_EVENTS = SCIENCE_EVENTS | {
     "walltime_budget_risk", "scheduler_mismatch", "scientific_monitor_unavailable",
 }
 WAKEUP_EVENT_TYPES = frozenset(BALANCED_EVENTS | {
+    "neb_images_advanced", "neb_stall_suspected",
     "checkpoint_updated", "parse_empty", "progress_scope_ambiguous", "scheduler_state_changed",
     "scientific_identity_suspect", "scientific_progress_needs_diagnosis", "recovered",
 })
@@ -243,6 +244,8 @@ def record_delivery(state: JsonDict, receipt: JsonDict) -> None:
 
 
 EVENT_TEXT = {
+    "neb_images_advanced": "同一作业分配内所有中间图像的迭代均有推进",
+    "neb_stall_suspected": "部分或全部图像长时间没有新输出，请检查同步等待和迭代进度",
     "abnormal": "计算输出连续出现明确错误，需要诊断",
     "checkpoint_updated": "已生成新的续算检查点",
     "monitor_blocked": "监控被阻断，需要检查监控条件",

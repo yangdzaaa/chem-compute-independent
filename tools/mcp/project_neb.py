@@ -34,7 +34,9 @@ def neb_candidate_inputs(arguments, bundle_arguments, *, project_root: Path, dir
         raise ValueError("neb_candidate_requires_neb_task_family")
     if bundle_arguments.get("task_family", "neb") != "neb":
         raise ValueError("neb_candidate_input_task_family_conflict")
-    if arguments.get("remote_input_sources") or arguments.get("candidate_source"):
+    frozen = arguments.get("_verified_neb_retry") is True and not bundle_arguments
+    if (set(arguments.get("remote_input_sources") or {}) - ({"POTCAR"} if frozen else set())
+            or arguments.get("candidate_source")):
         raise ValueError("neb_candidate_input_source_conflict")
     if any(key in bundle_arguments for key in ("poscar_path", "poscar_content")):
         raise ValueError("neb_candidate_poscar_source_conflict")
@@ -71,7 +73,7 @@ def neb_candidate_inputs(arguments, bundle_arguments, *, project_root: Path, dir
         assert_no_reparse_path(project_root, destination)
         if destination.exists() and (not destination.is_file() or destination.read_bytes() != data):
             raise ValueError("neb_candidate_input_conflict:" + name)
-    return path, review, bundle, contents
+    return path, review, {} if frozen else bundle, contents
 
 
 def write_neb_candidate_inputs(directory: Path, contents: dict[str, bytes]) -> None:

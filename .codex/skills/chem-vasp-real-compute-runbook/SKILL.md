@@ -622,6 +622,14 @@ Use `chem_compute_project_collect` with `parse=true`, `analysis_kind="dos"` and 
 
 保持初始几何时，将原始和候选本地输入分别放在不同目录。以下只读比较核对根 POSCAR、KPOINTS、POTCAR 和所有图像 POSCAR 的 SHA-256，INCAR 仅允许调整正整数 NPAR 和关闭 LSCALAPACK。失败时检查缺失文件、重复标签和参数差异。通过后仍须验证资源与分组、确认旧作业终止、使用新目录预检。重投后连续两次逐图核对推进。使用 CONTCAR 续算请走下文 continuation。
 
+对项目已记录的远端 NEB 调用下例。预览会刷新作业状态并比较本项目同一目标、根目录和相同路径的最多三个已完成任务。比较启动指纹，缺失字段保留未知。并行建议只使用输入完全一致、已回收并经哈希验证的每图 LOOP+ 平均耗时中最慢的一张，按 MPI 布局分组比较中位数，不自动改资源。local_restart 仅检查已回收的本地图像。电子检查点通过头部检查仍需核实方法和并行兼容性。
+
+```json mcp=vasp_neb_runtime_recovery case=inspect_retry
+{"server":"vasp","tool":"vasp_neb_runtime_recovery","arguments":{"project_root":"/path/to/project","task_id":"neb-parent","execute":false,"strategy":"combined"}}
+```
+
+仅当已获重投授权、原作业终态和目录匹配、首发段错误且每张图像确认尚无完整离子步，才可传 execute=true、expected_job_id、project_lease_path 和明确选择的 strategy（stack、disable_scalapack 或 combined）。只调整软栈限制或关闭 ScaLAPACK，保留原始输入与远端 POTCAR 的身份。每个原作业仅一次，使用独立子任务，禁止递归重试。回执不明或保留记录已存在，按 child_task_id 对账。检查 background_monitor 注册结果，按同一分配的两次快照核对 neb_images_advanced 或 neb_stall_suspected。通过原故障点和最终收敛分别判定。
+
 ```json mcp=vasp_neb_input_consistency_gate case=runtime_retry
 {"server":"vasp","tool":"vasp_neb_input_consistency_gate","arguments":{"initial_poscar":"/path/to/retry/00/POSCAR","final_poscar":"/path/to/retry/09/POSCAR","neb_images":8,"incar":{"IMAGES":8,"LSCALAPACK":".FALSE."},"recovery_source_dir":"/path/to/original"}}
 ```

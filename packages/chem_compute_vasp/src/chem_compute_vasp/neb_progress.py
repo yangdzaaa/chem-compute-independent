@@ -47,6 +47,28 @@ def image_progress(image_id: str, logs: dict[str, str], truncated: bool) -> dict
                 last_loop_seconds=last_electronic_loop_seconds(out), errors=errors, oszicar_truncated=truncated)
 
 
+def advancement(previous, current):
+    """Compare two verified snapshots in the same allocation, never two different jobs."""
+    before = {r["image_id"]: r for r in previous.get("images", [])}
+    after = {r["image_id"]: r for r in current.get("images", [])}
+    verified = bool(before and before.keys() == after.keys() and previous.get("image_sequence_verified")
+                    and current.get("image_sequence_verified"))
+    advanced = []
+    quiet = []
+    if verified:
+        for image, row in after.items():
+            old = before[image]
+            step, prior = row.get("completed_ionic_steps"), old.get("completed_ionic_steps")
+            if step is None or prior is None or row.get("errors") or step < prior:
+                continue
+            if step > prior or (row.get("electronic_step") or 0) > (old.get("electronic_step") or 0):
+                advanced.append(image)
+            elif image in (current.get("output_activity") or {}).get("quiet_images", []):
+                quiet.append(image)
+    return dict(all_advanced=verified and len(advanced) == len(after), advanced_images=advanced,
+                quiet_without_progress=quiet, stall_confirmed=False)
+
+
 def summarize_band(rows: list[dict[str, Any]]) -> dict[str, Any]:
     result = dict(images=rows, intermediate_count=len(rows),
                   started_count=sum(r["started"] is True for r in rows),

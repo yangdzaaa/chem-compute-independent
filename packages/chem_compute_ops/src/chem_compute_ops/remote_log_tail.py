@@ -49,6 +49,8 @@ try:
                         continue
                 offset = max(0, before.st_size - limit)
                 data = os.pread(fd, min(limit, before.st_size), offset)
+                if sys.argv[5:6] == ["launch"] and name.startswith("slurm-") and name.endswith(".out"):
+                    row["launch"] = base64.b64encode(os.pread(fd, 8192, 0)).decode("ascii")
                 if sys.argv[5:6] == ["signals"] and name.startswith("slurm-") and name.endswith(".out"):
                     import re
                     # Count across the file, even when MPI cleanup fills the tail.
@@ -111,7 +113,7 @@ print(json.dumps({"schema": "chem.compute.log-tail.v1", "files": rows}, separato
 
 def build_remote_log_tail_command(*, workdir: str, names: list[str], remote_root: str,
                                   previous: list[dict[str, Any]] | None = None,
-                                  scan_signals: bool = False) -> str:
+                                  scan_signals: bool = False, launch_only: bool = False) -> str:
     if remote_read_path_blocker(workdir, remote_root=remote_root):
         raise ValueError("log_tail_workdir_invalid")
     if (
@@ -126,7 +128,7 @@ def build_remote_log_tail_command(*, workdir: str, names: list[str], remote_root
         ["python3", "-c", _TAIL_SOURCE, workdir, json.dumps(names), str(LOG_TAIL_MAX_BYTES),
          json.dumps({row["name"]: row["file_version"] for row in previous or []
                      if row.get("status") == "observed" and row.get("file_version")}),
-         "signals" if scan_signals else "tail"]
+         "signals" if scan_signals else "launch" if launch_only else "tail"]
     )
 
 
@@ -183,6 +185,11 @@ def decode_remote_log_tails(stdout: str, *, names: list[str],
                     }
                 )
                 metadata["text"] = content.decode("utf-8", errors="replace")
+                if "launch" in row and row["name"].startswith("slurm-"):
+                    head = base64.b64decode(row["launch"], validate=True)
+                    if len(head) != min(8192, row["size_bytes"]):
+                        raise ValueError
+                    metadata["head"] = head.decode("utf-8", errors="replace")
                 if "head" in row and row["name"].startswith("slurm-"):
                     head = base64.b64decode(row["head"], validate=True)
                     if len(head) != min(8192, row["size_bytes"]):

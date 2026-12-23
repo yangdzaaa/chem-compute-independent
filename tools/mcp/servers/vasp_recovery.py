@@ -697,6 +697,8 @@ def inspect_checkpoints(
     files: dict[str, Path],
     geometry_valid: bool,
     remote_metadata: object | None = None,
+    *,
+    incar_path: Path | None = None,
 ) -> JsonDict:
     import struct
 
@@ -722,7 +724,7 @@ def inspect_checkpoints(
                 results[name] = {"status": "not_evaluated", "reason": "contcar_unverified"}
                 continue
             validate_restart(
-                (workdir / "INCAR").read_text(), (workdir / "CONTCAR").read_text(), details, mode
+                (incar_path or workdir / "INCAR").read_text(), (workdir / "CONTCAR").read_text(), details, mode
             )
         except (
             ValueError,

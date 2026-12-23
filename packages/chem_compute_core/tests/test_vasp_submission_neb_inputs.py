@@ -160,6 +160,208 @@ def neb_inputs(tmp_path, monkeypatch, request):
     return submission_case, stage, arguments, local, metadata, execute, calls
 
 
+@pytest.fixture
+def recorded_band(neb_inputs, monkeypatch, tmp_path):
+    from chem_compute_ops.project_task_store import save_task_event
+
+    _, _, args, folder, *_ = neb_inputs
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    job = remote / "calculations" / "band_01"
+    job.mkdir(parents=True)
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(folder.parent), "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+           "CHEM_REMOTE_PROJECT_ROOT": str(remote), "CHEM_COMPUTE_EXECUTION_MODE": "assist"}
+    for k, value in env.items():
+        monkeypatch.setenv(k, value)
+    target = dict(project_root=str(folder.parent), task_id="neb-parent")
+    (folder.parent / "03_计算").mkdir()
+    folder = folder.rename(folder.parent / "03_计算" / "band_01")
+    ctx = dict(engine="vasp", backend="remote", workdir=str(folder), local_bundle_dir=str(folder),
+               resources=args["resources"], task_family="neb", target="test-cluster",
+               remote_root=str(remote), remote_workdir=str(job),
+               neb_path=json.loads((folder / "neb-path.json").read_text()))
+    identity = dict(args["expected_input_identity"])
+    identity.pop("neb-path.json")
+    potential = b"TITEL = PAW_PBE Si 01Jan2000\nVRHFIN =Si: s2p2\nEnd of Dataset\n"
+    (folder / "POTCAR").write_bytes(potential)
+    identity["POTCAR"] = {"bytes": len(potential), "sha256": hashlib.sha256(potential).hexdigest()}
+    save_task_event({**target, **ctx}, action="prepare", result={"status": "planned", "input_identity": identity})
+    save_task_event({**target, **ctx}, action="submit", result={"status": "submitted", "job_id": "123"})
+    return target, ctx, env, identity, folder, job
+
+
+def test_retry_protocol(recorded_band, tmp_path):
+    from _mcp_router_helpers import router_monitor_frame as frame
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    target, ctx, env, _, folder, job = recorded_band
+    (job / "POTCAR").write_bytes((folder / "POTCAR").read_bytes())
+    commands = tmp_path / "bin"
+    for name, text in {
+        "sinfo": "echo 'test-node|idle|8|0/8/0/8|test|none'",
+        "flock": "exit 0",  # Single isolated scheduler double on macOS.
+        "base64": 'if test "$1" = --; then exec /usr/bin/base64 < "$2"; else exec /usr/bin/base64 "$@"; fi',
+        "wc": 'exec /usr/bin/wc "$@" | sed "s/^ *//"',
+        "scontrol": "echo 'PartitionName=test MaxTime=01:00:00'",
+        "sbatch": "cat > retry-script; exit 1",
+        "cp": 'test "$1" = --no-clobber || exit 1; shift; exec /bin/cp -n "$@"',
+    }.items():
+        (commands / name).write_text("#!/bin/sh\n" + text + "\n")
+        (commands / name).chmod(0o700)
+    (job / "slurm-123.out").write_text("CHEM_FP cpu=Test\nvasp.6.2.1\nDAV: 1 -10\nKILLED BY SIGNAL: 11\n")
+    frames = (
+        frame(source="queue")
+        + frame(source="scontrol", key="123", payload=f"JobId=123 JobState=FAILED ExitCode=127:0 WorkDir={job}")
+        + frame(source="sacct", key="123", payload=f"JobID|State|ExitCode|WorkDir\n123|FAILED|127:0|{job}")
+        + frame(source="progress", key=str(job), payload=f"__CHEM_TASK__|{job}")
+        + frame(source="images", key=str(job), payload="IMAGES=1\n00\n01\n02\n")
+    )
+    from test_project_mcp_vasp_family import vasp_parser_file_frame as router_monitor_file_frame
+
+    frames += router_monitor_file_frame(source="image_file", requested_path=str(job / "01/OSZICAR"),
+                                        payload="DAV: 1 -10\n")
+    ssh = tmp_path / "transport"
+    ssh.write_text(
+        f"#!{sys.executable}\nimport os,sys,shlex\ncommand=shlex.split(sys.argv[-1])\n"
+        "if command[:2]==['python3','-c'] and command[-1] in ('signals','launch'):\n"
+        f"    assert command[3]=={str(job)!r}\n"
+        "    os.execv(sys.executable,[sys.executable,*command[1:]])\n"
+        "if '__CHEM_MONITOR_FRAME__' not in sys.argv[-1]:\n"
+        f"    os.environ['PATH']={str(commands)!r}+':'+os.environ['PATH']\n"
+        "    args = command[2:] if command[:2] in (['bash','-lc'],['/bin/bash','-lc']) else [sys.argv[-1]]\n"
+        "    os.execv('/bin/bash',['bash','-c',*args])\n"
+        f"sys.stdout.write({frames!r})\n"
+    )
+    ssh.chmod(0o700)
+    request = skill_example("chem-vasp-real-compute-runbook", "vasp_neb_runtime_recovery", case="inspect_retry")
+    request["arguments"].update(target)
+    with start_mcp_server("compute", env_overrides={**env, "CHEM_COMPUTE_COMMAND_SSH": str(ssh)}) as process:
+        initialize_mcp(process)
+        check = call_mcp_tool(process, "chem_compute_project_status", {**target, "include_progress": True}, 9)
+        assert check.get("job_summary", {}).get("identity") == "matched", json.dumps(check)[:1000]
+        result = call_mcp_tool(process, "chem_compute_call_tool", request, 1)["result"]
+        assert result["status"] == "planned", result
+        assert result["changes"] == {"LSCALAPACK": ".FALSE.", "stack_limit": "unlimited"}
+        assert result["submission_performed"] is False
+        request["arguments"].update(execute=True, expected_job_id="124")
+        assert call_mcp_tool(process, "chem_compute_call_tool", request, 2)["result"]["status"] == "blocked"
+        request["arguments"].update(expected_job_id="123", project_lease_path=str(tmp_path / "absent"))
+        denied = call_mcp_tool(process, "chem_compute_call_tool", request, 3)["result"]
+        assert denied["status"] == "blocked" and not denied.get("submission_performed")
+        assert not list(job.parent.glob("*retry*"))
+        lease = call_mcp_tool(process, "chem_compute_call_tool", {
+            "server": "authorization", "tool": "authorization_create_project_lease",
+            "arguments": dict(project_root=target["project_root"], target=ctx["target"], lease_id="isolated-band",
+                              remote_root=ctx["remote_root"], engines=["vasp"], resource_budget="nodes<=1; ntasks<=2",
+                              walltime_budget="00:03:00", max_concurrent_nodes=1, ttl_seconds=3600,
+                              allowed_operations=["prepare", "submit", "status"], expected_artifacts=["OUTCAR"],
+                              purpose="Exercise one isolated retry", stop_condition="No further scheduler attempts"),
+        }, 4)["result"]
+        request["arguments"]["project_lease_path"] = lease["lease_path"]
+        attempted = call_mcp_tool(process, "chem_compute_call_tool", request, 5)["result"]
+        assert attempted.get("status") == "uncertain", attempted.get("blockers")
+        submitted, = job.parent.glob("*/retry-script")
+        assert "ulimit -S -s unlimited" in submitted.read_text()
+        assert "LSCALAPACK = .FALSE." in (submitted.parent / "INCAR").read_text()
+        for name in ("POTCAR", "KPOINTS", "POSCAR", "00/POSCAR", "01/POSCAR", "02/POSCAR"):
+            assert (submitted.parent / name).read_bytes() == (folder / name).read_bytes()
+        again = call_mcp_tool(process, "chem_compute_call_tool", request, 6)["result"]
+        assert "existing_retry_reconcile_first" in again["blockers"]
+
+
+@pytest.mark.parametrize("outcome", ["lost", "submitted", "changed"])
+def test_guarded_retry(recorded_band, monkeypatch, outcome):
+    from pathlib import Path
+
+    from chem_compute_ops.project_task_store import latest_task, save_task_event
+    from servers import vasp_neb_retry as retry
+
+    target, ctx, _, identity, folder, _ = recorded_band
+    observation = dict(job_id="123", scheduler_terminal_confirmed=True, status="failed",
+                       job_summary=dict(job_id="123", identity="matched", workdir=ctx["remote_workdir"],
+                                        status="failed", scheduler_state="FAILED", neb_progress={
+                                            "image_sequence_verified": True, "images": [{"completed_ionic_steps": 0}]}),
+                       failure_diagnosis=dict(job_id="123", phase="electronic", first_observed_signal=11,
+                                              signal_scan_complete=True))
+    save_task_event({**target, **ctx}, action="status", result=observation)
+    calls = []
+
+    def prepare(args):
+        from mcp_vasp_input_intent import _read_preparation_intent
+
+        root = Path(args["workdir"])
+        intent, failure = _read_preparation_intent(args, project_root=Path(target["project_root"]),
+                                                   workdir=root, backend="remote")
+        assert not failure and not intent.input_bundle_arguments
+        assert intent.arguments["neb_image_count"] == 1
+        assert args["expected_remote_hashes"]["POTCAR"] == identity["POTCAR"]["sha256"]
+        assert (root / "INCAR").read_text() == (folder / "INCAR").read_text() + "\nLSCALAPACK = .FALSE.\n"
+        verified = {name: {"sha256": hashlib.sha256((root / name).read_bytes()).hexdigest()}
+                    for name in identity if name != "POTCAR"}
+        verified["POTCAR"] = identity["POTCAR"]
+        if outcome == "changed":
+            verified.pop("01/POSCAR")
+        save_task_event(args, action="prepare", result={"status": "planned", "input_identity": verified,
+                                                        "preparation_plan": {"lease_id": "test"}})
+        return {"status": "planned"}
+
+    def submit(args):
+        calls.append(args)
+        if outcome == "lost":
+            raise TimeoutError()
+        return {"status": "submitted", "job_id": "124"}
+
+    monkeypatch.setattr(retry, "_launch", lambda r: {})
+    monkeypatch.setattr("mcp_project_observation.chem_compute_project_status", lambda a: observation)
+    monkeypatch.setattr("mcp_project_context._project_facade_remote_lease_block", lambda *a, **k: None)
+    monkeypatch.setattr("mcp_project_preparation.chem_compute_project_prepare", prepare)
+    monkeypatch.setattr("mcp_project_submission.chem_compute_project_submit", submit)
+    args = dict(target, strategy="combined", execute=True, expected_job_id="123", project_lease_path="/fixture")
+    first = retry.vasp_neb_runtime_recovery(args)
+    assert first["status"] == {"lost": "uncertain", "changed": "blocked", "submitted": "submitted"}[outcome], first
+    assert "existing_retry_reconcile_first" in retry.vasp_neb_runtime_recovery(args)["blockers"]
+    assert len(calls) == int(outcome != "changed")
+    if calls:
+        assert calls[0]["stack_limit"] == "unlimited" and calls[0]["background_monitor"]
+        assert latest_task(target)["job_ids"] == ["123"]
+    (folder / "01/POSCAR").write_text("drifted")
+    assert retry.vasp_neb_runtime_recovery(args)["status"] == "blocked"
+
+
+def test_advancement_and_history_layout():
+    from chem_compute_vasp.neb_progress import advancement
+    from chem_compute_vasp.neb_runtime import measured_layout
+    from project_monitor_events import _progress_events, _progress_marker
+
+    def sample(*steps):
+        return dict(image_sequence_verified=True, output_activity={"quiet_images": ["02"]},
+                    images=[dict(image_id=f"{i:02d}", completed_ionic_steps=0, electronic_step=n)
+                            for i, n in enumerate(steps, 1)])
+
+    assert advancement(sample(1, 1), sample(2, 2))["all_advanced"]
+    partial = advancement(sample(1, 1), sample(2, 1))
+    assert not partial["all_advanced"] and partial["quiet_without_progress"] == ["02"]
+    history = [dict(ntasks=n, seconds_per_ionic_step=s, same_inputs=n != 16)
+               for n, s in ((16, 2), (24, 5), (32, 4), (64, 3), (96, 1))]
+    assert measured_layout(history, 8, 32)["ranks_per_image"] == 4
+    events = []
+    job = dict(job_id="15", scheduler_state="RUNNING", allocation_epoch="first",
+               checkpoint_mtime_epoch_seconds=None, electronic_step=None)
+    previous = {"scientific_progress": [{**job, "neb_progress": sample(1, 1)}]}
+    for epoch, band in (("first", sample(2, 2)), ("first", sample(2, 1)), ("second", sample(3, 3))):
+        current = {"scientific_progress": [{**job, "allocation_epoch": epoch, "neb_progress": band}]}
+        _progress_events({"last_summary": previous}, {}, current, lambda *args: events.append(args[0]))
+    assert events == ["neb_images_advanced", "neb_stall_suspected"]
+    observation = {"neb_progress": sample(1, 1)}
+    baseline = _progress_marker(observation)
+    observation["neb_progress"]["images"][0]["age_seconds"] = 1700
+    assert _progress_marker(observation) == baseline
+
+
+
+
 @pytest.mark.parametrize("relative", ["calculations/new_remote_task_01", "calculations/candidate_01"])
 def test_neb_staging_materializes_and_reads_back_all_candidate_bound_images(neb_inputs, relative):
     _, stage, arguments, local, _, execute, _ = neb_inputs

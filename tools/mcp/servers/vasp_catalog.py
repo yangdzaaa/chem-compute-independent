@@ -728,6 +728,20 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
 def neb_tools(_handlers) -> list[ToolSpec]:
     return [
         ToolSpec(
+            name="vasp_neb_runtime_recovery",
+            description="Inspect a recorded remote NEB task and comparable launches. Explicit execute permits one guarded clean retry after a confirmed early SIGSEGV.",
+            input_schema=object_schema({
+                "project_root": {"type": "string", "minLength": 1},
+                "task_id": {"type": "string", "minLength": 1},
+                "execute": {"type": "boolean", "default": False},
+                "expected_job_id": {"type": "string", "pattern": "^[0-9]+$"},
+                "project_lease_path": {"type": "string"},
+                "strategy": {"type": "string", "enum": ["stack", "disable_scalapack", "combined"]},
+            }, required=["project_root", "task_id"]),
+            handler=_handlers["vasp_neb_runtime_recovery"],
+            annotations={"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True},
+        ),
+        ToolSpec(
             name="vasp_neb_input_consistency_gate",
             description="Check NEB endpoint POSCAR consistency and key INCAR/IMAGES settings before VASP NEB submit.",
             input_schema=object_schema(
