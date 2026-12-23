@@ -96,7 +96,18 @@ def sampled_neb_profile(workdir: Path, *, require_incar: bool) -> tuple[list[Pat
             blockers.append("neb_profile_value_invalid")
             forward = reverse = None
     indexed = bool(points and "image_index" in points[0])
+    quality = {"status": "incomplete", "scientific_qualification_passed": False}
+    if not blockers:
+        maxima = [i for i, point in enumerate(points) if point["energy"] == peak]
+        spacing = [b["reaction_coordinate"] - a["reaction_coordinate"] for a, b in pairwise(points)]
+        quality.update(
+            status="sampled_only", highest_image_indices=maxima,
+            endpoint_at_maximum=0 in maxima or len(points) - 1 in maxima,
+            adjacent_spacing=spacing, spacing_unit="angstrom" if indexed else None,
+            largest_gap_after_index=spacing.index(max(spacing)),
+        )
     return dirs, {
+        "path_quality": quality,
         "neb_dat": {
             "path": str(path),
             "exists": path.is_file(),

@@ -524,6 +524,8 @@ def project_prepare_tools(_handlers, StructureScreeningWorkflowRequest) -> list[
                     "remote_root": {"type": "string", "description": "Absolute authorized project root on the selected remote target. Pass it explicitly for remote work; the MCP does not guess a project root."},
                     "input_file": {"type": "string"},
                     "mpi_library": {"type": "string"},
+                    "stack_limit": {"type": "string", "pattern": "^(unlimited|[1-9][0-9]{0,8})$",
+                                    "description": "Generated VASP script soft stack in KiB or unlimited. Omit to inherit."},
                     "mpi_type": {"type": "string"},
                     "launcher": {"type": "string", "enum": ["srun", "mpirun"]},
                     "authorized_nodes": {
@@ -769,6 +771,8 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     },
                     "input_file": {"type": "string"},
                     "mpi_library": {"type": "string"},
+                    "stack_limit": {"type": "string", "pattern": "^(unlimited|[1-9][0-9]{0,8})$",
+                                    "description": "Generated VASP script soft stack in KiB or unlimited. Omit to inherit."},
                     "mpi_type": {"type": "string"},
                     "launcher": {"type": "string", "enum": ["srun", "mpirun"]},
                     "scheduler_dependency": {

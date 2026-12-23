@@ -1270,6 +1270,7 @@ def _changed_fields(row):
     runtime = row.get("runtime_evidence") or {}
     return (
         progress or None,
+        row.get("neb_progress"),
         tuple(row.get(k) for k in ("classification_state", "inspection_status", "active_fmax",
                                    "ediffg", "scf_status", "output_freshness", "inspection_blockers")),
         evidence or None,
@@ -1844,6 +1845,25 @@ def _observe(
     return result
 
 
+def _repeated_signals(rows):
+    groups = {}
+    for row in rows:
+        issue = (row.get("recorded_evidence") or {}).get("failure") or {}
+        if (not issue.get("signal_counts") or not issue.get("failure_class")
+                or row.get("identity") == "mismatch" or row.get("status") in {"running", "pending"}):
+            continue
+        key = (issue["failure_class"], issue.get("phase", "unknown"))
+        node = issue.get("node") or row.get("node") or (row.get("resources") or {}).get("node_list")
+        job_key = (row.get("target"), row["job_id"])
+        groups.setdefault(key, {})[job_key] = node if isinstance(node, str) else None
+    return [
+        {"failure_class": code, "phase": phase,
+         "jobs": [{"target": target, "job_id": job, "node": node} for (target, job), node in jobs.items()],
+         "cross_node": len(set(jobs.values()) - {None, ""}) > 1, "root_cause_confirmed": False}
+        for (code, phase), jobs in groups.items() if len(jobs) > 1
+    ]
+
+
 def _failure_type(row):
     if row.get("reason") == "DependencyNeverSatisfied":
         return "unsatisfied_dependency"
@@ -2201,6 +2221,7 @@ def project_status_overview(args):
             anomalies=dict(raw_anomalies),
             anomaly_reason_counts=dict(reasons_count),
             **({"failure_types": dict(failure_types)} if failure_types else {}),
+            repeated_signals=_repeated_signals(rows),
             dependency_counts=dict(dependency_counts),
             progress_counts=dict(progress_counts),
             counts=dict(counts),

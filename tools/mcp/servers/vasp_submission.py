@@ -20,11 +20,13 @@ from chem_compute_ops.job_execution import (
     submit_job_script,
 )
 from chem_compute_ops.project_authorization_scope import is_unlimited_slurm_time
+from chem_compute_vasp.input_validation import launch_limits, valid_stack_limit
 from chem_mcp_shared import (
     JsonDict,
     quote_linux,
     remote_project_root_for_target,
     run_remote_process,
+    run_remote_snapshot_process,
 )
 from cluster_jobsub import (
     jobsub_generation_guard,
@@ -107,7 +109,7 @@ def inspect_neb_input_tree(arguments: JsonDict, snapshot: Path) -> JsonDict:
                 f"test \"$before\" = \"$(sha256sum -- {quoted} | cut -d ' ' -f 1)\"",
             ]
         )
-    execution = run_remote_process(
+    execution = run_remote_snapshot_process(
         target=arguments["target"],
         remote_command="bash -lc " + quote_linux("\n".join(command)),
         timeout_seconds=int(arguments.get("timeout_seconds") or 120),
@@ -115,6 +117,9 @@ def inspect_neb_input_tree(arguments: JsonDict, snapshot: Path) -> JsonDict:
         side_effect_level="P3_remote_probe",
     )
     result["execution_status"] = execution.get("status")
+    if execution.get("stdout_truncated") or execution.get("failure_class") == "snapshot_output_limit_exceeded":
+        blockers.append("neb_input_tree_truncated")
+        return result
     if execution.get("status") != "completed":
         blockers.append("neb_input_tree_read_failed")
         return result
@@ -332,6 +337,7 @@ class VaspSubmissionRequest:
     family: str
     module: str
     executable: str
+    stack_limit: str | None
     mpi_library: str
     mpi_type: str
     logical_id: str
@@ -414,6 +420,14 @@ def _normalize_submission_request(arguments, result, *, render_only, plan_only):
     except (ValueError, TypeError):
         blockers.append("jobsub_profile_invalid")
         return None
+    stack_limit = arguments.get("stack_limit")
+    if stack_limit is not None:
+        if not valid_stack_limit(stack_limit):
+            blockers.append("stack_limit_invalid")
+            return None
+        if jobsub_profile or arguments.get("reviewed_slurm_script") is not None:
+            blockers.append("stack_limit_requires_generated_script")
+            return None
     if jobsub_profile:
         if whole_node:
             blockers.append("jobsub_requires_explicit_ntasks")
@@ -617,6 +631,7 @@ def _normalize_submission_request(arguments, result, *, render_only, plan_only):
         family=family,
         module=module,
         executable=executable,
+        stack_limit=stack_limit,
         mpi_library=mpi_library,
         mpi_type=mpi_type,
         logical_id=logical_id,
@@ -815,6 +830,7 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only):
             f"command -v {quote_linux(executable)} >/dev/null || "
             "{ printf '%s\\n' 'vasp_executable_missing' >&2; exit 97; }\n"
         )
+        mpi_setup += launch_limits(request.stack_limit, executable)
         mpi_setup += (
             'printf "CHEM_RUNTIME mpi_type=%s ntasks=%s pmi_library=%s\\n" '
             f'{quote_linux(mpi_type or "unspecified")} "${{SLURM_NTASKS:-unknown}}" '
@@ -844,6 +860,9 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only):
         "resources": result["resources"],
         "selected_nodes": selected,
         "launcher": launcher_name,
+        "stack_limit": request.stack_limit,
+        "mpi_type": mpi_type,
+        "mpi_library": mpi_library,
         "module": module,
         "executable": executable,
         "target": target,
@@ -854,6 +873,7 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only):
             key: jobsub_plan[key] for key in ("profile", "generation_argv", "sbatch_options")
         }
     result["resource_plan_sha256"] = _json_digest(resource_identity)
+    result["stack_limit"] = request.stack_limit
     result["launcher"] = launcher_name
     result["module"] = module or None
     result["executable"] = executable

@@ -20,26 +20,30 @@ from chem_compute_vasp.modeling import (
 
 
 @pytest.fixture
-def neb_inputs(tmp_path, monkeypatch):
+def neb_inputs(tmp_path, monkeypatch, request):
+    count = getattr(request, "param", 1)
     import_vasp_server()
     submission_case = importlib.reload(importlib.import_module("servers.vasp_submission"))
     stage = importlib.reload(importlib.import_module("project_vasp"))
     local = tmp_path / "project with spaces" / "inputs"
     write_minimal_vasp_input_set(local)
+    coords = tuple((x / 5 + 0.1, y / 5 + 0.1, z / 5 + 0.1)
+                   for x in range(5) for y in range(5) for z in range(5))
+    coords = coords[:{1: 1, 8: 125, 16: 72, 32: 40}[count]]
     initial = LocalStructureSnapshot.from_payload(
         structure_id="neb.initial",
-        species=("Si",),
+        species=("Si",) * len(coords),
         lattice_angstrom=((10, 0, 0), (0, 10, 0), (0, 0, 10)),
-        fractional_coordinates=((0.1, 0.1, 0.1),),
+        fractional_coordinates=coords,
     )
     final = initial.model_copy(
-        update={"structure_id": "neb.final", "fractional_coordinates": ((0.15, 0.1, 0.1),)}
+        update={"structure_id": "neb.final", "fractional_coordinates": tuple((x + 0.05, y, z) for x, y, z in coords)}
     )
     request = NebInterpolationRequest(
         request_id="submission_case-neb",
         initial_structure=initial,
         final_structure=final,
-        intermediate_image_count=1,
+        intermediate_image_count=count,
     )
     path = build_neb_candidate_path(request, interpolate_neb_candidates(request))
     review = review_neb_candidate_path(path)
@@ -52,7 +56,7 @@ def neb_inputs(tmp_path, monkeypatch):
     (local / "neb-path.json").write_text(
         json.dumps(path.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
     )
-    (local / "INCAR").write_text("ENCUT=400\nIMAGES=1\nIBRION=2\nNSW=2\nISIF=2\nLCLIMB=.FALSE.\n")
+    (local / "INCAR").write_text(f"ENCUT=400\nIMAGES={count}\nIBRION=2\nNSW=2\nISIF=2\nLCLIMB=.FALSE.\n")
     names = (
         "INCAR",
         "POSCAR",
@@ -62,6 +66,7 @@ def neb_inputs(tmp_path, monkeypatch):
         "00/POSCAR",
         "01/POSCAR",
         "02/POSCAR",
+        *(f"{i:02d}/POSCAR" for i in range(3, count + 2)),
     )
     metadata = {
         "status": "ok",
@@ -131,6 +136,7 @@ def neb_inputs(tmp_path, monkeypatch):
         }
 
     monkeypatch.setattr(submission_case, "run_remote_process", execute)
+    monkeypatch.setattr(submission_case, "run_remote_snapshot_process", execute)
     monkeypatch.setattr(
         stage, "configured_authorization_context", lambda _: {"project_root": str(local.parent)}
     )
@@ -232,21 +238,41 @@ def test_staging_retry_preserves_existing_tree_on_conflict(neb_inputs, damage):
         assert (remote if damage == "path_symlink" else remote / ("01" if damage == "image_symlink" else "INCAR")).is_symlink()
 
 
+@pytest.mark.parametrize("neb_inputs", [8, 16, 32], indirect=True)
+def test_large_band(neb_inputs, monkeypatch):
+    module, _, args, local, _, execute, _ = neb_inputs
+    args["local_bundle_dir"] = str(local)
+    assert sum(p.stat().st_size for p in local.glob("*/POSCAR")) > 50000
+    monkeypatch.setattr(module, "run_remote_process", lambda **kw: {
+        **(result := execute(**kw)), "stdout": result["stdout"][-20000:]
+    })
+    result = module.inspect_neb_input_tree(args, local)
+    assert result["status"] == "ok", result
+    assert len(result["input_identity"]) == len(list(local.glob("*/POSCAR")))
+    monkeypatch.setattr(module, "run_remote_snapshot_process", lambda **kw: {
+        "status": "BLOCK", "stdout_truncated": True
+    })
+    assert module.inspect_neb_input_tree(args, local)["blockers"] == ["neb_input_tree_truncated"]
+
+
 def test_neb_prepare_inspection_uses_existing_shared_remote_transport(neb_inputs, monkeypatch):
-    submission_case, _, arguments, local, _, execute, calls = neb_inputs
+    submission_case, _, arguments, local, _, _, calls = neb_inputs
     import chem_mcp_shared
 
     # Keep the real shared SSH adapter and replace only the process boundary.
     # A permissive **kwargs remote mock hid the incompatible expected_outputs
     # argument during prepare's dry-run submission preflight.
-    def process(**kwargs):
-        assert kwargs["command"][:4] == [
+    popen = subprocess.Popen
+
+    def process(command, **kwargs):
+        assert command[:4] == [
             chem_mcp_shared.local_command_path("ssh"), "-x", "-T", arguments["target"]
         ]
-        return execute(remote_command=kwargs["command"][-1])
+        calls.append({"remote_command": command[-1]})
+        return popen(["bash", "-c", shlex.split(command[-1])[2]], **kwargs)
 
-    monkeypatch.setattr(chem_mcp_shared, "run_process", process)
-    monkeypatch.setattr(submission_case, "run_remote_process", chem_mcp_shared.run_remote_process)
+    monkeypatch.setattr(subprocess, "Popen", process)
+    monkeypatch.setattr(submission_case, "run_remote_snapshot_process", chem_mcp_shared.run_remote_snapshot_process)
     result = submission_case.inspect_neb_input_tree(arguments, local)
     assert result["status"] == "ok", result
     assert not result["blockers"]

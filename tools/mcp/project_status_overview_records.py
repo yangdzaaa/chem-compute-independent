@@ -68,13 +68,17 @@ def record_context(record, job, engine):
     result["observed_at"] = observation.get("observed_at")
     result["source"] = "recorded_task_status"
     result["freshness"] = "historical"
-    diagnosis = observation.get("failure_diagnosis")
+    diagnosis = observation.get("failure_diagnosis") or record.get("failure_diagnosis")
+    if isinstance(diagnosis, dict) and str(diagnosis.get("job_id", job)) != job:
+        diagnosis = None
     if isinstance(diagnosis, dict):
         result["failure"] = {
             key: diagnosis[key]
-            for key in ("failure_class", "reason", "phase", "source_ref", "status")
+            for key in ("failure_class", "reason", "phase", "source_ref", "status", "signal_counts")
             if key in diagnosis
         }
+        if node := (diagnosis.get("startup") or {}).get("node"):
+            result["failure"]["node"] = node
     progress = observation.get("progress")
     if isinstance(progress, dict):
         payload = progress.get("result", progress)

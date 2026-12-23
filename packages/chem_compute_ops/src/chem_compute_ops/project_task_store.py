@@ -126,7 +126,7 @@ CONTEXT_FIELDS = (
     "project_lease_path",
     "lease_id",
     "mpi_type",
-    "mpi_library",
+    "mpi_library", "stack_limit",
     "launcher",
     "jobsub",
     "scheduler_dependency",

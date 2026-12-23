@@ -73,6 +73,8 @@ class SnapshotRows:
             task, outdated = _exclude_stale_progress(progress[0], allocation, candidate or {})
             progress = [task]
         local["progress"] = progress
+        if progress and not outdated and (band := (self.snapshot.get("neb_progress") or {}).get(path)):
+            local["neb_progress"] = {path: band}
         for field, index in self.events.items():
             local[field] = index.get(path, [])
         try:

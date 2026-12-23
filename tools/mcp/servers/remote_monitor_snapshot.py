@@ -72,7 +72,7 @@ MONITOR_MAX_WORKDIRS = 32
 # separate safety bound; long paths are split into several bounded batches.
 MONITOR_REMOTE_COMMAND_MAX_CHARS = 24_000
 MONITOR_MAX_PARSER_WORKDIRS = 1
-MONITOR_MAX_IMAGES_PER_WORKDIR = 32
+MONITOR_MAX_IMAGES_PER_WORKDIR = 34
 MONITOR_TAIL_MAX_BYTES = 64 * 1024
 MONITOR_PARSER_TEXT_MAX_BYTES = 256 * 1024
 # Keep ordinary progress checks useful while avoiding a large repeated log tail
@@ -936,6 +936,8 @@ def _project_monitor_snapshot(*, cluster, target, observed_at, frames, execution
         fatal_markers=fatals,
     )
     result = snapshot.model_dump(mode="json")
+    if images:
+        result["neb_progress"] = _band_progress(frames)
     from chem_compute_vasp.diagnostic_trends import bounded_progress_trends
     from chem_compute_vasp.run_inspection import progress_metadata
 
@@ -1101,6 +1103,8 @@ def build_remote_vasp_monitor_snapshot_script(
                 _guarded_image_script(workdir),
             )
         )
+        if not include_parser_files and not include_structure_files:
+            commands.append(f'if [[ "$payload" == *"IMAGES="* ]]; then read_band {quote_linux(workdir)}; fi')
         for name in ("OUTCAR", "OSZICAR", "vasp.err"):
             commands.append(
                 _emit_command(
@@ -1133,6 +1137,8 @@ def build_remote_vasp_monitor_snapshot_script(
                 *([f"emit_monitor_skip convergence {quote_linux(workdir)}"] if include_convergence_evidence else []),
                 "else", *commands[start:], "fi"]
     commands = [*shared_commands, *job_commands, *commands] if adaptive_sampling else [*commands, *shared_commands, *job_commands]
+    if workdirs and not include_parser_files and not include_structure_files:
+        commands.insert(0, _band_reader())
     if PROJECT_SNAPSHOT_UTC.get():
         # Native follow-up evidence is compared with the status-only UTC receipt.
         commands.insert(0, "export TZ=UTC0 SLURM_TIME_FORMAT=standard")
@@ -1281,17 +1287,28 @@ run_group read_control "${fallback[@]}"
         )
         commands.extend([
             "reader=" + quote_linux(reader),
+            _band_reader(),
+            "discover_band=" + quote_linux(_guarded_image_script(None)),
             r'''
 read_progress() {
   local job partition name owner state elapsed nodes reason directory dependency pending=0
-  emit_monitor_skip images "$1"
   while IFS='|' read -r job partition name owner state elapsed nodes reason directory dependency; do
     [[ "$directory" == "$1" ]] || continue
     if [[ "$state" != PENDING ]]; then pending=0; break; fi
     pending=1
   done <<< "$queue_rows"
-  if (( pending )); then emit_monitor_skip progress "$1"
-  else emit_monitor_frame progress "$1" remote_vasp_progress_failed bash -c "$reader" _ "$1"; fi
+  if (( pending )); then
+    emit_monitor_skip progress "$1"
+    emit_monitor_skip images "$1"
+  else
+    emit_monitor_frame progress "$1" remote_vasp_progress_failed bash -c "$reader" _ "$1"
+    if [[ "$status" == observed && -d "$1/00" && -f "$1/INCAR" ]]; then
+      emit_monitor_frame images "$1" remote_neb_image_discovery_failed bash -c "$discover_band" _ "$1"
+      if [[ "$payload" == *"IMAGES="* ]]; then read_band "$1"; fi
+    else
+      emit_monitor_skip images "$1"
+    fi
+  fi
 }
 ''',
             "run_group read_progress " + " ".join(map(quote_linux, workdirs)),
@@ -1412,10 +1429,25 @@ def _emit_command(source: str, key: str, failure_class: str, command: str) -> st
     )
 
 
-def _guarded_workdir_prefix(workdir: str) -> list[str]:
+_IMAGE_DIRECTORIES = r"""
+for path in "$resolved_workdir"/[0-9]*; do
+  [[ -d "$path" && ! -L "$path" && "${path##*/}" =~ ^[0-9]+$ ]] || continue
+  printf '%s\n' "${path##*/}"
+done | sort -n
+"""
+
+
+def _band_reader():
+    body = _guarded_parser_file_frames_script(
+        None, source="image_file", file_specs=(("OSZICAR", 4096), ("OUTCAR", 8192)), image_loop=True,
+    )
+    return "read_band() (\n" + body + "\n)"
+
+
+def _guarded_workdir_prefix(workdir: str | None) -> list[str]:
     return [
         f"requested_root={quote_linux(_MONITOR_ROOT.get())}",
-        f"requested_workdir={quote_linux(workdir)}",
+        f"requested_workdir={quote_linux(workdir)}" if workdir is not None else 'requested_workdir="$1"',
         'resolved_root=$(readlink -f -- "$requested_root") || exit 45',
         'resolved_workdir=$(readlink -f -- "$requested_workdir") || exit 44',
         'case "$resolved_workdir" in "$resolved_root"|"$resolved_root"/*) ;; *) exit 45 ;; esac',
@@ -1434,12 +1466,56 @@ def _guarded_tail_script(workdir: str, name: str, lines: int) -> str:
     )
 
 
-def _guarded_image_script(workdir: str) -> str:
+def _band_progress(frames):
+    from chem_compute_vasp.neb_progress import image_progress, summarize_band
+
+    logs = {}
+    for item in frames:
+        if item["source"] == "image_file":
+            path = item["key"]
+            if path in logs or item["status"] != "observed" or item.get("resolved_path") != path:
+                logs[path] = {}
+            else:
+                logs[path] = item
+    bands = {}
+    for frame in frames:
+        if frame["source"] != "images" or frame["status"] != "observed":
+            continue
+        root = frame["key"]
+        payload = frame["payload"]
+        match = re.search(r"^IMAGES=([0-9]{1,2})$", payload, re.M)
+        ids = [line for line in payload.splitlines() if line.isdigit()]
+        if not match and (len(ids) < 3 or ids[0] != "00"):
+            continue
+        count = int(match[1]) if match else len(ids) - 2
+        if not 1 <= count <= 32:
+            bands[root] = {"status": "unsupported_image_count"}
+            continue
+        rows = []
+        for index in range(1, count + 1):
+            image = f"{index:02d}"
+            data = {name: logs.get(posixpath.join(root, image, name), {}) for name in ("OSZICAR", "OUTCAR")}
+            try:
+                row = image_progress(image, {k: f.get("payload", "") for k, f in data.items()},
+                                     bool(data["OSZICAR"].get("truncated")))
+            except (ValueError, ArithmeticError, IndexError):
+                row = image_progress(image, {}, False)
+                row["errors"] = ["invalid_image_tail"]
+            rows.append(row)
+        bands[root] = summarize_band(rows)
+        bands[root]["scope"] = "directory_snapshot"
+        bands[root]["image_sequence_verified"] = bool(match) and ids == [f"{i:02d}" for i in range(count + 2)]
+    return bands
+
+
+def _guarded_image_script(workdir: str | None) -> str:
     return "\n".join(
         [
             *_guarded_workdir_prefix(workdir),
-            "find \"$resolved_workdir\" -mindepth 1 -maxdepth 1 -type d -printf '%f\\n' "
-            "| awk '/^[0-9]+$/' | sort -V",
+            'if [[ -f "$resolved_workdir/INCAR" && ! -L "$resolved_workdir/INCAR" ]]; then',
+            """  head -c 65536 -- "$resolved_workdir/INCAR" | awk '{sub(/[!#].*/, ""); print toupper($0)}' | tr ';' '\\n' | sed -nE 's/^[[:space:]]*IMAGES[[:space:]]*=[[:space:]]*([0-9]{1,2})[[:space:]]*$/IMAGES=\\1/p'""",
+            "fi",
+            _IMAGE_DIRECTORIES,
         ]
     )
 
@@ -1473,7 +1549,7 @@ def _guarded_structure_file_frames_script(workdir: str) -> str:
 
 
 def _guarded_parser_file_frames_script(
-    workdir: str,
+    workdir: str | None,
     *,
     source: str,
     file_specs: tuple[tuple[str, int], ...],
@@ -1607,8 +1683,7 @@ def _guarded_parser_file_frames_script(
         lines.extend(
             [
                 "done < <(",
-                "  find \"$resolved_workdir\" -mindepth 1 -maxdepth 1 -type d -printf '%f\\n' "
-                "| awk '/^[0-9]+$/' | sort -V",
+                _IMAGE_DIRECTORIES,
                 ")",
             ]
         )

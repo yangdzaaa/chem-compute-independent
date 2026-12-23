@@ -138,6 +138,16 @@ def safe_failure_diagnosis(value: Any, *, job_ids: Sequence[Any] = ()) -> dict[s
         "observations": observations,
         "logs": logs,
     }
+    if schema_version == "chem.compute.vasp.failure-diagnosis.v1":
+        counts = value.get("signal_counts")
+        if isinstance(counts, Mapping):
+            output["signal_counts"] = {
+                k: v for k, v in counts.items() if k in {"11", "9"} and type(v) is int and 0 < v <= 10**7
+            }
+            if "11" in output["signal_counts"]:
+                output["failure_class"] = "vasp_segmentation_fault"
+            if value.get("phase") in ("startup", "electronic", "ionic", "unknown"):
+                output["phase"] = value["phase"]
     failure_domain = value.get("failure_domain")
     if failure_domain in {"cluster_environment", "input", "software", "resource", "scheduler"}:
         output["failure_domain"] = failure_domain
@@ -214,6 +224,7 @@ _QUANTUM_FAILURES = {
     "vasp_brmix_serious": "VASP 日志出现电荷混合异常标记。",
     "vasp_zhegv_failed": "VASP 日志出现 ZHEGV 求解失败。",
     "vasp_internal_error": "VASP 日志出现内部子程序错误。",
+    "vasp_stack_limit_failed": "启动脚本无法设置指定的栈空间。",
     "vasp_segmentation_fault": "任务目录日志出现段错误。",
     "vasp_walltime_stop": "任务目录日志出现运行时间限制标记。",
     "vasp_out_of_memory": "任务目录日志出现内存不足标记。",

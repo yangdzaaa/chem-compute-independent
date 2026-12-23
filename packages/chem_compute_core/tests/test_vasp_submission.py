@@ -1079,6 +1079,45 @@ def test_reviewed_script_must_match_explicit_exclusive_choice(submission_case, e
         )
 
 
+def test_stack_limit_skill_stdio(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    args = skill_example("chem-vasp-real-compute-runbook", "chem_compute_project_submit", case="explicit_ranks")
+    project = tmp_path / "project"
+    bundle = project / "03_计算" / "h2-scf_01"
+    write_minimal_vasp_input_set(bundle)
+    args.update(project_root=str(project), target="test-cluster")
+    env = {"CHEM_COMPUTE_COMMAND_SSH": str(tmp_path / "disabled"), "CHEM_COMPUTE_PROJECT_ROOT": str(project),
+           "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence")}
+    with start_mcp_server("compute", env_overrides=env) as process:
+        initialize_mcp(process)
+        plan = call_mcp_tool(process, "chem_compute_project_prepare", {
+            **args, "local_bundle_dir": str(bundle),
+            "preflight_arguments": {"fixture_sinfo_stdout": "n1|idle|64|0/64/0/64|short", "fixture_squeue_stdout": ""}
+        }, 1)
+        assert plan["prepare_stages"]["resource_plan"]["stack_limit"] == "unlimited", plan
+        assert not plan["execution_performed"]
+        conflict = call_mcp_tool(process, "chem_compute_project_submit", {
+            **args, "reviewed_slurm_script": "#!/bin/bash\nexit 0\n"
+        }, 2)
+        assert "stack_limit_requires_generated_script" in str(conflict), conflict
+        assert not conflict["execution_performed"]
+
+
+def test_stack_limit_is_explicit_and_bound(submission_case):
+    module, args, _, _ = submission_case
+    default = module.submit_vasp_job(args)
+    plan = module.submit_vasp_job(dict(args, stack_limit="unlimited"))
+    assert plan["status"] == "planned"
+    assert "ulimit -S -s" not in default["slurm_script"]
+    assert "ulimit -S -s unlimited" in plan["slurm_script"]
+    assert "CHEM_LIMITS" in plan["slurm_script"]
+    for field in ("script_sha256", "resource_plan_sha256"):
+        assert default[field] != plan[field]
+    for val in ("0", "-1", "123;exit", 10, True):
+        assert "stack_limit_invalid" in module.submit_vasp_job(dict(args, stack_limit=val))["blockers"]
+
+
 def test_project_vasp_configures_mpi_after_module_load(submission_case):
     module, arguments, _, _ = submission_case
     arguments.update(
@@ -1106,7 +1145,7 @@ def test_generated_script_captures_compute_node_before_module_load(submission_ca
     from quantum_failure_diagnosis import quantum_failure_diagnosis
 
     module, args, workdir, _ = submission_case
-    preview = module.submit_vasp_job({**args, "module": "vasp/custom", "mpi_type": "pmi2"})
+    preview = module.submit_vasp_job({**args, "module": "vasp/custom", "mpi_type": "pmi2", "stack_limit": "4096"})
     assert preview["status"] == "planned"
     tools = tmp_path / "bin"
     tools.mkdir()
@@ -1139,6 +1178,8 @@ def test_generated_script_captures_compute_node_before_module_load(submission_ca
     assert diagnosis["startup"]["node"] == "node11"
     if module_ok:
         assert diagnosis["startup"]["mpi_type"] == "pmi2"
+        assert diagnosis["startup"]["stack_limit"] == "4096"
+        assert diagnosis["startup"]["threads"] == 1
         assert diagnosis["startup"]["ntasks"] == 2
         assert diagnosis["startup"]["missing_library"] == "libiomp5.so"
     else:

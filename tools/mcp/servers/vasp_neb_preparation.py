@@ -16,6 +16,18 @@ def vasp_neb_input_consistency_gate(arguments: JsonDict) -> JsonDict:
     incar = normalize_incar_mapping(arguments.get("incar") or {})
     blockers = []
     warnings = []
+    recovery = {}
+    if arguments.get("recovery_source_dir"):
+        from chem_compute_vasp.neb_image_review import compare_recovery_inputs
+
+        try:
+            recovery = compare_recovery_inputs(
+                Path(arguments["recovery_source_dir"]), Path(arguments["initial_poscar"]),
+                Path(arguments["final_poscar"]), incar, arguments.get("neb_images"),
+            )
+            blockers.extend(recovery["blockers"])
+        except (OSError, ValueError, UnicodeError):
+            blockers.append("neb_recovery_inputs_unverified")
     if not initial.get("parseable"):
         blockers.append("neb_initial_endpoint_unparseable")
     if not final.get("parseable"):
@@ -41,6 +53,7 @@ def vasp_neb_input_consistency_gate(arguments: JsonDict) -> JsonDict:
     return {
         "schema_version": "chem_compute_vasp_neb_input_consistency_gate.v1",
         "gate_status": "PASS" if not blockers else "BLOCK",
+        **({"recovery_comparison": recovery} if recovery else {}),
         "blockers": sorted(set(blockers)),
         "warnings": sorted(set(warnings)),
         "initial_endpoint": {

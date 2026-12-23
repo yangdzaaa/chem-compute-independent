@@ -49,6 +49,40 @@ try:
                         continue
                 offset = max(0, before.st_size - limit)
                 data = os.pread(fd, min(limit, before.st_size), offset)
+                if sys.argv[5:6] == ["signals"] and name.startswith("slurm-") and name.endswith(".out"):
+                    import re
+                    # Count across the file, even when MPI cleanup fills the tail.
+                    # A partial scan is explicitly a lower bound.
+                    end = min(before.st_size, 64 * 1024 * 1024)
+                    head = os.pread(fd, 8192, 0)
+                    row["head"] = base64.b64encode(head).decode("ascii")
+                    counts = {}
+                    first = None
+                    phase = None
+                    first_phase = None
+                    evidence = []
+                    with os.fdopen(os.dup(fd), "rb") as stream:
+                        while stream.tell() < end:
+                            line = stream.readline(min(65536, end - stream.tell()))
+                            if not line:
+                                break
+                            if re.match(rb"^\\s*\\d+\\s+F=", line):
+                                phase = "ionic"
+                            elif phase != "ionic" and re.match(rb"^\\s*(DAV|RMM|CGA):\\s*\\d+", line):
+                                phase = "electronic"
+                            elif not phase and re.match(rb"^\\s*(CHEM_START|vasp\\.\\d)", line):
+                                phase = "startup"
+                            match = re.search(rb"KILLED BY SIGNAL:\\s*(\\d{1,2})\\b", line)
+                            if match:
+                                signal = int(match[1])
+                                counts[signal] = counts.get(signal, 0) + 1
+                                if first is None:
+                                    first = signal
+                                    first_phase = phase
+                                if len(evidence) < 8:
+                                    evidence.append([stream.tell() - len(line), signal])
+                    row["scan"] = dict(counts=counts, first=first, phase=first_phase,
+                                       matches=evidence, complete=end == before.st_size)
                 after = os.fstat(fd)
                 current = os.stat(name, dir_fd=parent, follow_symlinks=False)
                 if signature(before) != signature(after) or signature(after) != signature(current) or len(data) != before.st_size - offset:
@@ -76,7 +110,8 @@ print(json.dumps({"schema": "chem.compute.log-tail.v1", "files": rows}, separato
 
 
 def build_remote_log_tail_command(*, workdir: str, names: list[str], remote_root: str,
-                                  previous: list[dict[str, Any]] | None = None) -> str:
+                                  previous: list[dict[str, Any]] | None = None,
+                                  scan_signals: bool = False) -> str:
     if remote_read_path_blocker(workdir, remote_root=remote_root):
         raise ValueError("log_tail_workdir_invalid")
     if (
@@ -90,7 +125,8 @@ def build_remote_log_tail_command(*, workdir: str, names: list[str], remote_root
     return quote_linux_args(
         ["python3", "-c", _TAIL_SOURCE, workdir, json.dumps(names), str(LOG_TAIL_MAX_BYTES),
          json.dumps({row["name"]: row["file_version"] for row in previous or []
-                     if row.get("status") == "observed" and row.get("file_version")})]
+                     if row.get("status") == "observed" and row.get("file_version")}),
+         "signals" if scan_signals else "tail"]
     )
 
 
@@ -147,6 +183,24 @@ def decode_remote_log_tails(stdout: str, *, names: list[str],
                     }
                 )
                 metadata["text"] = content.decode("utf-8", errors="replace")
+                if "head" in row and row["name"].startswith("slurm-"):
+                    head = base64.b64decode(row["head"], validate=True)
+                    if len(head) != min(8192, row["size_bytes"]):
+                        raise ValueError
+                    metadata["head"] = head.decode("utf-8", errors="replace")
+                    scan = row["scan"]
+                    if (not isinstance(scan, dict) or set(scan) != {"counts", "first", "phase", "matches", "complete"}
+                            or scan["phase"] not in (None, "startup", "electronic", "ionic")
+                            or type(scan["complete"]) is not bool
+                            or not isinstance(scan["counts"], dict)
+                            or any(not re.fullmatch(r"[0-9]{1,2}", k) or type(v) is not int or v < 1
+                                   for k, v in scan["counts"].items())
+                            or (scan["first"] is not None and type(scan["first"]) is not int)
+                            or not isinstance(scan["matches"], list) or len(scan["matches"]) > 8
+                            or any(not isinstance(pair, list) or len(pair) != 2 or any(type(n) is not int for n in pair)
+                                   for pair in scan["matches"])):
+                        raise ValueError
+                    metadata["scan"] = scan
                 if "file_version" in row:
                     if (not isinstance(row["file_version"], list) or len(row["file_version"]) != 5
                             or any(type(value) is not int or value < 0 for value in row["file_version"])

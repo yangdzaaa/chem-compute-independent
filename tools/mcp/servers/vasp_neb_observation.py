@@ -117,9 +117,10 @@ def _remote_vasp_neb_snapshot(
         snapshot_arguments["fixture_stdout"] = str(arguments.get("fixture_stdout") or "")
     if arguments.get("timeout_seconds") is not None:
         snapshot_arguments["timeout_seconds"] = int(arguments["timeout_seconds"])
-    snapshot = MonitorSnapshotReceipt.model_validate(
-        cluster.remote_vasp_monitor_snapshot(snapshot_arguments)
-    )
+    raw = dict(cluster.remote_vasp_monitor_snapshot(snapshot_arguments))
+    # Live progress is derived from the same frames, never input to qualification.
+    raw.pop("neb_progress", None)
+    snapshot = MonitorSnapshotReceipt.model_validate(raw)
     if snapshot.target != target:
         raise ValueError("remote NEB snapshot target does not match requested target")
     return snapshot
@@ -533,8 +534,8 @@ def _local_vasp_neb_observation(
             path_blockers.extend("unexpected_neb_image:" + name for name in unexpected)
         except (OSError, ValueError) as exc:
             path_blockers.append(str(exc))
-    if len(image_dirs) > 32:
-        raise ValueError("NEB parser supports at most 32 numeric image directories")
+    if len(image_dirs) > 34:
+        raise ValueError("NEB parser supports at most 34 numeric image directories")
     path_observations: list[TransportPathObservation] = [
         TransportPathObservation(
             logical_name="neb_workdir",

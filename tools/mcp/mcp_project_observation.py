@@ -198,7 +198,7 @@ def _tracked_project_status(arguments: JsonDict) -> JsonDict:
         "backend": backend,
         "include_scheduler": arguments.get("include_scheduler", True),
         "include_progress": arguments.get("include_progress", default_progress) is True,
-        "include_failure_diagnosis": arguments.get("include_progress") is True,
+        "include_failure_diagnosis": arguments.get("include_progress", engine == "vasp" and default_progress) is True,
         "execute": observe,
     }
     if engine == "vasp":
@@ -247,6 +247,8 @@ def _tracked_project_status(arguments: JsonDict) -> JsonDict:
             from quantum_failure_diagnosis import vasp_launch_evidence
 
             status_extra["launch_evidence"] = vasp_launch_evidence(delegated)
+            if delegated.get("neb_progress"):
+                status_extra["neb_progress"] = delegated["neb_progress"]
         status_extra["observed_at"] = (
             observation.get("observed_at") or datetime.now(UTC).isoformat()
         )

@@ -167,6 +167,7 @@ def _compact_vasp_submission_receipt(submission: JsonDict) -> JsonDict:
             "reviewed_slurm_script_sha256",
             "script_sha256",
             "resource_plan_sha256",
+            "stack_limit",
             "input_sha256",
             "launcher",
             "module",
@@ -289,6 +290,7 @@ def _compact_project_receipt(payload: JsonDict) -> JsonDict:
                 "retry_permitted",
                 "next_action",
                 "launch_evidence",
+                "neb_progress",
             )
             if k in payload
         }
@@ -299,6 +301,8 @@ def _compact_project_receipt(payload: JsonDict) -> JsonDict:
                 for k in (
                     "reason",
                     "failure_domain",
+                    "failure_class", "phase", "signal_counts", "first_observed_signal",
+                    "signal_scan_complete", "scheduler_exit_code", "possible_mpi_cleanup", "recovery",
                     "startup",
                     "recommendation",
                     "next_action",

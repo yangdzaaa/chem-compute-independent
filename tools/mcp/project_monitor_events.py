@@ -46,7 +46,10 @@ def _vasp_scientific_progress(snapshot: JsonDict, settings: JsonDict) -> list[Js
             and item.get("path_status") == "observed"
         ]
         if len(matches) == 1:
-            summaries.append(_vasp_progress_row(job_id, job, matches[0], settings))
+            summary = _vasp_progress_row(job_id, job, matches[0], settings)
+            if band := (snapshot.get("neb_progress") or {}).get(workdir):
+                summary["neb_progress"] = band
+            summaries.append(summary)
     return summaries
 
 
@@ -177,6 +180,8 @@ def _progress_marker(item: JsonDict) -> str:
             for field in ("outcar_tail", "oszicar_tail", "vasp_err_tail")
         },
     }
+    if item.get("neb_progress"):
+        payload["neb_progress"] = item["neb_progress"]
     if (checkpoint.get("size") or 0) > 0:
         payload["checkpoint"] = {
             "size": checkpoint["size"],
@@ -553,7 +558,7 @@ def _stall_events(state, snapshot, snapshot_sha256, observed_at, ended_workdirs,
         outcar_tail = str(progress.get("outcar_tail") or "")
         if "General timing and accounting informations for this job" in outcar_tail:
             continue
-        marker = _progress_marker(progress)
+        marker = _progress_marker({**progress, "neb_progress": (snapshot.get("neb_progress") or {}).get(workdir)})
         previous = histories.get(workdir) or []
         window = SnapshotHistoryWindow(
             campaign_id=monitor_id,

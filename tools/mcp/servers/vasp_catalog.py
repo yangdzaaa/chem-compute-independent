@@ -736,6 +736,8 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                     "final_poscar": {"type": "string"},
                     "incar": {"type": "object"},
                     "neb_images": {"type": "integer", "minimum": 1},
+                    "recovery_source_dir": {"type": "string", "description":
+                        "Original local NEB input root. Compare against the candidate under 00/POSCAR and NN/POSCAR. Read only."},
                 },
                 required=["initial_poscar", "final_poscar"],
             ),

@@ -219,6 +219,39 @@ def test_cancelled_accounting_preserves_real_runs_and_prestart_receipt(override,
         assert scheduler["exit_code"] == "0:0"
 
 
+def test_neb_status_reads_each_image_in_one_snapshot(probe, tmp_path):
+    root = tmp_path.resolve() / "1"
+    (root / "INCAR").write_text("ISIF=2; IMAGES = 8 ! internal\n")
+    for i in range(10):
+        path = root / f"{i:02d}"
+        path.mkdir()
+        (path / "OSZICAR").write_text(f"DAV: {3 + i % 2} -10.0\n")
+    result = probe[0]([1], execute=True, inspection_level="summary")
+    band = result["neb_progress"][str(root)]
+    assert band["image_sequence_verified"] and len(probe[1]) == 1
+    assert band["started_count"] == band["intermediate_count"] == 8
+    assert band["electronic_step_range"] == [3, 4]
+    assert band["completed_ionic_steps_range"] == [0, 0]
+    assert band["ionic_step_range"] == [1, 1]
+    for i in range(1, 9):
+        (root / f"{i:02d}/OUTCAR").write_text(
+            f"LOOP: cpu time 1: real time {i}.0\nTOTAL-FORCE (eV/Angst)\nNEB: projection\n"
+            "FORCES: max atom, RMS 0.045 0.02\n"
+        )
+        (root / f"{i:02d}/OSZICAR").write_text(f"1 F= -{i} E0= -{i}\n")
+    band = probe[0]([1], inspection_level="summary")["neb_progress"][str(root)]
+    assert band["slowest_last_loop_images"] == ["08"]
+    assert band["highest_internal_images"] == ["01"]
+    assert band["images"][0]["neb_optimizer_max_force_ev_per_ang"] == 0.045
+    (root / "02/OSZICAR").unlink()
+    (root / "03/OUTCAR").write_text("Segmentation fault\n")
+    (root / "01/OSZICAR").write_text("1 F= -1 E0= -1\nDAV: 2 -1\n")
+    band = probe[0]([1], execute=True)["neb_progress"][str(root)]
+    assert band["abnormal_images"] == ["03"]
+    assert band["unknown_images"] == ["02"]
+    assert band["images"][0]["energy_ev"] == -1
+
+
 def test_live_and_final(probe):
     inspect, calls = probe
     result = inspect(range(1, 9))
@@ -398,6 +431,17 @@ def test_inspection_skill_stdio(tmp_path, state):
             state=state,
         )
     )
+    if state == "RUNNING":
+        from _mcp_router_helpers import router_monitor_frame
+        from test_project_mcp_vasp_family import vasp_parser_file_frame
+
+        root = args["workdirs"][0]
+        fixture = args["snapshot_arguments"]["fixture_stdout"]
+        fixture = fixture.replace(router_monitor_frame(source="images", key=root, payload=""),
+                                  router_monitor_frame(source="images", key=root, payload="IMAGES=1\n00\n01\n02"))
+        args["snapshot_arguments"]["fixture_stdout"] = fixture + vasp_parser_file_frame(
+            source="image_file", requested_path=root + "/01/OSZICAR", payload="DAV: 2 -10.0\n"
+        )
     process = start_mcp_server(
         "compute", env_overrides={"CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path)}
     )
@@ -407,6 +451,8 @@ def test_inspection_skill_stdio(tmp_path, state):
         assert result["monitoring_evidence_status"] == "PASS"
         assert not result["can_promote_to_success"]
         assert result["tasks"][0]["classification"]["state"] == state.lower()
+        if state == "RUNNING":
+            assert result["neb_progress"][root]["electronic_step_range"] == [2, 2]
         if state == "PENDING":
             row = result["tasks"][0]["scheduler"]
             assert row["node"] is None and row["exit_code"] is None

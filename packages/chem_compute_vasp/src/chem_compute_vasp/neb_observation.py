@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from chem_compute_vasp.checkpoint_probe import scaled_lattice
 
 NEB_OBSERVATION_CONTRACT_VERSION = "chem_compute_vasp.neb_observation.v1"
-NEB_OBSERVATION_MAX_IMAGES = 32
+NEB_OBSERVATION_MAX_IMAGES = 34
 NEB_PARSER_FILE_MAX_CHARS = 256 * 1024
 
 RequiredAccuracyState = Literal["reached", "not_reached", "unknown"]

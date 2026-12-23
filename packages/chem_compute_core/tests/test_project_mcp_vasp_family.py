@@ -877,6 +877,39 @@ def write_neb_poscar(path: Path, symbols: list[str], counts: list[int]) -> None:
     )
 
 
+def test_neb_runtime_retry_skill(tmp_path):
+    request = skill_example("chem-vasp-real-compute-runbook", "vasp_neb_input_consistency_gate", case="runtime_retry")
+    first, retry = tmp_path / "original", tmp_path / "retry"
+    for folder in (first, retry):
+        write_minimal_vasp_input_set(folder)
+        (folder / "INCAR").write_text("IMAGES=8\nEDIFFG=-0.02\nNPAR=2\n")
+        for index in range(10):
+            image = folder / f"{index:02d}"
+            image.mkdir()
+            (image / "POSCAR").write_bytes((folder / "POSCAR").read_bytes())
+    candidate = retry / "INCAR"
+    candidate.write_text(candidate.read_text() + "LSCALAPACK=.FALSE.\n")
+    request["arguments"].update(initial_poscar=str(retry / "00/POSCAR"), final_poscar=str(retry / "09/POSCAR"),
+                                recovery_source_dir=str(first))
+    with start_mcp_server("compute") as process:
+        initialize_mcp(process)
+        assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["servers"]
+        listing = call_mcp_tool(process, "chem_compute_list_tools", {"selections": {
+            "vasp": [request["tool"]], "chem-compute": ["chem_compute_project_submit", "chem_compute_project_prepare"]
+        }}, 2)
+        assert "recovery_source_dir" in json.dumps(listing) and "stack_limit" in json.dumps(listing)
+        result = call_mcp_tool(process, "chem_compute_call_tool", request, 3)["result"]
+        assert result["gate_status"] == "PASS", result
+        assert result["recovery_comparison"]["unchanged_file_count"] == 13
+        assert result["recovery_comparison"]["changed_tags"] == ["LSCALAPACK"]
+        candidate.write_text(candidate.read_text().replace("-0.02", "-0.04"))
+        (retry / "03/POSCAR").write_text("changed")
+        blocked = call_mcp_tool(process, "chem_compute_call_tool", request, 4)["result"]
+        assert blocked["gate_status"] == "BLOCK"
+        assert "neb_recovery_incar_changed:EDIFFG" in blocked["blockers"]
+        assert "neb_recovery_file_changed:03/POSCAR" in blocked["blockers"]
+
+
 def test_neb_input_gate_blocks_endpoint_atom_count_mismatch(tmp_path: Path) -> None:
     initial = tmp_path / "POSCAR.initial"
     final = tmp_path / "POSCAR.final"
@@ -1641,6 +1674,9 @@ def test_vtst_profile_columns_and_final_forces_agree_across_routes(tmp_path: Pat
             assert summary["barrier"] == pytest.approx(0.4)
             assert summary["reverse_barrier"] == pytest.approx(0.3)
             assert summary["barrier_unit"] == "eV"
+            assert summary["path_quality"]["highest_image_indices"] == [1]
+            assert summary["path_quality"]["adjacent_spacing"] == pytest.approx([1.3, 1.4])
+            assert summary["path_quality"]["scientific_qualification_passed"] is False
             assert summary["neb_dat"]["points"][1]["reaction_coordinate"] == 1.3
             assert summary["neb_dat"]["points"][1]["tangent_force_ev_per_ang"] == -0.04
             assert summary["images"][1]["max_force"] == pytest.approx(0.02)

@@ -18,10 +18,12 @@ from chem_compute_core.runtime_support import quote_linux
 from chem_compute_vasp.input_validation import (
     check_relax,
     check_static,
+    launch_limits,
     normalize_task_family,
     parse_potcar_metadata_bytes,
     potcar_dataset_identities,
     render_vasp_slurm_script,
+    valid_stack_limit,
 )
 from chem_compute_vasp.parse import VaspRealOutputDirectoryRequest, parse_vasp_real_output_directory
 from chem_compute_vasp.text_output import ionic_stop_check, stream_outcar_summary
@@ -515,6 +517,8 @@ class VaspProjectEngine(NativeProjectEngine):
         task_family_check["blockers"].extend(method_errors)
         blockers.extend(task_family_check.get("blockers") or [])
         resources = resource_blockers(arguments)
+        if not valid_stack_limit(arguments.get("stack_limit")):
+            resources.append("stack_limit_invalid")
         script = self.script(arguments) if not resources else None
         return {"blockers": blockers, "warnings": [], "can_submit": not blockers and not resources,
                 "configuration_blockers": resources, "engine_adapter_version": self.adapter_version,
@@ -553,7 +557,8 @@ class VaspProjectEngine(NativeProjectEngine):
         if launcher == "mpirun":
             launch.extend(["-np", str(resources["ntasks"])])
         launch.append(executable)
-        script = script.replace("srun " + executable, " ".join(quote_linux(value) for value in launch))
+        script = script.replace("srun " + executable, launch_limits(arguments.get("stack_limit"), executable)
+                                + " ".join(quote_linux(value) for value in launch))
         if arguments.get("mpi_library"):
             script = script.replace("set -euo pipefail\n", "set -euo pipefail\nexport I_MPI_PMI_LIBRARY=" + quote_linux(arguments["mpi_library"]) + "\n")
         return script

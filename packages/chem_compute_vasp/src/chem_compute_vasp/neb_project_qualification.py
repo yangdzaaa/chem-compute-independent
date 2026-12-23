@@ -113,7 +113,7 @@ class _VaspNebQualificationTaskContextPayload(_FrozenModel):
     method_profile: VaspMethodProfileBinding
     qualification_profile: VaspNebBarrierQualificationProfile
     neb_root: str = Field(min_length=1)
-    image_ids: tuple[str, ...] = Field(min_length=3, max_length=32)
+    image_ids: tuple[str, ...] = Field(min_length=3, max_length=34)
     expected_files: tuple[VaspNebExpectedProjectFile, ...] = Field(min_length=11)
     input_consistency_gate: GateResult
     parameter_reason_gate: GateResult

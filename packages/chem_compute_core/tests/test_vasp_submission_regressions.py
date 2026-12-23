@@ -220,7 +220,7 @@ def test_prepare_preview_resolves_partition_and_script_before_any_write(case, mo
         "compute", "chem_compute_project_prepare", server.build_tools("compute"),
         {
             **args, "local_bundle_dir": str(bundle), "launcher": "mpirun",
-            "authorized_nodes": ["n2"],
+            "authorized_nodes": ["n2"], "stack_limit": "unlimited",
         },
         execution_mode="assist",
     )
@@ -229,6 +229,7 @@ def test_prepare_preview_resolves_partition_and_script_before_any_write(case, mo
     projected = server.mcp_success_call_result(result["payload"]).structuredContent
     plan = projected["prepare_stages"]["resource_plan"]
     assert projected["status"] == "planned"
+    assert plan["stack_limit"] == "unlimited"
     assert plan["selected_nodes"] == ["n2"]
     assert plan["authorized_nodes"] == ["n2"]
     assert plan["selected_partition"] == "test"

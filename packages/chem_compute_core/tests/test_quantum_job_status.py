@@ -266,6 +266,94 @@ def test_bounded_domain_markers_never_copy_raw_logs(tmp_path, engine, name, text
     assert diagnosis["root_cause_confirmed"] is False and diagnosis["retry_performed"] is False
 
 
+@pytest.mark.parametrize("segv", [0, 8, 16])
+def test_slurm_signals_survive_head_and_tail_clipping(tmp_path, segv):
+    from project_status_overview import _repeated_signals
+
+    directory = tmp_path / "job"
+    directory.mkdir()
+    (directory / "slurm-123.out").write_text(
+        "CHEM_START node=cn1 launcher=mpirun executable=vasp_std module=VASP/6.2.1\n"
+        "CHEM_LIMITS stack_kib=unlimited threads=1 binary=/bin/vasp_std\n"
+        "vasp.6.2.1 secret\n" + "noise\n" * 9000 + "DAV: 1 -100\n"
+        + "KILLED BY SIGNAL: 11 (Segmentation fault)\n" * segv
+        + "noise\n" * 9000 + "KILLED BY SIGNAL: 9\n" * (64 - segv)
+    )
+
+    def reader(**kwargs):
+        result = subprocess.run(["sh", "-c", kwargs["remote_command"]], capture_output=True, text=True, check=True)
+        return {"status": "completed", "exit_code": 0, "stdout": result.stdout}
+
+    diagnosis = quantum_failure_diagnosis(
+        engine="vasp", observation=scheduler_observation(gaussian(row(state="FAILED", exit_code="127:0")), ["123"]),
+        remote_root=str(tmp_path), run_remote=reader, arguments={"remote_workdir": str(directory)},
+    )
+    assert "secret" not in json.dumps(diagnosis)
+    assert diagnosis["signal_counts"].get("11", 0) == segv
+    assert diagnosis["signal_counts"]["9"] == 64 - segv
+    assert diagnosis["phase"] == "electronic" and diagnosis["startup"]["vasp_version"] == "6.2.1"
+    assert diagnosis["startup"]["stack_limit"] == "unlimited"
+    assert ("recovery" in diagnosis) == bool(segv)
+    if segv:
+        assert diagnosis["possible_mpi_cleanup"]
+        assert diagnosis["recovery"]["incar_candidate"] == {"LSCALAPACK": ".FALSE."}
+        from chem_compute_ops.workbench_result_notes import safe_failure_diagnosis
+        from project_status_overview_records import record_context
+
+        rows = []
+        for i in ("1", "2"):
+            safe = safe_failure_diagnosis(dict(diagnosis, job_id=i), job_ids=[i])
+            record = {"failure_diagnosis": safe, "last_observation": {"job_ids": [i]}}
+            rows.append({"job_id": i, "resources": {"node_list": "n" + i},
+                         "recorded_evidence": record_context(record, i, "vasp")})
+        assert _repeated_signals(rows)[0]["cross_node"]
+        rows[0]["identity"] = "mismatch"
+        assert not _repeated_signals(rows)
+
+
+def test_failed_band_status_stdio(tmp_path):
+    from _mcp_router_helpers import router_monitor_frame
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    root = tmp_path.resolve()
+    directory = root / "band"
+    directory.mkdir()
+    (directory / "slurm-123.out").write_text(
+        "vasp.6.2.1\nrunning 64 mpi-ranks\nDAV: 1 -20\n" + "KILLED BY SIGNAL: 11\n" * 8
+        + "noise\n" * 10000 + "KILLED BY SIGNAL: 9\n" * 56
+    )
+    frame = router_monitor_frame
+    frames = (
+        frame(source="queue")
+        + frame(source="scontrol", key="123", payload=f"JobId=123 JobState=FAILED ExitCode=127:0 WorkDir={directory}")
+        + frame(source="sacct", key="123", payload=f"JobID|State|ExitCode|WorkDir\n123|FAILED|127:0|{directory}")
+        + frame(source="progress", key=str(directory), payload=f"__CHEM_TASK__|{directory}")
+        + frame(source="images", key=str(directory))
+    )
+    ssh = root / "test-transport"
+    ssh.write_text(
+        f"#!{sys.executable}\nimport sys, shlex, os\n"
+        "command = shlex.split(sys.argv[-1])\n"
+        "if command[:2] == ['python3', '-c'] and command[-1] == 'signals':\n"
+        f"    assert command[3] == {str(directory)!r}\n"
+        "    os.execv(sys.executable, [sys.executable, *command[1:]])\n"
+        f"sys.stdout.write({frames!r})\n"
+    )
+    ssh.chmod(0o700)
+    args = skill_example("chem-vasp-real-compute-runbook", "chem_compute_real_run_status", case="vasp_inspection")
+    args.update(remote_root=str(root), workdirs=[str(directory)], job_ids=["123"], inspection_level="summary")
+    with start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_COMMAND_SSH": str(ssh), "CHEM_COMPUTE_EVIDENCE_ROOT": str(root / "evidence")
+    }) as process:
+        initialize_mcp(process)
+        result = call_mcp_tool(process, "chem_compute_real_run_status", args, 1)
+        diagnosis = result["failure_diagnosis"]
+        assert diagnosis["signal_counts"] == {"11": 8, "9": 56}
+        assert diagnosis["scheduler_exit_code"] == "127:0"
+        assert diagnosis["startup"]["observed_mpi_ranks"] == 64
+        assert not diagnosis["retry_performed"]
+
+
 def test_diagnosis_does_not_probe_conflicting_directory_or_fixture(tmp_path):
     def forbidden(**kwargs):
         pytest.fail("must not read additional logs")

@@ -153,7 +153,7 @@ def _submit_project_array(arguments, executor, facade):
         "executable",
         "launcher",
         "mpi_type",
-        "mpi_library",
+        "mpi_library", "stack_limit",
         "authorized_nodes",
         "scheduler_dependency",
         "project_lease_path",

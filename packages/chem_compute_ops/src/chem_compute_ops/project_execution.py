@@ -109,7 +109,7 @@ def _signature(value: object) -> str:
 def resource_configuration(arguments: JsonDict) -> JsonDict:
     values = {key: arguments.get(key) for key in (
         "engine", "backend", "target", "remote_root", "remote_workdir", "resources",
-        "module", "executable", "launcher", "mpi_type", "mpi_library", "project_lease_path",
+        "module", "executable", "launcher", "mpi_type", "mpi_library", "stack_limit", "project_lease_path",
         "job_name", "input_file", "jobsub", "deffnm", "scheduler_dependency",
     )}
     input_file = values.get("input_file")

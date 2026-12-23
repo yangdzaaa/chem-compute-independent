@@ -788,7 +788,7 @@ def _launch_profile(values):
         raise ValueError("batch_resources_invalid")
     return json.dumps({
         **{field: runtime.get(field) for field in (
-            "module", "executable", "launcher", "mpi_type", "mpi_library",
+            "module", "executable", "launcher", "mpi_type", "mpi_library", "stack_limit",
             "jobsub", "reviewed_slurm_script_sha256",
         )},
         "engine": values.get("engine") or "vasp",
@@ -1199,7 +1199,7 @@ class _ProjectVaspActions:
                 "executable",
                 "launcher",
                 "mpi_type",
-                "mpi_library",
+                "mpi_library", "stack_limit",
                 "project_lease_path",
                 "lease_id",
                 "scientific_spec",
@@ -1512,7 +1512,7 @@ def _project_vasp_action_tools(actions):
             "module",
             "executable",
             "mpi_type",
-            "mpi_library",
+            "mpi_library", "stack_limit",
         )
     }
     common.update(

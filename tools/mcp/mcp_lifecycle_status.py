@@ -219,6 +219,10 @@ def job_progress_summary(
             cached_trends = None
             for key in fields:
                 task.pop(key, None)
+    if summary["identity"] == "matched" and (band := (snapshot.get("neb_progress") or {}).get(workdir)):
+        summary["neb_progress"] = band
+        if band.get("started_count") and band.get("image_sequence_verified"):
+            summary["progress_status"] = "observed"
     row = _vasp_progress_row(job_id, job, task, {})
     progress = dict(cached_trends) if cached_trends else bounded_progress_trends(task)
     # Age and the configured stale threshold belong to the inspection projection.
@@ -572,6 +576,7 @@ def lifecycle_vasp_progress_projection(
             "backend": "remote",
             "target": snapshot.get("target"),
             "tasks": tasks,
+            **({"neb_progress": snapshot["neb_progress"]} if snapshot.get("neb_progress") else {}),
             "execution": snapshot.get("transport_receipt"),
             "can_promote_to_success": False,
         },
@@ -861,7 +866,7 @@ def chem_compute_real_run_status(arguments: JsonDict) -> JsonDict:
                     if blocker != "engine_progress_evidence_missing"
                 ]
     diagnosis = None
-    if arguments.get("include_failure_diagnosis", not inspection):
+    if arguments.get("include_failure_diagnosis", engine == "vasp" or not inspection):
         diagnosis = quantum_failure_diagnosis(
             engine=engine,
             observation=observation,
@@ -877,6 +882,9 @@ def chem_compute_real_run_status(arguments: JsonDict) -> JsonDict:
         "status": monitoring["status"],
         "schema_version": "chem_compute_real_run_status.v1",
         **inspection,
+        **({"neb_progress": bands} if engine == "vasp" and (
+            bands := ((monitor_snapshot or {}).get("result") or {}).get("neb_progress")
+        ) else {}),
         "engine": engine,
         "action": "status",
         "scheduler": scheduler,

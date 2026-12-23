@@ -518,12 +518,14 @@ For remote VASP preparation, a local licensed `POTCAR` is not always required. I
 
 自动生成的 VASP 脚本指定 `ntasks` 时服从站点分配策略，不再强制整节点独占。显式 `resources.exclusive=true` 请求独占，`whole_node=true` 仍要求独占并从分配结果获取 MPI 进程数。复核脚本保留其原有指令，明确指定的独占选项必须与脚本一致。分区配置可能依然分配整节点，检查实际 AllocCPUS。参见 [Slurm sbatch 的 exclusive 选项](https://slurm.schedmd.com/sbatch.html#OPT_exclusive)。
 
+自动脚本可在 prepare 和 submit 顶层设置 `stack_limit`。省略时继承站点环境，字符串正整数表示 KiB，`"unlimited"` 请求软上限无限。与 jobsub 或已审核脚本互斥。更改后重新 prepare，核对资源及脚本哈希。检查 CHEM_LIMITS、CHEM_RUNTIME 和 VASP 原生版本及进程数首行。若出现 vasp_stack_limit_failed，检查节点硬上限并在新目录重新准备。不要因一次组合恢复就修改站点默认值。
+
 ```json mcp=chem_compute_project_submit case=explicit_ranks
 {
   "engine":"vasp", "task_id":"h2-scf", "task_family":"static", "backend":"remote",
   "project_root":"/path/to/project", "target":"my-cluster", "remote_root":"/scratch/project",
   "remote_workdir":"/scratch/project/calculations/h2-scf_01",
-  "launcher":"mpirun", "executable":"vasp_std", "module":"VASP/6.2.1",
+  "launcher":"mpirun", "executable":"vasp_std", "module":"VASP/6.2.1", "stack_limit":"unlimited",
   "resources":{"nodes":1, "ntasks":4, "partition":"short", "walltime":"00:10:00", "exclusive":false},
   "execute":false
 }
@@ -611,6 +613,16 @@ Use a collected static run for a per-spin band and total DOS summary.
 Use `chem_compute_project_collect` with `parse=true`, `analysis_kind="dos"` and `vasprun.xml` in `artifact_names` for DOS curves. Keep CHGCAR and WAVECAR on the cluster. Use a fresh collection directory for a mismatched local file or symlink. `files_written=false` is expected when all local files were reused after matching their remote hashes.
 
 ## NEB Extra Gate
+
+用上面的 `vasp_inspection` 查询路径根目录。摘要模式下 `neb_progress[workdir]` 按 INCAR 的 IMAGES 汇总 1–32 张中间图像，排除两端。这是目录快照，复用目录时先核对作业身份和文件时间。检查 image_sequence_verified、unknown_images 和 abnormal_images。电子步区间描述当前迭代，完成步数不同才按最少完成步标记 lagging_images。所有图像都有 LOOP 实测时间时，slowest_last_loop_images 标出最近一轮电子计算耗时最长者。仅在同一已完成步比较内部峰位。能量用 OSZICAR F（eV），NEB 优化力来自投影后的优化器记录（eV/Å）。缺失时按未知处理。采样路径的 path_quality 提供从零开始的峰位、端点峰标记和相邻间距。用下文完整解析和资格检查确认收敛。
+
+单作业失败后用项目 status 加 `include_progress=true`。核对 `failure_diagnosis` 中首个信号、各信号记录数、阶段及调度退出码。扫描最多 64 MiB，signal_scan_complete 为假时计数仅为下界。SIGKILL 可能来自 MPI 清理。项目总览的 repeated_signals 关联已记录的同阶段故障，不能直接归因。核查续算结构、模块、栈、MPI 和动态库。仅在首轮段错误时评估关闭 ScaLAPACK，逐项对照历史成功配置。recovery 仅给出候选，不自动重投。
+
+保持初始几何时，将原始和候选本地输入分别放在不同目录。以下只读比较核对根 POSCAR、KPOINTS、POTCAR 和所有图像 POSCAR 的 SHA-256，INCAR 仅允许调整正整数 NPAR 和关闭 LSCALAPACK。失败时检查缺失文件、重复标签和参数差异。通过后仍须验证资源与分组、确认旧作业终止、使用新目录预检。重投后连续两次逐图核对推进。使用 CONTCAR 续算请走下文 continuation。
+
+```json mcp=vasp_neb_input_consistency_gate case=runtime_retry
+{"server":"vasp","tool":"vasp_neb_input_consistency_gate","arguments":{"initial_poscar":"/path/to/retry/00/POSCAR","final_poscar":"/path/to/retry/09/POSCAR","neb_images":8,"incar":{"IMAGES":8,"LSCALAPACK":".FALSE."},"recovery_source_dir":"/path/to/original"}}
+```
 
 For a local [VTST nebbarrier.pl](https://www.henkelmanlab.org/vtsttools/scripts.html) profile, check both directions against the sampled images.
 

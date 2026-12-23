@@ -19,8 +19,8 @@ from chem_compute_vasp.text_output import ElectronicCycleTracker, outcar_collect
 
 def image_sequence(root: Path, images: str | None) -> tuple[dict[int, Path], list[int], list[str]]:
     """Return present, missing and unexpected image directories against the declared path."""
-    if images is None or not re.fullmatch(r"[0-9]{1,2}", images) or not 1 <= int(images) <= 30:
-        raise ValueError("neb_images_must_be_between_1_and_30")
+    if images is None or not re.fullmatch(r"[0-9]{1,2}", images) or not 1 <= int(images) <= 32:
+        raise ValueError("neb_images_must_be_between_1_and_32")
     expected = range(int(images) + 2)
     found: dict[int, Path] = {}
     unexpected: list[str] = []
@@ -33,6 +33,57 @@ def image_sequence(root: Path, images: str | None) -> tuple[dict[int, Path], lis
             continue
         found[index] = path
     return found, [index for index in expected if index not in found], unexpected
+
+
+def compare_recovery_inputs(source: Path, initial: Path, final: Path, declared: dict, count: int | None) -> dict:
+    """Check a fresh, same-geometry retry. Do not authorize or stage the candidate."""
+    from chem_compute_vasp.calculation_analysis import incar_values
+
+    root = initial.parent.parent
+    if (not count or count > 32 or source.resolve() == root.resolve()
+            or initial != root / "00/POSCAR" or final != root / f"{count + 1:02d}/POSCAR"):
+        raise ValueError("neb_recovery_path_invalid")
+    names = ["POSCAR", "KPOINTS", "POTCAR", *(f"{i:02d}/POSCAR" for i in range(count + 2))]
+
+    def read(directory):
+        _, missing, extra = image_sequence(directory, str(count))
+        if missing or extra:
+            raise ValueError("neb_recovery_images_invalid")
+        digests = {}
+        for name in [*names, "INCAR"]:
+            path = directory / name
+            if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+                raise ValueError("neb_recovery_file_invalid")
+            with path.open("rb") as stream:
+                digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+        raw = (directory / "INCAR").read_bytes()
+        text = raw.decode("utf-8")
+        if hashlib.sha256(raw).hexdigest() != digests["INCAR"]:
+            raise ValueError("neb_recovery_incar_changed")
+        tags = incar_values(text)
+        entries = [item.strip() for line in text.splitlines()
+                   for item in re.split("[#!]", line, maxsplit=1)[0].split(";") if item.strip()]
+        if (len(tags) != len(entries) or tags.get("IMAGES") != str(count)
+                or any(not re.fullmatch(r"[A-Z][A-Z0-9_]*", key) for key in tags)):
+            raise ValueError("neb_recovery_incar_invalid")
+        return digests, tags
+
+    old, before = read(source)
+    new, after = read(root)
+    changes = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
+    blockers = ["neb_recovery_file_changed:" + name for name in names if old[name] != new[name]]
+    if new["POSCAR"] != new["00/POSCAR"]:
+        blockers.append("neb_initial_root_poscar_mismatch")
+    if any(after.get(k) != v for k, v in declared.items()):
+        blockers.append("neb_recovery_declared_incar_mismatch")
+    for key in changes:
+        if key == "LSCALAPACK" and after.get(key, "").upper() in {"F", ".FALSE."}:
+            continue
+        if key == "NPAR" and re.fullmatch(r"[1-9][0-9]*", after.get(key, "")):
+            continue
+        blockers.append("neb_recovery_incar_changed:" + key)
+    return dict(blockers=blockers, changed_tags=changes, source_sha256=old, candidate_sha256=new,
+                unchanged_file_count=sum(old[k] == new[k] for k in names), submission_performed=False)
 
 
 def image_review_cache(reuse: bool) -> tuple[Path, str] | None:

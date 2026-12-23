@@ -16,6 +16,7 @@ _CLUSTER_ENVIRONMENT_FAILURES = {
     "scheduler_boot_failure",
     "scheduler_node_failure",
     "vasp_launcher_missing",
+    "vasp_stack_limit_failed",
     "vasp_module_missing",
     "vasp_executable_missing",
     "vasp_mpi_library_missing",
@@ -79,7 +80,12 @@ def vasp_launch_evidence(delegated: dict[str, Any]) -> list[dict[str, Any]]:
             if diagnosis.get("failure_domain") == "cluster_environment":
                 row.update(phase="environment_failure", next_action="verify_environment_before_followups")
             elif state == "failed":
-                row["phase"] = "failed_after_iterations" if row["electronic_step_observed"] else "failure_phase_unknown"
+                stage = diagnosis.get("phase")
+                if stage in {"electronic", "ionic", "startup"}:
+                    row["phase"] = "failed_during_" + stage
+                    row["electronic_step_observed"] = True if stage in {"electronic", "ionic"} else None
+                else:
+                    row["phase"] = "failed_after_iterations" if row["electronic_step_observed"] else "failure_phase_unknown"
     return rows
 
 
@@ -118,7 +124,7 @@ def quantum_failure_diagnosis(
             reason = "log_read_unavailable"
             try:
                 command = build_remote_log_tail_command(
-                    workdir=workdir, names=names, remote_root=remote_root
+                    workdir=workdir, names=names, remote_root=remote_root, scan_signals=engine == "vasp"
                 )
                 execution = run_remote(
                     target=arguments.get("target"),
@@ -147,10 +153,11 @@ def quantum_failure_diagnosis(
             {"code": scheduler_code, "source": "scheduler", "certainty": "observed"}
         )
     startup = {}
+    details = {}
     for row in rows:
         if row["status"] != "observed":
             continue
-        text = row["text"]
+        text = row.get("head", "") + "\n" + row["text"]
         if engine == "vasp":
             from chem_compute_vasp.text_output import (
                 STDERR_ERROR_PATTERNS,
@@ -161,11 +168,32 @@ def quantum_failure_diagnosis(
                 set(collect_outcar_error_markers(text))
                 | {code for code, pattern in STDERR_ERROR_PATTERNS if pattern.search(text)}
             )
+            if limits := re.search(r"(?m)^CHEM_LIMITS stack_kib=(unlimited|\d+) threads=(\d+) binary=([\w./+-]+)$", text):
+                startup.update(stack_limit=limits[1], threads=int(limits[2]), binary=limits[3])
+            if version := re.search(r"(?im)^\s*vasp\.([0-9.]+)", text):
+                startup["vasp_version"] = version[1]
+            if re.search(r"(?im)^\s*vasp_stack_limit_failed\s*$", text):
+                markers.append("stack_limit_failed")
+            scan = row.get("scan")
+            if scan and scan["counts"]:
+                counts = scan["counts"]
+                details.update(signal_counts=counts, first_observed_signal=scan["first"],
+                               signal_scan_complete=scan["complete"], phase=scan["phase"] or "unknown",
+                               scheduler_exit_code=job.get("exit_code"))
+                if "11" in counts:
+                    if "segmentation_fault" not in markers:
+                        markers.append("segmentation_fault")
+                    details.update(failure_class="vasp_segmentation_fault",
+                                   possible_mpi_cleanup=scan["first"] == 11 and "9" in counts)
+                else:
+                    details["failure_class"] = "signal_" + str(scan["first"])
             if match := _MISSING_LIBRARY.search(text):
                 if "shared_library_missing" in markers:
                     markers.remove("shared_library_missing")
                 markers.append("dynamic_library_missing")
                 startup["missing_library"] = match[1]
+            if observed := re.search(r"(?im)^\s*running\s+(\d+)\s+(?:mpi-ranks|total cores|cores)", text):
+                startup["observed_mpi_ranks"] = int(observed[1])
             if context := _START.search(text):
                 startup.update(dict(zip(("node", "launcher", "executable", "module"), context.groups(), strict=True)))
             if runtime := _RUNTIME.search(text):
@@ -179,6 +207,18 @@ def quantum_failure_diagnosis(
             {"code": f"{engine}_{code}", "source": row["name"], "certainty": "symptom"}
             for code in markers
         )
+    if engine == "vasp" and any(o["code"] == "vasp_segmentation_fault" for o in observations):
+        details["failure_class"] = "vasp_segmentation_fault"
+        details.setdefault("phase", "unknown")
+        details["recovery"] = {
+            "mode": "preview_only",
+            "check": ["per_image_electronic_progress", "restart_geometry_validity",
+                      "compare_stack_mpi_libraries_binary_with_successful_run"],
+            "runtime_candidate": {"stack_limit": "unlimited"},
+            "incar_candidate": {"LSCALAPACK": ".FALSE."} if details["phase"] in {"startup", "electronic"} else {},
+            "preserve": ["POSCAR", "*/POSCAR", "POTCAR", "KPOINTS", "ENCUT", "EDIFF", "EDIFFG"],
+            "verify": ["input_hashes", "incar_diff", "scheduler_identity", "each_image_advances"],
+        }
     failure_domain = (
         "cluster_environment"
         if any(item["code"] in _CLUSTER_ENVIRONMENT_FAILURES for item in observations)
@@ -191,7 +231,8 @@ def quantum_failure_diagnosis(
         "log_binding": "task_directory_only",
         "log_observation": reason,
         "expected_log_count": len(names),
-        "logs": [{key: value for key, value in row.items() if key != "text"} for row in rows],
+        "logs": [{key: value for key, value in row.items() if key not in {"head", "text"}} for row in rows],
+        **details,
         "observations": observations,
         **({"startup": startup} if startup else {}),
         **({"failure_domain": failure_domain} if failure_domain else {}),

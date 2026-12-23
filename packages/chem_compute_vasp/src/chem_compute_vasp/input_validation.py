@@ -12,6 +12,23 @@ from chem_compute_core.runtime_support import JsonDict, quote_linux
 from chem_compute_vasp.text_output import collect_outcar_error_markers, detect_nelm_reached
 
 
+def valid_stack_limit(value: object) -> bool:
+    return value is None or (isinstance(value, str) and bool(re.fullmatch(r"unlimited|[1-9][0-9]{0,8}", value)))
+
+
+def launch_limits(stack_limit: str | None, executable: str) -> str:
+    """Change only the soft limit. Native VASP prints the actual version on startup."""
+    if not valid_stack_limit(stack_limit):
+        raise ValueError("stack_limit_invalid")
+    setup = ""
+    if stack_limit:
+        setup = f"ulimit -S -s {stack_limit} || {{ echo vasp_stack_limit_failed >&2; exit 97; }}\n"
+    return (
+        setup + 'printf "CHEM_LIMITS stack_kib=%s threads=%s binary=%s\\n" '
+        f'"$(ulimit -s)" "$OMP_NUM_THREADS" "$(command -v {quote_linux(executable)})" >&2\n'
+    )
+
+
 def build_vasp_submit_runtime(
     arguments: JsonDict, node_strategy: JsonDict, *, family: str
 ) -> JsonDict:

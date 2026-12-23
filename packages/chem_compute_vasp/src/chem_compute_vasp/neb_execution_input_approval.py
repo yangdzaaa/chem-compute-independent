@@ -38,7 +38,7 @@ class _VaspNebExecutionInputApprovalPayload(_FrozenModel):
     expected_manifest: SubmissionInputManifest
     input_evidence: VaspNebInputQualificationEvidence
     structure_review: VaspNebStructureReviewQualificationBinding
-    image_ids: tuple[str, ...] = Field(min_length=3, max_length=32)
+    image_ids: tuple[str, ...] = Field(min_length=3, max_length=34)
     image_manifest_sha256: str = Field(pattern=_SHA256_PATTERN)
     potcar_policy_ref: DomainRef
     potcar_sha256: str = Field(pattern=_SHA256_PATTERN)
