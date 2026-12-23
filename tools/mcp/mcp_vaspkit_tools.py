@@ -507,7 +507,9 @@ def vtst_neb_summarize(arguments: JsonDict) -> JsonDict:
                 raise FileExistsError()
             files = report_files(neb)
             publish_new_vasp_bundle(destination, {".": files})
-        except (OSError, ValueError, ImportError) as exc:
+        except ImportError:
+            return {"status": "blocked", **neb, "blockers": ["visualization_dependencies_required"]}
+        except (OSError, ValueError) as exc:
             return {"status": "blocked", **neb, "blockers": [
                 "neb_report_exists" if isinstance(exc, FileExistsError) else "report_failed:" + type(exc).__name__
             ]}

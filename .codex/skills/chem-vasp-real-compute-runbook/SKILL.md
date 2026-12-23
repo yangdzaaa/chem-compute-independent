@@ -640,7 +640,7 @@ For a local [VTST nebbarrier.pl](https://www.henkelmanlab.org/vtsttools/scripts.
 
 在收齐路径后，write=true 将相对能量图、采样数据和可用的唯一内部峰候选结构写入全新的 neb-report 子目录。已有目录会拒绝覆盖。核对端点 POSCAR、内部 CONTCAR、同一轮 neb.dat 及原子顺序。周期最小镜像位移转角超过 90°、重复图像、距离小于共价半径和的 0.6 倍均为复核提示。局部极小值需另做优化。候选结构必须继续通过下文的能垒、虚频方向与两侧下坡检查。
 
-spacing_outlier_after 标出相邻反应坐标间距小于中位数一半或超过中位数两倍的位置。这个经验筛查不改变能垒资格。
+独立安装复用 requirements-extras/visualization.txt 导出图表和 Excel，几何筛查复用 requirements-extras/chem_compute_vasp-modeling.txt。若缺少建模依赖，仅解读能量及力，不能据此确认结构。spacing_outlier_after 标出相邻反应坐标间距小于中位数一半或超过中位数两倍的位置。这个经验筛查不改变能垒资格。
 
 ```json mcp=vtst_neb_summarize case=export_band
 {"server":"vaspkit-vtst","tool":"vtst_neb_summarize","arguments":{"workdir":"/path/to/collected-band","write":true}}

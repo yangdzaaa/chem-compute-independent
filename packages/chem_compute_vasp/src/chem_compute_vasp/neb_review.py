@@ -49,7 +49,6 @@ class BandTrace:
 
 def geometry_review(dirs: list[Path], peak: int | None):
     """Use exact ordered images and minimum-image steps. Never infer a saddle from a peak."""
-    import numpy as np
     if len(dirs) < 3:
         return {"status": "missing_images"}
     paths = [p / ("POSCAR" if i in (0, len(dirs)-1) else "CONTCAR") for i, p in enumerate(dirs)]
@@ -59,6 +58,7 @@ def geometry_review(dirs: list[Path], peak: int | None):
     if result["missing_images"]:
         return result
     try:
+        import numpy as np
         from ase.data import covalent_radii
         from ase.geometry import find_mic
         from ase.io import read
@@ -88,7 +88,7 @@ def geometry_review(dirs: list[Path], peak: int | None):
                                           sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
                                           next_gate="vasp_neb_qualify_barrier", saddle_verified=False)
     except ImportError:
-        return {"status": "ase_unavailable"}
+        return {"status": "modeling_dependencies_unavailable"}
     except (OSError, ValueError, IndexError, RuntimeError, StopIteration, KeyError, ArithmeticError, TypeError):
         return {"status": "invalid_geometry"}
     return result
