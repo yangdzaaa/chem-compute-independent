@@ -416,8 +416,10 @@ def vaspkit_vtst_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vtst_neb_summarize",
-            description="Summarize VTST NEB barrier, images, and force readiness.",
-            input_schema=object_schema({"workdir": {"type": "string"}}, required=["workdir"]),
+            description="Review sampled NEB profiles and optionally export a new neb-report directory.",
+            input_schema=object_schema({"workdir": {"type": "string"}, "write": {"type": "boolean"}},
+                                       required=["workdir"]),
+            annotations={"readOnlyHint": False, "destructiveHint": False},
             handler=_handlers['vtst_neb_summarize'],
         ),
     ]

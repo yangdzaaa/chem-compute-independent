@@ -31,18 +31,21 @@ def parse_max_force_from_text(text: str) -> float | None:
 def parse_vtst_neb(workdir: Path) -> JsonDict:
     from chem_compute_vasp.force_metrics import ForceMetrics
     from chem_compute_vasp.neb_profile import sampled_neb_profile
+    from chem_compute_vasp.neb_review import BandTrace, geometry_review
 
     image_dirs, profile = sampled_neb_profile(workdir, require_incar=False)
     images = []
     for image_dir in image_dirs:
         outcar = image_dir / "OUTCAR"
         force = None
+        trace = BandTrace()
         if outcar.is_file():
             # Ignore unrelated six-column tables, early peaks and unfinished force blocks.
             metrics = ForceMetrics(capture_final_step=True)
             with outcar.open(encoding="utf-8", errors="replace") as stream:
                 for line in stream:
                     metrics.consume_line(line)
+                    trace.consume(line)
             if metrics.latest_complete:
                 force = metrics.result()["max_force_ev_per_ang"]
         images.append(
@@ -52,11 +55,13 @@ def parse_vtst_neb(workdir: Path) -> JsonDict:
                 "has_oszicar": (image_dir / "OSZICAR").is_file(),
                 "has_outcar": outcar.is_file(),
                 "max_force": force,
+                **trace.summary(),
             }
         )
     return {
         "workdir": str(workdir),
         "image_count": len(image_dirs),
+        "geometry_review": geometry_review(image_dirs, profile["path_quality"].get("transition_candidate_index")),
         "images": images,
         **profile,
     }

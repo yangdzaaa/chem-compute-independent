@@ -628,6 +628,16 @@ Use `chem_compute_project_collect` with `parse=true`, `analysis_kind="dos"` and 
 
 For a local [VTST nebbarrier.pl](https://www.henkelmanlab.org/vtsttools/scripts.html) profile, check both directions against the sampled images.
 
+用 output_activity 筛查长时间无输出。仅对同一运行中的作业比较连续快照。静默超过 900 秒且超过已知最近电子步耗时的十倍时，按全部或部分图像提示。同步等待、缓冲和慢步都可能引起静默。不得据此自动取消。完整日志的 recent_perpendicular_and_optimizer_ev_per_ang 每行依次为垂直力与优化器最大力，取最近十次完整记录。lclimb_reported 仅表示 VASP 打印的设置。
+
+在收齐路径后，write=true 将相对能量图、采样数据和可用的唯一内部峰候选结构写入全新的 neb-report 子目录。已有目录会拒绝覆盖。核对端点 POSCAR、内部 CONTCAR、同一轮 neb.dat 及原子顺序。周期最小镜像位移转角超过 90°、重复图像、距离小于共价半径和的 0.6 倍均为复核提示。局部极小值需另做优化。候选结构必须继续通过下文的能垒、虚频方向与两侧下坡检查。
+
+spacing_outlier_after 标出相邻反应坐标间距小于中位数一半或超过中位数两倍的位置。这个经验筛查不改变能垒资格。
+
+```json mcp=vtst_neb_summarize case=export_band
+{"server":"vaspkit-vtst","tool":"vtst_neb_summarize","arguments":{"workdir":"/path/to/collected-band","write":true}}
+```
+
 ```json mcp=vtst_neb_summarize case=sampled_profile
 {"server":"vaspkit-vtst","tool":"vtst_neb_summarize","arguments":{"workdir":"/path/to/collected-band"}}
 ```

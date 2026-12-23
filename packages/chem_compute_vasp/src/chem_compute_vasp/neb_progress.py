@@ -1,5 +1,6 @@
 """Summarize bounded NEB image tails without qualifying a barrier."""
 
+import math
 import re
 from typing import Any
 
@@ -34,7 +35,13 @@ def image_progress(image_id: str, logs: dict[str, str], truncated: bool) -> dict
             and trends.get("force_source") == "outcar_optimizer_summary"):
         force = trends["max_force_ev_per_ang"]
     errors = sorted(set(collect_outcar_error_markers(out + "\n" + osz)))
+    perpendicular = re.findall(r"NEB:\s+forces: par spring, perp REAL, dneb\s+\S+\s+([-+0-9.Ee]+)", out)
+    try:
+        projected = float(perpendicular[-1])
+    except (ValueError, IndexError):
+        projected = None
     return dict(image_id=image_id, started=True if current or electronic or ionic else None,
+                perpendicular_force_ev_per_ang=projected if projected is not None and math.isfinite(projected) else None,
                 ionic_step=current, completed_ionic_steps=completed, electronic_step=electronic,
                 energy_ev=trends.get("energy_ev"), neb_optimizer_max_force_ev_per_ang=force,
                 last_loop_seconds=last_electronic_loop_seconds(out), errors=errors, oszicar_truncated=truncated)
@@ -52,6 +59,19 @@ def summarize_band(rows: list[dict[str, Any]]) -> dict[str, Any]:
         longest = max(r["last_loop_seconds"] for r in rows)
         result["slowest_last_loop_images"] = [r["image_id"] for r in rows if r["last_loop_seconds"] == longest]
     steps = {r["completed_ionic_steps"] for r in rows}
+    if rows and all(r.get("age_seconds") is not None for r in rows):
+        # Screening only. Completed images and synchronization waits are not process hangs.
+        stale = [r["image_id"] for r in rows if r["age_seconds"] > max(
+            900, 10 * (r.get("last_loop_seconds") or 0))]
+        result["output_activity"] = {
+            "quiet_images": stale,
+            "status": "all_quiet" if len(stale) == len(rows) else "partly_quiet" if stale else "recent_output",
+            "stall_confirmed": False,
+        }
+    if rows and all(r.get("neb_optimizer_max_force_ev_per_ang") is not None for r in rows) and (
+        len(steps) == 1 and None not in steps and min(steps) > 0
+    ):
+        result["max_optimizer_force_ev_per_ang"] = max(r["neb_optimizer_max_force_ev_per_ang"] for r in rows)
     if steps and None not in steps and len(steps) > 1:
         result["lagging_images"] = [r["image_id"] for r in rows if r["completed_ionic_steps"] == min(steps)]
     if len(steps) == 1 and None not in steps and all(r["energy_ev"] is not None for r in rows):

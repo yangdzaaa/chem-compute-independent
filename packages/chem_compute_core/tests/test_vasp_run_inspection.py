@@ -230,6 +230,11 @@ def test_neb_status_reads_each_image_in_one_snapshot(probe, tmp_path):
     band = result["neb_progress"][str(root)]
     assert band["image_sequence_verified"] and len(probe[1]) == 1
     assert band["started_count"] == band["intermediate_count"] == 8
+    assert band["output_activity"]["status"] == "recent_output"
+    os.utime(root / "02/OSZICAR", (1, 1))
+    quiet = probe[0]([1], inspection_level="summary")["neb_progress"][str(root)]
+    assert quiet["output_activity"]["quiet_images"] == ["02"]
+    assert not quiet["output_activity"]["stall_confirmed"]
     assert band["electronic_step_range"] == [3, 4]
     assert band["completed_ionic_steps_range"] == [0, 0]
     assert band["ionic_step_range"] == [1, 1]

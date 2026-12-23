@@ -1648,6 +1648,40 @@ def test_vasp_real_family_parsers_extract_core_metrics(tmp_path: Path) -> None:
         process.kill()
 
 
+def test_neb_report_skill(tmp_path):
+    from openpyxl import load_workbook
+    from PIL import Image
+
+    profile = tmp_path / "neb.dat"
+    profile.write_text("0 0\n1 0.4\n2 0.1\n3 0.3\n4 -0.2\n")
+    for i, x in enumerate([0.1, 0.2, 0.18, 0.3, 0.4]):
+        directory = tmp_path / f"{i:02d}"
+        directory.mkdir()
+        (directory / ("POSCAR" if i in (0, 4) else "CONTCAR")).write_text(
+            f"H\n1\n10 0 0\n0 10 0\n0 0 10\nH\n1\nDirect\n{x} 0 0\n"
+        )
+        (directory / "OUTCAR").write_text(
+            "NEB: LCLIMB T\nNEB: forces: par spring, perp REAL, dneb 0 0.12 0\nFORCES: max atom, RMS 0.14 0.1\n"
+        )
+    request = skill_example("chem-vasp-real-compute-runbook", "vtst_neb_summarize", case="export_band")
+    request["arguments"]["workdir"] = str(tmp_path)
+    with start_mcp_server("compute") as process:
+        initialize_mcp(process)
+        result = call_mcp_tool(process, "chem_compute_call_tool", request, 1)["result"]
+        assert result["status"] == "ok", result
+        assert result["reaction_energy_ev"] == -0.2 and result["path_quality"]["possible_multistep"]
+        assert result["geometry_review"]["backward_turn_indices"] == [1, 2]
+        assert result["images"][1]["recent_perpendicular_and_optimizer_ev_per_ang"] == [[0.12, 0.14]]
+        folder = tmp_path / "neb-report"
+        assert (folder / "TS-candidate.vasp").read_bytes() == (tmp_path / "01/CONTCAR").read_bytes()
+        book = load_workbook(folder / "profile.xlsx")
+        assert book.active["D3"].value == "=C3-$C$2" and book.active["C3"].value == 0.4
+        assert (folder / "profile.pdf").read_bytes().startswith(b"%PDF")
+        with Image.open(folder / "profile.png") as image:
+            assert image.width > 6400 and image.height > 4900
+        assert call_mcp_tool(process, "chem_compute_call_tool", request, 2)["result"]["status"] == "blocked"
+
+
 def test_vtst_profile_columns_and_final_forces_agree_across_routes(tmp_path: Path) -> None:
     write_neb_parser_fixture(
         tmp_path,

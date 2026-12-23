@@ -243,6 +243,16 @@ def _decode_parser_file_frame(
     status: str,
 ) -> tuple[str, str, JsonDict]:
     fields = key.split("|")
+    extras = {}
+    if len(fields) == 7 and fields[0] == "band2":
+        if not re.fullmatch(r"\d{1,12}", fields[5]):
+            raise ValueError("invalid image file age")
+        extras["age_seconds"] = int(fields[5])
+        if fields[6]:
+            from chem_compute_vasp.walltime_monitor import last_electronic_loop_seconds
+
+            extras["loop_seconds"] = last_electronic_loop_seconds(_decode_hex(fields[6], "loop"))
+        fields = ["v1", *fields[1:5]]
     if len(fields) != 5 or fields[0] != "v1":
         raise ValueError("monitor parser-file key is invalid")
     requested_path = _decode_hex(fields[1], "parser_file_requested_path")
@@ -273,6 +283,7 @@ def _decode_parser_file_frame(
         {
             "resolved_path": resolved_path or None,
             "full_size_bytes": full_size_bytes,
+            **extras,
             "truncated": truncated,
         },
     )
@@ -1437,11 +1448,67 @@ done | sort -n
 """
 
 
+_BAND_SCAN = r"""
+import os, stat, sys, time
+root, ids = sys.argv[1:]
+def hexstr(value):
+    return value.encode().hex()
+def stamp():
+    return hexstr(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+for index in range(1, int(ids)+1):
+    folder = os.path.join(root, "%02d" % index)
+    for name, limit in (("OSZICAR",4096),("OUTCAR",8192)):
+        path = os.path.join(folder, name)
+        start = stamp()
+        payload, loop = b"", b""
+        size = age = clipped = 0
+        try:
+            if os.path.realpath(folder) != folder:
+                raise ValueError()
+            fd = os.open(path, os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError()
+                size = info.st_size
+                age = max(0,int(time.time()-info.st_mtime))
+                length = min(size,65536 if name=="OUTCAR" else limit)
+                buf = os.pread(fd,length,size-length)
+                if len(buf)!=length:
+                    raise ValueError()
+                if name=="OUTCAR":
+                    loop = next((s for s in reversed(buf.splitlines()) if b"LOOP:" in s and len(s)<256),b"")
+                clipped = int(size>limit)
+                payload = buf[-limit:]+b"__CHEM_MONITOR_FILE_END__"
+                payload.decode()
+                loop.decode()
+                status, failure = "observed", ""
+            finally:
+                os.close(fd)
+        except FileNotFoundError:
+            status, failure = "missing", ""
+        except (OSError, ValueError):
+            status, failure = "failed", "remote_vasp_parser_file_read_failed"
+            payload, loop = b"", b""
+        key = "|".join(["band2",hexstr(path),hexstr(path),str(size),str(clipped),str(age),loop.hex()])
+        header = "|".join(["__CHEM_MONITOR_FRAME__","v1","image_file",hexstr(key),status,start,stamp(),hexstr(failure),str(len(payload))])
+        sys.stdout.buffer.write(header.encode()+b"\n"+payload+b"\n")
+"""
+
+
 def _band_reader():
     body = _guarded_parser_file_frames_script(
         None, source="image_file", file_specs=(("OSZICAR", 4096), ("OUTCAR", 8192)), image_loop=True,
     )
-    return "read_band() (\n" + body + "\n)"
+    # One bounded reader per band instead of starting shells and utilities per file.
+    prefix = "\n".join(_guarded_workdir_prefix(None))
+    return ("read_band() (\n" + prefix + "\n"
+            'if [[ "$resolved_workdir" == "$1" && "$payload" =~ IMAGES=([0-9]+) ]] && '
+            'command -v python3 >/dev/null && command -v timeout >/dev/null; then\n'
+            '  n=$((10#${BASH_REMATCH[1]}))\n'
+            '  if (( n >= 1 && n <= 32 )); then\n'
+            f'    timeout 15 python3 -I -c {quote_linux(_BAND_SCAN)} "$1" "$n"\n'
+            '    exit $?\n  fi\nfi\n' + body + "\n)")
 
 
 def _guarded_workdir_prefix(workdir: str | None) -> list[str]:
@@ -1501,6 +1568,11 @@ def _band_progress(frames):
             except (ValueError, ArithmeticError, IndexError):
                 row = image_progress(image, {}, False)
                 row["errors"] = ["invalid_image_tail"]
+            ages = [f["age_seconds"] for f in data.values() if "age_seconds" in f]
+            if ages:
+                row["age_seconds"] = min(ages)
+            if data["OUTCAR"].get("loop_seconds"):
+                row["last_loop_seconds"] = data["OUTCAR"]["loop_seconds"]
             rows.append(row)
         bands[root] = summarize_band(rows)
         bands[root]["scope"] = "directory_snapshot"

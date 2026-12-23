@@ -6,6 +6,7 @@ import math
 import re
 from itertools import pairwise
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 from chem_compute_vasp.calculation_analysis import incar_values
@@ -100,14 +101,31 @@ def sampled_neb_profile(workdir: Path, *, require_incar: bool) -> tuple[list[Pat
     if not blockers:
         maxima = [i for i, point in enumerate(points) if point["energy"] == peak]
         spacing = [b["reaction_coordinate"] - a["reaction_coordinate"] for a, b in pairwise(points)]
+        typical = median(spacing)
+        energies = [p["energy"] for p in points]
+        minima = [i for i in range(1, len(points) - 1) if energies[i-1] > energies[i] < energies[i+1]]
+        local_peaks = [i for i in range(1, len(points) - 1) if energies[i-1] < energies[i] > energies[i+1]]
+        relative = [v - energies[0] for v in energies]
+        if not all(map(math.isfinite, relative)):
+            blockers.append("neb_profile_value_invalid")
+            forward = reverse = None
+            relative = []
         quality.update(
             status="sampled_only", highest_image_indices=maxima,
+            internal_minima=minima, internal_maxima=local_peaks,
+            possible_multistep=bool(minima and len(local_peaks) >= 2),
+            spacing_outlier_after=[i for i, gap in enumerate(spacing)
+                                   if gap > 2 * typical or gap < 0.5 * typical],
+            spacing_ratio=max(spacing) / min(spacing) if math.isfinite(max(spacing) / min(spacing)) else None,
+            transition_candidate_index=maxima[0] if len(maxima) == 1 and maxima[0] in local_peaks else None,
             endpoint_at_maximum=0 in maxima or len(points) - 1 in maxima,
             adjacent_spacing=spacing, spacing_unit="angstrom" if indexed else None,
             largest_gap_after_index=spacing.index(max(spacing)),
         )
     return dirs, {
         "path_quality": quality,
+        "relative_energies_ev": relative if not blockers else None,
+        "reaction_energy_ev": relative[-1] if not blockers else None,
         "neb_dat": {
             "path": str(path),
             "exists": path.is_file(),

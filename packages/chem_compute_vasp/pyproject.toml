@@ -8,6 +8,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+neb-report = ["matplotlib>=3.8,<4", "openpyxl>=3.1,<4", "ase>=3.29,<4"]
 modeling = [
   "ase>=3.29,<4",
   "numpy>=2.2,<3",

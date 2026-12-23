@@ -497,6 +497,22 @@ def vtst_neb_check(arguments: JsonDict) -> JsonDict:
 def vtst_neb_summarize(arguments: JsonDict) -> JsonDict:
     workdir = Path(str(arguments["workdir"])).resolve()
     neb = parse_vtst_neb(workdir)
+    if arguments.get("write") is True and _neb_profile_status(neb) == "ok":
+        from chem_compute_vasp.neb_export import report_files
+        from servers.vasp_charge_post import publish_new_vasp_bundle
+
+        destination = workdir / "neb-report"
+        try:
+            if destination.exists() or destination.is_symlink():
+                raise FileExistsError()
+            files = report_files(neb)
+            publish_new_vasp_bundle(destination, {".": files})
+        except (OSError, ValueError, ImportError) as exc:
+            return {"status": "blocked", **neb, "blockers": [
+                "neb_report_exists" if isinstance(exc, FileExistsError) else "report_failed:" + type(exc).__name__
+            ]}
+        neb["exports"] = {name: {"path": str(destination / name), "sha256": hashlib.sha256(raw).hexdigest()}
+                          for name, raw in files.items()}
     return {"status": _neb_profile_status(neb), **neb}
 
 
