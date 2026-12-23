@@ -319,6 +319,11 @@ def _compact_project_receipt(payload: JsonDict) -> JsonDict:
         reused = payload.get("submission_reused") is True
         if payload.get("job_id") and (status in {"submitted", "already_running"} or reused):
             receipt = {key: payload[key] for key in ("status", "task_id", "job_id")}
+            submission = (payload.get("details") or {}).get("submission") or {}
+            if submission.get("submitted_script_sha256"):
+                receipt.update({k: submission[k] for k in (
+                    "submitted_script_sha256", "script_sha256", "input_sha256",
+                ) if k in submission})
             if payload.get("persistence_status") == "failed" or payload.get("recording_error"):
                 receipt.update(
                     {

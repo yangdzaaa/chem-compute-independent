@@ -21,6 +21,8 @@ For interpreting scheduler outcomes, retrieve `review:R17` and `review:R18`, or 
 
 ## Core Rule
 
+进程回执的 stdout_bytes_seen 和 stdout_sha256 描述收到的流。普通日志仅展示尾部，检查 stdout_truncated。清单等结构化回读发生 structured_stdout_truncated 时分批查询或走完整文件传输并核对文件哈希。超时或非零退出不能用局部输出推断数据完整，提交状态不明先对账。
+
 独立批次和接管批次按 `progress.next_offset` 续页，不能按预览显示的行数跳转。提交时连接中断先按 `progress.reconcile_task_ids` 对账。若摘要只含 `reconcile_task_ids_count`，用原引用和 `result_path=["progress","reconcile_task_ids"]` 取回任务 ID。准备失败与提交回执不明分开处置，其他独立项按 `failure_policy` 继续。
 
 每行提供非空字符串 `task_id` 和独立目录 `remote_workdir`。引擎准备时缺少依赖只影响该项。远程提交超时、空回执或仅收到 `submitted` 却没有作业号时，保留前面成功项的回执，先按原目录对账，避免重投。

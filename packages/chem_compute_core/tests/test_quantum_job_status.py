@@ -319,6 +319,7 @@ def test_failed_band_status_stdio(tmp_path):
     directory = root / "band"
     directory.mkdir()
     (directory / "slurm-123.out").write_text(
+        "CHEM_FP cpu=Test Processor\nCHEM_FP library=libmpi.so /opt/libmpi.so\n"
         "vasp.6.2.1\nrunning 64 mpi-ranks\nDAV: 1 -20\n" + "KILLED BY SIGNAL: 11\n" * 8
         + "noise\n" * 10000 + "KILLED BY SIGNAL: 9\n" * 56
     )
@@ -351,6 +352,7 @@ def test_failed_band_status_stdio(tmp_path):
         assert diagnosis["signal_counts"] == {"11": 8, "9": 56}
         assert diagnosis["scheduler_exit_code"] == "127:0"
         assert diagnosis["startup"]["observed_mpi_ranks"] == 64
+        assert diagnosis["startup"]["fingerprint"]["cpu"] == "Test Processor"
         assert not diagnosis["retry_performed"]
 
 

@@ -159,6 +159,10 @@ def quantum_failure_diagnosis(
             continue
         text = row.get("head", "") + "\n" + row["text"]
         if engine == "vasp":
+            from chem_compute_vasp.input_validation import launch_fingerprint
+
+            if fingerprint := launch_fingerprint(text):
+                startup["fingerprint"] = fingerprint
             from chem_compute_vasp.text_output import (
                 STDERR_ERROR_PATTERNS,
                 collect_outcar_error_markers,

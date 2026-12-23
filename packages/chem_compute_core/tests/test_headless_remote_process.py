@@ -7,6 +7,24 @@ import time
 from chem_compute_core import runtime_support
 
 
+def test_structured_process_retains_large_output_and_refuses_partial(tmp_path, monkeypatch):
+    def read(tool):
+        return runtime_support.run_process(
+            command=[sys.executable, "-c", "print('文'*24000, end='')"], workdir=str(tmp_path),
+            tool_id=tool, env_id="test", side_effect_level="P3_remote_read",
+        )
+
+    tail = read("terminal")
+    assert tail["stdout_truncated"] and len(tail["stdout"]) == 20000
+    full = read("project-artifact-manifest")
+    assert full["stdout"] == "文" * 24000 and full["stdout_bytes_seen"] == 72000
+    assert full["stdout_sha256"] == tail["stdout_sha256"]
+    monkeypatch.setattr(runtime_support, "MAX_REMOTE_SNAPSHOT_STDOUT_BYTES", 70000)
+    rejected = read("project-artifact-manifest")
+    assert rejected["status"] == "failed" and rejected["stdout"] == ""
+    assert rejected["failure_class"] == "structured_stdout_truncated"
+
+
 def test_remote_process_disables_inherited_x11_and_terminal(monkeypatch):
     captured = {}
 

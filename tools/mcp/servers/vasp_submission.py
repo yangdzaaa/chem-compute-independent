@@ -830,7 +830,7 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only):
             f"command -v {quote_linux(executable)} >/dev/null || "
             "{ printf '%s\\n' 'vasp_executable_missing' >&2; exit 97; }\n"
         )
-        mpi_setup += launch_limits(request.stack_limit, executable)
+        mpi_setup += launch_limits(request.stack_limit, executable, launcher_name)
         mpi_setup += (
             'printf "CHEM_RUNTIME mpi_type=%s ntasks=%s pmi_library=%s\\n" '
             f'{quote_linux(mpi_type or "unspecified")} "${{SLURM_NTASKS:-unknown}}" '
@@ -1236,6 +1236,8 @@ def _execute_job_submission(request, result, arguments, script, hashes, protecte
             )
         raise
     result.update(submission)
+    if submission.get("submission_performed") and submission.get("slurm_script"):
+        result["submitted_script_sha256"] = hashlib.sha256(submission["slurm_script"].encode()).hexdigest()
     if centering and submission.get("submission_performed"):
         result["source_input_identity"] = dict(result["input_identity"])
         result["input_identity"] = centered_identity

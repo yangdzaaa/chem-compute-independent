@@ -616,10 +616,12 @@ def test_project_vasp_accepts_unchanged_prepared_identity_and_submits(submission
         module,
         "submit_job_script",
         lambda **kwargs: calls.append(kwargs)
-        or {"status": "submitted", "submission_performed": True, "job_id": "123"},
+        or {"status": "submitted", "submission_performed": True, "job_id": "123",
+            "slurm_script": "guarded"},
     )
     result = module.submit_vasp_job(arguments)
     assert result["submission_performed"] is True, result
+    assert result["submitted_script_sha256"] != result["script_sha256"]
     assert len(calls) == 1
 
 
@@ -1112,6 +1114,8 @@ def test_stack_limit_is_explicit_and_bound(submission_case):
     assert "ulimit -S -s" not in default["slurm_script"]
     assert "ulimit -S -s unlimited" in plan["slurm_script"]
     assert "CHEM_LIMITS" in plan["slurm_script"]
+    assert "CHEM_FP" in plan["slurm_script"]
+    assert "sha256sum" in plan["slurm_script"]
     for field in ("script_sha256", "resource_plan_sha256"):
         assert default[field] != plan[field]
     for val in ("0", "-1", "123;exit", 10, True):

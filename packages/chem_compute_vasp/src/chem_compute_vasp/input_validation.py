@@ -16,7 +16,7 @@ def valid_stack_limit(value: object) -> bool:
     return value is None or (isinstance(value, str) and bool(re.fullmatch(r"unlimited|[1-9][0-9]{0,8}", value)))
 
 
-def launch_limits(stack_limit: str | None, executable: str) -> str:
+def launch_limits(stack_limit: str | None, executable: str, launcher: str = "srun") -> str:
     """Change only the soft limit. Native VASP prints the actual version on startup."""
     if not valid_stack_limit(stack_limit):
         raise ValueError("stack_limit_invalid")
@@ -26,7 +26,49 @@ def launch_limits(stack_limit: str | None, executable: str) -> str:
     return (
         setup + 'printf "CHEM_LIMITS stack_kib=%s threads=%s binary=%s\\n" '
         f'"$(ulimit -s)" "$OMP_NUM_THREADS" "$(command -v {quote_linux(executable)})" >&2\n'
+        f'chem_binary=$(command -v {quote_linux(executable)} || true)\n'
+        f'chem_launcher={quote_linux(launcher)}\n'
+        + _FINGERPRINT
     )
+
+
+# A single probe per allocation. Optional utilities must not change the job exit status.
+_FINGERPRINT = r"""
+(
+  set +e
+  export LC_ALL=C
+  fp() { printf 'CHEM_FP %s=%.256s\n' "$1" "$2"; }
+  fp node "$(hostname)"
+  fp cpu "$(awk -F ': ' '/model name/{print $2;exit}' /proc/cpuinfo)"
+  fp memory_kib "$(ulimit -v)"
+  fp slurm_mem_node_mb "${SLURM_MEM_PER_NODE:-unknown}"
+  fp slurm_mem_cpu_mb "${SLURM_MEM_PER_CPU:-unknown}"
+  fp launcher "$(command -v "$chem_launcher")"
+  fp launcher_version "$(timeout 4 "$chem_launcher" --version | head -1)"
+  fp binary_sha256 "$(sha256sum -- "$chem_binary" | cut -d' ' -f1)"
+  fp script_sha256 "$(sha256sum -- "$0" | cut -d' ' -f1)"
+  fp compiler "$(readelf -p .comment "$chem_binary" | grep ']' | head -1)"
+  fp input_sha256 "$(sha256sum -- INCAR POSCAR POTCAR KPOINTS [0-9][0-9]/POSCAR | sha256sum | cut -d' ' -f1)"
+  awk -F'[=;!#]' '{gsub(/[ \t]/,""); if(toupper($1)~/^(NPAR|NCORE|KPAR|IMAGES|LSCALAPACK)$/) print "CHEM_FP " toupper($1) "=" $2}' INCAR
+  timeout 5 ldd "$chem_binary" | awk '/lib(mpi|mkl|blas|lapack|scalapack|openblas|iomp|gomp)/ && ++n<=24 {print "CHEM_FP library=" $1 " " $3}'
+  true
+) >&2 2>/dev/null
+"""
+
+
+def launch_fingerprint(text: str) -> dict:
+    fields = {}
+    for name, value in re.findall(r"(?m)^CHEM_FP (\w+)=([^\r\n]{1,320})$", text):
+        if name == "library":
+            fields.setdefault(name, set()).add(value)
+        elif name in {"node", "cpu", "memory_kib", "slurm_mem_node_mb", "slurm_mem_cpu_mb", "launcher",
+                      "launcher_version", "compiler", "NPAR", "NCORE", "KPAR", "IMAGES", "LSCALAPACK"}:
+            fields[name] = value.strip()
+        elif name in {"binary_sha256", "script_sha256", "input_sha256"} and re.fullmatch("[a-f0-9]{64}", value):
+            fields[name] = value
+    if "library" in fields:
+        fields["library"] = sorted(fields["library"])
+    return fields
 
 
 def build_vasp_submit_runtime(

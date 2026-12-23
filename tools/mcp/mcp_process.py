@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from chem_compute_core.runtime_support import process_streams
 from chem_compute_core.transport_observation import (
     TransportExecutionLocation,
     TransportKind,
@@ -125,7 +126,7 @@ def run_process(
             }
         )
     # Log consumers verify the complete base64 frame; display clipping breaks its JSON.
-    stdout_limit = 20000
+    stdout_limit = None
     if tool_id in {"project-log-tail", "gaussian-failure-logs", "vasp-failure-logs", "orca-failure-logs"}:
         from chem_compute_ops.remote_log_tail import LOG_TAIL_FRAME_LIMIT
 
@@ -139,10 +140,8 @@ def run_process(
         "side_effect_level": side_effect_level,
         "authorization_ref": None,
         "exit_code": completed.returncode,
-        "stdout": completed.stdout[-stdout_limit:],
-        "stderr": completed.stderr[-20000:],
-        "stdout_truncated": len(completed.stdout) > stdout_limit,
-        "stderr_truncated": len(completed.stderr) > 20000,
+        **process_streams(tool_id, completed.stdout, completed.stderr,
+                          successful=completed.returncode == 0, frame_limit=stdout_limit),
         "duration_seconds": round(time.time() - started, 3),
         "artifacts": artifacts,
         "qualification_boundary": qualification_boundary,

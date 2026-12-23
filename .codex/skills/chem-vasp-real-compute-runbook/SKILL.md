@@ -614,6 +614,8 @@ Use `chem_compute_project_collect` with `parse=true`, `analysis_kind="dos"` and 
 
 ## NEB Extra Gate
 
+生成脚本在计算节点记录 CHEM_FP。用下文 vasp_inspection 的单作业失败回读检查 failure_diagnosis.startup.fingerprint，对照二进制与脚本 SHA-256、节点、CPU、启动器版本、动态库解析路径、内存限制和 INCAR 并行标签。缺项表示探针没有取得证据。启动器版本不能代替链接的 MPI 版本，INCAR 参数不能代替实际分组。日志中的输入摘要用于比较，逐文件身份以预检为准。
+
 用上面的 `vasp_inspection` 查询路径根目录。摘要模式下 `neb_progress[workdir]` 按 INCAR 的 IMAGES 汇总 1–32 张中间图像，排除两端。这是目录快照，复用目录时先核对作业身份和文件时间。检查 image_sequence_verified、unknown_images 和 abnormal_images。电子步区间描述当前迭代，完成步数不同才按最少完成步标记 lagging_images。所有图像都有 LOOP 实测时间时，slowest_last_loop_images 标出最近一轮电子计算耗时最长者。仅在同一已完成步比较内部峰位。能量用 OSZICAR F（eV），NEB 优化力来自投影后的优化器记录（eV/Å）。缺失时按未知处理。采样路径的 path_quality 提供从零开始的峰位、端点峰标记和相邻间距。用下文完整解析和资格检查确认收敛。
 
 单作业失败后用项目 status 加 `include_progress=true`。核对 `failure_diagnosis` 中首个信号、各信号记录数、阶段及调度退出码。扫描最多 64 MiB，signal_scan_complete 为假时计数仅为下界。SIGKILL 可能来自 MPI 清理。项目总览的 repeated_signals 关联已记录的同阶段故障，不能直接归因。核查续算结构、模块、栈、MPI 和动态库。仅在首轮段错误时评估关闭 ScaLAPACK，逐项对照历史成功配置。recovery 仅给出候选，不自动重投。

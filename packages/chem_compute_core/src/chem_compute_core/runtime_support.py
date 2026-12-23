@@ -805,8 +805,7 @@ def run_process(
                 "command_preview": command,
                 "side_effect_level": side_effect_level,
                 "exit_code": None,
-                "stdout": _tail_text(exc.stdout),
-                "stderr": _tail_text(exc.stderr),
+                **process_streams(tool_id, exc.stdout, exc.stderr, successful=False),
                 "duration_seconds": round(time.time() - started, 3),
                 "artifacts": [],
                 "qualification_boundary": qualification_boundary,
@@ -854,8 +853,7 @@ def run_process(
             "command_preview": command,
             "side_effect_level": side_effect_level,
             "exit_code": process.returncode,
-            "stdout": _tail_text(stdout),
-            "stderr": _tail_text(stderr),
+            **process_streams(tool_id, stdout, stderr, successful=process.returncode == 0),
             "duration_seconds": round(time.time() - started, 3),
             "artifacts": artifacts,
             "qualification_boundary": qualification_boundary,
@@ -879,6 +877,34 @@ def _kill_process_tree(pid: int) -> None:
         return
     with suppress(OSError):
         killpg(getpgid(pid), 9)
+
+
+_STRUCTURED_READS = frozenset({
+    "project-artifact-manifest", "remote-list-vasp-artifacts", "remote-vasp-campaign-manifest",
+    "remote-vasp-campaign-discover", "remote-vasp-campaign-summary", "remote-gaussian-link0-read",
+    "remote-gaussian-stage-readback", "remote-vasp-materialization-readback", "chem-text-input-hygiene",
+    "md-gromacs-status", "mlip_batch_status", "squeue", "sacct", "remote-project-tree",
+})
+
+
+def process_streams(tool_id, stdout, stderr, *, successful, frame_limit=None):
+    """Log tails are display data. Never give a structured parser a valid-looking suffix."""
+    result = {}
+    for key, value in (("stdout", stdout), ("stderr", stderr)):
+        raw = value if isinstance(value, bytes) else (value or "").encode("utf-8")
+        text = raw.decode("utf-8", errors="replace")
+        result[key + "_bytes_seen"] = len(raw)
+        result[key + "_sha256"] = hashlib.sha256(raw).hexdigest()
+        if key == "stdout" and (frame_limit or tool_id in _STRUCTURED_READS):
+            overflow = len(raw) > (frame_limit or MAX_REMOTE_SNAPSHOT_STDOUT_BYTES)
+            result[key] = "" if overflow else text
+            result[key + "_truncated"] = overflow
+            if overflow and successful:
+                result.update(status="failed", failure_class="structured_stdout_truncated")
+        else:
+            result[key] = _tail_text(text)
+            result[key + "_truncated"] = len(text) > len(result[key])
+    return result
 
 
 def _tail_text(value: str | bytes | None, limit: int = 20000) -> str:
@@ -1254,6 +1280,10 @@ def run_remote_snapshot_process(
         "stderr": _decode_process_text(stderr),
         "stdout_truncated": bool(stdout_state["truncated"]),
         "stderr_truncated": bool(stderr_state["truncated"]),
+        "stdout_bytes_seen": stdout_state["bytes_seen"],
+        "stderr_bytes_seen": stderr_state["bytes_seen"],
+        "stdout_sha256": None if stdout_state["truncated"] or timed_out else hashlib.sha256(stdout).hexdigest(),
+        "stderr_sha256": None if stderr_state["truncated"] or timed_out else hashlib.sha256(stderr).hexdigest(),
         "duration_seconds": round(time.time() - started, 3),
     }
     if preserve_stdout_bytes:
