@@ -341,7 +341,7 @@ def test_failed_band_status_stdio(tmp_path):
     )
     ssh.chmod(0o700)
     args = skill_example("chem-vasp-real-compute-runbook", "chem_compute_real_run_status", case="vasp_inspection")
-    args.update(remote_root=str(root), workdirs=[str(directory)], job_ids=["123"], inspection_level="summary")
+    args.update(target="test-cluster", remote_root=str(root), workdirs=[str(directory)], job_ids=["123"], inspection_level="summary")
     with start_mcp_server("compute", env_overrides={
         "CHEM_COMPUTE_COMMAND_SSH": str(ssh), "CHEM_COMPUTE_EVIDENCE_ROOT": str(root / "evidence")
     }) as process:

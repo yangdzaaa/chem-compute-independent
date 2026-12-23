@@ -424,6 +424,7 @@ def test_inspection_skill_stdio(tmp_path, state):
 
     tool = "chem_compute_real_run_status"
     args = skill_example("chem-vasp-real-compute-runbook", tool, case="vasp_inspection")
+    args["target"] = "test-cluster"
     args["snapshot_arguments"] = dict(
         fixture_stdout=router_vasp_snapshot_fixture(
             job_id=args["job_ids"][0],
