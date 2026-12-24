@@ -216,10 +216,27 @@ def chem_compute_project_structure_screen(arguments: JsonDict) -> JsonDict:
     }
 
 
-@partial(project_task_call, action_name="prepare")
 def chem_compute_project_prepare(arguments: JsonDict) -> JsonDict:
     """Prepare one project task through the existing engine preflight facade."""
 
+    restart = None
+    if "neb_restart" in arguments:
+        from servers.vasp_neb_band import prepare_restart
+
+        try:
+            arguments, restart = prepare_restart(arguments)
+        except (ValueError, KeyError, TypeError, OSError, IndexError) as exc:
+            return {"status": "blocked", "blockers": [str(exc)], "execution_performed": False}
+    result = _tracked_prepare(arguments)
+    if restart:
+        result["neb_restart"] = restart
+    if "task_context_conflict:remote_workdir" in (result.get("blockers") or []):
+        result["recovery_hint"] = "Check job IDs and reconcile uncertainty. For unsubmitted tasks retry prepare with corrected remote_workdir and input_revision_reason, keeping task_id and local path."
+    return result
+
+
+@partial(project_task_call, action_name="prepare")
+def _tracked_prepare(arguments: JsonDict) -> JsonDict:
     return _project_facade_prepare(arguments)
 
 

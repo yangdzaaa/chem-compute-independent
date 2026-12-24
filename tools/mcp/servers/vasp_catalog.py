@@ -728,6 +728,19 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
 def neb_tools(_handlers) -> list[ToolSpec]:
     return [
         ToolSpec(
+            name="vasp_neb_band_diagnostics",
+            description="Read one NEB band. Choose a recorded remote parent_task_id or local source_dir under project_root. Returns aligned optimizer maxima and atom rankings (eV/Å), OSZICAR magnetization (μB) and recent steps. Partial evidence cannot qualify a barrier.",
+            input_schema=object_schema({
+                "project_root": {"type": "string", "minLength": 1},
+                "source_dir": {"type": "string", "minLength": 1},
+                "parent_task_id": {"type": "string", "minLength": 1},
+                "history_steps": {"type": "integer", "minimum": 1, "maximum": 20, "default": 3},
+                "top_atoms": {"type": "integer", "minimum": 1, "maximum": 10000, "default": 3},
+            }, required=["project_root"]),
+            handler=_handlers["vasp_neb_band_diagnostics"],
+            annotations={"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True},
+        ),
+        ToolSpec(
             name="vasp_neb_runtime_recovery",
             description="Inspect a recorded remote NEB task and comparable launches. Explicit execute permits one guarded clean retry after a confirmed early SIGSEGV.",
             input_schema=object_schema({

@@ -107,6 +107,14 @@ VASP strategy and canonical Gaussian preflight use one scheduler snapshot per ch
 
 独立作业不填 `scheduler_dependency` 或 `dependency`。提交先后、同一课题和节点额度都不构成依赖。只有用户明确指定调度依赖时才传入。单作业节点数与项目并发上限分开。显式项目上限已满时，`project_concurrency_limit_reached` 表示未调用 sbatch。等额度释放后仅重试未提交项，不要为排队添加依赖。若已提交但回执不明，先对账。
 
+一批独立的 VASP 任务共用输入时，使用 shared_input_bundle_arguments。行内 input_bundle_arguments 覆盖共用值，incar_overrides 和 parameter_reasons 按参数名合并。每行可传 VASP 指南中的 neb_restart 或独立端点结构。prepare_only=true 即使执行也只准备，默认 false 走准备与提交。预览后检查 tasks 和 progress，核对资源与授权再执行。目录填错时先核对提交记录，未提交项保留 task_id 和本地目录，在该行或单项 prepare 写明 input_revision_reason 并纠正 remote_workdir。已提交、存在提交预留或回执不明时先对账。
+
+prepare_only 和 shared_input_bundle_arguments 放在批次顶层。此时成功的 VASP 准备回执只保留摘要。检查各行的 readback_verified、缺失的参数依据和路径哈希。失败行保留详细原因。
+
+```json mcp=chem_compute_project_batch case=shared_vasp
+{"project_root":"/project","engine":"vasp","target":"example","remote_root":"/scratch/project","submission_mode":"independent","prepare_only":true,"execute":false,"shared_input_bundle_arguments":{"defer_potcar":true,"prefer_vaspkit":false,"incar_overrides":{"ENCUT":480,"EDIFF":1e-6}},"tasks":[{"task_id":"initial-static","task_family":"static","remote_workdir":"/scratch/project/calculations/initial_static_01","input_bundle_arguments":{"poscar_path":"/project/03_计算/band_01/00/POSCAR"}},{"task_id":"final-static","task_family":"static","remote_workdir":"/scratch/project/calculations/final_static_01","input_bundle_arguments":{"poscar_path":"/project/03_计算/band_01/02/POSCAR"}}]}
+```
+
 For several local outputs from one engine, call `chem_compute_project_analyze` with `project_root`, `engine`, and `local_outputs` mapping 1–100 task IDs to VASP directories or Gaussian logs. Preview first when needed, then use `execute=true`. Inspect `recorded_count`, per-task `analysis_recorded` and `retry_task_ids`. For cross-engine comparisons use `chem_compute_project_tasks` with `view=results` and `task_ids`. It reads saved analyses only. Check `missing_task_ids`, `assessment_status` and `source_rechecked` before interpreting the results.
 
 Use Chem Compute MCP first for every calculation operation, including reads and developer validation. Call the applicable project or domain tool for the exact target and task. Inspect the live schema and correct request mistakes before treating a failure as a tool gap.

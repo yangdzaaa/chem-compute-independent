@@ -1,0 +1,148 @@
+"""Use the same read-only band reader on a local collection or a recorded remote task."""
+from __future__ import annotations
+
+import hashlib
+import inspect
+import json
+import re
+from pathlib import Path
+
+from chem_compute_core.runtime_support import remote_read_path_blocker
+from chem_compute_ops.project_task_store import latest_task
+from chem_compute_vasp.neb_band import diagnose_band, restart_path
+from chem_mcp_shared import quote_linux, run_remote_snapshot_process
+from mcp_project_context import _project_facade_resolve_local_path, resolve_project_root
+from project_host import bind_mcp_task_integrations
+
+from chem_compute_vasp import neb_band_reader
+from servers.authorization import assert_no_reparse_path
+
+
+def _remote_band(record, restart, history, inherit):
+    context = record["context"]
+    remote = context["remote_workdir"]
+    if (context.get("engine") != "vasp" or context.get("task_family") != "neb"
+            or context.get("backend") != "remote" or record.get("submission_uncertain")
+            or len(record.get("job_ids") or []) != 1
+            or remote_read_path_blocker(remote, remote_root=context["remote_root"])):
+        raise ValueError("recorded_remote_neb_required")
+    command = "python3 -I -c {} {} {} {}".format(
+        quote_linux(inspect.getsource(neb_band_reader)), quote_linux(remote),
+        "inherit" if inherit else "restart" if restart else "diagnose", int(history))
+    result = run_remote_snapshot_process(
+        target=context["target"], remote_command=command, timeout_seconds=60,
+        tool_id="vasp_neb_band_snapshot", side_effect_level="P3_remote_probe",
+    )
+    if result.get("stdout_truncated") or result.get("status") != "completed":
+        raise ValueError("neb_snapshot_failed:"+str(result.get("failure_class") or "check_remote_python3"))
+    snapshot = json.loads(result["stdout"])
+    if "error" in snapshot:
+        raise ValueError(snapshot["error"])
+    inputs = {"INCAR": snapshot["incar"]}
+    if inherit:
+        inputs["KPOINTS"] = snapshot["kpoints"]
+    inputs.update({i+"/POSCAR": row["poscar"] for i, row in snapshot["images"].items()})
+    for name, text in inputs.items():
+        if hashlib.sha256(text.encode()).hexdigest() != record["input_identity"][name]["sha256"]:
+            raise ValueError("neb_parent_input_changed:"+name)
+    return snapshot
+
+
+def _source(project, source, *, restart=False, history=3):
+    inherit = restart and source.get("inherit_settings") is True
+    directory = source.get("source_dir")
+    task = source.get("parent_task_id")
+    if bool(directory) == bool(task):
+        raise ValueError("exactly_one_neb_source_required")
+    if task:
+        record = latest_task({"project_root": str(project), "task_id": task})
+        if not record or Path(record["project_root"]).resolve() != project:
+            raise ValueError("neb_parent_task_missing")
+        snapshot = _remote_band(record, restart, history, inherit)
+        return snapshot, {"parent_task_id": task, "job_id": record["job_ids"][0],
+                          "remote_workdir": record["context"]["remote_workdir"]}
+    path, error = _project_facade_resolve_local_path(directory, project_root=project, field="source_dir")
+    if error or path is None:
+        raise ValueError("neb_source_outside_project")
+    assert_no_reparse_path(project, project / directory)
+    return neb_band_reader.read_band(str(path), restart, history, inherit), {"source_dir": str(path)}
+
+
+@bind_mcp_task_integrations
+def vasp_neb_band_diagnostics(arguments):
+    try:
+        snapshot, source = _source(resolve_project_root(arguments["project_root"]), arguments,
+                                   history=arguments.get("history_steps", 3))
+        return {**diagnose_band(snapshot, arguments.get("top_atoms", 3)), "source": source}
+    except (ValueError, KeyError, TypeError, OSError, IndexError) as exc:
+        return {"status": "blocked", "blockers": [str(exc)], "can_promote_to_success": False}
+
+
+def _inherit_settings(snapshot, bundle, receipt):
+    from chem_compute_vasp.calculation_analysis import incar_values
+
+    from servers.vasp_incar_profiles import INCAR_PROFILE_DEFAULTS
+    from servers.vasp_input_compiler import observed_kpoints_mesh
+
+    tags = incar_values(snapshot["incar"])
+    entries = [item for line in snapshot["incar"].splitlines()
+               for item in re.split(r"[#!]", line, maxsplit=1)[0].split(";") if item.strip()]
+    if len(tags) != len(entries) or any(not re.fullmatch(r"[A-Z][A-Z0-9_]*", k) for k in tags):
+        raise ValueError("neb_parent_incar_ambiguous")
+    overrides = {k.upper(): v for k, v in bundle.get("incar_overrides", {}).items()}
+    merged = {**tags, **overrides}
+    missing = sorted(set(INCAR_PROFILE_DEFAULTS["neb"]) - merged.keys())
+    if missing:
+        raise ValueError("neb_inheritance_requires_explicit_profile_values:"+",".join(missing))
+    if str(merged.get("ISTART", 0)) != "0" or str(merged.get("ICHARG", 2)) != "2":
+        raise ValueError("neb_geometry_restart_requires_clean_electronic_start")
+    grid = observed_kpoints_mesh(snapshot["kpoints"])
+    if not grid["mesh"] or any(k in bundle for k in ("kpoints", "shift", "kpoints_strategy", "vaspkit_kspacing")):
+        raise ValueError("neb_inherit_requires_regular_parent_mesh_without_overrides")
+    receipt["parent_grid"] = grid
+    receipt["incar_overrides"] = {k: {"before": tags.get(k), "after": v} for k, v in overrides.items()}
+    receipt["input_policy"] = "parent_incar_and_mesh_with_explicit_overrides"
+    reasons = {
+        name: f"按本次续算要求保留父路径的 {name} 设置以保证该项在精度调整前后一致。"
+        for name in tags.keys() - overrides.keys()
+    }
+    for line in snapshot["incar"].splitlines():
+        assignment, marker, comment = line.partition("#")
+        name = assignment.partition("=")[0].strip().upper()
+        if marker and ";" not in assignment and name in reasons and re.search(r"[一-鿿]", comment):
+            reasons[name] = comment.strip()
+    reasons.update({k.upper(): v for k, v in bundle.get("parameter_reasons", {}).items()})
+    return {**bundle, "incar_overrides": merged, "parameter_reasons": reasons, "kpoints": grid["mesh"],
+            "kpoints_strategy": grid["centering"], "shift": grid["shift"], "expected_kpoints": grid}
+
+
+@bind_mcp_task_integrations
+def prepare_restart(arguments):
+    source = arguments["neb_restart"]
+    if (arguments.get("engine") != "vasp" or arguments.get("task_family") != "neb"
+            or any(arguments.get(k) is not None for k in ("neb_path", "source_directory", "input_path"))
+            or not isinstance(source, dict) or type(source.get("expected_step")) is not int
+            or source["expected_step"] < 1 or not arguments.get("task_id")
+            or arguments["task_id"] == source.get("parent_task_id")
+            or set(source) - {"source_dir", "parent_task_id", "expected_step", "inherit_settings"}):
+        raise ValueError("neb_restart_requires_distinct_task_and_step")
+    bundle = arguments.get("input_bundle_arguments", {})
+    if not isinstance(bundle, dict) or any(not isinstance(bundle.get(k, {}), dict)
+                                            for k in ("parameter_reasons", "incar_overrides")):
+        raise ValueError("neb_restart_input_bundle_invalid")
+    project = resolve_project_root(arguments["project_root"])
+    snapshot, receipt = _source(project, source, restart=True, history=1)
+    if receipt.get("remote_workdir") and arguments.get("remote_workdir") == receipt["remote_workdir"]:
+        raise ValueError("neb_restart_destination_is_source")
+    if receipt.get("source_dir"):
+        for field in ("local_bundle_dir", "workdir"):
+            if arguments.get(field) and (project / arguments[field]).resolve() == Path(receipt["source_dir"]):
+                raise ValueError("neb_restart_destination_is_source")
+    path = restart_path(snapshot, source["expected_step"])
+    values = {k: v for k, v in arguments.items() if k != "neb_restart"}
+    values["neb_path"] = path.model_dump(mode="json")
+    if source.get("inherit_settings") is True:
+        values["input_bundle_arguments"] = _inherit_settings(snapshot, bundle, receipt)
+    receipt.setdefault("input_policy", "recompile_from_input_bundle_arguments")
+    return values, dict(receipt, ionic_step=source["expected_step"], path_sha256=path.content_sha256,
+                        contcar_sha256={c.metadata["image_id"]: c.metadata["contcar_sha256"] for c in path.candidates})

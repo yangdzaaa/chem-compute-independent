@@ -434,12 +434,18 @@ def mcp_success_call_result(
                             "reused_existing_inputs",
                             "selective_dynamics_policy",
                             "incar_template_version",
+                            "missing_incar_parameter_reasons",
                             "potcar_sha256",
                             "potential_family",
                             "potential_mapping",
                         )
                         if field in stage
                     }
+            if isinstance(stages.get("neb_review"), dict):
+                review = stages["neb_review"]
+                summary["neb_review"] = {
+                    key: review[key] for key in ("status", "path_sha256", "blockers", "warnings") if key in review
+                }
             if isinstance(stages.get("submission_preflight"), dict):
                 summary["submission_preflight"] = _compact_vasp_submission_receipt(
                     stages["submission_preflight"]

@@ -614,6 +614,22 @@ Use `chem_compute_project_collect` with `parse=true`, `analysis_kind="dos"` and 
 
 ## NEB Extra Gate
 
+对已登记的远端路径，优先用一次 `vasp_neb_band_diagnostics`，把下例的 `source_dir` 换为 `parent_task_id`。本地回收目录用下例。只读核对连续的 1–32 张中间图像。远端复核登记的 INCAR 和图像 POSCAR 哈希。每图只取最近 8 MiB OUTCAR、1 MiB OSZICAR，按 Iteration、F 与 TOTEN 对齐，避免把下一步的力或切线拼入上一步。缺表、不同步或超出读取范围时检查每图 error 和步号，必要时回收对应文件，避免反复查询相同尾部。
+
+```json mcp=vasp_neb_band_diagnostics
+{"server":"vasp","tool":"vasp_neb_band_diagnostics","arguments":{"project_root":"/project","source_dir":"03_计算/band_01","history_steps":3,"top_atoms":3}}
+```
+
+仅同一步齐全时报告优化器最大力、峰值图像和负 EDIFFG 的比值。原始力包含固定原子。普通固定晶胞 NEB 用打印的切线与平行分量重建活动方向力，按 1 起始原子序号返回排名，最大值和打印值相差超过 0.00005 eV/Å 时不返回排名。该容差只用于核对打印舍入。攀爬图像、双重投影和变胞不套用普通投影。参见 [VASP NEB](https://www.vasp.at/wiki/index.php/Nudged_elastic_bands) 和 ASE 的 ImprovedTangentMethod.add_image_force。history 中的 mag 是 OSZICAR 标量总磁矩（μB），对比相邻步差和同一步跨图像范围，缺值保留未知。磁矩跳变需复查自旋态，不能据此判定局域翻转、鞍点或势垒。
+
+修改精度后从完整路径重新准备时，核对父任务终态和各图像最近一步，使用新任务与新目录。远端仍将 source_dir 换为 parent_task_id。expected_step 绑定各 OSZICAR 最后完整步，CONTCAR 本身没有步号。用两端 POSCAR 和全部中间 CONTCAR，保持原子顺序、晶胞和整原子固定约束，不插值。缺图、混步、部分方向约束或文件变化时停止，先检查来源。inherit_settings=true 继承父 INCAR 和规则网格，按明确覆盖项重新编译，须为干净电子起点。默认 false 用新输入配方，适用于另选网格。复核物理方法、并行参数、POTCAR 和端点参照，勿混用不同精度的能量。下列数值仅作示例。预览后按授权执行 prepare，再以同一子任务提交，不复用父作业号。
+
+```json mcp=chem_compute_project_prepare case=neb_restart
+{"project_root":"/project","task_id":"band-refined","engine":"vasp","backend":"remote","target":"example","remote_root":"/scratch/project","remote_workdir":"/scratch/project/calculations/band_refined_01","task_family":"neb","execute":false,"neb_restart":{"source_dir":"03_计算/band_01","expected_step":2,"inherit_settings":true},"input_bundle_arguments":{"defer_potcar":true,"prefer_vaspkit":false,"incar_overrides":{"ENCUT":480,"EDIFF":1e-6,"EDIFFG":-0.02},"parameter_reasons":{"ENCUT":"提高截断能以检查路径能量对基组的敏感性。","EDIFF":"收紧电子收敛以减小力的数值噪声。","EDIFFG":"以更严格的优化力阈值复查路径。"}}}
+```
+
+根据实际依据填写变更理由。继承时若父 INCAR 缺少会被模板自动加入的参数，按 neb_inheritance_requires_explicit_profile_values 提示核对后显式选择。查看 prepare_stages.local_generation.missing_incar_parameter_reasons 补足缺项。band_history 按共同步列出最大力和最大相邻磁矩差，逐原子排名只对应最新完整步。
+
 生成脚本在计算节点记录 CHEM_FP。用下文 vasp_inspection 的单作业失败回读检查 failure_diagnosis.startup.fingerprint，对照二进制与脚本 SHA-256、节点、CPU、启动器版本、动态库解析路径、内存限制和 INCAR 并行标签。缺项表示探针没有取得证据。启动器版本不能代替链接的 MPI 版本，INCAR 参数不能代替实际分组。日志中的输入摘要用于比较，逐文件身份以预检为准。
 
 用上面的 `vasp_inspection` 查询路径根目录。摘要模式下 `neb_progress[workdir]` 按 INCAR 的 IMAGES 汇总 1–32 张中间图像，排除两端。这是目录快照，复用目录时先核对作业身份和文件时间。检查 image_sequence_verified、unknown_images 和 abnormal_images。电子步区间描述当前迭代，完成步数不同才按最少完成步标记 lagging_images。所有图像都有 LOOP 实测时间时，slowest_last_loop_images 标出最近一轮电子计算耗时最长者。仅在同一已完成步比较内部峰位。能量用 OSZICAR F（eV），NEB 优化力来自投影后的优化器记录（eV/Å）。缺失时按未知处理。采样路径的 path_quality 提供从零开始的峰位、端点峰标记和相邻间距。用下文完整解析和资格检查确认收敛。

@@ -757,6 +757,21 @@ def batch_preparation_ready(outcome, *, execute):
     return status in {"ok", "prepared", "ready", "pass", "passed", "success", "completed", "staged"}
 
 
+def _with_shared_inputs(arguments, task, shared):
+    if task.get("engine", arguments.get("engine", "vasp")) != "vasp":
+        raise ValueError("shared_inputs_require_vasp")
+    individual = task.get("input_bundle_arguments", {})
+    if not all(isinstance(source, dict) and all(isinstance(source.get(key, {}), dict)
+               for key in ("incar_overrides", "parameter_reasons")) for source in (shared, individual)):
+        raise ValueError("invalid_shared_input_bundle")
+    bundle = {**shared, **individual}
+    for key in ("incar_overrides", "parameter_reasons"):
+        if key in shared or key in individual:
+            bundle[key] = {k.upper(): v for source in (shared, individual)
+                           for k, v in source.get(key, {}).items()}
+    return {**task, "input_bundle_arguments": bundle}
+
+
 def _batch_submission(submit, values):
     reply = submit(values)
     dispatched = values["execute"] and values.get("backend") != "local"
@@ -776,6 +791,27 @@ def _batch_submission(submit, values):
         "retry_permitted": False,
         "blockers": [*(reply.get("blockers") or []), reason],
     }
+
+
+def _batch_preparation_receipt(prepared):
+    """Keep decisions and recovery evidence without repeating image coordinates per row."""
+    stages = prepared.get("prepare_stages") or {}
+    review = stages.get("neb_review") or {}
+    generation = stages.get("local_generation") or {}
+    result = {k: prepared[k] for k in (
+        "status", "task_id", "task_record_ref", "workdir", "remote_workdir", "files_written",
+        "blockers", "warnings", "scientific_warnings", "execution_performed", "can_submit",
+        "next_action", "recovery_hint", "submission_uncertain", "persistence_status", "neb_restart",
+    ) if k in prepared}
+    result["prepare_stages"] = {k: stages[k] for k in ("readback_verified", "remote_workdir", "local_bundle_dir")
+                                if k in stages}
+    if review:
+        result["prepare_stages"]["neb_review"] = {k: review[k] for k in (
+            "status", "path_sha256", "blockers", "warnings") if k in review}
+    if generation:
+        result["prepare_stages"]["local_generation"] = {k: generation[k] for k in (
+            "status", "blockers", "missing_incar_parameter_reasons") if k in generation}
+    return result
 
 
 def _launch_profile(values):
@@ -1290,6 +1326,16 @@ class _ProjectVaspActions:
         tasks = arguments.get("tasks") or []
         if not isinstance(tasks, list) or not all(isinstance(row, dict) for row in tasks):
             raise ValueError("batch_tasks_invalid")
+        prepare_only = arguments.get("prepare_only") is True
+        shared_inputs = arguments.get("shared_input_bundle_arguments")
+        if any("prepare_only" in row or "shared_input_bundle_arguments" in row for row in tasks):
+            raise ValueError("batch_options_must_be_top_level")
+        if mode != "independent" and any("neb_restart" in row for row in tasks):
+            raise ValueError("neb_restart_requires_independent_mode")
+        if (prepare_only or shared_inputs is not None) and mode != "independent":
+            raise ValueError("batch_options_require_independent_mode")
+        if shared_inputs is not None:
+            tasks = [_with_shared_inputs(arguments, task, shared_inputs) for task in tasks]
         if mode != "adopt" and any(key in row for row in [arguments, *tasks] for key in ("job_id", "job_ids")):
             raise ValueError("existing_jobs_require_adopt_mode")
         if mode == "array":
@@ -1357,7 +1403,8 @@ class _ProjectVaspActions:
                 "engine": task.get("engine", arguments.get("engine") or "vasp"),
             }
             values.pop("tasks", None)
-            for key in ("offset", "limit", "submission_mode", "failure_policy"):
+            for key in ("offset", "limit", "submission_mode", "failure_policy", "prepare_only",
+                        "shared_input_bundle_arguments"):
                 values.pop(key, None)
             outcome = {"task_id": task["task_id"]}
             outcomes.append(outcome)
@@ -1382,12 +1429,17 @@ class _ProjectVaspActions:
                     if receipt["status"] == "blocked" and failure_policy == "stop":
                         break
                     continue
-                hydrated, record = hydrate_task(values)
+                if str(values.get("input_revision_reason") or "").strip():
+                    hydrated, record = hydrate_task(values, revise_unsubmitted=True)
+                else:
+                    hydrated, record = hydrate_task(values)
                 profile = _launch_profile(hydrated)
                 if record and record.get("submission_uncertain"):
                     outcome.update(
                         status="blocked", blockers=["submission_uncertain_reconcile_required"], next_action="reconcile",
                     )
+                elif record and record.get("job_ids") and prepare_only:
+                    outcome.update(status="blocked", blockers=["task_already_submitted"], submission_attempted=False)
                 elif record and record.get("job_ids"):
                     # Keep the facade's identity/configuration checks on retry;
                     # it owns confirmed submission reuse and never needs a new prepare.
@@ -1399,10 +1451,24 @@ class _ProjectVaspActions:
                                    submission_attempted=False, next_action="verify_environment_before_followups",
                                    environment_failure_task_id=environment_failures[profile])
                 else:
+                    restart = None
+                    if "neb_restart" in values:
+                        from servers.vasp_neb_band import prepare_restart
+
+                        values, restart = prepare_restart(values)
                     preparation = self.facade["prepare"](values)
-                    outcome["preparation"] = preparation
-                    if not batch_preparation_ready(preparation, execute=values["execute"]):
+                    if restart:
+                        preparation["neb_restart"] = restart
+                    ready = batch_preparation_ready(preparation, execute=values["execute"])
+                    outcome["preparation"] = (
+                        _batch_preparation_receipt(preparation)
+                        if ready and values["engine"] == "vasp" and (restart or shared_inputs is not None or prepare_only)
+                        else preparation
+                    )
+                    if not ready:
                         outcome.update(status="blocked", submission_attempted=False)
+                    elif prepare_only:
+                        outcome.update(status="prepared" if values["execute"] else "planned", submission_attempted=False)
                     else:
                         submitting = True
                         outcome["submission"] = _batch_submission(self.facade["submit"], values)
@@ -1493,6 +1559,8 @@ def project_vasp_tools(executor, *, facade=None):
 
 
 def _project_vasp_action_tools(actions):
+    from mcp_schemas import neb_restart_schema
+
     tracked_assess = project_task_call(guarded(actions.assess), action_name="assess")
     common = {
         key: {"type": "string"}
@@ -1625,6 +1693,8 @@ def _project_vasp_action_tools(actions):
                     "offset": {"type": "integer", "minimum": 0},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100},
                     "failure_policy": {"type": "string", "enum": ["isolate", "stop"], "default": "isolate"},
+                    "prepare_only": {"type": "boolean", "default": False, "description": "Independent mode only. Prepare every row without invoking submit, even with execute=true."},
+                    "shared_input_bundle_arguments": {"type": "object", "description": "Independent VASP rows inherit these input_bundle_arguments. Row overrides win, merging incar_overrides and parameter_reasons by key."},
                     "array_concurrency": {"type": "integer", "minimum": 1},
                     "array_workdir": {"type": "string"},
                     "tasks": {
@@ -1634,6 +1704,9 @@ def _project_vasp_action_tools(actions):
                         "items": {"type": "object", "properties": {
                             "task_id": {"type": "string", "minLength": 1},
                             "remote_workdir": {"type": "string", "minLength": 1},
+                            "input_revision_reason": {"type": "string", "maxLength": 160},
+                            "input_bundle_arguments": {"type": "object"},
+                            "neb_restart": neb_restart_schema(),
                             "engine": {"enum": list(PROJECT_BATCH_ENGINES)},
                             "target": {"type": "string"},
                         }},

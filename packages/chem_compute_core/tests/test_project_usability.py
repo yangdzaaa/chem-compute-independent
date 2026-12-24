@@ -588,6 +588,38 @@ def test_batch_accepts_planned_scheduler_check_only_for_verified_preparation(pro
     assert not batch_preparation_ready({**response, "input_identity": {}}, execute=True)
 
 
+def test_batch_corrects_failed_remote_binding_and_merges_shared_settings(project):
+    server, args, _ = project
+    from project_layout import bind_project_paths
+    from project_tasks import save_task_event
+
+    original = bind_project_paths(args, action="prepare")
+    save_task_event(original, action="prepare", result={"status": "blocked", "blockers": ["bad_name"]})
+    revised = args["remote_root"] + "/calculations/corrected_01"
+    row = {"task_id": args["task_id"], "remote_workdir": revised,
+           "input_bundle_arguments": {"incar_overrides": {"encut": 500}}}
+    seen = []
+
+    def prepare(values):
+        seen.append(values)
+        return {"status": "prepared"}
+
+    batch = tool("batch", None, facade={"prepare": prepare, "submit": lambda _: pytest.fail("submitted")})
+    request = {**args, "prepare_only": True, "execute": True, "tasks": [row],
+               "shared_input_bundle_arguments": {"incar_overrides": {"ENCUT": 450, "EDIFF": 1e-6}}}
+    assert batch(request)["status"] == "partial" and not seen
+    misplaced = {**request, "tasks": [{**row, "prepare_only": True}], "prepare_only": False}
+    assert "batch_options_must_be_top_level" in batch(misplaced)["blockers"] and not seen
+    blocked = server.chem_compute_project_prepare({**args, "remote_workdir": revised})
+    assert "input_revision_reason" in blocked["recovery_hint"]
+    row["input_revision_reason"] = "纠正未提交任务的远端目录名"
+    assert batch(request)["status"] == "completed"
+    assert seen[0]["input_bundle_arguments"]["incar_overrides"] == {"ENCUT": 500, "EDIFF": 1e-6}
+    assert seen[0]["remote_workdir"] == revised
+    save_task_event(original, action="submit", result={"status": "submitted", "job_ids": ["123"]})
+    assert batch(request)["status"] == "partial" and len(seen) == 1
+
+
 def test_batch_isolates_one_failed_prepare_and_continues_other_tasks(project):
     _, args, _ = project
     submitted = []

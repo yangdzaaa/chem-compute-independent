@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from io import StringIO
 from typing import Any, Literal
 
@@ -37,7 +38,7 @@ class NebCandidatePath(BaseModel):
     )
     request: NebOptimizationRequest | NebInterpolationRequest
     candidates: tuple[LocalModelCandidate, ...] = Field(min_length=1, max_length=99)
-    operation: Literal["neb_initial_interpolation", "neb_local_optimization"]
+    operation: Literal["neb_initial_interpolation", "neb_local_optimization", "neb_contcar_restart"]
     content_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
     @property
@@ -73,17 +74,24 @@ class NebCandidatePath(BaseModel):
         if len(self.candidates) != request.intermediate_image_count:
             raise ValueError("neb_candidate_image_count_mismatch")
         request_sha256 = _hash(request.model_dump(mode="json", exclude={"decision_context"}))
-        stem = "image" if self.operation == "neb_initial_interpolation" else "optimized"
+        stem, expected_algorithm = {
+            "neb_initial_interpolation": ("image", "ase.mep.interpolate"),
+            "neb_local_optimization": ("optimized", "ase.mep.NEB+ase.optimize.BFGS"),
+            "neb_contcar_restart": ("restart", "vasp.contcar"),
+        }[self.operation]
         for index, raw_candidate in enumerate(self.candidates, start=1):
             candidate = LocalModelCandidate.model_validate(raw_candidate.model_dump(mode="json"))
             snapshot = candidate.structure
             if candidate.operation != self.operation:
                 raise ValueError("neb_candidate_operation_mismatch")
-            expected_algorithm = (
-                "ase.mep.interpolate"
-                if self.operation == "neb_initial_interpolation"
-                else "ase.mep.NEB+ase.optimize.BFGS"
-            )
+            if self.operation == "neb_contcar_restart" and (
+                candidate.metadata.get("image_id") != f"{index:02d}"
+                or not re.fullmatch("[0-9a-f]{64}", str(candidate.metadata.get("contcar_sha256")))
+                or candidate.metadata.get("ionic_step") != self.candidates[0].metadata.get("ionic_step")
+                or type(candidate.metadata.get("ionic_step")) is not int
+                or candidate.metadata["ionic_step"] < 1
+            ):
+                raise ValueError("neb_restart_lineage_invalid")
             if candidate.algorithm_id != expected_algorithm:
                 raise ValueError("neb_candidate_algorithm_mismatch")
             expected_structure_id = f"{request.request_id}.{stem}-{index:02d}"
@@ -117,12 +125,16 @@ class NebCandidatePath(BaseModel):
 def build_neb_candidate_path(
     request: NebInterpolationRequest,
     candidates: tuple[LocalModelCandidate, ...],
+    *,
+    from_contcar: bool = False,
 ) -> NebCandidatePath:
     operation = (
         "neb_local_optimization"
         if isinstance(request, NebOptimizationRequest)
         else "neb_initial_interpolation"
     )
+    if from_contcar:
+        operation = "neb_contcar_restart"
     payload = {
         "contract_version": "chem_compute_vasp.neb_candidate_path.v1",
         "request": request.model_dump(mode="json"),

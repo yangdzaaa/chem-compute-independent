@@ -174,6 +174,104 @@ def test_neb_saddle_task_binding_rejects_stale_or_unbound_images(neb_facade, mon
         _project_saddle_runs(*args)
 
 
+def test_neb_diagnosis_restart_and_batch_skills_stdio(neb_facade):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from jsonschema import validate
+
+    root = neb_facade.project
+    parent = root / "03_计算/band_01"
+    for image in neb_facade.review["images"]:
+        path = parent / image["image_id"]
+        path.mkdir(parents=True)
+        (path / "POSCAR").write_text(image["poscar_content"])
+    (parent / "INCAR").write_text("IMAGES=1\nENCUT=450\nEDIFFG=-0.03\nIBRION=1\nPOTIM=0.1\nSPRING=-5\nLCLIMB=F\n")
+    (parent / "KPOINTS").write_text("mesh\n0\nGamma\n2 2 1\n0 0 0\n")
+    image = parent / "01"
+    (image / "CONTCAR").write_bytes((image / "POSCAR").read_bytes())
+    (image / "OSZICAR").write_text(" 1 F= -1 E0= -1 mag= 0\n 2 F= -2 E0= -2 mag= 1.5\n")
+    (image / "OUTCAR").write_text(
+        " Iteration 2( 4)\n\n POSITION TOTAL-FORCE\n ---\n 1 1 1 0.8 0 0\n ---\n"
+        " free  energy TOTEN = -2.000000 eV\n NEB: Tangent\n ---\n 1 0 0\n ---\n"
+        " NEB: projections on to tangent (spring, REAL) 0.012 0.8\n FORCES: max atom, RMS 0.012 0.01\n"
+        " Iteration 3( 1)\n" + " DAV\n"*3000)
+    skill = "chem-vasp-real-compute-runbook"
+    diagnose = skill_example(skill, "vasp_neb_band_diagnostics")
+    diagnose["arguments"]["project_root"] = str(root)
+    prepare = skill_example(skill, "chem_compute_project_prepare", case="neb_restart")
+    prepare["project_root"] = str(root)
+    batch = skill_example("chem-real-compute-orchestration", "chem_compute_project_batch", case="shared_vasp")
+    batch["project_root"] = str(root)
+    for row in batch["tasks"]:
+        values = row["input_bundle_arguments"]
+        values["poscar_path"] = values["poscar_path"].replace("/project/", str(root)+"/")
+    with start_mcp_server("compute") as process:
+        initialize_mcp(process)
+        assert "vasp" in call_mcp_tool(process, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        query = {"server": "vasp", "tools": [diagnose["tool"]], "detail": "full"}
+        tool, = call_mcp_tool(process, "chem_compute_list_tools", query, 3)["tools"]
+        validate(diagnose["arguments"], tool["inputSchema"])
+        result = call_mcp_tool(process, "chem_compute_call_tool", diagnose, 4)["result"]
+        assert result["common_step"] == 2 and result["force_ratio"] == pytest.approx(0.4)
+        assert result["images"][0]["magnetization_change_mu_b"] == 1.5
+        assert result["images"][0]["atoms"][0]["atom_1based"] == 1
+        plan = call_mcp_tool(process, "chem_compute_project_prepare", prepare, 5)
+        assert plan["status"] == "planned", str(plan)[:1200]
+        assert not plan["execution_performed"]
+        receipt = plan["neb_restart"]
+        assert receipt["parent_grid"]["mesh"] == [2, 2, 1]
+        assert receipt["incar_overrides"]["ENCUT"] == {"before": "450", "after": 480}
+        assert receipt["path_sha256"] == plan["prepare_stages"]["neb_review"]["path_sha256"]
+        grouped = {**batch, "tasks": [prepare]}
+        preview = call_mcp_tool(process, "chem_compute_project_batch", grouped, 9)
+        assert preview["status"] == "completed", str(preview)[:1000]
+        nested = preview["tasks"][0]["preparation"]
+        assert nested["neb_restart"]["path_sha256"] == receipt["path_sha256"]
+        assert "images" not in nested["prepare_stages"]["neb_review"]
+        prepare["neb_restart"]["expected_step"] = 3
+        blocked = call_mcp_tool(process, "chem_compute_project_prepare", prepare, 6)
+        assert "neb_restart_ionic_step_mismatch:01" in blocked["blockers"]
+        prepare["neb_restart"]["expected_step"] = 2
+        (parent / "INCAR").write_text((parent / "INCAR").read_text().replace("LCLIMB=F", ""))
+        blocked = call_mcp_tool(process, "chem_compute_project_prepare", prepare, 8)
+        assert "neb_inheritance_requires_explicit_profile_values:LCLIMB" in blocked["blockers"]
+        result = call_mcp_tool(process, "chem_compute_project_batch", batch, 7)
+        assert result["status"] == "completed", str(result)[:1400]
+        assert len(result["tasks"]) == 2
+        assert all(not item["submission_attempted"] for item in result["tasks"])
+
+
+def test_materialized_neb_restart_preserves_inputs_and_applies_overrides(neb_facade):
+    case = neb_facade
+    source = case.project / "03_计算/parent_01"
+    for image in case.review["images"]:
+        path = source / image["image_id"]
+        path.mkdir(parents=True)
+        (path / "POSCAR").write_text(image["poscar_content"])
+    contcar = (source / "01/POSCAR").read_text().replace("0.1250000000000000", "0.1300000000000000")
+    (source / "01/CONTCAR").write_text(contcar)
+    (source / "01/OSZICAR").write_text(" 2 F= -2 E0= -2\n")
+    (source / "INCAR").write_text(
+        "IMAGES = 1\nENCUT = 450 # 原有截断能\nEDIFF = 1E-6 # 保持电子能量精度\n"
+        "POTIM = 0.1 # 保持原有离子步长\nIBRION = 1 # 保持原有优化器\n"
+        "SPRING = -5 # 保持路径间距\nLCLIMB = False # 普通弹性带\n")
+    (source / "KPOINTS").write_text("mesh\n0\nGamma\n2 2 1\n0 0 0\n")
+    args = {k: v for k, v in case.arguments.items() if k != "neb_path"}
+    args.update(neb_restart=dict(source_dir=str(source), expected_step=2, inherit_settings=True), execute=True,
+                input_bundle_arguments={"potcar_path": str(case.project / "POTCAR.fixture"),
+                                        "incar_overrides": {"ENCUT": 480},
+                                        "parameter_reasons": {"ENCUT": "提高截断能以核对路径基组误差。"}})
+    result = case.server.chem_compute_project_prepare(args)
+    assert result["status"] == "planned", str(result)[:1100]
+    assert "ENCUT = 480" in (case.bundle / "INCAR").read_text()
+    assert "POTIM = 0.1" in (case.bundle / "INCAR").read_text()
+    assert "EDIFF = 1E-6" in (case.bundle / "INCAR").read_text()
+    assert "2 2 1" in (case.bundle / "KPOINTS").read_text()
+    path = json.loads((case.bundle / "neb-path.json").read_text())
+    assert path["operation"] == "neb_contcar_restart"
+    assert path["candidates"][0]["structure"]["fractional_coordinates"][0][0] == pytest.approx(0.13)
+    assert (source / "01/CONTCAR").read_text() == contcar
+
+
 def test_neb_prepare_preview_runs_real_compiler_and_review_without_input_writes(neb_facade, monkeypatch):
     case = neb_facade
     generated_incar = []

@@ -30,6 +30,21 @@ from project_background import submission_monitor_options_schema
 from mcp import types as mcp_types
 
 
+def neb_restart_schema():
+    return {
+        "type": "object", "additionalProperties": False,
+        "description": "New NEB task from all CONTCARs and endpoint POSCARs. Choose a recorded remote parent_task_id or a local source_dir. Supply intended settings through input_bundle_arguments.",
+        "properties": {
+            "source_dir": {"type": "string", "minLength": 1},
+            "parent_task_id": {"type": "string", "minLength": 1},
+            "expected_step": {"type": "integer", "minimum": 1},
+            "inherit_settings": {"type": "boolean", "default": False, "description": "Use parent INCAR and regular KPOINTS mesh with explicit INCAR overrides and clean electronic start. Otherwise compile from the new input bundle."},
+        },
+        "required": ["expected_step"],
+        "oneOf": [{"required": ["source_dir"]}, {"required": ["parent_task_id"]}],
+    }
+
+
 def mcp_tool_compatibility_prefixes(server: str) -> tuple[str, ...]:
     server_underscore = server.replace("-", "_")
     server_dash = server.replace("_", "-")

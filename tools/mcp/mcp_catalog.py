@@ -19,6 +19,7 @@ from mcp_profiles import MCP_DISCOVERY_STAGE_TOOLS as MCP_DISCOVERY_STAGE_TOOLS
 from mcp_profiles import REGISTERED_RECIPE_IDS as REGISTERED_RECIPE_IDS
 from mcp_schemas import mcp_discovery_output_schema as mcp_discovery_output_schema
 from mcp_schemas import mcp_invocation_output_schema as mcp_invocation_output_schema
+from mcp_schemas import neb_restart_schema
 from mcp_schemas import object_schema as object_schema
 from mcp_schemas import passthrough_object_schema as passthrough_object_schema
 from mcp_schemas import project_facade_output_schema as project_facade_output_schema
@@ -507,7 +508,7 @@ def project_prepare_tools(_handlers, StructureScreeningWorkflowRequest) -> list[
                        for key in ("objective_ref", "research_question_ref", "branch_ref")},
                     "display_name": {"type": "string", "description": "Stable human-readable system and calculation purpose; sequence is allocated automatically."},
                     "remote_name": {"type": "string", "description": "English counterpart bound once to display_name."},
-                    "input_revision_reason": {"type": "string", "maxLength": 160},
+                    "input_revision_reason": {"type": "string", "maxLength": 160, "description": "For an unsubmitted task, explain the corrected remote_workdir and keep the task ID and local path. Reconcile uncertain submissions first."},
                     "input_path": {"type": "string", "description": "Project-relative native source file for the shared local workbench application."},
                     "source_directory": {"type": "string", "description": "Project-relative directory of complete native input files; preparation snapshots these into a new run."},
                     "input_paths": {"type": "array", "items": {"type": "string"}},
@@ -557,6 +558,7 @@ def project_prepare_tools(_handlers, StructureScreeningWorkflowRequest) -> list[
                         "type": "object",
                         "description": "Hash-bound source identity for an explicitly selected VASP candidate; retained locally with the task and verified against POSCAR, never uploaded as a runtime file.",
                     },
+                    "neb_restart": neb_restart_schema(),
                     "neb_path": {
                         "type": "object",
                         "description": "Complete hash-bound NEB path returned by the modeling interpolation/optimization entry. Preserves endpoints and every ordered image; prepare checks the existing NEB review before writing inputs and never submits.",

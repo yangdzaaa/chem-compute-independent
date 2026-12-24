@@ -399,6 +399,7 @@ from servers.vasp_input_contracts import (
 from servers.vasp_input_contracts import (
     vasp_parameter_reason_coverage as vasp_parameter_reason_coverage,
 )
+from servers.vasp_neb_band import vasp_neb_band_diagnostics as vasp_neb_band_diagnostics
 from servers.vasp_neb_observation import VASP_NEB_PARSER_FILE_LIMITS as VASP_NEB_PARSER_FILE_LIMITS
 from servers.vasp_neb_observation import VaspNebParserLogicalName as VaspNebParserLogicalName
 from servers.vasp_neb_observation import (
@@ -704,6 +705,7 @@ def tools() -> list[ToolSpec]:
             "vasp_neb_check": vasp_neb_check,
             "vasp_neb_input_consistency_gate": vasp_neb_input_consistency_gate,
             "vasp_neb_runtime_recovery": vasp_neb_runtime_recovery,
+            "vasp_neb_band_diagnostics": vasp_neb_band_diagnostics,
             "vasp_neb_qualify_barrier": vasp_neb_qualify_barrier,
             "vasp_neb_qualify_project": vasp_neb_qualify_project,
             "vasp_parameter_reason_coverage": vasp_parameter_reason_coverage,

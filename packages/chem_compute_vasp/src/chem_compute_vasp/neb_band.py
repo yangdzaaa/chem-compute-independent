@@ -1,0 +1,186 @@
+"""Fixed-cell NEB restart and diagnostics. Only printed optimizer forces assess a band."""
+import hashlib
+import io
+import math
+import re
+from itertools import pairwise
+
+from chem_compute_vasp.calculation_analysis import incar_values
+from chem_compute_vasp.force_metrics import ForceMetrics, poscar_mask_text
+
+
+def _structure(text):
+    import numpy as np
+    from ase.io.vasp import read_vasp_configuration
+
+    mask = poscar_mask_text(text, project_lattice=True)
+    atoms = read_vasp_configuration(io.StringIO(text))
+    if (len(atoms) != len(mask) or not np.isfinite(atoms.positions).all()
+            or not np.isfinite(atoms.cell.array).all() or atoms.cell.volume <= 0):
+        raise ValueError("neb_geometry_invalid")
+    return atoms, mask
+
+
+def restart_path(snapshot, expected_step):
+    import numpy as np
+
+    from chem_compute_vasp.modeling.adapters import snapshot_from_ase
+    from chem_compute_vasp.modeling.common import LocalModelCandidate
+    from chem_compute_vasp.modeling.neb import NebInterpolationRequest
+    from chem_compute_vasp.modeling.neb_path import build_neb_candidate_path
+
+    images = snapshot["images"]
+    reference, flags = _structure(images["00"]["poscar"])
+    if any(len(set(row)) != 1 for row in flags):
+        raise ValueError("neb_restart_partial_constraints_unsupported")
+    fixed = [i for i, row in enumerate(flags) if not any(row)]
+    count = len(images)-2
+    request_id = f"neb-restart-step-{expected_step}"
+
+    def image_structure(image, name):
+        row = images[image]
+        internal = 0 < int(image) <= count
+        if internal and row["history"][-1]["step"] != expected_step:
+            raise ValueError("neb_restart_ionic_step_mismatch:"+image)
+        for source in (("poscar", "contcar") if internal else ("poscar",)):
+            atoms, mask = _structure(row[source])
+            if mask != flags:
+                raise ValueError("neb_restart_constraint_mismatch:"+image)
+            if (atoms.get_chemical_symbols() != reference.get_chemical_symbols()
+                    or not np.allclose(atoms.cell.array, reference.cell.array, rtol=0, atol=1e-8)):
+                raise ValueError("neb_restart_atom_order_or_cell_mismatch:"+image)
+            if fixed and not np.allclose(atoms.positions[fixed], reference.positions[fixed], rtol=0, atol=1e-6):
+                raise ValueError("neb_restart_fixed_atom_moved:"+image)
+        return snapshot_from_ase(atoms, structure_id=name, constraints=(tuple(fixed),) if fixed else ())
+
+    request = NebInterpolationRequest(
+        request_id=request_id, initial_structure=image_structure("00", request_id+".initial"),
+        final_structure=image_structure(f"{count+1:02d}", request_id+".final"),
+        intermediate_image_count=count,
+    )
+    candidates = []
+    for i in range(1, count+1):
+        image = f"{i:02d}"
+        structure = image_structure(image, request_id+".restart-"+image)
+        candidates.append(LocalModelCandidate.issue(
+            candidate_id=structure.structure_id+".candidate", operation="neb_contcar_restart",
+            algorithm_id="vasp.contcar", algorithm_version="1", decision_context=None,
+            source_structure_ref=request.initial_structure.structure_id, structure=structure,
+            input_payload=request.model_dump(mode="json", exclude={"decision_context"}),
+            metadata={"image_id": image, "ionic_step": expected_step,
+                      "contcar_sha256": hashlib.sha256(images[image]["contcar"].encode()).hexdigest()},
+        ))
+    return build_neb_candidate_path(request, tuple(candidates), from_contcar=True)
+
+
+def _table(text, width, count):
+    rows = []
+    for line in text.splitlines():
+        if not line.strip() or set(line.strip()) == {"-"}:
+            if rows:
+                break
+            continue
+        fields = line.split()
+        if len(fields) != width:
+            break
+        values = tuple(float(x) for x in fields)
+        if not all(math.isfinite(x) for x in values):
+            raise ValueError("nonfinite_force_table")
+        rows.append(values[-3:])
+    if len(rows) != count:
+        raise ValueError(f"incomplete_force_table:{width}:{len(rows)}/{count}")
+    return rows
+
+
+def _project(row, image, tags, top_atoms):
+    # Standard NEB: F + (spring_parallel - F_parallel) * unit_tangent.
+    # Never infer CI or DNEB contributions from the standard projection.
+    frame = image["frame"]
+    atoms, mask = _structure(image["poscar"])
+    forces = _table(frame.partition("\n")[2], 6, len(atoms))
+    row["raw_max_ev_per_ang"] = max(math.hypot(*f) for f in forces)
+    if any(tags.get(k, "").strip(".").upper().startswith("T") for k in ("LCLIMB", "LDNEB", "LNEBCELL")):
+        return "unsupported_neb_variant"
+    if frame.count("NEB: Tangent") != 1:
+        return "tangent_unavailable"
+    tangent_text = frame.partition("NEB: Tangent")[2]
+    tangent = _table(tangent_text, 3, len(atoms))
+    values = re.findall(r"projections on to tangent\s*\(spring,\s*REAL\)\s+(\S+)\s+(\S+)", tangent_text)
+    if len(values) != 1:
+        return "projections_unavailable"
+    spring, real = map(float, values[0])
+    norm = math.sqrt(sum(x*x for vector in tangent for x in vector))
+    if not math.isfinite(spring-real) or abs(norm-1) > 1e-3:
+        return "invalid_projection"
+    projected = [tuple(x+(spring-real)*t for x, t in zip(force, tau, strict=True))
+                 for force, tau in zip(forces, tangent, strict=True)]
+    metrics = ForceMetrics(mask, lattice=atoms.cell.array)
+    norms = metrics.projected_norms(projected, atoms.cell.array)
+    if not norms or not math.isclose(max(norms), row["optimizer_max_ev_per_ang"], abs_tol=5e-5):
+        return "optimizer_mismatch"
+    order = sorted((i for i, flags in enumerate(mask) if any(flags)), key=norms.__getitem__, reverse=True)
+    row["atoms"] = [dict(atom_1based=i+1, element=atoms[i].symbol,
+                         projected_ev_per_ang=norms[i], raw_ev_per_ang=math.hypot(*forces[i]))
+                    for i in order[:top_atoms]]
+    return "verified_against_optimizer_max"
+
+
+def _aligned_history(rows):
+    indexed = [{h["step"]: h for h in row["history"]} for row in rows]
+    aligned = []
+    for step in sorted(set.intersection(*(set(items) for items in indexed))):
+        values = [items[step] for items in indexed]
+        forces = [item.get("optimizer_max_ev_per_ang") for item in values]
+        moments = [item["magnetization_mu_b"] for item in values]
+        entry = {"step": step}
+        if None not in forces:
+            entry["max_optimizer_force_ev_per_ang"] = max(forces)
+        if None not in moments:
+            entry["magnetization_range_mu_b"] = [min(moments), max(moments)]
+            if len(moments) > 1:
+                jumps = [abs(b-a) for a, b in pairwise(moments)]
+                peak = jumps.index(max(jumps))
+                entry["max_neighbor_delta_mu_b"] = jumps[peak]
+                entry["neighbor_images"] = [r["image_id"] for r in rows[peak:peak+2]]
+        aligned.append(entry)
+    return aligned
+
+
+def diagnose_band(snapshot, top_atoms=3):
+    tags = incar_values(snapshot["incar"])
+    rows = []
+    for image_id, image in sorted(snapshot["images"].items())[1:-1]:
+        history = image.get("history", [])
+        row = dict(image_id=image_id, atoms=[], history=history, projection_status="unavailable")
+        rows.append(row)
+        if history:
+            row.update(history[-1])
+            if len(history) >= 2 and all(h["magnetization_mu_b"] is not None for h in history[-2:]):
+                row["magnetization_change_mu_b"] = history[-1]["magnetization_mu_b"]-history[-2]["magnetization_mu_b"]
+        if image.get("error") or not image.get("frame"):
+            row.pop("optimizer_max_ev_per_ang", None)
+            if history:
+                history[-1].pop("optimizer_max_ev_per_ang", None)
+            row["error"] = image.get("error", "missing_force_frame")
+            continue
+        try:
+            row["projection_status"] = _project(row, image, tags, top_atoms)
+        except (ValueError, IndexError, ArithmeticError, OSError, KeyError) as exc:
+            row["error"] = str(exc)[:120]
+            row["projection_status"] = "invalid_table_or_structure"
+            row.pop("optimizer_max_ev_per_ang", None)
+            history[-1].pop("optimizer_max_ev_per_ang", None)
+    steps = {r.get("step") for r in rows}
+    synchronized = len(steps) == 1 and None not in steps
+    complete = synchronized and all("optimizer_max_ev_per_ang" in r for r in rows)
+    peak = max(r["optimizer_max_ev_per_ang"] for r in rows) if complete else None
+    magnets = [r.get("magnetization_mu_b") for r in rows]
+    threshold = float(tags.get("EDIFFG", "0"))
+    threshold = -threshold if math.isfinite(threshold) and threshold < 0 else None
+    return dict(status="ok" if complete else "partial", images=rows, band_history=_aligned_history(rows),
+                common_step=rows[0]["step"] if synchronized else None,
+                magnetization_range_mu_b=[min(magnets), max(magnets)] if synchronized and None not in magnets else None,
+                max_optimizer_force_ev_per_ang=peak, threshold_ev_per_ang=threshold,
+                force_ratio=peak/threshold if peak is not None and threshold else None,
+                peak_images=[r["image_id"] for r in rows if complete and r["optimizer_max_ev_per_ang"] == peak],
+                scientific_qualification_passed=False, can_promote_to_success=False)
