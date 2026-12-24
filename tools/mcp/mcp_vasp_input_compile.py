@@ -215,6 +215,7 @@ def _compile_and_check_inputs(intent, potentials, stage_info, *, backend, delega
     local_potcar_generation = potentials.local_potcar_generation
     remote_potcar_generation = potentials.remote_potcar_generation
     compile_result: JsonDict | None = None
+    verification = None
     if input_bundle_arguments or local_potcar_generation:
         compile_arguments = dict(input_bundle_arguments)
         compile_arguments["workdir"] = str(local_bundle_path)
@@ -230,7 +231,7 @@ def _compile_and_check_inputs(intent, potentials, stage_info, *, backend, delega
             compile_arguments["potential_family"] = requested_potential_family or "PBE"
             if explicit_local_poscar:
                 compile_arguments.setdefault("poscar_path", explicit_local_poscar)
-        for key in ("potential_family", "potential_mapping"):
+        for key in ("potential_family", "potential_mapping", "potcar_path"):
             if nested_preflight.get(key) is not None:
                 compile_arguments.setdefault(key, nested_preflight[key])
         compile_arguments["write"] = execute
@@ -252,6 +253,8 @@ def _compile_and_check_inputs(intent, potentials, stage_info, *, backend, delega
         stage_info["local_generation"] = local_generation
         if _project_facade_delegated_blocked(compile_result):
             return None, (compile_result, stage_info, None)
+        if not execute and intent.inline_poscar is not None:
+            verification = local_generation.get("potcar_order")
     if neb_contents and execute:
         from project_neb import write_neb_candidate_inputs
 
@@ -291,10 +294,11 @@ def _compile_and_check_inputs(intent, potentials, stage_info, *, backend, delega
             "call_status": "ok",
             "result": {
                 "status": "planned",
-                "message": "输入尚未写入本地目录; 预览不执行本地文件检查。",
+                "message": "预览已校验拟用结构与赝势。完整目录检查留待写入后执行。"
+                if verification else "输入尚未写入本地目录。预览不执行本地文件检查。",
             },
         }
-        if generated_preview_without_files
+        if verification or generated_preview_without_files
         else delegate(
             server="vasp",
             tool="vasp_validate_input_set",
@@ -332,6 +336,7 @@ def _compile_and_check_inputs(intent, potentials, stage_info, *, backend, delega
                 stage_info,
                 None,
             )
+    if verification and verification.get("status") == "ok":
         stage_info["local_potcar_materialized"] = local_potcar_generation
         stage_info["local_potcar_identity"] = {
             "sha256": verification["potcar_sha256"].removeprefix("sha256:"),

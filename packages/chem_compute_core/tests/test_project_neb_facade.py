@@ -247,6 +247,30 @@ def test_neb_diagnosis_restart_and_batch_skills_stdio(neb_facade):
         assert receipt["parent_grid"]["mesh"] == [2, 2, 1]
         assert receipt["incar_overrides"]["ENCUT"] == {"before": "450", "after": 480}
         assert receipt["path_sha256"] == plan["prepare_stages"]["neb_review"]["path_sha256"]
+        potcar = root / "POTCAR.fixture"
+        original = potcar.read_bytes()
+        explicit = {**prepare, "input_bundle_arguments": {
+            **prepare["input_bundle_arguments"], "potcar_path": str(potcar), "potential_family": "PBE",
+        }}
+        checked = call_mcp_tool(process, "chem_compute_project_prepare", explicit, 10)
+        assert checked["status"] == "planned", checked.get("blockers")
+        assert not checked["execution_performed"] and not Path(checked["workdir"]).exists()
+        assert checked["neb_restart"]["contcar_sha256"] == receipt["contcar_sha256"]
+        stages = checked["prepare_stages"]
+        assert "remote_potcar_source" not in stages
+        assert stages["local_potcar_identity"]["sha256"] == hashlib.sha256(original).hexdigest()
+        assert "VRHFIN" not in json.dumps(checked) and potcar.read_bytes() == original
+        for index, (raw, issue) in enumerate((
+            (original.replace(b"=H:", b"=O:"), "potcar_symbol_order_mismatch"),
+            (original.split(b"End of Dataset")[0], "potcar_dataset_terminator_mismatch"),
+            (original.replace(b"PAW_PBE", b"PAW_LDA"), "potential_family_mismatch"),
+        ), 11):
+            invalid = root / f"wrong-{index}.fixture"
+            invalid.write_bytes(raw)
+            explicit["input_bundle_arguments"]["potcar_path"] = str(invalid)
+            rejected = call_mcp_tool(process, "chem_compute_project_prepare", explicit, index)
+            assert rejected["status"] == "blocked" and issue in rejected["blockers"]
+            assert not rejected["execution_performed"] and not Path(checked["workdir"]).exists()
         grouped = {**batch, "tasks": [prepare]}
         preview = call_mcp_tool(process, "chem_compute_project_batch", grouped, 9)
         assert preview["status"] == "completed", str(preview)[:1000]

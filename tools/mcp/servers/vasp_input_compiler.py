@@ -395,24 +395,6 @@ def _read_input_sources(
                     "can_promote_to_success": False,
                 }
             ) from None
-        if not (
-            defer_potcar
-            or potcar_root_value
-            or native_potcar
-            or native_tasks
-            or arguments.get("write")
-        ):
-            raise _InputCompilationBlocked(
-                {
-                    "status": "BLOCK",
-                    "workdir": str(workdir),
-                    "task_family": family,
-                    "blockers": ["inline_poscar_preview_requires_deferred_potcar"],
-                    "files": {},
-                    "files_written": False,
-                    "can_promote_to_success": False,
-                }
-            ) from None
         poscar_text = inline_poscar.replace("\r\n", "\n").replace("\r", "\n")
         if not poscar_text.endswith("\n"):
             poscar_text += "\n"
@@ -456,9 +438,17 @@ def _read_input_sources(
                     "can_promote_to_success": False,
                 }
             ) from None
-        if arguments.get(field) and not source_path.exists():
+        exists = source_path.exists()
+        if (name == "POTCAR" and inline_poscar is not None and not arguments.get("write")
+                and not exists and (arguments.get(field) or not native_tasks)):
+            reason = "potcar_source_missing" if arguments.get(field) else "inline_poscar_preview_requires_deferred_potcar"
+            raise _InputCompilationBlocked({
+                "status": "BLOCK", "workdir": str(workdir), "task_family": family,
+                "blockers": [reason], "files": {}, "files_written": False, "can_promote_to_success": False,
+            })
+        if arguments.get(field) and not exists:
             raise FileNotFoundError(f"VASP input source missing: {source_path}")
-        if source_path.exists():
+        if exists:
             if not source_path.is_file():
                 raise _InputCompilationBlocked(
                     {
@@ -651,8 +641,25 @@ def _readback_compiled_inputs(
     native_tasks,
     family,
 ):
-    from servers.vasp_input_checks import vasp_potcar_verify_order, vasp_validate_input_set
+    from servers.vasp_input_checks import (
+        vasp_potcar_verify_order,
+        vasp_validate_input_set,
+        verify_potcar_order_bytes,
+    )
     from servers.vasp_input_contracts import build_vasp_input_bundle_submit_handoff
+
+    if not write and arguments.get("poscar_content") is not None and "POTCAR" in copied_files:
+        # A previous POSCAR at the destination cannot qualify an unpublished path.
+        order = verify_potcar_order_bytes(
+            {**arguments, "require_complete": True}, planned["POSCAR"], planned["POTCAR"],
+            potcar_path=potcar_path,
+        )
+        if order["status"] != "ok":
+            raise _InputCompilationBlocked({
+                "status": "BLOCK", "blockers": order["problems"], "potcar_order": order,
+                "files_written": False, "can_promote_to_success": False,
+            })
+        return None, order, None
 
     input_summary = (
         vasp_validate_input_set({"workdir": str(workdir)})

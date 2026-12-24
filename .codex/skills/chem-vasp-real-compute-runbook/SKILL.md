@@ -634,7 +634,7 @@ moment_atoms_1based 选取 1–32 个 POSCAR 序号，省略时每图取绝对�
 
 修改精度后从完整路径重新准备时，核对父任务终态和各图像最近一步，使用新任务与新目录。远端仍将 source_dir 换为 parent_task_id。expected_step 绑定各 OSZICAR 最后完整步，CONTCAR 本身没有步号。用两端 POSCAR 和全部中间 CONTCAR，保持原子顺序、晶胞和整原子固定约束，不插值。缺图、混步、部分方向约束或文件变化时停止，先检查来源。inherit_settings=true 继承父 INCAR 和规则网格，按明确覆盖项重新编译，须为干净电子起点。默认 false 用新输入配方，适用于另选网格。复核物理方法、并行参数、POTCAR 和端点参照，勿混用不同精度的能量。下列数值仅作示例。预览后按授权执行 prepare，再以同一子任务提交，不复用父作业号。
 
-指定远端目录做续算预览时，缺少 POTCAR 来源会自动延后处理。预览不生成赝势，实际执行仍需核实来源或明确指定远端生成方式，保留已有 POTCAR 校验。
+指定远端目录做续算预览时，未提供 POTCAR 来源会自动延后处理。若要复用已有完整赝势，在下例的 input_bundle_arguments 中加入 `"potcar_path":"/project/03_计算/band_01/POTCAR"`，使用本机实际路径，省略 defer_potcar。预览按拟用 POSCAR 核对元素顺序、数据集结束标记及指定的 potential_family、potential_mapping。核对 prepare_stages.local_potcar_identity 的 sha256 和 bytes 是否与父任务 input_identity.POTCAR 一致。文件缺失或不匹配时检查路径和赝势版本，不要改用延后处理绕过错误。预览不会写入文件或授权提交，实际执行仍需完整输入检查。
 
 ```json mcp=chem_compute_project_prepare case=neb_restart
 {"project_root":"/project","task_id":"band-refined","engine":"vasp","backend":"remote","target":"example","remote_root":"/scratch/project","remote_workdir":"/scratch/project/calculations/band_refined_01","task_family":"neb","execute":false,"neb_restart":{"source_dir":"03_计算/band_01","expected_step":2,"inherit_settings":true},"input_bundle_arguments":{"prefer_vaspkit":false,"incar_overrides":{"ENCUT":480,"EDIFF":1e-6,"EDIFFG":-0.02},"parameter_reasons":{"ENCUT":"提高截断能以检查路径能量对基组的敏感性。","EDIFF":"收紧电子收敛以减小力的数值噪声。","EDIFFG":"以更严格的优化力阈值复查路径。"}}}

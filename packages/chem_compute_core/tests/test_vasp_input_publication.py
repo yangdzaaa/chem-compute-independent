@@ -295,6 +295,30 @@ def test_conflicting_requests_cannot_publish_a_mixed_bundle(inputs):
     assert (workdir / "KPOINTS").read_text() == winner["files"]["KPOINTS"]["content"]
 
 
+def test_inline_preview_verifies_supplied_bytes_even_with_old_destination(inputs):
+    workdir = Path(inputs["workdir"])
+    write_adsorption_vasp_input_set(workdir)
+    (workdir / "POSCAR").write_text("stale structure\n")
+    before = _files(workdir)
+    content = Path(inputs.pop("poscar_path")).read_text()
+    inputs.update(poscar_content=content, write=False, prefer_vaspkit=False)
+    source = Path(inputs["potcar_path"])
+    source.write_text("TITEL = PAW_PBE Pt\nVRHFIN =Pt: d9s1\nEnd of Dataset\n"
+                      "TITEL = PAW_PBE H\nVRHFIN =H: s1\nEnd of Dataset\n")
+    result = compiler.vasp_input_bundle_compile(inputs)
+    assert result["status"] == "preview"
+    assert result["submit_handoff"] is None and result["input_summary"] is None
+    assert result["potcar_order"]["poscar_path"] is None
+    assert result["potcar_order"]["potcar_symbols"] == ["Pt", "H"]
+    assert result["potcar_order"]["status"] == "ok"
+    assert result["deferred_inputs"] == [] and result["input_providers"]["POTCAR"] == "provided"
+    wrong = dict(inputs, potential_mapping={"Pt": "Pt_pv", "H": "H"})
+    assert "potential_mapping_mismatch" in compiler.vasp_input_bundle_compile(wrong)["blockers"]
+    missing = dict(inputs, potcar_path=str(source.with_suffix(".missing")))
+    assert compiler.vasp_input_bundle_compile(missing)["blockers"] == ["potcar_source_missing"]
+    assert _files(workdir) == before
+
+
 def test_written_potcar_check_uses_published_snapshot_not_later_source(inputs, monkeypatch):
     vasp = import_vasp_server()
     publish = compiler.publish_new_bytes

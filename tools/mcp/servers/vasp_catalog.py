@@ -1853,7 +1853,10 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     "task_family": {"type": "string"},
                     "poscar_path": {"type": "string"},
                     "poscar_content": {"type": "string"},
-                    "potcar_path": {"type": "string"},
+                    "potcar_path": {
+                        "type": "string",
+                        "description": "Existing local POTCAR. Inline POSCAR previews verify species order, dataset endings and requested family or mapping without writing files or creating a submit handoff.",
+                    },
                     "potcar_root": {
                         "type": "string",
                         "description": "Local library of <potential>/POTCAR files. Assemble in POSCAR order using the declared potential_family and optional potential_mapping.",

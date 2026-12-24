@@ -11,7 +11,7 @@ from pathlib import Path
 from chem_compute_vasp.calculation_analysis import incar_values
 from chem_compute_vasp.input_validation import parse_potcar_metadata as parse_potcar_metadata
 from chem_compute_vasp.input_validation import parse_potcar_metadata_bytes
-from chem_compute_vasp.text_output import parse_poscar_summary, parse_poscar_summary_text
+from chem_compute_vasp.text_output import parse_poscar_summary_text
 from chem_mcp_shared import JsonDict, normalize_remote_target, optional_string
 
 from servers.vasp_incar_profiles import DEFAULT_BAND_LINE_PATH
@@ -469,15 +469,25 @@ def vasp_potcar_verify_order(arguments: JsonDict) -> JsonDict:
         return result
     poscar_path = Path(str(arguments["poscar_path"])).resolve()
     potcar_path = Path(str(arguments["potcar_path"])).resolve()
-    poscar_summary = parse_poscar_summary(poscar_path)
+    return verify_potcar_order_bytes(
+        arguments,
+        poscar_path.read_bytes() if poscar_path.is_file() else b"",
+        potcar_path.read_bytes() if potcar_path.is_file() else b"",
+        poscar_path=poscar_path, potcar_path=potcar_path,
+    )
+
+
+def verify_potcar_order_bytes(arguments, poscar_raw, potcar_raw, *, poscar_path=None, potcar_path):
+    """Validate and hash the same snapshot, including a POSCAR held only in memory."""
+    poscar_summary = parse_poscar_summary_text(poscar_raw.decode("utf-8", errors="replace"))
     if not poscar_summary:
         return {
             "status": "invalid",
             "problems": ["poscar_unparseable"],
-            "poscar_path": str(poscar_path),
+            "poscar_path": str(poscar_path) if poscar_path else None,
             "can_promote_to_success": False,
         }
-    potcar_metadata = parse_potcar_metadata(potcar_path)
+    potcar_metadata = parse_potcar_metadata_bytes(potcar_raw)
     potcar_symbols = {
         "symbols": potcar_metadata["symbols"],
         "entry_count": potcar_metadata["entry_count"],
@@ -513,12 +523,10 @@ def vasp_potcar_verify_order(arguments: JsonDict) -> JsonDict:
             }
             if any(actual_mapping.get(symbol) != expected_mapping[symbol] for symbol in expected):
                 problems.append("potential_mapping_mismatch")
-    poscar_raw = poscar_path.read_bytes()
-    potcar_raw = potcar_path.read_bytes() if potcar_path.is_file() else b""
     return {
         "status": "ok" if not problems else "invalid",
         "backend": "local",
-        "poscar_path": str(poscar_path),
+        "poscar_path": str(poscar_path) if poscar_path else None,
         "potcar_path": str(potcar_path),
         "poscar_symbols": expected,
         "potcar_symbols": actual,
