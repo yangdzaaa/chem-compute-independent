@@ -18,7 +18,37 @@ def _number(value):
     return result
 
 
-def _frames(text, history):
+def _moment_totals(block):
+    """Read the last collinear projection in this iteration only."""
+    headers = list(re.finditer(r"^[ \t]*magnetization\s*\(([xyz])\)[ \t]*$", block, re.M))
+    if not headers or any(h[1] != "x" for h in headers):
+        return None
+    lines = iter(line.split() for line in block[headers[-1].end():].splitlines() if line.strip())
+    columns = next(lines, [])
+    if columns[:3] != ["#", "of", "ion"] or columns[-1] != "tot" or set("".join(next(lines, []))) != {"-"}:
+        return None
+    values = []
+    width = len(columns)-2
+    try:
+        for fields in lines:
+            if set("".join(fields)) == {"-"}:
+                footer = next(lines, [])
+                if footer[:1] != ["tot"]:
+                    return values if len(values) == 1 else None
+                if len(footer) != width:
+                    return None
+                for field in footer[1:]:
+                    _number(field)
+                return values or None
+            if len(fields) != width or fields[0] != str(len(values)+1):
+                return None
+            values.append([_number(field) for field in fields[1:]][-1])
+    except ValueError:
+        return None
+    return None
+
+
+def _frames(text, history, moments=None):
     """Keep positions and tangents together, before the next SCF iteration."""
     starts = list(_FORCE.finditer(text))
     iterations = list(_ITER.finditer(text))
@@ -45,10 +75,33 @@ def _frames(text, history):
             continue
         if "optimizer_max_ev_per_ang" in history[step]:
             history[step]["optimizer_max_ev_per_ang"] = None
+            if moments is not None:
+                moments.pop(str(step), None)
         else:
             history[step]["optimizer_max_ev_per_ang"] = value
+            if moments is not None:
+                segment = text[iterations[-1].start():following.start() if following else stop]
+                moments[str(step)] = _moment_totals(segment)
         if step == max(history):
             yield block[:summary.end()]
+
+
+def ionic_history(osz, history_steps):
+    history = {}
+    for line in osz.splitlines(keepends=True):
+        item = re.match(r"^\s*(\d+)\s+F=\s*("+_NUMBER+r")\s+E0=", line)
+        if item and line.endswith("\n"):
+            mag = re.search(r"\bmag=\s*("+_NUMBER+r")\s*$", line)
+            step = int(item[1])
+            if step < 1:
+                raise ValueError("neb_step_invalid")
+            if history and step != max(history)+1:
+                history.clear()
+            history[step] = dict(step=step, energy_ev=_number(item[2]),
+                                 magnetization_mu_b=_number(mag[1]) if mag else None)
+            if len(history) > history_steps:
+                del history[min(history)]
+    return history
 
 
 def read_band(root, restart=False, history_steps=3, inherit_settings=False):
@@ -97,27 +150,15 @@ def read_band(root, restart=False, history_steps=3, inherit_settings=False):
             if image in (ids[0], ids[-1]):
                 continue
             osz = read(image+"/OSZICAR", tail=True)
-            history = {}
-            for line in osz.splitlines(keepends=True):
-                item = re.match(r"^\s*(\d+)\s+F=\s*("+_NUMBER+r")\s+E0=", line)
-                if item and line.endswith("\n"):
-                    mag = re.search(r"\bmag=\s*("+_NUMBER+r")\s*$", line)
-                    step = int(item[1])
-                    if step < 1:
-                        raise ValueError("neb_step_invalid")
-                    if history and step != max(history)+1:
-                        history.clear()
-                    history[step] = dict(step=step, energy_ev=_number(item[2]),
-                                         magnetization_mu_b=_number(mag[1]) if mag else None)
-                    if len(history) > history_steps:
-                        del history[min(history)]
+            history = ionic_history(osz, history_steps)
             if not history:
                 raise ValueError("neb_ionic_summary_missing:"+image)
             if restart:
                 row["contcar"] = read(image+"/CONTCAR")
             else:
                 out = read(image+"/OUTCAR", 8*1024*1024, tail=True)
-                frames = list(_frames(out, history))
+                row["moments"] = {}
+                frames = list(_frames(out, history, row["moments"]))
                 if len(frames) == 1 and len(frames[0]) <= 2*1024*1024:
                     row["frame"] = frames[0]
                 else:

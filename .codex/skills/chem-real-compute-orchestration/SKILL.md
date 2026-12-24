@@ -225,6 +225,8 @@ This skill applies before any real:
 
 ## Output Standard
 
+NEB 路径优先用项目状态的 neb_progress 查看同一步的优化力、峰值图像与力阈值比，短回执保留 image_forces_ev_per_ang。需要逐原子受力、局域磁矩或修改精度续算时按 VASP runbook 使用 vasp_neb_band_diagnostics 和 neb_restart。
+
 NEB 后台监控可在 wake_on 中显式选择 neb_images_advanced 与 neb_stall_suspected。前者要求同一分配内全部图像迭代推进，后者提示持续静默的图像。默认通知频率保持不变，静默不会触发自动取消。
 
 When using this skill, return:

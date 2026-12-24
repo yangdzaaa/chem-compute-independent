@@ -33,7 +33,7 @@ from mcp import types as mcp_types
 def neb_restart_schema():
     return {
         "type": "object", "additionalProperties": False,
-        "description": "New NEB task from all CONTCARs and endpoint POSCARs. Choose a recorded remote parent_task_id or a local source_dir. Supply intended settings through input_bundle_arguments.",
+        "description": "New NEB task from all CONTCARs and endpoint POSCARs. Choose a recorded remote parent_task_id or a local source_dir. Supply intended settings through input_bundle_arguments. Remote previews with remote_workdir defer missing POTCAR by default. Execution still requires a validated source or generation plan.",
         "properties": {
             "source_dir": {"type": "string", "minLength": 1},
             "parent_task_id": {"type": "string", "minLength": 1},

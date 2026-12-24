@@ -85,8 +85,13 @@ def _plan_potential_inputs(intent, *, backend):
             {"local_potcar_materialized": False},
             None,
         )
+    preview_restart = (
+        not execute and backend == "remote" and remote_workdir
+        and (arguments.get("neb_path") or {}).get("operation") == "neb_contcar_restart"
+        and "defer_potcar" not in input_bundle_arguments
+    )
     remote_potcar_generation = backend != "local" and potcar_needed and (
-        defer_remote or not local_poscar_source or frozen_remote_bundle
+        defer_remote or preview_restart or not local_poscar_source or frozen_remote_bundle
     )
     local_potcar_generation = local_poscar_source and potcar_needed and not remote_potcar_generation
     local_pbe_library = local_vaspkit_pbe_library() if local_potcar_generation else {}

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import base64
 import contextvars
+import gzip
 import json
+import math
 import posixpath
 import re
 import time
@@ -244,6 +246,13 @@ def _decode_parser_file_frame(
 ) -> tuple[str, str, JsonDict]:
     fields = key.split("|")
     extras = {}
+    if len(fields) == 8 and fields[0] == "band3":
+        step, energy, force = json.loads(_decode_hex(fields[7], "neb_force"))
+        if (type(step) is not int or step <= 0 or not math.isfinite(energy)
+                or (force is not None and (not math.isfinite(force) or force < 0))):
+            raise ValueError("invalid NEB force observation")
+        extras["neb_force"] = (step, energy, force)
+        fields = ["band2", *fields[1:7]]
     if len(fields) == 7 and fields[0] == "band2":
         if not re.fullmatch(r"\d{1,12}", fields[5]):
             raise ValueError("invalid image file age")
@@ -983,9 +992,13 @@ def _convergence_reader() -> str:
     """Compress only the fixed parser. Workdir arguments stay separate and quoted."""
     from chem_compute_vasp.monitor_convergence import remote_convergence_program
 
-    payload = base64.b64encode(zlib.compress(remote_convergence_program().encode())).decode("ascii")
+    return _compressed_reader(remote_convergence_program(), "python3 -")
+
+
+def _compressed_reader(program: str, interpreter: str) -> str:
+    payload = base64.b64encode(zlib.compress(program.encode())).decode("ascii")
     unpack = "import base64,sys,zlib;sys.stdout.buffer.write(zlib.decompress(base64.b64decode(sys.argv[1])))"
-    return f"python3 -c {quote_linux(unpack)} {payload} | python3 -"
+    return f"python3 -I -c {quote_linux(unpack)} {payload} | {interpreter}"
 
 
 def build_remote_vasp_monitor_snapshot_script(
@@ -1093,17 +1106,19 @@ def build_remote_vasp_monitor_snapshot_script(
         start = len(commands)
         if include_structure_files:
             commands.append(_guarded_structure_file_frames_script(workdir))
+        progress = cluster.build_remote_vasp_progress_script(
+            [workdir], lines, remote_root=_MONITOR_ROOT.get(), include_loop_timing=True,
+        )
+        if include_convergence_evidence and not include_parser_files and not include_structure_files:
+            # Keep the combined convergence and NEB readers within the transport limit.
+            payload = base64.b64encode(gzip.compress(progress.encode(), mtime=0)).decode("ascii")
+            progress = f"set -o pipefail; printf %s {payload} | base64 -d | gzip -dc | bash"
         commands.append(
             _emit_command(
                 "progress",
                 workdir,
                 "remote_vasp_progress_failed",
-                cluster.build_remote_vasp_progress_script(
-                    [workdir],
-                    lines,
-                    remote_root=_MONITOR_ROOT.get(),
-                    include_loop_timing=True,
-                ),
+                progress,
             )
         )
         commands.append(
@@ -1457,11 +1472,13 @@ def stamp():
     return hexstr(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
 for index in range(1, int(ids)+1):
     folder = os.path.join(root, "%02d" % index)
+    history = {}
     for name, limit in (("OSZICAR",4096),("OUTCAR",8192)):
         path = os.path.join(folder, name)
         start = stamp()
         payload, loop = b"", b""
         size = age = clipped = 0
+        observation = None
         try:
             if os.path.realpath(folder) != folder:
                 raise ValueError()
@@ -1472,12 +1489,31 @@ for index in range(1, int(ids)+1):
                     raise ValueError()
                 size = info.st_size
                 age = max(0,int(time.time()-info.st_mtime))
-                length = min(size,65536 if name=="OUTCAR" else limit)
+                length = min(size,65536 if name=="OUTCAR" else 1024*1024)
                 buf = os.pread(fd,length,size-length)
                 if len(buf)!=length:
                     raise ValueError()
-                if name=="OUTCAR":
+                if name=="OSZICAR":
+                    history = ionic_history((buf if length==size else buf.partition(b"\n")[2]).decode(), 1)
+                else:
                     loop = next((s for s in reversed(buf.splitlines()) if b"LOOP:" in s and len(s)<256),b"")
+                    if history:
+                        step = max(history)
+                        energy = history[step]["energy_ev"]
+                        while True:
+                            text = (buf if length==size else buf.partition(b"\n")[2]).decode()
+                            trial = {step: dict(history[step])}
+                            frames = list(_frames(text, trial))
+                            if frames or length >= min(size, 8*1024*1024):
+                                if frames or _ITER.search(text) or length < size:
+                                    force = trial[step].get("optimizer_max_ev_per_ang") if len(frames)==1 else None
+                                    observation = [step, energy, force]
+                                break
+                            longer = min(size, length*4, 8*1024*1024)
+                            buf = os.pread(fd,longer-length,size-longer) + buf
+                            length = longer
+                            if len(buf)!=length:
+                                raise ValueError()
                 clipped = int(size>limit)
                 payload = buf[-limit:]+b"__CHEM_MONITOR_FILE_END__"
                 payload.decode()
@@ -1491,9 +1527,29 @@ for index in range(1, int(ids)+1):
             status, failure = "failed", "remote_vasp_parser_file_read_failed"
             payload, loop = b"", b""
         key = "|".join(["band2",hexstr(path),hexstr(path),str(size),str(clipped),str(age),loop.hex()])
+        if observation and status=="observed":
+            key = "band3" + key[5:] + "|" + hexstr(json.dumps(observation))
         header = "|".join(["__CHEM_MONITOR_FRAME__","v1","image_file",hexstr(key),status,start,stamp(),hexstr(failure),str(len(payload))])
         sys.stdout.buffer.write(header.encode()+b"\n"+payload+b"\n")
 """
+
+
+@lru_cache(maxsize=1)
+def _band_scan_program():
+    import inspect
+
+    from chem_compute_vasp import neb_band_reader as reader
+
+    # Ship the exact stdlib-only matching logic used by band diagnostics.
+    program = "\n".join([
+        "import re, math, json",
+        f"_ITER = re.compile({reader._ITER.pattern!r})",
+        f"_FORCE = re.compile({reader._FORCE.pattern!r}, re.M)",
+        f"_NUMBER = {reader._NUMBER!r}",
+        *(inspect.getsource(fn) for fn in (reader._number, reader._frames, reader.ionic_history)),
+        _BAND_SCAN,
+    ])
+    return _compressed_reader(program, "timeout 15 python3 -I -")
 
 
 def _band_reader():
@@ -1507,8 +1563,8 @@ def _band_reader():
             'command -v python3 >/dev/null && command -v timeout >/dev/null; then\n'
             '  n=$((10#${BASH_REMATCH[1]}))\n'
             '  if (( n >= 1 && n <= 32 )); then\n'
-            f'    timeout 15 python3 -I -c {quote_linux(_BAND_SCAN)} "$1" "$n"\n'
-            '    exit $?\n  fi\nfi\n' + body + "\n)")
+            f'    {_band_scan_program()} "$1" "$n"\n'
+            '    exit $?\n  fi\nfi\n' + body.removeprefix(prefix) + "\n)")
 
 
 def _guarded_workdir_prefix(workdir: str | None) -> list[str]:
@@ -1573,10 +1629,35 @@ def _band_progress(frames):
                 row["age_seconds"] = min(ages)
             if data["OUTCAR"].get("loop_seconds"):
                 row["last_loop_seconds"] = data["OUTCAR"]["loop_seconds"]
+            if (observation := data["OUTCAR"].get("neb_force")) and data["OSZICAR"]:
+                step, energy, force = observation
+                if row["completed_ionic_steps"] in (None, step):
+                    if row["electronic_step"] is not None:
+                        row["ionic_step"] = step + 1
+                    row.update(completed_ionic_steps=step, energy_ev=energy,
+                               neb_optimizer_max_force_ev_per_ang=force, optimizer_step_verified=force is not None)
+                else:
+                    row["neb_optimizer_max_force_ev_per_ang"] = None
             rows.append(row)
-        bands[root] = summarize_band(rows)
-        bands[root]["scope"] = "directory_snapshot"
-        bands[root]["image_sequence_verified"] = bool(match) and ids == [f"{i:02d}" for i in range(count + 2)]
+        band = bands[root] = summarize_band(rows)
+        band["scope"] = "directory_snapshot"
+        band["image_sequence_verified"] = (
+            bool(match) and len(re.findall(r"^IMAGES=", payload, re.M)) == 1
+            and ids == [f"{i:02d}" for i in range(count + 2)]
+        )
+        if not band["image_sequence_verified"] or not all(r.get("optimizer_step_verified") for r in rows):
+            band.pop("max_optimizer_force_ev_per_ang", None)
+        if (peak := band.get("max_optimizer_force_ev_per_ang")) is not None:
+            band["common_step"] = rows[0]["completed_ionic_steps"]
+            band["peak_images"] = [r["image_id"] for r in rows if r["neb_optimizer_max_force_ev_per_ang"] == peak]
+            values = re.findall(r"^EDIFFG=(\S+)$", payload, re.M)
+            if len(values) == 1:
+                try:
+                    threshold = -float(values[0])
+                except ValueError:
+                    continue
+                if math.isfinite(threshold) and threshold > 0:
+                    band.update(threshold_ev_per_ang=threshold, force_ratio=peak/threshold)
     return bands
 
 
@@ -1585,7 +1666,7 @@ def _guarded_image_script(workdir: str | None) -> str:
         [
             *_guarded_workdir_prefix(workdir),
             'if [[ -f "$resolved_workdir/INCAR" && ! -L "$resolved_workdir/INCAR" ]]; then',
-            """  head -c 65536 -- "$resolved_workdir/INCAR" | awk '{sub(/[!#].*/, ""); print toupper($0)}' | tr ';' '\\n' | sed -nE 's/^[[:space:]]*IMAGES[[:space:]]*=[[:space:]]*([0-9]{1,2})[[:space:]]*$/IMAGES=\\1/p'""",
+            """  head -c 65536 -- "$resolved_workdir/INCAR" | awk '{sub(/[!#].*/, ""); print toupper($0)}' | tr ';' '\\n' | sed -nE 's/^[[:space:]]*IMAGES[[:space:]]*=[[:space:]]*([0-9]{1,2})[[:space:]]*$/IMAGES=\\1/p; s/^[[:space:]]*EDIFFG[[:space:]]*=[[:space:]]*([^[:space:]]+)[[:space:]]*$/EDIFFG=\\1/p'""",
             "fi",
             _IMAGE_DIRECTORIES,
         ]

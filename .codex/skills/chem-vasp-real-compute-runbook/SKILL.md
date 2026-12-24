@@ -616,16 +616,28 @@ Use `chem_compute_project_collect` with `parse=true`, `analysis_kind="dos"` and 
 
 对已登记的远端路径，优先用一次 `vasp_neb_band_diagnostics`，把下例的 `source_dir` 换为 `parent_task_id`。本地回收目录用下例。只读核对连续的 1–32 张中间图像。远端复核登记的 INCAR 和图像 POSCAR 哈希。每图只取最近 8 MiB OUTCAR、1 MiB OSZICAR，按 Iteration、F 与 TOTEN 对齐，避免把下一步的力或切线拼入上一步。缺表、不同步或超出读取范围时检查每图 error 和步号，必要时回收对应文件，避免反复查询相同尾部。
 
-```json mcp=vasp_neb_band_diagnostics
-{"server":"vasp","tool":"vasp_neb_band_diagnostics","arguments":{"project_root":"/project","source_dir":"03_计算/band_01","history_steps":3,"top_atoms":3}}
+日常查力用项目状态。多条路径将 task_id 换成 task_ids 数组。检查身份匹配后的 job_summary.neb_progress 或 jobs 各行的 neb_progress。仅全部图像步号和能量对齐才使用 common_step、max_optimizer_force_ev_per_ang、peak_images 与 force_ratio。短回执在 row_previews.jobs.rows 里保留 image_forces_ev_per_ang。未对齐时查看逐图步号和缺失证据，不以部分最大力判断达标。
+
+```json mcp=chem_compute_project_status case=neb_optimizer
+{"project_root":"/project","engine":"vasp","task_id":"band","include_progress":true}
 ```
+
+逐原子诊断示例
+
+```json mcp=vasp_neb_band_diagnostics
+{"server":"vasp","tool":"vasp_neb_band_diagnostics","arguments":{"project_root":"/project","source_dir":"03_计算/band_01","history_steps":3,"top_atoms":3,"moment_atoms_1based":[1]}}
+```
+
+moment_atoms_1based 选取 1–32 个 POSCAR 序号，省略时每图取绝对局域磁矩最大的 top_atoms 个。images[].local_moments.atoms 的 history_mu_b 按该图 history 步号排列，delta_mu_b 是最新步减前一步，neighbor_delta_mu_b 是当前图像减同一步的前一张中间图像。根级 local_moments 在所有原子中找出相邻两步和同一步相邻图像的最大绝对变化，保留后者减前者的符号。核对 observed_images 和 missing_images，缺测时仅比较有完整数据的相邻对。仅读取共线 OUTCAR magnetization (x) 的 tot 列，缺失或非共线时不以总磁矩代替。按 [VASP LORBIT](https://www.vasp.at/wiki/index.php/LORBIT) 在相同投影设置与原子对应下作定性比较。
 
 仅同一步齐全时报告优化器最大力、峰值图像和负 EDIFFG 的比值。原始力包含固定原子。普通固定晶胞 NEB 用打印的切线与平行分量重建活动方向力，按 1 起始原子序号返回排名，最大值和打印值相差超过 0.00005 eV/Å 时不返回排名。该容差只用于核对打印舍入。攀爬图像、双重投影和变胞不套用普通投影。参见 [VASP NEB](https://www.vasp.at/wiki/index.php/Nudged_elastic_bands) 和 ASE 的 ImprovedTangentMethod.add_image_force。history 中的 mag 是 OSZICAR 标量总磁矩（μB），对比相邻步差和同一步跨图像范围，缺值保留未知。磁矩跳变需复查自旋态，不能据此判定局域翻转、鞍点或势垒。
 
 修改精度后从完整路径重新准备时，核对父任务终态和各图像最近一步，使用新任务与新目录。远端仍将 source_dir 换为 parent_task_id。expected_step 绑定各 OSZICAR 最后完整步，CONTCAR 本身没有步号。用两端 POSCAR 和全部中间 CONTCAR，保持原子顺序、晶胞和整原子固定约束，不插值。缺图、混步、部分方向约束或文件变化时停止，先检查来源。inherit_settings=true 继承父 INCAR 和规则网格，按明确覆盖项重新编译，须为干净电子起点。默认 false 用新输入配方，适用于另选网格。复核物理方法、并行参数、POTCAR 和端点参照，勿混用不同精度的能量。下列数值仅作示例。预览后按授权执行 prepare，再以同一子任务提交，不复用父作业号。
 
+指定远端目录做续算预览时，缺少 POTCAR 来源会自动延后处理。预览不生成赝势，实际执行仍需核实来源或明确指定远端生成方式，保留已有 POTCAR 校验。
+
 ```json mcp=chem_compute_project_prepare case=neb_restart
-{"project_root":"/project","task_id":"band-refined","engine":"vasp","backend":"remote","target":"example","remote_root":"/scratch/project","remote_workdir":"/scratch/project/calculations/band_refined_01","task_family":"neb","execute":false,"neb_restart":{"source_dir":"03_计算/band_01","expected_step":2,"inherit_settings":true},"input_bundle_arguments":{"defer_potcar":true,"prefer_vaspkit":false,"incar_overrides":{"ENCUT":480,"EDIFF":1e-6,"EDIFFG":-0.02},"parameter_reasons":{"ENCUT":"提高截断能以检查路径能量对基组的敏感性。","EDIFF":"收紧电子收敛以减小力的数值噪声。","EDIFFG":"以更严格的优化力阈值复查路径。"}}}
+{"project_root":"/project","task_id":"band-refined","engine":"vasp","backend":"remote","target":"example","remote_root":"/scratch/project","remote_workdir":"/scratch/project/calculations/band_refined_01","task_family":"neb","execute":false,"neb_restart":{"source_dir":"03_计算/band_01","expected_step":2,"inherit_settings":true},"input_bundle_arguments":{"prefer_vaspkit":false,"incar_overrides":{"ENCUT":480,"EDIFF":1e-6,"EDIFFG":-0.02},"parameter_reasons":{"ENCUT":"提高截断能以检查路径能量对基组的敏感性。","EDIFF":"收紧电子收敛以减小力的数值噪声。","EDIFFG":"以更严格的优化力阈值复查路径。"}}}
 ```
 
 根据实际依据填写变更理由。继承时若父 INCAR 缺少会被模板自动加入的参数，按 neb_inheritance_requires_explicit_profile_values 提示核对后显式选择。查看 prepare_stages.local_generation.missing_incar_parameter_reasons 补足缺项。band_history 按共同步列出最大力和最大相邻磁矩差，逐原子排名只对应最新完整步。

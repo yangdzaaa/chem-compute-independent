@@ -146,7 +146,71 @@ def _aligned_history(rows):
     return aligned
 
 
-def diagnose_band(snapshot, top_atoms=3):
+def _site_moments(rows, images, tags, selected, limit):
+    unsupported = any(tags.get(k, "").strip(".").upper().startswith("T") for k in ("LNONCOLLINEAR", "LSORBIT"))
+    summary = dict(observed_images=[], missing_images=[], largest_step_change=None, largest_neighbor_change=None)
+
+    def compare(key, symbols, before, after, **context):
+        if before is None or after is None:
+            return
+        changes = [b-a for a, b in zip(before, after, strict=True)]
+        i = max(range(len(changes)), key=lambda j: abs(changes[j]))
+        if summary[key] is None or abs(changes[i]) > abs(summary[key]["delta_mu_b"]):
+            summary[key] = dict(atom_1based=i+1, element=symbols[i], delta_mu_b=changes[i], **context)
+
+    previous = None
+    for row in rows:
+        image_id = row["image_id"]
+        image = images[image_id]
+        local = row["local_moments"] = dict(status="unavailable", atoms=[])
+        if unsupported or not row["history"] or not image.get("poscar"):
+            if unsupported:
+                local["status"] = "unsupported_spin_mode"
+            summary["missing_images"].append(image_id)
+            previous = None
+            continue
+        try:
+            symbols = _structure(image["poscar"])[0].get_chemical_symbols()
+        except (ValueError, IndexError, ArithmeticError, OSError, KeyError):
+            local["status"] = "invalid_structure"
+            summary["missing_images"].append(image_id)
+            previous = None
+            continue
+        steps = [h["step"] for h in row["history"]]
+        tables = [image.get("moments", {}).get(str(step)) for step in steps]
+        tables = [t if t and len(t) == len(symbols) else None for t in tables]
+        current = tables[-1]
+        prior = tables[-2] if len(steps) > 1 and steps[-2]+1 == steps[-1] else None
+        neighbor = None
+        if current is not None:
+            local["status"] = "observed"
+            summary["observed_images"].append(image_id)
+            compare("largest_step_change", symbols, prior, current, image_id=image_id, steps=steps[-2:])
+            if previous and previous[1] == steps[-1] and previous[2] == symbols:
+                neighbor = previous[3]
+                compare("largest_neighbor_change", symbols, neighbor, current,
+                        images=[previous[0], image_id], step=steps[-1])
+        else:
+            summary["missing_images"].append(image_id)
+        previous = (image_id, steps[-1], symbols, current)
+        if selected:
+            indices = [i-1 for i in selected]
+            if any(i < 0 or i >= len(symbols) for i in indices):
+                raise ValueError("moment_atom_out_of_range:"+image_id)
+        elif current is not None:
+            indices = sorted(range(len(symbols)), key=lambda i: -abs(current[i]))[:limit]
+        else:
+            continue
+        for i in indices:
+            local["atoms"].append(dict(
+                atom_1based=i+1, element=symbols[i], history_mu_b=[t[i] if t else None for t in tables],
+                delta_mu_b=current[i]-prior[i] if prior and current else None,
+                neighbor_delta_mu_b=current[i]-neighbor[i] if neighbor and current else None,
+            ))
+    return summary
+
+
+def diagnose_band(snapshot, top_atoms=3, moment_atoms_1based=None):
     tags = incar_values(snapshot["incar"])
     rows = []
     for image_id, image in sorted(snapshot["images"].items())[1:-1]:
@@ -178,6 +242,7 @@ def diagnose_band(snapshot, top_atoms=3):
     threshold = float(tags.get("EDIFFG", "0"))
     threshold = -threshold if math.isfinite(threshold) and threshold < 0 else None
     return dict(status="ok" if complete else "partial", images=rows, band_history=_aligned_history(rows),
+                local_moments=_site_moments(rows, snapshot["images"], tags, moment_atoms_1based, top_atoms),
                 common_step=rows[0]["step"] if synchronized else None,
                 magnetization_range_mu_b=[min(magnets), max(magnets)] if synchronized and None not in magnets else None,
                 max_optimizer_force_ev_per_ang=peak, threshold_ev_per_ang=threshold,

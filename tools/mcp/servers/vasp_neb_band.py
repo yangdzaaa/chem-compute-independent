@@ -73,7 +73,8 @@ def vasp_neb_band_diagnostics(arguments):
     try:
         snapshot, source = _source(resolve_project_root(arguments["project_root"]), arguments,
                                    history=arguments.get("history_steps", 3))
-        return {**diagnose_band(snapshot, arguments.get("top_atoms", 3)), "source": source}
+        result = diagnose_band(snapshot, arguments.get("top_atoms", 3), arguments.get("moment_atoms_1based"))
+        return {**result, "source": source}
     except (ValueError, KeyError, TypeError, OSError, IndexError) as exc:
         return {"status": "blocked", "blockers": [str(exc)], "can_promote_to_success": False}
 

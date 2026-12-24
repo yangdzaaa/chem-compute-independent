@@ -49,6 +49,47 @@ def test_complete_before_partial_and_magnetic_change(band):
     assert row["step"] == 2 and row["raw_max_ev_per_ang"] == 5
     assert row["atoms"][0]["atom_1based"] == 1
     assert row["atoms"][0]["projected_ev_per_ang"] == pytest.approx(0.05)
+    assert result["local_moments"]["missing_images"] == ["01", "02"]
+
+
+def test_site_moments_use_only_aligned_complete_tables(band):
+    table = """ magnetization (x)
+
+ # of ion       s       p       d       tot
+ -------------------------------------------
+ 1              0       0       0.1     0.1
+ 2              0       0       {m}     {m}
+ -------------------------------------------
+ tot            0       0       {t}     {t}
+"""
+    for i, value in enumerate((-1, 2), 1):
+        path = band / f"{i:02}/OUTCAR"
+        frame = path.read_text().partition(" Iteration 3")[0]
+        first = frame.replace("Iteration 2", "Iteration 1").replace("-2.0", "-1.0")
+        second = frame.replace(" POSITION", table.format(m=value, t=value+.1)+" POSITION")
+        path.write_text(first + table.format(m=.5, t=.6) + second + " Iteration 3( 1)\n" + table.format(m=8, t=8.1))
+    result = diagnose_band(read_band(band), moment_atoms_1based=[2])
+    atom, = result["images"][0]["local_moments"]["atoms"]
+    assert atom["element"] == "O" and atom["history_mu_b"] == [.5, -1]
+    assert atom["delta_mu_b"] == -1.5
+    assert atom["neighbor_delta_mu_b"] is None
+    assert result["images"][1]["local_moments"]["atoms"][0]["neighbor_delta_mu_b"] == 3
+    assert diagnose_band(read_band(band), top_atoms=1)["images"][0]["local_moments"]["atoms"][0]["atom_1based"] == 2
+    with pytest.raises(ValueError, match="moment_atom_out_of_range"):
+        diagnose_band(read_band(band), moment_atoms_1based=[3])
+    assert result["local_moments"]["largest_neighbor_change"]["delta_mu_b"] == 3
+    assert result["local_moments"]["largest_step_change"]["atom_1based"] == 2
+    for bad in ("*****", "NaN"):
+        text = path.read_text()
+        path.write_text(text.replace("2     2\n", "2     "+bad+"\n"))
+        result = diagnose_band(read_band(band), moment_atoms_1based=[2])
+        assert result["status"] == "ok"
+        assert result["local_moments"]["missing_images"] == ["02"]
+        assert result["local_moments"]["largest_neighbor_change"] is None
+        assert result["images"][1]["local_moments"]["atoms"][0]["history_mu_b"] == [.5, None]
+        path.write_text(text)
+    (band / "INCAR").write_text("IMAGES=2; LNONCOLLINEAR=.TRUE.\n")
+    assert diagnose_band(read_band(band))["local_moments"]["observed_images"] == []
 
 
 def test_misalignment_and_projection_mismatch(band):

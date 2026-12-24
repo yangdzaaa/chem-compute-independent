@@ -269,6 +269,15 @@ def _row(row: dict, *, snapshot: bool) -> dict:
         with suppress(KeyError, TypeError):
             row = {**row, **compact(inspection)}
     result = _pick(row, _ROW, 384)
+    if row.get("identity") == "matched" and isinstance(band := row.get("neb_progress"), dict):
+        neb = _pick(band, ("scope", "image_sequence_verified", "common_step", "completed_ionic_steps_range",
+                           "max_optimizer_force_ev_per_ang", "threshold_ev_per_ang", "force_ratio",
+                           "peak_images", "unknown_images", "abnormal_images"), 384)
+        neb["image_forces_ev_per_ang"] = {
+            item["image_id"]: item.get("neb_optimizer_max_force_ev_per_ang") if item.get("optimizer_step_verified") else None
+            for item in band.get("images", [])[:32] if isinstance(item, dict) and item.get("image_id")
+        }
+        result["neb_progress"] = neb
     for action in ("submission", "adoption"):
         if isinstance(receipt := row.get(action), dict):
             result[action] = _pick(
@@ -306,6 +315,8 @@ def _batch_progress(data: dict, limit: int) -> dict:
 
 def _preview(data: dict, *, snapshot=False) -> dict:
     preview = _pick(data, _CRITICAL, 1536)
+    if isinstance(job := data.get("job_summary"), dict) and job.get("neb_progress") and "job_summary" not in preview:
+        preview["job_summary"] = _row(job, snapshot=False)
     preview.update(_batch_progress(data, 1024))
     if isinstance(monitor := data.get("background_monitor"), dict):
         preview["background_monitor"] = _pick(

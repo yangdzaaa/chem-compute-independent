@@ -239,7 +239,8 @@ def test_retry_protocol(recorded_band, tmp_path):
     request["arguments"].update(target)
     with start_mcp_server("compute", env_overrides={**env, "CHEM_COMPUTE_COMMAND_SSH": str(ssh)}) as process:
         initialize_mcp(process)
-        check = call_mcp_tool(process, "chem_compute_project_status", {**target, "include_progress": True}, 9)
+        status = skill_example("chem-vasp-real-compute-runbook", "chem_compute_project_status", case="neb_optimizer")
+        check = call_mcp_tool(process, "chem_compute_project_status", {**status, **target}, 9)
         assert check.get("job_summary", {}).get("identity") == "matched", json.dumps(check)[:1000]
         result = call_mcp_tool(process, "chem_compute_call_tool", request, 1)["result"]
         assert result["status"] == "planned", result

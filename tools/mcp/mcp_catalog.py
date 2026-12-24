@@ -634,6 +634,7 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                 "Use next_observation for a fresh delta and next_page_cursor to page the same snapshot. "
                 "Use anomalies_only or anomaly_reasons to filter an overview. "
                 "VASP live rows use the real-run inspection levels. Read classification_counts separately from scheduler counts. "
+                "For NEB, neb_progress reports synchronized complete optimizer forces (eV/Å), peak images and the ratio to negative EDIFFG when available. Compact previews retain image_forces_ev_per_ang. "
                 "Use include_intermediate=true without inspection options for the additional native evidence pass or "
                 "bounded Gaussian, ORCA and GROMACS log observations in an overview."
             ),

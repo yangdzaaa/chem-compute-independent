@@ -219,6 +219,59 @@ def test_cancelled_accounting_preserves_real_runs_and_prestart_receipt(override,
         assert scheduler["exit_code"] == "0:0"
 
 
+def test_neb_status_preserves_aligned_forces_beyond_log_limit(probe, tmp_path):
+    root = tmp_path.resolve() / "1"
+    (root / "INCAR").write_text("ISIF=2; IMAGES=2; EDIFFG = -0.02 ! active\n")
+    for i in range(4):
+        path = root / f"{i:02d}"
+        path.mkdir()
+        (path / "OSZICAR").write_text(" 3 F= -3 E0= -3\n" + "DAV: 4 -10.0\n"*800)
+        (path / "OUTCAR").write_text(
+            " Iteration 3( 8)\n POSITION TOTAL-FORCE\n ---\n 0 0 0 1 0 0\n ---\n"
+            " free energy TOTEN = -3 eV\n NEB: Tangent\n"
+            f" FORCES: max atom, RMS 0.0{i} 0.002\n Iteration 4( 1)\n" + " DAV\n"*65000)
+    band = probe[0]([1], inspection_level="summary")["neb_progress"][str(root)]
+    assert band["max_optimizer_force_ev_per_ang"] == 0.02 and len(probe[1]) == 1
+    assert band["force_ratio"] == 1 and band["peak_images"] == ["02"]
+    assert band["common_step"] == 3
+    assert band["images"][0]["neb_optimizer_max_force_ev_per_ang"] == 0.01
+    preview = load_mcp_module("mcp_delivery")._preview
+    job = {"job_id": "1", "identity": "matched", "neb_progress": band}
+    short = preview({"jobs": [job]})["row_previews"]["jobs"]["rows"][0]["neb_progress"]
+    assert short["image_forces_ev_per_ang"] == {"01": 0.01, "02": 0.02}
+    assert short["common_step"] == 3 and short["force_ratio"] == 1
+    assert "neb_progress" not in preview({"jobs": [dict(job, identity="unknown")]})["row_previews"]["jobs"]["rows"][0]
+    (root / "02/OSZICAR").write_text(" 4 F= -4 E0= -4\n")
+    mixed = probe[0]([1], inspection_level="summary")["neb_progress"][str(root)]
+    assert "max_optimizer_force_ev_per_ang" not in mixed
+    assert mixed["images"][1]["neb_optimizer_max_force_ev_per_ang"] is None
+
+
+def test_combined_monitor_keeps_progress_and_band_in_one_directory(tmp_path):
+    monitor = load_mcp_module("servers.remote_monitor_snapshot")
+    root = tmp_path.resolve()
+    path = root / "band test"
+    path.mkdir()
+    (path / "INCAR").write_text("IMAGES=1\nEDIFFG=-0.02\n")
+    for i in range(3):
+        (path / f"{i:02}").mkdir()
+    (path / "01/OSZICAR").write_text(" 1 F= -1 E0= -1\n")
+    (path / "01/OUTCAR").write_text(
+        " Iteration 1(1)\n POSITION TOTAL-FORCE\n ---\n 0 0 0 1 0 0\n ---\n"
+        " free energy TOTEN = -1 eV\n NEB: Tangent\n FORCES: max atom, RMS 0.01 0.001\n")
+    token = monitor._MONITOR_ROOT.set(str(root))
+    try:
+        script = monitor.build_remote_vasp_monitor_snapshot_script(
+            [], [str(path)], 32, include_shared_sources=False, include_convergence_evidence=True,
+        )
+    finally:
+        monitor._MONITOR_ROOT.reset(token)
+    run = subprocess.run(["bash", "-c", script], capture_output=True, check=True, timeout=20)
+    frames = monitor.parse_remote_vasp_monitor_frames(run.stdout.decode())
+    assert {f["source"] for f in frames if f["status"] == "observed"} >= {"progress", "images", "convergence"}
+    assert monitor._band_progress(frames)[str(path)]["force_ratio"] == 0.5
+
+
 def test_neb_status_reads_each_image_in_one_snapshot(probe, tmp_path):
     root = tmp_path.resolve() / "1"
     (root / "INCAR").write_text("ISIF=2; IMAGES = 8 ! internal\n")

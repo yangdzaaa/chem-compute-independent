@@ -174,6 +174,28 @@ def test_neb_saddle_task_binding_rejects_stale_or_unbound_images(neb_facade, mon
         _project_saddle_runs(*args)
 
 
+def test_restart_defer_is_only_a_remote_preview_default(neb_facade, monkeypatch):
+    compiler = load_mcp_module("mcp_vasp_input_compile")
+    monkeypatch.setattr(compiler, "local_vaspkit_pbe_library", lambda: {})
+    intent = SimpleNamespace(
+        arguments={"neb_path": {"operation": "neb_contcar_restart"}}, input_bundle_arguments={},
+        nested_preflight={}, remote_input_sources={}, execute=False, remote_workdir="/example",
+        local_bundle_path=neb_facade.bundle, explicit_local_poscar=None, local_poscar_exists=False,
+        inline_poscar="test",
+    )
+    plan, error = compiler._plan_potential_inputs(intent, backend="remote")
+    assert not error and plan.remote_potcar_generation
+    assert compiler._plan_potential_inputs(intent, backend="local")[0] is None
+    intent.execute = True
+    assert compiler._plan_potential_inputs(intent, backend="remote")[0] is None
+    intent.execute = False
+    intent.input_bundle_arguments = {"defer_potcar": False}
+    assert compiler._plan_potential_inputs(intent, backend="remote")[0] is None
+    intent.input_bundle_arguments = {"potcar_path": str(neb_facade.project / "POTCAR.fixture")}
+    plan, error = compiler._plan_potential_inputs(intent, backend="remote")
+    assert not error and not plan.remote_potcar_generation
+
+
 def test_neb_diagnosis_restart_and_batch_skills_stdio(neb_facade):
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
     from jsonschema import validate
@@ -190,7 +212,8 @@ def test_neb_diagnosis_restart_and_batch_skills_stdio(neb_facade):
     (image / "CONTCAR").write_bytes((image / "POSCAR").read_bytes())
     (image / "OSZICAR").write_text(" 1 F= -1 E0= -1 mag= 0\n 2 F= -2 E0= -2 mag= 1.5\n")
     (image / "OUTCAR").write_text(
-        " Iteration 2( 4)\n\n POSITION TOTAL-FORCE\n ---\n 1 1 1 0.8 0 0\n ---\n"
+        " Iteration 2( 4)\n magnetization (x)\n # of ion s p d tot\n ----\n 1 0 0 -0.4 -0.4\n ----\n"
+        " tot 0 0 -0.4 -0.4\n POSITION TOTAL-FORCE\n ---\n 1 1 1 0.8 0 0\n ---\n"
         " free  energy TOTEN = -2.000000 eV\n NEB: Tangent\n ---\n 1 0 0\n ---\n"
         " NEB: projections on to tangent (spring, REAL) 0.012 0.8\n FORCES: max atom, RMS 0.012 0.01\n"
         " Iteration 3( 1)\n" + " DAV\n"*3000)
@@ -213,10 +236,13 @@ def test_neb_diagnosis_restart_and_batch_skills_stdio(neb_facade):
         result = call_mcp_tool(process, "chem_compute_call_tool", diagnose, 4)["result"]
         assert result["common_step"] == 2 and result["force_ratio"] == pytest.approx(0.4)
         assert result["images"][0]["magnetization_change_mu_b"] == 1.5
+        assert result["images"][0]["local_moments"]["atoms"][0]["history_mu_b"] == [None, -0.4]
+        assert "defer_potcar" not in prepare["input_bundle_arguments"]
         assert result["images"][0]["atoms"][0]["atom_1based"] == 1
         plan = call_mcp_tool(process, "chem_compute_project_prepare", prepare, 5)
         assert plan["status"] == "planned", str(plan)[:1200]
         assert not plan["execution_performed"]
+        assert plan["prepare_stages"]["remote_potcar_source"] == "vaspkit_default"
         receipt = plan["neb_restart"]
         assert receipt["parent_grid"]["mesh"] == [2, 2, 1]
         assert receipt["incar_overrides"]["ENCUT"] == {"before": "450", "after": 480}

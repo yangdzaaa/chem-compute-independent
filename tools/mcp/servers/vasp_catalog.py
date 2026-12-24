@@ -735,6 +735,11 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                 "source_dir": {"type": "string", "minLength": 1},
                 "parent_task_id": {"type": "string", "minLength": 1},
                 "history_steps": {"type": "integer", "minimum": 1, "maximum": 20, "default": 3},
+                "moment_atoms_1based": {
+                    "type": "array", "items": {"type": "integer", "minimum": 1},
+                    "minItems": 1, "maxItems": 32, "uniqueItems": True,
+                    "description": "Track collinear OUTCAR site projections (μB) for these POSCAR indices. Defaults to top_atoms by absolute moment per image. Band changes scan all sites.",
+                },
                 "top_atoms": {"type": "integer", "minimum": 1, "maximum": 10000, "default": 3},
             }, required=["project_root"]),
             handler=_handlers["vasp_neb_band_diagnostics"],
