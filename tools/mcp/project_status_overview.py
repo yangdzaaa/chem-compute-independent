@@ -124,16 +124,18 @@ def _binding_root(target, root):
     return root
 
 
+def _binding_path(job, path, root):
+    if not re.fullmatch(r"[0-9]+(?:_[0-9]+)?", job) or not path or not path.strip():
+        raise ValueError("invalid_job_binding")
+    path = posixpath.join(root, path)
+    blocker = remote_read_path_blocker(path, remote_root=root)
+    if blocker or path != path.strip() or any(c in path for c in "\r\n"):
+        raise ValueError(blocker or "invalid_job_directory")
+    return posixpath.normpath(path)
+
+
 def _normalize_bindings(paths, root):
-    normalized = {}
-    for job, path in paths.items():
-        if not re.fullmatch(r"[0-9]+(?:_[0-9]+)?", job) or not path or not path.strip():
-            raise ValueError("invalid_job_binding")
-        path = posixpath.join(root, path)
-        blocker = remote_read_path_blocker(path, remote_root=root)
-        if blocker or path != path.strip() or any(c in path for c in "\r\n"):
-            raise ValueError(blocker or "invalid_job_directory")
-        normalized[job] = posixpath.normpath(path)
+    normalized = {job: _binding_path(job, path, root) for job, path in paths.items()}
     if len(set(normalized.values())) != len(normalized):
         raise ValueError("duplicate_workdir_select_current_attempt")
     return normalized
@@ -155,7 +157,13 @@ def _manifest_bindings(file, identity, root):
     return _normalize_bindings(paths, root)
 
 
-def _bindings(args, records=None):
+def _record_metadata(record, job, engine):
+    revision = (record.get("input_revision"), record["context"].get("submission_ref"))
+    monitor = (record.get("background_monitor") or {}).get("monitor_id")
+    return revision, monitor, record_context(record, job, engine)
+
+
+def _bindings(args):
     target = args.get("target")
     root = args.get("remote_root")
     paths = {}
@@ -177,7 +185,7 @@ def _bindings(args, records=None):
                 raise ValueError("manifest_changed_retry_overview")
         args["_manifest_identity"] = identity
     else:
-        for record in _project_records(args) if records is None else records:
+        for record in _project_records(args):
             context = record.get("context") or {}
             jobs = record.get("job_ids") or []
             task = record["task_id"]
@@ -203,11 +211,9 @@ def _bindings(args, records=None):
                 raise ValueError("duplicate_task_job_binding")
             paths[job] = context["remote_workdir"]
             names[job] = task
-            revisions[job] = (record.get("input_revision"), context.get("submission_ref"))
-            monitor_id = (record.get("background_monitor") or {}).get("monitor_id")
+            revisions[job], monitor_id, context_evidence = _record_metadata(record, job, args["engine"])
             if monitor_id:
                 monitors[job] = monitor_id
-            context_evidence = record_context(record, job, args["engine"])
             if context_evidence:
                 recorded[job] = context_evidence
         skipped.extend(sorted(set(args.get("task_ids", [])) - set(names.values()) - set(skipped)))
@@ -223,57 +229,59 @@ def _bindings(args, records=None):
 def _site_groups(args):
     grouped = {}
     skipped = []
+    job_counts = Counter()
+    directories = Counter()
+    requested = normalize_remote_target(args["target"]) if args.get("target") else None
     for record in _project_records(args):
+        task = record["task_id"]
         context = record.get("context") or {}
-        engine = normalize_engine_name(context.get("engine", "vasp"))
-        target = context.get("target")
+        jobs = record.get("job_ids")
         if (
-            not target
-            or not context.get("remote_workdir")
-            or not record.get("job_ids")
+            not isinstance(context, dict)
+            or not isinstance(context.get("target"), str)
+            or not context["target"].strip()
+            or not isinstance(context.get("remote_workdir"), str)
+            or not isinstance(jobs, list)
+            or len(jobs) != 1
             or record.get("submission_uncertain")
         ):
-            skipped.append(record["task_id"])
+            skipped.append(task)
             continue
-        target = normalize_remote_target(target)
-        root = context.get("remote_root") or args.get("remote_root")
-        if args.get("remote_root") and root.rstrip("/") != args["remote_root"].rstrip("/"):
-            skipped.append(record["task_id"])
+        target = normalize_remote_target(context["target"])
+        if requested and requested != target:
             continue
-        key = (target, root, engine)
-        if args.get("target") and normalize_remote_target(args["target"]) != target:
+        engine = normalize_engine_name(context.get("engine", "vasp"))
+        job = str(jobs[0])
+        try:
+            root = _binding_root(target, context.get("remote_root") or args.get("remote_root"))
+            if args.get("remote_root") and root.rstrip("/") != args["remote_root"].rstrip("/"):
+                skipped.append(task)
+                continue
+            path = _binding_path(job, context["remote_workdir"], root)
+            metadata = _record_metadata(record, job, engine)
+        except (AttributeError, KeyError, ValueError, TypeError):
+            skipped.append(task)
             continue
-        grouped.setdefault(key, []).append(record)
+        # Slurm allocation identity is site-wide, even across engine and root groups.
+        job_counts[target, job] += 1
+        directories[target, path] += 1
+        grouped.setdefault((target, root, engine), []).append((task, job, path, metadata))
     sites = []
     for (target, root, engine), records in grouped.items():
-        site_args = dict(args, target=target, remote_root=root, engine=engine)
-        site_args.pop("task_ids", None)
-        job_counts = Counter(
-            str(record["job_ids"][0]) for record in records if len(record["job_ids"]) == 1
-        )
-        directories = Counter(
-            posixpath.normpath(posixpath.join(root or "", record["context"]["remote_workdir"]))
-            for record in records
-        )
-        unique = []
-        for record in records:
-            path = posixpath.normpath(
-                posixpath.join(root or "", record["context"]["remote_workdir"])
-            )
-            if (
-                len(record["job_ids"]) == 1
-                and job_counts[str(record["job_ids"][0])] == 1
-                and directories[path] == 1
-            ):
-                unique.append(record)
-            else:
-                skipped.append(record["task_id"])
-        if not unique:
-            continue
-        try:
-            sites.append((engine, _bindings(site_args, unique)))
-        except (KeyError, ValueError, TypeError):
-            skipped.extend(record["task_id"] for record in unique)
+        paths, names, revisions, monitors, recorded = {}, {}, {}, {}, {}
+        for task, job, path, metadata in records:
+            if job_counts[target, job] != 1 or directories[target, path] != 1:
+                skipped.append(task)
+                continue
+            paths[job] = path
+            names[job] = task
+            revisions[job], monitor, evidence = metadata
+            if monitor:
+                monitors[job] = monitor
+            if evidence:
+                recorded[job] = evidence
+        if paths:
+            sites.append((engine, (target, root, paths, names, revisions, monitors, [], recorded)))
     return sites, skipped
 
 

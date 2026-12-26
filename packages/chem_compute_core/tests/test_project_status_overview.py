@@ -1671,6 +1671,56 @@ def test_permission_error_keeps_prior_page_and_rejects_stale_downgrade(overview,
     assert previous_page["reads"] == 0 and previous_page["counts"] == first["counts"]
 
 
+def test_multi_engine_skill_isolates_bad_bindings_and_rechecks_repairs(tmp_path):
+    import json
+
+    from _mcp_test_helpers import call_mcp_tool, skill_example
+
+    def record(task, job, path, engine="vasp", target="offline-fixture"):
+        return dict(
+            task_id=task,
+            project_root=str(tmp_path),
+            job_ids=[job],
+            context=dict(engine=engine, target=target, remote_root="/calc", remote_workdir=path),
+        )
+
+    records = [
+        record("good", "0", "/calc/0"),
+        record("outside", "1", "/outside"),
+        record("bad-id", "?", "/calc/2"),
+        record("ambiguous", "3", "/calc/3"),
+        record("other-engine", "3", "/calc/4", "gaussian"),
+        record("shared", "5", "5"),
+        record("shared-orca", "6", "/calc/5", "orca"),
+        record("other-site", "3", "/calc/3", "gaussian", "offline-other"),
+    ]
+    spec = tmp_path / "case.json"
+    spec.write_text(json.dumps(dict(records=records)))
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    server = _source_status_server(tmp_path, evidence)
+    tool = "chem_compute_project_status"
+    args = skill_example("chem-real-compute-orchestration", tool, case="multi_engine_status")
+    args.update(project_root=str(tmp_path), receipt_detail="full", max_age_seconds=90)
+    try:
+        result = call_mcp_tool(server, tool, args, 1)
+        assert result["status"] == "partial", result
+        assert {row["task_id"] for row in result["jobs"]} == {"good", "other-site"}
+        assert result["reads"] == 2
+        assert result["skipped_tasks"] == sorted(r["task_id"] for r in records[1:-1])
+        records[1]["context"]["remote_workdir"] = "1"
+        records[2]["job_ids"] = ["2"]
+        spec.write_text(json.dumps(dict(records=records)))
+        updated = call_mcp_tool(server, tool, args, 2)
+        assert updated["changes"] == {"added": 2}
+        assert updated["skipped_tasks"] == sorted(r["task_id"] for r in records[3:-1])
+        cached = call_mcp_tool(server, tool, args, 3)
+        assert cached["reads"] == 0 and cached["jobs"] == updated["jobs"]
+    finally:
+        server.kill()
+        server.communicate(timeout=10)
+
+
 def test_multi_site_progress_identity_and_targeted_resume(overview, monkeypatch):
     import threading
 
