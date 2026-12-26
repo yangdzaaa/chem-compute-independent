@@ -133,9 +133,10 @@ def _worker_is_alive(directory: Path) -> bool | None:
     if result.returncode != 0:
         return False
     command_line = (result.stdout or "").strip()
-    if expected_command and expected_command not in command_line:
-        return False
-    return not expected_directory or expected_directory in command_line
+    # _spawn_worker appends these two arguments in order. A recycled PID
+    # serving monitor.12 must not hide an interruption of monitor.1.
+    suffix = " ".join(item for item in (expected_command, expected_directory) if item)
+    return command_line == suffix or command_line.endswith(" " + suffix)
 
 
 def _refresh_worker_state(directory: Path, state: JsonDict) -> JsonDict:

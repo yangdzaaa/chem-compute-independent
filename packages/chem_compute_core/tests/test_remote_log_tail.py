@@ -21,12 +21,12 @@ def module():
     return importlib.import_module("remote_log_tail")
 
 
-def capture(root, names, transform=None, previous=None):
+def capture(root, names, transform=None, previous=None, **options):
     reader = module()
     root = root.resolve()
     command = shlex.split(
         reader.build_remote_log_tail_command(
-            workdir=str(root), names=names, remote_root=str(root.parent), previous=previous
+            workdir=str(root), names=names, remote_root=str(root.parent), previous=previous, **options
         )
     )
     command[0] = sys.executable
@@ -59,6 +59,21 @@ def test_unchanged_tail_uses_version_cursor_and_invalidates_on_rewrite_rotation_
     path.write_bytes(b"")
     truncated = capture(tmp_path, [path.name], previous=rotated)
     assert not truncated[0]["reused"] and truncated[0]["text"] == ""
+
+
+def test_log_cursor_reuse_requires_requested_evidence(tmp_path):
+    names = ["slurm-7.out", "stdout"]
+    (tmp_path / names[0]).write_bytes(b"CHEM_START\nKILLED BY SIGNAL: 9\n" + b"x" * 40000)
+    (tmp_path / names[1]).write_bytes(b"no change")
+    tail = capture(tmp_path, names)
+    assert "KILLED" not in tail[0]["text"]
+    launch = capture(tmp_path, names, previous=tail, launch_only=True)
+    assert not launch[0]["reused"] and launch[1]["reused"]
+    assert launch[0]["head"].startswith("CHEM_START")
+    scanned = capture(tmp_path, names, previous=launch, scan_signals=True)
+    assert scanned[0]["scan"]["first"] == 9 and scanned[0]["scan"]["phase"] == "startup"
+    assert not scanned[0]["reused"] and scanned[1]["reused"]
+    assert all(row["reused"] for row in capture(tmp_path, names, previous=scanned, scan_signals=True))
 
 
 def test_tail_has_bounded_bytes_and_hash_and_preserves_empty_log(tmp_path):
@@ -170,7 +185,12 @@ def test_corrupt_frame_is_not_domain_input(tmp_path):
     )
     command[0] = sys.executable
     raw = json.loads(subprocess.run(command, capture_output=True, text=True, check=True).stdout)
+    duplicate = json.dumps(raw).replace('"status":', '"status": "missing", "status":')
+    with pytest.raises(ValueError, match="log_tail_response_invalid"):
+        reader.decode_remote_log_tails(duplicate, names=["run.log"])
     for key, value in [
+        ("last_line_complete", True),
+        ("mtime_ns", 0),
         ("tail_sha256", "0" * 64),
         ("size_bytes", True),
         ("offset_bytes", 999),

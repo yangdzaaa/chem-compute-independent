@@ -11,6 +11,8 @@ import json
 import os
 import re
 import shutil
+import stat
+import subprocess
 import tempfile
 import uuid
 from copy import deepcopy
@@ -44,7 +46,12 @@ from chem_compute_ops.remote_artifact_manifest import (
     parse_artifact_manifest,
 )
 from chem_compute_ops.remote_log_tail import build_remote_log_tail_command, decode_remote_log_tails
-from chem_compute_ops.remote_slurm_monitor import remote_slurm_monitor_snapshot
+from chem_compute_ops.remote_observation import run_observation
+from chem_compute_ops.remote_slurm_monitor import (
+    SLURM_TERMINAL_STATES,
+    confirmed_slurm_state,
+    remote_slurm_monitor_snapshot,
+)
 from chem_compute_ops.task_record_storage import compact_analysis_payload
 
 
@@ -63,6 +70,34 @@ def file_identity(path: Path) -> JsonDict:
     if version(before) != version(after) or version(after) != version(current) or size != after.st_size:
         raise ValueError("file_changed_during_identity_capture")
     return {"sha256": digest.hexdigest(), "bytes": size}
+
+
+def _publish_verified_output(staged: Path, destination: Path, identity: JsonDict) -> bool:
+    """Stream the manifest's exact byte count to a private sibling, then link exclusively."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    digest = hashlib.sha256()
+    remaining = identity["bytes"]
+    with os.fdopen(os.open(staged, flags | getattr(os, "O_BINARY", 0)), "rb") as source:
+        metadata = os.fstat(source.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != remaining:
+            return False
+        with tempfile.NamedTemporaryFile(
+            dir=destination.parent, prefix=".chem-collect-", delete_on_close=False,
+        ) as output:
+            while remaining:
+                block = source.read(min(remaining, 1024 * 1024))
+                if not block or output.write(block) != len(block):
+                    return False
+                digest.update(block)
+                remaining -= len(block)
+            if source.read(1) or digest.hexdigest() != identity["sha256"]:
+                return False
+            output.flush()
+            os.fsync(output.fileno())
+            output.close()
+            os.link(output.name, destination)
+    return True
 
 
 def source_inputs_current(project: Path, identity: JsonDict) -> bool:
@@ -333,6 +368,16 @@ class ProjectExecutionRuntime:
         return None, {**record, "_prepared_contents": contents,
                       "_prepared_configuration_sha256": _signature(resource_configuration(arguments))}
 
+    def _observed_owner(self, arguments: JsonDict) -> str | None:
+        receipt = run_observation(self.executor, target=arguments.get("target"), remote_command="id -un",
+            timeout_seconds=30, tool_id="project-owner", side_effect_level="P3_remote_probe")
+        owner = str(receipt.get("stdout") or "").strip()
+        if (receipt.get("status") != "completed" or receipt.get("exit_code", 0) != 0
+                or receipt.get("timed_out") or receipt.get("stdout_truncated")
+                or not re.fullmatch(r"[A-Za-z0-9_.-]+", owner)):
+            return None
+        return owner
+
     def submit(self, arguments: JsonDict, script: str, protected_outputs: list[str]) -> JsonDict:
         failure, record = self.check_prepared(arguments)
         if failure:
@@ -353,10 +398,8 @@ class ProjectExecutionRuntime:
         if authorization.get("status") != "authorized":
             return _blocked("project_lease_required", authorization=authorization,
                             blockers=authorization.get("blockers") or ["project_lease_required"])
-        owner_result = self.executor(target=arguments.get("target"), remote_command="id -un",
-            timeout_seconds=30, tool_id="project-owner", side_effect_level="P3_remote_probe")
-        owner = str(owner_result.get("stdout") or "").strip()
-        if owner_result.get("status") != "completed" or not re.fullmatch(r"[A-Za-z0-9_.-]+", owner):
+        owner = self._observed_owner(arguments)
+        if owner is None:
             return _blocked("remote_user_identity_unavailable")
         bundle = Path((record.get("preparation_plan") or {})["local_bundle_dir"])
         staged = stage_new_remote_files({**arguments, "max_input_file_bytes": 128_000_000,
@@ -402,11 +445,7 @@ class ProjectExecutionRuntime:
     def capture_scheduler_identity(self, arguments: dict[str, Any], job_id: Any, *, owner: Any=None) -> Any:
         workdir = str(arguments.get("remote_workdir") or "")
         if owner is None:
-            execution = self.executor(target=arguments.get("target"), remote_command="id -un",
-                timeout_seconds=30, tool_id="project-owner", side_effect_level="P3_remote_probe")
-            owner = str(execution.get("stdout") or "").strip()
-            if execution.get("status") != "completed" or not re.fullmatch(r"[A-Za-z0-9_.-]+", owner):
-                owner = None
+            owner = self._observed_owner(arguments)
         scheduler_identity = {"owner": owner, "target": arguments["target"], "workdir": workdir,
                               "job_id": job_id, "submission_received_at_utc": datetime.now(UTC).isoformat()}
         if job_id:
@@ -498,13 +537,15 @@ class ProjectExecutionRuntime:
             # lacks a submission identity. They do not authorize mutations.
             accounting = snapshot.get("jobs", {}).get("accounting_by_job", {}).get(str(job)) or {}
             resources[str(job)] = scheduler_resources({**accounting, **row})
-            if not expected:
+            if not expected.get("owner"):
                 errors[str(job)] = {"failure_class": "scheduler_submission_identity_not_bound"}
                 states.append("UNKNOWN")
                 continue
             owner = str(row.get("User") or row.get("UserId") or "").split("(", 1)[0]
-            if row.get("WorkDir") != arguments.get("remote_workdir") or (
-                expected.get("owner") and owner != expected["owner"]
+            if row.get("WorkDir") != arguments.get("remote_workdir") or owner != expected["owner"] or (
+                expected.get("workdir") and expected["workdir"] != row.get("WorkDir")
+            ) or (
+                expected.get("job_id") is not None and str(expected["job_id"]) != str(job)
             ) or (expected.get("target") and expected["target"] != arguments.get("target")) or (
                 expected.get("submit_time") and row.get("SubmitTime") != expected["submit_time"]
             ):
@@ -524,9 +565,8 @@ class ProjectExecutionRuntime:
                     errors[str(job)] = {"failure_class": "scheduler_submission_identity_not_bound"}
                     states.append("UNKNOWN")
                     continue
-            states.append(str(row.get("JobState") or "UNKNOWN"))
-        terminal = bool(states) and all(state in {"COMPLETED", "CANCELLED", "FAILED", "TIMEOUT",
-            "NODE_FAIL", "OUT_OF_MEMORY", "BOOT_FAIL", "DEADLINE", "OOM"} for state in states)
+            states.append(confirmed_slurm_state(row))
+        terminal = bool(states) and all(state in SLURM_TERMINAL_STATES or state == "PREEMPTED" for state in states)
         if "UNKNOWN" in states:
             status = "unknown"
         elif any(state in {"RUNNING", "COMPLETING", "CONFIGURING"} for state in states):
@@ -540,16 +580,29 @@ class ProjectExecutionRuntime:
                   "scheduler_states": states, "scheduler_resources": resources,
                   "scheduler_terminal_confirmed": terminal,
                   "scheduler_identity_verified": bool(states) and "UNKNOWN" not in states,
-                  "submission_uncertain": False if all(lookup.get(str(job)) for job in jobs) else record.get("submission_uncertain", False),
+                  "submission_uncertain": bool("UNKNOWN" in states and record.get("submission_uncertain")),
                   "observed_at": snapshot.get("observed_at"),
                   "blockers": sorted({str(error.get("failure_class")) for error in errors.values()
                                       if error.get("failure_class")}),
                   "scientific_qualification_passed": False}
-        if pending_identity:
+        if result["submission_uncertain"]:
+            result.update(retry_permitted=False, next_action="reconcile")
+        if pending_identity and result["scheduler_identity_verified"]:
             result["scheduler_identity"] = pending_identity
-        if arguments.get("include_logs") or (arguments.get("include_progress") and status != "pending"):
+        if log_names and (arguments.get("include_logs") or (arguments.get("include_progress") and status != "pending")):
             names = log_names[:4]
-            previous_logs = (record.get("last_observation") or {}).get("logs") or []
+            previous = record.get("last_observation") or {}
+            prior_jobs = ((previous.get("scheduler") or {}).get("jobs") or {}).get("lookup_by_job") or {}
+            # A requeued job can keep both its ID and the same unmodified log.
+            # Progress from the previous allocation is not evidence of a restart.
+            same_allocation = (
+                result["scheduler_identity_verified"] and previous.get("scheduler_identity_verified")
+                and previous.get("job_ids") == jobs
+                and all((lookup.get(str(job)) or {}).get("allocation_epoch")
+                        and lookup[str(job)]["allocation_epoch"] == (prior_jobs.get(str(job)) or {}).get("allocation_epoch")
+                        for job in jobs)
+            )
+            previous_logs = previous.get("logs") if same_allocation else []
             previous_logs = previous_logs if isinstance(previous_logs, list) else []
             command = build_remote_log_tail_command(workdir=arguments["remote_workdir"],
                 names=names, remote_root=arguments["remote_root"], previous=previous_logs)
@@ -558,13 +611,23 @@ class ProjectExecutionRuntime:
             # the complete frame for the existing decoder and checksum checks.
             log_executor = (self.snapshot_executor if self.executor is self._default_executor
                             and self.snapshot_executor is not None else self.executor)
-            execution = log_executor(target=arguments.get("target"), remote_command=command,
-                timeout_seconds=60, tool_id="project-log-tail", side_effect_level="P3_remote_probe")
-            result["logs"] = decode_remote_log_tails(str(execution.get("stdout") or ""), names=names, previous=previous_logs) if (
-                execution.get("status") == "completed" and execution.get("exit_code") == 0
-            ) else [{"name": name, "status": "unavailable"} for name in names]
+            try:
+                execution = log_executor(target=arguments.get("target"), remote_command=command,
+                    timeout_seconds=60, tool_id="project-log-tail", side_effect_level="P3_remote_probe")
+                if not isinstance(execution, dict):
+                    raise ValueError("log_tail_receipt_missing")
+                if (execution.get("status") != "completed" or execution.get("exit_code") != 0
+                        or execution.get("stdout_truncated") or execution.get("timed_out")):
+                    raise ValueError(execution.get("failure_class") or "log_tail_transport_incomplete")
+                result["logs"] = decode_remote_log_tails(
+                    str(execution.get("stdout") or ""), names=names, previous=previous_logs
+                )
+            except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+                result["logs"] = [{"name": name, "status": "unavailable", "failure_class": reason}
+                                  for name in names]
             if result["logs"] and all(row.get("reused") for row in result["logs"]):
-                result["progress"] = (record.get("last_observation") or {}).get("progress")
+                result["progress"] = previous.get("progress")
                 result["progress_reused"] = result["progress"] is not None
         return result
 
@@ -623,7 +686,9 @@ class ProjectExecutionRuntime:
                     **identity[name]} for name in present]}
         remote = str(arguments["remote_workdir"])
         scoped_paths(arguments, remote)
-        maximum = int(arguments.get("max_collection_bytes") or 512 * 1024 * 1024)
+        maximum = arguments.get("max_collection_bytes", 512 * 1024 * 1024)
+        if type(maximum) is not int or maximum < 0:
+            return _blocked("collection_byte_budget_invalid")
         manifest = self._manifest(arguments, names, maximum, allow_missing=True)
         if isinstance(manifest, dict) and manifest.get("status") == "blocked":
             return manifest
@@ -632,6 +697,7 @@ class ProjectExecutionRuntime:
             return _blocked("collected_outputs_missing_or_invalid")
         artifacts, identity = [], {}
         failures = []
+        transfer = {"status": "not_required"}
         context = configured_authorization_context(arguments)
         temp_parent = Path(context["evidence_root"]) / "collection-staging"
         temp_parent.mkdir(exist_ok=True)
@@ -651,35 +717,73 @@ class ProjectExecutionRuntime:
                                   "remote_sha256": digest, "size": size, "reused": reused})
             if pending:
                 paths = [str(Path(temporary) / name) for name in pending]
-                self.transfer(command=["scp", "--",
-                    *[f"{arguments['target']}:{remote}/{name}" for name in pending],
-                    paths[0] if len(paths) == 1 else temporary + "/"],
-                    timeout_seconds=int(arguments.get("timeout_seconds") or 300), workdir=temporary,
-                    expected_outputs=paths, tool_id="scp", env_id="remote:" + arguments["target"],
-                    side_effect_level="P2_local_file_write")
+                try:
+                    receipt = self.transfer(command=["scp", "--",
+                        *[f"{arguments['target']}:{remote}/{name}" for name in pending],
+                        paths[0] if len(paths) == 1 else temporary + "/"],
+                        timeout_seconds=int(arguments.get("timeout_seconds") or 300), workdir=temporary,
+                        expected_outputs=paths, tool_id="scp", env_id="remote:" + arguments["target"],
+                        side_effect_level="P2_local_file_write")
+                except (OSError, subprocess.SubprocessError) as exc:
+                    receipt = {"status": "failed", "failure_class": type(exc).__name__}
+                if not isinstance(receipt, dict):
+                    receipt = {"status": "failed", "failure_class": "transfer_receipt_missing"}
+                transfer = {key: receipt.get(key) for key in ("status", "exit_code", "failure_class", "timed_out")}
+                if transfer["failure_class"] in {"timeout", "TimeoutExpired", "TimeoutError"}:
+                    transfer["timed_out"] = True
+                if (transfer["status"] != "completed" or transfer["exit_code"] != 0
+                        or transfer["timed_out"]):
+                    failures.append("artifact_transfer_incomplete")
                 for name in pending:
                     staged = Path(temporary) / name
-                    if not staged.is_file():
+                    if staged.is_symlink() or not staged.is_file():
                         failures.append("artifact_transfer_failed:" + name)
                         identity.pop(name)
-                    elif file_identity(staged) != identity[name]:
+                    elif staged.stat().st_size != identity[name]["bytes"]:
                         failures.append("artifact_transfer_hash_mismatch:" + name)
                         identity.pop(name)
+            if not identity:
+                return _blocked("artifact_transfer_failed", failures=failures, transfer=transfer)
+            verified_manifest = {name: manifest[name] for name in identity}
+            if pending:
+                second = self._manifest(arguments, list(identity), maximum)
+                if second.get("status") == "blocked":
+                    return {**second, "transfer": transfer}
+                if second != verified_manifest:
+                    return _blocked("remote_outputs_changed_during_collection", transfer=transfer)
+            # Verify the exact bytes published, after the second remote observation.
+            # A failed client can still have delivered a complete subset.
+            for item in artifacts:
+                name = item["name"]
+                if name not in identity:
+                    continue
+                staged = Path(temporary) / name
+                destination = Path(item["local_path"])
+                reason = None
+                try:
+                    assert_no_reparse_path(project, destination)
+                    if item["reused"]:
+                        if pending and file_identity(destination) != identity[name]:
+                            reason = "collected_output_conflict"
+                    elif staged.is_symlink() or not staged.is_file():
+                        reason = "artifact_transfer_failed"
+                    elif not _publish_verified_output(staged, destination, identity[name]):
+                        reason = "artifact_transfer_hash_mismatch"
+                except (FileExistsError, ValueError):
+                    reason = "collected_output_conflict"
+                except OSError:
+                    reason = "artifact_publication_failed"
+                if reason:
+                    failures.append(reason + ":" + name)
+                    identity.pop(name)
             artifacts = [item for item in artifacts if item["name"] in identity]
             if not identity:
-                return _blocked("artifact_transfer_failed", failures=failures)
-            verified_manifest = {name: manifest[name] for name in identity}
-            if pending and self._manifest(arguments, list(identity), maximum) != verified_manifest:
-                return _blocked("remote_outputs_changed_during_collection")
-            workdir.mkdir(parents=True, exist_ok=True)
-            for item in artifacts:
-                if not item["reused"]:
-                    write_new_bytes(Path(item["local_path"]), (Path(temporary) / item["name"]).read_bytes())
+                return _blocked("artifact_transfer_failed", failures=failures, transfer=transfer)
         collection_status = "partial" if failures else "completed"
         return {"status": "partial" if failures else "collected", "output_identity": identity, "output_origin": "collected",
                 "output_collected": True, "integrity_passed": True,
                 "files_written": any(not item["reused"] for item in artifacts),
-                "collection_status": collection_status, "collect_executed": True,
+                "collection_status": collection_status, "collect_executed": True, "transfer": transfer,
                 "blockers": failures, "next_action": "collect" if failures else "analyze",
                 "artifacts": artifacts, "collection": {"collection_status": collection_status, "artifacts": artifacts},
                 "scheduler_terminal_confirmed": bool(require_terminal), "scientific_qualification_passed": False,
@@ -698,11 +802,26 @@ class ProjectExecutionRuntime:
 
     def _manifest(self, arguments: dict[str, Any], names: Any, maximum: Any, *, allow_missing: bool = False) -> Any:
         command = self._remote_workdir_guard(arguments) + "\n" + quote_linux_args(artifact_manifest_command(names, maximum, allow_missing=allow_missing))
-        result = self.executor(target=arguments["target"], remote_command="bash -lc " + quote_linux("set -euo pipefail\n" + command),
-            timeout_seconds=120, tool_id="project-artifact-manifest", side_effect_level="P3_remote_probe")
-        if result.get("status") != "completed" or result.get("exit_code") != 0:
-            return _blocked("artifact_manifest_unavailable", execution=result)
-        return parse_artifact_manifest(str(result.get("stdout") or ""), filenames=names, max_bytes=maximum, allow_missing=allow_missing)
+        executor = self.snapshot_executor if (
+            self.executor is self._default_executor and self.snapshot_executor is not None
+        ) else self.executor
+        try:
+            result = executor(target=arguments["target"], remote_command="bash -lc " + quote_linux("set -euo pipefail\n" + command),
+                timeout_seconds=min(120, int(arguments.get("timeout_seconds") or 120)),
+                tool_id="project-artifact-manifest", side_effect_level="P3_remote_probe")
+        except (OSError, subprocess.SubprocessError) as exc:
+            return _blocked("artifact_manifest_unavailable", failure_class=type(exc).__name__)
+        if not isinstance(result, dict):
+            return _blocked("artifact_manifest_unavailable", failure_class="manifest_receipt_missing")
+        if (result.get("status") != "completed" or result.get("exit_code") != 0
+                or result.get("stdout_truncated") or result.get("timed_out")):
+            return _blocked("artifact_manifest_unavailable", failure_class=result.get("failure_class"),
+                            exit_code=result.get("exit_code"), stdout_truncated=bool(result.get("stdout_truncated")))
+        try:
+            return parse_artifact_manifest(str(result.get("stdout") or ""), filenames=names,
+                                           max_bytes=maximum, allow_missing=allow_missing)
+        except ValueError:
+            return _blocked("artifact_manifest_invalid")
 
     def analyze(self, arguments: JsonDict, parser: Any) -> JsonDict:
         record = latest_task(arguments) or {}

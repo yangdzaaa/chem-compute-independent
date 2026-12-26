@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import contextlib
 import json
-import re
 from contextvars import ContextVar
 from datetime import UTC, datetime
 
+from chem_compute_ops.remote_slurm_monitor import SLURM_TERMINAL_STATES, confirmed_slurm_state
 from chem_mcp_shared import JsonDict
 from monitor_notifications import SCIENCE_EVENTS, WAKEUP_EVENT_TYPES, notification_settings
 
@@ -58,20 +58,7 @@ TERMINAL_DELIVERY_GRACE_SECONDS = 120
 DELIVERY_RETRY_INTERVAL_SECONDS = 5
 
 
-TERMINAL_STATES = {
-    "BOOT_FAIL",
-    "CANCELLED",
-    "COMPLETED",
-    "DEADLINE",
-    "FAILED",
-    "NODE_FAIL",
-    "OOM",
-    "OUT_OF_MEMORY",
-    "PREEMPTED",
-    "REVOKED",
-    "SPECIAL_EXIT",
-    "TIMEOUT",
-}
+TERMINAL_STATES = SLURM_TERMINAL_STATES | {"PREEMPTED"}
 
 
 FAILED_TERMINAL_STATES = TERMINAL_STATES - {"COMPLETED"}
@@ -139,7 +126,4 @@ def _recovering_status(state: JsonDict) -> str:
 
 
 def _state_name(record: object) -> str:
-    if not isinstance(record, dict):
-        return ""
-    raw = str(record.get("JobState") or record.get("State") or record.get("state") or "")
-    return re.split(r"[ +]", raw.strip().upper(), maxsplit=1)[0]
+    return confirmed_slurm_state(record)

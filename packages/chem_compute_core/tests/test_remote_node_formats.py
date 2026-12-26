@@ -33,6 +33,51 @@ def test_gpu_rows_keep_usage_and_reason_in_single_observation(monkeypatch, separ
     assert node["eligible_for_full_node_submit"] and not result["can_promote_to_success"]
 
 
+@pytest.mark.parametrize(("state", "allocation", "data", "capacity", "idle"), [
+    ("mix", 20, "CoreSpecCount=4 CPUSpecList=0-3 ThreadsPerCore=1", 20, 0),
+    ("mix", 16, "CPUEfctv=20 CoreSpecCount=4 CPUSpecList=0-3", 20, 4),
+    ("mix", 19, "CPUSpecList=0-1,4,6 ThreadsPerCore=1", 20, 1),
+    ("idle", 0, "CPUEfctv=20", 20, 20),
+    ("mix", 8, "CoreSpecCount=4 ThreadsPerCore=2", 16, 8),
+    ("drain", 0, "CPUEfctv=20", 20, 0),
+    ("mix", 20, "CoreSpecCount=4 CPUSpecList=0-3 CPUEfctv=24", None, None),
+    ("mix", 20, "CoreSpecCount=4 CPUSpecList=0-1 ThreadsPerCore=1", None, None),
+    ("mix", 20, "CPUSpecList=0-2,2-3 ThreadsPerCore=1", None, None),
+    ("mix", 20, "CPUEfctv=16", None, None),
+    ("mix", 20, "CPUEfctv=unknown", None, None),
+    ("mix", 20, "", None, None),
+])
+def test_effective_capacity_uses_one_specialization_source(state, allocation, data, capacity, idle):
+    remote = load_mcp_module("servers.remote_cluster")
+    cpu_state = f"{allocation}/{24-allocation}/0/24"
+    info = f"node4|{state}|24|{cpu_state}|batch|none"
+    control = f"NodeName=node4 CPUAlloc={allocation} CPUTot=24 {data}"
+    result = remote.remote_node_status({"fixture_stdout": info + "\n__CHEM_NODE_CPU__\n" + control})
+    node, = result["nodes"]
+    assert node["cpu_state"] == cpu_state and node["cpus"] == "24"
+    assert node["effective_cpus"] == capacity and node["schedulable_idle_cpus"] == idle
+    assert result["parse_status"] == "valid"
+
+
+@pytest.mark.parametrize("bad", ["missing", "changed", "duplicate", "truncated"])
+def test_cpu_evidence_does_not_mask_a_partial_or_changed_snapshot(monkeypatch, bad):
+    remote = load_mcp_module("servers.remote_cluster")
+
+    def read(args, command, **kwargs):
+        assert "sinfo " in command and "scontrol show node" in command
+        info = "node4|mix|24|20/4/0/24|batch|none"
+        row = "NodeName=node4 CPUAlloc=20 CPUTot=24 CPUEfctv=20"
+        control = {"missing": "", "changed": row.replace("Alloc=20", "Alloc=19"),
+                   "duplicate": row + "\n" + row, "truncated": row}[bad]
+        return info + "\n__CHEM_NODE_CPU__\n" + control, {
+            "status": "completed", "exit_code": 0, "stdout_truncated": bad == "truncated",
+        }
+
+    monkeypatch.setattr(remote, "remote_text_or_fixture", read)
+    node, = remote.remote_node_status({})["nodes"]
+    assert node["cpu_state"] == "20/4/0/24" and node["schedulable_idle_cpus"] is None
+
+
 def test_fixed_width_requires_exact_padding_and_complete_cpu_fields():
     remote = load_mcp_module("servers.remote_cluster")
     damaged = [_row()[:-1], _row() + "x", _row().replace("0/64/0/64", "0/64/x/64"), _row(name="x"*64)]
@@ -55,9 +100,12 @@ def test_gpu_skill_fixed_width_with_partial_recovery(tmp_path):
         validate(args["arguments"], schema["inputSchema"])
         partial = call_mcp_tool(process, "chem_compute_call_tool", args, 4)["result"]
         assert partial["parse_status"] == "partial" and partial["query"]["parse_failure_count"] == 1
-        args["arguments"].update(nodes=[partial["nodes"][0]["node"]], fixture_stdout=_row())
+        args["arguments"].update(nodes=[partial["nodes"][0]["node"]], fixture_stdout=(
+            _row() + "\n__CHEM_NODE_CPU__\nNodeName=node4 CPUAlloc=0 CPUTot=64 CPUEfctv=60 CoreSpecCount=4"
+        ))
         result = call_mcp_tool(process, "chem_compute_call_tool", args, 5)["result"]
         assert result["parse_status"] == "valid" and result["nodes"][0]["gres_used"] == "gpu:a100:1(IDX:2)"
+        assert result["nodes"][0]["schedulable_idle_cpus"] == 60
         assert not result["can_promote_to_success"]
     finally:
         process.terminate()

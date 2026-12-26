@@ -22,17 +22,18 @@ from chem_compute_core.transport_observation import (
 from chem_compute_ops.remote_observation import (
     SLURM_ACCOUNTING_UNAVAILABLE,
     matching_scontrol_jobs,
+    run_observation,
     slurm_accounting_unavailable,
 )
 from chem_compute_ops.remote_observation import compact_process_result as compact_process_result
 from chem_compute_ops.remote_observation import parse_sacct_jobs as parse_sacct_jobs
 from chem_compute_ops.remote_observation import parse_scontrol_jobs as parse_scontrol_jobs
+from chem_compute_ops.remote_observation import remote_text_or_fixture as _read_remote_text
 from chem_mcp_shared import (
     PROJECT_ROOT,
     REMOTE_DEFAULT_TARGET,
     REMOTE_PROJECT_ROOT,
     JsonDict,
-    is_transient_ssh_disconnect,
     known_remote_targets,
     normalize_remote_target,
     optional_string,
@@ -127,7 +128,7 @@ def _terminal_allocations(payload: str, wanted: set[str]) -> JsonDict:
         if start < submit or not re.fullmatch(r"[0-9]+:[0-9]+", row["ExitCode"]):
             continue
         if (row["JobState"] == "COMPLETED" and row["ExitCode"] == "0:0") or re.fullmatch(
-            r"CANCELLED( by [0-9]+)?|FAILED|TIMEOUT|OUT_OF_MEMORY|NODE_FAIL|BOOT_FAIL|DEADLINE|PREEMPTED",
+            r"CANCELLED( by [0-9]+)?|FAILED|TIMEOUT|OUT_OF_MEMORY|NODE_FAIL|BOOT_FAIL|DEADLINE",
             row["JobState"],
         ):
             confirmed[job] = row
@@ -173,8 +174,10 @@ def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
         command = _queue_and_accounting_command(
             account_ids, fields, int(arguments.get("timeout_seconds") or 60)
         )
+    budget = arguments.get("timeout_seconds") or 60
+    deadline = monotonic() + budget
     stdout, execution = remote_text_or_fixture(
-        arguments,
+        {**arguments, "_read_deadline": deadline},
         command,
         tool_id="squeue",
         side_effect_level="P3_remote_probe",
@@ -203,15 +206,21 @@ def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
         accounting.pop(row["job_id"], None)
     rechecks = []
     unseen = sorted(expected.keys() - {j["job_id"] for j in jobs})
-    if arguments.get("fixture_stdout") is None and execution.get("status") == "completed":
+    if (arguments.get("fixture_stdout") is None and execution.get("status") == "completed"
+            and not execution.get("stdout_truncated")):
         for offset in range(0, len(unseen), 128):
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                rechecks.append({"status": "not_run", "failure_class": "queue_deadline_exceeded"})
+                break
             batch = unseen[offset:offset + 128]
             extra, receipt = remote_text_or_fixture(
-                arguments, f"squeue {user_filter}--jobs={','.join(batch)} -h -o {fields}",
+                {**arguments, "timeout_seconds": remaining, "_read_deadline": deadline},
+                f"squeue {user_filter}--jobs={','.join(batch)} -h -o {fields}",
                 tool_id="squeue", side_effect_level="P3_remote_probe", preserve_stdout=True,
             )
             rechecks.append(receipt)
-            if receipt.get("status") != "completed":
+            if receipt.get("status") != "completed" or receipt.get("stdout_truncated"):
                 break
             added, errors = parse_squeue_rows_with_diagnostics(extra)
             jobs.extend(j for j in added if j["job_id"] in batch)
@@ -323,6 +332,83 @@ _GPU_FIELDS = (
 )
 
 
+_CPU_MARKER = "__CHEM_NODE_CPU__"
+
+
+def node_cpu_command(sinfo_command: str) -> str:
+    """One SSH round trip. Only project CPU metadata from the controller."""
+    return (
+        sinfo_command + " && { printf '\\n" + _CPU_MARKER + "\\n'; "
+        "(set -o pipefail; scontrol show node -o | awk '"
+        "{for(i=1;i<=NF;i++) if ($i ~ /^(NodeName|CPUAlloc|CPUTot|CPUEfctv|CoreSpecCount|"
+        "CPUSpecList|ThreadsPerCore)=/) printf \"%s \",$i; print \"\"}') "
+        "|| printf '__CPU_UNAVAILABLE__\\n'; }"
+    )
+
+
+def _specialized_cpu_count(text: str, total: int) -> int:
+    end = -1
+    count = 0
+    for item in text.split(","):
+        if not re.fullmatch(r"[0-9]+(?:-[0-9]+)?", item):
+            raise ValueError
+        first, _, last = item.partition("-")
+        start, stop = int(first), int(last or first)
+        if not end < start <= stop < total:
+            raise ValueError
+        count += stop - start + 1
+        end = stop
+    return count
+
+
+def _effective_capacity(node: JsonDict, info: dict[str, str]) -> tuple[int, int]:
+    total = int(info["CPUTot"])
+    allocated, idle, other, observed = map(int, node["cpu_state"].split("/"))
+    if (total <= 0 or int(node["cpus"]) != total or total != observed or min(allocated, idle, other) < 0
+            or allocated + idle + other != total or allocated != int(info["CPUAlloc"])):
+        raise ValueError
+    if "CPUEfctv" in info:
+        # Already excludes specialization. Never subtract CoreSpecCount twice.
+        capacity = int(info["CPUEfctv"])
+        if not 0 <= int(info.get("CoreSpecCount", "0")) <= total - capacity:
+            raise ValueError
+    else:
+        threads = int(info["ThreadsPerCore"])
+        if threads < 1:
+            raise ValueError
+        reserved = int(info["CoreSpecCount"]) * threads if "CoreSpecCount" in info else None
+        if "CPUSpecList" in info:
+            listed = _specialized_cpu_count(info["CPUSpecList"], total)
+            if listed % threads or (reserved is not None and reserved != listed):
+                raise ValueError
+            reserved = listed
+        if reserved is None:
+            raise ValueError
+        capacity = total - reserved
+    if not allocated <= capacity <= total:
+        raise ValueError
+    if node["state"].lower() not in {"idle", "mix", "mixed"}:
+        return capacity, 0
+    return capacity, min(idle, capacity - allocated)
+
+
+def _apply_node_capacity(nodes: list[JsonDict], control: str) -> None:
+    records: dict[str, dict[str, str]] = {}
+    if "__CPU_UNAVAILABLE__" not in control:
+        for line in control.splitlines():
+            fields = re.findall(r"(\w+)=(\S+)", line)
+            info = dict(fields)
+            name = info.get("NodeName")
+            if name:
+                records[name] = info if name not in records and len(info) == len(fields) else {}
+    for node in nodes:
+        try:
+            capacity, idle = _effective_capacity(node, records[node["node"]])
+        except (KeyError, ValueError):
+            capacity = idle = None
+        node.update(effective_cpus=capacity, schedulable_idle_cpus=idle)
+
+
 def remote_node_status(arguments: JsonDict) -> JsonDict:
     requested_nodes = [str(node) for node in arguments.get("nodes") or []]
     dedupe = arguments.get("dedupe", True)
@@ -334,14 +420,21 @@ def remote_node_status(arguments: JsonDict) -> JsonDict:
         command = f"sinfo -h -N -O '{fields}'"
     stdout, execution = remote_text_or_fixture(
         arguments,
-        command,
+        node_cpu_command(command),
         tool_id="sinfo",
         side_effect_level="P3_remote_probe",
         preserve_stdout=True,
     )
+    if (execution.get("stdout_truncated") or execution.get("timed_out")
+            or execution.get("status") not in {"fixture", "completed"} or execution.get("exit_code") not in (0, None)):
+        stdout = stdout.partition("\n" + _CPU_MARKER + "\n")[0]
     nodes, parse_failures = parse_sinfo_rows_with_diagnostics(
         stdout, columns=None if arguments.get("fixture_stdout") is not None else (8 if arguments.get("include_gpu") else 6)
     )
+    stdout = stdout.partition("\n" + _CPU_MARKER + "\n")[0]
+    for node in nodes:
+        node.setdefault("effective_cpus", None)
+        node.setdefault("schedulable_idle_cpus", None)
     raw_node_count = len(nodes)
     partition_topology = parse_partition_topology(str(arguments.get("fixture_partition_stdout") or ""))
     if requested_nodes:
@@ -505,7 +598,7 @@ class _JobDetailBatch:
         self.transport: JsonDict | None = None
         self.frames: dict[str, JsonDict] = {}
 
-    def _read(self, target: str | None, timeout: int) -> None:
+    def _read(self, target: str | None, timeout: float) -> None:
         from servers.remote_monitor_snapshot import (
             MonitorFrameDecodeError,
             _framed_script,
@@ -523,7 +616,8 @@ class _JobDetailBatch:
                 'emit_monitor_frame sacct "$ids" scheduler_accounting_lookup_failed sacct -j "$ids" '
                 + _ACCOUNTING_COLUMNS + " --units=M -P",
             ])
-        result = run_remote_snapshot_process(
+        result = run_observation(
+            run_remote_snapshot_process,
             target=target, timeout_seconds=timeout, tool_id="scontrol",
             side_effect_level="P3_remote_probe",
             remote_command="bash -c " + quote_linux(_framed_script(commands, timeout, timeout)),
@@ -582,7 +676,7 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
         if not fixture_mode and remaining <= 0 and not (batch and batch.transport is not None):
             return "", {"status": "not_run", "failure_class": "job_detail_deadline_exceeded", "tool_id": tool_id}
         payload, receipt = remote_text_or_fixture(
-            {**arguments, "timeout_seconds": max(1, min(timeout, int(remaining))),
+            {**arguments, "timeout_seconds": min(timeout, remaining),
              "_detail_batch": batch, "_probe_id": job},
             command,
             tool_id=tool_id,
@@ -731,9 +825,13 @@ def remote_project_tree(arguments: JsonDict) -> JsonDict:
     capped = len(entries) > max_entries
     clipped = bool(execution.get("stdout_truncated"))
     # Only the limiter closing a full pipe can legitimately stop find early.
+    diagnostics = str(execution.get("stderr") or "").splitlines()
     pipe_closed = (
-        len(entries) == limit and not clipped and execution.get("exit_code") == 141
-        and not execution.get("stderr") and stdout.endswith("\0")
+        len(entries) == limit and not clipped and not execution.get("timed_out") and execution.get("exit_code") == 141
+        and stdout.endswith("\0") and all(re.fullmatch(
+            r"(?:/bin/)?(?:ba)?sh: warning: setlocale: LC_ALL: cannot change locale \([A-Za-z0-9_.-]+\)",
+            line,
+        ) for line in diagnostics)
     )
     if pipe_closed:
         execution = dict(execution, status="completed", failure_class=None, limit_reached=True)
@@ -936,33 +1034,11 @@ def remote_text_or_fixture(
     batch = arguments.get("_detail_batch")
     if isinstance(batch, _JobDetailBatch):
         return batch.probe(arguments, tool_id)
-    fixture_stdout = arguments.get("fixture_stdout")
-    if fixture_stdout is not None:
-        return str(fixture_stdout), {
-            "status": "fixture",
-            "tool_id": tool_id,
-            "command_preview": remote_command,
-        }
     runner = run_remote_snapshot_process if preserve_stdout else run_remote_process
-    call = dict(
-        target=normalize_remote_target(optional_string(arguments.get("target"))),
-        remote_command=remote_command,
-        timeout_seconds=int(arguments.get("timeout_seconds") or 60),
-        tool_id=tool_id,
-        side_effect_level=side_effect_level,
+    return _read_remote_text(
+        {**arguments, "_executor": runner}, remote_command, tool_id=tool_id,
+        side_effect_level=side_effect_level, preserve_stdout=preserve_stdout, clock=monotonic,
     )
-    deadline = monotonic() + call["timeout_seconds"]
-    result = runner(**call)
-    retry = tool_id in {"sinfo", "squeue"} and is_transient_ssh_disconnect(result)
-    if retry and preserve_stdout:
-        call["timeout_seconds"] = deadline - monotonic()
-        retry = call["timeout_seconds"] > 0
-    if retry:
-        result = runner(**call)
-    receipt = compact_process_result(result)
-    if retry:
-        receipt["retried_after_ssh_disconnect"] = True
-    return str(result.get("stdout") or ""), receipt
 
 
 def resolve_remote_observation_target(
@@ -1103,6 +1179,7 @@ def _fixed_sinfo_fields(line: str) -> list[str]:
 
 
 def parse_sinfo_rows_with_diagnostics(stdout: str, *, columns: int | None = None) -> tuple[list[JsonDict], list[str]]:
+    stdout, marker, control = stdout.partition("\n" + _CPU_MARKER + "\n")
     nodes: list[JsonDict] = []
     failures: list[str] = []
     keys = ["node", "state", "cpus", "cpu_state"]
@@ -1140,6 +1217,8 @@ def parse_sinfo_rows_with_diagnostics(stdout: str, *, columns: int | None = None
             expanded = dict(row)
             expanded["node"] = node_name
             nodes.append(expanded)
+    if marker:
+        _apply_node_capacity(nodes, control)
     return nodes, failures
 
 
@@ -1161,6 +1240,7 @@ def dedupe_sinfo_nodes(nodes: list[JsonDict]) -> list[JsonDict]:
                 current["partitions"].append(partition)
         if any(current.get(key) != node.get(key) for key in ("state", "cpus", "cpu_state")):
             current["state"] = "conflict"
+            current.update(effective_cpus=None, schedulable_idle_cpus=None)
         for key in ("gres", "gres_used"):
             if current.get(key) != node.get(key):
                 current[key] = None
@@ -1206,6 +1286,8 @@ def node_full_node_eligibility(node: JsonDict) -> tuple[bool, str]:
     if len(parts) == 4:
         allocated, idle, other, total = parts[:4]
         if allocated == 0 and idle == total == cpus and other == 0:
+            if node.get("effective_cpus") == 0:
+                return False, "all_cpus_specialized"
             return True, "idle_all_cpus_free"
         return False, "cpu_state_not_fully_free"
     return False, "cpu_state_not_fully_free"

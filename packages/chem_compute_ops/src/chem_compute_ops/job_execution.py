@@ -16,6 +16,11 @@ from typing import Any
 
 from chem_compute_core.project_engine import clock_duration_seconds
 from chem_compute_core.runtime_support import JsonDict, optional_string, quote_linux
+from chem_compute_core.slurm_queue import (
+    SLURM_CLUSTER_SUFFIX,
+    SLURM_JOB_NUMBER,
+    active_queue_command,
+)
 
 from chem_compute_ops.project_authorization import (
     AuthorizationTicketRootPolicyError,
@@ -375,7 +380,7 @@ def active_queue_guard(workdir: str, logical_id: str = "") -> tuple[str, ...]:
     return (
         "submission_blocker=scheduler_observation_failed",
         'if [[ ${queue_conflict_rows+x} ]]; then queue_rows="$queue_conflict_rows"; else '
-        "queue_rows=$(squeue --noheader --states=PENDING,RUNNING,CONFIGURING,COMPLETING --format='%j|%Z'); fi",
+        f"queue_rows=$({active_queue_command(count_nodes=False)}); fi",
         'while IFS= read -r queue_row; do',
         '    if [[ -z "$queue_row" ]]; then continue; fi',
         '    [[ "$queue_row" == *"|"* ]] || exit 1',
@@ -578,22 +583,30 @@ trap finish_submit EXIT""",
         )
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         execution = {"status": "unknown", "error": type(exc).__name__}
-    match = re.fullmatch(r"([0-9]+)(?:;[^\s]+)?", str(execution.get("stdout") or "").strip())
-    blocked = re.search(
+    if not isinstance(execution, dict):
+        execution = {"status": "unknown", "error": "submission_receipt_missing"}
+    stdout = str(execution.get("stdout") or "").strip()
+    match = re.fullmatch(f"({SLURM_JOB_NUMBER}){SLURM_CLUSTER_SUFFIX}", stdout) if len(stdout) <= 128 else None
+    blocked = re.findall(
         r"^CHEM_COMPUTE_SUBMIT_BLOCKED:([a-z_]+)$",
         str(execution.get("stderr") or ""),
         re.MULTILINE,
     )
-    complete = execution.get("status") == "completed" and not execution.get("stdout_truncated")
-    job_id = match.group(1) if complete and match else None
-    if prepare_only and complete and str(execution.get("stdout") or "").strip() == "CHEM_COMPUTE_SCRIPT_GENERATED":
+    intact = not execution.get("stdout_truncated") and not execution.get("timed_out")
+    complete = (
+        intact and execution.get("status") == "completed" and execution.get("exit_code", 0) == 0
+        and not blocked
+    )
+    job_id = match.group(1) if not prepare_only and complete and match else None
+    if prepare_only and complete and stdout == "CHEM_COMPUTE_SCRIPT_GENERATED":
         status, blockers = "generated", []
     elif prepare_only:
         status, blockers = "blocked", ["jobsub_generation_failed"]
     elif job_id is not None:
         status, blockers = "submitted", []
-    elif execution.get("exit_code") == 69 and blocked is not None:
-        status, blockers = "blocked", [blocked.group(1)]
+    elif (execution.get("exit_code") == 69 and len(blocked) == 1 and intact
+          and not stdout and not execution.get("stderr_truncated")):
+        status, blockers = "blocked", blocked
     else:
         status, blockers = "uncertain", ["submission_not_confirmed_check_remote_lock_before_retry"]
     result = {

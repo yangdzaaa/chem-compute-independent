@@ -9,6 +9,7 @@ import time
 from datetime import UTC, datetime
 
 from chem_compute_core.runtime_support import JsonDict, normalize_remote_target, quote_linux_args
+from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES
 
 from chem_compute_ops import remote_observation as remote_cluster
 
@@ -34,17 +35,6 @@ _ACTIVE_STATES = {
     "STOPPED",
     "SUSPENDED",
     "UPDATE_DB",
-}
-_TERMINAL_STATES = {
-    "BOOT_FAIL",
-    "CANCELLED",
-    "COMPLETED",
-    "DEADLINE",
-    "FAILED",
-    "NODE_FAIL",
-    "OOM",
-    "OUT_OF_MEMORY",
-    "TIMEOUT",
 }
 _TRANSITION_STATES = {"PREEMPTED", "REVOKED"}
 # These fields are supported by the configured cluster's sacct --helpformat.
@@ -139,7 +129,7 @@ def _decorate_allocation(row: JsonDict | None) -> JsonDict | None:
 
 
 def _execution_succeeded(execution: JsonDict) -> bool:
-    if execution.get("stdout_truncated"):
+    if execution.get("stdout_truncated") or execution.get("timed_out"):
         return False
     if execution.get("status") == "fixture":
         return True
@@ -158,12 +148,24 @@ def _valid_job_ids(raw: object) -> list[str]:
 def _state(row: JsonDict | None) -> str:
     if not isinstance(row, dict):
         return ""
-    raw = str(row.get("JobState") or row.get("State") or "").strip().upper()
+    raw = str(row.get("JobState") or row.get("State") or row.get("state") or "").strip().upper()
     if raw.endswith("+"):
         return ""
     if re.fullmatch(r"CANCELLED BY [0-9]+", raw):
         return "CANCELLED"
     return raw
+
+
+def confirmed_slurm_state(record: object) -> str:
+    """Interpret one state without promoting a flag, clipped value or transition."""
+    if not isinstance(record, dict):
+        return ""
+    state = _state(record)
+    if state in _ACTIVE_STATES or state in SLURM_TERMINAL_STATES:
+        return state
+    if state == "PREEMPTED" and str(record.get("Requeue")) == "0":
+        return state
+    return "UNKNOWN"
 
 
 def _canonical_job_record(row: JsonDict, job_id: str) -> JsonDict:
@@ -180,9 +182,11 @@ def _canonical_job_record(row: JsonDict, job_id: str) -> JsonDict:
     return record
 
 
-def _scontrol_row(stdout: str, job_id: str) -> JsonDict | None:
+def _scontrol_row(stdout: str, job_id: str) -> tuple[JsonDict | None, bool]:
     matches = remote_cluster.matching_scontrol_jobs(stdout, job_id)
-    return _canonical_job_record(matches[0], job_id) if len(matches) == 1 else None
+    if len(matches) != 1:
+        return None, len(matches) > 1
+    return _canonical_job_record(matches[0], job_id), False
 
 
 def _group_accounting(stdout: str, job_ids: list[str]) -> dict[str, str]:
@@ -324,6 +328,7 @@ def _source_record(
         record["error"] = {
             "failure_class": str(
                 execution.get("failure_class")
+                or ("scheduler_command_timeout" if execution.get("timed_out") else "")
                 or ("scheduler_output_truncated" if execution.get("stdout_truncated") else "")
                 or ("scheduler_command_exit_nonzero" if execution.get("status") == "completed" else "scheduler_command_failed")
             )
@@ -340,13 +345,14 @@ def _snapshot_status(sources: list[JsonDict]) -> str:
 
 def _observe_job(
     job_id: str,
-    scontrol_stdout: str,
+    controller: JsonDict | None,
     sacct_stdout: str,
     *,
-    scontrol_ok: bool,
+    duplicate: bool,
     sacct_ok: bool,
 ) -> tuple[JsonDict | None, JsonDict | None, str | None]:
-    controller = _scontrol_row(scontrol_stdout, job_id) if scontrol_ok else None
+    if duplicate:
+        return None, None, "scheduler_job_duplicate"
     account_rows, has_child_rows = _sacct_rows(sacct_stdout, job_id) if sacct_ok else ([], False)
     accounting = _decorate_allocation(account_rows[0]) if len(account_rows) == 1 else None
 
@@ -372,10 +378,10 @@ def _observe_job(
             "JobState": "UNKNOWN",
         }), accounting, "scheduler_terminal_state_unconfirmed"
 
-    if controller is not None and controller_state in _TERMINAL_STATES:
+    if controller is not None and controller_state in SLURM_TERMINAL_STATES:
         return _decorate_allocation(controller), accounting, None
 
-    if controller is not None and controller_state not in (_ACTIVE_STATES | _TERMINAL_STATES):
+    if controller is not None:
         return _decorate_allocation({
             **controller,
             "ObservedJobState": controller.get("JobState", ""),
@@ -396,16 +402,9 @@ def _observe_job(
             "JobState": "UNKNOWN",
         }), accounting, "scheduler_terminal_state_unconfirmed"
 
-    if accounting_state in _TERMINAL_STATES:
+    if accounting_state in SLURM_TERMINAL_STATES:
         return accounting, accounting, None
 
-    if controller is not None:
-        return _decorate_allocation({
-            **controller,
-            "ObservedJobState": controller.get("JobState", ""),
-            "JobState": "UNKNOWN",
-            **_identity_fields(controller, source="scontrol"),
-        }), accounting, "scheduler_state_unknown"
     if accounting is not None:
         return _decorate_allocation({
             **accounting,
@@ -465,15 +464,21 @@ def remote_slurm_monitor_snapshot(arguments: JsonDict, *, controller_batch=None)
     if (controller_batch and len(job_ids) > 1 and not fixture_mode
             and not command_prefix and not arguments.get("_executor")):
         batch = controller_batch(job_ids, include_sacct=False)
+    def controller_record(output, receipt, job_id):
+        row, duplicate = _scontrol_row(output, job_id) if _execution_succeeded(receipt) else (None, False)
+        return row, duplicate, receipt
+
     controllers = {}
     if batch is not None:
         for job_id in job_ids:
-            controllers[job_id] = batch.probe(
+            output, receipt = batch.probe(
                 {**arguments, "_probe_id": job_id, "timeout_seconds": requested_timeout}, "scontrol"
             )
+            controllers[job_id] = controller_record(output, receipt, job_id)
     accounting_ids = []
-    for job_id, (payload, execution) in controllers.items():
-        row = _scontrol_row(payload, job_id) if _execution_succeeded(execution) else None
+    for job_id, (row, duplicate, _) in controllers.items():
+        if duplicate:
+            continue
         if row is None or (_state(row) not in _ACTIVE_STATES and not _has_heterogeneous_identity(row)
                            and not _is_array_parent(job_id, row, False)):
             accounting_ids.append(job_id)
@@ -495,16 +500,22 @@ def remote_slurm_monitor_snapshot(arguments: JsonDict, *, controller_batch=None)
         return groups.get(job_id, ""), dict(receipt)
 
     for job_id in job_ids:
-        scontrol_command = quote_linux_args([*command_prefix, "scontrol", "show", "job", job_id, "-o"])
-        scontrol_stdout, scontrol_execution = controllers.get(job_id) or probe(scontrol_command, f"slurm-scontrol:{job_id}")
+        if job_id in controllers:
+            controller_row, duplicate, scontrol_execution = controllers[job_id]
+        else:
+            command = quote_linux_args([*command_prefix, "scontrol", "show", "job", job_id, "-o"])
+            output, receipt = probe(command, f"slurm-scontrol:{job_id}")
+            controller_row, duplicate, scontrol_execution = controller_record(output, receipt, job_id)
         scontrol_ok = _execution_succeeded(scontrol_execution)
-        controller_row = _scontrol_row(scontrol_stdout, job_id) if scontrol_ok else None
-        if controller_row is not None and (
+        if duplicate:
+            sacct_stdout = ""
+            sacct_execution = {"status": "not_run", "failure_class": "scheduler_job_duplicate"}
+        elif controller_row is not None and (
             _has_heterogeneous_identity(controller_row)
             or _is_array_parent(job_id, controller_row, False)
         ):
             sacct_stdout = ""
-            sacct_execution: JsonDict = {
+            sacct_execution = {
                 "status": "not_run",
                 "failure_class": "unsupported_job_identity",
             }
@@ -546,9 +557,9 @@ def remote_slurm_monitor_snapshot(arguments: JsonDict, *, controller_batch=None)
 
         selected, accounting, failure = _observe_job(
             job_id,
-            scontrol_stdout,
+            controller_row,
             sacct_stdout,
-            scontrol_ok=scontrol_ok,
+            duplicate=duplicate,
             sacct_ok=sacct_ok,
         )
         lookup[job_id] = selected
