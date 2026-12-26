@@ -142,6 +142,11 @@ def vasp_soc_magnetism_check(arguments: JsonDict) -> JsonDict:
     return result
 
 
+def _distinct_files(paths: list[Path]) -> bool:
+    """A different filename may be a hard link to the same calculation."""
+    return len({(info.st_dev, info.st_ino) for info in map(Path.stat, paths)}) == len(paths)
+
+
 def vasp_charge_post_check(arguments: JsonDict) -> JsonDict:
     from servers.vasp_family_checks import vasp_family_result
 
@@ -168,12 +173,11 @@ def vasp_charge_post_check(arguments: JsonDict) -> JsonDict:
                 )
                 for point in series["points"]
             ]
-            outcars = {outcar for _, outcar, _ in points}
-            if len(outcars) != len(points) or any(
+            if any(
                 path is not None and (not path.is_relative_to(workdir) or not path.is_file())
                 for _, outcar, locpot in points
                 for path in (outcar, locpot)
-            ):
+            ) or not _distinct_files([outcar for _, outcar, _ in points]):
                 raise ValueError("distinct_charge_series_outcars_required_under_workdir")
             if len({charge for charge, _, _ in points}) != len(points):
                 raise ValueError("distinct_charge_series_charges_required")
@@ -220,13 +224,15 @@ def vasp_charge_post_check(arguments: JsonDict) -> JsonDict:
                 result["elf"] = inspect_elf_grid(workdir)
             except (ImportError, OSError, ValueError, IndexError) as exc:
                 result["elf"] = {"status": "unavailable", "reason": str(exc)}
+                result["status"] = "needs_attention"
+                result["blockers"].append("elf_grid_unavailable")
         return result
     paths = [(workdir / sources[role]).resolve() for role in ("system", "slab", "adsorbate")]
     if any(not path.is_relative_to(workdir) or not path.is_file() for path in paths):
         return {"status": "BLOCK", "blockers": ["charge_grid_files_required_under_workdir"]}
-    if len(set(paths)) != len(paths):
-        return {"status": "BLOCK", "blockers": ["distinct_charge_grid_files_required"]}
     try:
+        if not _distinct_files(paths):
+            return {"status": "BLOCK", "blockers": ["distinct_charge_grid_files_required"]}
         if sources.get("verify_reference_inputs"):
             verify_charge_difference_incars(workdir, paths)
         output = None
@@ -252,8 +258,8 @@ def inspect_elf_grid(workdir: Path) -> JsonDict:
     import numpy as np
     from pymatgen.io.vasp.outputs import Elfcar
 
-    path = (workdir / "ELFCAR").resolve()
-    if not path.is_relative_to(workdir) or not path.is_file():
+    path = workdir / "ELFCAR"
+    if path.is_symlink() or not path.is_file() or not path.stat().st_size:
         raise ValueError("elfcar_required_under_workdir")
     elf = Elfcar.from_file(path)
     channels = {}

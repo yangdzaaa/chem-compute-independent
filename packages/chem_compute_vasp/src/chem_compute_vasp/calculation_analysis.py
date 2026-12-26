@@ -562,16 +562,19 @@ def _electronic_collector(observe: Any = None):
             if "TOTEN" in line or ("Iteration" in line and cycles.ITERATION.search(line)):
                 sigma = None
             cycles.consume_line(line)
-            if "sigma->0" not in line and "meV" not in line:
+            if "sigma->0" not in line and "f" not in line:
                 continue
             for energy in _SIGMA_ENERGY_RECORD.finditer(line):
                 # A malformed final sigma record invalidates the old value;
                 # neither its numeric prefix nor TOTEN may replace this energy.
                 sigma = _finite_outcar_energy_number(line[energy.end() :].strip())
-            mode = re.search(
-                r"^\s*(\d+)\s+(f(?:/i)?)\s*=.*?([+\-\d.Ee]+)\s+cm-1.*?([+\-\d.Ee]+)\s+meV", line
-            )
-            if mode:
+            if re.match(r"^\s*\d+\s+f(?:/i)?\s*=", line):
+                mode = re.fullmatch(
+                    r"\s*(\d+)\s+(f(?:/i)?)\s*=\s*[+\-\d.Ee]+\s+THz\b.*?"
+                    r"\s([+\-\d.Ee]+)\s+cm-1\s+([+\-\d.Ee]+)\s+meV\s*", line
+                )
+                if not mode:
+                    raise ValueError("invalid_frequency_mode_record")
                 index = int(mode[1])
                 if index in modes:
                     raise ValueError("duplicate_frequency_mode_index")
