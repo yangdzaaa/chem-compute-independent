@@ -5,7 +5,8 @@
 const fs = require("node:fs"), path = require("node:path"), http = require("node:http"), assert = require("node:assert/strict"), crypto = require("node:crypto");
 const { chromium } = require("@playwright/test");
 const evidence = process.env.CHEM_COMPUTE_FRONTEND_EVIDENCE;
-const backend = process.env.CHEM_COMPUTE_WORKBENCH_URL;
+const { loopback, fixture } = require("./live-target.cjs");
+const backend = loopback(process.env.CHEM_COMPUTE_WORKBENCH_URL);
 const project = process.env.CHEM_COMPUTE_WORKBENCH_PROJECT;
 if (!evidence || !backend || !project) throw new Error("Set external CHEM_COMPUTE_FRONTEND_EVIDENCE, CHEM_COMPUTE_WORKBENCH_URL, and isolated CHEM_COMPUTE_WORKBENCH_PROJECT.");
 const apiRoot = `/api/projects/${encodeURIComponent(project)}`;
@@ -25,7 +26,7 @@ const server = http.createServer((request, response) => {
       const bytes = Buffer.concat(chunks), entry = { method: request.method, path: url.pathname, body: bytes.length ? JSON.parse(bytes.toString()) : null }; requests.push(entry);
       // Preserve the browser-facing loopback Host and Origin together, as an
       // ordinary reverse proxy does; API same-origin validation stays active.
-      const forwarded = http.request(new URL(request.url, backend), { method: request.method, headers: request.headers }, incoming => {
+      const forwarded = http.request(backend + url.pathname + url.search, { method: request.method, headers: request.headers }, incoming => {
         entry.status = incoming.statusCode; response.writeHead(incoming.statusCode, incoming.headers); incoming.pipe(response);
       });
       forwarded.on("error", error => { errors.push(error.stack); response.writeHead(502); response.end(); }); forwarded.end(bytes);
@@ -37,6 +38,7 @@ const server = http.createServer((request, response) => {
   response.writeHead(200, { "Content-Type": filename.endsWith(".js") ? "application/javascript" : "application/octet-stream" }); fs.createReadStream(filename).pipe(response);
 });
 (async () => {
+  await fixture(backend, process.env.CHEM_COMPUTE_WORKBENCH_PROJECT_ROOT, project);
   const names = ["POSCAR", "labelled.extxyz", "residues.gro", "ordered.cif", "slab.vasp", "water.gjf", "field-associated.extxyz"];
   const originals = Object.fromEntries(await Promise.all(names.map(async name => [name, await api(`structures/${encoded(name)}`)])));
   const propertiesPath = `browser-${stamp}-properties.extxyz`;

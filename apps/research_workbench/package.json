@@ -10,7 +10,11 @@
     "test:integration": "node tests/workbench-integration.cjs",
     "build:structure-harness": "tsc -p tsconfig.json && webpack --config tests/structure-webpack.cjs",
     "test:structure:visual": "node tests/structure-visual.cjs",
-    "test:structure:live": "node tests/structure-live.cjs"
+    "test:structure:live": "node tests/structure-live.cjs",
+    "test:structure:installed": "node tests/structure-installed.cjs",
+    "test:workbench:live": "node tests/workbench-live.cjs",
+    "test:hub:live": "node tests/hub-live.cjs",
+    "test:analysis:live": "node tests/analysis-live.cjs"
   },
   "dependencies": {
     "@jupyter/ydoc": "3.1.0",

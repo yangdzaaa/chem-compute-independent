@@ -3,11 +3,12 @@
 // isolated under the supplied external evidence tree; no remote execution.
 const fs = require("node:fs"), path = require("node:path"), assert = require("node:assert/strict"), { promisify } = require("node:util"), { execFile } = require("node:child_process");
 const { chromium } = require("@playwright/test");
-const origin = process.env.CHEM_COMPUTE_HUB_URL?.replace(/\/$/, ""), evidence = process.env.CHEM_COMPUTE_HUB_EVIDENCE;
-const runtime = process.env.CHEM_COMPUTE_HUB_RUNTIME || path.resolve(__dirname, "../../.."), actor = process.env.CHEM_COMPUTE_HUB_ACTOR;
-if (!origin || !evidence || !actor || !["127.0.0.1", "localhost"].includes(new URL(origin).hostname) || !path.isAbsolute(evidence)) throw new Error("Set loopback CHEM_COMPUTE_HUB_URL, absolute external CHEM_COMPUTE_HUB_EVIDENCE, and ordinary CHEM_COMPUTE_HUB_ACTOR.");
+const origin = require("./live-target.cjs").loopback(process.env.CHEM_COMPUTE_HUB_URL), evidence = process.env.CHEM_COMPUTE_HUB_EVIDENCE;
+const runtime = process.env.CHEM_COMPUTE_HUB_RUNTIME || path.resolve(__dirname, "../../.."), actor = process.env.CHEM_COMPUTE_HUB_ACTOR || path.join(__dirname, "hub_actor.py");
+if (!evidence || !path.isAbsolute(evidence)) throw new Error("Set absolute external CHEM_COMPUTE_HUB_EVIDENCE.");
 const stamp = `${Date.now()}-${process.pid}`, integration = path.join(evidence, "integration"), output = path.join(evidence, "frontend", stamp), fixtures = path.join(integration, `ui-${stamp}`), stateRoot = path.join(integration, "evidence");
 fs.mkdirSync(output, { recursive: true });
+fs.mkdirSync(fixtures, { mode: 0o700 });
 const projectA = path.join(fixtures, "agent-a", "project"), projectB = path.join(fixtures, "agent-b", "project"), manual = path.join(fixtures, "manual-project"), missing = path.join(fixtures, "temporarily-unavailable");
 for (const root of [projectA, projectB, manual, missing]) fs.mkdirSync(root, { recursive: true });
 const water = "%chk=water.chk\n%mem=1GB\n%nprocshared=1\n#p HF/STO-3G SP\n\nResident hub fixture\n\n0 1\nO 0.0 0.0 0.0\nH 0.7586 0.0 0.5043\nH -0.7586 0.0 0.5043\n\n";
@@ -17,7 +18,7 @@ const network = [], errors = [], writes = [], actors = [], httpErrors = [];
 async function api(resource, method = "GET", body) { const response = await fetch(`${origin}/api/${resource}`, { method, headers: body === undefined ? undefined : { "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) }); const data = await response.json(); assert.ok(response.ok, `${method} ${resource}: ${JSON.stringify(data)}`); return data; }
 async function prepare(root) {
   const env = { ...process.env, CHEM_COMPUTE_EVIDENCE_ROOT: stateRoot }; delete env.CHEM_COMPUTE_TASK_AUTHORITY_DSN;
-  const result = await promisify(execFile)(process.env.CHEM_COMPUTE_TEST_PYTHON || "/Users/yangz/Python/environments/main-py312/bin/python", [actor, "--runtime", runtime, "--project", root, "--evidence", stateRoot, "--task", "same-task"], { env, timeout: 60000 });
+  const result = await promisify(execFile)(process.env.CHEM_COMPUTE_TEST_PYTHON || "python3", [actor, "--runtime", runtime, "--project", root, "--evidence", stateRoot, "--task", "same-task"], { env, timeout: 60000 });
   const data = JSON.parse(result.stdout); assert.equal(data.status, "prepared"); assert.deepEqual(data.jobs, []); actors.push(data); fs.writeFileSync(path.join(output, `actor-${actors.length}.json`), JSON.stringify(data, null, 2));
 }
 (async () => {
@@ -50,7 +51,14 @@ async function prepare(root) {
     const aTask = page.locator(`.wb-hub-task[data-project-id="${a.id}"][data-task-id="same-task"]`), bTask = page.locator(`.wb-hub-task[data-project-id="${b.id}"][data-task-id="same-task"]`);
     await aTask.waitFor(); await bTask.waitFor(); assert.match(await aTask.innerText(), /已准备/); assert.match(await bTask.innerText(), /已准备/);
     assert.doesNotMatch(await aTask.innerText(), /\bprepared\b|Not provided/); assert.doesNotMatch(await bTask.innerText(), /\bprepared\b|Not provided/);
-    assert.match(await aTask.innerText(), /尚未提交 \/ 尚无调度器采样/); assert.equal(await aTask.locator(".wb-hub-attention").count(), 0);
+    const prepared = await api("tasks");
+    for (const [row, project] of [[aTask, a], [bTask, b]]) {
+      const task = prepared.tasks.find(item => item.project_id === project.id && item.task_id === "same-task");
+      assert.equal(task.stage, "prepared");
+      assert.deepEqual(task.job_ids, []);
+      assert.match(await row.innerText(), task.backend === "local" ? /尚无本机运行记录/ : /尚未提交 \/ 尚无调度器采样/);
+      assert.equal(await row.locator(".wb-hub-attention").count(), 0);
+    }
     await aTask.locator(".wb-hub-task-open").click(); await page.locator('.wb-workspace:not([hidden]) .wb-task-list button[data-task-id="same-task"][aria-pressed="true"]').waitFor(); assert.equal(await page.getByLabel("当前项目", { exact: true }).inputValue(), a.id);
     await page.getByRole("button", { name: "全部项目 / 任务总览", exact: true }).click(); await bTask.locator(".wb-hub-task-open").click(); await page.locator('.wb-workspace:not([hidden]) .wb-task-list button[data-task-id="same-task"][aria-pressed="true"]').waitFor(); assert.equal(await page.getByLabel("当前项目", { exact: true }).inputValue(), b.id);
     await page.getByLabel("当前项目", { exact: true }).selectOption(a.id); await page.getByRole("button", { name: "项目文件", exact: true }).click(); assert.equal(await page.locator(".cm-content:visible").innerText(), draftText);

@@ -16,14 +16,65 @@ const examples = {
   slice:{origin:[0,0,0],u:[2,0,0],v:[0,2,0],shape:[100,100],contours:[.01,.02]},
   integrate:{axis:2},isosurface:{level:.02},combine:{coefficients:[1,-1]},animation:{duration_ms:80,dpi:72}
 };
-let revision = null;
+// Revisions belong to one file in one project. Drafts live in this tab only.
+const drafts = new Map();
+const fields = ["operation", "engine", "source", "path", "output", "stem", "parameters", "options", "document"];
+let active = "", revision = null, savedText = "", pending = false;
 for (const [value,label] of Object.entries(labels)) $("operation").add(new Option(label,value));
 function chooseOperation(){
   $("parameters").value = JSON.stringify(examples[$("operation").value] || {},null,2);
   $("hint").textContent = "路径相对于当前项目。原子、振动模式和结构帧编号从 0 开始；图形和场景保存后可以继续编辑。";
 }
 $("operation").addEventListener("change",chooseOperation);
+function updateControls(){
+  const path = $("path").value.trim();
+  $("project").disabled = pending;
+  for (const id of fields) $(id).disabled = pending || !active;
+  $("run").disabled = pending || !active;
+  $("save").disabled = pending || !active || !path || !$("document").value.trim();
+  $("binding").textContent = revision
+    ? `读取版本 ${revision.path} · SHA-256 ${revision.hash}${path !== revision.path ? " · 新路径仅允许新建文件" : ""}`
+    : "尚未读取文件版本，仅允许新建文件。";
+}
+function changeProject(){
+  if (active) drafts.set(active, {
+    values: Object.fromEntries(fields.map(id => [id, $(id).value])), revision, savedText,
+  });
+  active = $("project").value;
+  const draft = drafts.get(active);
+  drafts.delete(active);
+  revision = draft?.revision || null;
+  savedText = draft?.savedText || "";
+  for (const id of fields) $(id).value = draft?.values[id] ?? ({operation:"import", engine:"gaussian"}[id] || "");
+  if (!draft) chooseOperation();
+  $("artifacts").replaceChildren();
+  $("status").textContent = draft ? "已恢复本项目草稿" : "";
+  $("result").textContent = active ? "请选择操作。" : "请选择项目和操作。";
+  const url = new URL(location.href);
+  if (url.searchParams.get("project") !== active) url.searchParams.delete("task");
+  if (active) url.searchParams.set("project",active);
+  else url.searchParams.delete("project");
+  history.replaceState(null,"",url);
+  $("workbench").href = "./" + url.search;
+  updateControls();
+}
+$("project").addEventListener("change",changeProject);
+for (const id of ["path","document"]) $(id).addEventListener("input",updateControls);
+window.addEventListener("beforeunload",event=>{
+  if ($("document").value !== savedText || [...drafts.values()].some(d => d.values.document !== d.savedText)) {
+    event.preventDefault();
+    event.returnValue = "";
+  }
+});
+function saveRequest(){
+  const path = $("path").value.trim();
+  if (!path) throw new Error("请先填写文档路径。");
+  const document = JSON.parse($("document").value);
+  if (!document || typeof document !== "object" || Array.isArray(document)) throw new Error("文档应为 JSON 对象。");
+  return {operation:"save", path, document, base_sha256:revision?.path === path ? revision.hash : null};
+}
 function requestBody(){
+  if ($("operation").value === "save") return saveRequest();
   const body = {...JSON.parse($("options").value || "{}"),operation:$("operation").value,
     engine:$("engine").value,parameters:JSON.parse($("parameters").value || "{}")};
   for (const [id,key] of [["source","source_path"],["path","path"],["output","output_path"],["stem","output_stem"]])
@@ -33,32 +84,76 @@ function requestBody(){
   return body;
 }
 async function execute(body){
-  $("run").disabled=true;$("save").disabled=true;$("status").textContent="处理中…";
+  if (pending || !active) return;
+  if (["load","import","from_task"].includes(body.operation) && $("document").value !== savedText
+      && !window.confirm("读取新文档可能覆盖未保存的编辑。继续读取？")) return;
+  const project = active;
+  pending=true;
+  updateControls();
+  $("artifacts").replaceChildren();
+  $("status").textContent="处理中…";
   try{
-    const project=$("project").value;
     const response=await fetch(`/api/projects/${encodeURIComponent(project)}/analysis`,{
       method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
     const result=await response.json();
+    if (active !== project) return;
+    if (response.status === 409 && body.operation === "save") {
+      $("status").textContent = "文件版本冲突，已保留草稿。可另存到新路径，或核对磁盘版本后重新读取。";
+      $("result").textContent = JSON.stringify(result,null,2);
+      return;
+    }
     if(!response.ok || result.status==="blocked") throw new Error(JSON.stringify(result));
     $("result").textContent=JSON.stringify(result,null,2);
-    if(result.document){$("document").value=JSON.stringify(result.document,null,2);revision=result.sha256 || null;}
-    else if(result.sha256 && body.operation==="save") revision=result.sha256;
-    $("artifacts").replaceChildren();
+    if (result.document) {
+      savedText = $("document").value = JSON.stringify(result.document,null,2);
+      revision = result.sha256 && body.path ? {path:body.path,hash:result.sha256} : null;
+    } else if (result.sha256 && body.operation==="save") {
+      revision = {path:body.path,hash:result.sha256};
+      savedText = $("document").value;
+    }
     const artifacts=result.artifacts || result.result?.artifacts || (result.result?.path ? [result.result] : []);
     for(const artifact of artifacts){
       const url=`/api/projects/${encodeURIComponent(project)}/contents/${artifact.path.split("/").map(encodeURIComponent).join("/")}?download=1`;
       const link=document.createElement("a");link.href=url;link.textContent=artifact.path;link.download="";$("artifacts").append(link);
       if(/\.(png|gif)$/i.test(artifact.path)){const img=document.createElement("img");img.src=url;img.alt=artifact.path;$("artifacts").append(img);}
     }
-    $("status").textContent="已完成";
-  }catch(error){$("status").textContent="操作未完成";$("result").textContent=String(error);}
-  finally{$("run").disabled=false;$("save").disabled=false;}
+    const plot = result.plot || result.result?.plot;
+    if (plot?.status === "blocked") {
+      $("status").textContent = plot.reason === "profile_outside_field"
+        ? "剖面采样点均在场数据范围外，未生成图形。请核对起点、终点和坐标单位。"
+        : "未生成图形，请查看结果中的原因。";
+    } else if (result.result?.status === "blocked" || result.status === "failed" || result.result?.status === "failed") {
+      $("status").textContent = "操作未完成，请查看结果中的原因。";
+    } else if (result.status === "partial" || result.result?.status === "partial") {
+      $("status").textContent = "部分完成，请核对缺失项。";
+    } else {
+      $("status").textContent = "已完成";
+    }
+  }catch(error){
+    if (active === project) {
+      $("status").textContent="操作未完成，编辑内容已保留";
+      $("result").textContent=String(error);
+    }
+  }finally{pending=false;updateControls();}
 }
-$("analysis-form").addEventListener("submit",event=>{event.preventDefault();try{void execute(requestBody());}catch(error){$("status").textContent=String(error);}});
-$("save").addEventListener("click",()=>{try{void execute({operation:"save",path:$("path").value,
-  document:JSON.parse($("document").value),base_sha256:revision});}catch(error){$("status").textContent=String(error);}});
+function submit(build){
+  try{void execute(build());}
+  catch(error){$("artifacts").replaceChildren();$("status").textContent="操作未完成";$("result").textContent=String(error);}
+}
+$("analysis-form").addEventListener("submit",event=>{event.preventDefault();submit(requestBody);});
+$("save").addEventListener("click",()=>submit(saveRequest));
+updateControls();
 void fetch("/api/projects").then(r=>r.json()).then(catalog=>{
-  for(const project of catalog.projects || []) $("project").add(new Option(project.name,project.id));
-  const selected=new URLSearchParams(location.search).get("project");if(selected)$("project").value=selected;
-  chooseOperation();
+  for(const project of catalog.projects || []) {
+    const option = new Option(`${project.name} · ${project.root}`,project.id);
+    option.disabled = project.availability === "unavailable";
+    $("project").add(option);
+  }
+  const selected=new URLSearchParams(location.search).get("project");
+  if (selected && !catalog.projects.some(p=>p.id===selected && p.availability!=="unavailable")) {
+    $("status").textContent="指定项目不可用，请核实目录。";
+    return;
+  }
+  $("project").value=selected || "";
+  changeProject();
 }).catch(error=>{$("status").textContent="无法读取项目："+String(error);});

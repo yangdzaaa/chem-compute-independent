@@ -158,7 +158,8 @@ export class HubPane {
     const local = task.backend === "local";
     const values: [string, unknown, unknown?][] = [
       ["状态", formatStatus(stage), stage],
-      local ? ["本机运行", [formatStatus(task.local_process_status), task.local_run_id].map(missing).join(" / "), task.local_run_id] :
+      local ? ["本机运行", unsubmitted && !task.local_run_id && !task.local_process_status
+        ? "尚无本机运行记录" : [formatStatus(task.local_process_status), task.local_run_id].map(missing).join(" / "), task.local_run_id] :
         ["调度器 / 作业", unsubmitted ? "尚未提交 / 尚无调度器采样" : schedulerEvidence ? [formatStatus(record.state || record.scheduler_state || task.scheduler_state), record.job_id || task.job_id || task.job_ids].map(missing).join(" / ") : "尚无已记录作业 / 尚无调度器采样", { state: record.state || record.scheduler_state || task.scheduler_state, job_id: record.job_id || task.job_id || task.job_ids }],
       ["最近更新", formatLocalTime(task.updated_at), task.updated_at],
       ["申请 / 分配资源", `${formatResource(requested)} / ${formatResource(allocated)}`, { requested, allocated }],

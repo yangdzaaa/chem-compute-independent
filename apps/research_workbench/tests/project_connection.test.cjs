@@ -48,6 +48,36 @@ test("late first-project response cannot replace second-project data or attach i
   assert.equal(h.rendered.some(item => item.title === "A"), false);
 });
 
+test("initial result deep link survives first load, retries and missing projections without widening scope", async () => {
+  const h = harness();
+  h.context.window.location.href = "http://localhost/results/index.html?project=P&task=water";
+  const loading = h.context.switchProject("P", { updateUrl: false });
+  h.requests[0].finish({}, false);
+  await loading;
+  async function refresh(ids) {
+    const pending = h.context.loadProjection();
+    h.requests.at(-1).finish({ ...h.payload("P"), tasks: ids.map(task_id => ({ task_id })) });
+    await pending;
+    return h.state.selectedTask;
+  }
+  assert.equal(await refresh(["gaussian:water", "orca:water"]), "water");
+  assert.equal(await refresh(["gaussian:water", "gaussian:other"]), "gaussian:water");
+  assert.equal(await refresh(["orca:water"]), "gaussian:water");
+  const second = h.context.switchProject("Q");
+  h.requests.at(-1).finish(h.payload("Q"));
+  await second;
+  assert.equal(h.state.selectedTask, null);
+});
+
+test("a qualified task link retains the exact engine on first load", async () => {
+  const h = harness();
+  h.context.window.location.href = "http://localhost/results/index.html?project=P&task=orca%3Awater";
+  const loading = h.context.switchProject("P", { updateUrl: false });
+  h.requests[0].finish({ ...h.payload("P"), tasks: [{ task_id: "gaussian:water" }, { task_id: "orca:water" }] });
+  await loading;
+  assert.equal(h.state.selectedTask, "orca:water");
+});
+
 test("initial workbench source has no embedded scientific projection", () => {
   assert.doesNotMatch(source, /const sampleProjection\s*=/);
   assert.match(source, /projection:\s*emptyProjection/);

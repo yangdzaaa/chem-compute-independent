@@ -9,6 +9,7 @@ const stamp = `${Date.now()}-${process.pid}`, apiRoot = `${origin}/api/projects/
 const hash = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
 async function api(resource, method = "GET", body) { const response = await fetch(`${apiRoot}/${resource}`, { method, headers: body === undefined ? undefined : { "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) }); const data = await response.json(); assert.ok(response.ok, `${method} ${resource}: ${JSON.stringify(data)}`); return data; }
 (async () => {
+  await require("./live-target.cjs").fixture(origin, process.env.CHEM_COMPUTE_WORKBENCH_PROJECT_ROOT, project);
   const source = await api("structures/POSCAR"), textPath = `installed-${stamp}.txt`, candidatePath = `installed-${stamp}.vasp`;
   await api(`contents/${textPath}`, "PUT", { base_sha256: null, type: "file", format: "text", content: "explicit installed file smoke\n" }); created.push(textPath);
   const browser = await chromium.launch({ executablePath: process.env.CHEM_COMPUTE_BROWSER || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", headless: true });
@@ -19,7 +20,7 @@ async function api(resource, method = "GET", body) { const response = await fetc
   async function openStructure(name) {
     await page.getByRole("button", { name: "项目文件", exact: true }).click();
     await page.locator(".wb-workspace:not([hidden]) .jp-DirListing-item").filter({ has: page.locator(".jp-DirListing-itemText", { hasText: new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`) }) }).click();
-    await page.getByRole("button", { name: "打开结构", exact: true }).click(); await page.locator(".wb-workspace:not([hidden]) .wb-weas-stage canvas").waitFor();
+    await page.locator(".wb-workspace:not([hidden]) .wb-weas-stage canvas").waitFor();
     await page.waitForFunction(name => document.querySelector(".wb-workspace:not([hidden]) .wb-view-structure .wb-input-status")?.textContent.startsWith(name + " ·"), name);
   }
   try {
