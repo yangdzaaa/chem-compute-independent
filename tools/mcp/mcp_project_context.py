@@ -109,6 +109,18 @@ def _project_facade_reference_is_path(field: str, value: str) -> bool:
     )
 
 
+def _registered_weight_ref(value: str) -> bool:
+    # File references, including explicit ./ paths, retain normal project scoping.
+    if not re.fullmatch(r"[\w-][\w.-]*(?:/[\w-][\w.-]*)+", value):
+        return False
+    try:
+        from chem_compute_ml.local_catalog import read_catalog
+
+        return value in read_catalog()["models"]
+    except (ImportError, OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def _project_facade_project_and_task(
     arguments: JsonDict,
 ) -> tuple[Path | None, str | None, Path | None, JsonDict | None]:
@@ -290,6 +302,14 @@ def _project_facade_normalize_local_arguments(
         result = dict(values)
         for field in fields:
             value = optional_string(result.get(field))
+            if (
+                field == "weight_ref"
+                and backend == "local"
+                and normalize_engine_name(arguments.get("engine")) == "ml"
+                and value
+                and _registered_weight_ref(value)
+            ):
+                continue
             if (
                 field in _PROJECT_FACADE_REFERENCE_FIELDS
                 and value

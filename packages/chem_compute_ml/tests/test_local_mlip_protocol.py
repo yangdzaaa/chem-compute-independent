@@ -113,6 +113,27 @@ def test_native_local_energy_response(tmp_path, ref):
     assert rows[0]["stress_tensile_ev_per_angstrom3"][0] == pytest.approx(stress_xx, abs=1e-4)
 
 
+def test_project_preview_preserves_registered_weight_namespace(tmp_path):
+    ref = "mace/mh-1"
+    _registered(ref)
+    project = tmp_path / "preview"
+    project.mkdir()
+    write(project / "POSCAR", _silicon(), format="vasp")
+
+    async def run():
+        async with _client(project) as client:
+            args = skill_example(SKILL, PROJECT, case="local_weight_preview")
+            args.update(project_root=str(project), submit_arguments={"weight_ref": ref})
+            preview = (await client.call_tool(PROJECT, args)).structuredContent
+            assert preview["status"] == "preview", preview.get("blockers")
+            assert preview["details"]["submission"]["selection"]["weight_ref"] == ref
+            args["submit_arguments"]["weight_ref"] = "../weights/mace.pt"
+            blocked = (await client.call_tool(PROJECT, args)).structuredContent
+            assert blocked["status"] == "blocked" and not blocked["execution_performed"]
+
+    asyncio.run(run())
+
+
 def test_scaled_handoff_and_local_submit(tmp_path):
     request = skill_example(SKILL, RELAX, case="scaled_constraints")
     recipe = _registered(request["weight_ref"])
