@@ -682,7 +682,16 @@ class CampaignQueueOrchestrator:
         results: list[CampaignDagNodeResult] = []
         for node in nodes:
             task = self._queue.get_task(f"{campaign_id}.{node.node_id}")
-            if task is None or task.spec.graph_id != graph_id:
+            if (
+                task is None
+                or task.spec.graph_id != graph_id
+                or task.spec.campaign_id != campaign_id
+                or task.spec.node_id != node.node_id
+                or task.spec.task_id != f"{campaign_id}.{node.node_id}"
+                or task.spec.engine_family != node.engine_family
+                or set(task.spec.depends_on_task_ids)
+                != {f"{campaign_id}.{parent}" for parent in node.depends_on}
+            ):
                 raise ValueError(f"Campaign task missing or graph mismatch: {node.node_id}")
             if task.state in {QueueTaskState.DISPATCHED, QueueTaskState.RUNNING}:
                 task = self._poll_task(task, node)
@@ -719,7 +728,7 @@ class CampaignQueueOrchestrator:
                     )
                 )
         schedule = schedule_multi_engine_campaign_dag(
-            nodes, graph_id=graph_id, results=tuple(results)
+            nodes, graph_id=graph_id, results=tuple(results), queue_campaign_id=campaign_id
         )
         self._emit_observation(campaign_id=campaign_id, graph_id=graph_id, nodes=nodes)
         return schedule

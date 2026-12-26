@@ -924,6 +924,42 @@ def _base_receipt_values(
     }
 
 
+def _matches_project_task(
+    invocation: WorkflowStepInvocation, *records: Mapping[str, Any]
+) -> bool:
+    # Older project adapters may omit these fields. Explicit conflicting
+    # identities must not inherit the task of the requesting stage.
+    expected = {
+        "task_id": invocation.arguments.get("task_id"),
+        "target": invocation.arguments.get("target"),
+        "remote_workdir": invocation.arguments.get("remote_workdir"),
+        "engine": "vasp",
+    }
+    return all(
+        record[key] == value
+        for record in records
+        for key, value in expected.items()
+        if value is not None and record.get(key) is not None
+    )
+
+
+def _confirmed(*values: object) -> bool:
+    return any(value is True for value in values) and all(
+        value is None or value is True for value in values
+    )
+
+
+def _matching_jobs(job_id: object, *observations: object) -> bool:
+    return (
+        type(job_id) in (str, int)
+        and bool(str(job_id).strip())
+        and all(
+            type(value) in (str, int) and str(value) == str(job_id)
+            for value in observations if value is not None
+        )
+    )
+
+
 def _validate_vasp_inputs(
     arguments: Mapping[str, Any], *, require_remote_context: bool = True
 ) -> tuple[str, ...]:
@@ -1008,7 +1044,10 @@ def _collect_vasp_outputs(
     files_present = False
     blockers: tuple[str, ...] = ()
     if state == "completed":
-        if collection.get("collection_status") != "completed" or not isinstance(artifacts, list):
+        if not _matches_project_task(invocation, result, collection):
+            state = "blocked"
+            blockers = ("workflow_vasp_collection_task_mismatch",)
+        elif collection.get("collection_status") != "completed" or not isinstance(artifacts, list):
             state = "blocked"
             blockers = ("workflow_vasp_collection_unverified",)
         else:
@@ -1227,7 +1266,15 @@ def _analyze_vasp_outputs(
     )
     analysis_result = result.get("analysis_result")
     collected_origin = not requires_collected_origin or result.get("output_origin") == "collected"
-    parsed = isinstance(analysis_result, Mapping) and output_matches and collected_origin
+    parsed = (
+        state == "completed"
+        and _matches_project_task(invocation, result)
+        and result.get("output_parsed", True) is True
+        and isinstance(analysis_result, Mapping)
+        and bool(expected_output_names)
+        and output_matches
+        and collected_origin
+    )
     blockers: tuple[str, ...] = ()
     if state == "completed" and not collected_origin:
         state = "blocked"
@@ -1485,7 +1532,7 @@ def _prepare_vasp_candidate(
         isinstance(poscar_identity, Mapping)
         and poscar_identity.get("sha256") == candidate_digest["poscar_sha256"]
     )
-    if not readback:
+    if not readback or not _matches_project_task(invocation, result, stages):
         blockers = _result_blockers(result, "workflow_vasp_prepare_readback_unverified")
         if not blockers:
             blockers = ("workflow_vasp_prepare_readback_unverified",)
@@ -1660,9 +1707,17 @@ def _submit_vasp_candidate(
     submission = details.get("submission")
     submission = submission if isinstance(submission, Mapping) else {}
     job_id = result.get("job_id") or submission.get("job_id")
-    accepted = result.get("submit_executed") is True or submission.get("submission_performed") is True
-    if not accepted or not isinstance(job_id, (str, int)) or not str(job_id).strip():
-        attempted = submission.get("submission_attempted") is True
+    acceptance = (result.get("submit_executed"), submission.get("submission_performed"))
+    if not (
+        _confirmed(*acceptance)
+        and _matching_jobs(job_id, result.get("job_id"), submission.get("job_id"), details.get("job_id"))
+        and _matches_project_task(invocation, result, details, submission)
+    ):
+        # An inconsistent acknowledgement is still evidence of a possible
+        # submission. Reconcile it before issuing any further write.
+        attempted = submission.get("submission_attempted") is True or any(
+            value is True for value in acceptance
+        )
         blocker = (
             "workflow_vasp_submission_outcome_unknown_do_not_resubmit"
             if attempted
@@ -1734,15 +1789,25 @@ def _monitor_vasp_candidate(
     result = invoke_tool(invocation.stage.tool_name, arguments)
     details = result.get("details")
     details = details if isinstance(details, Mapping) else {}
-    scheduler = result.get("scheduler") or details.get("scheduler")
-    scheduler = scheduler if isinstance(scheduler, Mapping) else {}
-    observed_ids = [result.get("job_id"), scheduler.get("job_id")]
-    observed_ids = [str(value) for value in observed_ids if value is not None]
-    evidence_complete = result.get("status_evidence_complete") is True or details.get(
-        "status_evidence_complete"
-    ) is True
+    observations = [
+        item["scheduler"] for item in (result, details) if isinstance(item.get("scheduler"), Mapping)
+    ]
+    records = [result, details, *observations]
+    observed_ids = [item["job_id"] for item in records if item.get("job_id") is not None]
+    evidence_complete = _confirmed(
+        result.get("status_evidence_complete"), details.get("status_evidence_complete")
+    )
     status = str(result.get("status") or "unknown").strip().lower()
-    if not evidence_complete or not observed_ids or any(value != job_id for value in observed_ids):
+    if (
+        not evidence_complete
+        or not observed_ids
+        or not _matching_jobs(job_id, *observed_ids)
+        or not _matches_project_task(invocation, *records)
+        or (status == "completed" and any(
+            str(item["state"]).strip().lower() != "completed"
+            for item in observations if item.get("state") is not None
+        ))
+    ):
         return StageReceipt(
             **_base_receipt_values(
                 invocation,
@@ -1761,9 +1826,9 @@ def _monitor_vasp_candidate(
             execution_requested=True,
             execution_performed=True,
         )
-    terminal = result.get("scheduler_terminal_confirmed") is True or details.get(
-        "scheduler_terminal_confirmed"
-    ) is True
+    terminal = _confirmed(
+        result.get("scheduler_terminal_confirmed"), details.get("scheduler_terminal_confirmed")
+    )
     if status not in {"completed", "failed", "cancelled", "canceled"} or not terminal:
         return StageReceipt(
             **_base_receipt_values(
