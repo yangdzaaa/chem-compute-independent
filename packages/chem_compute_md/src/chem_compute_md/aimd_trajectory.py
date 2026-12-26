@@ -58,6 +58,16 @@ def _parser_version(source: dict) -> str:
     return SCHEMA
 
 
+def _current_parser(source, audit):
+    if audit.get("parser_version") != _parser_version(source):
+        return False
+    # Older CP2K audits inferred the active thermostat from a parameter
+    # subsection. Refresh only stores containing that ambiguous declaration.
+    cp2k = audit.get("companions", {}).get("cp2k_input", {})
+    thermostat = cp2k.get("sampling_declarations", {}).get("thermostat")
+    return thermostat is None or "kind_source" in thermostat
+
+
 def _json(value) -> str:
     return json.dumps(value, allow_nan=False, sort_keys=True, separators=(",", ":"))
 
@@ -95,7 +105,7 @@ def _segment_receipts(segment, previous, *, check_path=None, verify_resume=False
         and bool(audit.get("_resume_cursor"))
         and audit.get("_resume_cursor_version") == RESUME_CURSOR_VERSION
         and audit["added_frames"] > 0
-        and audit["parser_version"] == _parser_version(segment.model_dump())
+        and _current_parser(segment.model_dump(), audit)
         and audit["ase_version"] == ase.__version__
     )
     receipts, stamps = {}, {}
@@ -256,7 +266,7 @@ def trajectory_metadata(connection: sqlite3.Connection, *, extent: bool = True) 
         scientific_qualification="not_evaluated",
     )
     for item in segments:
-        if item.get("parser_version") != _parser_version(item["source"]):
+        if not _current_parser(item["source"], item):
             metadata["parser_refresh_from_segment"] = item["index"]
             break
     if extent:
@@ -304,7 +314,7 @@ def read_aimd_frame(connection: sqlite3.Connection, step: int) -> dict:
     forces = frame.pop("forces")
     source = json.loads(segment["spec"])
     audit = json.loads(segment["audit"])
-    if audit.get("parser_version") != _parser_version(source):
+    if not _current_parser(source, audit):
         frame["parser_refresh_from_segment"] = frame["segment"]
     return dict(
         schema_version=SCHEMA,
@@ -872,7 +882,7 @@ def _replay_changed_suffix(connection, sources, start, check_source, meter):
                 previous is None
                 or source != Segment.model_validate_json(previous["spec"])
                 or previous["receipts"] != receipts
-                or json.loads(previous["audit"]).get("parser_version") != _parser_version(source.model_dump())
+                or not _current_parser(source.model_dump(), json.loads(previous["audit"]))
             ):
                 first_changed = index
                 break

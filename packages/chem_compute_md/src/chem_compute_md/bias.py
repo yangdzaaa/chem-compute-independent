@@ -370,6 +370,7 @@ def _replica_profiles(
 
     relative = []
     summaries = []
+    all_blocks = np.ones(len(edges) - 1, dtype=bool)
     for i, group in enumerate(replicas):
         try:
             delta, overlap = solve(group)
@@ -393,13 +394,16 @@ def _replica_profiles(
                         f"{estimator.upper()} replicate {i + 1} block {j + 1}: {exc}"
                     ) from exc
             matrix = np.asarray(estimates)
-            supported = np.isfinite(matrix).all(axis=0)
+            contributing = np.isfinite(matrix).sum(axis=0)
+            supported = contributing == blocks
+            all_blocks &= supported
             mean, sem = np.full((2, len(edges) - 1), np.nan)
             mean[supported] = matrix[:, supported].mean(axis=0)
             sem[supported] = matrix[:, supported].std(axis=0, ddof=1) / np.sqrt(blocks)
             radius = sem * t.ppf(0.975, blocks - 1)
             summary["time_blocks"] = dict(
                 count=blocks,
+                contributing_blocks=contributing.tolist(),
                 relative_sem_kj_mol=[float(v) if np.isfinite(v) else None for v in sem],
                 relative_ci95_kj_mol=[
                     [float(v - w), float(v + w)] if np.isfinite(w) else None
@@ -440,6 +444,7 @@ def _replica_profiles(
     if tolerance is not None:
         any_observed = np.isfinite(differences).any(axis=0)
         missed = np.flatnonzero(any_observed & ~shared)
+        intermittent = np.flatnonzero(shared & ~all_blocks)
         span = np.full(differences.shape[1], np.nan)
         span[shared] = np.ptp(differences[:, shared], axis=0)
         exceeds = np.flatnonzero(span > tolerance)
@@ -448,6 +453,7 @@ def _replica_profiles(
             span_kj_mol=[float(value) if np.isfinite(value) else None for value in span],
             outside_tolerance_bins=exceeds.tolist(),
             missing_replica_support_bins=missed.tolist(),
+            missing_block_support_bins=intermittent.tolist(),
             shared_supported_bins=np.flatnonzero(shared).tolist(),
             status="outside_tolerance"
             if len(exceeds)
@@ -455,6 +461,10 @@ def _replica_profiles(
             if len(missed)
             else "insufficient_common_bins"
             if np.count_nonzero(shared) < 2
+            else "unobserved_bins"
+            if not any_observed.all()
+            else "missing_block_support"
+            if len(intermittent)
             else "within_tolerance",
             definition="Range of replica PMFs after each is aligned to the same reference bin",
         )
@@ -769,6 +779,7 @@ def profile(
         delta = np.mean(estimates, axis=0)
         details.update(
             blocks=blocks,
+            contributing_blocks=np.isfinite(estimates).sum(axis=0).tolist(),
             reference_bin=reference_bin,
             relative_pmf_kj_mol=[
                 float(v) if np.isfinite(v) else None for v in f - f[reference_bin]

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import importlib.metadata
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from numpy import ndarray
 
 PROFILE_ID = "gromacs.energy.sampling-diagnostics.v1"
 MAX_ROWS = 250_000
@@ -20,7 +23,7 @@ LIMITATIONS = [
 
 
 def sampling_diagnostics(
-    rows: list[list[float]],
+    rows: list[list[float]] | ndarray,
     *,
     sample_count: int,
     source_sha256: str,

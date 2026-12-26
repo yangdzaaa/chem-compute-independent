@@ -186,7 +186,11 @@ def tools() -> list[ToolSpec]:
                     }, required=["source_ref", "atoms"]),
                     "max_segments": {
                         "type": "integer", "minimum": 1, "maximum": 8, "default": 1,
-                        "description": "Maximum new production segments per seed in this call.",
+                        "description": (
+                            "Maximum new production segments per seed in this call. "
+                            "Check checkpoint_chain.barostat for pressure proposal timing after a "
+                            "restart. Verified hashes do not imply bitwise continuation."
+                        ),
                     },
                     "export_final_frame": {
                         "type": "boolean", "default": False,

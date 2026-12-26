@@ -24,6 +24,7 @@ from chem_compute_core.project_engine import project_source
 from chem_compute_core.project_runtime_ports import run_process
 from pydantic import Field, TypeAdapter, ValidationError
 
+from .aimd_cp2k_input import thermostat_matches
 from .aimd_engine_run import _log, inspect_engine_run
 from .aimd_local_input import (
     Digest,
@@ -285,6 +286,17 @@ def _state(path, expected=None, request_hash=None, *, verify_checkpoint=True):
     if not (path / "started.json").exists():
         return {"status": "partial", "state": "start_unconfirmed", "attempt_path": str(path)}
     started = json.loads(_read(path / "started.json", 65536))
+    if (
+        not isinstance(started, dict)
+        or started.get("schema_version") != _SCHEMA
+        or started.get("attempt_path") != str(path)
+        or started.get("run_id") != path.parent.name
+        or path.name != f"attempt-{started.get('attempt')}"
+        or not isinstance(started.get("engine"), str)
+        or started["engine"] not in _ENGINE
+        or not all(started.get(k) for k in ("task", "input_sha256", "request_sha256"))
+    ):
+        raise ValueError("invalid AIMD start identity")
     if (expected is not None and expected != started["input_sha256"]) or (
         request_hash is not None and request_hash != started["request_sha256"]
     ):
@@ -292,9 +304,10 @@ def _state(path, expected=None, request_hash=None, *, verify_checkpoint=True):
     receipt = path / "receipt.json"
     if receipt.exists() or receipt.is_symlink():
         raw = _read(receipt, 262144)
-        recorded = json.loads(raw) | {"receipt_sha256": _digest(raw)}
-        if recorded["input_sha256"] != started["input_sha256"]:
+        recorded = json.loads(raw)
+        if not isinstance(recorded, dict) or not started.items() <= recorded.items():
             raise ValueError("AIMD receipt disagrees with its start identity")
+        recorded["receipt_sha256"] = _digest(raw)
         if not _artifacts_unchanged(path, recorded):
             recorded.pop("ingest_segment", None)
             recorded.pop("inspect_request", None)
@@ -398,11 +411,16 @@ def _continuation(project, request):
             raise ValueError("QE thermostat state is unavailable in the native restart evidence")
         artifacts = _read_qe_restart(path, checkpoint, stage=isinstance(request, Run))
     else:
-        if protocol.thermostat in {"csvr", "nose_hoover"} and checkpoint.get("thermostat_state") != "exact":
-            raise ValueError("CP2K thermostat state is unavailable in the native restart evidence")
         data = _read(path / _CHECKPOINT, _LIMIT)
         if _digest(data) != checkpoint["sha256"]:
             raise ValueError("CP2K checkpoint changed")
+        # Recheck even previously issued receipts. Older physics hashes omitted
+        # the NVT target and a RESTART_THERMOSTAT flag alone was accepted.
+        if protocol.ensemble == "NVT" and (
+            checkpoint.get("thermostat_state") != "exact"
+            or not _thermostat_matches(data.decode("utf-8"), protocol)
+        ):
+            raise ValueError("CP2K thermostat state or temperature differs from native evidence")
         artifacts = {"parent.restart": data}
     return (
         reference.model_dump(mode="json")
@@ -449,13 +467,39 @@ def _read_qe_restart(path, checkpoint, *, stage=True):
 
 
 def _artifacts_unchanged(path, result):
+    artifacts = result.get("output_artifacts")
+    if not isinstance(artifacts, dict):
+        return False
+    if result.get("state") in ("finished", "stopped"):
+        segment = result.get("ingest_segment")
+        inspection = result.get("inspect_request")
+        if (
+            not isinstance(segment, dict)
+            or not segment.get("path")
+            or not isinstance(inspection, dict)
+            or inspection.get("engine") != result["engine"]
+            or inspection.get("input_path") != _DECK
+            or inspection.get("output_path") != _LOG
+            or not isinstance(inspection.get("artifacts"), dict)
+        ):
+            return False
+        required = [_LOG, _DECK, *inspection["artifacts"].values()]
+        required.extend(v for k, v in segment.items() if k == "path" or k.endswith("_path"))
+        if result["engine"] == "cp2k" and result.get("checkpoint"):
+            required.append(_CHECKPOINT)
+        if not all(isinstance(name, str) and name in artifacts for name in required):
+            return False
     try:
-        for name, receipt in result.get("output_artifacts", {}).items():
+        for name, receipt in artifacts.items():
             if name != Path(name).name and name != NATIVE_XML:
                 return False
             artifact = _qe_path(path, name) if name == NATIVE_XML else path / name
             _regular(artifact)
-            if artifact.stat().st_size != receipt["bytes"] or _receipt(artifact)[0] != receipt:
+            if (
+                not isinstance(receipt, dict)
+                or artifact.stat().st_size != receipt.get("bytes")
+                or _receipt(artifact)[0] != receipt
+            ):
                 return False
     except (OSError, ValueError):
         return False
@@ -619,6 +663,8 @@ def _readback(path, segment, protocol, parent):
         ):
             raise ValueError("PWscf did not confirm restoring charge density and wavefunctions")
     elif parent is not None:
+        if protocol.ensemble == "NVT" and "PARTICLE THERMOSTAT" not in _restart_report(path / _LOG):
+            raise ValueError("CP2K did not confirm restoring the particle thermostat")
         if first.native_step == parent["native_step"]:
             distance = find_mic(
                 first.positions - np.asarray(parent["positions_angstrom"]), first.cell
@@ -640,11 +686,15 @@ def _readback(path, segment, protocol, parent):
     return summary, artifacts, last
 
 
+def _restart_report(log):
+    with log.open(encoding="utf-8") as handle:
+        return handle.read(8192).split("DBCSR|", 1)[0]
+
+
 def _restart_initial_matches(log, parent):
     # Older CP2K versions omit the restart geometry from the XYZ. Check the native
     # restore report and the initial electronic energy calculated at the staged coordinates.
-    with log.open(encoding="utf-8") as handle:
-        prefix = handle.read(8192).split("DBCSR|", 1)[0]
+    prefix = _restart_report(log)
     restored = ("RESTART FILE NAME: parent.restart", "COORDINATES", "VELOCITIES", "MD COUNTERS")
     if not all(marker in prefix for marker in restored):
         return False
@@ -659,6 +709,68 @@ def _restart_initial_matches(log, parent):
             rel_tol=0,
         )
     )
+
+
+def _thermostat_matches(text, protocol):
+    """Check the single global thermostat in a generated CP2K MD restart."""
+
+    def section(parent, name):
+        sections = re.findall(
+            rf"^[ \t]*&{name}[ \t]*\n(.*?)^[ \t]*&END[ \t]+{name}[ \t]*$",
+            parent,
+            re.M | re.S | re.I,
+        )
+        if len(sections) != 1:
+            raise ValueError("missing or ambiguous thermostat section")
+        return sections[0]
+
+    def keyword(parent, key, default=None):
+        matches = re.findall(rf"^[ \t]*{key}[ \t]+(.+?)\s*$", parent, re.M | re.I)
+        if not matches and default is not None:
+            return default
+        (value,) = matches
+        return value.upper()
+
+    def numbers(line):
+        values = [float(x.replace("D", "E").replace("d", "e")) for x in line.split()]
+        if not values or not all(map(math.isfinite, values)):
+            raise ValueError("missing or nonfinite thermostat values")
+        return values
+
+    try:
+        md = section(text, "MD")
+        thermostat = section(md, "THERMOSTAT")
+        kind = "CSVR" if protocol.thermostat == "csvr" else "NOSE"
+        if keyword(md, "ENSEMBLE") != "NVT" or keyword(thermostat, "TYPE", "NOSE") != kind:
+            return False
+        state = section(thermostat, kind)
+        (target,) = numbers(keyword(md, "TEMPERATURE").removeprefix("[K]"))
+        (tau,) = numbers(keyword(state, "TIMECON").removeprefix("[FS]"))
+        if not math.isclose(target, protocol.temperature_k) or not math.isclose(
+            tau, protocol.thermostat_tau_fs or 100, rel_tol=1e-6, abs_tol=1e-6
+        ):
+            return False
+        if kind == "NOSE":
+            length = int(keyword(state, "LENGTH", "3"))
+            arrays = [
+                numbers(section(state, key)) for key in ("COORD", "VELOCITY", "FORCE", "MASS")
+            ]
+            return all(len(values) == length for values in arrays) and min(arrays[-1]) > 0
+        # CP2K CSVR saves one Wiener stream and one thermostat energy per region.
+        # The local protocol uses exactly one global region.
+        rng = section(state, "RNG_INIT").strip()
+        stream = re.fullmatch(
+            r"Wiener process for Thermostat\s*#\s*1\s+\d+\s+[FT]\s+[FT]\s+[FT]\s+(.+)",
+            rng,
+            re.I,
+        )
+        return (
+            stream is not None
+            and len(numbers(stream[1])) == 19
+            and len(numbers(section(state, "THERMOSTAT_ENERGY"))) == 1
+        )
+    except ValueError:
+        return False
 
 
 def _checkpoint(path, protocol, last):
@@ -680,33 +792,10 @@ def _checkpoint(path, protocol, last):
             re.M | re.S | re.I,
         )
     }
-    restart_thermostat = re.search(
-        r"^[ \t]*RESTART_THERMOSTAT[ \t]+([TF])\s*$", text, re.M | re.I
-    )
     thermostat_state = "not_applicable"
     if protocol.thermostat in {"csvr", "nose_hoover"}:
-        has_thermostat_state = bool(
-            re.search(r"^[ \t]*&THERMOSTAT\s*$", text, re.M | re.I)
-            and re.search(r"^[ \t]*&RESTART_AVERAGES\s*$", text, re.M | re.I)
-        )
-        timecon = re.search(
-            r"^[ \t]*TIMECON(?:\s+\[[^]]+\])?\s+(\S+)", text, re.M | re.I
-        )
-        if (
-            timecon is None
-            or protocol.thermostat_tau_fs is None
-            or not math.isclose(
-                float(timecon[1].replace("D", "E").replace("d", "e")),
-                protocol.thermostat_tau_fs,
-                rel_tol=1e-6,
-                abs_tol=1e-6,
-            )
-        ):
-            has_thermostat_state = False
-        if not has_thermostat_state and (
-            restart_thermostat is None or restart_thermostat[1].upper() != "T"
-        ):
-            return None
+        if not _thermostat_matches(text, protocol):
+            raise ValueError("CP2K thermostat restart fields are missing or inconsistent")
         thermostat_state = "exact"
     elif protocol.ensemble == "NVT":
         return None
@@ -971,21 +1060,15 @@ def _execute(path, request, executable, deck, artifacts, input_hash, parent, req
         result["native_exit_status"] = qe_status
     if engine == "cp2k" and protocol.thermostat in {"csvr", "nose_hoover"}:
         reported = (inspection.get("log") or {}).get("thermostat_type")
-        expected = {
-            "csvr": "csvr",
-            "nose_hoover": "nose-hoover",
-        }[protocol.thermostat]
-        if reported is not None and expected not in reported.casefold().replace("_", "-"):
+        kind = "CSVR" if protocol.thermostat == "csvr" else "NOSE"
+        if not thermostat_matches(kind, reported):
             return _publish(
                 path,
                 result
                 | dict(
                     status="partial",
                     state="output_unverified",
-                    diagnostic=(
-                        f"CP2K requested {protocol.thermostat}, "
-                        f"native log reported {reported}"
-                    ),
+                    diagnostic=f"CP2K requested {protocol.thermostat}, native log reported {reported}",
                 ),
             )
     if segment is None:

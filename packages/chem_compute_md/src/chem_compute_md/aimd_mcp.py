@@ -293,7 +293,9 @@ class LabelLocation(BaseModel):
 
     frame_id: Digest
     label_step: Step
-    source_to_label_atom_index: AtomMap = Field(description="Zero-based source index to DFT index.")
+    source_to_label_atom_index: AtomMap = Field(
+        description="Complete zero-based permutation from selected atoms to single-point atoms."
+    )
 
 
 class Label(Request, LabelLocation):
@@ -492,10 +494,11 @@ def _load_pinned_manifest(paths, filename, sha256, kind):
 def _bind(paths, store, request, destination):
     from .aimd_sampling_export import (
         bind_aimd_dft_labels,
-        selection_frame_identity,
+        read_selection_identity,
+        read_single_point_frame,
         verify_aimd_event_evidence,
     )
-    from .aimd_trajectory import read_aimd_frame, trajectory_metadata, trajectory_snapshot
+    from .aimd_trajectory import trajectory_metadata, trajectory_snapshot
 
     manifest = _load_pinned_manifest(
         paths, request.selection_manifest_path, request.selection_manifest_sha256, "selection"
@@ -515,10 +518,21 @@ def _bind(paths, store, request, destination):
             if not isinstance(previous, dict):
                 raise ValueError("previous MLP manifest lacks lineage")
     with trajectory_snapshot(store, check_source=paths.file) as connection:
-        segments = trajectory_metadata(connection, extent=False)["segments"]
+        metadata = trajectory_metadata(connection, extent=False)
+        segments = metadata["segments"]
         verify_aimd_event_evidence(manifest, segments)
+        stale = metadata.get("parser_refresh_from_segment", len(segments))
+
+        def identity(step):
+            frame = read_selection_identity(connection, metadata, step)
+            if frame["source"]["segment"] >= stale:
+                raise ValueError(
+                    "refresh mother trajectory with replace_changed_suffix before binding"
+                )
+            return frame
+
         for item in manifest["frames"]:
-            expected = selection_frame_identity(read_aimd_frame(connection, item["step"]))
+            expected = identity(item["step"])
             if any(item.get(key) != value for key, value in expected.items()):
                 raise ValueError("selection_manifest_frame_does_not_match_store")
         manifest["source_segments"] = segments
@@ -529,7 +543,7 @@ def _bind(paths, store, request, destination):
         if previous is not None:
             pinned = previous.get("trajectory_frame_ids", {}).get(manifest["trajectory_id"], {})
             for step, frame_id in pinned.items():
-                restored = selection_frame_identity(read_aimd_frame(connection, int(step)))
+                restored = identity(int(step))
                 if restored["frame_id"] != frame_id:
                     raise ValueError(f"accepted MLP frame source changed at step {step}")
     reused = _reused_bindings(paths, request, manifest, previous_bundle)
@@ -540,13 +554,7 @@ def _bind(paths, store, request, destination):
     rejected = []
     for label_store, entries in groups.items():
         try:
-            with trajectory_snapshot(
-                paths.store(label_store), check_source=paths.file
-            ) as connection:
-                steps = connection.execute("SELECT step FROM frames LIMIT 2").fetchall()
-                if len(steps) != 1:
-                    raise ValueError("DFT label cache must contain exactly one observed frame")
-                frame = read_aimd_frame(connection, steps[0][0])
+            frame = read_single_point_frame(paths.store(label_store), check_source=paths.file)
         except (OSError, sqlite3.DatabaseError, ValueError) as exc:
             rejected.extend(dict(frame_id=item.frame_id, reason=str(exc)) for item in entries)
         else:

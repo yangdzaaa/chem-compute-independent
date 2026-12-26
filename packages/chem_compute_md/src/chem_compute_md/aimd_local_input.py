@@ -91,7 +91,12 @@ class Protocol(Parameters):
     task: Literal["single_point", "md", "optimization"]
     ensemble: Literal["NVE", "NVT"] = "NVE"
     thermostat: Literal["none", "csvr", "nose_hoover", "berendsen"] = "none"
-    thermostat_tau_fs: float | None = Field(default=None, gt=0, le=1e6)
+    thermostat_tau_fs: float | None = Field(
+        default=None,
+        gt=0,
+        le=1e6,
+        description="CP2K NVT relaxation time in fs (100 fs if omitted).",
+    )
     steps: int | None = Field(default=None, ge=1, le=20)
     timestep_fs: float | None = Field(default=None, ge=0.1, le=1)
     temperature_k: float | None = Field(default=None, gt=0, le=1000)
@@ -164,7 +169,7 @@ def _cp2k(protocol, atoms):
             thermostat_section = "CSVR" if protocol.thermostat == "csvr" else "NOSE"
             integrator = integrator.replace(
                 "  &END MD\n",
-                f"    &THERMOSTAT\n      &{thermostat_section}\n"
+                f"    &THERMOSTAT\n      TYPE {thermostat_section}\n      &{thermostat_section}\n"
                 f"        TIMECON [fs] {protocol.thermostat_tau_fs or 100}\n"
                 f"      &END {thermostat_section}\n    &END THERMOSTAT\n  &END MD\n",
             )

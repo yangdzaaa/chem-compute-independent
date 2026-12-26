@@ -28,7 +28,11 @@
 
 本机 CP2K MD 的首段和续段均检查预期末步。若引擎生成 `aimd-1.ener`，回执的 `ingest_segment.thermo_path` 会自动带入这份能量表。用 `frame` 读取同一步的 `temperature_k`、`kinetic_ev` 和 `cp2k_conserved_ev`。缺少能量表时保留已有结构与力，不用初始温度代替观测值。能量表与轨迹步数、时间或势能冲突时，用同次运行的完整文件复核。
 
-CP2K 7.1 的本机实测中，CSVR 输入可能在原生日志报告为 Nose-Hoover-Chains。实现会把请求的控温器与日志类型绑定，出现该冲突时保留输出并阻止续接。严格恒温续算使用 \`thermostat="nose_hoover"\`，并核对 restart 中的原生恒温器状态。
+CP2K 恒温示例沿用下方 `local-aimd-prepare` 的 H₂，按本机版本填入 `expected_version`，第二个 H 的 x 设为 0.95 Å。改为 `task="md"`、`ensemble="NVT"`、`thermostat="csvr"`、`thermostat_tau_fs=25`、`temperature_k=100`、`timestep_fs=0.5`、`steps=2`。在 `input_text` 中同时确认 `TYPE CSVR` 和 `&CSVR`。按 [CP2K 7.1 手册](https://manual.cp2k.org/cp2k-7_1-branch/CP2K_INPUT/MOTION/MD/THERMOSTAT.html#TYPE)，仅声明子段时默认类型仍为 NOSE。
+
+执行后核对 `inspection.log.thermostat_type`。CP2K 7.1 的 CSVR 显示为 `Canonical Sampling/Velocity Rescaling`。若报告为 `Nose-Hoover-Chains`、没有类型或与请求冲突，保留原始输出，核对输入和版本后用新 ID 运行。切勿将该轨迹作为 CSVR 接续。
+
+用 `md_analysis_aimd` 的 `inspect_engine_run` 复核 `input.sampling_declarations.thermostat`。`kind_source` 区分显式 `TYPE` 与 `cp2k_default`。`inactive_parameter_sections` 列出的时间常数不参与所选控温。出现 `cp2k_input_output_thermostat_conflict` 时先核对文件配对。旧缓存提示 `parser_refresh_from_segment` 时，用同一组原始文件执行 `ingest`，设置 `replace_changed_suffix=true`，核对重读段的 `thermostat.kind`。
 
 在 `md-engine` 发现 `md_engine_aimd_run` 和完整 schema。用 `prepare` 检查结构及计算协议。素材须位于项目目录内，以 SHA-256 指定基组、CP2K 势文件或每元素的 QE UPF 文件。准备结果中的 `input_text` 可核对固定的 PBE、Γ 点、周期、闭壳层方法和打印设置。单点用 `task="single_point"`，MD 用 `"md"` 并传 `steps`、`timestep_fs` 和 `temperature_k`，固定晶胞优化用 `"optimization"` 和 `steps`。这里的温度用于 NVE 的初始速度。小体系、单线程和最多 20 步用于验收与故障诊断。基组、赝势、截断、电子态及采样适用性须按科研目标核对。
 
@@ -108,13 +112,21 @@ CP2K 7.1 的本机实测中，CSVR 输入可能在原生日志报告为 Nose-Hoo
 
 运行回执将进程退出码、全日志检查和科学资格分别记录。用 `attempt_path` 作分析项目根，把 `inspect_request` 交给 `md_analysis_aimd`。核对输出摘要后，将 `ingest_segment` 放入 `ingest.segments`，以新项目内缓存执行导入。用 `frame` 查力、应力、单位和 SCF 证据。PWscf 重启片段必须带 `qe_xml_path`，因为 stdout 的开头坐标可能仍是旧输入。XML 的 `step` 与 stdout 的能量、力和拉伸为正的规范化应力相互核查。只对已完成力评估的帧做选帧与标注。优化看 `inspection.log.optimization_termination`，并核对末态收敛判据。CP2K BFGS 将优化步的 SCF 和应力与其原生能量行对齐。短 MD 可核验连续性和字段配对，平衡和采样充分性须单独判断。 [CP2K 2025.1 TRAJECTORY](https://manual.cp2k.org/cp2k-2025_1-branch/CP2K_INPUT/MOTION/PRINT/TRAJECTORY.html) · [QE Dynamics](https://github.com/QEF/q-e/blob/master/PW/src/dynamics_module.f90)
 
-原生短轨可将 `ensemble="NVT"` 与 `thermostat="csvr"`（CP2K）或 `thermostat="berendsen"`（QE）显式写入协议。CP2K 可声明 `thermostat_tau_fs`，QE 这条输入路径不接受未经核实的控温时间常数。回执会保留目标温度、控温器和检查点状态。NVE 检查点的速度和位置可精确续接。CP2K 只有在原生 restart 中出现完整 CSVR 状态和 `RESTART_AVERAGES` 时才标为恒温器状态可恢复。QE 的本地位置 Verlet 文件没有恒温器内部变量，因此 NVT 续接会拒绝并报告缺证。重新从末态启动是新轨迹，不能拼成精确恒温时间序列。短 NVT 只证明引擎输入和输出配对，不证明热化或系综采样资格。
+若 `status` 报告 `evidence_changed`，先对照 `output_artifacts` 的大小和摘要检查源文件及缺失记录。只有复核通过的回执可交给 `ingest` 和续算。启动记录与回执身份不一致时核对项目根、运行 ID 和尝试编号，保留原目录，不用相同标识覆盖。
+
+本机 CP2K 固定胞 NVT 支持 `csvr` 和 `nose_hoover`，省略 `thermostat_tau_fs` 时使用 100 fs。续算须保持目标温度、控温器及时间常数一致。对照检查点中的 [CSVR 能量及随机数流](https://manual.cp2k.org/cp2k-7_1-branch/CP2K_INPUT/MOTION/MD/THERMOSTAT/CSVR.html)或 [Nose–Hoover 链的坐标、速度、力和质量](https://manual.cp2k.org/cp2k-7_1-branch/CP2K_INPUT/MOTION/MD/THERMOSTAT/NOSE.html)。`RESTART_AVERAGES` 和 `RESTART_THERMOSTAT T` 不能单独证明状态完整。检查 `checkpoint_diagnostic`。已完成轨迹缺少检查点时仍可分析和选帧。恢复需原生状态和续算日志中的 `PARTICLE THERMOSTAT` 确认，未知格式保留为未验证。
+
+上述 2 步示例按同一协议再续 2 步，另用新 ID 连续运行 4 步作对照。分别改用 `nose_hoover` 重复。本机 CP2K 7.1 实测两组对照的最大坐标差均小于 4.5×10⁻⁸ Å，CSVR 末步随机数流记录一致。`checkpoint.thermostat_state="exact"` 表示原生恒温器状态已核对，整条轨迹仍有数值差异。也可将两段均改为 1 步并省略 `thermostat_tau_fs`，本机两种控温器均按默认 100 fs 续到第 2 步。更改温度或时间常数另起新轨迹。QE 的 `berendsen` 不接受指定时间常数，本地位置 Verlet 文件缺少恒温器内部变量，NVT 续接会拒绝。短轨不证明热化或系综采样资格。
 
 `inspection.input.sampling_declarations` 和导入后的伴随证据会保留字面约束与偏置声明。CP2K 报告 `CONSTRAINT`、`RESTRAINT`、`METADYN` 和 `USE_PLUMED`。PWscf 报告 `CONSTRAINTS` 卡、固定笛卡尔分量所涉及的原子和离子动力学设置。波函数、电荷和轨迹的恢复验证限本机单 rank 固定胞 NVE；变胞、外部偏置、约束积分器、硬停机和不同二进制须分别验证。自由能与偏置分析仍需时间对齐的观测量和适用的再加权证据。 [QE INPUT_PW](https://www.quantum-espresso.org/Doc/INPUT_PW.html)
 
 Blue Moon 的 `gradient_uncertainty` 来自约束乘子和几何度量修正后的连续块均值。`relative_free_energy_uncertainty_kj_mol` 假设各窗口独立，先合并同一窗口在相邻梯形中的系数，再传播标准误。首点相对自身为零，缺少块误差时受影响积分点的误差为 null。检查各窗口的独立轨迹、SCF、坐标、约束观测量及原子顺序。`metric_weight_ess` 只反映权重集中度。`ordinary_mean_force_comparison="not_provided"` 表明尚未与普通无约束平均力交叉验证。伞形窗口返回 `evidence_layer="harmonic_bias_window"`，PLUMED well-tempered COLVAR 返回 `evidence_layer="well_tempered_bias"`。
 
 已知要复算的优化步可用 `static_steps` 精确导出，即使原输出没有物理时间。选择前用 `frame` 核对步号、SCF 和原子顺序，避免把优化帧当作 MD 样本。SCF 证据不足时先改选有证据的步或重新回收源日志。
+
+本机续算示例中，先按原生时间轴将所有 `ingest_segment` 导入同一缓存。用 `frame` 查看末个有力和 SCF 收敛证据的步，再以 `static_steps` 选择并发布至新目录。CP2K 7.1 的 NVE 2+2 步实例选第 4 步，QE 7.6 的 14 步位置 Verlet 实例选第 13 步。QE 检查点的下一步坐标尚无对应静态力。读取 CP2K 的 XYZ 并附上清单晶胞，或读取 QE 的晶胞和位置卡。按相同电子结构参数运行独立单点，移除 MD 专有设置，重新导入单帧缓存，传 `label_step=0`、`energy_kind="potential_ev"`、`source_to_label_atom_index=[0,1]` 和全部 `expected_artifact_hashes`。核对下游 EXTXYZ 的母轨迹、eV、eV/Å 及拉伸为正的 eV/Å³ 应力。
+
+按 [ML 静态标签示例](../../chem-ml-real-compute-runbook/references/methods.md) 的 `native_static_label`，将 `bind` 输出的 `manifest.json` 路径和摘要传入 `ml_train_mlp` 的 `import_aimd`。每种方法分别导入，保留原有 `trajectory_id`、`split` 和对应的 `energy_reference`。再用 `mlp_read_receipt` 的 `inspect`、`section="frames"` 对照静态帧的 `energy`、`forces`、`stress`、单位和 `source.source_sha256`。本机测试每种引擎各导入 1 帧，只验证数据交接。
 
 ```json mcp=md_analysis_aimd case=local-aimd-static-step
 {

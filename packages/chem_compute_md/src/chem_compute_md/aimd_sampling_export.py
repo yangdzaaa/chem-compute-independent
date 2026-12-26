@@ -39,7 +39,6 @@ from .aimd_selection_cache import (
 )
 from .aimd_trajectory import (
     _json,
-    get_aimd_frame,
     read_aimd_frame,
     trajectory_metadata,
     trajectory_snapshot,
@@ -972,7 +971,7 @@ def export_aimd_frames(
         if prior_event_manifests:
             manifest["prior_event_manifest_sha256"] = sorted(prior_event_manifests)
         for target in entries:
-            frame = _inspect_selection_geometry(connection, metadata, target["step"])
+            frame = read_selection_identity(connection, metadata, target["step"])
             manifest["frames"].append({**frame, **target})
         if event_page is None and (request.pair_event or request.interface_event):
             manifest["event_source_sha256"] = _event_source_digest(metadata["segments"])
@@ -1134,9 +1133,11 @@ def _selection_feedback(state, disagreement):
     )
 
 
-def _inspect_selection_geometry(connection, metadata, step):
+def read_selection_identity(connection, metadata, step):
+    """Match a selected frame to its clock and source without decoding dense forces."""
     row = connection.execute(
-        "SELECT segment, native_step, source_frame, structure, scf, forces IS NOT NULL AS has_forces "
+        "SELECT time_fs, segment, native_step, source_frame, structure, scf, "
+        "forces IS NOT NULL AS has_forces "
         "FROM frames WHERE step=?",
         (step,),
     ).fetchone()
@@ -1153,7 +1154,8 @@ def _inspect_selection_geometry(connection, metadata, step):
         cell_angstrom=structure["cell_angstrom"],
         positions_angstrom=structure["positions_angstrom"],
     )
-    return selection_frame_identity(frame, source_forces_present=bool(row["has_forces"]))
+    identity = selection_frame_identity(frame, source_forces_present=bool(row["has_forces"]))
+    return dict(identity, time_fs=row["time_fs"])
 
 
 def selection_frame_identity(frame, *, source_forces_present=None) -> dict:
@@ -1229,6 +1231,15 @@ class DFTLabel(BaseModel):
     force_source: str | None = None
 
 
+def read_single_point_frame(store, *, check_source=None):
+    """Require one observed configuration for both label preview and binding."""
+    with trajectory_snapshot(store, check_source=check_source) as connection:
+        steps = connection.execute("SELECT step FROM frames LIMIT 2").fetchall()
+        if len(steps) != 1:
+            raise ValueError("DFT label cache must contain exactly one observed frame")
+        return read_aimd_frame(connection, steps[0][0])
+
+
 def aimd_dft_label_from_store(
     label_store_path: str | Path,
     label_step: int,
@@ -1238,8 +1249,10 @@ def aimd_dft_label_from_store(
     source_to_label_atom_index: list[int],
     check_source=None,
 ) -> dict:
-    """Build a relabel record from parsed VASP/CP2K output and its source receipts."""
-    frame = get_aimd_frame(label_store_path, label_step, check_source=check_source)
+    """Build a relabel record from parsed single-point output and its source receipts."""
+    frame = read_single_point_frame(label_store_path, check_source=check_source)
+    if frame["step"] != label_step:
+        raise ValueError(f"no committed AIMD frame at step {label_step}")
     return aimd_dft_label_from_frame(frame, frame_id, energy_kind, source_to_label_atom_index)
 
 
@@ -1263,6 +1276,8 @@ def aimd_dft_label_from_frame(frame, frame_id, energy_kind, source_to_label_atom
     energy = frame["thermo"].get(energy_kind)
     if energy is None or frame["forces_ev_per_angstrom"] is None:
         raise ValueError("the label step requires the chosen energy convention and native forces")
+    if sorted(source_to_label_atom_index) != list(range(len(frame["symbols"]))):
+        raise ValueError("source_to_label_atom_index must be a complete zero-based permutation")
     scf = {"limit_reached": "failed", "failed": "failed", "converged": "converged"}.get(
         frame["scf"], "unknown"
     )

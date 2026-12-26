@@ -336,8 +336,59 @@ def _segment_output(segment, record):
         thermo_path=str(segment / "thermo.tsv"),
         start_step=record["start_step"],
         end_step=record["end_step"],
+        context_restarted=record.get("context_restarted"),
         files=record["files"],
         parent_checkpoint_sha256=record.get("parent_checkpoint_sha256"),
+    )
+
+
+def _barostat_schedule(segments, protocol):
+    """Estimate MC proposals, never acceptance or exact stochastic continuation.
+
+    OpenMM b399af4 MonteCarloBarostatImpl starts its counter at zero per
+    Context. ContextImpl checkpoints do not serialize its adaptation counters.
+    A fresh production Context also loses any partial proposal interval.
+    """
+    interval = protocol.barostat_interval
+    phase = protocol.npt_steps % interval
+    warmup = protocol.nvt_steps + protocol.npt_steps
+    continuous = (phase + segments[-1]["end_step"] - warmup) // interval
+    restarted = []
+    unknown = []
+    shifted = []
+    attempts = 0
+    for segment in segments:
+        start = segment["start_step"]
+        if type(segment["context_restarted"]) is not bool:
+            unknown.append(start)
+        elif segment["context_restarted"]:
+            restarted.append(start)
+            if phase and not unknown:
+                shifted.append(start)
+            phase = 0
+        count, phase = divmod(phase + segment["end_step"] - start, interval)
+        attempts += count
+    if unknown:
+        status = "unrecorded_boundaries"
+    elif not attempts:
+        status = "no_production_attempts"
+    elif shifted:
+        status = "shifted_schedule"
+    elif restarted:
+        status = "adaptation_unverified"
+    else:
+        status = "single_context"
+    return dict(
+        status=status,
+        restarted_at_steps=restarted,
+        unrecorded_start_steps=unknown,
+        interrupted_intervals_at_steps=shifted,
+        scheduled_attempts=None if unknown else attempts,
+        continuous_attempts=continuous,
+        interpretation=(
+            "Estimated production attempts from the per-context counter, not accepted moves. "
+            "A new context may reset proposal timing and adaptive volume scale."
+        ),
     )
 
 
@@ -457,7 +508,8 @@ def _advance(
     if umbrella is not None:
         identity["distance_umbrella"] = umbrella.model_dump()
     warmup_step = protocol.nvt_steps + protocol.npt_steps
-    if warmup.exists():
+    restarted = warmup.exists()
+    if restarted:
         warmup_record = _read_record(warmup, identity, None, warmup_step)
     else:
         activity["execution_performed"] = True
@@ -512,7 +564,11 @@ def _advance(
             segment,
             sim,
             dict(
-                identity=identity, start_step=step, end_step=stop, parent_checkpoint_sha256=parent
+                identity=identity,
+                start_step=step,
+                end_step=stop,
+                parent_checkpoint_sha256=parent,
+                context_restarted=restarted and created == 0,
             ),
             lambda parent, end=stop: _write_segment(parent, sim, protocol, barostat, end),
         )
@@ -531,6 +587,8 @@ def _advance(
             equilibrated_sha256=warmup_record["files"]["state.chk"],
             last_checkpoint_sha256=parent,
             unverified_parent_end_steps=unchecked,
+            bitwise_continuation_verified=False,
+            barostat=_barostat_schedule(segments, protocol),
         ),
         complete=step == warmup_step + protocol.production_steps,
         segments=segments,

@@ -5,6 +5,7 @@ import re
 from pathlib import PurePosixPath
 
 from .aimd_cp2k_input import input_evidence as cp2k_input
+from .aimd_cp2k_input import thermostat_matches
 from .aimd_pwscf import _DYNAMICS, _START, _VERSION
 from .aimd_pwscf import input_evidence as qe_input
 from .aimd_trajectory import _fingerprint, _receipt
@@ -180,6 +181,10 @@ def inspect_engine_run(engine, input_path, output_path, dependencies, expected_v
             blockers.append(f"engine_log_{log['state']}")
         if engine == "cp2k" and log["mode"] and metadata.get("run_type") not in {None, log["mode"]}:
             blockers.append("cp2k_input_output_run_type_conflict")
+        if engine == "cp2k":
+            thermostat = metadata.get("sampling_declarations", {}).get("thermostat", {})
+            if thermostat_matches(thermostat.get("kind"), log["thermostat_type"]) is False:
+                blockers.append("cp2k_input_output_thermostat_conflict")
         if engine == "qe" and (
             log["conflicting_pseudopotential_labels"]
             or any(

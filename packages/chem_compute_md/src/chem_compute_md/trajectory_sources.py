@@ -327,6 +327,18 @@ def export_colvar_segment_cache(cache):
     return dict(entries=entries, sha256=_cache_digest(entries), **out)
 
 
+def _shell_radii(cells):
+    """Inscribed radii of the periodic Voronoi cells, including unreduced boxes."""
+    from chem_compute_md.interface import _reduced_basis
+
+    if not np.any(cells[:, ~np.eye(3, dtype=bool)]):
+        return np.abs(cells.diagonal(axis1=1, axis2=2)).min(axis=1) / 2
+    # The shortest lattice vector can be a linear combination of cell rows.
+    return np.array(
+        [np.linalg.norm(_reduced_basis(tuple(cell.flat)), axis=1).min() / 2 for cell in cells]
+    )
+
+
 def distance_windows(specs, topology, pair, time_range):
     import mdtraj as md
 
@@ -337,8 +349,11 @@ def distance_windows(specs, topology, pair, time_range):
     if (
         not topology
         or not pair
+        or len(pair) != 2
         or len(set(pair)) != 2
         or not time_range
+        or len(time_range) != 2
+        or not np.isfinite(time_range).all()
         or time_range[0] >= time_range[1]
     ):
         raise ValueError("require topology, distance pair and time range in ps")
@@ -371,10 +386,13 @@ def distance_windows(specs, topology, pair, time_range):
         digest = (
             hashes[0] if len(hashes) == 1 else hashlib.sha256("".join(hashes).encode()).hexdigest()
         )
-        points = []
+        batches = []
         history = []
         clock = spec.get("step_clock")
         first_step = last_step = None
+        first_saved = None
+        shell_radius = math.inf
+        outside = 0
         for xyz, t, steps, box in blocks(
             paths,
             natoms,
@@ -384,7 +402,25 @@ def distance_windows(specs, topology, pair, time_range):
             history,
             step_clock=clock,
         ):
-            keep = (t >= np.float32(time_range[0])) & (t <= np.float32(time_range[1]))
+            if clock is None:
+                keep = (t >= np.float32(time_range[0])) & (t <= np.float32(time_range[1]))
+            else:
+                if first_saved is None:
+                    # Convert the two declared decimal endpoints only once. XDR times
+                    # cannot resolve a boundary just inside or outside a saved step.
+                    first_saved = int(steps[0])
+                    origin = Fraction(str(clock["origin_ps"]))
+                    dt = Fraction(str(clock["dt_ps"]))
+                    lo, hi = ((Fraction(str(t_ps)) - origin) / dt for t_ps in time_range)
+                    start, stop = ceil(lo), math.floor(hi)
+                    # A decimal step time may need rounding for the JSON number.
+                    # Accept that exact returned endpoint on a subsequent call.
+                    if float(origin + (start - 1) * dt) == time_range[0]:
+                        start -= 1
+                    if float(origin + (stop + 1) * dt) == time_range[1]:
+                        stop += 1
+                last_saved = int(steps[-1])
+                keep = (steps >= start) & (steps <= stop)
             if not keep.any():
                 continue
             selected = steps[keep]
@@ -396,13 +432,29 @@ def distance_windows(specs, topology, pair, time_range):
                 raise ValueError("invalid periodic cell in umbrella trajectory")
             disp = xyz[keep, pair[0]].astype(float) - xyz[keep, pair[1]]
             distance = np.linalg.norm(_vectors(disp, cells), axis=1)
+            radii = _shell_radii(cells)
+            shell_radius = min(shell_radius, float(radii.min()))
+            outside += int(np.count_nonzero(distance > radii))
             # XDR stores single-precision times. After blocks validates every
             # frame, avoid differencing rounded times for the uniform-grid test.
             times = t[keep] if clock is None else clock["origin_ps"] + selected * clock["dt_ps"]
-            points.extend(np.column_stack([times, distance]).tolist())
-        _time_limits(time_range, history[0][-2], history[-1][-1], paths[0].name, np.float32)
-        if len(points) < 2:
+            batches.append(np.column_stack([times, distance]))
+        if clock is None:
+            _time_limits(time_range, history[0][-2], history[-1][-1], paths[0].name, np.float32)
+        else:
+            _time_limits(
+                time_range,
+                float(origin + first_saved * dt),
+                float(origin + last_saved * dt),
+                paths[0].name,
+                float,
+            )
+        if not batches or (len(batches) == 1 and len(batches[0]) < 2):
             raise ValueError("insufficient equilibrated window")
+        points = np.concatenate(batches)
+        if clock is not None:
+            points[0, 0] = float(origin + first_step * dt)
+            points[-1, 0] = float(origin + last_step * dt)
         diag = sampling_diagnostics(
             points,
             sample_count=len(points),
@@ -411,7 +463,7 @@ def distance_windows(specs, topology, pair, time_range):
             legends={0: "distance"},
         )
         stats = (diag["series"] or [{}])[0]
-        rows.append(dict(center=spec["center"], k=spec["k"], samples=[v for _, v in points]))
+        rows.append(dict(center=spec["center"], k=spec["k"], samples=points[:, 1].tolist()))
         sources.append(
             dict(
                 spec,
@@ -422,7 +474,9 @@ def distance_windows(specs, topology, pair, time_range):
                 duplicates_removed=sum(row[1] for row in history),
                 samples=len(points),
                 selected_step_range=[first_step, last_step],
-                time_range_ps=[points[0][0], points[-1][0]],
+                full_shell_radius_nm=shell_radius,
+                frames_outside_full_shell=outside,
+                time_range_ps=points[[0, -1], 0].tolist(),
                 effective_samples=stats.get("effective_sample_count"),
                 sampling_status=stats.get("reason", diag.get("reason", stats.get("status"))),
             )

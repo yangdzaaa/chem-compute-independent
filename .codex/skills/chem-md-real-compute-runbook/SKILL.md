@@ -400,7 +400,9 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 主 `pmf_kj_mol` 合并同窗样本。查看 `replica_uncertainty` 获取等权副本估计、逐箱贡献数和 Student t 区间。副本内的 `time_blocks` 给出分块区间。检查文件输入的 `effective_samples` 与自相关，并评估块长敏感性。缺箱时相应区间留空。窗覆盖不连通、参考箱缺失或数值未收敛时查看报错副本和块，核对对应来源、单位、重叠与选定的平衡后区间。相同合成占据数仅用于验收调用。
 
-有明确的研究容差时，在 `replica_counts` 示例加 `replica_pmf_tolerance_kj_mol`。工具先用同一参考箱对齐各副本，再报告共有采样箱中最大值与最小值之差、超差箱及部分副本缺证的箱。`within_tolerance` 仅对应声明阈值及有观测的网格。判断 PMF 收敛仍需逐窗有效采样和分块支持。
+有明确研究容差时，在 `replica_counts` 示例加 `replica_pmf_tolerance_kj_mol`。各副本对齐同一参考箱后，检查 `replica_uncertainty.consistency` 的 `outside_tolerance_bins`（跨度超差）和 `missing_replica_support_bins`（仅部分副本有观测）。对照顶层 `empty_bins` 找出所有副本均无观测的箱。指定 `blocks` 后，看各副本 `time_blocks.contributing_blocks` 的逐箱计数；在所有副本中均有观测但并非每个时间块均有观测的箱列在 `missing_block_support_bins`。对应块间置信区间保持空值。
+
+`status` 优先提示超差或缺少副本支持。即使跨度达标，仍可能返回 `insufficient_common_bins`、`unobserved_bins` 或 `missing_block_support`。`within_tolerance` 仅说明指定网格在已检查的层次上都有观测且跨度达标。判断收敛仍需核对各窗的有效样本、块长和独立重复。
 
 `estimator=mbar` 使用各样本实际 CV 构建谐和偏置的约化能量，再将无偏权重归入指定 PMF 网格。要求同一温度、相同 CV 单位、共同的无偏 Hamiltonian 及连通采样支持。周期 CV 使用最短周期距离。检查 `weight_ess` 和时间序列诊断，权重 ESS 只衡量权重集中程度。该入口使用提供的样本，样本去相关与块长依据仍需独立提供。单次求解约化能量矩阵上限为 200 万项。`overlap_only` 可定位直方图缺口。MBAR 另报告 `state_overlap`，包括采样态重叠矩阵的谱隙及相邻窗双向重叠的几何均值，周期体系最后一项对应跨缝相邻窗。若谱隙在数值精度内为零，即使样本落入同一箱也拒绝报告 PMF。核对报错中重叠最弱的窗及其偏置强度，补充过渡区采样后重试。`contrast_bootstrap` 适用于 WHAM。以下两状态例的样本离箱中心 15°，MBAR 使用实际样本位置。[PyMBAR MBAR](https://pymbar.readthedocs.io/en/latest/mbar.html)
 
@@ -705,6 +707,12 @@ PLUMED 良调谐元动力学读取已经生成的 `rbias=V-c(t)`。使用 `colva
 
 OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造积分器和 barostat。恢复时核对输入哈希、OpenMM 与平台、系统指纹、步骤时间及已提交输出哈希。新运行的 `equilibration.endpoint_evidence` 记录 NVT/NPT 末端温度、势能和体积。判断平衡还需温压与能量序列、漂移及有效样本。若某种子的检查点损坏，恢复其原始产物后重试，其他种子可继续复用。[OpenMM Simulation API](https://docs.openmm.org/latest/api-python/generated/openmm.app.simulation.Simulation.html#openmm.app.simulation.Simulation.loadCheckpoint)
 
+每个新段的 `context_restarted` 记录是否在该段起点新建上下文续算。`checkpoint_chain.status=verified_parents` 只核对检查点的父子关系。`barostat` 内的 `scheduled_attempts` 与 `continuous_attempts` 分别估计现有分段和连续生产时的调压尝试次数。旧段缺少记录时前者为 null。`no_production_attempts` 或 `shifted_schedule` 时查看 `interrupted_intervals_at_steps`。要复核压力采样，可在新目录让 NPT 及每次调用的生产步数均为 `barostat_interval` 的整数倍，并尽量在一次调用内完成生产。已有结果仍可作轨迹诊断。
+
+对照 [OpenMM 8.6.1 的压强控制实现](https://github.com/openmm/openmm/blob/b399af4725573963b46d6c1083fdcf7a37615857/openmmapi/src/MonteCarloBarostatImpl.cpp)和[检查点实现](https://github.com/openmm/openmm/blob/b399af4725573963b46d6c1083fdcf7a37615857/openmmapi/src/ContextImpl.cpp)，新上下文可能重置调压相位和自适应体积步幅。即使尝试次数相同，`adaptation_unverified` 仍提示步幅恢复未验证。短轨哈希相同不能外推更长轨迹，`bitwise_continuation_verified` 保持 false。
+
+用下方 `ideal_distance` 的第一个窗核对调压时钟。取种子 714，设 `nvt_steps=50`、`npt_steps=100`、`barostat_interval=100`、`production_steps=400`、`segment_steps=50`、`output_stride=5`。在四个独立目录内分别一次跑 8 段、每次 1 段、先 3 后 5 段、先 4 后 4 段。预期调压尝试次数依次为 4、0、3、4。本机逐段检查 `thermo.tsv`，第三组只在第 250、400、500 步观察到体积变化。其他体系可能拒绝调压提议，不能从体积未变反推没有尝试。
+
 以下两种子参数用于微型氩夹具。先用 `execute=false` 检查 `topology.topology_sources`，其中包含 OpenMM 实际展开的各级 include 及其 SHA-256。使用隔离目录的绝对路径后执行，并重复调用续跑。若报告某个种子正在运行，待该进程结束后再续算同一副本。若 include 的参数变化影响了系统指纹，恢复原文件后可继续原检查点。确认使用修订参数时，应在独立输出目录起算。注释变化会更新来源哈希，受力参数相同仍可继续。
 
 ```json mcp=md_engine_openmm_run case=local_checkpoint
@@ -798,11 +806,17 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 }
 ```
 
-新回执带有 `distance_pair`、有序的 `segment_sha256` 和 `step_clock`。分析在截取区间前核对原子对（可反序）、各段内容、首步和逐帧步号与时间。错配时按原输入复用运行目录，恢复缺段或换回匹配的回执，勿删除校验字段来绕过错误。旧回执和外部轨迹可省略这些字段，相应校验无法执行。`sampling_time_basis="validated_step_clock"` 表示按验证后的步号计算统计时间，避免单精度时间相减引入伪间隔变化。无时钟时沿用原始时间。核对 `selected_step_range=[12520,92500]`、每窗 4000 帧、[距离自相关的有效样本](https://pymbar.readthedocs.io/en/stable/timeseries.html)和分块误差。MBAR 的权重有效样本不包含时间相关修正。
+新回执带有 `distance_pair`、有序的 `segment_sha256` 和 `step_clock`。分析在截取区间前核对原子对（可反序）、各段内容、首步和逐帧步号与时间。错配时按原输入复用运行目录，恢复缺段或换回匹配的回执，勿删除校验字段来绕过错误。旧回执和外部轨迹可省略这些字段，相应校验无法执行。`sampling_time_basis="validated_step_clock"` 表示按声明的十进制步长和原点将闭区间换算为整数步，在已核验的步号上选帧并计算统计时间。将区间改成 [50.0800001, 369.999999] ps 时应选 [12540, 92480] 共 3998 帧。超出实际时间范围时核对原始段和时间单位。无时钟时沿用 XDR 单精度时间。核对 `selected_step_range=[12520,92500]`、每窗 4000 帧、[距离自相关的有效样本](https://pymbar.readthedocs.io/en/stable/timeseries.html)和分块误差。MBAR 的权重有效样本不包含时间相关修正。
 
-对照区间须小于各帧最短盒边的一半。无相互作用粒子的距离分布正比于[球壳体积](https://manual.gromacs.org/current/reference-manual/analysis/radial-distribution-function.html)。箱 [a,b] 的未修正 PMF 为 −RT ln[(b³−a³)/(b−a)] 加常数。将合并 PMF 和解析值分别减去参考箱的值，比较中心 0.35–0.65 nm 的 16 箱。检查副本跨度、前后半段和分箱宽度敏感性。示例阈值只适用于这个小体系的回归对照，压力耦合尝试很少，不能据此判断体积平衡。
+按每窗 `sources[].full_shell_radius_nm` 的最小值限制解析对照的箱上界。该值取所选各帧最短周期平移的一半的最小值，斜晶胞使用 [ASE Minkowski 约化](https://ase-lib.org/ase/geometry.html#ase.geometry.minkowski_reduce)。`frames_outside_full_shell` 统计超出各自球壳范围的帧。仍可使用其最短映像距离，但不能直接套用完整球壳公式。无相互作用粒子的距离分布正比于[球壳体积](https://manual.gromacs.org/current/reference-manual/analysis/radial-distribution-function.html)。箱 [a,b] 的未修正 PMF 为 −RT ln[(b³−a³)/(b−a)] 加常数。将合并 PMF 和解析值分别减去参考箱的值，比较中心 0.35–0.65 nm 的 16 箱。检查副本跨度、前后半段和分箱宽度敏感性。示例阈值只适用于这个小体系的回归对照，压力耦合尝试很少，不能据此判断体积平衡。
 
 本机 OpenMM 8.6.1 Reference 的三套网格中，邻窗直方图重叠为 45.3%–51.3%，各窗有效距离样本约 555–625。上述 16 箱内，WHAM 和 MBAR 相对解析 PMF 的均方根误差都约为 0.11 kJ/mol。将箱宽改成 0.01 nm 并对齐第 50 箱，中心区间内的误差均约为 0.15 kJ/mol。原网格第 32 箱减第 17 箱的解析差为 −3.088 kJ/mol，MBAR 合并估计为 −3.119 kJ/mol。将分析区间分为 [50.08, 210] 和 [210.08, 370] ps 后分别为 −2.815 和 −3.430 kJ/mol。尾部有缺少副本支持和跨度超出容差的箱，全范围的 `consistency.status` 为 `outside_tolerance`。重叠通过和中心区间的误差都不足以证明全程收敛。
+
+延长对照使用独立目录，种子改为 411、511、611，每个相邻窗仍递增 1。设 `production_steps=160000`，首轮 `max_segments=2`、第二轮设 6。分析 [50.08, 690] ps 共 96,000 帧。16 个中心箱的 WHAM 和 MBAR 均方根误差分别为 0.066 和 0.064 kJ/mol，前后半程 MBAR 误差分别为 0.110 和 0.124 kJ/mol。0.02 nm 网格仍有 7 个空箱、6 个箱缺副本支持、4 个箱缺分块支持、7 个箱跨度超差，后几类可重叠。尾部需单独补充采样。
+
+按相同参数在新目录用 `max_segments=8` 连续运行全部 12 条轨迹。本机实测每对轨迹的体积在第 112500 步首次出现差异。按第 25 箱对齐后，两组 MBAR 在中心 16 箱的最大差约为 0.0011 kJ/mol，超差箱相同。续算与连续对照共用初始条件，不能作为两个独立副本。
+
+检查尾部覆盖时，保留上述四窗，另以相同续算方案补 0.22 和 0.78 nm 两窗。前者用种子 410、510、610，后者用 415、515、615。每套网格按中心升序重排，箱宽仍为 0.02 nm，上界扩到 1.20 nm 以保留超过 1 nm 的 63 帧。先确认各窗 `full_shell_radius_nm` 足够且邻窗重叠达到 0.25。本机共 144,000 帧，距离低于 0.10 nm 的帧从 0 增至 127。在原 0–1 nm 范围内，第 0 箱仍空，第 1 箱缺副本支持，第 2、3、4、48、49 箱跨度超差。中心 MBAR 均方根误差为 0.075 kJ/mol。补窗改善了两端覆盖，全范围仍未收敛。
 
 #### AMBER 输入
 
@@ -1585,6 +1599,8 @@ When rechecking a corrected event, bound `first_step` and `last_step` to its win
 Set `execute=true` and a new project-local destination to publish. Keep the frame digest, cell, atom order, energy convention, force units and stress sign through `label` and `bind`. When extending a training set, pin the previous training manifest in `mlp_backfill` and use the same split for that mother trajectory. Shared coordinate artifact hashes also prevent identical trajectory files from entering different splits under aliases. Use stable mother IDs for separately exported or re-encoded windows. Review rejected single points before using the resulting EXTXYZ and bindings for [MLP feedback](../chem-ml-real-compute-runbook/SKILL.md).
 
 Both `label` and `bind` require a verified single point for native output. Inspect moving or failed steps with `frame` and rerun the selected geometry as a static calculation. Split concatenated VASP, CP2K and PWscf logs by execution before ingesting each single point in a new store. Match OUTCAR to its XML and recover a complete final TOTEN for the same electronic cycle. For CP2K, recover one complete QS evaluation without a second unfinished SCF. For PWscf, recover the file with its electronic and force records before `JOB DONE.`. Reingest the corrected files and verify the frame before training.
+
+`label` and `bind` each require one observed configuration per label store and a complete zero-based permutation in `source_to_label_atom_index`. For example, two atoms require `[0,1]` or `[1,0]`. Verify element order and the mapped geometry during binding. Compare the original selection time in fs with the mother frame, including after a restart. A mismatch requires selecting again from the correct trajectory. If the parser version is stale, refresh the affected suffix with `replace_changed_suffix` and check the new selection before publishing.
 
 Keep each `mlp_backfill` ExtXYZ file together with its manifest binding. The embedded `aimd_binding_sha256` checks the original training split, trajectory, method and energy reference on import.
 
