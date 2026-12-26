@@ -73,6 +73,7 @@ MONITOR_MAX_WORKDIRS = 32
 # room for the local Python/SSH wrapper. The input cardinality limit remains a
 # separate safety bound; long paths are split into several bounded batches.
 MONITOR_REMOTE_COMMAND_MAX_CHARS = 24_000
+_MONITOR_COMMAND_RESERVE = 128
 MONITOR_MAX_PARSER_WORKDIRS = 1
 MONITOR_MAX_IMAGES_PER_WORKDIR = 34
 MONITOR_TAIL_MAX_BYTES = 64 * 1024
@@ -341,7 +342,7 @@ def _monitor_request_batches(
             status_only=status_only,
             inspection_terminal_workdirs=inspection_terminal_workdirs,
         )
-        return len(quote_linux(script).encode("utf-8")) + 128
+        return len(quote_linux(script).encode("utf-8")) + _MONITOR_COMMAND_RESERVE
 
     for kind, value in items:
         candidate_job_ids = [*batch_job_ids]
@@ -535,25 +536,30 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
                 deadline_exceeded = True
                 executions.append({"status": "failed", "failure_class": "monitor_deadline_exceeded"})
                 break
+            script = build_remote_vasp_monitor_snapshot_script(
+                batch_job_ids,
+                batch_workdirs,
+                monitor_lines,
+                include_parser_files=include_parser_files,
+                include_structure_files=include_structure_files,
+                include_convergence_evidence=include_convergence_evidence,
+                include_shared_sources=batch_index == 0,
+                adaptive_sampling=arguments.get("_adaptive_sampling") is True,
+                status_only=status_only,
+                inspection_terminal_workdirs=inspection_dirs,
+                source_timeout_seconds=min(5, remaining),
+                convergence_timeout_seconds=min(25, remaining),
+            )
+            quoted = quote_linux(script)
+            # One path may exceed the limit even after separating every other item.
+            if len(quoted.encode("utf-8")) + _MONITOR_COMMAND_RESERVE > MONITOR_REMOTE_COMMAND_MAX_CHARS:
+                blockers.update(dict.fromkeys(batch_workdirs, "monitor_command_too_large"))
+                executions.append({"status": "blocked", "failure_class": "monitor_command_too_large"})
+                batch_outputs.append("")
+                continue
             batch_execution = run_snapshot_process(
                 target=target,
-                remote_command="bash -lc "
-                + quote_linux(
-                    build_remote_vasp_monitor_snapshot_script(
-                        batch_job_ids,
-                        batch_workdirs,
-                        monitor_lines,
-                        include_parser_files=include_parser_files,
-                        include_structure_files=include_structure_files,
-                        include_convergence_evidence=include_convergence_evidence,
-                        include_shared_sources=batch_index == 0,
-                        adaptive_sampling=arguments.get("_adaptive_sampling") is True,
-                        status_only=status_only,
-                        inspection_terminal_workdirs=inspection_dirs,
-                        source_timeout_seconds=min(5, remaining),
-                        convergence_timeout_seconds=min(25, remaining),
-                    )
-                ),
+                remote_command="bash -lc " + quoted,
                 timeout_seconds=remaining,
                 tool_id="remote-vasp-monitor-snapshot",
                 side_effect_level="P3_remote_read",
@@ -1001,6 +1007,11 @@ def _compressed_reader(program: str, interpreter: str) -> str:
     return f"python3 -I -c {quote_linux(unpack)} {payload} | {interpreter}"
 
 
+def _compressed_shell_script(script: str) -> str:
+    payload = base64.b64encode(gzip.compress(script.encode(), mtime=0)).decode("ascii")
+    return f"set -o pipefail; printf %s {payload} | base64 -d | gzip -dc | bash"
+
+
 def build_remote_vasp_monitor_snapshot_script(
     job_ids: list[str],
     workdirs: list[str],
@@ -1111,8 +1122,7 @@ def build_remote_vasp_monitor_snapshot_script(
         )
         if include_convergence_evidence and not include_parser_files and not include_structure_files:
             # Keep the combined convergence and NEB readers within the transport limit.
-            payload = base64.b64encode(gzip.compress(progress.encode(), mtime=0)).decode("ascii")
-            progress = f"set -o pipefail; printf %s {payload} | base64 -d | gzip -dc | bash"
+            progress = _compressed_shell_script(progress)
         commands.append(
             _emit_command(
                 "progress",
@@ -1133,12 +1143,8 @@ def build_remote_vasp_monitor_snapshot_script(
             commands.append(f'if [[ "$payload" == *"IMAGES="* ]]; then read_band {quote_linux(workdir)}; fi')
         for name in ("OUTCAR", "OSZICAR", "vasp.err"):
             commands.append(
-                _emit_command(
-                    "log",
-                    posixpath.join(workdir, name),
-                    "remote_log_tail_failed",
-                    _guarded_tail_script(workdir, name, lines),
-                )
+                f"emit_monitor_frame log {quote_linux(posixpath.join(workdir, name))} "
+                f'remote_log_tail_failed bash -c "$tail_reader" _ {quote_linux(workdir)} {name}'
             )
         if include_parser_files:
             commands.append(_guarded_root_parser_file_frames_script(workdir))
@@ -1163,12 +1169,21 @@ def build_remote_vasp_monitor_snapshot_script(
                 *([f"emit_monitor_skip convergence {quote_linux(workdir)}"] if include_convergence_evidence else []),
                 "else", *commands[start:], "fi"]
     commands = [*shared_commands, *job_commands, *commands] if adaptive_sampling else [*commands, *shared_commands, *job_commands]
+    if workdirs:
+        commands.insert(0, "tail_reader=" + quote_linux(_guarded_tail_script(lines)))
     if workdirs and not include_parser_files and not include_structure_files:
         commands.insert(0, _band_reader())
     if PROJECT_SNAPSHOT_UTC.get():
         # Native follow-up evidence is compared with the status-only UTC receipt.
         commands.insert(0, "export TZ=UTC0 SLURM_TIME_FORMAT=standard")
-    return _framed_script(commands, source_timeout_seconds, convergence_timeout_seconds)
+    script = _framed_script(commands, source_timeout_seconds, convergence_timeout_seconds)
+    if (include_convergence_evidence and len(workdirs) == 1 and not job_ids
+            and len(quote_linux(script).encode("utf-8")) + _MONITOR_COMMAND_RESERVE
+            > MONITOR_REMOTE_COMMAND_MAX_CHARS):
+        # A single long path cannot be split further. Reuse the convergence
+        # transport without changing the per-source timeout or path guards.
+        return _compressed_shell_script(script)
+    return script
 
 
 def _status_frames(frames: list[JsonDict], job_ids: list[str]) -> list[JsonDict]:
@@ -1578,11 +1593,11 @@ def _guarded_workdir_prefix(workdir: str | None) -> list[str]:
     ]
 
 
-def _guarded_tail_script(workdir: str, name: str, lines: int) -> str:
+def _guarded_tail_script(lines: int) -> str:
     return "\n".join(
         [
-            *_guarded_workdir_prefix(workdir),
-            f'file="$resolved_workdir/{name}"',
+            *_guarded_workdir_prefix(None),
+            'file="$resolved_workdir/$2"',
             '[ -f "$file" ] || exit 44',
             f'tail -n {lines} -- "$file" | tail -c {MONITOR_TAIL_MAX_BYTES}',
         ]

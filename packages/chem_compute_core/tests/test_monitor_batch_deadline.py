@@ -367,6 +367,43 @@ def test_terminal_outcar_scan_can_use_its_own_budget_within_deadline(monkeypatch
         assert "timeout --kill-after=1s 5.000s" in call["remote_command"]
 
 
+def test_long_convergence_path_preserves_tail_frames_and_budget(tmp_path):
+    monitor = importlib.import_module("servers.remote_monitor_snapshot")
+    root = tmp_path / ("硅晶胞" * 14)
+    workdir = root / "relax 'trial' 01"
+    workdir.mkdir(parents=True)
+    names = ("OUTCAR", "OSZICAR", "vasp.err")
+    for name in names:
+        (workdir / name).write_text(f"older\n{name} last line\n")
+    token = monitor._MONITOR_ROOT.set(str(root))
+    try:
+        script = monitor.build_remote_vasp_monitor_snapshot_script(
+            [], [str(workdir)], 1, include_shared_sources=False, include_convergence_evidence=True
+        )
+    finally:
+        monitor._MONITOR_ROOT.reset(token)
+    assert len(monitor.quote_linux(script).encode()) + 128 <= monitor.MONITOR_REMOTE_COMMAND_MAX_CHARS
+    result = subprocess.run(["bash", "-c", script], capture_output=True, check=True, timeout=30)
+    frames = monitor.parse_remote_vasp_monitor_frames(result.stdout)
+    assert {f["key"]: f["payload"].strip() for f in frames if f["source"] == "log"} == {
+        str(workdir / name): f"{name} last line" for name in names
+    }
+    assert any(f["source"] == "convergence" and f["key"] == str(workdir) for f in frames)
+
+
+def test_unsplittable_monitor_request_stops_before_transport(monkeypatch):
+    monitor = importlib.import_module("servers.remote_monitor_snapshot")
+    cluster = importlib.import_module("servers.remote_cluster")
+    monkeypatch.setattr(monitor, "MONITOR_REMOTE_COMMAND_MAX_CHARS", 128)
+    monkeypatch.setattr(cluster, "run_remote_snapshot_process", lambda **kw: pytest.fail("oversized call"))
+    result = cluster.remote_vasp_monitor_snapshot({
+        "target": "fixture.invalid", "remote_root": "/test", "workdirs": ["/test/run"],
+    })
+    assert result["status"] == "blocked"
+    assert any((source.get("error") or {}).get("failure_class") == "monitor_command_too_large"
+               for source in result["sources"])
+
+
 def test_monitor_script_bounds_sources_and_reads_structures_before_accounting():
     monitor = importlib.import_module("servers.remote_monitor_snapshot")
     script = monitor.build_remote_vasp_monitor_snapshot_script(

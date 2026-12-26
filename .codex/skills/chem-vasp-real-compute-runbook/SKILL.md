@@ -244,6 +244,14 @@ remain unconfirmed; Slurm COMPLETED never substitutes for scientific qualificati
 
 ## Remote Inspection and Developer Validation
 
+The monitor batches reads by the encoded command size. If a single request still returns `monitor_command_too_large`, inspect the affected task separately and request only the needed observations. Treat an absent log as unverified until the read succeeds.
+
+For a terminal VASP job, replace the example ID and paths with the submission receipt and use the same target. Inspect `convergence_evidence` and the log source status separately. Scheduler completion alone cannot establish electronic convergence or a force threshold.
+
+```json mcp=remote_vasp_monitor_snapshot case=terminal-evidence
+{"server":"remote-cluster","tool":"remote_vasp_monitor_snapshot","arguments":{"job_ids":["123"],"remote_root":"/project","workdirs":["/project/calculations/si_static_01"],"queue_workdir_prefix":"/project/calculations/si_static_01","include_convergence_evidence":true,"lines":32,"timeout_seconds":60}}
+```
+
 Use the current VASP MCP snapshot/audit tool first for read-only remote input checks. Apply the shared fallback rule if the applicable read cannot complete. Snapshot evidence must preserve the distinction between original remote POTCAR metadata (hash, byte size, dataset terminator count) and the local redacted `POTCAR.symbols` proxy. Use the proxy only for element order and safe family/mapping summaries; never treat its hash, byte size, or missing terminator lines as evidence about the original POTCAR.
 
 For bounded development verification, use an applicable task authorization already supplied by the repository. Before any remote write, confirm the remote user identity and user-owned test root through read-only inspection, then use a unique isolated task directory under that root. Keep writes and any created jobs/artifacts within that directory; this authorization does not cover shared or production paths, or other users' jobs/data. For ordinary calculations, use the directory and scope authorized for that user task. A product MCP snapshot failure does not by itself block SSH inspection or execution; distinguish direct execution evidence from MCP/CLI acceptance and scientific qualification. Keep evidence outside the repository in `CHEM_COMPUTE_EVIDENCE_ROOT`.

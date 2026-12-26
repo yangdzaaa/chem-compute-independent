@@ -2791,6 +2791,25 @@ def monitor_snapshot_fixture(
     return "".join(frames)
 
 
+def test_terminal_monitor_skill_preserves_workdir_in_stdio_frames():
+    example = skill_example(
+        "chem-vasp-real-compute-runbook", "remote_vasp_monitor_snapshot", case="terminal-evidence",
+    )
+    args = example["arguments"]
+    workdir, = args["workdirs"]
+    assert args["queue_workdir_prefix"] == workdir
+    assert args["include_convergence_evidence"] is True
+    args.update(target="fixture.invalid", fixture_stdout=monitor_snapshot_fixture(workdir=workdir))
+    args["job_ids"] = ["41544"]
+    with start_mcp_server("compute") as process:
+        initialize_mcp(process)
+        receipt = call_mcp_tool(process, "chem_compute_call_tool", example, 2)
+    assert receipt["call_status"] == "ok", receipt.get("error")
+    result = receipt["result"]
+    assert result["progress"][0]["workdir"] == workdir
+    assert result["can_promote_to_success"] is False
+
+
 def test_remote_vasp_monitor_snapshot_decodes_one_complete_fixture_batch() -> None:
     sys.path.insert(0, str(ROOT / "tools" / "mcp"))
     remote_cluster = importlib.import_module("servers.remote_cluster")
