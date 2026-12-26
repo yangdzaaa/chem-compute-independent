@@ -52,7 +52,13 @@ After collection, use `chem_compute_project_analyze` with `include_force_referen
 
 ### Recovery of transfer and authorization records
 
-For rsync or rclone with no explicit `workdir`, supply an absolute source and check its parent directory. Read the retained lease when a record is damaged, has duplicate fields or belongs to another project. Supply the matching `project_lease_path` and keep the previous record. If an archived job ID has conflicting targets, allocation epochs or SLUIDs, reconcile it against the scheduler record before retrying.
+An omitted `engines` or `allowed_operations` uses the lease default. An empty list grants no entries in that dimension. Discovery uses the latest record in the project's authorization directory. Tied modification times can yield `project_lease_ambiguous`. Keep damaged, revoked, duplicate-key, wrong-project or ID-mismatched records for reconciliation. Supply the valid `project_lease_path` with its matching `lease_id`. Do not fall back to a broader old record.
+
+Historical adoption grants no cancellation or queue adjustment rights. For `scheduler_action_receipt_invalid` or `invalid_action_receipts`, preserve the reservation and reconcile with the scheduler and local records. A missing or truncated response does not prove the action was never sent.
+
+For `scheduler_allocation_identity_mismatch` or `scheduler_job_duplicate`, keep conflicting accounting rows separate and recheck only the affected job ID. Compare site, array allocation, work directory, submission and actual start times where available. A pending start estimate cannot establish identity. Exclude contradictory targets, allocation epochs and SLUIDs from combined cost estimates until reconciled.
+
+For rsync or rclone with no explicit `workdir`, supply an absolute source and verify its parent directory. Use the same directory in preview and execution. For `invalid_plan_probe`, retain verified chunks and check the manifest and chunk digests again before resuming.
 
 以下为 ChemExpert-73 的方法与适配示例。仅按任务选用科学检查项。`repo:` 指上游版本的资料位置。工具名、资源示例、默认值和界面均须核对当前实现。执行遵循[本项目技能](../SKILL.md)，不能根据示例发起操作或更改授权。
 
