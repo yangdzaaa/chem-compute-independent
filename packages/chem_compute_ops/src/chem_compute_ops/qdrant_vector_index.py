@@ -4,10 +4,14 @@ import hashlib
 import json
 import math
 import os
+import re
+import tempfile
 from collections.abc import Callable
+from contextlib import ExitStack
 from datetime import datetime
+from pathlib import Path
 from typing import Any
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from chem_compute_core.authorization import (
     AuthorizationEvidenceReceiptModel,
@@ -16,6 +20,7 @@ from chem_compute_core.authorization import (
     evaluate_authorization_ticket_for_side_effect,
 )
 from chem_compute_core.contracts import DomainRef, GateResult, GateStatus, Severity
+from chem_compute_core.file_lock import project_file_lock
 from qdrant_client import QdrantClient, models
 from qdrant_client.http.exceptions import (
     ApiException,
@@ -44,6 +49,10 @@ _ClientFactory = Callable[[VectorIndexProfile, str | None], Any]
 
 
 class _QdrantOperationError(RuntimeError):
+    pass
+
+
+class _PublicationError(RuntimeError):
     pass
 
 
@@ -138,10 +147,18 @@ class QdrantVectorIndexAdapter:
         collection_created = False
         snapshot = None
         alias_switched = False
+        resources = ExitStack()
         try:
-            client = self._client()
+            client = self._publication_client(resources)
             active_collection = _active_collection(client, self.profile.collection_name)
             if active_collection == target_collection:
+                _collection_generation(
+                    client,
+                    target_collection,
+                    request.profile.collection_name,
+                    record_set_sha256,
+                    request.authoritative_source_ref,
+                )
                 verification_blockers = _collection_blockers(
                     client,
                     collection_name=target_collection,
@@ -171,14 +188,33 @@ class QdrantVectorIndexAdapter:
                     idempotent_replay=True,
                 )
 
-            if _collection_exists(client, target_collection):
+            exists = _collection_exists(client, target_collection)
+            generation = uuid4().hex
+            populate = not exists
+            if exists:
+                prior_generation = _collection_generation(
+                    client,
+                    target_collection,
+                    request.profile.collection_name,
+                    record_set_sha256,
+                    request.authoritative_source_ref,
+                )
                 verification_blockers = _collection_blockers(
                     client,
                     collection_name=target_collection,
                     request=request,
                     record_set_sha256=record_set_sha256,
                 )
-                if verification_blockers:
+                # A crashed creator can leave an empty collection. Never upsert
+                # over partial data, an old unmarked collection or a live alias.
+                if (
+                    verification_blockers == ("qdrant_vector_count_mismatch",)
+                    and prior_generation is not None
+                    and target_collection not in _alias_targets(client).values()
+                    and client.count(collection_name=target_collection, exact=True).count == 0
+                ):
+                    populate = True
+                elif verification_blockers:
                     return self._rebuild_receipt(
                         request=request,
                         status=VectorIndexRebuildStatus.FAILED,
@@ -199,6 +235,8 @@ class QdrantVectorIndexAdapter:
                     ),
                     metadata={
                         "chem_compute_contract": VECTOR_INDEX_CONTRACT_VERSION,
+                        "chem_compute_generation": generation,
+                        "chem_compute_alias": request.profile.collection_name,
                         "record_set_sha256": record_set_sha256,
                         "authoritative_source_ref": request.authoritative_source_ref,
                     },
@@ -217,6 +255,7 @@ class QdrantVectorIndexAdapter:
                         failure_class="qdrant_collection_create_failed",
                     )
                 collection_created = True
+            if populate:
                 client.upsert(
                     collection_name=target_collection,
                     points=_qdrant_points(request, record_set_sha256),
@@ -243,7 +282,9 @@ class QdrantVectorIndexAdapter:
                         rebuild_performed=True,
                     )
 
+            previous_generation = None
             if active_collection is not None:
+                previous_generation = _published_generation(client, active_collection)
                 snapshot_description = client.create_snapshot(
                     collection_name=active_collection,
                     wait=True,
@@ -278,8 +319,44 @@ class QdrantVectorIndexAdapter:
                         snapshot_created=True,
                     )
 
+            # A -> B -> A reuses A's physical collection but is a different
+            # publication. An earlier rollback must not delete either A or B.
+            if exists:
+                if target_collection in _alias_targets(client).values():
+                    raise _PublicationError("qdrant_replacement_in_use")
+                if (
+                    _collection_generation(
+                        client,
+                        target_collection,
+                        request.profile.collection_name,
+                        record_set_sha256,
+                        request.authoritative_source_ref,
+                    )
+                    != prior_generation
+                ):
+                    raise _PublicationError("qdrant_staging_generation_mismatch")
+                if not client.update_collection(
+                    collection_name=target_collection,
+                    metadata={
+                        "chem_compute_generation": generation,
+                        "chem_compute_alias": request.profile.collection_name,
+                    },
+                    timeout=self.profile.timeout_seconds,
+                ):
+                    raise _PublicationError("qdrant_staging_generation_update_failed")
             # Qdrant applies the alias operations atomically but does not
             # compare the prior target. Recheck after staging and snapshotting.
+            if (
+                _collection_generation(
+                    client,
+                    target_collection,
+                    request.profile.collection_name,
+                    record_set_sha256,
+                    request.authoritative_source_ref,
+                )
+                != generation
+            ):
+                raise _PublicationError("qdrant_staging_generation_mismatch")
             current = _active_collection(client, self.profile.collection_name)
             if current == active_collection:
                 _switch_alias(
@@ -315,6 +392,8 @@ class QdrantVectorIndexAdapter:
 
             plan = _rollback_plan(
                 request=request,
+                generation=generation,
+                previous_generation=previous_generation,
                 record_set_sha256=record_set_sha256,
                 replacement_collection_name=target_collection,
                 previous_collection_name=active_collection,
@@ -333,6 +412,19 @@ class QdrantVectorIndexAdapter:
                 rebuild_performed=True,
                 snapshot_created=snapshot is not None,
                 alias_switched=True,
+            )
+        except _PublicationError as exc:
+            return self._rebuild_receipt(
+                request=request,
+                status=VectorIndexRebuildStatus.FAILED,
+                record_set_sha256=record_set_sha256,
+                authorization_gate=gate,
+                authorization_receipt_ref=authorization_ref,
+                blockers=(str(exc),),
+                failure_class=str(exc),
+                snapshot=snapshot,
+                snapshot_created=snapshot is not None,
+                rebuild_performed=collection_created,
             )
         except _SecretResolutionError:
             return self._rebuild_receipt(
@@ -358,6 +450,8 @@ class QdrantVectorIndexAdapter:
                 snapshot_created=snapshot is not None,
                 alias_switched=alias_switched,
             )
+        finally:
+            resources.close()
 
     def rollback(self, request: VectorIndexRollbackRequest) -> VectorIndexRollbackReceipt:
         command = _rollback_command(self.profile, request.plan)
@@ -426,8 +520,9 @@ class QdrantVectorIndexAdapter:
                 alias_switched=alias_switched,
             )
 
+        resources = ExitStack()
         try:
-            client = self._client()
+            client = self._publication_client(resources)
             alias_name = self.profile.collection_name
             aliases = _alias_targets(client)
             active_collection = aliases.get(alias_name)
@@ -443,29 +538,59 @@ class QdrantVectorIndexAdapter:
                     idempotent_replay=True,
                     replacement_collection_deleted=True,
                 )
-            if active_collection != replacement_collection:
+            resuming = active_collection == previous_collection
+            if resuming and request.plan.replacement_generation is None:
                 return failed("qdrant_active_alias_drift")
+            if not resuming and active_collection != replacement_collection:
+                return failed("qdrant_active_alias_drift")
+            generation = _collection_generation(
+                client,
+                replacement_collection,
+                alias_name,
+                request.plan.record_set_sha256,
+                request.plan.authoritative_source_ref,
+            )
+            if generation != request.plan.replacement_generation:
+                return failed("qdrant_replacement_generation_mismatch")
             if snapshot is not None:
                 if not _collection_exists(client, snapshot.collection_name):
                     return failed("qdrant_previous_collection_missing")
+                if resuming and (
+                    request.plan.previous_generation is None
+                    or _published_generation(client, snapshot.collection_name)
+                    != request.plan.previous_generation
+                ):
+                    return failed("qdrant_previous_generation_mismatch")
                 if not _snapshot_exists(client, snapshot):
                     return failed("qdrant_rollback_snapshot_missing")
-                aliases = _alias_targets(client)
-                if aliases.get(alias_name) != replacement_collection:
-                    return failed("qdrant_active_alias_drift")
+            aliases = _alias_targets(client)
+            if aliases.get(alias_name) != active_collection:
+                return failed("qdrant_active_alias_drift")
             if any(
                 name != alias_name and target == replacement_collection
                 for name, target in aliases.items()
             ):
                 return failed("qdrant_replacement_in_use")
-            _switch_alias(
-                client,
-                alias_name=self.profile.collection_name,
-                active_collection_name=replacement_collection,
-                target_collection_name=previous_collection,
-                timeout_seconds=self.profile.timeout_seconds,
-            )
-            alias_switched = True
+            if not resuming:
+                _switch_alias(
+                    client,
+                    alias_name=self.profile.collection_name,
+                    active_collection_name=replacement_collection,
+                    target_collection_name=previous_collection,
+                    timeout_seconds=self.profile.timeout_seconds,
+                )
+                alias_switched = True
+                if (
+                    _collection_generation(
+                        client,
+                        replacement_collection,
+                        alias_name,
+                        request.plan.record_set_sha256,
+                        request.plan.authoritative_source_ref,
+                    )
+                    != generation
+                ):
+                    return failed("qdrant_replacement_generation_mismatch")
             aliases = _alias_targets(client)
             if aliases.get(alias_name) != previous_collection:
                 return failed("qdrant_rollback_alias_readback_failed")
@@ -474,11 +599,19 @@ class QdrantVectorIndexAdapter:
             # alias can be added while our own alias switch is in flight.
             if replacement_collection in aliases.values():
                 return failed("qdrant_replacement_in_use")
-            deleted = client.delete_collection(
-                collection_name=replacement_collection,
-                timeout=self.profile.timeout_seconds,
-            )
-            replacement_deleted = deleted and not _collection_exists(client, replacement_collection)
+            try:
+                deleted = client.delete_collection(
+                    collection_name=replacement_collection,
+                    timeout=self.profile.timeout_seconds,
+                )
+            except ResponseHandlingException:
+                if _collection_exists(client, replacement_collection):
+                    raise
+                replacement_deleted = True
+            else:
+                replacement_deleted = deleted and not _collection_exists(
+                    client, replacement_collection
+                )
             if not replacement_deleted:
                 return failed("qdrant_replacement_delete_failed")
             return self._rollback_receipt(
@@ -487,13 +620,39 @@ class QdrantVectorIndexAdapter:
                 authorization_gate=gate,
                 authorization_receipt_ref=authorization_ref,
                 rollback_performed=True,
-                alias_switched=True,
+                alias_switched=alias_switched,
                 replacement_collection_deleted=True,
             )
+        except _PublicationError as exc:
+            return failed(str(exc))
         except _SecretResolutionError:
             return failed("qdrant_secret_resolution_failed")
         except _QDRANT_ERRORS as exc:
             return failed("qdrant_operational_error", failure_class=type(exc).__name__)
+        finally:
+            resources.close()
+
+    def _publication_client(self, resources: ExitStack) -> Any:
+        # Atomic alias updates have no compare-and-swap precondition. Serialize
+        # cooperating clients sharing a local root across all RPCs, including
+        # deletion. Other hosts and external writers still need alias checks.
+        alias = self.profile.collection_name[:106]
+        key = hashlib.sha256(alias.encode()).hexdigest()
+        try:
+            root = Path(os.getenv("CHEM_COMPUTE_EVIDENCE_ROOT") or tempfile.gettempdir())
+            root = root.expanduser().resolve()
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            resources.enter_context(
+                project_file_lock(root / f".qdrant-{key}", blocking=False, transient=True)
+            )
+        except BlockingIOError as exc:
+            raise _PublicationError("qdrant_publication_busy") from exc
+        except (OSError, ValueError) as exc:
+            raise _PublicationError("qdrant_publication_lock_unavailable") from exc
+        client = self._client()
+        if self._client_factory is _build_qdrant_client:
+            resources.callback(client.close)
+        return client
 
     def _authorize(
         self,
@@ -690,6 +849,35 @@ def _record_sha256(record: VectorIndexRecord) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _checked_generation(metadata: dict[str, Any]) -> str | None:
+    generation = metadata.get("chem_compute_generation")
+    if generation is not None and (
+        not isinstance(generation, str) or not re.fullmatch("[a-f0-9]{32}", generation)
+    ):
+        raise _PublicationError("qdrant_collection_identity_mismatch")
+    return generation
+
+
+def _published_generation(client: Any, name: str) -> str | None:
+    return _checked_generation(client.get_collection(name).config.metadata or {})
+
+
+def _collection_generation(
+    client: Any, name: str, alias: str, digest: str, source: str
+) -> str | None:
+    metadata = client.get_collection(name).config.metadata or {}
+    generation = _checked_generation(metadata)
+    if (
+        metadata.get("chem_compute_contract") != VECTOR_INDEX_CONTRACT_VERSION
+        or metadata.get("record_set_sha256") != digest
+        or metadata.get("authoritative_source_ref") != source
+        or (generation is None and "chem_compute_alias" in metadata)
+        or (generation is not None and metadata.get("chem_compute_alias") != alias)
+    ):
+        raise _PublicationError("qdrant_collection_identity_mismatch")
+    return generation
+
+
 def _collection_blockers(
     client: Any,
     *,
@@ -790,10 +978,17 @@ def _switch_alias(
                 )
             )
         )
-    changed = client.update_collection_aliases(
-        change_aliases_operations=operations,
-        timeout=timeout_seconds,
-    )
+    try:
+        changed = client.update_collection_aliases(
+            change_aliases_operations=operations,
+            timeout=timeout_seconds,
+        )
+    except ResponseHandlingException:
+        # The server may have applied the atomic update before losing the
+        # response. Reconcile under the publication lock, never send it twice.
+        if _active_collection(client, alias_name) != target_collection_name:
+            raise
+        return
     if not changed:
         raise _QdrantOperationError("Qdrant alias update returned false")
 
@@ -826,6 +1021,8 @@ def _snapshot_exists(client: Any, snapshot: VectorIndexSnapshotMetadata) -> bool
 def _rollback_plan(
     *,
     request: VectorIndexRebuildRequest,
+    generation: str,
+    previous_generation: str | None,
     record_set_sha256: str,
     replacement_collection_name: str,
     previous_collection_name: str | None,
@@ -833,6 +1030,8 @@ def _rollback_plan(
 ) -> VectorIndexRollbackPlan:
     return VectorIndexRollbackPlan(
         profile_id=request.profile.profile_id,
+        replacement_generation=generation,
+        previous_generation=previous_generation,
         alias_name=request.profile.collection_name,
         replacement_collection_name=replacement_collection_name,
         previous_collection_name=previous_collection_name,

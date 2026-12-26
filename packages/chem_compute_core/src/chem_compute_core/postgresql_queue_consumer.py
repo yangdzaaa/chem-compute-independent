@@ -39,9 +39,11 @@ from chem_compute_core.queue_consumer import (
     QueueTaskSpec,
     QueueTaskState,
     _checked_recovery_claim,
+    _completion_replayed,
     _dependencies_collected,
     _require_current_attempt,
     _require_recovery_claim_match,
+    _runner_update_replayed,
 )
 from chem_compute_core.recovery_receipts import (
     CompletionOutputReceipt,
@@ -420,6 +422,7 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                     SET
                         state = 'dispatched',
                         runner_state = 'submitted',
+                        failure_message = NULL,
                         run_id = %s,
                         attempt_id = %s,
                         completion_receipt = NULL,
@@ -579,13 +582,8 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                     expected_run_id=expected_run_id,
                     expected_attempt_id=expected_attempt_id,
                 )
-                if current.dispatch_claim_id is not None:
-                    raise ValueError("dispatch_claim_conflict")
-                if current.is_terminal:
-                    if current.runner_state == runner_state:
-                        return current
-                    # Late poll. Let the orchestrator reread the winning attempt.
-                    raise ValueError("queue_attempt_identity_mismatch")
+                if _runner_update_replayed(current, runner_state):
+                    return current
                 # A completed runner still needs an output receipt before
                 # the queue can promote its children.
                 state_mapping = {
@@ -683,17 +681,7 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                     expected_run_id=expected_run_id,
                     expected_attempt_id=expected_attempt_id,
                 )
-                if current.completion_receipt is not None:
-                    if (
-                        current.state != QueueTaskState.COMPLETED
-                        or current.produced_evidence_refs != evidence_refs
-                        or (completion_receipt is not None and completion_receipt != current.completion_receipt)
-                    ):
-                        raise ValueError("queue_completion_receipt_conflict")
-                    checked_completion_output_receipt(
-                        task_id=task_id, run_id=current.run_id, attempt_id=current.attempt_id,
-                        output_refs=evidence_refs, receipt=current.completion_receipt,
-                    )
+                if _completion_replayed(current, evidence_refs, completion_receipt):
                     return current
                 if current.state not in {
                     QueueTaskState.DISPATCHED,
@@ -783,9 +771,6 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                 )
                 if current.state in {QueueTaskState.COMPLETED, QueueTaskState.CANCELLED}:
                     raise ValueError("queue_attempt_identity_mismatch")
-                if current.dispatch_claim_id is not None:
-                    raise ValueError("dispatch_claim_conflict")
-
                 retry_count = row["retry_count"]
                 max_retries = row["max_retries"]
                 can_retry = retryable and retry_count < max_retries

@@ -84,15 +84,14 @@ class InMemoryFencedLeaseStore:
         max_samples: int = 32,
     ) -> SnapshotHistoryWindow:
         scope = (campaign_id, task_key)
-        history = self._history.get(
-            scope,
-            SnapshotHistoryWindow(
-                campaign_id=campaign_id,
-                task_key=task_key,
-                max_samples=max_samples,
-            ),
+        previous = self._history.get(scope)
+        history = SnapshotHistoryWindow(
+            campaign_id=campaign_id,
+            task_key=task_key,
+            max_samples=max_samples,
+            samples=previous.samples[-max_samples:] if previous else (),
         )
-        updated = append_observation(history, sample)
+        updated = history if sample in history.samples else append_observation(history, sample)
         self._history[scope] = updated
         return updated
 

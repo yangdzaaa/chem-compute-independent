@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -56,10 +57,9 @@ class SqliteDurableStateStore:
             raise ValueError("durable state database path must be absolute")
         self.database_path = path
         self.read_only = read_only
-        self._existing_only = not initialize
         if read_only or not initialize:
             try:
-                with self._connect() as connection:
+                with closing(self._connect()) as connection:
                     connection.execute("select 1 from durable_state_records limit 0")
                     connection.execute("select 1 from durable_state_record_history limit 0")
             except sqlite3.Error as exc:
@@ -68,7 +68,16 @@ class SqliteDurableStateStore:
             return
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            with self._connect() as connection:
+            with closing(self._connect(initialize=True)) as connection, connection:
+                ready = connection.execute(
+                    "select count(*) from sqlite_master where type='table' "
+                    "and name in ('durable_state_records', 'durable_state_record_history')"
+                ).fetchone()
+                if ready == (2,):
+                    return
+                # Python's sqlite3 does not implicitly start a transaction for
+                # DDL. The table and its one-time backfill must commit together.
+                connection.execute("begin immediate")
                 connection.execute(_CREATE_TABLE_SQL)
                 history_exists = connection.execute(
                     "select 1 from sqlite_master where type = 'table' "
@@ -94,7 +103,7 @@ class SqliteDurableStateStore:
     def read(self, key: DurableStateKey) -> DurableStateRecord | None:
         checked_key = DurableStateKey.model_validate(key.model_dump(mode="python"))
         try:
-            with self._connect() as connection:
+            with closing(self._connect()) as connection:
                 row = connection.execute(
                     """
                     select scope, entity_id, schema_ref, revision,
@@ -132,7 +141,7 @@ class SqliteDurableStateStore:
             raise ValueError("durable state scope prefix invalid")
         prefix = entity_prefix
         try:
-            with self._connect() as connection:
+            with closing(self._connect()) as connection:
                 rows = connection.execute(
                     """
                     select scope, entity_id, schema_ref, revision,
@@ -167,7 +176,7 @@ class SqliteDurableStateStore:
         if after_entity_id is not None:
             DurableStateKey(scope=scope, entity_id=after_entity_id)
         try:
-            with self._connect() as connection:
+            with closing(self._connect()) as connection:
                 rows = connection.execute(
                     "select scope, entity_id, schema_ref, revision, payload_json, payload_sha256, "
                     "recorded_at from durable_state_records "
@@ -211,7 +220,7 @@ class SqliteDurableStateStore:
             page_filter += " and (recorded_at < ? or (recorded_at = ? and entity_id < ?))"
             page_parameters.extend([before[0], before[0], before[1]])
         try:
-            with self._connect() as connection:
+            with closing(self._connect()) as connection:
                 if include_total:
                     total = connection.execute(
                         "select count(*) from durable_state_records where " + filters, parameters
@@ -236,7 +245,7 @@ class SqliteDurableStateStore:
         if revision < 1:
             raise ValueError("durable state revision must be positive")
         try:
-            with self._connect() as connection:
+            with closing(self._connect()) as connection:
                 row = connection.execute(
                     """
                     select scope, entity_id, schema_ref, revision,
@@ -262,7 +271,10 @@ class SqliteDurableStateStore:
         if self.read_only:
             raise DurableStateIntegrityError("durable state store is read-only")
         checked = DurableStateWriteRequest.model_validate(request.model_dump(mode="python"))
-        connection = self._connect()
+        try:
+            connection = self._connect()
+        except sqlite3.Error as exc:
+            raise DurableStateIntegrityError("durable state write open failed") from exc
         try:
             connection.execute("begin immediate")
             row = connection.execute(
@@ -393,23 +405,23 @@ class SqliteDurableStateStore:
         """Read retained events in revision order; current-only updates leave gaps."""
         if type(limit) is not int or not 1 <= limit <= 100_000:
             raise ValueError("durable state history limit invalid")
-        with self._connect() as connection:
-            rows = connection.execute(
-                "select scope, entity_id, schema_ref, revision, payload_json, "
-                "payload_sha256, recorded_at from durable_state_record_history "
-                "where scope = ? and entity_id = ? order by revision limit ?",
-                (key.scope, key.entity_id, limit + 1),
-            ).fetchall()
+        try:
+            with closing(self._connect()) as connection:
+                rows = connection.execute(
+                    "select scope, entity_id, schema_ref, revision, payload_json, "
+                    "payload_sha256, recorded_at from durable_state_record_history "
+                    "where scope = ? and entity_id = ? order by revision limit ?",
+                    (key.scope, key.entity_id, limit + 1),
+                ).fetchall()
+        except sqlite3.Error as exc:
+            raise DurableStateIntegrityError("durable state history read failed") from exc
         if len(rows) > limit:
             raise ValueError("durable state history limit exceeded")
         return [_record_from_row(row, expected_key=key) for row in rows]
 
-    def _connect(self) -> sqlite3.Connection:
-        if self.read_only:
-            return sqlite3.connect(self.database_path.as_uri() + "?mode=ro", uri=True, timeout=30.0)
-        if self._existing_only:
-            return sqlite3.connect(self.database_path.as_uri() + "?mode=rw", uri=True, timeout=30.0)
-        return sqlite3.connect(self.database_path, timeout=30.0)
+    def _connect(self, *, initialize: bool = False) -> sqlite3.Connection:
+        mode = "ro" if self.read_only else ("rwc" if initialize else "rw")
+        return sqlite3.connect(self.database_path.as_uri() + f"?mode={mode}", uri=True, timeout=30.0)
 
 
 def _validate_recent_page(scope: Any, entity_prefix: Any, payload_equals: Any, before: Any, limit: Any) -> None:

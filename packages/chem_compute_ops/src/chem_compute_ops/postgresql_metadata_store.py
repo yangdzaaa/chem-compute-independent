@@ -7,6 +7,7 @@ from hashlib import sha256
 from typing import Any
 
 import psycopg
+from chem_compute_core._postgresql_connections import lock_schema_initialization
 from chem_compute_core.authorization import (
     AuthorizationEvidenceReceiptModel,
     AuthorizationReceiptJournal,
@@ -100,8 +101,12 @@ class PostgresqlMetadataStoreAdapter:
                 ) as connection,
                 connection.cursor() as cursor,
             ):
+                # Serialize DDL and the history check as one transaction, including
+                # the cold start when there is no relation to lock yet.
+                lock_schema_initialization(cursor, self.profile.schema_name)
                 self._ensure_migration_storage(cursor)
-                existing = self._migration_history(cursor)
+                original = self._migration_history(cursor)
+                existing = original.copy()
                 for migration in migrations:
                     failed_migration_id = migration.migration_id
                     migration_digest = _migration_digest(migration)
@@ -115,7 +120,7 @@ class PostgresqlMetadataStoreAdapter:
                                 failure_class="migration_history_conflict",
                                 failed_migration_id=migration.migration_id,
                                 connection_attempted=True,
-                                migration_history_sha256=_history_digest(existing),
+                                migration_history_sha256=_history_digest(original),
                             )
                         continue
                     for statement in migration.apply_sql:
@@ -209,6 +214,7 @@ class PostgresqlMetadataStoreAdapter:
                 ) as connection,
                 connection.cursor() as cursor,
             ):
+                lock_schema_initialization(cursor, self.profile.schema_name)
                 if not self._migration_storage_exists(cursor):
                     return self._rollback_receipt(
                         status="rolled_back",
@@ -216,7 +222,8 @@ class PostgresqlMetadataStoreAdapter:
                         connection_attempted=True,
                         migration_history_sha256=_history_digest({}),
                     )
-                history = self._migration_history(cursor)
+                original = self._migration_history(cursor)
+                history = original.copy()
                 versions = sorted(
                     (version for version in history if version > target_version),
                     reverse=True,
@@ -230,7 +237,7 @@ class PostgresqlMetadataStoreAdapter:
                             authorization_ref=authorization_ref,
                             failure_class="missing_rollback_migration",
                             connection_attempted=True,
-                            migration_history_sha256=_history_digest(history),
+                            migration_history_sha256=_history_digest(original),
                         )
                     failed_migration_id = migration.migration_id
                     if history[version] != (
@@ -244,7 +251,7 @@ class PostgresqlMetadataStoreAdapter:
                             failure_class="migration_history_conflict",
                             failed_migration_id=migration.migration_id,
                             connection_attempted=True,
-                            migration_history_sha256=_history_digest(history),
+                            migration_history_sha256=_history_digest(original),
                         )
                     for statement in migration.rollback_sql:
                         cursor.execute(self._schema_sql(statement))

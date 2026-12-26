@@ -84,27 +84,24 @@ class LocalArtifactStoreAdapter:
         manifest_bytes = _canonical_manifest_bytes(metadata)
         manifest_sha256 = sha256(manifest_bytes).hexdigest()
 
+        object_path.parent.mkdir(parents=True, exist_ok=True)
+        # The immutable object installation elects the only writer allowed to
+        # publish its manifest, even if both writers observed an empty pair.
+        if not _install_immutable_file(object_path, request.content):
+            raise ArtifactStoreIntegrityError("concurrent artifact object installation")
+        try:
+            if not _install_immutable_file(manifest_path, manifest_bytes):
+                raise ArtifactStoreIntegrityError("concurrent artifact manifest installation")
+        except Exception:
+            if not manifest_path.exists():
+                object_path.unlink(missing_ok=True)
+            raise
         _verify_existing_pair(
             object_path=object_path,
             manifest_path=manifest_path,
             expected_content=request.content,
             expected_manifest=manifest_bytes,
         )
-        if not object_path.exists():
-            object_path.parent.mkdir(parents=True, exist_ok=True)
-            object_created = _install_immutable_file(object_path, request.content)
-            try:
-                _install_immutable_file(manifest_path, manifest_bytes)
-            except Exception:
-                if object_created:
-                    object_path.unlink(missing_ok=True)
-                raise
-            _verify_existing_pair(
-                object_path=object_path,
-                manifest_path=manifest_path,
-                expected_content=request.content,
-                expected_manifest=manifest_bytes,
-            )
 
         return _stored_write_receipt(
             metadata=metadata,
@@ -229,6 +226,8 @@ def _load_existing_metadata_for_write(
     if object_exists != manifest_exists:
         raise ArtifactStoreIntegrityError("artifact object and manifest are incomplete")
     if not object_exists:
+        if request.expected_existing_manifest_sha256 is not None:
+            raise ArtifactStoreIntegrityError("expected artifact manifest is missing")
         return None
     content = object_path.read_bytes()
     if content != request.content or sha256(content).hexdigest() != content_sha256:
@@ -311,10 +310,8 @@ def _verify_existing_pair(
 ) -> None:
     object_exists = object_path.exists()
     manifest_exists = manifest_path.exists()
-    if object_exists != manifest_exists:
+    if not object_exists or not manifest_exists:
         raise ArtifactStoreIntegrityError("artifact object and manifest are incomplete")
-    if not object_exists:
-        return
     if object_path.read_bytes() != expected_content:
         raise ArtifactStoreIntegrityError("immutable object content mismatch")
     if manifest_path.read_bytes() != expected_manifest:

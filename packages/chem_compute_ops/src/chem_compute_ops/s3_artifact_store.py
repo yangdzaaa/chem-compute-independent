@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -10,7 +11,11 @@ from urllib.parse import quote, urlsplit
 
 import boto3  # type: ignore[import-untyped]
 from botocore.config import Config  # type: ignore[import-untyped]
-from botocore.exceptions import ClientError  # type: ignore[import-untyped]
+from botocore.exceptions import (  # type: ignore[import-untyped]
+    ClientError,
+    ConnectionClosedError,
+    ReadTimeoutError,
+)
 from chem_compute_core.authorization import (
     AuthorizationEvidenceReceiptModel,
     AuthorizationReceiptJournal,
@@ -65,21 +70,47 @@ class S3FileTransfer:
         try:
             self.client.head_bucket(Bucket=self.bucket)
         except ClientError as exc:
-            if exc.response["Error"]["Code"] not in _NOT_FOUND_CODES:
+            if _client_error_code(exc) not in _NOT_FOUND_CODES:
                 raise
             region = self.client.meta.region_name
-            options = {} if region == "us-east-1" else {
-                "CreateBucketConfiguration": {"LocationConstraint": region}}
-            self.client.create_bucket(Bucket=self.bucket, **options)
+            options = (
+                {}
+                if region == "us-east-1"
+                else {"CreateBucketConfiguration": {"LocationConstraint": region}}
+            )
+            try:
+                self.client.create_bucket(Bucket=self.bucket, **options)
+            except ClientError as conflict:
+                if _client_error_code(conflict) != "BucketAlreadyOwnedByYou":
+                    raise
+                self.client.head_bucket(Bucket=self.bucket)
 
     def put_file(self, source: Any, *, key: str, expected_sha256: str) -> None:
+        # Readback alone is too late: the content-addressed key is immutable.
+        # Make the server reject changes between source hashing and upload.
+        try:
+            digest = bytes.fromhex(expected_sha256)
+        except ValueError as exc:
+            raise ArtifactStoreIntegrityError("project_object_hash_invalid") from exc
+        if len(digest) != 32 or digest.hex() != expected_sha256:
+            raise ArtifactStoreIntegrityError("project_object_hash_invalid")
+        checksum = base64.b64encode(digest).decode("ascii")
         self.ensure_bucket()
         with source.open("rb") as handle:
             try:
-                self.client.put_object(Bucket=self.bucket, Key=key, Body=handle,
-                                       IfNoneMatch="*", Metadata={"sha256": expected_sha256})
+                self.client.put_object(
+                    Bucket=self.bucket,
+                    Key=key,
+                    Body=handle,
+                    IfNoneMatch="*",
+                    ChecksumSHA256=checksum,
+                    Metadata={"sha256": expected_sha256},
+                )
+            except (ConnectionClosedError, ReadTimeoutError):
+                # Verify the destination below before treating this as a success.
+                pass
             except ClientError as exc:
-                if exc.response["Error"]["Code"] not in {"PreconditionFailed", "412"}:
+                if _client_error_code(exc) not in {"PreconditionFailed", "412"}:
                     raise
         self.verify(key, expected_sha256)
 
@@ -161,8 +192,10 @@ class S3ArtifactStoreAdapter:
         )
         object_version_id = _head_version(client, bucket=bucket, key=object_key)
         manifest_version_id = _head_version(client, bucket=bucket, key=manifest_key)
-        if (object_version_id is None) != (manifest_version_id is None):
+        if object_version_id is None and manifest_version_id is not None:
             raise ArtifactStoreIntegrityError("S3 artifact object and manifest are incomplete")
+        if manifest_version_id is None and request.expected_existing_manifest_sha256 is not None:
+            raise ArtifactStoreIntegrityError("expected S3 artifact manifest is missing")
 
         if object_version_id is not None and manifest_version_id is not None:
             if request.expected_existing_manifest_sha256 is None:
@@ -208,15 +241,35 @@ class S3ArtifactStoreAdapter:
         retain_until = request.retain_until
         if retain_until is None:
             raise ArtifactStoreIntegrityError("S3 retained write requires retain_until")
-        object_response = _put_retained_object(
-            client,
-            bucket=bucket,
-            key=object_key,
-            content=request.content,
-            media_type=request.media_type,
-            retain_until=retain_until,
-        )
-        object_version_id = _required_version_id(object_response, operation="PutObject")
+        # The immutable payload must identify its writer even if the process
+        # stops before the manifest PUT. Matching bytes alone are insufficient.
+        intent = _write_intent(request, admission.content_sha256)
+        if object_version_id is None:
+            object_response = _put_retained_object(
+                client,
+                bucket=bucket,
+                key=object_key,
+                content=request.content,
+                media_type=request.media_type,
+                retain_until=retain_until,
+                write_intent=intent,
+            )
+            object_version_id = _required_version_id(object_response, operation="PutObject")
+        else:
+            content, tags = _read_content(
+                client, bucket, object_key, object_version_id, admission.content_sha256
+            )
+            if content != request.content or tags.get("chem-compute-write") != intent:
+                raise ArtifactStoreIntegrityError("incomplete S3 artifact write identity mismatch")
+            _verify_retention_pair(
+                client,
+                bucket=bucket,
+                object_key=object_key,
+                manifest_key=manifest_key,
+                object_version_id=object_version_id,
+                manifest_version_id=None,
+                retain_until=retain_until,
+            )
         metadata = ObjectStoreArtifactMetadata(
             profile_id=self.profile_id,
             namespace_id=request.namespace_policy.namespace_id,
@@ -406,38 +459,43 @@ class S3ArtifactStoreAdapter:
             allowed_prefixes=request.namespace_policy.allowed_prefixes,
             denied_prefixes=request.namespace_policy.denied_prefixes,
         )
-        content, _, metadata = _read_pair(
+        # Keep the manifest until the exact object version has disappeared.
+        # On retry it is the remaining proof that the two versions belong together.
+        _, metadata = _read_manifest(
             client,
-            profile=self.profile,
-            bucket=bucket,
-            object_key=object_key,
-            manifest_key=manifest_key,
-            object_version_id=request.object_version_id,
-            manifest_version_id=request.manifest_version_id,
-            expected_content_sha256=request.expected_sha256,
-            expected_manifest_sha256=request.expected_manifest_sha256,
+            self.profile,
+            bucket,
+            manifest_key,
+            request.manifest_version_id,
+            request.expected_manifest_sha256,
         )
+        try:
+            content, _ = _read_content(
+                client, bucket, object_key, request.object_version_id, request.expected_sha256
+            )
+        except ArtifactStoreNotFoundError:
+            content = None
         _validate_read_metadata(
             metadata,
             request=request,
             object_key=object_key,
             object_version_id=request.object_version_id,
-            content_size=len(content),
+            content_size=len(content) if content is not None else metadata.byte_size,
         )
         _verify_retention_pair(
             client,
             bucket=bucket,
             object_key=object_key,
             manifest_key=manifest_key,
-            object_version_id=request.object_version_id,
+            object_version_id=request.object_version_id if content is not None else None,
             manifest_version_id=request.manifest_version_id,
             retain_until=metadata.retain_until,
         )
         deleted: list[str] = []
-        for key, version_id in (
-            (manifest_key, request.manifest_version_id),
-            (object_key, request.object_version_id),
-        ):
+        pending = [(manifest_key, request.manifest_version_id)]
+        if content is not None:
+            pending.insert(0, (object_key, request.object_version_id))
+        for key, version_id in pending:
             try:
                 client.delete_object(
                     Bucket=bucket,
@@ -445,8 +503,14 @@ class S3ArtifactStoreAdapter:
                     VersionId=version_id,
                     BypassGovernanceRetention=True,
                 )
-                deleted.append(version_id)
-            except ClientError as exc:
+            except (ClientError, ConnectionClosedError, ReadTimeoutError) as exc:
+                # A timeout can follow an accepted delete. Check only this
+                # verified version and never repeat an ambiguous write.
+                if not isinstance(exc, ClientError) and not _version_exists(
+                    client, bucket=bucket, key=key, version_id=version_id
+                ):
+                    deleted.append(version_id)
+                    continue
                 return ObjectStoreRollbackReceipt(
                     status=ObjectStoreRollbackStatus.FAILED,
                     profile_id=self.profile_id,
@@ -459,21 +523,16 @@ class S3ArtifactStoreAdapter:
                     rollback_performed=bool(deleted),
                     deleted_version_ids=tuple(deleted),
                     blockers=("s3_version_delete_failed",),
-                    failure_class=_client_error_code(exc),
+                    failure_class=_client_error_code(exc)
+                    if isinstance(exc, ClientError)
+                    else type(exc).__name__,
                     shared_infrastructure_touched=self.profile.shared_infrastructure_allowed,
                     persistent_write_scope=self.profile.persistent_write_scope,
                 )
-        if _version_exists(
-            client,
-            bucket=bucket,
-            key=manifest_key,
-            version_id=request.manifest_version_id,
-        ) or _version_exists(
-            client,
-            bucket=bucket,
-            key=object_key,
-            version_id=request.object_version_id,
-        ):
+            if _version_exists(client, bucket=bucket, key=key, version_id=version_id):
+                break
+            deleted.append(version_id)
+        if len(deleted) != len(pending):
             return ObjectStoreRollbackReceipt(
                 status=ObjectStoreRollbackStatus.FAILED,
                 profile_id=self.profile_id,
@@ -483,7 +542,7 @@ class S3ArtifactStoreAdapter:
                 manifest_version_id=request.manifest_version_id,
                 authorization_gate=gate,
                 authorization_receipt_ref=receipt_ref,
-                rollback_performed=True,
+                rollback_performed=bool(deleted),
                 deleted_version_ids=tuple(deleted),
                 blockers=("s3_version_delete_readback_failed",),
                 failure_class="rollback_readback_failed",
@@ -500,7 +559,8 @@ class S3ArtifactStoreAdapter:
             authorization_gate=gate,
             authorization_receipt_ref=receipt_ref,
             rollback_performed=True,
-            deleted_version_ids=tuple(deleted),
+            # Preserve the public manifest-first receipt order.
+            deleted_version_ids=tuple(reversed(deleted)),
             shared_infrastructure_touched=self.profile.shared_infrastructure_allowed,
             persistent_write_scope=self.profile.persistent_write_scope,
         )
@@ -607,6 +667,30 @@ def _object_location(
     return parsed.netloc, relative, f"{relative}.metadata.json"
 
 
+def _write_intent(request: ObjectStoreWriteRequest, content_sha256: str) -> str:
+    identity = request.model_dump(
+        mode="json",
+        include={
+            "object_key",
+            "idempotency_key",
+            "media_type",
+            "role",
+            "producer_ref",
+            "producing_run_id",
+            "operator",
+            "purpose",
+            "authorization_command",
+        },
+    )
+    identity.update(
+        profile=request.profile.profile_id,
+        namespace=request.namespace_policy.namespace_id,
+        authorization=request.profile.authorization_ref,
+        content_sha256=content_sha256,
+    )
+    return sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def _put_retained_object(
     client: Any,
     *,
@@ -615,6 +699,7 @@ def _put_retained_object(
     content: bytes,
     media_type: str,
     retain_until: datetime,
+    write_intent: str | None = None,
 ) -> dict[str, Any]:
     digest = sha256(content).digest()
     digest_hex = digest.hex()
@@ -632,10 +717,22 @@ def _put_retained_object(
             Metadata={
                 "chem-compute-contract": ARTIFACT_STORE_CONTRACT_VERSION,
                 "chem-compute-sha256": digest_hex,
+                **({"chem-compute-write": write_intent} if write_intent else {}),
             },
             ObjectLockMode=ObjectStoreRetentionMode.GOVERNANCE.value,
             ObjectLockRetainUntilDate=retain_until,
         )
+    except (ConnectionClosedError, ReadTimeoutError):
+        # A committed manifest cannot be submitted again without its digest.
+        # Recover the exact bytes while this request still knows that digest.
+        version = _head_version(client, bucket=bucket, key=key)
+        if version is None:
+            raise
+        persisted, tags = _read_content(client, bucket, key, version, digest_hex)
+        if persisted != content or tags.get("chem-compute-write") != write_intent:
+            raise ArtifactStoreIntegrityError("S3 timed out write identity mismatch") from None
+        _verify_retention(client, bucket, key, version, retain_until)
+        return {"VersionId": version}
     except ClientError as exc:
         if _client_error_code(exc) in {
             "PreconditionFailed",
@@ -663,6 +760,18 @@ def _read_pair(
     expected_content_sha256: str,
     expected_manifest_sha256: str,
 ) -> tuple[bytes, bytes, ObjectStoreArtifactMetadata]:
+    content, _ = _read_content(
+        client, bucket, object_key, object_version_id, expected_content_sha256
+    )
+    manifest_bytes, metadata = _read_manifest(
+        client, profile, bucket, manifest_key, manifest_version_id, expected_manifest_sha256
+    )
+    return content, manifest_bytes, metadata
+
+
+def _read_content(
+    client: Any, bucket: str, object_key: str, object_version_id: str, expected_content_sha256: str
+) -> tuple[bytes, dict[str, str]]:
     content_response = _get_version(
         client,
         bucket=bucket,
@@ -674,7 +783,17 @@ def _read_pair(
         raise ArtifactStoreIntegrityError("S3 artifact content hash mismatch")
     if content_response.get("Metadata", {}).get("chem-compute-sha256") != (expected_content_sha256):
         raise ArtifactStoreIntegrityError("S3 artifact checksum metadata mismatch")
+    return content, content_response["Metadata"]
 
+
+def _read_manifest(
+    client: Any,
+    profile: ObjectStoreProfile,
+    bucket: str,
+    manifest_key: str,
+    manifest_version_id: str,
+    expected_manifest_sha256: str,
+) -> tuple[bytes, ObjectStoreArtifactMetadata]:
     manifest_response = _get_version(
         client,
         bucket=bucket,
@@ -696,7 +815,7 @@ def _read_pair(
         raise ArtifactStoreIntegrityError("S3 artifact metadata manifest is not canonical")
     if metadata.profile_id != profile.profile_id:
         raise ArtifactStoreIntegrityError("S3 artifact metadata profile mismatch")
-    return content, manifest_bytes, metadata
+    return manifest_bytes, metadata
 
 
 def _validate_retry_metadata(
@@ -785,8 +904,8 @@ def _verify_retention_pair(
     bucket: str,
     object_key: str,
     manifest_key: str,
-    object_version_id: str,
-    manifest_version_id: str,
+    object_version_id: str | None,
+    manifest_version_id: str | None,
     retain_until: datetime | None,
 ) -> None:
     if retain_until is None:
@@ -795,20 +914,21 @@ def _verify_retention_pair(
         (object_key, object_version_id),
         (manifest_key, manifest_version_id),
     ):
-        response = client.get_object_retention(
-            Bucket=bucket,
-            Key=key,
-            VersionId=version_id,
-        )
-        retention = response.get("Retention", {})
-        if retention.get("Mode") != ObjectStoreRetentionMode.GOVERNANCE.value:
-            raise ArtifactStoreIntegrityError("S3 object retention mode mismatch")
-        actual_until = retention.get("RetainUntilDate")
-        if not isinstance(actual_until, datetime) or not _same_instant(
-            actual_until,
-            retain_until,
-        ):
-            raise ArtifactStoreIntegrityError("S3 object retention timestamp mismatch")
+        if version_id is None:
+            continue
+        _verify_retention(client, bucket, key, version_id, retain_until)
+
+
+def _verify_retention(
+    client: Any, bucket: str, key: str, version_id: str, retain_until: datetime
+) -> None:
+    response = client.get_object_retention(Bucket=bucket, Key=key, VersionId=version_id)
+    retention = response.get("Retention", {})
+    if retention.get("Mode") != ObjectStoreRetentionMode.GOVERNANCE.value:
+        raise ArtifactStoreIntegrityError("S3 object retention mode mismatch")
+    actual_until = retention.get("RetainUntilDate")
+    if not isinstance(actual_until, datetime) or not _same_instant(actual_until, retain_until):
+        raise ArtifactStoreIntegrityError("S3 object retention timestamp mismatch")
 
 
 def _stored_write_receipt(
@@ -893,10 +1013,14 @@ def _get_version(
     version_id: str,
 ) -> dict[str, Any]:
     try:
-        return cast(
+        response = cast(
             dict[str, Any],
             client.get_object(Bucket=bucket, Key=key, VersionId=version_id),
         )
+        if response.get("VersionId") != version_id:
+            _close_body(response)
+            raise ArtifactStoreIntegrityError("S3 response version mismatch")
+        return response
     except ClientError as exc:
         if _client_error_code(exc) in _NOT_FOUND_CODES:
             raise ArtifactStoreNotFoundError(f"S3 object version is missing: {key}") from exc
@@ -911,7 +1035,7 @@ def _version_exists(
     version_id: str,
 ) -> bool:
     try:
-        client.get_object(Bucket=bucket, Key=key, VersionId=version_id)
+        _close_body(client.get_object(Bucket=bucket, Key=key, VersionId=version_id))
     except ClientError as exc:
         if _client_error_code(exc) in _NOT_FOUND_CODES:
             return False
@@ -923,13 +1047,19 @@ def _response_body(response: dict[str, Any]) -> bytes:
     body = response.get("Body")
     if body is None or not hasattr(body, "read"):
         raise ArtifactStoreIntegrityError("S3 response body is missing")
-    content = body.read()
+    try:
+        content = body.read()
+    finally:
+        _close_body(response)
     if not isinstance(content, bytes):
         raise ArtifactStoreIntegrityError("S3 response body must be bytes")
-    close = getattr(body, "close", None)
+    return content
+
+
+def _close_body(response: dict[str, Any]) -> None:
+    close = getattr(response.get("Body"), "close", None)
     if callable(close):
         close()
-    return content
 
 
 def _required_version_id(response: dict[str, Any], *, operation: str) -> str:

@@ -33,9 +33,11 @@ from chem_compute_core.queue_consumer import (
     QueueTaskSpec,
     QueueTaskState,
     _checked_recovery_claim,
+    _completion_replayed,
     _dependencies_collected,
     _require_current_attempt,
     _require_recovery_claim_match,
+    _runner_update_replayed,
 )
 from chem_compute_core.recovery_receipts import (
     CompletionOutputReceipt,
@@ -133,14 +135,19 @@ class SqliteQueueConsumer(QueueConsumerPort):
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(str(self.database_path), timeout=30.0)
-        connection.execute("PRAGMA busy_timeout = 30000")
-        return connection
+    def _connect(self, *, initialize: bool = False) -> sqlite3.Connection:
+        # A disconnected database must not be replaced by an empty queue.
+        mode = "rwc" if initialize else "rw"
+        try:
+            return sqlite3.connect(
+                self.database_path.as_uri() + f"?mode={mode}", uri=True, timeout=30.0
+            )
+        except sqlite3.Error as exc:
+            raise SqliteQueueIntegrityError("sqlite queue database open failed") from exc
 
     def _initialize_schema(self) -> None:
         try:
-            with self._connect() as connection:
+            with closing(self._connect(initialize=True)) as connection, connection:
                 # Keep tables and marker atomic for concurrent local readers.
                 connection.execute("BEGIN IMMEDIATE")
                 connection.execute(
@@ -365,6 +372,7 @@ class SqliteQueueConsumer(QueueConsumerPort):
                 update={
                     "state": QueueTaskState.DISPATCHED,
                     "runner_state": RunnerQueueState.SUBMITTED,
+                    "failure_message": None,
                     "run_id": run_id,
                     "attempt_id": new_queue_attempt_id(),
                     "completion_receipt": None,
@@ -390,6 +398,10 @@ class SqliteQueueConsumer(QueueConsumerPort):
                 raise ValueError(f"Task {task_id} not found")
             if task.state != QueueTaskState.READY or task.dispatch_claim_id is not None:
                 raise ValueError("dispatch_claim_conflict")
+            if not _dependencies_collected(
+                task.spec.depends_on_task_ids, lambda key: self._load_task(connection, key),
+            ):
+                raise ValueError("queue_dependency_receipt_invalid")
             self._authorization.authorize(task.spec, action="queue.dispatch")
             now = datetime.now(UTC)
             updated = task.model_copy(
@@ -464,6 +476,8 @@ class SqliteQueueConsumer(QueueConsumerPort):
                 expected_run_id=expected_run_id,
                 expected_attempt_id=expected_attempt_id,
             )
+            if _runner_update_replayed(task, runner_state):
+                return task
             new_state = state_mapping.get(runner_state, task.state)
             if runner_state == RunnerQueueState.COMPLETED:
                 new_state = task.state
@@ -488,8 +502,6 @@ class SqliteQueueConsumer(QueueConsumerPort):
                 }
             )
             self._store_record(connection, updated)
-            if new_state == QueueTaskState.COMPLETED:
-                self._release_dependents(connection, task_id)
         return updated
 
     def mark_completed(
@@ -510,11 +522,13 @@ class SqliteQueueConsumer(QueueConsumerPort):
                 expected_run_id=expected_run_id,
                 expected_attempt_id=expected_attempt_id,
             )
+            if _completion_replayed(task, evidence_refs, completion_receipt):
+                return task
             if task.state not in {
                 QueueTaskState.DISPATCHED,
                 QueueTaskState.RUNNING,
                 QueueTaskState.COMPLETED,
-            } or task.completion_receipt:
+            }:
                 raise ValueError(f"Task {task_id} is not awaiting completion collection (current: {task.state})")
             receipt = checked_completion_output_receipt(
                 task_id=task.spec.task_id,
@@ -559,6 +573,8 @@ class SqliteQueueConsumer(QueueConsumerPort):
                 expected_run_id=expected_run_id,
                 expected_attempt_id=expected_attempt_id,
             )
+            if task.state in {QueueTaskState.COMPLETED, QueueTaskState.CANCELLED}:
+                raise ValueError("queue_attempt_identity_mismatch")
             can_retry = retryable and task.retry_count < task.max_retries
             now = datetime.now(UTC)
             if can_retry:

@@ -230,7 +230,10 @@ class VectorIndexRollbackPlan(BaseModel):
     profile_id: str = Field(min_length=1)
     alias_name: str = Field(min_length=1)
     replacement_collection_name: str = Field(min_length=1)
+    # A deterministic name may be reused after a successful rollback.
+    replacement_generation: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     previous_collection_name: str | None = None
+    previous_generation: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     record_set_sha256: str = Field(min_length=64, max_length=64)
     authoritative_source_ref: str = Field(min_length=1)
     snapshot: VectorIndexSnapshotMetadata | None = None

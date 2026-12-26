@@ -23,9 +23,11 @@ from chem_compute_core.queue_consumer import (
     QueueTaskSpec,
     QueueTaskState,
     _checked_recovery_claim,
+    _completion_replayed,
     _dependencies_collected,
     _require_current_attempt,
     _require_recovery_claim_match,
+    _runner_update_replayed,
 )
 from chem_compute_core.recovery_receipts import (
     CompletionOutputReceipt,
@@ -220,6 +222,8 @@ class InMemoryQueueConsumer(QueueConsumerPort):
                 raise ValueError(f"Task {task_id} not found")
             if task.state != QueueTaskState.READY or task.dispatch_claim_id is not None:
                 raise ValueError("dispatch_claim_conflict")
+            if not _dependencies_collected(task.spec.depends_on_task_ids, self._tasks.get):
+                raise ValueError("queue_dependency_receipt_invalid")
             self._authorization.authorize(task.spec, action="queue.dispatch")
             now = datetime.now(UTC)
             updated = task.model_copy(
@@ -291,6 +295,9 @@ class InMemoryQueueConsumer(QueueConsumerPort):
                 expected_attempt_id=expected_attempt_id,
             )
 
+            if _runner_update_replayed(task, runner_state):
+                return task
+
             # Map runner state to task state
             if runner_state == RunnerQueueState.RUNNING:
                 new_state = QueueTaskState.RUNNING
@@ -333,10 +340,6 @@ class InMemoryQueueConsumer(QueueConsumerPort):
             )
             self._tasks[task_id] = updated
 
-            # Update dependent tasks if this task completed
-            if new_state == QueueTaskState.COMPLETED:
-                self._check_and_update_dependents(task_id)
-
             return updated
 
     def mark_completed(
@@ -359,11 +362,13 @@ class InMemoryQueueConsumer(QueueConsumerPort):
                 expected_run_id=expected_run_id,
                 expected_attempt_id=expected_attempt_id,
             )
+            if _completion_replayed(task, evidence_refs, completion_receipt):
+                return task
             if task.state not in {
                 QueueTaskState.DISPATCHED,
                 QueueTaskState.RUNNING,
                 QueueTaskState.COMPLETED,
-            } or task.completion_receipt:
+            }:
                 raise ValueError(f"Task {task_id} is not awaiting completion collection (current: {task.state})")
             run_id = task.run_id
             attempt_id = task.attempt_id or run_id
@@ -416,6 +421,9 @@ class InMemoryQueueConsumer(QueueConsumerPort):
                 expected_run_id=expected_run_id,
                 expected_attempt_id=expected_attempt_id,
             )
+
+            if task.state in {QueueTaskState.COMPLETED, QueueTaskState.CANCELLED}:
+                raise ValueError("queue_attempt_identity_mismatch")
 
             # Check if task can be retried
             can_retry = retryable and task.retry_count < task.max_retries
