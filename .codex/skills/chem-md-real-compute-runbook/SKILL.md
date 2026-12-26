@@ -59,6 +59,8 @@ Use default `assist` mode for project work. Neither `assist` nor `reproducible` 
 
 `md_engine_lammps_protocol_preview` 可传同一份 `read_data` 文件的 `data_text`，核对声明的 `atom_style`、可解析原子数、晶胞、净电荷和输入 SHA-256。含长程库仑的输入须有带电原子样式及 `kspace_style`，在 `read_data` 读取系数段前应声明相应力场样式。每段 `run` 前须已有积分步长和时间积分 fix。Langevin 控温还需积分 fix，切换系综先 `unfix` 旧积分器。查看 `dynamics_stages` 的步号和积分组，以及 `state_outputs` 的产物步号，末步须写出结构或检查点。多个部分积分组的成员关系需要用原生输入与日志确认。专用项目准备使用已登记输入文件执行同一检查。原生重启的拓扑和单位仍需从引擎日志和回收产物核实。[LAMMPS read_data](https://docs.lammps.org/read_data.html) · [LAMMPS read_restart](https://docs.lammps.org/read_restart.html)
 
+检查 `log.lammps`、`stdout`、`stderr`。按 [LAMMPS Error::one](https://github.com/lammps/lammps/blob/stable_22Jul2025/src/error.cpp)，`ERROR on proc 1:` 也表示引擎报错。项目进度的 `error_logs` 指明来源。回收后即使热力学表达到末步，标准输出或错误流报错也会阻止解析。先核对失败进程、丢失原子及最后完整重启点。单独分析热力学文件只能检查该文件。
+
 ```json mcp=md_engine_lammps_protocol_preview case=charged_data
 {
   "input_names": ["input.data"],
@@ -403,6 +405,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 有明确研究容差时，在 `replica_counts` 示例加 `replica_pmf_tolerance_kj_mol`。各副本对齐同一参考箱后，检查 `replica_uncertainty.consistency` 的 `outside_tolerance_bins`（跨度超差）和 `missing_replica_support_bins`（仅部分副本有观测）。对照顶层 `empty_bins` 找出所有副本均无观测的箱。指定 `blocks` 后，看各副本 `time_blocks.contributing_blocks` 的逐箱计数；在所有副本中均有观测但并非每个时间块均有观测的箱列在 `missing_block_support_bins`。对应块间置信区间保持空值。
 
 `status` 优先提示超差或缺少副本支持。即使跨度达标，仍可能返回 `insufficient_common_bins`、`unobserved_bins` 或 `missing_block_support`。`within_tolerance` 仅说明指定网格在已检查的层次上都有观测且跨度达标。判断收敛仍需核对各窗的有效样本、块长和独立重复。
+
+`consistency.supported_bin_ranges` 给出副本跨度达标且各副本和已请求时间块都有观测的连续箱号闭区间，从零计数，周期首尾分列。`reference_interval.edges` 给出含参考箱的连续区间边界，仅剩参考箱时 `reference_interval` 为空。按不同块长、分箱及时间段复查。MBAR 合并求解前按总帧数乘以单套窗数加一所得的因子检查两百万项上限。
 
 `estimator=mbar` 使用各样本实际 CV 构建谐和偏置的约化能量，再将无偏权重归入指定 PMF 网格。要求同一温度、相同 CV 单位、共同的无偏 Hamiltonian 及连通采样支持。周期 CV 使用最短周期距离。检查 `weight_ess` 和时间序列诊断，权重 ESS 只衡量权重集中程度。该入口使用提供的样本，样本去相关与块长依据仍需独立提供。单次求解约化能量矩阵上限为 200 万项。`overlap_only` 可定位直方图缺口。MBAR 另报告 `state_overlap`，包括采样态重叠矩阵的谱隙及相邻窗双向重叠的几何均值，周期体系最后一项对应跨缝相邻窗。若谱隙在数值精度内为零，即使样本落入同一箱也拒绝报告 PMF。核对报错中重叠最弱的窗及其偏置强度，补充过渡区采样后重试。`contrast_bootstrap` 适用于 WHAM。以下两状态例的样本离箱中心 15°，MBAR 使用实际样本位置。[PyMBAR MBAR](https://pymbar.readthedocs.io/en/latest/mbar.html)
 
@@ -813,6 +817,8 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 本机 OpenMM 8.6.1 Reference 的三套网格中，邻窗直方图重叠为 45.3%–51.3%，各窗有效距离样本约 555–625。上述 16 箱内，WHAM 和 MBAR 相对解析 PMF 的均方根误差都约为 0.11 kJ/mol。将箱宽改成 0.01 nm 并对齐第 50 箱，中心区间内的误差均约为 0.15 kJ/mol。原网格第 32 箱减第 17 箱的解析差为 −3.088 kJ/mol，MBAR 合并估计为 −3.119 kJ/mol。将分析区间分为 [50.08, 210] 和 [210.08, 370] ps 后分别为 −2.815 和 −3.430 kJ/mol。尾部有缺少副本支持和跨度超出容差的箱，全范围的 `consistency.status` 为 `outside_tolerance`。重叠通过和中心区间的误差都不足以证明全程收敛。
 
 延长对照使用独立目录，种子改为 411、511、611，每个相邻窗仍递增 1。设 `production_steps=160000`，首轮 `max_segments=2`、第二轮设 6。分析 [50.08, 690] ps 共 96,000 帧。16 个中心箱的 WHAM 和 MBAR 均方根误差分别为 0.066 和 0.064 kJ/mol，前后半程 MBAR 误差分别为 0.110 和 0.124 kJ/mol。0.02 nm 网格仍有 7 个空箱、6 个箱缺副本支持、4 个箱缺分块支持、7 个箱跨度超差，后几类可重叠。尾部需单独补充采样。
+
+同一组选中坐标和晶胞即使重新分段也会被拒绝，遇到 `reused umbrella trajectory` 应换回独立轨迹。核对 `sources[].statistical_inefficiency` 和 `effective_samples`。以原四窗为基础，在每套网格补中心 0.005、0.01、0.22、0.78、0.90 nm，弹簧常数依次为 1600、330、500、500、650 kJ/mol/nm²。按中心排序用 408–416、508–516、608–616，另用 808–816 独立复核。网格上界扩大至 1.30 nm 以包含全部样本。在 0.02 nm 箱宽下，四套九窗全程 WHAM 在 0–1 nm 满足原跨度容差，前半段的连续区间仅到 0.80 nm。改用 [250.08,690] ps、0.01 nm 箱宽和参考箱 50 后，MBAR 在第 17、48 箱也超差。保留时间及箱宽敏感性，不能据此认定尾部收敛。
 
 按相同参数在新目录用 `max_segments=8` 连续运行全部 12 条轨迹。本机实测每对轨迹的体积在第 112500 步首次出现差异。按第 25 箱对齐后，两组 MBAR 在中心 16 箱的最大差约为 0.0011 kJ/mol，超差箱相同。续算与连续对照共用初始条件，不能作为两个独立副本。
 

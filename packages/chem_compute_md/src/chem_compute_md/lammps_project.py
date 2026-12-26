@@ -6,6 +6,7 @@ import hashlib
 import io
 import math
 import re
+import stat
 from pathlib import Path
 
 from chem_compute_core.project_engine import NativeProjectEngine, project_source, resource_blockers
@@ -14,6 +15,11 @@ from chem_compute_core.runtime_support import quote_linux
 # The bounded project profile interprets only a linear deck. Names are flat so
 # the project service hashes and stages the same paths LAMMPS opens.
 _SAFE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}")
+# LAMMPS Error::one reports the failing rank. Some launchers prefix each line.
+_ENGINE_ERROR = re.compile(
+    r"^[ \t]*(?:(?:\[\d+\]|\d+:)[ \t]*)?ERROR(?:[ \t]+on[ \t]+proc[ \t]+\d+)?:|Lost atoms",
+    re.MULTILINE,
+)
 _PLAIN_COMMANDS = frozenset(
     {
         "units",
@@ -443,6 +449,18 @@ class LammpsProjectEngine(NativeProjectEngine):
         options = arguments["parameters"]["lammps_protocol"]
         column = options.get("thermo_column", "Temp")
         style = observation["native"]["engine"].removeprefix("lammps_")
+        # A rank may abort after the final thermo row, writing only to the screen.
+        for name in ("stdout", "stderr"):
+            path = workdir / name
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 32 * 1024**2:
+                raise ValueError(f"expected a regular LAMMPS {name} of at most 32 MiB")
+            with path.open(errors="replace") as stream:
+                if any(_ENGINE_ERROR.search(line) for line in stream):
+                    raise ValueError(f"engine error or lost atoms in {name}")
         runs = thermo_runs(workdir / "log.lammps", column, observation["last_step"], style)
         return {
             "status": "ok",
@@ -460,7 +478,7 @@ class LammpsProjectEngine(NativeProjectEngine):
         errors = [
             row.get("name")
             for row in logs
-            if re.search(r"^ERROR:|Lost atoms", row.get("text", ""), re.M)
+            if _ENGINE_ERROR.search(row.get("text", ""))
         ]
         return {
             "status": "engine_error" if errors else "observed",

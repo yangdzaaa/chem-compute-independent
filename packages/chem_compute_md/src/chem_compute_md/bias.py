@@ -141,9 +141,13 @@ def _mbar_log_weights(energies, size, centers, period=None):
     return log_weights, overlap
 
 
-def _unbinned_mbar(windows, e, rt, period, centers, k, size):
-    if int(size.sum()) * (len(windows) + 1) > 2_000_000:
+def _check_mbar_budget(samples, states):
+    if samples * (states + 1) > 2_000_000:
         raise ValueError("MBAR exceeds two million reduced-energy entries")
+
+
+def _unbinned_mbar(windows, e, rt, period, centers, k, size):
+    _check_mbar_budget(int(size.sum()), len(windows))
     x = np.concatenate([_samples(row, e, period) for row in windows])
     log_weights, overlap = _mbar_log_weights(
         _harmonic_energy(x, centers, k, rt, period), size, centers, period
@@ -351,6 +355,24 @@ def _replicate_grids(windows, edges):
     return starts, replicas
 
 
+def _supported_ranges(mask, span, edges, reference, blocks):
+    """Maximal linear bin runs. A reference alone provides no PMF contrast."""
+    boundaries = np.flatnonzero(np.diff(np.r_[False, mask, False]))
+    ranges = []
+    interval = None
+    for start, end in boundaries.reshape(-1, 2).tolist():
+        ranges.append([start, end - 1])
+        if start <= reference < end and end - start > 1:
+            interval = dict(
+                first_bin=start,
+                last_bin=end - 1,
+                edges=[float(edges[start]), float(edges[end])],
+                max_span_kj_mol=float(span[start:end].max()),
+                blocks_per_replica=blocks,
+            )
+    return dict(supported_bin_ranges=ranges, reference_interval=interval)
+
+
 def _replica_profiles(
     windows, edges, rt, period, reference, min_overlap, blocks, path, estimator, tolerance
 ):
@@ -360,6 +382,10 @@ def _replica_profiles(
 
     if blocks is not None and (type(blocks) is not int or not 2 <= blocks <= 32):
         raise ValueError("provide 2-32 time blocks per replica")
+    if estimator == "mbar":
+        # The final pooled fit has the largest energy matrix. If it cannot
+        # fit, no partial replica or block result can be returned.
+        _check_mbar_budget(sum(len(w["samples"]) for w in windows), len(replicas[0]))
 
     def solve(group):
         logp, details = _solve_harmonic(group, edges, rt, period, min_overlap, estimator=estimator)
@@ -455,6 +481,9 @@ def _replica_profiles(
             missing_replica_support_bins=missed.tolist(),
             missing_block_support_bins=intermittent.tolist(),
             shared_supported_bins=np.flatnonzero(shared).tolist(),
+            **_supported_ranges(
+                shared & all_blocks & (span <= tolerance), span, edges, reference, blocks
+            ),
             status="outside_tolerance"
             if len(exceeds)
             else "missing_replica_support"

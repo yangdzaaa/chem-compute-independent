@@ -369,6 +369,7 @@ def distance_windows(specs, topology, pair, time_range):
     sources = []
     rows = []
     seen = set()
+    seen_frames = set()
     for spec in specs:
         if "distance_pair" in spec and sorted(spec["distance_pair"]) != sorted(pair):
             raise ValueError("analysis distance_pair differs from umbrella restraint")
@@ -388,6 +389,7 @@ def distance_windows(specs, topology, pair, time_range):
         )
         batches = []
         history = []
+        positions_digest, cells_digest = hashlib.sha256(), hashlib.sha256()
         clock = spec.get("step_clock")
         first_step = last_step = None
         first_saved = None
@@ -423,6 +425,14 @@ def distance_windows(specs, topology, pair, time_range):
                 keep = (steps >= start) & (steps <= stop)
             if not keep.any():
                 continue
+            # A resegmented copy can have entirely different file hashes. Hash
+            # the selected coordinates and cells in separate streams so neither
+            # the decoder's chunk size nor a restart boundary changes identity.
+            # The validated clock makes a time interval a contiguous slice.
+            indices = np.flatnonzero(keep)
+            section = slice(indices[0], indices[-1] + 1)
+            positions_digest.update(np.ascontiguousarray(xyz[section], dtype="<f4"))
+            cells_digest.update(np.ascontiguousarray(box[section], dtype="<f4"))
             selected = steps[keep]
             if first_step is None:
                 first_step = int(selected[0])
@@ -451,6 +461,10 @@ def distance_windows(specs, topology, pair, time_range):
             )
         if not batches or (len(batches) == 1 and len(batches[0]) < 2):
             raise ValueError("insufficient equilibrated window")
+        identity = (positions_digest.digest(), cells_digest.digest())
+        if identity in seen_frames:
+            raise ValueError("reused umbrella trajectory: identical selected coordinates and cells")
+        seen_frames.add(identity)
         points = np.concatenate(batches)
         if clock is not None:
             points[0, 0] = float(origin + first_step * dt)
@@ -478,6 +492,7 @@ def distance_windows(specs, topology, pair, time_range):
                 frames_outside_full_shell=outside,
                 time_range_ps=points[[0, -1], 0].tolist(),
                 effective_samples=stats.get("effective_sample_count"),
+                statistical_inefficiency=stats.get("statistical_inefficiency"),
                 sampling_status=stats.get("reason", diag.get("reason", stats.get("status"))),
             )
         )
