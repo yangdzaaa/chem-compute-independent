@@ -450,7 +450,7 @@ def _parse_gaussian_segment(text: str, *, source: str | None = None) -> JsonDict
         energy = re.match(rf"\s+E\([^)]+\)\s+=\s*({NUMBER_PATTERN})(?=\s|$)", record)
         scf_values.append(finite_number(energy[1]) if energy else None)
     freq_values, invalid_frequency_count = frequency_observations(text)
-    errors = classify_error_text(text)
+    errors = _error_markers(text)
     failure_context = gaussian_failure_context(text)
     spin_diagnostics = parse_spin_diagnostics(text)
     normal_termination = bool(re.search(r"(?m)^[ \t]*normal termination of gaussian\b", lower))
@@ -471,6 +471,7 @@ def _parse_gaussian_segment(text: str, *, source: str | None = None) -> JsonDict
         "stationary_point_found": "stationary point found" in lower,
         "error_markers": errors["markers"],
         "failure_class": errors["failure_class"],
+        "last_entered_link": None,
         "spin_diagnostics": spin_diagnostics,
         "job_type": infer_gaussian_job_type(lower),
         "wavefunction_stability": parse_wavefunction_stability(lower),
@@ -494,6 +495,7 @@ class GaussianLogScanner:
 
     def _reset(self) -> None:
         self.parsed = _parse_gaussian_segment("", source=self.source)
+        self.invocation_seen = False
         self.metadata = GaussianMetadataScanner()
         self.family = FamilyEvidenceScanner()
         self.electronic = ElectronicSummary()
@@ -569,6 +571,10 @@ class GaussianLogScanner:
         self.geometry.consume(text)
         part = _parse_gaussian_segment(text, source=self.source)
         parsed = self.parsed
+        if not self.invocation_seen:
+            self.invocation_seen = bool(_INVOCATION.search(text))
+        for match in _ENTER_LINK.finditer(text):
+            parsed["last_entered_link"] = match[1].lower()
         for key in (
             "normal_termination",
             "error_termination",
@@ -622,6 +628,12 @@ class GaussianLogScanner:
         current["geometry_convergence"] = self.geometry.result()
         if current["normal_termination"] and not current["error_termination"]:
             current.update(failure_class="none", error_markers=[])
+        elif current["failure_class"] == "none" and (
+            self.invocation_seen or current["last_entered_link"] or current["scf_energy_count"]
+        ):
+            # A live job and a stopped writer can have identical final bytes.
+            # Do not infer a failed Link or an SCF failure from missing termination.
+            current.update(failure_class="partial_log", error_markers=["termination_missing"])
         return current
 
     def result(self) -> JsonDict:
@@ -961,7 +973,18 @@ def gate_gaussian_result(gate_kind: str, arguments: JsonDict) -> JsonDict:
     )
 
 
-def classify_error_text(text: str) -> JsonDict:
+_INVOCATION = re.compile(
+    r"^[ \t]*(?:Entering Gaussian System\b|Link1:\s+Proceeding to internal job step\b|"
+    r"Symbolic Z-matrix:)", re.I | re.M
+)
+_ENTER_LINK = re.compile(
+    r"^[ \t]*(?:\(Enter[ \t]+|Entering Link[ \t]+\d+[ \t]*=[ \t]*)"
+    r"(?:[^\r\n]*[/\\])?(l\d+\.exe)(?=[) \t\r\n]|$)", re.I | re.M
+)
+
+
+def _error_markers(text: str) -> JsonDict:
+    """Explicit markers only. Input may be one chunk of an ongoing Link."""
     lower = text.lower()
     marker_map = {
         "scf_convergence": ["convergence failure", "scf has not converged"],
@@ -1167,13 +1190,33 @@ def parse_spin_diagnostics(text: str) -> JsonDict:
     }
 
 
+def classify_error_text(text: str) -> JsonDict:
+    return _failure_summary(parse_gaussian_text(text))
+
+
+def _failure_summary(parsed: JsonDict) -> JsonDict:
+    return {
+        "failure_class": parsed["failure_class"],
+        "markers": parsed["error_markers"],
+        "last_entered_link": parsed["last_entered_link"],
+        "scf_energy_count": parsed["scf_energy_count"],
+        "gaussian_normal_termination": parsed["normal_termination"],
+    }
+
+
+def _classify_failure(arguments: JsonDict) -> JsonDict:
+    if arguments.get("path") and not (arguments.get("text") or arguments.get("log_text")):
+        scanner = GaussianLogScanner()
+        scan_text_log(Path(arguments["path"]), scanner.consume)
+        return _failure_summary(scanner.result())
+    return classify_error_text(_load_text_from_args(arguments))
+
+
 def diagnose_failure(arguments: JsonDict) -> JsonDict:
-    text = _load_text_from_args(arguments)
-    classified = classify_error_text(text)
+    classified = _classify_failure(arguments)
     return boundary_payload(
         {**classified, "diagnosis": recovery_options(classified["failure_class"])},
         status="ok",
-        gaussian_normal_termination="normal termination of gaussian" in text.lower(),
         scientific_gate_status="not_evaluated",
         side_effect_level="P0_readonly",
     )
@@ -1182,7 +1225,7 @@ def diagnose_failure(arguments: JsonDict) -> JsonDict:
 def recovery_plan(arguments: JsonDict) -> JsonDict:
     failure_class = _optional_string(arguments.get("failure_class"))
     if not failure_class or failure_class == "auto":
-        failure_class = classify_error_text(_load_text_from_args(arguments))["failure_class"]
+        failure_class = _classify_failure(arguments)["failure_class"]
     options = recovery_options(failure_class)
     return boundary_payload(
         {"failure_class": failure_class, "options": options},
@@ -1216,6 +1259,10 @@ def recovery_options(failure_class: str) -> list[JsonDict]:
         "basis_error": [{"rank": 1, "action": "audit_basis_ecp_block", "route_patch": "genecp"}],
         "memory_error": [
             {"rank": 1, "action": "reduce_parallelism_or_increase_mem", "route_patch": "%mem"}
+        ],
+        "partial_log": [
+            {"rank": 1, "action": "check_scheduler_and_log_completeness", "route_patch": ""},
+            {"rank": 2, "action": "check_stderr_and_recollect_if_terminal", "route_patch": ""},
         ],
         "none": [{"rank": 1, "action": "no_failure_detected", "route_patch": ""}],
     }

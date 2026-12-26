@@ -217,6 +217,20 @@ Do not report `scientifically_successful` unless product evidence and claim gate
 
 ## Recovery Rule
 
+日志停在坐标、Link 或 SCF 行时，用下列只读调用检查末段。将路径换成已回收的完整日志。
+
+```json mcp=gaussian_diagnose_failure case=partial_log
+{"server":"gaussian","tool":"gaussian_diagnose_failure","arguments":{"path":"/path/to/project/water.log"}}
+```
+
+`partial_log` 表示看到了运行记录但还未见终止行。先核对作业状态和文件是否仍在增长，作业已结束时比对远端与本地哈希、标准错误和退出码。分子生成路径用 `chem_compute_project_collect` 显式指定 `artifact_names=["water.log"]`，调度标准错误另用 `remote_tail_scheduler_logs` 核查。`last_entered_link` 只标记最后进入的程序，`scf_energy_count=0` 表示该段未见 SCF Done。两者都不能证明 SCF 失败。保留输入和检查点，确认完整性和任务身份后再评估恢复。
+
+对同一份文件获取恢复建议。诊断为 `partial_log` 时不会建议修改路由。若重新回收后末段已正常结束，重新核查优化、振动及热化学证据。
+
+```json mcp=gaussian_recovery_plan case=partial_log
+{"server":"gaussian","tool":"gaussian_recovery_plan","arguments":{"path":"/path/to/project/water.log"}}
+```
+
 For `remote_collect_gaussian_outputs`, check the returned artifacts and hashes. The default receipt is inline. Request `record_manifest=true` only when a separate file is needed. Missing `manifest_path` alone does not indicate a failed transfer.
 
 Before continuing a historical attempt, check its verified descendants and retain
@@ -366,7 +380,9 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"orbitals","path":"h2.json"}}
 ```
 
-同一段正常终止后又打印温压、IR 强度或第二个终止标记时，增量轮询与完整重读都会撤回该段能量。重新获取包含作业边界的输出后复核。空频率行不能用于拼接谱线。遇到 `gaussian_invalid_thermal_record`，按最后一个温压块检查缺失、溢出或相互冲突的数值。独立核实过的 SCF 能量仍可用，损坏的热化学项不得代入反应自由能。
+同一段正常终止后又打印温压、转动对称数、IR 强度或第二个终止标记时，增量轮询与完整重读都会撤回该段能量。重新获取包含作业边界的输出后复核。空频率行不能用于拼接谱线。遇到 `gaussian_invalid_thermal_record`，按最后一个温压块检查缺失、溢出或相互冲突的数值。独立核实过的 SCF 能量仍可用，损坏的热化学项不得代入反应自由能。
+
+下面的 `poll` 示例返回的 `evidence.thermochemistry.rotational_symmetry_number` 是同一温压块打印的无量纲转动对称数。未打印时留空。比较两个引擎的自由能时先核对这一项、温压及振动处理方式。程序保留原始 G，不自动更改对称数。
 
 用同一 `document` 检查 `thermochemistry.correction_reference`。有 MP 或 CC 总能时，只有打印的热校正和总量能在 0.000002 Eh 内唯一匹配电子能，才派生校正。若缺项或相互矛盾，核实原日志对应方法和段后重新导入，勿从 SCF 行自行相减。见 [GQ11](references/decisions.md) 和 [Gaussian 16 MP2 原始输出](https://github.com/cclib/cclib-data/blob/fe0f0f7fa4a36e3693a6ec36c5ce6250627bd7cf/Gaussian/Gaussian16/mp2_avdz_freq_tight.log#L1765)。大内存作业的 `MaxMem=` 后可能紧跟数字，读取时兼容该写法，勿改原日志。FCHK 只接受段 0 或省略段号。xTB 导出的 `g98.out` 可用于复核振动和 IR，其占位字段不能作为 Gaussian 电子结构或正常结束的证据。
 

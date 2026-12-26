@@ -36,12 +36,16 @@ from chem_compute_orca.results import (
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v32"
+VERSION = "orca.scientific-reader.v33"
+_SYMMETRY_NUMBER = re.compile(
+    r"(?im)^[ \t]*Point Group:[^\r\n]*Symmetry Number:([^\r\n]*)"
+)
 
 
 def _summary_thermochemistry(segment):
     segment = segment.rpartition(OPTIMIZATION_CONVERGED)[2]
-    if len(re.findall(r"(?im)^[ \t]*THERMOCHEMISTRY\s+AT\b", segment)) > 1:
+    blocks = re.split(r"(?im)^[ \t]*THERMOCHEMISTRY\s+AT\b", segment, maxsplit=2)
+    if len(blocks) > 2:
         return dict(status="unavailable", reason="ambiguous_printed_thermochemistry")
     printed = {}
     try:
@@ -66,6 +70,14 @@ def _summary_thermochemistry(segment):
         values["thermal_correction_gibbs_hartree"] = next(iter(corrections))[0]
     if negative_rotational_entropy(segment):
         return dict(status="partial", reason="orca_negative_rotational_entropy", **values)
+    # ORCA also prints a table of hypothetical S(rot) for sn=1..12.
+    # Only the Point Group line identifies the value used in this calculation.
+    numbers = {row.strip() for row in _SYMMETRY_NUMBER.findall(blocks[-1])}
+    if numbers:
+        number = numbers.pop()
+        if numbers or not re.fullmatch(r"[1-9]\d{0,8}", number):
+            return dict(status="partial", reason="orca_invalid_rotational_symmetry_number", **values)
+        values["rotational_symmetry_number"] = int(number)
     return dict(
         status="available" if complete else "partial" if values else "unavailable",
         **values,

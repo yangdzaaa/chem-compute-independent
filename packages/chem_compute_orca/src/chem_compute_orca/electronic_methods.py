@@ -43,7 +43,7 @@ RESULT_LINE = re.compile(
     r"ABSORPTION SPECTRUM|CHEMICAL SHIELDING SUMMARY|ELECTRONIC G-MATRIX|g\(tot\)|Raw HFC matrix|A\(Tot\)|"
     r"THERMOCHEMISTRY[ \t]+AT\b|(?:Temperature|Pressure|Total Enthalpy|Final Gibbs free (?:energy|enthalpy)|"
     r"Electronic energy|Total thermal energy|Thermal Enthalpy correction|Rotational entropy)[ \t]+\.|"
-    r"G-E\(el\)[ \t]*\.|NORMAL MODES\b|"
+    r"Point Group:[^\r\n]*Symmetry Number:|G-E\(el\)[ \t]*\.|NORMAL MODES\b|"
     r"CAS-SCF STATES FOR BLOCK|NEVPT2 TOTAL ENERGIES|(?:"
     + CORRELATION_MARKER + r")[ \t]*(?:\.+|:))"
 )

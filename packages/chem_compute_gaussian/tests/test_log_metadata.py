@@ -14,6 +14,18 @@ from chem_compute_gaussian.toolkit import (
 FIXTURE = Path(__file__).parent / "fixtures/gaussian_opt_freq_thermo_realistic.txt"
 
 
+def test_rotational_symmetry_is_scoped_to_current_thermal_block():
+    first = " Temperature 298.15 Kelvin. Pressure 1.0 Atm.\n Rotational symmetry number  1.\n"
+    second = " Temperature 350.0 Kelvin. Pressure 1.0 Atm.\n"
+    assert parse_gaussian_text(first)["rotational_symmetry_number"] == 1
+    assert parse_gaussian_text(first + second)["rotational_symmetry_number"] is None
+    conflict = parse_gaussian_text(first + " Rotational symmetry number  2.\n")
+    assert conflict["rotational_symmetry_number"] is None
+    assert "rotational_symmetry_number" in conflict["invalid_thermal_fields"]
+    malformed = parse_gaussian_text(first + " Rotational symmetry number  *****\n")
+    assert malformed["rotational_symmetry_number"] is None
+
+
 @pytest.mark.parametrize("buffer", [128, 256, 4000000])
 def test_project_stream_retains_route_conditions_and_thermal_values(tmp_path, buffer):
     text = FIXTURE.read_text().replace(
