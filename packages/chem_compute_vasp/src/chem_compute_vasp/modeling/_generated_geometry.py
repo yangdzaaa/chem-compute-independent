@@ -6,12 +6,34 @@ from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
+from chem_compute_core.project_structure_surface import periodic_normal_gap, surface_frame
 
 from chem_compute_vasp.modeling.structures import LocalStructureSnapshot
 
 # Absolute roundoff allowances in angstroms, not scientific displacement limits.
 _CELL_ATOL_ANGSTROM = 1e-8
 _POSITION_ATOL_ANGSTROM = 1e-7
+
+
+def _surface_image_shifts(cell: np.ndarray, positions: np.ndarray) -> np.ndarray:
+    """Join a split slab across c before selecting its top or changing vacuum.
+
+    Translate by *whole* c vectors, not just the normal component. Keep an
+    already contiguous input unchanged. An ambiguous new cut needs review.
+    """
+    normal, period = surface_frame(cell.tolist())
+    points = positions.tolist()
+    indices = list(range(len(points)))
+    projected = positions @ normal
+    gap, origin, distances = periodic_normal_gap(points, indices, normal, period)
+    if np.ptp(projected) <= period - gap + _POSITION_ATOL_ANGSTROM:
+        return np.zeros(len(points), dtype=int)
+    periodic_normal_gap(
+        points, indices, normal, period, tolerance_angstrom=_POSITION_ATOL_ANGSTROM
+    )
+    joined = origin + np.array([distances[i] for i in indices])
+    shifts = np.rint((joined - projected) / period).astype(int)
+    return shifts - int(np.floor(joined.max() / period))
 
 
 def _geometry_arrays(

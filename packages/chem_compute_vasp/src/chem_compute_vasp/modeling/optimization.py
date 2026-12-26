@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, field_validator
 
 from chem_compute_vasp.modeling.adapters import snapshot_from_ase, snapshot_to_ase
 from chem_compute_vasp.modeling.common import (
@@ -71,6 +71,7 @@ def optimize_geometry_candidate(
     request.validate_decisions()
     if calculator is None:
         raise ValueError("an explicit calculator instance is required")
+    import numpy as np
     from ase.optimize import BFGS, FIRE, LBFGS
 
     optimizer_types = {"BFGS": BFGS, "LBFGS": LBFGS, "FIRE": FIRE}
@@ -87,7 +88,15 @@ def optimize_geometry_candidate(
         atoms,
         structure_id=f"{request.request_id}.optimized",
         constraints=request.source_structure.constraints,
+        atom_identity=request.source_structure.atom_identity,
     )
+    # ASE OptimizableAtoms.gradient_norm uses the largest atomic norm after
+    # applying constraints, not the largest single Cartesian component.
+    forces = atoms.get_forces()
+    max_force = float(np.linalg.norm(forces, axis=1).max())
+    energy = float(atoms.get_potential_energy())
+    if not np.isfinite([max_force, energy]).all():
+        raise ValueError("non-finite calculator energy or force")
     return LocalModelCandidate.issue(
         candidate_id=f"{request.request_id}.optimized.candidate",
         operation="geometry_preoptimization",
@@ -111,14 +120,35 @@ def optimize_geometry_candidate(
             "calculator_deterministic_seed": request.calculator_spec.deterministic_seed,
             "optimizer_id": request.optimizer_id,
             "converged": converged,
+            "energy_ev": energy,
+            "max_force_ev_per_angstrom": max_force,
+            "fmax_threshold_ev_per_angstrom": request.fmax_ev_per_angstrom,
             "steps": int(getattr(optimizer, "nsteps", 0)),
         },
     )
 
 
 class CandidateRankingRequest(ModelingRequestBase):
-    candidate_scores_ev: dict[str, float] = Field(min_length=1)
+    candidate_scores_ev: dict[str, FiniteFloat] = Field(min_length=1)
     ranking_policy_ref: str = Field(min_length=1)
+
+    @field_validator("candidate_scores_ev", mode="before")
+    @classmethod
+    def check_scores(cls, values: Any) -> Any:
+        if isinstance(values, dict) and any(
+            not isinstance(key, str) or not key.strip() or key != key.strip()
+            or type(score) not in (int, float)
+            for key, score in values.items()
+        ):
+            raise ValueError("candidate IDs must be nonblank and scores numeric in eV")
+        return values
+
+    @field_validator("ranking_policy_ref")
+    @classmethod
+    def check_policy(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("ranking_policy_ref must be nonblank")
+        return value
 
 
 def rank_candidates(request: CandidateRankingRequest) -> tuple[tuple[str, float], ...]:

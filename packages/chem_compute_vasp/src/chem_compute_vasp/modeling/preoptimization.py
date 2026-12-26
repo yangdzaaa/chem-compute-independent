@@ -10,7 +10,7 @@ from chem_compute_core.contracts import (
     MethodProfile,
     ScientificDecisionContext,
 )
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
 from chem_compute_vasp.input_compile import (
     VaspInputRenderingRequest,
@@ -19,7 +19,6 @@ from chem_compute_vasp.input_compile import (
 )
 from chem_compute_vasp.modeling.adapters import (
     snapshot_from_ase,
-    snapshot_to_ase,
     snapshot_to_vasp_structure_inputs,
 )
 from chem_compute_vasp.modeling.common import (
@@ -32,7 +31,7 @@ from chem_compute_vasp.modeling.optimization import (
     GeometryOptimizationRequest,
     optimize_geometry_candidate,
 )
-from chem_compute_vasp.modeling.structures import LocalStructureSnapshot
+from chem_compute_vasp.modeling.structures import LocalStructureSnapshot, _fixed_constraint_indices
 
 
 class PreoptimizationRequest(ModelingRequestBase):
@@ -58,13 +57,19 @@ class PreoptimizationRecord(BaseModel):
     model_ref: str = Field(min_length=1)
     model_version: str = Field(min_length=1)
     model_weights_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    energy_ev: float | None = None
-    max_force_ev_per_angstrom: float | None = None
+    energy_ev: FiniteFloat | None = None
+    max_force_ev_per_angstrom: FiniteFloat | None = Field(default=None, ge=0)
     converged: bool
     steps: int = Field(ge=0)
     qualification_ceiling: str = "engineering_validation"
     warnings: tuple[str, ...] = ()
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_optimized_hash(self) -> PreoptimizationRecord:
+        if self.optimized_structure_sha256 != self.optimized_structure.content_sha256:
+            raise ValueError("optimized structure hash does not match preoptimization record")
+        return self
 
 
 class RemoteMLIPRelaxationSummary(BaseModel):
@@ -72,15 +77,15 @@ class RemoteMLIPRelaxationSummary(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    schema_version: str = "yzw_mlip_relax.v1"
-    status: str = "executed"
+    schema_version: str
+    status: str
     model: str = Field(min_length=1)
     model_ref: str = Field(min_length=1)
     input: str = Field(min_length=1)
     output: str = Field(min_length=1)
     atom_count: int = Field(gt=0)
-    energy_ev: float
-    force_max_ev_per_ang: float = Field(ge=0)
+    energy_ev: FiniteFloat
+    force_max_ev_per_ang: FiniteFloat = Field(ge=0)
     converged: bool
     steps: int = Field(ge=0)
     cpu_only: bool
@@ -111,16 +116,45 @@ def _read_ase_snapshot(
     path: Path,
     *,
     structure_id: str,
-    constraints: tuple[tuple[int, ...], ...] = (),
+    source: LocalStructureSnapshot,
+    label: str,
 ) -> LocalStructureSnapshot:
     require_dependency("ase", "ase")
-    from ase.io import read
+    from ase.io import iread
+    from chem_compute_core.project_constraints import constraints_from_ase
 
     try:
-        atoms = read(str(path), index=0)
+        frames = list(iread(path, index=":2", do_not_split_by_at_sign=True))
     except (OSError, ValueError, IndexError) as exc:
         raise ValueError(f"unable to read structure file: {path}") from exc
-    return snapshot_from_ase(atoms, structure_id=structure_id, constraints=constraints)
+    if len(frames) != 1:
+        raise ValueError(f"remote MLIP {label} requires a single frame")
+    atoms = frames[0]
+    snapshot = snapshot_from_ase(atoms, structure_id=structure_id)
+    _validate_atom_identity(source, snapshot, label=label)
+    constraints = constraints_from_ase(atoms, [str(i) for i in range(len(atoms))])
+    if any(not all(row["mask"]) for row in constraints):
+        raise ValueError(f"remote MLIP {label} partial constraint cannot be represented")
+    fixed = _fixed_constraint_indices(source.constraints, len(atoms))
+    if {int(row["site_id"]) for row in constraints} != fixed:
+        raise ValueError(f"remote MLIP {label} constraint mismatch")
+    # v1 uses fixed-cell ASE BFGS. Only unfrozen output atoms can move and
+    # integer image offsets are equivalent only along the periodic axes.
+    for index in range(len(atoms)) if label == "input" else fixed:
+        for left, right, periodic in zip(
+            source.fractional_coordinates[index],
+            snapshot.fractional_coordinates[index],
+            source.pbc,
+            strict=True,
+        ):
+            delta = left - right
+            if abs(delta - (round(delta) if periodic else 0)) > 1e-7:
+                if label == "input":
+                    raise ValueError("remote MLIP input coordinate mismatch")
+                raise ValueError("remote MLIP output fixed atom moved")
+    return snapshot.model_copy(
+        update={"constraints": source.constraints, "atom_identity": source.atom_identity}
+    )
 
 
 def _validate_atom_identity(
@@ -141,26 +175,6 @@ def _validate_atom_identity(
             for left, right in zip(expected_row, actual_row, strict=True)
         ):
             raise ValueError(f"remote MLIP {label} cell mismatch")
-
-
-def _validate_input_coordinates(
-    expected: LocalStructureSnapshot,
-    actual: LocalStructureSnapshot,
-) -> None:
-    if len(actual.fractional_coordinates) != len(expected.fractional_coordinates):
-        raise ValueError("remote MLIP input coordinate count mismatch")
-    for expected_row, actual_row in zip(
-        expected.fractional_coordinates,
-        actual.fractional_coordinates,
-        strict=True,
-    ):
-        # Periodic coordinates may be wrapped by ASE while preserving the
-        # same physical input structure.
-        if any(
-            abs((float(left) - float(right)) - round(float(left) - float(right))) > 1e-7
-            for left, right in zip(expected_row, actual_row, strict=True)
-        ):
-            raise ValueError("remote MLIP input coordinate hash mismatch")
 
 
 def build_remote_mlip_preoptimization_record(
@@ -185,10 +199,8 @@ def build_remote_mlip_preoptimization_record(
     checks atom/cell identity, and keeps the result at the engineering ceiling.
     """
 
-    parsed = (
-        summary
-        if isinstance(summary, RemoteMLIPRelaxationSummary)
-        else parse_remote_mlip_relaxation_summary(summary)
+    parsed = parse_remote_mlip_relaxation_summary(
+        summary.model_dump() if isinstance(summary, RemoteMLIPRelaxationSummary) else summary
     )
     if parsed.model != model or parsed.model_ref != model_ref:
         raise ValueError("remote MLIP model identity mismatch")
@@ -208,20 +220,20 @@ def build_remote_mlip_preoptimization_record(
     input_snapshot = _read_ase_snapshot(
         input_file,
         structure_id=source_structure.structure_id,
-        constraints=source_structure.constraints,
+        source=source_structure,
+        label="input",
     )
-    _validate_atom_identity(source_structure, input_snapshot, label="input")
-    _validate_input_coordinates(source_structure, input_snapshot)
     output_snapshot = _read_ase_snapshot(
         output_file,
         structure_id=f"{candidate_id}.mlip-output",
-        constraints=source_structure.constraints,
+        source=source_structure,
+        label="output",
     )
-    _validate_atom_identity(source_structure, output_snapshot, label="output")
 
     warnings = [
         "preoptimization_is_candidate_screening_and_not_vasp_evidence",
         "remote_mlip_output_re_read_and_structure_identity_checked",
+        "v1_force_is_component_maximum_not_maximum_atomic_norm",
     ]
     if decision_context is None:
         warnings.append("exploratory_structure_result_not_bound_to_scientific_decision_context")
@@ -238,6 +250,10 @@ def build_remote_mlip_preoptimization_record(
         "model_weights_sha256": model_weights_sha256,
         "cpu_only": parsed.cpu_only,
         "evidence_boundary": parsed.evidence_boundary,
+        # mlip_relax_dispatch v1 reports abs(forces).max(). Atomic norms
+        # cannot be recovered from that scalar or the geometry-only output.
+        "force_metric": "max_abs_cartesian_component",
+        "force_max_ev_per_ang": parsed.force_max_ev_per_ang,
     }
     return PreoptimizationRecord(
         candidate_id=candidate_id,
@@ -251,7 +267,7 @@ def build_remote_mlip_preoptimization_record(
         model_version=model_version,
         model_weights_sha256=model_weights_sha256,
         energy_ev=parsed.energy_ev,
-        max_force_ev_per_angstrom=parsed.force_max_ev_per_ang,
+        max_force_ev_per_angstrom=None,
         converged=parsed.converged,
         steps=parsed.steps,
         warnings=tuple(dict.fromkeys(warnings)),
@@ -289,10 +305,6 @@ class LocalASEPreoptimizationBackend:
             ),
             calculator=self._calculator_factory(),
         )
-        atoms = snapshot_to_ase(result.structure)
-        atoms.calc = self._calculator_factory()
-        energy = float(atoms.get_potential_energy())
-        forces = atoms.get_forces()
         return PreoptimizationRecord(
             candidate_id=next(
                 item.candidate_id for item in request.candidates if item.structure == snapshot
@@ -306,8 +318,8 @@ class LocalASEPreoptimizationBackend:
             model_ref=request.model_ref,
             model_version=request.model_version,
             model_weights_sha256=request.model_weights_sha256,
-            energy_ev=energy,
-            max_force_ev_per_angstrom=float(abs(forces).max()) if len(forces) else 0.0,
+            energy_ev=result.metadata["energy_ev"],
+            max_force_ev_per_angstrom=result.metadata["max_force_ev_per_angstrom"],
             converged=bool(result.metadata.get("converged", False)),
             steps=int(result.metadata.get("steps", 0)),
             warnings=tuple(
@@ -336,11 +348,45 @@ def preoptimize_candidates(
     request.validate_decisions()
     if backend is None:
         raise ValueError("an explicit preoptimization backend is required")
+    if len({item.candidate_id for item in request.candidates}) != len(request.candidates):
+        raise ValueError("candidate IDs must be unique")
+    if len({item.structure.content_sha256 for item in request.candidates}) != len(request.candidates):
+        raise ValueError("ambiguous duplicate source structures in preoptimization")
+    if any(item.output_sha256 != item.structure.content_sha256 for item in request.candidates):
+        raise ValueError("candidate output hash does not match source structure")
     records = tuple(
         backend.optimize(candidate.structure, request) for candidate in request.candidates
     )
-    if any(record.model_weights_sha256 != request.model_weights_sha256 for record in records):
-        raise ValueError("preoptimization backend returned mismatched model provenance")
+    for candidate, record in zip(request.candidates, records, strict=True):
+        if (
+            record.model_weights_sha256 != request.model_weights_sha256
+            or record.model_ref != request.model_ref
+            or record.model_version != request.model_version
+            or record.calculator_ref != request.calculator_spec.calculator_ref
+            or record.calculator_version != request.calculator_spec.version
+        ):
+            raise ValueError("preoptimization backend returned mismatched model provenance")
+        if (
+            record.candidate_id != candidate.candidate_id
+            or record.source_structure_sha256 != candidate.structure.content_sha256
+            or record.optimized_structure_sha256 != record.optimized_structure.content_sha256
+        ):
+            raise ValueError("preoptimization backend returned mismatched candidate identity")
+    groups = {
+        (
+            tuple(sorted(item.structure.species)),
+            item.structure.pbc,
+            tuple(sorted(item.structure.species[i] for group in item.structure.constraints for i in group)),
+            item.metadata.get("charge_state", 0),
+        )
+        for item in request.candidates
+    }
+    if len(groups) > 1:
+        return tuple(
+            record.model_copy(update={
+                "warnings": (*record.warnings, "incomparable_total_energies_kept_in_input_order")
+            }) for record in records
+        )
     return tuple(
         sorted(
             records,

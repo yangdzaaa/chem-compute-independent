@@ -7,8 +7,10 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from chem_compute_vasp.modeling._generated_geometry import _surface_image_shifts
 from chem_compute_vasp.modeling.adapters import (
     deduplicate_snapshots,
+    pymatgen_supercell,
     snapshot_from_pymatgen,
     snapshot_from_pymatgen_supercell,
     snapshot_to_pymatgen,
@@ -32,7 +34,9 @@ class AdsorbateModelingRequest(ModelingRequestBase):
     azimuth_angles_deg: tuple[float, ...] = (0.0,)
     orientation_anchor_index: int | None = Field(default=None, ge=0)
     surface_supercell: tuple[int, int, int] = (1, 1, 1)
-    coverage_fractions: tuple[float, ...] = (1.0,)
+    coverage_fractions: tuple[float, ...] = Field(
+        default=(1.0,), description="Fractions of enumerated sites. Each must select a whole number of sites."
+    )
     max_configurations: int = Field(default=128, ge=1, le=10000)
     retain_equivalent_seeds: bool = False
     min_interatomic_distance_angstrom: float = Field(default=0.7, gt=0, le=3)
@@ -40,15 +44,17 @@ class AdsorbateModelingRequest(ModelingRequestBase):
     @field_validator("coverage_fractions")
     @classmethod
     def validate_coverage(cls, value: tuple[float, ...]) -> tuple[float, ...]:
-        if not value or any(item < 0 or item > 1 for item in value):
+        if not value or any(not 0 <= item <= 1 for item in value):
             raise ValueError("coverage_fractions must be between 0 and 1")
+        if len(value) != len({round(item, 6) for item in value}):
+            raise ValueError("coverage fractions must have unique six-decimal identifiers")
         return value
 
     @field_validator("surface_supercell")
     @classmethod
     def validate_surface_supercell(cls, value: tuple[int, int, int]) -> tuple[int, int, int]:
-        if any(item < 1 for item in value):
-            raise ValueError("surface_supercell entries must be positive")
+        if any(item < 1 for item in value) or value[2] != 1:
+            raise ValueError("surface_supercell must be positive with one slab along c")
         return value
 
     @field_validator("azimuth_angles_deg")
@@ -57,7 +63,7 @@ class AdsorbateModelingRequest(ModelingRequestBase):
         if not value or len(value) > 72 or any(not math.isfinite(angle) for angle in value):
             raise ValueError("azimuth_angles_deg must contain 1 to 72 finite angles")
         normalized = tuple(round(float(angle) % 360.0, 8) for angle in value)
-        if len(normalized) != len(set(normalized)):
+        if len(normalized) != len({round(angle, 3) % 360 for angle in normalized}):
             raise ValueError("azimuth_angles_deg must not contain duplicate orientations")
         return normalized
 
@@ -83,19 +89,57 @@ class AdsorptionEnumeration(BaseModel):
 
     sites: tuple[AdsorptionSite, ...]
     coverage_fraction: float = Field(ge=0, le=1)
+    lattice_angstrom: tuple[tuple[float, float, float], ...]
+
+
+def _surface_cell(request: AdsorbateModelingRequest) -> Any:
+    if not all(request.slab.pbc[:2]):
+        raise ValueError("adsorption site enumeration requires in-plane periodicity")
+    slab = (
+        snapshot_to_pymatgen(request.slab) if request.surface_supercell == (1, 1, 1)
+        else pymatgen_supercell(request.slab, request.surface_supercell)
+    )
+    if request.slab.pbc[2]:
+        shifts = _surface_image_shifts(slab.lattice.matrix, slab.cart_coords)
+        for shift in set(shifts) - {0}:
+            slab.translate_sites(
+                np.flatnonzero(shifts == shift).tolist(), [0, 0, int(shift)], to_unit_cell=False
+            )
+    return slab
+
+
+def _substrate(request: AdsorbateModelingRequest, slab: Any) -> LocalStructureSnapshot:
+    if request.surface_supercell == (1, 1, 1):
+        return _as_substrate_snapshot(
+            request.slab.model_copy(update={"fractional_coordinates": slab.frac_coords.tolist()})
+        )
+    return _as_substrate_snapshot(
+        snapshot_from_pymatgen_supercell(
+            slab,
+            source_snapshot=request.slab,
+            scaling_matrix=request.surface_supercell,
+            structure_id=f"{request.request_id}.surface",
+        )
+    )
 
 
 def enumerate_adsorption_sites(request: AdsorbateModelingRequest) -> AdsorptionEnumeration:
     request.validate_decisions()
+    return _sites_for_cell(request, _surface_cell(request))
+
+
+def _sites_for_cell(request: AdsorbateModelingRequest, slab: Any) -> AdsorptionEnumeration:
     from pymatgen.analysis.adsorption import AdsorbateSiteFinder
 
-    finder: Any = AdsorbateSiteFinder(snapshot_to_pymatgen(request.slab))
+    finder: Any = AdsorbateSiteFinder(slab)
+    kinds = ("ontop", "bridge", "hollow") if "all" in request.site_kinds else request.site_kinds
+    positions = tuple(dict.fromkeys("hollow" if kind in {"fcc", "hcp"} else kind for kind in kinds))
     raw = finder.find_adsorption_sites(
         distance=request.distance_angstrom,
         symm_reduce=request.symm_reduce,
+        positions=positions,
     )
     sites = []
-    kinds = ("ontop", "bridge", "hollow") if "all" in request.site_kinds else request.site_kinds
     classify_hollows = any(kind in {"fcc", "hcp"} for kind in kinds)
     hollow_types = (
         _classify_hollow_sites(
@@ -129,7 +173,9 @@ def enumerate_adsorption_sites(request: AdsorbateModelingRequest) -> AdsorptionE
                     fractional_coordinates=fractional,
                 )
             )
-    return AdsorptionEnumeration(sites=tuple(sites), coverage_fraction=0.0)
+    return AdsorptionEnumeration(
+        sites=tuple(sites), coverage_fraction=0.0, lattice_angstrom=slab.lattice.matrix.tolist()
+    )
 
 
 def _classify_hollow_sites(
@@ -151,26 +197,22 @@ def _classify_hollow_sites(
     layer_spacing = top_height - nearest_subsurface_height
     if layer_spacing <= 0.25:
         raise ValueError("fcc_hcp_classification_requires_distinct_surface_layers")
-    lattice = np.asarray(finder.slab.lattice.matrix, dtype=float)
+    from ase.geometry import find_mic
+
+    lattice = np.array(finder.slab.lattice.matrix, dtype=float)
+    lattice[2] = normal
+    coordinates = np.asarray([site.coords for site in subsurface_sites])
+    depths = top_height - coordinates @ normal
     groups: dict[str, list[Any]] = {"fcc": [], "hcp": []}
     for coordinate in hollow_coordinates:
         projected = np.asarray(coordinate, dtype=float) - distance_angstrom * normal
-        registered: list[tuple[float, float]] = []
-        for site in subsurface_sites:
-            atom = np.asarray(site.coords, dtype=float)
-            depth = top_height - float(np.dot(atom, normal))
-            delta = atom - projected
-            best_distance = float("inf")
-            for first_shift in (-1, 0, 1):
-                for second_shift in (-1, 0, 1):
-                    image_delta = delta + first_shift * lattice[0] + second_shift * lattice[1]
-                    in_plane_delta = image_delta - float(np.dot(image_delta, normal)) * normal
-                    best_distance = min(best_distance, float(np.linalg.norm(in_plane_delta)))
-            if depth > 0.25 and best_distance <= 0.45:
-                registered.append((depth, best_distance))
-        if not registered:
+        delta = coordinates - projected
+        lateral = delta - (delta @ normal)[:, None] * normal
+        _, lengths = find_mic(lateral, lattice, pbc=[True, True, False])
+        registered = depths[(depths > 0.25) & (lengths <= 0.45)]
+        if not len(registered):
             raise ValueError("fcc_hcp_classification_requires_registered_111_hollow_geometry")
-        depth, _distance = min(registered, key=lambda item: item[0])
+        depth = float(registered.min())
         kind = "hcp" if depth <= 1.5 * layer_spacing else "fcc"
         groups[kind].append(coordinate)
     return groups
@@ -209,7 +251,7 @@ def place_adsorbate_candidate(
         raise ValueError("coverage_fraction must be between 0 and 1")
     from pymatgen.analysis.adsorption import AdsorbateSiteFinder
 
-    slab = snapshot_to_pymatgen(request.slab)
+    slab = _surface_cell(request)
     from pymatgen.core.structure import Molecule
 
     adsorbate_structure = snapshot_to_pymatgen(request.adsorbate)
@@ -219,7 +261,11 @@ def place_adsorbate_candidate(
     )
     finder = AdsorbateSiteFinder(slab)
     coordinate = slab.lattice.get_cartesian_coords(site.fractional_coordinates)
-    placed = finder.add_adsorbate(adsorbate, coordinate)
+    placed = finder.add_adsorbate(
+        _rotate_adsorbate(adsorbate, angle_deg=request.azimuth_angles_deg[0],
+                          anchor_index=request.orientation_anchor_index),
+        coordinate, translate=request.orientation_anchor_index is None,
+    )
     _validate_adsorbate_collisions(
         placed,
         base_atom_count=len(slab),
@@ -227,7 +273,7 @@ def place_adsorbate_candidate(
     )
     snapshot = _snapshot_after_adsorbate_addition(
         placed,
-        base_snapshot=request.slab,
+        base_snapshot=_substrate(request, slab),
         adsorbate_snapshot=request.adsorbate,
         structure_id=f"{request.request_id}.{site.site_id}",
     )
@@ -263,18 +309,23 @@ def enumerate_adsorbate_candidates(
     from pymatgen.analysis.adsorption import AdsorbateSiteFinder
     from pymatgen.core.structure import Molecule
 
-    slab = snapshot_to_pymatgen(request.slab)
-    slab.make_supercell(list(request.surface_supercell))
-    supercell_slab = _as_substrate_snapshot(
-        snapshot_from_pymatgen_supercell(
-            slab,
-            source_snapshot=request.slab,
-            scaling_matrix=request.surface_supercell,
-            structure_id=f"{request.request_id}.surface",
-        )
-    )
-    expanded = request.model_copy(update={"slab": supercell_slab})
-    sites = enumerate_adsorption_sites(expanded).sites
+    slab = _surface_cell(request)
+    supercell_slab = _substrate(request, slab)
+    sites = _sites_for_cell(request, slab).sites
+    if not sites and any(request.coverage_fractions):
+        raise ValueError("positive coverage requires at least one matching adsorption site")
+    targets = []
+    for fraction in request.coverage_fractions:
+        count = fraction * len(sites)
+        if not math.isclose(count, round(count), rel_tol=0, abs_tol=1e-8):
+            raise ValueError(
+                f"coverage {fraction} cannot occupy a whole number of {len(sites)} sites; "
+                "change coverage, expand the surface cell or disable symmetry reduction"
+            )
+        targets.append(round(count))
+    angles_per_target = [len(request.azimuth_angles_deg) if count else 1 for count in targets]
+    if sum(angles_per_target) > request.max_configurations:
+        raise ValueError("max_configurations must allow each requested coverage and azimuth")
     adsorbate_structure = snapshot_to_pymatgen(request.adsorbate)
     adsorbate = Molecule(
         [str(site.specie) for site in adsorbate_structure.sites],
@@ -282,21 +333,22 @@ def enumerate_adsorbate_candidates(
     )
     candidates: list[LocalModelCandidate] = []
     possible = 0
-    for coverage_fraction in expanded.coverage_fractions:
-        target = round(coverage_fraction * len(sites))
-        possible += math.comb(len(sites), target) * (len(expanded.azimuth_angles_deg) if target else 1)
-        if target and len(expanded.azimuth_angles_deg) > expanded.max_configurations:
-            raise ValueError("max_configurations must allow at least one candidate per azimuth angle")
+    remaining_minimum = sum(angles_per_target)
+    for coverage_fraction, target, angle_count in zip(
+        request.coverage_fractions, targets, angles_per_target, strict=True
+    ):
+        remaining_minimum -= angle_count
+        possible += math.comb(len(sites), target) * (len(request.azimuth_angles_deg) if target else 1)
         configurations = (
             iter(((),))
             if target == 0
             else islice(
                 combinations(range(len(sites)), target),
-                expanded.max_configurations // len(expanded.azimuth_angles_deg),
+                (request.max_configurations - len(candidates) - remaining_minimum) // angle_count,
             )
         )
         for configuration_index, selected_indices in enumerate(configurations):
-            angles = expanded.azimuth_angles_deg if target else expanded.azimuth_angles_deg[:1]
+            angles = request.azimuth_angles_deg if target else request.azimuth_angles_deg[:1]
             selected_sites = [sites[index] for index in selected_indices]
             for angle in angles:
                 current = slab.copy()
@@ -304,7 +356,7 @@ def enumerate_adsorbate_candidates(
                 rotated_adsorbate = _rotate_adsorbate(
                     adsorbate,
                     angle_deg=angle,
-                    anchor_index=expanded.orientation_anchor_index,
+                    anchor_index=request.orientation_anchor_index,
                 )
                 for site in selected_sites:
                     finder = AdsorbateSiteFinder(current)
@@ -312,7 +364,7 @@ def enumerate_adsorbate_candidates(
                     current = finder.add_adsorbate(
                         rotated_adsorbate,
                         current.lattice.get_cartesian_coords(site.fractional_coordinates),
-                        translate=expanded.orientation_anchor_index is None,
+                        translate=request.orientation_anchor_index is None,
                     )
                     _validate_adsorbate_collisions(
                         current,
@@ -354,7 +406,7 @@ def enumerate_adsorbate_candidates(
                             "coverage_fraction": coverage_fraction,
                             "site_ids": [site.site_id for site in selected_sites],
                             "azimuth_angle_deg": angle,
-                            "orientation_anchor_index": expanded.orientation_anchor_index,
+                            "orientation_anchor_index": request.orientation_anchor_index,
                         },
                         warnings=(
                             "coverage_is_bounded_site_count_and_requires_surface_area_normalization",
@@ -367,7 +419,7 @@ def enumerate_adsorbate_candidates(
                             "adsorbates_per_nm2": (target * 100.0 / _surface_area_angstrom2(slab)),
                             "site_ids": [site.site_id for site in selected_sites],
                             "azimuth_angle_deg": angle,
-                            "orientation_anchor_index": expanded.orientation_anchor_index,
+                            "orientation_anchor_index": request.orientation_anchor_index,
                             "surface_supercell": list(request.surface_supercell),
                             "minimum_interatomic_distance_angstrom": (
                                 request.min_interatomic_distance_angstrom
@@ -376,7 +428,7 @@ def enumerate_adsorbate_candidates(
                     )
                 )
     unique_structure_ids: set[str] = set()
-    for angle in expanded.azimuth_angles_deg:
+    for angle in (() if request.retain_equivalent_seeds else request.azimuth_angles_deg):
         angle_candidates = [
             candidate
             for candidate in candidates
@@ -386,7 +438,7 @@ def enumerate_adsorbate_candidates(
             [candidate.structure for candidate in angle_candidates]
         )
         unique_structure_ids.update(snapshot.structure_id for snapshot in unique_snapshots)
-    retained = [candidate for candidate in candidates if expanded.retain_equivalent_seeds
+    retained = [candidate for candidate in candidates if request.retain_equivalent_seeds
                 or candidate.structure.structure_id in unique_structure_ids]
     accounting = {"site_count_after_symmetry":len(sites),"possible_site_orientations":possible,
                   "visited":len(candidates),"unsampled":possible-len(candidates),
@@ -403,7 +455,10 @@ def _validate_adsorbate_collisions(
     base_atom_count: int,
     minimum_distance: float,
 ) -> None:
-    distances = placed.distance_matrix[:base_atom_count, base_atom_count:]
+    fractional = placed.frac_coords
+    distances = placed.lattice.get_all_distances(
+        fractional[:base_atom_count], fractional[base_atom_count:]
+    )
     if distances.size and float(distances.min()) < minimum_distance:
         raise ValueError(
             "adsorbate placement violates the periodic minimum interatomic distance "
@@ -444,6 +499,8 @@ def _snapshot_after_adsorbate_addition(
     adsorbate_snapshot: LocalStructureSnapshot,
     structure_id: str,
 ) -> LocalStructureSnapshot:
+    if adsorbate_snapshot.constraints:
+        raise ValueError("constrained adsorbate requires explicit remapping after placement")
     converted = snapshot_from_pymatgen(structure, structure_id=structure_id)
     base_count = len(base_snapshot.species)
     adsorbate_count = len(adsorbate_snapshot.species)
@@ -483,7 +540,7 @@ def _snapshot_after_adsorbate_addition(
         species=converted.species,
         lattice_angstrom=converted.lattice_angstrom,
         fractional_coordinates=converted.fractional_coordinates,
-        pbc=converted.pbc,
+        pbc=base_snapshot.pbc,
         constraints=base_snapshot.constraints,
         atom_identity=tuple(identities),
     )

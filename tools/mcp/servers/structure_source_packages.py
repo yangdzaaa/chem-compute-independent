@@ -30,6 +30,7 @@ from servers.structure_sources import (
     _resolve_live_source_record,
     _source_quality_boundary,
     _source_url,
+    _structure_text,
 )
 from servers.structure_values import _optional_string, structure_boundary
 
@@ -54,7 +55,7 @@ def structure_resolve_source_record(arguments: JsonDict) -> JsonDict:
         if isinstance(fixture, dict):
             canonical_candidate_ref = _optional_string(fixture.get("canonical_candidate_ref"))
             record_id = _coalesce_record_id(record_id, fixture)
-            raw_content = _optional_string(fixture.get("content"))
+            raw_content = _structure_text(fixture.get("content"))
             content_format = _optional_string(fixture.get("content_format"))
     elif missing_required:
         retrieval_status = "blocked_missing_secret"
@@ -70,7 +71,7 @@ def structure_resolve_source_record(arguments: JsonDict) -> JsonDict:
         status = str(live_result["status"])
         raw_hash = _optional_string(live_result.get("raw_hash"))
         canonical_candidate_ref = _optional_string(live_result.get("canonical_candidate_ref"))
-        raw_content = _optional_string(live_result.get("raw_content"))
+        raw_content = _structure_text(live_result.get("raw_content"))
         content_format = _optional_string(live_result.get("content_format"))
     elif available:
         retrieval_status = "dry_run_secret_available"
@@ -191,6 +192,12 @@ def _source_record_next_steps(content_format: str | None) -> list[JsonDict]:
 def structure_prepare_canonical_package(arguments: JsonDict) -> JsonDict:
     source_record = dict(arguments.get("source_record") or {})
     structure_path = source_structure_path(arguments, source_record)
+    snapshot = _optional_string(source_record.get("source_artifact_snapshot_path"))
+    if snapshot:
+        digest = file_sha256_ref(Path(snapshot))
+        if source_record.get("raw_hash") not in (None, digest):
+            raise ValueError("source_artifact_snapshot_hash_mismatch")
+        source_record["raw_hash"] = digest
     family = str(arguments.get("task_family") or "unknown").lower().replace("-", "_")
     prepared = prepare_structure_for_canonical_package(structure_path, source_record)
     # An explicitly supplied local file is already the immutable input snapshot

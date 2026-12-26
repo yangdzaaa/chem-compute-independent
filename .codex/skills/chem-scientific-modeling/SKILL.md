@@ -17,6 +17,8 @@ In a native structure document, select two, three, or four coordinate-table rows
 
 For optimization-derived children use the accepted parent's actual structure and transformation identity. A placeholder geometry or scheduler dependency is not scientific parent acceptance. Separate structural validity, method accuracy, numerical convergence and chemical identity. Use versioned edits, undo/save and shared task/data operations; never overwrite unrelated structures or silently relax a user's constraint.
 
+用[离线候选与结构读回](references/workflows.md)核对缺陷行号、扩胞后的吸附位、局部预优化、能量排序和斜晶胞形变。处理 XYZ 扫描轨迹、振动位移或碰撞检查时，先按同页示例选定单帧。
+
 ## 从常规晶胞切面
 
 用 `chem_compute_list_tools` 核实 structure 域参数，将示例路径替换为本项目下未占用的输出，再调用 `chem_compute_call_tool`。已有常规晶胞时跳过体相生成。下例采用 3.60 Å 的 fcc Cu 作几何测试，实际研究须另行确定晶格常数。

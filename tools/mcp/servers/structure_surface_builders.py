@@ -34,7 +34,7 @@ from servers.structure_surface_identity import (
     normalize_adsorption_freeze_policy,
     verify_adsorption_poscar_roundtrip,
 )
-from servers.structure_values import safe_name
+from servers.structure_values import read_single_xyz, safe_name
 
 
 def _directed_pose(
@@ -482,24 +482,7 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
 
 def read_adsorbate_atoms(path: Path) -> list[tuple[str, list[float]]]:
     if path.suffix.lower() == ".xyz":
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        if len(lines) < 3 or not lines[0].strip().isdigit():
-            raise ValueError("adsorbate requires a single XYZ frame with explicit atom count")
-        count = int(lines[0])
-        if count < 1 or len(lines) < count + 2 or any(line.strip() for line in lines[count + 2 :]):
-            raise ValueError("adsorbate requires a single XYZ frame matching the atom count")
-        if "move_mask:" in lines[1]:
-            raise ValueError("adsorbate move_mask requires explicit constraint mapping")
-        atoms = []
-        for line in lines[2 : count + 2]:
-            parts = line.split()
-            if len(parts) < 4:
-                raise ValueError("invalid adsorbate XYZ atom record")
-            position = [float(value) for value in parts[1:4]]
-            if not all(map(math.isfinite, position)):
-                raise ValueError("adsorbate XYZ coordinates must be finite")
-            atoms.append((parts[0], position))
-        return atoms
+        return read_single_xyz(path)
     structure = parse_poscar(path)
     if any(not all(flags) for flags in structure["selective_flags"]):
         raise ValueError("constrained adsorbate requires explicit constraint mapping")
