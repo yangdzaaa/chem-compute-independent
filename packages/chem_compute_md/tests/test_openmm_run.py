@@ -15,6 +15,31 @@ from packages.chem_compute_core.tests._mcp_test_helpers import (
 )
 
 
+def _check_final_frame(replica, count):
+    import mdtraj as md
+    import numpy as np
+    from ase.io import read
+
+    exported = replica["final_frame"]
+    assert exported["status"] == "verified"
+    path = Path(exported["path"])
+    assert path.suffix == ".extxyz"
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == exported["sha256"]
+    atoms = read(path, format="extxyz")
+    assert atoms.get_chemical_symbols() == ["Ar"] * count
+    assert atoms.pbc.all()
+    assert not atoms.has("momenta") and atoms.calc is None
+    segment = replica["segments"][-1]
+    assert atoms.info["source_trr_sha256"] == segment["files"]["trajectory.trr"]
+    assert atoms.info["seed"] == replica["seed"]
+    with md.open(segment["path"]) as reader:
+        xyz, times, steps, boxes = reader.read()[:4]
+    assert atoms.info["md_step"] == exported["step"] == steps[-1] == replica["last_step"]
+    assert atoms.info["md_time_ps"] == pytest.approx(times[-1])
+    np.testing.assert_allclose(atoms.positions, xyz[-1].astype(float) * 10, atol=6e-9, rtol=0)
+    np.testing.assert_allclose(atoms.cell.array, boxes[-1].astype(float) * 10, atol=1e-12, rtol=0)
+
+
 def test_openmm_engine_stdio(tmp_path):
     pytest.importorskip("openmm")
     md = pytest.importorskip("mdtraj")
@@ -47,7 +72,7 @@ def test_openmm_engine_stdio(tmp_path):
     arguments["protocol"]["platform"] = "CPU"
 
     async def invoke():
-        server = router_stdio_parameters(tmp_path)
+        server = router_stdio_parameters(tmp_path, OPENMM_CPU_THREADS="1")
         async with stdio_client(server) as streams, ClientSession(*streams) as session:
             await session.initialize()
             await session.call_tool("chem_compute_list_servers", {})
@@ -64,6 +89,8 @@ def test_openmm_engine_stdio(tmp_path):
                 dict(server="md-engine", tool="md_engine_openmm_run", detail="full"),
             )
             assert schema.structuredContent["tool_count"] == 1
+            fields = schema.structuredContent["tools"][0]["inputSchema"]["properties"]
+            assert fields["export_final_frame"]["default"] is False
 
             async def engine(args):
                 reply = await session.call_tool(
@@ -75,6 +102,11 @@ def test_openmm_engine_stdio(tmp_path):
 
             preview = await engine(arguments | dict(execute=False))
             assert preview["status"] == "planned", str(preview)
+            assert preview["export_final_frame"] is True
+            force_field.write_text(field.replace("AR 18 ", "AR "))
+            missing = await engine(arguments)
+            assert missing["status"] == "BLOCK" and "atomic numbers" in missing["diagnostic"]
+            force_field.write_text(field)
             assert not run.exists()
             assert preview["topology"]["topology_sources"] == [
                 dict(path=str(path.resolve()), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
@@ -94,11 +126,13 @@ def test_openmm_engine_stdio(tmp_path):
             started = await engine(arguments)
             assert started["status"] == "partial", str(started)
             assert [r["last_step"] for r in started["replicas"]] == [16, 16]
+            assert not list(run.glob("*/final.extxyz"))
             result = await engine(dict(arguments, execute=True))
             assert result["status"] == "ok", str(result)
             assert result["topology_sources"] == preview["topology"]["topology_sources"]
             assert all(row["input_identity"]["platform"] == "CPU" for row in result["replicas"])
             for row in result["replicas"]:
+                _check_final_frame(row, 3)
                 assert row["last_step"] == 24
                 assert row["new_segments"] == row["reused_segments"] == 1
                 assert row["temperature"]["degrees_of_freedom"] == 6
@@ -107,9 +141,15 @@ def test_openmm_engine_stdio(tmp_path):
                 assert row["checkpoint_chain"]["status"] == "verified_parents"
             segments = [[s["path"] for s in row["segments"]] for row in result["replicas"]]
             whole = await engine(
-                dict(arguments, execute=True, max_segments=2, output_dir=str(tmp_path / "whole"))
+                dict(arguments, execute=True, max_segments=2, output_dir=str(tmp_path / "whole"),
+                     export_final_frame=False)
             )
             assert whole["status"] == "ok"
+            assert all("final_frame" not in row for row in whole["replicas"])
+            exported = await engine(dict(arguments, output_dir=str(tmp_path / "whole")))
+            for row in exported["replicas"]:
+                assert row["new_segments"] == 0
+                _check_final_frame(row, 3)
             for resumed, uninterrupted in zip(result["replicas"], whole["replicas"], strict=True):
                 for a, b in zip(resumed["segments"], uninterrupted["segments"], strict=True):
                     with md.open(a["path"]) as reader:
@@ -234,6 +274,29 @@ def test_openmm_engine_stdio(tmp_path):
                 != result["topology_sources"][-1]["sha256"]
             )
             assert [row["new_segments"] for row in compatible["replicas"]] == [0, 0]
+            assert all(r["final_frame"]["reused"] for r in compatible["replicas"])
+            final = Path(compatible["replicas"][0]["final_frame"]["path"])
+            final.write_bytes(b"unrelated")
+            conflict = await engine(arguments)
+            assert conflict["status"] == "partial"
+            assert conflict["replicas"][0]["complete"] is True
+            assert conflict["replicas"][0]["final_frame"]["status"] == "blocked"
+            assert conflict["replicas"][1]["final_frame"]["reused"]
+            assert final.read_bytes() == b"unrelated"
+            final.unlink()
+            warmup = locked_seed / "equilibrated" / "record.json"
+            previous = warmup.read_bytes()
+            incomplete = json.loads(previous)
+            del incomplete["equilibration"]
+            warmup.write_text(json.dumps(incomplete))
+            damaged = await engine(arguments)
+            assert damaged["status"] == "partial"
+            assert "equilibration" in damaged["replicas"][0]["error"]
+            assert damaged["replicas"][1]["complete"]
+            warmup.write_bytes(previous)
+            recovered = await engine(arguments)
+            assert recovered["replicas"][0]["new_segments"] == 0
+            _check_final_frame(recovered["replicas"][0], 3)
             Path(segments[0][-1]).write_bytes(b"truncated")
             retry = await engine(dict(arguments, execute=True))
             assert retry["status"] == "partial"
@@ -312,6 +375,7 @@ def test_amber_openmm_engine_checkpoint(tmp_path):
             assert completed["scientific_qualification_passed"] is False
             assert completed["charge_audit"] == preview["topology"]["charge_audit"]
             for replica in completed["replicas"]:
+                _check_final_frame(replica, 2)
                 assert replica["last_step"] == 16
                 assert replica["new_segments"] == replica["reused_segments"] == 1
                 handoff = replica["interface_inputs"]

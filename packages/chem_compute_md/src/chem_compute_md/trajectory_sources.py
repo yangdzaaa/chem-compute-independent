@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 from fractions import Fraction
 from math import ceil
 from pathlib import Path
@@ -171,8 +172,15 @@ def _colvar_series(spec, time_range_ps, bias=None, period=None, cache=None):
     if not np.allclose(np.diff(t), t[1] - t[0], atol=0):
         raise ValueError("gap in COLVAR restart")
     if time_range_ps is not None:
-        _time_limits(time_range_ps, t[0], t[-1], "COLVAR", float)
-        keep = (t >= time_range_ps[0]) & (t <= time_range_ps[1])
+        # A decimal boundary converted from fs or ns can round to the
+        # adjacent float in ps. Apply the same allowance to coverage and
+        # selection, never enough to include an extra sampling interval.
+        lo, hi = time_range_ps
+        dt = t[1] - t[0]
+        left = min(2 * math.ulp(lo), dt / 8)
+        right = min(2 * math.ulp(hi), dt / 8)
+        _time_limits(time_range_ps, t[0] - left, t[-1] + right, "COLVAR", float)
+        keep = (t >= lo - left) & (t <= hi + right)
         if keep.sum() < 2:
             raise ValueError("insufficient equilibrated samples")
         data = data[keep]
@@ -628,6 +636,33 @@ def _lammps_identities(stream, n_atoms, types):
         raise ValueError("truncated LAMMPS frame header")
 
 
+def _check_frame_clock(info, fields, index, spec):
+    """Check the labels written by the AIMD window exporter before slicing."""
+    observed = [key for key in ("aimd_step", "aimd_time_fs") if key in info]
+    if fields is not None and fields != observed:
+        raise ValueError(f"inconsistent AIMD frame clock fields at frame {index}")
+    if "aimd_step" in observed:
+        step = info["aimd_step"]
+        expected = spec["first_step"] + index * spec["step_interval"]
+        if type(step) is bool or not isinstance(step, (int, np.integer)) or step != expected:
+            raise ValueError(f"aimd_step at frame {index} disagrees with declared step {expected}")
+    if "aimd_time_fs" in observed:
+        time = info["aimd_time_fs"]
+        interval = spec["frame_interval_fs"]
+        expected = spec.get("first_time_ps", 0) * 1000 + index * interval
+        # Match the exporter precision and reject an unresolved time grid.
+        if (
+            type(time) is bool
+            or not isinstance(time, (int, float, np.integer, np.floating))
+            or not math.isfinite(time)
+            or not math.isfinite(expected)
+            or 8 * math.ulp(expected) > interval
+            or abs(time - expected) > max(4 * math.ulp(expected), interval * 1e-5)
+        ):
+            raise ValueError(f"aimd_time_fs at frame {index} disagrees with {expected:g} fs")
+    return observed
+
+
 def aimd_frames(path, spec, discard, stride, seed, options, analyze):
     from ase.io import iread
 
@@ -647,7 +682,9 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze):
     xyz = []
     cells = []
     symbols = None
+    clock_fields = None
     for frame in iread(source, index=":", format=fmt, do_not_split_by_at_sign=True):
+        clock_fields = _check_frame_clock(frame.info, clock_fields, len(xyz), spec)
         labels = frame.get_chemical_symbols()
         if not frame.pbc.all() or (symbols and labels != symbols):
             raise ValueError("need consistent atom order and periodic boundary conditions")
@@ -685,5 +722,6 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze):
         bind_block_sources(result, sources, first + np.arange(start, len(xyz)) * step, seed)
     return dict(
         seed=seed, duplicates_removed=0, source_format=fmt, declared_time_grid=spec,
+        frame_clock_fields=clock_fields,
         ordered_symbols_sha256=hashlib.sha256(" ".join(symbols).encode()).hexdigest(), **result
     )

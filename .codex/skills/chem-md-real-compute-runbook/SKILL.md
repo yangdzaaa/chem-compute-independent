@@ -672,6 +672,8 @@ Einstein–Helfand 对不等间隔序列可指定从 0 开始的 `lags_ps` 和�
 
 PLUMED 良调谐元动力学读取已经生成的 `rbias=V-c(t)`。使用 `colvar_segment_state` 复用已关闭的 COLVAR 段。一个续段可覆盖多段旧记录，逐段核对周期等价的 CV 和相同的时间、`rbias`。窗口延长后按新区间重新归一化权重。若源在读取期间变更，待文件稳定后用相同的有序路径重试。读 `weight_ess` 检查权重退化，再结合 `source.effective_samples` 查时间相关性。[PLUMED REWEIGHT_METAD](https://www.plumed.org/doc-v2.10/user-doc/html/_r_e_w_e_i_g_h_t__m_e_t_a_d.html)
 
+`time_unit` 按文件填写，`time_range_ps` 始终用 ps，包含两端。换算时保留端点的浮点舍入误差范围。例如 0、350、700 fs 在 [0, 0.7] ps 内应有三条记录，检查 `source.samples` 与 `duplicates_removed`。续段缺帧时先补齐原始文件。仅凭均匀记录不能检出整条轨迹按固定倍数漏采，还要对照原始 PRINT 间隔和积分步长。
+
 ```json mcp=md_analysis_bias case=periodic_reweight_resume
 {
   "edges": [-180, 0, 180],
@@ -696,6 +698,7 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
   "topology": "test.top",
   "output_dir": "output",
   "seeds": [11, 19],
+  "export_final_frame": true,
   "execute": true,
   "protocol": {
     "temperature_k": 300.0,
@@ -716,7 +719,11 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 }
 ```
 
-`platform` 可选 `Reference`、`CPU`、`CUDA` 或 `OpenCL`，默认是 `Reference`。选择 `CPU`、`CUDA` 或 `OpenCL` 前通过 `md_engine_profile` 或本机探测确认平台可用。平台名称会写入运行身份和检查点链，续算时改变平台会被视为不同输入。CPU 运行使用最多 8 个线程，GPU 运行的数值差异需按同一平台的续算链解释。
+`platform` 可选 `Reference`、`CPU`、`CUDA` 或 `OpenCL`，默认是 `Reference`。选择 `CPU`、`CUDA` 或 `OpenCL` 前通过 `md_engine_profile` 或本机探测确认平台可用。平台名称会写入运行身份和检查点链，续算时改变平台会被视为不同输入。CPU 运行最多使用 8 个线程，可通过正整数 `OPENMM_CPU_THREADS` 进一步限制。GPU 运行的数值差异需按同一平台的续算链解释。
+
+`export_final_frame` 默认为 `false`。上例启用它，需要 ASE 和每个粒子明确的原子序数。若拓扑缺少原子序数或含虚拟位点，先核实真实原子映射，可关闭导出保留原生 TRR 分析。每个种子生产完成后核对末段帧数、末步、时间、坐标和晶胞。仅在 `replicas[].final_frame.status=verified` 时用 `path` 和 `sha256` 交接。ExtXYZ 的坐标和行晶格矢量从 TRR 的 nm 转为 Å，保留三向周期、原子顺序和原始映像；`md_step`、`md_time_ps` 和 `source_trr_sha256` 标明来源。可用 ASE 读取构型，跨胞分子按拓扑恢复后再截取。文件没有速度、能量和力标签，继续积分仍用原始检查点。
+
+已完成的同一运行可开启导出重调，无须重新积分。若 `complete=true` 且 `final_frame.status=blocked`，按诊断检查环境和同名文件，程序保留原文件。核实来源并解决冲突后复用原参数重试。若检查点本身损坏，先恢复原始段及对应记录。
 
 - 在 `parameters.packmol.components` 中，固定电极使用 `fixed=true`、`count=1` 和已定位的 PDB。流动组分可指定 `z_nm=[lo,hi]`，按接触留边前的区域几何体积取整。对照区域浓度 `region_mol_L` 和整盒浓度 `nominal_mol_L`。Packmol 盒为正交盒。已有倾斜 GRO 可单独配合 TOP 和 `parameters.cutoff_nm` 核验最低盒高、约束和力场类型。查看 `atom_blocks` 的零基起点和不含终点的索引范围。
 
@@ -728,6 +735,7 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
   "topology": "fixture.prmtop",
   "output_dir": "amber-output",
   "seeds": [11, 19],
+  "export_final_frame": true,
   "execute": true,
   "charge_audit": {
     "source_ref": "constructed-parmed-pair",
@@ -761,7 +769,9 @@ GROMACS 跨阶段使用绝对步号时，设 `require_contiguous_time=true` 并�
 
 [GROMACS 2022 手册](https://manual.gromacs.org/2022/user-guide/mdp-options.html#mdp-nstxout)称 TRR 会写末步坐标。[2022.2 的轨迹写出实现](https://github.com/gromacs/gromacs/blob/v2022.2/src/gromacs/mdlib/trajectory_writing.cpp)及实测均按绝对步号取模，最终构型单独保存。下面的算例积分到 303 步，常规轨迹从 200 到 300 步。先核对日志中的实际末步和轨迹步号。只有确认另存了第 303 步的完整坐标时，去掉固定 `step_interval`，保留 `step_clock`，改用 `expected_last_step=303`、`sampling_tick_ps=0.002` 和 `max_interval_ps=0.02`。缺失计划帧时先找回正确源段。
 
-AIMD 分析按实际路径读取带 `@` 的 ExtXYZ 或 XDATCAR，使用内嵌拓扑。若提供 `expected_last_step`，按文件帧数和声明的 `aimd.first_step`、`aimd.step_interval` 核对，不能据此排除文件内部漏帧。顶层 `step_interval` 如有须与内部声明一致。续跑时声明首帧的 `first_time_ps`（默认 0）。AIMD 和原生轨迹按声明的十进制时间网格保留 `discard_ps` 边界帧。分析中源文件变化时，待写入稳定后重读。
+AIMD 分析按实际路径读取带 `@` 的 ExtXYZ 或 XDATCAR，使用内嵌拓扑。若提供 `expected_last_step`，按文件帧数和声明的 `aimd.first_step`、`aimd.step_interval` 核对。顶层 `step_interval` 如有须与内部声明一致。续跑时声明首帧的 `first_time_ps`（默认 0）。AIMD 和原生轨迹按声明的十进制时间网格保留 `discard_ps` 边界帧。分析中源文件变化时，待写入稳定后重读。
+
+项目导出的 ExtXYZ 窗口含 `aimd_step` 和 `aimd_time_fs`。在舍弃平衡段和抽帧前逐帧核对已有标签，`frame_clock_fields` 列明核对项。字段缺失或数值冲突时按报错的零基帧号核对原始轨迹、首步、首帧时间和保存间隔。空列表表示仅有声明网格，不能排除内部漏帧。三斜盒最短映像先用 [ASE Minkowski 约化](https://ase-lib.org/ase/geometry.html#ase.geometry.minkowski_reduce) 处理倾斜基矢，按相邻原始帧累计后再抽样。稀疏输出可能隐藏跨胞运动，见 MD10。
 
 独立副本合并前核对每个索引。AIMD 对照元素序列，含类型的 LAMMPS dump 按 ID 排序后对照类型序列，同时提供 element 与 type 时须与 `type_symbols` 一致。元素或类型相同的原子仍需另核对具体身份。若副本冲突，先按原始结构重建映射。可设 `isolate_failures=true` 保留与首份可用序列一致的结果，缺失副本时不计算总体均值。
 

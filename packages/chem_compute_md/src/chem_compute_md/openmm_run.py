@@ -56,6 +56,8 @@ def _read_record(directory, identity, start, stop):
     record = json.loads((directory / "record.json").read_text())
     if not isinstance(record, dict) or not isinstance(record.get("files"), dict):
         raise ValueError(f"invalid checkpoint record at {directory.name}")
+    if start is None and not isinstance(record.get("equilibration"), dict):
+        raise ValueError("missing OpenMM equilibration evidence")
     if (record.get("identity"), record.get("start_step"), record.get("end_step")) != (
         identity,
         start,
@@ -105,7 +107,10 @@ def _build(prepared, protocol, seed):
         raise ValueError(f"OpenMM platform {protocol.platform} is unavailable") from exc
     properties = {}
     if protocol.platform == "CPU":
-        properties["Threads"] = str(min(8, os.cpu_count() or 1))
+        requested = int(os.environ.get("OPENMM_CPU_THREADS", "8"))
+        if requested < 1:
+            raise ValueError("OPENMM_CPU_THREADS must be positive")
+        properties["Threads"] = str(min(8, requested, os.cpu_count() or 1))
     sim = app.Simulation(top.topology, system, integrator, platform, properties)
     xml = mm.XmlSerializer.serialize(system)
     return sim, barostat, gro.positions, hashlib.sha256(xml.encode()).hexdigest()
@@ -235,7 +240,85 @@ def _segment_output(segment, record):
     )
 
 
-def _advance(seed_dir, analysis_topology, prepared, topology_info, protocol, seed, max_segments):
+def _explicit_elements(topology, amber):
+    # Both OpenMM loaders can guess elements from atom names if atomic
+    # numbers are absent. Never turn a guessed force-field type into a label.
+    if amber:
+        declared = topology._prmtop.has_atomic_number
+    else:
+        declared = all(
+            topology._atomTypes[fields[1]][2] is not None
+            for name, count in topology._molecules
+            if count
+            for fields in topology._moleculeTypes[name].atoms
+        )
+    elements = [a.element for a in topology.topology.atoms()]
+    if not declared or None in elements:
+        raise ValueError("export_final_frame requires explicit atomic numbers for all particles")
+    return [element.atomic_number for element in elements]
+
+
+def _export_final_frame(seed_dir, numbers, run, sim, protocol):
+    """Publish the last saved structure only after matching it to the live checkpoint."""
+    import mdtraj as md
+    import numpy as np
+    from ase import Atoms
+    from ase.io import write
+    from openmm import unit
+
+    last = run["segments"][-1]
+    with md.open(last["path"], "r") as reader:
+        if len(reader) != protocol.segment_steps // protocol.output_stride:
+            raise ValueError("unexpected final TRR frame count")
+        reader.seek(len(reader) - 1)
+        xyz, times, steps, boxes = reader.read(n_frames=1)[:4]
+    state = sim.context.getState(positions=True)
+    positions = state.getPositions(asNumpy=True).value_in_unit(unit.nanometer)
+    cell = state.getPeriodicBoxVectors(asNumpy=True).value_in_unit(unit.nanometer)
+    time_ps = run["last_step"] * protocol.dt_ps
+    if (
+        len(steps) != 1
+        or steps[0] != run["last_step"]
+        or not math.isclose(times[0], time_ps, rel_tol=1e-7)
+        or not np.isfinite(xyz).all()
+        or not np.isfinite(boxes).all()
+        or np.linalg.det(boxes[0]) <= 0
+        or not np.array_equal(xyz[0], positions.astype(np.float32))
+        or not np.array_equal(boxes[0], cell.astype(np.float32))
+    ):
+        raise ValueError("final TRR frame disagrees with OpenMM checkpoint")
+    atoms = Atoms(
+        numbers=numbers,
+        positions=xyz[0].astype(float) * 10,
+        cell=boxes[0].astype(float) * 10,
+        pbc=True,
+        info=dict(
+            md_step=run["last_step"], md_time_ps=time_ps, seed=run["seed"],
+            source_trr_sha256=last["files"]["trajectory.trr"],
+        ),
+    )
+    path = seed_dir / "final.extxyz"
+    with TemporaryDirectory(prefix=".openmm-", dir=seed_dir) as temporary:
+        staging = Path(temporary) / path.name
+        write(staging, atoms, format="extxyz", write_results=False)
+        digest = _hash(staging)
+        try:
+            os.link(staging, path)
+            reused = False
+        except FileExistsError:
+            if path.is_symlink() or not path.is_file() or _hash(path) != digest:
+                raise ValueError(f"existing final frame differs or is unsafe: {path}") from None
+            reused = True
+    return dict(
+        status="verified", path=str(path), sha256=digest, reused=reused,
+        step=run["last_step"], time_ps=time_ps, length_unit="angstrom",
+        source_trr_sha256=last["files"]["trajectory.trr"],
+        scope="Geometry only, original TRR images and topology order; no velocities or labels.",
+    )
+
+
+def _advance(seed_dir, analysis_topology, prepared, topology_info, protocol, seed, max_segments,
+             numbers):
     import openmm as mm
     from openmm import unit
 
@@ -314,7 +397,7 @@ def _advance(seed_dir, analysis_topology, prepared, topology_info, protocol, see
         parent = record["files"]["state.chk"]
         created += 1
         step = stop
-    return dict(
+    run = dict(
         seed=seed,
         last_step=step,
         reused_segments=reused,
@@ -346,6 +429,13 @@ def _advance(seed_dir, analysis_topology, prepared, topology_info, protocol, see
         equilibration=warmup_record["equilibration"],
         input_identity=identity,
     )
+    if numbers is not None and run["complete"]:
+        try:
+            run["final_frame"] = _export_final_frame(seed_dir, numbers, run, sim, protocol)
+        except (OSError, ValueError, ImportError, RuntimeError, EOFError) as exc:
+            # A derived-file conflict does not invalidate the completed run.
+            run["final_frame"] = dict(status="blocked", diagnostic=str(exc))
+    return run
 
 
 def run_openmm(arguments):
@@ -378,9 +468,14 @@ def run_openmm(arguments):
     )
     if topology_info["particles"] * protocol.segment_steps // protocol.output_stride > 2_000_000:
         raise ValueError("segment exceeds two million saved particle positions")
+    export = arguments.get("export_final_frame", False)
+    if type(export) is not bool:
+        raise ValueError("export_final_frame must be boolean")
+    numbers = _explicit_elements(prepared[1], amber) if export else None
     if arguments.get("execute") is not True:
         return dict(
             status="planned",
+            export_final_frame=export,
             topology=topology_info,
             protocol=protocol.model_dump(),
             seeds=seeds,
@@ -416,13 +511,17 @@ def run_openmm(arguments):
                     protocol,
                     seed,
                     max_segments,
+                    numbers,
                 )
             )
         except (ValueError, OSError, RuntimeError) as exc:
             runs.append(dict(seed=seed, complete=False, error=str(exc)))
         finally:
             os.close(fd)
-    complete = all(row["complete"] for row in runs)
+    complete = all(
+        row["complete"] and (not export or row["final_frame"]["status"] == "verified")
+        for row in runs
+    )
     result = dict(
         status="ok" if complete else "partial",
         execution_performed=True,

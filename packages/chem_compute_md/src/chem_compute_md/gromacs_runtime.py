@@ -178,6 +178,10 @@ def tools() -> list[ToolSpec]:
                         },
                     }, required=["source_ref", "atoms"]),
                     "max_segments": {"type": "integer", "minimum": 1, "maximum": 8},
+                    "export_final_frame": {
+                        "type": "boolean", "default": False,
+                        "description": "On completion export each verified final TRR geometry as periodic ExtXYZ (angstrom) in topology order. Requires explicit atomic numbers and ASE. No velocities or energy/force labels.",
+                    },
                     "execute": {"type": "boolean"},
                 },
                 required=["coordinate", "topology", "output_dir", "seeds", "protocol"],
