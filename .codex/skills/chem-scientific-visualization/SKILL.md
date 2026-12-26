@@ -35,6 +35,22 @@ Structure and scalar-field visualization use shared atoms/fields and selection I
 
 The charge-analysis dialog can publish CHGDIFF and open the common field panel. Native VTK surfaces accept explicit display sampling, adjustable signed level/colors/opacity, geometry association and PNG capture. The panel identifies display sampling and requests independent full-resolution VASP density analysis for slices, plane means and integration. Slice PNG/PDF export uses the shared page preset and 600 DPI; viewport PNG capture uses pixel scaling, not an invented physical DPI. See `repo:docs/charge-difference-fields.md`. Sampled meshes and their areas remain display results; never use them as full-grid charge evidence.
 
+### 轨道和静电势表面的导出
+
+沿用[分析示例](../chem-scientific-analysis/SKILL.md)的 H₂ 受控输入。通过 `visualization_molecular_analysis` 的 `wavefunction` 按占据和自旋确定真实轨道 ID，再逐个导出。示例网格的原点和步矢使用 Bohr，数值为有符号轨道振幅（`bohr^(-3/2)`），z 变化最快。画正负等值面使用对称阈值，跨计算比较图形时注意轨道整体相位任意。检查 Cube 注释中的轨道 ID 和源文件摘要，并用项目 `artifacts` 的路径及哈希重新读取。
+
+Cube 采用 Gaussian 文件格式，解析器名称不能证明生成它的计算引擎。导出剖面前用 `visualization_scientific_plot` 的 `load` 核对原文件、`source_sha256` 与 `parser_contract`。根据上游证据填写图例、源引擎和 `input_identity`，保留网格摘要与解析器信息，使用当前 `base_sha256` 保存后复查图稿。
+
+```json mcp=visualization_molecular_analysis case=native_orbital
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"multiwfn","source_path":"h2.molden","family":"orbitals","native_operation":"export_cube","parameters":{"orbital_ids":["restricted:1"],"grid":{"originBohr":[-4,-4,-4],"axesBohr":[[0.5,0,0],[0,0.5,0],[0,0,0.5]],"dimensions":[17,17,17]}},"resources":{"threads":1,"memoryBudgetBytes":536870912}}}
+```
+
+```json mcp=visualization_molecular_analysis case=native_esp
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"multiwfn","source_path":"h2.molden","family":"surface","native_operation":"generate","analysis_parameters":{"function":"esp","isovalue":0.001,"quantitativeGrid":{"mode":"spacing","spacingBohr":0.5}},"parameters":{"function":"esp","isovalue":0.001,"quality":{"mode":"dimensions","dimensions":[25,25,25]}},"resources":{"threads":1,"memoryBudgetBytes":536870912}}}
+```
+
+静电势示例在 0.001 e/bohr³ 的等密度面上取值。区分定量分析步长和显示网格，核对 `pair.shape`、`pair.mapping` 的源修订、完整坐标和维数。ESP 仅在指定密度面邻域求值，保留映射 Cube 与配套 `.domain.json`。仅在八个邻点都有效的单元插值，保留真实零点，缺测处留空。等值面或来源改变时重新生成配对。分区和直方图使用原生单位及分母，局部面积百分比仍相对于全分子表面。预算不足时调粗网格做诊断，再按问题精度复查。
+
 ## Local scientific references
 
 先按问题查[判断与复算](references/decisions.md)。VIS01–08 对齐电化学原始数据与图示，VIS09–14 复查光谱、结构及路径，VIS15–18 解释误差、预测图和多组曲线。[审阅笔记索引](references/expert.md)另列入门示例。

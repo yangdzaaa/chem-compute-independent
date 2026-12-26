@@ -1,10 +1,10 @@
 # Copyright (c) 2026 Zixuan Zhang. Ester Studio 2.2.3.
-# Unofficial Chem Compute integration: package-relative imports only.
+# Unofficial Chem Compute integration: see local validation changes in SOURCE.json.
 # See ../ester_studio_LICENSE.txt and SOURCE.json.
 """Validate native xTB valence/EDF readback without inventing spin or core MOs."""
 import math
 import re
-from .orbitals import OrbitalError
+from .orbitals import OrbitalError, SYMBOLS
 
 NUMBER = r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[dDeE][+-]?\d+)?'
 
@@ -23,7 +23,8 @@ def xtb_native_prerequisites(metadata, output, trusted=None, require_total_densi
     numeric = lambda token: float(token.replace('D','E').replace('d','e'))
     represented = sum(row['occupation'] for row in metadata['orbitals'])
     native_electrons, net_charge = numeric(electron[1]), numeric(charge[1])
-    if not math.isfinite(represented) or abs(native_electrons-represented) > .001 or abs(net_charge-round(net_charge)) > .001:
+    if (not all(map(math.isfinite, (represented, native_electrons, net_charge)))
+            or abs(native_electrons-represented) > .001 or abs(net_charge-round(net_charge)) > .001):
         raise OrbitalError('analysis-xtb-electrons', 'Native xTB electron/charge readback disagrees with source MO occupations.')
     physical = sum(atom['atomicNumber'] for atom in metadata['atoms'])-round(net_charge)
     core = physical-represented
@@ -32,8 +33,17 @@ def xtb_native_prerequisites(metadata, output, trusted=None, require_total_densi
     edf_complete = core <= .001
     if core > .001:
         total = re.search(r'The number of total inner-core electrons:\s*(\d+)', output)
-        atomic = [int(value) for value in re.findall(r'Core electrons:\s*(\d+)\s+EDF primitive GTFs:', output)]
-        edf_complete = bool(total and int(total[1]) == round(core) and sum(atomic) == round(core) and 'Loading EDF library finished!' in output)
+        records = re.findall(r'([A-Z][a-z]?)\s*\(\s*(\d+)\s*\)\s+Core electrons:\s*(\d+)\s+EDF primitive GTFs:\s*(\d+)', output)
+        atoms = metadata['atoms']
+        assigned = {}
+        for element, index, electrons, primitives in records:
+            i = int(index) - 1
+            if (not 0 <= i < len(atoms) or i in assigned or element != SYMBOLS[atoms[i]['atomicNumber']]
+                    or not 0 < int(electrons) <= atoms[i]['atomicNumber'] or int(primitives) < 1):
+                raise OrbitalError('analysis-xtb-core', 'EDF element, atom index or core record conflicts with the xTB source.')
+            assigned[i] = int(electrons)
+        edf_complete = bool(total and int(total[1]) == round(core) and sum(assigned.values()) == round(core)
+                            and len(records) == output.count('Core electrons:') and 'Loading EDF library finished!' in output)
         if require_total_density and not edf_complete:
             raise OrbitalError('analysis-xtb-core', 'Native xTB EDF core completion is missing or inconsistent; this method needs a verified total density.')
     if trusted is not None and (abs(net_charge-trusted['charge'])>.001 or abs(physical-trusted['physicalElectronCount'])>.001):

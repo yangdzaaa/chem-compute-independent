@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Zixuan Zhang. Ester Studio 2.2.3.
-# Unofficial Chem Compute integration: package-relative imports only.
+# Unofficial Chem Compute integration: see local validation changes in SOURCE.json.
 # See ../ester_studio_LICENSE.txt and SOURCE.json.
 """Content-checked ORCA excitation adapters; no native or upstream execution.
 
@@ -16,6 +16,7 @@ import struct
 import numpy as np
 from .orbitals import OrbitalError
 from .wavefunction_analysis import SYMBOLS
+from .reactivity_analysis import EV_PER_HARTREE
 
 NUMBER=r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?'
 STATE=re.compile(r'^\s*STATE\s+(\d+):\s*E=\s*('+NUMBER+r')\s+au\s+('+NUMBER+r')\s+eV',re.I)
@@ -23,7 +24,14 @@ WEIGHT=re.compile(r'^\s*(\d+)([ab])\s*->\s*(\d+)([ab])\s*:\s*('+NUMBER+r')(?:.*?
 BOHR_ANGSTROM=.529177210903
 MAX_COMPANION_BYTES=512*1024**2
 
-def number(token):return float(str(token).replace('D','E').replace('d','e'))
+JOB_HEADER = re.compile(r'\b(?:JOB NUMBER|COMPOUND JOB)\s+(\d+)\b', re.I)
+
+
+def number(token):
+    value = float(str(token).replace('D', 'E').replace('d', 'e'))
+    if not math.isfinite(value):
+        raise OrbitalError('orca-number', 'Non-finite ORCA excitation value.')
+    return value
 def rounding(token):
     parts=str(token).lower().replace('d','e').split('e');mant=parts[0]
     return .5*10**((int(parts[1]) if len(parts)>1 else 0)-(len(mant.split('.')[1]) if '.' in mant else 0))
@@ -48,17 +56,25 @@ def budget_companions(json_source,cis_source,metadata,memory_budget,retained_byt
     scratch=metadata['sourceBytes']*5+metadata['basisCount']**2*64+64*1024**2
     required=raw*12+scratch+retained_bytes
     if type(memory_budget) is not int or memory_budget<=0:raise OrbitalError('orca-memory','A current positive memory grant is required.')
+    if required > memory_budget:
+        raise OrbitalError('orca-memory', 'Companion data and amplitude scratch exceed the assigned memory.')
     return required
 
 def parse_orca_output(text):
     lines=text.splitlines();states=[];batch=0;job=0;section_mult=None;seen=set();last={};section_start=None;version=None
+    job_start = 1
     for i,line in enumerate(lines):
         version_match=re.search(r'Program Version\s+([\d.]+)',line,re.I)
         if version_match:version=version_match[1]
-        job_header=re.search(r'\b(?:JOB NUMBER|COMPOUND JOB)\s+(\d+)\b',line,re.I)
+        job_header = JOB_HEADER.search(line)
         if job_header:
             new_job=int(job_header[1])-1
-            if states and new_job!=job:batch+=1;seen.clear();last.clear()
+            if new_job != job or states:
+                batch += 1
+                seen.clear()
+                last.clear()
+                section_start = section_mult = None
+                job_start = i + 1
             job=new_job
         header=re.search(r'(?:TD-DFT|TDA|CIS).*EXCITED STATES\s*\((SINGLETS|TRIPLETS)\)',line,re.I)
         if header:
@@ -67,6 +83,10 @@ def parse_orca_output(text):
             seen.add(section_mult);section_start=i+1
         match=STATE.match(line)
         if not match:continue
+        energy_au, energy_ev = number(match[2]), number(match[3])
+        tolerance = rounding(match[2]) * EV_PER_HARTREE + rounding(match[3])
+        if abs(energy_au * EV_PER_HARTREE - energy_ev) > tolerance + 1e-7 * max(1, abs(energy_ev)):
+            raise OrbitalError('orca-energy', 'Printed Hartree and eV excitation energies disagree.')
         mult_match=re.search(r'\bMult\s+(\d+)\b',line);mult=int(mult_match[1]) if mult_match else section_mult
         if mult_match and section_mult is not None and mult!=section_mult:raise OrbitalError('orca-spin','Printed ORCA state multiplicity conflicts with its excitation section.')
         index=int(match[1])
@@ -88,12 +108,16 @@ def parse_orca_output(text):
                 rows.append(dict(fromIndex=w['fromIndex']+1,toIndex=w['toIndex']+1,spin='restricted',direction='->',amplitude=w['amplitude']/math.sqrt(2),sourceLine=w['sourceLine']))
         x=sum(r['amplitude']**2 for r in rows)
         state=dict(index=index,label='ORCA printed state',energyEv=number(match[3]),energyToken=match[3],energyHartree=number(match[2]),energyHartreeToken=match[2],sourceLine=i+1,jobIndex=job,batch=batch,sectionSourceLine=section_start,coefficients=rows,weights=weights,coefficientCount=len(rows),blockRevision=hashlib.sha256(raw.encode('utf-8')).hexdigest(),excitationSquared=x,deexcitationSquared=0.,netSquared=x,terminated=j<len(lines),engine='orca',sourceVersion=version)
+        state['jobStartSourceLine'] = job_start
         if mult is not None:state['multiplicity']=mult
         states.append(state)
     if not states:raise OrbitalError('orca-source','ORCA output contains no complete printed excitation header.')
-    return states,[state for state in states if state['batch']==states[-1]['batch'] and state['jobIndex']==job]
+    return states,[state for state in states if state['batch']==batch and state['jobIndex']==job]
 
 def excitation_mode(text):
+    headers = list(JOB_HEADER.finditer(text))
+    if headers:
+        text = text[headers[-1].start():]
     if re.search(r'\bMode\s+sTD(?:A|DFT)\b',text,re.I):return 'unsupported-simplified'
     values=re.findall(r'Tamm-Dancoff approximation\s*\.\.\.\s*(\S+)',text,re.I)
     if values:
@@ -105,7 +129,8 @@ def excitation_mode(text):
 def validate_orca_wavefunction(text,block,metadata,reference_json=None,source_blocks=None):
     if metadata.get('format')!='molden':raise OrbitalError('orca-wavefunction','ORCA excitation analysis requires the corresponding Molden orbital source.')
     if not metadata['orbitals'] or any(o['spin']!='restricted' or o['occupation'] not in (0,2) for o in metadata['orbitals']):raise OrbitalError('orca-reference','This ORCA amplitude adapter supports a proven restricted closed-shell reference only.')
-    prefix='\n'.join(text.splitlines()[:block['sourceLine']]);basis=re.findall(r'Number of basis functions\s*\.{2,}\s*(\d+)',prefix,re.I)
+    prefix='\n'.join(text.splitlines()[block.get('jobStartSourceLine', 1) - 1:block['sourceLine']])
+    basis=re.findall(r'Number of basis functions\s*\.{2,}\s*(\d+)',prefix,re.I)
     if not basis or int(basis[-1])!=metadata['basisCount']:raise OrbitalError('orca-basis','ORCA output and Molden basis dimensions disagree.')
     electron_lines=re.findall(r'^[^\n]*Number of Electrons\s+NEL[^\n]*$',prefix,re.I|re.M)
     expected_electrons=sum(o['occupation'] for o in metadata['orbitals'])
@@ -163,8 +188,12 @@ def validate_orca_wavefunction(text,block,metadata,reference_json=None,source_bl
     return dict(maxResidualAngstrom=residual,coordinateToleranceAngstrom=tol,printedOrbitalsChecked=checked_orbitals,electronCountEvidence=electron_evidence)
 
 def _array(value,shape,label):
+    if (not isinstance(value, list)
+            or any(type(cell) not in (int, float) for row in value
+                   for cell in (row if isinstance(row, list) else [row]))):
+        raise OrbitalError('orca-amplitudes', label + ' requires numeric JSON values.')
     try:array=np.asarray(value,dtype=np.float64)
-    except (ValueError,TypeError):raise OrbitalError('orca-amplitudes',label+' is not a numeric amplitude array.')
+    except (ValueError,TypeError,OverflowError):raise OrbitalError('orca-amplitudes',label+' is not a numeric amplitude array.')
     if array.size!=math.prod(shape) or array.ndim not in (1,2) or not np.isfinite(array).all():raise OrbitalError('orca-amplitudes',label+' has wrong dimensions or non-finite amplitudes.')
     if array.ndim==2 and tuple(array.shape)!=tuple(shape):raise OrbitalError('orca-amplitudes',label+' matrix axes disagree with OrbWin.')
     return array.reshape(shape)
@@ -193,7 +222,7 @@ def _validate_json_molecule(molecule,metadata,tolerance):
     else:raise OrbitalError('orca-json-geometry','ORCA JSON coordinate units are not explicit/supported.')
     try:
         if any(type(a['ElementNumber']) is not int or a['ElementNumber']!=b['atomicNumber'] for a,b in zip(atoms,metadata['atoms'])):raise ValueError()
-        coords=np.array([a['Coords'] for a in atoms],dtype=np.float64)*factor
+        coords=_array([a['Coords'] for a in atoms], (len(atoms), 3), 'Coords') * factor
     except (KeyError,ValueError,TypeError):raise OrbitalError('orca-json-geometry','ORCA JSON atom identities/order or coordinates are invalid.')
     if coords.shape!=(len(atoms),3) or not np.isfinite(coords).all():raise OrbitalError('orca-json-geometry','ORCA JSON coordinates are incomplete/non-finite.')
     source=np.array([a['positionBohr'] for a in metadata['atoms']])*BOHR_ANGSTROM
@@ -212,12 +241,15 @@ def _validate_json_molecule(molecule,metadata,tolerance):
     # optional table if actually present, without fabricating missing metadata.
     orbitals=molecule.get('MolecularOrbitals')
     if orbitals is not None:
-        if orbitals.get('EnergyUnit') not in ('Hartree','Eh','a.u.'):raise OrbitalError('orca-json-orbitals','ORCA JSON MO energy unit is not supported.')
+        if not isinstance(orbitals, dict) or orbitals.get('EnergyUnit') not in ('Hartree','Eh','a.u.'):raise OrbitalError('orca-json-orbitals','ORCA JSON MO energy unit is not supported.')
         mos=orbitals.get('MOs')
         if not isinstance(mos,list) or len(mos)!=len(metadata['orbitals']):raise OrbitalError('orca-json-orbitals','ORCA JSON MO dimensions differ from Molden.')
         for a,b in zip(mos,metadata['orbitals']):
+            if not isinstance(a, dict):
+                raise OrbitalError('orca-json-orbitals', 'ORCA JSON requires an object for each orbital.')
             occupation=a.get('Occupancy');energy=a.get('OrbitalEnergy');coeff=a.get('MOCoefficients',[])
-            if any(isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) for value in (occupation,energy)) or len(coeff)!=metadata['basisCount'] or not np.isfinite(np.asarray(coeff,dtype=float)).all() or abs(occupation-b['occupation'])>1e-10 or abs(energy-b['energyHartree'])>1e-7:raise OrbitalError('orca-json-orbitals','ORCA JSON orbital dimensions, occupations or energies disagree with Molden.')
+            _array(coeff, (metadata['basisCount'],), 'MOCoefficients')
+            if any(isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) for value in (occupation,energy)) or abs(occupation-b['occupation'])>1e-10 or abs(energy-b['energyHartree'])>1e-7:raise OrbitalError('orca-json-orbitals','ORCA JSON orbital dimensions, occupations or energies disagree with Molden.')
     return dict(electronCount=electrons,charge=charge,multiplicity=molecule['Multiplicity'],nuclearCharges=nuclear,atomicNumbers=[a['ElementNumber'] for a in atoms])
 
 def load_json_amplitudes(snapshot,blocks,metadata,geometry_tolerance,include_reference=False):
@@ -230,14 +262,19 @@ def load_json_amplitudes(snapshot,blocks,metadata,geometry_tolerance,include_ref
     reference=_validate_json_molecule(molecule,metadata,geometry_tolerance)
     if not isinstance(entries,list) or not entries:raise OrbitalError('orca-json','ORCA JSON contains no amplitude roots.')
     result={}
+    header = data.get('ORCA Header', {})
+    if not isinstance(header, dict):
+        raise OrbitalError('orca-json', 'ORCA JSON header must be an object.')
     for entry in entries:
+        if not isinstance(entry, dict):
+            raise OrbitalError('orca-json-state', 'ORCA JSON requires an object for each excited state.')
         root=entry.get('IRoot')
         if isinstance(root,bool) or not isinstance(root,int) or not 1<=root<=len(blocks) or root in result:raise OrbitalError('orca-json-state','ORCA JSON IRoot does not uniquely identify a printed root ordinal.')
         block=blocks[root-1];energy=entry.get('Energy')
         if isinstance(energy,bool) or not isinstance(energy,(int,float)) or not math.isfinite(energy) or abs(energy-block['energyHartree'])>rounding(block['energyHartreeToken'])+1e-12:raise OrbitalError('orca-json-state','ORCA JSON root energy disagrees with the printed source state.')
         window=entry.get('OrbWin');shape=_window(window,metadata)
         plus=_array(entry.get('X+Y'),shape,'X+Y');minus=_array(entry.get('X-Y'),shape,'X-Y')
-        result[root]=dict(root=root,window=window,plus=plus,minus=minus,energy=energy,version=data.get('ORCA Header',{}).get('Version'))
+        result[root]=dict(root=root,window=window,plus=plus,minus=minus,energy=energy,version=header.get('Version'))
     verify_companion(snapshot)
     return (result,reference) if include_reference else result
 
@@ -273,7 +310,7 @@ def read_cis_records(snapshot,blocks,metadata):
                 if len(values)!=dimension or not np.isfinite(values).all():raise OrbitalError('orca-cis','CIS amplitude record is incomplete/non-finite.')
                 arrays.append(values.reshape(shape))
             plus,minus=arrays;norm=float(np.sum(plus*minus))
-            if abs(norm-1)>1e-8:raise OrbitalError('orca-cis-norm','CIS full-RPA amplitude norm differs from 1; no normalization was applied.')
+            if not math.isfinite(norm) or abs(norm-1)>1e-8:raise OrbitalError('orca-cis-norm','CIS full-RPA amplitude norm differs from 1; no normalization was applied.')
             checked,error=_printed_weights(block,plus,minus,window[:4],required=True)
             records[ordinal+1]=dict(root=ordinal+1,window=window[:4],plus=plus,minus=minus,rpaNorm=norm,rootMetadataVerified=root_correct,printedWeightsChecked=checked,maximumPrintedWeightDifference=error,layout='paired-energy' if pair_energy else 'prefix-state-energy-table')
     verify_companion(snapshot)
@@ -313,7 +350,7 @@ def prepare_rpa(json_source,cis_source,blocks,selected,metadata,geometry_toleran
         chosen=entries[ordinal];plus,minus=chosen['plus'],chosen['minus'];window=chosen['window'];route='json-rpa'
     else:raise OrbitalError('orca-amplitudes-missing','Full ORCA TDDFT requires real X/Y amplitudes from same-job JSON or CIS; printed combined weights are insufficient.')
     norm=float(np.sum(plus*minus))
-    if abs(norm-1)>1e-8:raise OrbitalError('orca-json-norm','ORCA JSON full-RPA norm is inconsistent; matching original CIS is needed, and no Y amplitudes were guessed.')
+    if not math.isfinite(norm) or abs(norm-1)>1e-8:raise OrbitalError('orca-json-norm','ORCA JSON full-RPA norm is inconsistent; matching original CIS is needed, and no Y amplitudes were guessed.')
     checked,error=_printed_weights(selected,plus,minus,window,required=bool(cis_source))
     x=(plus+minus)/2;y=(plus-minus)/2
     proof=dict(route=route,sourceStateIndex=selected['index'],multiplicity=selected['multiplicity'],sourceLine=selected['sourceLine'],orbitalWindow=window,jsonRoot=ordinal,rpaNorm=norm,xSquared=float(np.sum(x*x)),ySquared=float(np.sum(y*y)),convention='orca-norm-1; closed-shell-amplitudes/sqrt(2); source-MO+1',printedWeightsChecked=checked,maximumPrintedWeightDifference=error)
@@ -322,18 +359,38 @@ def prepare_rpa(json_source,cis_source,blocks,selected,metadata,geometry_toleran
     if ordinal in actions:proof['jsonAction']=actions[ordinal]
     return x,y,proof
 
+def _write_adapter(work, selected, rows):
+    """The native single-state interchange uses one-based MO indices."""
+    lines = [f"Excited State 1 {selected['multiplicity']} {selected['energyEv']:.17g}"]
+    lines.extend(f"{row['fromIndex']} {row['direction']} {row['toIndex']} {row['amplitude']:.17g}"
+                 for row in rows)
+    path = Path(work) / 'excitation.txt'
+    path.write_text('\n'.join(lines) + '\n\n', encoding='ascii')
+    return path, sha_file(path)
+
+
+def write_tda_adapter(work, selected):
+    """Preserve each signed, printed TDA coefficient without inferring omitted rows."""
+    rows = selected['coefficients']
+    if not rows or len(rows) != len(selected['weights']):
+        raise OrbitalError('orca-tda-coefficients', 'Every printed TDA weight needs a signed amplitude.')
+    if len({(row['fromIndex'], row['toIndex']) for row in rows}) != len(rows):
+        raise OrbitalError('orca-tda-coefficients', 'Duplicate printed TDA orbital pair.')
+    path, revision = _write_adapter(work, selected, rows)
+    return path, dict(selected, index=1, blockRevision=revision)
+
+
 def write_selected_adapter(work,selected,x,y,proof,threshold):
     """Keep complete amplitudes and apply only the actual native loader threshold."""
     if not math.isfinite(threshold) or threshold<0:raise OrbitalError('orca-threshold','Actual native ORCAloadcoeff must be a finite nonnegative number.')
     work=Path(work);window=proof['orbitalWindow'];np.savez(work/'orca-full-amplitudes.npz',x=x,y=y,orbitalWindow=np.array(window,dtype=np.int64))
-    rows=[];lines=[f"Excited State 1 {selected['multiplicity']} {selected['energyEv']:.17g}"]
+    rows=[]
     for direction,array in [('->',x),('<-',y)]:
         for i,j in np.argwhere(abs(array)>threshold):
             coefficient=float(array[i,j])/math.sqrt(2);left=int(i)+window[0]+1;right=int(j)+window[2]+1
-            lines.append(f'{left} {direction} {right} {coefficient:.17g}')
             rows.append(dict(fromIndex=left,toIndex=right,spin='restricted',direction=direction,amplitude=coefficient,sourceLine=selected['sourceLine']))
     if not rows:raise OrbitalError('orca-threshold','The actual native ORCA coefficient threshold retains no amplitudes for this state.')
-    path=work/'excitation.txt';path.write_text('\n'.join(lines)+'\n\n',encoding='ascii');revision=sha_file(path)
+    path, revision = _write_adapter(work, selected, rows)
     effective_x=float(np.sum(x[abs(x)>threshold]**2));effective_y=float(np.sum(y[abs(y)>threshold]**2))
     proof.update(adapterRevision=revision,nativeAdapterStateIndex=1,nativeCoefficientThreshold=threshold,fullCoefficientCount=int(np.count_nonzero(x)+np.count_nonzero(y)),effectiveCoefficientCount=len(rows),effectiveXSquared=effective_x,effectiveYSquared=effective_y)
     block=dict(selected,index=1,coefficients=rows,coefficientCount=len(rows),blockRevision=revision,excitationSquared=effective_x/2,deexcitationSquared=effective_y/2,netSquared=(effective_x-effective_y)/2)

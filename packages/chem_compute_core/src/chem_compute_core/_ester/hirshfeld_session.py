@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Zixuan Zhang. Ester Studio 2.2.3.
-# Unofficial Chem Compute integration: package-relative imports only.
+# Unofficial Chem Compute integration: see local validation changes in SOURCE.json.
 # See ../ester_studio_LICENSE.txt and SOURCE.json.
 """Owned finite-cluster HS route in the existing surface worker and lease.
 
@@ -84,6 +84,7 @@ def plan_analysis(cluster, spacing, parameters, memory_budget, retained_bytes=0)
     estimate = points * 128 + len(cluster['atoms']) * 4096 + retained_bytes
     require(points * 8 <= 2**53-1, 'grid', 'Requested HS grid byte count exceeds exact transport integer representation.')
     require(type(memory_budget) is int and memory_budget > 0, 'budget', 'A current positive native memory grant is required.')
+    require(estimate <= memory_budget, 'budget', 'Hirshfeld grid and retained data exceed the assigned memory. Increase spacing or memory.')
     return dict(estimatedDimensions=dimensions, estimatedPoints=points, estimatedBytes=estimate)
 
 

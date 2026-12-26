@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Zixuan Zhang. Ester Studio 2.2.3.
-# Unofficial Chem Compute integration: package-relative imports only.
+# Unofficial Chem Compute integration: see local validation changes in SOURCE.json.
 # See ../ester_studio_LICENSE.txt and SOURCE.json.
 """Multiwfn AIM basin contract; raw integrals never inherit native normalization.
 
@@ -110,7 +110,7 @@ def grid_plan(atoms, basis_count, source_bytes, raw=None, threads=1):
 
 
 def assert_budget(plan, budget):
-    if isinstance(budget, bool) or not isinstance(budget, int) or budget <= 0:
+    if type(budget) is not int or budget <= 0 or plan['estimatedMemoryBytes'] > budget:
         raise OrbitalError('bader-memory', 'Bader explicit grid and workspace exceed the effective shared native memory budget.')
 
 

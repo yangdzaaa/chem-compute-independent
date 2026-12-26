@@ -29,6 +29,26 @@ For DOS/bands retain Fermi/reference alignment, projections, spin channels, occu
 
 For ELF, Hirshfeld, orbitals, wavefunctions, vibrations, NEB and phonons discover the actual parser/backend. Keep technical parsing separate from physical interpretation. Scientific field quantitative analysis uses the complete grid; render-only downsampling cannot become an integral. Reuse the same scientific objects for tables, plots, 3D views and exports.
 
+### 从原始轨道核对电子数和激发态
+
+先用 `visualization_molecular_analysis` 的 `capabilities` 确认 Multiwfn 已配置，再用 `wavefunction` 检查 `source_path` 的 SHA-256、元素顺序、占据数、自旋与坐标。以下 H₂ 示例取自 `repo:packages/chem_compute_core/tests/test_ester_excitation_identity.py` 的 `MOLDEN` 和 `ORCA` 受控输入，分别保存为项目中的 `h2.molden` 和 `synthetic.out`。应用到研究数据时替换原文件和态标识。
+
+```json mcp=visualization_molecular_analysis case=native_density
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"multiwfn","source_path":"h2.molden","family":"grid","native_operation":"generate","parameters":{"function":{"route":"main5","function":1},"grid":{"mode":"box","originBohr":[-5,-5,-5],"spacingBohr":[0.25,0.25,0.25],"dimensions":[41,41,41]}},"resources":{"threads":1,"memoryBudgetBytes":536870912}}}
+```
+
+检查 `nativeExitCode`、`missingOutputs` 和 `artifacts`。用网格结果中 `file.native_export_path` 的项目相对路径和 `sha256` 对照外层产物，再将路径交给 `integrate`。本例密度单位为 `e/bohr^3`。若积分返回 `(e/bohr^3)*angstrom^3`，需除以每立方 Bohr 的 Å³ 数值才是电子数。对照相同步矢的体积比，分别检验盒子边界和步长收敛。xTB 须区分 `provenance.parameters` 内轨道表示的电子数、EDF 补偿的内层电子及物理电子总数。核电荷与元素序数可能不同。
+
+```json mcp=visualization_molecular_analysis case=native_excitation
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"multiwfn","source_path":"h2.molden","family":"excitation","native_operation":"run","companions":{"output":{"project_path":"synthetic.out"}},"parameters":{"operation":"hole-electron","state":{"index":1,"sourceLine":18,"frameIndex":0,"energyEv":2.72114,"multiplicity":1},"quality":{"mode":"dimensions","dimensions":[23,23,23]}},"resources":{"threads":1,"memoryBudgetBytes":536870912}}}
+```
+
+用原始输出的行号、计算段、帧、多重度和能量绑定同一波函数。Gaussian Link1 与 ORCA 复合任务不能借用其他段的基组、坐标或电子数。ORCA TDA 需要带符号的 `c=`，保留原始态号及单态输入摘要。完整 TDDFT 需要同源 JSON 或 CIS 的 X/Y 振幅。缺系数时保留已有谱线，回收匹配的原始文件。核对输出网格、空穴和电子的积分，以及实际系数范数。将 `parameters.operation` 改为 `nto` 可检查配对和本征值。Multiwfn 导出的 FCHK 可能在轨道能量栏写入 NTO 权重，看到 `orbitalEnergySemantics=unverified-multiwfn-export` 时仅检查原始字段与轨道形状，计算前线轨道反应性须回到已确认的正则 SCF 来源。
+
+对两片段的 IGMH 或 mIGM 积分，用 `family="interaction"` 和 `native_operation="contributions"`，明确 `method`、`fragments`、`pair` 和 `integrationQuality`（2、3 或 4）。仅需原子对积分时省略 `analysis_parameters`。同时生成显示网格时，两组请求须使用同一方法和分片。Hirshfeld 有限簇的曲面触及边界时，可用 `mode="open-preview"` 查找缺少的环境原子，不能据此报告闭合表面统计。出现 `file_size_limit_exceeded` 时核对项目单文件上限，缩小诊断网格后复查积分和边界。
+
+文件来源用 `source_path`。直接提供结构、有限簇或配对网格时，改用 `source_descriptor`，避免把另一份波函数的哈希记入结果。自定义网格步骤（`function.route="custom"`）需要额外文件时，将 `name`、`project_path` 和已核实的 `sourceRevision` 放入 `parameters.attachments` 的同一条目。核对 `provenance.rawArtifacts` 的 `native-input` 修订，输出列表只使用项目保存的路径。
+
 ### 从场文件与光谱到可编辑图稿
 
 以下调用在 visualization 域执行。替换项目根目录和输入文件。先核对 `source_sha256`、物理分量、单位、`dimensions` 与 `source_dimensions`。VASP 网格按 `grid_pbc` 声明的晶格方向跨末节点至首节点插值，周期为 N 个步长。无周期声明的 CUBE 越界返回 null，叠加结构的 pbc 不改变场边界。坐标和距离用 Å。仅在有依据时用 `scalar_unit` 声明未提供的单位，已知单位冲突需先转换数据。显示抽样的结果标记 `display_only`，定量操作先取全网格。

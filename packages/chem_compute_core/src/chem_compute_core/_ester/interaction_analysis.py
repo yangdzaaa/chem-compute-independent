@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Zixuan Zhang. Ester Studio 2.2.3.
-# Unofficial Chem Compute integration: package-relative imports only.
+# Unofficial Chem Compute integration: see local validation changes in SOURCE.json.
 # See ../ester_studio_LICENSE.txt and SOURCE.json.
 """Owned main-20 native adapter. No upstream QM, cropped WF or silent approximation."""
 from __future__ import annotations
@@ -427,6 +427,8 @@ class InteractionAnalysisSession:
             points = {'1': 250000, '2': 1024000, '3': 3456000}.get(answers[0], 8)
         field_count = 2 if method in ('iri', 'rdg') else 4
         source_work = self.metadata.get('basisCount', 0) ** 2 * 64 + self.metadata.get('sourceBytes', 0) * 5
+        if points * field_count * 8 + source_work > self.resources['memoryBudgetBytes']:
+            reject('memory', 'Interaction fields exceed the assigned memory. Reduce the grid or allocate more memory.')
         if answers[0] == '4':
             native.send(['4']); native.wait('or input grid spacing (Bohr)')
             native.send([answers[1]])

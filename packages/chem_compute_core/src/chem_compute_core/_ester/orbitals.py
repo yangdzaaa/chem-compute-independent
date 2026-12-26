@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Zixuan Zhang. Ester Studio 2.2.3.
-# Unofficial Chem Compute integration: package-relative imports only.
+# Unofficial Chem Compute integration: see local validation changes in SOURCE.json.
 # See ../ester_studio_LICENSE.txt and SOURCE.json.
 """Local Multiwfn orbital adapter. No generated grid survives session close.
 
@@ -87,8 +87,10 @@ def _native_memory_snapshot(process):
 
 def _number(raw):
     try:
+        if '_' in raw:
+            raise ValueError
         value = float(raw.replace('D', 'E').replace('d', 'e'))
-    except (ValueError, AttributeError):
+    except (TypeError, ValueError, AttributeError):
         raise OrbitalError('source-number', 'Wavefunction contains an invalid number.')
     if not math.isfinite(value):
         raise OrbitalError('source-number', 'Wavefunction contains a non-finite number.')
@@ -136,9 +138,11 @@ def _fchk_metadata(text, *, excitation_evidence=False):
     fields, provenance, evidence = {}, {}, {}
     scf_records = 0
     pattern = re.compile(r'^(.+?)\s+([IR])\s+(?:N=\s*(\d+)|([^\s]+))\s*$')
-    wanted = {'Charge', 'Multiplicity', 'Number of atoms', 'Atomic numbers', 'Current cartesian coordinates', 'Number of basis functions',
-              'Number of independent functions', 'Number of independant functions', 'Number of alpha electrons',
-              'Number of beta electrons', 'Shell types', 'Number of primitives per shell', 'Shell to atom map',
+    scalars = {'Charge', 'Multiplicity', 'Number of atoms', 'Number of basis functions',
+               'Number of independent functions', 'Number of independant functions',
+               'Number of electrons', 'Number of alpha electrons', 'Number of beta electrons'}
+    wanted = scalars | {'Atomic numbers', 'Current cartesian coordinates',
+              'Shell types', 'Number of primitives per shell', 'Shell to atom map',
               'Primitive exponents', 'Contraction coefficients', 'P(S=P) Contraction coefficients',
               'Alpha Orbital Energies', 'Beta Orbital Energies', 'Alpha MO coefficients', 'Beta MO coefficients',
               'Alpha Orbital Occupation Numbers', 'Beta Orbital Occupation Numbers'}
@@ -158,6 +162,8 @@ def _fchk_metadata(text, *, excitation_evidence=False):
             continue
         if label in fields:
             raise OrbitalError('duplicate-field', 'Duplicate FCHK wavefunction field: ' + label)
+        if (label in scalars) != (count is None):
+            raise OrbitalError('field-shape', 'Unexpected scalar/array declaration in FCHK field: ' + label)
         provenance[label] = line
         if count is None:
             fields[label] = _number(scalar)
@@ -186,6 +192,8 @@ def _fchk_metadata(text, *, excitation_evidence=False):
     numbers = required('Atomic numbers'); positions = required('Current cartesian coordinates')
     if len(numbers) != natoms or len(positions) != 3 * natoms:
         raise OrbitalError('atom-count', 'FCHK atom arrays disagree.')
+    if any(not 1 <= z < len(SYMBOLS) for z in numbers):
+        raise OrbitalError('atom-number', 'Unsupported FCHK atomic number.')
     basis = _integer(required('Number of basis functions'), 1)
     shells = required('Shell types'); counts = required('Number of primitives per shell'); mapping = required('Shell to atom map')
     def shell_size(shell):
@@ -209,6 +217,11 @@ def _fchk_metadata(text, *, excitation_evidence=False):
     if -1 in shells and len(required('P(S=P) Contraction coefficients')) != nprimitive:
         raise OrbitalError('primitive-count', 'FCHK SP coefficient array disagrees.')
     unrestricted = 'Beta MO coefficients' in fields or 'Beta Orbital Energies' in fields
+    na = _integer(required('Number of alpha electrons')); nb = _integer(required('Number of beta electrons'))
+    if fields.get('Number of electrons', na + nb) != na + nb:
+        raise OrbitalError('spin-count', 'FCHK total and spin-resolved electron counts disagree.')
+    if not unrestricted and 'Beta Orbital Occupation Numbers' in fields:
+        raise OrbitalError('occupation', 'FCHK beta occupations require a corresponding orbital channel.')
     orbitals = []
     for channel, prefix in ([('alpha', 'Alpha'), ('beta', 'Beta')] if unrestricted else [('restricted', 'Alpha')]):
         energies = required(prefix + ' Orbital Energies'); coeff = required(prefix + ' MO coefficients')
@@ -217,8 +230,9 @@ def _fchk_metadata(text, *, excitation_evidence=False):
         explicit = fields.get(prefix + ' Orbital Occupation Numbers')
         if explicit is not None and (len(explicit) != len(energies) or any(v < 0 or v > (2 if channel == 'restricted' else 1) for v in explicit)):
             raise OrbitalError('occupation', 'Invalid FCHK orbital occupation array.')
-        na = _integer(required('Number of alpha electrons')); nb = _integer(required('Number of beta electrons'))
         occupied = na if prefix == 'Alpha' else nb
+        if explicit is not None and abs(math.fsum(explicit) - (occupied if unrestricted else na + nb)) > 1e-5:
+            raise OrbitalError('occupation', 'FCHK orbital occupations disagree with the declared electron counts.')
         if max(na, nb) > len(energies):
             raise OrbitalError('spin-count', 'FCHK electron counts disagree with the orbital channels.')
         for index, energy in enumerate(energies, 1):
@@ -229,11 +243,18 @@ def _fchk_metadata(text, *, excitation_evidence=False):
                                  occupationSource=prefix + ' Orbital Occupation Numbers' if explicit is not None else 'Number of alpha/beta electrons'))
     charge=fields.get('Charge'); multiplicity=fields.get('Multiplicity')
     if charge is not None and int(charge)!=charge: raise OrbitalError('charge','FCHK charge must be an integer.')
-    if multiplicity is not None: multiplicity=_integer(multiplicity,1)
+    if multiplicity is not None:
+        multiplicity = _integer(multiplicity, 1)
+        if (multiplicity - 1 - na - nb) % 2 or not abs(na - nb) <= multiplicity - 1 <= na + nb:
+            raise OrbitalError('multiplicity', 'FCHK multiplicity is incompatible with the electron counts.')
+    # Multiwfn main-18 also exports NTO weights in the orbital-energy slots.
+    # Keep raw values for inspection but do not infer SCF identity from this header.
+    generated = lines[0].strip().casefold() == 'generated by multiwfn'
     return dict(format='fchk', charge=int(charge) if charge is not None else None, multiplicity=multiplicity,
                 atoms=[dict(atomicNumber=_integer(z, 1), positionBohr=positions[3*i:3*i+3]) for i,z in enumerate(numbers)],
                 basisCount=basis, shellTypes=sorted(set(map(int, shells))), orbitals=orbitals,
                 basisConvention='Gaussian FCHK shell type/order; evaluation delegated to Multiwfn',
+                **({'orbitalEnergySemantics': 'unverified-multiwfn-export'} if generated else {}),
                 **({'excitationEvidence': evidence} if excitation_evidence else {}))
 
 
@@ -243,7 +264,7 @@ def _molden_metadata(text):
     for i, line in enumerate(lines):
         m = re.match(r'^\s*\[([^]]+)\](.*)$', line)
         if m:
-            if m[1].strip().lower() == 'cell' and not m[2].strip():
+            if m[1].strip().lower() == 'cell':
                 raise OrbitalError('molden-periodic-unsupported', 'Molden [Cell] is not supported by this entry; the cell cannot be discarded to read an isolated molecule.')
             sections.append((m[1].strip().lower(), m[2].strip(), i))
     def section(name):
@@ -319,6 +340,8 @@ def _molden_metadata(text):
             if key=='sym' or (key=='ene' and current and 'energyHartree' in current):
                 finish(); current=None; rows={}
             if current is None: current=dict(sourceLine=i+1,sourceField='[MO]',occupationSource='[MO] Occup')
+            if (key == 'occup' and 'occupation' in current) or (key == 'spin' and 'spin' in current):
+                raise OrbitalError('molden-mo', 'Duplicate Molden spin or occupation in one orbital.')
             if key=='ene': current['energyHartree']=_number(value)
             elif key=='occup': current['occupation']=_number(value)
             elif key=='spin':
@@ -404,24 +427,71 @@ def plan_grid(metadata,grid,memory_budget_bytes=None,mode='all',cache_count=0,na
                 requiresMemoryConfirmation=total+scratch>budget,nativeStaticImageBytes=static_image,valueType='float64',valueUnit='bohr^-3/2',order='x-y-z; z fastest',mode=mode)
 
 
-def read_cube(path, expected_grid, return_header=False):
-    """Read scalar MW Cube and reject geometry/data shape mismatches before caching."""
-    lines=Path(path).read_text(encoding='ascii').splitlines()
-    if len(lines)<6: raise OrbitalError('cube','Multiwfn produced an incomplete Cube.')
-    row=lines[2].split(); natoms=int(row[0])
-    if natoms<0 or len(row)!=4: raise OrbitalError('cube','Expected a scalar Multiwfn Cube.')
-    origin=[_number(v) for v in row[1:]]; dims=[]; axes=[]
-    for line in lines[3:6]:
-        p=line.split()
-        if len(p)!=4: raise OrbitalError('cube','Malformed Cube grid header.')
-        dims.append(int(p[0])); axes.append([_number(v) for v in p[1:]])
-    if dims!=expected_grid['dimensions'] or not np.allclose(origin,expected_grid['originBohr'],rtol=0,atol=0.00000051) or not np.allclose(axes,expected_grid['axesBohr'],rtol=0,atol=0.00000051):
-        raise OrbitalError('cube-grid','Multiwfn Cube grid differs from the requested grid.')
-    tokens=' '.join(lines[6+natoms:]).replace('D','E').replace('d','e').split()
-    if len(tokens)!=math.prod(dims): raise OrbitalError('cube-count','Multiwfn Cube value count disagrees with the grid.')
-    values=np.array([_number(token) for token in tokens],dtype=np.float64)
-    if not np.isfinite(values).all(): raise OrbitalError('cube-values','Multiwfn Cube has non-finite values.')
-    return (values,lines[:6+natoms]) if return_header else values
+def require_wavefunction_atoms(atoms, expected):
+    """Check ordered Multiwfn Cube records in Bohr, printed to six decimals."""
+    if len(atoms) != len(expected):
+        raise OrbitalError('cube-atoms', 'Cube and wavefunction atom counts differ.')
+    for actual, source in zip(atoms, expected):
+        # With core potentials, the second column is not the element number.
+        if (actual['atomicNumber'] != source['atomicNumber']
+                or any(abs(a - b) > 5.1e-7 for a, b in zip(actual['position'], source['positionBohr']))
+                or ('effectiveNuclearCharge' in source
+                    and abs(actual['nuclearCharge'] - source['effectiveNuclearCharge']) > 5.1e-7)):
+            raise OrbitalError('cube-atoms', 'Cube element order, charge or coordinates differ from the wavefunction.')
+
+
+def read_cube(path, expected_grid, return_header=False, *, expected_atoms=None):
+    """Read one native scalar field without materializing millions of text tokens."""
+    points = validate_grid(expected_grid)
+    with Path(path).open(encoding='ascii') as stream:
+        header = [stream.readline().rstrip('\r\n') for _ in range(6)]
+        row = header[2].split()
+        if len(row) != 4 or not row[0].isdigit():
+            raise OrbitalError('cube', 'Expected a scalar Multiwfn Cube.')
+        count = int(row[0])
+        if expected_atoms is not None and count != len(expected_atoms):
+            raise OrbitalError('cube-atoms', 'Cube and wavefunction atom counts differ.')
+        origin = [_number(v) for v in row[1:]]
+        dimensions, axes = [], []
+        for line in header[3:]:
+            row = line.split()
+            if len(row) != 4 or not row[0].isdigit():
+                raise OrbitalError('cube', 'Malformed Cube grid header.')
+            dimensions.append(int(row[0]))
+            axes.append([_number(v) for v in row[1:]])
+        if (dimensions != expected_grid['dimensions']
+                or not np.allclose(origin, expected_grid['originBohr'], rtol=0, atol=5.1e-7)
+                or not np.allclose(axes, expected_grid['axesBohr'], rtol=0, atol=5.1e-7)):
+            raise OrbitalError('cube-grid', 'Multiwfn Cube grid differs from the requested grid.')
+        atoms = []
+        for _ in range(count):
+            line = stream.readline().rstrip('\r\n')
+            row = line.split()
+            if len(row) != 5 or not row[0].isdigit() or not 1 <= int(row[0]) < len(SYMBOLS):
+                raise OrbitalError('cube-atoms', 'Invalid native Cube atom record.')
+            atoms.append(dict(atomicNumber=int(row[0]), nuclearCharge=_number(row[1]),
+                              position=[_number(v) for v in row[2:]]))
+            header.append(line)
+        if expected_atoms is not None:
+            require_wavefunction_atoms(atoms, expected_atoms)
+
+        def numbers():
+            for line in stream:
+                if '_' in line:
+                    raise ValueError('Invalid Cube number.')
+                yield from map(float, line.replace('D', 'E').replace('d', 'e').split())
+
+        data = numbers()
+        try:
+            values = np.fromiter(data, dtype=np.float64, count=points)
+            extra = next(data, None)
+        except (ValueError, OverflowError) as exc:
+            raise OrbitalError('cube-count', 'Invalid or truncated Multiwfn Cube values.') from exc
+        if extra is not None:
+            raise OrbitalError('cube-count', 'Multiwfn Cube value count disagrees with the grid.')
+        if not np.isfinite(values).all():
+            raise OrbitalError('cube-values', 'Multiwfn Cube has non-finite values.')
+    return (values, header) if return_header else values
 
 
 class MultiwfnSession:
@@ -445,20 +515,17 @@ class MultiwfnSession:
         root=Path(workspace_path).resolve(); root.mkdir(parents=True,exist_ok=True)
         self.work=Path(tempfile.mkdtemp(prefix='orbital-session-',dir=root)); self.backend=None
         self.input_path=self.work/('source.fchk' if self.metadata['format']=='fchk' else 'source.molden')
-        if verified_metadata is None:
-            shutil.copyfile(self.metadata['sourcePath'],self.input_path)
-        else:
-            digest=hashlib.sha256()
-            try:
-                with Path(source_path).open('rb') as source, self.input_path.open('xb') as target:
-                    for block in iter(lambda: source.read(1024*1024),b''):
-                        digest.update(block)
-                        target.write(block)
-                if digest.hexdigest()!=self.metadata['sourceSha256']:
-                    raise OrbitalError('source-changed','Source changed while preparing the native input.')
-            except Exception:
-                self.close()
-                raise
+        digest=hashlib.sha256()
+        try:
+            with Path(source_path).open('rb') as source, self.input_path.open('xb') as target:
+                for block in iter(lambda: source.read(1024*1024),b''):
+                    digest.update(block)
+                    target.write(block)
+            if digest.hexdigest()!=self.metadata['sourceSha256']:
+                raise OrbitalError('source-changed','Source changed while preparing the native input.')
+        except Exception:
+            self.close()
+            raise
         (self.work/'settings.ini').write_bytes(settings)
         self._queue=queue.Queue()
         self._output_tail=''; self._native_phase='idle'; self._memory={}; self.last_diagnostics=None
@@ -590,6 +657,8 @@ class MultiwfnSession:
             if any(key not in by_id for key in priority): raise OrbitalError('orbital-id','Requested orbital is absent from the source.')
             if selected_only and len(priority)!=1: raise OrbitalError('orbital-id','Single-orbital generation requires exactly one source key.')
             if selected_only: self.plan=self.reserve_selected(priority[0])
+            if self.plan['requiresMemoryConfirmation']:
+                raise OrbitalError('orbital-memory', 'Orbital grid exceeds the memory budget. Reduce the grid or allocate more memory.')
             order=priority if selected_only else priority+[key for key in by_id if key not in priority]
             for key in order:
                 if self.stopped.is_set(): break
@@ -611,7 +680,7 @@ class MultiwfnSession:
                 self._wait('Done! Grid data has been exported to MOvalue.cub',600)
                 report_progress(self.progress_callback,'parse',stageId='orbital-cube:'+key)
                 temporary=self.work/'MOvalue.cub'
-                try: values,header=read_cube(temporary,grid,return_header=True)
+                try: values,header=read_cube(temporary,grid,return_header=True,expected_atoms=self.metadata['atoms'])
                 finally:
                     if temporary.exists(): temporary.unlink()
                 with self._lifecycle:

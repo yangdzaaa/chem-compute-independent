@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Zixuan Zhang. Ester Studio 2.2.3.
-# Unofficial Chem Compute integration: package-relative imports only.
+# Unofficial Chem Compute integration: see local validation changes in SOURCE.json.
 # See ../ester_studio_LICENSE.txt and SOURCE.json.
 """Single-source, ordinary frozen-orbital reactivity; no three-state or OW-CDFT route.
 
@@ -61,6 +61,8 @@ def source_representation(source, text, metadata):
     noncanonical = re.search(r'(?:natural (?:transition |bond )?orbitals?|localized (?:molecular )?orbitals?|\bNTO\s*(?:orbitals?|\d)|\bNBO\s*(?:orbitals?|\d)|\bLMO\s*(?:orbitals?|\d)|\[NTO\]|\[Natural Orbitals\])', text, re.I)
     if noncanonical:
         return 'nto' if 'transition' in noncanonical[0].lower() or 'nto' in noncanonical[0].lower() else 'localized' if 'local' in noncanonical[0].lower() or 'lmo' in noncanonical[0].lower() else 'natural', 'Explicit noncanonical orbital marker in source content: '+noncanonical[0]
+    if metadata.get('orbitalEnergySemantics') == 'unverified-multiwfn-export':
+        return 'unknown', 'Multiwfn can export NTO weights in FCHK energy fields. Canonical SCF energies are unverified.'
     # FCHK's actual route/method and SCF density field establish the supported
     # ordinary SCF export profile. Titles/filenames are not method evidence.
     lines = text.splitlines()
@@ -75,6 +77,8 @@ def source_representation(source, text, metadata):
 
 
 def frontier_channels(metadata):
+    if metadata.get('orbitalEnergySemantics') == 'unverified-multiwfn-export':
+        return []
     channels = []
     for spin in ('restricted', 'alpha', 'beta'):
         orbitals = [o for o in metadata['orbitals'] if o['spin'] == spin]
@@ -265,7 +269,7 @@ class ReactivityAnalysisService:
         self.representation, self.representation_evidence = source_representation(source, text, self.metadata)
         self.frontier = frontier_channels(self.metadata)
         suitable = suitability(self.metadata, self.representation, self.frontier)
-        self.capabilities = dict(orbitalDisplay=suitable['orbitalDisplay'], global_=suitable['global_'], condensed=suitable['condensed'], reasons=suitable['reasons'])
+        self.capabilities = dict(orbitalDisplay=bool(self.metadata['orbitals']), global_=suitable['global_'], condensed=suitable['condensed'], reasons=suitable['reasons'])
         self.capabilities['global'] = self.capabilities.pop('global_')
         self.context = copy.deepcopy(source['context']); self.session_id = request['sessionId']
         self.source = {k: v for k, v in source.items() if k != 'text'}; self.source_path = path
@@ -274,7 +278,7 @@ class ReactivityAnalysisService:
                         'NNu 使用固定 TCE HOMO −0.335198 Eh（B3LYP/6-31G*）参考。']
         self.tce_level_match = 'unknown'
         lines = text.splitlines(); fields = lines[1].split() if self.metadata['format'] == 'fchk' and len(lines) > 1 else []
-        if len(fields) >= 3:
+        if self.representation == 'canonical' and len(fields) >= 3:
             self.tce_level_match = 'matched' if fields[1].upper() == 'RB3LYP' and fields[2].upper() in ('6-31G(D)', '6-31G*') else 'unmatched'
         if self.tce_level_match != 'matched':
             self.notices.append('来源计算级别与固定 TCE 参考'+('不一致。' if self.tce_level_match == 'unmatched' else '尚未确认一致。'))
