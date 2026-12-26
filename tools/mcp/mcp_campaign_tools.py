@@ -430,8 +430,19 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
             else:
                 from chem_compute_campaign.kinetic_handoff import kinetic_transient
 
-                followups.append(kinetic_transient(task["handoff"]))
-                caveats.append("closed_network_transient_only_no_steady_state_or_tof_claim")
+                prediction = kinetic_transient(task["handoff"])
+                followups.append(prediction)
+                if {"cantera_schema", "catmap_schema"}.intersection(task["handoff"]):
+                    caveats.append("input_schema_only_no_calculation")
+                else:
+                    caveats.append({
+                        "closed_single_site_transient": "closed_network_transient_only_no_steady_state_or_tof_claim",
+                        "cantera_surface_transient": "fixed_gas_reservoir_transient_check_endpoint_residuals",
+                        "cantera_mapped_open_network": "mapped_open_network_check_balance_and_transient_rates",
+                        "cantera_condition_comparison": "review_each_cantera_condition_and_failed_cases",
+                        "catmap_data_export": "catmap_input_export_only_no_solver_run",
+                        "catmap_data_readback": "catmap_external_data_check_source_and_conditions",
+                    }.get(prediction.get("type"), "kinetic_prediction_requires_review"))
         except (ValueError, TypeError, KeyError, ArithmeticError, IndexError, AttributeError, OSError) as exc:
             return {
                 "status": "BLOCK", "gate_status": "BLOCK", "task_id": task.get("task_id"),

@@ -1052,6 +1052,13 @@ For an analytic replay, start with the `cantera-pathway` network above. Set A to
 
 For molecular reaction receipts, confirm that `imaginary_cm1` contains a single strictly negative frequency for each saddle and is empty for every participating minimum. If `frequencies_cm1` and `imaginary_modes` are present, verify their count, signs and zero-based `mode_index` against that same record. Molecular mode indices start at zero, whereas periodic OUTCAR mode indices start at one. On a mode mismatch, check the analysis segment and re-export the full matching conformer and IRC endpoints. Use numerical initial fractions and elapsed seconds, with integer segment indices. For a compact receipt the consumer can check only the fields supplied.
 
+Read the operation-specific `caveats` alongside `required_followups`. A schema request
+describes inputs only. A CatMAP export prepares data, and readback checks supplied
+results against the source and conditions. For Cantera surface transients check
+the fixed gas reservoirs and endpoint residuals. For mapped open networks verify
+balances and rates. Examine failed conditions separately in a comparison.
+The closed transient warning applies to `closed_single_site_transient`.
+
 ### Fast closed reactions from a free-energy receipt
 
 Use the following synthetic reversible pair to check very fast interconversion. Request `chem_compute_project_free_energy` first. Insert its entire successful result as `task.handoff.free_energy` in the second request. Keep state identifiers, references, atom counts and endpoint connectivity together.

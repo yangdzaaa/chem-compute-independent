@@ -753,7 +753,9 @@ def test_stdio_cantera_surface_native_transient_and_rejects_unlisted_mechanism(t
         )
         assert listing["tools"][0]["inputSchema"]["required"] == ["task"]
         schema = {"task": dict(arguments["task"], handoff={"cantera_schema": "surface"})}
-        fields = call_mcp_tool(process, tool, schema, 8)["required_followups"][0]["properties"]
+        discovery = call_mcp_tool(process, tool, schema, 8)
+        assert discovery["caveats"] == ["input_schema_only_no_calculation"]
+        fields = discovery["required_followups"][0]["properties"]
         assert "gas_mole_fractions" in fields and "expected_site_density_mol_cm2" in fields
         probe_args = skill_example("chem-reaction-kinetics", tool, case="kinetics-backend-probe")
         runtime = call_mcp_tool(process, tool, probe_args, 9)["backends"]["cantera"]
@@ -766,6 +768,7 @@ def test_stdio_cantera_surface_native_transient_and_rejects_unlisted_mechanism(t
         assert result["status"] == "ok"
         prediction = result["required_followups"][0]
         assert prediction["engine"] == "Cantera"
+        assert result["caveats"] == ["fixed_gas_reservoir_transient_check_endpoint_residuals"]
         assert prediction["cantera_version"]
         assert prediction["standard_state"]["site_density_mol_cm2"] == pytest.approx(2.7063e-9)
         assert len(prediction["history"]) == 2
@@ -819,12 +822,16 @@ def test_catmap_export_readback_is_data_only_and_digest_bound(tmp_path):
         schema = {"task": dict(base, handoff={"catmap_schema": "export"})}
         fields = call_mcp_tool(process, tool, schema, 3)["required_followups"][0]["properties"]
         assert "descriptor_values" in fields
-        result = call_mcp_tool(process, tool, args, 4)["required_followups"][0]
+        exported = call_mcp_tool(process, tool, args, 4)
+        assert exported["caveats"] == ["catmap_input_export_only_no_solver_run"]
+        result = exported["required_followups"][0]
         assert result["type"] == "catmap_data_export"
         assert result["readback"]["status"] == "validated_data_only"
         bound = {k: result[k] for k in ("payload", "payload_sha256")}
         readback = {"task": dict(base, handoff={"catmap_readback": bound})}
-        replay = call_mcp_tool(process, tool, readback, 5)["required_followups"][0]
+        receipt = call_mcp_tool(process, tool, readback, 5)
+        assert receipt["caveats"] == ["catmap_external_data_check_source_and_conditions"]
+        replay = receipt["required_followups"][0]
         assert replay["type"] == "catmap_data_readback"
         assert replay["payload_sha256"] == result["payload_sha256"]
         bound["payload"]["descriptors"]["values"][0][0] = -0.3
