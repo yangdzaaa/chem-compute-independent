@@ -86,7 +86,7 @@ CLI 用 `--requirements` 传入同样的 JSON 数组。每次最多 32 项，每
 
 ## 接入入口
 
-`search.py` 按脚本位置查找 `integration/library.sqlite3`。直接调用 Python 函数时可用 `CHEM_COMPUTE_KNOWLEDGE_ROOT` 指向已授权的另一份只读索引。缺少索引时请按 [Skill](../../SKILL.md) 恢复，其他计算功能仍可使用。
+`search.py` 按脚本位置查找 `integration/library.sqlite3`。直接调用 Python 函数时可用 `CHEM_COMPUTE_KNOWLEDGE_ROOT` 指向已授权的另一份只读索引。缺少索引时请按 [Skill](../../../SKILL.md) 恢复，其他计算功能仍可使用。
 
 ```console
 python3 -B search.py --action status

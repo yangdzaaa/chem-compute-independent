@@ -65,6 +65,8 @@ When a remote audit reports `remote_target_not_configured`, supply the verified 
 
 Use an existing absolute workdir with local_run_python_env and local_run_tool. A timeout returns failure_class=timeout and any captured output tail. Check partial files and remaining detached workers before resuming. An exit code alone cannot establish convergence.
 
+For `local_run_python_env`, choose one nonblank entry point. The example uses `code`. To use a script, replace it with `"script":"sample_runner.py"` in the working directory. For an importable module use `"module":"sample_runner"`. Supply program arguments as an array in `args`. On `schema_validation_failed`, correct the flagged field before repeating the call.
+
 ```json mcp=local_run_python_env
 {"server":"local-runtime","tool":"local_run_python_env","arguments":{"env_id":"main-python","workdir":"/project","code":"import sys; print(sys.version)","timeout_seconds":10}}
 ```

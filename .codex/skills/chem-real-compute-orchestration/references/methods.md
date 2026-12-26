@@ -1,5 +1,11 @@
 # Chem Compute shared scientific execution
 
+### Local diagnostics and discovery
+
+For `codex_ops_read_config_snippet` use a public bare key or table name. Set `context_lines=0` for matching lines only. The default is three and the maximum is twenty. Values and comments are redacted. On `format_error` check TOML syntax locally and keep private values out of error reports.
+
+With `stage=analyze`, the `md` and `chem_md_mcp` aliases resolve to `md-analysis`. Use the returned canonical route. In summary mode `tool_count` counts definitions sent in full. When reported, `reused_tool_count` and `invalidated_tool_count` tell you how many rows to restore or discard using the corresponding arrays in `structuredContent`. Only advertise versions for definitions and results you still hold. For a small inline read, cached execution reuse can cost more than running it again. Use `unsuccessful_items` and `schema_errors` to identify affected rows before retrying.
+
 ### Local reference and report checks
 
 Use the configured legacy directory for read-only lookup. Treat a leading dash literally. Read the returned path and one-based line with `legacy_read_file`. A historical implementation can inform a decision but does not establish current results.
