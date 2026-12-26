@@ -132,7 +132,65 @@ def test_umbrella_sources_remain_bound_through_distance_analysis(tmp_path, monke
         distance_windows([window], str(top), [0, 1], [0, 3])
 
 
+def test_openmm_dcd_partial_frame_stdio(tmp_path):
+    app = pytest.importorskip("openmm.app")
+    pytest.importorskip("MDAnalysis")
+    from mcp.client.stdio import stdio_client
+
+    from mcp import ClientSession
+
+    async def invoke():
+        server = router_stdio_parameters(tmp_path)
+        tool = "md_analysis_interface"
+        async with stdio_client(server) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            await session.call_tool("chem_compute_list_servers", {})
+            schema = await session.call_tool(
+                "chem_compute_list_tools", dict(server="md-analysis", tool=tool, detail="input")
+            )
+            assert schema.structuredContent["tool_count"] == 1
+            req = skill_example(SKILL, tool, case="openmm_dcd")
+
+            async def call():
+                response = await session.call_tool(
+                    "chem_compute_call_tool", dict(server="md-analysis", tool=tool, arguments=req)
+                )
+                return response.structuredContent
+
+            gro = tmp_path / req["topology"]
+            gro.write_text(
+                "AuCN\n3\n    1AU      AU    1   0.100   0.100   0.100\n"
+                "    2C        C    2   1.700   0.100   0.200\n"
+                "    3N        N    3   1.700   0.100   0.300\n 2 2 2\n"
+            )
+            top = app.Topology()
+            residue = top.addResidue("FIX", top.addChain())
+            for symbol in ("Au", "C", "N"):
+                top.addAtom(symbol, app.Element.getBySymbol(symbol), residue)
+            top.setPeriodicBoxVectors(2 * np.eye(3))
+            path = tmp_path / req["paths"][0]
+            with path.open("wb") as stream:
+                dcd = app.DCDFile(stream, top, 0.001, firstStep=2, interval=2)
+                for i in range(6):
+                    dcd.writeModel([[0.1, 0.1, 0.1], [1.7 + i * 0.1, 0.1, 0.2], [1.7, 0.1, 0.3]])
+            result = (await call())["result"]
+            assert result["time_ps"] == pytest.approx(np.arange(22, 33, 2) * 0.001)
+            full = path.read_bytes()
+            del req["expected_last_step"]
+            req["block_frames"] = 1
+            for damaged in (full[:-8], full[:-116], full + b"x"):
+                path.write_bytes(damaged)
+                failure = await call()
+                assert failure["status"] == "error" and "DCD" in str(failure["error"])
+            path.write_bytes(full)
+            assert (await call())["result"]["frames"] == 6
+
+    asyncio.run(invoke())
+
+
 def test_interface_and_metadynamics_frame_contract_stdio(tmp_path):
+    import gzip
+
     from ase.io import write
     from mcp.client.stdio import stdio_client
 
@@ -176,6 +234,38 @@ def test_interface_and_metadynamics_frame_contract_stdio(tmp_path):
             assert result["snapshots"][0]["step"] == 14
             assert result["snapshots"][0]["time_ps"] == pytest.approx(0.004)
             assert result["snapshots"][0]["cell_nm"][1] == pytest.approx([1.8, 0.4, 0])
+            xdatcar = tmp_path / "XDATCAR.CN@Au"
+            args["paths"] = [xdatcar.name]
+            write(xdatcar, _frames(), format="vasp-xdatcar")
+            original = xdatcar.read_text()
+            marker = "Direct configuration="
+            lines = original.splitlines(keepends=True)
+
+            def renumber(numbers):
+                seq = iter(numbers)
+                xdatcar.write_text(
+                    "".join(
+                        f"{marker}{next(seq):6d}\n" if marker in line else line for line in lines
+                    )
+                )
+
+            for broken in ([1, 3, 3, 4], [1, 2, 4, 5], [1, 2, 1, 2]):
+                renumber(broken)
+                await call(interface, args, "XDATCAR")
+            for numbers in ([1, 2, 3, 4], [10, 12, 14, 16]):
+                renumber(numbers)
+                verified = await call(interface, args)
+                assert verified["xdatcar_markers"] == dict(
+                    first=numbers[0], last=numbers[-1], interval=numbers[1] - numbers[0]
+                )
+                assert verified["snapshots"][0]["step"] == 14
+                assert verified["mobile_msd_nm2"] == pytest.approx(result["mobile_msd_nm2"])
+            compressed = tmp_path / "XDATCAR.gz"
+            compressed.write_bytes(gzip.compress(xdatcar.read_bytes()))
+            packed = await call(interface, args | dict(paths=[compressed.name]))
+            assert packed["xdatcar_markers"] == verified["xdatcar_markers"]
+            xdatcar.write_text(original + "Direct configuration=5\n")
+            await call(interface, args, "XDATCAR")
             req = skill_example(SKILL, bias, case="periodic_reweight_resume")
             req["time_range_ps"] = [0, 0.7]
             req["colvar"]["time_unit"] = "fs"

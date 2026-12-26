@@ -116,6 +116,21 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 }
 ```
 
+OpenMM DCD 需要原始拓扑和来自运行日志的真实首步、输出步距、时间步长与预期末步。以下三原子示例从第 22 步起，保存到第 32 步，共 6 帧。
+
+```json mcp=md_analysis_interface case=openmm_dcd
+{
+  "paths": ["production.dcd"], "topology": "input.gro",
+  "surface": [0], "carbon": [1], "nitrogen": [2],
+  "edges_nm": [-0.9, 0, 0.9], "discard_ps": 0, "stride": 1, "block_frames": 2,
+  "expected_last_step": 32,
+  "native": {"engine": "openmm", "first_step": 22, "step_interval": 2,
+             "dt": 0.001, "check_header": true}
+}
+```
+
+OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappers/python/openmm/app/dcdreporter.py) 用输出步距初始化文件首步，从检查点接续时须按实际日志声明 `first_step`。`check_header` 核对相邻帧的时间间隔。对带 `Created by OpenMM` 标记的原生周期 DCD，读取前按 [DCDFile](https://github.com/openmm/openmm/blob/master/wrappers/python/openmm/app/dcdfile.py) 的头部帧数核对文件长度。发现不完整帧、额外尾部或读取时文件仍在变化，待写入关闭后重新回收并核验。头部和内容同步少写整帧时，仍需用独立的 `expected_last_step` 发现短缺。DCD 不逐帧存积分步号，无法仅凭总帧数排除中途跳步。
+
 ```json mcp=md_analysis_interface case=joined
 {
   "paths": ["run0.xtc", "run1.xtc"],
@@ -798,6 +813,8 @@ GROMACS 跨阶段使用绝对步号时，设 `require_contiguous_time=true` 并�
 AIMD 分析按实际路径读取带 `@` 的 ExtXYZ 或 XDATCAR，使用内嵌拓扑。若提供 `expected_last_step`，按文件帧数和声明的 `aimd.first_step`、`aimd.step_interval` 核对。顶层 `step_interval` 如有须与内部声明一致。续跑时声明首帧的 `first_time_ps`（默认 0）。AIMD 和原生轨迹按声明的十进制时间网格保留 `discard_ps` 边界帧。分析中源文件变化时，待写入稳定后重读。
 
 项目导出的 ExtXYZ 窗口含 `aimd_step` 和 `aimd_time_fs`。在舍弃平衡段和抽帧前逐帧核对已有标签，`frame_clock_fields` 列明核对项。字段缺失或数值冲突时按报错的零基帧号核对原始轨迹、首步、首帧时间和保存间隔。空列表表示仅有声明网格，不能排除内部漏帧。三斜盒最短映像先用 [ASE Minkowski 约化](https://ase-lib.org/ase/geometry.html#ase.geometry.minkowski_reduce) 处理倾斜基矢，按相邻原始帧累计后再抽样。稀疏输出可能隐藏跨胞运动，见 MD10。
+
+同一示例换用 `paths=["XDATCAR.CN@Au"]` 时检查 `xdatcar_markers`。VASP 5+ 的 `Direct configuration` 编号应连续递增或按声明步距均匀递增，例如 1、2、3、4 或 10、12、14、16。编号可有偏移，须用运行日志与 [NBLOCK](https://vasp.at/wiki/NBLOCK) 等输出设置确定实际积分步和时间。若编号重置、跳号或尾帧截断，先核对原始段。多段重启和其他编号映射用 AIMD 轨迹入口的 `xdatcar_step_scale`、`xdatcar_step_offset` 分段声明。
 
 独立副本合并前核对每个索引。AIMD 对照元素序列，含类型的 LAMMPS dump 按 ID 排序后对照类型序列，同时提供 element 与 type 时须与 `type_symbols` 一致。元素或类型相同的原子仍需另核对具体身份。若副本冲突，先按原始结构重建映射。可设 `isolate_failures=true` 保留与首份可用序列一致的结果，缺失副本时不计算总体均值。
 

@@ -482,8 +482,8 @@ def _required_line(handle, *, growing: bool = False) -> str:
     return line
 
 
-def _xdatcar(segment: Segment, cursor=None) -> Iterator[SourceFrame]:
-    with segment.path.open() as handle:
+def xdatcar_frames(segment: Segment, cursor=None, *, opener=Path.open) -> Iterator[SourceFrame]:
+    with opener(segment.path) as handle:
 
         def line_required():
             return _required_line(handle, growing=segment.allow_partial_tail)
@@ -1092,7 +1092,7 @@ def read_frames(
             frames = (
                 _vasp_xml(segment, cursors.get("path"))
                 if segment.format == "vasprun_xml"
-                else _xdatcar(segment, cursors.get("path"))
+                else xdatcar_frames(segment, cursors.get("path"))
             )
         for name, companion in companions.items():
             companion.cursor = cursors.get(name)

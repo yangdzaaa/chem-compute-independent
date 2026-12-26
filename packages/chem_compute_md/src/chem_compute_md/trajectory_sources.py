@@ -423,6 +423,33 @@ def _declared_start(discard_ps, first_ps, interval_ps):
     return max(0, ceil((Fraction(str(discard_ps)) - first_ps) / interval_ps))
 
 
+def _check_openmm_dcd(path):
+    """Validate the periodic OpenMM DCDFile layout before decoding with MDAnalysis."""
+    import struct
+
+    # DCDFile.writeModel increments NSET before writing coordinates, while
+    # MDAnalysis libdcd estimates n_frames by integer division of file size.
+    # Restrict this layout check to OpenMM's signed little-endian header.
+    with path.open("rb") as stream:
+        header = stream.read(276)
+    if header[:8] != struct.pack("<i4s", 84, b"CORD") or not header[100:].startswith(
+        b"Created by OpenMM"
+    ):
+        return
+    if len(header) != 276:
+        raise ValueError("incomplete OpenMM DCD header")
+    frames = struct.unpack_from("<i", header, 8)[0]
+    periodic = struct.unpack_from("<i", header, 48)[0]
+    atoms = struct.unpack_from("<i", header, 268)[0]
+    if periodic != 1 or atoms < 1 or frames < 1:
+        raise ValueError("expected a nonempty periodic OpenMM DCD")
+    # One cell of six float64 values and three float32 coordinate arrays.
+    # Each of the four Fortran records has two int32 length markers.
+    frame_bytes = 6 * 8 + 3 * atoms * 4 + 4 * 8
+    if path.stat().st_size != len(header) + frames * frame_bytes:
+        raise ValueError(f"OpenMM DCD length disagrees with {frames} declared frames")
+
+
 def native_frames(paths, topology, spec, discard, stride, seed, options, analyze):
     import mdtraj as md
 
@@ -441,11 +468,12 @@ def native_frames(paths, topology, spec, discard, stride, seed, options, analyze
     if engine == "openmm":
         if len(paths) != 1:
             raise ValueError("supply one OpenMM DCD with a declared step grid")
-        path = paths[0]
-        if Path(path).suffix.lower() != ".dcd":
+        path = Path(paths[0])
+        if path.suffix.lower() != ".dcd":
             raise ValueError("OpenMM native input requires a DCD")
         from MDAnalysis.coordinates.DCD import DCDReader
 
+        _check_openmm_dcd(path)
         x, cells = [], []
         with DCDReader(str(path)) as reader:
             if spec.get("check_header") and not np.isclose(
@@ -682,9 +710,32 @@ def _check_frame_clock(info, fields, index, spec):
     return observed
 
 
-def aimd_frames(path, spec, discard, stride, seed, options, analyze):
+def _interface_aimd_records(source, fmt):
+    if fmt == "vasp-xdatcar":
+        from ase.io.formats import open_with_compression
+
+        from chem_compute_md.aimd_models import Segment
+        from chem_compute_md.aimd_trajectory_sources import xdatcar_frames
+
+        # The ordinary ASE reader discards configuration numbers and can
+        # silently stop on malformed headers. Reuse the AIMD segment reader.
+        try:
+            segment = Segment(path=source, format="vasp_xdatcar")
+            for row in xdatcar_frames(segment, opener=open_with_compression):
+                yield row.symbols, row.positions, row.cell, {}, row.native_step
+        except (EOFError, IndexError, ValueError) as exc:
+            raise ValueError(f"incomplete or invalid XDATCAR: {exc}") from exc
+        return
+
     from ase.io import iread
 
+    for frame in iread(source, index=":", format=fmt, do_not_split_by_at_sign=True):
+        if not frame.pbc.all():
+            raise ValueError("need consistent atom order and periodic boundary conditions")
+        yield frame.get_chemical_symbols(), frame.positions, frame.cell.array, frame.info, None
+
+
+def aimd_frames(path, spec, discard, stride, seed, options, analyze):
     from chem_compute_md.joint_blocks import bind_block_sources, observe_block_sources
 
     sources = observe_block_sources(path, [path]) if options.get("joint_blocks") else None
@@ -702,16 +753,30 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze):
     cells = []
     symbols = None
     clock_fields = None
-    for frame in iread(source, index=":", format=fmt, do_not_split_by_at_sign=True):
-        clock_fields = _check_frame_clock(frame.info, clock_fields, len(xyz), spec)
-        labels = frame.get_chemical_symbols()
-        if not frame.pbc.all() or (symbols and labels != symbols):
+    markers = {}
+    for labels, positions, cell, info, marker in _interface_aimd_records(source, fmt):
+        if marker is None:
+            clock_fields = _check_frame_clock(info, clock_fields, len(xyz), spec)
+        elif not markers:
+            markers.update(first=marker, last=marker, interval=None)
+            clock_fields = ["Direct configuration"]
+        else:
+            delta = marker - markers["last"]
+            if delta not in (1, step) or (
+                markers["interval"] is not None and markers["interval"] != delta
+            ):
+                raise ValueError(
+                    f"XDATCAR configuration {marker} at frame {len(xyz)} "
+                    f"does not follow {markers['last']} on a uniform grid"
+                )
+            markers.update(last=marker, interval=delta)
+        if symbols and labels != symbols:
             raise ValueError("need consistent atom order and periodic boundary conditions")
         symbols = labels
         if len(symbols) * (len(xyz) + 1) > 5000000:
             raise ValueError("AIMD frame limit exceeded")
-        xyz.append(frame.positions * 0.1)
-        cells.append(frame.cell.array * 0.1)
+        xyz.append(positions * 0.1)
+        cells.append(cell * 0.1)
     target = options.pop("expected_last_step", None)
     if target is not None and (not xyz or first + (len(xyz) - 1) * step != target):
         raise ValueError("AIMD frame count differs from the declared final step")
@@ -739,6 +804,8 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze):
         )
     if sources is not None:
         bind_block_sources(result, sources, first + np.arange(start, len(xyz)) * step, seed)
+    if markers:
+        result["xdatcar_markers"] = markers
     return dict(
         seed=seed, duplicates_removed=0, source_format=fmt, declared_time_grid=spec,
         frame_clock_fields=clock_fields,
