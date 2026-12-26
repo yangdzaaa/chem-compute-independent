@@ -36,6 +36,12 @@ The following local fixture demonstrates malformed scheduler output. The call fi
 {"server":"remote-cluster","tool":"remote_node_status","arguments":{"fixture_stdout":"MALFORMED"}}
 ```
 
+For a large node snapshot, compare `cpu_state` with the reported `effective_cpus` and `schedulable_idle_cpus` in each preview row. A zero is a reported count. Keep null or missing values unknown. Use the cached reference to check the first node below, then verify partitions and eligibility before choosing resources.
+
+```json mcp=chem_compute_call_tool case=cached-node-capacity
+{"result_ref":"<result_ref_sha256>","result_path":["result","nodes",0],"fields":["node","cpu_state","effective_cpus","schedulable_idle_cpus"]}
+```
+
 本项目由 MCP 统一执行。下文的 Runtime、GUI 和 SDK 是其他版本的适配示例。
 
 ## Discover and execute

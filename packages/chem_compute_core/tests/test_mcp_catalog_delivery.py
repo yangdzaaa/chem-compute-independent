@@ -164,6 +164,43 @@ def test_failed_and_uncertain_domain_results_are_not_successful():
     assert normalize({"status": "cancelled"}) == "ok"
 
 
+def test_node_preview_retains_reported_cpu_counts_without_inference(tmp_path, monkeypatch):
+    delivery = load_mcp_module("mcp_delivery")
+    results = load_mcp_module("mcp_results")
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    rows = [
+        {"node": "a", "cpu_state": "4/12/0/16", "effective_cpus": 14, "schedulable_idle_cpus": 10},
+        {"node": "b", "cpu_state": "0/16/0/16", "effective_cpus": 16, "schedulable_idle_cpus": 0},
+        {"node": "c", "cpu_state": "unknown", "effective_cpus": None, "schedulable_idle_cpus": None},
+        {"node": "d", "cpu_state": "0/16/0/16"},
+    ]
+    source = {"status": "partial", "canonical_tool": "remote_node_status",
+              "result": {"status": "parse_warning", "nodes": rows, "tail": "x" * 30000}}
+    wire = delivery.bounded_reply(results.mcp_success_call_result(source))
+    assert wire.structuredContent["result"]["row_previews"]["nodes"]["rows"] == rows
+    assert len(wire.model_dump_json().encode()) <= delivery.WIRE_LIMIT
+
+
+def test_node_preview_matches_cached_columns_through_stdio(invoke):
+    example = skill_example(SKILL, "remote_node_status", case="malformed-node-fixture", reference="methods.md")
+    assert example["tool"] == "remote_node_status"
+    spec = invoke(LIST, {"server": example["server"], "tool": example["tool"]})["tools"][0]
+    fixture = {"fixture_stdout": "".join(f"cn{i}|idle|52|0/52/0/52|cpu|none\n" for i in range(160))}
+    Draft202012Validator(spec["inputSchema"]).validate(fixture)
+    reply = invoke(CALL, dict(example, arguments=fixture))
+    preview = reply["result"]["row_previews"]["nodes"]
+    assert preview["rows"] and len(preview["rows"]) + preview["omitted"] == 160
+    ref = reply["delivery"]["next_call"]["arguments"]
+    args = skill_example(SKILL, CALL, case="cached-node-capacity", reference="methods.md")
+    selected = invoke(CALL, dict(args, **ref))["result"]["value"]
+    row = preview["rows"][0]
+    for field in args["fields"]:
+        if field in selected["data"]:
+            assert row[field] == selected["data"][field]
+        else:
+            assert field in selected["selection"]["missing"] and field not in row
+
+
 def test_full_examples_match_effective_schema_and_summary_advertises_batch(invoke):
     query = {"server": "compute", "tools": ["chem_compute_project_cancel", "chem_compute_list_servers"]}
     cancel, servers = invoke(LIST, dict(query, detail="full"))["tools"]
