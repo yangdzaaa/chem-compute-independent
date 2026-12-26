@@ -37,6 +37,8 @@ Keep the MCP `task_id` and `task_record_ref`; query existing receipts through `c
 
 已完成的项目任务用 `chem_compute_project_status` 核对作业号、工作目录和 Slurm 终态。作业离开活动队列后，`progress_status=unavailable` 仅表示没有实时进度，继续回收日志并检查目标步骤。出现真实目录冲突时先按原作业号对账。
 
+项目回收并解析或分析本地日志时，`stage_response.output_parsed` 表示已读出结果。原生日志还需完整读取、正常终止且摘要与文件快照一致，才会标记 `integrity_passed`。若未通过，请核对完整日志、截断限制与重启分段。复用解析结果不会证明作业完成或科学判据通过，仍须检查末段收敛与振动模式。
+
 单独检查 Gaussian 提交脚本时，下面的本地预览需要已有输入、票据路径和实际分区名。省略节点时由 Slurm 分配。普通 `remote_submit_gaussian_slurm` 默认分配 1 核。遇到 `nprocshared_exceeds_cpus_per_task`，核对输入的 `%nprocshared`，并按授权设置 `cpus_per_task` 或别名 `cpus`。该入口在提交目录下为本次作业新建独立临时目录，结束时清理。canonical 入口若发现同名作业暂存目录已存在，脚本会停止。核查旧目录的归属和恢复价值，选择新的授权路径，避免清理旧检查点。
 
 ```json mcp=remote_submit_gaussian_slurm case=unbound_node

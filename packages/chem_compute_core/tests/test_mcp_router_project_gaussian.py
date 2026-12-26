@@ -44,6 +44,9 @@ def test_gaussian_project_rechecks_gates_on_verified_parse_reuse(tmp_path, monke
     assert first["status"] == "ok", first.get("blockers")
     second = run()
     assert not first["parse_reused"] and second["parse_reused"]
+    for receipt in (first, second):
+        assert receipt["source_mode"] == "real.local" and receipt["output_parsed"]
+        assert receipt["integrity_passed"] and not receipt.get("scientific_qualification_passed")
     assert len(reads) == 1 and checks == ["minimum", "minimum"]
     assert second["analysis_result"] == first["analysis_result"]
     assert second["analysis_result"]["checks"]["minimum"]["status"] == "BLOCK"
@@ -66,6 +69,7 @@ def test_gaussian_project_rechecks_gates_on_verified_parse_reuse(tmp_path, monke
     for _ in range(2):
         ambiguous = run()
         assert not ambiguous["parse_reused"]
+        assert ambiguous["output_parsed"] and not ambiguous["integrity_passed"]
         assert "ambiguous_restart_after_termination" in ambiguous["analysis_result"]["scientific_warnings"]
 
 
@@ -115,6 +119,30 @@ def test_gaussian_reuse_requires_verified_native_parse_outside_controlled_mode(t
     cache.mkdir()
     assert not run() and not run()
     assert len(calls) == 15
+
+
+@pytest.mark.parametrize("flag", [{"simulation_only": True}, {"source_mode": "fixture"}])
+def test_gaussian_simulated_result_cannot_seed_verified_parse(tmp_path, monkeypatch, flag):
+    parse = load_mcp_module("mcp_gaussian_parse")
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    log = tmp_path / "example.log"
+    log.write_text(" Normal termination of Gaussian 16\n")
+    parsed = dict(
+        normal_termination=True, error_termination=False, source_unchanged=True, truncated=False,
+        source_bytes=log.stat().st_size, consumed_bytes=log.stat().st_size,
+        source_sha256=hashlib.sha256(log.read_bytes()).hexdigest(),
+    )
+    for flags in (flag, {}):
+        binding = parse._project_facade_gaussian_parse_snapshot(
+            log, parser_tool="gaussian_parse_log_summary", execute_requested=True,
+            delegate=lambda flags=flags, **kw: {
+                "result": {"status": "ok", "parsed": dict(parsed), **flags}
+            },
+            options={"project_root": str(tmp_path), "task_id": "task", "use_cclib": False},
+        )["output_binding"]
+        assert not binding["parse_reused"]
+        assert bool(binding.get("integrity_passed")) == (not flags)
+        assert binding.get("source_mode") == (None if flags else "real.local")
 
 
 def test_one_gaussian_read_returns_requested_checks_and_total_frequency_count(
@@ -470,6 +498,12 @@ def test_compute_router_project_gaussian_assist_analyze_reads_declared_log_per_f
                 "status": "ok",
                 "parsed": {
                     "normal_termination": True,
+                    "error_termination": False,
+                    "source_unchanged": True,
+                    "truncated": False,
+                    "source_bytes": len(log_bytes),
+                    "consumed_bytes": len(log_bytes),
+                    "source_sha256": log_sha256,
                     "last_scf_energy_hartree": -20.0,
                     "frequencies_cm1": [],
                     "imaginary_frequency_count": 0,
@@ -561,6 +595,10 @@ def test_compute_router_project_gaussian_assist_analyze_reads_declared_log_per_f
     assert result["gaussian_collection"]["collection_status"] == "completed"
     assert result["gaussian_collection"]["artifacts"][0]["remote_sha256"] == log_sha256
     assert result["analysis_result"]["normal_termination"] is True
+    stage = mcp_server.mcp_success_call_result(result).structuredContent["stage_response"]
+    assert stage["source_mode"] == "real.remote"
+    assert stage["output_collected"] and stage["output_parsed"] and stage["integrity_passed"]
+    assert not stage["execution_completed"] and not stage["scientific_qualification_passed"]
     assert result["can_promote_to_success"] is False
     assert resolved_paths == [remote_workdir, f"{remote_workdir}/job.log"]
     assert len(transfer_calls) == 1

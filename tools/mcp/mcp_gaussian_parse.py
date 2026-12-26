@@ -54,6 +54,14 @@ def _complete_parse(data, identity):
     )
 
 
+def _observed_log(delegated, result):
+    return all(
+        not item.get("simulation_only")
+        and item.get("source_mode") in (None, "real.local", "real.remote")
+        for item in (delegated, result)
+    )
+
+
 def _parse_text_snapshot(parse, path, identity, parameters, context):
     """Keep one verified native parse per project task. Re-evaluate checks on each read."""
     from chem_compute_ops._file_lock import project_file_lock
@@ -106,7 +114,7 @@ def _parse_text_snapshot(parse, path, identity, parameters, context):
         result = _project_facade_result_payload(fresh)
         parsed = result.get("parsed")
         if (not _project_facade_delegated_blocked(fresh) and result.get("status") == "ok"
-                and _complete_parse(parsed, identity)):
+                and _observed_log(fresh, result) and _complete_parse(parsed, identity)):
             data = {k: v for k, v in parsed.items() if k not in {"source", "checks"}}
             temporary = None
             try:
@@ -154,7 +162,8 @@ def _project_facade_gaussian_parse_snapshot(
                 delegated, reused = parse(), False
             elapsed = time.monotonic() - start
         if not _project_facade_delegated_blocked(delegated):
-            parsed = _project_facade_result_payload(delegated).get("parsed", {})
+            result = _project_facade_result_payload(delegated)
+            parsed = result.get("parsed", {})
             if parsed and isinstance(parsed, dict):
                 parsed["source"] = str(path)
             cclib = parsed.get("cclib", {}) if isinstance(parsed, dict) else {}
@@ -178,6 +187,13 @@ def _project_facade_gaussian_parse_snapshot(
                 if geometry_xyz
                 else [],
             }
+            if _observed_log(delegated, result) and result.get("status") == "ok":
+                delegated["output_binding"].update(
+                    source_mode="real.remote" if snapshot.origin == "collected" else "real.local",
+                    output_collected=True,
+                    output_parsed=bool(parsed) and isinstance(parsed, dict),
+                    integrity_passed=_complete_parse(parsed, snapshot.identity[path.name]),
+                )
         return delegated
     except (ValueError, OSError) as exc:
         code = (
