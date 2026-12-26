@@ -17,6 +17,72 @@ In a native structure document, select two, three, or four coordinate-table rows
 
 For optimization-derived children use the accepted parent's actual structure and transformation identity. A placeholder geometry or scheduler dependency is not scientific parent acceptance. Separate structural validity, method accuracy, numerical convergence and chemical identity. Use versioned edits, undo/save and shared task/data operations; never overwrite unrelated structures or silently relax a user's constraint.
 
+## 从常规晶胞切面
+
+用 `chem_compute_list_tools` 核实 structure 域参数，将示例路径替换为本项目下未占用的输出，再调用 `chem_compute_call_tool`。已有常规晶胞时跳过体相生成。下例采用 3.60 Å 的 fcc Cu 作几何测试，实际研究须另行确定晶格常数。
+
+```json mcp=structure_build_bulk_with_ase case=cubic_cu
+{"server":"structure","tool":"structure_build_bulk_with_ase","arguments":{"symbol":"Cu","crystalstructure":"fcc","a":3.60,"cubic":true,"output_path":"/project/POSCAR.bulk","output_format":"vasp"}}
+```
+
+ASE 默认生成原胞。此例应得到四个 Cu、三条 3.60 Å 的正交基矢。若原胞直接沿用常规晶胞的 Miller 指数，实际晶面可能改变。不支持立方晶胞的晶体应提供经核实的常规晶胞。省略 `a` 时 ASE 会尝试查参考值，须复核其来源和适用性。
+
+```json mcp=structure_build_slab case=bulk_cut
+{"server":"structure","tool":"structure_build_slab","arguments":{"input_path":"/project/POSCAR.bulk","output_path":"/project/POSCAR.slab","miller_index":[1,0,0],"layers":2,"vacuum":8}}
+```
+
+`layers` 按 ASE 的等效层计数。此例每侧留 8 Å，原子间的周期真空间隙共 16 Å。确认 `constraint_round_trip=verified` 并检查终止面、层数和实际真空。全冻结位点按来源复制到每个等效层，若只需冻结底层，应从无约束的体相参考开始，在切面后按层指定。切面会重排基矢并旋转坐标，部分冻结触发 `slab_partial_constraints_require_remapping`，请保留原件，使用独立的体相参考，按新晶格明确重设约束。`structure_batch_generate_candidates` 的 `slab` 模式遇到阻断也会返回空候选，不生成清单。
+
+此 (100) 样例的横向重复距离仅为 3.60 Å。放置 CO 后，预检会报告 `adsorbate_periodic_image_too_close`。在放置前沿 a、b 各扩两倍可得到 7.20 Å 的重复距离，需重新选择扩胞后的位点和底层索引。预检通过仍需另行评估覆盖度和横向相互作用。
+
+批量入口使用新的输出目录。默认切 (111) 面、3 个等效层、每侧 15 Å。核对清单中的文件确实存在，若已有清单，先查此前输出，避免覆盖。
+
+```json mcp=structure_batch_generate_candidates case=bulk_batch
+{"server":"structure","tool":"structure_batch_generate_candidates","arguments":{"structure_path":"/project/POSCAR.bulk","output_dir":"/project/slabs","task_family":"slab"}}
+```
+
+切面或转换 CIF 时先复核位点占据。下例使用单帧、有序且满占位的晶体，读回后核对元素数目和实际晶格。保留原始 CIF，POSCAR 不保存原始对称操作、精修字段或占位统计。
+
+```json mcp=structure_convert_with_ase case=ordered_cif
+{"server":"structure","tool":"structure_convert_with_ase","arguments":{"input_path":"/project/bulk.cif","input_format":"cif","output_path":"/project/POSCAR.bulk","output_format":"vasp"}}
+```
+
+检测到混占或部分占位时，`cif_disordered_or_partial_occupancy_requires_explicit_ordered_model` 会阻止写出。保留原件，明确选择有序占位或超胞模型后另行转换，并记录其组成与代表性。不能把 ASE 返回的主元素当作该位点唯一元素。
+
+## 在指定的跨胞桥位定向放置 CO
+
+通过 `chem_compute_list_servers` 和 `chem_compute_list_tools` 核对 structure 域，再把以下对象传给 `chem_compute_call_tool`。替换为同一项目下的输入和未占用的输出路径。本例是几何回归样本，底物为带倾角的 Cu/O 小晶胞，原始第 2、3 个原子跨 a 边界，分子按 C、O 排列且 C→O 沿 +x。原始文件内容见 `test_structure_directed_adsorption.py` 的 `directed_inputs`。
+
+```json mcp=structure_build_adsorption_sites case=directed_bridge
+{"server":"structure","tool":"structure_build_adsorption_sites","arguments":{"slab_path":"/project/POSCAR","adsorbate_path":"/project/CO.xyz","output_dir":"/project/bridge","placement":{"site_indices":[1,2],"molecule_index":0,"molecule_axis":[1,0,0],"direction":"surface_normal"},"height":1.8,"freeze_policy":{"mode":"bottom_layers","layer_count":1}}}
+```
+
+两个输入分别从 0 编号。`placement` 与 `site_types` 互斥。按 1、2、3 或 4 个不同底物原子指定顶位、桥位、三重或四重空位。程序按最大真空间隙展开层，选择相对首原子的面内最近镜像，取几何中心，再沿朝向 c 的 a×b 单位法向把结合原子抬高 `height` Å。分子围绕它刚性旋转，目标也可为非零笛卡尔向量。单一轴不能指定全部扭转自由度，等距镜像、多台阶或重构表面须检查实际坐标。没有 `placement` 的自动位点仅供初筛。
+
+确认 `constraint_verification.status=verified`，核对 `placement.binding_poscar_index`、`atom_identity_map` 和 POSCAR 哈希。按输出编号把 `adsorbate_indices`、`substrate_indices`（对应 `slab_indices`）、全冻结原子和键对交给 `structure_adsorption_preflight`。示例 C、O 分别是 5、4，冻结 0、3。高度和真空沿法向检查，面内重复长度是同一原子到自身镜像的距离。出现跨层、太近、真空不明或键长异常时先检查晶胞、单帧分子、方向及源索引，修正后另用空目录生成。部分冻结要逐分量检查，POSCAR 的 F 表示冻结晶格分量。转 ExtXYZ 时仅等价的活动子空间可无损转换，有损项须复核后显式确认。候选可交给本机 MLIP 打分，结果不能证明 VASP 收敛或位点稳定。
+
+自动模式查看 `automatic_placement.height_reference`。倾斜晶胞和按层冻结的表面均以分子最低原子距顶层的法向高度放置。水平表面保留原约束且未指定结合原子时，沿用 XYZ 原点距最高 z 的定义。自动位点名称不能证明配位数或区分 fcc 与 hcp，需要指定相关原子时使用 `placement`。
+
+`fixed_atom_indices` 含任何分量受限的原子，只有 `fully_fixed_atom_indices` 全冻结。若 `partially_fixed_atom_indices` 非空，单列全冻结编号不能证明约束完全一致，需按原子映射复查 Direct 分量。
+
+预检用包含吸附物在内的全部原子计算周期法向最大间隙，按整条 c 晶格矢量展开后量距离，分层仅用底物。原始坐标显示仍按输入保留，`max_slab_z` 和 `min_adsorbate_z` 是笛卡尔 z，倾斜晶胞不能直接用两者相减判断高度。多块薄片或相近的多个真空间隙需要单独确认表面方向。
+
+项目结构候选预览的 `adsorbate` 操作使用 `height_reference="site_centroid"` 和 `binding_site_ids` 指定 1–4 个底物稳定 ID，配合 `adsorbate_geometry`、`molecule_index`、`height`、`molecule_axis` 和 `direction`。不要同时传 `position_xy` 或 `binding_site_id`。原有 `surface_top` 仍按水平表面的最高 z 定位。面内周期、c 非周期的薄片不会跨 c 展开。
+
+吸附候选分别用 `lineage.site_mapping` 和 `lineage.adsorbate_site_mapping` 追溯底物与分子。无晶胞的分子不能指定部分 Direct 冻结。
+
+剪切或换轴扩胞后逐个核对 `lineage.site_mapping`。程序用变换矩阵的逆将允许位移映射到新 Direct 基底。若不能用三个分量独立表示原来的活动空间，扩胞会停止，需重新选取晶格变换或明确重新定义约束。极端剪切即使行列式很小，ASE 仍会枚举整个包围盒。超过 100 万个搜索点时预览会停止，可改用等价的短基矢后再核对映射。
+
+## 带冻结分量的格式转换
+
+优先把原始 POSCAR 或 CONTCAR 直接交给支持 VASP 约束的下游。必须转换时，向 `chem_compute_call_tool` 传入下例。将路径替换为实际输入和不存在的输出文件。
+
+```json mcp=structure_convert_with_ase case=constrained_frame
+{"server":"structure","tool":"structure_convert_with_ase","arguments":{"input_path":"/project/CONTCAR","input_format":"vasp","output_path":"/project/snapshot.extxyz","output_format":"extxyz"}}
+```
+
+VASP 的选择性动力学始终按 Direct 分量解释，包括 Cartesian 坐标行。ExtXYZ 的 `move_mask` 表示允许移动的笛卡尔分量。例如斜晶胞中仅允许沿 a 移动的 T F F，若 a 指向 [0,1,1]，就不能用独立 x、y、z 开关表示。此时 `constraint_basis_not_representable_in_target` 表示未写出，改用原件或同时切换 `output_format` 为 `traj`、输出名为 `snapshot.traj`。对于带约束的输入，核对 `status=completed` 和 `constraint_round_trip=verified`，表明各帧几何、晶胞、周期性及约束已再读。它不证明能量、力标签或重启状态完整。
+
 ## Local scientific references
 
 先按问题查[判断与复算](references/decisions.md)。MOD01–07 选分子状态、构象和电荷，MOD08–16 建晶胞、表面与路径，MOD17–24 检验界面、磁序、溶剂和边界条件。MOD25–32 查 XYZ、轨迹取帧、POSCAR 速度排序、CIF 占据与网格错位。[审阅笔记索引](references/expert.md)另列入门示例。

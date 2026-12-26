@@ -7,6 +7,11 @@ import json
 import math
 from itertools import pairwise
 
+from chem_compute_core.project_structure_surface import (
+    periodic_normal_gap,
+    surface_cell,
+    surface_frame,
+)
 from chem_mcp_shared import JsonDict
 
 from servers.structure_poscar import frac_to_cart
@@ -92,15 +97,7 @@ def adsorption_vertical_layout(
     lattice = structure["lattice"]
     slab_z = [fractional[index][2] for index in slab_indices]
     adsorbate_z = [fractional[index][2] for index in adsorbate_indices]
-    a, b, c = lattice
-    cross_ab = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-    area_ab = math.sqrt(sum(value * value for value in cross_ab))
-    cell_volume = abs(
-        a[0] * (b[1] * c[2] - b[2] * c[1])
-        - a[1] * (b[0] * c[2] - b[2] * c[0])
-        + a[2] * (b[0] * c[1] - b[1] * c[0])
-    )
-    c_height = cell_volume / area_ab if area_ab > 1e-12 else None
+    _, c_height = surface_frame(lattice)
     highest_z = max(fractional[index][2] for index in range(len(fractional)))
     vacuum_above = (1.0 - highest_z) * c_height if c_height is not None else None
     above = min(adsorbate_z) > max(slab_z)
@@ -163,27 +160,24 @@ def adsorption_key_bond_lengths(
 def minimum_in_plane_image_distance(
     structure: JsonDict, first_index: int, second_index: int
 ) -> float:
-    first = structure["fractional"][first_index]
-    second = structure["fractional"][second_index]
-    fractional_delta = [second[axis] - first[axis] for axis in range(3)]
-    lattice = structure["lattice"]
-    base_shift_a = -round(fractional_delta[0])
-    base_shift_b = -round(fractional_delta[1])
-    return min(
-        math.sqrt(
-            sum(
-                (
-                    (fractional_delta[0] + shift_a) * lattice[0][axis]
-                    + (fractional_delta[1] + shift_b) * lattice[1][axis]
-                    + fractional_delta[2] * lattice[2][axis]
-                )
-                ** 2
-                for axis in range(3)
-            )
-        )
-        for shift_a in (base_shift_a - 1, base_shift_a, base_shift_a + 1)
-        for shift_b in (base_shift_b - 1, base_shift_b, base_shift_b + 1)
-    )
+    return _nearest_in_plane(structure, [first_index], [second_index])
+
+
+def _nearest_in_plane(structure: JsonDict, first: list[int], second: list[int]) -> float:
+    import numpy as np
+    from ase.geometry import find_mic
+
+    cell = surface_cell(structure["lattice"])
+    positions = np.asarray(structure["cartesian"])
+    reference = positions[second]
+    nearest = math.inf
+    # Vectorize across the slab without allocating the entire pair matrix.
+    for index in first:
+        for start in range(0, len(reference), 8192):
+            delta = reference[start : start + 8192] - positions[index]
+            _, lengths = find_mic(delta, cell, pbc=[True, True, False])
+            nearest = min(nearest, float(lengths.min()))
+    return nearest
 
 
 def adsorption_height_summary(
@@ -192,12 +186,16 @@ def adsorption_height_summary(
     cartesian = structure["cartesian"]
     if not adsorbate_indices or not slab_indices:
         return {"min_height_above_slab": None, "max_slab_z": None, "min_adsorbate_z": None}
-    max_slab_z = max(cartesian[index][2] for index in slab_indices)
-    min_adsorbate_z = min(cartesian[index][2] for index in adsorbate_indices)
+    normal, _ = surface_frame(structure["lattice"])
+    raw = structure.get("raw_cartesian", cartesian)
+    slab_top = max(math.sumprod(cartesian[i], normal) for i in slab_indices)
+    adsorbate_bottom = min(math.sumprod(cartesian[i], normal) for i in adsorbate_indices)
     return {
-        "max_slab_z": max_slab_z,
-        "min_adsorbate_z": min_adsorbate_z,
-        "min_height_above_slab": min_adsorbate_z - max_slab_z,
+        "profile": "chem.structure.projected_height.v1",
+        "surface_normal": normal,
+        "max_slab_z": max(raw[i][2] for i in slab_indices),
+        "min_adsorbate_z": min(raw[i][2] for i in adsorbate_indices),
+        "min_height_above_slab": adsorbate_bottom - slab_top,
     }
 
 
@@ -206,21 +204,34 @@ def nearest_adsorbate_slab_distance(
 ) -> float | None:
     if not adsorbate_indices or not slab_indices:
         return None
-    nearest = None
-    for ads_index in adsorbate_indices:
-        for slab_index in slab_indices:
-            distance = minimum_in_plane_image_distance(structure, ads_index, slab_index)
-            nearest = distance if nearest is None else min(nearest, distance)
-    return nearest
+    return _nearest_in_plane(structure, adsorbate_indices, slab_indices)
 
 
 def slab_vacuum_thickness(structure: JsonDict) -> float | None:
     cartesian = structure["cartesian"]
     if not cartesian:
         return None
-    c_length = math.sqrt(sum(value * value for value in structure["lattice"][2]))
-    z_values = [coord[2] for coord in cartesian]
-    return c_length - (max(z_values) - min(z_values))
+    normal, period = surface_frame(structure["lattice"])
+    gap, _, _ = periodic_normal_gap(cartesian, list(range(len(cartesian))), normal, period)
+    return gap
+
+
+def adsorption_measurement_frame(structure: JsonDict) -> tuple[JsonDict, float]:
+    """Unwrap for distances only. Keep display and input identity tied to the original."""
+    lattice, raw = structure["lattice"], structure["cartesian"]
+    normal, period = surface_frame(lattice)
+    gap, origin, heights = periodic_normal_gap(raw, list(range(len(raw))), normal, period)
+    images = [
+        round((origin + heights[i] - math.sumprod(point, normal)) / period)
+        for i, point in enumerate(raw)
+    ]
+    if not any(images):
+        return structure, gap
+    positions = [
+        [value + image * component for value, component in zip(point, lattice[2], strict=True)]
+        for point, image in zip(raw, images, strict=True)
+    ]
+    return {**structure, "raw_cartesian": raw, "cartesian": positions}, gap
 
 
 def selective_dynamics_summary(structure: JsonDict, fixed_layer_indices: list[int]) -> JsonDict:
@@ -234,41 +245,25 @@ def selective_dynamics_summary(structure: JsonDict, fixed_layer_indices: list[in
         if structure.get("selective_dynamics")
         else []
     )
+    partial = [i for i, mask in enumerate(flags) if any(mask) and not all(mask)]
     expected_fixed = sorted(set(fixed_layer_indices))
     unexpected_fixed = sorted(set(actual_fixed) - set(expected_fixed))
     return {
         "selective_dynamics": bool(structure.get("selective_dynamics")),
         "fixed_layer_indices": fixed_layer_indices,
         "actual_fixed_indices": actual_fixed,
+        "partially_fixed_indices": partial,
         "unfixed_requested_indices": unfixed,
         "unexpected_fixed_indices": unexpected_fixed,
-        "exact_fixed_mask": actual_fixed == expected_fixed,
+        "exact_fixed_mask": actual_fixed == expected_fixed and not partial,
     }
 
 
 def min_lateral_image_distance(structure: JsonDict, adsorbate_indices: list[int]) -> float | None:
+    """Shortest same-atom repeat, independent of the number of adsorbate atoms."""
     if not adsorbate_indices:
         return None
-    fractional = structure["fractional"]
-    lattice = structure["lattice"]
-    min_distance: float | None = None
-    for index in adsorbate_indices:
-        frac = fractional[index]
-        for shift_a, shift_b in [
-            (-1, 0),
-            (1, 0),
-            (0, -1),
-            (0, 1),
-            (-1, -1),
-            (1, 1),
-            (-1, 1),
-            (1, -1),
-        ]:
-            shifted = [frac[0] + shift_a, frac[1] + shift_b, frac[2]]
-            delta = [
-                (shifted[0] - frac[0]) * lattice[0][axis] + shift_b * lattice[1][axis]
-                for axis in range(3)
-            ]
-            distance = math.sqrt(sum(value * value for value in delta))
-            min_distance = distance if min_distance is None else min(min_distance, distance)
-    return min_distance
+    from ase.geometry import minkowski_reduce
+
+    reduced, _ = minkowski_reduce(surface_cell(structure["lattice"]), pbc=[True, True, False])
+    return min(math.hypot(*row) for row in reduced[:2])

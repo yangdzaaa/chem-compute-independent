@@ -13,15 +13,22 @@ from collections.abc import Mapping
 from hashlib import sha256
 from typing import Any, TypedDict, cast
 
+from chem_compute_core.project_constraints import transformed_mask
 from chem_compute_core.project_scientific import (
     ScientificEditError,
     candidate_operation_capabilities,
     checked_constraints,
     checked_geometry,
 )
+from chem_compute_core.project_structure_surface import site_centroid, surface_frame
 
 PROTOCOL_VERSION = "chem_compute.structure.candidate.v1"
 _MAX_ATOMS = 20000
+# ASE 3.29 lattice_points_in_supercell allocates two dense (N, 3) arrays
+# plus temporary buffers. Bound the search itself independently of det(M).
+_MAX_SUPERCELL_SEARCH_POINTS = 1_000_000
+
+
 class _AdsorbateContactProfile(TypedDict):
     protocol_version: str
     default_minimum_distance: float
@@ -109,7 +116,7 @@ def preview_structure_candidate(
         )
     except (ValueError, KeyError) as exc:
         raise ScientificEditError("candidate_elements_invalid") from exc
-    if any(atoms.pbc) and atoms.cell.rank != 3:
+    if any(atoms.pbc) and np.linalg.matrix_rank(atoms.cell.array) != 3:
         raise ScientificEditError("periodic_candidate_requires_full_rank_cell")
     cast(Any, atoms.new_array)("candidate_parent_index", np.arange(len(atoms), dtype=int))
     warnings = []
@@ -127,16 +134,28 @@ def preview_structure_candidate(
             matrix = np.diag(repeat).tolist()
         if not isinstance(matrix, list) or len(matrix) != 3:
             raise ScientificEditError("supercell_integer_matrix_required")
-        matrix = np.asarray([_integers(row, 3, "supercell_matrix") for row in matrix], dtype=int)
+        rows = [_integers(row, 3, "supercell_matrix") for row in matrix]
+        search_points = math.prod(
+            1 + sum(abs(value) for value in column) for column in zip(*rows, strict=True)
+        )
+        if search_points > _MAX_SUPERCELL_SEARCH_POINTS:
+            raise ScientificEditError("supercell_lattice_search_budget_exceeded")
+        matrix = np.asarray(rows, dtype=int)
         determinant = round(float(np.linalg.det(matrix)))
         if determinant <= 0 or determinant * len(atoms) > _MAX_ATOMS:
             raise ScientificEditError("supercell_positive_determinant_and_atom_budget_required")
-        if np.any(matrix - np.diag(np.diag(matrix))) and any(
-            item["basis"] == "fractional" and not all(item["mask"]) for item in constraints
-        ):
-            raise ScientificEditError(
-                "sheared_supercell_partial_fractional_constraints_require_explicit_remapping"
-            )
+        if np.any(matrix - np.diag(np.diag(matrix))) and constraints:
+            # New cell = M @ cell, so a fractional displacement transforms by M^-1.
+            inverse = np.linalg.inv(matrix)
+            for item in constraints:
+                if item["basis"] != "fractional" or all(item["mask"]):
+                    continue
+                mapped = transformed_mask(item["mask"], inverse)
+                if mapped is None:
+                    raise ScientificEditError(
+                        "sheared_supercell_partial_fractional_constraints_require_explicit_remapping"
+                    )
+                item["mask"] = mapped
         atoms = cast(Any, make_supercell)(atoms, matrix, wrap=False, order="cell-major")
         effective = {"matrix": matrix.tolist(), "wrap": False, "order": "cell-major"}
         regeneration.extend(["kpoints", "per_atom_parameters", "restart_files"])
@@ -242,7 +261,7 @@ def preview_structure_candidate(
                     for identifier in selected_ids
                 )
                 constraints = checked_constraints(constraints, proposed["site_ids"])
-                if basis == "fractional" and atoms.cell.rank != 3:
+                if basis == "fractional" and np.linalg.matrix_rank(atoms.cell.array) != 3:
                     raise ScientificEditError("fractional_constraints_require_full_rank_cell")
             effective["mode"] = mode
             regeneration.append("constraint_dependent_checks")
@@ -261,18 +280,60 @@ def preview_structure_candidate(
         warnings=warnings, regeneration=regeneration))
 
 
-def _place_adsorbate_candidate(atoms: Any, parameters: Any, proposed: Any, *, warnings: Any, regeneration: Any) -> Any:
+def orient_adsorbate(
+    molecule: Any, index: int, molecule_axis: Any, direction: Any
+) -> dict[str, Any]:
+    """Rigidly align an axis in the input Cartesian frame about the binding atom."""
+    import numpy as np
+
+    source = _vector(molecule_axis, "adsorbate_molecule_axis")
+    target = _vector(direction, "adsorbate_direction")
+    lengths = math.hypot(*source), math.hypot(*target)
+    if min(lengths) <= 1e-14 or not all(map(math.isfinite, lengths)):
+        raise ScientificEditError("adsorbate_orientation_vectors_must_be_nonzero")
+    u, v = np.asarray(source) / lengths[0], np.asarray(target) / lengths[1]
+    axis = np.cross(u, v)
+    sine, cosine = float(np.linalg.norm(axis)), float(u @ v)
+    # ASE 3.29's vector-to-vector fallback can use a non-unit axis at pi.
+    # Its angle-axis path normalizes the axis and preserves the rigid body.
+    if sine > 1e-14 or cosine < 0:
+        if sine <= 1e-14:
+            axis = np.cross(np.eye(3)[np.argmin(np.abs(u))], u)
+        molecule.rotate(
+            math.degrees(math.atan2(sine, cosine)),
+            axis,
+            center=molecule.positions[index].copy(),
+            rotate_cell=False,
+        )
+    return {
+        "mode": "align_molecule_axis_to_direction",
+        "molecule_axis": source,
+        "direction": target,
+        "center": "binding_atom",
+        "molecule_index": index,
+    }
+
+
+def _place_adsorbate_candidate(
+    atoms: Any, parameters: Any, proposed: Any, *, warnings: Any, regeneration: Any
+) -> Any:
     import numpy as np
     from ase import Atoms
     from ase.build import add_adsorbate
 
-    if atoms.cell.rank != 3 or not np.allclose(atoms.cell.array[:2, 2], 0, atol=1e-10):
-        raise ScientificEditError("adsorbate_requires_xy_surface_with_cartesian_z_normal")
+    reference = parameters.get("height_reference", "surface_top")
+    if reference not in ("surface_top", "site_centroid"):
+        raise ScientificEditError("adsorbate_height_reference_not_supported")
+    if np.linalg.matrix_rank(atoms.cell.array) != 3:
+        raise ScientificEditError("periodic_candidate_requires_full_rank_cell")
     new_adsorbate = checked_geometry(parameters.get("adsorbate_geometry", {}))
-    if any(new_adsorbate["pbc"]) or any(
-        value for row in new_adsorbate["cell"] for value in row
-    ):
+    if any(new_adsorbate["pbc"]) or any(value for row in new_adsorbate["cell"] for value in row):
         raise ScientificEditError("adsorbate_must_be_nonperiodic_molecule")
+    if any(
+        item["basis"] == "fractional" and not all(item["mask"])
+        for item in new_adsorbate.get("constraints", [])
+    ):
+        raise ScientificEditError("fractional_constraints_require_full_rank_cell")
     index = _integer(
         parameters.get("molecule_index"),
         "adsorbate_molecule_index",
@@ -280,44 +341,41 @@ def _place_adsorbate_candidate(atoms: Any, parameters: Any, proposed: Any, *, wa
         maximum=len(new_adsorbate["symbols"]) - 1,
     )
     height = _number(parameters.get("height"), "adsorbate_height", positive=True)
-    if parameters.get("height_reference", "surface_top") != "surface_top":
-        raise ScientificEditError("adsorbate_height_reference_not_supported")
-    if parameters.get("binding_site_id") is not None:
-        selected = _selection([parameters["binding_site_id"]], proposed["site_ids"])
-        position = atoms.positions[selected[0], :2].tolist()
+    if reference == "site_centroid":
+        if "position_xy" in parameters or "binding_site_id" in parameters or not all(atoms.pbc[:2]):
+            raise ScientificEditError("site_centroid_requires_in_plane_pbc_and_binding_site_ids")
+        selected = _selection(parameters.get("binding_site_ids"), proposed["site_ids"])
+        if len(selected) > 4:
+            raise ScientificEditError("site_centroid_requires_one_to_four_sites")
+        normal, _ = surface_frame(proposed["cell"])
+        anchor = site_centroid(
+            proposed["positions"], proposed["cell"], selected, unwrap_c=bool(atoms.pbc[2])
+        )
+        placement = {"site_centroid_angstrom": anchor, "surface_normal": normal}
     else:
-        position = _vector(parameters.get("position_xy"), "adsorbate_position_xy", length=2)
+        if "binding_site_ids" in parameters:
+            raise ScientificEditError("binding_site_ids_require_site_centroid_reference")
+        if not np.allclose(atoms.cell.array[:2, 2], 0, atol=1e-10):
+            raise ScientificEditError("adsorbate_requires_xy_surface_with_cartesian_z_normal")
+        if parameters.get("binding_site_id") is not None:
+            selected = _selection([parameters["binding_site_id"]], proposed["site_ids"])
+            position = atoms.positions[selected[0], :2].tolist()
+        else:
+            position = _vector(parameters.get("position_xy"), "adsorbate_position_xy", length=2)
+        placement = {"position_xy": position}
     adsorbate = Atoms(new_adsorbate["symbols"], positions=new_adsorbate["positions"])
     molecule_axis, direction = parameters.get("molecule_axis"), parameters.get("direction")
+    if reference == "site_centroid" and direction == "surface_normal":
+        direction = normal
     if (molecule_axis is None) != (direction is None):
-        raise ScientificEditError(
-            "adsorbate_orientation_requires_both_molecule_axis_and_direction"
-        )
+        raise ScientificEditError("adsorbate_orientation_requires_both_molecule_axis_and_direction")
     orientation: dict[str, Any] = {"mode": "preserve_supplied_geometry"}
     if molecule_axis is not None:
-        molecule_axis = _vector(molecule_axis, "adsorbate_molecule_axis")
-        direction = _vector(direction, "adsorbate_direction")
-        if np.linalg.norm(molecule_axis) <= 1e-14 or np.linalg.norm(direction) <= 1e-14:
-            raise ScientificEditError("adsorbate_orientation_vectors_must_be_nonzero")
-        cast(Any, adsorbate.rotate)(
-            molecule_axis,
-            direction,
-            center=adsorbate.positions[index].copy(),
-            rotate_cell=False,
-        )
-        orientation = {
-            "mode": "align_molecule_axis_to_direction",
-            "molecule_axis": molecule_axis,
-            "direction": direction,
-            "center": "binding_atom",
-            "molecule_index": index,
-        }
+        orientation = orient_adsorbate(adsorbate, index, molecule_axis, direction)
         if any(not all(item["mask"]) for item in new_adsorbate.get("constraints", [])):
             warnings.append("rotated_adsorbate_retains_declared_global_constraint_components")
     minimum_distance = _number(
-        parameters.get(
-            "minimum_distance", _ADSORBATE_CONTACT_PROFILE["default_minimum_distance"]
-        ),
+        parameters.get("minimum_distance", _ADSORBATE_CONTACT_PROFILE["default_minimum_distance"]),
         "adsorbate_minimum_distance",
         positive=True,
     )
@@ -325,20 +383,25 @@ def _place_adsorbate_candidate(atoms: Any, parameters: Any, proposed: Any, *, wa
         raise ScientificEditError("adsorbate_contact_threshold_exceeds_local_screening_limit")
     if len(atoms) + len(adsorbate) > _MAX_ATOMS:
         raise ScientificEditError("candidate_atom_budget_exceeded")
-    cast(Any, adsorbate.new_array)("candidate_parent_index", -np.arange(1, len(adsorbate) + 1, dtype=int))
-    cast(Any, add_adsorbate)(atoms, adsorbate, height, position=position, mol_index=index)
+    cast(Any, adsorbate.new_array)(
+        "candidate_parent_index", -np.arange(1, len(adsorbate) + 1, dtype=int)
+    )
+    if reference == "site_centroid":
+        target = np.asarray(anchor) + height * np.asarray(normal)
+        cast(Any, adsorbate.translate)(target - adsorbate.positions[index])
+        atoms.extend(adsorbate)
+    else:
+        cast(Any, add_adsorbate)(atoms, adsorbate, height, position=position, mol_index=index)
     effective = {
         **parameters,
-        "position_xy": position,
+        **placement,
         "height": height,
         "molecule_index": index,
-        "height_reference": "surface_top",
+        "height_reference": reference,
         "orientation": orientation,
         "minimum_distance": minimum_distance,
         "contact_screening_profile": _ADSORBATE_CONTACT_PROFILE["protocol_version"],
-        "minimum_distance_source": "explicit"
-        if "minimum_distance" in parameters
-        else "default_v1",
+        "minimum_distance_source": "explicit" if "minimum_distance" in parameters else "default_v1",
     }
     regeneration.extend(
         [
@@ -366,19 +429,19 @@ def _finish_candidate_preview(source: Any, proposed: Any, operation: Any, effect
     identifiers = _mapped_identifiers(proposed["site_ids"], parents, digest)
     mapped_constraints = []
     by_parent = {item["site_id"]: item for item in constraints}
+    molecule_constraints = {
+        item["site_id"]: item for item in (new_adsorbate or {}).get("constraints", [])
+    }
+    targets: list[list[str]] = [[] for _ in proposed["site_ids"]]
+    molecule_mapping = []
     for identifier, parent in zip(identifiers, parents, strict=True):
-        inherited = (
-            by_parent.get(proposed["site_ids"][parent])
-            if parent >= 0
-            else next(
-                (
-                    item
-                    for item in (new_adsorbate or {}).get("constraints", [])
-                    if item["site_id"] == new_adsorbate["site_ids"][-parent - 1]
-                ),
-                None,
-            )
-        )
+        if parent >= 0:
+            targets[parent].append(identifier)
+            inherited = by_parent.get(proposed["site_ids"][parent])
+        else:
+            molecule_id = new_adsorbate["site_ids"][-parent - 1]
+            molecule_mapping.append({"source_site_id": molecule_id, "target_site_ids": [identifier]})
+            inherited = molecule_constraints.get(molecule_id)
         if inherited:
             mapped_constraints.append({**inherited, "site_id": identifier})
     mapped_properties = _mapped_properties(properties, parents, new_adsorbate)
@@ -424,17 +487,15 @@ def _finish_candidate_preview(source: Any, proposed: Any, operation: Any, effect
         "site_mapping": [
             {
                 "source_site_id": identifier,
-                "target_site_ids": [
-                    identifiers[index]
-                    for index, parent in enumerate(parents)
-                    if parent == source_index
-                ],
+                "target_site_ids": targets[source_index],
             }
             for source_index, identifier in enumerate(proposed["site_ids"])
         ],
         "candidate_sha256": _digest(result_geometry),
         "scientific_qualification": "unassessed_candidate",
     }
+    if molecule_mapping:
+        lineage["adsorbate_site_mapping"] = molecule_mapping
     return {
         "geometry": result_geometry,
         "lineage": lineage,
@@ -536,18 +597,21 @@ def _check_source(
 def _inherited_constraints(
     source: Mapping[str, Any], identifiers: list[str]
 ) -> list[dict[str, Any]]:
+    retained = set(identifiers)
     return copy.deepcopy(
-        [item for item in source.get("constraints", []) if item["site_id"] in identifiers]
+        [item for item in source.get("constraints", []) if item["site_id"] in retained]
     )
 
 
 def _inherited_properties(source: Mapping[str, Any], identifiers: list[str]) -> dict[str, Any]:
-    original_ids = source["site_ids"]
     properties = (source.get("metadata") or {}).get("site_properties") or {}
-    if properties and any(identifier not in original_ids for identifier in identifiers):
+    if not properties:
+        return {}
+    indices = {identifier: index for index, identifier in enumerate(source["site_ids"])}
+    if any(identifier not in indices for identifier in identifiers):
         raise ScientificEditError("new_site_properties_require_explicit_values")
     return {
-        key: [copy.deepcopy(values[original_ids.index(identifier)]) for identifier in identifiers]
+        key: [copy.deepcopy(values[indices[identifier]]) for identifier in identifiers]
         for key, values in properties.items()
     }
 
@@ -583,15 +647,16 @@ def _mapped_identifiers(original: list[str], parents: list[int], digest: str) ->
 
 
 def _selection(value: Any, identifiers: list[str]) -> list[int]:
+    indices = {identifier: index for index, identifier in enumerate(identifiers)}
     if (
         not isinstance(value, list)
         or not value
         or not all(isinstance(item, str) for item in value)
         or len(set(value)) != len(value)
-        or any(identifier not in identifiers for identifier in value)
+        or any(identifier not in indices for identifier in value)
     ):
         raise ScientificEditError("candidate_selected_site_ids_invalid")
-    return [identifiers.index(identifier) for identifier in value]
+    return [indices[identifier] for identifier in value]
 
 
 def _integer(

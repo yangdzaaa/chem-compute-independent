@@ -20,12 +20,12 @@ from chem_mcp_shared import (
 from servers.structure_geometry import (
     adsorption_height_summary,
     adsorption_key_bond_lengths,
+    adsorption_measurement_frame,
     adsorption_periodic_representation,
     adsorption_vertical_layout,
     min_lateral_image_distance,
     nearest_adsorbate_slab_distance,
     selective_dynamics_summary,
-    slab_vacuum_thickness,
 )
 from servers.structure_poscar import (
     _parse_poscar_bytes,
@@ -137,8 +137,11 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
     fixed_layer_set = set(fixed_layer_indices)
     if fixed_layer_set and groups_available and not fixed_layer_set.issubset(slab_set):
         problems.append("fixed_layer_indices_outside_slab")
+    measured, vacuum = (
+        adsorption_measurement_frame(structure) if groups_available else (structure, None)
+    )
     height_summary = (
-        adsorption_height_summary(structure, adsorbate_indices, slab_indices)
+        adsorption_height_summary(measured, adsorbate_indices, slab_indices)
         if groups_available
         else {"min_height_above_slab": None, "max_slab_z": None, "min_adsorbate_z": None}
     )
@@ -148,7 +151,7 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
     ):
         problems.append("adsorbate_too_close_to_slab")
     nearest_distance = (
-        nearest_adsorbate_slab_distance(structure, adsorbate_indices, slab_indices)
+        nearest_adsorbate_slab_distance(measured, adsorbate_indices, slab_indices)
         if groups_available
         else None
     )
@@ -159,7 +162,6 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
     )
     if lateral_distance is not None and lateral_distance < min_lateral:
         problems.append("adsorbate_periodic_image_too_close")
-    vacuum = slab_vacuum_thickness(structure) if groups_available else None
     if vacuum is not None and vacuum < min_vacuum:
         problems.append("slab_vacuum_too_thin")
     selective_summary = selective_dynamics_summary(structure, fixed_layer_indices)
@@ -195,7 +197,7 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
     if layout.get("status") == "review":
         review_reasons.extend(str(item) for item in layout.get("review_reasons") or [])
     key_bond_lengths, bond_problems = adsorption_key_bond_lengths(
-        structure,
+        measured,
         adsorbate_indices,
         arguments.get("adsorbate_bond_pairs"),
     )

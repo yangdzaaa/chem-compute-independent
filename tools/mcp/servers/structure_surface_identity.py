@@ -5,6 +5,11 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
+from chem_compute_core.project_structure_surface import (
+    DEFAULT_LAYER_TOLERANCE_ANGSTROM,
+    periodic_normal_gap,
+    surface_frame,
+)
 from chem_mcp_shared import JsonDict
 
 
@@ -26,7 +31,7 @@ def normalize_adsorption_freeze_policy(raw_policy: object) -> JsonDict:
     layer_count = raw_policy.get("layer_count")
     if type(layer_count) is not int or layer_count < 1:
         raise ValueError("bottom_layers freeze_policy requires integer layer_count >= 1")
-    raw_tolerance = raw_policy.get("layer_tolerance_angstrom", 0.35)
+    raw_tolerance = raw_policy.get("layer_tolerance_angstrom", DEFAULT_LAYER_TOLERANCE_ANGSTROM)
     try:
         tolerance = float(raw_tolerance)
     except (TypeError, ValueError) as exc:
@@ -47,24 +52,7 @@ def infer_slab_layers(
     tolerance_angstrom: float,
 ) -> JsonDict:
     """Group substrate atoms into layers along the POSCAR's periodic surface normal."""
-    lattice = structure["lattice"]
-    a, b, c = lattice
-    cross = [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-    norm = math.sqrt(sum(value * value for value in cross))
-    if not math.isfinite(norm) or norm <= 1e-10:
-        raise ValueError("cannot determine slab surface normal from POSCAR lattice vectors a and b")
-    normal = [value / norm for value in cross]
-    c_projection = sum(c[axis] * normal[axis] for axis in range(3))
-    if not math.isfinite(c_projection) or abs(c_projection) <= 1e-8:
-        raise ValueError("POSCAR c vector has no periodic component along the slab surface normal")
-    if c_projection < 0:
-        normal = [-value for value in normal]
-        c_projection = -c_projection
-    period = c_projection
+    normal, period = surface_frame(structure["lattice"])
     if not substrate_indices:
         raise ValueError("cannot identify slab layers without substrate atoms")
     atom_count = len(structure["cartesian"])
@@ -72,38 +60,13 @@ def infer_slab_layers(
         index < 0 or index >= atom_count for index in substrate_indices
     ):
         raise ValueError("substrate indices must be unique and within the POSCAR atom range")
-
-    wrapped = sorted(
-        (
-            sum(structure["cartesian"][index][axis] * normal[axis] for axis in range(3)) % period,
-            index,
-        )
-        for index in substrate_indices
+    vacuum_gap, origin, projection_by_source_index = periodic_normal_gap(
+        structure["cartesian"],
+        substrate_indices,
+        normal,
+        period,
+        tolerance_angstrom=tolerance_angstrom,
     )
-    gaps = [
-        (wrapped[index + 1][0] - wrapped[index][0])
-        if index + 1 < len(wrapped)
-        else (wrapped[0][0] + period - wrapped[index][0])
-        for index in range(len(wrapped))
-    ]
-    largest_gap_index = max(range(len(gaps)), key=gaps.__getitem__)
-    vacuum_gap = gaps[largest_gap_index]
-    if len(gaps) > 1:
-        second_largest_gap = max(
-            gap for index, gap in enumerate(gaps) if index != largest_gap_index
-        )
-        if vacuum_gap - second_largest_gap <= tolerance_angstrom:
-            raise ValueError(
-                "slab vacuum gap is ambiguous; provide a slab with one clearly identifiable "
-                "periodic vacuum region"
-            )
-    if vacuum_gap <= tolerance_angstrom:
-        raise ValueError("could not identify a slab vacuum gap along the surface normal")
-
-    origin = wrapped[(largest_gap_index + 1) % len(wrapped)][0]
-    projection_by_source_index = {
-        atom_index: (projection - origin) % period for projection, atom_index in wrapped
-    }
     ordered = sorted(projection_by_source_index.items(), key=lambda item: item[1])
     layers: list[JsonDict] = []
     layer_by_source_index: dict[int, int] = {}
@@ -132,8 +95,8 @@ def infer_slab_layers(
             layer["projection_max_angstrom"] = max(
                 float(layer["projection_max_angstrom"]), projection
             )
-            layer["projection_center_angstrom"] = sum(
-                projection_by_source_index[index] for index in indices
+            layer["projection_center_angstrom"] += (
+                projection - layer["projection_center_angstrom"]
             ) / len(indices)
             layer_id = int(layer["layer_id"])
         layer_by_source_index[atom_index] = layer_id

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import tempfile
 from pathlib import Path
 
+from chem_compute_core.project_cif_io import CIF_ORDER_BLOCKER
 from chem_mcp_shared import B_DRIVE_MAIN_PYTHON, JsonDict, local_command_path
 
 MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
@@ -43,26 +45,39 @@ _ASE_EXCLUSIVE_WRITE = """
 import os, tempfile
 from pathlib import Path
 from ase.io import write as _ase_write
-def write(filename, atoms, **kwargs):
+def write(filename, atoms, *, verify=None, **kwargs):
     destination = Path(filename).absolute()
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(str(destination))
     with tempfile.TemporaryDirectory(prefix=".ase-new-", dir=destination.parent) as staging:
         staged = Path(staging) / destination.name
         _ase_write(str(staged), atoms, **kwargs)
+        if verify is not None:
+            verify(staged)
         os.link(staged, destination)
 """
+
+
+def ase_with_core() -> str:
+    """Use this server's occupancy and constraint checks in the ASE Python process."""
+    from chem_compute_core import project_constraints
+
+    root = str(Path(project_constraints.__file__).resolve().parents[1])
+    return (
+        _ASE_EXCLUSIVE_WRITE
+        + f"\nimport sys\nsys.path.insert(0, {root!r})\n"
+        + "from chem_compute_core.project_cif_io import require_ordered_ase_sites\n"
+    )
 
 
 def structure_convert_with_ase(arguments: JsonDict, *, process_executor) -> JsonDict:
     if arguments.get("append_input_paths") and "frame" in arguments:
         raise ValueError("trajectory_append_and_single_frame_are_mutually_exclusive")
     code = (
-        _ASE_EXCLUSIVE_WRITE
+        ase_with_core()
         + """
 from ase.io import iread, read
 from ase.io.formats import filetype, get_compression
-import sys
 input_path, output_path, input_format, output_format, frame = sys.argv[1:6]
 append_paths = sys.argv[6:]
 if append_paths:
@@ -70,6 +85,7 @@ if append_paths:
     identity = None
     for source in [input_path, *append_paths]:
         for snapshot in iread(source, index=":", format=input_format or None):
+            require_ordered_ase_sites(snapshot)
             signature = (tuple(snapshot.numbers), tuple(snapshot.pbc))
             if identity is not None and identity != signature:
                 raise ValueError("trajectory_atoms_or_periodicity_changed")
@@ -81,19 +97,34 @@ if append_paths:
         raise ValueError("trajectory_has_no_frames")
 else:
     atoms = read(input_path, format=input_format or None, index=int(frame) if frame else None)
+    require_ordered_ase_sites(atoms)
 output_type = output_format or filetype(str(Path(output_path).absolute()), read=False)
 output_name = Path(get_compression(output_path)[0]).name.upper()
+images = atoms if append_paths else [atoms]
 if output_type == "vasp" and output_name.split(".", 1)[0] != "CONTCAR":
-    for image in atoms if append_paths else [atoms]:
+    for image in images:
         image.set_momenta(None)
-write(output_path, atoms, format=output_type)
+verify = None
+if any(image.constraints for image in images):
+    from chem_compute_core.project_constraints import (
+        prepare_constrained_export, verify_constrained_export,
+    )
+    for image in images:
+        prepare_constrained_export(image, output_type)
+    def verify(staged):
+        frames = iread(staged, index=":", format=output_type)
+        for before, after in zip(images, frames, strict=True):
+            verify_constrained_export(before, after, output_type)
+write(output_path, atoms, format=output_type, verify=verify)
+if verify is not None:
+    print("constraint_round_trip_verified")
 print(f"converted {len(atoms)} frames" if append_paths else f"converted {len(atoms)} atoms")
 """
     )
     input_format = str(arguments.get("input_format") or "")
     output_format = str(arguments.get("output_format") or "")
     workdir = str(Path(str(arguments["output_path"])).absolute().parent)
-    return process_executor(
+    result = process_executor(
         command=[
             MAIN_PYTHON,
             "-c",
@@ -113,31 +144,69 @@ print(f"converted {len(atoms)} frames" if append_paths else f"converted {len(ato
         side_effect_level="P2_local_file_write",
         qualification_boundary="ASE conversion result only",
     )
+    if result["status"] == "completed":
+        if "constraint_round_trip_verified" in result.get("stdout", ""):
+            result["constraint_round_trip"] = "verified"
+    elif CIF_ORDER_BLOCKER in (result.get("stderr") or ""):
+        result.update(
+            blockers=[CIF_ORDER_BLOCKER],
+            output_written=False,
+            next_actions=["Preserve the source CIF and supply an explicit ordered site model."],
+        )
+    else:
+        for reason in (
+            "constraint_basis_not_representable_in_target",
+            "constraints_not_representable_in_target",
+            "constrained_geometry_round_trip_mismatch",
+            "constraint_round_trip_mismatch",
+            "source_constraint_type_not_supported",
+            "mixed_constraint_bases_not_supported",
+            "fractional_constraints_require_full_rank_cell",
+        ):
+            if reason in (result.get("stderr") or ""):
+                result.update(
+                    blockers=[reason],
+                    constraint_round_trip="blocked",
+                    output_written=False,
+                    next_actions=[
+                        "Use the original constrained structure or export an ASE .traj file.",
+                        "For VASP input retain the original POSCAR/CONTCAR and Direct flags.",
+                    ],
+                )
+                break
+    return result
 
 
 def structure_build_bulk_with_ase(arguments: JsonDict, *, process_executor) -> JsonDict:
+    cubic = arguments.get("cubic", False)
+    a = arguments.get("a")
+    if type(cubic) is not bool:
+        raise ValueError("cubic must be boolean")
+    if a is not None and (type(a) not in (int, float) or not math.isfinite(a) or a <= 0):
+        raise ValueError("a must be a positive finite lattice constant in angstrom")
     code = (
         _ASE_EXCLUSIVE_WRITE
         + """
 from ase.build import bulk
 import sys
-symbol, crystalstructure, a_text, output_path, output_format = sys.argv[1:6]
-atoms = bulk(symbol, crystalstructure or "fcc", a=float(a_text) if a_text else None)
+symbol, crystalstructure, a_text, output_path, output_format, cubic = sys.argv[1:7]
+atoms = bulk(symbol, crystalstructure or "fcc", a=float(a_text) if a_text else None, cubic=cubic=="1")
 write(output_path, atoms, format=output_format or None)
 print(f"built {symbol} {crystalstructure or 'fcc'} atoms={len(atoms)}")
 """
     )
     workdir = str(Path(str(arguments["output_path"])).absolute().parent)
-    return process_executor(
+    result = process_executor(
         command=[
             MAIN_PYTHON,
             "-c",
             code,
             str(arguments["symbol"]),
             str(arguments.get("crystalstructure") or "fcc"),
-            str(arguments.get("a") or ""),
+            str(a) if a is not None else "",
             str(arguments["output_path"]),
             str(arguments.get("output_format") or ""),
+            "1" if cubic else "0",
         ],
         timeout_seconds=int(arguments.get("timeout_seconds") or 120),
         expected_outputs=[str(arguments["output_path"])],
@@ -147,6 +216,12 @@ print(f"built {symbol} {crystalstructure or 'fcc'} atoms={len(atoms)}")
         side_effect_level="P2_local_file_write",
         qualification_boundary="ASE structure generation result only",
     )
+    result.update(
+        cubic_requested=cubic,
+        lattice_constant_source="explicit_angstrom" if a is not None else "ase_reference",
+        surface_input_review="Confirm a conventional cell before choosing Miller indices.",
+    )
+    return result
 
 
 def structure_run_atomsk(arguments: JsonDict, *, process_executor) -> JsonDict:

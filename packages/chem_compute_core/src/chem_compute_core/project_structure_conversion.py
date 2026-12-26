@@ -8,7 +8,11 @@ from collections.abc import Mapping, Sequence
 from hashlib import sha256
 from typing import Any, cast
 
-from chem_compute_core.project_constraints import apply_geometry_constraints, constraints_from_ase
+from chem_compute_core.project_constraints import (
+    apply_geometry_constraints,
+    constraints_from_ase,
+    target_constraints,
+)
 from chem_compute_core.project_scientific import (
     ProjectScientificAdapter,
     ScientificEditError,
@@ -45,14 +49,11 @@ def serialize_structure_candidate(
     _check_source(source, allow_unverified_gro_coordinates=format == "gro")
     proposed = checked_geometry(geometry)
     original = geometry_from_source(source)
-    proposed.setdefault(
-        "constraints",
-        [
-            copy.deepcopy(item)
-            for item in original["constraints"]
-            if item["site_id"] in proposed["site_ids"]
-        ],
-    )
+    if "constraints" not in proposed:
+        retained = set(proposed["site_ids"])
+        proposed["constraints"] = [
+            copy.deepcopy(item) for item in original["constraints"] if item["site_id"] in retained
+        ]
     if "site_properties" not in proposed:
         if proposed["site_ids"] != original["site_ids"] and original["site_properties"]:
             raise ScientificEditError("candidate_site_properties_require_explicit_mapping")
@@ -89,7 +90,7 @@ def serialize_structure_candidate(
         if expected["pbc"] != [True, True, True]:
             losses.append("target_imposes_three_periodic_directions")
             expected["pbc"] = [True, True, True]
-    expected["constraints"], constraint_losses = _target_constraints(expected, format)
+    expected["constraints"], constraint_losses = target_constraints(expected, format)
     losses.extend(constraint_losses)
     properties = copy.deepcopy(expected.get("site_properties", {}))
     if properties and format != "extxyz":
@@ -220,29 +221,6 @@ def _source_losses(
     return losses, regeneration
 
 
-def _target_constraints(
-    geometry: Mapping[str, Any], format: str
-) -> tuple[list[dict[str, Any]], list[str]]:
-    import numpy as np
-
-    constraints = copy.deepcopy(geometry["constraints"])
-    if not constraints:
-        return [], []
-    if format in {"xyz", "cif"}:
-        return [], ["constraints_not_representable_in_target"]
-    desired_basis = "fractional" if format == "vasp" else "cartesian"
-    cell = np.asarray(geometry["cell"])
-    aligned = np.allclose(cell - np.diag(np.diag(cell)), 0, atol=1e-12)
-    if (
-        any(item["basis"] != desired_basis and not all(item["mask"]) for item in constraints)
-        and not aligned
-    ):
-        return [], ["constraint_basis_not_representable_in_target"]
-    for item in constraints:
-        item["basis"] = desired_basis
-    return constraints, []
-
-
 def _read_candidate(engine: str, format: str, content: bytes) -> dict[str, Any]:
     if format in {"xyz", "extxyz"}:
         from chem_compute_core.project_structure_io import read_xyz_structure
@@ -297,7 +275,8 @@ def _serialize_cif(
     read_labels = dto["metadata"]["expanded_site_labels"]
     if len(read_labels) != len(labels) or set(read_labels) != set(labels):
         raise ScientificEditError("cif_candidate_site_mapping_not_unique")
-    order = [read_labels.index(label) for label in labels]
+    by_label = {label: i for i, label in enumerate(read_labels)}
+    order = [by_label[label] for label in labels]
     if order != list(range(len(labels))):
         for key in ("symbols", "positions", "site_ids"):
             dto[key] = [dto[key][index] for index in order]
@@ -326,11 +305,11 @@ def _serialize_cif(
 def _source_ids_for_comparison(dto: Mapping[str, Any], identifiers: list[str]) -> dict[str, Any]:
     if len(dto["site_ids"]) != len(identifiers):
         raise ScientificEditError("candidate_atom_count_round_trip_mismatch")
+    by_id = dict(zip(dto["site_ids"], identifiers, strict=True))
     return {
         **dto,
         "constraints": [
-            {**item, "site_id": identifiers[dto["site_ids"].index(item["site_id"])]}
-            for item in dto.get("constraints", [])
+            {**item, "site_id": by_id[item["site_id"]]} for item in dto.get("constraints", [])
         ],
     }
 

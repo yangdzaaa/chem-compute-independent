@@ -231,7 +231,12 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
     return [
         ToolSpec(
             name="structure_convert_with_ase",
-            description="Convert structures, select one frame, or concatenate trajectories using ASE.",
+            description=(
+                "Convert structures, select one frame, or concatenate trajectories using ASE. "
+                "Constrained frames require verified VASP, ExtXYZ or ASE traj readback. "
+                "For incompatible component bases retain the source or use traj. "
+                "CIF sites must be ordered and fully occupied."
+            ),
             input_schema=object_schema(
                 {
                     "input_path": {"type": "string"},
@@ -257,12 +262,16 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_build_bulk_with_ase",
-            description="Create a small bulk crystal file using ASE.",
+            description=(
+                "Create a small bulk crystal with ASE. For cubic Miller cuts request cubic=true "
+                "to generate a conventional cubic cell instead of the default primitive cell."
+            ),
             input_schema=object_schema(
                 {
                     "symbol": {"type": "string"},
                     "crystalstructure": {"type": "string"},
-                    "a": {"type": "number"},
+                    "a": {"type": "number", "exclusiveMinimum": 0},
+                    "cubic": {"type": "boolean", "default": False},
                     "output_path": {"type": "string"},
                     "output_format": {"type": "string"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600},
@@ -300,7 +309,11 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_adsorption_preflight",
-            description="Strictly validate an adsorption POSCAR and report explicit-index geometry, periodic-boundary, layout, fixed-mask, and key-bond diagnostics without modifying the structure.",
+            description=(
+                "Validate adsorption POSCAR geometry, layout, flags and bonds without editing. "
+                "Measure height along the c-positive surface normal after cutting at the largest "
+                "periodic vacuum gap. Lateral repeat is the shortest same-atom a/b image distance."
+            ),
             input_schema=object_schema(
                 {
                     **adsorption_policy_schema_properties(),
@@ -403,14 +416,24 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_build_slab",
-            description="Build a slab-oriented POSCAR from a local structure using ASE when available, with deterministic POSCAR fallback.",
+            description=(
+                "Cut a conventional bulk cell with ASE. Vacuum is in angstrom per side. "
+                "Full freezes repeat by site. Partial component constraints block the cut. "
+                "CIF sites must be ordered and fully occupied."
+            ),
             input_schema=object_schema(
                 {
                     "input_path": {"type": "string"},
                     "output_path": {"type": "string"},
-                    "miller_index": {"type": "array", "items": {"type": "integer"}},
-                    "layers": {"type": "integer"},
-                    "vacuum": {"type": "number"},
+                    "miller_index": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "not": {"const": [0, 0, 0]},
+                    },
+                    "layers": {"type": "integer", "minimum": 1},
+                    "vacuum": {"type": "number", "exclusiveMinimum": 0},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600},
                 },
                 required=["input_path", "output_path"],
@@ -422,7 +445,8 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
             description=(
                 "Generate adsorption-site candidate POSCAR files from a slab POSCAR and an adsorbate "
                 "xyz/POSCAR. An explicit bottom_layers freeze_policy identifies slab layers along "
-                "the periodic surface normal, writes Selective Dynamics, and verifies the final POSCAR."
+                "the periodic surface normal, writes Selective Dynamics, and verifies the final POSCAR. "
+                "Use placement instead of site_types for one directed pose on explicit source atoms."
             ),
             input_schema=object_schema(
                 {
@@ -430,7 +454,57 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                     "adsorbate_path": {"type": "string"},
                     "output_dir": {"type": "string"},
                     "site_types": {"type": "array", "items": {"type": "string"}},
-                    "height": {"type": "number"},
+                    "height": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "default": 1.8,
+                        "description": "Angstrom. With placement, binding atom above site centroid along the c-positive surface normal.",
+                    },
+                    "placement": {
+                        "type": "object",
+                        "description": "Explicit site and rigid orientation. Omit site_types. Indices are zero-based in each original input.",
+                        "properties": {
+                            "site_indices": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": 4,
+                                "uniqueItems": True,
+                                "items": {"type": "integer", "minimum": 0},
+                                "description": "Slab atoms defining top (1), bridge (2) or hollow (3 or 4).",
+                            },
+                            "molecule_index": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "description": "Binding atom in the input adsorbate.",
+                            },
+                            "molecule_axis": {
+                                "type": "array",
+                                "minItems": 3,
+                                "maxItems": 3,
+                                "items": {"type": "number"},
+                                "description": "Nonzero Cartesian vector in the original molecule.",
+                            },
+                            "direction": {
+                                "oneOf": [
+                                    {"const": "surface_normal"},
+                                    {
+                                        "type": "array",
+                                        "minItems": 3,
+                                        "maxItems": 3,
+                                        "items": {"type": "number"},
+                                    },
+                                ],
+                                "description": "Target Cartesian vector or c-positive surface normal.",
+                            },
+                        },
+                        "required": [
+                            "site_indices",
+                            "molecule_index",
+                            "molecule_axis",
+                            "direction",
+                        ],
+                        "additionalProperties": False,
+                    },
                     "freeze_policy": {
                         "type": "object",
                         "oneOf": [
@@ -520,7 +594,10 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_batch_generate_candidates",
-            description="Generate a batch of task-family-specific structure candidates and manifest.",
+            description=(
+                "Generate task-family structure candidates and a manifest. A blocked slab cut "
+                "returns no candidates and publishes no manifest."
+            ),
             input_schema=object_schema(
                 {
                     "structure_path": {"type": "string"},
