@@ -174,6 +174,30 @@ def test_monitor_parse_failure_is_distinct_from_a_valid_empty_filter(invoke):
         assert not reply["can_promote_to_success"]
 
 
+@pytest.mark.parametrize(
+    "tool,case,raw_status",
+    [
+        ("local_get_tool", "unknown-tool", "not_found"),
+        ("codex_ops_check_wrapper", "missing-wrapper", "missing"),
+    ],
+)
+def test_failed_local_lookups_keep_diagnostics_when_selecting_fields(invoke, tool, case, raw_status):
+    args = skill_example(SKILL, tool, case=case, reference="methods.md")
+    reply = invoke(CALL, args)
+    assert reply["handler_executed"] and reply["call_status"] == "ok"
+    assert reply["status"] == reply["result_status"] == "failed"
+    assert "selection" not in reply
+    result = reply["result"]
+    assert result["status"] == raw_status
+    if tool == "local_get_tool":
+        assert result["tool_id"] == args["arguments"]["tool_id"]
+        assert result["known_tool_count"] >= 0
+    else:
+        assert result["script"] == args["arguments"]["script"]
+        assert result["path"].endswith(result["script"])
+        assert result["exists"] is False
+
+
 def test_failed_and_uncertain_domain_results_are_not_successful():
     normalize = load_mcp_module("mcp_results").mcp_business_result_status
     for status in ("FAIL", "format_error", "invalid_configuration", "missing_input", "missing_output",
@@ -183,6 +207,8 @@ def test_failed_and_uncertain_domain_results_are_not_successful():
         assert normalize({"status": status}) == "partial"
     assert normalize({"status": "ok", "submission_uncertain": True}) == "partial"
     assert normalize({"status": "cancelled"}) == "ok"
+    assert normalize({"status": "ok", "tools": []}) == "ok"
+    assert normalize({"status": "ok", "optional": {"status": "missing"}}) == "ok"
 
 
 def test_node_preview_retains_reported_cpu_counts_without_inference(tmp_path, monkeypatch):

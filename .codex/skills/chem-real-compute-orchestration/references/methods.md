@@ -34,6 +34,16 @@ When `error.truncated=true` on a schema rejection, the first few validation erro
 
 Missing input or output, invalid configuration and a persistence failure also yield a failed result. Record any existing work before attempting recovery. For `submission_uncertain=true` or a partial receipt, reconcile the task and job identity before considering another submission.
 
+These two read-only examples deliberately request absent entries. A successful lookup request (`call_status="ok"`) returns `result_status="failed"` if the requested tool or wrapper is missing. Even with `fields`, the full diagnosis identifies what was checked. For `not_found`, use `local_list_tools` to find a registered tool ID. For `missing`, check the returned script path and the active installation before invoking a wrapper. An empty filtered list is a valid search result.
+
+```json mcp=local_get_tool case=unknown-tool
+{"server":"local-runtime","tool":"local_get_tool","arguments":{"tool_id":"__unregistered_lookup_example__"},"fields":["name"]}
+```
+
+```json mcp=codex_ops_check_wrapper case=missing-wrapper
+{"server":"codex-ops","tool":"codex_ops_check_wrapper","arguments":{"script":"__missing_wrapper_example__.py"},"fields":["name"]}
+```
+
 The following local fixture demonstrates malformed scheduler output. The call finishes with `call_status="ok"`, but `result_status="failed"` and `result.parse_status="invalid"`. With partial parsing keep only verified rows. Check the target and format, then repeat the authorized read. A valid filtered `no_nodes` response describes the filter. Neither case establishes cluster capacity.
 
 ```json mcp=remote_node_status case=malformed-node-fixture
