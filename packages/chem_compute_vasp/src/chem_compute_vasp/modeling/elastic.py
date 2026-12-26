@@ -22,7 +22,13 @@ from chem_compute_vasp.modeling.structures import LocalStructureSnapshot
 
 class ElasticStrainRequest(ModelingRequestBase):
     source_structure: LocalStructureSnapshot
-    strain_matrices: tuple[tuple[tuple[float, float, float], ...], ...] = Field(min_length=1)
+    strain_matrices: tuple[tuple[tuple[float, float, float], ...], ...] = Field(
+        min_length=1, description="Full deformation gradients F including identity, not strain increments."
+    )
+    deformation_convention: Literal["lattice_left", "cartesian"] = Field(
+        default="lattice_left",
+        description="Row lattice A. lattice_left uses F @ A. Cartesian gradients use A @ F.T.",
+    )
 
     @model_validator(mode="after")
     def validate_strains(self) -> ElasticStrainRequest:
@@ -48,7 +54,7 @@ class ElasticAnalysisRequest(ModelingRequestBase):
             if not np.allclose(strain_array, strain_array.T, atol=self.symmetry_tolerance, rtol=0):
                 raise ValueError("strain tensors must be symmetric")
             stress_array = _validate_tensor(stress, "stress")
-            if not np.allclose(stress_array, stress_array.T, atol=self.symmetry_tolerance):
+            if not np.allclose(stress_array, stress_array.T, atol=self.symmetry_tolerance, rtol=0):
                 raise ValueError("stress tensors must be symmetric within symmetry_tolerance")
             strain_voigt.append(_voigt_strain(strain_array))
         if np.linalg.matrix_rank(np.asarray(strain_voigt, dtype=float)) < 6:
@@ -131,11 +137,10 @@ def analyze_elastic_stress_strain(
 def build_elastic_strain_candidates(
     request: ElasticStrainRequest,
 ) -> tuple[LocalModelCandidate, ...]:
-    """Generate and check structures using the existing left-multiplied cell basis.
+    """Deform a row lattice at fixed fractional coordinates.
 
-    Each matrix multiplies the row-vector source lattice from the left; source
-    fractional coordinates stay unchanged. This is generation only, not a
-    constraint on subsequent ionic relaxation or an elastic-tensor analysis.
+    Preserve the legacy lattice operation by default. For Cartesian gradients
+    follow pymatgen Deformation.apply_to_structure, i.e. x' = F x.
     """
     request.validate_decisions()
     source = request.source_structure
@@ -146,25 +151,31 @@ def build_elastic_strain_candidates(
     # otherwise carry a matrix that bypassed the request's model validator.
     deformations = tuple(_validate_deformation(matrix) for matrix in request.strain_matrices)
     base = np.asarray(source.lattice_angstrom, dtype=float)
+    if request.deformation_convention not in {"cartesian", "lattice_left"}:
+        raise ValueError("unsupported elastic deformation convention")
+    cartesian = request.deformation_convention == "cartesian"
     snapshots: list[LocalStructureSnapshot] = []
     for index, deformation in enumerate(deformations):
         # Derive the prescribed cell independently of the vectorized generator,
         # so a transpose or multiplication-order mistake cannot validate itself.
         prescribed_cell = [
             [
-                sum(float(deformation[row, k]) * float(base[k, axis]) for k in range(3))
+                sum(float(deformation[axis, k]) * float(base[row, k]) for k in range(3))
+                if cartesian
+                else sum(float(deformation[row, k]) * float(base[k, axis]) for k in range(3))
                 for axis in range(3)
             ]
             for row in range(3)
         ]
         with np.errstate(over="ignore", invalid="ignore"):
-            lattice = (deformation @ base).tolist()
+            lattice = (base @ deformation.T if cartesian else deformation @ base).tolist()
         snapshot = LocalStructureSnapshot.from_payload(
             structure_id=f"{request.request_id}.strain-{index:04d}",
             species=source.species,
             lattice_angstrom=lattice,
             fractional_coordinates=source.fractional_coordinates,
             pbc=source.pbc,
+            atom_identity=source.atom_identity,
         )
         _validate_generated_geometry(
             snapshot,
@@ -189,7 +200,11 @@ def build_elastic_strain_candidates(
                 algorithm_version=dependency_version("numpy"),
                 input_payload=request.model_dump(mode="json", exclude={"decision_context"}),
                 warnings=("elastic_tensor_requires_authorized_stress_calculations_and_strain_fit",),
-                metadata={"strain_index": index, "strain_matrix": deformations[index].tolist()},
+                metadata={
+                    "strain_index": index, "strain_matrix": deformations[index].tolist(),
+                    "deformation_convention": request.deformation_convention,
+                    "row_lattice_transform": "A @ F.T" if cartesian else "F @ A",
+                },
             )
         )
     return tuple(candidates)

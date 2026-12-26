@@ -529,6 +529,11 @@ def _live_fetch_hash(fetch: JsonDict) -> str | None:
     return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
+def _structure_text(value: object) -> str | None:
+    """Whitespace, including a blank POSCAR title, belongs to the hashed payload."""
+    return value if isinstance(value, str) and value.strip() else None
+
+
 def _live_structure_content(
     provider: JsonDict | None,
     fetch: JsonDict,
@@ -536,7 +541,7 @@ def _live_structure_content(
     expected_record_id: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Return a provider response in a format the local structure handoff can read."""
-    raw_content = _optional_string(fetch.get("raw_content", fetch.get("content")))
+    raw_content = _structure_text(fetch.get("raw_content", fetch.get("content")))
     if raw_content is None:
         return None, None
     if provider and provider.get("provider_id") == "provider.materials-project":

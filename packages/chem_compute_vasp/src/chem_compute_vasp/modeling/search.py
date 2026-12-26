@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import random
+from collections.abc import Iterator
+from contextlib import contextmanager
+from threading import Lock
+
 from pydantic import Field, model_validator
 
 from chem_compute_vasp.modeling.adapters import deduplicate_snapshots, snapshot_from_pymatgen
@@ -9,6 +14,24 @@ from chem_compute_vasp.modeling.common import (
     dependency_version,
     require_dependency,
 )
+
+_PYXTAL_RNG_LOCK = Lock()
+
+
+@contextmanager
+def _pyxtal_rng(seed: int) -> Iterator[None]:
+    """PyXtal 0.6.7's atomic generator uses both module RNGs despite its seed argument."""
+    import numpy as np
+
+    with _PYXTAL_RNG_LOCK:
+        python_state, numpy_state = random.getstate(), np.random.get_state()
+        try:
+            random.seed(seed)
+            np.random.seed(seed % (2**32))
+            yield
+        finally:
+            random.setstate(python_state)
+            np.random.set_state(numpy_state)
 
 
 class CrystalSearchRequest(ModelingRequestBase):
@@ -37,14 +60,16 @@ def generate_crystal_candidates(
 
     snapshots = []
     for index in range(request.candidate_count):
-        crystal = pyxtal()
-        crystal.from_random(
-            dim=3,
-            group=request.space_group,
-            species=list(request.species),
-            numIons=list(request.atom_counts),
-            seed=request.random_seed + index,
-        )
+        seed = request.random_seed + index
+        with _pyxtal_rng(seed):
+            crystal = pyxtal()
+            crystal.from_random(
+                dim=3,
+                group=request.space_group,
+                species=list(request.species),
+                numIons=list(request.atom_counts),
+                seed=seed,
+            )
         if not crystal.valid:
             continue
         snapshots.append(
@@ -70,6 +95,7 @@ def generate_crystal_candidates(
             metadata={
                 "space_group": request.space_group,
                 "random_seed": request.random_seed,
+                "generation_seed": request.random_seed + int(snapshot.structure_id.rsplit("-", 1)[1]),
                 "candidate_count_requested": request.candidate_count,
             },
         )

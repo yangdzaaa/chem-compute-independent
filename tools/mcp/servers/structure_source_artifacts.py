@@ -9,7 +9,7 @@ import re
 import tempfile
 from pathlib import Path
 
-from chem_compute_core.file_output import write_new_text
+from chem_compute_core.file_output import write_new_bytes, write_new_text
 from chem_mcp_shared import JsonDict
 
 from servers.structure_sources import SOURCE_METADATA_EVIDENCE_CEILING
@@ -25,7 +25,12 @@ def build_source_artifact_snapshot(
     raw_hash: str | None,
     content_format: str | None,
 ) -> JsonDict:
-    source_artifact_ref = build_source_artifact_ref(source_record)
+    if raw_content is not None:
+        digest = "sha256:" + hashlib.sha256(raw_content.encode("utf-8")).hexdigest()
+        if raw_hash is not None and raw_hash != digest:
+            raise ValueError("source_artifact_content_hash_mismatch")
+        raw_hash = digest
+    source_artifact_ref = build_source_artifact_ref({**source_record, "raw_hash": raw_hash})
     artifact = {
         "status": "not_written",
         "source_artifact_ref": source_artifact_ref,
@@ -70,8 +75,10 @@ def build_source_artifact_snapshot(
         artifact_dir
         / f"{source_artifact_ref.removeprefix('source-artifact:')}_{safe_record}{suffix}"
     )
-    snapshot_reused = write_text_lf_or_reuse(snapshot_path, raw_content)
+    snapshot_reused = write_new_text_or_reuse(snapshot_path, raw_content)
     content_hash = file_sha256_ref(snapshot_path)
+    if content_hash != raw_hash:
+        raise ValueError("source_artifact_snapshot_hash_mismatch")
     provenance_path = snapshot_path.with_name(snapshot_path.name + ".source.json")
     provenance = {
         "provider_id": provider["provider_id"],
@@ -134,13 +141,14 @@ def write_text_lf_or_reuse(path: Path, text: str) -> bool:
 
 
 def write_new_text_or_reuse(path: Path, text: str, *, encoding: str = "utf-8") -> bool:
+    data = text.encode(encoding)
     if path.is_symlink():
         raise FileExistsError(f"existing structure artifact is a symlink: {path}")
     if path.exists():
-        if not path.is_file() or path.read_text(encoding=encoding) != text:
+        if not path.is_file() or path.read_bytes() != data:
             raise FileExistsError(f"existing structure artifact conflicts: {path}")
         return True
-    write_new_text(path, text, encoding=encoding)
+    write_new_bytes(path, data)
     return False
 
 

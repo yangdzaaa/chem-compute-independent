@@ -46,6 +46,7 @@ from chem_compute_vasp.modeling import (
     ElasticAnalysisRequest,
     ElasticStrainRequest,
     GeneticSearchRequest,
+    GeneticSearchSession,
     GeometryOptimizationRequest,
     LocalASEPreoptimizationBackend,
     LocalMLIPScreeningSpec,
@@ -122,7 +123,6 @@ def _required_context(arguments: JsonDict) -> ScientificDecisionContext:
 def _request[T](model: type[T], arguments: JsonDict, **updates: Any) -> T:
     payload = dict(arguments)
     payload.pop("calculator_backend", None)
-    payload.pop("resume_session", None)
     payload.update(updates)
     payload["decision_context"] = _context(arguments)
     return model.model_validate(payload)
@@ -165,6 +165,53 @@ def _candidate_result(operation: str, candidates: tuple[LocalModelCandidate, ...
             "MCP tool success does not establish scientific success or production readiness",
         ],
     }
+
+
+def _emt_identity() -> JsonDict:
+    """Hash the actual parameter table, since EMT does not load model files."""
+    from importlib.metadata import version
+
+    from ase.calculators.emt import parameters
+
+    release = version("ase")
+    weights = _hash(parameters)
+    return {
+        "calculator_spec": {
+            "calculator_ref": "ase.EMT", "distribution": "ase", "version": release,
+            "model_revision": release, "weights_sha256": weights,
+        },
+        "model_ref": "ase.calculators.emt.parameters",
+        "model_version": release,
+        "model_weights_sha256": weights,
+    }
+
+
+def _check_emt_identity(request: Any) -> None:
+    identity = _emt_identity()
+    if isinstance(request, GeneticSearchRequest):
+        matches = (
+            request.fitness_calculator_ref == identity["calculator_spec"]["calculator_ref"]
+            and request.fitness_calculator_version == identity["calculator_spec"]["version"]
+            and request.fitness_model_ref == identity["model_ref"]
+            and request.fitness_model_version == identity["model_version"]
+            and request.fitness_model_sha256 == identity["model_weights_sha256"]
+        )
+    else:
+        spec = request.calculator_spec
+        matches = (
+            spec.calculator_ref == identity["calculator_spec"]["calculator_ref"]
+            and spec.distribution == "ase" and spec.version == identity["model_version"]
+            and spec.device == "cpu" and spec.precision == "float64"
+            and spec.weights_sha256 in (None, identity["model_weights_sha256"])
+            and spec.model_revision in (None, identity["model_version"])
+        )
+        if isinstance(request, PreoptimizationRequest):
+            matches = matches and all(
+                getattr(request, key) == identity[key]
+                for key in ("model_ref", "model_version", "model_weights_sha256")
+            )
+    if not matches:
+        raise ValueError("EMT identity mismatch; use vasp_modeling_profile.local_emt")
 
 
 def _calculator(arguments: JsonDict) -> Any:
@@ -493,6 +540,7 @@ def vasp_modeling_profile(arguments: JsonDict) -> JsonDict:
         "capability": "local_vasp_modeling",
         "qualification_ceiling": "engineering_validation",
         "dependencies": availability,
+        "local_emt": _emt_identity() if availability["ase"]["status"] == "available" else None,
         "local_mlip_runtime_registry": _local_mlip_runtime_profile(),
         "delegated_capabilities": {
             "chgnet": "chem-mlip",
@@ -522,6 +570,8 @@ def vasp_modeling_adsorption_sites(arguments: JsonDict) -> JsonDict:
         "operation": "adsorption_site_enumeration",
         "site_count": len(sites),
         "sites": sites,
+        "surface_supercell": list(request.surface_supercell),
+        "lattice_angstrom": _dump(result.lattice_angstrom),
         "coverage_fraction": result.coverage_fraction,
         "qualification_ceiling": "engineering_validation",
         "warnings": ["site ranking and adsorption relaxation require scientific review"],
@@ -556,12 +606,14 @@ def vasp_modeling_neb_interpolate(arguments: JsonDict) -> JsonDict:
 
 def vasp_modeling_geometry_preoptimize(arguments: JsonDict) -> JsonDict:
     request = _request(GeometryOptimizationRequest, arguments)
+    _check_emt_identity(request)
     result = optimize_geometry_candidate(request, calculator=_calculator(arguments))
     return _candidate_result("geometry_preoptimization", (result,))
 
 
 def vasp_modeling_neb_optimize(arguments: JsonDict) -> JsonDict:
     request = _request(NebOptimizationRequest, arguments)
+    _check_emt_identity(request)
     results = optimize_neb_path(request, calculator=_calculator(arguments))
     return {
         **_candidate_result("neb_local_optimization", results),
@@ -604,8 +656,16 @@ def vasp_modeling_pyxtal_candidates(arguments: JsonDict) -> JsonDict:
     )
 
 
+class _GeneticSearchInput(GeneticSearchRequest):
+    resume_session: GeneticSearchSession | None = None
+
+
 def vasp_modeling_genetic_search(arguments: JsonDict) -> JsonDict:
-    request = _request(GeneticSearchRequest, arguments)
+    payload = dict(arguments)
+    saved = payload.pop("resume_session", None)
+    resume = GeneticSearchSession.model_validate(saved) if saved is not None else None
+    request = _request(GeneticSearchRequest, payload)
+    _check_emt_identity(request)
     from chem_compute_vasp.modeling.adapters import snapshot_to_ase
 
     def fitness(snapshot: LocalStructureSnapshot) -> float:
@@ -613,10 +673,11 @@ def vasp_modeling_genetic_search(arguments: JsonDict) -> JsonDict:
         atoms.calc = _calculator(arguments)
         return float(atoms.get_potential_energy())
 
-    session = run_genetic_search(request, fitness=fitness)
+    session = run_genetic_search(request, fitness=fitness, resume_from=resume)
     return {
         "status": "ok",
         "operation": "ase_genetic_search",
+        "resumed_from_generation": resume.current_generation if resume else None,
         "session": _dump(session),
         "candidate_count": len(session.candidates),
         "input_sha256": session.input_sha256,
@@ -628,12 +689,17 @@ def vasp_modeling_genetic_search(arguments: JsonDict) -> JsonDict:
 
 def vasp_modeling_preoptimize_candidates(arguments: JsonDict) -> JsonDict:
     request = _request(PreoptimizationRequest, arguments)
+    _check_emt_identity(request)
+    if any(candidate.metadata.get("charge_state", 0) != 0 for candidate in request.candidates):
+        raise ValueError("ASE EMT cannot represent charged defect candidates")
     backend = LocalASEPreoptimizationBackend(lambda: _calculator(arguments))
     records = preoptimize_candidates(request, backend=backend)
+    kept_order = any("incomparable_total_energies_kept_in_input_order" in r.warnings for r in records)
     return {
         "status": "ok",
         "operation": "mlip_or_calculator_preoptimization",
         "record_count": len(records),
+        "order": "input_incomparable_total_energies" if kept_order else "ascending_energy_ev_then_candidate_id",
         "records": _dump(records),
         "output_sha256": _hash(_dump(records)),
         "qualification_ceiling": "engineering_validation",
@@ -935,6 +1001,9 @@ def vasp_modeling_rank_candidates(arguments: JsonDict) -> JsonDict:
         "status": "ok",
         "operation": "candidate_ranking",
         "ranking": [[candidate, score] for candidate, score in ranking],
+        "ranking_policy_ref": request.ranking_policy_ref,
+        "order": "ascending_energy_ev_then_candidate_id",
+        "input_sha256": _hash(request.model_dump(mode="json", exclude={"decision_context"})),
         "qualification_ceiling": "engineering_validation",
         "warnings": ["ranking does not establish scientific validity"],
     }
@@ -943,7 +1012,7 @@ def vasp_modeling_rank_candidates(arguments: JsonDict) -> JsonDict:
 def vasp_modeling_reevaluation_render(arguments: JsonDict) -> JsonDict:
     context = _required_context(arguments)
     record = PreoptimizationRecord.model_validate(arguments.get("record"))
-    if record.decision_context.model_dump(mode="json") != context.model_dump(mode="json"):
+    if record.decision_context is None or record.decision_context.model_dump(mode="json") != context.model_dump(mode="json"):
         raise ValueError("record decision_context does not match the active authority context")
     method_profile = MethodProfile.model_validate(arguments.get("method_profile"))
     potcar_policy = VaspPotcarPolicyManifest.model_validate(arguments.get("potcar_policy"))
@@ -1105,7 +1174,7 @@ def vasp_modeling_tools() -> list[ToolSpec]:
         ],
         ToolSpec(
             name="vasp_modeling_profile",
-            description="Report the local VASP modeling adapters and dependency availability.",
+            description="Report modeling dependencies and local_emt calculator and parameter identities.",
             input_schema={
                 "type": "object",
                 "properties": {},
@@ -1122,7 +1191,7 @@ def vasp_modeling_tools() -> list[ToolSpec]:
         ),
         _spec(
             "vasp_modeling_adsorption_sites",
-            "Enumerate validated ontop/bridge/hollow sites; fcc/hcp hollow labels use next-layer registry geometry on supported close-packed slabs.",
+            "Return fractional sites and expanded lattice for the requested surface supercell. fcc/hcp require registered close-packed layers.",
             AdsorbateModelingRequest,
             vasp_modeling_adsorption_sites,
         ),
@@ -1134,7 +1203,7 @@ def vasp_modeling_tools() -> list[ToolSpec]:
         ),
         _spec(
             "vasp_modeling_supercell",
-            "Build a pymatgen supercell candidate.",
+            "Expand a row lattice with an integer matrix, mapping periodic axes, parent site identities and frozen sites.",
             SupercellModelingRequest,
             vasp_modeling_supercell,
         ),
@@ -1176,13 +1245,13 @@ def vasp_modeling_tools() -> list[ToolSpec]:
         ),
         _spec(
             "vasp_modeling_elastic_strains",
-            "Generate elastic strain candidates.",
+            "Apply full gradients F to row cell A. Default F @ A, cartesian uses A @ F.T.",
             ElasticStrainRequest,
             vasp_modeling_elastic_strains,
         ),
         _spec(
             "vasp_modeling_elastic_analyze",
-            "Fit an elastic tensor from supplied stress data.",
+            "Fit symmetric Cartesian small strains (not F) and tensile-positive stresses in GPa.",
             ElasticAnalysisRequest,
             vasp_modeling_elastic_analyze,
         ),
@@ -1200,13 +1269,13 @@ def vasp_modeling_tools() -> list[ToolSpec]:
         ),
         _spec(
             "vasp_modeling_genetic_search",
-            "Run bounded ASE genetic candidate search with the explicit EMT prescreen calculator.",
-            GeneticSearchRequest,
+            "Use local_emt for a bounded ASE genetic search. To extend, pass the previous full session as resume_session and increase generations.",
+            _GeneticSearchInput,
             vasp_modeling_genetic_search,
         ),
         _spec(
             "vasp_modeling_preoptimize_candidates",
-            "Preoptimize existing candidates with the explicit EMT development calculator.",
+            "Use vasp_modeling_profile.local_emt for neutral candidates. Incomparable batches retain input order.",
             PreoptimizationRequest,
             vasp_modeling_preoptimize_candidates,
         ),
@@ -1227,8 +1296,10 @@ def vasp_modeling_tools() -> list[ToolSpec]:
             description=(
                 "Import a transferred cluster MLIP relaxation into a bounded VASP candidate record. "
                 "output_path is an existing input result, not a file to create. Reads both local "
-                "files only after project/root/no-link checks. Set project_root explicitly or "
-                "through the project process environment. Never submits or executes a model."
+                "single-frame files after project/root/no-link checks. Match whole-atom constraints "
+                "and frozen coordinates. The executed yzw_mlip_relax.v1 summary provides the "
+                "maximum force component in record.metadata, not the atomic norm. Set project_root "
+                "explicitly or through the project process environment. Never submits or executes a model."
             ),
             input_schema={
                 "type": "object",
@@ -1272,7 +1343,7 @@ def vasp_modeling_tools() -> list[ToolSpec]:
         ),
         _spec(
             "vasp_modeling_rank_candidates",
-            "Rank candidate scores deterministically.",
+            "Rank comparable finite energies (eV) in ascending order, breaking ties by candidate ID.",
             CandidateRankingRequest,
             vasp_modeling_rank_candidates,
         ),

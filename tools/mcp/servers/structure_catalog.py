@@ -67,7 +67,7 @@ def source_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_python_probe",
-            description="Probe pymatgen and ASE import availability in the audited main Python environment.",
+            description="Check pymatgen.core.Structure and ase.Atoms imports and package versions in the main Python environment.",
             input_schema=object_schema(
                 {"timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300}}
             ),
@@ -708,7 +708,7 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_check_bond_lengths",
-            description="Check molecule bond lengths from coordinates and RDKit connectivity.",
+            description="Check distance-derived candidate bonds in one plain XYZ frame or periodic POSCAR/CONTCAR using minimum images.",
             input_schema=object_schema(
                 {
                     "structure_path": {"type": "string"},
@@ -722,7 +722,7 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_check_clashes",
-            description="Check short nonbonded interatomic distances in a molecule structure.",
+            description="Check all distinct atom pairs for short contacts in one plain XYZ frame or periodic POSCAR/CONTCAR.",
             input_schema=object_schema(
                 {
                     "structure_path": {"type": "string"},
@@ -749,7 +749,7 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="structure_align_atom_order",
             description=(
-                "Align atom order only when element labels determine a unique mapping, or "
+                "Align two single-frame plain XYZ structures only when element labels determine a unique mapping, or "
                 "when an explicit 0-based target atom_mapping is supplied."
             ),
             input_schema=object_schema(
@@ -804,7 +804,7 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_extract_scan_endpoint",
-            description="Extract one endpoint frame from a scan-like XYZ trajectory.",
+            description="Extract one plain XYZ frame, zero-based. Negative indices count from the end. Default -1.",
             input_schema=object_schema(
                 {
                     "trajectory_path": {"type": "string"},
@@ -817,13 +817,13 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_displace_along_imaginary_mode",
-            description="Displace an XYZ geometry along a supplied imaginary-mode vector.",
+            description="Displace one plain XYZ frame by amplitude times supplied Cartesian vectors in angstrom.",
             input_schema=object_schema(
                 {
                     "structure_path": {"type": "string"},
                     "mode_vectors": {
                         "type": "array",
-                        "items": {"type": "array", "items": {"type": "number"}},
+                        "items": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
                     },
                     "amplitude": {"type": "number"},
                     "output_path": {"type": "string"},
@@ -848,14 +848,14 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_build_surface_adsorbate",
-            description="Build a surface adsorbate candidate using existing adsorption-site builder.",
+            description="For plain XYZ use nearest top-layer neighbours without periodic images. For POSCAR use the periodic builder.",
             input_schema=object_schema(
                 {
                     "slab_path": {"type": "string"},
                     "adsorbate_path": {"type": "string"},
                     "output_dir": {"type": "string"},
                     "site_types": {"type": "array", "items": {"type": "string"}},
-                    "height": {"type": "number"},
+                    "height": {"type": "number", "exclusiveMinimum": 0},
                 },
                 required=["slab_path", "adsorbate_path", "output_dir"],
             ),

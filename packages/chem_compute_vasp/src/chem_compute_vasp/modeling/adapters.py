@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any, Literal, cast
 
 from chem_compute_core.contracts import CanonicalStructure, CoordinateSet, DomainRef
@@ -118,7 +119,7 @@ def snapshot_to_pymatgen(snapshot: LocalStructureSnapshot) -> Any:
     from pymatgen.core.structure import Structure
 
     return Structure(
-        Lattice(snapshot.lattice_angstrom),
+        Lattice(snapshot.lattice_angstrom, pbc=snapshot.pbc),
         list(snapshot.species),
         list(snapshot.fractional_coordinates),
         coords_are_cartesian=False,
@@ -131,8 +132,34 @@ def snapshot_from_pymatgen(structure: Any, *, structure_id: str) -> LocalStructu
         species=[str(site.specie) for site in structure.sites],
         lattice_angstrom=structure.lattice.matrix.tolist(),
         fractional_coordinates=structure.frac_coords.tolist(),
-        pbc=(True, True, True),
+        pbc=structure.lattice.pbc,
     )
+
+
+def pymatgen_supercell(
+    source: LocalStructureSnapshot,
+    scaling_matrix: tuple[int, int, int] | tuple[tuple[int, int, int], ...],
+) -> Any:
+    """Carry the row map through expansion and wrap only the output periodic axes."""
+    matrix = _normalize_supercell_matrix(scaling_matrix)
+    if not _determinant_3x3(matrix):
+        raise ValueError("supercell scaling matrix must be nonsingular")
+    periodic = tuple(
+        all(not coefficient or pbc for coefficient, pbc in zip(row, source.pbc, strict=True))
+        for row in matrix
+    )
+    if sum(periodic) != sum(source.pbc):
+        raise ValueError("supercell rows cannot represent the original periodic subspace")
+    structure = snapshot_to_pymatgen(source)
+    if periodic != source.pbc:
+        # Structure.__mul__ copies PBC unchanged to the output lattice before
+        # wrapping. Supply the permuted flags before the operation.
+        from pymatgen.core import Lattice
+
+        structure.lattice = Lattice(source.lattice_angstrom, pbc=periodic)
+    structure.add_site_property("chem_source_row", list(range(len(source.species))))
+    structure.make_supercell([list(row) for row in matrix])
+    return structure
 
 
 def snapshot_from_pymatgen_supercell(
@@ -154,25 +181,32 @@ def snapshot_from_pymatgen_supercell(
         raise ValueError("pymatgen supercell atom count does not match its scaling matrix")
 
     source_rows: list[int] = []
-    for symbol, fractional in zip(
+    parent_rows = structure.site_properties.get("chem_source_row")
+    for row, (symbol, fractional) in enumerate(zip(
         converted.species, converted.fractional_coordinates, strict=True
-    ):
+    )):
         source_coordinates = tuple(
             sum(fractional[row] * matrix[row][column] for row in range(3))
             for column in range(3)
         )
+        # Explicit identity is O(N) and handles atoms sharing the same wrapped
+        # coordinates in nonperiodic directions. Verify it against geometry.
+        options = range(len(source_snapshot.species)) if parent_rows is None else [parent_rows[row]]
         matches = [
-            index
-            for index, (source_symbol, source_fractional) in enumerate(
-                zip(source_snapshot.species, source_snapshot.fractional_coordinates, strict=True)
+            index for index in options
+            if type(index) is int and 0 <= index < len(source_snapshot.species)
+            and source_snapshot.species[index] == symbol
+            and _periodic_coordinates_match(
+                cast(tuple[float, float, float], source_coordinates),
+                source_snapshot.fractional_coordinates[index],
             )
-            if source_symbol == symbol
-            and _periodic_coordinates_match(cast(tuple[float, float, float], source_coordinates), source_fractional)
         ]
         if len(matches) != 1:
             raise ValueError("pymatgen supercell atom cannot be bound uniquely to its source")
         source_rows.append(matches[0])
 
+    if set(Counter(source_rows).values()) != {abs(determinant)}:
+        raise ValueError("pymatgen supercell source multiplicity mismatch")
     replicated_constraints = tuple(
         tuple(
             output_index

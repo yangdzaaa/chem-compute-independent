@@ -15,11 +15,17 @@ MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
 
 PYTHON_SNIPPET = """
 import importlib
+from importlib.metadata import PackageNotFoundError, version
 mods = {}
-for name in ["ase", "pymatgen"]:
+for name, module, symbol in (("ase", "ase", "Atoms"), ("pymatgen", "pymatgen.core", "Structure")):
     try:
-        mod = importlib.import_module(name)
-        mods[name] = {"available": True, "version": getattr(mod, "__version__", "unknown")}
+        mod = importlib.import_module(module)
+        getattr(mod, symbol)
+        try:
+            installed = version(name)
+        except PackageNotFoundError:
+            installed = getattr(mod, "__version__", "unknown")
+        mods[name] = {"available": True, "version": installed, "checked": module + "." + symbol}
     except Exception as exc:
         mods[name] = {"available": False, "error": type(exc).__name__ + ": " + str(exc)}
 print(__import__("json").dumps(mods, ensure_ascii=False))

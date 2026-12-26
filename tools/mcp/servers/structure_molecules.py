@@ -2,19 +2,29 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import tempfile
 from pathlib import Path
 
 from chem_compute_core.file_output import write_new_text
+from chem_compute_core.project_structure_surface import DEFAULT_LAYER_TOLERANCE_ANGSTROM
 from chem_mcp_shared import JsonDict
 
 from servers.structure_io import MAIN_PYTHON
+from servers.structure_poscar import parse_poscar
 from servers.structure_surface_builders import (
     read_adsorbate_atoms,
     structure_build_adsorption_sites,
 )
-from servers.structure_values import read_xyz_frames, safe_name, structure_boundary, write_xyz_frame
+from servers.structure_values import (
+    read_single_xyz,
+    read_xyz_frames,
+    safe_name,
+    structure_boundary,
+    write_xyz_frame,
+)
 
 
 def structure_from_smiles(arguments: JsonDict, *, process_executor) -> JsonDict:
@@ -67,7 +77,7 @@ def structure_align_qst_endpoints(arguments: JsonDict, *, process_executor) -> J
             }
             if key == "reactant_path":
                 bridge_arguments["atom_mapping"] = list(
-                    range(len(read_xyz_frames(Path(arguments[key]))[0]))
+                    range(len(read_single_xyz(Path(arguments[key]))))
                 )
             elif mapping_key and arguments.get(mapping_key) is not None:
                 bridge_arguments["atom_mapping"] = arguments[mapping_key]
@@ -89,7 +99,9 @@ def structure_extract_scan_endpoint(arguments: JsonDict) -> JsonDict:
     trajectory = Path(str(arguments["trajectory_path"])).resolve()
     output = Path(str(arguments["output_path"])).absolute()
     frames = read_xyz_frames(trajectory)
-    frame_index = int(arguments.get("frame_index") or -1)
+    frame_index = arguments.get("frame_index", -1)
+    if type(frame_index) is not int or not -len(frames) <= frame_index < len(frames):
+        raise ValueError("frame_index outside XYZ trajectory")
     frame = frames[frame_index]
     write_xyz_frame(output, frame)
     return structure_boundary(
@@ -97,6 +109,8 @@ def structure_extract_scan_endpoint(arguments: JsonDict) -> JsonDict:
             "trajectory_path": str(trajectory),
             "output_path": str(output),
             "frame_index": frame_index,
+            "resolved_frame_index": frame_index % len(frames),
+            "frame_count": len(frames),
         },
         status="ok",
         side_effect_level="P2_local_file_write",
@@ -106,10 +120,13 @@ def structure_extract_scan_endpoint(arguments: JsonDict) -> JsonDict:
 def structure_displace_along_imaginary_mode(arguments: JsonDict) -> JsonDict:
     structure_path = Path(str(arguments["structure_path"])).resolve()
     output_path = Path(str(arguments["output_path"])).absolute()
-    frames = read_xyz_frames(structure_path)
-    atoms = frames[0]
+    atoms = read_single_xyz(structure_path)
     vectors = arguments.get("mode_vectors") or []
-    amplitude = float(arguments.get("amplitude") or 0.1)
+    amplitude = float(arguments.get("amplitude", 0.1))
+    if not math.isfinite(amplitude) or any(
+        len(vector) != 3 or not all(map(math.isfinite, vector)) for vector in vectors
+    ):
+        raise ValueError("expected finite amplitude and Cartesian XYZ triples")
     if len(vectors) != len(atoms):
         return structure_boundary(
             {
@@ -134,7 +151,7 @@ def structure_displace_along_imaginary_mode(arguments: JsonDict) -> JsonDict:
         )
     write_xyz_frame(output_path, displaced)
     return structure_boundary(
-        {"output_path": str(output_path), "atom_count": len(displaced)},
+        {"output_path": str(output_path), "atom_count": len(displaced), "amplitude": amplitude},
         status="ok",
         side_effect_level="P2_local_file_write",
     )
@@ -158,7 +175,7 @@ def structure_build_reaction_complex(arguments: JsonDict) -> JsonDict:
     combined = []
     offset = 0.0
     for fragment in fragments:
-        atoms = read_xyz_frames(fragment)[0]
+        atoms = read_single_xyz(fragment)
         for symbol, coord in atoms:
             combined.append((symbol, [coord[0] + offset, coord[1], coord[2]]))
         offset += separation
@@ -241,44 +258,57 @@ def structure_build_surface_adsorbate(arguments: JsonDict) -> JsonDict:
     if slab_path.suffix.lower() != ".xyz":
         return structure_build_adsorption_sites(arguments)
 
-    slab_atoms = read_xyz_frames(slab_path)[0]
+    slab_atoms = read_single_xyz(slab_path)
     adsorbate_atoms = read_adsorbate_atoms(adsorbate_path)
     site_types = [str(site) for site in arguments.get("site_types") or ["top"]]
-    height = float(arguments.get("height") or 1.8)
-    top_z = max((coord[2] for _symbol, coord in slab_atoms), default=0.0)
-    anchors = {
-        "top": slab_atoms[0][1] if slab_atoms else [0.0, 0.0, 0.0],
-        "ontop": slab_atoms[0][1] if slab_atoms else [0.0, 0.0, 0.0],
-        "bridge": [
-            sum(coord[0] for _symbol, coord in slab_atoms[:2]) / max(1, min(2, len(slab_atoms))),
-            sum(coord[1] for _symbol, coord in slab_atoms[:2]) / max(1, min(2, len(slab_atoms))),
-            top_z,
-        ],
-        "hollow": [
-            sum(coord[0] for _symbol, coord in slab_atoms[:3]) / max(1, min(3, len(slab_atoms))),
-            sum(coord[1] for _symbol, coord in slab_atoms[:3]) / max(1, min(3, len(slab_atoms))),
-            top_z,
-        ],
-    }
+    height = float(arguments.get("height", 1.8))
+    if not math.isfinite(height) or height <= 0:
+        raise ValueError("height must be finite and positive")
+    top = max(range(len(slab_atoms)), key=lambda i: slab_atoms[i][1][2])
+    x, y, top_z = slab_atoms[top][1]
+    layer = sorted(
+        (i for i, (_, point) in enumerate(slab_atoms) if top_z - point[2] <= DEFAULT_LAYER_TOLERANCE_ANGSTROM),
+        key=lambda i: math.dist(slab_atoms[i][1][:2], (x,y)),
+    )
+    anchors = {"top": [top], "ontop": [top]}
+    if len(layer) >= 2:
+        bridge = layer[:2]
+        anchors["bridge"] = bridge
+        bx, by, _ = slab_atoms[bridge[1]][1]
+        for i in layer[2:]:
+            cx, cy, _ = slab_atoms[i][1]
+            if abs((bx-x)*(cy-y) - (by-y)*(cx-x)) > 1e-8:
+                anchors["hollow"] = [*bridge,i]
+                break
+    if any(site.lower() not in anchors for site in site_types):
+        raise ValueError("unknown site or insufficient distinct non-collinear top-layer atoms")
+    manifest = output_dir / "surface_adsorbate_candidates.json"
+    paths = [output_dir / f"surface_adsorbate_{i:02d}_{safe_name(site)}.xyz" for i,site in enumerate(site_types)]
+    for output in [manifest,*paths]:
+        if output.exists() or output.is_symlink():
+            raise FileExistsError(str(output))
     candidates = []
     for index, site in enumerate(site_types):
-        anchor = anchors.get(site.lower(), anchors["top"])
+        selected = anchors[site.lower()]
+        anchor = [sum(slab_atoms[i][1][axis] for i in selected)/len(selected) for axis in (0,1)]
         combined = [(symbol, list(coord)) for symbol, coord in slab_atoms]
         for symbol, coord in adsorbate_atoms:
             combined.append(
                 (symbol, [anchor[0] + coord[0], anchor[1] + coord[1], top_z + height + coord[2]])
             )
-        path = output_dir / f"surface_adsorbate_{index:02d}_{safe_name(site)}.xyz"
+        path = paths[index]
         write_xyz_frame(path, combined)
         candidates.append(
             {
                 "site_type": site,
                 "path": str(path),
                 "format": "xyz",
+                "site_indices": selected,
+                "placement_policy": "xyz_top_layer_neighbours.v1",
+                "height_reference": "xyz_origin_above_max_z",
                 "adsorbate_indices": list(range(len(slab_atoms), len(combined))),
             }
         )
-    manifest = output_dir / "surface_adsorbate_candidates.json"
     write_new_text(manifest, json.dumps({"candidates": candidates}, indent=2), encoding="utf-8")
     return structure_boundary(
         {
@@ -292,6 +322,21 @@ def structure_build_surface_adsorbate(arguments: JsonDict) -> JsonDict:
         status="ok",
         side_effect_level="P2_local_file_write",
     )
+
+
+def _bridge_structure(path: Path, input_format: str | None, action: str):
+    fmt = (input_format or "").strip().lower()
+    if not fmt:
+        fmt = "vasp" if path.name.lower() in {"poscar", "contcar"} else "xyz"
+    if fmt in {"poscar", "vasp", "contcar"}:
+        if action == "align_atom_order":
+            raise ValueError("periodic_atom_order_requires_lattice_and_constraints")
+        parsed = parse_poscar(path)
+        atoms = list(zip(parsed["atom_symbols"], parsed["cartesian"], strict=True))
+        return atoms, {"input_format": "poscar", "periodic": True, "lattice": parsed["lattice"]}
+    if fmt != "xyz":
+        raise ValueError(f"unsupported_structure_format:{fmt}")
+    return read_single_xyz(path), {"input_format": "xyz", "periodic": False, "lattice": None}
 
 
 def run_rdkit_bridge(action: str, arguments: JsonDict, *, process_executor) -> JsonDict:
@@ -316,119 +361,17 @@ def boundary(payload, status="ok", side_effect_level="P2_local_file_write"):
         **payload,
     }
 
-def write_xyz(path, atoms):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lines = [str(len(atoms)), "generated by Chem Compute RDKit bridge"]
-    for symbol, coord in atoms:
-        lines.append(f"{symbol} {coord[0]:.10f} {coord[1]:.10f} {coord[2]:.10f}")
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-def read_xyz(path):
-    lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
-    count = int(lines[0].strip())
-    atoms = []
-    for line in lines[2:2 + count]:
-        parts = line.split()
-        atoms.append((parts[0], [float(parts[1]), float(parts[2]), float(parts[3])]))
-    if len(atoms) != count:
-        raise ValueError("xyz_atom_count_mismatch")
-    return atoms, {"input_format": "xyz", "periodic": False, "lattice": None}
-
-def read_poscar(path):
-    lines = [line.strip() for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines()]
-    if len(lines) < 8:
-        raise ValueError("poscar_too_short")
-    scale = float(lines[1].split()[0])
-    lattice = [[float(value) * scale for value in lines[index].split()[:3]] for index in range(2, 5)]
-    symbols = lines[5].split()
-    counts_line = lines[6].split()
-    try:
-        counts = [int(float(value)) for value in counts_line]
-    except ValueError as exc:
-        raise ValueError("poscar_symbol_count_line_invalid") from exc
-    if len(symbols) != len(counts) or not symbols or sum(counts) < 1:
-        raise ValueError("poscar_symbol_count_mismatch")
-    cursor = 7
-    if lines[cursor].lower().startswith("s"):
-        cursor += 1
-    coordinate_mode = lines[cursor].lower()
-    cursor += 1
-    atom_count = sum(counts)
-    if len(lines) < cursor + atom_count:
-        raise ValueError("poscar_coordinates_missing")
-    fractional = []
-    for index in range(atom_count):
-        parts = lines[cursor + index].split()
-        if len(parts) < 3:
-            raise ValueError("poscar_coordinate_invalid")
-        fractional.append([float(value) for value in parts[:3]])
-    if coordinate_mode.startswith("d"):
-        cartesian = [
-            [
-                frac[0] * lattice[0][axis]
-                + frac[1] * lattice[1][axis]
-                + frac[2] * lattice[2][axis]
-                for axis in range(3)
-            ]
-            for frac in fractional
-        ]
-    elif coordinate_mode.startswith(("c", "k")):
-        cartesian = [[value * scale for value in coord] for coord in fractional]
-    else:
-        raise ValueError("poscar_coordinate_mode_invalid")
-    atom_symbols = [symbol for symbol, count in zip(symbols, counts) for _ in range(count)]
-    return list(zip(atom_symbols, cartesian)), {
-        "input_format": "poscar",
-        "periodic": True,
-        "lattice": lattice,
-    }
-
-def read_structure(path, input_format=None):
-    requested = str(input_format or "").strip().lower()
-    name = Path(path).name.lower()
-    if requested and requested not in {"xyz", "poscar", "vasp", "contcar"}:
-        raise ValueError(f"unsupported_structure_format:{requested}")
-    if requested == "xyz":
-        return read_xyz(path)
-    if requested in {"poscar", "vasp", "contcar"} or (
-        not requested and name in {"poscar", "contcar"}
-    ):
-        return read_poscar(path)
-    return read_xyz(path)
-
-request = json.loads(sys.argv[1])
+request = json.load(sys.stdin)
+sys.stdout = open(sys.argv[1], "x", encoding="utf-8")
 action = request["action"]
 args = request["arguments"]
 try:
     from rdkit import Chem
     if action in {"check_bond_lengths", "check_clashes", "check_connectivity"}:
-        atoms, structure_info = read_structure(
-            args["structure_path"], args.get("input_format")
-        )
-        periodic_atoms = None
-        if structure_info["periodic"]:
-            from ase import Atoms as ASEAtoms
-
-            periodic_atoms = ASEAtoms(
-                symbols=[symbol for symbol, _coord in atoms],
-                positions=[coord for _symbol, coord in atoms],
-                cell=structure_info["lattice"],
-                pbc=True,
-            )
-        distances = []
-        for i, (_si, ci) in enumerate(atoms):
-            for j, (_sj, cj) in enumerate(atoms):
-                if j <= i:
-                    continue
-                d = (
-                    float(periodic_atoms.get_distance(i, j, mic=True))
-                    if periodic_atoms is not None
-                    else math.dist(ci, cj)
-                )
-                distances.append((i, j, d))
-        min_distance = min((d for _i, _j, d in distances), default=None)
-        max_distance = max((d for _i, _j, d in distances), default=None)
+        atoms, structure_info = request["structures"][0]
+        import numpy as np
+        from ase.geometry import find_mic
+        positions = np.array([coord for _, coord in atoms])
         periodic_table = Chem.GetPeriodicTable()
         covalent_radii = []
         for symbol, _coord in atoms:
@@ -437,11 +380,21 @@ try:
                 raise ValueError(f"unknown_element:{symbol}")
             radius = float(periodic_table.GetRcovalent(atomic_number))
             covalent_radii.append(radius if radius > 0 else 0.8)
-        bond_pairs = [
-            (i, j, d)
-            for i, j, d in distances
-            if d <= covalent_radii[i] + covalent_radii[j] + 0.45
-        ]
+        # Reduce a row at a time. Keep edges, not the dense N x N distances.
+        min_distance = max_distance = None
+        bond_pairs = []
+        radii = np.asarray(covalent_radii)
+        for i in range(len(atoms) - 1):
+            delta = positions[i+1:] - positions[i]
+            if structure_info["periodic"]:
+                _, distances = find_mic(delta, structure_info["lattice"], pbc=True)
+            else:
+                distances = np.linalg.norm(delta, axis=1)
+            low, high = float(distances.min()), float(distances.max())
+            min_distance = low if min_distance is None else min(min_distance, low)
+            max_distance = high if max_distance is None else max(max_distance, high)
+            for offset in np.flatnonzero(distances <= radii[i] + radii[i+1:] + 0.45):
+                bond_pairs.append((i, int(i + 1 + offset), float(distances[offset])))
         adjacency = {index: set() for index in range(len(atoms))}
         for i, j, _d in bond_pairs:
             adjacency[i].add(j)
@@ -512,7 +465,7 @@ try:
             "periodic": structure_info["periodic"],
             "input_refs": [args["structure_path"]],
             "atom_count": len(atoms),
-            "pair_count": len(distances),
+            "pair_count": len(atoms) * (len(atoms) - 1) // 2,
             "bond_count": len(bond_pairs),
             "min_distance": min_distance,
             "max_distance": max_distance,
@@ -570,10 +523,7 @@ try:
         }, status="ok" if not blockers else "REVIEW", side_effect_level="P0_readonly")))
         sys.exit(0)
     if action == "align_atom_order":
-        reference, _reference_info = read_structure(
-            args["reference_path"], args.get("input_format")
-        )
-        target, _target_info = read_structure(args["target_path"], args.get("input_format"))
+        (reference, _), (target, _) = request["structures"]
         ref_symbols = [symbol for symbol, _coord in reference]
         if len(target) != len(reference):
             print(json.dumps(boundary({"blockers": ["atom_count_mismatch"]}, status="BLOCK", side_effect_level="P0_readonly")))
@@ -609,7 +559,12 @@ try:
                 sys.exit(0)
             mapping_basis = "caller_supplied_zero_based_atom_mapping"
         aligned = [target[target_index] for target_index in mapping]
-        write_xyz(args["output_path"], aligned)
+        path = Path(args["output_path"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("x", encoding="utf-8") as output:
+            print(len(aligned), "generated by Chem Compute RDKit bridge", sep="\n", file=output)
+            for symbol, coord in aligned:
+                print(f"{symbol} {coord[0]:.10f} {coord[1]:.10f} {coord[2]:.10f}", file=output)
         print(json.dumps(boundary({
             "output_path": args["output_path"],
             "atom_count": len(aligned),
@@ -639,40 +594,50 @@ except Exception as exc:
         "mmff_optimize",
         "inspect_xyz",
     }
-    command = (
-        [MAIN_PYTHON, str(Path(__file__).with_name("rdkit_molecules.py")), payload]
-        if action in molecular_actions
-        else [MAIN_PYTHON, "-c", code, payload]
-    )
-    result = process_executor(
-        command=command,
-        workdir=str(
-            Path(
-                str(
-                    arguments.get("output_path")
-                    or arguments.get("target_path")
-                    or arguments.get("input_path")
-                    or tempfile.gettempdir()
-                )
+    external = action in molecular_actions
+    if not external:
+        paths = ("reference_path", "target_path") if action == "align_atom_order" else ("structure_path",)
+        try:
+            structures = [
+                _bridge_structure(Path(arguments[key]), arguments.get("input_format"), action)
+                for key in paths
+            ]
+        except (OSError, ValueError) as exc:
+            return structure_boundary(
+                {"blockers": [str(exc)]}, status="BLOCK", side_effect_level="P0_readonly"
             )
-            .resolve()
-            .parent
-        ),
-        timeout_seconds=int(arguments.get("timeout_seconds") or 120),
-        expected_outputs=[str(arguments["output_path"])] if arguments.get("output_path") else [],
-        tool_id=f"rdkit-{action}",
-        env_id="main-python",
-        side_effect_level="P2_local_file_write",
-        qualification_boundary="RDKit structure helper result only",
-    )
-    stdout = str(result.get("stdout") or "").strip()
+        payload = json.dumps({"action": action, "arguments": arguments, "structures": structures})
+    # Process stdout is a bounded diagnostic tail. Keep structured results intact
+    # even when a large periodic connectivity graph exceeds that tail.
+    with tempfile.TemporaryDirectory(prefix="structure-bridge-") as scratch:
+        response = Path(scratch) / "result.json"
+        command = (
+            [MAIN_PYTHON, str(Path(__file__).with_name("rdkit_molecules.py")), payload]
+            if external
+            else [MAIN_PYTHON, "-c", code, str(response)]
+        )
+        workfile = arguments.get("output_path") or arguments.get("target_path") or arguments.get("input_path")
+        result = process_executor(
+            command=command,
+            workdir=str(Path(workfile).resolve().parent) if workfile else scratch,
+            timeout_seconds=int(arguments.get("timeout_seconds") or 120),
+            expected_outputs=[str(arguments["output_path"])] if arguments.get("output_path") else [],
+            tool_id=f"rdkit-{action}",
+            env_id="main-python",
+            side_effect_level="P1_local_process" if action.startswith("check_") else "P2_local_file_write",
+            qualification_boundary="RDKit structure helper result only",
+            **({} if external else {"stdin_text": payload}),
+        )
+        stdout = str(result.get("stdout") or "").strip()
+        if not external and response.is_file():
+            stdout = response.read_text(encoding="utf-8").strip()
     try:
         payload_out = json.loads(stdout.splitlines()[-1]) if stdout else {}
     except json.JSONDecodeError:
         payload_out = {
             "status": "BLOCK",
             "blockers": ["rdkit_bridge_invalid_json"],
-            "stdout": stdout,
+            "stdout": stdout[-1000:],
         }
     if result.get("status") != "completed" or not payload_out:
         payload_out = structure_boundary(
@@ -683,5 +648,14 @@ except Exception as exc:
             status="BLOCK",
             side_effect_level="P0_readonly",
         )
-    payload_out["execution"] = result
+    # The inline helper and its JSON argument can dwarf the scientific result.
+    # Keep the execution identity and byte digests without echoing the program.
+    execution = dict(result)
+    if action not in molecular_actions:
+        execution["command_preview"] = [MAIN_PYTHON, "-c", f"<rdkit-{action}>"]
+        execution["script_sha256"] = hashlib.sha256(code.encode()).hexdigest()
+        execution["request_sha256"] = hashlib.sha256(payload.encode()).hexdigest()
+        if payload_out.get("status") == "ok":
+            execution.pop("stdout", None)
+    payload_out["execution"] = execution
     return payload_out

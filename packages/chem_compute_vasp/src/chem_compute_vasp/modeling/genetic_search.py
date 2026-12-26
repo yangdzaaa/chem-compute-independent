@@ -10,7 +10,7 @@ from chem_compute_core.object_store import (
     ObjectStoreWriteReceipt,
     ObjectStoreWriteRequest,
 )
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
 from chem_compute_vasp.modeling.adapters import (
     snapshot_from_ase,
@@ -28,7 +28,7 @@ class GeneticSearchRequest(ModelingRequestBase):
     initial_structures: tuple[LocalStructureSnapshot, ...] = Field(min_length=2, max_length=256)
     population_size: int = Field(default=8, ge=2, le=128)
     generations: int = Field(default=3, ge=1, le=100)
-    random_seed: int = Field(default=0, ge=0)
+    random_seed: int = Field(default=0, ge=0, le=2**32 - 1)
     fitness_calculator_ref: str = Field(min_length=1)
     fitness_calculator_version: str = Field(min_length=1)
     fitness_model_ref: str = Field(min_length=1)
@@ -44,6 +44,14 @@ class GeneticSearchRequest(ModelingRequestBase):
             raise ValueError("at least one GA operation probability must be positive")
         if self.population_size > len(self.initial_structures):
             raise ValueError("population_size cannot exceed initial_structures")
+        first = self.initial_structures[0]
+        for structure in self.initial_structures:
+            if structure.constraints:
+                raise ValueError("ASE-GA operators do not preserve frozen sites")
+            if sorted(structure.species) != sorted(first.species) or structure.pbc != first.pbc:
+                raise ValueError("genetic fitness requires identical composition and PBC")
+            if self.crossover_probability and structure.lattice_angstrom != first.lattice_angstrom:
+                raise ValueError("ASE-GA fixed-cell crossover requires identical cells")
         return self
 
 
@@ -55,7 +63,7 @@ class GeneticCandidateRecord(BaseModel):
     generation: int = Field(ge=0)
     parent_candidate_ids: tuple[str, ...] = ()
     operation: str = Field(min_length=1)
-    fitness: float
+    fitness: FiniteFloat
     fitness_calculator_ref: str = Field(min_length=1)
     fitness_calculator_version: str = Field(min_length=1)
     fitness_model_ref: str = Field(min_length=1)
@@ -138,8 +146,17 @@ def run_genetic_search(
     from ase_ga.standardmutations import RattleMutation
 
     input_sha = _hash(request.model_dump(mode="json", exclude={"decision_context", "generations"}))
+    version = f"ase-ga {dependency_version('ase-ga')}; ase {dependency_version('ase')}"
     if resume_from is not None:
-        if resume_from.input_sha256 != input_sha or resume_from.request_id != request.request_id:
+        deserialize_genetic_search_session(resume_from.model_dump_json().encode())
+        if (
+            resume_from.input_sha256 != input_sha
+            or resume_from.request_id != request.request_id
+            or resume_from.algorithm_version != version
+            or resume_from.current_generation > request.generations
+            or resume_from.model_dump(mode="json", include={"decision_context"})
+            != request.model_dump(mode="json", include={"decision_context"})
+        ):
             raise ValueError("genetic search resume checkpoint does not match request")
         if resume_from.current_generation >= request.generations:
             return resume_from
@@ -154,16 +171,13 @@ def run_genetic_search(
             )
         )
         records = list(resume_from.candidates)
-        population = [
-            snapshot_to_ase(item.structure)
-            for item in records
-            if item.generation == resume_from.current_generation
-        ]
-        population_ids = [
-            item.candidate_id
-            for item in records
-            if item.generation == resume_from.current_generation
-        ]
+        # Stable truncation over parents + children keeps earlier candidates on
+        # ties. Applying it once to the append-only history gives the same elite set.
+        elite = sorted(records, key=lambda item: item.fitness)[: request.population_size]
+        if len(elite) != request.population_size:
+            raise ValueError("incomplete genetic search checkpoint")
+        population = [snapshot_to_ase(item.structure) for item in elite]
+        population_ids = [item.candidate_id for item in elite]
         next_index = len(records)
         start_generation = resume_from.current_generation + 1
     else:
@@ -190,6 +204,7 @@ def run_genetic_search(
             next_index += 1
         start_generation = 1
 
+    scores = {item.candidate_id: item.fitness for item in records}
     blmin = _minimum_distance_map(population[0])
     crossover = CutAndSplicePairing(Atoms(), len(population[0]), blmin, rng=rng)
     mutation = RattleMutation(blmin, len(population[0]), rattle_strength=0.2, rng=rng)
@@ -202,7 +217,7 @@ def run_genetic_search(
     for generation in range(start_generation, request.generations + 1):
         scored = sorted(
             zip(population, population_ids, strict=True),
-            key=lambda item: _fitness_for_id(records, item[1]),
+            key=lambda item: scores[item[1]],
         )
         children: list[tuple[Atoms, tuple[str, ...], str]] = []
         attempts = 0
@@ -218,7 +233,7 @@ def run_genetic_search(
                 parent_ids = (scored[parent_index][1],)
             for parent, parent_id in zip(parents, parent_ids, strict=True):
                 parent.info["confid"] = parent_id
-                parent.info["key_value_pairs"] = {"raw_score": -_fitness_for_id(records, parent_id)}
+                parent.info["key_value_pairs"] = {"raw_score": -scores[parent_id]}
                 parent.info["data"] = {}
             child, description = operator.get_new_individual(parents)
             if child is not None:
@@ -241,13 +256,15 @@ def run_genetic_search(
                 index=next_index,
             )
             records.append(record)
-            new_population.append(child)
+            scores[record.candidate_id] = record.fitness
+            # Use the same stored fractional coordinates as a resumed run.
+            new_population.append(snapshot_to_ase(snapshot))
             new_ids.append(record.candidate_id)
             next_index += 1
         combined = list(zip(population, population_ids, strict=True)) + list(
             zip(new_population, new_ids, strict=True)
         )
-        combined.sort(key=lambda item: _fitness_for_id(records, item[1]))
+        combined.sort(key=lambda item: scores[item[1]])
         population, population_ids = (
             [item[0] for item in combined[: request.population_size]],
             [item[1] for item in combined[: request.population_size]],
@@ -268,7 +285,7 @@ def run_genetic_search(
             float(state[4]),
         ),
         candidates=tuple(records),
-        algorithm_version=f"ase-ga {dependency_version('ase-ga')}; ase {dependency_version('ase')}",
+        algorithm_version=version,
         model_provenance={
             "calculator_ref": request.fitness_calculator_ref,
             "calculator_version": request.fitness_calculator_version,
@@ -311,10 +328,6 @@ def _record(
         fitness_model_sha256=request.fitness_model_sha256,
         structure_sha256=snapshot.content_sha256,
     )
-
-
-def _fitness_for_id(records: list[GeneticCandidateRecord], candidate_id: str) -> float:
-    return next(item.fitness for item in records if item.candidate_id == candidate_id)
 
 
 def _minimum_distance_map(atoms: Any) -> dict[tuple[int, int], float]:

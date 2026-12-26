@@ -15,6 +15,7 @@ from xml.etree import ElementTree
 
 import numpy as np
 
+from chem_compute_vasp.modeling._generated_geometry import _surface_image_shifts
 from chem_compute_vasp.modeling.adapters import snapshot_to_ase
 from chem_compute_vasp.modeling.defects import DefectModelingRequest, enumerate_defect_candidates
 from chem_compute_vasp.modeling.elastic import ElasticStrainRequest, build_elastic_strain_candidates
@@ -206,6 +207,9 @@ def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> 
             if prod(repeat) * len(atoms) > 10000:
                 raise ValueError("convergence_structure_too_large")
             atoms = atoms.repeat(repeat)
+            if axis == "vacuum":
+                shifts = _surface_image_shifts(atoms.cell.array, atoms.positions)
+                atoms.positions += shifts[:, None] * atoms.cell[2]
             if axis in ("layers", "vacuum"):
                 gap = value if axis == "vacuum" else request["vacuum_angstrom"]
                 atoms.center(vacuum=gap / 2, axis=2)
@@ -1222,11 +1226,12 @@ def build_specialized_series(kind: str, request: dict[str, Any], parameters: dic
     if kind == "phonon":
         candidates = build_phonon_displacements(model)
     elif kind == "elastic":
-        # The existing generator left-multiplies row lattice vectors. Limit
-        # this first connection to an aligned cubic cell so the supplied
-        # symmetric deformation has the same Cartesian components.
+        # In the legacy lattice convention F - I only coincides with a
+        # Cartesian strain for an aligned cubic basis in the general case.
         cell = np.asarray(source.lattice_angstrom)
-        if not np.allclose(cell, np.eye(3) * cell[0, 0], atol=1e-8) or cell[0, 0] <= 0:
+        if model.deformation_convention == "lattice_left" and (
+            not np.allclose(cell, np.eye(3) * cell[0, 0], atol=1e-8, rtol=0) or cell[0, 0] <= 0
+        ):
             raise ValueError("elastic_series_v1_requires_axis_aligned_cubic_source_cell")
         if len(model.strain_matrices) < 6:
             raise ValueError("elastic_series_requires_six_independent_strain_directions")
@@ -1234,7 +1239,7 @@ def build_specialized_series(kind: str, request: dict[str, Any], parameters: dic
         for deformation in model.strain_matrices:
             array = np.asarray(deformation)
             strain = array - np.eye(3)
-            if not np.allclose(array, array.T, atol=1e-10) or np.max(np.abs(strain)) > 0.02:
+            if not np.allclose(array, array.T, atol=1e-10, rtol=0) or np.max(np.abs(strain)) > 0.02 + 1e-14:
                 raise ValueError("elastic_series_v1_requires_symmetric_small_deformations_le_0.02")
             strains.append([strain[0, 0], strain[1, 1], strain[2, 2],
                             strain[1, 2], strain[0, 2], strain[0, 1]])
@@ -1535,6 +1540,13 @@ def specialized_analysis_calls(kind: str, request: dict[str, Any], parameters: d
             "forces": [item["forces"] for item in candidates],
         })]
     if kind == "elastic":
+        if (
+            not observations or observations[0]["metadata"]["role"] != "host"
+            or len(candidates) != len(request["strain_matrices"])
+            or len(observations) != len(candidates) + 1
+            or any(item["metadata"].get("index") != i for i, item in enumerate(candidates))
+        ):
+            raise ValueError("elastic_observations_must_match_generated_series_order")
         host = observations[0]
         return [("vasp_modeling_elastic_analyze", {
             **base, "strain_matrices": [(np.asarray(d) - np.eye(3)).tolist()

@@ -3,8 +3,8 @@ from __future__ import annotations
 from pydantic import Field
 
 from chem_compute_vasp.modeling.adapters import (
+    pymatgen_supercell,
     snapshot_from_pymatgen_supercell,
-    snapshot_to_pymatgen,
 )
 from chem_compute_vasp.modeling.common import (
     LocalModelCandidate,
@@ -21,8 +21,7 @@ class SupercellModelingRequest(ModelingRequestBase):
 
 def build_supercell_candidate(request: SupercellModelingRequest) -> LocalModelCandidate:
     request.validate_decisions()
-    structure = snapshot_to_pymatgen(request.source_structure)
-    structure.make_supercell([list(row) for row in request.scaling_matrix])
+    structure = pymatgen_supercell(request.source_structure, request.scaling_matrix)
     snapshot = snapshot_from_pymatgen_supercell(
         structure,
         source_snapshot=request.source_structure,
