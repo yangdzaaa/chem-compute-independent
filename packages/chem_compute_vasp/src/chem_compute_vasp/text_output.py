@@ -276,6 +276,23 @@ class RelaxationStep:
         }
 
 
+def _requires_frame_cell(structure: Path) -> bool:
+    """Read the local constraint policy only for a mixed direct-coordinate mask."""
+    from chem_compute_vasp.calculation_analysis import incar_values, variable_cell
+
+    incar = structure.with_name("INCAR")
+    try:
+        if incar.is_symlink():
+            return True
+        if not incar.is_file():
+            return False
+        with incar.open("rb") as stream:
+            data = stream.read(65_537)
+        return len(data) > 65_536 or variable_cell(incar_values(data.decode(errors="replace")))
+    except OSError:
+        return True
+
+
 def stream_outcar_summary(
     path: Path,
     buffer_bytes: int = 2_000_000,
@@ -289,6 +306,8 @@ def stream_outcar_summary(
     history_limit: int | None = None,
     include_final_force_vectors: bool = False,
     observe: Callable[[str], None] | None = None,
+    source_out: JsonDict | None = None,
+    require_observed_lattice: bool | None = None,
 ) -> JsonDict:
     def start_run():
         return outcar_collector(
@@ -299,6 +318,7 @@ def stream_outcar_summary(
             health_options=health_options,
             history_limit=history_limit,
             include_final_force_vectors=include_final_force_vectors,
+            require_observed_lattice=require_observed_lattice,
         )
 
     consume, snapshot = start_run()
@@ -322,6 +342,8 @@ def stream_outcar_summary(
             observe(text)
 
     identity = scan_text_log(path, consume_block, buffer_bytes=buffer_bytes, contents=contents)
+    if source_out is not None:
+        source_out.update(identity)
     return {**snapshot(), **identity, "run_header_count": headers}
 
 
@@ -335,6 +357,7 @@ def outcar_collector(
     history_limit: int | None = None,
     checkpoint: JsonDict | None = None,
     include_final_force_vectors: bool = False,
+    require_observed_lattice: bool | None = None,
 ):
     """Share one line parser between complete scans and local progress observations."""
     summary: JsonDict = {
@@ -380,6 +403,11 @@ def outcar_collector(
             forces = ForceMetrics.from_poscar(
                 structure.read_text(encoding="utf-8"), capture_final_step=capture_relaxation_step
             )
+            if forces.lattice is not None and (
+                require_observed_lattice if require_observed_lattice is not None else _requires_frame_cell(structure)
+            ):
+                # A bounded variable-cell suffix may have lost the frame's basis.
+                forces.lattice = []
         elif structure.is_file():
             forces = ForceMetrics(poscar_free_mask(structure), capture_final_step=capture_relaxation_step)
     except (ValueError, IndexError, OSError) as exc:
@@ -419,6 +447,17 @@ def outcar_collector(
         if summary["version_line"] is None:
             summary["version_line"] = first_matching_line(text, "vasp.")
         for line in text.splitlines():
+            # Dense band tables carry no named records. Keep the physical line
+            # count and always feed rows to an open geometry or spin table.
+            if (forces.rows is None and forces.cell_rows is None
+                    and (relaxation is None or (
+                        relaxation.cell_rows is None and not relaxation.reading_input_positions
+                    ))
+                    and (health is None or not (health.reading_kpoints or health.reading_moments))
+                    and not line.strip(" \t0123456789.+-EeDd")):
+                if relaxation is not None:
+                    relaxation.line_number += 1
+                continue
             if re.match(r"^\s*vasp\.\d", line):
                 summary["run_header_count"] += 1
                 summary["ionic_settings"].clear()

@@ -51,10 +51,14 @@ def inspect_file(path: str, name: str) -> "dict[str, Any]":
     if os.path.islink(path) or not os.path.isfile(path):
         raise ValueError("checkpoint_missing_or_symlink:" + name)
     before = os.stat(path)
+    if before.st_size == 0:
+        raise ValueError("checkpoint_empty")
     result: dict[str, Any] = {"bytes": before.st_size}
     digest = hashlib.sha256()
     with open(path, "rb") as stream:
         if name == "WAVECAR":
+            if before.st_size < 24:
+                raise ValueError("wavecar_truncated")
             record, spin, tag = struct.unpack("<3d", stream.read(24))
             if (
                 any(not math.isfinite(v) or int(v) != v for v in (record, spin, tag))
@@ -64,6 +68,8 @@ def inspect_file(path: str, name: str) -> "dict[str, Any]":
             ):
                 raise ValueError("wavecar_header_unsupported")
             record, spin = int(record), int(spin)
+            if before.st_size < 4 * record:
+                raise ValueError("wavecar_truncated")
             stream.seek(record)
             values = struct.unpack("<12d", stream.read(96))
             nk, nb, cutoff = values[:3]
@@ -188,17 +194,34 @@ def inspect_file(path: str, name: str) -> "dict[str, Any]":
 
 def inspect_directory(directory: str, names: "list[str]") -> "dict[str, dict[str, Any]]":
     result = {name: inspect_file(os.path.join(directory, name), name) for name in names}
+    if "WAVECAR" not in result:
+        return result
     # Effective dimensions are authoritative, including automatic NBANDS padding.
     import re
 
+    log = os.path.join(directory, "OUTCAR")
+    if os.path.islink(log) or not os.path.isfile(log):
+        raise ValueError("wavecar_outcar_missing_or_symlink")
+    before = os.stat(log)
+    headers = 0
+    dimension = re.compile(r"\b(NKPTS|NBANDS)\s*=\s*(\d+)")
     dimensions: dict[str, int] = {}
-    with open(os.path.join(directory, "OUTCAR"), errors="replace") as stream:
+    with open(log, errors="replace") as stream:
         for line in stream:
-            for key in ("NKPTS", "NBANDS"):
-                match = re.search(key + r"\s*=\s*(\d+)", line)
-                if match:
-                    dimensions[key.lower()] = int(match.group(1))
-    if "WAVECAR" in result and any(
+            if "vasp." in line and line.lstrip().startswith("vasp."):
+                headers += 1
+                if headers > 1:
+                    raise ValueError("wavecar_outcar_multiple_runs")
+            if "NKPTS" in line or "NBANDS" in line:
+                for key, count in dimension.findall(line):
+                    dimensions[key.lower()] = int(count)
+    after = os.stat(log)
+    if os.path.islink(log) or any(
+        getattr(before, key) != getattr(after, key)
+        for key in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+    ):
+        raise ValueError("wavecar_outcar_changed")
+    if any(
         result["WAVECAR"][key] != dimensions.get(key) for key in ("nkpts", "nbands")
     ):
         raise ValueError("wavecar_outcar_dimensions_mismatch")

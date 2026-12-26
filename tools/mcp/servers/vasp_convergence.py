@@ -60,6 +60,7 @@ def vasp_parse_outcar_summary(arguments: JsonDict, *, observe: Callable[[str], N
                 int(arguments.get("max_bytes") or 2_000_000),
                 health_options=arguments.get("_health_options"),
                 poscar_path=arguments.get("_poscar_path"),
+                require_observed_lattice=arguments.get("_require_observed_lattice"),
                 observe=observe,
             ),
         },
@@ -339,6 +340,8 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
 
 
 def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[str], None] | None = None) -> JsonDict:
+    from chem_compute_vasp.calculation_analysis import variable_cell
+
     from servers.vasp_family_checks import parse_incar, parse_incar_text
     from servers.vasp_incar_profiles import normalize_incar_value, normalize_profile
     from servers.vasp_parser_snapshots import vasp_parse_oszicar
@@ -360,12 +363,16 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
         str(arguments.get("runbook") or (Path(workdir) / "runbook.md" if workdir else ""))
     )
     oszicar = vasp_parse_oszicar({"path": str(oszicar_path)}) if oszicar_path.is_file() else None
+    incar = parse_incar(Path(workdir) / "INCAR") if workdir else {}
+    if not incar and arguments.get("incar_text"):
+        incar = parse_incar_text(str(arguments["incar_text"]))
     outcar = (
         vasp_parse_outcar_summary(
             {
                 "path": str(outcar_path),
                 "max_bytes": 2_000_000,
                 "_health_options": {**arguments, "_all_imaginary_modes": True},
+                "_require_observed_lattice": variable_cell(incar),
                 "_poscar_path": Path(arguments["poscar"]) if arguments.get("poscar") else None,
             },
             observe=observe_outcar,
@@ -388,9 +395,6 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
         if summary and not structure_issues:
             contcar_summary = {"path": str(contcar_path), **summary}
     runbook_summary = parse_runbook_summary(runbook_path) if runbook_path.is_file() else None
-    incar = parse_incar(Path(workdir) / "INCAR") if workdir else {}
-    if not incar and arguments.get("incar_text"):
-        incar = parse_incar_text(str(arguments["incar_text"]))
     convergence = classify_vasp_convergence(
         task_type=optional_string(arguments.get("task_type")),
         incar=incar,

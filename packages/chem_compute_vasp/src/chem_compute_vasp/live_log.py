@@ -24,7 +24,7 @@ from chem_compute_vasp.text_output import outcar_collector
 _HISTORY = 12
 _CACHE_LOCK = Lock()
 _CHECKPOINT_LIMIT = 4 * 1024 * 1024
-_CHECKPOINT_VERSION = "vasp-live-log-v10"
+_CHECKPOINT_VERSION = "vasp-live-log-v11"
 _NUMBER = r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?)"
 _ELECTRONIC_ROW = re.compile(
     rf"^\s*(?:DAV|RMM|CG)\s*:\s*(\d+)\s+{_NUMBER}\s+{_NUMBER}\s+{_NUMBER}(?=\s|$)"
@@ -241,6 +241,7 @@ class _Cursor:
         self.lock = Lock()
         self.stamp: tuple[int, ...] | None = None
         self.poscar: tuple[int, ...] | None = None
+        self.incar: tuple[int, ...] | None = None
         self.offset = 0
         self.segment = 1
         self.signature = b""
@@ -265,6 +266,9 @@ class _Cursor:
 
     def restore(self, source: dict, structure: Path, kind: str, poscar, before) -> bool:
         try:
+            if (kind == "OUTCAR" and source["parser"]["forces"]["lattice"] is not None
+                    and tuple(source["incar"] or ()) != (self.incar or ())):
+                return False
             stamp = tuple(source["stamp"])
             recorded_poscar = tuple(source["poscar"]) if source["poscar"] is not None else None
             if (len(stamp) != len(before) or stamp[:2] != before[:2] or stamp[2] > before[2]
@@ -282,6 +286,7 @@ class _Cursor:
 
     def export(self) -> dict:
         return {
+            "incar": self.incar,
             "stamp": self.stamp, "poscar": self.poscar, "offset": self.offset, "segment": self.segment,
             "header_seen": self.header_seen, "ionic": self.ionic, "settings": self.settings,
             "signature": self.signature.hex(),
@@ -379,6 +384,11 @@ def observe_log(
             raise ValueError("incremental_append_only_protection_required")
         poscar = _structure(structure) if kind == "OUTCAR" else None
         input_stamp = _structure(incar)
+        if (kind == "OUTCAR" and cursor.stamp and cursor.incar != input_stamp
+                and cursor.parser_state["forces"]["lattice"] is not None):
+            # A changed ISIF can invalidate all earlier mixed-mask projections.
+            cursor.stamp = None
+        cursor.incar = input_stamp
         target = _checkpoint_file(path, kind, prefix_verification) if persistent_cursor else None
         restored = False
         checkpoint_bytes_read = checkpoint_bytes_written = 0

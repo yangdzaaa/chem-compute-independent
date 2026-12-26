@@ -66,7 +66,9 @@ def stage_remote_inputs(arguments, executor):
     if checkpoints and (
         set(identity) != checkpoints
         or any(
-            identity[name].get("sha256")
+            not isinstance(identity[name], dict)
+            or not re.fullmatch(r"[a-f0-9]{64}", str(identity[name].get("sha256", "")))
+            or identity[name].get("sha256")
             != (arguments.get("expected_remote_hashes") or {}).get(name)
             for name in checkpoints
         )
@@ -256,6 +258,23 @@ def stage_remote_inputs(arguments, executor):
     }
 
 
+def _restart_parent_mismatch(record, digests):
+    """Check the parent's recorded bytes before any restart transformations."""
+    for name, digest in digests.items():
+        section = "input_identity" if name in INPUTS else "output_identity"
+        entry = (record.get(section) or {}).get(name)
+        if entry is not None and (
+            not isinstance(entry, dict)
+            or str(entry.get("sha256") or "").removeprefix("sha256:") != digest
+        ):
+            return {
+                "status": "blocked",
+                "blockers": ["restart_parent_identity_mismatch:" + name],
+                "submission_performed": False,
+            }
+    return None
+
+
 def recover_remote_geometry(arguments, source, record, executor):
     from project_layout import recovery_paths
     from project_tasks import latest_task, save_task_event, task_directory
@@ -379,6 +398,20 @@ def recover_remote_geometry(arguments, source, record, executor):
     snapshot = vasp.vasp_validate_input_set({**source, "backend": "remote", "workdir": old})
     if snapshot.get("status") != "ok":
         return snapshot
+    snapshot_dir = Path(snapshot["snapshot_workdir"])
+    input_metadata = {row["name"]: row for row in snapshot.get("remote", {}).get("files", [])}
+    # Only the original remote POTCAR digest is authoritative. The local file
+    # is a redacted summary. Reuse the three other verified byte strings below.
+    potential = input_metadata.get("POTCAR", {}).get("sha256")
+    if not re.fullmatch(r"[a-f0-9]{64}", str(potential)):
+        raise ValueError("source_potential_identity_required")
+    inputs = {name: (snapshot_dir / name).read_bytes() for name in ("POSCAR", "INCAR", "KPOINTS")}
+    digests = {name: hashlib.sha256(raw).hexdigest() for name, raw in inputs.items()}
+    for name, digest in digests.items():
+        if name in input_metadata and input_metadata[name].get("sha256") != digest:
+            raise ValueError("restart_snapshot_changed:" + name)
+    if mismatch := _restart_parent_mismatch(record, {**digests, "POTCAR": potential}):
+        return mismatch
     root = str(source["remote_root"])
     contcar = old + "/CONTCAR"
     read_command = "\n".join(
@@ -402,15 +435,20 @@ def recover_remote_geometry(arguments, source, record, executor):
         side_effect_level="P3_remote_probe",
         expected_outputs=[],
     )
-    if observation.get("status") != "completed":
-        return {"status": "blocked", "blockers": ["restart_geometry_read_failed"]}
-    data = base64.b64decode(str(observation.get("stdout") or ""), validate=False)
+    if observation.get("status") != "completed" or observation.get("stdout_truncated"):
+        return {
+            "status": "blocked", "blockers": ["restart_geometry_read_failed"],
+            "submission_performed": False,
+        }
+    data = base64.b64decode("".join(str(observation.get("stdout") or "").split()), validate=True)
+    if mismatch := _restart_parent_mismatch(record, {"CONTCAR": hashlib.sha256(data).hexdigest()}):
+        return mismatch
     from chem_compute_vasp.calculation_analysis import compare_geometry_text
 
-    reference = (Path(snapshot["snapshot_workdir"]) / "POSCAR").read_text()
+    reference = inputs["POSCAR"].decode("utf-8")
     from chem_compute_vasp.calculation_analysis import incar_values
 
-    incar = incar_values((Path(snapshot["snapshot_workdir"]) / "INCAR").read_text())
+    incar_text = inputs["INCAR"].decode("utf-8")
     geometry = compare_geometry_text(
         reference, data.decode("utf-8"), source.get("scientific_spec") or {}
     )
@@ -465,15 +503,29 @@ def recover_remote_geometry(arguments, source, record, executor):
             side_effect_level="P3_remote_probe",
             expected_outputs=[],
         )
-        if observed.get("status") != "completed":
+        if observed.get("status") != "completed" or observed.get("stdout_truncated"):
+            # Do not embed the full remote Python program or arbitrary stderr.
+            reason = str(observed.get("stderr") or "").strip()
+            if not re.fullmatch(r"(?:wavecar|chgcar|checkpoint|poscar)_[a-z_]+", reason):
+                reason = "checkpoint_probe_failed"
             return {
                 "status": "blocked",
                 "blockers": ["checkpoint_integrity_failed"],
-                "inspection": observed,
+                "inspection": {
+                    "status": observed.get("status"), "exit_code": observed.get("exit_code"),
+                    "failure_class": observed.get("failure_class"), "reason": reason,
+                    "artifacts": names,
+                },
+                "submission_performed": False,
             }
         metadata = json.loads(observed["stdout"])
-        snapshot_dir = Path(snapshot["snapshot_workdir"])
-        incar_text = (snapshot_dir / "INCAR").read_text()
+        if not isinstance(metadata, dict) or set(metadata) != set(names) or any(
+            not isinstance(row, dict) or not re.fullmatch(r"[a-f0-9]{64}", str(row.get("sha256", "")))
+            for row in metadata.values()
+        ):
+            raise ValueError("verified_checkpoint_identity_required")
+        if mismatch := _restart_parent_mismatch(record, {name: metadata[name]["sha256"] for name in names}):
+            return mismatch
         updates = validate_restart(incar_text, data.decode(), metadata, mode)
         incar = incar_values(render_incar_stage(incar_text, updates))
         reasons = {
@@ -541,22 +593,19 @@ def recover_remote_geometry(arguments, source, record, executor):
         write_new_bytes(local / "INCAR", annotated_incar.encode("utf-8"))
         for name in ("POSCAR", "KPOINTS"):
             write_new_bytes(
-                local / name, data if name == "POSCAR" else (snapshot_dir / name).read_bytes()
+                local / name, data if name == "POSCAR" else inputs[name]
             )
         next_args["remote_input_sources"] = {
             "POTCAR": old + "/POTCAR",
             **{name: old + "/" + name for name in names},
         }
-        input_metadata = {row["name"]: row for row in snapshot.get("remote", {}).get("files", [])}
         next_args["expected_remote_hashes"] = {name: metadata[name]["sha256"] for name in names}
-        if not input_metadata.get("POTCAR", {}).get("sha256"):
-            raise ValueError("source_potential_identity_required")
-        next_args["expected_remote_hashes"]["POTCAR"] = input_metadata["POTCAR"]["sha256"]
+        next_args["expected_remote_hashes"]["POTCAR"] = potential
         binding = {
             name: hashlib.sha256((local / name).read_bytes()).hexdigest()
             for name in ("INCAR", "POSCAR", "KPOINTS")
         }
-        binding["POTCAR"] = input_metadata["POTCAR"]["sha256"]
+        binding["POTCAR"] = potential
         for details in metadata.values():
             details["target_input_sha256"] = binding
         next_args["restart_identity"] = metadata

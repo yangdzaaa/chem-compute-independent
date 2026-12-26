@@ -55,6 +55,7 @@ def _plan_preparation_resources(intent, *, target):
                 "dry_run": True,
             },
             plan_only=True,
+            expected_plan=intent.previous_plan or None,
         )
         resource_plan = _compact_vasp_submission_receipt(planned)
         if planned.get("blockers"):
@@ -139,6 +140,7 @@ def _reuse_prepared_inputs(intent, resource_plan, *, recompiled=False):
                 **previous_plan,
                 "script_sha256": resource_plan["script_sha256"],
                 "resource_plan_sha256": resource_plan["resource_plan_sha256"],
+                "selected_nodes": resource_plan["selected_nodes"],
             }
             cached = submit_vasp_job(
                 {**nested_preflight, **arguments, "workdir": remote_workdir, "dry_run": True},
@@ -434,8 +436,9 @@ def prepare_vasp_project(arguments, *, project_root, task_id, workdir, backend, 
             preparation_plan["adsorption_scientific_review"] = preflight["adsorption_scientific_review"]
         if preflight.get("jobsub"):
             preparation_plan["jobsub"] = preflight["jobsub"]["profile"]
-        if "authorized_nodes" in preflight:
-            preparation_plan["authorized_nodes"] = preflight["authorized_nodes"]
+        for field in ("authorized_nodes", "selected_nodes", "selected_nodes_role"):
+            if field in preflight:
+                preparation_plan[field] = preflight[field]
         input_identity = {
             name: {field: identity[field] for field in ("sha256", "bytes") if field in identity}
             for name, identity in (preflight.get("input_identity") or {}).items()

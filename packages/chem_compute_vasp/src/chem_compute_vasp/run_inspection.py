@@ -10,8 +10,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from chem_compute_vasp.calculation_analysis import compare_geometry_text, incar_values
-from chem_compute_vasp.diagnostic_trends import summarize_output_trends
+from chem_compute_vasp.calculation_analysis import (
+    compare_geometry_text,
+    incar_values,
+    variable_cell,
+)
+from chem_compute_vasp.diagnostic_trends import latest_outcar_segment, summarize_output_trends
 from chem_compute_vasp.monitor_convergence import EVIDENCE_SCHEMA, assess_monitor_convergence
 from chem_compute_vasp.text_output import outcar_collector
 from chem_compute_vasp.walltime_monitor import parse_slurm_duration
@@ -85,12 +89,13 @@ def _live_metrics(texts, window):
             path / "POSCAR",
             health_options={},
             project_lattice_forces=True,
+            require_observed_lattice=variable_cell(incar_values(texts.get("INCAR", ""))),
             history_limit=20,
         )
         # A restart may append a fresh run to a prior OUTCAR.
-        headers = list(re.finditer(r"(?im)^\s*vasp\.", window))
-        consume(window[headers[-1].start() :] if headers else window)
-        return snapshot()
+        segment, restarted = latest_outcar_segment(window)
+        consume(segment)
+        return {**snapshot(), "restart_in_window": restarted}
 
 
 def _structure(texts, allowed, rules):
@@ -105,7 +110,12 @@ def _structure(texts, allowed, rules):
     if not allowed or not texts.get("CONTCAR"):
         return result
     try:
-        comparison = compare_geometry_text(texts["POSCAR"], texts["CONTCAR"], rules)
+        params = incar_values(texts.get("INCAR", ""))
+        comparison = compare_geometry_text(
+            texts["POSCAR"], texts["CONTCAR"], rules,
+            allow_cell_change=variable_cell(params) and params.get("NSW", "0") != "0"
+            and params.get("IBRION", "-1") != "-1",
+        )
         problems = comparison["blockers"]
         if rules:
             result["scope"] += "_and_requested_bonds"
@@ -230,6 +240,10 @@ def inspect_job(
             ibrion = _number(params.get("IBRION", ibrion), int)
             if native["status"] == "window":
                 metrics = _live_metrics(texts, native["window"])
+                if metrics["restart_in_window"]:
+                    # Do not carry old raw forces, energies or SCF warnings
+                    # into the current launch before it emits its first step.
+                    progress = {}
             else:
                 metrics = native["forces"]
             detailed = True
@@ -256,14 +270,12 @@ def inspect_job(
     if active is not None and history:
         recent = [r["active_max_force_ev_per_ang"] for r in history[-5:]]
         source = "projected_active_atoms"
-        if len(recent) >= 5:
-            detail_trend = summarize_output_trends(metrics, None)["force_trend"]
-            trend = {
-                k: detail_trend[k]
-                for k in ("label", "window_steps", "theil_sen_slope_ev_per_ang_per_step")
-            }
-        elif trend:
-            trend = dict(trend, source=progress.get("force_source"))
+        # A raw or pre-restart series cannot diagnose a stall in the active suffix.
+        detail_trend = summarize_output_trends(metrics, None)["force_trend"]
+        trend = {
+            k: detail_trend[k]
+            for k in ("label", "window_steps", "theil_sen_slope_ev_per_ang_per_step")
+        } if detail_trend else {}
     label = {"down": "improving", "up": "rising", "flat": "flat"}.get(trend.get("label"), "unknown")
     electronic = (
         metrics.get("last_electronic_iteration")
@@ -274,7 +286,7 @@ def inspect_job(
     contact = electronic >= nelm if electronic and nelm else None
     markers = set(
         _MARKERS.findall(
-            " ".join(
+            "" if metrics.get("restart_in_window") else " ".join(
                 str(task.get(key) or "") for key in ("vasp_err_tail", "outcar_tail", "oszicar_tail")
             )
         )
@@ -326,8 +338,6 @@ def inspect_job(
             blockers.extend(result["blockers"])
             if not native.get("normal_termination"):
                 blockers.append("normal_termination_missing")
-            if native.get("run_headers", 0) > 1:
-                blockers.append("multiple_outcar_runs")
             if nsw and ibrion is None:
                 blockers.append("ionic_method_unverified")
             ended = _epoch(job.get("EndTime"))

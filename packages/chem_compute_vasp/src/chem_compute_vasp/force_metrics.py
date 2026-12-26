@@ -32,6 +32,7 @@ class ForceMetrics:
         self.first: dict[str, float | int | None] | None = None
         self.capture_final_step = capture_final_step
         self.lattice = lattice
+        self.observed_lattice = False
         self.cell_rows = None
         self.last_lattice = None
         self.last_active: list[float] = []
@@ -113,7 +114,13 @@ class ForceMetrics:
                 if self.mask and self.atom_count != len(self.mask):
                     self.mask_warning = "poscar_nions_mismatch"
         if self.lattice is not None:
+            if not self.observed_lattice and "ISIF" in line and re.search(
+                r"\bISIF\s*=\s*[3-8]\b", line
+            ):
+                # The POSCAR basis is insufficient for a variable-cell output.
+                self.lattice = []
             if "direct lattice vectors" in line and "reciprocal lattice vectors" in line:
+                self.observed_lattice = True
                 self.cell_rows = []
                 self.lattice = []  # incomplete header invalidates the previous basis
             elif self.cell_rows is not None:
@@ -145,8 +152,9 @@ class ForceMetrics:
                     if self.track_positions:
                         self.positions.append(values[:3])
                     return
-            separator = set(line.strip()) <= {"-"}
-            if self.rows and (separator or not self.capture_final_step):
+            # Some NEB extracts omit the dashed rule before the drift footer.
+            separator = set(line.strip()) <= {"-"} or line.lstrip().startswith("total drift:")
+            if self.rows and separator:
                 self.finish_block()
             elif not separator:
                 self.rows = None

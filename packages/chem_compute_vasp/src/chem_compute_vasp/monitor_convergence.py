@@ -12,7 +12,11 @@ from pathlib import Path
 from textwrap import dedent
 from typing import Any
 
-from chem_compute_vasp.calculation_analysis import compare_geometry_text, incar_values
+from chem_compute_vasp.calculation_analysis import (
+    compare_geometry_text,
+    incar_values,
+    variable_cell,
+)
 from chem_compute_vasp.force_metrics import ForceMetrics, _mobile_force_norms, poscar_mask_text
 from chem_compute_vasp.text_output import (
     OUTCAR_ERROR_PATTERNS,
@@ -104,6 +108,8 @@ def _read_convergence(workdir: str, patterns: list[Any], live: bool = False) -> 
             return dict(result, status="window", input_texts=texts, window=window,
                         outcar_size=before[2], outcar_mtime=before[3] / 1e9)
         forces = ForceMetrics.from_poscar(texts["POSCAR"])
+        if forces.lattice is not None and variable_cell(incar_values(texts["INCAR"])):
+            forces.lattice = []
         cycles = ElectronicCycleTracker()
         ionic_stop = IonicStopTracker()
         digest = hashlib.sha256()
@@ -189,7 +195,7 @@ def remote_convergence_program() -> str:
 
     source = "\n".join(inspect.getsource(parser) for parser in (
         ElectronicCycleTracker, IonicStopTracker, ForceMetrics, _mobile_force_norms,
-        poscar_mask_text, _live_window, _read_convergence,
+        poscar_mask_text, incar_values, variable_cell, _live_window, _read_convergence,
     ))
     source = ast.unparse(ast.fix_missing_locations(ClusterSource().visit(ast.parse(source))))
     patterns = [(name, pattern.pattern, pattern.flags) for name, pattern in OUTCAR_ERROR_PATTERNS]
@@ -235,6 +241,8 @@ def assess_monitor_convergence(evidence: dict[str, Any], *, identity: dict[str, 
             raise ValueError("explicit_ediff_required")
         electronic = evidence["electronic"]
         blockers = result["blockers"]
+        if evidence.get("run_headers", 0) > 1:
+            blockers.append("multiple_outcar_runs")
         if not electronic.get("cycles") or not electronic.get("last_cycle_converged"):
             blockers.append("final_electronic_cycle_not_converged")
         if not electronic.get("all_cycles_converged"):
@@ -259,7 +267,9 @@ def assess_monitor_convergence(evidence: dict[str, Any], *, identity: dict[str, 
             if evidence["forces"].get("complete_force_blocks", 0) > electronic.get("cycles", 0):
                 blockers.append("final_force_electronic_cycle_unverified")
             blockers.extend(check.pop("blockers"))
-            geometry = compare_geometry_text(texts["POSCAR"], texts["CONTCAR"], {})
+            geometry = compare_geometry_text(
+                texts["POSCAR"], texts["CONTCAR"], {}, allow_cell_change=variable_cell(values)
+            )
             blockers.extend(geometry["blockers"])
             result.update(check)
         if require_identity and (identity or {}).get("status") != "intact_observed":

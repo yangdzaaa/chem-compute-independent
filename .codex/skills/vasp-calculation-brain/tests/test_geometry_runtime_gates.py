@@ -149,6 +149,53 @@ class GeometryGateTests(unittest.TestCase):
 
 
 class RuntimeGateTests(unittest.TestCase):
+    def test_ionic_overflow_does_not_change_electronic_count_or_average(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "OUTCAR"
+            loop = "LOOP: cpu time 1: real time 2.5\n"
+            p.write_text(loop * 2 + "LOOP+: cpu time 2: real time *****\n"
+                         + loop + "LOOP+: cpu time 3: real time 4.5\n")
+            measured = measure_outcar_timing(p)
+            self.assertEqual(measured["seconds_per_electronic_step"], 2.5)
+            self.assertEqual(measured["seconds_per_ionic_step"], 4.5)
+            self.assertEqual(measured["unparsed_time_fields"], 1)
+            p.write_text("LOOP: cpu time 1: real time *****\nLOOP+: cpu time 3: real time 4.5\n")
+            measured = measure_outcar_timing(p)
+            self.assertIsNone(measured["seconds_per_electronic_step"])
+            self.assertIsNone(measured["per_ionic_overhead_seconds"])
+
+    def test_restart_cannot_mix_pilot_costs_and_completed_steps(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "OUTCAR"
+            p.write_text("vasp.6.2.1\nLOOP: cpu time 1: real time 2.5\n" * 2)
+            with self.assertRaisesRegex(ValueError, "multiple VASP runs"):
+                measure_outcar_timing(p)
+
+    def test_invalid_requested_or_authorized_hours_are_not_sized(self):
+        for field, value in [("requested_hours", float("nan")), ("authorized_max_hours", 0),
+                             ("site_max_hours", float("inf")), ("completed_ionic_steps", -1)]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                estimate_walltime(seconds_per_electronic_step=1, expected_ionic_steps=4,
+                                  electronic_steps_per_ionic=1, **{field: value})
+
+    def test_rounding_does_not_require_an_unnecessary_restart(self):
+        result = estimate_walltime(
+            seconds_per_electronic_step=0.03, first_scf_steps=12, electronic_steps_per_ionic=4,
+            expected_ionic_steps=10, requested_hours=5 / 60, authorized_max_hours=5 / 60,
+        )
+        self.assertEqual(result["status"], "sized")
+        self.assertAlmostEqual(result["central_seconds"], 1.44)
+        self.assertLessEqual(result["recommended_hours"], 5 / 60)
+        self.assertAlmostEqual(result["recommended_hours"] * 3600, 1.44 * 1.5)
+
+    def test_chain_length_uses_estimate_before_display_rounding(self):
+        result = estimate_walltime(
+            seconds_per_electronic_step=61, first_scf_steps=4, electronic_steps_per_ionic=4,
+            expected_ionic_steps=1, requested_hours=5 / 60, authorized_max_hours=5 / 60,
+        )
+        self.assertEqual(result["status"], "chain_required")
+        self.assertEqual(next(f["links_needed"] for f in result["findings"] if "links_needed" in f), 2)
+
     def test_short_limit_is_flagged_from_measured_cost(self):
         # ~184 s per DAV on 26 physical cores, cold first SCF ~70 steps, 15 per later ionic step.
         r = estimate_walltime(seconds_per_electronic_step=184, first_scf_steps=70, electronic_steps_per_ionic=15,

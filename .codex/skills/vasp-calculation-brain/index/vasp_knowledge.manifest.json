@@ -1,14 +1,14 @@
 {
   "schema_version": "1",
   "indexed": 2376,
-  "skipped": 21,
+  "skipped": 25,
   "sources": 2370,
   "official": 1469,
   "reviewed": 907,
   "database": "index/vasp_knowledge.sqlite3",
   "database_bytes": 36548608,
-  "database_sha256": "2b9ae6b2603c9321760e32f70fc28d149cd08db6a9fbf26c79392539ca50f03b",
-  "database_content_sha256": "8fa137683c51dc8cbb4481eb92fe61d16230f2911c95928edf7d9297a3d5fbd2",
-  "built_at": "2026-11-08T07:33:05.674882+00:00",
+  "database_sha256": "953feef155f0abb615eb772629c7cfca2e1c3ace34ac9aec8c31288bea630d75",
+  "database_content_sha256": "3efc3836946bef4727b2e68903dc035ea27279d08efbbe5318911ec7bdfe7956",
+  "built_at": "2026-12-26T01:12:50.035861+00:00",
   "redistribution": "internal-use; review source terms before redistribution"
 }
