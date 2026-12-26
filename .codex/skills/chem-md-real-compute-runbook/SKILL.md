@@ -95,7 +95,7 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID–type SHA-256。多个力场类型可以对应同一元素，type 变更仍视为不同的轨迹身份，应核对原输入后重新分析适用区间。若只保存 element，原子类型证据留缺。下例用三个粒子及 1 fs 的积分步长核验时间与原子映射。
 
-原生 LAMMPS、OpenMM DCD 和 AIMD 用 `detail="full"`，省略 `resume_state`。若收到 `md_native_full_analysis_required`，按此修正后可用 `response_detail="compact"` 缩短回复。分箱边界可达各帧中最小法向高度的一半，法向高度为晶格矢量 c 在 a×b 单位法向上的投影。旧版 XTC/TRR 密度统计在首次恢复时会从已核对的源轨迹重算一次，此时 `recovery.reason="cell_projection_changed"`。下次沿用返回的新 `resume_state`。
+原生 LAMMPS、OpenMM DCD 和 AIMD 用 `detail="full"`，省略 `resume_state`。若收到 `md_native_full_analysis_required`，按此修正后可用 `response_detail="compact"` 缩短回复。分箱边界可达各帧中最小法向高度的一半，法向高度为晶格矢量 c 在 a×b 单位法向上的投影。旧版 XTC/TRR 密度统计在首次恢复时可能从已核对的源轨迹重算一次。`recovery.reason="cell_projection_changed"` 表示晶胞投影算法更新，`minimum_image_changed` 表示重算依赖最短映像的位移、取向、距离或接触，单独统计浓度可继续沿用原状态。下次传回新的 `resume_state`。
 
 跨客户端续算时，将 `resume_state`、`colvar_segment_state` 或 `gk_stream_state` 原样传回各自的工具。新回执会按 [JavaScript JSON 序列化](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON/stringify)习惯写出可精确表示的整数值，避免 `1.0` 转成 `1` 触发全量重读。通过 `new_frames`、`reused_segments` 或 `stream_samples` 核对复用情况。旧回执若在转发时失去精度，应从原始数据重建，保留数值精度和来源校验。
 
@@ -115,6 +115,21 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
              "dt": 1, "type_symbols": ["Au", "C", "N", "C"]}
 }
 ```
+
+OpenMM DCD 需要原始拓扑和来自运行日志的真实首步、输出步距、时间步长与预期末步。以下三原子示例从第 22 步起，保存到第 32 步，共 6 帧。
+
+```json mcp=md_analysis_interface case=openmm_dcd
+{
+  "paths": ["production.dcd"], "topology": "input.gro",
+  "surface": [0], "carbon": [1], "nitrogen": [2],
+  "edges_nm": [-0.9, 0, 0.9], "discard_ps": 0, "stride": 1, "block_frames": 2,
+  "expected_last_step": 32,
+  "native": {"engine": "openmm", "first_step": 22, "step_interval": 2,
+             "dt": 0.001, "check_header": true}
+}
+```
+
+OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappers/python/openmm/app/dcdreporter.py) 用输出步距初始化文件首步，从检查点接续时须按实际日志声明 `first_step`。`check_header` 核对相邻帧的时间间隔。对带 `Created by OpenMM` 标记的原生周期 DCD，读取前按 [DCDFile](https://github.com/openmm/openmm/blob/master/wrappers/python/openmm/app/dcdfile.py) 的头部帧数核对文件长度。发现不完整帧、额外尾部或读取时文件仍在变化，待写入关闭后重新回收并核验。头部和内容同步少写整帧时，仍需用独立的 `expected_last_step` 发现短缺。DCD 不逐帧存积分步号，无法仅凭总帧数排除中途跳步。
 
 ```json mcp=md_analysis_interface case=joined
 {
@@ -672,6 +687,8 @@ Einstein–Helfand 对不等间隔序列可指定从 0 开始的 `lags_ps` 和�
 
 PLUMED 良调谐元动力学读取已经生成的 `rbias=V-c(t)`。使用 `colvar_segment_state` 复用已关闭的 COLVAR 段。一个续段可覆盖多段旧记录，逐段核对周期等价的 CV 和相同的时间、`rbias`。窗口延长后按新区间重新归一化权重。若源在读取期间变更，待文件稳定后用相同的有序路径重试。读 `weight_ess` 检查权重退化，再结合 `source.effective_samples` 查时间相关性。[PLUMED REWEIGHT_METAD](https://www.plumed.org/doc-v2.10/user-doc/html/_r_e_w_e_i_g_h_t__m_e_t_a_d.html)
 
+`time_unit` 按文件填写，`time_range_ps` 始终用 ps，包含两端。换算时保留端点的浮点舍入误差范围。例如 0、350、700 fs 在 [0, 0.7] ps 内应有三条记录，检查 `source.samples` 与 `duplicates_removed`。续段缺帧时先补齐原始文件。仅凭均匀记录不能检出整条轨迹按固定倍数漏采，还要对照原始 PRINT 间隔和积分步长。
+
 ```json mcp=md_analysis_bias case=periodic_reweight_resume
 {
   "edges": [-180, 0, 180],
@@ -696,6 +713,7 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
   "topology": "test.top",
   "output_dir": "output",
   "seeds": [11, 19],
+  "export_final_frame": true,
   "execute": true,
   "protocol": {
     "temperature_k": 300.0,
@@ -716,9 +734,43 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 }
 ```
 
-`platform` 可选 `Reference`、`CPU`、`CUDA` 或 `OpenCL`，默认是 `Reference`。选择 `CPU`、`CUDA` 或 `OpenCL` 前通过 `md_engine_profile` 或本机探测确认平台可用。平台名称会写入运行身份和检查点链，续算时改变平台会被视为不同输入。CPU 运行使用最多 8 个线程，GPU 运行的数值差异需按同一平台的续算链解释。
+`platform` 可选 `Reference`、`CPU`、`CUDA` 或 `OpenCL`，默认是 `Reference`。选择 `CPU`、`CUDA` 或 `OpenCL` 前通过 `md_engine_profile` 或本机探测确认平台可用。平台名称会写入运行身份和检查点链，续算时改变平台会被视为不同输入。CPU 运行最多使用 8 个线程，可通过正整数 `OPENMM_CPU_THREADS` 进一步限制。GPU 运行的数值差异需按同一平台的续算链解释。
+
+`export_final_frame` 默认为 `false`。上例启用它，需要 ASE 和每个粒子明确的原子序数。若拓扑缺少原子序数或含虚拟位点，先核实真实原子映射，可关闭导出保留原生 TRR 分析。每个种子生产完成后核对末段帧数、末步、时间、坐标和晶胞。仅在 `replicas[].final_frame.status=verified` 时用 `path` 和 `sha256` 交接。ExtXYZ 的坐标和行晶格矢量从 TRR 的 nm 转为 Å，保留三向周期、原子顺序和原始映像；`md_step`、`md_time_ps` 和 `source_trr_sha256` 标明来源。可用 ASE 读取构型，跨胞分子按拓扑恢复后再截取。文件没有速度、能量和力标签，继续积分仍用原始检查点。
+
+已完成的同一运行可开启导出重调，无须重新积分。`max_segments` 默认每种子每次新算一段。`execution_performed` 表示本次启动了最小化或积分，`execution_completed` 表示所有种子已跑完，`files_written` 表示本次写入了检查点段或构型。只补导出时可见 `false / true / true`，再读同一结果则为 `false / true / false`。若 `complete=true` 且 `final_frame.status=blocked`，按诊断检查环境和同名文件，程序保留原文件。核实来源并解决冲突后复用原参数重试。若检查点本身损坏，先恢复原始段及对应记录。
+
+转为周期结构起点时，调用 `structure_convert_with_ase`，把已核验的 `final_frame.path` 传给 `input_path`，指定 `input_format="extxyz"`、`frame=0`、`output_format="vasp"`，用尚不存在的 POSCAR 绝对路径作为 `output_path`。回读并逐项对照元素顺序、晶胞和笛卡尔坐标。混合体系正式建模前还需核对元素分组、赝势顺序及原子映射，重新设置约束、电荷和自旋。
 
 - 在 `parameters.packmol.components` 中，固定电极使用 `fixed=true`、`count=1` 和已定位的 PDB。流动组分可指定 `z_nm=[lo,hi]`，按接触留边前的区域几何体积取整。对照区域浓度 `region_mol_L` 和整盒浓度 `nominal_mol_L`。Packmol 盒为正交盒。已有倾斜 GRO 可单独配合 TOP 和 `parameters.cutoff_nm` 核验最低盒高、约束和力场类型。查看 `atom_blocks` 的零基起点和不含终点的索引范围。
+
+#### OpenMM 距离伞窗
+
+正交周期盒中的两粒子距离可用 `distance_umbrella` 施加单窗谐势。下例在 2 nm 立方盒中放置两个中性单原子 Ar 分子，质量 39.95 Da，Lennard-Jones 参数 σ = 0.34 nm、ε = 0.99 kJ/mol。零基索引 0 和 1 的 x 分别为 0.1 和 1.7 nm，y、z 均为 0.1 nm。跨边界的初始距离为 0.4 nm。先预览，再在独立空目录执行。每窗按同一参数续算至完成。
+
+```json mcp=md_engine_openmm_run case=distance_umbrella
+{
+  "coordinate": "pair.gro", "topology": "pair.top", "output_dir": "window-a",
+  "seeds": [11], "execute": true, "export_final_frame": true,
+  "distance_umbrella": {"distance_pair": [0, 1], "center": 0.40, "k": 100},
+  "protocol": {
+    "temperature_k": 300, "pressure_bar": 1, "dt_ps": 0.001, "friction_per_ps": 1,
+    "cutoff_nm": 0.8, "max_force_kj_mol_nm": 10, "em_iterations": 30,
+    "nvt_steps": 4, "npt_steps": 20, "barostat_interval": 10, "platform": "Reference",
+    "production_steps": 512, "segment_steps": 256, "output_stride": 2
+  }
+}
+```
+
+偏置从最小化到生产段持续生效。势能为 ½k(r−center)²，r 取两原子的最短映像距离，单位 nm，k 的单位为 kJ mol⁻¹ nm⁻²。实现采用 [OpenMM CustomCompoundBondForce](https://docs.openmm.org/latest/api-python/generated/openmm.openmm.CustomCompoundBondForce.html) 的周期距离项。核对 `umbrella_endpoint` 中的末步距离、偏置能和分子数，温压耦合见 [OpenMM 标准力](https://docs.openmm.org/latest/userguide/theory/02_standard_forces.html#montecarlobarostat)。原子对须为不同的真实粒子，不能有直接距离约束，中心须小于初始最短边的一半。检查轨迹中实际盒长和距离分布，避免周期映像切换影响目标反应坐标。更改原子对、中心或力常数须另起目录。
+
+以 `window-b`、种子 19 和中心 0.42 nm 重复上例。将完成的两份 `replicas[].bias_window` 按中心升序放入 `md_analysis_bias.trajectory_windows`，核对各窗的力场、目标温压、拓扑和原子顺序。沿用 `interface_inputs.topology`，传 `distance_pair=[0,1]`、`temperature_k=300`、`cv_unit="nm"`、`time_range_ps=[0.026,0.536]` 和从 0 到 1 nm 间隔 0.02 nm 的 `edges`。先用 `overlap_only=true` 核对连通性。缺少重叠时检查平衡段、补窗或延长采样，再以 `overlap_only=false` 选择 `estimator="wham"` 或 `"mbar"`。
+
+此例检查每窗 256 帧和 `sources[].selected_step_range=[26,536]`，并逐段比对 `segment_sha256`。用 GRO 作分析拓扑时，`topology_sha256` 对应运行的 `coordinate_sha256`，用 PRMTOP 时对应运行的 `topology_sha256`。读入中途文件变化应等写入稳定后重新分析。每窗最多 32 段。分析前选共同的平衡后区间，核对有效样本和分块敏感性。返回的 PMF 未做径向雅可比修正。
+
+在本机 OpenMM 8.6.1 Reference 实测中，分箱宽度从 0.02 降至 0.01 和 0.005 nm 时，邻窗重叠从 7.81% 降至 1.17% 和 0。每窗有效样本估计约 2.8 和 4.5，无法判断 PMF 收敛。用 `min_overlap=0.1` 复核时，首组分箱返回 `weak_neighbor_support`，两种估计器均拒绝计算。这里的 0.1 仅供演示，实际阈值应依据研究目标和采样误差确定。
+
+#### AMBER 输入
 
 以下 AMBER 示例用 ParmEd 写出的中性两粒子夹具。先预览，换回配对的文件后重试粒子数或周期盒错误。用 `charge_audit` 携带外部参数记录中的原子索引、名称和电荷，逐项比较 OpenMM 解析后的值。核对零基索引以及带符号电荷，纠正后再运行。预览和执行都执行这项检查。执行后将 `interface_inputs.topology` 中的 PRMTOP 与 TRR 一同交给分析。结束测试前用第二次调用续算两个种子。
 
@@ -728,6 +780,7 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
   "topology": "fixture.prmtop",
   "output_dir": "amber-output",
   "seeds": [11, 19],
+  "export_final_frame": true,
   "execute": true,
   "charge_audit": {
     "source_ref": "constructed-parmed-pair",
@@ -761,7 +814,11 @@ GROMACS 跨阶段使用绝对步号时，设 `require_contiguous_time=true` 并�
 
 [GROMACS 2022 手册](https://manual.gromacs.org/2022/user-guide/mdp-options.html#mdp-nstxout)称 TRR 会写末步坐标。[2022.2 的轨迹写出实现](https://github.com/gromacs/gromacs/blob/v2022.2/src/gromacs/mdlib/trajectory_writing.cpp)及实测均按绝对步号取模，最终构型单独保存。下面的算例积分到 303 步，常规轨迹从 200 到 300 步。先核对日志中的实际末步和轨迹步号。只有确认另存了第 303 步的完整坐标时，去掉固定 `step_interval`，保留 `step_clock`，改用 `expected_last_step=303`、`sampling_tick_ps=0.002` 和 `max_interval_ps=0.02`。缺失计划帧时先找回正确源段。
 
-AIMD 分析按实际路径读取带 `@` 的 ExtXYZ 或 XDATCAR，使用内嵌拓扑。若提供 `expected_last_step`，按文件帧数和声明的 `aimd.first_step`、`aimd.step_interval` 核对，不能据此排除文件内部漏帧。顶层 `step_interval` 如有须与内部声明一致。续跑时声明首帧的 `first_time_ps`（默认 0）。AIMD 和原生轨迹按声明的十进制时间网格保留 `discard_ps` 边界帧。分析中源文件变化时，待写入稳定后重读。
+AIMD 分析按实际路径读取带 `@` 的 ExtXYZ 或 XDATCAR，使用内嵌拓扑。若提供 `expected_last_step`，按文件帧数和声明的 `aimd.first_step`、`aimd.step_interval` 核对。顶层 `step_interval` 如有须与内部声明一致。续跑时声明首帧的 `first_time_ps`（默认 0）。AIMD 和原生轨迹按声明的十进制时间网格保留 `discard_ps` 边界帧。分析中源文件变化时，待写入稳定后重读。
+
+项目导出的 ExtXYZ 窗口含 `aimd_step` 和 `aimd_time_fs`。在舍弃平衡段和抽帧前逐帧核对已有标签，`frame_clock_fields` 列明核对项。字段缺失或数值冲突时按报错的零基帧号核对原始轨迹、首步、首帧时间和保存间隔。空列表表示仅有声明网格，不能排除内部漏帧。三斜盒最短映像先用 [ASE Minkowski 约化](https://ase-lib.org/ase/geometry.html#ase.geometry.minkowski_reduce) 处理倾斜基矢，按相邻原始帧累计后再抽样。稀疏输出可能隐藏跨胞运动，见 MD10。
+
+同一示例换用 `paths=["XDATCAR.CN@Au"]` 时检查 `xdatcar_markers`。VASP 5+ 的 `Direct configuration` 编号应连续递增或按声明步距均匀递增，例如 1、2、3、4 或 10、12、14、16。编号可有偏移，须用运行日志与 [NBLOCK](https://vasp.at/wiki/NBLOCK) 等输出设置确定实际积分步和时间。若编号重置、跳号或尾帧截断，先核对原始段。多段重启和其他编号映射用 AIMD 轨迹入口的 `xdatcar_step_scale`、`xdatcar_step_offset` 分段声明。
 
 独立副本合并前核对每个索引。AIMD 对照元素序列，含类型的 LAMMPS dump 按 ID 排序后对照类型序列，同时提供 element 与 type 时须与 `type_symbols` 一致。元素或类型相同的原子仍需另核对具体身份。若副本冲突，先按原始结构重建映射。可设 `isolate_failures=true` 保留与首份可用序列一致的结果，缺失副本时不计算总体均值。
 
@@ -1277,6 +1334,8 @@ Use caller-supplied `force_disagreement` to rank retry steps by eV/Å scores com
 ```
 
 Use `pair_event` with two zero-based atom indices, entry and exit distance thresholds, and a time window in fs. Crossings and context stay inside contiguous observed blocks. To reject short excursions, set `persistence_frames` and optionally `persistence_fs`. Check the first threshold crossing, its periodic image and the confirming observation. Use the resulting contact changes as geometric candidates. Electronic bond assignments and kinetic interpretation require separate evidence.
+
+For skew cells, compare `second_atom_image_shift` against the original row lattice vectors. For example, with a = (10, 0, 0) Å and b = (9, 2, 0) Å, a displacement of (3.75, 0, 0) Å has a shorter image (2.75, 2, 0) Å at shift [−1, 1, 0] when both axes are periodic. A 3.5 Å contact threshold includes that image. Review earlier selections from unreduced cells by rerunning selection on the same store. Displacement, finite-difference velocity and i-PI link checks retain the caller's physical bounds and use the reduced basis for image selection.
 
 ```json mcp=md_analysis_aimd case=persistent-contact-change
 {

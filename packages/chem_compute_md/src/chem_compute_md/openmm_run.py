@@ -11,6 +11,86 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from chem_compute_md.plumed_input import RestraintWindow
+
+
+class DistanceUmbrella(RestraintWindow):
+    """One periodic harmonic distance window active from minimization through production."""
+
+    distance_pair: list[int] = Field(
+        min_length=2, max_length=2, description="Two distinct zero-based particle indices"
+    )
+    center: float = Field(gt=0, description="Equilibrium minimum-image distance in nm")
+    k: float = Field(gt=0, description="k in kJ/mol/nm^2 for 0.5*k*(distance-center)^2")
+
+
+def _prepare_umbrella(prepared, info, window):
+    import numpy as np
+    import openmm as mm
+
+    pair = window.distance_pair
+    if len(set(pair)) != 2 or min(pair) < 0 or max(pair) >= info["particles"]:
+        raise ValueError("distance_pair requires distinct zero-based indices in this topology")
+    cell = np.asarray(info["cell_nm"])
+    if not np.array_equal(cell, np.diag(cell.diagonal())) or 2 * window.center >= min(
+        cell.diagonal()
+    ):
+        raise ValueError(
+            "distance umbrella requires an orthorhombic cell and center below half its shortest side"
+        )
+    gro, top, xml = prepared
+    system = mm.XmlSerializer.deserialize(xml)
+    if any(system.isVirtualSite(i) for i in pair) or any(
+        set(system.getConstraintParameters(i)[:2]) == set(pair)
+        for i in range(system.getNumConstraints())
+    ):
+        raise ValueError("distance umbrella requires real particles without a pair constraint")
+    if any(force.getForceGroup() == 31 for force in system.getForces()):
+        raise ValueError("OpenMM force group 31 is already in use")
+    # OpenMM 8.6.1 reports CustomBondForce bonds to the barostat even
+    # inside a CustomCVForce. A compound distance term leaves the original
+    # molecular groups intact (covered by the cross-boundary pair test).
+    bias = mm.CustomCompoundBondForce(2, "0.5*k*(distance(p1,p2)-r0)^2")
+    bias.addPerBondParameter("k")
+    bias.addPerBondParameter("r0")
+    bias.addBond(pair, [window.k, window.center])
+    bias.setUsesPeriodicBoundaryConditions(True)
+    bias.setForceGroup(31)
+    system.addForce(bias)
+    return gro, top, mm.XmlSerializer.serialize(system)
+
+
+def _umbrella_evidence(sim, run, window, protocol):
+    import numpy as np
+    from openmm import unit
+
+    state = sim.context.getState(energy=True, positions=True, groups={31})
+    xyz = state.getPositions(asNumpy=True).value_in_unit(unit.nanometer)
+    lengths = state.getPeriodicBoxVectors(asNumpy=True).value_in_unit(unit.nanometer).diagonal()
+    a, b = window.distance_pair
+    delta = xyz[a] - xyz[b]
+    distance = float(np.linalg.norm(delta - np.rint(delta / lengths) * lengths))
+    energy = state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
+    if not math.isfinite(energy) or not math.isfinite(distance):
+        raise ValueError("nonfinite distance umbrella endpoint")
+    run["umbrella_endpoint"] = dict(
+        distance_nm=distance,
+        bias_kj_mol=energy,
+        molecules=len(sim.context.getMolecules()),
+    )
+    if run["complete"]:
+        first, *rest = run["interface_inputs"]["paths"]
+        run["bias_window"] = dict(
+            path=first,
+            continuations=rest,
+            center=window.center,
+            k=window.k,
+            temperature_k=protocol.temperature_k,
+            cv_unit="nm",
+            step_interval=protocol.output_stride,
+            expected_last_step=run["last_step"],
+        )
+
 
 class OpenMMProtocol(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
@@ -56,6 +136,8 @@ def _read_record(directory, identity, start, stop):
     record = json.loads((directory / "record.json").read_text())
     if not isinstance(record, dict) or not isinstance(record.get("files"), dict):
         raise ValueError(f"invalid checkpoint record at {directory.name}")
+    if start is None and not isinstance(record.get("equilibration"), dict):
+        raise ValueError("missing OpenMM equilibration evidence")
     if (record.get("identity"), record.get("start_step"), record.get("end_step")) != (
         identity,
         start,
@@ -105,7 +187,10 @@ def _build(prepared, protocol, seed):
         raise ValueError(f"OpenMM platform {protocol.platform} is unavailable") from exc
     properties = {}
     if protocol.platform == "CPU":
-        properties["Threads"] = str(min(8, os.cpu_count() or 1))
+        requested = int(os.environ.get("OPENMM_CPU_THREADS", "8"))
+        if requested < 1:
+            raise ValueError("OPENMM_CPU_THREADS must be positive")
+        properties["Threads"] = str(min(8, requested, os.cpu_count() or 1))
     sim = app.Simulation(top.topology, system, integrator, platform, properties)
     xml = mm.XmlSerializer.serialize(system)
     return sim, barostat, gro.positions, hashlib.sha256(xml.encode()).hexdigest()
@@ -165,6 +250,17 @@ def _write_segment(directory, sim, protocol, barostat, stop):
     import numpy as np
     from openmm import unit
 
+    # MDTraj accepts consecutive frames in one call. Bound buffering by
+    # both frames and positions, including a shorter final batch.
+    particles = sim.system.getNumParticles()
+    capacity = min(
+        256, protocol.segment_steps // protocol.output_stride, max(1, 65536 // particles)
+    )
+    positions = np.empty((capacity, particles, 3), dtype=np.float32)
+    cells = np.empty((capacity, 3, 3), dtype=np.float32)
+    times = np.empty(capacity, dtype=np.float32)
+    steps = np.empty(capacity, dtype=np.int32)
+    saved = 0
     with (
         md.open(str(directory / "trajectory.trr"), "w") as trajectory,
         (directory / "thermo.tsv").open("w") as thermo,
@@ -188,12 +284,19 @@ def _write_segment(directory, sim, protocol, barostat, stop):
                 or volume <= 0
             ):
                 raise ValueError(f"nonfinite OpenMM production state at step {step}")
-            trajectory.write(
-                xyz[None],
-                time=np.array([time]),
-                step=np.array([step], dtype=np.int32),
-                box=cell[None],
-            )
+            positions[saved], cells[saved] = xyz, cell
+            times[saved], steps[saved] = time, step
+            saved += 1
+            if saved == capacity or step == stop:
+                if not all(np.isfinite(v[:saved]).all() for v in (positions, cells, times)):
+                    raise ValueError("OpenMM output exceeds TRR single precision range")
+                trajectory.write(
+                    positions[:saved],
+                    time=times[:saved],
+                    step=steps[:saved],
+                    box=cells[:saved],
+                )
+                saved = 0
             thermo.write(
                 f"{step}\t{time:.12g}\t{potential:.12g}\t{kinetic:.12g}\t{pressure:.12g}\t{volume:.12g}\n"
             )
@@ -235,7 +338,102 @@ def _segment_output(segment, record):
     )
 
 
-def _advance(seed_dir, analysis_topology, prepared, topology_info, protocol, seed, max_segments):
+def _explicit_elements(topology, amber):
+    # Both OpenMM loaders can guess elements from atom names if atomic
+    # numbers are absent. Never turn a guessed force-field type into a label.
+    if amber:
+        declared = topology._prmtop.has_atomic_number
+    else:
+        declared = all(
+            topology._atomTypes[fields[1]][2] is not None
+            for name, count in topology._molecules
+            if count
+            for fields in topology._moleculeTypes[name].atoms
+        )
+    elements = [a.element for a in topology.topology.atoms()]
+    if not declared or None in elements:
+        raise ValueError("export_final_frame requires explicit atomic numbers for all particles")
+    return [element.atomic_number for element in elements]
+
+
+def _export_final_frame(seed_dir, numbers, run, sim, protocol):
+    """Publish the last saved structure only after matching it to the live checkpoint."""
+    import mdtraj as md
+    import numpy as np
+    from ase import Atoms
+    from ase.io import write
+    from openmm import unit
+
+    last = run["segments"][-1]
+    with md.open(last["path"], "r") as reader:
+        if len(reader) != protocol.segment_steps // protocol.output_stride:
+            raise ValueError("unexpected final TRR frame count")
+        reader.seek(len(reader) - 1)
+        xyz, times, steps, boxes = reader.read(n_frames=1)[:4]
+    state = sim.context.getState(positions=True)
+    positions = state.getPositions(asNumpy=True).value_in_unit(unit.nanometer)
+    cell = state.getPeriodicBoxVectors(asNumpy=True).value_in_unit(unit.nanometer)
+    time_ps = run["last_step"] * protocol.dt_ps
+    if (
+        len(steps) != 1
+        or steps[0] != run["last_step"]
+        or not math.isclose(times[0], time_ps, rel_tol=1e-7)
+        or not np.isfinite(xyz).all()
+        or not np.isfinite(boxes).all()
+        or np.linalg.det(boxes[0]) <= 0
+        or not np.array_equal(xyz[0], positions.astype(np.float32))
+        or not np.array_equal(boxes[0], cell.astype(np.float32))
+    ):
+        raise ValueError("final TRR frame disagrees with OpenMM checkpoint")
+    atoms = Atoms(
+        numbers=numbers,
+        positions=xyz[0].astype(float) * 10,
+        cell=boxes[0].astype(float) * 10,
+        pbc=True,
+        info=dict(
+            md_step=run["last_step"],
+            md_time_ps=time_ps,
+            seed=run["seed"],
+            source_trr_sha256=last["files"]["trajectory.trr"],
+        ),
+    )
+    path = seed_dir / "final.extxyz"
+    with TemporaryDirectory(prefix=".openmm-", dir=seed_dir) as temporary:
+        staging = Path(temporary) / path.name
+        write(staging, atoms, format="extxyz", write_results=False)
+        digest = _hash(staging)
+        try:
+            os.link(staging, path)
+            reused = False
+        except FileExistsError:
+            if path.is_symlink() or not path.is_file() or _hash(path) != digest:
+                raise ValueError(f"existing final frame differs or is unsafe: {path}") from None
+            reused = True
+    return dict(
+        status="verified",
+        path=str(path),
+        sha256=digest,
+        reused=reused,
+        step=run["last_step"],
+        time_ps=time_ps,
+        length_unit="angstrom",
+        source_trr_sha256=last["files"]["trajectory.trr"],
+        scope="Geometry only, original TRR images and topology order; no velocities or labels.",
+    )
+
+
+def _advance(
+    seed_dir,
+    analysis_topology,
+    prepared,
+    topology_info,
+    protocol,
+    seed,
+    max_segments,
+    numbers,
+    umbrella,
+    activity,
+):
     import openmm as mm
     from openmm import unit
 
@@ -253,10 +451,13 @@ def _advance(seed_dir, analysis_topology, prepared, topology_info, protocol, see
         "system_sha256": system_hash,
         "protocol": protocol.model_dump(mode="json"),
     }
+    if umbrella is not None:
+        identity["distance_umbrella"] = umbrella.model_dump()
     warmup_step = protocol.nvt_steps + protocol.npt_steps
     if warmup.exists():
         warmup_record = _read_record(warmup, identity, None, warmup_step)
     else:
+        activity["execution_performed"] = True
         equilibration = _equilibrate(sim, barostat, positions, protocol, seed)
         warmup_record = _commit(
             warmup,
@@ -268,6 +469,7 @@ def _advance(seed_dir, analysis_topology, prepared, topology_info, protocol, see
                 equilibration=equilibration,
             ),
         )
+        activity["files_written"] = True
 
     segments = []
     latest = warmup
@@ -300,6 +502,7 @@ def _advance(seed_dir, analysis_topology, prepared, topology_info, protocol, see
         raise ValueError("OpenMM checkpoint contains an unexpected step")
     _check_time(sim.context.getTime().value_in_unit(unit.picosecond), step, protocol.dt_ps)
     while step < warmup_step + protocol.production_steps and created < max_segments:
+        activity["execution_performed"] = True
         stop = step + protocol.segment_steps
         segment = seed_dir / f"production-{stop:09}"
         record = _commit(
@@ -310,11 +513,12 @@ def _advance(seed_dir, analysis_topology, prepared, topology_info, protocol, see
             ),
             lambda parent, end=stop: _write_segment(parent, sim, protocol, barostat, end),
         )
+        activity["files_written"] = True
         segments.append(_segment_output(segment, record))
         parent = record["files"]["state.chk"]
         created += 1
         step = stop
-    return dict(
+    run = dict(
         seed=seed,
         last_step=step,
         reused_segments=reused,
@@ -346,9 +550,29 @@ def _advance(seed_dir, analysis_topology, prepared, topology_info, protocol, see
         equilibration=warmup_record["equilibration"],
         input_identity=identity,
     )
+    if umbrella is not None:
+        _umbrella_evidence(sim, run, umbrella, protocol)
+    if numbers is not None and run["complete"]:
+        try:
+            run["final_frame"] = _export_final_frame(seed_dir, numbers, run, sim, protocol)
+            if not run["final_frame"]["reused"]:
+                activity["files_written"] = True
+        except (
+            OSError,
+            ValueError,
+            ImportError,
+            RuntimeError,
+            EOFError,
+            mm.OpenMMException,
+        ) as exc:
+            # A derived-file conflict does not invalidate the completed run.
+            run["final_frame"] = dict(status="blocked", diagnostic=str(exc))
+    return run
 
 
 def run_openmm(arguments):
+    from openmm import OpenMMException
+
     from chem_compute_md.solution import _inspect_topology
 
     protocol = OpenMMProtocol.model_validate(arguments["protocol"])
@@ -378,9 +602,25 @@ def run_openmm(arguments):
     )
     if topology_info["particles"] * protocol.segment_steps // protocol.output_stride > 2_000_000:
         raise ValueError("segment exceeds two million saved particle positions")
+    export = arguments.get("export_final_frame", False)
+    if type(export) is not bool:
+        raise ValueError("export_final_frame must be boolean")
+    numbers = _explicit_elements(prepared[1], amber) if export else None
+    umbrella = None
+    if "distance_umbrella" in arguments:
+        umbrella = DistanceUmbrella.model_validate(arguments["distance_umbrella"])
+        if protocol.production_steps // protocol.segment_steps > 32:
+            raise ValueError("distance umbrella analysis supports up to 32 TRR segments per window")
+        prepared = _prepare_umbrella(prepared, topology_info, umbrella)
     if arguments.get("execute") is not True:
         return dict(
             status="planned",
+            source_mode="preview",
+            execution_completed=False,
+            files_written=False,
+            qualification_boundary="Topology and protocol preview only",
+            export_final_frame=export,
+            **({"distance_umbrella": umbrella.model_dump()} if umbrella is not None else {}),
             topology=topology_info,
             protocol=protocol.model_dump(),
             seeds=seeds,
@@ -396,13 +636,15 @@ def run_openmm(arguments):
         raise ValueError("output_dir must be an isolated child of CHEM_COMPUTE_EVIDENCE_ROOT")
     output.mkdir(exist_ok=True)
     runs = []
+    activity = dict(execution_performed=False, files_written=False)
     for seed in seeds:
         seed_dir = output / f"seed-{seed}"
-        if seed_dir.is_symlink():
-            raise ValueError(f"symlink in output path for seed {seed}")
-        seed_dir.mkdir(exist_ok=True)
-        fd = os.open(seed_dir, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = None
         try:
+            if seed_dir.is_symlink():
+                raise ValueError(f"symlink in output path for seed {seed}")
+            seed_dir.mkdir(exist_ok=True)
+            fd = os.open(seed_dir, os.O_RDONLY | os.O_NOFOLLOW)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
@@ -416,16 +658,28 @@ def run_openmm(arguments):
                     protocol,
                     seed,
                     max_segments,
+                    numbers,
+                    umbrella,
+                    activity,
                 )
             )
-        except (ValueError, OSError, RuntimeError) as exc:
+        except (ValueError, OSError, RuntimeError, OpenMMException) as exc:
             runs.append(dict(seed=seed, complete=False, error=str(exc)))
         finally:
-            os.close(fd)
-    complete = all(row["complete"] for row in runs)
+            if fd is not None:
+                os.close(fd)
+    complete = all(
+        row["complete"] and (not export or row["final_frame"]["status"] == "verified")
+        for row in runs
+    )
     result = dict(
         status="ok" if complete else "partial",
-        execution_performed=True,
+        source_mode="real.local",
+        backend="md",
+        execution_requested=True,
+        execution_completed=all(row["complete"] for row in runs),
+        **activity,
+        qualification_boundary="Local OpenMM trajectory and checkpoint evidence; equilibration and sampling quality unassessed",
         scientific_qualification_passed=False,
         topology_sources=topology_info["topology_sources"],
         replicas=runs,

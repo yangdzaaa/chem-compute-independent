@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 from fractions import Fraction
 from math import ceil
 from pathlib import Path
@@ -171,8 +172,15 @@ def _colvar_series(spec, time_range_ps, bias=None, period=None, cache=None):
     if not np.allclose(np.diff(t), t[1] - t[0], atol=0):
         raise ValueError("gap in COLVAR restart")
     if time_range_ps is not None:
-        _time_limits(time_range_ps, t[0], t[-1], "COLVAR", float)
-        keep = (t >= time_range_ps[0]) & (t <= time_range_ps[1])
+        # A decimal boundary converted from fs or ns can round to the
+        # adjacent float in ps. Apply the same allowance to coverage and
+        # selection, never enough to include an extra sampling interval.
+        lo, hi = time_range_ps
+        dt = t[1] - t[0]
+        left = min(2 * math.ulp(lo), dt / 8)
+        right = min(2 * math.ulp(hi), dt / 8)
+        _time_limits(time_range_ps, t[0] - left, t[-1] + right, "COLVAR", float)
+        keep = (t >= lo - left) & (t <= hi + right)
         if keep.sum() < 2:
             raise ValueError("insufficient equilibrated samples")
         data = data[keep]
@@ -334,6 +342,12 @@ def distance_windows(specs, topology, pair, time_range):
         or time_range[0] >= time_range[1]
     ):
         raise ValueError("require topology, distance pair and time range in ps")
+    inputs = [Path(topology)] + [
+        Path(name) for spec in specs for name in [spec["path"], *spec.get("continuations", [])]
+    ]
+    identities = [_segment_identity(path) for path in inputs]
+    with inputs[0].open("rb") as stream:
+        topology_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
     natoms = md.load_topology(topology).n_atoms
     if min(pair) < 0 or max(pair) >= natoms:
         raise ValueError("invalid distance pair")
@@ -355,14 +369,22 @@ def distance_windows(specs, topology, pair, time_range):
         )
         points = []
         history = []
-        for xyz, t, _, box in blocks(
+        first_step = last_step = None
+        for xyz, t, steps, box in blocks(
             paths, natoms, 256, spec.get("step_interval"), spec.get("expected_last_step"), history
         ):
             keep = (t >= np.float32(time_range[0])) & (t <= np.float32(time_range[1]))
             if not keep.any():
                 continue
-            disp = xyz[keep, pair[0]] - xyz[keep, pair[1]]
-            distance = np.linalg.norm(_vectors(disp, box[keep]), axis=1)
+            selected = steps[keep]
+            if first_step is None:
+                first_step = int(selected[0])
+            last_step = int(selected[-1])
+            cells = box[keep].astype(float)
+            if not np.isfinite(cells).all() or np.any(np.linalg.det(cells) <= 0):
+                raise ValueError("invalid periodic cell in umbrella trajectory")
+            disp = xyz[keep, pair[0]].astype(float) - xyz[keep, pair[1]]
+            distance = np.linalg.norm(_vectors(disp, cells), axis=1)
             points.extend(np.column_stack([t[keep], distance]).tolist())
         _time_limits(time_range, history[0][-2], history[-1][-1], paths[0].name, np.float32)
         if len(points) < 2:
@@ -380,20 +402,52 @@ def distance_windows(specs, topology, pair, time_range):
             dict(
                 **spec,
                 sha256=digest,
+                topology_sha256=topology_sha256,
                 segment_sha256=hashes,
                 duplicates_removed=sum(row[1] for row in history),
                 samples=len(points),
+                selected_step_range=[first_step, last_step],
                 time_range_ps=[points[0][0], points[-1][0]],
                 effective_samples=stats.get("effective_sample_count"),
                 sampling_status=stats.get("reason", diag.get("reason", stats.get("status"))),
             )
         )
+    for path, before in zip(inputs, identities, strict=True):
+        if _segment_identity(path) != before:
+            raise ValueError(f"umbrella source changed during analysis: {path.name}")
     return rows, sources
 
 
 def _declared_start(discard_ps, first_ps, interval_ps):
     """Use the declared decimal grid once, before subsampling the floating trace."""
     return max(0, ceil((Fraction(str(discard_ps)) - first_ps) / interval_ps))
+
+
+def _check_openmm_dcd(path):
+    """Validate the periodic OpenMM DCDFile layout before decoding with MDAnalysis."""
+    import struct
+
+    # DCDFile.writeModel increments NSET before writing coordinates, while
+    # MDAnalysis libdcd estimates n_frames by integer division of file size.
+    # Restrict this layout check to OpenMM's signed little-endian header.
+    with path.open("rb") as stream:
+        header = stream.read(276)
+    if header[:8] != struct.pack("<i4s", 84, b"CORD") or not header[100:].startswith(
+        b"Created by OpenMM"
+    ):
+        return
+    if len(header) != 276:
+        raise ValueError("incomplete OpenMM DCD header")
+    frames = struct.unpack_from("<i", header, 8)[0]
+    periodic = struct.unpack_from("<i", header, 48)[0]
+    atoms = struct.unpack_from("<i", header, 268)[0]
+    if periodic != 1 or atoms < 1 or frames < 1:
+        raise ValueError("expected a nonempty periodic OpenMM DCD")
+    # One cell of six float64 values and three float32 coordinate arrays.
+    # Each of the four Fortran records has two int32 length markers.
+    frame_bytes = 6 * 8 + 3 * atoms * 4 + 4 * 8
+    if path.stat().st_size != len(header) + frames * frame_bytes:
+        raise ValueError(f"OpenMM DCD length disagrees with {frames} declared frames")
 
 
 def native_frames(paths, topology, spec, discard, stride, seed, options, analyze):
@@ -414,11 +468,12 @@ def native_frames(paths, topology, spec, discard, stride, seed, options, analyze
     if engine == "openmm":
         if len(paths) != 1:
             raise ValueError("supply one OpenMM DCD with a declared step grid")
-        path = paths[0]
-        if Path(path).suffix.lower() != ".dcd":
+        path = Path(paths[0])
+        if path.suffix.lower() != ".dcd":
             raise ValueError("OpenMM native input requires a DCD")
         from MDAnalysis.coordinates.DCD import DCDReader
 
+        _check_openmm_dcd(path)
         x, cells = [], []
         with DCDReader(str(path)) as reader:
             if spec.get("check_header") and not np.isclose(
@@ -628,9 +683,59 @@ def _lammps_identities(stream, n_atoms, types):
         raise ValueError("truncated LAMMPS frame header")
 
 
-def aimd_frames(path, spec, discard, stride, seed, options, analyze):
+def _check_frame_clock(info, fields, index, spec):
+    """Check the labels written by the AIMD window exporter before slicing."""
+    observed = [key for key in ("aimd_step", "aimd_time_fs") if key in info]
+    if fields is not None and fields != observed:
+        raise ValueError(f"inconsistent AIMD frame clock fields at frame {index}")
+    if "aimd_step" in observed:
+        step = info["aimd_step"]
+        expected = spec["first_step"] + index * spec["step_interval"]
+        if type(step) is bool or not isinstance(step, (int, np.integer)) or step != expected:
+            raise ValueError(f"aimd_step at frame {index} disagrees with declared step {expected}")
+    if "aimd_time_fs" in observed:
+        time = info["aimd_time_fs"]
+        interval = spec["frame_interval_fs"]
+        expected = spec.get("first_time_ps", 0) * 1000 + index * interval
+        # Match the exporter precision and reject an unresolved time grid.
+        if (
+            type(time) is bool
+            or not isinstance(time, (int, float, np.integer, np.floating))
+            or not math.isfinite(time)
+            or not math.isfinite(expected)
+            or 8 * math.ulp(expected) > interval
+            or abs(time - expected) > max(4 * math.ulp(expected), interval * 1e-5)
+        ):
+            raise ValueError(f"aimd_time_fs at frame {index} disagrees with {expected:g} fs")
+    return observed
+
+
+def _interface_aimd_records(source, fmt):
+    if fmt == "vasp-xdatcar":
+        from ase.io.formats import open_with_compression
+
+        from chem_compute_md.aimd_models import Segment
+        from chem_compute_md.aimd_trajectory_sources import xdatcar_frames
+
+        # The ordinary ASE reader discards configuration numbers and can
+        # silently stop on malformed headers. Reuse the AIMD segment reader.
+        try:
+            segment = Segment(path=source, format="vasp_xdatcar")
+            for row in xdatcar_frames(segment, opener=open_with_compression):
+                yield row.symbols, row.positions, row.cell, {}, row.native_step
+        except (EOFError, IndexError, ValueError) as exc:
+            raise ValueError(f"incomplete or invalid XDATCAR: {exc}") from exc
+        return
+
     from ase.io import iread
 
+    for frame in iread(source, index=":", format=fmt, do_not_split_by_at_sign=True):
+        if not frame.pbc.all():
+            raise ValueError("need consistent atom order and periodic boundary conditions")
+        yield frame.get_chemical_symbols(), frame.positions, frame.cell.array, frame.info, None
+
+
+def aimd_frames(path, spec, discard, stride, seed, options, analyze):
     from chem_compute_md.joint_blocks import bind_block_sources, observe_block_sources
 
     sources = observe_block_sources(path, [path]) if options.get("joint_blocks") else None
@@ -647,15 +752,31 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze):
     xyz = []
     cells = []
     symbols = None
-    for frame in iread(source, index=":", format=fmt, do_not_split_by_at_sign=True):
-        labels = frame.get_chemical_symbols()
-        if not frame.pbc.all() or (symbols and labels != symbols):
+    clock_fields = None
+    markers = {}
+    for labels, positions, cell, info, marker in _interface_aimd_records(source, fmt):
+        if marker is None:
+            clock_fields = _check_frame_clock(info, clock_fields, len(xyz), spec)
+        elif not markers:
+            markers.update(first=marker, last=marker, interval=None)
+            clock_fields = ["Direct configuration"]
+        else:
+            delta = marker - markers["last"]
+            if delta not in (1, step) or (
+                markers["interval"] is not None and markers["interval"] != delta
+            ):
+                raise ValueError(
+                    f"XDATCAR configuration {marker} at frame {len(xyz)} "
+                    f"does not follow {markers['last']} on a uniform grid"
+                )
+            markers.update(last=marker, interval=delta)
+        if symbols and labels != symbols:
             raise ValueError("need consistent atom order and periodic boundary conditions")
         symbols = labels
         if len(symbols) * (len(xyz) + 1) > 5000000:
             raise ValueError("AIMD frame limit exceeded")
-        xyz.append(frame.positions * 0.1)
-        cells.append(frame.cell.array * 0.1)
+        xyz.append(positions * 0.1)
+        cells.append(cell * 0.1)
     target = options.pop("expected_last_step", None)
     if target is not None and (not xyz or first + (len(xyz) - 1) * step != target):
         raise ValueError("AIMD frame count differs from the declared final step")
@@ -683,7 +804,10 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze):
         )
     if sources is not None:
         bind_block_sources(result, sources, first + np.arange(start, len(xyz)) * step, seed)
+    if markers:
+        result["xdatcar_markers"] = markers
     return dict(
         seed=seed, duplicates_removed=0, source_format=fmt, declared_time_grid=spec,
+        frame_clock_fields=clock_fields,
         ordered_symbols_sha256=hashlib.sha256(" ".join(symbols).encode()).hexdigest(), **result
     )

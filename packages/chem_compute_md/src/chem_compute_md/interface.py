@@ -1,5 +1,6 @@
 """Planar electrode observables for right-handed row-vector cells, nm and ps."""
 
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -9,6 +10,16 @@ def _mic(d, box):
     return d - box * np.rint(d / box)
 
 
+@lru_cache(maxsize=16)
+def _reduced_basis(components):
+    from ase.geometry import minkowski_reduce
+
+    # ASE's fast path tests half the shortest *basis* vector. In a skew
+    # unreduced basis a combination such as b-a may be much shorter.
+    reduced, _ = minkowski_reduce(np.reshape(components, (3, 3)))
+    return reduced
+
+
 def _vectors(d, cell):
     from ase.geometry import find_mic
 
@@ -16,10 +27,19 @@ def _vectors(d, cell):
         if len(d) == len(cell) and not np.any(cell[:, ~np.eye(3, dtype=bool)]):
             lengths = cell.diagonal(axis1=1, axis2=2)
             return _mic(d, lengths.reshape((len(d),) + (1,) * (d.ndim - 2) + (3,)))
+        if len(d) == len(cell) and np.array_equal(cell, np.broadcast_to(cell[0], cell.shape)):
+            return _vectors(d, cell[0])
         return np.stack([_vectors(v, c) for v, c in zip(d, cell, strict=True)])
     if np.array_equal(cell, np.diag(cell.diagonal())):
         return _mic(d, cell.diagonal())
-    return find_mic(d.reshape(-1, 3), cell)[0].reshape(d.shape)
+    reduced = _reduced_basis(tuple(cell.flat))
+    rows = d.reshape(-1, 3)
+    result = np.empty(rows.shape, dtype=float)
+    # Bound the 27-neighbour temporary array when batching a long fixed cell.
+    for start in range(0, len(rows), 8192):
+        block = slice(start, start + 8192)
+        result[block] = find_mic(rows[block], reduced)[0]
+    return result.reshape(d.shape)
 
 
 def _unwrap(x, cell):

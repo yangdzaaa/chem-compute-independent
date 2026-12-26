@@ -117,7 +117,7 @@ MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
 def tools() -> list[ToolSpec]:
     from pydantic import TypeAdapter
 
-    from chem_compute_md.openmm_run import OpenMMProtocol
+    from chem_compute_md.openmm_run import DistanceUmbrella, OpenMMProtocol
     from chem_compute_md.plumed_input import PlumedProtocol, PlumedSurfaceProtocol
 
     plumed_schema = TypeAdapter(PlumedProtocol | PlumedSurfaceProtocol).json_schema()
@@ -157,7 +157,13 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_engine_openmm_run",
-            description="Run or resume a bounded local OpenMM EM/NVT/NPT/production protocol from GRO/TOP or AMBER INPCRD/RST7 with PRMTOP/PARM7. Preview checks the topology. Execute commits seed-specific TRR, thermo and checkpoint segments below CHEM_COMPUTE_EVIDENCE_ROOT.",
+            description=(
+                "Run or resume local OpenMM EM/NVT/NPT/production from GRO/TOP or AMBER "
+                "INPCRD/RST7 with PRMTOP/PARM7. Preview checks topology and protocol. "
+                "Execute commits seed-specific TRR, thermo and checkpoint segments below "
+                "CHEM_COMPUTE_EVIDENCE_ROOT. Optional orthorhombic distance umbrella windows "
+                "feed md_analysis_bias. Export final structures with export_final_frame."
+            ),
             input_schema=object_schema(
                 {
                     "coordinate": {"type": "string"},
@@ -165,6 +171,7 @@ def tools() -> list[ToolSpec]:
                     "output_dir": {"type": "string"},
                     "seeds": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "integer"}},
                     "protocol": OpenMMProtocol.model_json_schema(),
+                    "distance_umbrella": DistanceUmbrella.model_json_schema(),
                     "charge_audit": object_schema({
                         "source_ref": {"type": "string", "minLength": 1},
                         "tolerance_e": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
@@ -177,8 +184,15 @@ def tools() -> list[ToolSpec]:
                             }, required=["index", "name", "charge_e"]),
                         },
                     }, required=["source_ref", "atoms"]),
-                    "max_segments": {"type": "integer", "minimum": 1, "maximum": 8},
-                    "execute": {"type": "boolean"},
+                    "max_segments": {
+                        "type": "integer", "minimum": 1, "maximum": 8, "default": 1,
+                        "description": "Maximum new production segments per seed in this call.",
+                    },
+                    "export_final_frame": {
+                        "type": "boolean", "default": False,
+                        "description": "On completion export each verified final TRR geometry as periodic ExtXYZ (angstrom) in topology order. Requires explicit atomic numbers and ASE. No velocities or energy/force labels.",
+                    },
+                    "execute": {"type": "boolean", "default": False},
                 },
                 required=["coordinate", "topology", "output_dir", "seeds", "protocol"],
             ),

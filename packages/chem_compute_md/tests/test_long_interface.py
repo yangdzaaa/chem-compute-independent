@@ -122,6 +122,33 @@ def test_density_rebuilds_old_cell_projection_once(series):
         analyze_segments(paths[:1], detail="density", resume_state=old, **args)
 
 
+@pytest.mark.parametrize("discard", [0, 0.03])
+def test_density_replays_pre_reduction_displacements_only_once(series, discard):
+    import hashlib
+    import json
+
+    from chem_compute_md.trajectory_state import json_state_numbers
+    from chem_compute_md.trajectory_stream import _identity
+
+    args, write = series
+    paths = [write("before.trr", range(12), spacing=0.01)]
+    args.update(discard_ps=discard, msd_block_max_lag_frames=1)
+    fresh = analyze_segments(paths, detail="density", **args)
+    old = dict(fresh["resume_state"])
+    settings = {k: v for k, v in args.items() if k not in ("topology", "discard_ps", "stride")}
+    previous = [_identity(args["topology"]), discard, 1, None, settings]
+    prefix = b"xdr_discard_v3:" if discard else b"direct_cell_projection_v2:"
+    encoded = json.dumps(json_state_numbers(previous), sort_keys=True).encode()
+    old["config"] = hashlib.sha256(prefix + encoded).hexdigest()
+    old.pop("state_sha256")
+    old["state_sha256"] = hashlib.sha256(json.dumps(old, sort_keys=True).encode()).hexdigest()
+    replay = analyze_segments(paths, detail="density", resume_state=old, **args)
+    assert replay["recovery"]["reason"] == "minimum_image_changed"
+    assert replay["block_msd"] == fresh["block_msd"]
+    again = analyze_segments(paths, detail="density", resume_state=replay["resume_state"], **args)
+    assert again["new_frames"] == 0
+
+
 def test_mcp_stream_states_preserve_whole_numbers_through_json(series, tmp_path):
     import json
 
