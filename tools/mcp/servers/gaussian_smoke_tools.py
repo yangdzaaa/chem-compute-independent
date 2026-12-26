@@ -26,7 +26,7 @@ from servers.gaussian_toolkit_runtime import _gaussian_remote_path_blocker, tool
 def gaussian_profile(_arguments: JsonDict) -> JsonDict:
     audit_text = read_audit_text("cluster-yzw-audit.txt")
     delta_text = read_audit_text("MCP_DEPENDENCY_DELTA_2026-06-27.md", max_chars=120000)
-    utilities = ("g16", "formchk", "cubegen", "chkchk", "newzmat")
+    utilities = ("g16", "formchk", "unfchk", "cubegen", "chkchk", "newzmat")
     return toolkit.boundary_payload(
         {
             "remote": {

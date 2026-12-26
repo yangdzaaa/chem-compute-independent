@@ -45,6 +45,12 @@ Keep the MCP `task_id` and `task_record_ref`; query existing receipts through `c
 {"server":"remote-cluster","tool":"remote_submit_gaussian_slurm","arguments":{"backend":"local","target":"cluster","workdir":"/path/to/project","input_file":"water.gjf","job_name":"water","module":"Gaussian/16.A03","resources":{"nodes":1,"ntasks":1,"cpus_per_task":1,"nprocshared":1,"walltime":"00:03:00","partition":"compute"},"authorization_ticket_path":"/path/to/ticket.yaml","dry_run":true,"background_monitor":false}}
 ```
 
+PBS 站点用下例校验本机输入、授权票据和资源。设置 `dry_run=true` 只做校验，不发起调度，也不生成 `gaussian.pbs`。核对 `status=dry_run`、`scheduler_completed=false` 和 `submission.command_preview` 的首项 `qsub`。未通过时先修正提示的输入或资源。
+
+```json mcp=remote_submit_gaussian_pbs case=unbound_node
+{"server":"remote-cluster","tool":"remote_submit_gaussian_pbs","arguments":{"backend":"local","target":"cluster","workdir":"/path/to/project","input_file":"water.gjf","job_name":"water","module":"Gaussian/16.A03","resources":{"nodes":1,"ntasks":1,"cpus_per_task":1,"nprocshared":1,"walltime":"00:03:00","partition":"compute"},"authorization_ticket_path":"/path/to/ticket.yaml","dry_run":true}}
+```
+
 远程提交后核对 [sbatch 回执](https://slurm.schedmd.com/sbatch.html)的完整作业号。出现 `scheduler_receipt_unconfirmed` 或 `REVIEW` 时，先对照本人队列、历史记账记录、工作目录和脚本确认是否已提交。即使客户端报错，记账中也可能已经有失败记录。确认无重复任务后再按失败原因恢复。
 
 以下仅用于本地预演，目录名与任务 ID 一致。准备含 `%nprocshared=1` 和 `%mem=512MB` 的水分子输入和有效预览票据。旧格式的 `%C` 提供空闲上限，无法确认保留核时，`node_strategy.cpu_availability` 显示 `unverified`。本例只保留 b。正式作业去掉所有 fixture，核对现场节点、分区、资源与授权。优先使用 `sufficient`，其含义仅为观测时可调度 CPU 足够。需要排队时显式传 `queue_allowed=true` 并核对 `queue_only`，仍不能超过单节点有效容量。
@@ -64,6 +70,12 @@ Keep the MCP `task_id` and `task_record_ref`; query existing receipts through `c
 For repeated analyses of the same verified log, native text parsing (`analyze_arguments.use_cclib=false`) can reuse complete normal-termination observations across sessions. Checks are reevaluated. Keep cclib enabled when required by the question. Confirm `parse_reused` or set `reuse_parsed=false` to force a fresh parse.
 
 Use `gaussian_parse_log_summary` with `checks=["minimum","thermochemistry"]` for a combined frequency and thermochemistry review. Read each check separately. Pass the same fields in `analyze_arguments` for project log analysis. Set `use_cclib=false` only when the native summary is sufficient.
+
+热化学审查时，把已完成作业、回收日志、解析版本、频率和热化学检查绑定到同一结果，核对方法及参考态。回放和样本只验证解析流程。省略检查点时仍可审查完整日志中的热化学数据，重启和波函数分析另需相应文件。
+
+`output_summaries` 的 `imaginary_count` 为打印频率中负值的个数。空值表示缺少可读的完整频率信息。单点输出不能据此判断极小值。用 `include_evidence=true` 对照 `evidence.vibrations` 中的频率、源段和可用状态。
+
+`spectra_batch` 按选中计算段回显的方法和基组核对来源。若 Opt Freq 输入写 `HF`，内部频率段回显 `RHF/STO-3G`，应按该段提供 `method="RHF"` 和 `basis="STO-3G"`。出现 `method_or_basis_not_confirmed` 时先核对段号和完整路由。
 
 热化学资格要求正的温度、压力及最终 H、G。仅有零点能时仍可单独使用该项。出现 `gaussian_rotational_temperature_overflow` 时检查转动温度星号、结构线性和模式数。对预期线性分子，从共线初猜重新优化并核查 3N−5 个振动模式。弯曲分子使用 3N−6 个模式，勿强制拉直。[Gaussian 热化学推导](https://gaussian.com/wp-content/uploads/dl/thermo.pdf)
 
@@ -88,6 +100,18 @@ Chem Compute MCP is actively improving. Confirm an apparent missing or incomplet
 For MCP-managed project files, follow the shared layout: local run files in `03_计算/<readable_name>_NN`, remote run files in `calculations/<english_name>_NN`, and analysis outputs in the matching analysis area, all within three directory levels. Retries reuse the bound path; a new continuation is a sibling run. Do not add engine/task-ID/collected/date/UUID wrapper folders or overwrite collected outputs.
 
 When the submit route supports a background monitor, the Agent selects its notification profile (normally `auto`) without asking the user. Ordinary progress stays quiet; wake messages lead with readable Chinese status and next steps, with IDs and hash-checked snapshot references below.
+
+用 `gaussian_audit_link1` 读回新文件，检查 `link1_steps` 的检查点名称和逐段阻断原因。后段通过 `Geom=AllCheck` 或 `Guess=Read` 续算时，核实前段确实生成了同名检查点。跨任务使用独立的 `old_checkpoint`。用 `gaussian_rewrite_link0_resources` 调整已有本地输入时选择新路径，再按每段的显式字节单位和核数核对上限。以下示例沿用 OH 输入。输出日志用 `gaussian_parse_link1_sections` 按内部步骤分隔，先核对末段，提取频率时保留对应优化段。
+
+```json mcp=gaussian_audit_resource_policy case=oh_chain
+{"server":"gaussian","tool":"gaussian_audit_resource_policy","arguments":{"path":"/path/to/project/oh-chain.gjf","max_memory_gb":1,"max_nprocshared":1}}
+```
+
+下面在独立目录生成调整后的输入。默认更新所有步骤，只改第一步可传 `apply_to_all_link1_sections=false`。输出路径必须尚不存在，遇到冲突先核实已有文件。核对调整后的每段与实际作业资源一致。本地可用 `validate_after_write=true` 查看输入检查回执。
+
+```json mcp=gaussian_rewrite_link0_resources case=oh_chain
+{"server":"gaussian","tool":"gaussian_rewrite_link0_resources","arguments":{"backend":"local","input_path":"/path/to/project/oh-chain.gjf","output_path":"/path/to/project/revised/oh-chain.gjf","nprocshared":2,"mem":"2GB","validate_after_write":true}}
+```
 
 ## Ordinary Work: assist and reproducible
 
@@ -152,6 +176,12 @@ Rows named `server.tool` identify a domain catalog entry and are invoked through
 `gaussian_parameter_reason_coverage` is a registered, standalone audit that returns `gate_status`; its existence does not prove every Gaussian submit route automatically enforces it. For controlled work, satisfy the selected contract and inspect the actual preflight/submit response. Declare an MCP gap only after live discovery confirms the needed operation or schema is absent.
 
 ## Parameter Reason Gate
+
+用 `gaussian_parameter_reason_coverage` 核对实际 `route_fields`、`missing_parameters` 和来源。对 IRC 保留路径方向、步长与点数。例中未附决策依据，预期返回 `gate_status=BLOCK`，先检查方法、基组与方向是否正确读入，再补充真实依据。
+
+```json mcp=gaussian_parameter_reason_coverage case=irc_options
+{"server":"gaussian","tool":"gaussian_parameter_reason_coverage","arguments":{"route":"# B3LYP/def2SVP IRC=(CalcFC,Reverse,StepSize=5,MaxPoints=30)","task_family":"irc","charge":0,"multiplicity":1}}
+```
 
 For controlled review, run the registered parameter-reason audit and use its returned blockers according to the selected execution contract. The audit alone does not submit or establish enforcement by another tool. For ordinary calculations, preserve explicit method, basis, charge, multiplicity, route, and resource choices plus technical validation, without requiring separate research decision objects.
 
@@ -233,6 +263,14 @@ Do not report `scientifically_successful` unless product evidence and claim gate
 {"server":"gaussian","tool":"gaussian_recovery_plan","arguments":{"path":"/path/to/project/water.log"}}
 ```
 
+对照 `gaussian_parse_failure` 的 `source_sha256`、`last_entered_link` 和 `failure_link`。只有日志指出出错程序，才能据此定位失败 Link。用 `gaussian_rank_recovery_options` 查看建议。若只有坐标和截断日志，`gaussian_render_recovery_input` 将返回 `gaussian_recovery_requires_review`，保留原输入，不生成替代计算。资源不足时校正 Link 0，基组错误时核对中心与 ECP，优化重启则先验证旧检查点再用 `gaussian_restart_from_chk`。
+
+以下是已诊断为 SCF 收敛失败时的本地输入示例。显式传入原方法、坐标、电荷和多重度，检查输出是否只增加了计划中的 SCF 关键词。核对原日志时，`path` 和 `log_text` 只传一项。若诊断不匹配或已有 SCF 设置，先审阅原设置。完整恢复还需核实预算和原作业终态。
+
+```json mcp=gaussian_render_recovery_input case=scf_retry
+{"server":"gaussian","tool":"gaussian_render_recovery_input","arguments":{"output_path":"/path/to/project/retry.gjf","route":"#p HF/STO-3G Opt","charge":0,"multiplicity":1,"coordinates":"O 0.0 0 0\nH 0.0 0 0.97\nH 0.938 0 -0.244","failure_class":"scf_convergence"}}
+```
+
 For `remote_collect_gaussian_outputs`, check the returned artifacts and hashes. The default receipt is inline. Request `record_manifest=true` only when a separate file is needed. Missing `manifest_path` alone does not indicate a failed transfer.
 
 Before continuing a historical attempt, check its verified descendants and retain
@@ -256,11 +294,23 @@ Scratch cleanup and job cancellation require explicit authorization.
 
 ## Scans and fragment spins
 
+Gaussian 16 输入按[关键词手册](https://gaussian.com/irc/)使用 `IRC=CalcFC` 进行双向跟踪。分别跟踪两个方向时，在每个输入的 `route` 中显式写入 `Forward` 或 `Reverse`，核对同一过渡态和两端身份。QST2/3 用 `gaussian_audit_qst_atom_order` 核对写出的各几何元素顺序和电子态，等元素位点的真实对应仍需按原始 `atom_maps` 查证。
+
+[Counterpoise](https://gaussian.com/counterpoise/) 的片段编号从 1 开始。`fragment_states` 依次提供每片的电荷和多重度。专用检查支持带片段标签的元素符号和有限笛卡尔坐标。用 `gaussian_audit_counterpoise` 复核片段编号、总电荷、电子数奇偶性和路由。自旋耦合的选择仍需按体系复核。回收后用 `gaussian_parse_counterpoise` 读取校正能与 BSSE（Hartree），缺单体能量时不计算相互作用能。
+
+```json mcp=gaussian_render_counterpoise case=two_fragments
+{"server":"gaussian","tool":"gaussian_render_counterpoise","arguments":{"output_path":"/path/to/project/dimer.gjf","method":"HF","basis":"aug-cc-pVDZ","charge":0,"multiplicity":1,"coordinates":"He(Fragment=1) 0.0 0 0\nHe(Fragment=2) 0.0 0 5","fragment_states":[{"charge":0,"multiplicity":1},{"charge":0,"multiplicity":1}]}}
+```
+
+[ONIOM](https://gaussian.com/oniom/) 必须给出完整分层方法，如 `route="# ONIOM(HF/6-31G(d):PM6)"`。将 `oniom_layers` 按原子顺序逐行附在坐标后，或直接提供含层标签和连接原子的坐标。`gaussian_audit_oniom` 检查层标记，仍需核对层边界、连接原子和每层电荷与自旋。用 [GenECP](https://gaussian.com/gen/) 时分别传入 `basis_block` 与 `ecp_block`，每个基组中心块以 `****` 结束。NBO 额外输入用 [Pop=NBORead](https://gaussian.com/population/)，各补充块之间保留一行空行。
+
 For isotopic free energies in `reaction_free_energies`, supply each species' `isotope_masses_amu` in its atom order. Match printed masses across the frequency calculation, saddle and both IRC directions after mapping. On `printed_isotope_masses_required` or `mapped_isotope_masses_mismatch`, inspect the selected output segment and mapping. Withhold the affected reaction and rate until the evidence agrees. Keep the electronic single-point correction separate from thermal contributions and apply it only once. The same check applies to ORCA.
 
 Use `gaussian_parse_scan` and `gaussian_gate_scan` on the same log. Report each scan segment separately, with point numbers, raw Hartree values, offset, reconstructed energies and per-point convergence. Check the last absolute energy against the corresponding electronic method and printed precision. An orbital eigenvalue table or a normal termination line cannot establish a complete relaxed scan.
 
 For a local FCHK, inspect `electronic_post_profile` and the live `electronic_run_tool` schema. Use Multiwfn in an isolated work directory with an explicit menu sequence. For the supported Mulliken sequence starting with 7, 5, 1, supply named `mulliken_fragments` using one-based indices. Require a complete atom table and a consistent spin sum before quoting alpha minus beta populations. Preserve the method, basis and fragment mapping. A population alone cannot assign an oxidation state.
+
+用 `gaussian_parse_nbo` 检查当前 SCF 的 `printed_electronic`。NPA 电荷以 e 计，原子索引从 0 开始。若 `npa_complete` 或 `wiberg_complete` 为假，相关数组将留空。用 `npa_observed_count` 核对读到的电荷行数，检查相应表的末行、分块和对称位置，不能沿用前一 SCF 的电荷或键级。
 
 ## Output Standard
 
@@ -375,6 +425,22 @@ Gaussian 16 自动接续的 Opt/Freq 可省略 `segment_index` 选末段。程�
 Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `operation="multiwfn"`、`source_path`、`resources={"threads":1,"memoryBudgetBytes":536870912}`。规范闭壳层 FCHK 用 `family="reactivity"`、`native_operation="run"`，确认 condensed 可用后再引用冻结轨道 Hirshfeld 指标。ESP 用 `surface/analyze` 与 `parameters={"function":"esp","isovalue":0.001,"quantitativeGrid":{"mode":"spacing","spacingBohr":0.5}}`。RDG 用 `interaction/generate` 与 `parameters={"method":"rdg","fragments":[],"quality":{"mode":"dimensions","dimensions":[20,20,20]}}`。网格仅供试跑。将返回的分析对象作为 `export_data` 的 document，指定 `format="xlsx"` 和新 output_path，三维场保留原 Cube 和 SHA-256。
 
 ### 末段失败与逐步复核
+
+对格式化检查点，先用下面的本地读取核对 `parsed.geometry.coordinate_count_matches_atoms`、元素顺序和 `parsed.cclib.last_atomcoords`（Å）。`parsed.frontier.channels` 给出 eV 单位的各自旋通道轨道能和能隙。检查点单独不能说明作业终止状态，另用同一任务的输出核对。使用 `gaussian_check_chk` 时，本地二进制文件存在只证明文件可见，格式与轨道身份仍需核实。
+
+几何和轨道检查分别返回。`parsed.geometry.orbital_error` 有值时，核对总电子数、α 和 β 电子数、多重度与各通道轨道能的长度。非限制性波函数缺 β 能量时应从原检查点重新转换并核对摘要。ROHF 的共用能量轴保留两个占据上限。
+
+```json mcp=gaussian_parse_fchk_with_cclib case=frontier_fchk
+{"server":"gaussian","tool":"gaussian_parse_fchk_with_cclib","arguments":{"path":"/path/to/project/h2.fchk"}}
+```
+
+`gaussian_profile.local.executable_paths` 提供可用的本机程序。由 cclib 序号转给 `gaussian_cube_mo` 前，先确认波函数、旋量通道与轨道顺序匹配。普通闭壳层的 `mo` 用从 1 起算的高斯轨道号，即 `homo.index + 1`。不把开壳层的两个通道当成一串轨道。缺少 `cubegen`、`unfchk` 或 `newzmat` 时保留原文件和可用的解析结果，不报告已生成体数据。
+
+用 `gaussian_parse_nmr` 的 `checks` 检查每个核的屏蔽张量。查看 `family_evidence.nmr_isotropic_preview` 中的核序号与 ppm 屏蔽值。化学位移还需同条件的参考屏蔽值。TD 输出用 `gaussian_parse_tddft` 和 `checks=["tddft"]`，核对激发能（eV）、波长（nm）与振子强度。遇到截断或非有限值，先核对完整表和段落，再交给光谱工具。EPR 的 [Prop=EPR](https://gaussian.com/prop/) 请求各向异性超精细耦合，不能单凭该关键词认定已有 g 张量。
+
+```json mcp=gaussian_parse_nmr case=shielding_tensor
+{"server":"gaussian","tool":"gaussian_parse_nmr","arguments":{"path":"/path/to/project/nmr.log","checks":["nmr"]}}
+```
 
 用分子分析的 `import` 将目标段保存到项目内的 `h2.json`，或直接将返回的 `document` 替换下例的 `path`。轨道序号从 0 开始，能量与间隙单位为 eV。分自旋核对 `channels`。缺少占据或轨道能量时，检查 `occupation_unavailable` 或 `missing_energy_indices`，对应间隙留空。先核实原始本征值行和波函数，再重新导入。该间隙是轨道能量差，不能直接当作光学激发能。
 

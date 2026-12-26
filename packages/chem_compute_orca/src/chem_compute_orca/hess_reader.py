@@ -48,6 +48,8 @@ def parse_hess(text: str) -> dict[str, Any]:
         "atomcoords": [[[printed_number(value) * Bohr for value in row[2:5]] for row in rows]],
         "source_lines": {key: lines[0][0] for key, lines in sections.items() if lines},
         "displacement_convention": "cartesian", "normal_termination": None}
+    if any(mass <= 0 for mass in result["atommasses"]):
+        raise ValueError("hess_nonpositive_atomic_mass")
     for section, key in (("$charge", "charge"), ("$multiplicity", "mult")):
         if section in sections:
             if len(sections[section]) != 1:
@@ -100,6 +102,8 @@ def parse_hess(text: str) -> dict[str, Any]:
             # the companion output has a finite nonzero total and 298.15 K.
             if value == 0:
                 result.setdefault("unverified_hess_scalars", {})[key] = value
+            elif target == "temperature" and value < 0:
+                raise ValueError("hess_invalid_temperature")
             else:
                 result[target] = value
     for section, target in (("$ir_spectrum", "vibirs"), ("$raman_spectrum", "vibramans")):
@@ -113,7 +117,8 @@ def parse_hess(text: str) -> dict[str, Any]:
         if len(lines) != dim + 1 or int(lines[0][1]) != dim:
             raise ValueError("hess_spectrum_dimension_mismatch")
         table = [[printed_number(t) for t in line.split()] for _, line in lines[1:]]
-        if any(len(row) != len(table[0]) or len(row) < 2 or not np.isfinite(row[:2]).all()
+        widths = {5, 6} if section == "$ir_spectrum" else {3}
+        if any(len(row) != len(table[0]) or len(row) not in widths or not np.isfinite(row).all()
             or abs(row[0] - frequency) > .05 or row[1] < 0
             for row, frequency in zip(table, result["vibfreqs"], strict=True)):
             raise ValueError("hess_spectrum_frequency_pairing_mismatch")
@@ -125,6 +130,11 @@ def parse_hess(text: str) -> dict[str, Any]:
             result["ir_transition_dipole_squared"] = [row[1] for row in table]
         else:
             result[target] = [row[column] for row in table]
+        if section == "$raman_spectrum":
+            # Same static Raman depolarization convention as the ORCA output reader.
+            if any(not 0 <= row[2] <= 0.75 + 1e-6 for row in table):
+                raise ValueError("hess_invalid_raman_depolarization")
+            result["raman_depolarization"] = [row[2] for row in table]
     for key in ("atomcoords", "atommasses", "vibfreqs", "vibirs", "vibramans",
                 "temperature", "electronic_energy_hartree"):
         if key in result and not np.isfinite(result[key]).all():

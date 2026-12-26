@@ -53,16 +53,26 @@ class ElectronicSummary:
         self.terminated = False
         self.post_termination_energy = False
         self.results_after_termination = False
+        self.atom_count = None
+        self._reset_population()
+
+    def _reset_population(self):
         self.section = None
         self.charges = {}
+        self.npa_complete = False
         self.columns = []
         self.bonds = {}
         self.complete = False
+        self.matrix_size = None
+        self.row_count = 0
 
     def consume(self, line):
+        if "NAtoms" in line and (atoms := re.match(r"\s*NAtoms\s*=\s*(\d+)\b", line)):
+            self.atom_count = int(atoms[1])
         if self.terminated and RESULT_LINE.match(line):
             self.results_after_termination = True
         if "SCF Done:" in line or line.lstrip().startswith("#"):
+            self._reset_population()
             self.energies.clear()
             self.energy_labels.clear()
             self.composite.clear()
@@ -73,34 +83,78 @@ class ElectronicSummary:
         if _NORMAL_END.match(line):
             self.terminated = True
         if "Summary of Natural Population Analysis" in line:
+            self._reset_population()
             self.section = "npa"
-            self.charges = {}
         elif "Wiberg bond index matrix" in line:
             self.section = "wiberg"
             self.columns = []
             self.bonds = {}
             self.complete = False
+            self.matrix_size = None
+            self.row_count = 0
         elif self.section == "npa":
             match = re.match(rf"\s*([A-Z][a-z]?)\s+(\d+)\s+({NUMBER})\s+", line)
             if match and (values := finite_numbers(match[3])):
-                self.charges[int(match[2]) - 1] = dict(element=match[1], charge_e=values[0])
-            elif "* Total *" in line or (self.charges and not line.strip()):
-                self.section = None
-        elif self.section == "wiberg":
-            if "Wiberg bond index, Totals" in line:
-                self.complete = True
-                self.section = None
-            elif re.match(r"\s*Atom\s+\d+", line):
-                self.columns = [int(i) - 1 for i in re.findall(r"\d+", line)]
-            elif self.columns and (match := re.match(r"\s*(\d+)\.\s+[A-Z][a-z]?\s+(.*)", line)):
-                values = finite_numbers(match[2])
-                if len(values) != len(self.columns):
+                if int(match[2]) != len(self.charges) + 1:
                     self.section = None
                     return
-                i = int(match[1]) - 1
-                for j, value in zip(self.columns, values, strict=True):
-                    if j > i:
-                        self.bonds[(i, j)] = value
+                self.charges[int(match[2]) - 1] = dict(element=match[1], charge_e=values[0])
+            elif re.match(r"\s*[A-Z][a-z]?\s+\d+\s+", line):
+                # A nonnumeric or overflowed charge must not disappear before
+                # the footer and leave the preceding atoms marked complete.
+                self.section = None
+            elif "* Total *" in line or (self.charges and not line.strip()):
+                self.npa_complete = bool(
+                    self.charges and "* Total *" in line
+                    and self.atom_count in (None, len(self.charges))
+                )
+                self.section = None
+        elif self.section == "wiberg":
+            self._wiberg_line(line)
+
+    def _wiberg_line(self, line):
+        # Each column block repeats every atom row. The footer alone does
+        # not establish a complete matrix, nor can it repair a missing row.
+        if "Wiberg bond index, Totals" in line:
+            self.complete = bool(
+                self.columns and self.row_count == self.columns[-1] + 1
+                and self.matrix_size in (None, self.row_count)
+                and self.atom_count in (None, self.row_count)
+                and (not self.npa_complete or len(self.charges) == self.row_count)
+            )
+            self.section = None
+        elif re.match(r"\s*Atom\s+\d+", line):
+            first = self.columns[-1] + 1 if self.columns else 0
+            if self.columns:
+                if not self.row_count or self.matrix_size not in (None, self.row_count):
+                    self.section = None
+                    return
+                self.matrix_size = self.row_count
+            self.row_count = 0
+            self.columns = [int(i) - 1 for i in re.findall(r"\d+", line)]
+            if self.columns != list(range(first, first + len(self.columns))):
+                self.section = None
+        elif self.columns and (match := re.match(r"\s*(\d+)\.\s+([A-Z][a-z]?)\s+(.*)", line)):
+            i = int(match[1]) - 1
+            tokens = match[3].split()
+            if (
+                i != self.row_count or len(tokens) != len(self.columns)
+                or any(not re.fullmatch(NUMBER, token) for token in tokens)
+                or (i in self.charges and self.charges[i]["element"] != match[2])
+            ):
+                self.section = None
+                return
+            values = finite_numbers(match[3])
+            if len(values) != len(tokens):
+                self.section = None
+                return
+            for j, value in zip(self.columns, values, strict=True):
+                if i != j:
+                    pair = (min(i, j), max(i, j))
+                    if self.bonds.setdefault(pair, value) != value:
+                        self.section = None
+                        return
+            self.row_count += 1
 
     def consume_correlated(self, line):
         if (match := _MP_TOTAL.match(line)) and (values := finite_numbers(match[2])):
@@ -157,7 +211,11 @@ class ElectronicSummary:
             "correlated_total_labels": dict(self.energy_labels),
             "composite_totals": dict(self.composite) if not self.duplicate_composite else {},
             "correlated_after_termination": self.post_termination_energy,
-            "npa": [{"atom_index": i, **row} for i, row in self.charges.items()],
+            "npa": [{"atom_index": i, **row} for i, row in self.charges.items()]
+            if self.npa_complete
+            else [],
+            "npa_complete": self.npa_complete,
+            "npa_observed_count": len(self.charges),
             "wiberg_complete": self.complete,
             "wiberg": [{"atoms": list(pair), "order": order} for pair, order in self.bonds.items()]
             if self.complete

@@ -41,6 +41,10 @@ ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准�
 
 以下示例读取完整 HESS。核对 `document.data.vibfreqs` 和 `vibirs` 的模式顺序，区分平动、转动和振动。解析得到的 `unverified_hess_scalars` 保留原始零值。用同一任务的 .out 核实温度和电子能量，不能凭 HESS 零值认定为 0 K 或 0 Hartree。SCF 未收敛时，即使 Slurm 返回 0，也应复查日志与计算参数。原始输入恢复后若需修正参数，使用独立任务目录保存新输入和结果。
 
+在 `output_summaries` 的来源项设置 `include_evidence=true`。摘要中的 `imaginary_count` 取自 `evidence.vibrations`，统计该频率表中打印的负值。缺表、表不明确或只有优化前的初始频率时，保留未知。判断驻点还应检查模式位移和优化收敛。
+
+核对 `$atoms` 的原子质量为正，`$actual_temperature` 为非负值。遇到质量、温度或光谱字段异常，重新核对原始 HESS 和对应的输出。六列 IR 中强度来自第三列，旧五列表仅保留 `ir_transition_dipole_squared`，不可换作 km/mol。带有 `Wavenumber Activity Depolarization` 标题的 Raman 三列表通过模式号与频率核对后，`vibramans` 和无量纲的 `raman_depolarization` 分别保留活动度与退偏比。缺标题时查同一任务的输出表。
+
 ```json mcp=visualization_molecular_analysis case=hess_modes
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","engine":"orca","operation":"import","source_path":"water.hess"}}
 ```

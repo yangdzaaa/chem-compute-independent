@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from chem_compute_core.text_hygiene import write_text_lf
+from chem_compute_core.file_output import write_new_text
 from chem_mcp_shared import JsonDict, optional_string, quote_linux, run_remote_process
 
 from servers.gaussian_batch_tools import positive_int
@@ -18,6 +18,11 @@ def gaussian_rewrite_link0_resources(arguments: JsonDict) -> JsonDict:
     output_path = str(arguments["output_path"])
     nprocshared = positive_int(arguments.get("nprocshared"), default=0)
     mem = optional_string(arguments.get("mem"))
+    if mem and not re.fullmatch(r"[1-9]\d*[KMGT]B", mem, re.I):
+        return toolkit.boundary_payload(
+            {"blockers": ["gaussian_memory_requires_byte_unit"]},
+            status="BLOCK", side_effect_level="P0_readonly", scientific_gate_status="not_evaluated",
+        )
     if nprocshared <= 0 and not mem:
         return toolkit.boundary_payload(
             {"blockers": ["nprocshared_or_mem_required"]},
@@ -26,7 +31,9 @@ def gaussian_rewrite_link0_resources(arguments: JsonDict) -> JsonDict:
             side_effect_level="P0_readonly",
         )
     if backend == "remote":
-        script = gaussian_rewrite_link0_remote_script()
+        script = gaussian_rewrite_link0_remote_script(
+            apply_to_all=bool(arguments.get("apply_to_all_link1_sections", True))
+        )
         result = run_remote_process(
             target=optional_string(arguments.get("target")),
             remote_command="python3 -c "
@@ -65,8 +72,13 @@ def gaussian_rewrite_link0_resources(arguments: JsonDict) -> JsonDict:
             side_effect_level="P3_remote_file_write",
         )
     source = Path(input_path).resolve()
-    output = Path(output_path).resolve()
-    if not source.exists():
+    output = Path(output_path).absolute()
+    if output.exists() or output.is_symlink():
+        return toolkit.boundary_payload(
+            {"blockers": ["output_path_exists"]}, status="BLOCK", side_effect_level="P0_readonly",
+            scientific_gate_status="not_evaluated",
+        )
+    if not source.is_file():
         return toolkit.boundary_payload(
             {"blockers": ["input_path_missing"], "input_path": str(source)},
             status="BLOCK",
@@ -81,7 +93,7 @@ def gaussian_rewrite_link0_resources(arguments: JsonDict) -> JsonDict:
         apply_to_all=bool(arguments.get("apply_to_all_link1_sections", True)),
     )
     output.parent.mkdir(parents=True, exist_ok=True)
-    write_text_lf(output, rewritten)
+    write_new_text(output, rewritten, encoding="utf-8")
     validation = None
     if arguments.get("validate_after_write"):
         validation = toolkit.audit_input_text({"text": rewritten})
@@ -105,7 +117,7 @@ def gaussian_rewrite_link0_resources(arguments: JsonDict) -> JsonDict:
 
 
 def split_gaussian_link1_sections(text: str) -> list[str]:
-    return re.split(r"(?im)^--Link1--\s*$", text)
+    return toolkit.LINK1_SEPARATOR.split(text)
 
 
 def rewrite_gaussian_link0_text(
@@ -124,7 +136,7 @@ def rewrite_gaussian_link0_text(
         rewritten_sections.append(rewritten)
         if change:
             changes.append(change)
-    return "\n--Link1--\n".join(rewritten_sections), changes
+    return "--Link1--\n".join(rewritten_sections), changes
 
 
 def rewrite_gaussian_link0_section(
@@ -162,12 +174,12 @@ def rewrite_gaussian_link0_section(
     return "\n".join(lines) + trailing, change
 
 
-def gaussian_rewrite_link0_remote_script() -> str:
+def gaussian_rewrite_link0_remote_script(*, apply_to_all: bool = True) -> str:
     return (
         "import pathlib, re, sys\n"
         "inp, outp, nproc, mem = sys.argv[1:5]\n"
         "text = pathlib.Path(inp).read_text(encoding='utf-8', errors='replace')\n"
-        "sections = re.split(r'(?im)^--Link1--\\s*$', text)\n"
+        f"sections = re.split({toolkit.LINK1_SEPARATOR.pattern!r}, text, flags=re.I | re.M)\n"
         "def rewrite(sec):\n"
         "    lines = sec.splitlines()\n"
         "    route = next((i for i,l in enumerate(lines) if l.lstrip().startswith('#')), len(lines))\n"
@@ -180,9 +192,14 @@ def gaussian_rewrite_link0_remote_script() -> str:
         "            lines[i] = f'%nprocshared={nproc}'; seen_np = True\n"
         "        if key == 'mem' and mem:\n"
         "            lines[i] = f'%mem={mem}'; seen_mem = True\n"
-        "    if nproc != '0' and not seen_np: lines.insert(route, f'%nprocshared={nproc}')\n"
+        "    if nproc != '0' and not seen_np:\n"
+        "        lines.insert(route, f'%nprocshared={nproc}')\n"
+        "        route += 1\n"
         "    if mem and not seen_mem: lines.insert(route, f'%mem={mem}')\n"
         "    return '\\n'.join(lines) + ('\\n' if sec.endswith('\\n') else '')\n"
+        f"all_steps = {bool(apply_to_all)!r}\n"
+        "body = '--Link1--\\n'.join(rewrite(s) if not i or all_steps else s for i, s in enumerate(sections))\n"
         "pathlib.Path(outp).parent.mkdir(parents=True, exist_ok=True)\n"
-        "pathlib.Path(outp).write_text('\\n--Link1--\\n'.join(rewrite(s) for s in sections), encoding='utf-8')\n"
+        "with pathlib.Path(outp).open('x', encoding='utf-8') as handle:\n"
+        "    handle.write(body)\n"
     )
