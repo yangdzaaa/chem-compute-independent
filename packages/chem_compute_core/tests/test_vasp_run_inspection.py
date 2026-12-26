@@ -452,8 +452,18 @@ def test_project_anomaly_filter_includes_force_and_scf(probe):
     assert result["anomaly_reason_counts"]["scf_unhealthy"] == 1
 
 
-def test_bounded_delivery_keeps_anomalies_and_detail_reference(probe):
+def test_bounded_delivery_keeps_anomalies_and_detail_reference(probe, monkeypatch):
     inspect, _ = probe
+    monitor = load_mcp_module("servers.remote_monitor_snapshot")
+    plan = monitor._monitor_request_batches
+    batches = []
+
+    def record_batches(*args, **kwargs):
+        parts = plan(*args, **kwargs)
+        batches.append(len(parts))
+        return parts
+
+    monkeypatch.setattr(monitor, "_monitor_request_batches", record_batches)
     results = load_mcp_module("mcp_results")
     delivery = load_mcp_module("mcp_delivery")
     raw = inspect(range(1, 33), inspection_level="detailed")
@@ -472,7 +482,11 @@ def test_bounded_delivery_keeps_anomalies_and_detail_reference(probe):
         request = data["delivery"]["next_call"]["arguments"]
         detail = delivery.read_result(dict(request, result_path=["tasks", 1]))
         assert detail["value"]["scf"]["nelm_contact"]
-        assert len(probe[1]) == 2
+    # Two logical observations. Long paths may require multiple transports
+    # per observation, but each planned batch must be sent exactly once.
+    assert len(batches) == 2
+    assert len(probe[1]) == sum(batches)
+    assert all(len(command.encode()) <= monitor.MONITOR_REMOTE_COMMAND_MAX_CHARS for command in probe[1])
 
 
 @pytest.mark.parametrize("state", ["RUNNING", "PENDING"])
