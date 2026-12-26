@@ -81,11 +81,40 @@ function requestBody(){
     if ($(id).value.trim()) body[key] = $(id).value.trim();
   if (["field","profile","slice","integrate","isosurface","combine"].includes(body.operation))
     body.field_path = body.source_path;
+  if (body.operation === "restore") {
+    if (!body.path || !body.revision_id) throw new Error("请选择文件并在附加选项中填写历史版本 revision_id。");
+    if (body.base_sha256 === undefined && revision?.path === body.path) body.base_sha256 = revision.hash;
+    if (!body.base_sha256) throw new Error("请先读取当前文件，再恢复历史版本。");
+  }
   return body;
+}
+async function refreshRestoredDocument(project, path, receipt) {
+  // A second writer may save between restore and readback. Never bind its hash
+  // to this tab's old document or replay the restore operation.
+  revision = null;
+  try {
+    const response = await fetch(`/api/projects/${encodeURIComponent(project)}/analysis`, {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({operation:"load", path})
+    });
+    const data = await response.json();
+    if (active !== project) return;
+    if (!response.ok || !receipt.hash || data.sha256 !== receipt.hash ||
+        !data.document || typeof data.document !== "object" || Array.isArray(data.document)) {
+      throw new Error("restored_version_unconfirmed");
+    }
+    savedText = $("document").value = JSON.stringify(data.document,null,2);
+    revision = {path, hash:data.sha256};
+    $("status").textContent = "历史版本已恢复，编辑内容已同步";
+  } catch {
+    if (active === project) {
+      $("status").textContent = "已执行恢复，但未核实当前文件版本。编辑内容已保留，请重新读取，勿重复恢复。";
+    }
+  }
 }
 async function execute(body){
   if (pending || !active) return;
-  if (["load","import","from_task"].includes(body.operation) && $("document").value !== savedText
+  if (["load","import","from_task","restore"].includes(body.operation) && $("document").value !== savedText
       && !window.confirm("读取新文档可能覆盖未保存的编辑。继续读取？")) return;
   const project = active;
   pending=true;
@@ -97,13 +126,17 @@ async function execute(body){
       method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
     const result=await response.json();
     if (active !== project) return;
-    if (response.status === 409 && body.operation === "save") {
+    if (response.status === 409 && ["save", "restore"].includes(body.operation)) {
       $("status").textContent = "文件版本冲突，已保留草稿。可另存到新路径，或核对磁盘版本后重新读取。";
       $("result").textContent = JSON.stringify(result,null,2);
       return;
     }
     if(!response.ok || result.status==="blocked") throw new Error(JSON.stringify(result));
     $("result").textContent=JSON.stringify(result,null,2);
+    if (body.operation === "restore" && result.status === "restored") {
+      await refreshRestoredDocument(project, body.path, result);
+      return;
+    }
     if (result.document) {
       savedText = $("document").value = JSON.stringify(result.document,null,2);
       revision = result.sha256 && body.path ? {path:body.path,hash:result.sha256} : null;

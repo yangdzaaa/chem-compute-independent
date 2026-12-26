@@ -84,6 +84,47 @@ const sha = data => crypto.createHash("sha256").update(data).digest("hex");
     assert.equal(sha(read(scene)), changed.sha256);
     assert.ok(!fs.existsSync(path.join(other.root, scene)));
 
+    // Restoring a historical version must also rebind the editor's save baseline.
+    const history = await run(second, "revisions");
+    const original = history.revisions.find(item => item.sha256 === initial.sha256);
+    assert.ok(original?.id);
+    await second.locator("#analysis-form summary").click();
+    await second.fill("#options", JSON.stringify({ revision_id: original.id, base_sha256: initial.sha256 }));
+    await run(second, "restore", 409);
+    assert.equal(sha(read(scene)), changed.sha256);
+    assert.match(await second.innerText("#status"), /冲突/);
+    await second.fill("#options", JSON.stringify({ revision_id: original.id }));
+    await run(second, "restore");
+    assert.equal(sha(read(scene)), initial.sha256);
+    assert.deepEqual(JSON.parse(await second.inputValue("#document")), JSON.parse(read(scene)));
+    assert.ok((await second.innerText("#binding")).includes(initial.sha256));
+    await second.fill("#document", JSON.stringify({ ...document, title: "after restore" }));
+    const afterRestore = await run(second, "save");
+    assert.equal(sha(read(scene)), afterRestore.sha256);
+    const unsaved = JSON.stringify({ ...document, title: "still editing" });
+    await second.fill("#document", unsaved);
+    await second.selectOption("#operation", "restore");
+    const dismiss = second.waitForEvent("dialog").then(dialog => dialog.dismiss());
+    await second.click("#run");
+    await dismiss;
+    assert.equal(sha(read(scene)), afterRestore.sha256);
+    assert.equal(await second.inputValue("#document"), unsaved);
+
+    // A lost readback must leave a usable draft and must never retry the write.
+    let restoreCalls = 0;
+    await second.route("**/analysis", route => {
+      const op = route.request().postDataJSON().operation;
+      if (op === "restore") restoreCalls++;
+      return op === "load" ? route.abort() : route.fallback();
+    });
+    second.once("dialog", dialog => dialog.accept());
+    await run(second, "restore");
+    assert.equal(restoreCalls, 1);
+    assert.equal(sha(read(scene)), initial.sha256);
+    assert.equal(await second.inputValue("#document"), unsaved);
+    assert.match(await second.innerText("#status"), /勿重复恢复/);
+    assert.ok(!(await second.innerText("#binding")).includes(afterRestore.sha256));
+
     await page.fill("#source", "nonorthogonal_origin.cube");
     await page.locator("#analysis-form summary").click();
     await page.fill("#options", JSON.stringify({ plot_path: plot }));
