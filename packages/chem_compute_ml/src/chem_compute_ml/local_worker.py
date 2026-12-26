@@ -15,20 +15,22 @@ import traceback
 from pathlib import Path
 from typing import Any, cast
 
+MODEL_DISTRIBUTIONS = {
+    "sevennet": "sevenn",
+    "chgnet": "chgnet",
+    "mattersim": "mattersim",
+    "mace": "mace-torch",
+    "matgl": "matgl",
+    "aimnet2": "aimnet",
+    "orb": "orb-models",
+    "upet": "upet",
+    "nequip": "nequip",
+    "allegro": "nequip-allegro",
+}
+
 
 def _package_version(model_id: str) -> str:
-    distribution = {
-        "sevennet": "sevenn",
-        "chgnet": "chgnet",
-        "mattersim": "mattersim",
-        "mace": "mace-torch",
-        "matgl": "matgl",
-        "aimnet2": "aimnet",
-        "orb": "orb-models",
-        "upet": "upet",
-        "nequip": "nequip",
-        "allegro": "nequip-allegro",
-    }.get(model_id)
+    distribution = MODEL_DISTRIBUTIONS.get(model_id)
     if distribution is None:
         raise ValueError("local_mlip_model_not_supported")
     return importlib.metadata.version(distribution)
@@ -134,6 +136,9 @@ def _calculator(payload: Any) -> Any:
             device=device,
             modal=payload["model_modal"],
         )
+        # SevenNet 0.12.1 warns and ignores a modal on single-modal checkpoints.
+        if payload["model_modal"] is not None and getattr(calculator, "modal", None) != payload["model_modal"]:
+            raise ValueError("local_mlip_loaded_selection_mismatch:modal")
         if device == "mps" and _package_version("sevennet") == "0.12.1":
             _mps_calculation(calculator, torch, "sevennet")
     elif model_id == "chgnet":
@@ -154,7 +159,11 @@ def _calculator(payload: Any) -> Any:
         if not isinstance(checkpoint, dict) or checkpoint.get("model_name") != "m3gnet":
             raise ValueError("mattersim_checkpoint_model_name_must_be_m3gnet")
         model = M3Gnet(device=device, **checkpoint["model_args"]).to(device)
-        model.load_state_dict(checkpoint["model"], strict=False)
+        # MatterSim 1.2.3 allows extra legacy buffers. Never accept an
+        # uninitialized learned parameter as part of a registered prediction.
+        keys = model.load_state_dict(checkpoint["model"], strict=False)
+        if set(keys.missing_keys).intersection(dict(model.named_parameters())):
+            raise ValueError("mattersim_checkpoint_missing_model_parameters")
         model.eval()
         potential = Potential(
             model,
@@ -166,7 +175,7 @@ def _calculator(payload: Any) -> Any:
         )
         calculator = MatterSimCalculator(
             potential=potential,
-            compute_stress=False,
+            compute_stress=bool(payload.get("record_stress")),
             device=device,
         )
     elif model_id == "mace":
@@ -193,6 +202,9 @@ def _calculator(payload: Any) -> Any:
                 "polar": calculators.mace_polar,
             }[variant]
             calculator = loader(model=weights_path, **kwargs)
+        # MACE 0.3.16 can fall back to the last head with only a warning.
+        if payload.get("head") is not None and getattr(calculator, "head", None) != payload["head"]:
+            raise ValueError("local_mlip_loaded_selection_mismatch:head")
         if device == "mps":
             if dtype != "float32" or not hasattr(calculator, "models"):
                 raise ValueError("local_mace_mps_requires_float32_calculator")
@@ -219,7 +231,14 @@ def _calculator(payload: Any) -> Any:
         potential = matgl.load_model(weights_path)
         if hasattr(potential, "to"):
             potential = potential.to(device)
-        calculator = PESCalculator(potential=potential, stress=False)
+        # MatGL 1.3.0 Potential returns GPa. PESCalculator defaults to GPa
+        # and accepts unrelated **kwargs (including stress=False) silently.
+        calculator = PESCalculator(potential=potential, stress_unit="eV/A3")
+        if payload.get("record_stress"):
+            from ase.units import GPa
+
+            if not math.isclose(getattr(calculator, "stress_weight", 0.0), GPa):
+                raise ValueError("matgl_stress_unit_conversion_unverified")
     elif model_id == "aimnet2":
         AIMNet2ASE = importlib.import_module("aimnet.calculators").AIMNet2ASE
         AIMNet2Calculator = importlib.import_module("aimnet.calculators").AIMNet2Calculator
@@ -350,7 +369,8 @@ def main() -> int:
 
             peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
             result["worker_peak_rss_bytes"] = peak_rss * (1024 if sys.platform == "linux" else 1)
-        json.dump(result, sys.stdout, allow_nan=False)
+        # Do not stream half a success object before discovering a non-finite value.
+        sys.stdout.write(json.dumps(result, allow_nan=False, separators=(",", ":")))
         return 0
     except Exception as exc:  # worker errors are normalized by the parent MCP process
         json.dump(
@@ -368,6 +388,33 @@ def main() -> int:
 def weight_stat(path):
     info = Path(path).stat()
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def read_ase_frames(path, index):
+    """Read the literal input with explicit formats for local handoff files."""
+    from ase.io import read
+    from ase.io.formats import get_compression
+
+    # ASE 3.29 filetype checks *POSCAR* and *CONTCAR* before file magic
+    # and extensions. Otherwise even a binary trajectory is opened as text.
+    suffix = Path(get_compression(str(path))[0]).suffix.lower()
+    fmt = {".traj": "traj", ".extxyz": "extxyz", ".xyz": "extxyz"}.get(suffix)
+    return read(path, index=index, format=fmt, do_not_split_by_at_sign=True)
+
+
+def artifact_stats(recipe):
+    """Detect replacement around deserialization, including MatGL directory members."""
+    stamps = {}
+    for key in ("weights_path", "config_path"):
+        if not recipe.get(key):
+            continue
+        path = Path(recipe[key])
+        stamps[str(path)] = weight_stat(path)
+        if path.is_dir():
+            for item in path.rglob("*"):
+                if item.is_file():
+                    stamps[str(item)] = weight_stat(item)
+    return stamps
 
 
 def _ase_socket(fd):
@@ -577,7 +624,7 @@ def _run_payload(payload: Any) -> Any:
     return _evaluate(payload)
 
 
-def _read_checkpoint(checkpoint, key):
+def _read_checkpoint(checkpoint, key, *, record_stress=False):
     envelope = json.loads(checkpoint.read_text())
     data = envelope["record"]
     if (
@@ -590,6 +637,30 @@ def _read_checkpoint(checkpoint, key):
         "wall_seconds", "geometry", "energy_ev", "forces_ev_per_angstrom"
     } <= previous.keys():
         raise ValueError("checkpoint_record_incomplete")
+    # A valid envelope can still contain an incomplete native result. Check
+    # before counting a hit so that a bounded retry can repair just that frame.
+    geometry = previous["geometry"]
+    n = len(geometry["species"])
+    if (
+        not n or not math.isfinite(previous["energy_ev"])
+        or not math.isfinite(previous.get("free_energy_ev", 0))
+        or len(geometry["pbc"]) != 3 or not all(type(value) is bool for value in geometry["pbc"])
+        or any(
+            len(rows) != size or any(
+                len(row) != 3 or not all(map(math.isfinite, row)) for row in rows
+            )
+            for rows, size in (
+                (previous["forces_ev_per_angstrom"], n),
+                (geometry["positions_angstrom"], n),
+                (geometry["cell_angstrom"], 3),
+            )
+        )
+    ):
+        raise ValueError("checkpoint_invalid_prediction")
+    if record_stress:
+        stress = previous["stress_tensile_ev_per_angstrom3"]
+        if len(stress) != 6 or not all(map(math.isfinite, stress)):
+            raise ValueError("checkpoint_invalid_stress")
     return previous
 
 
@@ -599,7 +670,7 @@ def _checkpoint_key(identity):
 
 def _use_initial_score(calculator, atoms, values):
     """Serve initial ASE properties without replacing the native calculator's state."""
-    from ase.calculators.calculator import compare_atoms
+    from ase.calculators.calculator import PropertyNotImplementedError, compare_atoms
 
     initial = atoms.copy()
     native = calculator.get_property
@@ -609,6 +680,10 @@ def _use_initial_score(calculator, atoms, values):
         nonlocal available
         if available and atoms is not None and compare_atoms(initial, atoms, tol=0):
             available = False
+        if available and name == "free_energy" and name not in values:
+            # FIRE/BFGS probe for a logging energy at step zero. Use ASE's
+            # energy fallback when the saved prediction lacks free energy.
+            raise PropertyNotImplementedError("free_energy absent from initial score")
         if available and name in values and name in calculator.implemented_properties:
             value = values[name]
             return value.copy() if hasattr(value, "copy") else value
@@ -619,13 +694,6 @@ def _use_initial_score(calculator, atoms, values):
 
 
 def _evaluate(payload: Any) -> Any:
-    import numpy as np
-    from ase import Atoms
-    from ase.constraints import FixAtoms
-    from ase.io import read
-    from ase.io.jsonio import decode, encode
-    from ase.optimize import BFGS, FIRE
-
     calculator = None
     resources = None
     graph_cutoffs = {}
@@ -655,12 +723,17 @@ def _evaluate(payload: Any) -> Any:
         score_checkpoint = None
         atoms: Any = None
         if payload.get("content_identity"):
-            atoms = decode(candidate["encoded_frame"])
+            # The parent already supplied ASE's ordered frame. Keep ordinary
+            # cache hits independent of NumPy, ASE and optimizer import time.
+            encoded = candidate["encoded_frame"]
             if "positions" in candidate:
+                from ase.io.jsonio import decode, encode
+
+                atoms = decode(encoded)
                 atoms.positions[:] = candidate["positions"]
-            atoms.info.update(state)
-            identity = hashlib.sha256(encode(atoms).encode()).hexdigest()
-            score_identity = _checkpoint_key([identity, bool(payload.get("record_stress"))])
+                encoded = encode(atoms)
+            identity = hashlib.sha256(encoded.encode()).hexdigest()
+            score_identity = _checkpoint_key([identity, state, bool(payload.get("record_stress"))])
             if optimizer_id == "none" and score_identity in current_scores:
                 original = current_scores[score_identity]
                 records.append(dict(
@@ -695,8 +768,8 @@ def _evaluate(payload: Any) -> Any:
             checkpoint = Path(payload["checkpoint_dir"]) / key
             if checkpoint.exists():
                 try:
-                    previous = _read_checkpoint(checkpoint, key)
-                except (ValueError, TypeError, KeyError):
+                    previous = _read_checkpoint(checkpoint, key, record_stress=payload.get("record_stress"))
+                except (ValueError, TypeError, KeyError, OverflowError):
                     rejected_checkpoints.append(candidate["candidate_id"])
                 else:
                     records.append(
@@ -725,10 +798,18 @@ def _evaluate(payload: Any) -> Any:
                 rejected_checkpoint_ids=rejected_checkpoints,
                 calculator_evaluations=sum(row["calculator_evaluations"] for row in records),
             )
+        import numpy as np
+
         fresh += 1
         if calculator is None:
             load_start = time.monotonic()
+            # A wrong load must never populate the verified checkpoint namespace.
+            expected = payload.get("verified_artifacts")
+            if expected and artifact_stats(payload) != expected:
+                raise ValueError("local_mlip_artifacts_changed_before_load")
             calculator, loaded_version = _calculator(payload)
+            if expected and artifact_stats(payload) != expected:
+                raise ValueError("local_mlip_artifacts_changed_during_load")
             if package_version is not None and package_version != loaded_version:
                 raise ValueError("local_mlip_package_version_changed")
             package_version = loaded_version
@@ -742,6 +823,9 @@ def _evaluate(payload: Any) -> Any:
             cpu_start = time.process_time()
         structure = candidate.get("structure")
         if structure is not None:
+            from ase import Atoms
+            from ase.constraints import FixAtoms
+
             atoms = Atoms(
                 symbols=structure["species"],
                 scaled_positions=structure["fractional_coordinates"],
@@ -752,17 +836,22 @@ def _evaluate(payload: Any) -> Any:
             if fixed:
                 cast(Any, atoms.set_constraint)(cast(Any, FixAtoms)(indices=fixed))
         elif atoms is None and "encoded_frame" in candidate:
+            from ase.io.jsonio import decode
+
             encoded = candidate["encoded_frame"]
-            if hashlib.sha256(encoded.encode()).hexdigest() != candidate["frame_sha256"]:
+            if (not payload.get("content_identity")
+                    and hashlib.sha256(encoded.encode()).hexdigest() != candidate["frame_sha256"]):
                 raise ValueError("source_frame_changed")
             atoms = decode(encoded)
         elif atoms is None:
+            from ase.io.jsonio import encode
+
             path = candidate["path"]
             if path not in frames:
                 frames[path] = (
-                    read(path, index=":", do_not_split_by_at_sign=True)
+                    read_ase_frames(path, ":")
                     if candidate.get("frame", -1) != -1
-                    else [read(path, index=-1, do_not_split_by_at_sign=True)]
+                    else [read_ase_frames(path, -1)]
                 )
             atoms = frames[path][candidate.get("frame", -1)].copy()
             if candidate.get("frame_sha256") and (
@@ -780,7 +869,7 @@ def _evaluate(payload: Any) -> Any:
         initial_values = {}
         if optimizer_id != "none" and score_checkpoint is not None and score_checkpoint.is_file():
             try:
-                previous = _read_checkpoint(score_checkpoint, score_key)
+                previous = _read_checkpoint(score_checkpoint, score_key, record_stress=payload.get("record_stress"))
                 energy = float(previous["energy_ev"])
                 dtype = previous["force_dtype"]
                 if dtype not in ("float32", "float64"):
@@ -799,7 +888,7 @@ def _evaluate(payload: Any) -> Any:
                     or not all(np.isfinite(v) for k, v in props.items() if k in ("energy", "free_energy"))
                 ):
                     raise ValueError("invalid_initial_score")
-            except (OSError, ValueError, TypeError, KeyError):
+            except (OSError, ValueError, TypeError, KeyError, OverflowError):
                 rejected_checkpoints.append(candidate["candidate_id"])
             else:
                 initial_values = props
@@ -812,12 +901,27 @@ def _evaluate(payload: Any) -> Any:
         first_step = []
         calculate = calculator.calculate
 
-        def counted(*args, calculate=calculate, calls=calls, **kwargs):
+        atom_count = len(atoms)
+
+        def counted(*args, calculate=calculate, calls=calls, count=atom_count, calc=calculator, **kwargs):
             calls.append(None)
-            return calculate(*args, **kwargs)
+            value = calculate(*args, **kwargs)
+            # ASE applies constraints after get_property. A NaN on a fixed
+            # atom would be zeroed there and invisible to FIRE convergence.
+            for name in ("energy", "free_energy", "forces"):
+                native = calc.results.get(name)
+                if native is None:
+                    continue
+                if name == "forces" and np.shape(native) != (count, 3):
+                    raise ValueError("invalid_native_prediction_shape")
+                if not np.isfinite(native).all():
+                    raise ValueError(f"nonfinite_native_prediction:{name}")
+            return value
 
         calculator.calculate = counted
         if optimizer_id != "none":
+            from ase.optimize import BFGS, FIRE
+
             optimizer_type = {"BFGS": BFGS, "FIRE": FIRE}[optimizer_id]
             optimizer = optimizer_type(atoms, logfile=None)
             if payload.get("capture_trajectory") or seeded:
@@ -853,8 +957,13 @@ def _evaluate(payload: Any) -> Any:
                 )
             )
             optimizer_steps = int(getattr(optimizer, "nsteps", 0))
-        energy = float(cast(Any, atoms.get_potential_energy)())
+        # Some ASE adapters return both properties only for a force request.
         forces = np.asarray(cast(Any, atoms.get_forces)(apply_constraint=False))
+        energy = float(cast(Any, atoms.get_potential_energy)())
+        if forces.shape != (len(atoms), 3):
+            raise ValueError("invalid_native_prediction_shape")
+        if not math.isfinite(energy) or not np.isfinite(forces).all():
+            raise ValueError("nonfinite_native_prediction")
         stress = None
         if payload.get("record_stress"):
             stress = np.asarray(atoms.get_stress(

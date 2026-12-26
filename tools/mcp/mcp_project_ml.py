@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from mcp_operation_values import optional_string as optional_string
+from mcp_project_context import _LIFECYCLE_PROTECTED_CONTEXT_FIELDS
 from mcp_project_context import _project_facade_dry_run as _project_facade_dry_run
 
 
@@ -23,16 +24,44 @@ def _project_facade_ml_call(*, action, arguments, delegate, filter_arguments):
                 arguments=call_arguments,
             )
         if action == "submit":
-            operation = parameters.pop("operation", "score")
-            if operation not in {"score", "relax_short"}:
+            operation = parameters.pop("operation", arguments.get("operation", "score"))
+            if operation not in ("score", "relax_short"):
                 return {"status": "blocked", "blockers": ["local_mlip_operation_not_supported"]}
+            if arguments.get("operation", operation) != operation:
+                return {"status": "blocked", "blockers": ["local_mlip_argument_conflict:operation"]}
             tool = "mlip_relax_short" if operation == "relax_short" else "mlip_score_structure"
-            call_arguments = filter_arguments(
-                server="mlip", tool=tool, arguments={"parameters": parameters},
-                nested_key="parameters",
+            # The project facade has already composed submit_arguments into
+            # the request. Discarding them can silently select a default model.
+            direct = filter_arguments(server="mlip", tool=tool, arguments=arguments)
+            nested = filter_arguments(server="mlip", tool=tool, arguments=parameters)
+            conflicts = sorted(k for k in direct.keys() & nested if direct[k] != nested[k])
+            if conflicts:
+                return {"status": "blocked", "blockers": [
+                    f"local_mlip_argument_conflict:{key}" for key in conflicts
+                ]}
+            unsupported = {
+                key for key in parameters if key not in nested and parameters[key] is not None
+            }
+            submitted = arguments.get("submit_arguments") or {}
+            unsupported.update(
+                key for key, value in submitted.items()
+                if value is not None and key not in direct
+                and key not in _LIFECYCLE_PROTECTED_CONTEXT_FIELDS
+                and key not in {"operation", "parameters", "resources"}
+            )
+            if operation == "relax_short" and arguments.get("weight_refs") is not None:
+                unsupported.add("weight_refs")
+            if unsupported:
+                return {"status": "blocked", "blockers": [
+                    f"local_mlip_unsupported_parameter:{key}" for key in sorted(unsupported)
+                ]}
+            call_arguments = {**direct, **nested}
+            dry_run = (
+                arguments.get("execute") is not True or _project_facade_dry_run(arguments)
+                or bool(call_arguments.get("dry_run"))
             )
             call_arguments.update({"execution_site": "local", "project_root": arguments.get("project_root"),
-                                   "dry_run": _project_facade_dry_run(arguments)})
+                                   "dry_run": dry_run})
             return delegate(server="mlip", tool=tool, arguments=call_arguments)
     if action == "prepare":
         call_arguments = filter_arguments(

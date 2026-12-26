@@ -48,7 +48,6 @@ def read_catalog() -> dict[str, Any]:
             "weights_sha256": item["weight_sha256"],
             "model_argument": item.get("model_argument", item["weight_path"]),
             "python_environment": item["environment"],
-            "python": environments[item["environment"]]["python"],
             "dtype": "float32" if family in {"upet", "aimnet2"} else "float64",
             "head": "omat_pbe" if "omat_pbe" in heads else None,
             "available_heads": heads,
@@ -59,8 +58,11 @@ def read_catalog() -> dict[str, Any]:
             "installation_receipt": item["installation_receipt"],
         }
     for item in config.get("models", []):
-        entry = {**item, "python": environments[item["python_environment"]]["python"]}
-        models[item["weight_ref"]] = entry
+        models[item["weight_ref"]] = dict(item)
+    # One missing environment must not hide the other registered models.
+    # Leave the binding unavailable instead of resolving Python on PATH.
+    for entry in models.values():
+        entry["python"] = environments.get(entry["python_environment"], {}).get("python") or ""
     return {
         "routing_version": ROUTING_VERSION,
         "models": models,
@@ -77,6 +79,8 @@ def select_local_model(
     if catalog is None:
         catalog = read_catalog()
     reference = arguments.get("weight_ref")
+    if reference is not None and (not isinstance(reference, str) or not reference.strip()):
+        raise ValueError("local_weight_ref_empty")
     model = arguments.get("model") or arguments.get("model_id")
     model = {"aimnet": "aimnet2", "m3gnet": "matgl"}.get(str(model), model)
     task = str(arguments.get("task") or "").lower()
@@ -86,6 +90,12 @@ def select_local_model(
     if not kind and not reference:
         raise ValueError("local_selection_requires_system_kind_or_structure")
     charge, multiplicity = arguments.get("charge"), arguments.get("multiplicity")
+    external_field = arguments.get("external_field", [0.0, 0.0, 0.0])
+    if (
+        not isinstance(external_field, (list, tuple)) or len(external_field) != 3
+        or any(type(v) not in (float, int) or not math.isfinite(v) for v in external_field)
+    ):
+        raise ValueError("local_external_field_invalid")
     magnetic_state = arguments.get("magnetic_state")
     if reference:
         reason = "explicit_weight_ref"
@@ -229,9 +239,18 @@ def select_local_model(
     if kind == "material" and (
         charge not in (None, 0)
         or multiplicity is not None
-        or any(arguments.get("external_field") or [])
+        or any(external_field)
     ):
         raise ValueError("periodic_worker_cannot_condition_on_charge_spin_or_field")
+    # The ASE adapter can store an info key even when the potential ignores
+    # it. Of the registered molecular routes only PolarMACE consumes the field.
+    if any(external_field) and (recipe["model_id"], recipe["variant"]) != ("mace", "polar"):
+        raise ValueError("local_model_external_field_unsupported")
+    if (
+        kind == "molecule" and recipe["variant"] in {"mp", "pet_mad", "pet_oam", "orb_v3"}
+        and (charge not in (None, 0) or multiplicity not in (None, 1))
+    ):
+        raise ValueError("local_model_molecular_charge_or_spin_unsupported")
     if magnetic_state not in (None, "unknown"):
         raise ValueError("local_worker_cannot_enforce_magnetic_state")
     species = recipe.get("metadata", {}).get("implemented_species")
@@ -294,11 +313,35 @@ def select_local_model(
     return recipe
 
 
-def verify_recipe(recipe: dict[str, Any]) -> dict[str, str]:
+def check_recipe_paths(recipe: dict[str, Any]) -> None:
     path = Path(recipe["weights_path"])
     if not path.is_absolute() or not path.exists():
         raise ValueError("local_weights_path_unavailable")
-    digest = file_digest(path)
+    if recipe.get("model_id") == "aimnet2":
+        # AIMNet 0.2.6 calculators/hf_hub.py opens the selected member and
+        # config relative to model_argument, not the path hashed below.
+        argument = Path(recipe["model_argument"])
+        if path.suffix == ".safetensors" or argument.is_dir():
+            member = recipe.get("ensemble_member", 0)
+            if (
+                type(member) is not int or member < 0 or not argument.is_absolute()
+                or not argument.is_dir()
+                or (argument / f"ensemble_{member}.safetensors").resolve() != path.resolve()
+                or not recipe.get("config_path")
+                or (argument / "config.json").resolve() != Path(recipe["config_path"]).resolve()
+            ):
+                raise ValueError("local_aimnet_member_mismatch")
+        elif not argument.is_absolute() or argument.resolve() != path.resolve():
+            raise ValueError("local_aimnet_member_mismatch")
+    if recipe.get("config_path"):
+        config = Path(recipe["config_path"])
+        if not config.is_absolute() or not config.is_file():
+            raise ValueError("local_model_config_unavailable")
+
+
+def verify_recipe(recipe: dict[str, Any]) -> dict[str, str]:
+    check_recipe_paths(recipe)
+    digest = file_digest(Path(recipe["weights_path"]))
     if digest != recipe["weights_sha256"]:
         raise ValueError("local_weights_sha256_mismatch")
     identity = {"weights_sha256": digest}

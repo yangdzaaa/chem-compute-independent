@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -35,7 +35,7 @@ def test_mace_worker_imports_calculators_without_parent_reexport(
     monkeypatch, worker_runtime, variant
 ):
     parent = _module(monkeypatch, "mace", __path__=[])
-    calculator = object()
+    calculator = SimpleNamespace(head="fixture-head")
     calls = []
 
     def factory(name):
@@ -70,6 +70,18 @@ def test_mace_worker_imports_calculators_without_parent_reexport(
         **expected_weights, "device": "cpu", "default_dtype": "float64", "head": "fixture-head",
     })]
     assert worker_runtime == ([3], ["mace-torch"])
+
+
+@pytest.mark.parametrize("family", ["mace", "sevennet"])
+def test_requested_head_or_modal_cannot_be_silently_changed(monkeypatch, worker_runtime, family):
+    # MACE can fall back to its last head. SevenNet can ignore a modal on
+    # single-modal checkpoints. The receipt must not claim either request.
+    _module(monkeypatch, "mace.calculators", MACECalculator=lambda **kw: SimpleNamespace(head="other"))
+    _module(monkeypatch, "sevenn.calculator", SevenNetCalculator=lambda **kw: SimpleNamespace(modal=None))
+    with pytest.raises(ValueError, match="local_mlip_loaded_selection_mismatch"):
+        local_worker._calculator(dict(
+            model_id=family, weights_path="/fixture/weights", device="cpu", head="wanted", model_modal="PBE",
+        ))
 
 
 @pytest.mark.parametrize("variant", ["orb_v3", "orbmol"])

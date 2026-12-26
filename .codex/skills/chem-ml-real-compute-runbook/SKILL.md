@@ -260,9 +260,11 @@ Use `result_view="summary"` for a long panel. It returns per-model counts, detai
 
 The example uses a Materials Project–trained SevenNet-0 checkpoint and the smaller MatterSim v1 checkpoint. Treat mixed-metal and adsorption scores as screening observations. MatterSim's model card calls for fine-tuning for quantitative surface, interface and long-range use. Independent same-geometry references and explicit electronic-state evidence are needed to qualify force-based decisions. [SevenNet paper](https://arxiv.org/abs/2402.03789) · [MatterSim model card](https://github.com/microsoft/mattersim/blob/main/MODEL_CARD.md)
 
-If ExtXYZ carries electronic metadata passed to a calculator, declare the matching charge, multiplicity or field in the request. Correct a conflicting declaration at its source or score it separately with a supported model. Periodic charge, spin and field support are checked on selection.
+For molecules declare charge and multiplicity again when scoring an endpoint. Match every input alias to the requested multiplicity. AIMNet2 NSE reads `mult` before `spin`. Metatomic reads `spin_multiplicity` before `spin`. Resolve conflicts at the source. Keep charge, multiplicity and field with the returned records. Split comparison groups on `mixed_electronic_conditions` and re-score incomplete records.
 
-Local scoring and relaxation read the exact hashed path, including a literal `@` in the basename. Keep a recognizable extension such as `CO@surface.xyz`. Use `frame_range` for zero-based frame selection. If an older run used a path containing `@`, verify its geometry before reuse. ASE can otherwise interpret the suffix as a frame selector.
+Use a nonzero `external_field` only with a registered molecular PolarMACE weight and verify the model's field convention first. For charged or open-shell molecules, PET-MAD, PET-OAM, Orb-v3 and the MACE-MP route are unsupported here. The `omol` head on `mace/mh-1` did not respond to a charge and spin change in the local water test. Choose a compatible molecular checkpoint such as standalone MACE-OMOL or OrbMol and verify its response for the actual system. Recheck earlier predictions if the adapter ignored a requested condition. Periodic charge, spin and field support are checked on selection.
+
+Local scoring and relaxation read the exact hashed path, including a literal `@` in the basename. Keep the correct extension. For `.traj`, `.extxyz` and `.xyz`, the local reader takes the format from the extension even when a name like `traj-pre-POSCAR.traj` matches ASE's VASP filename patterns. Retry older UTF-8 failures on the original binary trajectory. Use `frame_range` for zero-based frame selection. If an older run used a path containing `@`, verify its geometry before reuse. ASE can otherwise interpret the suffix as a frame selector.
 
 ```json mcp=mlip_score_structure case=grouped_summary
 {
@@ -336,7 +338,35 @@ Use `atomic_delta_page` for two receipts with the same scoring scope and candida
 
 ## Preoptimization Handoff
 
-Local relaxation exports an unlabeled ExtXYZ. ASE calculator results and the training fields `REF_energy`, `REF_forces`, `REF_stress`, `REF_virials`, `label_digest`, `config_weight` and `mlp_energy_ev` belong to the input geometry. Keep the original file and obtain fresh labels for the endpoint. Check any custom columns before reuse. For earlier exports, compare coordinates and source labels before accepting training data.
+Local relaxation exports an unlabeled ExtXYZ by default. ASE calculator results and the training fields `REF_energy`, `REF_forces`, `REF_stress`, `REF_virials`, `label_digest`, `config_weight` and `mlp_energy_ev` belong to the input geometry. Keep the original file and obtain fresh labels for the endpoint. Check any custom columns before reuse. For earlier exports, compare coordinates and source labels before accepting training data.
+
+For selective dynamics read the original POSCAR. ASE 3.29 ExtXYZ writes FixAtoms and FixCartesian but drops FixScaled. On `local_constraints_require_ase_traj_output` choose a new `.traj` path. This writes one unlabeled ASE endpoint per input and verifies coordinates, cell and constraints on readback. Keep the source for custom arrays outside ASE trajectory support. For older ExtXYZ outputs, check partial axes against the source before continuing. Relative input and output paths resolve under the explicit project root.
+
+```json mcp=mlip_relax_short case=scaled_constraints
+{
+  "execution_site": "local", "structure": "POSCAR", "output": "endpoint.traj",
+  "weight_ref": "7net-0-11jul2024", "threads": 1, "checkpoint": true,
+  "steps": 2, "fmax": 0.05, "dry_run": false
+}
+```
+
+Pass `output` and `output_sha256` to the next local score as `structure` and `expected_input_sha256`. Pin `expected_weight_sha256` from the verified recipe. Check the ordered `active_mask` in `mask_basis=direct` against the input. On a skew cell, distinguish the orthogonally projected active force from ASE's optimizer force. Read `optimizer_converged` separately from process completion. A short endpoint may still need relaxation.
+
+For transfer to a new VASP directory, use `structure_convert_with_ase` with `input_format="traj"`, the selected frame, `output_format="vasp"` and a fresh POSCAR. Check the ordered atoms and flags with `vasp_validate_input_set(compact=false)`. Selective flags are Direct even if coordinates are Cartesian. Compare cell, coordinates and active forces on re-scoring. A parseable POSCAR alone cannot establish readiness for a VASP job.
+
+For a project preview supply its root, a fresh task ID and `receipt_detail="full"` to inspect `details.submission.selection`. Use `parameters.weight_ref` for catalog IDs containing a slash. The shared project path resolver can treat a slash in a direct reference as a file path. If two locations disagree, keep a single explicit choice. Omit `weight_ref` for automatic selection. An empty identifier fails. A panel of `weight_refs` belongs to scoring. Choose one weight for relaxation. Execution requires `execute=true`.
+
+On `local_mlip_unsupported_parameter`, check both `submit_arguments` and `parameters` against the live score or relaxation schema. Use `model` for the family and `weight_ref` for one checkpoint.
+
+```json mcp=chem_compute_project_submit case=local_weight_preview
+{
+  "engine": "ml", "backend": "local", "task_id": "silicon-preview",
+  "execute": false, "receipt_detail": "full",
+  "submit_arguments": {"weight_ref": "7net-0-11jul2024"},
+  "parameters": {"operation": "relax_short", "structure": "POSCAR",
+                 "output": "endpoint.traj", "threads": 1, "steps": 2, "fmax": 0.05}
+}
+```
 
 This periodic Si example uses an intentionally short FIRE run. Score the same input with `mlip_score_structure` first, omitting `output`, `steps` and `fmax`. Matching checkpoints can seed relaxation even when recording tensile stress in eV/Å³. Inspect `initial_scores_reused`, `optimizer_converged` and the active force in eV/Å. The output is created exclusively. If publication fails, inspect any existing file before choosing a fresh path on a filesystem supporting hard links.
 
@@ -387,6 +417,22 @@ freezing its bond. Early identity stopping is used only when requested/configure
 If the trajectory records dissociation followed by recombination, check `endpoint_graph_matches_initial` together with the event sequence. Preserve the altered trajectory even when its final bond graph returns to the starting graph. Check `endpoint_contact_state` separately from the molecular graph. Fragment image clearance uses the source's periodic in-plane axes and is unknown when neither axis is periodic. For a mapped DFT endpoint with partially fixed axes, provide the common `mask_basis`. Endpoint energy drops and independent identity flags require verified electronic conditions.
 
 ## Local batches and paired screening
+
+Preserve the weight digest and any `head`, `model_modal` and `config_sha256` on each score row. Mixed settings within one model invalidate its relative ranking. For AIMNet2, verify the local directory, config.json and selected ensemble member together. A missing interpreter or dependency requires checking the recipe's Python and the availability receipt, including `dependency_missing` and `recipe_error`. A metadata probe does not import native libraries.
+
+If the native MACE head or SevenNet modal differs from the request, `local_mlip_loaded_selection_mismatch` stops the calculation. Recheck the checkpoint's actual heads or modalities and choose the intended reference explicitly. If a file changes during verification or loading, restore the registered artifacts and check their hashes before resuming. A verified byte-identical restoration can reuse unaffected checkpoints.
+
+For a small periodic check, include the reference and opposite displacements and strains in the same ordered file. Compare the raw force to the negative central energy derivative and tensile stress to the strain derivative per unstrained volume. With MatGL 1.3.0 the native PESCalculator default is GPa. Recompute historical MatGL stress from this route before using it as eV/Å³. MatterSim 1.2.3 computes stress on request. These consistency checks test units and sign within a model. They cannot establish agreement with DFT.
+
+```json mcp=mlip_score_structure case=local_response
+{
+  "execution_site": "local", "structure": "probe.extxyz", "all_frames": true,
+  "weight_ref": "m3gnet-mp-2021.2.8-pes", "record_stress": true,
+  "threads": 1, "dry_run": false
+}
+```
+
+On `local_structure_nonfinite_geometry` check the source coordinates and cell. On `nonfinite_native_prediction` inspect even the frozen atoms and the initial step. Keep the original coordinates, check contacts and model domain, and repeat only after resolving the problem. Rejected cache records appear under `rejected_checkpoint_ids`. With a zero fresh-frame budget, resume with the same pins and a positive budget for the damaged or missing frames.
 
 - For local family availability, call `mlip/mlip_runtime_profile` with `execution_site="local"` and `availability_only=true`. `weights_and_runtime` confirms file presence and distribution metadata in a matching environment. `worker_support` identifies supported routes. `verify_weights=true` additionally hashes the selected weights and can read large files. A mismatched digest excludes that weight from the count. Check `package` when an environment is missing or the metadata probe fails. Keep the receipt digest with the observation. Model loading, numerical validation and hardware qualification require separate execution evidence.
 - On this machine, the local CPU `mlip_score_structure` route completed a two-atom periodic silicon smoke with registered MACE `mace/mpa-existing` and SevenNet `7net-0-11jul2024`, each with one model load, one frame evaluation, one thread and raw forces in eV/Å. The two models produced different energies and force magnitudes. This is an adapter and provenance check only. It does not calibrate either model or qualify silicon, surfaces or DFT accuracy. MACE and SevenNet have registered workers. NequIP and Allegro now have a deployed-TorchScript worker path, but no exact local checkpoint is registered on this machine. DeepMD remains unavailable in the shared runtime because its install would replace a pinned dependency. NEP is catalogued through the local Calorine installation and remains package-only here.
@@ -444,7 +490,8 @@ request CPU or explicitly allow fallback. See [MPS execution](references/methods
 {
   "execution_site": "local",
   "availability_only": true,
-  "families": ["mace", "deepmd", "nep", "sevennet", "nequip", "allegro"]
+  "families": ["mace", "deepmd", "nep", "sevennet", "nequip", "allegro",
+               "matgl", "mattersim", "chgnet", "aimnet2", "orb", "upet"]
 }
 ```
 

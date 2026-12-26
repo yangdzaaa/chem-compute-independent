@@ -9,15 +9,19 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from chem_compute_ml.local_catalog import file_digest, read_catalog
-from chem_compute_ml.mlp_fitting_data import digest
+from chem_compute_ml.local_catalog import check_recipe_paths, file_digest, read_catalog
+from chem_compute_ml.local_worker import MODEL_DISTRIBUTIONS
 
 RECEIPT_VERSION = "chem.compute.mlip-availability.v1"
 FAMILY_SPECS = {
-    "mace": {
-        "distribution": "mace-torch",
-        "worker_support": "local_worker_score_relax",
-        "native_units": "eV, eV/angstrom, eV/angstrom^3 when native calculator exposes stress",
+    **{
+        family: {
+            "distribution": distribution,
+            "worker_support": "local_worker_score_relax",
+            "native_units": "eV, eV/angstrom, eV/angstrom^3 when native calculator exposes stress",
+        }
+        for family, distribution in MODEL_DISTRIBUTIONS.items()
+        if family not in {"nequip", "allegro"}
     },
     "deepmd": {
         "distribution": "deepmd-kit",
@@ -29,18 +33,13 @@ FAMILY_SPECS = {
         "worker_support": "package_only_unregistered_worker",
         "native_units": "eV, eV/angstrom, eV/angstrom^3 for CPUNEP",
     },
-    "sevennet": {
-        "distribution": "sevenn",
-        "worker_support": "local_worker_score_relax",
-        "native_units": "eV, eV/angstrom",
-    },
     "nequip": {
-        "distribution": "nequip",
+        "distribution": MODEL_DISTRIBUTIONS["nequip"],
         "worker_support": "local_worker_score_relax_deployed_only",
         "native_units": "package-defined, verify with the selected NequIP calculator",
     },
     "allegro": {
-        "distribution": "nequip-allegro",
+        "distribution": MODEL_DISTRIBUTIONS["allegro"],
         "worker_support": "local_worker_score_relax_deployed_only",
         "native_units": "package-defined, verify with the selected Allegro calculator",
     },
@@ -121,6 +120,8 @@ def _registry_weights(registry_path: Path) -> list[dict[str, Any]]:
 
 def local_mlip_availability(arguments: dict[str, Any] | None = None) -> dict[str, Any]:
     """Create a hash-bound availability receipt without loading a potential."""
+    from chem_compute_ml.mlp_fitting_data import digest
+
     arguments = arguments or {}
     requested = arguments.get("families", list(FAMILY_SPECS))
     if (
@@ -148,6 +149,14 @@ def local_mlip_availability(arguments: dict[str, Any] | None = None) -> dict[str
                 "present": Path(recipe["weights_path"]).exists(),
                 "registered_sha256": recipe.get("weights_sha256"),
             }
+            try:
+                check_recipe_paths(recipe)
+                if arguments.get("verify_weights") and recipe.get("config_path"):
+                    item["observed_config_sha256"] = file_digest(Path(recipe["config_path"]))
+                    if recipe.get("config_sha256") and item["observed_config_sha256"] != recipe["config_sha256"]:
+                        item["recipe_error"] = "local_model_config_sha256_mismatch"
+            except (ValueError, OSError, KeyError) as exc:
+                item["recipe_error"] = str(exc)
             by_family[family].append(item)
     registry = Path(os.environ.get("CHEM_MLIP_REGISTRY_PATH", Path.home() / "Python/registry/registry.json"))
     if "nep" in by_family:
@@ -168,8 +177,11 @@ def local_mlip_availability(arguments: dict[str, Any] | None = None) -> dict[str
                     item["error"] = str(exc)
     environments = catalog.get("environments", {})
     distributions = [FAMILY_SPECS[family]["distribution"] for family in requested]
+    dependencies = ["ase", "numpy", "torch"]
+    if any(f in MODEL_DISTRIBUTIONS for f in requested):
+        distributions = list(dict.fromkeys([*distributions, *dependencies]))
     observations = {
-        env_id: _probe_packages(env["python"], distributions)
+        env_id: _probe_packages(env.get("python") or "", distributions)
         for env_id, env in environments.items()
     }
     families = {}
@@ -178,10 +190,21 @@ def local_mlip_availability(arguments: dict[str, Any] | None = None) -> dict[str
         probes = {
             env_id: versions[spec["distribution"]] for env_id, versions in observations.items()
         }
+        if family in MODEL_DISTRIBUTIONS:
+            for env_id, probe in probes.items():
+                if probe["status"] != "installed":
+                    continue
+                missing = [name for name in dependencies if observations[env_id][name]["status"] != "installed"]
+                if missing:
+                    probes[env_id] = {**probe, "status": "dependency_missing", "missing": missing}
         weights = by_family[family]
+        for row in weights:
+            if "python_environment" in row:
+                probes.setdefault(row["python_environment"], {"status": "runtime_missing"})
         installed = {env for env, check in probes.items() if check["status"] == "installed"}
         available = sum(
-            row["present"] and row.get("hash_status") not in {"mismatch", "probe_failed"}
+            row["present"] and "recipe_error" not in row
+            and row.get("hash_status") not in {"mismatch", "probe_failed"}
             and (
                 row["python_environment"] in installed if "python_environment" in row else bool(installed)
             )

@@ -70,6 +70,36 @@ def test_unknown_availability_family_is_rejected():
     assert result["code"] == "mlip_availability_unknown_family"
 
 
+def test_availability_requires_the_worker_dependencies_in_the_same_python(tmp_path, monkeypatch):
+    from chem_compute_ml import mlip_availability
+
+    weight = tmp_path / "checkpoint"
+    weight.write_bytes(b"fixture")
+    recipe = {
+        "model_id": "mattersim", "weight_ref": "fixture", "python_environment": "bound",
+        "weights_path": str(weight), "weights_sha256": hashlib.sha256(weight.read_bytes()).hexdigest(),
+    }
+    catalog = {
+        "models": {"fixture": recipe},
+        "environments": {key: {"python": key} for key in ("bound", "other")},
+    }
+
+    def probe(python, distributions):
+        return {
+            name: {"status": "package_missing" if python == "bound" and name == "torch" else "installed"}
+            for name in distributions
+        }
+
+    monkeypatch.setattr(mlip_availability, "read_catalog", lambda: catalog)
+    monkeypatch.setattr(mlip_availability, "_probe_packages", probe)
+    request = {"families": ["mattersim"], "verify_weights": True}
+    family = local_mlip_availability(request)["families"]["mattersim"]
+    assert family["package"]["bound"] == {"status": "dependency_missing", "missing": ["torch"]}
+    assert family["weight_and_package_count"] == 0
+    recipe["python_environment"] = "other"
+    assert local_mlip_availability(request)["families"]["mattersim"]["weight_and_package_count"] == 1
+
+
 def test_runtime_profile_exposes_availability_receipt_mode(availability_catalog):
     schema = next(item.input_schema for item in tools() if item.name == "mlip_runtime_profile")
     assert schema["properties"]["availability_only"]["type"] == "boolean"

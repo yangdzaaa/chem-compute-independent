@@ -19,6 +19,7 @@ from chem_compute_core.file_output import publish_new_bytes
 from chem_compute_core.local_process import local_science_environment, run_local_process
 
 from chem_compute_ml.local_catalog import read_catalog, select_local_model, verify_recipe
+from chem_compute_ml.local_worker import artifact_stats, read_ase_frames
 
 LOCAL_FIELDS = {
     "execution_site": {"type": "string", "enum": ["local", "remote"]},
@@ -49,7 +50,10 @@ LOCAL_FIELDS = {
         "description": "Requested periodic electronic state. Only unknown is accepted by local workers.",
     },
     "head": {"type": "string"},
-    "external_field": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+    "external_field": {
+        "type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3,
+        "description": "Local molecular field in the registered PolarMACE convention. Other routes require zero.",
+    },
     "species_to_type_name": {
         "type": "object",
         "additionalProperties": {"type": "string", "minLength": 1},
@@ -76,7 +80,8 @@ def local_profile(live_probe: bool = False) -> dict[str, Any]:
         catalog = read_catalog()
         for recipe in catalog["models"].values():
             recipe["weights_present"] = Path(recipe["weights_path"]).exists()
-            recipe["python_present"] = Path(recipe["python"]).is_file()
+            python = Path(recipe["python"])
+            recipe["python_present"] = python.is_absolute() and python.is_file()
             recipe["verification"] = "not_evaluated"
             if live_probe:
                 try:
@@ -117,6 +122,8 @@ def local_inference(arguments: dict[str, Any], *, relax: bool = False) -> dict[s
         return _local_inference(arguments, relax=relax)
     except (
         ValueError,
+        OverflowError,
+        ImportError,
         KeyError,
         OSError,
         TypeError,
@@ -352,7 +359,7 @@ def _read_frames(source, index, source_hash):
     # The verified path is literal. ASE otherwise interprets a suffix such as
     # @0 as an index into a different file without the suffix.
     try:
-        return read(source, index=index, do_not_split_by_at_sign=True)
+        return read_ase_frames(source, index)
     except UnknownFileTypeError as exc:
         raise ValueError("unsupported_local_structure_format") from exc
 
@@ -364,6 +371,8 @@ def _check_frame_state(frames, arguments):
     fields = {
         "charge": arguments.get("charge"),
         "spin": arguments.get("multiplicity"),
+        "mult": arguments.get("multiplicity"),
+        "spin_multiplicity": arguments.get("multiplicity"),
         "external_field": arguments.get("external_field"),
     }
     for frame in frames:
@@ -380,7 +389,7 @@ def _check_frame_state(frames, arguments):
                 raise ValueError(f"invalid_structure_electronic_state:{field}")
             if declared is not None and not np.array_equal(value, declared):
                 raise ValueError(f"structure_electronic_state_conflict:{field}")
-            if declared is None and (field == "spin" or value.any()):
+            if declared is None and (field in {"spin", "mult", "spin_multiplicity"} or value.any()):
                 raise ValueError(f"declare_structure_electronic_state_explicitly:{field}")
 
 
@@ -423,8 +432,8 @@ def _verify_source_after_worker(source, expected, snapshot):
 
 def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any]:
     import numpy as np
-    from ase.constraints import FixAtoms, FixScaled
-    from ase.io import write
+    from ase.constraints import FixAtoms, FixCartesian, FixScaled
+    from ase.io import read, write
     from ase.io.jsonio import encode
 
     summary = arguments.get("result_view") == "summary"
@@ -432,8 +441,12 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         arguments = dict(arguments, compact=True)
     if arguments.get("atomic_archive") and not arguments.get("compact"):
         raise ValueError("atomic_archive_requires_compact")
-    source = Path(arguments["structure"]).expanduser().resolve(strict=True)
-    root = Path(arguments.get("project_root") or source.parent).expanduser().resolve(strict=True)
+    source = Path(arguments["structure"]).expanduser()
+    project = arguments.get("project_root")
+    if project:
+        source = Path(project).expanduser() / source
+    source = source.resolve(strict=True)
+    root = Path(project or source.parent).expanduser().resolve(strict=True)
     if not source.is_relative_to(root):
         raise ValueError("local_structure_outside_project")
     frame_range = arguments.get("frame_range")
@@ -460,6 +473,8 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         raise ValueError("max_new_frames_requires_checkpointed_score")
     if not 1 <= len(frames) <= 128 or any(not 1 <= len(atoms) <= 512 for atoms in frames):
         raise ValueError("local_inference_requires_1_to_128_frames_of_1_to_512_atoms")
+    if any(not np.isfinite(a.positions).all() or not np.isfinite(a.cell.array).all() for a in frames):
+        raise ValueError("local_structure_nonfinite_geometry")
     scan_origin = frames[0].copy() if scan else None
     if scan is not None:
         from chem_compute_ml.adsorption_scan import scan_positions
@@ -544,7 +559,16 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             if {k: v for k, v in selection.items() if k != "applicability"} != worker_recipe:
                 raise ValueError("candidate_groups_require_same_calculator_recipe")
             group_applicability[group] = selection["applicability"]
+    # Capture before hashing. The isolated interpreter checks the same files
+    # on either side of loading, before publishing any per-frame cache entry.
+    try:
+        stamps = artifact_stats(recipe)
+    except FileNotFoundError:
+        # Let recipe validation report which registered component is absent.
+        stamps = None
     identity = verify_recipe(recipe)
+    if stamps is None or stamps != artifact_stats(recipe):
+        raise ValueError("local_mlip_artifacts_changed_during_verification")
     if arguments.get("expected_weight_sha256", identity["weights_sha256"]) != identity["weights_sha256"]:
         raise ValueError("selected_weight_fingerprint_mismatch")
     steps = arguments.get("steps", 20)
@@ -556,6 +580,8 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
     output = None
     if relax:
         requested = Path(arguments["output"]).expanduser()
+        if project:
+            requested = root / requested
         if requested.is_symlink():
             raise ValueError("local_output_exists")
         output = requested.resolve(strict=False)
@@ -563,6 +589,13 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             raise ValueError("local_output_must_be_in_existing_project_directory")
         if output.exists():
             raise ValueError("local_output_exists")
+        output_format = "traj" if output.suffix.lower() == ".traj" else "extxyz"
+        # ASE 3.29 extxyz._make_move_mask silently skips FixScaled. Its
+        # direct-coordinate axes need not coincide with Cartesian axes.
+        if output_format == "extxyz" and any(
+            not isinstance(c, (FixAtoms, FixCartesian)) for frame in frames for c in frame.constraints
+        ):
+            raise ValueError("local_constraints_require_ase_traj_output")
     result = {
         "status": "preview",
         "execution_site": "local",
@@ -592,8 +625,15 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         "output_parsed": False,
         "integrity_passed": False,
     }
+    if output:
+        result["output_format"] = output_format
     if arguments.get("dry_run", True):
         return result
+    if not Path(recipe["python"]).is_absolute():
+        return {
+            **result, "status": "failed", "source_mode": "unknown",
+            "blockers": ["local_mlip_runtime_unavailable"],
+        }
     if policy and "symprec_A" in policy and len(frames) > 1:
         result["initial_equivalence"] = equivalence(frames, policy)
     if not os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT"):
@@ -659,13 +699,22 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         if limit is not None:
             payload["max_new_frames"] = limit
         result["checkpoint_dir"] = str(checkpoint)
-    completed = run_local_process(
-        [recipe["python"], "-I", str(Path(__file__).with_name("local_worker.py"))],
-        input_text=json.dumps(payload, allow_nan=False),
-        timeout=min(max(int(arguments.get("timeout_seconds", 600)), 1), 1800),
-        env=env,
-        cwd=root,
-    )
+    # Timestamps guard this load only. A restored, byte-identical checkpoint
+    # can reuse scores after SHA-256 verification.
+    payload["verified_artifacts"] = stamps
+    try:
+        completed = run_local_process(
+            [recipe["python"], "-I", str(Path(__file__).with_name("local_worker.py"))],
+            input_text=json.dumps(payload, allow_nan=False),
+            timeout=min(max(int(arguments.get("timeout_seconds", 600)), 1), 1800),
+            env=env,
+            cwd=root,
+        )
+    except (FileNotFoundError, PermissionError) as exc:
+        return {
+            **result, "status": "failed", "source_mode": "unknown",
+            "failure_class": type(exc).__name__, "blockers": ["local_mlip_runtime_unavailable"],
+        }
     result.update(
         {
             "exit_code": completed.returncode,
@@ -677,8 +726,10 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
     )
     try:
         computed = json.loads(completed.stdout)
-    except ValueError as exc:
-        raise ValueError("local_worker_invalid_json:" + completed.stderr[-1000:]) from exc
+    except ValueError:
+        computed = None
+    if not isinstance(computed, dict):
+        return {**result, "status": "failed", "blockers": ["local_worker_invalid_json"]}
     _verify_source_after_worker(source, source_hash, snapshot)
     if identity != verify_recipe(recipe):
         raise ValueError("local_inference_inputs_changed")
@@ -692,7 +743,11 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             "resume": "Repeat with the same input and checkpoint=true. Rankings require all frames.",
         }
     if completed.returncode or computed.get("status") != "ok":
-        return {**result, "status": "failed", "worker_error": computed}
+        missing = computed.get("error_type") in {"ModuleNotFoundError", "PackageNotFoundError", "ImportError"}
+        return {
+            **result, "status": "failed", "worker_error": computed,
+            "blockers": ["local_mlip_dependency_unavailable" if missing else "local_mlip_worker_failed"],
+        }
     rows = computed["records"]
     for index, row in enumerate(rows):
         if "reused_record_index" in row:
@@ -731,12 +786,31 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         row_symbols, row_pbc = atoms.get_chemical_symbols(), atoms.pbc.tolist()
         if geometry["species"] != row_symbols or geometry["pbc"] != row_pbc:
             raise ValueError("local_worker_changed_composition_or_boundary")
+        positions_out = np.asarray(geometry["positions_angstrom"], dtype=float)
+        if (
+            positions_out.shape != (len(atoms), 3) or not np.isfinite(positions_out).all()
+            or not np.array_equal(geometry["cell_angstrom"], atoms.cell.array)
+            or (not relax and not scan and not np.array_equal(positions_out, atoms.positions))
+        ):
+            raise ValueError("local_worker_invalid_geometry")
+        if arguments.get("record_stress"):
+            stress = np.asarray(row.get("stress_tensile_ev_per_angstrom3"), dtype=float)
+            if stress.shape != (6,) or not np.isfinite(stress).all():
+                raise ValueError("local_mlip_invalid_tensile_stress")
         initial = atoms.copy()
         if scan and not relax:
             initial.positions[:] = geometry["positions_angstrom"]
         row["constraints_sha256"] = hashlib.sha256(constraints(atoms).encode()).hexdigest()
         row["weight_ref"] = recipe["weight_ref"]
         row["weights_sha256"] = identity["weights_sha256"]
+        for key in ("head", "model_modal"):
+            if recipe.get(key) is not None:
+                row[key] = recipe[key]
+        if "config_sha256" in identity:
+            row["config_sha256"] = identity["config_sha256"]
+        for key in ("charge", "multiplicity", "external_field"):
+            if arguments.get(key) is not None or not any(row_pbc):
+                row[key] = payload[key]
         row["applicability"] = recipe["applicability"]
         if candidate_groups is not None:
             group = candidate_groups[index]
@@ -902,9 +976,21 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
                 frame.info.pop(name, None)
                 frame.arrays.pop(name, None)
             frame.info["label_status"] = "unlabeled"
-        destination = io.StringIO()
-        write(destination, frames, format="extxyz", write_results=False)
-        data = destination.getvalue().encode()
+        if output_format == "traj":
+            # Atoms.copy detaches any input calculator, including stale labels.
+            binary = io.BytesIO()
+            write(binary, [frame.copy() for frame in frames], format="traj")
+            data = binary.getvalue()
+            restored = read(io.BytesIO(data), index=":", format="traj")
+            if len(restored) != len(frames) or any(
+                constraints(before) != constraints(after) or before != after or after.calc is not None
+                for before, after in zip(frames, restored, strict=True)
+            ):
+                raise ValueError("local_trajectory_roundtrip_mismatch")
+        else:
+            destination = io.StringIO()
+            write(destination, frames, format="extxyz", write_results=False)
+            data = destination.getvalue().encode()
         publish_new_bytes(output, data)
         result["output"] = str(output)
         result["output_sha256"] = hashlib.sha256(data).hexdigest()

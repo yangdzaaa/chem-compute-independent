@@ -181,6 +181,30 @@ def test_identical_weight_aliases_across_score_sources():
     assert result["comparisons"][0]["expected_models"] == ["A", "B"]
 
 
+@pytest.mark.parametrize("key", ["head", "model_modal", "config_sha256"])
+def test_same_file_different_calculation_is_not_a_common_energy_scale(key):
+    rows = inputs()["result_rows"]
+    rows[0][key] = "a" * 64
+    rows[2][key] = "b" * 64
+    comparison = mlip_compare_model_agreement(dict(result_rows=rows))
+    assert comparison["status"] == "partial"
+    assert comparison["issues"][0]["reason"] == "mixed_weight_versions_for_one_model"
+    assert comparison["comparisons"][0]["expected_models"] == ["B"]
+
+
+@pytest.mark.parametrize(("field", "neutral", "other"), [
+    ("charge", 0, 1), ("multiplicity", 1, 3), ("external_field", [0.0, 0, 0], [0.3, 0, 0]),
+])
+def test_distinct_molecular_conditions_cannot_share_a_rank_group(field, neutral, other):
+    rows = inputs()["result_rows"]
+    for row in rows:
+        row[field] = neutral if row["model"] == "A" else other
+    result = mlip_compare_model_agreement(dict(result_rows=rows))
+    assert result["status"] == "blocked"
+    assert result["issues"][0]["reason"] == "mixed_electronic_conditions"
+    assert result["issues"][0]["field"] == field
+
+
 @pytest.mark.parametrize("geometry", [None, ["Si"], {"species": ["Si", None]}])
 def test_malformed_geometry_is_local_to_one_row(geometry):
     rows = inputs()["result_rows"]
@@ -218,6 +242,11 @@ def test_conflict_recovery_through_source_mcp(monkeypatch):
         rejected = call_mcp_tool(process, "chem_compute_call_tool", request, 6)["result"]
         assert rejected["status"] == "blocked"
         assert rejected["issues"][0]["reason"] == "mixed_weight_versions_for_one_model"
+        for i, row in enumerate(rows):
+            row.update(weights_sha256="a" * 64, head=f"head-{i}")
+        heads = call_mcp_tool(process, "chem_compute_call_tool", request, 106)["result"]
+        assert heads["status"] == "blocked"
+        assert heads["issues"][0]["reason"] == "mixed_weight_versions_for_one_model"
         full = inputs()
         request["arguments"] = full
         full["dft_rows"][0]["geometry"] = {"species": ["H"]}
