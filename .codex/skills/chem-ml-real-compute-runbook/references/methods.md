@@ -51,6 +51,17 @@ mobile forces before interpreting a finite-band maximum. An endpoint maximum
 does not locate a saddle.
 
 The H₂ endpoints below illustrate the input format and a short path test.
+They are two bond lengths and orientations of one molecule. Check for
+distinct minima before attempting a barrier calculation. When a band
+approaches the lower distance limit, inspect the last accepted path and
+the rejected image. Score a short distance grid with the same model and
+electronic state. Project the second atom's raw force onto the bond direction
+from the first atom to the second. A stable bond should have outward force
+on the compressed side and inward force on the stretched side. If the model
+continues pulling inward down to its support limit, stop the path search.
+Verify against independent electronic-structure forces and add missing
+short-range references before fitting and validating again. A smaller FIRE
+step or IDPP interpolation alone cannot repair the force law.
 Use endpoints and model references from the same system and method for an
 actual path. Bind two distinct fits with a common energy reference for relabeling.
 

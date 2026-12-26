@@ -1427,6 +1427,9 @@ def run_mlp_workflow(arguments, *, project: Path):
         if isinstance(operation, NebOperation):
             # Keep v2 checkpoints restorable while refreshing old summaries.
             request_data["neb_endpoint_force_revision"] = 1
+        if isinstance(operation, RelaxOperation) and registered is None:
+            # Older fitted relaxations discarded a converged initial snapshot.
+            request_data["initial_convergence_revision"] = 1
         runtime = (
             registered[1]["runtime_versions"] if registered else _runtime(operation, sources, decoded)
         )

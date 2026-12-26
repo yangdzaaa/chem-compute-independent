@@ -118,15 +118,14 @@ def relax_mlp_geometry(settings, artifact, model_sha256):
     except (ValueError, RuntimeError, OverflowError, ImportError) as exc:
         return _failure(exc, "relaxation_setup")
     stop = None
-    converged = False
     try:
         with FIRE(target, logfile=None, maxstep=spec.max_step_angstrom) as optimizer:
-            if spec.cell_mode == "fixed":
+            if not converged and spec.cell_mode == "fixed":
                 for _ in optimizer.irun(fmax=spec.fmax_ev_per_angstrom, steps=spec.steps):
                     if optimizer.nsteps:
                         final = snapshot(optimizer.nsteps)
                         converged = final["active_fmax_ev_per_angstrom"] < spec.fmax_ev_per_angstrom
-            else:
+            elif not converged:
                 for step in range(1, spec.steps + 1):
                     optimizer.step()
                     volume_per_atom = atoms.get_volume() / len(atoms)

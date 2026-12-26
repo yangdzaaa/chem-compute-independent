@@ -693,6 +693,52 @@ def _use_initial_score(calculator, atoms, values):
     return native
 
 
+def optimizer_constraints(atoms):
+    """Use the same Euclidean projection for an ASE step and its force.
+
+    FixScaled freezes fractional components. Their Cartesian normals are
+    reciprocal vectors. On a skew cell ASE's FixScaled.adjust_forces is not
+    an orthogonal projector. Keep the original flags on the published frame.
+    """
+    from ase.constraints import FixScaled
+
+    if not any(isinstance(c, FixScaled) for c in atoms.constraints):
+        return atoms.constraints
+
+    import numpy as np
+    from ase.constraints import FixAtoms, FixCartesian, FixedLine, FixedPlane
+
+    # Each row describes the intersection of Direct and Cartesian constraints.
+    # Factor each distinct set of frozen axes once, not once per atom or step.
+    frozen = np.zeros((len(atoms), 6), dtype=bool)
+    constraints = []
+    for c in atoms.constraints:
+        if isinstance(c, FixAtoms):
+            frozen[c.get_indices(), 3:] = True
+        elif isinstance(c, FixScaled):
+            frozen[c.get_indices(), :3] |= c.mask
+        elif isinstance(c, FixCartesian):
+            frozen[c.get_indices(), 3:] |= c.mask
+        else:
+            constraints.append(c)
+    axes = np.vstack([atoms.cell.complete().reciprocal(), np.eye(3)])
+    for flags in np.unique(frozen, axis=0):
+        if not flags.any():
+            continue
+        indices = np.flatnonzero(np.all(frozen == flags, axis=1))
+        normals = axes[flags]
+        normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+        _, values, basis = np.linalg.svd(normals, full_matrices=True)
+        rank = np.count_nonzero(values > values[0] * max(normals.shape) * np.finfo(float).eps)
+        if rank == 3:
+            constraints.append(FixAtoms(indices=indices))
+        elif rank == 2:
+            constraints.append(FixedLine(indices, basis[-1]))
+        else:
+            constraints.append(FixedPlane(indices, basis[0]))
+    return constraints
+
+
 def _evaluate(payload: Any) -> Any:
     calculator = None
     resources = None
@@ -922,6 +968,7 @@ def _evaluate(payload: Any) -> Any:
         if optimizer_id != "none":
             from ase.optimize import BFGS, FIRE
 
+            atoms.set_constraint(optimizer_constraints(atoms))
             optimizer_type = {"BFGS": BFGS, "FIRE": FIRE}[optimizer_id]
             optimizer = optimizer_type(atoms, logfile=None)
             if payload.get("capture_trajectory") or seeded:

@@ -125,6 +125,8 @@ def tools() -> list[ToolSpec]:
                 "import_aimd (time then geometry order), revise_dataset, fit (optional same-architecture initial model), validate, score, "
                 "relax (fixed-cell ASE FIRE or stress-trained variable-cell ASE FrechetCellFilter), dynamics (optional previous segment), "
                 "neb (fixed-cell ASE improved tangent), and plan_relabel using a label budget. "
+                "Relaxation checks the initial active force and, for variable cells, stress before moving. "
+                "Zero completed steps can be converged. "
                 "NEB convergence covers projected interior forces. Compare endpoint_active_fmax_ev_per_angstrom "
                 "against your relaxation criterion and inspect peak_interior separately. "
                 "Use feedback_plan and previous_import to accumulate partial returned labels. "

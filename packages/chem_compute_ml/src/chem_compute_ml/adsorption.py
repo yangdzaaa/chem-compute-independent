@@ -397,24 +397,11 @@ def force_metrics(a, p, forces, *, active_forces=None):
     if raw.shape != (len(a), 3) or not np.isfinite(raw).all():
         raise ValueError("invalid_atomic_forces")
     if active_forces is None:
+        from chem_compute_ml.local_worker import optimizer_constraints
+
         active = raw.copy()
-        for constraint in a.constraints:
+        for constraint in optimizer_constraints(a):
             constraint.adjust_forces(a, active)
-        from ase.constraints import FixAtoms, FixScaled
-
-        if any(isinstance(c, FixScaled) for c in a.constraints) and all(
-            isinstance(c, (FixAtoms, FixScaled)) for c in a.constraints
-        ):
-            from chem_compute_ml.dft_validation import _project_direct
-
-            mask = np.ones(raw.shape, dtype=bool)
-            for constraint in a.constraints:
-                indices = constraint.get_indices()
-                if isinstance(constraint, FixAtoms):
-                    mask[indices] = False
-                else:
-                    mask[indices] &= ~constraint.mask
-            active, = _project_direct(mask, a.cell.array, raw)
     else:
         active = np.asarray(active_forces, float)
         if active.shape != raw.shape or not np.isfinite(active).all():

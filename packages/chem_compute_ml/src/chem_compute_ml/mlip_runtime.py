@@ -199,7 +199,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="mlip_relax_short",
-            description="Run a bounded MLIP relaxation on the configured target or execution_site=local. Local output is an exclusively created, unlabeled ExtXYZ or ASE .traj. Check records for model predictions and optimizer convergence.",
+            description="Run a bounded MLIP relaxation on the configured target or execution_site=local. Local output is an exclusively created, unlabeled ExtXYZ or ASE .traj. Local Direct-axis constraints use orthogonal Cartesian projection for steps and forces. Check optimizer_converged and active_force_max_ev_per_angstrom separately from the raw force maximum.",
             input_schema=object_schema(
                 {
                     "structure": {"type": "string"},
