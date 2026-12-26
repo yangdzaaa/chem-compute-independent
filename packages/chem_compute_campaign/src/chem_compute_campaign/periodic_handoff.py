@@ -279,6 +279,44 @@ def _require_neb_numbers(*values):
         raise ValueError("invalid_neb_numeric_evidence")
 
 
+def _outcar_digest(value):
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(c in "0123456789abcdef" for c in value)
+    )
+
+
+def _valid_neb_frequencies(state, transition):
+    excluded = state.get("excluded_imaginary_mode_indices")
+    if (
+        not _outcar_digest(state.get("outcar_sha256"))
+        or not isinstance(excluded, list)
+        or len(excluded) != int(transition)
+        or any(type(idx) is not int or idx < 1 for idx in excluded)
+    ):
+        return False
+    # Compact historical receipts omit the full spectrum. When supplied,
+    # match VASP's one-based ordering and the exact omitted saddle mode.
+    if "modes" not in state:
+        return True
+    modes = state["modes"]
+    if not isinstance(modes, list) or not modes:
+        return False
+    imaginary = []
+    for index, mode in enumerate(modes, 1):
+        if (
+            not isinstance(mode, dict)
+            or type(mode.get("index")) is not int
+            or mode["index"] != index
+            or type(mode.get("imaginary")) is not bool
+        ):
+            return False
+        if mode["imaginary"]:
+            imaginary.append(index)
+    return imaginary == excluded
+
+
 def bind_neb(data):
     """Import thermal barriers in the network direction after checking source closure."""
     from .bridge_thermochemistry import (
@@ -299,9 +337,15 @@ def bind_neb(data):
             continue
         binding = row.pop("neb")
         r = binding["report"]
+        # Use the same transition ID as the typed kinetic network so its
+        # normalized rate can always be joined to this receipt.
+        if not isinstance(row.get("ts"), str) or not row["ts"].strip():
+            raise ValueError("periodic_channel_requires_transition_state_id")
+        row["ts"] = row["ts"].strip()
         qualification = r["qualification_id"]
         if not isinstance(qualification, str) or not qualification.strip():
             raise ValueError("periodic_channel_requires_qualification_id")
+        qualification = qualification.strip()
         if qualification in used_qualifications:
             raise ValueError("periodic_qualification_already_bound_to_channel")
         used_qualifications.add(qualification)
@@ -342,12 +386,7 @@ def bind_neb(data):
                 for side in downhill.values()
                 for segment in side["segments"]
             ]
-            if len(digests) != len(set(digests)) or any(
-                not isinstance(digest, str)
-                or len(digest) != 64
-                or any(c not in "0123456789abcdef" for c in digest)
-                for digest in digests
-            ):
+            if not all(map(_outcar_digest, digests)) or len(digests) != len(set(digests)):
                 raise ValueError("neb_downhill_receipt_source_mismatch")
         if verify_downhill and not downhill_verified:
             raise ValueError("neb_downhill_handoffs_not_verified")
@@ -389,9 +428,8 @@ def bind_neb(data):
             if (
                 s["status"] != "computed"
                 or s["temperature_k"] != h["temperature_k"]
-                or not s["outcar_sha256"]
                 or s["includes_zero_point_energy"] is not True
-                or len(s["excluded_imaginary_mode_indices"]) != int(name == "transition")
+                or not _valid_neb_frequencies(s, name == "transition")
             ):
                 raise ValueError("invalid_neb_frequency_evidence")
         barriers = []
@@ -496,13 +534,17 @@ def bind_neb(data):
                     raise ValueError("inconsistent_neb_tst_direction_or_thermal_shift")
         evidence[row["ts"]] = dict(
             status="review",
-            qualification_id=r["qualification_id"],
+            qualification_id=qualification,
             upstream_tst=tst,
             forward=h["forward"],
             reverse=h["reverse"],
             constant_potential_barrier=False,
             downhill_relaxations_verified=downhill_verified,
             frequency_sha256={name: state["outcar_sha256"] for name, state in states.items()},
+            excluded_imaginary_mode_index=states["transition"]["excluded_imaginary_mode_indices"][0],
+            full_frequency_modes_checked=all(
+                "modes" in states[k] for k in ("initial", "transition", "final")
+            ),
             reference_state_source="caller",
             closure_error_ev=comparison["closure_error_ev"],
             tolerance_ev=tolerance,

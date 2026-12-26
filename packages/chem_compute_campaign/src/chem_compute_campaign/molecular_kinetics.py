@@ -17,7 +17,6 @@ from scipy.constants import (
     elementary_charge,
     physical_constants,
 )
-from scipy.linalg import expm
 from scipy.special import logsumexp, softmax
 
 from .bridge_thermochemistry import (
@@ -26,7 +25,7 @@ from .bridge_thermochemistry import (
     checked_gibbs_entropy,
     directional_enthalpy,
 )
-from .kinetic_handoff import eyring_pair
+from .kinetic_handoff import eyring_pair, propagate_closed_network
 
 EH = physical_constants["Hartree energy"][0]
 KJ_PER_HARTREE = EH * Avogadro / 1000
@@ -427,6 +426,45 @@ def _check_isotope_path(path, saddle, endpoints, sources):
             raise ValueError(f"molecular_stationary_isotope_mismatch:{role}")
 
 
+def _check_molecular_modes(row, *, saddle):
+    """Check the signed wavenumbers and optional zero-based producer records."""
+    imaginary = row.get("imaginary_cm1")
+    if (
+        not isinstance(imaginary, list)
+        or len(imaginary) != int(saddle)
+        or any(type(v) not in (int, float) or not math.isfinite(v) or v >= 0 for v in imaginary)
+    ):
+        raise ValueError("unverified_saddle" if saddle else "unverified_molecular_minimum")
+    indices = None
+    if "frequencies_cm1" in row:
+        spectrum = row["frequencies_cm1"]
+        count = row.get("expected_mode_count")
+        if (
+            not isinstance(spectrum, list)
+            or not spectrum
+            or (count is not None and (type(count) is not int or count != len(spectrum)))
+            or any(type(v) not in (int, float) or not math.isfinite(v) or v == 0 for v in spectrum)
+        ):
+            raise ValueError("invalid_molecular_spectrum")
+        indices = [i for i, value in enumerate(spectrum) if value < 0]
+        if [spectrum[i] for i in indices] != imaginary:
+            raise ValueError("molecular_imaginary_mode_mismatch")
+    if "imaginary_modes" in row:
+        modes = row["imaginary_modes"]
+        if not isinstance(modes, list) or len(modes) != len(imaginary):
+            raise ValueError("molecular_imaginary_mode_mismatch")
+        if saddle:
+            mode = modes[0]
+            if (
+                not isinstance(mode, dict)
+                or type(mode.get("mode_index")) is not int
+                or mode["mode_index"] < 0
+                or (indices is not None and [mode["mode_index"]] != indices)
+                or mode.get("frequency_cm1") != imaginary[0]
+            ):
+                raise ValueError("molecular_imaginary_mode_mismatch")
+
+
 def molecular_transient(data, *, validate_only=False):
     report = _receipt(data["molecular"])
     if report["schema_version"] == "molecular.cycles.v1":
@@ -460,8 +498,10 @@ def molecular_transient(data, *, validate_only=False):
         or report["status"] != "complete"
         or not report["analysis_id"]
         or not report["reactions"]
+        or type(t) not in (int, float)
         or not math.isfinite(t)
         or t <= 0
+        or type(data["time_s"]) not in (int, float)
         or not math.isfinite(data["time_s"])
         or (not validate_only and data["time_s"] <= 0)
         or {c["target"], c["reference"]} - {"1atm", "1M"}
@@ -474,7 +514,10 @@ def molecular_transient(data, *, validate_only=False):
     pressure_tol = 1e-4 if c["reference"] == "1atm" else 5e-3
     initial = data["initial"]
     idx = {k: i for i, k in enumerate(initial)}
-    if not all(0 <= v <= 1 for v in initial.values()) or abs(sum(initial.values()) - 1) > 1e-10:
+    if (
+        not all(type(v) in (int, float) and 0 <= v <= 1 for v in initial.values())
+        or abs(sum(initial.values()) - 1) > 1e-10
+    ):
         raise ValueError("invalid_molecular_fractions")
     energies = {}
     sources = {}
@@ -516,6 +559,8 @@ def molecular_transient(data, *, validate_only=False):
             if (
                 key in seen
                 or row["status"] != "used"
+                or type(row["segment_index"]) is not int
+                or row["segment_index"] < 0
                 or type(row["degeneracy"]) is not int
                 or row["degeneracy"] < 1
             ):
@@ -637,6 +682,7 @@ def molecular_transient(data, *, validate_only=False):
             r["status"] != "complete"
             or list(r["reactants"].values()) != [1]
             or list(r["products"].values()) != [1]
+            or any(type(v) is bool for side in ("reactants", "products") for v in r[side].values())
         ):
             raise ValueError("complete_unimolecular_step_required")
         a, b, ts = next(iter(r["reactants"])), next(iter(r["products"])), r["ts"]
@@ -648,15 +694,21 @@ def molecular_transient(data, *, validate_only=False):
         ):
             raise ValueError("invalid_molecular_step")
         saddles.add(ts)
+        for endpoint in (a, b):
+            for minimum in sources[endpoint]:
+                _check_molecular_modes(minimum, saddle=False)
         check_isotopes = any(
             "isotope_masses_amu" in row for key in (a, b, ts) for row in sources[key]
         )
         for row in sources[ts]:
-            if len(row["imaginary_cm1"]) != 1 or row["irc"]["status"] != "matched":
+            _check_molecular_modes(row, saddle=True)
+            if row["irc"]["status"] != "matched":
                 raise ValueError("unverified_saddle")
             endpoints = {}
             for side, key in (("reactant", a), ("product", b)):
                 end = row["irc"]["records"][side]
+                if type(end["segment"]["segment_index"]) is not int:
+                    raise ValueError("irc_endpoint_mismatch")
                 matched = next(
                     (
                         x
@@ -730,12 +782,13 @@ def molecular_transient(data, *, validate_only=False):
     )
     if validate_only:
         return thermal
-    x = expm(generator * data["time_s"]) @ np.array(list(initial.values()))
+    x, propagation = propagate_closed_network(generator, data["time_s"], np.array(list(initial.values())))
     if not np.isfinite(x).all() or min(x) < -1e-12 or abs(sum(x) - 1) > 1e-8:
         raise ValueError("molecular_balance_failure")
     return dict(
         kind="prediction",
         analysis_id=report["analysis_id"],
+        propagation=propagation,
         conditions=c,
         rates=rates,
         time_s=data["time_s"],

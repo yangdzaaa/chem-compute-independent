@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 
 import numpy as np
 from ase.formula import Formula
-from pydantic import Field
+from pydantic import Field, field_validator
 from scipy.constants import Boltzmann, elementary_charge
 from scipy.integrate import solve_ivp
 
@@ -17,6 +17,17 @@ Positive = Annotated[float, Field(gt=0)]
 Amount = Annotated[float, Field(ge=0)]
 Count = Annotated[int, Field(gt=0, le=128)]
 _TRANSIENT_ATOL = 1e-13
+_TRANSIENT_RTOL = 1e-10
+
+
+def _check_barrier_step(barrier_ev, shift_ev, temperature_k):
+    """Both saddles must move and the Eyring log-rate change must be resolvable."""
+    if (
+        barrier_ev + shift_ev == barrier_ev
+        or barrier_ev - shift_ev == barrier_ev
+        or shift_ev <= _TRANSIENT_RTOL * (Boltzmann * temperature_k / elementary_charge)
+    ):
+        raise ValueError("barrier_step_below_numerical_resolution")
 
 
 class Context(Input):
@@ -93,6 +104,13 @@ class Reaction(Context):
     imaginary_modes: Literal[1]
     connectivity_evidence: Name
     coverage_barrier: CoverageBarrier | None = None
+
+    @field_validator("imaginary_modes", mode="before")
+    @classmethod
+    def integer_mode_count(cls, value):
+        if type(value) is not int:
+            raise ValueError("imaginary_modes_requires_integer_count")
+        return value
 
 
 class LateralInteractions(Input):
@@ -633,13 +651,10 @@ def _profile_transient(data):
             prediction["marker_molecule_identity"] = marker_identity
         return prediction
 
-    def evaluate(mean, ts=None, shift=0.0, *, activity=cfg):
+    def evaluate(mean, index=None, shift=0.0, *, activity=cfg):
         request = net.model_dump()
-        if ts is not None:
-            step = next((s for s in request["steps"] if s["ts"] == ts), None)
-            if step is None:
-                raise ValueError("unknown_sensitivity_transition_state")
-            step["forward_barrier_ev"] += shift
+        if index is not None:
+            request["steps"][index]["forward_barrier_ev"] += shift
         for (label, key), concentration in zip(cfg.markers.items(), mean, strict=True):
             request["species"][key]["activity"] = activity.activity(label, float(concentration))
         out = open_transient(request)
@@ -665,13 +680,23 @@ def _profile_transient(data):
         if not isinstance(shifts, dict) or not shifts:
             raise ValueError("provide_barrier_perturbations_ev")
         result["sensitivity"] = {}
+        indices = {step.ts: i for i, step in enumerate(net.steps)}
         for ts, h in shifts.items():
             if type(h) not in (float, int) or not math.isfinite(h) or h <= 0:
                 raise ValueError("positive_perturbation_required")
-            low, high = evaluate(mean, ts, -h), evaluate(mean, ts, h)
+            if ts not in indices:
+                raise ValueError("unknown_sensitivity_transition_state")
+            idx = indices[ts]
+            step = net.steps[idx]
             entry = {"step_ev": h, "held_fixed": "state_free_energies_and_activities"}
+            try:
+                _check_barrier_step(step.forward_barrier_ev, h, step.temperature_k)
+            except ValueError as exc:
+                result["sensitivity"][ts] = dict(entry, status="unresolved", reason=str(exc))
+                continue
+            low, high = evaluate(mean, idx, -h), evaluate(mean, idx, h)
             for field in ("yield_per_site", "selectivity", "reservoir_production_per_site_s"):
-                if low[field] and high[field]:
+                if result[field] and low[field] and high[field]:
                     entry[field + "_per_ev"] = {
                         k: (high[field][k] - low[field][k]) / (2 * h) for k in cfg.products
                     }
@@ -1250,7 +1275,7 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
             method="BDF",
             jac=jacobian,
             dense_output=bool(times),
-            rtol=1e-10,
+            rtol=_TRANSIENT_RTOL,
             atol=_TRANSIENT_ATOL,
         )
         if not solution.success:
@@ -1417,7 +1442,7 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
                 jacobian_evaluations=solution.njev,
                 lu_factorizations=solution.nlu,
                 accepted_steps=len(solution.t) - 1,
-                relative_tolerance=1e-10,
+                relative_tolerance=_TRANSIENT_RTOL,
                 absolute_tolerance=_TRANSIENT_ATOL,
             ),
         )

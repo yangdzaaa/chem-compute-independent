@@ -15,7 +15,13 @@ from pydantic import Field, model_validator
 from scipy.constants import Boltzmann, elementary_charge
 
 from .kinetic_handoff import Input, Name
-from .open_kinetics import Amount, OpenNetworkContext, _integrated_balance, net_product_selectivity
+from .open_kinetics import (
+    Amount,
+    OpenNetworkContext,
+    _check_barrier_step,
+    _integrated_balance,
+    net_product_selectivity,
+)
 
 
 class Conditions(Input):
@@ -319,6 +325,10 @@ class PotentialProtocol(Input):
     evidence: Name
     selectivity_products: list[Name] = Field(default_factory=list, max_length=32)
     detail: Literal["full", "summary"] = "full"
+    track_extents: bool = Field(
+        default=False,
+        description="Integrate signed net reaction extents per reference site, keyed by ts.",
+    )
 
 
 class ProtocolNetwork(OpenNetworkContext):
@@ -345,6 +355,29 @@ class ProtocolNetwork(OpenNetworkContext):
                 raise ValueError("protocol_requires_electrochemical_or_reservoir_conditions")
         validate_reservoir_targets(self, (stage.reservoir for stage in stages))
         return self
+
+
+def _checked_closure(terms, reason):
+    error = math.fsum(terms)
+    if not math.isfinite(error) or abs(error) > 1e-11 + 1e-8 * math.fsum(map(abs, terms)):
+        raise ValueError(reason)
+    return error
+
+
+def _check_extents(cfg, initial, prediction):
+    """Reconstruct each species independently of the element/charge balance."""
+    changes = {
+        name: amount - initial[name] for name, amount in prediction["coverage"].items()
+    }
+    changes.update(prediction["yield_per_site"])
+    terms = {name: [change] for name, change in changes.items()}
+    for step in cfg.steps:
+        extent = prediction["extent_per_site"][step.ts]
+        for name in step.reactants.keys() | step.products.keys():
+            coefficient = step.products.get(name, 0) - step.reactants.get(name, 0)
+            terms[name].append(-coefficient * extent)
+    for name, values in terms.items():
+        _checked_closure(values, f"integrated_reaction_extent_balance_failure:{name}")
 
 
 def potential_protocol(data, solve):
@@ -399,7 +432,14 @@ def potential_protocol(data, solve):
         if film:
             document["film_boundary"] = film
         try:
-            result = solve(document)
+            if protocol.track_extents:
+                result = solve(document, integrate_flux=True)
+                result["extent_per_site"] = dict(
+                    zip((step.ts for step in cfg.steps), result.pop("extent"), strict=True)
+                )
+                _check_extents(cfg, initial, result)
+            else:
+                result = solve(document)
         except (ValueError, ArithmeticError) as exc:
             raise ValueError(f"potential_protocol_integration_failed:{i}:{exc}") from exc
         initial = result["coverage"]
@@ -416,6 +456,7 @@ def potential_protocol(data, solve):
                     "residual_s_inv", "residual_within_tolerance", "residual_resolution_s_inv",
                     "reservoir_activities", "reservoir_production_per_site_s",
                     "flux_resolution_per_site_s", "film_boundary", "integrated_balance_error",
+                    "extent_per_site",
                 )
                 if key in result
             }
@@ -446,6 +487,16 @@ def potential_protocol(data, solve):
         [endpoint[name] for name in cfg.initial] + list(yields.values()),
         list(cfg.initial.values()) + [0.0] * len(yields),
     )
+    if protocol.track_extents:
+        result["extent_per_site"] = {
+            step.ts: math.fsum(row["prediction"]["extent_per_site"][step.ts] for row in receipts)
+            for step in cfg.steps
+        }
+        result["reaction_pathway"] = {
+            "basis": "integrated_forward_minus_reverse_per_reference_site",
+            "reference_steps": request["steps"],
+            "lateral_interactions": request.get("lateral_interactions"),
+        }
     products = protocol.selectivity_products
     if products:
         durations = [stage.duration_s for stage in protocol.stages]
@@ -476,22 +527,24 @@ def potential_protocol(data, solve):
             )
     if film:
         result["film_inventory"] = {}
-        for name, first in receipts[0]["prediction"]["film_boundary"].items():
+        for name, source in cfg.film_boundary.items():
             last = receipts[-1]["prediction"]["film_boundary"][name]
-            start_inventory = first["initial_activity"] * first["amount_per_site_per_activity"]
+            start_inventory = source.initial_activity * source.amount_per_site_per_activity
             final_inventory = last["inventory_per_site"]
-            bulk = math.fsum(
+            transfers = [
                 row["prediction"]["film_boundary"][name]["integrated_bulk_influx_per_site"]
                 for row in receipts
-            )
+            ]
             surface_exchange = result["yield_per_site"][name]
             result["film_inventory"][name] = dict(
                 initial_inventory_per_site=start_inventory,
                 final_inventory_per_site=final_inventory,
-                integrated_bulk_influx_per_site=bulk,
+                integrated_bulk_influx_per_site=math.fsum(transfers),
                 reaction_exchange_per_site=surface_exchange,
-                closure_error_per_site=math.fsum(
-                    (final_inventory, -start_inventory, -bulk, -surface_exchange)
+                closure_error_per_site=_checked_closure(
+                    [final_inventory, -start_inventory, *(-v for v in transfers),
+                     *(-row["prediction"]["yield_per_site"][name] for row in receipts)],
+                    f"integrated_film_inventory_balance_failure:{name}",
                 ),
             )
     return result
@@ -627,6 +680,12 @@ def steady_review(data, solve):
         selectivity_control = {name: {} for name in cfg.products}
         gradients = []
         for i, step in enumerate(request["steps"]):
+            try:
+                _check_barrier_step(step["forward_barrier_ev"], cfg.step_ev, step["temperature_k"])
+            except ValueError as exc:
+                review["control_unavailable"] = str(exc)
+                review["perturbation_failure"] = dict(ts=step["ts"], shift_ev=cfg.step_ev)
+                return dict(results[0], steady_review=review)
             values = []
             samples = []
             for sign in (-1, 1):

@@ -6,10 +6,9 @@ from typing import Annotated, Literal
 import numpy as np
 from pydantic import Field
 from scipy.constants import Avogadro, Boltzmann, elementary_charge
-from scipy.linalg import expm
 
 from .bridge_inventory import audit_inventory_trace
-from .kinetic_handoff import Input, Name
+from .kinetic_handoff import Input, Name, propagate_closed_network
 from .lattice_kmc import run_lattice_kmc
 from .lattice_kmc_model import RefillStage, digest
 from .lattice_kmc_products import paired_ratio_evidence
@@ -817,16 +816,16 @@ def _reversible_endpoint(site_count, parameters, horizon):
     death = ads["reverse_s_inv"] * states[1:]
     matrix = np.diag(birth, 1) + np.diag(death, -1)
     matrix -= np.diag(matrix.sum(axis=1))
-    scaled = horizon * matrix
-    if not np.isfinite(scaled).all():
-        raise ValueError("finite_film_nonfinite_endpoint_generator")
-    probabilities = expm(scaled)[occupied]
+    initial = np.zeros(len(states))
+    initial[occupied] = 1
+    probabilities, propagation = propagate_closed_network(matrix.T, horizon, initial)
     if min(probabilities) < -1e-10 or not math.isclose(
         float(probabilities.sum()), 1.0, abs_tol=1e-9
     ):
         raise ValueError("finite_film_endpoint_probability_closure_failed")
     return dict(
         basis="birth_death_matrix_exponential",
+        propagation=propagation,
         occupied_site_probabilities=probabilities.tolist(),
         expected_occupied_sites=float(probabilities @ states),
         expected_reservoir_count=float(total - probabilities @ states),
@@ -846,15 +845,22 @@ def _open_equilibrium(parameters):
     )
 
 
-def _selection(products, rows, scale):
+def _selection(products, rows, scale, *, sites_per_reference=1.0):
     order = list(products)
     samples = np.asarray([[row["product_counts"][key] for key in order] for row in rows])
     flux = dict(zip(order, samples.mean(0) / scale, strict=True))
     selection = net_product_selectivity(flux, order, dict.fromkeys(order, 0.0))
-    selection["flux_per_site_s"] = flux
-    selection["sampling_covariance_per_site_s2"] = (
-        np.atleast_2d(np.cov(samples.T, ddof=1)) / len(rows) / scale**2
-    ).tolist()
+    covariance = np.atleast_2d(np.cov(samples.T, ddof=1)) / len(rows) / scale**2
+    # Keep the original per-catalytic-site basis. MKM amounts instead use
+    # the reference population shared by all pools, which may be smaller.
+    selection.update(
+        normalization="per_catalytic_site",
+        catalytic_sites_per_reference_site=sites_per_reference,
+        flux_per_site_s=flux,
+        sampling_covariance_per_site_s2=covariance.tolist(),
+        flux_per_reference_site_s={k: value * sites_per_reference for k, value in flux.items()},
+        sampling_covariance_per_reference_site_s2=(covariance * sites_per_reference**2).tolist(),
+    )
     selection["product_order"] = order
     selection["conditional_ratio_evidence"] = (
         dict(zip(
@@ -939,7 +945,10 @@ def _solve_components(cfg, params, source, upstream, model_source):
     ratio = _product_ratio(cfg, products, params["temperature_k"]) if shared_precursor else None
     native, rows = _run_components(cfg, params, model_source)
     selection = (
-        _selection(products, rows, cfg.site_count * params["horizon"])
+        _selection(
+            products, rows, cfg.site_count * params["horizon"],
+            sites_per_reference=cfg.site_count / params["reference_sites"],
+        )
         if products and native["status"] == "complete" else None
     )
     return dict(
