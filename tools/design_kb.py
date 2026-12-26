@@ -174,17 +174,19 @@ class SiliconFlowEmbeddingProvider:
         rows = data.get("data")
         if not isinstance(rows, list):
             raise RuntimeError("SiliconFlow embeddings response missing data[]")
-        rows = sorted(rows, key=lambda row: row.get("index", 0))
+        if any(not isinstance(row, dict) or type(row.get("index")) is not int for row in rows):
+            raise ValueError("missing embedding index")
+        rows = sorted(rows, key=lambda row: row["index"])
+        if [row["index"] for row in rows] != list(range(len(texts))):
+            raise ValueError("invalid embedding index sequence")
         vectors = []
         for row in rows:
             embedding = row.get("embedding")
             if not isinstance(embedding, list):
                 raise RuntimeError("SiliconFlow embeddings response row missing embedding")
-            vectors.append(normalize_vector([float(value) for value in embedding]))
-        if len(vectors) != len(texts):
-            raise RuntimeError(
-                f"SiliconFlow embeddings returned {len(vectors)} vectors for {len(texts)} inputs"
-            )
+            vectors.append(normalize_vector(_checked_vector(embedding)))
+        if len({len(vector) for vector in vectors}) != 1:
+            raise ValueError("inconsistent embedding dimensions")
         return vectors
 
     def _post_with_retry(self, payload: bytes) -> str:
@@ -248,11 +250,20 @@ def vector_to_json(vector: list[float]) -> str:
     return json.dumps(vector, separators=(",", ":"))
 
 
+def _checked_vector(data: Any) -> list[float]:
+    if not isinstance(data, list) or not data or any(type(v) not in (int, float) for v in data):
+        raise ValueError("expected a non-empty numeric embedding")
+    try:
+        vector = [float(value) for value in data]
+    except OverflowError as exc:
+        raise ValueError("embedding out of range") from exc
+    if not all(map(math.isfinite, vector)):
+        raise ValueError("non-finite embedding")
+    return vector
+
+
 def vector_from_json(text: str) -> list[float]:
-    data = json.loads(text)
-    if not isinstance(data, list):
-        raise ValueError("stored vector is not a JSON list")
-    return [float(value) for value in data]
+    return _checked_vector(json.loads(text))
 
 
 def document_hash_for_chunk_fingerprints(fingerprints: Iterable[tuple[str, str]]) -> str:
@@ -272,7 +283,7 @@ def document_hash_for_chunks(chunks: list[ChunkRecord]) -> str:
 
 
 def cosine_similarity(left: list[float], right: list[float]) -> float:
-    return sum(a * b for a, b in zip(left, right, strict=False))
+    return sum(a * b for a, b in zip(left, right, strict=True))
 
 
 def lexical_score(query: str, row: sqlite3.Row) -> float:
@@ -882,6 +893,11 @@ def backfill_document_states_from_chunks(
         )
 
 
+def _positive_count(name: str, value: int) -> None:
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+
+
 def index_design_tree(
     *,
     docs_root: Path,
@@ -894,6 +910,9 @@ def index_design_tree(
     max_chunks: int | None = None,
     progress: bool = False,
 ) -> dict[str, Any]:
+    _positive_count("batch_size", batch_size)
+    if max_chunks is not None:
+        _positive_count("max_chunks", max_chunks)
     records = load_doc_index(docs_root)
     missing_paths = find_missing_doc_paths(docs_root, records)
     if missing_paths:
@@ -979,6 +998,7 @@ def incremental_index_design_tree(
     max_chunks: int | None = None,
     progress: bool = False,
 ) -> dict[str, Any]:
+    _positive_count("batch_size", batch_size)
     if max_chunks is not None:
         return index_design_tree(
             docs_root=docs_root,
@@ -1076,9 +1096,11 @@ def incremental_index_design_tree(
                 for path, document_hash, chunk_count in stored_rows
             }
 
-        removed_paths = sorted(set(stored_states) - set(target_states))
+        actual_counts = dict(conn.execute("select path, count(*) from chunks group by path"))
+        removed_paths = sorted((stored_states.keys() | actual_counts.keys()) - target_states.keys())
         changed_paths = sorted(
-            path for path, state in target_states.items() if stored_states.get(path) != state
+            path for path, state in target_states.items()
+            if stored_states.get(path) != state or actual_counts.get(path) != state.chunk_count
         )
         unchanged_paths = sorted(set(target_states) - set(changed_paths))
         for path in removed_paths:
@@ -1087,6 +1109,31 @@ def incremental_index_design_tree(
 
         changed_chunks = [chunk for path in changed_paths for chunk in chunks_by_path[path]]
         updated_at_unix = int(time.time())
+        # The embedding only depends on chunk text. Refresh changed filters without a provider call.
+        metadata_paths = []
+        for path in unchanged_paths:
+            doc = chunks_by_path[path][0].doc
+            fields = (
+                doc.doc_id, doc.title, doc.layer, doc.owner,
+                json.dumps(list(doc.capability_refs), ensure_ascii=False),
+                json.dumps(list(doc.slice_refs), ensure_ascii=False),
+                json.dumps(list(doc.keywords), ensure_ascii=False),
+                doc.chunk_priority, doc.update_policy,
+            )
+            updated = conn.execute(
+                """update chunks set (doc_id,title,layer,owner,capability_refs,slice_refs,
+                                      keywords,chunk_priority,update_policy) = (?,?,?,?,?,?,?,?,?)
+                   where path = ? and (doc_id,title,layer,owner,capability_refs,slice_refs,
+                                       keywords,chunk_priority,update_policy) is not (?,?,?,?,?,?,?,?,?)""",
+                (*fields, path, *fields),
+            )
+            if updated.rowcount:
+                metadata_paths.append(path)
+                state = target_states[path]
+                upsert_document_state(
+                    conn, doc, document_hash=state.document_hash, chunk_count=state.chunk_count,
+                    updated_at_unix=updated_at_unix,
+                )
         embedder = get_embedding_provider(provider=provider, model=model) if changed_paths else None
         for path in changed_paths:
             if embedder is None:
@@ -1141,7 +1188,8 @@ def incremental_index_design_tree(
         "index_mode": "incremental",
         "changed_paths": changed_paths,
         "removed_paths": removed_paths,
-        "unchanged_paths": len(unchanged_paths),
+        "metadata_updated_paths": metadata_paths,
+        "unchanged_paths": len(unchanged_paths) - len(metadata_paths),
         "embedded_chunks": len(changed_chunks),
     }
 
@@ -1256,17 +1304,25 @@ def query_design_kb(
     capability_id: str | None = None,
     query_mode: str = "semantic",
 ) -> list[QueryResult]:
+    _positive_count("top_k", top_k)
+    if not query.strip():
+        raise ValueError("query must not be blank")
     if not db_path.exists():
         raise SystemExit(f"Missing design KB database: {db_path}")
     if query_mode not in {"semantic", "lexical"}:
         raise ValueError("query_mode must be one of: semantic, lexical")
     query_vector = None
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("begin")
+        if query_mode == "semantic":
+            metadata = dict(conn.execute("select key, value from metadata"))
+            if metadata.get("provider") != provider.lower() or metadata.get("model") != model:
+                raise ValueError("embedding provider or model differs from the index")
+        rows = conn.execute("select * from chunks").fetchall()
     if query_mode == "semantic":
         embedder = get_embedding_provider(provider=provider, model=model)
         query_vector = embedder.embed([query])[0]
-    with sqlite3.connect(db_path) as conn:
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute("select * from chunks").fetchall()
     scored = []
     for row in rows:
         if owner and row["owner"] != owner:

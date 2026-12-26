@@ -51,10 +51,10 @@ def design_kb_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="design_kb_query",
-            description="Query the design KB and return ranked original-document pointers.",
+            description="Query original design document pointers. Semantic mode requires the indexed provider and model. Lexical search uses no embedding service.",
             input_schema=object_schema(
                 {
-                    "query": {"type": "string"},
+                    "query": {"type": "string", "minLength": 1, "pattern": r"\S"},
                     "top_k": {"type": "integer", "minimum": 1, "maximum": 30},
                     "db": {"type": "string"},
                     "provider": {"type": "string"},

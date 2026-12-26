@@ -133,11 +133,12 @@ def design_kb_query(arguments: JsonDict) -> JsonDict:
             capability_id=optional_string(arguments.get("capability_id")),
             query_mode=query_mode,
         )
-    except sqlite3.DatabaseError as exc:
+    except (sqlite3.DatabaseError, ValueError, SystemExit, RuntimeError) as exc:
         return {
             "status": "failed",
-            "error_type": "sqlite_database_error",
-            "error": str(exc),
+            "error_type": "sqlite_database_error" if isinstance(exc, sqlite3.DatabaseError)
+            else "design_kb_query_failed",
+            "error": str(exc) if not isinstance(exc, RuntimeError) else "embedding request failed",
             "db": str(arguments.get("db") or DEFAULT_DESIGN_DB),
             "results": [],
         }
@@ -161,12 +162,12 @@ def design_kb_slice_gate(arguments: JsonDict) -> JsonDict:
             top_k=int(arguments.get("top_k") or 5),
             query_mode=str(arguments.get("query_mode") or "lexical"),
         )
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:
         # Keep the gate usable when the embedding provider or DB search path is slow/unavailable.
         report = {
             "status": "degraded",
             "slice_id": slice_id,
-            "error": str(exc),
+            "error": str(exc) if not isinstance(exc, RuntimeError) else "embedding request failed",
             "must_read": [
                 str(DEFAULT_DESIGN_ROOT / "08_实施规格" / "04_SLICE_CARDS"),
                 str(DEFAULT_DESIGN_ROOT / "08_实施规格" / "IMPLEMENTATION_QUEUE.yaml"),

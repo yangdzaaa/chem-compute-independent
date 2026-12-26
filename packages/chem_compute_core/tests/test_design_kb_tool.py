@@ -133,6 +133,121 @@ def write_doc_tree(root: Path) -> Path:
     return docs
 
 
+@pytest.fixture
+def offline_design_index(tmp_path):
+    kb = load_design_kb()
+    args = dict(
+        docs_root=write_doc_tree(tmp_path),
+        db_path=tmp_path / "index.sqlite",
+        provider="offline",
+        model="original",
+        include_large_raw=False,
+    )
+    kb.index_design_tree(**args)
+    return kb, args
+
+
+@pytest.mark.parametrize("key, value", [("batch_size", -1), ("max_chunks", 0), ("max_chunks", True)])
+def test_reject_invalid_index_size_before_replacing_rows(offline_design_index, key, value):
+    kb, args = offline_design_index
+    before = args["db_path"].read_bytes()
+    for run in (kb.index_design_tree, kb.incremental_index_design_tree):
+        with pytest.raises(ValueError, match=key):
+            run(**args, **{key: value})
+        assert args["db_path"].read_bytes() == before
+
+
+def test_metadata_refresh_replaces_stale_owner_and_slice(offline_design_index):
+    kb, args = offline_design_index
+    path = args["docs_root"] / "DOC_INDEX.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    record = data["documents"][0]
+    record.update(owner="new-team", slice_refs=["NEW-SLICE"], keywords=["new-keyword"])
+    path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
+    kb.incremental_index_design_tree(**args)
+    search = dict(db_path=args["db_path"], query="VASP", provider="offline",
+                  model="original", top_k=10, query_mode="lexical")
+    assert not kb.query_design_kb(**search, slice_id="SLICE-VASP-001")
+    rows = kb.query_design_kb(**search, slice_id="NEW-SLICE", owner="new-team")
+    assert rows and all(row.path == record["path"] for row in rows)
+    assert kb.incremental_index_design_tree(**args)["embedded_chunks"] == 0
+
+
+def test_incremental_repair_of_missing_chunks(offline_design_index):
+    kb, args = offline_design_index
+    with sqlite3.connect(args["db_path"]) as conn:
+        conn.execute("delete from chunks where doc_id = 'doc.prompt.vasp001'")
+        assert conn.total_changes
+    summary = kb.incremental_index_design_tree(**args)
+    assert summary["db_chunks"] == summary["chunks"]
+    assert 0 < summary["embedded_chunks"] < summary["chunks"]
+
+
+def test_semantic_query_requires_matching_index_before_embedding(offline_design_index, monkeypatch):
+    kb, args = offline_design_index
+    search = dict(db_path=args["db_path"], query="VASP", provider="offline",
+                  model="another-model", top_k=5)
+    monkeypatch.setattr(kb, "get_embedding_provider", lambda **kw: pytest.fail("provider called"))
+    with pytest.raises(ValueError, match="model"):
+        kb.query_design_kb(**search)
+    assert kb.query_design_kb(**search, query_mode="lexical")
+
+
+@pytest.mark.parametrize("vector", ["[1]", "[true]", "[1e999]", "[]"])
+def test_semantic_query_rejects_bad_vectors_but_keeps_lexical(offline_design_index, vector):
+    kb, args = offline_design_index
+    with sqlite3.connect(args["db_path"]) as conn:
+        conn.execute("update chunks set embedding=?", (vector,))
+    search = dict(db_path=args["db_path"], query="VASP", provider="offline",
+                  model="original", top_k=5)
+    with pytest.raises(ValueError):
+        kb.query_design_kb(**search)
+    assert kb.query_design_kb(**search, query_mode="lexical")
+
+
+def test_design_skill_survives_wrong_model_and_missing_database(offline_design_index):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    _, args = offline_design_index
+    example = skill_example("chem-knowledge", "design_kb_query", case="design_lexical")
+    arguments = example["arguments"]
+    arguments.update(db=str(args["db_path"]), provider="offline", model="original")
+    server = start_mcp_server("compute")
+    try:
+        initialize_mcp(server)
+        for index, overrides in enumerate((
+            {"db": str(args["db_path"].with_name("missing.sqlite"))},
+            {"model": "wrong", "query_mode": "semantic"},
+            {"query_mode": "semantic"},
+            {},
+        ), start=1):
+            request = dict(example, arguments={**arguments, **overrides})
+            response = call_mcp_tool(server, "chem_compute_call_tool", request, index)
+            result = response["result"]
+            if index <= 2:
+                assert result["error_type"] == "design_kb_query_failed"
+                assert result["results"] == []
+                assert response["result_status"] == "failed"
+            else:
+                assert result["results"]
+                assert result["query_mode"] == request["arguments"]["query_mode"]
+    finally:
+        server.kill()
+        server.communicate(timeout=10)
+
+
+def test_embedding_batch_validates_identity_and_order(monkeypatch):
+    kb = load_design_kb()
+    backend = kb.SiliconFlowEmbeddingProvider("model", "https://example.invalid", "")
+    rows = [{"index": 1, "embedding": [0, 2]}, {"index": 0, "embedding": [1, 0]}]
+    monkeypatch.setattr(backend, "_post_with_retry", lambda _: json.dumps({"data": rows}))
+    assert backend.embed(["A", "B"]) == [[1, 0], [0, 1]]
+    for invalid in (0, 2, True, None):
+        rows[0]["index"] = invalid
+        with pytest.raises(ValueError, match="index"):
+            backend.embed(["A", "B"])
+
+
 def test_offline_index_query_and_slice_gate(tmp_path: Path) -> None:
     design_kb = load_design_kb()
     docs = write_doc_tree(tmp_path)

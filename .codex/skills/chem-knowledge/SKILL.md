@@ -17,6 +17,16 @@ description: Use for Chem Compute method and workflow research, local literature
 
 用 `chem-compute claim review --binding` 核对历史结果与当前主张。只有主张明确引用、未标为反证且来源未被拒绝的记录可以计入 `positive_evidence_record_refs`。仅有反证时该列表为空，仍保留全部原始记录供追溯。核对 `max_claim_eligibility` 和 `release_blockers` 后再判断支持范围。批次中最强证据的等级不能代表每条主张的支持等级，草稿也不会因存在强证据自动升级。
 
+## 检查开发文档索引
+
+仅在查找软件实现依据时使用 `design-kb`。将示例中的 `db` 换成项目的设计索引文件。关键词检索无需向量服务，命中后回到原文核对，不能用设计说明判断科学计算是否收敛。
+
+```json mcp=design_kb_query case=design_lexical
+{"server":"design-kb","tool":"design_kb_query","arguments":{"query":"VASP","query_mode":"lexical","db":"/project/.kb/design_kb.sqlite","top_k":3}}
+```
+
+语义检索需要与索引相同的 `provider` 和 `model`。如返回 `design_kb_query_failed`，先用 `design_kb_verify` 核对元数据，向量异常时可继续用 `lexical` 查原文。刷新索引后用 `metadata_updated_paths` 核对只改了归属或筛选条件的文档，这类更新可复用原向量。切勿对日常项目做测试性重建。
+
 ## 项目内只读检索
 
 本机托管安装的各个版本共用一份资料。需要定位时，用 `chem_compute_call_tool` 调用 `codex-ops` 的 `codex_ops_list_skills`，参数为 `{"filter":"chem-knowledge","limit":1}`。从返回的 `skills[0].path` 所在目录进入 `assets/chemexpert-73`，用共享 Python 运行下方查询。若未命中，核对当前发行清单的 `shared_skills_root` 和项目技能路径。安装目录本身不存放个人索引，无需向各版本复制资料。
