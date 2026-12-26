@@ -656,6 +656,13 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
     job_ids = list(dict.fromkeys(str(job_id) for job_id in arguments.get("job_ids") or []))
     if not job_ids:
         raise ValueError("job_ids cannot be empty")
+    target, blocker = resolve_remote_observation_target(arguments)
+    if blocker:
+        return {
+            "status": "blocked", "target": None, "blockers": [blocker], "job_ids": job_ids,
+            "jobs": [], "found_job_ids": [], "missing_job_ids": job_ids, "failed_by_job": {},
+            "can_promote_to_success": False,
+        }
     executions: list[JsonDict] = []
     jobs: list[JsonDict] = []
     failed_by_job: dict[str, JsonDict] = {}
@@ -758,7 +765,7 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
         status = "failed"
     return {
         "status": status,
-        "target": normalize_remote_target(optional_string(arguments.get("target"))),
+        "target": target,
         "job_ids": job_ids,
         "scheduler_timezone": "site_local",
         "found_job_ids": found_job_ids,

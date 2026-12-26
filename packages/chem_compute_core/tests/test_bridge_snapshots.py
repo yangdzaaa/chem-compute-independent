@@ -51,11 +51,17 @@ def test_cross_process(batch, tmp_path):
 @pytest.mark.parametrize("size", [1079, 4096, 10000])
 def test_stdio_delta_scale(size, tmp_path, monkeypatch):
     import json
-    import os
     from concurrent.futures import ThreadPoolExecutor
     from time import perf_counter
 
-    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from _mcp_test_helpers import (
+        call_mcp_tool,
+        initialize_mcp,
+        instrumented_router,
+        router_stdio_parameters,
+        skill_example,
+        start_mcp_server,
+    )
 
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
     monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
@@ -73,13 +79,9 @@ def test_stdio_delta_scale(size, tmp_path, monkeypatch):
     items[2]["depends_on"] = ["1"]
 
     def call(label, *, crash=False, **fields):
-        env_overrides = None
         if crash:
-            hook = tmp_path / "crash-hook"
-            hook.mkdir()
-            # Abort only manifest publication for this process and this fixture.
-            (hook / "sitecustomize.py").write_text(
-                """
+            # Install the same publication fault inside the selected runtime.
+            process = instrumented_router(router_stdio_parameters(tmp_path), """
 import os
 from pathlib import Path
 
@@ -92,12 +94,9 @@ def publish(source, target, *args, **kw):
     return replace(source, target, *args, **kw)
 
 os.replace = publish
-"""
-            )
-            env_overrides = {
-                "PYTHONPATH": os.pathsep.join([str(hook), os.environ.get("PYTHONPATH", "")]),
-            }
-        process = start_mcp_server("compute", env_overrides=env_overrides)
+""")
+        else:
+            process = start_mcp_server("compute")
         try:
             initialize_mcp(process)
             assert call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["status"] == "ok"

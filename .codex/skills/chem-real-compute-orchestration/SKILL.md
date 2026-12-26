@@ -25,7 +25,9 @@ For interpreting scheduler outcomes, retrieve `review:R17` and `review:R18`, or 
 
 进程回执的 stdout_bytes_seen 和 stdout_sha256 描述收到的流。普通日志仅展示尾部，检查 stdout_truncated。清单等结构化回读发生 structured_stdout_truncated 时分批查询或走完整文件传输并核对文件哈希。超时或非零退出不能用局部输出推断数据完整，提交状态不明先对账。
 
-项目回收返回 `partial` 时只使用 `artifacts` 中已核对远端清单和本地哈希的文件。按原任务再次执行 `collect`，相同内容可复用。清单不可读时先恢复只读核查，同名文件冲突时保留原件。日志回读失败单独显示 `unavailable`，不能据此判断计算失败。启动诊断和信号扫描需要额外读取文件开头或扫描记录，只有尾部缓存时应补读。作业重排队后需核对新的 `allocation_epoch` 和最新日志，旧进度不能证明重启成功。
+项目回收返回 `partial` 时只使用 `artifacts` 中已核对远端清单和本地哈希的文件。即使 `output_identity_bound=true`，只要监控仍显示 `collection.status=partial` 就按原任务再执行 `collect`，等补齐后再分析。遇到 `artifact_missing_on_retry` 先核实 `missing_artifacts`，保留此前已校验的本地文件。清单不可读时先恢复只读核查，同名文件冲突时保留原件。日志回读失败单独显示 `unavailable`，不能据此判断计算失败。启动诊断和信号扫描需要额外读取文件开头或扫描记录，只有尾部缓存时应补读。作业重排队后需核对新的 `allocation_epoch` 和最新日志，旧进度不能证明重启成功。
+
+仅用 `fixture_stdout` 回放 `remote_job_detail` 时无需配置站点。真实查询若返回 `remote_target_not_configured`，补充原任务的 `target` 后只重试查询。缺少作业行不能据此判定作业已结束。
 
 独立批次和接管批次按 `progress.next_offset` 续页，不能按预览显示的行数跳转。提交时连接中断先按 `progress.reconcile_task_ids` 对账。若摘要只含 `reconcile_task_ids_count`，用原引用和 `result_path=["progress","reconcile_task_ids"]` 取回任务 ID。准备失败与提交回执不明分开处置，其他独立项按 `failure_policy` 继续。
 

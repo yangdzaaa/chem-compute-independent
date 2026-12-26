@@ -24,6 +24,9 @@ def test_frozen_three_file_prepare_reuses_only_hash_verified_remote_plan(tmp_pat
         "lease_id": "lease.test", "lease_scope_sha256": "e" * 64,
     }
     resource = {**previous, "authorization": {"lease_id": "lease.test"}}
+    if damage == "replanned":
+        previous["selected_nodes"] = ["previous"]
+        resource["selected_nodes"] = ["new"]
     if damage == "changed":
         (tmp_path / "INCAR").write_bytes(b"changed")
     elif damage == "missing":
@@ -39,6 +42,11 @@ def test_frozen_three_file_prepare_reuses_only_hash_verified_remote_plan(tmp_pat
         assert expected_plan["input_sha256"] == previous["input_sha256"]
         assert expected_plan["script_sha256"] == resource["script_sha256"]
         assert expected_plan["resource_plan_sha256"] == resource["resource_plan_sha256"]
+        if damage == "replanned":
+            assert expected_plan["selected_nodes"] == ["new"]
+            assert previous["selected_nodes"] == ["previous"]
+        else:
+            assert "selected_nodes" not in expected_plan
         return {"status": "blocked", "can_submit": False, "blockers": ["input_hash_mismatch"]} if damage == "remote_potcar_changed" else {"status": "planned", "can_submit": True}
 
     monkeypatch.setattr(load_mcp_module("servers.vasp_submission"), "submit_vasp_job", recheck)

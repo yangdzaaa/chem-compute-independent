@@ -114,6 +114,20 @@ def test_process_timeout_failure_class_preserves_timeout_flag(monkeypatch):
     assert primary["failure_class"] == "timeout" and primary["timed_out"] is True
 
 
+def test_unconfigured_job_detail_distinguishes_fixture_and_live_probe(monkeypatch):
+    cluster = load_mcp_module("servers.remote_cluster")
+    monkeypatch.setattr(cluster, "REMOTE_DEFAULT_TARGET", "")
+    monkeypatch.setattr(cluster, "run_remote_process", lambda **_: pytest.fail("unexpected transport"))
+    monkeypatch.setattr(cluster, "normalize_remote_target", lambda _: (_ for _ in ()).throw(
+        ValueError("remote_target_not_configured")
+    ))
+    fixture = cluster.remote_job_detail({"job_ids": ["12"], "fixture_stdout": "JobId=12 JobState=RUNNING"})
+    assert fixture["target"] == "fixture" and fixture["found_job_ids"] == ["12"]
+    live = cluster.remote_job_detail({"job_ids": ["12"]})
+    assert live["status"] == "blocked" and live["blockers"] == ["remote_target_not_configured"]
+    assert live["missing_job_ids"] == ["12"] and not live["jobs"]
+
+
 def test_skill_partial_queue_feeds_exact_job_detail(tmp_path):
     skill = "chem-real-compute-orchestration"
     queue = skill_example(skill, "remote_slurm_queue", case="verify_directory")

@@ -140,8 +140,11 @@ def _reuse_prepared_inputs(intent, resource_plan, *, recompiled=False):
                 **previous_plan,
                 "script_sha256": resource_plan["script_sha256"],
                 "resource_plan_sha256": resource_plan["resource_plan_sha256"],
-                "selected_nodes": resource_plan["selected_nodes"],
             }
+            # A legacy plan without a node list must retain the original
+            # deterministic selection and pass the same script/hash checks.
+            if "selected_nodes" in resource_plan:
+                expected["selected_nodes"] = resource_plan["selected_nodes"]
             cached = submit_vasp_job(
                 {**nested_preflight, **arguments, "workdir": remote_workdir, "dry_run": True},
                 expected_plan=expected,

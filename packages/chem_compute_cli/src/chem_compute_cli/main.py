@@ -55,6 +55,7 @@ from chem_compute_campaign import (
     build_campaign_spec_validation_cli_payload,
     build_claim_review_cli_payload,
     build_mission_seed,
+    compile_campaign_spec_from_research_decision,
     compile_research_decision_task_graph,
 )
 from chem_compute_cli.services import app as services_app
@@ -318,24 +319,13 @@ def decision_review(
     }
     if package.decision_approved_for_taskgraph:
         try:
-            # Build CampaignSpecModel for task graph compilation
-            from chem_compute_campaign import CampaignSpecModel
-
-            campaign_spec = CampaignSpecModel(
-                campaign_id=campaign_id or f"campaign.{package.research_decision_package_id}",
-                research_decision_package_ref=package.research_decision_package_id,
-                selected_workflow_ref=package.selected_workflow_ref,
-                selected_workflow_type=package.selected_workflow_type,
-                task_graph_ref=task_graph_id
-                or f"task-graph.{package.research_decision_package_id}",
-                domain_nodes=[
-                    {"node_id": "preview_node", "type": "placeholder"}
-                ],  # Placeholder for CLI preview
-                qualification_ceiling=package.qualification_ceiling,
-                execution_approved=False,
-                final_input_compilation_approved=False,
-                no_claim_boundary=True,
+            campaign_spec = compile_campaign_spec_from_research_decision(
+                {"research_decision_package": package}
             )
+            campaign_spec = campaign_spec.model_copy(update={
+                "campaign_id": campaign_id or campaign_spec.campaign_id,
+                "task_graph_ref": task_graph_id or campaign_spec.task_graph_ref,
+            })
             task_graph = compile_research_decision_task_graph(
                 package,
                 campaign_spec=campaign_spec,

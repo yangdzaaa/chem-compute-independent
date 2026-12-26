@@ -4,7 +4,15 @@ import json
 
 import pytest
 from _mcp_router_helpers import load_mcp_module
-from _mcp_test_helpers import initialize_mcp, mcp_request, skill_example, start_mcp_server
+from _mcp_test_helpers import (
+    initialize_mcp,
+    instrumented_router,
+    mcp_request,
+    portable_test_binding,
+    router_stdio_parameters,
+    skill_example,
+    start_mcp_server,
+)
 from jsonschema import Draft202012Validator
 
 LIST = "chem_compute_list_tools"
@@ -214,6 +222,22 @@ def test_node_preview_matches_cached_columns_through_stdio(invoke):
             assert field in selected["selection"]["missing"] and field not in row
 
 
+def _installed_preview(project, payload):
+    # Result references are deliberately scoped to one runtime. Produce the
+    # receipt in that release, then retrieve it through an ordinary MCP client.
+    setup = """
+import json, sys
+import mcp_delivery, mcp_results
+raw = mcp_results.mcp_success_call_result(json.load(sys.stdin))
+print(json.dumps(mcp_delivery.bounded_reply(raw).structuredContent))
+raise SystemExit(0)
+"""
+    with instrumented_router(router_stdio_parameters(project), setup) as proc:
+        output, err = proc.communicate(json.dumps(payload).encode(), timeout=30)
+        assert proc.returncode == 0, err
+        return json.loads(output)
+
+
 def test_cached_vasp_prepare_and_submit_keep_node_role_and_availability(invoke, tmp_path, monkeypatch):
     results = load_mcp_module("mcp_results")
     delivery = load_mcp_module("mcp_delivery")
@@ -245,6 +269,11 @@ def test_cached_vasp_prepare_and_submit_keep_node_role_and_availability(invoke, 
             payload, full_receipt=True
         ).structuredContent[container][key]
         preview = delivery.bounded_reply(raw).structuredContent
+        if portable_test_binding():
+            source_ref = preview["delivery"]["next_call"]["arguments"]
+            blocked = invoke(CALL, source_ref)["result"]
+            assert blocked["blockers"] == ["result_ref_integrity_failed"]
+            preview = _installed_preview(tmp_path, payload)
         ref = preview["delivery"]["next_call"]["arguments"]
         args = skill_example(SKILL, CALL, case=f"cached-{action}-nodes", reference="methods.md")
         read = invoke(CALL, dict(args, **ref))["result"]

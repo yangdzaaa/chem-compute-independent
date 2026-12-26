@@ -14,8 +14,8 @@ from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module
 from _mcp_test_helpers import (
     call_mcp_tool,
     initialize_mcp,
+    instrumented_router,
     mcp_request,
-    portable_test_binding,
     router_stdio_parameters,
     skill_example,
     start_mcp_server,
@@ -350,50 +350,6 @@ def _local_router(project):
     )
 
 
-def _instrumented_router(params, setup):
-    """Install a test hook in the same runtime as the ordinary recovery client."""
-    import subprocess
-
-    binding = portable_test_binding()
-    if binding:
-        # The manager execs a new interpreter. Use the resolved release launcher
-        # and inject only after it verifies the files and establishes sys.path.
-        entry = binding[1] / "launch.py"
-        bootstrap = """
-import runpy, sys
-entry, setup = sys.argv[1:]
-sys.argv = [entry]
-run = runpy.run_module
-def instrument(name, *args, **kwargs):
-    if name == "chem_mcp_server":
-        runpy.run_module = run
-        exec(setup, {})
-    return run(name, *args, **kwargs)
-runpy.run_module = instrument
-runpy.run_path(entry, run_name="__main__")
-"""
-    else:
-        entry = params.args[0]
-        bootstrap = """
-import runpy, sys
-from pathlib import Path
-entry, setup = sys.argv[1:]
-sys.argv = [entry]
-sys.path.insert(0, str(Path(entry).parent))
-exec(setup, {})
-runpy.run_path(entry, run_name="__main__")
-"""
-    env = {key: value for key, value in os.environ.items() if not key.startswith(("CHEM_", "PYTHON"))}
-    return subprocess.Popen(
-        [params.command, "-I" if binding else "-B", "-c", bootstrap, str(entry), setup],
-        cwd=params.cwd,
-        env={**env, **params.env},
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-
-
 def test_inline_cache_recovers_if_stdio_writer_is_killed(tmp_path):
     from time import monotonic, sleep
 
@@ -407,7 +363,7 @@ def test_inline_cache_recovers_if_stdio_writer_is_killed(tmp_path):
     params = _local_router(tmp_path)
     with ExitStack() as stack:
         writer = stack.enter_context(
-            _instrumented_router(
+            instrumented_router(
                 params,
                 """
 import os
@@ -1809,7 +1765,7 @@ def rendering(payload, **options):
     return render(payload, **options)
 adapter.invoke_mcp_tool, adapter.mcp_success_call_result = tracked, rendering
 """
-    proc = _instrumented_router(params, script)
+    proc = instrumented_router(params, script)
 
     def reached(name):
         deadline = monotonic() + 5

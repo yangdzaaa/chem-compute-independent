@@ -63,6 +63,50 @@ def router_stdio_parameters(project: Path, **overrides: str):
     return StdioServerParameters(command=sys.executable, args=args, env=env, cwd=project)
 
 
+def instrumented_router(params, setup):
+    """Install a test hook in the same runtime as the ordinary recovery client."""
+    import subprocess
+
+    binding = portable_test_binding()
+    if binding:
+        # The manager execs a new interpreter. Use the resolved release launcher
+        # and inject only after it verifies the files and establishes sys.path.
+        entry = binding[1] / "launch.py"
+        bootstrap = """
+import runpy, sys
+entry, setup = sys.argv[1:]
+sys.argv = [entry]
+run = runpy.run_module
+def instrument(name, *args, **kwargs):
+    if name == "chem_mcp_server":
+        runpy.run_module = run
+        exec(setup, {})
+    return run(name, *args, **kwargs)
+runpy.run_module = instrument
+runpy.run_path(entry, run_name="__main__")
+"""
+    else:
+        entry = params.args[0]
+        bootstrap = """
+import runpy, sys
+from pathlib import Path
+entry, setup = sys.argv[1:]
+sys.argv = [entry]
+sys.path.insert(0, str(Path(entry).parent))
+exec(setup, {})
+runpy.run_path(entry, run_name="__main__")
+"""
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("CHEM_", "PYTHON"))}
+    return subprocess.Popen(
+        [params.command, "-I" if binding else "-B", "-c", bootstrap, str(entry), setup],
+        cwd=params.cwd,
+        env={**env, **params.env},
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
 def _skill_sources(skill_dir: Path):
     yield skill_dir / "SKILL.md"
     workflows = skill_dir / "references" / "workflows.md"

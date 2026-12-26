@@ -524,6 +524,9 @@ def test_source_and_portable_ml_skill_recovery(portable, tmp_path, case, record_
 def test_installed_scientific_workflows(portable, tmp_path, monkeypatch, module_name, test_name, kwargs):
     import mcp
 
+    # Keep Skill lookup and SDK calls on this fixture's specific release even
+    # when the outer regression run is pointed at a different managed install.
+    monkeypatch.setenv("CHEM_COMPUTE_TEST_PORTABLE_ROOT", str(portable))
     # Keep the existing fixtures and scientific assertions, changing only the SDK process entry.
     module = importlib.import_module("packages.chem_compute_" + module_name)
     original = mcp.StdioServerParameters
