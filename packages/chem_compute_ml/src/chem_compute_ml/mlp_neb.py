@@ -48,6 +48,8 @@ class NebRequest(MlpInput):
 
     @model_validator(mode="after")
     def _compatible_endpoints(self):
+        if any(len(g.species) != len(g.positions_angstrom) for g in (self.initial, self.final)):
+            raise MlpError("atom_count_mismatch")
         if self.initial.species != self.final.species:
             raise MlpError("neb_endpoint_composition_mismatch")
         if not all(self.initial.pbc) or self.initial.pbc != self.final.pbc:
@@ -233,6 +235,12 @@ def _run_neb(request, calculator, model_sha, versions, *, segment_steps, checkpo
     candidates = _candidate_rows(path, spec.candidate_count)
     peak = max(path, key=lambda row: row["energy_ev"])
     residual = max(row["neb_fmax_ev_per_angstrom"] for row in path[1:-1])
+    # The optimizer never moves endpoints. Report their constrained forces
+    # separately using the SinglePointCalculator data already on the band.
+    endpoint_forces = {
+        name: float(np.linalg.norm(images[index].get_forces(), axis=1).max())
+        for name, index in (("initial", 0), ("final", -1))
+    }
     return {
         "status": "stopped" if stop else "ok", "stop": stop,
         "path_version": VERSION, "run_sha256": run_sha, "model_sha256": model_sha,
@@ -242,6 +250,9 @@ def _run_neb(request, calculator, model_sha, versions, *, segment_steps, checkpo
         "electronic_state": spec.electronic_state.model_dump(mode="json") if spec.electronic_state else None,
         "segment_start_step": step_start, "end_step": end, "completed_steps": end - step_start,
         "converged": residual <= spec.fmax_ev_per_angstrom and stop is None,
+        "neb_fmax_target_ev_per_angstrom": spec.fmax_ev_per_angstrom,
+        "fixed_indices": list(spec.fixed_indices),
+        "endpoint_active_fmax_ev_per_angstrom": endpoint_forces,
         "neb_fmax_ev_per_angstrom": residual, "path": path, "path_sha256": digest(path),
         "checkpoint": checkpoint, "checkpoint_sha256": digest(checkpoint),
         "relabel_candidates": candidates, "relabel_candidates_sha256": digest(candidates),

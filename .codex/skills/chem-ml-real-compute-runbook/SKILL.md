@@ -662,6 +662,13 @@ For partial or blocked batches, read compact `frame_failures` (under `validation
 
 For each declared tolerance, compare `generation_comparison.paired_frames` with the intended holdout size. A missing stress label can leave the stress comparison incomplete even when both models successfully predicted every frame. Inspect the paired frames and trajectory summaries for regressions. Retain the usable energy and force comparisons. If stress is required, restore its labels and re-evaluate both models on that same holdout.
 
+Choose tolerances before looking at the independent holdout. Fix the method,
+electronic state, atom order, energy reference and split. Keep validation for
+model development separate from a final test. Treat conflicting per-label
+units, projected forces or pressure-positive native stress as an import error.
+Recover the raw forces in eV/Å and tensile-positive stress in eV/Å³ from the
+source and regenerate the label with its new digest.
+
 ```json mcp=ml_train_mlp case=generation_regression
 {
   "project_root": "<project root>",
@@ -672,6 +679,73 @@ For each declared tolerance, compare `generation_comparison.paired_frames` with 
     "frames": {"imports": [{"path": "<fixed holdout import receipt>", "sha256": "<import SHA-256>"}]},
     "previous_evaluation": {"path": "<prior evaluation receipt>", "sha256": "<evaluation SHA-256>"},
     "regression_tolerance": {"energy_ev_per_atom": 0.01, "force_ev_per_angstrom": 0.05}
+  }
+}
+```
+
+Keep the fitting input order along with the optimizer seed. New AIMD imports
+report `frame_order="time_geometry_v1"`. Timed frames precede untimed frames.
+Ties use the ordered geometry digest and then the source-bound frame ID.
+Restoring a partial feedback plan uses the times of its original manifest.
+Keep the same parent, trajectory, partition, electronic state, metal and
+rotation groups across all returns from one source trajectory. On a mismatch,
+correct the inconsistent binding and retry from the last valid partial receipt.
+For exact replay of an older order, use the original receipts or select its
+ordered `frame_ids` from a pinned dataset. Preserve the upstream initial
+state too. For local QE NVE, supply `initial_velocities_angstrom_fs` for all
+atoms before the trajectory starts. Check raw force basis, eV, eV/angstrom
+and tensile-positive stress in eV/angstrom^3 on the report and individual
+labels. Convert mismatched values upstream and bind the corrected export.
+
+An `ok` validation reports successful evaluation. Use
+`generation_comparison.force_handoff` for a force-dependent task. In addition
+to the trajectory checks, `by_split` compares the unweighted RMSE over all
+Cartesian force components within each split. A positive delta means larger
+error. A trajectory regression in any declared metric or a pooled force
+increase above the specified tolerance yields `retain_previous`. Keep the old
+fit receipt and its model digest. `candidate_for_review` permits review within
+the declared limits. Neither outcome establishes accuracy outside this panel.
+Incomplete support, missing required labels or no force tolerance gives
+`insufficient_evidence` and no model digest.
+
+For fitted-model `score`, `dynamics`, `relax` or `neb`, explicitly bind
+`model.force_comparison` to the comparison **validation** receipt and
+`model.receipt` to the **fit** matching the returned model digest. The
+following synthetic NaCl probe illustrates the two distinct pins. Adapt
+the geometry and electronic state to the chosen model. A mismatch blocks
+execution without switching models. Recheck both receipts and rerun paired
+validation on the fixed panel if the comparison predates the handoff field.
+Check `applied_force_handoff` for the decision and the model, panel and
+validation receipt digests, including on cache hits. Omitting the pin runs
+the requested model without applying a comparison.
+
+When force error grows while energy improves, compare the incumbent and
+candidate on identical labels and inspect `generation_trajectories`. Compare
+continued training on the original examples at the same number of optimizer
+updates with training on the expanded set. Adding frames increases updates
+per epoch. Diagnose learning rate and force weighting on a separate validation
+set. Keep the final test groups out of tuning. A one-frame test can expose
+a regression on that frame alone.
+
+```json mcp=ml_train_mlp case=force_handoff
+{
+  "project_root": "<project root>",
+  "artifact_read_root": "<evidence root>",
+  "output_dir": "<evidence directory>",
+  "request": {
+    "operation": "score",
+    "model": {
+      "receipt": {"path": "<chosen fit receipt>", "sha256": "<fit SHA-256>"},
+      "model_sha256": "<chosen model SHA-256>",
+      "force_comparison": {"path": "<paired validation receipt>", "sha256": "<validation SHA-256>"}
+    },
+    "electronic_state": {"charge": 0, "multiplicity": 1},
+    "geometries": [{
+      "species": ["Na", "Cl"],
+      "positions_angstrom": [[0, 0, 0], [2.52, 0, 0]],
+      "cell_angstrom": [[9, 0, 0], [0, 9, 0], [0, 0, 9]],
+      "pbc": [true, true, true]
+    }]
   }
 }
 ```
@@ -992,6 +1066,18 @@ Check the live schema for each operation. A source checkout can support options 
 ```
 
 - Use `predict_multiobjective_v1` with the returned bundle and its independently retained SHA-256. Replace the empty matrix and rows in the example. The selection applies thresholds in each target's native unit, then ranks eligible responses by Pareto dominance. `score="conservative"` uses the upper bound for minimization and the lower bound for maximization. For a threshold the whole interval must satisfy the bound. Supply that target's per-ID `interval_contexts` and check excluded counts for unsupported domains, reference mismatches and missing intervals. Per-target coverage is marginal. The BoTorch comparison verifies membership of the deterministic front. The declared cost covers the candidate's evaluation package. Selection uses these costs, descriptor diversity and at most one candidate per connected group or exact descriptor vector. [BoTorch Pareto utilities](https://botorch.readthedocs.io/en/stable/utils.html#module-botorch.utils.multi_objective.pareto)
+
+With `outside="exclude"`, every target must support the candidate. Fewer
+than three independent training groups leave joint support unverified even
+inside each feature range. An empty selection is then expected. Collect
+independent training groups or explicitly use `outside="explore"` for an
+exploratory batch. Inspect the selected rows' `domain` and `excluded` counts.
+`diversity_scaling="pooled_training_range_v1"` scales distances by the
+combined training range across targets, including after partial feedback.
+Constant columns have scale one. The plan's `parent_request_sha256` and
+`dataset_sha256` hash the corresponding target-name to digest maps.
+Use the individual `targets` proofs and the original plan for label feedback.
+Keep the returned plan digest for all subsequent pages.
 
 ```json mcp=ml_train_evaluate_predictions case=multiobjective-selection
 {

@@ -404,7 +404,9 @@ def _predict_pool(request):
         if not all(alternative.get(field) == primary["artifact"].get(field) for field in comparable):
             raise ValueError("multiobjective_disagreement_incompatible_models")
     scored = {key: {} for key in ids}
-    proofs, sources, seen, held = {}, {}, {}, set()
+    proofs, seen, held = {}, {}, set()
+    bounds, cutoffs = [], []
+    holdout_axis = None
     domains = {}
     for key in sorted(models):
         item = models[key]
@@ -412,14 +414,21 @@ def _predict_pool(request):
         if artifact["target"]["name"] != key or artifact["features"] != features or artifact["matrix_spec"] != spec:
             raise ValueError(f"multiobjective_artifact_target_or_descriptors_mismatch:{key}")
         category = artifact["leave_out_by"]
-        if sources and category != sources["leave_out_by"]:
+        if proofs and category != holdout_axis:
             raise ValueError("multiobjective_artifact_holdout_axis_mismatch")
+        holdout_axis = category
         held.update(artifact["held_out_categories"])
         for field, identifiers in artifact["seen"].items():
             seen.setdefault(field, set()).update(identifiers)
-        sources = artifact
         if digest(artifact) != item["sha256"]:
             raise ValueError(f"multiobjective_artifact_digest_mismatch:{key}")
+        limits = np.asarray(artifact.get("training_bounds"), dtype=float)
+        if (
+            limits.shape != (2, len(features)) or not np.isfinite(limits).all()
+            or (limits[0] > limits[1]).any()
+        ):
+            raise ValueError(f"multiobjective_invalid_training_bounds:{key}")
+        bounds.append(limits)
         model_request = PredictGrouped(
             operation="predict_grouped_v1", artifact=artifact, expected_sha256=item["sha256"],
             feature_matrix=request.feature_matrix, dataset=request.dataset, interval_policy="supported_only",
@@ -429,6 +438,7 @@ def _predict_pool(request):
         if not artifact["identity_bound"]:
             raise ValueError(f"multiobjective_missing_matrix_identity:{key}")
         cutoff = artifact["dataset_version"]["training_and_calibration_latest"]
+        cutoffs.append(cutoff)
         if selection.predicted_at is not None and (
             cutoff is None or timestamp(selection.predicted_at) < timestamp(cutoff)
         ):
@@ -441,7 +451,7 @@ def _predict_pool(request):
             scored[row["sample_id"]][key] = row
         for row in result["domain"]:
             sample = row["sample_id"]
-            if sample not in domains or row["status"] != "inside":
+            if sample not in domains or row["status"] == "outside" or domains[sample]["status"] == "inside":
                 domains[sample] = row
     scores, excluded = _objective_values(dict(sorted(selection.objectives.items())), scored)
     disagreement = {}
@@ -462,15 +472,29 @@ def _predict_pool(request):
     if selection.include_cost_in_front:
         for row in selection.rows:
             scores[row.sample_id].append(row.cost)
-    domain_spec = sources["feature_domain"]
-    template = sources | {"seen": seen, "held_out_categories": sorted(held)}
+    # Staggered responses can have different training sets. Use their joint
+    # training range for diversity, independent of names and support estimates.
+    limits = np.asarray(bounds, dtype=float)
+    center = limits[:, 0].min(axis=0)
+    scale = limits[:, 1].max(axis=0) - center
+    if not np.isfinite(scale).all():
+        raise ValueError("multiobjective_invalid_training_bounds")
+    scale[scale == 0] = 1
+    template = dict(
+        seen=seen, held_out_categories=sorted(held), leave_out_by=holdout_axis, identity_bound=True,
+        request_sha256=digest({k: v["parent_request_sha256"] for k, v in proofs.items()}),
+        dataset_version=dict(
+            sha256=digest({k: v["dataset_sha256"] for k, v in proofs.items()}),
+            training_and_calibration_latest=max(cutoffs, key=timestamp) if all(cutoffs) else None,
+        ),
+    )
     outcomes = {"values": scores, "excluded": excluded, "disagreement": disagreement}
     if selection.bayesian:
         outcomes["batch_acquisition"] = lambda: multiobjective_bayesian(selection, models, ids, vectors)
     plan = propose(
         SimpleNamespace(acquisition=selection, artifact=template, expected_sha256=request.expected_bundle_sha256),
         [{"sample_id": sample} for sample in ids], result["input_links"], list(domains.values()),
-        np.asarray(domain_spec["scale"]), np.asarray(domain_spec["center"]), np.asarray(vectors), metadata,
+        scale, center, np.asarray(vectors), metadata,
         outcomes=outcomes,
     )
     plan.pop("plan_sha256")
@@ -479,6 +503,7 @@ def _predict_pool(request):
         plan.pop("pareto_front_ids")
         plan["pareto_front"] = {"count": len(front), "sha256": digest(front)}
     plan["targets"] = proofs
+    plan["diversity_scaling"] = "pooled_training_range_v1"
     plan["units"] = {key: model["artifact"]["target"]["unit"] for key, model in models.items()}
     plan["selection_shortfall"] = selection.count - len(plan["selected"])
     chosen = {row["sample_id"] for row in plan["selected"]}

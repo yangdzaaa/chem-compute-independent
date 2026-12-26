@@ -145,6 +145,15 @@ def feedback_report(manifest, labels, *, method_ref, energy_kind):
     }
 
 
+def _units_match(source, field, expected, *, required=False):
+    # Reports require the plural field. Standalone label names already encode
+    # the units, but any extra metadata must agree with those names.
+    return (
+        source.get(field + "s", None if required else expected) == expected
+        and source.get(field, expected) == expected
+    )
+
+
 def import_aimd_labels(
     report, bindings, *, energy_reference, expected_manifest=None, previous=None
 ):
@@ -154,8 +163,13 @@ def import_aimd_labels(
 
     if report.get("schema_version") != AIMD_SCHEMA or report.get("status") not in {"ok", "partial"}:
         raise MlpError("aimd_relabel_report_required")
-    if report.get("force_units") != "eV/angstrom" or report.get("energy_units") != "eV":
+    if (
+        not _units_match(report, "force_unit", "eV/angstrom", required=True)
+        or not _units_match(report, "energy_unit", "eV", required=True)
+    ):
         raise MlpError("aimd_label_units_mismatch")
+    if report.get("force_basis", "raw") != "raw":
+        raise MlpError("aimd_raw_forces_required")
     energy_kind = ENERGY_KINDS.get(report["energy_kind"])
     if energy_kind is None:
         raise MlpError("aimd_label_energy_kind_unsupported")
@@ -172,12 +186,18 @@ def import_aimd_labels(
             raise MlpError("aimd_feedback_label_outside_plan")
     else:
         planned = None
-    groups = {}
     frames = []
     for row in accepted:
         frame_id, frame, label = row["frame_id"], row["frame"], row["label"]
         binding = by_id[frame_id]
         source = frame["source"]
+        if label.get("force_basis", "raw") != "raw":
+            raise MlpError("aimd_raw_forces_required", frame_id)
+        if (
+            not _units_match(label, "force_unit", report["force_units"])
+            or not _units_match(label, "energy_unit", report["energy_units"])
+        ):
+            raise MlpError("aimd_label_units_mismatch", frame_id)
         if (
             frame_id != frame["frame_id"]
             or frame_id != label["frame_id"]
@@ -192,17 +212,7 @@ def import_aimd_labels(
             or label["energy_kind"] != report["energy_kind"]
         ):
             raise MlpError("aimd_label_method_or_scf_mismatch", frame_id)
-        group = (
-            binding.parent_id,
-            binding.trajectory_id,
-            binding.split,
-            binding.electronic_state,
-            binding.metal_group,
-            binding.rotation_group,
-        )
         origin = source.get("trajectory_id") or source["task_ref"]
-        if groups.setdefault(origin, group) != group:
-            raise MlpError("aimd_source_trajectory_group_mismatch", origin)
         if planned is not None:
             proposal = planned[frame_id]
             if (
@@ -230,8 +240,10 @@ def import_aimd_labels(
         native_stress = label.get("stress_ev_per_angstrom3")
         if native_stress is not None:
             if (
-                report.get("stress_units") != "eV/angstrom^3"
+                not _units_match(report, "stress_unit", "eV/angstrom^3", required=True)
                 or report.get("stress_sign") != "tensile_positive"
+                or label.get("stress_sign", report["stress_sign"]) != report["stress_sign"]
+                or not _units_match(label, "stress_unit", report["stress_units"])
             ):
                 raise MlpError("aimd_native_stress_convention_mismatch", frame_id)
             native_stress = _VOIGT_VALUES.validate_python(native_stress)
@@ -330,15 +342,38 @@ def import_aimd_labels(
         accepted_ids = {row["frame_id"] for row in frames}
         unresolved_rejections = {row["frame_id"] for row in rejected}
         missing = planned.keys() - accepted_ids - unresolved_rejections
+    # The same trajectory must keep its group even across partial returns.
+    groups = {}
     source_frames = set()
     for row in frames:
         source = row["source"]
+        origin = source["origin_trajectory_ref"]
+        group = (
+            row["parent_id"], row["trajectory_id"], row["split"], source["electronic_state"],
+            row.get("metal_group"), row.get("rotation_group"),
+        )
+        if groups.setdefault(origin, group) != group:
+            raise MlpError("aimd_source_trajectory_group_mismatch", origin)
         key = source["source_sha256"], source["source_frame_index"]
         if key in source_frames:
             raise MlpError("duplicate_source_frame", row["frame_id"])
         source_frames.add(key)
-    frames.sort(key=lambda row: row["frame_id"])
+    # A frame ID includes upstream file hashes. Recreating an identical trajectory
+    # can change those hashes, permuting a seeded shuffle before the first update.
+    originals = planned if planned is not None else {row["frame_id"]: row["frame"] for row in accepted}
+
+    def order(row):
+        frame_id = row["frame_id"]
+        if frame_id not in originals:
+            raise MlpError("aimd_feedback_label_outside_plan", frame_id)
+        time_fs = originals[frame_id].get("time_fs")
+        if time_fs is not None and (type(time_fs) not in (float, int) or not math.isfinite(time_fs)):
+            raise MlpError("aimd_invalid_frame_time", frame_id)
+        return time_fs is None, time_fs, digest(row["geometry"]), frame_id
+
+    frames.sort(key=order)
     return {
+        "frame_order": "time_geometry_v1",
         "status": "empty" if not frames else "partial" if missing or rejected else "ok",
         "frames": frames,
         "rejected": rejected,
