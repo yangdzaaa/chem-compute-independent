@@ -363,6 +363,8 @@ def _mcp_discovery_detail(arguments: JsonDict) -> str:
             return "input"
         return "full" if arguments.get("tool") or arguments.get("tools") else "index"
     detail = str(raw_detail).strip().lower()
+    if detail == "names":
+        return "index"
     if detail not in MCP_DISCOVERY_DETAILS:
         allowed = ", ".join(MCP_DISCOVERY_DETAILS)
         raise ValueError(f"detail must be one of: {allowed}")
@@ -593,7 +595,7 @@ def mcp_discovery_output_schema() -> JsonDict:
             "stage": {"type": ["string", "null"], "enum": [*MCP_DISCOVERY_STAGE_TOOLS, None]},
             "schema_version": {"type": "string"},
             "catalog_version": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
-            "catalog_cache_hits": {"type": "integer", "minimum": 1, "maximum": 8},
+            "catalog_cache_hits": {"type": "integer", "minimum": 1},
             "unavailable_servers": {"type": "array", "items": object_schema(
                 {"server": {"type": "string"}, "reason": {"type": "string"}},
                 required=["server", "reason"],

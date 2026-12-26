@@ -110,6 +110,71 @@ def test_cached_pages_fit_wire_without_rewrapping_or_excess_calls(tmp_path, monk
             assert len(chunks) <= 8
 
 
+def test_cached_columns_avoid_full_read_and_preserve_missing_and_uncertainty(tmp_path, monkeypatch):
+    delivery = load_mcp_module("mcp_delivery")
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    data = {"status": "partial", "tasks": [
+        {"task_id": "one", "context": {"remote_workdir": "/a"}, "submission_uncertain": True,
+         "noise": "a" * 160000},
+        {"task_id": "two", "context": {}, "blockers": ["missing_task"], "noise": "b" * 160000},
+    ]}
+    key, _ = delivery._save(delivery._json(data).encode())
+    request = dict(result_ref=key, result_path=["tasks"], fields=["context.remote_workdir"])
+    reply = delivery.read_result(request)
+    assert "next_call" not in reply and reply["source_status"] == "partial"
+    assert reply["value"]["data"] == [
+        {"task_id": "one", "context": {"remote_workdir": "/a"}, "submission_uncertain": True},
+        {"task_id": "two", "context": {}, "blockers": ["missing_task"]},
+    ]
+    assert reply["value"]["selection"]["missing"] == ["[1].context.remote_workdir"]
+    assert delivery.read_result(dict(request, fields=[]))["status"] == "blocked"
+    assert delivery.read_result(dict(request, result_path=["status"]))["status"] == "blocked"
+    large = dict(request, fields=["noise"])
+    first = delivery.read_result(large)
+    follow = first["next_call"]["arguments"]
+    assert follow["fields"] == ["noise"]
+    assert delivery.read_result(follow)["value_sha256"] == first["value_sha256"]
+    assert "noise" not in str(delivery.read_result(request)["value"])
+
+
+def test_cached_monitor_columns_keep_paths_and_force_provenance(tmp_path, monkeypatch):
+    delivery = load_mcp_module("mcp_delivery")
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    workdir = "/scratch/" + "nested/" * 19
+    trend = {"max_force_ev_per_ang": 0.0, "force_source": "outcar_optimizer_summary"}
+    row = {"workdir": workdir, "resolved_workdir": "/other", "path_status": "mismatch", "trends": trend}
+    data = {"result": {"progress": [dict(row, outcar_tail="b" * 60000)],
+                       "convergence_evidence": {workdir: {"energy_ev": None}}}}
+    key, _ = delivery._save(delivery._json(data).encode())
+    request = dict(result_ref=key, result_path=["result"], fields=["progress.trends.max_force_ev_per_ang"])
+    assert delivery.read_result(request)["value"]["data"]["progress"] == [row]
+    request.update(result_path=["result", "convergence_evidence", workdir], fields=["energy_ev"])
+    value = delivery.read_result(request)["value"]
+    assert value["data"] == {"energy_ev": None} and not value["selection"]["missing"]
+
+
+def test_cached_column_suggestions_retain_failure_evidence(tmp_path, monkeypatch):
+    delivery = load_mcp_module("mcp_delivery")
+    results = load_mcp_module("mcp_results")
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    task = {"task_id": "x", "context": {"remote_workdir": "/a", "task_family": "vasp"}}
+    snapshot = {"tasks": [{"status": "unknown", "workdir": "/a"}], "deadline_exceeded": True,
+                "fatal_markers": ["fatal"], "can_unlock_dependencies": False}
+    for payload, expected in [
+        ({"canonical_tool": "remote_vasp_monitor_snapshot", "result": snapshot}, snapshot),
+        ({"task_version": "v", "task": task}, {"task": task}),
+        ({"task_version": "v", "tasks": [task]}, {"tasks": [task]}),
+    ]:
+        raw = results.mcp_success_call_result(dict(payload, noise="b" * 30000))
+        cached = delivery.bounded_reply(raw).structuredContent["delivery"]
+        shortcut = cached["fields_call"]
+        assert shortcut["tool"] == "chem_compute_call_tool"
+        assert cached["next_call"]["arguments"] == {"result_ref": shortcut["arguments"]["result_ref"]}
+        selected = delivery.read_result(shortcut["arguments"])["value"]
+        assert selected["selection"]["missing"] == []
+        assert selected["data"] == expected
+
+
 def test_repeated_pages_reuse_one_verified_selection_and_recheck_scope(tmp_path, monkeypatch):
     delivery = load_mcp_module("mcp_delivery")
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
@@ -294,6 +359,20 @@ def test_codex_budget_and_cache_read_through_two_stdio_sessions(tmp_path):
         schemas = {row["name"]: row for row in catalog["result"]["tools"]}
         assert invoke("chem_compute_list_servers", {"compact": True})["structuredContent"]["status"] == "ok"
         listing = "chem_compute_list_tools"
+        search = skill_example("chem-real-compute-orchestration", listing, case="global_query")
+        validate(search, schemas[listing]["inputSchema"])
+        found = invoke(listing, search)
+        catalog_page = found["structuredContent"]
+        validate(catalog_page, schemas[listing]["outputSchema"])
+        assert catalog_page["status"] in {"ok", "partial"} and catalog_page["detail"] == "index"
+        assert any(row["server"] == "remote-cluster" and row["name"] == "remote_vasp_monitor_snapshot"
+                   for row in catalog_page["tools"])
+        capped = invoke(listing, {"server": "vasp", "limit": 100})["structuredContent"]
+        assert capped["next_call"]["arguments"]["offset"] == 32
+        assert capped["tool_count"] == 32
+        empty = invoke(listing, {"query": "xyzzzzzzneverfound"})["structuredContent"]
+        assert empty["match_count"] == 0
+        assert not invoke(empty["next_call"]["tool"], empty["next_call"]["arguments"])["isError"]
         first = invoke(listing, {"server": "vasp"})["structuredContent"]
         assert len(first["tools"]) == 16 and first["detail"] == "index"
         second = invoke(listing, first["next_call"]["arguments"])["structuredContent"]
@@ -325,6 +404,13 @@ def test_codex_budget_and_cache_read_through_two_stdio_sessions(tmp_path):
         loaded = invoke(follow["tool"], args)["structuredContent"]
         validate(loaded, schemas[follow["tool"]]["outputSchema"])
         assert loaded["result"]["value"] == query["tools"][0]
+        columns = skill_example("chem-real-compute-orchestration", follow["tool"], case="read_cached_columns")
+        columns.update(follow["arguments"])
+        validate(columns, schemas[follow["tool"]]["inputSchema"])
+        compact = invoke(follow["tool"], columns)["structuredContent"]["result"]["value"]
+        assert [row["name"] for row in compact["data"]] == query["tools"]
+        assert compact["selection"]["missing"] == []
+        assert "inputSchema" not in str(compact)
         invalid = invoke(follow["tool"], dict(args, server="vasp", tool="vasp_kpoints_plan"))
         assert invalid["isError"]
         path = tmp_path / "mcp-replies" / (args["result_ref"] + ".json.gz")

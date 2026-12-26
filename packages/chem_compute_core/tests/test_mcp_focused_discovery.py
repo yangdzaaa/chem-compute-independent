@@ -1426,6 +1426,10 @@ def test_discovery_isolates_failed_optional_catalog_and_retries(failure, reason)
     searched = call(dict(search_servers=["md-analysis", "vasp"], query="discover"))
     assert searched["status"] == "partial" and searched["tools"][0]["server"] == "vasp"
     assert searched["retry_call"]["arguments"]["search_servers"] == ["md-analysis"]
+    global_page = call({"query": "discover"})
+    assert global_page["status"] == "partial"
+    assert global_page["retry_call"]["arguments"]["search_servers"] == ["md-analysis"]
+    assert all(row["server"] != "md-analysis" for row in global_page["tools"])
     group = dict(selections={"md-analysis": ["example"], "vasp": ["example"]})
     response = call(group)
     assert response["status"] == "partial" and response["tool_count"] == 1

@@ -209,7 +209,7 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="chem_compute_list_tools",
             description=(
-                "Use server with optional query or stage to find tools. Use selections for exact "
+                "Use query alone to search all domains, or scope it by server or search_servers. Use selections for exact "
                 "input schemas across servers in one call. Project tools use server=chem-compute. "
                 "Codex defaults to pages of 16 or named input schemas. Reuse via if_schema_version."
             ),
@@ -221,8 +221,8 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                         "items": {"type": "string", "minLength": 1},
                         "description": "Search these domains in order. With stage=analyze, md means md-analysis. Omit server and named selections.",
                     },
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 32,
-                              "description": "Bound a catalog page. A paged search defaults to 16 results."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100,
+                              "description": "Requested page size. Default 16, capped at 32. Continue with next_call."},
                     "offset": {"type": "integer", "minimum": 0,
                                "description": "Catalog page offset. Continue with next_call."},
                     "catalog_version": {"type": "string", "pattern": "^[a-f0-9]{64}$",
@@ -261,9 +261,9 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                     },
                     "detail": {
                         "type": "string",
-                        "enum": list(MCP_DISCOVERY_DETAILS),
+                        "enum": [*MCP_DISCOVERY_DETAILS, "names"],
                         "description": (
-                            "index lists tools, summary lists fields, input returns complete inputSchema, "
+                            "index (alias names) lists tools, summary lists fields, input returns complete inputSchema, "
                                 "contract includes input and output definitions with annotations. "
                                 "full also includes examples, defaults and aliases."
                         ),
@@ -311,7 +311,7 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="chem_compute_call_tool",
             description=(
-                "Read a large cached response with result_ref only, or call a domain tool or batch of local reads. "
+                "Read a cached response with result_ref and optional result_path and fields, or call a domain tool or batch of local reads. "
                 "The target tool keeps its original side-effect and authorization behavior. "
                 "This router is for domain-server tools. For project tools, call the exposed "
                 "chem_compute_project_* tool directly. For dedicated_remote_tool_required, "
@@ -333,7 +333,7 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                     "result_ref": {"type": "string", "pattern": "^[a-f0-9]{64}$",
                                    "description": "Read delivery.next_call without repeating the original operation."},
                     "result_path": {"type": "array", "maxItems": 24,
-                                    "items": {"oneOf": [{"type": "string", "maxLength": 96},
+                                    "items": {"oneOf": [{"type": "string", "maxLength": 1024},
                                                         {"type": "integer", "minimum": 0}]},
                                     "description": "Exact keys and zero-based array indices, e.g. [\"jobs\",0,\"progress\"]."},
                     "result_offset": {"type": "integer", "minimum": 0,
@@ -341,7 +341,7 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                     "fields": {
                         "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True,
                         "items": {"type": "string", "pattern": r"^[\w-]+(?:\.[\w-]+){0,7}$", "maxLength": 256},
-                        "description": "Select result paths or columns, e.g. mesh or jobs.JobState. Check selection.missing. Failure receipts may be returned in full.",
+                        "description": "Select paths or columns, e.g. jobs.JobState. With result_ref, fields are relative to result_path. Read value.data and value.selection.missing. Cached fields list and path each have a 1024-byte JSON limit.",
                     },
                     "max_workers": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1,
                                     "description": "Concurrent local batch reads. Results stay in request order."},
@@ -434,7 +434,7 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
             ) | {"oneOf": [
                 {
                     "required": ["result_ref"],
-                    "propertyNames": {"enum": ["result_ref", "result_path", "result_offset", "execution_mode"]},
+                    "propertyNames": {"enum": ["result_ref", "result_path", "result_offset", "fields", "execution_mode"]},
                 },
                 {
                     "required": ["server", "tool"],

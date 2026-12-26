@@ -936,17 +936,18 @@ def _matching_descriptions(
 def _catalog_search(
     arguments: JsonDict, result: JsonDict, mode: ExecutionMode, catalog: Callable, stage: str | None
 ) -> JsonDict:
-    multi = "search_servers" in arguments
-    requested = arguments.get("search_servers", [result["server"]])
+    global_query = bool(arguments.get("query")) and not {"server", "search_servers"}.intersection(arguments)
+    multi = global_query or "search_servers" in arguments
+    requested = SERVER_CHOICES if global_query else arguments.get("search_servers", [result["server"]])
     limit, offset = arguments.get("limit", 16), arguments.get("offset", 0)
     if (
         any(key in arguments for key in ("selections", "tool", "tools"))
         or (multi and "server" in arguments)
         or not isinstance(requested, list)
-        or not 1 <= len(requested) <= 8
+        or (not global_query and not 1 <= len(requested) <= 8)
         or any(not isinstance(server, str) or not server.strip() for server in requested)
         or type(limit) is not int
-        or not 1 <= limit <= 32
+        or not 1 <= limit <= 100
         or type(offset) is not int
         or offset < 0
     ):
@@ -954,9 +955,10 @@ def _catalog_search(
             result,
             error=canonical_mcp_error(
                 code="invalid_catalog_search",
-                message="Use server or up to eight search_servers with a page limit of 1 to 32.",
+                message="Use query, server or up to eight search_servers. Request 1 to 100 results, served in pages of at most 32.",
             ),
         )
+    limit = min(limit, 32)
     servers = (
         [_discovery_server_name(server, stage) for server in requested] if multi else requested
     )
@@ -1122,6 +1124,8 @@ def _catalog_search(
             detail=detail,
         )
         _retry_versions(known, retry, unavailable_set)
+        if len(unavailable) > 8:
+            retry.pop("search_servers")
         output["retry_call"] = dict(tool="chem_compute_list_tools", arguments=retry)
     if offset + limit < len(matches):
         next_offset = offset + limit
@@ -1180,7 +1184,9 @@ def _catalog_search(
                         ),
                     )
                 )
-        if "next_call" not in output:
+        if global_query:
+            output.setdefault("next_call", dict(tool="chem_compute_list_servers", arguments={"compact": True}))
+        elif "next_call" not in output:
             listing = {"search_servers": requested} if multi else {"server": servers[0]}
             output["next_call"] = dict(
                 tool="chem_compute_list_tools",
@@ -1324,7 +1330,9 @@ def _discover(
             details={"allowed_stages": list(MCP_DISCOVERY_STAGE_TOOLS)},
         )
         return result
-    if any(key in arguments for key in ("search_servers", "limit", "offset", "catalog_version")):
+    if (query and "server" not in arguments) or any(
+        key in arguments for key in ("search_servers", "limit", "offset", "catalog_version")
+    ):
         return _catalog_search(arguments, result, execution_mode, catalog, stage)
     if server not in SERVER_CHOICES:
         result["error"] = canonical_mcp_error(

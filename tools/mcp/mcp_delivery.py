@@ -107,7 +107,7 @@ def _save(body: bytes) -> tuple[str | None, str]:
     return key, "process_only"
 
 
-def _select(data: bytes, key: str, path: list) -> tuple[str, str, str | None]:
+def _select(data: bytes, key: str, path: list, fields=None) -> tuple[str, str, str | None]:
     if len(data) > _MAX_DOCUMENT or _key(data) != key:
         raise ValueError("result_ref_integrity_failed")
     document = json.loads(data)
@@ -119,10 +119,30 @@ def _select(data: bytes, key: str, path: list) -> tuple[str, str, str | None]:
         ):
             raise ValueError("result_path_missing")
         value = value[part]
-    raw = _json(value) if path else data.decode()
+    if fields:
+        from chem_compute_core.result_fields import select_result_fields
+
+        if not isinstance(value, (dict, list)):
+            raise ValueError("result_fields_require_object_or_array")
+        # Keep identifiers, missing evidence and uncertainty beside each selected row.
+        selected, selection = select_result_fields(value, fields, {
+            "status", "result_status", "task_id", "job_id", "job_ids", "JobId", "workdir",
+            "source_status", "observed_at", "blockers", "errors", "warnings", "issues", "error",
+            "submission_uncertain", "retry_permitted", "execution_performed", "submission_attempted",
+            "missing_task_ids", "missing_job_ids", "missing_fields", "missing_evidence", "limitations",
+            "scientific_qualification_passed", "can_promote_to_success", "units", "unit",
+            "truncated", "completeness", "path_status", "timed_out", "identity", "failure_class",
+            "deadline_exceeded", "terminal_state", "warning_classes", "fatal_markers", "freshness_status",
+            "scheduler_terminal_confirmed", "can_unlock_dependencies", "history_is_authorization",
+            "resolved_workdir", "force_source", "energy_source", "ionic_steps_source", "threshold_source",
+            "scientific_warnings", "uncertainty", "quality_status", "newer_force_block_incomplete",
+            "recording_error", "scheduler_accepted", "scheduler_request_sent", "submission_state",
+        })
+        value = {"data": selected, "selection": selection}
+    raw = _json(value) if path or fields else data.decode()
     status = document.get("status")
     return (
-        raw, hashlib.sha256(raw.encode() if path else data).hexdigest(),
+        raw, hashlib.sha256(raw.encode() if path or fields else data).hexdigest(),
         status if isinstance(status, str) and len(status) <= 128 else None,
     )
 
@@ -132,7 +152,7 @@ def _version(stream):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _selection(key: str, path: list) -> tuple[str, str, str | None]:
+def _selection(key: str, path: list, fields=None) -> tuple[str, str, str | None]:
     from mcp_discovery import _schema_scope
     from mcp_read_cache import _open_owned
 
@@ -141,7 +161,7 @@ def _selection(key: str, path: list) -> tuple[str, str, str | None]:
     with _LOCK:
         compressed = _MEMORY.get(key)
     if compressed is not None:
-        return _select(gzip.decompress(compressed), key, path)
+        return _select(gzip.decompress(compressed), key, path, fields)
     directory = _directory()
     if not directory:
         raise FileNotFoundError
@@ -149,7 +169,7 @@ def _selection(key: str, path: list) -> tuple[str, str, str | None]:
     # still take effect, even when another client holds the same result ref.
     with os.fdopen(_open_owned(directory / (key + ".json.gz"), os.O_RDONLY), "rb") as stream:
         version = _version(stream)
-        identity = (_schema_scope(), key, _json(path), version)
+        identity = (_schema_scope(), key, _json(path), _json(fields), version)
         with _LOCK:
             if identity in _SELECTIONS:
                 _SELECTIONS.move_to_end(identity)
@@ -158,7 +178,7 @@ def _selection(key: str, path: list) -> tuple[str, str, str | None]:
             data = zipped.read(_MAX_DOCUMENT + 1)
         if _version(stream) != version:
             raise ValueError("result_ref_integrity_failed")
-    selected = _select(data, key, path)
+    selected = _select(data, key, path, fields)
     if 8192 < sys.getsizeof(selected[0]) <= _MAX_SELECTION_MEMORY:
         with _LOCK:
             _SELECTIONS[identity] = selected
@@ -175,11 +195,19 @@ def read_result(arguments: dict) -> dict:
     try:
         key = arguments["result_ref"]
         path = arguments.get("result_path", [])
+        fields = arguments.get("fields")
         offset = arguments.get("result_offset", 0)
         if (type(offset) is not int or offset < 0 or not isinstance(path, list)
                 or len(path) > 24 or len(_json(path).encode()) > 1024):
             raise ValueError("invalid_result_selection")
-        raw, digest, status = _selection(key, path)
+        if "fields" in arguments and (
+            not isinstance(fields, list) or not 1 <= len(fields) <= 32
+            or any(not isinstance(f, str) or len(f) > 256 or not re.fullmatch(r"[\w-]+(?:\.[\w-]+){0,7}", f)
+                   for f in fields)
+            or len(set(fields)) != len(fields) or len(_json(fields).encode()) > 1024
+        ):
+            raise ValueError("invalid_result_fields")
+        raw, digest, status = _selection(key, path, fields)
         if offset >= len(raw):
             raise ValueError("result_offset_out_of_range")
         result = dict(status="ok", result_ref=key, result_path=path, can_promote_to_success=False)
@@ -195,7 +223,8 @@ def read_result(arguments: dict) -> dict:
                       value_sha256=digest)
         if offset + len(chunk) < len(raw):
             result["next_call"] = dict(tool=_READ, arguments=dict(
-                result_ref=key, result_path=path, result_offset=offset + len(chunk)))
+                result_ref=key, result_path=path, result_offset=offset + len(chunk),
+                **({"fields": fields} if fields else {})))
         return result
     except ValueError as exc:
         return dict(status="blocked", blockers=[str(exc)[:100]])
@@ -396,6 +425,13 @@ def bounded_reply(reply: types.CallToolResult, *, full_text=False, full_receipt=
                     retrievable=bool(key))
     if key:
         delivery["next_call"] = dict(tool=_READ, arguments=dict(result_ref=key))
+        if snapshot and isinstance(data.get("result"), dict) and data["result"].get("tasks"):
+            delivery["fields_call"] = dict(tool=_READ, arguments=dict(
+                result_ref=key, result_path=["result"], fields=["tasks.status", "tasks.workdir"]))
+        elif data.get("task_version") and (data.get("tasks") or data.get("task")):
+            group = "tasks" if data.get("tasks") else "task"
+            delivery["fields_call"] = dict(tool=_READ, arguments=dict(
+                result_ref=key, fields=[f"{group}.context.remote_workdir", f"{group}.context.task_family"]))
     else:
         delivery["warning"] = "Full result unavailable. Reconcile side effects before retrying."
     preview = _preview(data)

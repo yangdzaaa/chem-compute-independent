@@ -176,7 +176,13 @@ This skill applies before any real:
 
 项目状态回执在 assist/reproducible 下会压缩 VASP、Gaussian、ORCA、MD、GROMACS 和 ML 的监控细节，保留调度状态、进度、错误和下一步。需要原始监控快照时显式传 `receipt_detail="full"`。
 
-先用 `chem_compute_list_servers` 确定域。Codex 下目录默认每页 16 项，沿 `next_call` 继续。已知名称就直接读输入定义，需要输出结构和示例再指定 `detail=full`。保留 `schema_version`，同一查询带 `if_schema_version` 后仅在 `not_modified=true` 且自己保有原定义时复用。已缓存的定义无需每步重复查。
+已知域时用 `server` 限定目录。只知道关键词时，单传 `query` 即可跨域搜索。若状态为 `partial`，检查 `unavailable_servers` 并按需用 `retry_call` 补查。Codex 默认每页 16 项，`limit` 接受 1–100，每页最多返回 32 项，沿 `next_call` 继续。`names` 是 `index` 的别名。
+
+```json mcp=chem_compute_list_tools case=global_query
+{"query":"remote_vasp_monitor_snapshot","detail":"names","limit":100}
+```
+
+已知名称和域就直接读输入定义，需要输出结构和示例再指定 `detail=full`。保留 `schema_version`，同一查询带 `if_schema_version` 后仅在 `not_modified=true` 且自己保有原定义时复用。已缓存的定义无需每步重复查。
 
 ```json mcp=chem_compute_list_tools case=reuse_definition
 {"server":"vasp","tools":["vasp_kpoints_plan"]}
@@ -188,7 +194,13 @@ This skill applies before any real:
 {"result_ref":"<result_ref_sha256>","result_path":["tools",0,"name"]}
 ```
 
-同一份长结果优先在同一会话沿同一个 `result_path` 续读，避免反复解压和解析。切换会话可在同一项目和证据目录继续使用有效引用。引用失效时从任务记录核对执行结果，勿重发提交。拼接前确认每页的 `value_sha256` 一致。
+只需多列时优先用 `delivery.fields_call`，也可自行指定相对 `result_path` 的 `fields`。项目任务可取 `tasks.context.remote_workdir` 和 `tasks.context.task_family`。远端 VASP 快照从 `["result"]` 取 `tasks.status` 和 `tasks.workdir` 定位任务。查进展可换成 `progress.trends.ionic_steps`、`progress.trends.energy_ev` 和 `progress.trends.max_force_ev_per_ang`。核对 `path_status`、工作目录和 `force_source`，不得将原始总力或优化器摘要直接视作可动原子力或 NEB 投影力。目录不匹配时先查清任务归属。以下示例取同一份工具目录的名称和版本。
+
+```json mcp=chem_compute_call_tool case=read_cached_columns
+{"result_ref":"<result_ref_sha256>","result_path":["tools"],"fields":["name","schema_version"]}
+```
+
+检查 `result.source_status`、`result.value.data` 和 `result.value.selection.missing`。缺项保持未知。缓存读取成功只说明数据可读，原提交不确定时仍需核对。长结果保持相同的路径和字段按返回请求续读，拼接前确认每页的 `value_sha256` 一致。切换会话可在同一项目和证据目录继续使用有效引用。
 
 小字段在 `result.value`。长字段按 `result.next_call` 续读并顺序拼接 `json_chunk`，再解码一次 JSON。每页按转义后的字节数调整长度，使用返回的字符偏移，不自行累加固定步长。引用只读，缓存过期或损坏时回查原任务记录，提交不确定先对账。不得为了取全文重复提交、重启或回收。用 `exec` 编排时只输出判断所需字段，图片通过图像接口展示，避免回传 base64 或整个嵌套对象。跨阶段只保留项目、任务 ID、最近观测时间和版本、异常及下一步。
 
