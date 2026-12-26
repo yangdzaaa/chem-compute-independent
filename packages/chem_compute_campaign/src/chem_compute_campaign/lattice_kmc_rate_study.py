@@ -230,6 +230,12 @@ def run_rate_study(model, options, checkpoint, run_single):
                 report["potential_response_sha256"] = digest(
                     case.network.potential_response.model_dump(mode="json")
                 )
+            if case.network.che is not None:
+                report["che_sha256"] = digest(case.network.che.model_dump(mode="json"))
+            if case.network.potential_protocol is not None:
+                report["potential_protocol_sha256"] = digest(
+                    case.network.potential_protocol.model_dump(mode="json")
+                )
             reports[key].append(report)
             if key not in advancing and child is None:
                 updated.append(None)

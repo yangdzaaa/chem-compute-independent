@@ -18,6 +18,10 @@ The transient alone does not establish steady state or turnover frequency.
 
 ## Run and resume spatial kMC through MCP
 
+For `model="open"`, read `integrated_balance_error.elements_per_site` and `charge_e_per_site` for the numerical difference between the final and initial surface inventory plus signed reservoir yields. A staged prediction reports each segment and the whole protocol. Inspect the film inventory separately when exchange with a bulk phase is present. A small residual checks conservation within the supplied model. It cannot establish chemical identity.
+
+For supplied spatial rates, include `document.chemistry` with the surface and reservoir formulas, signed charges and source to obtain a chemical balance check. Empty formulas can represent empty sites and electron reservoirs. A neutral reservoir needs an elemental composition, and explicit element counts must be positive. Correct `invalid_formula` at the source. If the compositions are unknown, omit chemistry and report `chemical_balance.status="unchecked"`.
+
 Discover `chem_compute_campaign_plan_followups` on `compute`. Call it directly with `{"task":{"task_family":"microkinetics","schema":"lattice_kmc"}}` for the current model and option definitions. The example below uses synthetic reversible adsorption on four independent sites. Its gate applies only to this fixture. Use the actual upstream gate and sourced rates for research.
 
 The returned schema includes `backend_capabilities` with local installation and version evidence. `adapter="finite_cell"` identifies the opt-in kmos and kmcos cross-check. Read `installation_evidence`, `runtime_status` and `license_evidence` independently. Zacros and KMCLib have `adapter="probe_only"`. Zacros discovery checks for a launcher without starting it and leaves local entitlement `unknown`. Use Zacros through its publisher's licensed distribution. The KMCLib probe reports the upstream GPLv3 license and an installed distribution's license expression when its metadata provides one. `backend_probe=true` adds the capability snapshot to a run. Every run emits `input_receipt` with the document, options, network, source and evidence-kind digests. Preserve this receipt when handing MKM, DFT or MLP rates into a spatial run. [Zacros distribution](https://zacros.org/software/obtain-zacros) · [KMCLib license](https://github.com/leetmaa/KMCLib#license-and-copying)
@@ -148,7 +152,108 @@ For rates at a fixed potential, use `document.network.potential_response` with t
 
 Inspect `rates[].provenance.potential_response` for the bracket and evaluated network digest, and `input_receipt.potential_energy_point_sources` for the grid sources. This fixture interpolates forward and reverse barriers to 0.74 and 0.77 eV before the forward adsorption activity of 0.35 is applied. If the grid changes, start from fresh initialization and keep the earlier checkpoint with its original input.
 
-For piecewise-constant conditions in one trajectory, set `document.network.potential_protocol`. The internal solver and the local kmos and kmcos adapters support these stages and carry occupancy through each switch. End times in seconds strictly increase and the last equals `document.end_time_s`. The first stage uses the grid target and reference activities. Later stages can replace individual dimensionless reservoir activities for that interval. Omitted values use the reference. Use the internal solver for integrated exposure, replica detail, local coordination or local flux, sampling-tolerance reviews, finite-size and rate-sample studies, and larger cells.
+For fixed-charge CHE rates, use the unshifted open network in `network.document` with `network.che`. Supply finite numeric reference energies in eV before either CHE shifts or grid interpolation. Set both electrode scales, both pH values, the temperature, reference evidence and the transfer coefficient of each exchanging step. Keep electron and proton activities at unity. A grand-energy grid, separate inventory or activity overrides for those reservoirs would apply the conditions twice. Supplied rates cannot represent CHE exchange. Use mapped steps for these reactions. See [electrode scales and correction accounting](../chem-electrocatalysis/SKILL.md).
+
+```json mcp=chem_compute_campaign_plan_followups case=spatial_che_protocol
+{
+  "task": {
+    "task_id": "che-staged",
+    "task_family": "microkinetics",
+    "gate_status": "PASS",
+    "handoff": {
+      "model": "lattice_kmc",
+      "document": {
+        "lattice": {
+          "mode": "periodic",
+          "source": "synthetic independent sites",
+          "shape": [4],
+          "periodic": [true],
+          "basis": [
+            {"id":"a","site_type":"A","initial":"*"}
+          ]
+        },
+        "site_types": {
+          "A": ["*","H*"]
+        },
+        "rules": [
+          {
+            "id": "adsorb",
+            "roles": [
+              {"site_type":"A","before":"*","after":"H*"}
+            ],
+            "rate": {"mode":"open_network","ts":"ads","factor_per_assignment":1,"mapping_source":"one independent site"},
+            "local_balance": {"delta_omega_ev":0.04,"source":"paired CHE adsorption"}
+          }
+        ],
+        "network": {
+          "source": "synthetic reference MKM",
+          "evidence_kind": "synthetic",
+          "site_type_pools": {"A":"A"},
+          "document": {
+            "model": "open",
+            "pools": {"A":1},
+            "initial": {"*":1,"H*":0},
+            "time_s": 12,
+            "residual_tolerance_s_inv": 0.000001,
+            "species": {
+              "*": {"formula":"","charge":0,"sites":{"A":1},"g_ev":0,"evidence":"analytic","unit":"eV","temperature_k":300,"method_profile":"analytic","reference_state":"1bar"},
+              "H*": {"formula":"H","charge":0,"sites":{"A":1},"g_ev":0,"evidence":"analytic","unit":"eV","temperature_k":300,"method_profile":"analytic","reference_state":"1bar"},
+              "e": {"formula":"","charge":-1,"sites":{},"g_ev":0,"activity":1,"evidence":"analytic","unit":"eV","temperature_k":300,"method_profile":"analytic","reference_state":"1bar"},
+              "H+": {"formula":"H","charge":1,"sites":{},"g_ev":0,"activity":1,"evidence":"analytic","unit":"eV","temperature_k":300,"method_profile":"analytic","reference_state":"1bar"}
+            },
+            "steps": [
+              {
+                "ts": "ads",
+                "reactants": {"*":1,"e":1,"H+":1},
+                "products": {"H*":1},
+                "forward_barrier_ev": 0.76,
+                "imaginary_modes": 1,
+                "connectivity_evidence": "analytic",
+                "unit": "eV",
+                "temperature_k": 300,
+                "method_profile": "analytic",
+                "reference_state": "1bar"
+              }
+            ]
+          },
+          "che": {
+            "model": "linear_free_energy",
+            "temperature_k": 300,
+            "reference_ref": "synthetic CHE",
+            "electron": "e",
+            "proton": "H+",
+            "convention": {"potential_scale":"RHE","potential_reference_scale":"SHE"},
+            "ph": 7,
+            "ph_reference": 0,
+            "potential_v": 0.04,
+            "potential_reference_v": 0,
+            "transfer_coefficients": {"ads":0.5},
+            "ph_range": [0,14]
+          },
+          "potential_protocol": {
+            "stages": [
+              {"end_time_s":3,"potential_v":0.04},
+              {"end_time_s":12,"potential_v":-0.04,"ph":12}
+            ],
+            "evidence": "synthetic pH and voltage steps"
+          }
+        },
+        "seeds": [1,3],
+        "equilibration_s": 2,
+        "end_time_s": 12,
+        "thermodynamics": {"temperature_k":300,"reference_state":"1bar","source":"synthetic independent sites"}
+      },
+      "options": {"event_budget":1,"include_checkpoint":true}
+    }
+  }
+}
+```
+
+At 300 K the paired reaction has ΔG = +0.04 eV then −0.04 eV. The barriers are 0.78/0.74 then 0.74/0.78 eV. The first stage must match the target and later stages use the target pH when omitted. Remove the protocol for a single condition. Pass the partial checkpoint as `handoff.checkpoint`, raise `event_budget` to 1000 and compare the final windows and checkpoint with a direct run. Compare each stage's `rates[].che` with the corresponding open-network prediction. Keep `input_receipt.che_sha256` and the protocol digest. A changed pH, voltage, reference, rate or stage requires a fresh trajectory. If a reference barrier fails, review the saddle and both minima before applying shifts. The synthetic rates test implementation and carry no constant-potential qualification.
+
+For piecewise-constant conditions in one trajectory, set `document.network.potential_protocol`. The internal solver and the local kmos and kmcos adapters support these stages and carry occupancy through each switch. End times in seconds strictly increase and the last equals `document.end_time_s`. The first stage uses the CHE or grid target and reference activities. Later stages can replace individual dimensionless reservoir activities for that interval. Omitted values use the reference. Use the internal solver for integrated exposure, replica detail, local coordination or local flux, sampling-tolerance reviews, finite-size and rate-sample studies, and larger cells.
+
+For the CHE example, use `backend="kmos"` or `backend="kmcos"` with `stop_time_s=3` and `event_budget=1000`. After checking the first switch, pass back the checkpoint with the same backend and remove the stop time. Compare `native_receipt.readback_sha256` with a direct run on that backend. Across backends compare rates and ensemble statistics. For an internal rate study, change the unshifted saddle in the sample network and keep the shared condition definition. Check each sample's network, CHE and protocol digests before resuming a subset with `advance_samples`.
 
 ```json mcp=chem_compute_campaign_plan_followups case=spatial_potential_protocol
 {
@@ -745,12 +850,34 @@ For a periodic saddle whose interpretation depends on verified relaxation toward
 {"task": {"handoff": {"potential_response": {"require_verified_constant_potential": true}}}}
 ```
 
+Set `tolerance_ev` to a positive finite number justified by the endpoint evidence. The example uses 0.00001 eV for a synthetic replay. A boolean or numeric string blocks the handoff. Inspect `rates[].neb_evidence` for the source direction, endpoint identities, tolerance and `network_reaction_ev`. The solver keeps the producer's barrier in the selected direction and uses the network reaction energy to close the reverse barrier. `reverse_barrier_adjustment_ev` is the signed difference from the corresponding source barrier. Compare that difference with kBT before interpreting rate changes. To reverse the channel swap reactants and products, set `neb.direction="reverse"` and keep the original source endpoints. On a mismatch, review the source minima, thermal corrections and reference states before retrying.
+
+When independent G, H and S are supplied, the transition free energy must match the selected network reactant plus its forward barrier. Check both reconstructed activation energies after reversal. A tolerance on the endpoint comparison does not relax the independent thermal checks.
+
+For a historical input, `periodic_review` checks a supplied observation before kinetic reuse. This synthetic zero-energy example should return `energy_sigma0_ev=0`, `historical_observation_only` and `scientific_qualification_passed=false`. Preserve the source digest, finite numeric energies and positive Kelvin temperature when applicable. On `BLOCK`, restore the source values. Do not substitute a boolean or turn a missing correction into zero. A static observation alone supplies no kinetic barrier.
+
+```json mcp=chem_compute_campaign_plan_followups case=kinetic-parent-energy
+{
+  "task": {
+    "task_id": "synthetic-zero",
+    "task_family": "periodic_review",
+    "gate_status": "PASS",
+    "handoff": {
+      "energy_kind": "e_0_energy",
+      "energy_unit": "eV",
+      "artifact_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "energy_ev": 0
+    }
+  }
+}
+```
+
 ```json mcp=chem_compute_campaign_plan_followups case=strict-neb-directions
 {
   "task": {
     "handoff": {
       "steps": [
-        {"ts": "diffusion", "neb": {"require_verified_downhill": true}}
+        {"ts": "diffusion", "neb": {"require_verified_downhill": true, "tolerance_ev": 0.00001}}
       ]
     }
   }

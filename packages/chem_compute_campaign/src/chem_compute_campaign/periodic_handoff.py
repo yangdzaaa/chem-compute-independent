@@ -5,6 +5,7 @@ import json
 import math
 from io import StringIO
 from pathlib import PurePath
+from sys import float_info
 
 import numpy as np
 from ase.io import read
@@ -267,6 +268,17 @@ def bind_periodic_state(data, render, free_energy):
     )
 
 
+def _finite_number(value):
+    """Reject JSON booleans, non-finite values and integers too large for float."""
+    return type(value) in (int, float) and -float_info.max <= value <= float_info.max
+
+
+def _require_neb_numbers(*values):
+    """Raw JSON evidence reaches this consumer before the typed open network."""
+    if not all(map(_finite_number, values)):
+        raise ValueError("invalid_neb_numeric_evidence")
+
+
 def bind_neb(data):
     """Import thermal barriers in the network direction after checking source closure."""
     from .bridge_thermochemistry import (
@@ -341,7 +353,16 @@ def bind_neb(data):
             raise ValueError("neb_downhill_handoffs_not_verified")
         if comparison["status"] != "review" or comparison.get("blockers"):
             raise ValueError("endpoint_review_failed:" + str(comparison.get("blockers")))
+        tolerance = binding.get("tolerance_ev")
+        if not _finite_number(tolerance) or tolerance <= 0:
+            raise ValueError("neb_tolerance_requires_positive_finite_eV")
         a, b = binding["initial"], binding["final"]
+        species = data["species"]
+        _require_neb_numbers(
+            r["reaction_energy_ev"], h["temperature_k"], h["reaction_harmonic_free_energy_ev"],
+            comparison["reaction_free_energy_ev"], comparison["closure_error_ev"],
+            species[a]["g_ev"], species[b]["g_ev"], row["temperature_k"],
+        )
         direction = binding.get("direction", "forward")
         if direction not in ("forward", "reverse"):
             raise ValueError("neb_direction_must_be_forward_or_reverse")
@@ -356,6 +377,7 @@ def bind_neb(data):
             or r["method_profile"]["profile_id"] != row["method_profile"]
             or r["method_profile"]["profile_version"] != binding["method_version"]
             or h["temperature_k"] != row["temperature_k"]
+            or h["temperature_k"] <= 0
             or h["transition_image_id"] != r["transition_image_id"]
             or comparison["constant_potential_barrier"] is not False
         ):
@@ -363,6 +385,7 @@ def bind_neb(data):
         states = h["states"]
         for name in ("initial", "transition", "final"):
             s = states[name]
+            _require_neb_numbers(s["temperature_k"], s["zero_point_energy_ev"], s["frequency_correction_ev"])
             if (
                 s["status"] != "computed"
                 or s["temperature_k"] != h["temperature_k"]
@@ -380,8 +403,18 @@ def bind_neb(data):
         for source_direction, name in (("forward", "initial"), ("reverse", "final")):
             el = r[source_direction + "_barrier_ev"]
             terms = h[source_direction]
+            _require_neb_numbers(
+                el, terms["electronic_barrier_ev"], terms["zero_point_corrected_barrier_ev"],
+                terms["harmonic_free_energy_barrier_ev"],
+            )
             if thermal:
                 ts, endpoint = states["transition"], states[name]
+                _require_neb_numbers(
+                    ts["vibrational_internal_energy_ev"], endpoint["vibrational_internal_energy_ev"],
+                    ts["vibrational_entropy_ev_per_k"], endpoint["vibrational_entropy_ev_per_k"],
+                    terms["delta_vibrational_energy_ev"], terms["delta_entropy_ev_per_k"],
+                    terms["closure_error_ev"],
+                )
                 du = (
                     ts["vibrational_internal_energy_ev"]
                     - endpoint["vibrational_internal_energy_ev"]
@@ -422,26 +455,21 @@ def bind_neb(data):
         if any(not math.isfinite(barrier) or barrier < 0 for barrier in barriers):
             raise ValueError("neb_requires_nonnegative_directional_free_energy_barriers")
         delta = barriers[0] - barriers[1]
-        tolerance = binding["tolerance_ev"]
-        species = data["species"]
+        network_delta = species[product]["g_ev"] - species[reactant]["g_ev"]
+        source_delta = delta if direction == "forward" else -delta
+        closure = delta - comparison["reaction_free_energy_ev"]
         if (
-            not math.isfinite(tolerance)
-            or tolerance <= 0
-            or not math.isclose(
+            not math.isclose(
                 r["reaction_energy_ev"],
                 r["forward_barrier_ev"] - r["reverse_barrier_ev"],
+                rel_tol=0,
                 abs_tol=1e-9,
             )
-            or not math.isclose(delta, h["reaction_harmonic_free_energy_ev"], abs_tol=1e-9)
-            or not math.isclose(
-                delta - comparison["reaction_free_energy_ev"],
-                comparison["closure_error_ev"],
-                abs_tol=1e-9,
-            )
+            or not math.isclose(delta, h["reaction_harmonic_free_energy_ev"], rel_tol=0, abs_tol=1e-9)
+            or not math.isclose(closure, comparison["closure_error_ev"], rel_tol=0, abs_tol=1e-9)
+            or abs(closure) > tolerance
             or abs(comparison["closure_error_ev"]) > tolerance
-            or not math.isclose(
-                delta, species[b]["g_ev"] - species[a]["g_ev"], rel_tol=0, abs_tol=tolerance
-            )
+            or not math.isclose(source_delta, network_delta, rel_tol=0, abs_tol=tolerance)
         ):
             raise ValueError("network_neb_free_energy_mismatch")
         row["forward_barrier_ev"] = barriers[0 if direction == "forward" else 1]
@@ -449,6 +477,7 @@ def bind_neb(data):
         if tst is not None:
             from scipy.constants import Boltzmann, Planck, elementary_charge
 
+            _require_neb_numbers(tst["transmission_coefficient"])
             if (
                 tst["status"] != "review"
                 or tst["scope"] != "unimolecular_harmonic"
@@ -457,6 +486,7 @@ def bind_neb(data):
                 raise ValueError("unverified_neb_tst")
             kt = Boltzmann * row["temperature_k"]
             for side, barrier in zip(("forward", "reverse"), barriers, strict=True):
+                _require_neb_numbers(tst[side + "_log_s_inv"], tst[side + "_s_inv"])
                 log_rate = math.log(kt / Planck) - barrier * elementary_charge / kt
                 if not math.isclose(
                     log_rate, tst[side + "_log_s_inv"], rel_tol=0, abs_tol=1e-9
@@ -475,10 +505,14 @@ def bind_neb(data):
             frequency_sha256={name: state["outcar_sha256"] for name, state in states.items()},
             reference_state_source="caller",
             closure_error_ev=comparison["closure_error_ev"],
+            tolerance_ev=tolerance,
+            network_forward_source_direction=direction,
+            source_endpoint_species=dict(initial=a, final=b),
+            network_reaction_ev=network_delta,
+            # MKM retains the source forward barrier and closes the reverse
+            # barrier against the actual network minima in the chosen direction.
+            reverse_barrier_adjustment_ev=source_delta - network_delta,
         )
-        if "direction" in binding:
-            evidence[row["ts"]]["network_forward_source_direction"] = direction
-            evidence[row["ts"]]["source_endpoint_species"] = dict(initial=a, final=b)
         if "temperature_rows" in h:
             evidence[row["ts"]]["thermal_grid"] = _neb_thermal_grid(r, h, states, direction)
         producer_enthalpy = h.get("enthalpy_evidence")
@@ -527,9 +561,15 @@ def bind_neb(data):
                     r, h, states, binding["reference_state"], values
                 )
             if independent is not None:
+                # Keep one source value across reversals within the same
+                # numerical closure used above. A larger endpoint adjustment
+                # moves the reverse-bound saddle on the network energy axis.
+                saddle = species[a]["g_ev"] + barriers[0]
+                if direction == "reverse" and abs(source_delta - network_delta) > 1e-9:
+                    saddle = species[reactant]["g_ev"] + row["forward_barrier_ev"]
                 network_gibbs = dict(
                     initial=species[a]["g_ev"],
-                    transition=species[a]["g_ev"] + barriers[0],
+                    transition=saddle,
                     final=species[b]["g_ev"],
                 )
                 entropies = {
@@ -581,6 +621,7 @@ def _producer_enthalpy(report, harmonic, states, reference, base_values):
     ):
         raise ValueError("periodic_producer_enthalpy_conditions_mismatch")
     energies = report["absolute_energies_ev"]
+    _require_neb_numbers(energies[0], energies[-1])
     electronic = dict(
         initial=energies[0],
         transition=energies[0] + report["forward_barrier_ev"],
@@ -631,6 +672,7 @@ def _producer_enthalpy(report, harmonic, states, reference, base_values):
             (transition - final, row["reverse"]["fixed_cell_activation_enthalpy_ev"]),
             (final - initial, row["fixed_cell_reaction_enthalpy_ev"]),
         )
+        _require_neb_numbers(*(b for _, b in checks))
         if any(not math.isclose(a, b, rel_tol=0, abs_tol=1e-8) for a, b in checks):
             raise ValueError("periodic_producer_directional_enthalpy_mismatch")
     return conditions
@@ -645,7 +687,7 @@ def _neb_thermal_grid(report, harmonic, states, network_direction):
     temperatures = [row["temperature_k"] for row in rows]
     if (
         not temperatures
-        or any(type(t) not in (int, float) or not 0 < t < math.inf for t in temperatures)
+        or any(not _finite_number(t) or t <= 0 for t in temperatures)
         or temperatures != sorted(set(temperatures))
         or any(
             [row["temperature_k"] for row in state["temperature_rows"]] != temperatures
@@ -655,9 +697,8 @@ def _neb_thermal_grid(report, harmonic, states, network_direction):
         raise ValueError("inconsistent_neb_temperature_grid")
 
     def require_close(expected, supplied):
-        if not math.isfinite(expected) or not math.isclose(
-            expected, supplied, rel_tol=0, abs_tol=1e-9
-        ):
+        _require_neb_numbers(expected, supplied)
+        if not math.isclose(expected, supplied, rel_tol=0, abs_tol=1e-9):
             raise ValueError("neb_temperature_grid_thermal_closure_failed")
 
     rate_rows = []
@@ -665,6 +706,10 @@ def _neb_thermal_grid(report, harmonic, states, network_direction):
         temperature = row["temperature_k"]
         components = {name: state["temperature_rows"][i] for name, state in states.items()}
         for name, state in components.items():
+            _require_neb_numbers(
+                state["temperature_k"], state["vibrational_internal_energy_ev"],
+                state["vibrational_entropy_ev_per_k"],
+            )
             require_close(states[name]["zero_point_energy_ev"], state["zero_point_energy_ev"])
             require_close(
                 state["vibrational_internal_energy_ev"]
@@ -730,6 +775,8 @@ def review_periodic(data):
             or report["gate"]["status"] != "pass"
             or report["qualification_ceiling"] != "internal_review_candidate"
             or report["harmonic_barriers"]["status"] != "review"
+            or not _finite_number(report["harmonic_barriers"]["temperature_k"])
+            or report["harmonic_barriers"]["temperature_k"] <= 0
             or report["endpoint_comparison"]["status"] != "review"
             or not isinstance(report["qualification_id"], str)
             or not report["qualification_id"]
@@ -757,7 +804,7 @@ def review_periodic(data):
             data["energy_kind"] != "e_0_energy"
             or data["energy_unit"] != "eV"
             or not data["artifact_sha256"]
-            or not math.isfinite(data["energy_ev"])
+            or not _finite_number(data["energy_ev"])
         ):
             raise ValueError("invalid_static_point")
         return dict(
@@ -772,17 +819,19 @@ def review_periodic(data):
             or data["unit"] != "eV"
             or not data["rows"]
             or not data["method_profile"]
-            or not 0 < data["temperature_k"] < math.inf
+            or not _finite_number(data["temperature_k"])
+            or data["temperature_k"] <= 0
         ):
             raise ValueError("invalid_free_energy_receipt")
         values = {}
         for row in data["rows"]:
             name = row["state_id"]
+            components = (row["delta_static_ev"], row["delta_frequency_ev"], row["delta_reference_ev"])
             if (
                 name in values
                 or not name
                 or not row["reference_state"]
-                or not math.isfinite(row["delta_g_ev"])
+                or not all(map(_finite_number, (row["temperature_k"], row["delta_g_ev"], *components)))
                 or not row["evidence"]
                 or any(data[k] != row[k] for k in ("temperature_k", "unit", "method_profile"))
                 or data["state_checks"][name]
@@ -790,10 +839,7 @@ def review_periodic(data):
                 or not row["reference_stoichiometry"]
                 or not math.isclose(
                     row["delta_g_ev"],
-                    sum(
-                        row[k]
-                        for k in ("delta_static_ev", "delta_frequency_ev", "delta_reference_ev")
-                    ),
+                    math.fsum(components),
                     rel_tol=0,
                     abs_tol=1e-9,
                 )
@@ -807,7 +853,7 @@ def review_periodic(data):
         or summary.get("truncated") is True
         or summary["error_markers"]
         or not summary["source_sha256"]
-        or not math.isfinite(summary["energy_sigma0_ev"])
+        or not _finite_number(summary["energy_sigma0_ev"])
         or summary.get("source_unchanged") is False
     ):
         raise ValueError("incomplete_static_output")
@@ -815,6 +861,7 @@ def review_periodic(data):
         data["stage"] != "static"
         or data["status"] != "accepted"
         or data["electronic"]["last_cycle_converged"] is not True
+        or not _finite_number(data["electronic"]["energy_sigma0_ev"])
         or data["electronic"]["energy_sigma0_ev"] != summary["energy_sigma0_ev"]
     ):
         raise ValueError("unverified_static_assessment")

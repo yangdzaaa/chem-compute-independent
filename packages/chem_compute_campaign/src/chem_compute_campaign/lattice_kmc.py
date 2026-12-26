@@ -875,13 +875,17 @@ def _run_single(
         raise ValueError("stop_time_exceeds_lattice_end_time")
     normalized = model.model_dump(mode="json")
     diagnostic_options = controls.diagnostics
-    fingerprint = diagnostic_digest(model, diagnostic_options)
-    backend_capabilities = probe_backends() if controls.backend_probe else None
-    receipt = input_receipt(
-        model.model_dump(mode="json"),
-        controls.model_dump(mode="json"),
-        backend_capabilities=backend_capabilities,
-    )
+    # A rate-study child returns only its probe and checkpoint. Avoid expanding
+    # all sibling networks and probing optional backends for an unused receipt.
+    if coverage_probe is None:
+        backend_capabilities = probe_backends() if controls.backend_probe else None
+        receipt = input_receipt(
+            normalized, controls.model_dump(mode="json"),
+            backend_capabilities=backend_capabilities,
+        )
+        fingerprint = receipt["model_input_sha256"]
+    if coverage_probe is not None or diagnostic_options is not None:
+        fingerprint = diagnostic_digest(model, diagnostic_options)
     if len(set(model.seeds)) != len(model.seeds):
         raise ValueError("replica_seeds_must_be_unique")
     normalized["seeds"] = [0]

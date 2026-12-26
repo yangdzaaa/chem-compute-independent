@@ -8,12 +8,11 @@ from dataclasses import dataclass
 from itertools import product
 from typing import Annotated, Literal
 
-from ase.formula import Formula
 from pydantic import Field, model_serializer, model_validator
 
-from .kinetic_conditions import PotentialResponse, potential_response
+from .kinetic_conditions import Conditions, PotentialResponse, condition, potential_response
 from .kinetic_handoff import Input, Name
-from .open_kinetics import OpenNetwork, _compile
+from .open_kinetics import OpenNetwork, _compile, _species_inventory
 
 INPUT_VERSION = "chem.compute.lattice-kmc-input.v1"
 MAX_SITES = 100_000
@@ -141,10 +140,21 @@ class Rule(Input):
 class LatticePotentialStage(Input):
     end_time_s: Positive
     potential_v: float
+    ph: float | None = Field(
+        default=None, description="CHE only. Omit to use network.che.ph for this stage."
+    )
     reservoir_activities: dict[Name, Annotated[float, Field(ge=0)]] = Field(
         default_factory=dict,
         description="Absolute dimensionless activities for this stage; omitted reservoirs use the reference.",
     )
+
+    @model_serializer(mode="wrap")
+    def serialize_stage(self, handler):
+        # Do not change existing grid checkpoint identities.
+        data = handler(self)
+        if self.ph is None:
+            data.pop("ph", None)
+        return data
 
 
 class LatticePotentialProtocol(Input):
@@ -157,6 +167,10 @@ class NetworkBinding(Input):
     source: Name
     evidence_kind: Literal["synthetic", "replay", "supplied"]
     site_type_pools: dict[Name, Name] = Field(min_length=1)
+    che: Conditions | None = Field(
+        default=None,
+        description="Linear CHE shifts on unshifted MKM energies (eV), exclusive of a grand-energy grid.",
+    )
     potential_response: PotentialResponse | None = Field(
         default=None, description="Grand-energy grid on the unshifted open network."
     )
@@ -165,9 +179,23 @@ class NetworkBinding(Input):
         description="Piecewise-constant potential on one trajectory, with absolute end times in s.",
     )
 
+    @model_validator(mode="after")
+    def check_electrochemical_inputs(self):
+        if self.che and self.potential_response:
+            raise ValueError("potential_energy_grid_cannot_reapply_CHE")
+        if self.potential_protocol:
+            for stage in self.potential_protocol.stages:
+                if not self.che and stage.ph is not None:
+                    raise ValueError("lattice_potential_protocol_ph_requires_CHE")
+                if self.che and stage.reservoir_activities.keys() & {self.che.electron, self.che.proton}:
+                    raise ValueError("lattice_CHE_reservoir_activity_override")
+        return self
+
     @model_serializer(mode="wrap")
     def serialize_protocol(self, handler):
         data = handler(self)
+        if self.che is None:
+            data.pop("che", None)
         if self.potential_protocol is None:
             data.pop("potential_protocol", None)
         return data
@@ -382,6 +410,9 @@ def _rates(model: Model) -> list[Rate]:
     binding = model.network
     activities, upstream = {}, {}
     potential_context = None
+    che_context = None
+    che_shifts = {}
+    protected = set()
     if binding is not None:
         if any(step.coverage_barrier is not None for step in binding.document.steps):
             raise ValueError("coverage_dependent_barrier_requires_explicit_spatial_interactions")
@@ -398,7 +429,23 @@ def _rates(model: Model) -> list[Rate]:
                         f"network_state_requires_one_slot_in_mapped_pool:{site_type}:{state}"
                     )
         network = binding.document
-        if binding.potential_response is not None:
+        if binding.che is not None:
+            protected = {binding.che.electron, binding.che.proton}
+            if protected & model.inventory.keys():
+                raise ValueError("lattice_CHE_reservoir_cannot_use_finite_inventory")
+            che = binding.che.model_dump(mode="json")
+            request, evidence = condition({**network.model_dump(mode="json"), "che": che})
+            network = OpenNetwork.model_validate(request)
+            che_shifts = evidence["shifts"]
+            che_context = {
+                "input_sha256": digest(che),
+                "evaluated_network_sha256": digest(network.model_dump(mode="json")),
+                **{key: evidence[key] for key in (
+                    "model", "temperature_k", "potential_v", "ph", "potential_reference_v",
+                    "ph_reference", "reference_ref", "convention", "constant_potential_verified",
+                )},
+            }
+        elif binding.potential_response is not None:
             grid = binding.potential_response.model_dump(mode="json")
             request, evidence = potential_response(
                 {**network.model_dump(mode="json"), "potential_response": grid}
@@ -422,6 +469,8 @@ def _rates(model: Model) -> list[Rate]:
         rate = rule.rate
         if isinstance(rate, SuppliedRate):
             changes = {k: v for k, v in rate.reservoir_change.items() if v}
+            if changes.keys() & protected:
+                raise ValueError(f"lattice_CHE_exchange_requires_mapped_rates:{rule.id}")
             if binding is not None and changes.keys() - activities.keys():
                 raise ValueError(f"unknown_network_reservoir:{rule.id}")
             rates.append(Rate(rate.forward_s_inv, rate.reverse_s_inv, changes, rate.model_dump()))
@@ -473,7 +522,14 @@ def _rates(model: Model) -> list[Rate]:
             provenance["rate_basis"] = "unit_finite_activity_times_external_activities_and_assignment_factor"
             provenance["replaced_reference_activities"] = {n: activities[n] for n in sorted(finite)}
         if potential_context is not None:
-            provenance["potential_response"] = potential_context
+            # Local balance is recorded per rule, not per potential.
+            provenance["potential_response"] = potential_context.copy()
+        if che_context is not None:
+            provenance["che"] = {
+                **che_context,
+                "transfer_coefficient": binding.che.transfer_coefficients.get(rate.ts),
+                **che_shifts.get(rate.ts, {}),
+            }
         rates.append(Rate(kf, kr, change, provenance))
     if (
         upstream
@@ -503,18 +559,12 @@ def _chemical_balance(model, rates):
         reservoirs = {name: network.document.species[name] for name in reservoir_names}
         source = network.source
 
-    def inventory(species):
-        return {
-            **(Formula(species.formula, strict=True).count() if species.formula else {}),
-            "charge": species.charge,
-        }
-
-    solids = {name: inventory(species) for name, species in surface.items()}
-    gases = {name: inventory(species) for name, species in reservoirs.items()}
+    solids = {name: _species_inventory(name, row, surface=True) for name, row in surface.items()}
+    gases = {name: _species_inventory(name, row, surface=False) for name, row in reservoirs.items()}
     if declaration is not None and network is not None:
-        for observed in (solids, gases):
+        for observed, is_surface in ((solids, True), (gases, False)):
             if any(
-                counts != inventory(network.document.species[name])
+                counts != _species_inventory(name, network.document.species[name], surface=is_surface)
                 for name, counts in observed.items()
             ):
                 raise ValueError("lattice_chemistry_open_network_composition_mismatch")

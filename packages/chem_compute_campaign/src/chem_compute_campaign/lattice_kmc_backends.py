@@ -250,6 +250,9 @@ def input_receipt(
         "rate_sources": rate_sources,
         "backend_capabilities_sha256": capability_digest,
     }
+    if network and network.get("che") is not None:
+        payload["che_sha256"] = digest(network["che"])
+        payload["che_reference_ref"] = network["che"]["reference_ref"]
     if network and network.get("potential_response") is not None:
         potential = network["potential_response"]
         payload["potential_response_sha256"] = digest(potential)

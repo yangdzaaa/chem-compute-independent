@@ -27,7 +27,17 @@ class _CoverageModel(BaseModel):
 
 class EnergyComponentKey(_CoverageModel):
     subject_ref: str = Field(min_length=1)
-    component_ref: str = Field(min_length=1)
+    component_ref: str = Field(
+        min_length=1,
+        description="Reviewed physical component identifier. Surrounding whitespace is ignored.",
+    )
+
+    @field_validator("component_ref")
+    @classmethod
+    def canonical_component(cls, value: str) -> str:
+        # Match the same vocabulary for manual and algorithmic contributions.
+        # Do not normalize the artifact references used for evidence binding.
+        return value.strip()
 
     def key(self) -> tuple[str, str]:
         return self.subject_ref, self.component_ref
