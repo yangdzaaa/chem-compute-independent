@@ -7,12 +7,21 @@ from typing import Annotated, Literal
 
 import numpy as np
 from ase.formula import Formula
-from pydantic import Field, model_validator
+from pydantic import Field, ValidationError, model_validator
 from scipy.constants import Avogadro, Boltzmann, elementary_charge
 
 from .kinetic_handoff import Input, Name
 from .kinetics_inference_forward import digest
-from .open_kinetics import Amount, OpenNetwork, Positive, _compile, open_transient
+from .open_kinetics import (
+    _TRANSIENT_ATOL,
+    _TRANSIENT_RTOL,
+    Amount,
+    OpenNetwork,
+    Positive,
+    _check_barrier_step,
+    _compile,
+    open_transient,
+)
 
 _MECHANISMS = {
     "ptcombust.yaml": {"gas": "gas", "surface": "Pt_surf"},
@@ -55,6 +64,13 @@ class CanteraSurfaceInput(Input):
 class CanteraBarrierSensitivity(Input):
     transition_state: Name
     shift_ev: Annotated[float, Field(gt=0, le=0.05)]
+    flux_drift_tolerance_per_site_s: Positive | None = Field(
+        default=None,
+        description=(
+            "Maximum product flux change across the final sample pair for steady control. "
+            "Omit to use the network residual tolerance per reference site."
+        ),
+    )
 
 
 class CanteraMappedInput(Input):
@@ -71,8 +87,13 @@ class CanteraCondition(Input):
     input: CanteraMappedInput
 
 
-class CanteraComparisonInput(Input):
-    conditions: list[CanteraCondition] = Field(min_length=1, max_length=16)
+class _ConditionEnvelope(Input):
+    id: Name
+    input: dict
+
+
+class _Comparison[Condition](Input):
+    conditions: list[Condition] = Field(min_length=1, max_length=16)
     detail: Literal["summary", "full"] = "summary"
 
     @model_validator(mode="after")
@@ -80,6 +101,10 @@ class CanteraComparisonInput(Input):
         if len({row.id for row in self.conditions}) != len(self.conditions):
             raise ValueError("cantera_comparison_condition_ids_must_be_distinct")
         return self
+
+
+class CanteraComparisonInput(_Comparison[CanteraCondition]):
+    """Public contract for fully specified physical inputs."""
 
 
 def cantera_schema(mode):
@@ -184,30 +209,89 @@ def cantera_capabilities(*, module_found):
     return runtime
 
 
-def _rates(surface, gas):
-    net = surface.get_net_production_rates(surface)
-    derivative = (
-        net * np.array([species.size for species in surface.species()]) / surface.site_density
-    )
-    progress = np.asarray(surface.net_rates_of_progress)
-    gas_net = surface.get_net_production_rates(gas)
+def _surface_inventory(surface):
+    """Index every phase in the interface's native kinetics order, including C(d)."""
+    indices = {}
+    compositions = {}
+    for phase in (surface, *surface.adjacent.values()):
+        number = surface.phase_index(phase.name)
+        # Cantera 3.1 mischecks the first integer argument against the
+        # phase count. Use only the first offset and verify the entire slice.
+        start = surface.kinetics_species_index(0, number)
+        indices[phase.name] = slice(start, start + phase.n_species)
+        if surface.kinetics_species_names[indices[phase.name]] != phase.species_names:
+            raise ValueError("cantera_interface_species_order_mismatch")
+        for index, species in enumerate(phase.species(), start):
+            for element, count in species.composition.items():
+                if element not in compositions:
+                    compositions[element] = np.zeros(surface.n_total_species)
+                compositions[element][index] = count
+    sizes = np.array([species.size for species in surface.species()])
+    return indices, compositions, sizes
+
+
+def _check_gas_pressure(gas, pressure):
+    if not math.isclose(gas.P, pressure, rel_tol=1e-10, abs_tol=0):
+        raise ValueError("cantera_gas_pressure_out_of_range")
+
+
+def _rates(surface, gas, inventory, tolerance):
+    indices, compositions, sizes = inventory
+    production = surface.net_production_rates
+    gross = surface.creation_rates + surface.destruction_rates
+    net = production[indices[surface.name]]
+    derivative = net * sizes / surface.site_density
+    gross_derivative = gross[indices[surface.name]] * sizes / surface.site_density
+    gas_net = production[indices[gas.name]]
+    progress = surface.net_rates_of_progress
+    forward = surface.forward_rates_of_progress
+    reverse = surface.reverse_rates_of_progress
+    if not all(np.isfinite(row).all() for row in (
+        production, gross, derivative, gross_derivative, progress, forward, reverse,
+    )):
+        raise ValueError("cantera_surface_nonfinite_rates")
+    if (
+        not np.isfinite(surface.coverages).all()
+        or surface.coverages.min() < -1e-11
+        or not math.isclose(math.fsum(surface.coverages), 1.0, abs_tol=1e-9, rel_tol=0)
+    ):
+        raise ValueError("cantera_surface_site_inventory_violation")
     return {
         "species_net_production": dict(zip(surface.species_names, net.tolist(), strict=True)),
         "gas_species_net_production": dict(zip(gas.species_names, gas_net.tolist(), strict=True)),
+        "bulk_species_net_production": {
+            phase.name: dict(zip(
+                phase.species_names, production[indices[phase.name]].tolist(), strict=True
+            ))
+            for phase in surface.adjacent.values() if phase.name != gas.name
+        },
+        "element_balance_error": {
+            name: math.fsum(weights * production) for name, weights in compositions.items()
+        },
+        "site_balance_derivative_s_inv": math.fsum(derivative),
+        "residual_resolution_s_inv": float(np.spacing(gross_derivative).max() * surface.n_reactions),
+        "gas_flux_resolution": dict(zip(
+            gas.species_names,
+            np.maximum(
+                np.spacing(gross[indices[gas.name]]) * surface.n_reactions,
+                tolerance * surface.site_density,
+            ).tolist(),
+            strict=True,
+        )),
         "coverage_derivative_s_inv": dict(
             zip(surface.species_names, derivative.tolist(), strict=True)
         ),
         "max_abs_coverage_derivative_s_inv": float(np.max(np.abs(derivative))),
-        "forward_rates_of_progress": surface.forward_rates_of_progress.tolist(),
-        "reverse_rates_of_progress": surface.reverse_rates_of_progress.tolist(),
+        "forward_rates_of_progress": forward.tolist(),
+        "reverse_rates_of_progress": reverse.tolist(),
         "net_rates_of_progress": progress.tolist(),
     }
 
 
-def _selectivity(products, gas_rates, gross_rates):
+def _selectivity(products, gas_rates, flux_resolution):
     fluxes = {name: gas_rates[name] for name in products}
     total = math.fsum(fluxes.values())
-    resolution = math.fsum(math.ulp(gross_rates[name]) for name in products)
+    resolution = math.fsum(flux_resolution[name] for name in products)
     if total > resolution and all(value >= 0 for value in fluxes.values()):
         return {name: value / total for name, value in fluxes.items()}
     return None
@@ -218,13 +302,6 @@ def _validate_products(products, available):
         raise ValueError("cantera_selectivity_products_must_be_distinct")
     if set(products) - set(available):
         raise ValueError("cantera_selectivity_product_must_be_gas_species")
-
-
-def _state_selectivity(surface, products, rates, indices, scale=1.0):
-    if not products:
-        return None
-    gross = surface.creation_rates + surface.destruction_rates
-    return _selectivity(products, rates, {name: gross[indices[name]] / scale for name in products})
 
 
 def cantera_surface_transient(data):
@@ -254,11 +331,16 @@ def cantera_surface_transient(data):
         expected = config.expected_site_density_mol_cm2 * 10.0
         if not np.isclose(surface.site_density, expected, rtol=1e-8, atol=1e-15):
             raise ValueError("cantera_site_density_mismatch")
-    gas.TPX = config.temperature_k, config.pressure_pa, config.gas_mole_fractions
-    surface.TP = config.temperature_k, config.pressure_pa
-    for phase in surface.adjacent.values():
-        phase.TP = config.temperature_k, config.pressure_pa
-    surface.coverages = config.surface_coverages
+    try:
+        gas.TPX = config.temperature_k, config.pressure_pa, config.gas_mole_fractions
+        surface.TP = config.temperature_k, config.pressure_pa
+        for phase in surface.adjacent.values():
+            phase.TP = config.temperature_k, config.pressure_pa
+        surface.coverages = config.surface_coverages
+    except ct.CanteraError as exc:
+        raise ValueError(f"cantera_surface_state_initialization_failed:{exc}") from exc
+    _check_gas_pressure(gas, config.pressure_pa)
+    inventory = _surface_inventory(surface)
     initial = dict(zip(surface.species_names, surface.coverages.tolist(), strict=True))
     sample_times = sorted(set([*config.sample_times_s, config.time_s]))
     history = []
@@ -276,7 +358,7 @@ def cantera_surface_transient(data):
             dict(
                 time_s=time_s,
                 coverages=dict(zip(surface.species_names, surface.coverages.tolist(), strict=True)),
-                rates=_rates(surface, gas),
+                rates=_rates(surface, gas, inventory, config.steady_tolerance_s_inv),
             )
         )
     if config.steady_state:
@@ -284,12 +366,15 @@ def cantera_surface_transient(data):
             surface.advance_coverages_to_steady_state()
         except ct.CanteraError as exc:
             raise ValueError(f"cantera_surface_steady_solver_failed:{exc}") from exc
-    final_rates = _rates(surface, gas)
+    final_rates = (
+        _rates(surface, gas, inventory, config.steady_tolerance_s_inv)
+        if config.steady_state else history[-1]["rates"]
+    )
     final = dict(zip(surface.species_names, surface.coverages.tolist(), strict=True))
     gas_driven_flux = {
         name: value
         for name, value in final_rates["gas_species_net_production"].items()
-        if abs(value) > max(np.finfo(float).eps, config.steady_tolerance_s_inv * surface.site_density)
+        if abs(value) > final_rates["gas_flux_resolution"][name]
     }
     return {
         "type": "cantera_surface_transient",
@@ -315,6 +400,9 @@ def cantera_surface_transient(data):
             "coverages": "fraction_of_surface_sites",
             "surface_net_production": "kmol_m^-2_s^-1",
             "gas_net_interface_production": "kmol_m^-2_s^-1",
+            "bulk_net_interface_production": "kmol_m^-2_s^-1",
+            "element_balance_error": "kmol_m^-2_s^-1",
+            "gas_flux_resolution": "kmol_m^-2_s^-1",
             "reaction_rates_of_progress": "kmol_m^-2_s^-1",
             "coverage_derivative": "s^-1",
         },
@@ -323,11 +411,10 @@ def cantera_surface_transient(data):
         "coverage": final,
         "rates": final_rates,
         "endpoint_kind": "steady_solve" if config.steady_state else "transient",
-        "selectivity": _state_selectivity(
-            surface,
+        "selectivity": _selectivity(
             config.selectivity_products,
             final_rates["gas_species_net_production"],
-            {name: surface.kinetics_species_index(name) for name in config.selectivity_products},
+            final_rates["gas_flux_resolution"],
         ),
         "selectivity_basis": "molar_net_interface_gas_production",
         "non_equilibrium": {
@@ -343,10 +430,14 @@ def cantera_surface_transient(data):
             "requested": config.steady_state,
             "status": (
                 "within_tolerance"
-                if final_rates["max_abs_coverage_derivative_s_inv"] <= config.steady_tolerance_s_inv
+                if max(
+                    final_rates["max_abs_coverage_derivative_s_inv"],
+                    final_rates["residual_resolution_s_inv"],
+                ) <= config.steady_tolerance_s_inv
                 else "unresolved"
             ),
             "residual_s_inv": final_rates["max_abs_coverage_derivative_s_inv"],
+            "residual_resolution_s_inv": final_rates["residual_resolution_s_inv"],
             "tolerance_s_inv": config.steady_tolerance_s_inv,
         },
         "provenance": {
@@ -379,6 +470,7 @@ def _mapped_phases(ct, network, density, temperature, names, reservoir, rows):
 
     gas = ct.Solution(name="gas", thermo="ideal-gas", species=[species(n) for n in reservoir])
     gas.TPX = temperature, pressure, {names[n]: network.species[n].pressure_bar for n in reservoir}
+    _check_gas_pressure(gas, pressure)
     surface = ct.Interface(
         name="surface",
         thermo="ideal-surface",
@@ -436,7 +528,6 @@ def _mapped_integration(config, ct):
             ct, network, density, temperature, names, reservoir, rates
         )
         gas_indices = [surface.kinetics_species_names.index(n) for n in gas.species_names]
-        gas_index_by_name = dict(zip(reservoir, gas_indices, strict=True))
         surface_stoichiometry_abs = np.abs(
             right[:, : len(network.initial)] - left[:, : len(network.initial)]
         ).T
@@ -462,7 +553,9 @@ def _mapped_integration(config, ct):
         snapshots = []
         for time_s in sorted(set([*network.sample_times_s, network.time_s])):
             if time_s > elapsed:
-                surface.advance_coverages(time_s - elapsed, rtol=1e-10, atol=1e-13, max_steps=20000)
+                surface.advance_coverages(
+                    time_s - elapsed, rtol=_TRANSIENT_RTOL, atol=_TRANSIENT_ATOL, max_steps=20000
+                )
             elapsed = time_s
             amounts = surface.coverages * capacity
             pool_totals = weights @ amounts
@@ -484,6 +577,16 @@ def _mapped_integration(config, ct):
             rev = surface.reverse_rates_of_progress / density
             gross = surface_stoichiometry_abs @ (fwd + rev)
             gross_gas = (surface.creation_rates + surface.destruction_rates)[gas_indices] / density
+            if not (
+                np.isfinite(gross).all() and np.isfinite(gross_gas).all()
+                and all(map(math.isfinite, gas_flux.values()))
+            ):
+                raise ValueError("cantera_mapped_nonfinite_rates")
+            gas_floor = dict(zip(
+                reservoir,
+                np.maximum(network.residual_tolerance_s_inv, np.spacing(gross_gas) * len(rates)).tolist(),
+                strict=True,
+            ))
             snapshots.append(
                 dict(
                     time_s=time_s,
@@ -493,22 +596,14 @@ def _mapped_integration(config, ct):
                         zip(network.pools, pool_errors.tolist(), strict=True)
                     ),
                     reservoir_production_per_site_s=gas_flux,
-                    gas_flux_resolution_per_site_s=dict(
-                        zip(reservoir, (np.spacing(gross_gas) * len(rates)).tolist(), strict=True)
-                    ),
+                    gas_flux_resolution_per_site_s=gas_floor,
                     residual_s_inv=float(
                         np.max(np.abs(surface.get_net_production_rates(surface) / density))
                     ),
                     residual_resolution_s_inv=float(np.max(np.spacing(gross))) * len(rates),
                     forward_flux_per_site_s=fwd.tolist(),
                     reverse_flux_per_site_s=rev.tolist(),
-                    selectivity=_state_selectivity(
-                        surface,
-                        config.selectivity_products,
-                        gas_flux,
-                        gas_index_by_name,
-                        density,
-                    ),
+                    selectivity=_selectivity(config.selectivity_products, gas_flux, gas_floor),
                 )
             )
     except (RuntimeError, ArithmeticError) as exc:
@@ -584,7 +679,7 @@ def _mapped_integration(config, ct):
     )
 
 
-def cantera_mapped_transient(data):
+def _mapped_input(data):
     network = data.get("network") if isinstance(data, dict) else None
     if isinstance(network, dict):
         if {"che", "potential_response", "potential_protocol"} & network.keys():
@@ -593,8 +688,11 @@ def cantera_mapped_transient(data):
             )
         if network.get("film_boundary"):
             raise ValueError("cantera_mapping_does_not_support_dynamic_inventory: use model=open")
-    config = CanteraMappedInput.model_validate(data)
-    return _mapped_with_sensitivity(config, _load_cantera())
+    return CanteraMappedInput.model_validate(data)
+
+
+def cantera_mapped_transient(data):
+    return _mapped_with_sensitivity(_mapped_input(data), _load_cantera())
 
 
 def _mapped_with_sensitivity(config, ct):
@@ -602,9 +700,17 @@ def _mapped_with_sensitivity(config, ct):
     if measurement is None:
         return _mapped_integration(config, ct)
     steps = config.network.steps
-    if measurement.transition_state not in {step.ts for step in steps}:
+    target = next((step for step in steps if step.ts == measurement.transition_state), None)
+    if target is None:
         raise ValueError("cantera_sensitivity_requires_declared_transition_state")
     result = _mapped_integration(config, ct)
+    try:
+        _check_barrier_step(target.forward_barrier_ev, measurement.shift_ev, target.temperature_k)
+    except ValueError as exc:
+        result["sensitivity"] = dict(
+            status="unresolved", **measurement.model_dump(), reason=str(exc)
+        )
+        return result
     endpoints = []
     for sign in (-1, 1):
         changed = config.model_dump(mode="json", exclude={"sensitivity"})
@@ -638,7 +744,7 @@ def _mapped_with_sensitivity(config, ct):
             name: (value - low["selectivity"][name]) / span
             for name, value in high["selectivity"].items()
         }
-        if low["selectivity"] is not None and high["selectivity"] is not None
+        if all(row["selectivity"] is not None for row in (low, result["endpoint"], high))
         else None,
     )
     if config.selectivity_products:
@@ -651,15 +757,28 @@ def _mapped_with_sensitivity(config, ct):
 def _steady_control(config, low, baseline, high, span):
     runs = (low, baseline, high)
     tolerance = config.network.residual_tolerance_s_inv
-    if any(
-        len(run["history"]) < 2
-        or any(
-            max(row["residual_s_inv"], row["residual_resolution_s_inv"]) > tolerance
-            for row in run["history"][-2:]
+    drift_limit = config.sensitivity.flux_drift_tolerance_per_site_s or tolerance
+    window = dict(
+        criterion="cantera_terminal_pair_residual_and_product_flux.v1",
+        flux_drift_tolerance_per_site_s=drift_limit,
+    )
+    if any(len(run["history"]) < 2 for run in runs):
+        return dict(status="steady_window_unresolved", reason="requires_two_sample_times", **window)
+    drift = max(
+        abs(
+            run["history"][-1]["reservoir_production_per_site_s"][name]
+            - run["history"][-2]["reservoir_production_per_site_s"][name]
         )
-        for run in runs
+        for run in runs for name in config.selectivity_products
+    )
+    window["max_product_flux_drift_per_site_s"] = drift
+    if any(
+        max(row["residual_s_inv"], row["residual_resolution_s_inv"]) > tolerance
+        for run in runs for row in run["history"][-2:]
     ):
-        return dict(status="steady_window_unresolved")
+        return dict(status="steady_window_unresolved", reason="surface_residual_unresolved", **window)
+    if drift > drift_limit:
+        return dict(status="steady_window_unresolved", reason="product_flux_drift_exceeds_tolerance", **window)
     factor = -Boltzmann * baseline["temperature_k"] / (elementary_charge * span)
     products = {}
     for name in config.selectivity_products:
@@ -677,17 +796,24 @@ def _steady_control(config, low, baseline, high, span):
             rate_control=factor * (math.log(fluxes[-1]) - math.log(fluxes[0])),
             selectivity_control=factor * (math.log(selectivities[-1]) - math.log(selectivities[0])),
         )
-    return dict(status="sampled_window_stationary", products=products, dimensionless=True)
+    return dict(status="sampled_window_stationary", products=products, dimensionless=True, **window)
 
 
 def cantera_compare(data):
     """Evaluate each complete condition independently and retain point failures."""
-    config = CanteraComparisonInput.model_validate(data)
+    # Validate batch identity once. Validate each physical input independently
+    # so a malformed saddle in one condition cannot discard the other runs.
+    config = _Comparison[_ConditionEnvelope].model_validate(data)
     ct = _load_cantera()
     rows = []
     for row in config.conditions:
         try:
-            result = _mapped_with_sensitivity(row.input, ct)
+            result = _mapped_with_sensitivity(_mapped_input(row.input), ct)
+        except ValidationError as exc:
+            error = exc.errors(include_input=False, include_url=False)[0]
+            field = ".".join(map(str, error["loc"]))
+            rows.append(dict(id=row.id, status="failed", field=field, reason=error["msg"]))
+            continue
         except (ValueError, ArithmeticError) as exc:
             rows.append(dict(id=row.id, status="failed", reason=str(exc)))
             continue

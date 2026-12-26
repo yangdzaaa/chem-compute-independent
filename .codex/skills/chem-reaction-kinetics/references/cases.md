@@ -345,6 +345,12 @@ MKM 的初始活度乘以每位点容量和模拟位点数得到粒子数。初�
 映射为原生 `lattice_kmc` 的独立 `inventory`，逐事件保留 `before`、`after`、规则和方向，按站点类型
 返回终态占据数和库存。各类型的格点数与 MKM 池容量必须成同一比例。该比例给出每模拟晶胞的
 MKM 参考位点数，乘以每参考位点、每单位活度的粒子数得到该组分的 `amount_per_activity`。
+对于已完成的产物轨迹，`product_selectivity.flux_per_site_s` 和 `denominator_per_site_s`
+按实际催化位点数归一化。与 MKM 在同一时间窗比较时用 `flux_per_reference_site_s`，
+并按 `product_order` 读取 `sampling_covariance_per_reference_site_s2`。由催化位点口径
+转换到参考位点口径时，通量乘以 `catalytic_sites_per_reference_site`，协方差乘以其平方。
+两个单位池各含一个格点时，转换因子为 2，选择性保持不变。按种子复算产物总数，
+并用实际时间窗与参考位点数核对结果。若仍有检查点，先用相同模型和种子续算至终点。
 `exchange_model="immigration_death"` 时，各储库独立处理补给与流出，
 仍受原生库存事件预算和截断诊断约束。
 

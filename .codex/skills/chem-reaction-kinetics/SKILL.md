@@ -412,6 +412,8 @@ For piecewise constant potential, pH or bulk activity, discover `schema=potentia
 
 Set `potential_protocol.selectivity_products` to declared reservoir product species when a staged trajectory has competing product channels. Each segment and the complete protocol report selectivity from signed net reservoir production integrated over their own durations. Net consumption or an unresolved denominator withholds the fraction. Read `denominator_resolution_per_site_s` for the numerical threshold, which is duration-weighted for the protocol. With `detail="summary"`, the segments retain condition evidence, endpoint inventories and signed yields. Read `condition_context` for the common temperature and reference state. Request `detail="full"` for sampled histories and individual rates. Both modes integrate the same trajectory. For stationary control, `steady_review` returns `degree_of_product_rate_control` and `degree_of_selectivity_control` for each declared product from the same paired barrier perturbations. Both derivatives are dimensionless and require resolved stationary product fluxes.
 
+Set `potential_protocol.track_extents=true` to integrate net forward minus reverse flux per reference site, keyed by transition state. Both detail levels retain segment and cumulative `extent_per_site`. Check `reaction_pathway.reference_steps` for direction and connectivity. The solver checks each species change against these extents and checks film inventory over the entire pulse sequence. A negative net extent indicates reverse conversion during that interval. An endpoint rate alone cannot recover this integral. Recheck stoichiometry and state continuity after a balance error. See the [finite-film example](../chem-electrocatalysis/SKILL.md) for a feed cut with net desorption. Leave the option off for ordinary trajectories.
+
 Complete the following feed-step fragment with the surface network and two zero-activity product reservoirs. For the synthetic test the two release steps share the same adsorbed precursor. Correct an undeclared or surface product name and resubmit the same protocol if validation blocks it.
 
 ```json mcp=chem_compute_campaign_plan_followups case=product-feed-step
@@ -872,6 +874,10 @@ For a historical input, `periodic_review` checks a supplied observation before k
 }
 ```
 
+Each of the three harmonic states needs a lowercase, 64-character hexadecimal OUTCAR digest. Use one-based integer indices for `excluded_imaginary_mode_indices`, an empty list at each minimum and one index at the saddle. When `modes` is present its consecutive indices and boolean imaginary flags must match that list. Check `rates[].neb_evidence.excluded_imaginary_mode_index` and `full_frequency_modes_checked`. The latter indicates a consistency check against all three supplied mode lists. A compact historical receipt omitting a list cannot establish that check. Digest syntax alone cannot verify the original files. For `invalid_neb_frequency_evidence`, re-export the harmonic states from the matching calculations before retrying. Keep the upstream endpoint and downhill checks separate.
+
+Use distinct `qualification_id` values and transition names. The consumer strips leading and trailing whitespace from both before joining the rate to its evidence. Check the emitted `qualification_id`, source direction and frequency digests before downstream replay.
+
 ```json mcp=chem_compute_campaign_plan_followups case=strict-neb-directions
 {
   "task": {
@@ -958,6 +964,20 @@ For a native Cantera surface calculation, discover the domain schema with a gate
 
 To cross-check your own open network, use `{"cantera_schema":"mapped"}` and pass it as `cantera_mapped.network`. Supply the reference site density in mol cm⁻² with its source, and partial and standard pressures in bar for every ideal-gas reservoir. The mapping supports neutral monodentate species and multiple conserved site pools, including spillover that preserves each pool inventory. It represents the pools in one ideal Cantera surface phase. The native phase density is the reference site density multiplied by the sum of pool capacities. Returned `coverage` is amount per reference site and each sample reports `pool_balance_error_per_reference_site`. The mapped equilibrium constants use the supplied free energies at the chosen temperature. Supply complete energy inputs for each new temperature. The endpoint derivative tests stationarity at the specified time. Use the internal MKM model for CHE, liquid activities, lateral interactions, coverage-dependent barriers and film transport. Correct the site mapping or use that model for multidentate species. [Cantera 3.1 surface thermodynamics](https://www.cantera.org/3.1/python/thermo.html)
 
+For surface mechanisms, compare the coverage derivative and its numerical resolution with the requested steady tolerance. Check `steady.residual_resolution_s_inv` even after a steady solve. The estimate uses spacing at the sum of the creation and destruction rates scaled by the number of reactions, in the same units as the residual. A smaller target remains unresolved. Keep the final transient history sample distinct from the optional steady solve.
+
+The [Cantera 3.1 diamond CVD example](https://cantera.org/3.1/examples/python/kinetics/diamond_cvd.html) identifies carbon transfer into the adjoining solid phase. This fixed-reservoir transient uses synthetic conditions. Read `rates.bulk_species_net_production.diamond["C(d)"]` in kmol m⁻² s⁻¹ and `rates.element_balance_error` across all phases. Omitting solid carbon leaves an apparent carbon deficit. Positive deposition at a transient endpoint does not establish steady growth.
+
+Check `gas_flux_resolution_per_site_s` on mapped networks or `rates.gas_flux_resolution` in native interface units. They use the larger of the rounding floor and the requested residual tolerance, converted by site density for a native interface. Below the combined product threshold, the signed fluxes remain available and selectivity is withheld. Steady log-rate control also requires positive resolved production in the baseline and both perturbations. Increase the observation horizon and check the residual, rate scale and numerical precision before tightening the tolerance. If `cantera_gas_pressure_out_of_range` appears, check the pressure units. The native gas state must reproduce the supplied total pressure to relative tolerance 1e−10.
+
+```json mcp=chem_compute_campaign_plan_followups case=cantera-diamond-flux
+{"task":{"task_id":"diamond-carbon","task_family":"microkinetics","gate_status":"PASS",
+  "handoff":{"cantera_surface":{"mechanism":"diamond.yaml","surface_phase":"diamond_100",
+    "temperature_k":1200,"pressure_pa":2666.447,"expected_site_density_mol_cm2":3e-9,
+    "gas_mole_fractions":{"H":0.002,"H2":0.988,"CH3":0.001,"CH4":0.009},
+    "surface_coverages":{"c6HH":1.0},"sample_times_s":[0,1e-7,1e-5],"time_s":0.001}}}}
+```
+
 ```json mcp=chem_compute_campaign_plan_followups case=cantera-mapped-open
 {"task":{"task_id":"cantera-mapped-fixture","task_family":"microkinetics","gate_status":"PASS",
   "handoff":{"cantera_mapped":{"site_density_mol_cm2":2e-9,
@@ -970,12 +990,40 @@ In the mapped example, the optional `sensitivity` reports finite-time coverage a
 Use the gated `{"cantera_schema":"compare"}` query to inspect the multi-condition input. Supply each condition with its own complete temperature, gas partial and standard pressures, and source. Compare coverage and signed production over the sampled history, site balance at each sample, and the standard-state log ratio of forward to reverse rates. `detail="summary"` keeps endpoints and comparison metrics. Resubmit individual failed conditions with corrected inputs. Positive resolved product fluxes support the optional selectivity derivative at the endpoint. That derivative describes the specified finite-time state. A steady-state control analysis requires stationary baseline and perturbed trajectories.
 
 ```json mcp=chem_compute_campaign_plan_followups case=cantera-compare-conditions
-{"task":{"task_family":"microkinetics","handoff":{"cantera_schema":"compare"}}}
+{"task":{"task_id":"compare-schema","task_family":"microkinetics","gate_status":"PASS","handoff":{"cantera_schema":"compare"}}}
 ```
 
-Complete the example by adding named `conditions` with `id` and `input` in the mapped-network schema.
+For a run, replace the schema query in `handoff` with `cantera_compare` containing named `conditions` with `id` and `input` in the mapped-network schema.
+
+For an executable comparison, use the synthetic two-step pathway below. Both reservoirs have the same composition and distinct labels. A has activity 1.5 and B has zero partial pressure. The site balance gives dθ/dt = 1.5 k₁(1−θ) − (k₁ + k₂)θ. Compare the full time series, signed fluxes and coverage derivative against this equation. Positive `B` means net production.
+
+```json mcp=chem_compute_campaign_plan_followups case=cantera-pathway
+{"task":{"task_id":"two-step","task_family":"microkinetics","gate_status":"PASS",
+  "handoff":{"cantera_mapped":{
+    "site_density_mol_cm2":2e-9,"site_density_ref":"synthetic","source":"two-step analytic",
+    "selectivity_products":["B"],"sensitivity":{"transition_state":"ads","shift_ev":0.0001},
+    "network":{"model":"open","pools":{"M":1},"initial":{"*":1,"X":0},
+      "time_s":50,"sample_times_s":[0,0.1,0.5,25],"residual_tolerance_s_inv":1e-8,
+      "species":{
+        "*":{"formula":"","charge":0,"sites":{"M":1},"g_ev":0,"evidence":"analytic","unit":"eV","temperature_k":300,"method_profile":"test","reference_state":"gas"},
+        "X":{"formula":"CO","charge":0,"sites":{"M":1},"g_ev":0,"evidence":"analytic","unit":"eV","temperature_k":300,"method_profile":"test","reference_state":"gas"},
+        "A":{"formula":"CO","charge":0,"sites":{},"g_ev":0,"evidence":"analytic","pressure_bar":0.75,"standard_pressure_bar":0.5,"unit":"eV","temperature_k":300,"method_profile":"test","reference_state":"gas"},
+        "B":{"formula":"CO","charge":0,"sites":{},"g_ev":0,"evidence":"analytic","pressure_bar":0,"standard_pressure_bar":2,"unit":"eV","temperature_k":300,"method_profile":"test","reference_state":"gas"}},
+      "steps":[
+        {"ts":"ads","reactants":{"A":1,"*":1},"products":{"X":1},"forward_barrier_ev":0.76,"imaginary_modes":1,"connectivity_evidence":"synthetic A to X","unit":"eV","temperature_k":300,"method_profile":"test","reference_state":"gas"},
+        {"ts":"release","reactants":{"X":1},"products":{"B":1,"*":1},"forward_barrier_ev":0.79,"imaginary_modes":1,"connectivity_evidence":"synthetic X to B","unit":"eV","temperature_k":300,"method_profile":"test","reference_state":"gas"}
+      ]}}}}}
+```
+
+For comparison put the complete `cantera_mapped` value in each `conditions[].input`. The list and distinct IDs must be valid. A failed physical input retains its ID and reason. Correct that point and retry it separately. Follow the [Cantera 3.1 interface rate units](https://cantera.org/3.1/python/kinetics.html). Use an integer count of one imaginary mode backed by connectivity evidence.
+
+The same lower bound applies to static MD-conditioned `sensitivity_ev` entries. For the two-marker CO and NH₃ example try `"sensitivity_ev":{"tsC":1e-30,"tsN":0.0001}`. The first entry should be unresolved, while the second retains signed derivative estimates. Retry `tsC` at 0.0001 eV. Keep the original mean activity fixed and check that the two product selectivity derivatives sum to zero.
+
+For paired rate control, raise `shift_ev` (or internal `steady_review.step_ev`) if `barrier_step_below_numerical_resolution` is returned. The baseline is retained. Both perturbed saddles must differ from the initial energy and the Eyring log-rate shift must exceed the trajectory solver's relative tolerance. This is a lower bound for attempting the derivative. Check convergence with multiple shifts and time horizons before interpreting it. See [SciPy's finite difference accuracy notes](https://docs.scipy.org/doc/scipy/reference/generated/scipy.differentiate.derivative.html).
 
 With at least two samples in the final stationary window of each baseline and perturbed run, `steady_control` may report dimensionless derivatives of log net rate and log selectivity. It estimates `-kBT × d ln(observable)/dG‡` while holding species energies and reservoirs fixed. The diagnostic withholds coefficients for unresolved steady residuals or nonpositive product fluxes. Consider longer windows and smaller energy perturbations when assessing a new system.
+
+For mapped sensitivity, inspect `steady_control.max_product_flux_drift_per_site_s`. The `cantera_terminal_pair_residual_and_product_flux.v1` criterion compares the last two samples in the baseline and both perturbations. Each surface residual and its rounding floor must meet the network tolerance. Each listed product's flux drift must meet `sensitivity.flux_drift_tolerance_per_site_s`, which defaults to the numerical value of `network.residual_tolerance_s_inv` on a per-reference-site basis. Choose an independent flux tolerance where the observable warrants it. If `product_flux_drift_exceeds_tolerance` appears, extend the horizon and choose well-separated late samples. A slowly releasing spectator can leave small coverage derivatives while production is still changing. The finite-time derivative remains available. Check longer windows and other initial populations before inferring a unique steady state.
 
 For a data-only CatMAP handoff, discover `{"catmap_schema":"export"}` or `{"catmap_schema":"readback"}`. The export records ordered descriptors, species, conditions and reversible barriers at the declared reference descriptor in a Chem Compute JSON receipt. Use the payload and its SHA-256 together for `catmap_readback`. You can attach a `result` with the CatMAP version, source SHA-256 and coverage points indexed by the exact exported descriptor values. Read back the missing point count and retain any original solver diagnostics. A native CatMAP setup needs separately reviewed species definitions, energy scaling and a descriptor model that reproduces the supplied conditions. This JSON format has no executable setup code and cannot express potential-dependent energetics. [CatMAP model setup](https://catmap.readthedocs.io/en/latest/tutorials/creating_a_microkinetic_model.html)
 
@@ -987,6 +1035,10 @@ Use CatMAP's signed `turnover_frequency_map` for replay. Its `production_rate_ma
 
 To reproduce the external run and round trip with CatMAP 0.3.1 at `ed04f914`, run `chem-compute-test packages/chem_compute_core/tests/test_campaign_handoffs.py -k native_catmap_dissociative_adsorption_replay` from a source checkout with the reviewed CatMAP source on the test interpreter's Python path. The test authors a fixed H₂ dissociation mechanism with frozen free energies, four temperature/pressure coordinates and a known equilibrium. It reads `coverage_map` and signed `turnover_frequency_map` from the external engine, then compares each reference condition through source MCP. This equilibrium example tests zero net flux and site occupancy. It does not qualify finite catalytic turnover or electrochemical kinetics. [CatMAP source revision](https://github.com/SUNCAT-Center/catmap/tree/ed04f9146a787b0e63b6febd96d8fe3b314c251b)
 
+For `selectivity_products`, explicitly include every selected gas in `gas_partial_pressures_bar`, including zero-pressure products. An omitted coverage can be a vacancy. The comparison returns its reconstructed value in `inferred_coverage`. The signed flux must match both the internally integrated endpoint and the mass-action rates at the supplied coverage. Inspect `net_gas_flux_external_minus_at_supplied_coverage_per_site_s` on disagreement. A small surface residual alone can hide a different stationary branch or inactive population.
+
+For an analytic replay, start with the `cantera-pathway` network above. Set A to 1.5 bar, B to 0 bar and both gas standards to 1 bar. Export both steps with equal forward and reverse barriers, a single descriptor at the reference point and `coverage_species=["X"]`. Read back θ = 1.5 k₁/(2.5 k₁+k₂) and signed A,B fluxes −k₂θ,+k₂θ with the source digest and `flux_tolerance_per_site_s=1e-7`. If an inert species occupies half the sites, halve θ and both fluxes and put that population in the initial state. Reusing the original fluxes should give `unresolved_or_disagrees`. For reactions with multiple copies of the same gas, verify stoichiometric factors from individual rates before replay. The [CatMAP 0.3.1 turnover function](https://github.com/SUNCAT-Center/catmap/blob/ed04f9146a787b0e63b6febd96d8fe3b314c251b/catmap/solvers/mean_field_solver.py) assigns a single signed contribution per gas in each reaction.
+
 ```json mcp=chem_compute_campaign_plan_followups case=catmap-data-export
 {"task":{"task_id":"catmap-data-only","task_family":"microkinetics","gate_status":"PASS",
   "handoff":{"catmap_export":{"model_profile":"synthetic","temperature_k":500.0,
@@ -997,6 +1049,31 @@ To reproduce the external run and round trip with CatMAP 0.3.1 at `ed04f914`, ru
       "forward_barrier_ev":0.6,"reverse_barrier_ev":0.7,"evidence":"synthetic"}],
     "source":"data contract example"}}}}
 ```
+
+For molecular reaction receipts, confirm that `imaginary_cm1` contains a single strictly negative frequency for each saddle and is empty for every participating minimum. If `frequencies_cm1` and `imaginary_modes` are present, verify their count, signs and zero-based `mode_index` against that same record. Molecular mode indices start at zero, whereas periodic OUTCAR mode indices start at one. On a mode mismatch, check the analysis segment and re-export the full matching conformer and IRC endpoints. Use numerical initial fractions and elapsed seconds, with integer segment indices. For a compact receipt the consumer can check only the fields supplied.
+
+### Fast closed reactions from a free-energy receipt
+
+Use the following synthetic reversible pair to check very fast interconversion. Request `chem_compute_project_free_energy` first. Insert its entire successful result as `task.handoff.free_energy` in the second request. Keep state identifiers, references, atom counts and endpoint connectivity together.
+
+```json mcp=chem_compute_project_free_energy case=fast-isomerization-free-energies
+{"temperature_k":300,"method_profile":"test",
+ "reference_stoichiometry":{"A":{"H2":-1},"B":{"H2":-1},"TS":{"H2":-1}},
+ "states":[
+  {"state_id":"A","unit":"eV","method_profile":"test","temperature_k":300,"delta_static_ev":0,"delta_frequency_ev":0,"delta_reference_ev":0,"evidence":["synthetic A frequency"],"net_formula":"H2","charge":0,"site":"top","reference_state":"gas-1bar","imaginary_modes":0,"trajectory":{"identity":"graph_preserved","retain_original_label":true,"initial":{"bonds":[[0,1]]},"final":{"bonds":[[0,1]]}}},
+  {"state_id":"B","unit":"eV","method_profile":"test","temperature_k":300,"delta_static_ev":0.02,"delta_frequency_ev":0,"delta_reference_ev":0,"evidence":["synthetic B frequency"],"net_formula":"H2","charge":0,"site":"top","reference_state":"gas-1bar","imaginary_modes":0,"trajectory":{"identity":"graph_preserved","retain_original_label":true,"initial":{"bonds":[[0,1]]},"final":{"bonds":[[0,1]]}}},
+  {"state_id":"TS","unit":"eV","method_profile":"test","temperature_k":300,"delta_static_ev":0.2,"delta_frequency_ev":0,"delta_reference_ev":0,"evidence":["synthetic TS frequency"],"net_formula":"H2","charge":0,"site":"top","reference_state":"gas-1bar","imaginary_modes":1,"trajectory":{"identity":"graph_preserved","retain_original_label":true,"initial":{"bonds":[[0,1]]},"final":{"bonds":[[0,1]]}}}]}
+```
+
+```json mcp=chem_compute_campaign_plan_followups case=fast-isomerization
+{"task":{"task_id":"fast-pair","task_family":"microkinetics","gate_status":"PASS","handoff":{"initial":{"A":1,"B":0},"time_s":1,"steps":[{"reactant":"A","product":"B","ts":"TS","verified_endpoints":["A","B"],"connectivity_evidence":"synthetic pair"}]}}}
+```
+
+At 300 K the barriers are 0.20 and 0.18 eV. For initial A, the B fraction is k₊(1−exp(−(k₊+k₋)t))/(k₊+k₋), approximately 0.315693407 at 1 s. The closed surface, unimolecular and reversible finite-film reference solvers use a [continuous-time Markov transition matrix](https://pmc.ncbi.nlm.nih.gov/articles/PMC4514821/) with [SciPy expm](https://docs.scipy.org/doc/scipy/reference/generated/scipy.linalg.expm.html). The `column_stochastic_expm.v1` method forms a short-time transition then doubles the time by squaring. It checks and corrects each column's roundoff before the next doubling. Inspect `propagation.max_column_defect_before_normalization` and compare the endpoint residual to `propagation.residual_resolution_s_inv`. Cancellation of large opposing fluxes limits the precision of that residual. On a transition mass failure, review rate signs, energy units, time and allowed species before retrying. This calculation concerns a closed transient and does not establish catalytic turnover.
+
+For a two-state generator, `analytic_reversible_pair.v1` evaluates the expression above with `expm1` to preserve small transient fractions. Larger networks use the column-conserving matrix algorithm. Check the slow channels separately when fast steps have already equilibrated.
+
+### External coverage replay
 
 ```json mcp=chem_compute_campaign_plan_followups case=external-kinetics-replay
 {

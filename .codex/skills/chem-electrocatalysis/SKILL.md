@@ -93,6 +93,41 @@ description: Use for electrocatalysis, electrode potentials, adsorption energies
 
 比较平均场与空间模型时，用相同时间窗。可把上面的分步转移网络映射到四个互相独立的位点，固定 0.05 V vs SHE，在 pH 1、0、1、0 下各保持 0.02 s。初态全空，不舍弃预平衡时间。用三态主方程积分得到空位、Hp*、H* 的时间平均占比分别约为 0.09505、0.84872、0.05623。核对平均场各段 `history` 的积分和 kMC 的 `windows.production.coverage`，避免拿末帧覆盖度与整段平均值比较。有限次 kMC 轨迹仍有抽样误差。
 
+## 分段电位下的净反应量与有限薄膜
+
+先向 `chem_compute_campaign_plan_followups` 传入 `{"task":{"task_family":"microkinetics","schema":"potential_protocol"}}` 核对当前字段。以下合成模型用两个不同的 CO 储库 A、B 表示进料与产物。三段电位依次为 0.05、0.20、0 V vs SHE，每段 3 s。吸附态间存在排斥，过渡态能量随覆盖度变化。末段切断 A 的体相进料，薄膜内的剩余 A 仍可参与反应。电位网格只提供插值，`constant_potential_verified` 保持为 `false`。本例没有独立的质子和电子储库。
+
+```json mcp=chem_compute_campaign_plan_followups case=film-pathway
+{"task":{"task_id":"film-pathway","task_family":"microkinetics","gate_status":"PASS",
+ "handoff":{
+  "model":"open","pools":{"M":1},"initial":{"*":1,"X":0},"residual_tolerance_s_inv":1e-8,
+  "species":{
+    "*":{"formula":"","charge":0,"sites":{"M":1},"g_ev":0,"evidence":"analytic","unit":"eV","temperature_k":300,"method_profile":"test","reference_state":"gas"},
+    "X":{"formula":"CO","charge":0,"sites":{"M":1},"g_ev":0,"evidence":"analytic","unit":"eV","temperature_k":300,"method_profile":"test","reference_state":"gas"},
+    "A":{"formula":"CO","charge":0,"sites":{},"g_ev":0,"evidence":"analytic","pressure_bar":0.75,"standard_pressure_bar":0.5,"unit":"eV","temperature_k":300,"method_profile":"test","reference_state":"gas"},
+    "B":{"formula":"CO","charge":0,"sites":{},"g_ev":0,"evidence":"analytic","pressure_bar":0,"standard_pressure_bar":2,"unit":"eV","temperature_k":300,"method_profile":"test","reference_state":"gas"}},
+  "steps":[
+    {"ts":"ads","reactants":{"A":1,"*":1},"products":{"X":1},"forward_barrier_ev":0.76,"imaginary_modes":1,"connectivity_evidence":"synthetic A to X","unit":"eV","temperature_k":300,"method_profile":"test","reference_state":"gas","coverage_barrier":{"slope_ev_per_amount":{"X":0.06},"reference_amount_per_site":{"X":0.25},"evidence":"synthetic saddle shift"}},
+    {"ts":"release","reactants":{"X":1},"products":{"B":1,"*":1},"forward_barrier_ev":0.79,"imaginary_modes":1,"connectivity_evidence":"synthetic X to B","unit":"eV","temperature_k":300,"method_profile":"test","reference_state":"gas"}],
+  "lateral_interactions":{"model":"quadratic_mean_field","interactions_ev_per_amount":{"X":{"X":0.04}},"evidence":"synthetic X repulsion"},
+  "film_boundary":{"A":{"initial_activity":0.1,"exchange_s_inv":0.5,"amount_per_site_per_activity":1.5,"evidence":"synthetic neutral film"}},
+  "potential_response":{"model":"linear_grand_free_energy_interpolation","potential_scale":"SHE",
+    "temperature_k":300,"reference_state":"gas","method_profile":"test",
+    "potential_v":0,"reference_potential_v":0,"points":[
+      {"potential_v":0,"surface_ev":{"*":0,"X":0},"transition_ev":{"ads":0.76,"release":0.79},"evidence":"synthetic zero"},
+      {"potential_v":0.2,"surface_ev":{"*":0,"X":-0.06},"transition_ev":{"ads":0.73,"release":0.77},"evidence":"synthetic high"}]},
+  "potential_protocol":{"track_extents":true,"detail":"summary","evidence":"synthetic pulses",
+    "stages":[
+      {"duration_s":3,"potential_v":0.05,"sample_times_s":[0,3]},
+      {"duration_s":3,"potential_v":0.2,"sample_times_s":[0,3]},
+      {"duration_s":3,"potential_v":0,"sample_times_s":[0,3],"reservoir":{"activities":{"A":0},"evidence":"cut feed"}}]}
+ }}}
+```
+
+读取各段 `prediction.extent_per_site` 和总计 `extent_per_site`。按 `reaction_pathway.reference_steps` 的方向积分正、逆通量之差，每个参考位点累计吸附约 1.35490，释放约 1.19570，差值与末态 X 覆盖度 0.15920 一致。末段吸附量约 −0.05577，说明该段净解吸。累计体相流入量与反应交换量之和应等于薄膜库存变化，见 `film_inventory.A`。若出现收支错误，核对库存单位、各段的衔接状态及物种计量。若出现 `potential_outside_sampled_grid_or_reference_missing`，补齐有依据的参考点和采样区间后重算，禁止用外推填补。
+
+分步 CHE 算例也可去掉顶层 `time_s` 和 `sample_times_s`，增加 `"potential_protocol":{"track_extents":true,"evidence":"synthetic pH step","stages":[{"duration_s":0.02},{"duration_s":0.02,"ph":0}]}`。按质子和电子储库分别核对 `p` 和 `e-transfer` 的净反应量与带符号产量。恒定电位下 pH 变化仍会影响本例的质子转移。
+
 ## 参考态与振动修正
 
 在分步 CHE 算例中检查 `integrated_balance_error` 的 `elements_per_site` 和 `charge_e_per_site`。它们以每个参考位点为单位，合并表面覆盖度变化与储库净产量。分段计算还会用初始覆盖度、最后覆盖度及累计产量检查整个过程。接近零表示该模型的收支闭合，仍须独立检查真实物种和反应方向。

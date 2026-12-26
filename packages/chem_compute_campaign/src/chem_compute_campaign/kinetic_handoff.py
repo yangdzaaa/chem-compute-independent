@@ -323,8 +323,9 @@ def kinetic_transient(data):
                 "reverse_s_inv": reverse,
             }
         )
-    with np.errstate(over="raise", invalid="raise"):
-        theta = expm(generator * network.time_s) @ np.array(list(network.initial.values()))
+    theta, propagation = propagate_closed_network(
+        generator, network.time_s, np.array(list(network.initial.values()))
+    )
     if not np.isfinite(theta).all() or theta.min() < -1e-12 or abs(theta.sum() - 1) > 1e-8:
         raise ValueError("numerical_site_balance_failure")
     coverage = dict(zip(index, theta.tolist(), strict=True))
@@ -335,6 +336,7 @@ def kinetic_transient(data):
         )
     return {
         "type": "closed_single_site_transient",
+        "propagation": propagation,
         "model": "Eyring transmission=1",
         "reference": reference,
         "temperature_k": energy.temperature_k,
@@ -349,3 +351,54 @@ def kinetic_transient(data):
         ],
         "residual_s_inv": float(max(abs(generator @ theta))),
     }
+
+
+def propagate_closed_network(generator, time_s, initial):
+    """Propagate a column-conservative generator without squaring away probability mass.
+
+    Evaluate the short-time transition with SciPy, then use the Markov semigroup
+    law. Correct roundoff per starting state at every doubling. Renormalizing
+    only the final mixture could change the weights of disconnected classes.
+    """
+    if not np.isfinite(generator).all() or not math.isfinite(time_s) or time_s <= 0:
+        raise ValueError("invalid_closed_kinetic_generator_or_horizon")
+    exit_rate = float(np.max(-np.diag(generator)))
+    if len(generator) == 2 and exit_rate:
+        # Exact two-state exponential. Avoid cancellation for a short pulse
+        # and retain the rare equilibrium state for a strongly biased pair.
+        forward, reverse = float(generator[1, 0]), float(generator[0, 1])
+        total = forward + reverse
+        decay = math.exp(-total * time_s)
+        moved = -math.expm1(-total * time_s)
+        up, down = forward / total * moved, reverse / total * moved
+        transition = np.array([[decay + down, down], [up, decay + up]])
+        squarings = 0
+        method = "analytic_reversible_pair.v1"
+    else:
+        # Bound exit_rate * dt by one without forming an overflowing full-time product.
+        squarings = max(0, math.ceil(math.log2(exit_rate) + math.log2(time_s))) if exit_rate else 0
+        step = math.ldexp(time_s, -squarings)
+        transition = expm(generator * step)
+        method = "column_stochastic_expm.v1"
+    max_defect = 0.0
+    tolerance = 32 * np.finfo(float).eps * len(generator)
+    for i in range(squarings + 1):
+        if not np.isfinite(transition).all() or transition.min() < -tolerance:
+            raise ValueError("invalid_closed_kinetic_transition_probability")
+        np.maximum(transition, 0, out=transition)
+        mass = transition.sum(axis=0)
+        defect = float(np.max(np.abs(mass - 1)))
+        if defect > tolerance:
+            raise ValueError("closed_kinetic_transition_mass_failure")
+        max_defect = max(max_defect, defect)
+        transition /= mass
+        if i < squarings:
+            transition = transition @ transition
+    population = transition @ initial
+    return population, dict(
+        method=method,
+        squarings=squarings,
+        max_column_defect_before_normalization=max_defect,
+        residual_resolution_s_inv=float(np.max(np.spacing(np.abs(generator) @ population)))
+        * len(generator),
+    )

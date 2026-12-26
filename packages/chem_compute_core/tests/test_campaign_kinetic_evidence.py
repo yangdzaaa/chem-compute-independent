@@ -1,0 +1,740 @@
+"""Source stdio checks against native multiphase balances and analytic pathways."""
+
+import json
+import math
+from copy import deepcopy
+from hashlib import sha256
+from pathlib import Path
+
+import numpy as np
+import pytest
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+from scipy.constants import Avogadro, Boltzmann, Planck, elementary_charge, physical_constants
+from scipy.integrate import solve_ivp
+from scipy.linalg import expm
+
+TOOL = "chem_compute_campaign_plan_followups"
+KT = Boltzmann * 300 / elementary_charge
+
+
+def example(case):
+    return skill_example("chem-reaction-kinetics", TOOL, case=case)["task"]["handoff"]
+
+
+@pytest.fixture(scope="module")
+def run(tmp_path_factory):
+    root = str(tmp_path_factory.mktemp("campaign-kinetic-evidence"))
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": root, "CHEM_COMPUTE_EVIDENCE_ROOT": root,
+    })
+    try:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["status"] == "ok"
+        tools = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "compute", "tool": TOOL, "detail": "full",
+        }, 3)["tools"]
+        assert tools[0]["inputSchema"]["required"] == ["task"]
+        protocol = call_mcp_tool(process, TOOL, {
+            "task": {"task_family": "microkinetics", "schema": "potential_protocol"}
+        }, 4)["schema"]
+        assert protocol["$defs"]["PotentialProtocol"]["properties"]["track_extents"]["default"] is False
+        compare = skill_example("chem-reaction-kinetics", TOOL, case="cantera-compare-conditions")
+        schema = call_mcp_tool(process, TOOL, compare, 5)["required_followups"][0]
+        assert "CanteraMappedInput" in schema["$defs"]
+        counter = 5
+
+        def invoke(handoff, failure=None, *, energy=None):
+            nonlocal counter
+            if energy is not None:
+                free = "chem_compute_project_free_energy"
+                counter += 1
+                fields = call_mcp_tool(process, "chem_compute_list_tools", {
+                    "server": "compute", "tool": free, "detail": "full",
+                }, counter)["tools"][0]["inputSchema"]["required"]
+                assert set(fields) <= energy.keys()
+                counter += 1
+                receipt = call_mcp_tool(process, free, energy, counter)
+                assert receipt["status"] == "ok"
+                handoff = dict(handoff, free_energy=receipt)
+            counter += 1
+            task = dict(task_family="microkinetics", gate_status="PASS", task_id="check",
+                        handoff=handoff)
+            reply = call_mcp_tool(process, TOOL, {"task": task}, counter)
+            assert reply["can_promote_to_success"] is False
+            if failure:
+                assert reply["status"] == "BLOCK" and failure in repr(reply["caveats"]), reply
+                assert not reply["required_followups"]
+                return None
+            assert reply["status"] == "ok", reply["caveats"]
+            return reply["required_followups"][0]
+
+        for mode, field in (("surface", "mechanism"), ("mapped", "network"), ("compare", "conditions")):
+            assert field in invoke({"cantera_schema": mode})["properties"]
+        yield invoke
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_diamond_material_balance_and_precision_floor(run):
+    ct = pytest.importorskip("cantera")
+    payload = example("cantera-diamond-flux")
+    cfg = payload["cantera_surface"]
+    out = run(payload)
+    assert out["endpoint_kind"] == "transient"
+    assert out["rates"] == out["history"][-1]["rates"]
+    assert out["provenance"]["scientific_qualification"] == "not_assessed"
+    assert out["cantera_version"] == ct.__version__
+    assert out["standard_state"]["site_density_native_kmol_m2"] == pytest.approx(3e-8)
+    # Reconstruct production from integer reaction stoichiometry and progress,
+    # independently of the interface production vectors used by the handoff.
+    phase = ct.Interface(str(Path(ct.__file__).parent / "data" / "diamond.yaml"), "diamond_100")
+    nu = phase.product_stoich_coeffs - phase.reactant_stoich_coeffs
+    for row in out["history"]:
+        rate = row["rates"]
+        flux = nu @ np.array(rate["net_rates_of_progress"])
+        observed = rate["species_net_production"] | rate["gas_species_net_production"]
+        observed |= rate["bulk_species_net_production"]["diamond"]
+        assert observed == pytest.approx(dict(zip(phase.kinetics_species_names, flux, strict=True)),
+                                         abs=1e-16)
+        assert abs(rate["site_balance_derivative_s_inv"]) < 1e-7
+        assert set(rate["element_balance_error"]) == {"C", "H"}
+        assert max(map(abs, rate["element_balance_error"].values())) < 1e-16
+    assert observed["C(d)"] > 1e-8
+    cfg["expected_site_density_mol_cm2"] *= 10
+    run(payload, "site_density_mismatch")
+    platinum = example("cantera-surface-native")
+    config = platinum["cantera_surface"]
+    baseline = run(platinum)
+    assert baseline["rates"]["bulk_species_net_production"] == {}
+    assert baseline["steady"]["status"] == "within_tolerance"
+    config["steady_tolerance_s_inv"] = baseline["steady"]["residual_resolution_s_inv"] / 2
+    tight = run(platinum)
+    assert tight["steady"]["status"] == "unresolved"
+    assert tight["coverage"] == baseline["coverage"]
+    assert tight["steady"]["residual_resolution_s_inv"] > config["steady_tolerance_s_inv"]
+
+
+def analytic(t, shift=0, activity=1.5):
+    k1, k2 = [Boltzmann * 300 / Planck * math.exp(-b / KT) for b in (0.76 + shift, 0.79)]
+    decay = (1 + activity) * k1 + k2
+    x = -activity * k1 * math.expm1(-decay * t) / decay
+    return x, {"A": k1 * (x - activity * (1 - x)), "B": k2 * x}
+
+
+def test_surface_pathway_analytic_rates_and_signed_control(run):
+    pytest.importorskip("cantera")
+    args = example("cantera-pathway")
+    cfg = args["cantera_mapped"]
+    out = run(args)
+    assert out["scientific_qualification"] == "not_assessed"
+    assert out["gas_standard_pressures_bar"] == {"A": 0.5, "B": 2.0}
+    assert out["reaction_order"] == ["ads", "release"]
+    assert out["comparison"]["history_max_abs_coverage_difference"] < 1e-8
+    for row in out["history"]:
+        x, flux = analytic(row["time_s"])
+        assert row["coverage"] == pytest.approx({"X": x, "*": 1 - x}, abs=1e-8)
+        assert row["reservoir_production_per_site_s"] == pytest.approx(flux, abs=1e-8)
+        assert row["selectivity"] == ({"B": 1} if x else None)
+        assert abs(row["site_balance_error"]) < 1e-10
+    h = cfg["sensitivity"]["shift_ev"]
+    high, low = analytic(50, h), analytic(50, -h)
+    response = out["sensitivity"]
+    assert response["coverage_per_ev"]["X"] == pytest.approx((high[0] - low[0]) / (2 * h), abs=1e-7)
+    expected = KT * math.log(low[1]["B"] / high[1]["B"]) / (2 * h)
+    product = response["steady_control"]["products"]["B"]
+    assert product["rate_control"] == pytest.approx(expected, abs=1e-7)
+    assert product["selectivity_control"] == pytest.approx(0)
+    for small in (1e-30, 0.6 * math.ulp(0.76)):
+        cfg["sensitivity"]["shift_ev"] = small
+        limited = run(args)
+        assert limited["endpoint"] == out["endpoint"]
+        assert limited["sensitivity"]["status"] == "unresolved"
+        assert limited["sensitivity"]["reason"] == "barrier_step_below_numerical_resolution"
+        assert "steady_control" not in limited["sensitivity"]
+    cfg["sensitivity"]["shift_ev"] = h
+    assert run(args) == out
+
+
+def test_internal_control_and_mode_count_are_resolved_before_use(run):
+    network = example("cantera-pathway")["cantera_mapped"]["network"]
+    step = network["steps"][0]
+    for value in (True, 1.0):
+        step["imaginary_modes"] = value
+        run(network, "imaginary_modes_requires_integer_count")
+    step["imaginary_modes"] = 1
+    review = network["steady_review"] = dict(
+        initials=[{"*": 0, "X": 1}], coverage_tolerance=1e-6, product="B", step_ev=1e-30,
+    )
+    unresolved = run(network)["steady_review"]
+    assert unresolved["status"] == "consistent_sampled_endpoints"
+    assert unresolved["control_unavailable"] == "barrier_step_below_numerical_resolution"
+    assert "degree_of_rate_control" not in unresolved
+    review["step_ev"] = 1e-4
+    control = run(network)["steady_review"]["degree_of_rate_control"]
+    assert sum(control.values()) == pytest.approx(1.0, abs=1e-6)
+    assert control["ads"] == pytest.approx(
+        KT * math.log(analytic(50, -1e-4)[1]["B"] / analytic(50, 1e-4)[1]["B"]) / 2e-4,
+        abs=1e-7,
+    )
+
+
+def test_invalid_batch_member_does_not_discard_other_conditions(run):
+    pytest.importorskip("cantera")
+    args = example("cantera-pathway")
+    good = args["cantera_mapped"]
+    del good["sensitivity"]
+    single = run(args)
+    rows = []
+    for name in ("valid", "barrier", "electrode", "pressure", "film", "modes", "repeated"):
+        rows.append(dict(id=name, input=deepcopy(good)))
+    rows[1]["input"]["network"]["steps"][0]["forward_barrier_ev"] = -0.01
+    rows[2]["input"]["network"]["che"] = {"ph": 1}
+    rows[3]["input"]["network"]["species"]["A"]["pressure_bar"] = 0
+    rows[4]["input"]["network"]["film_boundary"] = {"A": {}}
+    rows[5]["input"]["network"]["steps"][1]["imaginary_modes"] = True
+    compare = {"conditions": rows}
+    batch = {"cantera_compare": compare}
+    result = run(batch)
+    assert (result["evaluated"], result["failed"]) == (2, 5)
+    done, barrier, che, pressure, film, modes, last = result["conditions"]
+    assert done["endpoint"] == last["endpoint"] == single["endpoint"]
+    assert "history" not in done
+    assert barrier["field"] == "network.steps.0.forward_barrier_ev"
+    assert "does_not_support_electrochemical" in che["reason"]
+    assert "positive_total_ideal_gas" in pressure["reason"]
+    assert "dynamic_inventory" in film["reason"]
+    assert modes["field"] == "network.steps.1.imaginary_modes"
+    rows[1]["input"] = good
+    compare.update(detail="full", conditions=rows[1:2])
+    assert run(batch)["conditions"][0]["history"] == single["history"]
+    compare["conditions"] *= 2
+    run(batch, "condition_ids_must_be_distinct")
+
+
+def electrochemistry(case):
+    return skill_example("chem-electrocatalysis", TOOL, case=case)["task"]["handoff"]
+
+
+def film_reference(_t, y, voltage, bulk):
+    """Reduced system integrated independently of the full BDF network."""
+    x, film = y[:2]
+    mu = -0.3 * voltage + 0.04 * x
+    prefactor = Boltzmann * 300 / Planck
+    ads = prefactor * math.exp(-(0.76 - 0.15 * voltage + 0.06 * (x - 0.25)) / KT)
+    uptake = ads * ((1 - x) * film / 1.5 - x * math.exp(mu / KT))
+    release = prefactor * x * math.exp(-(0.79 - 0.1 * voltage - mu) / KT)
+    exchange = 0.5 * (1.5 * bulk - film)
+    return uptake - release, exchange - uptake, uptake, release, exchange
+
+
+def test_film_pathway_against_reduced_radau_and_recovery(run):
+    data = electrochemistry("film-pathway")
+    result = run(data)
+    assert result["reaction_pathway"]["reference_steps"] == data["steps"]
+    assert result["reaction_pathway"]["lateral_interactions"] == data["lateral_interactions"]
+    protocol = data["potential_protocol"]
+    protocol["detail"] = "full"
+    full = run(data)
+    assert full["extent_per_site"] == result["extent_per_site"]
+    start = np.array([0.0, 0.15, 0.0, 0.0, 0.0])
+    for row, short, voltage, bulk in zip(
+        full["segments"], result["segments"], (0.05, 0.2, 0.0), (1.5, 1.5, 0.0), strict=True,
+    ):
+        prediction = row["prediction"]
+        assert prediction["extent_per_site"] == short["prediction"]["extent_per_site"]
+        assert "history" not in short["prediction"]
+        assert row["potential_response"]["constant_potential_verified"] is False
+        ref = solve_ivp(film_reference, (0, 3), start, args=(voltage, bulk), method="Radau",
+                        rtol=1e-11, atol=1e-13)
+        assert ref.success
+        final = ref.y[:, -1]
+        x, film = final[:2]
+        assert prediction["coverage"]["X"] == pytest.approx(x, abs=1e-9)
+        assert prediction["history"][0]["film_activities"]["A"] == pytest.approx(start[1] / 1.5, abs=1e-9)
+        assert prediction["film_boundary"]["A"]["inventory_per_site"] == pytest.approx(film, abs=1e-9)
+        assert prediction["extent_per_site"] == pytest.approx({
+            "ads": final[2] - start[2], "release": final[3] - start[3],
+        }, abs=1e-9)
+        ads, release = prediction["rates"]
+        assert ads["instantaneous_forward_barrier_ev"] == pytest.approx(
+            0.76 - 0.15 * voltage + 0.06 * (x - 0.25), abs=1e-9)
+        for rate, delta in ((ads, -0.3 * voltage + 0.04 * x), (release, 0.3 * voltage - 0.04 * x)):
+            assert rate["instantaneous_reaction_ev"] == pytest.approx(delta, abs=1e-9)
+            assert KT * math.log(rate["instantaneous_reverse_s_inv"] / rate["instantaneous_forward_s_inv"]) == pytest.approx(delta, abs=1e-9)
+        start = final
+    assert prediction["extent_per_site"]["ads"] < 0
+    assert result["extent_per_site"] == pytest.approx({"ads": final[2], "release": final[3]}, abs=1e-9)
+    assert result["yield_per_site"] == pytest.approx({"A": -final[2], "B": final[3]}, abs=1e-9)
+    inventory = result["film_inventory"]["A"]
+    assert inventory["integrated_bulk_influx_per_site"] == pytest.approx(final[4], abs=1e-9)
+    assert abs(inventory["closure_error_per_site"]) < 1e-12
+    protocol["stages"][1]["potential_v"] = math.nextafter(0.2, math.inf)
+    run(data, "potential_protocol_condition_failed:1:potential_outside_sampled_grid")
+    protocol["stages"][1]["potential_v"] = 0.2
+    slope = data["steps"][0]["coverage_barrier"]["slope_ev_per_amount"]
+    slope["X"] = 4.0
+    run(data, "potential_protocol_integration_failed:0:coverage_dependent_barrier_out_of_range")
+    slope["X"] = 0.06
+    assert run(data) == full
+    del protocol["track_extents"]
+    legacy = run(data)
+    assert "reaction_pathway" not in legacy and "extent_per_site" not in legacy
+    assert legacy["yield_per_site"] == pytest.approx(full["yield_per_site"], abs=1e-9)
+
+
+def test_che_extents_charge_inventory_and_reversed_transition_states(run):
+    data = electrochemistry("split_che")
+    baseline = run(data)
+    del data["time_s"]
+    data["potential_protocol"] = dict(
+        evidence="synthetic pH step", track_extents=True,
+        stages=[{"duration_s": 0.02}, {"duration_s": 0.02, "ph": 0}],
+    )
+    out = run(data)
+    assert baseline["che"]["shifts"] == out["segments"][0]["che"]["shifts"]
+    state = np.array([1.0, 0, 0])
+    for segment, ph in zip(out["segments"], [1, 0], strict=True):
+        proton = KT * math.log(10) * (ph - 2)
+        electron = 0.05 - (0.1 - 2 * KT * math.log(10))
+        shifts = segment["che"]["shifts"]
+        assert shifts["p"]["reaction_shift_ev"] == pytest.approx(proton)
+        assert shifts["e-transfer"]["reaction_shift_ev"] == pytest.approx(electron)
+        p, e = (Boltzmann * 300 / Planck * np.exp(-(0.64 + delta * np.array([alpha, alpha - 1])) / KT)
+                for delta, alpha in [(proton, 0.3), (electron, 0.6)])
+        generator = np.array([[-p[0], p[1], 0], [p[0], -p[1] - e[0], e[1]], [0, e[0], -e[1]]])
+        final = expm(0.02 * generator) @ state
+        prediction = segment["prediction"]
+        assert prediction["coverage"] == pytest.approx(
+            dict(zip(["*", "Hp*", "H*"], final, strict=True)), abs=1e-9)
+        assert prediction["extent_per_site"] == pytest.approx({
+            "p": state[0] - final[0], "e-transfer": final[2] - state[2],
+        }, abs=1e-9)
+        state = final
+    assert out["yield_per_site"] == pytest.approx({"H+": state[0] - 1, "e": -state[2]}, abs=1e-9)
+    assert abs(out["integrated_balance_error"]["charge_e_per_site"]) < 1e-12
+    for step in data["steps"]:
+        step["reactants"], step["products"] = step["products"], step["reactants"]
+    data["che"]["transfer_coefficients"] = {"p": 0.7, "e-transfer": 0.4}
+    reverse = run(data)
+    assert reverse["yield_per_site"] == pytest.approx(out["yield_per_site"], abs=1e-10)
+    assert reverse["extent_per_site"] == pytest.approx(
+        {name: -value for name, value in out["extent_per_site"].items()}, abs=1e-10)
+
+
+@pytest.mark.parametrize(("corrupt", "failure"), [
+    ("extent", "integrated_reaction_extent_balance_failure"),
+    ("film", "integrated_film_inventory_balance_failure"),
+])
+def test_protocol_detects_disconnected_inventory_or_step(corrupt, failure):
+    from chem_compute_campaign.kinetic_conditions import potential_protocol
+    from chem_compute_campaign.open_kinetics import open_transient
+
+    def solve(document, **options):
+        out = open_transient(document, **options)
+        if corrupt == "extent":
+            out["extent"][1] += 0.1
+        else:
+            out["film_boundary"]["A"]["activity"] += 0.1
+        return out
+
+    with pytest.raises(ValueError, match=failure):
+        potential_protocol(electrochemistry("film-pathway"), solve)
+
+
+def test_catmap_replay_rechecks_flux_at_each_stationary_population(run):
+    for mode, name in [("export", "steps"), ("readback", "comparison")]:
+        assert name in run({"catmap_schema": mode})["properties"]
+    net = example("cantera-pathway")["cantera_mapped"]["network"]
+    net["species"]["A"].update(pressure_bar=1.5, standard_pressure_bar=1)
+    net["species"]["B"]["standard_pressure_bar"] = 1
+    net["species"]["inert"] = dict(net["species"]["X"], formula="N2")
+    net["initial"]["inert"] = 0
+    args = example("catmap-data-export")
+    export = args["catmap_export"]
+    export.update(
+        species_names=list(net["species"]), coverage_species=["X", "inert"], temperature_k=300,
+        pressure_bar=1.5, gas_partial_pressures_bar={"A": 1.5, "B": 0}, descriptor_values=[[-0.2]],
+        selectivity_products=["*"], steps=[
+            dict(id=s["ts"], reactants=s["reactants"], products=s["products"],
+                 forward_barrier_ev=s["forward_barrier_ev"], reverse_barrier_ev=s["forward_barrier_ev"],
+                 evidence="analytic")
+            for s in net["steps"]
+        ],
+    )
+    run(args, "selectivity_products_must_be_declared_gas_species")
+    export["selectivity_products"] = ["B"]
+    out = run(args)
+    x, signed = analytic(math.inf)
+    point = dict(coverage={"X": x, "inert": 0}, descriptor=[-0.2], net_gas_flux_per_site_s=signed)
+    receipt = dict(payload=out["payload"], payload_sha256=out["payload_sha256"],
+                   comparison=dict(network=net, flux_tolerance_per_site_s=1e-7))
+    read = {"catmap_readback": receipt}
+
+    def compare():
+        source = json.dumps(point, sort_keys=True).encode()
+        receipt["result"] = dict(source_version="analytic", source_sha256=sha256(source).hexdigest(),
+                                 points=[point])
+        result = run(read)
+        assert result["readback"]["evaluated_points"] == 1
+        assert result["readback"]["evidence_kind"] == "caller_supplied_replay"
+        return result["comparison"]
+
+    assert run(read)["comparison"]["status"] == "reference_descriptor_result_missing"
+    original = compare()
+    assert original["flow_status"] == "within_tolerance"
+    assert original["inferred_coverage"]["*"] == pytest.approx(1 - x)
+    point["coverage"] = {"X": x / 2, "inert": 0.5}
+    conflict = compare()
+    assert conflict["external_residual_s_inv"] < 1e-10
+    assert conflict["net_gas_flux_external_minus_internal_per_site_s"]["B"] == pytest.approx(0, abs=1e-10)
+    assert conflict["net_gas_flux_external_minus_at_supplied_coverage_per_site_s"] == pytest.approx(
+        {key: value / 2 for key, value in signed.items()}, abs=1e-10)
+    assert conflict["flow_status"] == "unresolved_or_disagrees"
+    net["initial"].update({"*": 0.5, "inert": 0.5})
+    point["net_gas_flux_per_site_s"] = {key: value / 2 for key, value in signed.items()}
+    assert compare()["flow_status"] == "within_tolerance"
+    del point["net_gas_flux_per_site_s"]
+    assert compare()["flow_status"] == "not_supplied"
+    point["coverage"]["inert"] = 0.9
+    assert compare()["status"] == "external_site_inventory_unresolved"
+    point["coverage"]["inert"] = 0.5
+    net["steps"][0]["forward_barrier_ev"] += 0.02
+    assert compare()["reason"] == "stoichiometry_or_reference_barriers"
+    net["steps"][0]["forward_barrier_ev"] = 0.76
+    net["sample_times_s"] = []
+    assert compare()["status"] == "internal_steady_window_unresolved"
+    net["film_boundary"] = electrochemistry("film-pathway")["film_boundary"]
+    assert compare()["status"] == "unsupported_network"
+    receipt["payload"]["conditions"]["temperature_k"] = 350
+    run(read, "payload_digest_mismatch")
+
+
+def test_film_flux_basis_different_pool_sizes_and_resumed_sampling(tmp_path, monkeypatch):
+    from test_bridge_workflows import (
+        _bridge_process,
+        _two_film_pools,
+        kinetics_case,
+        observation,
+        task,
+    )
+    from test_md_profile_handoff import coupled
+
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    args = kinetics_case("finite-film-scheduled-refill")
+    scope = {k: v for k, v in args.items() if k not in {"snapshot_page", "since_token"}}
+    net = _two_film_pools(coupled(None))
+    del net["md_analysis"], net["local_activity"]
+    for name in ("CO", "NH3"):
+        net["species"][name]["activity"] = 0.1
+    net["pools"]["bridge"] = net["initial"]["vacant-bridge"] = 0.5
+    view = args["snapshot_page"]["inspect"]["finite_film"]
+    with _bridge_process() as process:
+        batch = scope | {"items": [task("mean", net), observation("other")], "detail_ids": ["mean"]}
+        published = call_mcp_tool(process, TOOL, {"task": batch}, 4)
+        assert published["status"] == "ok"
+        args["since_token"] = published["snapshot_token"]
+        assert "site_counts_disagree" in repr(call_mcp_tool(process, TOOL, {"task": args}, 5)["caveats"])
+        view["site_count"] = 3
+        view["components"][0]["site_count"] = 2
+        # Both reservoirs use one particle per reference site at 1 mol/L.
+        # Using three physical sites to infer the reference volume is wrong.
+        view.update(volume_nm3=2e24 / Avogadro, volume_source_ref="synthetic unit activity")
+        for i, (change, reason) in enumerate((
+            ({"volume_nm3": 3e24 / Avogadro}, "volume_disagrees_with_ideal_1M_capacity"),
+            ({"volume_source_ref": None}, "volume_and_source_together"),
+            ({"exchange_model": "closed"}, "refill_requires_open_exchange"),
+            ({"refill_protocols": {"unknown": view["refill_protocols"]["CO"]}},
+             "refill_requires_mapped_reservoir"),
+            ({"product_barrier_covariance": dict(
+                steps=view["product_steps"], covariance_ev2=[[0.01, 0], [0, 0.01]], source_ref="synthetic",
+            )}, "conditional_barrier_covariance_requires_shared_precursor"),
+        ), 10):
+            invalid = deepcopy(args)
+            invalid["snapshot_page"]["inspect"]["finite_film"].update(change)
+            denied = call_mcp_tool(process, TOOL, {"task": invalid}, i)
+            assert denied["status"] == "BLOCK" and reason in repr(denied["caveats"])
+        partial = call_mcp_tool(process, TOOL, {"task": args}, 6)["finite_film"]
+        assert partial["status"] == "partial" and partial["product_selectivity"] is None
+    del view["stop_time_s"]
+    view["checkpoint"] = partial["checkpoint"]
+    with _bridge_process() as restarted:
+        out = call_mcp_tool(restarted, TOOL, {"task": args}, 7)["finite_film"]
+        del view["checkpoint"]
+        assert call_mcp_tool(restarted, TOOL, {"task": args}, 8)["finite_film"] == out
+    selected = out["product_selectivity"]
+    assert selected["normalization"] == "per_catalytic_site"
+    assert selected["catalytic_sites_per_reference_site"] == 1.5
+    assert out["reference_sites_per_cell"] == 2
+    assert out["volume"]["value_nm3"] == pytest.approx(2e24 / Avogadro)
+    assert out["amount_per_activity"] == {"CO": 2, "NH3": 2}
+    assert all(r["inventory_audit"]["status"] == "verified" for r in out["replicas"])
+    names = selected["product_order"]
+    counts = np.array([[r["product_counts"][n] for n in names] for r in out["replicas"]])
+    assert counts.sum() > 0
+    for label, count in (("site", 3), ("reference_site", 2)):
+        flux = counts / (count * net["time_s"])
+        assert selected[f"flux_per_{label}_s"] == pytest.approx(dict(zip(names, flux.mean(0), strict=True)))
+        assert np.asarray(selected[f"sampling_covariance_per_{label}_s2"]) == pytest.approx(
+            np.cov(flux.T, ddof=1) / len(flux))
+
+
+def test_neb_consumer_keeps_source_identity_and_rejects_invalid_mode_receipts(run):
+    from test_periodic_neb_handoff import network, receipt
+
+    report = receipt()
+    net = network(report)
+    net["steps"][-1]["ts"] = " diffusion "
+    baseline = run(net)["rates"][-1]
+    assert baseline["ts"] == "diffusion"
+    assert baseline["neb_evidence"]["qualification_id"] == report["qualification_id"]
+    assert baseline["neb_evidence"]["full_frequency_modes_checked"] is False
+    states = report["harmonic_barriers"]["states"]
+    for label, state in states.items():
+        state["modes"] = [{"index": 1, "imaginary": label == "transition"}]
+    complete = run(net)["rates"][-1]
+    assert complete["neb_evidence"]["full_frequency_modes_checked"] is True
+    assert complete["neb_evidence"]["excluded_imaginary_mode_index"] == 1
+    saddle = states["transition"]
+    for key, bad in (
+        ("outcar_sha256", "truncated"),
+        ("outcar_sha256", True),
+        ("excluded_imaginary_mode_indices", [False]),
+        ("excluded_imaginary_mode_indices", [0]),
+        ("excluded_imaginary_mode_indices", "1"),
+        ("modes", [{"index": 1, "imaginary": False}]),
+        ("modes", [{"index": 2, "imaginary": True}]),
+        ("modes", [{"index": True, "imaginary": True}]),
+        ("modes", []),
+    ):
+        saved, saddle[key] = saddle[key], bad
+        run(net, "invalid_neb_frequency_evidence")
+        saddle[key] = saved
+    assert run(net)["rates"][-1] == complete
+    duplicate = deepcopy(net["steps"][-1])
+    duplicate["ts"] = "other"
+    duplicate["neb"]["report"]["qualification_id"] = " neb "
+    net["steps"].append(duplicate)
+    run(net, "periodic_qualification_already_bound_to_channel")
+
+
+def test_interface_rejects_unrepresentable_pressures_and_underresolved_production(run):
+    pytest.importorskip("cantera")
+    native = example("cantera-surface-native")
+    for pressure in (1e-318, 1e308):
+        native["cantera_surface"].update(pressure_pa=pressure, steady_state=False,
+                                         sample_times_s=[0], time_s=1e-13)
+        run(native, "cantera_gas_pressure_out_of_range")
+    for field, bad, message in (
+        ("surface_phase", "diamond_100", "phase_not_allowed"),
+        ("gas_mole_fractions", {"CH4": 0.75}, "gas_mole_fractions_must_sum_to_one"),
+        ("surface_coverages", {"PT(S)": 0.5}, "surface_coverages_must_sum_to_one"),
+        ("sample_times_s", [0.0001, 0], "sample_times_must_be_ordered"),
+    ):
+        case = example("cantera-surface-native")
+        case["cantera_surface"][field] = bad
+        run(case, message)
+    mapped = example("cantera-pathway")
+    net = mapped["cantera_mapped"]["network"]
+    net["species"]["A"]["pressure_bar"] = 5e-11
+    net.update(time_s=0.5, sample_times_s=[0, 0.1, 0.5])
+    low = run(mapped)
+    endpoint = low["endpoint"]
+    assert 0 < endpoint["reservoir_production_per_site_s"]["B"] < net["residual_tolerance_s_inv"]
+    assert endpoint["gas_flux_resolution_per_site_s"]["B"] == net["residual_tolerance_s_inv"]
+    assert endpoint["selectivity"] is low["sensitivity"]["selectivity_per_ev"] is None
+    assert low["sensitivity"]["steady_control"]["products"]["B"] == {
+        "status": "positive_resolved_production_required"
+    }
+    net["steps"][0]["coverage_barrier"] = electrochemistry("film-pathway")["steps"][0]["coverage_barrier"]
+    run(mapped, "cantera_mapping_does_not_support_coverage_barriers")
+    del net["steps"][0]["coverage_barrier"]
+    net["species"]["A"]["pressure_bar"] = 0.75
+    assert run(mapped)["endpoint"]["selectivity"] == {"B": 1}
+
+
+def test_md_conditioned_control_keeps_other_steps_and_baseline(run):
+    from test_md_profile_handoff import coupled, profile
+
+    data = coupled(profile.__wrapped__())
+    data["sensitivity_ev"] = {"tsC": 1e-30, "tsN": 0.0001}
+    first = run(data)
+    unresolved = first["sensitivity"]["tsC"]
+    assert unresolved["status"] == "unresolved" and "selectivity_per_ev" not in unresolved
+    assert unresolved["reason"] == "barrier_step_below_numerical_resolution"
+    data["sensitivity_ev"]["tsC"] = 0.0001
+    corrected = run(data)
+    assert first["sensitivity"]["tsN"] == corrected["sensitivity"]["tsN"]
+    assert first["selectivity"] == corrected["selectivity"]
+    assert first["yield_per_site"] == corrected["yield_per_site"]
+    for step in corrected["sensitivity"].values():
+        assert abs(sum(step["selectivity_per_ev"].values())) < 1e-9
+    assert corrected["sensitivity"]["tsC"]["selectivity_per_ev"]["COout"] < 0
+
+
+def test_protocol_rejects_mixed_conventions_and_invalid_energy_brackets(run):
+    data = electrochemistry("film-pathway")
+    response = data["potential_response"]
+    points = response["points"]
+    data["che"] = electrochemistry("split_che")["che"]
+    run(data, "requires_one_electrochemical_convention")
+    del data["che"]
+    response["points"] = points[::-1]
+    run(data, "requires_strictly_increasing_potentials")
+    response["points"] = points
+    for key, value, error in (
+        ("reference_potential_v", 0.15, "reference_missing_from_grid"),
+        ("require_verified_constant_potential", True, "no_verified_constant_potential_evidence"),
+        ("temperature_k", 310, "incompatible_potential_energy_context"),
+    ):
+        run(dict(data, potential_response=response | {key: value}), error)
+    grid = points[1]["transition_ev"]
+    del grid["ads"]
+    run(data, "incomplete_potential_energy_grid")
+    grid["ads"] = -0.01
+    run(data, "negative_directional_barrier_in_potential_interval:ads")
+    grid["ads"] = 0.73
+    step = data["steps"][1]
+    step["ts"] = "ads"
+    run(data, "requires_unique_saddles_and_implicit_electrons")
+    step["ts"] = "release"
+    assert run(data)["segments"][0]["potential_response"]["interpolation_bracket_v"] == [0, 0.2]
+
+
+def test_slow_spectator_blocks_drifting_control_until_late_window(run):
+    pytest.importorskip("cantera")
+    args = example("cantera-pathway")
+    mapped = args["cantera_mapped"]
+    net = mapped["network"]
+    net.update(initial={"*": 0.2, "X": 0, "I": 0.8}, residual_tolerance_s_inv=1e-4,
+               time_s=20000, sample_times_s=[10000, 20000])
+    net["species"]["I"] = dict(net["species"]["X"], formula="N2")
+    net["species"]["N2"] = dict(net["species"]["B"], formula="N2")
+    prefactor = Boltzmann * 300 / Planck
+    slow = 5e-5
+    net["steps"].append(dict(
+        net["steps"][1], ts="slow", reactants={"I": 1}, products={"N2": 1, "*": 1},
+        forward_barrier_ev=KT * math.log(prefactor / slow), connectivity_evidence="analytic desorption",
+    ))
+
+    def product_flux(time, shift):
+        k1 = prefactor * math.exp(-(0.76 + shift) / KT)
+        k2 = prefactor * math.exp(-0.79 / KT)
+        decay = 2.5 * k1 + k2
+        transient = 0.8 * (math.exp(-slow * time) - math.exp(-decay * time)) / (decay - slow)
+        return 1.5 * k1 * k2 * (-math.expm1(-decay * time) / decay - transient)
+
+    early = run(args)
+    for row in early["history"]:
+        assert row["residual_s_inv"] < net["residual_tolerance_s_inv"]
+        assert row["reservoir_production_per_site_s"]["B"] == pytest.approx(
+            product_flux(row["time_s"], 0), abs=1e-9)
+    control = early["sensitivity"]["steady_control"]
+    assert control["reason"] == "product_flux_drift_exceeds_tolerance"
+    assert "products" not in control
+    assert control["max_product_flux_drift_per_site_s"] == pytest.approx(
+        max(product_flux(20000, h) - product_flux(10000, h) for h in (-1e-4, 0, 1e-4)), abs=1e-9)
+    net.update(time_s=5e5, sample_times_s=[2.5e5, 5e5])
+    recovered = run(args)["sensitivity"]["steady_control"]
+    assert recovered["products"]["B"]["status"] == "evaluated"
+    drift = recovered["max_product_flux_drift_per_site_s"]
+    assert 1e-8 < drift < net["residual_tolerance_s_inv"]
+    mapped["sensitivity"]["flux_drift_tolerance_per_site_s"] = 1e-8
+    assert run(args)["sensitivity"]["steady_control"]["reason"] == "product_flux_drift_exceeds_tolerance"
+    net["sample_times_s"] = []
+    assert run(args)["sensitivity"]["steady_control"]["reason"] == "requires_two_sample_times"
+
+
+def test_closed_kinetics_stiff_pair_and_separated_timescales(run):
+    energy = skill_example("chem-reaction-kinetics", "chem_compute_project_free_energy",
+                           case="fast-isomerization-free-energies")
+    net = example("fast-isomerization")
+    prefactor = Boltzmann * 300 / Planck
+    for duration in (1e-25, 1e-10, 1.0):
+        net["time_s"] = duration
+        pair = run(net, energy=energy)
+        kf, kr = [prefactor * math.exp(-energy_ev / KT) for energy_ev in (0.20, 0.18)]
+        expected = -math.expm1(-(kf + kr) * duration) * kf / (kf + kr)
+        assert pair["coverage"]["B"] == pytest.approx(expected, rel=1e-12, abs=0)
+        assert pair["propagation"]["method"] == "analytic_reversible_pair.v1"
+
+    # Two independent binary variables form a four-state network. Nearly
+    # equilibrated fast pairs must not destroy the remaining slow transient.
+    rows = energy["states"]
+    rows[1]["delta_static_ev"] = 0
+    rows[2]["delta_static_ev"] = 0.02
+    for name in ("C", "D"):
+        rows.append(dict(rows[0], state_id=name, evidence=[name + "-freq"]))
+        net["initial"][name] = 0
+    for a, b, barrier in [("C", "D", 0.02), ("A", "C", 0.8), ("B", "D", 0.8)]:
+        ts = "ts" + a + b
+        rows.append(dict(rows[2], state_id=ts, delta_static_ev=barrier, evidence=[ts + "-freq"]))
+        net["steps"].append(dict(reactant=a, product=b, ts=ts, verified_endpoints=[a, b],
+                                 connectivity_evidence=ts + ".irc"))
+    energy["reference_stoichiometry"] = {row["state_id"]: {"H2": -1} for row in rows}
+    for duration in (1e-13, 1.0, 20.0):
+        net["time_s"] = duration
+        result = run(net, energy=energy)
+        fast, slow = [-0.5 * math.expm1(-2 * duration * prefactor * math.exp(-b / KT))
+                      for b in (0.02, 0.8)]
+        assert result["coverage"] == pytest.approx({
+            "A": (1 - fast) * (1 - slow), "B": fast * (1 - slow),
+            "C": (1 - fast) * slow, "D": fast * slow,
+        }, abs=1e-13)
+        assert result["propagation"]["max_column_defect_before_normalization"] < 1e-13
+    assert result["propagation"]["squarings"] > 32
+
+
+def test_molecular_pair_and_film_birth_death_use_their_own_directions(run):
+    from chem_compute_campaign.bridge_finite_film import _reversible_endpoint
+    from test_campaign_molecular_kinetics import model
+
+    data = model()
+    molecular = data["molecular"]
+    conversion = physical_constants["Hartree energy"][0] * Avogadro / 1000
+    molecular["conformers"][2].update(
+        g_hartree=-9.999, electronic_hartree=-9.999, printed_g_hartree=-9.999,
+    )
+    molecular["ensembles"]["TS"]["g_hartree"] = -9.999
+    molecular["reactions"][0].update(
+        forward_barrier_kj_mol=0.001 * conversion, reverse_barrier_kj_mol=0.011 * conversion,
+    )
+    out = run(data)
+    equilibrium = math.exp(-0.01 * physical_constants["Hartree energy"][0] / (Boltzmann * 300))
+    assert out["fractions"]["A"] == pytest.approx(equilibrium / (1 + equilibrium), rel=1e-10)
+    assert out["propagation"]["method"] == "analytic_reversible_pair.v1"
+    # A single particle with two sites adsorbs at twice the per-site hazard.
+    rate = dict(forward_s_inv=3e12, reverse_s_inv=1e12)
+    reference = _reversible_endpoint(2, (rate, {}, 2, 1, 0, {}, 1), 1.0)
+    assert reference["expected_occupied_sites"] == pytest.approx(0.75)
+    assert reference["expected_reservoir_count"] == pytest.approx(0.25)
+
+
+def test_molecular_consumer_checks_signed_modes_and_segment_identity(run):
+    from test_campaign_molecular_kinetics import model
+
+    data = model()
+    report = data["molecular"]
+    state, _, saddle = report["conformers"]
+    saddle.update(frequencies_cm1=[125, -100, 240], expected_mode_count=3,
+                  imaginary_modes=[{"mode_index": 1, "frequency_cm1": -100}])
+    baseline = run(data)
+    for row, field, bad, error in (
+        (saddle, "imaginary_cm1", [False], "unverified_saddle"),
+        (saddle, "imaginary_cm1", [100], "unverified_saddle"),
+        (saddle, "imaginary_cm1", "0", "unverified_saddle"),
+        (saddle, "frequencies_cm1", [125, 100, 240], "imaginary_mode_mismatch"),
+        (saddle, "expected_mode_count", 2, "invalid_molecular_spectrum"),
+        (saddle["imaginary_modes"][0], "mode_index", 0, "imaginary_mode_mismatch"),
+        (saddle["irc"]["records"]["reactant"]["segment"], "segment_index", False,
+         "irc_endpoint_mismatch"),
+        (state, "imaginary_cm1", [-10], "unverified_molecular_minimum"),
+        (data, "initial", {"A": True, "B": False}, "invalid_molecular_fractions"),
+        (data, "time_s", True, "complete_molecular_analysis_required"),
+        (report["reactions"][0], "reactants", {"A": True}, "complete_unimolecular_step_required"),
+    ):
+        original, row[field] = row[field], bad
+        run(data, error)
+        row[field] = original
+    assert run(data) == baseline

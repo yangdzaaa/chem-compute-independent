@@ -64,7 +64,9 @@ class CatMapExportInput(Input):
             set(self.coverage_species) - declared
         ):
             raise ValueError("catmap_coverage_species_must_be_distinct_and_declared")
-        gas_species = declared - set(self.coverage_species)
+        # A missing surface species (usually a vacancy) may be inferred by
+        # site balance. Only an explicit partial pressure identifies a gas.
+        gas_species = self.gas_partial_pressures_bar.keys()
         if len(set(self.selectivity_products)) != len(self.selectivity_products) or (
             set(self.selectivity_products) - gas_species
         ):
@@ -335,11 +337,15 @@ def _compare_reference(export, point, comparison):
         reverse = np.array([row["reverse_s_inv"] for row in rates]) * np.prod(
             activity**right, axis=1
         )
-        surface_stoich = (right - left)[:, : len(net.initial)].T
+        stoich = (right - left).T
+        surface_stoich = stoich[: len(net.initial)]
         external_residual = float(np.max(np.abs(surface_stoich @ (forward - reverse))))
         resolution = float(np.max(np.spacing(np.abs(surface_stoich) @ (forward + reverse)))) * len(
             rates
         )
+        gas_stoich = stoich[len(net.initial) :]
+        gas_flux = gas_stoich @ (forward - reverse)
+        gas_floor = np.spacing(np.abs(gas_stoich) @ (forward + reverse)) * len(rates)
     if max(external_residual, resolution) > net.residual_tolerance_s_inv:
         return dict(
             status="external_steady_state_unresolved",
@@ -352,28 +358,32 @@ def _compare_reference(export, point, comparison):
             status="internal_steady_window_unresolved", residual_s_inv=solved["residual_s_inv"]
         )
     coverage_delta = {n: value - solved["coverage"][n] for n, value in point.coverage.items()}
-    flux_delta = (
-        {
-            n: value - solved["reservoir_production_per_site_s"][n]
-            for n, value in point.net_gas_flux_per_site_s.items()
-        }
-        if point.net_gas_flux_per_site_s is not None
-        else None
-    )
+    # An inert population or a second stationary branch can change turnover
+    # while leaving both surface residuals below tolerance. Check the signed
+    # gas flux at the supplied state as well as at the integrated endpoint.
+    flux_delta = state_delta = None
+    flow_status = "not_supplied"
+    if point.net_gas_flux_per_site_s is not None:
+        flux_delta = {}
+        state_delta = {}
+        flow_status = "within_tolerance"
+        for name, flux, floor in zip(reservoir, gas_flux.tolist(), gas_floor.tolist(), strict=True):
+            value = point.net_gas_flux_per_site_s[name]
+            flux_delta[name] = value - solved["reservoir_production_per_site_s"][name]
+            state_delta[name] = value - flux
+            if max(
+                abs(flux_delta[name]), abs(state_delta[name]), floor,
+                solved["flux_resolution_per_site_s"][name],
+            ) > comparison.flux_tolerance_per_site_s:
+                flow_status = "unresolved_or_disagrees"
     return dict(
         status="compared",
         descriptor=point.descriptor,
         coverage_external_minus_internal=coverage_delta,
+        inferred_coverage={name: external_state[name] for name in missing},
         net_gas_flux_external_minus_internal_per_site_s=flux_delta,
-        flow_status="not_supplied"
-        if flux_delta is None
-        else "within_tolerance"
-        if all(
-            abs(v) <= comparison.flux_tolerance_per_site_s
-            and solved["flux_resolution_per_site_s"][n] <= comparison.flux_tolerance_per_site_s
-            for n, v in flux_delta.items()
-        )
-        else "unresolved_or_disagrees",
+        net_gas_flux_external_minus_at_supplied_coverage_per_site_s=state_delta,
+        flow_status=flow_status,
         flux_tolerance_per_site_s=comparison.flux_tolerance_per_site_s,
         internal_residual_s_inv=solved["residual_s_inv"],
         external_residual_s_inv=external_residual,
