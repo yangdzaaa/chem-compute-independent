@@ -17,6 +17,38 @@ In a native structure document, select two, three, or four coordinate-table rows
 
 For optimization-derived children use the accepted parent's actual structure and transformation identity. A placeholder geometry or scheduler dependency is not scientific parent acceptance. Separate structural validity, method accuracy, numerical convergence and chemical identity. Use versioned edits, undo/save and shared task/data operations; never overwrite unrelated structures or silently relax a user's constraint.
 
+## 从常规晶胞切面
+
+用 `chem_compute_list_tools` 核实 structure 域参数，将示例路径替换为本项目下未占用的输出，再调用 `chem_compute_call_tool`。已有常规晶胞时跳过体相生成。下例采用 3.60 Å 的 fcc Cu 作几何测试，实际研究须另行确定晶格常数。
+
+```json mcp=structure_build_bulk_with_ase case=cubic_cu
+{"server":"structure","tool":"structure_build_bulk_with_ase","arguments":{"symbol":"Cu","crystalstructure":"fcc","a":3.60,"cubic":true,"output_path":"/project/POSCAR.bulk","output_format":"vasp"}}
+```
+
+ASE 默认生成原胞。此例应得到四个 Cu、三条 3.60 Å 的正交基矢。若原胞直接沿用常规晶胞的 Miller 指数，实际晶面可能改变。不支持立方晶胞的晶体应提供经核实的常规晶胞。省略 `a` 时 ASE 会尝试查参考值，须复核其来源和适用性。
+
+```json mcp=structure_build_slab case=bulk_cut
+{"server":"structure","tool":"structure_build_slab","arguments":{"input_path":"/project/POSCAR.bulk","output_path":"/project/POSCAR.slab","miller_index":[1,0,0],"layers":2,"vacuum":8}}
+```
+
+`layers` 按 ASE 的等效层计数。此例每侧留 8 Å，原子间的周期真空间隙共 16 Å。确认 `constraint_round_trip=verified` 并检查终止面、层数和实际真空。全冻结位点按来源复制到每个等效层，若只需冻结底层，应从无约束的体相参考开始，在切面后按层指定。切面会重排基矢并旋转坐标，部分冻结触发 `slab_partial_constraints_require_remapping`，请保留原件，使用独立的体相参考，按新晶格明确重设约束。`structure_batch_generate_candidates` 的 `slab` 模式遇到阻断也会返回空候选，不生成清单。
+
+此 (100) 样例的横向重复距离仅为 3.60 Å。放置 CO 后，预检会报告 `adsorbate_periodic_image_too_close`。在放置前沿 a、b 各扩两倍可得到 7.20 Å 的重复距离，需重新选择扩胞后的位点和底层索引。预检通过仍需另行评估覆盖度和横向相互作用。
+
+批量入口使用新的输出目录。默认切 (111) 面、3 个等效层、每侧 15 Å。核对清单中的文件确实存在，若已有清单，先查此前输出，避免覆盖。
+
+```json mcp=structure_batch_generate_candidates case=bulk_batch
+{"server":"structure","tool":"structure_batch_generate_candidates","arguments":{"structure_path":"/project/POSCAR.bulk","output_dir":"/project/slabs","task_family":"slab"}}
+```
+
+切面或转换 CIF 时先复核位点占据。下例使用单帧、有序且满占位的晶体，读回后核对元素数目和实际晶格。保留原始 CIF，POSCAR 不保存原始对称操作、精修字段或占位统计。
+
+```json mcp=structure_convert_with_ase case=ordered_cif
+{"server":"structure","tool":"structure_convert_with_ase","arguments":{"input_path":"/project/bulk.cif","input_format":"cif","output_path":"/project/POSCAR.bulk","output_format":"vasp"}}
+```
+
+检测到混占或部分占位时，`cif_disordered_or_partial_occupancy_requires_explicit_ordered_model` 会阻止写出。保留原件，明确选择有序占位或超胞模型后另行转换，并记录其组成与代表性。不能把 ASE 返回的主元素当作该位点唯一元素。
+
 ## 在指定的跨胞桥位定向放置 CO
 
 通过 `chem_compute_list_servers` 和 `chem_compute_list_tools` 核对 structure 域，再把以下对象传给 `chem_compute_call_tool`。替换为同一项目下的输入和未占用的输出路径。本例是几何回归样本，底物为带倾角的 Cu/O 小晶胞，原始第 2、3 个原子跨 a 边界，分子按 C、O 排列且 C→O 沿 +x。原始文件内容见 `test_structure_directed_adsorption.py` 的 `directed_inputs`。

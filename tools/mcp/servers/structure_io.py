@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import tempfile
 from pathlib import Path
 
+from chem_compute_core.project_cif_io import CIF_ORDER_BLOCKER
 from chem_mcp_shared import B_DRIVE_MAIN_PYTHON, JsonDict, local_command_path
 
 MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
@@ -56,14 +58,23 @@ def write(filename, atoms, *, verify=None, **kwargs):
 """
 
 
-def structure_convert_with_ase(arguments: JsonDict, *, process_executor) -> JsonDict:
+def ase_with_core() -> str:
+    """Use this server's occupancy and constraint checks in the ASE Python process."""
     from chem_compute_core import project_constraints
 
+    root = str(Path(project_constraints.__file__).resolve().parents[1])
+    return (
+        _ASE_EXCLUSIVE_WRITE
+        + f"\nimport sys\nsys.path.insert(0, {root!r})\n"
+        + "from chem_compute_core.project_cif_io import require_ordered_ase_sites\n"
+    )
+
+
+def structure_convert_with_ase(arguments: JsonDict, *, process_executor) -> JsonDict:
     if arguments.get("append_input_paths") and "frame" in arguments:
         raise ValueError("trajectory_append_and_single_frame_are_mutually_exclusive")
     code = (
-        _ASE_EXCLUSIVE_WRITE
-        + f"\nimport sys\nsys.path.insert(0, {str(Path(project_constraints.__file__).resolve().parents[1])!r})\n"
+        ase_with_core()
         + """
 from ase.io import iread, read
 from ase.io.formats import filetype, get_compression
@@ -74,6 +85,7 @@ if append_paths:
     identity = None
     for source in [input_path, *append_paths]:
         for snapshot in iread(source, index=":", format=input_format or None):
+            require_ordered_ase_sites(snapshot)
             signature = (tuple(snapshot.numbers), tuple(snapshot.pbc))
             if identity is not None and identity != signature:
                 raise ValueError("trajectory_atoms_or_periodicity_changed")
@@ -85,6 +97,7 @@ if append_paths:
         raise ValueError("trajectory_has_no_frames")
 else:
     atoms = read(input_path, format=input_format or None, index=int(frame) if frame else None)
+    require_ordered_ase_sites(atoms)
 output_type = output_format or filetype(str(Path(output_path).absolute()), read=False)
 output_name = Path(get_compression(output_path)[0]).name.upper()
 images = atoms if append_paths else [atoms]
@@ -134,6 +147,12 @@ print(f"converted {len(atoms)} frames" if append_paths else f"converted {len(ato
     if result["status"] == "completed":
         if "constraint_round_trip_verified" in result.get("stdout", ""):
             result["constraint_round_trip"] = "verified"
+    elif CIF_ORDER_BLOCKER in (result.get("stderr") or ""):
+        result.update(
+            blockers=[CIF_ORDER_BLOCKER],
+            output_written=False,
+            next_actions=["Preserve the source CIF and supply an explicit ordered site model."],
+        )
     else:
         for reason in (
             "constraint_basis_not_representable_in_target",
@@ -159,28 +178,35 @@ print(f"converted {len(atoms)} frames" if append_paths else f"converted {len(ato
 
 
 def structure_build_bulk_with_ase(arguments: JsonDict, *, process_executor) -> JsonDict:
+    cubic = arguments.get("cubic", False)
+    a = arguments.get("a")
+    if type(cubic) is not bool:
+        raise ValueError("cubic must be boolean")
+    if a is not None and (type(a) not in (int, float) or not math.isfinite(a) or a <= 0):
+        raise ValueError("a must be a positive finite lattice constant in angstrom")
     code = (
         _ASE_EXCLUSIVE_WRITE
         + """
 from ase.build import bulk
 import sys
-symbol, crystalstructure, a_text, output_path, output_format = sys.argv[1:6]
-atoms = bulk(symbol, crystalstructure or "fcc", a=float(a_text) if a_text else None)
+symbol, crystalstructure, a_text, output_path, output_format, cubic = sys.argv[1:7]
+atoms = bulk(symbol, crystalstructure or "fcc", a=float(a_text) if a_text else None, cubic=cubic=="1")
 write(output_path, atoms, format=output_format or None)
 print(f"built {symbol} {crystalstructure or 'fcc'} atoms={len(atoms)}")
 """
     )
     workdir = str(Path(str(arguments["output_path"])).absolute().parent)
-    return process_executor(
+    result = process_executor(
         command=[
             MAIN_PYTHON,
             "-c",
             code,
             str(arguments["symbol"]),
             str(arguments.get("crystalstructure") or "fcc"),
-            str(arguments.get("a") or ""),
+            str(a) if a is not None else "",
             str(arguments["output_path"]),
             str(arguments.get("output_format") or ""),
+            "1" if cubic else "0",
         ],
         timeout_seconds=int(arguments.get("timeout_seconds") or 120),
         expected_outputs=[str(arguments["output_path"])],
@@ -190,6 +216,12 @@ print(f"built {symbol} {crystalstructure or 'fcc'} atoms={len(atoms)}")
         side_effect_level="P2_local_file_write",
         qualification_boundary="ASE structure generation result only",
     )
+    result.update(
+        cubic_requested=cubic,
+        lattice_constant_source="explicit_angstrom" if a is not None else "ase_reference",
+        surface_input_review="Confirm a conventional cell before choosing Miller indices.",
+    )
+    return result
 
 
 def structure_run_atomsk(arguments: JsonDict, *, process_executor) -> JsonDict:

@@ -234,7 +234,8 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
             description=(
                 "Convert structures, select one frame, or concatenate trajectories using ASE. "
                 "Constrained frames require verified VASP, ExtXYZ or ASE traj readback. "
-                "For incompatible component bases retain the source or use traj."
+                "For incompatible component bases retain the source or use traj. "
+                "CIF sites must be ordered and fully occupied."
             ),
             input_schema=object_schema(
                 {
@@ -261,12 +262,16 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_build_bulk_with_ase",
-            description="Create a small bulk crystal file using ASE.",
+            description=(
+                "Create a small bulk crystal with ASE. For cubic Miller cuts request cubic=true "
+                "to generate a conventional cubic cell instead of the default primitive cell."
+            ),
             input_schema=object_schema(
                 {
                     "symbol": {"type": "string"},
                     "crystalstructure": {"type": "string"},
-                    "a": {"type": "number"},
+                    "a": {"type": "number", "exclusiveMinimum": 0},
+                    "cubic": {"type": "boolean", "default": False},
                     "output_path": {"type": "string"},
                     "output_format": {"type": "string"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600},
@@ -411,14 +416,24 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_build_slab",
-            description="Build a slab-oriented POSCAR from a local structure using ASE when available, with deterministic POSCAR fallback.",
+            description=(
+                "Cut a conventional bulk cell with ASE. Vacuum is in angstrom per side. "
+                "Full freezes repeat by site. Partial component constraints block the cut. "
+                "CIF sites must be ordered and fully occupied."
+            ),
             input_schema=object_schema(
                 {
                     "input_path": {"type": "string"},
                     "output_path": {"type": "string"},
-                    "miller_index": {"type": "array", "items": {"type": "integer"}},
-                    "layers": {"type": "integer"},
-                    "vacuum": {"type": "number"},
+                    "miller_index": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "not": {"const": [0, 0, 0]},
+                    },
+                    "layers": {"type": "integer", "minimum": 1},
+                    "vacuum": {"type": "number", "exclusiveMinimum": 0},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600},
                 },
                 required=["input_path", "output_path"],
@@ -579,7 +594,10 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_batch_generate_candidates",
-            description="Generate a batch of task-family-specific structure candidates and manifest.",
+            description=(
+                "Generate task-family structure candidates and a manifest. A blocked slab cut "
+                "returns no candidates and publishes no manifest."
+            ),
             input_schema=object_schema(
                 {
                     "structure_path": {"type": "string"},

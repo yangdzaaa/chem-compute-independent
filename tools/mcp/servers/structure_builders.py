@@ -155,6 +155,9 @@ def structure_build_vacancy_interstitial(arguments: JsonDict) -> JsonDict:
 def structure_batch_generate_candidates(arguments: JsonDict, *, process_executor) -> JsonDict:
     output_dir = Path(str(arguments["output_dir"])).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
+    manifest = output_dir / "structure_candidate_manifest.json"
+    if manifest.exists() or manifest.is_symlink():
+        raise FileExistsError(f"candidate manifest already exists: {manifest}")
     family = str(arguments["task_family"]).lower().replace("-", "_")
     candidates: list[JsonDict] = []
     if family == "adsorption":
@@ -188,6 +191,13 @@ def structure_batch_generate_candidates(arguments: JsonDict, *, process_executor
             },
             process_executor=process_executor,
         )
+        if result["status"] != "completed":
+            return {
+                **result,
+                "task_family": family,
+                "output_dir": str(output_dir),
+                "candidates": [],
+            }
         candidates.append({"path": result["output_path"], "candidate_type": "slab"})
     else:
         source = Path(str(arguments["structure_path"])).resolve()
@@ -196,7 +206,6 @@ def structure_batch_generate_candidates(arguments: JsonDict, *, process_executor
             target, source.read_text(encoding="utf-8", errors="replace"), encoding="utf-8"
         )
         candidates.append({"path": str(target), "candidate_type": family})
-    manifest = output_dir / "structure_candidate_manifest.json"
     write_new_text(
         manifest,
         json.dumps({"task_family": family, "candidates": candidates}, indent=2),

@@ -1,6 +1,7 @@
 """Periodic site placement, source identity and frozen component regressions."""
 
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -15,6 +16,7 @@ from _mcp_test_helpers import (
 from ase import Atoms
 from ase.constraints import FixCartesian, FixScaled
 from ase.io import read
+from chem_compute_core.project_cif_io import CIF_ORDER_BLOCKER
 from chem_compute_core.project_constraints import constraints_from_ase
 from chem_compute_core.project_scientific import ScientificEditError, structure_dto
 from chem_compute_core.project_structure_candidates import (
@@ -23,7 +25,37 @@ from chem_compute_core.project_structure_candidates import (
     serialize_structure_candidate,
 )
 from chem_compute_core.project_structure_io import read_xyz_structure, write_xyz_structure
-from jsonschema import validate
+from jsonschema import ValidationError, validate
+
+
+@contextmanager
+def structure_stdio(tmp_path, *tools, vasp_tool=None):
+    server = start_mcp_server(
+        "compute",
+        env_overrides={
+            "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+            "CHEM_COMPUTE_PYTHON_MAIN": sys.executable,
+        },
+    )
+    try:
+        initialize_mcp(server)
+        assert (
+            "structure"
+            in call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
+        )
+        selections = {"structure": list(tools)}
+        if vasp_tool:
+            selections["vasp"] = [vasp_tool]
+        catalog = call_mcp_tool(
+            server,
+            "chem_compute_list_tools",
+            {"selections": selections, "detail": "input"},
+            3,
+        )
+        yield server, {item["name"]: item["inputSchema"] for item in catalog["tools"]}
+    finally:
+        server.stdin.close()
+        server.wait(timeout=15)
 
 
 def slab_source():
@@ -143,29 +175,7 @@ def test_directed_bridge_skill_and_preflight_through_stdio(tmp_path):
     convert = "structure_convert_with_ase"
     vasp = "vasp_validate_input_set"
     assert (request["server"], tool) == ("structure", "structure_build_adsorption_sites")
-    server = start_mcp_server(
-        "compute",
-        env_overrides={
-            "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
-            "CHEM_COMPUTE_PYTHON_MAIN": sys.executable,
-        },
-    )
-    try:
-        initialize_mcp(server)
-        assert (
-            "structure"
-            in call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
-        )
-        catalog = call_mcp_tool(
-            server,
-            "chem_compute_list_tools",
-            {
-                "selections": {"structure": [tool, check, convert], "vasp": [vasp]},
-                "detail": "input",
-            },
-            3,
-        )
-        schemas = {item["name"]: item["inputSchema"] for item in catalog["tools"]}
+    with structure_stdio(tmp_path, tool, check, convert, vasp_tool=vasp) as (server, schemas):
         args = request["arguments"]
         validate(args, schemas[tool])
         args["placement"]["molecule_index"] = 2
@@ -237,9 +247,6 @@ def test_directed_bridge_skill_and_preflight_through_stdio(tmp_path):
         assert audit["structure"]["counts"] == [3, 2, 1]
         assert audit["structure"]["selective_flags_ok"] and not audit["structure"]["problems"]
         assert "missing_required_files" in audit["problems"]
-    finally:
-        server.stdin.close()
-        server.wait(timeout=15)
 
 
 def test_high_shear_requires_reduced_periodic_basis(tmp_path):
@@ -479,6 +486,125 @@ def test_bad_adsorbate_or_existing_manifest_cannot_publish_partial_candidates(tm
     assert list(output_dir.iterdir()) == [manifest] and manifest.read_text() == "prior work"
 
 
+def test_cif_occupancy_is_checked_before_ase_can_publish_dominant_species(tmp_path):
+    request = skill_example(
+        "chem-scientific-modeling", "structure_convert_with_ase", case="ordered_cif"
+    )
+    cut = skill_example("chem-scientific-modeling", "structure_build_slab", case="bulk_cut")
+    source = tmp_path / "bulk.cif"
+    target = tmp_path / "POSCAR.bulk"
+    slab = tmp_path / "POSCAR.slab"
+    request["arguments"].update(input_path=str(source), output_path=str(target))
+    cut["arguments"].update(input_path=str(source), output_path=str(slab))
+    header = """data_bulk
+_cell_length_a 4
+_cell_length_b 4
+_cell_length_c 4
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 120
+_symmetry_space_group_name_H-M 'P 1'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+"""
+    with structure_stdio(tmp_path, request["tool"], cut["tool"]) as (process, schemas):
+        validate(request["arguments"], schemas[request["tool"]])
+        validate(cut["arguments"], schemas[cut["tool"]])
+        source.write_text(header + "Si1 Si .1 .2 .3 .5\nGe1 Ge .1 .2 .3 .5\n")
+        mixed = call_mcp_tool(process, "chem_compute_call_tool", request, 4)["result"]
+        assert CIF_ORDER_BLOCKER in mixed["blockers"] and not target.exists()
+        partial = tmp_path / "partial.cif"
+        partial.write_text(header + "Si1 Si .1 .2 .3 .5\n")
+        cut["arguments"]["input_path"] = str(partial)
+        blocked = call_mcp_tool(process, "chem_compute_call_tool", cut, 5)["result"]
+        assert CIF_ORDER_BLOCKER in blocked["blockers"] and not slab.exists()
+        ordered = tmp_path / "ordered.cif"
+        ordered.write_text(header + "Si1 Si .1 .2 .3 1\n")
+        request["arguments"]["input_path"] = str(ordered)
+        ok = call_mcp_tool(process, "chem_compute_call_tool", request, 6)["result"]
+        assert ok["status"] == "completed"
+        atoms = read(target, format="vasp")
+        assert atoms.get_chemical_symbols() == ["Si"]
+        np.testing.assert_allclose(atoms.cell.cellpar(), [4, 4, 4, 90, 90, 120])
+        np.testing.assert_allclose(atoms.get_scaled_positions(), [[0.1, 0.2, 0.3]])
+
+
+def test_slab_cut_skill_checks_constraint_basis_and_batch_failures(tmp_path):
+    request = skill_example("chem-scientific-modeling", "structure_build_slab", case="bulk_cut")
+    bulk = skill_example(
+        "chem-scientific-modeling", "structure_build_bulk_with_ase", case="cubic_cu"
+    )
+    batch = "structure_batch_generate_candidates"
+    source = tmp_path / "POSCAR.bulk"
+    target = tmp_path / "POSCAR.slab"
+    header = "Cu bcc test\n1\n3 0 0\n0 3 0\n0 0 3\nCu\n2\nSelective dynamics\nDirect\n"
+    source.write_text(header + "0 0 0 F F F\n0.5 0.5 0.5 T F F\n")
+    args = request["arguments"]
+    args.update(input_path=str(source), output_path=str(target))
+    with structure_stdio(tmp_path, request["tool"], batch, bulk["tool"]) as (process, schemas):
+        schema = schemas[request["tool"]]
+        validate(args, schema)
+        for extra in ({"layers": 0}, {"vacuum": 0}, {"miller_index": [0, 0, 0]}):
+            with pytest.raises(ValidationError):
+                validate({**args, **extra}, schema)
+        blocked = call_mcp_tool(process, "chem_compute_call_tool", request, 4)["result"]
+        assert "slab_partial_constraints_require_remapping" in blocked["blockers"]
+        assert not target.exists()
+        output = tmp_path / "batch"
+        batch_request = skill_example("chem-scientific-modeling", batch, case="bulk_batch")
+        batch_args = batch_request["arguments"]
+        batch_args.update(structure_path=str(source), output_dir=str(output))
+        validate(batch_args, schemas[batch])
+        failure = call_mcp_tool(process, "chem_compute_call_tool", batch_request, 5)["result"]
+        assert failure["status"] == "BLOCK" and failure["candidates"] == []
+        assert not list(output.iterdir())
+        reference = tmp_path / "POSCAR.reference"
+        reference.write_text(header + "0 0 0 F F F\n0.5 0.5 0.5 T T T\n")
+        args.update(input_path=str(reference))
+        ok = call_mcp_tool(process, "chem_compute_call_tool", request, 6)["result"]
+        assert ok["status"] == "completed" and ok["constraint_round_trip"] == "verified"
+        slab = read(target, format="vasp")
+        assert len(slab) == 4 and slab.constraints[0].index.tolist() == [0, 2]
+        assert slab.cell[2, 2] - np.ptp(slab.positions[:, 2]) == pytest.approx(16)
+        batch_args.update(structure_path=str(reference))
+        success = call_mcp_tool(process, "chem_compute_call_tool", batch_request, 7)["result"]
+        assert success["status"] == "ok" and Path(success["manifest_path"]).is_file()
+        generated = read(success["candidates"][0]["path"], format="vasp")
+        assert generated.constraints[0].index.tolist() == [0, 2, 4]
+        assert generated.cell[2, 2] - np.ptp(generated.positions[:, 2]) == pytest.approx(30)
+        collision = tmp_path / "reserved"
+        collision.mkdir()
+        manifest = collision / "structure_candidate_manifest.json"
+        manifest.write_text("existing")
+        batch_args.update(output_dir=str(collision))
+        call_mcp_tool(process, "chem_compute_call_tool", batch_request, 8)
+        assert list(collision.iterdir()) == [manifest] and manifest.read_text() == "existing"
+        crystal = tmp_path / "POSCAR.cubic"
+        bulk["arguments"]["output_path"] = str(crystal)
+        validate(bulk["arguments"], schemas[bulk["tool"]])
+        with pytest.raises(ValidationError):
+            validate({**bulk["arguments"], "a": 0}, schemas[bulk["tool"]])
+        made = call_mcp_tool(process, "chem_compute_call_tool", bulk, 9)["result"]
+        assert made["status"] == "completed" and made["cubic_requested"] is True
+        conventional = read(crystal, format="vasp")
+        assert len(conventional) == 4
+        np.testing.assert_allclose(conventional.cell.array, np.eye(3) * 3.6)
+        cut = tmp_path / "POSCAR.100"
+        args.update(input_path=str(crystal), output_path=str(cut))
+        assert (
+            call_mcp_tool(process, "chem_compute_call_tool", request, 10)["result"]["status"]
+            == "completed"
+        )
+        surface = read(cut, format="vasp")
+        assert len(surface) == 8
+        np.testing.assert_allclose(surface.cell.cellpar(), [3.6, 3.6, 21.4, 90, 90, 90])
+
+
 def test_constrained_frame_skill_rejects_loss_and_recovers_through_stdio(tmp_path):
     request = skill_example(
         "chem-scientific-modeling", "structure_convert_with_ase", case="constrained_frame"
@@ -491,30 +617,8 @@ def test_constrained_frame_skill_rejects_loss_and_recovers_through_stdio(tmp_pat
     args = request["arguments"]
     output = tmp_path / "snapshot.extxyz"
     args.update(input_path=str(source), output_path=str(output))
-    process = start_mcp_server(
-        "compute",
-        env_overrides={
-            "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
-            "CHEM_COMPUTE_PYTHON_MAIN": sys.executable,
-        },
-    )
-    try:
-        initialize_mcp(process)
-        assert (
-            "structure"
-            in call_mcp_tool(process, "chem_compute_list_servers", {"compact": True}, 2)["servers"]
-        )
-        catalog = call_mcp_tool(
-            process,
-            "chem_compute_list_tools",
-            {
-                "server": "structure",
-                "tool": request["tool"],
-                "detail": "input",
-            },
-            3,
-        )
-        schema = catalog["tools"][0]["inputSchema"]
+    with structure_stdio(tmp_path, request["tool"]) as (process, schemas):
+        schema = schemas[request["tool"]]
         validate(args, schema)
         blocked = call_mcp_tool(process, "chem_compute_call_tool", request, 4)["result"]
         assert blocked["status"] != "completed"
@@ -548,6 +652,3 @@ def test_constrained_frame_skill_rejects_loss_and_recovers_through_stdio(tmp_pat
         failed = call_mcp_tool(process, "chem_compute_call_tool", request, 8)["result"]
         assert failed["constraint_round_trip"] == "blocked"
         assert not Path(args["output_path"]).exists()
-    finally:
-        process.stdin.close()
-        process.wait(timeout=15)

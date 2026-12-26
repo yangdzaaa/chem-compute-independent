@@ -7,8 +7,10 @@ cannot faithfully overwrite the original asymmetric-unit and refinement data.
 from __future__ import annotations
 
 import json
+import math
 import re
 import warnings
+from collections.abc import Mapping
 from hashlib import sha256
 from typing import Any
 
@@ -17,6 +19,25 @@ from chem_compute_core.project_scientific import (
     structure_capabilities,
     structure_dto,
 )
+
+CIF_ORDER_BLOCKER = "cif_disordered_or_partial_occupancy_requires_explicit_ordered_model"
+
+
+def require_ordered_ase_sites(atoms: Any) -> None:
+    """ASE's CIF reader stores minority species separately from atom symbols."""
+    occupancy = atoms.info.get("occupancy")
+    if occupancy is None:
+        return
+    if not isinstance(occupancy, Mapping) or not occupancy:
+        raise ScientificEditError(CIF_ORDER_BLOCKER)
+    for species in occupancy.values():
+        if not isinstance(species, Mapping) or len(species) != 1:
+            raise ScientificEditError(CIF_ORDER_BLOCKER)
+        amount = next(iter(species.values()))
+        if not isinstance(amount, (int, float)) or not math.isclose(
+            amount, 1.0, abs_tol=1e-8, rel_tol=0
+        ):
+            raise ScientificEditError(CIF_ORDER_BLOCKER)
 
 
 def read_cif_structure(engine: str, path: str, content: bytes) -> dict[str, Any]:
@@ -86,7 +107,7 @@ def read_cif_structure(engine: str, path: str, content: bytes) -> dict[str, Any]
         raise ScientificEditError("cif_structure_parse_failed") from exc
     blockers = ["cif_original_container_requires_explicit_candidate_conversion"]
     if not ordered:
-        blockers.append("cif_disordered_or_partial_occupancy_requires_explicit_ordered_model")
+        blockers.append(CIF_ORDER_BLOCKER)
     if len(structures) != 1:
         blockers.append("multiple_structure_frames_require_explicit_frame_selection")
     return structure_dto(

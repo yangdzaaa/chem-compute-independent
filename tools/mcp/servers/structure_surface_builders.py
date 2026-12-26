@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 
 from chem_compute_core.file_output import write_new_text
+from chem_compute_core.project_cif_io import CIF_ORDER_BLOCKER
 from chem_compute_core.project_structure_surface import (
     DEFAULT_LAYER_TOLERANCE_ANGSTROM,
     site_centroid,
@@ -18,7 +19,7 @@ from servers.structure_candidate_identity import (
     structure_builder_candidate_payload,
     structure_candidate_selection_policy,
 )
-from servers.structure_io import _ASE_EXCLUSIVE_WRITE, MAIN_PYTHON
+from servers.structure_io import MAIN_PYTHON, ase_with_core
 from servers.structure_poscar import (
     add_cartesian_atom,
     clone_structure,
@@ -92,20 +93,49 @@ def _directed_pose(
 def structure_build_slab(arguments: JsonDict, *, process_executor) -> JsonDict:
     input_path = Path(str(arguments["input_path"])).resolve()
     output_path = Path(str(arguments["output_path"])).absolute()
-    miller = [int(value) for value in arguments.get("miller_index") or [1, 1, 1]]
-    layers = int(arguments.get("layers") or 3)
-    vacuum = float(arguments.get("vacuum") or 15.0)
+    miller = arguments.get("miller_index", [1, 1, 1])
+    layers = arguments.get("layers", 3)
+    vacuum = arguments.get("vacuum", 15.0)
+    if (
+        not isinstance(miller, list)
+        or len(miller) != 3
+        or any(type(index) is not int for index in miller)
+        or not any(miller)
+    ):
+        raise ValueError("miller_index must be a nonzero integer triplet")
+    if type(layers) is not int or layers < 1:
+        raise ValueError("layers must be a positive integer")
+    if type(vacuum) not in (float, int) or not math.isfinite(vacuum) or vacuum <= 0:
+        raise ValueError("vacuum must be positive and finite in angstrom per side")
     code = (
-        _ASE_EXCLUSIVE_WRITE
+        ase_with_core()
         + """
 from ase.io import read
 from ase.build import surface
-import sys
+from ase.constraints import FixAtoms
+import numpy as np
+from chem_compute_core.project_constraints import constraints_from_ase, verify_constrained_export
 inp, out, miller_text, layers_text, vacuum_text = sys.argv[1:6]
 miller = tuple(int(part) for part in miller_text.split(","))
 atoms = read(inp)
-slab = surface(atoms, miller, int(layers_text), vacuum=float(vacuum_text))
-write(out, slab, format="vasp", direct=True, sort=False)
+require_ordered_ase_sites(atoms)
+layers = int(layers_text)
+constraints = constraints_from_ase(atoms, [str(i) for i in range(len(atoms))])
+if any(not all(item["mask"]) for item in constraints):
+    raise ValueError("slab_partial_constraints_require_remapping")
+atoms.set_constraint()
+atoms.new_array("_slab_source_index", np.arange(len(atoms)))
+slab = surface(atoms, miller, layers, vacuum=float(vacuum_text))
+parents = slab.arrays.pop("_slab_source_index")
+if not np.array_equal(np.bincount(parents, minlength=len(atoms)), np.full(len(atoms), layers)):
+    raise ValueError("slab_replication_order_mismatch")
+if constraints:
+    fixed = np.flatnonzero(np.isin(parents, [int(item["site_id"]) for item in constraints]))
+    slab.set_constraint(FixAtoms(indices=fixed))
+slab.pbc = True  # POSCAR imposes three periodic axes, including the vacuum.
+def verify(staged):
+    verify_constrained_export(slab, read(staged, format="vasp"), "vasp")
+write(out, slab, format="vasp", direct=True, sort=False, verify=verify)
 print(f"slab atoms={len(slab)} miller={miller}")
 """
     )
@@ -135,22 +165,35 @@ print(f"slab atoms={len(slab)} miller={miller}")
                 "miller_index": miller,
                 "layers": layers,
                 "vacuum": vacuum,
+                "vacuum_per_side_angstrom": vacuum,
+                "constraint_round_trip": "verified",
             }
         )
         return result
+    blockers = ["slab_generation_failed", "fallback_slab_disabled"]
+    actions = [
+        "retry with a verified pymatgen SlabGenerator or ASE surface configuration",
+        "review Miller index, termination, layer count, and input cell before engine handoff",
+    ]
+    if CIF_ORDER_BLOCKER in (result.get("stderr") or ""):
+        blockers.append(CIF_ORDER_BLOCKER)
+        actions = ["Preserve the source CIF and supply an explicit ordered conventional cell."]
+    elif "slab_partial_constraints_require_remapping" in (result.get("stderr") or ""):
+        blockers.append("slab_partial_constraints_require_remapping")
+        actions = [
+            "Keep the constrained input. Use a separate conventional bulk reference, then "
+            "define and check the intended frozen directions in the final slab basis."
+        ]
     return {
         "status": "BLOCK",
         "output_path": str(output_path),
         "miller_index": miller,
         "layers": layers,
         "vacuum": vacuum,
-        "blockers": ["slab_generation_failed", "fallback_slab_disabled"],
+        "blockers": blockers,
         "output_written": False,
         "failure_reason": result.get("stderr") or result.get("failure_class"),
-        "next_actions": [
-            "retry with a verified pymatgen SlabGenerator or ASE surface configuration",
-            "review Miller index, termination, layer count, and input cell before engine handoff",
-        ],
+        "next_actions": actions,
         "qualification_boundary": "slab construction failed closed; no fallback slab candidate was written",
         "can_promote_to_success": False,
     }
