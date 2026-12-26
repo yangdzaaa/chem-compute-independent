@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -25,6 +26,10 @@ create table if not exists chem_compute_schema_migrations (
 """
 
 
+class _MigrationConflict(ValueError):
+    pass
+
+
 def apply_local_metadata_migrations(
     profile: MetadataStoreProfile,
     migrations: tuple[MetadataStoreMigration, ...],
@@ -35,34 +40,36 @@ def apply_local_metadata_migrations(
     failure_class: str | None = None
 
     try:
-        with sqlite3.connect(database_path) as connection:
+        with closing(sqlite3.connect(database_path)) as connection, connection:
+            # Python sqlite3 starts implicit transactions on DML, not DDL.
+            # Serialize the history read and commit the whole plan together.
+            connection.execute("begin immediate")
             connection.execute(_MIGRATION_TABLE_SQL)
-            existing_versions = {
-                row[0]
-                for row in connection.execute(
-                    "select target_version from chem_compute_schema_migrations"
-                ).fetchall()
-            }
+            existing_versions = dict(
+                connection.execute(
+                    "select target_version, migration_id from chem_compute_schema_migrations"
+                )
+            )
             for migration in sorted(migrations, key=lambda item: item.target_version):
-                if migration.target_version in existing_versions:
-                    continue
                 failed_migration_id = migration.migration_id
-                with connection:
-                    for statement in migration.apply_sql:
-                        connection.execute(statement)
-                    connection.execute(
-                        """
-                        insert into chem_compute_schema_migrations
-                        (target_version, migration_id, applied_at)
-                        values (?, ?, ?)
-                        """,
-                        (
-                            migration.target_version,
-                            migration.migration_id,
-                            _now_iso(),
-                        ),
-                    )
+                if migration.target_version in existing_versions:
+                    if existing_versions[migration.target_version] != migration.migration_id:
+                        raise _MigrationConflict
+                    continue
+                for statement in migration.apply_sql:
+                    connection.execute(statement)
+                connection.execute(
+                    """
+                    insert into chem_compute_schema_migrations
+                    (target_version, migration_id, applied_at)
+                    values (?, ?, ?)
+                    """,
+                    (migration.target_version, migration.migration_id, _now_iso()),
+                )
+                existing_versions[migration.target_version] = migration.migration_id
                 applied_versions.append(migration.target_version)
+    except _MigrationConflict:
+        failure_class = "migration_history_conflict"
     except sqlite3.IntegrityError:
         failure_class = "sqlite_integrity_error"
     except sqlite3.Error:
@@ -72,7 +79,10 @@ def apply_local_metadata_migrations(
         profile_id=profile.profile_id,
         database_uri=profile.database_uri,
         status="failed" if failure_class else "applied",
-        applied_versions=tuple(applied_versions),
+        applied_versions=() if failure_class else tuple(applied_versions),
+        connection_attempted=True,
+        database_write_performed=not failure_class and bool(applied_versions),
+        idempotent_replay=not failure_class and not applied_versions,
         failed_migration_id=failed_migration_id if failure_class else None,
         failure_class=failure_class,
     )
@@ -84,6 +94,8 @@ def rollback_local_metadata_migrations(
     *,
     target_version: int,
 ) -> MetadataStoreRollbackReceipt:
+    if target_version < 0:
+        raise ValueError("metadata rollback target_version cannot be negative")
     database_path = _local_sqlite_path(profile)
     migration_by_version = {migration.target_version: migration for migration in migrations}
     rolled_back_versions: list[int] = []
@@ -91,33 +103,31 @@ def rollback_local_metadata_migrations(
     failure_class: str | None = None
 
     try:
-        with sqlite3.connect(database_path) as connection:
+        with closing(sqlite3.connect(database_path)) as connection, connection:
+            connection.execute("begin immediate")
             connection.execute(_MIGRATION_TABLE_SQL)
-            applied_versions = [
-                row[0]
-                for row in connection.execute(
-                    """
-                    select target_version from chem_compute_schema_migrations
-                    where target_version > ?
-                    order by target_version desc
-                    """,
-                    (target_version,),
-                ).fetchall()
-            ]
-            for version in applied_versions:
+            applied_versions = connection.execute(
+                """
+                select target_version, migration_id from chem_compute_schema_migrations
+                where target_version > ?
+                order by target_version desc
+                """,
+                (target_version,),
+            ).fetchall()
+            for version, migration_id in applied_versions:
+                failed_migration_id = migration_id
                 migration = migration_by_version[version]
-                failed_migration_id = migration.migration_id
-                with connection:
-                    for statement in migration.rollback_sql:
-                        connection.execute(statement)
-                    connection.execute(
-                        """
-                        delete from chem_compute_schema_migrations
-                        where target_version = ?
-                        """,
-                        (version,),
-                    )
+                if migration.migration_id != migration_id:
+                    raise _MigrationConflict
+                for statement in migration.rollback_sql:
+                    connection.execute(statement)
+                connection.execute(
+                    "delete from chem_compute_schema_migrations where target_version = ?",
+                    (version,),
+                )
                 rolled_back_versions.append(version)
+    except _MigrationConflict:
+        failure_class = "migration_history_conflict"
     except KeyError:
         failure_class = "missing_rollback_migration"
     except sqlite3.IntegrityError:
@@ -129,7 +139,9 @@ def rollback_local_metadata_migrations(
         profile_id=profile.profile_id,
         database_uri=profile.database_uri,
         status="failed" if failure_class else "rolled_back",
-        rolled_back_versions=tuple(rolled_back_versions),
+        rolled_back_versions=() if failure_class else tuple(rolled_back_versions),
+        connection_attempted=True,
+        database_write_performed=not failure_class and bool(rolled_back_versions),
         failed_migration_id=failed_migration_id if failure_class else None,
         failure_class=failure_class,
     )
@@ -143,7 +155,7 @@ def write_local_metadata_records(
     failure_class: str | None = None
 
     try:
-        with sqlite3.connect(database_path) as connection, connection:
+        with closing(sqlite3.connect(database_path)) as connection, connection:
             for record in request.records:
                 connection.execute(
                     """
@@ -179,6 +191,9 @@ def write_local_metadata_records(
         profile_id=request.profile.profile_id,
         status="failed" if failure_class else "committed",
         record_ids=() if failure_class else record_ids,
+        connection_attempted=True,
+        database_write_performed=not failure_class,
+        database_uri=request.profile.database_uri,
         failure_class=failure_class,
     )
 

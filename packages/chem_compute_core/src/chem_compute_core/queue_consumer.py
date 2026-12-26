@@ -15,7 +15,11 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from chem_compute_core.contracts import DomainRef, RunnerQueueState
 from chem_compute_core.durable_state import durable_state_payload_sha256
-from chem_compute_core.recovery_receipts import CompletionOutputReceipt, completion_receipt_blockers
+from chem_compute_core.recovery_receipts import (
+    CompletionOutputReceipt,
+    checked_completion_output_receipt,
+    completion_receipt_blockers,
+)
 
 QUEUE_CONSUMER_CONTRACT_VERSION = "chem_compute_core.queue_consumer.v1"
 QUEUE_DISPATCH_CLAIM_CONTRACT_VERSION = "chem_compute_core.queue_dispatch_claim.v1"
@@ -172,13 +176,48 @@ def _require_current_attempt(
     expected_run_id: str | None,
     expected_attempt_id: str | None,
 ) -> None:
-    if expected_run_id is None and expected_attempt_id is None:
-        return
-    if not expected_run_id or not expected_attempt_id:
-        raise ValueError("queue_attempt_identity_required")
-    current_attempt_id = current.attempt_id or current.run_id
-    if current.run_id != expected_run_id or current_attempt_id != expected_attempt_id:
+    if expected_run_id is not None or expected_attempt_id is not None:
+        if not expected_run_id or not expected_attempt_id:
+            raise ValueError("queue_attempt_identity_required")
+        current_attempt_id = current.attempt_id or current.run_id
+        if current.run_id != expected_run_id or current_attempt_id != expected_attempt_id:
+            raise ValueError("queue_attempt_identity_mismatch")
+    # Only a matching dispatch or explicit claim release can resolve a lost reply.
+    if current.dispatch_claim_id is not None:
+        raise ValueError("dispatch_claim_conflict")
+
+
+def _runner_update_replayed(current: QueueTaskRecord, state: RunnerQueueState) -> bool:
+    if current.is_terminal and current.runner_state == state:
+        return True
+    # A late poll after a retry was scheduled has no active dispatch to
+    # identify. It must not move that pending retry to RUNNING or FAILED.
+    if current.is_terminal or not current.run_id or current.dispatched_at is None:
         raise ValueError("queue_attempt_identity_mismatch")
+    return False
+
+
+def _completion_replayed(
+    current: QueueTaskRecord,
+    evidence_refs: tuple[str, ...],
+    receipt: CompletionOutputReceipt | None,
+) -> bool:
+    if current.completion_receipt is None:
+        return False
+    if (
+        current.state != QueueTaskState.COMPLETED
+        or current.produced_evidence_refs != evidence_refs
+        or (receipt is not None and receipt != current.completion_receipt)
+    ):
+        raise ValueError("queue_completion_receipt_conflict")
+    checked_completion_output_receipt(
+        task_id=current.spec.task_id,
+        run_id=current.run_id,
+        attempt_id=current.attempt_id,
+        output_refs=evidence_refs,
+        receipt=current.completion_receipt,
+    )
+    return True
 
 
 @runtime_checkable

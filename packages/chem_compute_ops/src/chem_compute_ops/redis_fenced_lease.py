@@ -95,16 +95,26 @@ class RedisFencedLeaseStore:
             f"{self._prefix}:warn:{self._scope(campaign_id, task_key)}:{_key_segment(warning_code)}"
         )
 
-    @staticmethod
     def _load_lease(
-        pipe: Any, grant_key: str, highest_key: str
+        self, pipe: Any, grant_key: str, highest_key: str
     ) -> tuple[FencedLeaseGrant | None, int | None]:
         # WATCH pins a connection. Use GET on it so corrupt key types raise WRONGTYPE
         # instead of appearing absent and allowing a fencing token to restart at 1.
         raw = pipe.get(grant_key)
-        highest = pipe.get(highest_key)
+        token = pipe.get(highest_key)
+        highest = int(token) if token is not None else None
         grant = FencedLeaseGrant.model_validate_json(raw) if raw is not None else None
-        return grant, int(highest) if highest is not None else None
+        if grant is not None and (
+            highest != grant.fencing_token
+            or self._grant_key(grant.key.campaign_id, grant.key.task_key) != grant_key
+        ):
+            # A writer between the two GETs raises WatchError here. Only a
+            # stable mismatch is corruption. Never restart an active counter.
+            pipe.multi()
+            pipe.ping()
+            pipe.execute()
+            raise ValueError("redis_lease_token_mismatch")
+        return grant, highest
 
     def _store_grant(self, grant: FencedLeaseGrant) -> None:
         key = self._grant_key(grant.key.campaign_id, grant.key.task_key)
@@ -160,7 +170,9 @@ class RedisFencedLeaseStore:
                     pipe.watch(grant_key, highest_key)
                     current, highest = self._load_lease(pipe, grant_key, highest_key)
                     decision = decide_renew(request, current=current, highest_token=highest)
-                    if decision.grant is None or decision.status != "renewed":
+                    # A lost reply may replay an already committed renewal.
+                    # Reapplying SET EX would extend the server's remaining TTL.
+                    if decision.status != "renewed" or decision.grant in (None, current):
                         pipe.unwatch()
                         return decision
                     pipe.multi()
@@ -215,9 +227,9 @@ class RedisFencedLeaseStore:
         max_samples: int | None = None,
     ) -> SnapshotHistoryWindow:
         history_key = self._history_key(campaign_id, task_key)
-        max_samples = max_samples or self._max_history
-        with self._client.pipeline() as pipe:
-            while True:
+        max_samples = self._max_history if max_samples is None else max_samples
+        while True:
+            with self._client.pipeline() as pipe:
                 try:
                     pipe.watch(history_key)
                     raw_items = pipe.lrange(history_key, 0, -1)
@@ -228,20 +240,17 @@ class RedisFencedLeaseStore:
                         campaign_id=campaign_id,
                         task_key=task_key,
                         max_samples=max_samples,
-                        samples=samples,
+                        samples=samples[-max_samples:],
                     )
-                    updated = append_observation(history, sample)
+                    replay = sample in history.samples
+                    if replay and len(samples) <= max_samples:
+                        pipe.unwatch()
+                        return history
+                    updated = history if replay else append_observation(history, sample)
                     pipe.multi()
-                    pipe.delete(history_key)
-                    for item in updated.samples:
-                        pipe.rpush(
-                            history_key,
-                            json.dumps(
-                                item.model_dump(mode="json"),
-                                sort_keys=True,
-                                separators=(",", ":"),
-                            ),
-                        )
+                    # A single append and trim preserve the prior stream on retry.
+                    if not replay:
+                        pipe.rpush(history_key, updated.samples[-1].model_dump_json())
                     pipe.ltrim(history_key, -max_samples, -1)
                     pipe.execute()
                     return updated

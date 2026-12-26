@@ -106,15 +106,23 @@ def test_redis_replay_preserves_ttl_and_release_fences_old_token(pool_size: int)
             second = store.acquire(next_request)
             assert second.grant and second.grant.fencing_token == 2
             assert store.release(release).failure_class == "stale_fencing_token"
-            renewed = store.renew(
-                FencedLeaseRenewRequest(
-                    key=key,
-                    fencing_token=2,
-                    requested_at=NOW + timedelta(seconds=34),
-                    ttl_seconds=90,
-                )
+            renewal = FencedLeaseRenewRequest(
+                key=key,
+                fencing_token=2,
+                requested_at=NOW + timedelta(seconds=34),
+                ttl_seconds=90,
             )
+            renewed = store.renew(renewal)
             assert renewed.status == "renewed"
+            assert client.expire(grant_key, 60)
+            assert store.renew(renewal) == renewed
+            assert 0 < client.ttl(grant_key) <= 60
+            highest = store._highest_key(key.campaign_id, key.task_key)
+            assert client.delete(highest) == 1
+            with pytest.raises(ValueError, match="redis_lease_token_mismatch"):
+                store.acquire(request.model_copy(update={"requested_at": NOW + timedelta(hours=1)}))
+            assert not client.exists(highest)
+            assert 0 < client.ttl(grant_key) <= 60
         finally:
             store.delete_namespace_keys()
 
