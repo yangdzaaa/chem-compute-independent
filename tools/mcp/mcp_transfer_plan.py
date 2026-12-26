@@ -88,17 +88,27 @@ def _shell_probe_batch(target, root, names, remote_executor, remaining):
     if result["status"] != "completed":
         return None, result
     output = result.get("stdout") or ""
+    if result.get("stdout_truncated") or not isinstance(output, str):
+        return None, {**result, "status": "blocked", "failure_class": "invalid_plan_probe"}
     replies = []
     start = 0
     for index, frame in enumerate(_FRAME.finditer(output)):
-        if index >= len(names) or int(frame[1]) != index:
+        if index >= len(names) or frame[1] != str(index):
             break
         section = output[start : frame.start()].strip()
         start = frame.end()
         if frame[2] == "0":
-            replies.append(
-                transfer_source_result({"status": "completed", "stdout": section}, snapshot=True)
-            )
+            try:
+                row = transfer_source_result({"status": "completed", "stdout": section}, snapshot=True)
+                if row["status"] == "completed":
+                    path = row["path"]
+                    if remote_read_path_blocker(path, remote_root=root) or not _valid_name(
+                        posixpath.relpath(path, root)
+                    ):
+                        break
+            except ValueError:
+                break
+            replies.append(row)
         else:
             replies.append(
                 {"status": "blocked", "failure_class": read_failure({"stderr": section})}
@@ -141,19 +151,29 @@ def _probe_batch(
                 return None, result
             try:
                 replies = []
+                if result.get("stdout_truncated") or not isinstance(result.get("stdout"), str):
+                    raise ValueError
                 for index, row in enumerate(
                     decode_probe_rows(result.get("stdout", ""), len(names))
                 ):
                     if not isinstance(row, list):
                         raise ValueError
                     if len(row) == 1:
+                        if row[0] not in (
+                            "source_missing", "permission", "source_changed", "remote_read_policy", "source_read_failed",
+                        ):
+                            raise ValueError
                         replies.append({"status": "blocked", "failure_class": row[0]})
                         continue
                     size, digest, alias, *extra = row
+                    expects_payload = bool(payload_limits and names[index] in payload_limits)
                     if (
                         type(size) is not int
                         or size < 0
                         or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                        or (alias is not None and not _valid_name(alias))
+                        or len(extra) != int(bool(segment_size or expects_payload))
+                        or (expects_payload and extra[0] is not None and not isinstance(extra[0], str))
                     ):
                         raise ValueError
                     path = posixpath.join(root, alias or names[index])
@@ -162,7 +182,7 @@ def _probe_batch(
                     ):
                         raise ValueError
                     if segment_size and (
-                        len(extra) != 1
+                        not isinstance(extra[0], list)
                         or len(extra[0]) != (size + segment_size - 1) // segment_size
                         or not all(re.fullmatch(r"[a-f0-9]{64}", value) for value in extra[0])
                     ):
@@ -177,7 +197,7 @@ def _probe_batch(
                             **({"payload": extra[0]} if payload_limits and extra else {}),
                         }
                     )
-            except (TypeError, ValueError, IndexError):
+            except (TypeError, ValueError, IndexError, RecursionError):
                 if len(names) > 1 and not payload_limits and not segment_size:
                     middle = len(names) // 2
                     split = []

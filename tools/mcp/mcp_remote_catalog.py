@@ -241,6 +241,7 @@ def scheduler_observation_tools(_handlers) -> list[ToolSpec]:
             description=(
                 "Return parsed scheduler job details for one or more Slurm job IDs. "
                 "StartTime and SubmitTime use the scheduler site's local time. A pending StartTime is a prediction. "
+                "Conflicting allocation evidence preserves the controller row and marks accounting unavailable. "
                 "The timeout is shared across all controller and accounting queries. "
                 "Results collected before the deadline remain available. If Slurm accounting is "
                 "disabled or refuses connections, return any available controller records."
@@ -559,7 +560,7 @@ def gaussian_execution_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_submit_gaussian_pbs",
-            description="Submit a Gaussian job through PBS after authorization ticket validation.",
+            description="Preview a Gaussian PBS job with dry_run or submit after authorization ticket validation.",
             input_schema=object_schema(
                 {
                     "backend": {"type": "string"},
@@ -572,6 +573,7 @@ def gaussian_execution_tools(_handlers) -> list[ToolSpec]:
                     "resources": gaussian_submit_resources_schema(),
                     "authorization_ticket": {"type": "string"},
                     "authorization_ticket_path": {"type": "string"},
+                    "dry_run": {"type": "boolean"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 7200},
                 },
                 required=["workdir", "input_file"],
@@ -875,7 +877,7 @@ def remote_transfer_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_rsync",
-            description="Run a direct rsync transfer with explicit source, destination, and options.",
+            description="Upload with rsync. For an absolute local source, workdir defaults to its parent. Relative sources require workdir.",
             input_schema=object_schema(
                 {
                     "target": {"type": "string"},
@@ -912,7 +914,7 @@ def remote_transfer_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_rclone",
-            description="Run a direct rclone copy/sync/move/check/list operation with explicit paths and options.",
+            description="Run rclone with explicit paths and options. For an absolute local source, workdir defaults to its parent. Relative sources require workdir.",
             input_schema=object_schema(
                 {
                     "target": {"type": "string"},

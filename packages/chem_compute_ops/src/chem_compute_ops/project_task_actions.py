@@ -48,6 +48,7 @@ from chem_compute_ops.project_task_store import (
     task_directory,
     task_recovery_card,
 )
+from chem_compute_ops.remote_artifact_manifest import _reject_constant, _unique_object
 from chem_compute_ops.remote_slurm_monitor import confirmed_slurm_state
 from chem_compute_ops.task_record_storage import (
     IMPORTED_EVENT_SCOPE,
@@ -201,13 +202,34 @@ def _recovery_receipt(path: Path, job: str, action: str) -> dict[str, Any] | Non
         return None
     try:
         with path.open(encoding="utf-8") as stream:
-            receipt = json.loads(stream.read(2048))
-    except (OSError, ValueError):
+            data = stream.read(2049)
+        if len(data) > 2048:
+            return None
+        receipt = json.loads(data, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+    except (OSError, ValueError, RecursionError):
         return None
     if (not isinstance(receipt, dict) or receipt.get("job_id") != job
+            or "scheduler_request_sent" not in receipt or "scheduler_accepted" not in receipt
             or not re.fullmatch(action + r"\.[0-9a-f]{32}", str(receipt.get("run_id")))):
         return None
-    return receipt
+    # Only an intact intent can be released before contacting the scheduler.
+    # An inconsistent outcome must never be mistaken for evidence of no dispatch.
+    status = receipt.get("status")
+    sent = receipt["scheduler_request_sent"]
+    accepted = receipt["scheduler_accepted"]
+    uncertain, success = (
+        ("cancel_unconfirmed", "cancel_requested") if action == "cancel"
+        else ("queue_update_unconfirmed", "queue_update_accepted")
+    )
+    if status == "pre_dispatch":
+        valid = sent is False and accepted is None
+    elif status in ("dispatch_reserved", uncertain):
+        valid = sent is None and accepted is None
+    elif status == "blocked" or (action == "cancel" and status == "skipped"):
+        valid = sent is False and accepted is False
+    else:
+        valid = status == success and sent is True and accepted is True
+    return receipt if valid else None
 
 
 def _arm_action(path: Path, job: str, action: str, run_id: str) -> bool:
@@ -717,11 +739,14 @@ class _ProjectTaskActions:
             return self.blocked("indexed_job_id_invalid")
         search_jobs = ",".join(indexed_jobs)
         reservations = {}
+        invalid_reservations = []
         for job in record.get("job_ids", []):
             for action in ("cancel", "adjust_queue"):
                 marker = directory / f"{action}-{job}.reservation"
                 if receipt := _recovery_receipt(marker, job, action):
                     reservations[(job, action)] = (marker, receipt)
+                elif marker.exists() or marker.is_symlink():
+                    invalid_reservations.append({"job_id": job, "action": action})
         queue = 'squeue --local --noheader --array --user="$(id -un)" --format="%i|%Z|%V|%F|%K"'
         queue_probe = queue
         if search_jobs:
@@ -980,6 +1005,8 @@ class _ProjectTaskActions:
             "queue_unavailable": queue_unavailable,
             "accounting_unavailable": accounting_unavailable,
             "released_unsent_actions": released,
+            **({"invalid_action_receipts": invalid_reservations,
+                "warnings": ["scheduler_action_receipt_invalid"]} if invalid_reservations else {}),
             "scheduler_terminal_confirmed": bool(indexed_jobs) and terminal_jobs.issuperset(indexed_jobs),
             "retry_permitted": False,
             "submission_uncertain": not bool(matches or accounting or (

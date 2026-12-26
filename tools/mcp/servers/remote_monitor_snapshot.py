@@ -42,6 +42,8 @@ from chem_compute_core.transport_observation import (
 from chem_compute_ops.remote_observation import (
     SLURM_ACCOUNTING_UNAVAILABLE,
     SLURM_ACCOUNTING_UNAVAILABLE_PATTERN,
+    SLURM_ALLOCATION_MISMATCH,
+    allocation_conflicts,
     slurm_accounting_unavailable,
 )
 from chem_compute_vasp.custodian_vasp_signatures import CUSTODIAN_VASP_ERROR_PATTERNS
@@ -1999,13 +2001,27 @@ def _node_observations(
     return tuple(result)
 
 
+def _scheduler_frame_index(frames: list[JsonDict]) -> dict[str, JsonDict]:
+    """Each exact job query must have at most one receipt per source."""
+    indexed: dict[str, JsonDict] = {}
+    for frame in frames:
+        key = frame["source_id"]
+        if not key.startswith(("scontrol:", "sacct:")):
+            continue
+        if key in indexed:
+            for item in (indexed[key], frame):
+                item.update(status="failed", failure_class="scheduler_job_duplicate")
+        indexed[key] = frame
+    return indexed
+
+
 def _job_observations(
     cluster: Any, frames: list[JsonDict], job_ids: list[str]
 ) -> MonitorJobObservations:
     lookup: dict[str, JsonDict | None] = {}
     accounting: dict[str, JsonDict | None] = {}
     errors: dict[str, TransportObservationError] = {}
-    by_source = {frame["source_id"]: frame for frame in frames}
+    by_source = _scheduler_frame_index(frames)
     for job_id in job_ids:
         scontrol = by_source.get(f"scontrol:{job_id}")
         sacct = by_source.get(f"sacct:{job_id}")
@@ -2023,9 +2039,17 @@ def _job_observations(
 
         primary_matches = [row for row in primary if allocation_job_id(row) == job_id]
         account_matches = [row for row in account_rows if allocation_job_id(row) == job_id]
-        duplicate = len(primary_matches) > 1 or len(account_matches) > 1
-        account = account_matches[0] if len(account_matches) == 1 else None
-        if account and not duplicate:
+        for frame, matches in ((scontrol, primary_matches), (sacct, account_matches)):
+            if frame and len(matches) > 1:
+                frame.update(status="failed", failure_class="scheduler_job_duplicate")
+        duplicate = any(
+            frame and frame.get("failure_class") == "scheduler_job_duplicate" for frame in (scontrol, sacct)
+        )
+        account = account_matches[0] if account_matches and not duplicate else None
+        if account and primary_matches and allocation_conflicts(primary_matches[0], account):
+            sacct.update(status="failed", failure_class=SLURM_ALLOCATION_MISMATCH)
+            account = None
+        if account:
             # A cancelled allocation can report 0:0 while its .batch step
             # records the signal. Never replace the allocation's exit code.
             batch = [
@@ -2034,7 +2058,9 @@ def _job_observations(
             ]
             if len(batch) == 1 and re.fullmatch(r"[0-9]+:[0-9]+", batch[0] or ""):
                 account["BatchExitCode"] = batch[0]
-        found = None if duplicate else (primary_matches[0] if primary_matches else account)
+        # A single controller observation survives ambiguous accounting.
+        # Conflicting controllers cannot be resolved using older accounting.
+        found = primary_matches[0] if len(primary_matches) == 1 else account
         lookup[job_id] = found
         accounting[job_id] = account
         if found is None:

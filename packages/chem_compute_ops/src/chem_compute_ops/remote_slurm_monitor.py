@@ -346,14 +346,13 @@ def _snapshot_status(sources: list[JsonDict]) -> str:
 def _observe_job(
     job_id: str,
     controller: JsonDict | None,
-    sacct_stdout: str,
+    account_rows: list[JsonDict],
     *,
     duplicate: bool,
-    sacct_ok: bool,
+    has_child_rows: bool,
 ) -> tuple[JsonDict | None, JsonDict | None, str | None]:
     if duplicate:
         return None, None, "scheduler_job_duplicate"
-    account_rows, has_child_rows = _sacct_rows(sacct_stdout, job_id) if sacct_ok else ([], False)
     accounting = _decorate_allocation(account_rows[0]) if len(account_rows) == 1 else None
 
     if controller is not None and _has_heterogeneous_identity(controller):
@@ -465,6 +464,8 @@ def remote_slurm_monitor_snapshot(arguments: JsonDict, *, controller_batch=None)
             and not command_prefix and not arguments.get("_executor")):
         batch = controller_batch(job_ids, include_sacct=False)
     def controller_record(output, receipt, job_id):
+        if receipt.get("failure_class") == "scheduler_job_duplicate":
+            return None, True, receipt
         row, duplicate = _scontrol_row(output, job_id) if _execution_succeeded(receipt) else (None, False)
         return row, duplicate, receipt
 
@@ -555,12 +556,20 @@ def remote_slurm_monitor_snapshot(arguments: JsonDict, *, controller_batch=None)
             ]
         )
 
+        account_rows, has_child_rows = _sacct_rows(sacct_stdout, job_id) if sacct_ok else ([], False)
+        if len(account_rows) > 1:
+            sources[-1].update(status="failed", error={"failure_class": "scheduler_job_duplicate"})
+        elif controller_row and account_rows and remote_cluster.allocation_conflicts(controller_row, account_rows[0]):
+            account_rows = []
+            sources[-1].update(
+                status="failed", error={"failure_class": remote_cluster.SLURM_ALLOCATION_MISMATCH},
+            )
         selected, accounting, failure = _observe_job(
             job_id,
             controller_row,
-            sacct_stdout,
+            account_rows,
             duplicate=duplicate,
-            sacct_ok=sacct_ok,
+            has_child_rows=has_child_rows,
         )
         lookup[job_id] = selected
         accounting_by_job[job_id] = accounting

@@ -21,6 +21,8 @@ from chem_compute_core.transport_observation import (
 )
 from chem_compute_ops.remote_observation import (
     SLURM_ACCOUNTING_UNAVAILABLE,
+    SLURM_ALLOCATION_MISMATCH,
+    allocation_conflicts,
     matching_scontrol_jobs,
     run_observation,
     slurm_accounting_unavailable,
@@ -602,6 +604,7 @@ class _JobDetailBatch:
         from servers.remote_monitor_snapshot import (
             MonitorFrameDecodeError,
             _framed_script,
+            _scheduler_frame_index,
             _status_frames,
         )
 
@@ -629,8 +632,7 @@ class _JobDetailBatch:
         except MonitorFrameDecodeError as exc:
             frames = exc.frames
             self.transport["stdout_truncated"] = True
-        for frame in _status_frames(frames, self.job_ids):
-            self.frames[frame["source_id"]] = frame
+        self.frames = _scheduler_frame_index(_status_frames(frames, self.job_ids))
 
     def probe(self, arguments: JsonDict, tool: str) -> tuple[str, JsonDict]:
         if self.transport is None:
@@ -703,7 +705,7 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
         parsed_jobs = []
         if execution.get("status") in {"fixture", "completed"}:
             parsed_jobs = matching_scontrol_jobs(stdout, job_id)
-        if len(parsed_jobs) > 1:
+        if len(parsed_jobs) > 1 or execution.get("failure_class") == "scheduler_job_duplicate":
             execution.update(status="failed", failure_class="scheduler_job_duplicate")
             continue
         if parsed_jobs:
@@ -740,6 +742,8 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
             sacct_jobs = [j for j in parse_sacct_jobs(sacct_stdout) if j["JobId"] == job_id]
             if len(sacct_jobs) > 1:
                 sacct_execution.update(status="failed", failure_class="scheduler_job_duplicate")
+            elif parsed_jobs and sacct_jobs and allocation_conflicts(parsed_jobs[0], sacct_jobs[0]):
+                sacct_execution.update(status="failed", failure_class=SLURM_ALLOCATION_MISMATCH)
             elif parsed_jobs:
                 jobs[-1]["accounting"] = sacct_jobs[0] if sacct_jobs else None
             elif sacct_jobs:

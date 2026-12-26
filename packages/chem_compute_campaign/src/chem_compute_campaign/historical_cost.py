@@ -13,6 +13,7 @@ from .result_cost import (
     ACTIVE_STATES,
     DIMENSIONS,
     FAILED_STATES,
+    _accounting_epoch,
     _cost_bounds,
     _number,
     _outcomes,
@@ -376,21 +377,26 @@ def _apply_snapshot_changes(records, changes):
         raise ValueError("invalid_historical_snapshot_changes")
     seen, touched = set(), set()
     for change in changes:
+        if not isinstance(change, dict) or not isinstance(change.get("collection"), str):
+            raise ValueError("invalid_historical_snapshot_change")
         name = change["collection"]
         key = _RECORD_KEYS.get(name)
-        identity = change["id"]
+        identity = change.get("id")
         if key is None or type(identity) not in (str, int) or not str(identity).strip():
             raise ValueError("invalid_historical_snapshot_change")
         identity = str(identity)
         if (name, identity) in seen:
             raise ValueError("conflicting_historical_snapshot_change")
         seen.add((name, identity))
-        if change["action"] == "remove" and "row" not in change:
+        if change.get("action") == "remove" and "row" not in change:
             if identity not in records[name]:
                 raise ValueError("unknown_historical_snapshot_removal")
             del records[name][identity]
             touched.add(identity)
-        elif change["action"] == "upsert" and str(change["row"].get(key)) == identity:
+        elif (
+            change.get("action") == "upsert" and isinstance(change.get("row"), dict)
+            and type(change["row"].get(key)) in (str, int) and str(change["row"][key]) == identity
+        ):
             row = {**change["row"], key: identity}
             if records[name].get(identity) != row:
                 records[name][identity] = row
@@ -487,7 +493,7 @@ def history(spec):
 def _index(rows, key):
     indexed = {}
     for row in rows:
-        identity = row[key]
+        identity = row.get(key) if isinstance(row, dict) else None
         if type(identity) not in (str, int) or not str(identity).strip():
             raise ValueError("missing_record_identity")
         name = str(identity)
@@ -545,6 +551,8 @@ def _input_manifest(inputs, group_by):
 
 
 def _remote_path(path):
+    if not isinstance(path, str):
+        raise ValueError("invalid_historical_remote_path")
     posix = PurePosixPath(path)
     if (
         not posix.is_absolute()
@@ -561,17 +569,19 @@ def _historical_review(review, workdir, hashes, allocation_state):
         return "missing_review"
     if (
         workdir is None
-        or review["workdir"] != workdir
+        or review.get("workdir") != workdir
         or not hashes.get("POSCAR")
-        or hashes["POSCAR"] != review["poscar_sha256"]
+        or hashes["POSCAR"] != review.get("poscar_sha256")
         or not isinstance(review.get("source_ref"), str)
         or not review["source_ref"].strip()
     ):
         raise ValueError("historical_review_identity_mismatch")
-    decision = review["status"]
-    if decision not in {"accepted", "rejected", "pending_review"}:
+    decision = review.get("status")
+    if decision not in ("accepted", "rejected", "pending_review"):
         raise ValueError("invalid_historical_review_status")
-    if decision != "pending_review" and not _SHA256.fullmatch(review.get("artifact_sha256") or ""):
+    if decision != "pending_review" and (
+        not isinstance(review.get("artifact_sha256"), str) or not _SHA256.fullmatch(review["artifact_sha256"])
+    ):
         raise ValueError("historical_review_needs_artifact_hash")
     if decision == "accepted" and allocation_state in (FAILED_STATES | ACTIVE_STATES):
         raise ValueError("historical_review_allocation_conflict")
@@ -653,6 +663,31 @@ def _validate_observation_metadata(spec):
     return observed, error
 
 
+def _check_job_binding(*records):
+    """Older exports omit site and epoch. Never combine contradictory explicit identities."""
+    target = epoch = None
+    for record in records:
+        if record is None:
+            continue
+        site = record.get("target")
+        if site is not None:
+            if not isinstance(site, str) or not site.strip():
+                raise ValueError("invalid_historical_target")
+            if target is not None and site != target:
+                raise ValueError("historical_target_mismatch")
+            target = site
+        allocation = _accounting_epoch(record)
+        if record.get("SLUID") is not None and not record["SLUID"]:
+            raise ValueError("invalid_scheduler_allocation_epoch")
+        if allocation is not None:
+            if not isinstance(allocation, str) or not allocation.strip():
+                raise ValueError("invalid_scheduler_allocation_epoch")
+            if epoch is not None and allocation != epoch:
+                raise ValueError("historical_allocation_epoch_mismatch")
+            epoch = allocation
+    return target
+
+
 def _historical_report(spec):
     inputs = _index(spec["inputs"], "rel")
     receipts = _index(spec["receipts"], "job_id")
@@ -661,6 +696,8 @@ def _historical_report(spec):
     reviews = _index(spec.get("reviews", []), "job_id")
     if not inputs or (snapshots.keys() | allocations.keys() | reviews.keys()) - receipts.keys():
         raise ValueError("unmatched_history_receipt")
+    if any(not isinstance(r.get("workdir"), str) or r["workdir"] not in inputs for r in receipts.values()):
+        raise ValueError("unmatched_history_path")
     group_by = spec.get("group_by", _GROUP_BY)
     if (
         not isinstance(group_by, (list, tuple))
@@ -676,8 +713,10 @@ def _historical_report(spec):
         remote_root = _remote_path(remote_root).rstrip("/")
     for jid, snapshot in snapshots.items():
         rel = receipts[jid]["workdir"]
-        path = _remote_path(snapshot["workdir"])
-        if rel not in inputs or not path.endswith("/" + rel):
+        path = _remote_path(snapshot.get("workdir"))
+        if snapshot.get("state") is not None and not isinstance(snapshot["state"], str):
+            raise ValueError("invalid_historical_snapshot_state")
+        if not path.endswith("/" + rel):
             raise ValueError("historical_job_directory_mismatch")
         prefix = path[: -(len(rel) + 1)]
         if remote_root is None:
@@ -694,12 +733,11 @@ def _historical_report(spec):
         raise ValueError("unknown_historical_job")
     for jid, r in receipts.items():
         rel = r["workdir"]
-        if rel not in inputs:
-            raise ValueError("unmatched_history_path")
         manifest = inputs[rel]
         allocation = allocations.get(jid)
         review = reviews.get(jid)
         snapshot = snapshots.get(jid)
+        target = _check_job_binding(r, snapshot, allocation, review)
         if jid in requested:
             details[jid] = dict(
                 receipt=r,
@@ -725,9 +763,9 @@ def _historical_report(spec):
                     scheduler_receipt=allocation,
                 )
             )
-            if row.get("_verified_allocation_epoch") is not None and row.get("target"):
+            if row.get("_verified_allocation_epoch") is not None and target:
                 chargeable.append(
-                    {key: row[key] for key in ("job_id", "target", "_verified_allocation_epoch")}
+                    dict(job_id=jid, target=target, _verified_allocation_epoch=row["_verified_allocation_epoch"])
                 )
         allocation_state = row.get("scheduler_state")
         key = labels[rel]

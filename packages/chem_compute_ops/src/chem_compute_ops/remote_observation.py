@@ -18,6 +18,7 @@ from chem_compute_core.runtime_support import (
 )
 
 SLURM_ACCOUNTING_UNAVAILABLE = "scheduler_accounting_unavailable"
+SLURM_ALLOCATION_MISMATCH = "scheduler_allocation_identity_mismatch"
 SLURM_ACCOUNTING_UNAVAILABLE_PATTERN = (
     r"[Aa]ccounting storage is disabled|sacct: command not found|"
     r"(slurmdbd|slurm_persist_conn|[Pp]roblem talking to the database).*[Cc]onnection refused"
@@ -26,6 +27,28 @@ SLURM_ACCOUNTING_UNAVAILABLE_PATTERN = (
 
 def slurm_accounting_unavailable(message: object) -> bool:
     return bool(re.search(SLURM_ACCOUNTING_UNAVAILABLE_PATTERN, str(message or ""), re.IGNORECASE))
+
+
+def allocation_conflicts(controller: JsonDict, accounting: JsonDict) -> bool:
+    """Compare explicit evidence for one Slurm ID in the same clock domain."""
+    primary_id = str(controller.get("SchedulerJobId") or controller.get("JobId") or "")
+    raw_id = str(accounting.get("JobIdRaw") or "")
+    if primary_id.isdecimal() and raw_id.isdecimal() and primary_id != raw_id:
+        return True
+    directories = [str(row.get("WorkDir") or "").strip() for row in (controller, accounting)]
+    if all(path.startswith("/") for path in directories) and directories[0].rstrip("/") != directories[1].rstrip("/"):
+        return True
+    for field in ("SubmitTime", "StartTime"):
+        # A queued job's start time can be a prediction, not an allocation.
+        if field == "StartTime" and any(
+            row.get("JobState") in ("PENDING", "REQUEUED", "REQUEUE_FED", "REQUEUE_HOLD")
+            for row in (controller, accounting)
+        ):
+            continue
+        left, right = (str(row.get(field) or "") for row in (controller, accounting))
+        if left != right and all(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", t) for t in (left, right)):
+            return True
+    return False
 
 
 def run_observation(runner: Callable[..., JsonDict], **call: Any) -> JsonDict:
@@ -120,6 +143,18 @@ def parse_scontrol_jobs(stdout: str) -> list[JsonDict]:
     jobs: list[JsonDict] = []
     for line in logical_lines:
         fields = dict(re.findall(r"([A-Za-z][A-Za-z0-9_]+)=([^=\s]+)", line))
+        # WorkDir may contain whitespace. Stop at the next Slurm field, not
+        # the first space, before comparing with the pipe-delimited sacct row.
+        if "WorkDir" in fields and (directory := re.search(
+            r"(?:^|\s)WorkDir=(.*?)(?=\s+[A-Za-z][A-Za-z0-9_]+=|$)", line,
+        )):
+            fields["WorkDir"] = directory[1]
+        # Slurm may emit NO_VAL/INFINITE placeholders for a non-array job.
+        # They are not a numeric array allocation and must not replace JobId.
+        if fields.get("ArrayJobId") in {"4294967294", "4294967295"} and fields.get("ArrayTaskId") in {
+            "4294967294", "4294967295",
+        }:
+            del fields["ArrayJobId"], fields["ArrayTaskId"]
         if fields:
             jobs.append(fields)
     return jobs
@@ -178,6 +213,7 @@ def parse_sacct_jobs(stdout: str) -> list[JsonDict]:
                 "WorkDir": raw.get("WorkDir", ""),
                 "SubmitLine": raw.get("SubmitLine", ""),
                 "detail_source": "sacct",
+                **({"JobIdRaw": raw["JobIDRaw"]} if raw.get("JobIDRaw") else {}),
                 **({"StartTime": raw["Start"]} if "Start" in raw else {}),
                 **({"SubmitTime": raw["Submit"]} if "Submit" in raw else {}),
                 **{
