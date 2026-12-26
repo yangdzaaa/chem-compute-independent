@@ -94,6 +94,12 @@ class SweepNetwork(OpenNetwork):
             raise ValueError("sweep_ph_axis_requires_CHE")
         if grid.temperatures and self.potential_response:
             raise ValueError("potential_response_sweep_is_isothermal")
+        convention = self.che or self.potential_response
+        if convention and not grid.temperatures and any(
+            row.temperature_k != convention.temperature_k
+            for row in (*self.species.values(), *self.steps)
+        ):
+            raise ValueError("sweep_electrochemical_temperature_mismatch")
         validate_reservoir_targets(self, grid.reservoir_cases)
         for row in grid.temperatures:
             if row.species_g_ev.keys() != self.species.keys() or set(row.forward_barriers_ev) != {
@@ -169,9 +175,9 @@ def condition_sweep(data, solve):
             document = with_reservoir_activities(document, reservoir)
         t = case.temperature_k if case else cfg.steps[0].temperature_k
         if convention:
-            local = dict(
-                convention.model_dump(exclude_none=True), potential_v=voltage, temperature_k=t
-            )
+            local = dict(convention.model_dump(exclude_none=True), potential_v=voltage)
+            if case is not None:
+                local["temperature_k"] = case.temperature_k
             if cfg.che:
                 document["che"] = dict(local, ph=ph)
             else:
@@ -208,6 +214,8 @@ def condition_sweep(data, solve):
                     name: boundary["activity"]
                     for name, boundary in prediction["film_boundary"].items()
                 }
+            if page.detail == "summary" and "integrated_balance_error" in prediction:
+                row["prediction"]["integrated_balance_error"] = prediction["integrated_balance_error"]
             if page.detail == "summary" and "steady_review" in prediction:
                 row["prediction"]["steady_review"] = {
                     key: value for key, value in prediction["steady_review"].items()

@@ -7,13 +7,15 @@ from typing import Annotated, Literal
 import numpy as np
 from chem_compute_core.electrochemistry import (
     ElectrochemicalReservoirConvention,
+    che_ph_coefficients,
     electrochemical_reservoir_corrections,
+    nernst_ev_per_ph,
 )
 from pydantic import Field, model_validator
 from scipy.constants import Boltzmann, elementary_charge
 
 from .kinetic_handoff import Input, Name
-from .open_kinetics import Amount, OpenNetworkContext, net_product_selectivity
+from .open_kinetics import Amount, OpenNetworkContext, _integrated_balance, net_product_selectivity
 
 
 class Conditions(Input):
@@ -89,6 +91,28 @@ class PotentialResponse(Input):
         return self
 
 
+def _reference_energy(species, name):
+    # These energies are overwritten before OpenNetwork validates the request.
+    value = species[name]["g_ev"]
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError(f"invalid_reference_free_energy:{name}")
+    return value
+
+
+def _check_reference_barrier(step, species):
+    """A shift must not turn an invalid standard-state saddle into an accepted one."""
+    reactants, products = step["reactants"], step["products"]
+    forward = step["forward_barrier_ev"]
+    delta = math.fsum(
+        (products.get(name, 0) - reactants.get(name, 0)) * species[name]["g_ev"]
+        for name in reactants.keys() | products.keys()
+    )
+    if isinstance(forward, bool) or not math.isfinite(forward):
+        raise ValueError(f"invalid_barrier_at_reference:{step['ts']}")
+    if forward < 0 or forward < delta:
+        raise ValueError(f"negative_directional_barrier_at_reference:{step['ts']}")
+
+
 def potential_response(data):
     """Interpolate caller-supplied grand free energies at a declared potential."""
     request = dict(data)
@@ -132,7 +156,7 @@ def potential_response(data):
 
     ref = cfg.points[potentials.index(cfg.reference_potential_v)]
     if any(
-        not math.isclose(ref.surface_ev[key], species[key]["g_ev"], rel_tol=0, abs_tol=1e-9)
+        not math.isclose(ref.surface_ev[key], _reference_energy(species, key), rel_tol=0, abs_tol=1e-9)
         for key in surface
     ) or any(
         not math.isclose(
@@ -144,6 +168,8 @@ def potential_response(data):
         for step in steps
     ):
         raise ValueError("potential_reference_energy_mismatch")
+    for step in steps:
+        _check_reference_barrier(step, species)
     upper = bisect_left(potentials, cfg.potential_v)
     lower = upper if potentials[upper] == cfg.potential_v else upper - 1
     bracket = (cfg.points[lower], cfg.points[upper])
@@ -209,7 +235,8 @@ def condition(data):
             or row.get("activity") != 1
         ):
             raise ValueError("CHE_requires_matched_unit_activity_reservoirs")
-        species[name] = dict(row, g_ev=row["g_ev"] - shift)
+        species[name] = dict(row, g_ev=_reference_energy(species, name) - shift)
+    nernst = nernst_ev_per_ph(cfg.temperature_k)
     corrections = {}
     steps = []
     for step in request["steps"]:
@@ -221,7 +248,13 @@ def condition(data):
         if any(consumed):
             if "neb" in step or ts not in cfg.transfer_coefficients:
                 raise ValueError("explicit_non_NEB_charge_transfer_model_required")
-            delta = sum(x * y for x, y in zip(consumed, shifts, strict=True))
+            _check_reference_barrier(step, request["species"])
+            target_ph, reference_ph = che_ph_coefficients(cfg.convention, *consumed)
+            # Combine signed counts before scaling, including for the oxidation direction.
+            delta = math.fsum((
+                consumed[0] * (cfg.potential_v - cfg.potential_reference_v),
+                nernst * (target_ph * cfg.ph + reference_ph * cfg.ph_reference),
+            ))
             alpha = cfg.transfer_coefficients[ts]
             corrections[ts] = dict(
                 electrons_consumed=consumed[0],
@@ -402,6 +435,16 @@ def potential_protocol(data, solve):
             name: math.fsum(segment["prediction"]["yield_per_site"][name] for segment in receipts)
             for name in receipts[0]["prediction"]["yield_per_site"]
         },
+    )
+    # Audit the actual endpoint and cumulative exchange. A sum of individual
+    # segment errors would not catch a discontinuity in the state handoff.
+    yields = result["yield_per_site"]
+    endpoint = receipts[-1]["prediction"]["coverage"]
+    result["integrated_balance_error"] = _integrated_balance(
+        cfg,
+        [*cfg.initial, *yields],
+        [endpoint[name] for name in cfg.initial] + list(yields.values()),
+        list(cfg.initial.values()) + [0.0] * len(yields),
     )
     products = protocol.selectivity_products
     if products:

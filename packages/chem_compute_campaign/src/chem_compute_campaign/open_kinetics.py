@@ -195,6 +195,16 @@ def window_production(prediction, start):
     return production, resolution
 
 
+def _species_inventory(name, species, *, surface):
+    """A vacancy or charge carrier may have no atoms. A neutral reservoir may not."""
+    counts = Formula(species.formula, strict=True).count() if species.formula else {}
+    if (species.formula and (not counts or min(counts.values()) <= 0)) or (
+        not counts and not surface and not species.charge
+    ):
+        raise ValueError(f"invalid_formula:{name}")
+    return {**counts, "charge": species.charge}
+
+
 def _compile(net, *, allow_dynamic=False):
     if not allow_dynamic and (net.lateral_interactions or net.film_boundary):
         raise ValueError("dynamic_interactions_or_film_require_explicit_downstream_rate_model")
@@ -211,12 +221,7 @@ def _compile(net, *, allow_dynamic=False):
         activity = s.reservoir()
         if activity is not None:
             external[name] = activity
-        counts = Formula(s.formula, strict=True).count() if s.formula else {}
-        if (s.formula and (not counts or min(counts.values()) <= 0)) or (
-            not counts and not s.sites and not s.charge
-        ):
-            raise ValueError(f"invalid_formula:{name}")
-        elements[name] = counts
+        elements[name] = _species_inventory(name, s, surface=bool(s.sites))
     if not active or not external or set(active) != set(names) - external.keys():
         raise ValueError("surface_and_reservoir_partition")
     if len({s.ts for s in net.steps}) != len(net.steps):
@@ -243,7 +248,7 @@ def _compile(net, *, allow_dynamic=False):
             raise ValueError(f"site_balance_failure:{step.ts}")
         balance = {}
         for n, v in zip(order, row.tolist(), strict=True):
-            for key, count in {**elements[n], "charge": net.species[n].charge}.items():
+            for key, count in elements[n].items():
                 balance[key] = balance.get(key, 0) + v * count
         if any(balance.values()):
             raise ValueError(f"atom_or_charge_balance_failure:{step.ts}")
@@ -282,8 +287,8 @@ def _integrated_balance(net, names, final, initial):
     volumes = {}
     for name, value, start in zip(names, final, initial, strict=True):
         species = net.species[name]
-        composition = Formula(species.formula, strict=True).count() if species.formula else {}
-        for key, count in {**composition, "charge": species.charge}.items():
+        inventory = _species_inventory(name, species, surface=bool(species.sites))
+        for key, count in inventory.items():
             if count:
                 volumes.setdefault(key, []).append(count * (value - start))
     closure = {key: math.fsum(values) for key, values in volumes.items()}
@@ -1418,13 +1423,12 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
         )
     if net.lateral_interactions is not None:
         result["lateral_interactions"] = net.lateral_interactions.model_dump()
-    if dynamic_barriers or film:
-        result["integrated_balance_error"] = _integrated_balance(
-            net,
-            [*net.initial, *external],
-            endpoint[: len(stoich)],
-            np.concatenate((x0, np.zeros_like(fixed))),
-        )
+    result["integrated_balance_error"] = _integrated_balance(
+        net,
+        [*net.initial, *external],
+        endpoint[: len(stoich)],
+        np.concatenate((x0, np.zeros_like(fixed))),
+    )
     if film:
         final_inventory = endpoint[inventory]
         incoming = endpoint[exchange]

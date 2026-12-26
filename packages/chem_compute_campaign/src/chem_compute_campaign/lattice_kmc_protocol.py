@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from scipy.constants import Boltzmann, elementary_charge
 
 from .lattice_kmc_interactions import corrected_rate
-from .lattice_kmc_model import Rate, _rates
+from .lattice_kmc_model import Rate, _rates, canonical_json
 
 
 @dataclass(frozen=True)
@@ -21,6 +21,8 @@ class StagedRates:
 
     def report(self, model, indices, hazard_method):
         protocol = model.network.potential_protocol
+        che = model.network.che
+        field = "che" if che else "potential_response"
         return {
             "evidence": protocol.evidence,
             "hazard_method": hazard_method,
@@ -34,13 +36,14 @@ class StagedRates:
                     "start_s": start,
                     "end_s": stage.end_time_s,
                     "potential_v": stage.potential_v,
+                    **({"ph": che.ph if stage.ph is None else stage.ph} if che else {}),
                     "reservoir_activity_overrides": stage.reservoir_activities.copy(),
                     "rates": [
                         {
                             "rule_id": model.rules[index].id,
                             "forward_s_inv": rates[index].forward,
                             "reverse_s_inv": rates[index].reverse,
-                            "potential_response": deepcopy(rates[index].provenance.get("potential_response")),
+                            field: deepcopy(rates[index].provenance.get(field)),
                         }
                         for index in indices
                     ],
@@ -97,7 +100,8 @@ def _check_stage_balance(model, interactions, reference, rates, index):
             split = row["barrier_split"]
             corrected_rate(after.forward, -split / kbt, delta)
             corrected_rate(after.reverse, (1 - split) / kbt, delta)
-        if rule.local_balance is None or "potential_response" not in after.provenance:
+        field = "che" if model.network.che else "potential_response"
+        if rule.local_balance is None or field not in after.provenance:
             continue
         shift = (
             after.provenance["upstream_rate"]["reaction_ev"]
@@ -115,7 +119,7 @@ def _check_stage_balance(model, interactions, reference, rates, index):
         residual = math.fsum((math.log(after.forward), -math.log(after.reverse), grand_change / kbt))
         if not math.isfinite(residual) or abs(residual) > model.thermodynamics.log_ratio_tolerance:
             raise ValueError(f"lattice_potential_stage_balance_mismatch:{index}:{rule.id}")
-        after.provenance["potential_response"]["local_balance_at_stage"] = {
+        after.provenance[field]["local_balance_at_stage"] = {
             "delta_omega_ev": grand_change,
             "base_log_residual": residual,
             "source": rule.local_balance.source,
@@ -137,6 +141,7 @@ def _with_activities(network, overrides, reference):
     species = {
         name: row.model_copy(update={
             "activity": overrides[name], "pressure_bar": None, "standard_pressure_bar": None,
+            "ideal_solution": None,
         }) if name in overrides else row
         for name, row in network.species.items()
     }
@@ -148,10 +153,14 @@ def compile_staged_rates(model, reference, interactions):
     if binding is None or binding.potential_protocol is None:
         return None
     protocol = binding.potential_protocol
-    response = binding.potential_response
+    response = binding.che or binding.potential_response
     if response is None:
-        raise ValueError("lattice_potential_protocol_requires_grand_energy_grid")
+        raise ValueError("lattice_potential_protocol_requires_grand_energy_grid_or_CHE")
+    if binding.che and protocol.stages[0].ph not in (None, binding.che.ph):
+        raise ValueError("lattice_potential_protocol_first_stage_must_match_CHE_ph")
     if protocol.stages[0].potential_v != response.potential_v:
+        if binding.che:
+            raise ValueError("lattice_potential_protocol_first_stage_must_match_CHE_target")
         raise ValueError("lattice_potential_protocol_first_stage_must_match_grid_target")
     if protocol.stages[0].reservoir_activities:
         raise ValueError("lattice_potential_protocol_first_stage_uses_reference_activities")
@@ -159,18 +168,29 @@ def compile_staged_rates(model, reference, interactions):
     if ends != sorted(set(ends)) or ends[-1] != model.end_time_s:
         raise ValueError("lattice_potential_protocol_end_times_must_cover_trajectory")
     rates_by_stage = [reference]
+    # Local to one immutable network. Keep every switch (including repeated
+    # conditions) in the hazard schedule, reusing only compiled rates.
+    field = "che" if binding.che else "potential_response"
+    compiled = {}
     for index, stage in enumerate(protocol.stages[1:], 1):
         if model.inventory.keys() & stage.reservoir_activities.keys():
             raise ValueError(f"lattice_potential_stage_overrides_finite_inventory_activity:{index}")
-        local_grid = response.model_copy(update={"potential_v": stage.potential_v})
+        changes = {"potential_v": stage.potential_v}
+        if stage.ph is not None:
+            changes["ph"] = stage.ph
+        key = canonical_json((changes, stage.reservoir_activities))
+        if key in compiled:
+            rates_by_stage.append(compiled[key])
+            continue
         try:
             network = _with_activities(binding.document, stage.reservoir_activities, reference)
             local_binding = binding.model_copy(update={
-                "document": network, "potential_response": local_grid,
+                "document": network, field: response.model_copy(update=changes),
             })
             rates = _rates(model.model_copy(update={"network": local_binding}))
             _check_stage_balance(model, interactions, reference, rates, index)
         except (ValueError, ArithmeticError, KeyError) as exc:
             raise ValueError(f"lattice_potential_stage_failed:{index}:{exc}") from exc
+        compiled[key] = rates
         rates_by_stage.append(rates)
     return StagedRates(tuple(ends[:-1]), tuple(rates_by_stage))

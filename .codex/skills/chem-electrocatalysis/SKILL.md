@@ -19,9 +19,91 @@ description: Use for electrocatalysis, electrode potentials, adsorption energies
 4. 查 `review:R03`、`review:R06`、`review:R24`。实验比较注明电流符号、面积或位点归一、电阻补偿、传质、产物定量窗口、对照与重复。电荷不闭合时报告缺口。用 `kind=curve` 检查原始列名和重复标签。
 5. 交付包含来源的条件对照表、能量拆分和不可比项。动力学推论转至[反应动力学](../chem-reaction-kinetics/SKILL.md)。
 
+## 分步质子和电子转移
+
+先用 `chem_compute_list_tools` 核对 `compute` 下的 `chem_compute_campaign_plan_followups`。以下教学模型从 pH 2、0.10 V vs RHE 切换到 pH 1、0.05 V vs SHE。质子转移使吸附态带一个正电荷，电子转移恢复电中性。固定储库活度为 1，已知条件下的位移由 `che` 统一施加。各步共享参考温度、能量和标准态。
+
+```json mcp=chem_compute_campaign_plan_followups case=split_che
+{
+  "task": {
+    "task_id": "split-che",
+    "task_family": "microkinetics",
+    "gate_status": "PASS",
+    "handoff": {
+      "model": "open",
+      "pools": {"A":1},
+      "initial": {"*":1,"H*":0,"Hp*":0},
+      "time_s": 1,
+      "residual_tolerance_s_inv": 0.000001,
+      "species": {
+        "*": {"formula":"","charge":0,"sites":{"A":1},"g_ev":0,"evidence":"analytic","unit":"eV","temperature_k":300,"method_profile":"analytic","reference_state":"1bar"},
+        "H*": {"formula":"H","charge":0,"sites":{"A":1},"g_ev":0,"evidence":"analytic","unit":"eV","temperature_k":300,"method_profile":"analytic","reference_state":"1bar"},
+        "e": {"formula":"","charge":-1,"sites":{},"g_ev":0,"activity":1,"evidence":"analytic","unit":"eV","temperature_k":300,"method_profile":"analytic","reference_state":"1bar"},
+        "H+": {"formula":"H","charge":1,"sites":{},"g_ev":0,"activity":1,"evidence":"analytic","unit":"eV","temperature_k":300,"method_profile":"analytic","reference_state":"1bar"},
+        "Hp*": {"formula":"H","charge":1,"sites":{"A":1},"g_ev":0,"evidence":"analytic","unit":"eV","temperature_k":300,"method_profile":"analytic","reference_state":"1bar"}
+      },
+      "steps": [
+        {
+          "ts": "p",
+          "reactants": {"*":1,"H+":1},
+          "products": {"Hp*":1},
+          "forward_barrier_ev": 0.64,
+          "imaginary_modes": 1,
+          "connectivity_evidence": "analytic",
+          "unit": "eV",
+          "temperature_k": 300,
+          "method_profile": "analytic",
+          "reference_state": "1bar"
+        },
+        {
+          "ts": "e-transfer",
+          "reactants": {"Hp*":1,"e":1},
+          "products": {"H*":1},
+          "forward_barrier_ev": 0.64,
+          "imaginary_modes": 1,
+          "connectivity_evidence": "analytic",
+          "unit": "eV",
+          "temperature_k": 300,
+          "method_profile": "analytic",
+          "reference_state": "1bar"
+        }
+      ],
+      "che": {
+        "model": "linear_free_energy",
+        "temperature_k": 300,
+        "reference_ref": "synthetic CHE",
+        "electron": "e",
+        "proton": "H+",
+        "convention": {"potential_scale":"SHE","potential_reference_scale":"RHE"},
+        "ph": 1,
+        "ph_reference": 2,
+        "potential_v": 0.05,
+        "potential_reference_v": 0.1,
+        "transfer_coefficients": {"p":0.3,"e-transfer":0.6},
+        "ph_range": [0,14]
+      }
+    }
+  }
+}
+```
+
+读 `required_followups[0].rates`。在 300 K，两个 `reaction_ev` 依次为 −0.059526 和 +0.069053 eV。用正向势垒减去逆向势垒逐步复核，再用 `yield_per_site` 检查电子、质子与表面物种的收支。参考态与目标态的双向势垒均须满足本模型的非负约束。若出现 `negative_directional_barrier_at_reference`，先核对原始过渡态、反应方向和能量基准。每一步的转移系数仅为示例，不能据此解释实际催化剂的机理。真实界面可能存在独立的 pH 响应，见 [Liu 等的界面研究](https://pmc.ncbi.nlm.nih.gov/articles/PMC11008240/)。空间模型使用[动力学 Skill 的分段 CHE 算例](../chem-reaction-kinetics/SKILL.md)。
+
+在动力学网络中反写同一基元步骤时，交换反应物与产物，使用原逆向参考势垒，并把线性模型的转移系数 α 换为 1−α。程序按计量给出带符号的 `electrons_consumed` 和 `protons_consumed`。例如空间算例中取 H* 参考自由能 −0.03 eV、其余为零，正向参考势垒 0.76 eV、α 为 0.3，反写时使用 0.79 eV 和 0.7。各段双向速率应互换，`local_balance.delta_omega_ev` 也要反号。电化学标签工具的消耗计数仍要求非负，需按其声明的反应方向提供。
+
+比较平均场与空间模型时，用相同时间窗。可把上面的分步转移网络映射到四个互相独立的位点，固定 0.05 V vs SHE，在 pH 1、0、1、0 下各保持 0.02 s。初态全空，不舍弃预平衡时间。用三态主方程积分得到空位、Hp*、H* 的时间平均占比分别约为 0.09505、0.84872、0.05623。核对平均场各段 `history` 的积分和 kMC 的 `windows.production.coverage`，避免拿末帧覆盖度与整段平均值比较。有限次 kMC 轨迹仍有抽样误差。
+
 ## 参考态与振动修正
 
+在分步 CHE 算例中检查 `integrated_balance_error` 的 `elements_per_site` 和 `charge_e_per_site`。它们以每个参考位点为单位，合并表面覆盖度变化与储库净产量。分段计算还会用初始覆盖度、最后覆盖度及累计产量检查整个过程。接近零表示该模型的收支闭合，仍须独立检查真实物种和反应方向。
+
+等温扫描可在上述 `handoff` 加入 `"condition_sweep":{"potentials_v":[0,0.1]},"page":{"limit":1,"detail":"full"}`。从首行的同级结果取 `next_cursor` 作为下一页的 `page.cursor`。逐项核对电位标尺及温度。若 `che` 或 `potential_response` 与物种、反应步的温度不一致，`sweep_electrochemical_temperature_mismatch` 会阻止等温扫描。返回原始热力学校正统一温度后移除旧游标。仅在 CHE 变温扫描中使用逐温度给出的完整物种和势垒数据。
+
+用 `vasp_electrochemistry_derive_label` 核对 v4/v5 标签时，逐项检查 `reaction_bookkeeping_result` 和 `correction_accounting_result`。物理分量标识 `component_ref` 忽略首尾空白。电子和质子条件位移由程序计算，零位移也占用对应分量。若提示 `automatic energy component` 或 `energy_component_counted_more_than_once`，回查基准能、态修正与反应修正的实际覆盖范围，去除重复项后重新生成标签。保留原始来源标识。
+
 固定电荷 CHE 比较先确认基准态与目标态各自的电位标尺。以消耗为正时，每个反应的电位项为 `n_e ΔU_SHE`，pH 项为 `n_H kT ln(10) ΔpH`，单位为 eV。两个端点分别换算 `U_SHE = U_RHE − kT ln(10) pH/e`。理想模型中，固定 RHE 电位且电子与质子等量时，两项的 pH 依赖相消。界面的充电、吸附和溶剂响应会改变这一关系，参见 [Groß 对两种电位标尺的讨论](https://hiu-batteries.de/publications/reversible-vs-standard-hydrogen-electrode-scale-in-interfacial-electrochemistry-from-a-theoreticians-atomistic-point-of-view/)。
+
+v5 标签可用同一来源的扰动核对 `uncertainty_result.source_responses`。例如在 298.15 K 消耗一对电子和质子，参考态固定，令目标电位和 pH 的同源载荷分别为 +0.01 V 和 −0.20。RHE 目标的能量响应为 +0.01000 eV，SHE 目标约为 −0.00183 eV。用同样的偏移重新推导标签，相减可检查响应符号。`standard_uncertainty` 取非负值，未知来源不能当作零，`scientifically_calibrated=false` 表示未做实验校准。
 
 下例用两个基准能相同的教学态检查标尺与取值范围。换成实际目录后通过 `chem_compute_call_tool` 运行。在 0 V、pH 为 0、7 和 14 时均应并列，0.2 V 上界应保留。这里的零容差用于验证代数关系。实际比较按计算误差设定容差。
 
