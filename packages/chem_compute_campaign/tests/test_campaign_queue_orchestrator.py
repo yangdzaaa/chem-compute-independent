@@ -1,5 +1,7 @@
 """Local integration: only the orchestrator advances the queue lifecycle."""
 
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +24,23 @@ from chem_compute_core import (
     RunnerDispatchReceipt,
     RunnerQueueState,
 )
+
+
+@pytest.mark.parametrize("suffix", ["", "_simple"])
+def test_queue_replay_example_runs_from_source(suffix, tmp_path):
+    root = Path(__file__).resolve().parents[3]
+    script = root / "examples" / f"campaign_queue_replay_demo{suffix}.py"
+    result = subprocess.run(
+        [sys.executable, "-I", str(script)], cwd=tmp_path, text=True,
+        capture_output=True, timeout=60, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "In-memory simulation only" in result.stdout
+    if not suffix:
+        assert result.stdout.index("Completed vasp-relax-001") < result.stdout.index(
+            "Dispatched gaussian-opt-001"
+        )
+        assert "Completed gaussian-opt-001" in result.stdout
 
 
 class LocalResultRunner(MockEngineRunner):

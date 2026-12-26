@@ -359,7 +359,7 @@ def main() -> int:
         print("  ✓ Dependency management (Gaussian waited for VASP)")
         print("  ✓ Evidence collection")
         print()
-        print("PROM-T0046 acceptance criteria met")
+        print("In-memory simulation only. No engine jobs were submitted.")
         return 0
     else:
         print("❌ FAILED: Incomplete execution")
