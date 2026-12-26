@@ -172,7 +172,7 @@ def numeric_line(raw: bytes) -> Any:
     import numpy as np
 
     try:
-        values = np.asarray([float(token.replace(b"D", b"E").replace(b"d", b"e")) for token in raw.split()], dtype=np.float64)
+        values = np.asarray(raw.replace(b"D", b"E").replace(b"d", b"e").split(), dtype=np.float64)
         if not np.isfinite(values).all():
             raise ValueError("invalid scalar")
     except (ValueError, UnicodeDecodeError) as exc:
@@ -191,17 +191,25 @@ def read_scalar_block(
     """
     import numpy as np
 
-    count = math.prod(checked_dimensions(dimensions)) * values_per_voxel
+    dimensions = checked_dimensions(dimensions)
+    if len(file_axes) != 3 or any(type(i) is not int for i in file_axes) or set(file_axes) != {0, 1, 2}:
+        raise ProjectFieldError("field_invalid_file_axes")
+    if sampling is not None and dimensions != sampling.source_dimensions:
+        raise ProjectFieldError("field_sampling_dimensions_mismatch")
+    if type(values_per_voxel) is not int or type(component_index) is not int:
+        raise ProjectFieldError("field_invalid_component_index")
+    count = math.prod(dimensions) * values_per_voxel
     if values_per_voxel < 1 or not 0 <= component_index < values_per_voxel or count > 2**63 - 1:
         raise ProjectFieldError("field_invalid_component_index")
     selected = result = None
-    if sampling is not None:
+    if sampling is not None and (sampling.dimensions != dimensions or values_per_voxel != 1):
         _a, b, c = file_axes
         ia, ib, ic = (np.asarray(sampling.sample_indices[axis], dtype=np.int64) for axis in file_axes)
         selected = (((ia[:, None, None] * dimensions[b] + ib[None, :, None]) * dimensions[c]
                     + ic[None, None, :]).ravel() * values_per_voxel + component_index)
+    if sampling is not None:
         result = np.empty(sampling.point_count, dtype=np.float64)
-    offset = 0
+    offset = left = 0
     while offset < count:
         raw = bounded_line(stream)
         if not raw:
@@ -209,12 +217,15 @@ def read_scalar_block(
         values = numeric_line(raw)
         if offset + len(values) > count:
             raise ProjectFieldError("field_grid_extra_values")
-        if selected is not None:
+        if result is not None and selected is None:
+            result[offset:offset + len(values)] = values
+        elif selected is not None and left < selected.size and selected[left] < offset + len(values):
+            # File offsets are monotonic. Skip searches for unselected lines,
+            # but parse every scalar so malformed skipped voxels stay visible.
             assert result is not None
-            left = int(np.searchsorted(selected, offset))
-            right = int(np.searchsorted(selected, offset + len(values)))
-            if right > left:
-                result[left:right] = values[selected[left:right] - offset]
+            right = int(selected.searchsorted(offset + len(values)))
+            result[left:right] = values[selected[left:right] - offset]
+            left = right
         offset += len(values)
     if result is None:
         return None
@@ -240,7 +251,10 @@ def field_grid_payload(
         raise ProjectFieldError("field_invalid_sampled_grid")
     steps = lattice / np.asarray(sampling.dimensions)[:, None]
     source_steps = lattice / np.asarray(sampling.source_dimensions)[:, None]
+    # Snapshot the native reader's boundary declaration before a host overlays
+    # another structure. A field-specific declaration in metadata takes priority.
     return {"dimensions": sampling.dimensions, "origin": center.tolist(), "cell": lattice.tolist(),
+            "grid_pbc": list(structure.get("pbc", [False] * 3)),
             "step_vectors": steps.tolist(), "source_step_vectors": source_steps.tolist(),
             "source_dimensions": sampling.source_dimensions, "values": values.ravel(order="C").tolist(),
             "sample_indices": sampling.sample_indices, "component": component, "unit": unit,

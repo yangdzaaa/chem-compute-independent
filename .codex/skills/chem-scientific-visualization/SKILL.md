@@ -15,6 +15,20 @@ Use Arial with fallback for unsupported glyphs, physical point sizes, the shared
 
 Use the selected physical page dimensions. Keep physical margins and font/stroke/marker sizes when changing page dimensions. Test subplots, twins and locator-managed insets without flattening their relative arrangement. Default export is opaque white, PNG/PDF at 600 DPI with exact page size; SVG is available. Avoid tight-cropping that discards the chosen physical page.
 
+从[分析 Skill 的双引擎光谱](../chem-scientific-analysis/SKILL.md)接续。替换项目目录，使用分析实际返回的图稿路径。已有工作台图可用 `from_figure` 生成同类文档。核对各系列的 `source.task_ids`、`source_ref` 和 `data_note`，单点差异保存在 `point_sources`。单任务 IR 可用 `from_result` 获取，再用 `process` 重算展宽。仅处理带 `raw_sticks` 的波数谱，峰位随频率因子调整，原始峰强保留 km/mol。若输出摘要或计算段冲突，先核对任务结果并重新解析。批量图的处理条件应回到 `spectra_batch` 修改。
+
+```json mcp=visualization_scientific_plot case=ir_export
+{"server":"visualization","tool":"visualization_scientific_plot","arguments":{"project_root":"/path/to/project","operation":"export","path":"ir.plot.json"}}
+```
+
+复用工作台曲线时，用项目当前的图 ID 替换示例值。GROMACS 三维原子组 MSD 使用 ps 与 nm²，`analysis_result.plot_data` 内的 `raw_axis_labels` 和 `raw_legend` 保留 XVG 原标注。若 `plot_error` 为 `xvg_msd_unit_conflict` 或 `xvg_msd_group_conflict`，按 `output_identity` 核对文件、单位与原子组后重新分析。数字组号和名称的对应关系需查原始索引。回收成功不能证明扩散系数或统计收敛。
+
+```json mcp=visualization_scientific_plot case=analysis_figure
+{"server":"visualization","tool":"visualization_scientific_plot","arguments":{"project_root":"/path/to/project","operation":"from_figure","figure_id":"<项目图ID>","path":"msd.plot.json"}}
+```
+
+先用同一路径执行 `preview` 检查图例、坐标与缺失值。图稿中 `y:null` 保留断点，孤立值以点显示，零值保留。叠加光谱按顺序交替线型，保持曲线原有采样。用 `load` 取得当前版本和文档，修改样式、标注或单位换算后的数据时用 `save` 配合 `base_sha256`。单位或参照不一致先回到原始分析。核对导出返回的 `figure_identity` 与所选图稿相同，按 `artifacts` 校验文件哈希与 `page_mm`。同名文件内容冲突时保留已有文件，使用默认带图稿身份的文件名或新 `output_stem`。
+
 For MACE training, use `mace_validation_curve` and the returned source-bound plot. Keep the recorded epoch indices and distinguish energy per atom, force components and stress components. Overlay up to eight comparable runs from the active learning dialog. Preserve the legend-to-task mapping and selected checkpoint epochs with the exported plot. The native training dataset dialog shares the same PNG/PDF/SVG export controls. See `repo:docs/mace-training.md`.
 
 Structure and scalar-field visualization use shared atoms/fields and selection IDs. Positive/negative difference-density isosurfaces require distinct signed thresholds and units, structure alignment and source provenance. Rendering may sample data for performance; integration and scientific export require full resolution. Do not claim a JSON extension field or planned renderer has been implemented without actual runtime evidence.

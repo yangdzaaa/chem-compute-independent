@@ -29,7 +29,31 @@ For DOS/bands retain Fermi/reference alignment, projections, spin channels, occu
 
 For ELF, Hirshfeld, orbitals, wavefunctions, vibrations, NEB and phonons discover the actual parser/backend. Keep technical parsing separate from physical interpretation. Scientific field quantitative analysis uses the complete grid; render-only downsampling cannot become an integral. Reuse the same scientific objects for tables, plots, 3D views and exports.
 
-VASP scalar fields declare periodic grid axes. Slice and profile sampling interpolates across the last-to-first node along those affine lattice axes. A nonperiodic or unknown axis retains outside-domain values as missing. An overlaid crystal cannot establish the boundary conditions of an external CUBE.
+### 从场文件与光谱到可编辑图稿
+
+以下调用在 visualization 域执行。替换项目根目录和输入文件。先核对 `source_sha256`、物理分量、单位、`dimensions` 与 `source_dimensions`。VASP 网格按 `grid_pbc` 声明的晶格方向跨末节点至首节点插值，周期为 N 个步长。无周期声明的 CUBE 越界返回 null，叠加结构的 pbc 不改变场边界。坐标和距离用 Å。仅在有依据时用 `scalar_unit` 声明未提供的单位，已知单位冲突需先转换数据。显示抽样的结果标记 `display_only`，定量操作先取全网格。
+
+```json mcp=visualization_molecular_analysis case=periodic_profile
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"profile","field_path":"LOCPOT","plot_path":"potential.plot.json","parameters":{"start":[0,0,0],"end":[2,0,0],"samples":5}}}
+```
+
+剖面可选 `plot_path`，得到的距离曲线保留缺失点与场分量。检查 `result.plot` 后按可视化 Skill 导出。合并标量场需要相同的明确单位、原点、步矢、维数与场边界。核对 `derivation.sources` 中的原文件、分量和数值摘要。积分是网格节点体积求和，区域按 Å 坐标包含边界节点。下例使用项目非正交 CUBE 教学夹具的任意单位。实算时按原场替换单位、原点和两个独立的笛卡尔向量。将完整的 `result` 作为同一工具 `slice_export` 的 `document`，指定 `output_stem`，保留等高线与域外留白。
+
+```json mcp=visualization_molecular_analysis case=cube_plane
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"slice","field_path":"nonorthogonal_origin.cube","scalar_unit":"arbitrary","parameters":{"origin":[1.2,-2.3,0.4],"u":[3.2,0.8,0],"v":[0.2,1.4,0.2],"shape":[25,19],"contours":[-0.5,0.5]}}}
+```
+
+已有 Gaussian 和 ORCA 输出时，可用一次 `spectra_batch` 同时取精简回执、保存完整谱图。示例采用 16 cm⁻¹ 高斯展宽，必须按实际输出设置方法与基组。每个来源可用 `expected_sha256` 固定文件版本，用 `segment_index` 选择计算段。检查每行的 `status`、`omitted`、`parameters`、`analysis_id` 与 `processing_id`。可用行对应图中的同序数据集，原始离散强度与展宽密度各有单位。批次的比较结果及加权谱不参与该叠图。归一后的峰高不代表绝对强度。
+
+```json mcp=visualization_molecular_analysis case=ir_overlay
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","plot_path":"ir.plot.json","parameters":{"detail":"compact","sources":[{"engine":"gaussian","path":"input.log","kind":"ir","method":"RHF","basis":"STO-3G","fwhm":16},{"engine":"orca","path":"water.out","kind":"ir","method":"HF","basis":"STO-3G","fwhm":16}]}}}
+```
+
+检查 `result.plot.status`，同时指定分析文件 `output_path` 时检查顶层 `plot.status`，两种文件需分开命名。任一行不可用、谱种或坐标单位不匹配时，保留逐行结果，图稿返回 blocked。若原图版本冲突，载入核对后用 `plot_base_sha256` 指定当前版本。文件超限时按需要减少采样点或拆分来源。保存成功后把 `plot.path` 和 `figure_identity` 交给[科学可视化](../chem-scientific-visualization/SKILL.md)。
+
+图稿中 `source.spectrum_parameters` 记录处理条件，`stick_id_field` 区分模式、激发态、原子和数组索引。若 `from_task` 缺少完整数组，使用 `import` 读取同一输出，核对文件摘要和计算段后再运行 `ir` 等分析。数组索引 `index` 从 0 起，不能当作引擎打印的模式编号。
+
+UV–Vis 横轴换成 nm 时展宽仍以 eV 定义。每 nm 的密度需换算雅可比，不能与只改变横轴的曲线混画，即使都已归一化。NMR 先核对元素与参照物，EPR 核对微波频率与方向。方法、结构、电子态和实际参照值需另行核对。映射等值面还要核对 `mapping_source`，任一场经抽样时仅供显示。
 
 For task-bound VASP three-density differences, `charge_difference` streams all total-density voxels and checks individual NELECT plus the combined residual. Set `field_output_path` to a new CHGDIFF-named file to publish the full reusable field, including declared derivation in its VASP comment and returned source hashes. `output_path` still saves the analysis JSON. For full CHGCAR/CHGDIFF analysis use `full_resolution=true` with `planar_average`, `integrate`, `slice` or `profile`; the shared service verifies source identity and uses a reusable NumPy memory-mapped cache. `charge_field_export` writes a full-resolution CUBE in e/bohr^3 using ASE. Read `repo:docs/charge-difference-fields.md` for examples, precision, size limits and evidence boundaries. Exported CUBE and display meshes do not establish a new self-consistent calculation or mechanism qualification.
 

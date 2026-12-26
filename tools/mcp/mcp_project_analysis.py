@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 from chem_compute_core.execution_mode import (
@@ -191,6 +192,35 @@ def chem_compute_project_analyze(arguments: JsonDict, *, engine_call, native_app
     return _analyze_gromacs_outputs(arguments=arguments, project_root=project_root, task_id=task_id, engine=engine, workdir=workdir, backend=backend, execute_requested=execute_requested, engine_call=engine_call, checksum_tool=checksum_tool, download=download, delegate=delegate)
 
 
+def _msd_plot(plot: JsonDict, selection: str) -> JsonDict:
+    """Reconcile the static atom-group profile with the actual Grace headers."""
+    labels = {axis: plot[f"{axis}_axis_label"] for axis in ("x", "y")}
+    for axis, label in labels.items():
+        suffix = re.search(r"(?:\(([^()]*)\)|\[([^\[\]]*)\]|/\s*([^/\s]+))\s*$", label)
+        if not suffix:
+            continue
+        unit = (suffix[1] or suffix[2] or suffix[3] or "").strip()
+        if unit == "单位未标注":
+            continue
+        expected = {"ps"} if axis == "x" else {"nm^2", "nm²", "nm2", r"nm\S2\N"}
+        if unit not in expected:
+            raise ValueError("xvg_msd_unit_conflict")
+    if len(plot["series"]) != 1:
+        raise ValueError("xvg_msd_single_group_required")
+    legend = plot["series"][0]["label"]
+    # Match the native D[group] fit legend only. An index selection and a
+    # printed group name cannot be compared without the original index map.
+    native = re.search(r"\bD\[([^\]]+)\]\s*=", legend)
+    if native:
+        group = native[1].strip()
+        if (group.isdecimal() == selection.isdecimal()
+            and group.casefold() != selection.strip().casefold()):
+            raise ValueError("xvg_msd_group_conflict")
+    return {**plot, "raw_axis_labels": labels, "raw_legend": legend,
+            "x_axis_label": "时间间隔 (ps)", "y_axis_label": "MSD (nm²)",
+            "series": [{**plot["series"][0], "label": selection}]}
+
+
 def _project_facade_gromacs_plot_result(
     analysis_result: object, *, collection: JsonDict
 ) -> JsonDict:
@@ -201,11 +231,15 @@ def _project_facade_gromacs_plot_result(
     from output_identity import verified_output_snapshot
 
     result = dict(analysis_result) if isinstance(analysis_result, dict) else {}
-    result.pop("sampling_diagnostics", None)
-    result.pop("msd_fit_diagnostics", None)
+    previous_warning = result.pop("plot_warning", None)
+    if previous_warning and result.get("scientific_warnings"):
+        result["scientific_warnings"] = [w for w in result["scientific_warnings"] if w != previous_warning]
+    for key in ("sampling_diagnostics", "msd_fit_diagnostics", "plot_error", "plot_data", "parser_contract"):
+        result.pop(key, None)
     # Recompute diagnostics from verified bytes; never retain caller-supplied summaries.
     parser_parameters = dict(result.get("parser_parameters", {}))
-    for key in ("msd_fit_diagnostics", "msd_fit_diagnostics_sha256"):
+    for key in ("msd_fit_diagnostics", "msd_fit_diagnostics_sha256",
+                "sampling_diagnostics", "sampling_diagnostics_sha256"):
         parser_parameters.pop(key, None)
     result["parser_parameters"] = parser_parameters
     artifacts = [
@@ -262,21 +296,8 @@ def _project_facade_gromacs_plot_result(
                 )
                 file_data = parsed.data["files"][0]
                 plot_data = file_data["plot_data"]
-                if (
-                    result.get("analysis_kind") == "msd"
-                    and result.get("msd_parameters", {}).get("profile_id")
-                    == GromacsMsdParameters.profile_id
-                ):
-                    # The explicit msd method pins ps/nm^2; preserve raw XVG metadata too.
-                    plot_data = {
-                        **plot_data,
-                        "x_axis_label": "时间间隔 (ps)",
-                        "y_axis_label": "MSD (nm²)",
-                        "series": [
-                            {**series, "label": result["msd_parameters"]["analysis_selection"]}
-                            for series in plot_data["series"]
-                        ],
-                    }
+                if msd_fit is not None:
+                    plot_data = _msd_plot(plot_data, result["msd_parameters"]["analysis_selection"])
                 if "sampling_diagnostics" in file_data:
                     diagnostic = file_data["sampling_diagnostics"]
                     result["sampling_diagnostics"] = diagnostic
@@ -304,9 +325,14 @@ def _project_facade_gromacs_plot_result(
                             json.dumps(diagnostic, sort_keys=True, allow_nan=False).encode()
                         ).hexdigest(),
                     )
-            except (ValueError, KeyError):
-                result.pop("plot_data", None)
-                result["plot_warning"] = "曲线未更新: XVG 数据格式无法解析; 已回收的原文件保留"
+            except (ValueError, KeyError) as exc:
+                plot_data = None
+                reasons = {"xvg_msd_unit_conflict": "XVG 单位与 MSD 方法的 ps、nm² 冲突",
+                           "xvg_msd_group_conflict": "XVG 扩散系数图例与 MSD 原子组选择冲突",
+                           "xvg_msd_single_group_required": "MSD 方法要求单一原子组"}
+                result["plot_error"] = str(exc) if str(exc) in reasons else "xvg_parse_failed"
+                reason = reasons.get(str(exc), "XVG 数据格式无法解析")
+                result["plot_warning"] = f"曲线未更新。{reason}。已回收的原文件保留"
                 result["scientific_warnings"] = [
                     *result.get("scientific_warnings", []),
                     result["plot_warning"],
@@ -334,7 +360,7 @@ def _project_facade_gromacs_analysis_feedback(
     scientific_warnings: list[str],
 ) -> JsonDict:
     result = analysis_result if isinstance(analysis_result, dict) else {}
-    completed = collection_status == "completed"
+    completed = collection_status == "completed" and not result.get("plot_error")
     return {
         "status": "observed" if completed else "review",
         "observations": list(result.get("observations") or []),
@@ -345,6 +371,7 @@ def _project_facade_gromacs_analysis_feedback(
             set(
                 [
                     *scientific_warnings,
+                    *([result["plot_error"]] if result.get("plot_error") else []),
                     "analysis_window_and_selection_not_independently_reviewed",
                     "statistical_convergence_not_evaluated",
                 ]

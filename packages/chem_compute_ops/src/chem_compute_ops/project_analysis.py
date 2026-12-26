@@ -1,7 +1,6 @@
 """Shared advanced analysis/scene operations for GUI, MCP and desktop hosts."""
 from __future__ import annotations
 
-import base64
 import hashlib
 import io
 import json
@@ -12,18 +11,17 @@ from typing import Any
 
 from chem_compute_core.molecular_operations import OPERATIONS as OPERATIONS
 from chem_compute_core.molecular_scene import MolecularScene, render_animation, render_scene
-from chem_compute_core.scientific_plot import (
-    PlotAxis,
-    PlotDataset,
-    PlotPoint,
-    PlotSource,
-    ScientificPlot,
-)
+from chem_compute_core.scientific_plot import ScientificPlot
 
 from chem_compute_core import molecular_analysis as molecular
 from chem_compute_core import multiwfn_backend, scalar_analysis
-from chem_compute_ops.project_file_store import ProjectFileStore
-from chem_compute_ops.project_plots import ProjectPlotService
+from chem_compute_ops.project_file_store import ProjectFileError, ProjectFileStore
+from chem_compute_ops.project_plots import (
+    ProjectPlotService,
+    plot_from_profile,
+    plot_from_spectra,
+    save_binary,
+)
 
 
 class ProjectAnalysisService:
@@ -80,18 +78,27 @@ class ProjectAnalysisService:
 
     def _grid(self, request):
         if request.get("grid"):
-            return request["grid"]
-        path = request["field_path"]
-        with self.files.open_binary(path) as stream:
-            grid = self.field_registry.read_field(path, stream,
-                component=request.get("component"), max_points=request.get("max_points", 2_000_000))
-        if request.get("scalar_unit"):
-            grid["unit"] = request["scalar_unit"]
-            grid["unit_declaration"] = "explicit user analysis parameter"
+            grid = dict(request["grid"])
+        else:
+            path = request["field_path"]
+            with self.files.open_binary(path) as stream:
+                grid = self.field_registry.read_field(path, stream,
+                    component=request.get("component"), max_points=request.get("max_points", 2_000_000))
+        if "scalar_unit" in request:
+            unit = request["scalar_unit"].strip()
+            if unit.lower() in {"", "unknown", "not provided"}:
+                raise ValueError("explicit_scalar_unit_required")
+            existing = (grid.get("unit") or "").strip()
+            if existing.lower() in {"", "unknown", "not provided"}:
+                grid.update(unit=unit, unit_declaration="explicit user analysis parameter", unit_status="declared")
+            elif unit != existing:
+                raise ValueError("scalar_unit_conflicts_with_grid_conversion_required")
         return grid
 
     def execute(self, request: dict[str, Any]) -> dict[str, Any]:
         operation = request["operation"]
+        if request.get("plot_path") and request["plot_path"] == request.get("output_path"):
+            raise ValueError("plot_and_analysis_require_distinct_paths")
         if operation == "cancel":
             return self.cancel()
         if operation == "capabilities":
@@ -118,7 +125,24 @@ class ProjectAnalysisService:
             if type(cache_projections) is not bool:
                 raise ValueError("cache_projections_must_be_boolean")
             cache = self._spectral_projection if parameters.get("weighted") or cache_projections else None
-            return self._finish(request, batch(parameters, self._source, self.readers, cached_projection=cache))
+            # A compact reply and a full editable plot can share a single parse.
+            plot_path = request.get("plot_path")
+            compact_plot = plot_path and parameters.get("detail") == "compact"
+            if compact_plot:
+                parameters = {**parameters, "detail": "full"}
+            result = batch(parameters, self._source, self.readers, cached_projection=cache)
+            if plot_path:
+                try:
+                    plot = plot_from_spectra(result["rows"], result["analysis_id"])
+                except ValueError as exc:
+                    result["plot"] = {"status": "blocked", "reason": str(exc)}
+                else:
+                    result["plot"] = self._save_plot(request, plot)
+                if compact_plot:
+                    result["detail"] = "compact"
+                    for row in result["rows"]:
+                        row.pop("points", None)
+            return self._finish(request, result)
         if operation == "output_summaries":
             from chem_compute_ops.molecular_summaries import summaries
 
@@ -191,7 +215,11 @@ class ProjectAnalysisService:
                 raise ValueError("task_complete_scientific_arrays_unavailable_reanalyze_or_import_output")
             document = molecular.result_document(data, engine=(record.get("context") or {}).get("engine", request.get("engine", "unknown")),
                 source={"task_id": request["task_id"], "task_analysis_id": record.get("analysis_id"),
-                    "calculation_id": record.get("calculation_id"), "output_identity": record.get("output_identity"),
+                    "segment_index": (parsed.get("current_segment") or parsed.get("log_scope") or {}).get("segment_index"),
+                    "calculation_id": record.get("calculation_id"),
+                    "input_identity": result.get("input_identity") or record.get("input_identity"),
+                    "analysis_input_identity": result.get("analysis_input_identity") or record.get("analysis_input_identity"),
+                    "output_identity": result.get("output_identity") or record.get("output_identity"),
                     "parser_contract": result.get("parser_contract"), "sha256": parsed.get("source_sha256")})
             return self._finish(request, document)
         if operation == "import":
@@ -235,6 +263,12 @@ class ProjectAnalysisService:
                 result = scalar_analysis.isosurface(grid, mapping=self._grid(request["mapping"]) if request.get("mapping") else None, **parameters)
             else:
                 result = getattr(scalar_analysis, {"slice": "slice_grid"}.get(operation, operation))(grid, **parameters)
+            if operation == "profile" and request.get("plot_path"):
+                if any(p["y"] is not None for p in result["points"]):
+                    plot = plot_from_profile(result, grid)
+                    result["plot"] = self._save_plot(request, plot)
+                else:
+                    result["plot"] = {"status": "blocked", "reason": "profile_outside_field"}
             return self._finish(request, result)
         if operation == "convert_wavefunction":
             return self._convert_wavefunction(request)
@@ -287,15 +321,10 @@ class ProjectAnalysisService:
         elif operation in {"uv_vis", "raman","ir"}:
             result = molecular.spectrum(document, kind=operation, **parameters)
             if request.get("plot_path") and result["status"] == "available":
-                plot = ScientificPlot(figure_id=result["processing_id"], title=operation,
-                    kind="spectrum", x_axis=PlotAxis(label=operation, unit=result["x_unit"]),
-                    y_axis=PlotAxis(label="Intensity", unit=result["y_unit"]),
-                    datasets=[PlotDataset(dataset_id=operation, label=document["engine"],
-                        points=[PlotPoint(**point) for point in result["points"]], x_unit=result["x_unit"], y_unit=result["y_unit"],
-                        source=PlotSource(engine=document["engine"], analysis_id=document["analysis_id"], parser_contract=molecular.VERSION),
-                        sticks=[PlotPoint(x=point["x"], y=point["weight"], point_id=str(point["index"])) for point in result["sticks"]],
-                        stick_unit={"uv_vis":"f","ir":"km/mol","raman":"relative Stokes intensity"}[operation])])
-                result["plot"] = ProjectPlotService(self.files).save(request["plot_path"], plot, base_sha256=request.get("plot_base_sha256"))
+                plot = plot_from_spectra([{"parser_contract": molecular.VERSION, **document["source"],
+                                           **result, "engine": document["engine"]}],
+                                         result["processing_id"])
+                result["plot"] = self._save_plot(request, plot)
         elif operation == "orbitals":
             result = molecular.frontier_orbitals(document)
         elif operation in {"tables", "trajectory"}:
@@ -306,9 +335,24 @@ class ProjectAnalysisService:
             raise ValueError("unknown_scientific_analysis_operation")
         return self._finish(request, result)
 
+    def _save_plot(self, request, plot):
+        # A stale optional plot or a file over the project limit does not
+        # invalidate the numerical analysis. Never replace a newer document.
+        try:
+            saved = ProjectPlotService(self.files).save(
+                request["plot_path"], plot, base_sha256=request.get("plot_base_sha256"))
+        except ProjectFileError as exc:
+            if exc.code not in {"file_revision_conflict", "file_size_limit_exceeded"}:
+                raise
+            return {"status": "blocked", "reason": exc.code}
+        return {"status": "saved", **saved}
+
     def _finish(self, request, result):
         if request.get("output_path"):
-            return self._save(request["output_path"], result, request.get("base_sha256"))
+            receipt = self._save(request["output_path"], result, request.get("base_sha256"))
+            if request.get("plot_path") and "plot" in result:
+                receipt["plot"] = result["plot"]
+            return receipt
         return {"status": "ok", "result": result}
 
     def _spectral_projection(self, key, calculate):
@@ -340,26 +384,7 @@ class ProjectAnalysisService:
         return result, False
 
     def _binary(self, path, raw):
-        from chem_compute_ops.project_file_store import ProjectFileError
-
-        digest = hashlib.sha256(raw).hexdigest()
-        try:
-            existing = self.files.get(path, content=False)
-        except ProjectFileError as exc:
-            if exc.status_code != 404:
-                raise
-        else:
-            if existing.get("hash") == digest:
-                return {"path": path, "sha256": digest, "bytes": len(raw), "reused": True}
-        try:
-            result = self.files.save(
-                path, {"format": "base64", "type": "file", "content": base64.b64encode(raw).decode("ascii")}
-            )
-        except ProjectFileError as exc:
-            if exc.status_code != 409 or self.files.get(path, content=False).get("hash") != digest:
-                raise
-            return {"path": path, "sha256": digest, "bytes": len(raw), "reused": True}
-        return {"path": path, "sha256": result["hash"], "bytes": len(raw), "reused": False}
+        return save_binary(self.files, path, raw)
 
     def _convert_wavefunction(self, request):
         from chem_compute_core.runtime_support import run_process
