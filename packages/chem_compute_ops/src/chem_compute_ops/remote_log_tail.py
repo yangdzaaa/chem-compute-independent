@@ -148,6 +148,8 @@ def build_remote_log_tail_command(*, workdir: str, names: list[str], remote_root
 def decode_remote_log_tails(stdout: str, *, names: list[str],
                             previous: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Reject incomplete, changed or oversized transport frames before domain use."""
+    if not isinstance(stdout, str):
+        raise ValueError("log_tail_response_invalid")
     if len(stdout.encode("utf-8")) > LOG_TAIL_FRAME_LIMIT:
         raise ValueError("log_tail_response_too_large")
     try:

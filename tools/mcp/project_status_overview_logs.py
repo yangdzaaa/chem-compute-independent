@@ -122,7 +122,7 @@ def _engine_progress(engine, adapter, logs, names, options):
                 columns = []
             elif line.lstrip().startswith("Total wall time:"):
                 terminated = True
-            elif re.search(r"(?i)^\s*ERROR:|Lost atoms", line):
+            elif re.search(r"(?i)^\s*ERROR(?: on proc \d+)?:|Lost atoms", line):
                 error_observed = True
         return dict(
             step=step,
@@ -172,7 +172,10 @@ def read_engine_logs(rows, engine, options_by_job, target, root, *, deadline, pr
             row["anomalies"] = [
                 reason
                 for reason in row["anomalies"]
-                if reason != "progress_output_predates_allocation"
+                if reason not in {
+                    "progress_output_predates_allocation",
+                    "scheduler_completed_engine_error_observed",
+                }
             ]
         row["progress_status"] = "unavailable"
         started = _allocation_started(row)
@@ -206,12 +209,13 @@ def read_engine_logs(rows, engine, options_by_job, target, root, *, deadline, pr
                 names.append("stderr")
             prior = previous_jobs.get(row["job_id"], {})
             prior_evidence = prior.get("engine_evidence") or {}
-            parser = "chem.compute.md.lammps.thermo-tail.v2" if lammps else adapter.adapter_version
+            parser = "chem.compute.md.lammps.thermo-tail.v3" if lammps else adapter.adapter_version
             prior_files = []
             if (
                 row.get("allocation_epoch")
                 and row["allocation_epoch"] == prior.get("allocation_epoch")
                 and row.get("allocation_submit_time") == prior.get("allocation_submit_time")
+                and started == _allocation_started(prior)
                 and row["workdir"] == prior.get("workdir")
                 and prior_evidence.get("parser_version") == parser
                 and [item["name"] for item in prior_evidence.get("files", ())] == names
@@ -228,6 +232,10 @@ def read_engine_logs(rows, engine, options_by_job, target, root, *, deadline, pr
         except (IndexError, KeyError, ValueError, TypeError):
             row["engine_evidence"] = {"status": "output_selector_invalid"}
             return 0, False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            row["engine_evidence"] = {"status": "deadline_exceeded"}
+            return 0, True
         try:
             reply = run_remote_snapshot_process(
                 target=target,

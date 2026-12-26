@@ -1136,6 +1136,8 @@ Set `anomalies_only=true` or select specific `anomaly_reasons` available in the 
 }
 ```
 
+同一任务的日志只有在分配身份、启动时间、读取路径、文件版本和解析器版本吻合时才复用。调度器显示完成但 LAMMPS 日志出现 `ERROR on proc` 时，按 `engine_error` 排查对应进程，不能仅凭结束时间认定成功。日志读取超时或返回损坏时，沿用同一批任务的恢复标记补读，保留其他任务的有效观测，勿重投。
+
 ```json mcp=chem_compute_project_status case=live_engine_anomalies
 {
   "project_root": "/absolute/project",
