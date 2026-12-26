@@ -30,6 +30,7 @@ _CONDITIONS = re.compile(
     re.I,
 )
 _CHARGE = re.compile(r"Charge\s*=\s*([+-]?\d+)\s+Multiplicity\s*=\s*(\d+)", re.I)
+_SYMMETRY_NUMBER = re.compile(r"Rotational\s+symmetry\s+number\b(.*)", re.I)
 ROTATIONAL_OVERFLOW = re.compile(
     r"^[ \t]*Rotational temperatures?[ \t]+\(Kelvin\)[^\r\n]*\*{3,}", re.I | re.M,
 )
@@ -118,6 +119,7 @@ class GaussianMetadataScanner:
         self.collecting_route = False
         self.thermal: dict[str, float | None] = dict.fromkeys(THERMAL_LABELS)
         self.invalid_thermal_fields: set[str] = set()
+        self.symmetry_number: int | None = None
         self.rotational_overflow = False
         self.conditions: dict[str, float | None] = dict.fromkeys(
             ("temperature_kelvin", "pressure_atm")
@@ -143,6 +145,7 @@ class GaussianMetadataScanner:
                 self.route_size = 0
                 self.collecting_route = True
                 self.thermal = dict.fromkeys(THERMAL_LABELS)
+                self.symmetry_number = None
                 self.invalid_thermal_fields.clear()
                 self.rotational_overflow = False
                 self.conditions = dict.fromkeys(self.conditions)
@@ -159,6 +162,7 @@ class GaussianMetadataScanner:
             lower = stripped.lower()
             if lower.startswith("temperature") and "kelvin." in lower and "pressure" in lower:
                 self.thermal = dict.fromkeys(THERMAL_LABELS)
+                self.symmetry_number = None
                 self.invalid_thermal_fields.clear()
                 self.rotational_overflow = False
                 self.conditions = dict.fromkeys(self.conditions)
@@ -174,6 +178,14 @@ class GaussianMetadataScanner:
                     self.invalid_thermal_fields.add("conditions")
             if lower.startswith("rotational") and ROTATIONAL_OVERFLOW.match(line):
                 self.rotational_overflow = True
+            if lower.startswith("rotational") and (row := _SYMMETRY_NUMBER.fullmatch(stripped)):
+                match = re.fullmatch(r"([1-9]\d{0,8})(?:\.0*)?", row[1].strip())
+                number = int(match[1]) if match else None
+                if number is None or self.symmetry_number not in (None, number):
+                    self.invalid_thermal_fields.add("rotational_symmetry_number")
+                self.symmetry_number = (
+                    None if "rotational_symmetry_number" in self.invalid_thermal_fields else number
+                )
             if "charge" in lower and (charge := _CHARGE.search(line)):
                 self.charge, self.multiplicity = int(charge[1]), int(charge[2])
             if lower.startswith(("zero-point correction", "thermal correction", "sum of electronic")) and (
@@ -197,6 +209,7 @@ class GaussianMetadataScanner:
             "route_history": list(self.history),
             "route_history_truncated": self.history_truncated,
             "thermochemistry": dict(self.thermal),
+            "rotational_symmetry_number": self.symmetry_number,
             "invalid_thermal_fields": sorted(self.invalid_thermal_fields),
             "rotational_temperature_overflow": self.rotational_overflow,
             "thermochemistry_available": any(value is not None for value in self.thermal.values()),

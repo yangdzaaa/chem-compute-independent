@@ -15,7 +15,7 @@ from chem_compute_gaussian.log_metadata import CCLIB_MAXMEM
 from chem_compute_gaussian.log_segments import RESULT_LINE
 from chem_compute_gaussian.toolkit import parse_gaussian_text, parse_spin_diagnostics
 
-VERSION = "gaussian.scientific-reader.v28"
+VERSION = "gaussian.scientific-reader.v29"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
@@ -33,6 +33,8 @@ def _summary_thermochemistry(parsed):
         key: value for key, value in {**parsed["conditions"], **parsed["thermochemistry"]}.items()
         if value is not None
     }
+    if parsed.get("rotational_symmetry_number") is not None:
+        values["rotational_symmetry_number"] = parsed["rotational_symmetry_number"]
     complete = {
         "temperature_kelvin", "pressure_atm", "sum_electronic_thermal_gibbs_hartree",
         "sum_electronic_thermal_enthalpy_hartree",

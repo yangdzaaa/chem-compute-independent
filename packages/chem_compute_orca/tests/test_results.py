@@ -9,6 +9,32 @@ from types import SimpleNamespace
 import pytest
 from chem_compute_orca.inputs import audit_input
 from chem_compute_orca.results import assess_output, current_segment, input_binding, parse_output
+from chem_compute_orca.scientific_reader import read_scientific
+
+
+def test_rotational_symmetry_uses_printed_choice_and_not_alternative_entropy_rows():
+    def summary(*rows):
+        blocks = [
+            b"FINAL SINGLE POINT ENERGY -74.965901192193\n"
+            b"Point Group:  Cs, Symmetry Number:   1\nTHERMOCHEMISTRY AT 298.15K\n",
+            b"Temperature ... 298.15 K\nPressure ... 1.00 atm\n",
+            *(f"Point Group:  C2v, Symmetry Number:   {value}  \n".encode() for value in rows),
+            b"| sn= 1 | S(rot)= 0.00572558 Eh |\n| sn=12 | S(rot)= 0.00338 Eh |\n",
+            b"Total Enthalpy ... -74.93774765 Eh\nFinal Gibbs free energy ... -74.95926288 Eh\n",
+            b"****ORCA TERMINATED NORMALLY****\n",
+        ]
+        result = read_scientific(
+            "water.out", b"", summary_level="FINAL", summary_evidence=True, review_blocks=blocks
+        )
+        return result["evidence"]["thermochemistry"]
+
+    assert summary(2)["rotational_symmetry_number"] == 2
+    assert "rotational_symmetry_number" not in summary()
+    for invalid in ("?", "0", "1", "2.5"):
+        result = summary(2, invalid)
+        assert result["status"] == "partial"
+        assert "rotational_symmetry_number" not in result
+        assert result["sum_electronic_thermal_gibbs_hartree"] == -74.95926288
 
 # Synthetic format witnesses, not real software execution evidence.
 OUTPUT = """Program Version 6.1.0

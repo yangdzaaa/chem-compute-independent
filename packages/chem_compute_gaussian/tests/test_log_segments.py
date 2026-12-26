@@ -4,10 +4,12 @@ import pytest
 from chem_compute_core.contracts import ArtifactReceipt, ArtifactRole, GateStatus
 from chem_compute_gaussian.parse import parse_gaussian_log_fixture
 from chem_compute_gaussian.toolkit import (
+    diagnose_failure,
     gate_gaussian_result,
     parse_gaussian_file,
     parse_gaussian_text,
     parse_with_cclib_bridge,
+    recovery_plan,
 )
 
 OLD = (
@@ -33,6 +35,93 @@ ARCHIVE = (
     Path(__file__).resolve().parents[2]
     / "chem_compute_core/tests/fixtures/reference_state_calibration/h2_thermo_41472.log"
 )
+
+PARTIAL = (
+    " Entering Gaussian System, Link 0=g16\n"
+    " (Enter /cluster/g16/l101.exe)\n"
+    " Symbolic Z-matrix:\n Charge = 0 Multiplicity = 1\n"
+    " O 0.0 0.0 0.0\n H 0.0 0.0 0.97\n H 0.938 0.0 -0.244\n"
+)
+
+
+@pytest.mark.parametrize("prefix", ["", OLD, "Convergence failure\nError termination\n"])
+def test_partial_log_after_link_entry_is_not_a_scf_failure(tmp_path, prefix):
+    path = tmp_path / "water.log"
+    path.write_text(prefix + PARTIAL)
+    args = {"path": str(path), "max_bytes": 128, "use_cclib": False}
+    diagnosis = diagnose_failure(args)
+    parsed = parse_gaussian_file(args)["parsed"]
+    for result in (diagnosis, parsed):
+        assert result["failure_class"] == "partial_log"
+        assert result["last_entered_link"] == "l101.exe"
+        assert result["scf_energy_count"] == 0
+    assert parsed["failure_link"] is None
+    assert not diagnosis["gaussian_normal_termination"]
+    assert diagnosis["scheduler_completed"] is None
+    assert not parsed["truncated"]  # all available bytes read
+    plan = recovery_plan(args)
+    assert plan["options"] == diagnosis["diagnosis"]
+    assert plan["options"][0]["action"] == "check_scheduler_and_log_completeness"
+    assert all(not option["route_patch"] for option in plan["options"])
+
+
+def test_completed_or_explicit_failure_supersedes_partial_progress():
+    text = PARTIAL + " (Enter /g16/l502.exe)\n SCF Done: E(RHF) = -74.0 A.U.\n"
+    partial = diagnose_failure({"log_text": text})
+    assert partial["failure_class"] == "partial_log"
+    assert partial["scf_energy_count"] == 1
+    assert partial["last_entered_link"] == "l502.exe"
+    failed = text + " Convergence failure\n Error termination\n"
+    assert recovery_plan({"text": failed})["failure_class"] == "scf_convergence"
+    complete = diagnose_failure({"text": failed + OLD})
+    assert complete["failure_class"] == "none"
+    assert complete["gaussian_normal_termination"]
+    assert complete["last_entered_link"] is None
+
+
+def test_diagnosis_and_recovery_skill_follow_current_log_through_stdio(tmp_path):
+    from jsonschema import validate
+    from packages.chem_compute_core.tests._mcp_test_helpers import (
+        call_mcp_tool,
+        initialize_mcp,
+        skill_example,
+        start_mcp_server,
+    )
+
+    skill = "chem-gaussian-real-compute-runbook"
+    path = tmp_path / "water.log"
+    path.write_text(OLD + PARTIAL)
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+    })
+    try:
+        initialize_mcp(process)
+        assert "gaussian" in call_mcp_tool(process, "chem_compute_list_servers", {}, 2)["servers"]
+        tools = ["gaussian_diagnose_failure", "gaussian_recovery_plan"]
+        listing = call_mcp_tool(process, "chem_compute_list_tools", {
+            "server": "gaussian", "tools": tools, "detail": "input",
+        }, 3)
+        schemas = {row["name"]: row["inputSchema"] for row in listing["tools"]}
+
+        def invoke(tool, number):
+            request = skill_example(skill, tool, case="partial_log")
+            assert request["server"] == "gaussian"
+            request["arguments"]["path"] = str(path)
+            validate(request["arguments"], schemas[tool])
+            return call_mcp_tool(process, "chem_compute_call_tool", request, number)["result"]
+
+        diagnosis = invoke(tools[0], 4)
+        assert diagnosis["failure_class"] == "partial_log"
+        assert not diagnosis["gaussian_normal_termination"]
+        assert diagnosis["last_entered_link"] == "l101.exe"
+        assert invoke(tools[1], 5)["options"] == diagnosis["diagnosis"]
+        path.write_text(OLD + PARTIAL + " SCF Done: E(RHF) = -74.0\n Normal termination of Gaussian\n")
+        assert invoke(tools[0], 6)["gaussian_normal_termination"]
+        assert invoke(tools[1], 7)["failure_class"] == "none"
+    finally:
+        process.stdin.close()
+        process.wait(timeout=15)
 
 
 def fixture_parse(text):

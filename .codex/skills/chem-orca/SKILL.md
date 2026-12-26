@@ -161,6 +161,8 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。若发现程序但 `co
 
 约束扫描先看 `progress.scan_energy_count` 与 `last_confirmed_scan_point`。若该点的标题附有坐标，`coordinates` 保留打印原子序号及单位，键长为 Å，角度和二面角为度。扫描段返回 `orca_relaxed_scan_requires_point_qualification` 时，结合项目设定的网格核对每点的收敛与能量。
 
+原生作业首次回收遇到 `collected_output_identity_required` 时，用 `chem_compute_project_collect` 设置 `execute=true, parse=false`，确认输出哈希后对同一任务调用 `chem_compute_project_analyze`。用 `.hess` 中的频率核对 `.out` 的模式编号和打印精度。预览从末帧恢复时用 `chem_compute_project_recover`，设置 `recovery_mode="final_geometry", execute=false`，核对新目录和父任务身份。
+
 在 `spectra_batch` 按 `sample_index` 选步，检查起止行。下例读取项目内 ORCA 6 电偶极吸收表，保留初态和根编号。eV 与 cm⁻¹ 相互冲突、初态混合或谱线行不完整时，核对对应日志段后重试。展宽为 0.1 eV。
 
 `printed_wavenumber_cm1` 保留原表的波数，可在 XLSX 的 Sticks 页与原始波长、振子强度及 eV 值交叉核对。用热化学结果加权时，程序以给定温度、简并度和 G 复核布居。Raman 展宽的强度温度须与所选布居温度一致。
@@ -194,6 +196,8 @@ ORCA 4.2 的 Raman 表可按打印模式号回读 `Activity`（Å⁴/Da）和 `D
 用 `io.read_bytes` 和 `io.final_review_bytes` 区分总源读取与审查重读。`io.inline_review_bytes` 统计随源读取一并审查的字节，包含随后被重启替换的旧段。正常结束后出现新的 IRC 点或能量、且无作业边界时，确认是否拼接了另一份输出再重查。收到 `compressed_log_requires_plain_text` 时，给该行改填同一日志的解压文本，单独重跑。混合引擎分页、失败重试和变化行导出沿用[分子轮询示例](../chem-gaussian-real-compute-runbook/SKILL.md#末段失败与逐步复核)。
 
 `evidence.thermochemistry` 保留当段打印的 K、atm 及 Eh。温度、压力、焓或 Gibbs 自由能缺项时检查 `partial`。出现多套热化学块或同一字段有冲突时检查 `ambiguous_printed_thermochemistry`。扫描只在进度中显示已收敛点，整段 FINAL 仍需独立能量的证据。
+
+`poll` 示例中的 `evidence.thermochemistry.rotational_symmetry_number` 读取热化学段 `Point Group` 行的无量纲对称数。后续 `sn=` 表列出不同假设下的转动熵，不能据此选值。若出现 `orca_invalid_rotational_symmetry_number`，保留已打印的 G，检查原始输出中冲突或损坏的行。跨引擎比较先核实对称数和准谐振子设置。
 
 [ORCA 4.0 HF 算例](https://github.com/cclib/cclib-data/blob/fe0f0f7fa4a36e3693a6ec36c5ce6250627bd7cf/ORCA/ORCA4.0/hydrogen_fluoride_usesym_anfreq.out)的 `Final Gibbs free enthalpy` 与新版 `Final Gibbs free energy` 都表示 G。`G-E(el)` 取 Eh 列。两者冲突时检查原始温压块。导入后沿用[热校正示例](../chem-gaussian-real-compute-runbook/SKILL.md#末段失败与逐步复核)复核参考电子能。缺少可核实的相关方法参考时保留打印总量，勿用 SCF 能反推校正。单份 `.hess` 只能省略段号或指定 0，驻点及反应资格另用对应 `.out` 核实。
 
