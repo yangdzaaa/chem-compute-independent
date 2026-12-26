@@ -650,7 +650,14 @@ def _normalize_submission_request(arguments, result, *, render_only, plan_only):
 
 
 
-def _render_resource_plan(nodes, request, result, arguments, *, plan_only):
+def _render_resource_plan(nodes, request, result, arguments, *, plan_only, expected_plan=None):
+    from servers.vasp_submission_nodes import (
+        CPU_AVAILABILITY_RANK,
+        node_cpu_availability,
+        node_cpu_capacity,
+        required_node_cpus,
+    )
+
     blockers = result["blockers"]
     launcher_name = request.launcher_name
     dependency = request.dependency
@@ -675,30 +682,6 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only):
     checked = request.checked
     has_lease = request.has_lease
     whitelist = set(authorized_nodes)
-    candidates = [
-        node
-        for node in nodes
-        if (
-            re.fullmatch(r"[A-Za-z0-9_.-]+", str(node.get("node") or ""))
-            and str(node.get("node")) not in excluded_nodes
-            and (not whitelist or str(node["node"]) in whitelist)
-            and not any(
-                state in str(node.get("state") or "").lower()
-                for state in ("down", "drain", "fail", "unknown", "maint")
-            )
-            and (
-                0 < int(node.get("cpus") or 0) <= resources["ntasks"] if whole_node
-                else int(node.get("cpus") or 0) * resources["nodes"] >= resources["ntasks"]
-            )
-            and set(partition.split(",")) & set(node.get("eligible_partitions") or node.get("partitions") or [])
-        )
-    ]
-    candidate_names = {str(node["node"]) for node in candidates}
-    if reviewed_nodes is not None and not set(reviewed_nodes).issubset(candidate_names):
-        blockers.append("reviewed_slurm_script_nodes_outside_eligible_scope")
-    selected = reviewed_nodes or ([] if whole_node else sorted(candidate_names)[: resources["nodes"]])
-    if len(candidate_names) < resources["nodes"] or (not whole_node and len(selected) < resources["nodes"]):
-        blockers.append("no_nodes_satisfy_explicit_resources")
     excluded = sorted(
         {
             str(node["node"])
@@ -744,6 +727,58 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only):
                 blockers.extend(effective_authorization.get("blockers") or ["project_lease_required"])
                 return ""
         script = jobsub_plan["slurm_script"]
+    # A site template may allocate several CPUs per MPI rank.
+    per_node = required_node_cpus(resources["ntasks"], resources["nodes"], resources.get("cpus_per_task"))
+    candidates = [
+        node
+        for node in nodes
+        if (
+            re.fullmatch(r"[A-Za-z0-9_.-]+", str(node.get("node") or ""))
+            and str(node.get("node")) not in excluded_nodes
+            and (not whitelist or str(node["node"]) in whitelist)
+            and not any(
+                state in str(node.get("state") or "").lower()
+                for state in ("down", "drain", "fail", "unknown", "maint", "conflict")
+            )
+            and (
+                0 < node_cpu_capacity(node) <= int(node.get("cpus") or 0) <= resources["ntasks"] if whole_node
+                else node_cpu_capacity(node) >= per_node
+            )
+            and set(partition.split(",")) & set(node.get("eligible_partitions") or node.get("partitions") or [])
+        )
+    ]
+    candidate_names = {str(node["node"]) for node in candidates}
+    if reviewed_nodes is not None and not set(reviewed_nodes).issubset(candidate_names):
+        blockers.append("reviewed_slurm_script_nodes_outside_eligible_scope")
+    selected = reviewed_nodes or []
+    availability = {
+        str(row["node"]): node_cpu_availability(row, per_node, bool(resources.get("exclusive")))
+        for row in candidates
+    }
+    if not whole_node and not reviewed_nodes:
+        if expected_plan and "selected_nodes" in expected_plan:
+            # A change in load must not redirect a previously bound script.
+            pinned = expected_plan["selected_nodes"]
+            if (
+                not isinstance(pinned, list)
+                or len(pinned) != resources["nodes"]
+                or not all(isinstance(name, str) and name in candidate_names for name in pinned)
+                or len(set(pinned)) != len(pinned)
+            ):
+                blockers.append("prepared_nodes_no_longer_eligible")
+            else:
+                selected = list(pinned)
+        elif expected_plan and expected_plan.get("resource_plan_sha256"):
+            # Older bound plans used name order. Their hashes still have to match.
+            selected = sorted(candidate_names)[: resources["nodes"]]
+        else:
+            selected = sorted(candidate_names, key=lambda name: (
+                CPU_AVAILABILITY_RANK[availability[name]], name
+            ))[: resources["nodes"]]
+    if selected and not whole_node:
+        result["selected_node_cpu_availability"] = {name: availability[name] for name in selected if name in availability}
+    if len(candidate_names) < resources["nodes"] or (not whole_node and len(selected) < resources["nodes"]):
+        blockers.append("no_nodes_satisfy_explicit_resources")
     if script is None:
         node_list = ",".join(selected)
         runtime = vasp.build_vasp_submit_runtime(checked, {"cpus": resources["ntasks"]}, family=family)
@@ -847,6 +882,10 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only):
             "workdir": workdir,
             "target": target,
             "selected_nodes": selected,
+            "selected_nodes_role": (
+                "reviewed_script_nodelist" if reviewed_nodes
+                else "scheduler_selected" if whole_node else "recommendation_only"
+            ),
             "eligible_nodes": sorted(candidate_names),
             "mpi_ranks_source": "SLURM_CPUS_ON_NODE" if whole_node else "explicit_ntasks",
             "selected_partition": partition,
@@ -1294,7 +1333,17 @@ def submit_vasp_job(
     if plan_only:
         nodes, _, scheduler = vasp.collect_vasp_scheduler_snapshot(request.checked, "remote", request.target)
         result["scheduler"] = scheduler
-        _render_resource_plan(nodes, request, result, arguments, plan_only=plan_only)
+        previous = expected_plan or {}
+        same_scope = (
+            request.resources == previous.get("resources")
+            and sorted(request.authorized_nodes) == previous.get("authorized_nodes")
+            and request.workdir == previous.get("workdir")
+            and request.target == previous.get("target")
+        )
+        _render_resource_plan(
+            nodes, request, result, arguments, plan_only=True,
+            expected_plan=previous if same_scope else None,
+        )
         if not blockers:
             result["status"] = "planned"
         return result
@@ -1303,7 +1352,11 @@ def submit_vasp_job(
         return result
     hashes, protected, neb = inputs
     nodes = _observe_job_submission(request, result)
-    script = _render_resource_plan(nodes, request, result, arguments, plan_only=plan_only)
+    script = _render_resource_plan(
+        nodes, request, result, arguments, plan_only=False, expected_plan=expected_plan
+    )
+    if not script:
+        return result
     if expected_plan:
         verified = {
             "target": request.target,

@@ -213,6 +213,16 @@ Inspect remote [CHGCAR](https://www.vasp.at/wiki/index.php/CHGCAR) and WAVECAR i
 
 Review `recovery_evidence.electronic_checkpoints`. For collinear ISPIN=2, expect both charge and magnetization grids with complete augmentation records when present. The probe accommodates VASP 6 inter-grid ion data and hashes the density while reading it. `header_checks_passed` describes file integrity and restart compatibility only. For truncation, invalid cell, grid mismatch or source changes, inspect a stable original or use verified geometry alone. Check the resumed SCF separately.
 
+For a geometry restart, check the original cell or a permitted change of cell, and compare frozen coordinates under periodic boundaries. A moved frozen atom or a changed fixed cell excludes CONTCAR from the restart plan. A present zero-byte checkpoint is marked `do_not_reuse` with reason `checkpoint_empty`. The list `missing_restart_artifacts` includes empty files. Inspect each checkpoint before choosing a restart mode.
+
+Preview a fixed-cell electronic restart after confirming the parent has terminated. Select a fresh child ID. This read-only preview neither stages nor submits the child.
+
+```json mcp=chem_compute_project_recover case=electronic_preview
+{"project_root":"/path/to/project","task_id":"si-relax","engine":"vasp","execute":false,"new_task_id":"si-electronic-preview","recovery_mode":"electronic","electronic_restart_mode":"wavefunction"}
+```
+
+`restart_parent_identity_mismatch:<file>` means the observed parent differs from its saved SHA-256. Check the original INCAR, POSCAR, KPOINTS, POTCAR, unmodified CONTCAR and selected checkpoints against the bound task. Recover matching files before retrying. For `checkpoint_integrity_failed`, inspect `inspection.reason` and `inspection.artifacts`. A zero-byte file (`checkpoint_empty`) cannot support an electronic restart. A WAVECAR requires matching effective NKPTS and NBANDS from one stable OUTCAR. Use `final_geometry` with a verified structure when electronic history is unavailable.
+
 Deletion, overwrite, cancellation, or work outside the existing scope needs appropriate authorization. Resolve technical blockers using the best available route; MCP-specific blockers do not require pausing an otherwise authorized ordinary calculation. Do not use SSH to bypass a requirement that applies to the selected `controlled` workflow. A missing publication or claim approval does not block an exploratory calculation.
 
 ## Background Notifications
@@ -422,7 +432,19 @@ Inspect current schemas for operation-specific resource and write limits.
 
 ## 倾斜晶胞的约束和弛豫
 
+对 a、b 张成表面的 slab，核对 `structure.vacuum_thickness`。将全部原子投影到 a×b 的单位法向，在周期 |c·n| 内取最大相邻空隙，含跨界空隙，单位 Å。`z_span` 保留笛卡尔 z 跨距。`min_distance` 为不同原子的三维周期最短距离。多层分离或含孔体系要确认最大空隙对应目标真空。只有 POSCAR 时可以读几何，整套输入仍缺文件，补齐后重新检查。
+
+```json mcp=vasp_validate_input_set case=skew_slab
+{"server":"vasp","tool":"vasp_validate_input_set","arguments":{"workdir":"/path/to/slab","task_family":"adsorption"}}
+```
+
 变胞弛豫的实时窗口会保留窗口内的晶格矢量和力表。投影随每一步的晶胞变化。窗口从力表中间开始或未覆盖对应晶胞时，请用完整 OUTCAR 复核后再解释活动力。
+
+本地增量读取混合 T/F 约束时保留同目录 INCAR。变胞计算缺少该步晶格时活动力未知。INCAR 变化后会重读受影响的 OUTCAR，避免沿用旧的投影。
+
+ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结的直接坐标。另行核对允许的晶胞自由度和应力。拼接多次启动的 OUTCAR 只用于定位进度，请取同一轮原始输出与 XML、CONTCAR 对齐后再验收。新电子步或新 TOTEN 后缺失的末态 σ→0 能量保持未知。末张力表缺少结束标志时，前一完整步只能用于诊断。
+
+核对冻结位移时先除去允许变化的直接坐标，再在冻结方向上求最近周期像。对于强剪切晶胞，直接对整个位移求三维最短像可能带入一整条冻结晶格矢量，导致误判。
 
 依据 [VASP POSCAR 的 Selective dynamics 说明](https://www.vasp.at/wiki/index.php/POSCAR)，T/F 始终对应直接晶格矢量。按活动方向张成的直线或平面投影笛卡尔力，单位 eV/Å。以 `active_max_force_ev_per_ang` 对照负 EDIFFG，同时检查完整末步、电子循环和结构身份。原始全原子最大力可用于诊断。缺少约束或电子循环与力表冲突时保留未知，先核实启动配置及原始输出。
 
@@ -449,6 +471,14 @@ Inspect current schemas for operation-specific resource and write limits.
   }
 }
 ```
+
+弛豫通过后，按绑定的末态 CONTCAR 预览静态交接。以下示例适用于使用原赝势、从原子密度重新开始的固定结构单点。复核原方法、截断能和 k 点对新目标的适用性。
+
+```json mcp=chem_compute_project_advance case=relax_to_static
+{"project_root":"/path/to/project","task_id":"si-relax","new_task_id":"si-static-preview","stage":"relax","stage_incar_overrides":{"IBRION":-1,"NSW":0,"ISTART":0,"ICHARG":2},"execute":false,"submit_next":false}
+```
+
+核对 `assessment.input_sha256` 中的 CONTCAR 与 `next_task` 中的 POTCAR 来源。按 `missing_incar_parameter_reasons` 为 `parameter_reasons` 补充逐项中文依据，包括继承参数，填写实际 `vasp_version` 后再预览。确认 `submission_performed=false`。预览不会创建子任务。
 
 ## AIMD 轨迹交接
 
@@ -511,6 +541,18 @@ For remote VASP preparation, a local licensed `POTCAR` is not always required. I
 同一任务只调整启动器、模块或资源时，再次调用 `chem_compute_project_prepare`。保持授权、主机、远端目录、赝势选择和输入不变。检查 `readback_verified` 与新 `preparation_plan` 后再提交。四份输入哈希均匹配时可复用远端 POTCAR，不能把原脚本哈希当作新脚本的凭据。校验失败时先定位有变化的输入，不覆盖已有目录。
 
 原始输入恢复（`recovery_mode="original"`）保留远端独有的 POTCAR 来源及哈希。恢复回执仅说明子任务已建好。用新任务 ID 执行 prepare，由服务器在写入前校验父目录和原始 POTCAR 的 SHA-256，再核对子目录的四份输入。父文件缺失、内容变化或路径越界时停止这次复用，保留父任务记录，不自动生成不同赝势替代。
+
+用以下只读样例核对节点策略。示例回放只有 sinfo 字段，缺少有效核数时空闲资格应为 `unknown`。实际查询删除两个 fixture 字段，改用已核实的远端工作目录、目标与授权节点。
+
+```json mcp=preflight_vasp_submission_strategy case=cpu_availability
+{"server":"vasp","tool":"preflight_vasp_submission_strategy","arguments":{"backend":"local","workdir":"/path/to/relax","task_family":"relax","authorized_nodes":["node-a"],"resources":{"nodes":1,"ntasks":2,"partition":"short"},"fixture_sinfo_stdout":"node-a|mix|16|14/2/0/16|short|none\n","fixture_squeue_stdout":""}}
+```
+
+查看 `node_strategy.cpu_availability`。已知的 `effective_cpus` 限制每节点可申请核数。优先选 `schedulable_idle_cpus` 能满足请求的节点（`fits_idle_cpus`）。`queue_required` 表示容量足够但当前空闲不足，或独占请求仍需等其他作业释放节点。未知值不按零处理。检查分区、内存、账户限制和调度回执，CPU 余量无法保证立即开跑。单节点建议不代表多个节点能同时分配。
+
+站点 jobsub 模板有 `cpus_per_task` 时，按每节点向上取整的进程数乘每进程核数核对容量。检查 prepare 解析出的实际配置。预检只知道明确传入的资源。
+
+查看 `preparation_plan.selected_nodes_role`。`recommendation_only` 表示 `selected_nodes` 只记录推荐，未预留或锁定节点。自动脚本沿用分区和排除列表，整节点模式 `scheduler_selected` 由调度器分配。`reviewed_script_nodelist` 沿用审核脚本指定的节点。实际节点以回执为准。仅空闲核数发生变化时仍按绑定的资源与脚本哈希复核。收到 `prepared_nodes_no_longer_eligible` 时，检查节点状态、分区、有效核数和排除列表，在授权范围内明确调整资源后重新 prepare，核对新脚本和资源哈希。
 
 ## VASPKIT Execution Location
 
@@ -601,6 +643,10 @@ Use `vasp_parse_phonon` on a collected directory. Read `frequency_source` before
 For [finite differences](https://www.vasp.at/wiki/index.php/Phonons_from_finite_differences), use `IBRION=5` for a selective Hessian. Selective flags refer to Cartesian displacements there and lattice directions in relaxation. For a skew cell compare the two spans. If they differ, recompute in a compatible subspace before applying vibrational corrections. [NFREE](https://www.vasp.at/wiki/index.php/NFREE) defaults to 2 for `IBRION=5,6`. Set it explicitly for a reproducible displacement plan. DFPT profiles with `IBRION=7,8` need no displacement count.
 
 ## Native electronic summaries
+
+静态能量验收时，若 XML 给出了末步 `e_fr_energy`，需与 OUTCAR 的 `free energy TOTEN` 一致（沿用弛豫的绝对容差 10⁻⁵ eV）。`static_final_vasprun_energy_mismatch` 提示先核对同一轮输出及文件哈希。σ→0 外推能量单独核对，不能替代自由能。
+
+When no spin channel contains both an occupied and an empty state, `band_gap` is null even if the cross-channel `fundamental_band_gap` can be read. Check occupations and the available band range before using either value.
 
 Use a collected static run for a per-spin band and total DOS summary.
 

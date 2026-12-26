@@ -4,7 +4,7 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
@@ -1635,7 +1635,17 @@ def _authoritative_vasp_input_values(
 def _slab_vacuum_gap_angstrom(
     request: VaspInputRenderingRequest | VaspExplicitInputRenderingRequest,
 ) -> float:
-    a, b, c = request.lattice_vectors_angstrom
+    return slab_vacuum_gap_angstrom(
+        request.lattice_vectors_angstrom, request.coordinate_set.coordinates,
+        direct=request.coordinate_mode == "direct",
+    )
+
+
+def slab_vacuum_gap_angstrom(
+    lattice: Sequence[Sequence[float]], coordinates: Sequence[Sequence[float]], *, direct: bool
+) -> float:
+    """Largest periodic gap between nuclear planes normal to the a,b surface."""
+    a, b, c = lattice
     normal = (
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -1650,10 +1660,8 @@ def _slab_vacuum_gap_angstrom(
     if math.isclose(cell_height, 0.0, abs_tol=1e-12):
         raise ValueError("VASP slab cell vector must have a non-zero surface-normal component")
 
-    if request.coordinate_mode == "direct":
-        fractional_heights = [
-            coordinate[2] % 1.0 for coordinate in request.coordinate_set.coordinates
-        ]
+    if direct:
+        fractional_heights = [coordinate[2] % 1.0 for coordinate in coordinates]
     else:
         fractional_heights = [
             (
@@ -1664,9 +1672,9 @@ def _slab_vacuum_gap_angstrom(
                 / signed_height
             )
             % 1.0
-            for coordinate in request.coordinate_set.coordinates
+            for coordinate in coordinates
         ]
-    if any(not math.isfinite(value) for value in fractional_heights):
+    if not fractional_heights or any(not math.isfinite(value) for value in fractional_heights):
         raise ValueError("VASP slab coordinates must be finite to validate vacuum thickness")
 
     ordered = sorted(fractional_heights)

@@ -273,27 +273,32 @@ def compare_geometry_text(
     parent = _read_single_vasp(io.StringIO(reference))
     atoms = _read_single_vasp(io.StringIO(current))
     blockers: list[str] = []
-    if poscar_mask_text(reference, project_lattice=True) != poscar_mask_text(current, project_lattice=True):
+    mobile = poscar_mask_text(reference, project_lattice=True)
+    if mobile != poscar_mask_text(current, project_lattice=True):
         blockers.append("selective_dynamics_mask_changed")
     if parent.get_chemical_symbols() != atoms.get_chemical_symbols():
         return {"blockers": ["structure_species_or_order_changed"]}
+    if any(not math.isfinite(cell.volume) or cell.volume <= 0 for cell in (parent.cell, atoms.cell)):
+        return {"blockers": ["structure_cell_invalid"]}
     if not allow_cell_change and not np.allclose(
         parent.cell, atoms.cell, atol=float(spec.get("cell_tolerance_ang", 1e-8)), rtol=0
     ):
         return {"blockers": ["structure_cell_changed"]}
     if not np.isfinite(atoms.positions).all() or not np.isfinite(parent.positions).all():
         return {"blockers": ["structure_coordinates_nonfinite"]}
-    if allow_cell_change:
-        # VASP selective dynamics flags refer to direct coordinates.
-        parent.set_cell(atoms.cell, scale_atoms=True, apply_constraint=False)
-    delta, _ = find_mic(  # type: ignore[no-untyped-call]
-        atoms.positions - parent.positions, parent.cell, pbc=True
-    )
-    # ASE implements Cartesian FixAtoms/FixScaled projection for VASP's direct flags.
-    projected = parent.copy()
-    projected.set_positions(parent.positions + delta, apply_constraint=True)
-    forbidden = parent.positions + delta - projected.positions
-    frozen_motion = float(np.linalg.norm(forbidden, axis=1).max())
+    # VASP fixes direct coordinates. In a skew cell the shortest image of
+    # an allowed translation can contain an entire *frozen* lattice vector.
+    # Remove mobile components first, then wrap only the frozen sublattice.
+    delta = atoms.get_scaled_positions(wrap=False) - parent.get_scaled_positions(wrap=False)
+    frozen = np.logical_not(mobile)
+    frozen_motion = 0.0
+    for axes in np.unique(frozen, axis=0):
+        if not axes.any():
+            continue
+        selected = delta[np.all(frozen == axes, axis=1)]
+        forbidden = (selected * axes) @ atoms.cell.array
+        _, distances_ang = find_mic(forbidden, atoms.cell, pbc=axes)  # type: ignore[no-untyped-call]
+        frozen_motion = max(frozen_motion, float(distances_ang.max()))
     if frozen_motion > float(spec.get("frozen_tolerance_ang", 1e-8)):
         blockers.append("frozen_parent_coordinates_changed")
     parent_mapping = spec.get("frozen_parent_map") or []
@@ -464,6 +469,11 @@ def incar_values(text: str) -> dict[str, str]:
     return result
 
 
+def variable_cell(values: dict[str, str]) -> bool:
+    """ISIF 3 through 8 permit changes to cell shape or volume."""
+    return values.get("ISIF") in {"3", "4", "5", "6", "7", "8"}
+
+
 def relaxation_overrides(arguments: dict[str, Any]) -> dict[str, int]:
     if "incar_overrides" not in arguments:
         return {}
@@ -528,29 +538,31 @@ def render_incar_stage(text: str, updates: dict[str, Any]) -> str:
     return "\n".join(f"{key} = {value}" for key, value in values.items()) + "\n"
 
 
-def electronic_and_modes(path: Path, *, observe: Any = None) -> dict[str, Any]:
-    result: dict[str, Any] = {
-        "cycles": 0,
-        "all_cycles_converged": True,
-        "last_cycle_converged": False,
-        "energy_sigma0_ev": None,
-        "modes": [],
-    }
+def _electronic_collector(observe: Any = None):
+    sigma = None
     cycles = ElectronicCycleTracker()
     modes: dict[int, dict[str, Any]] = {}
 
     def consume(text: str) -> None:
+        nonlocal cycles, sigma
         if observe is not None:
             observe(text)
         for line in text.splitlines():
+            if not line.strip(" \t0123456789.+-EeDd"):
+                continue
+            if "vasp." in line and re.match(r"^\s*vasp\.\d", line):
+                cycles = ElectronicCycleTracker()
+                modes.clear()
+                sigma = None
+            if "TOTEN" in line or ("Iteration" in line and cycles.ITERATION.search(line)):
+                sigma = None
             cycles.consume_line(line)
+            if "sigma->0" not in line and "meV" not in line:
+                continue
             for energy in _SIGMA_ENERGY_RECORD.finditer(line):
                 # A malformed final sigma record invalidates the old value;
                 # neither its numeric prefix nor TOTEN may replace this energy.
-                result["energy_sigma0_ev"] = None
-                result["energy_sigma0_ev"] = _finite_outcar_energy_number(
-                    line[energy.end() :].strip()
-                )
+                sigma = _finite_outcar_energy_number(line[energy.end() :].strip())
             mode = re.search(
                 r"^\s*(\d+)\s+(f(?:/i)?)\s*=.*?([+\-\d.Ee]+)\s+cm-1.*?([+\-\d.Ee]+)\s+meV", line
             )
@@ -565,10 +577,16 @@ def electronic_and_modes(path: Path, *, observe: Any = None) -> dict[str, Any]:
                     "energy_ev": float(mode[4]) / 1000,
                 }
 
-    result["source"] = scan_text_log(path, consume)
-    result.update(cycles.result())
-    result["modes"] = [modes[key] for key in sorted(modes)]
-    return result
+    def snapshot(source: JsonDict) -> JsonDict:
+        return {**cycles.result(), "energy_sigma0_ev": sigma, "source": source,
+                "modes": [modes[key] for key in sorted(modes)]}
+
+    return consume, snapshot
+
+
+def electronic_and_modes(path: Path, *, observe: Any = None) -> dict[str, Any]:
+    consume, snapshot = _electronic_collector(observe)
+    return snapshot(scan_text_log(path, consume))
 
 
 def _check_relaxation_geometry(
@@ -669,17 +687,25 @@ def assess_directory(
     if stage == "relax" and not final.strip():
         raise ValueError("scientific_output_empty:CONTCAR")
     values = incar_values((inputs_directory / "INCAR").read_text())
-    # ISIF 3 through 8 permit changes to cell shape or volume.
-    allow_cell_change = stage == "relax" and values.get("ISIF") in {"3", "4", "5", "6", "7", "8"}
+    allow_cell_change = stage == "relax" and variable_cell(values)
     geometry = compare_geometry_text(
         reference.read_text(), final, spec, allow_cell_change=allow_cell_change
     )
+    # Both observers see exactly the same stable byte stream and source digest.
+    consume, electronic_snapshot = _electronic_collector()
+    identity: JsonDict = {}
+    outcar = directory / "OUTCAR"
+    initial_stat = outcar.stat()
     summary = stream_outcar_summary(
-        directory / "OUTCAR", poscar_path=original_poscar, capture_relaxation_step=stage == "relax",
+        outcar, poscar_path=original_poscar, capture_relaxation_step=stage == "relax",
+        require_observed_lattice=allow_cell_change,
         health_options=spec if stage == "relax" else None,
+        observe=consume, source_out=identity,
     )
-    electronic = electronic_and_modes(directory / "OUTCAR")
+    electronic = electronic_snapshot(identity)
     blockers = list(geometry["blockers"])
+    if summary["run_header_count"] > 1:
+        blockers.append("outcar_multiple_run_headers")
     health = summary.get("trajectory_health") or {}
     if (health.get("kpoints") or {}).get("status") == "mismatch":
         blockers.append("outcar_kpoints_mismatch")
@@ -720,12 +746,19 @@ def assess_directory(
         )
         if not complete:
             blockers.append("vasprun_xml_incomplete_or_changed")
+        elif stage == "static" and parsed_xml["free_energy_ev"] is not None:
+            # Compare the same thermodynamic quantity with the relaxation
+            # cross-check tolerance. The extrapolated sigma-zero value may differ.
+            toten = summary["free_energy_ev"]
+            if toten is None or not math.isclose(toten, parsed_xml["free_energy_ev"], abs_tol=1e-5, rel_tol=0):
+                blockers.append("static_final_vasprun_energy_mismatch")
     elif require_xml:
         blockers.append("vasprun_xml_required")
-    if (
-        not summary["source_unchanged"]
-        or not electronic["source"]["source_unchanged"]
-        or summary["source_sha256"] != electronic["source"]["source_sha256"]
+    # A companion XML scan can outlast the completed OUTCAR scan.
+    final_stat = outcar.stat()
+    if not summary["source_unchanged"] or any(
+        getattr(initial_stat, field) != getattr(final_stat, field)
+        for field in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
     ):
         blockers.append("scientific_output_changed_during_assessment")
     if not summary["completed"] or summary["error_markers"]:

@@ -247,6 +247,33 @@ def vasp_canonical_directory_check(arguments: JsonDict) -> JsonDict:
     }
 
 
+def required_node_cpus(tasks: int, nodes: int, cpus_per_task: object) -> int:
+    """Each rank and all its CPUs have to fit on one host."""
+    return ((tasks + nodes - 1) // nodes) * positive_int(cpus_per_task, default=1)
+
+
+def node_cpu_capacity(row: JsonDict) -> int:
+    """Keep advertised CPUs as an upper bound when effective capacity is unknown."""
+    cpus = positive_int(row.get("cpus"), default=0)
+    effective = row.get("effective_cpus")
+    return min(cpus, effective) if type(effective) is int and effective >= 0 else cpus
+
+
+def node_cpu_availability(row: JsonDict, required: int, exclusive: bool) -> str:
+    """CPU fit at observation time only. A fit is not a scheduler start promise."""
+    idle = row.get("schedulable_idle_cpus")
+    if type(idle) is not int or not 0 <= idle <= node_cpu_capacity(row) or not required:
+        return "unknown"
+    if idle < required or (exclusive and (
+        str(row.get("state") or "").lower() != "idle" or idle < node_cpu_capacity(row)
+    )):
+        return "queue_required"
+    return "fits_idle_cpus"
+
+
+CPU_AVAILABILITY_RANK = {"fits_idle_cpus": 0, "unknown": 1, "queue_required": 2}
+
+
 def select_vasp_submit_node(
     arguments: JsonDict, *, backend: str, target: str | None, family: str,
     scheduler_snapshot: tuple[list[JsonDict], list[JsonDict], JsonDict] | None = None,
@@ -255,9 +282,9 @@ def select_vasp_submit_node(
     resources = dict(arguments.get("resources") or {})
     requested_cpus = positive_int(resources.get("ntasks") or resources.get("cores"), default=0)
     requested_nodes = positive_int(resources.get("nodes"), default=1)
-    required_cpus_per_node = (requested_cpus + requested_nodes - 1) // requested_nodes
+    required_cpus_per_node = required_node_cpus(requested_cpus, requested_nodes, resources.get("cpus_per_task"))
     resource_policy["recommended_min_cpus"] = resource_policy["min_cpus"]
-    resource_policy["requested_cpus"] = requested_cpus or None
+    resource_policy["requested_cpus"] = requested_cpus * positive_int(resources.get("cpus_per_task"), default=1) or None
     resource_policy["requested_nodes"] = requested_nodes
     resource_policy["hard_min_cpus_per_node"] = required_cpus_per_node or None
     resource_policy["hard_partition"] = optional_string(resources.get("partition"))
@@ -271,6 +298,7 @@ def select_vasp_submit_node(
         }
     node_rows, queue_rows, execution = scheduler_snapshot or collect_vasp_scheduler_snapshot(arguments, backend, target)
     authorized = {node for node in authorized_nodes}
+    excluded = set(resources.get("exclude_nodes") or [])
     from servers.remote_cluster import active_jobs_by_node
 
     active_by_node = active_jobs_by_node(queue_rows, authorized)
@@ -279,14 +307,18 @@ def select_vasp_submit_node(
     candidates = []
     for row in node_rows:
         node = str(row.get("node") or "")
-        if node not in authorized:
+        if node not in authorized or node in excluded:
             continue
         state = str(row.get("state") or "").lower()
         if state not in {"idle", "mixed", "mix"}:
             continue
         cpus = positive_int(row.get("cpus"), default=0)
-        if required_cpus_per_node and cpus < required_cpus_per_node:
+        capacity = node_cpu_capacity(row)
+        if not capacity or capacity < required_cpus_per_node:
             continue
+        availability = node_cpu_availability(
+            row, required_cpus_per_node, bool(resources.get("exclusive"))
+        )
         row_partitions = {
             str(item) for item in row.get("eligible_partitions", row.get("partitions", [])) or []
         }
@@ -294,17 +326,20 @@ def select_vasp_submit_node(
             continue
         state_score = 0 if "idle" in state else 1 if "mix" in state else 2
         queue_penalty = active_by_node.get(node, 0)
-        cpu_shortfall = max(0, int(resource_policy["recommended_min_cpus"]) - cpus)
+        cpu_shortfall = max(0, int(resource_policy["recommended_min_cpus"]) - capacity)
         if resource_policy["prefer_high_cpu"]:
-            cpu_score = -cpus * 2
+            cpu_score = -capacity * 2
         else:
-            cpu_score = max(0, cpus - int(resource_policy["min_cpus"]))
+            cpu_score = max(0, capacity - int(resource_policy["min_cpus"]))
         candidates.append(
             {
                 "node": node,
                 "state": state,
                 "cpus": cpus,
                 "cpu_state": row.get("cpu_state"),
+                "effective_cpus": row.get("effective_cpus"),
+                "schedulable_idle_cpus": row.get("schedulable_idle_cpus"),
+                "cpu_availability": availability,
                 "score": state_score * 10000
                 + queue_penalty * 1000
                 + cpu_shortfall * 500
@@ -328,7 +363,9 @@ def select_vasp_submit_node(
             "execution": execution,
             "resource_policy": resource_policy,
         }
-    selected = sorted(candidates, key=lambda row: (row["score"], str(row["node"])))[0]
+    selected = min(candidates, key=lambda row: (
+        CPU_AVAILABILITY_RANK[row["cpu_availability"]], row["score"], str(row["node"])
+    ))
     partition = select_vasp_partition(arguments, selected, family)
     if not partition:
         return {
@@ -344,13 +381,17 @@ def select_vasp_submit_node(
         "node": selected["node"],
         "partition": partition,
         "cpus": selected["cpus"],
+        "effective_cpus": selected["effective_cpus"],
+        "schedulable_idle_cpus": selected["schedulable_idle_cpus"],
+        "cpu_availability": selected["cpu_availability"],
         "authorized_nodes": authorized_nodes,
         "candidates": candidates,
         "resource_policy": resource_policy,
         "reason": (
             f"selected {selected['node']} because it is {selected['state']} within the "
-            f"authorized whitelist with {selected['cpus']} CPUs and "
-            f"{selected['active_jobs']} active queued jobs in the snapshot; "
+            f"authorized whitelist with {selected['cpus']} advertised CPUs, "
+            f"CPU availability {selected['cpu_availability']} and "
+            f"{selected['active_jobs']} active jobs in the snapshot. "
             f"{family} policy priority is {resource_policy['priority_class']}"
         ),
         "execution": execution,

@@ -141,7 +141,7 @@ def parse_eigenval(path, *, occupancy_cutoff=None, contents=None):
         "path": str(path),
         "electron_count": nelect, "kpoint_count": nkpts, "band_count": nbands,
         "energy_unit": "eV", "vbm": vbm, "cbm": cbm,
-        "band_gap": min(gaps.values(), default=fundamental),
+        "band_gap": min(gaps.values(), default=None),
         "fundamental_band_gap": fundamental,
         "spin_channels": len(channels) if width in (3, 5) else None,
         "spin_edges": edges, "spin_band_gaps": gaps,

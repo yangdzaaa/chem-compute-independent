@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from chem_compute_vasp.force_metrics import parse_force_metrics
+from chem_compute_vasp.input_compile import slab_vacuum_gap_angstrom
 from chem_compute_vasp.structure_tail import is_ionic_velocity_block
 
 JsonDict = dict[str, Any]
@@ -282,9 +283,9 @@ def parse_poscar(path: Path, *, text: str | None = None) -> JsonDict:
             "lattice": lattice,
             "fractional": fractional,
             "cartesian": cartesian,
-            "min_distance": min_distance(cartesian),
+            "min_distance": min_distance(lattice, cartesian) if not problems else None,
             "z_span": z_span(cartesian),
-            "vacuum_thickness": vacuum_thickness(lattice, cartesian),
+            "vacuum_thickness": vacuum_thickness(lattice, cartesian) if not problems else None,
             "nonempty_trailing_line_numbers": nonempty_tail_lines,
             "problems": problems,
         }
@@ -552,13 +553,41 @@ def cart_to_frac(cart: list[float], lattice: list[list[float]]) -> list[float]:
     ]
 
 
-def min_distance(cartesian: list[list[float]]) -> float | None:
-    nearest = None
-    for index, a in enumerate(cartesian):
-        for b in cartesian[index + 1 :]:
-            distance = math.sqrt(sum((a[axis] - b[axis]) ** 2 for axis in range(3)))
-            nearest = distance if nearest is None else min(nearest, distance)
-    return nearest
+def min_distance(lattice: list[list[float]], cartesian: list[list[float]]) -> float | None:
+    """Minimum periodic separation of distinct atoms in a VASP cell."""
+    if len(cartesian) < 2:
+        return None
+    from itertools import product
+
+    import numpy as np
+    from ase.geometry import minkowski_reduce, wrap_positions
+    from scipy.spatial import cKDTree
+
+    positions = np.asarray(cartesian)
+    cell = np.asarray(lattice)
+    if np.array_equal(cell, np.diag(np.diag(cell))):
+        lengths = np.abs(np.diag(cell))
+        wrapped = np.remainder(positions, lengths)
+        wrapped[wrapped == lengths] = 0.0
+        distances, _ = cKDTree(wrapped, boxsize=lengths).query(wrapped, k=2)
+        return float(distances[:, 1].min())
+    # ASE general_find_mic checks [-1,1]^3 after wrapping each displacement
+    # into [0,1)^3 in the reduced cell. Here we wrap each position once,
+    # so differences in (-1,1)^3 need an extra possible +1 per direction.
+    reduced, _ = minkowski_reduce(cell)
+    wrapped = wrap_positions(positions, reduced, eps=0)
+    tree = cKDTree(wrapped)
+    nearest = tree.query(wrapped, k=2)[0][:, 1].min()
+    indices = np.arange(len(positions))[:, None]
+    for shift in product(range(-1, 3), repeat=3):
+        if shift <= (0, 0, 0) and 2 not in shift:
+            continue  # the opposite pair is already covered
+        distances, neighbors = tree.query(
+            wrapped + shift @ reduced, k=2, distance_upper_bound=nearest
+        )
+        # The nearest image can belong to the query atom itself.
+        nearest = min(nearest, distances[neighbors != indices].min(initial=np.inf))
+    return float(nearest)
 
 
 def z_span(cartesian: list[list[float]]) -> float | None:
@@ -569,10 +598,9 @@ def z_span(cartesian: list[list[float]]) -> float | None:
 
 
 def vacuum_thickness(lattice: list[list[float]], cartesian: list[list[float]]) -> float | None:
-    span = z_span(cartesian)
-    if span is None:
+    if not cartesian:
         return None
-    return lattice_length(lattice[2]) - span
+    return slab_vacuum_gap_angstrom(lattice, cartesian, direct=False)
 
 
 def lattice_length(row: list[float]) -> float:

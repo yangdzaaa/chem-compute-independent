@@ -14,6 +14,14 @@ from statistics import median
 from typing import Any
 
 
+def latest_outcar_segment(text: str) -> tuple[str, bool]:
+    """Separate an observed restart from unbound summaries of the earlier run."""
+    start = 0
+    for header in re.finditer(r"(?im)^[ \t]*vasp\.\d", text):
+        start = header.start()
+    return text[start:], bool(start and text[:start].strip())
+
+
 def bounded_progress_trends(item: dict[str, Any]) -> dict[str, Any]:
     """Describe the most recent contiguous OSZICAR / OUTCAR tail, never a final gate."""
     from chem_compute_vasp.fixture_replay import (
@@ -23,8 +31,11 @@ def bounded_progress_trends(item: dict[str, Any]) -> dict[str, Any]:
     )
     from chem_compute_vasp.force_metrics import parse_force_metrics
 
+    outcar, restarted = latest_outcar_segment(item.get("outcar_tail") or "")
+    if restarted:
+        # Grep summaries and OSZICAR tails have no run identity.
+        item = {}
     oszicar = item.get("recent_oszicar_ionic") or item.get("oszicar_tail") or ""
-    outcar = item.get("outcar_tail") or ""
     steps: list[dict[str, Any]] = []
     for match in IONIC_SUMMARY_PATTERN.finditer(oszicar):
         index, energy = float(match[1]), float(match[2])

@@ -675,20 +675,25 @@ def vasp_restart_observed_files(
 
 
 def valid_contcar(workdir: Path) -> bool:
-    import numpy as np
-    from ase.io import read
-    from chem_compute_vasp.force_metrics import poscar_free_mask
+    from chem_compute_vasp.calculation_analysis import (
+        compare_geometry_text,
+        incar_values,
+        variable_cell,
+    )
 
     try:
-        start, final = (read(workdir / name, format="vasp") for name in ("POSCAR", "CONTCAR"))
-        return bool(
-            start.get_chemical_symbols() == final.get_chemical_symbols()
-            and np.isfinite(final.positions).all()
-            and abs(np.linalg.det(final.cell.array)) > 0
-            and poscar_free_mask(workdir / "POSCAR", project_lattice=True)
-            == poscar_free_mask(workdir / "CONTCAR", project_lattice=True)
+        incar = workdir / "INCAR"
+        if any((workdir / name).is_symlink() for name in ("INCAR", "POSCAR", "CONTCAR")):
+            return False
+        params = incar_values(incar.read_text()) if incar.is_file() else {}
+        # NEB image directories have no INCAR and use the fixed parent cell.
+        report = compare_geometry_text(
+            (workdir / "POSCAR").read_text(), (workdir / "CONTCAR").read_text(), {},
+            allow_cell_change=variable_cell(params) and int(params.get("NSW", "0")) > 0
+            and int(params.get("IBRION", "-1")) != -1,
         )
-    except (ValueError, IndexError, KeyError, OSError, RuntimeError, StopIteration, TypeError):
+        return not report["blockers"]
+    except (ValueError, IndexError, KeyError, OSError, RuntimeError, StopIteration, TypeError, ArithmeticError):
         return False
 
 
@@ -707,11 +712,14 @@ def inspect_checkpoints(
 
     results = {}
     for name, mode in (("WAVECAR", "wavefunction"), ("CHGCAR", "charge")):
-        remote = (
-            (remote_metadata.get(name) or {}).get("checkpoint")
-            if isinstance(remote_metadata, dict)
-            else None
-        )
+        row = (remote_metadata.get(name) or {}) if isinstance(remote_metadata, dict) else {}
+        remote = row.get("checkpoint")
+        path = workdir / name
+        if (row.get("exists") and row.get("size") == 0) or (
+            not row and not path.is_symlink() and path.is_file() and path.stat().st_size == 0
+        ):
+            results[name] = {"status": "do_not_reuse", "reason": "checkpoint_empty"}
+            continue
         if remote and remote.get("failure"):
             results[name] = {"status": "not_evaluated", "reason": remote["failure"]}
             continue
@@ -782,16 +790,6 @@ def vasp_recovery_advice(workdir: Path, *, remote_file_metadata: object | None =
         recommendations.append(
             "do not restart from final geometry until CONTCAR exists and is parseable"
         )
-    if "WAVECAR" not in files and "CHGCAR" not in files:
-        recommendations.append("restart will be geometry-only because WAVECAR/CHGCAR are missing")
-    if "WAVECAR" in files and "CHGCAR" not in files:
-        recommendations.append(
-            "CHGCAR missing; wavefunction-only restart is possible but charge-density restart is not"
-        )
-    if "CHGCAR" in files and "WAVECAR" not in files:
-        recommendations.append(
-            "WAVECAR missing; charge-density restart with ICHARG = 1 may be possible"
-        )
     if "WAVECAR" in files or "CHGCAR" in files:
         recommendations.append(
             "Checkpoint presence does not verify compatibility; validate checkpoint headers "
@@ -809,6 +807,10 @@ def vasp_recovery_advice(workdir: Path, *, remote_file_metadata: object | None =
         geometry_valid and not restart_blocking_markers and "disk_full" not in markers
     )
     checkpoints = inspect_checkpoints(workdir, files, geometry_valid, remote_file_metadata)
+    for name, item in checkpoints.items():
+        if name not in files:
+            condition = "empty" if item.get("reason") == "checkpoint_empty" else "missing"
+            recommendations.append(f"{name} {condition}. Exclude it from electronic restart.")
     observed_mode = restart_mode
     restart_mode = (
         classify_restart_mode(
@@ -831,8 +833,10 @@ def vasp_recovery_advice(workdir: Path, *, remote_file_metadata: object | None =
             0,
             "do not copy invalid or unavailable CONTCAR; check the last complete SCF-converged geometry against POSCAR before reuse",
         )
-    if any(item["status"] == "do_not_reuse" for item in checkpoints.values()):
-        recommendations.insert(0, "exclude invalid checkpoints; plan a fresh electronic start")
+    if restart_mode == "geometry_only":
+        recommendations.insert(0, "Use verified geometry with a fresh electronic start.")
+    elif any(item["status"] == "do_not_reuse" for item in checkpoints.values()):
+        recommendations.insert(0, "Exclude invalid checkpoints from the restart.")
     recovery_evidence = {
         "contcar_structure_and_constraints_valid": geometry_valid,
         "observed_artifacts_only": True,
