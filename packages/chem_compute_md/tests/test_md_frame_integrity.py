@@ -40,18 +40,27 @@ def _frames():
 
     return [
         Atoms(
-            "AuCN", positions=[[0, 0, 0], [(7.5 * i) % 20, 0, 2], [(1 + 7.5 * i) % 20, 0, 3]],
-            cell=[[20, 0, 0], [18, 4, 0], [0, 0, 20]], pbc=True,
+            "AuCN",
+            positions=[[0, 0, 0], [(7.5 * i) % 20, 0, 2], [(1 + 7.5 * i) % 20, 0, 3]],
+            cell=[[20, 0, 0], [18, 4, 0], [0, 0, 20]],
+            pbc=True,
             info={"aimd_step": 10 + 2 * i, "aimd_time_fs": 2 * i},
         )
         for i in range(4)
     ]
 
 
-@pytest.mark.parametrize("change", [
-    {"aimd_step": 14}, {"aimd_step": 12.5}, {"aimd_time_fs": 0.002},
-    {"aimd_time_fs": True}, {}, {"aimd_step": 12},
-])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"aimd_step": 14},
+        {"aimd_step": 12.5},
+        {"aimd_time_fs": 0.002},
+        {"aimd_time_fs": True},
+        {},
+        {"aimd_step": 12},
+    ],
+)
 def test_embedded_clock_checked_before_discard_and_stride(tmp_path, change):
     from ase.io import write
 
@@ -62,8 +71,15 @@ def test_embedded_clock_checked_before_discard_and_stride(tmp_path, change):
     frames[1].info = change
     write(path, frames)
     args = skill_example(SKILL, "md_analysis_interface", case="aimd_literal")
-    args.update(paths=[str(path)], topology=str(path), expected_last_step=24, discard_ps=0.004,
-                stride=2, block_frames=1, joint_blocks=False)
+    args.update(
+        paths=[str(path)],
+        topology=str(path),
+        expected_last_step=24,
+        discard_ps=0.004,
+        stride=2,
+        block_frames=1,
+        joint_blocks=False,
+    )
     with pytest.raises(ValueError, match="frame 1"):
         analyze_segments(**args)
 
@@ -73,15 +89,47 @@ def test_decimal_colvar_time_limits(tmp_path, unit, step):
     from decimal import Decimal
 
     src = tmp_path / "COLVAR"
-    src.write_text("#! FIELDS time phi metad.rbias\n" + "".join(
-        f"{Decimal(step) * i} {i} 0\n" for i in range(5)
-    ))
+    src.write_text(
+        "#! FIELDS time phi metad.rbias\n"
+        + "".join(f"{Decimal(step) * i} {i} 0\n" for i in range(5))
+    )
     spec = dict(path=str(src), cv="phi", bias="metad.rbias", time_unit=unit, energy_unit="kJ/mol")
     assert colvar_data(spec, [0.35, 1.05])[0]["samples"] == [1, 2, 3]
     assert colvar_data(spec, [0, 0.7])[0]["samples"] == [0, 1, 2]
     assert colvar_data(spec, [0.3500001, 1.05])[0]["samples"] == [2, 3]
     with pytest.raises(ValueError, match="requested time range"):
         colvar_data(spec, [0, 1.4000001])
+
+
+def test_umbrella_sources_remain_bound_through_distance_analysis(tmp_path, monkeypatch):
+    md = pytest.importorskip("mdtraj")
+    from chem_compute_md.trajectory_sources import distance_windows
+
+    from chem_compute_md import trajectory_stream
+
+    top = tmp_path / "pair.gro"
+    top.write_text(
+        "pair\n2\n    1ARG     AR    1   0.100   0.100   0.100\n"
+        "    2ARG     AR    2   1.700   0.100   0.100\n 2 2 2\n"
+    )
+    trr = tmp_path / "distance.trr"
+    with md.open(str(trr), "w") as output:
+        output.write(
+            np.array([[[0, 0, 0], [1.6, 0, 0]]] * 4),
+            box=np.tile(2 * np.eye(3), (4, 1, 1)),
+            time=np.arange(4.0),
+            step=np.arange(4, dtype=np.int32),
+        )
+    read = trajectory_stream.blocks
+
+    def replace_after_read(*args, **kwargs):
+        yield from read(*args, **kwargs)
+        top.write_text(top.read_text().replace("pair", "changed"))
+
+    monkeypatch.setattr(trajectory_stream, "blocks", replace_after_read)
+    window = dict(path=str(trr), center=0.4, k=100)
+    with pytest.raises(ValueError, match="umbrella source changed"):
+        distance_windows([window], str(top), [0, 1], [0, 3])
 
 
 def test_interface_and_metadynamics_frame_contract_stdio(tmp_path):
@@ -142,7 +190,9 @@ def test_interface_and_metadynamics_frame_contract_stdio(tmp_path):
             assert weights["source"]["duplicates_removed"] == 1
             assert weights["source"]["samples"] == 3
             assert weights["probability_mass"] == pytest.approx([2 / 3, 1 / 3])
-            req.update(colvar_segment_state=weights["colvar_segment_state"], time_range_ps=[0, 1.05])
+            req.update(
+                colvar_segment_state=weights["colvar_segment_state"], time_range_ps=[0, 1.05]
+            )
             refreshed = await call(bias, req)
             assert refreshed["source"]["reused_segments"] == 2
             assert refreshed["probability_mass"] == pytest.approx([0.5, 0.5])

@@ -1057,9 +1057,19 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     threshold = xdr_discard_time(discard)
     # Only a time rounded down can recover a frame previously skipped by
     # searchsorted, changing the stride phase and all subsequent blocks.
-    config = (
+    previous_config = (
         hashlib.sha256(b"xdr_discard_v3:" + encoded_settings).hexdigest()
         if threshold < discard else old_config
+    )
+    # Old checkpoints can contain minimum images from an unreduced
+    # triclinic basis. Pure density profiles do not depend on that choice.
+    image_dependent = (
+        lag is not None or solvent or contact_cutoff is not None
+        or options.get("orientation") or "rdf_edges_nm" in options
+    )
+    config = (
+        hashlib.sha256(b"reduced_mic_v4:" + encoded_settings).hexdigest()
+        if image_dependent else previous_config
     )
     files = [_identity(p) for p in paths]
     state = dict(state or {})
@@ -1074,7 +1084,9 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     replay_reason = None
     if state and state["config"] != config:
         legacy = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
-        if state["config"] == old_config:
+        if state["config"] == previous_config:
+            replay_reason = "minimum_image_changed"
+        elif state["config"] == old_config:
             replay_reason = "discard_precision_changed"
         elif state["config"] == legacy:
             replay_reason = "cell_projection_changed"

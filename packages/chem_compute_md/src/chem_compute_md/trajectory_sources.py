@@ -342,6 +342,12 @@ def distance_windows(specs, topology, pair, time_range):
         or time_range[0] >= time_range[1]
     ):
         raise ValueError("require topology, distance pair and time range in ps")
+    inputs = [Path(topology)] + [
+        Path(name) for spec in specs for name in [spec["path"], *spec.get("continuations", [])]
+    ]
+    identities = [_segment_identity(path) for path in inputs]
+    with inputs[0].open("rb") as stream:
+        topology_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
     natoms = md.load_topology(topology).n_atoms
     if min(pair) < 0 or max(pair) >= natoms:
         raise ValueError("invalid distance pair")
@@ -363,14 +369,22 @@ def distance_windows(specs, topology, pair, time_range):
         )
         points = []
         history = []
-        for xyz, t, _, box in blocks(
+        first_step = last_step = None
+        for xyz, t, steps, box in blocks(
             paths, natoms, 256, spec.get("step_interval"), spec.get("expected_last_step"), history
         ):
             keep = (t >= np.float32(time_range[0])) & (t <= np.float32(time_range[1]))
             if not keep.any():
                 continue
-            disp = xyz[keep, pair[0]] - xyz[keep, pair[1]]
-            distance = np.linalg.norm(_vectors(disp, box[keep]), axis=1)
+            selected = steps[keep]
+            if first_step is None:
+                first_step = int(selected[0])
+            last_step = int(selected[-1])
+            cells = box[keep].astype(float)
+            if not np.isfinite(cells).all() or np.any(np.linalg.det(cells) <= 0):
+                raise ValueError("invalid periodic cell in umbrella trajectory")
+            disp = xyz[keep, pair[0]].astype(float) - xyz[keep, pair[1]]
+            distance = np.linalg.norm(_vectors(disp, cells), axis=1)
             points.extend(np.column_stack([t[keep], distance]).tolist())
         _time_limits(time_range, history[0][-2], history[-1][-1], paths[0].name, np.float32)
         if len(points) < 2:
@@ -388,14 +402,19 @@ def distance_windows(specs, topology, pair, time_range):
             dict(
                 **spec,
                 sha256=digest,
+                topology_sha256=topology_sha256,
                 segment_sha256=hashes,
                 duplicates_removed=sum(row[1] for row in history),
                 samples=len(points),
+                selected_step_range=[first_step, last_step],
                 time_range_ps=[points[0][0], points[-1][0]],
                 effective_samples=stats.get("effective_sample_count"),
                 sampling_status=stats.get("reason", diag.get("reason", stats.get("status"))),
             )
         )
+    for path, before in zip(inputs, identities, strict=True):
+        if _segment_identity(path) != before:
+            raise ValueError(f"umbrella source changed during analysis: {path.name}")
     return rows, sources
 
 

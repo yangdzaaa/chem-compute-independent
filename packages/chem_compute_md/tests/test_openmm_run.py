@@ -15,7 +15,7 @@ from packages.chem_compute_core.tests._mcp_test_helpers import (
 )
 
 
-def _check_final_frame(replica, count):
+def _check_final_frame(replica, symbols):
     import mdtraj as md
     import numpy as np
     from ase.io import read
@@ -26,7 +26,7 @@ def _check_final_frame(replica, count):
     assert path.suffix == ".extxyz"
     assert hashlib.sha256(path.read_bytes()).hexdigest() == exported["sha256"]
     atoms = read(path, format="extxyz")
-    assert atoms.get_chemical_symbols() == ["Ar"] * count
+    assert atoms.get_chemical_symbols() == symbols
     assert atoms.pbc.all()
     assert not atoms.has("momenta") and atoms.calc is None
     segment = replica["segments"][-1]
@@ -38,6 +38,7 @@ def _check_final_frame(replica, count):
     assert atoms.info["md_time_ps"] == pytest.approx(times[-1])
     np.testing.assert_allclose(atoms.positions, xyz[-1].astype(float) * 10, atol=6e-9, rtol=0)
     np.testing.assert_allclose(atoms.cell.array, boxes[-1].astype(float) * 10, atol=1e-12, rtol=0)
+    return atoms
 
 
 def test_openmm_engine_stdio(tmp_path):
@@ -98,7 +99,16 @@ def test_openmm_engine_stdio(tmp_path):
                     dict(server="md-engine", tool="md_engine_openmm_run", arguments=args),
                 )
                 assert reply.structuredContent["result"] is not None, str(reply.structuredContent)
-                return reply.structuredContent["result"]
+                value = reply.structuredContent["result"]
+                if value["status"] in {"planned", "partial", "ok"}:
+                    stage = reply.structuredContent["stage_response"]
+                    assert stage["source_mode"] == ("real.local" if args["execute"] else "preview")
+                    assert stage["execution_performed"] == value["execution_performed"]
+                    assert stage["execution_completed"] == value["execution_completed"]
+                    assert stage["files_written"] == value["files_written"]
+                    assert not stage["scientific_qualification_passed"]
+                    assert "probe only" not in value["qualification_boundary"]
+                return value
 
             preview = await engine(arguments | dict(execute=False))
             assert preview["status"] == "planned", str(preview)
@@ -119,20 +129,23 @@ def test_openmm_engine_stdio(tmp_path):
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 locked = await engine(arguments | dict(seeds=[11]))
                 assert locked["status"] == "partial"
+                assert not locked["execution_performed"] and not locked["files_written"]
                 assert "OpenMM seed 11 is active" in locked["replicas"][0]["error"]
                 assert not list(locked_seed.iterdir())
             finally:
                 os.close(fd)
             started = await engine(arguments)
             assert started["status"] == "partial", str(started)
+            assert started["execution_performed"] and not started["execution_completed"]
             assert [r["last_step"] for r in started["replicas"]] == [16, 16]
             assert not list(run.glob("*/final.extxyz"))
             result = await engine(dict(arguments, execute=True))
             assert result["status"] == "ok", str(result)
+            assert result["execution_performed"] and result["execution_completed"]
             assert result["topology_sources"] == preview["topology"]["topology_sources"]
             assert all(row["input_identity"]["platform"] == "CPU" for row in result["replicas"])
             for row in result["replicas"]:
-                _check_final_frame(row, 3)
+                _check_final_frame(row, ["Ar"] * 3)
                 assert row["last_step"] == 24
                 assert row["new_segments"] == row["reused_segments"] == 1
                 assert row["temperature"]["degrees_of_freedom"] == 6
@@ -141,15 +154,38 @@ def test_openmm_engine_stdio(tmp_path):
                 assert row["checkpoint_chain"]["status"] == "verified_parents"
             segments = [[s["path"] for s in row["segments"]] for row in result["replicas"]]
             whole = await engine(
-                dict(arguments, execute=True, max_segments=2, output_dir=str(tmp_path / "whole"),
-                     export_final_frame=False)
+                dict(
+                    arguments,
+                    execute=True,
+                    max_segments=2,
+                    output_dir=str(tmp_path / "whole"),
+                    export_final_frame=False,
+                )
             )
             assert whole["status"] == "ok"
             assert all("final_frame" not in row for row in whole["replicas"])
             exported = await engine(dict(arguments, output_dir=str(tmp_path / "whole")))
+            assert not exported["execution_performed"] and exported["files_written"]
             for row in exported["replicas"]:
                 assert row["new_segments"] == 0
-                _check_final_frame(row, 3)
+                _check_final_frame(row, ["Ar"] * 3)
+            # The last write contains one frame after the first 256.
+            batch = await engine(
+                arguments
+                | dict(
+                    seeds=[11],
+                    output_dir=str(tmp_path / "batch"),
+                    protocol=arguments["protocol"]
+                    | dict(production_steps=514, segment_steps=514, platform="Reference"),
+                )
+            )
+            assert batch["status"] == "ok", batch
+            batched = batch["replicas"][0]
+            _check_final_frame(batched, ["Ar"] * 3)
+            with md.open(batched["segments"][0]["path"]) as reader:
+                _, times, steps, _ = reader.read()[:4]
+            np.testing.assert_array_equal(steps, np.arange(10, 523, 2))
+            np.testing.assert_allclose(times, steps * 0.001)
             for resumed, uninterrupted in zip(result["replicas"], whole["replicas"], strict=True):
                 for a, b in zip(resumed["segments"], uninterrupted["segments"], strict=True):
                     with md.open(a["path"]) as reader:
@@ -269,12 +305,21 @@ def test_openmm_engine_stdio(tmp_path):
             force_field.write_text(field + "; provenance only\n")
             compatible = await engine(arguments)
             assert compatible["status"] == "ok"
+            assert not compatible["execution_performed"] and not compatible["files_written"]
+            assert compatible["execution_completed"]
             assert (
                 compatible["topology_sources"][-1]["sha256"]
                 != result["topology_sources"][-1]["sha256"]
             )
             assert [row["new_segments"] for row in compatible["replicas"]] == [0, 0]
             assert all(r["final_frame"]["reused"] for r in compatible["replicas"])
+            collision = run / "seed-23"
+            collision.symlink_to(locked_seed, target_is_directory=True)
+            isolated = await engine(arguments | dict(seeds=[11, 23, 19]))
+            assert isolated["status"] == "partial"
+            assert "symlink" in isolated["replicas"][1]["error"]
+            assert isolated["replicas"][2]["complete"] is True
+            assert not isolated["files_written"] and not isolated["execution_performed"]
             final = Path(compatible["replicas"][0]["final_frame"]["path"])
             final.write_bytes(b"unrelated")
             conflict = await engine(arguments)
@@ -284,6 +329,21 @@ def test_openmm_engine_stdio(tmp_path):
             assert conflict["replicas"][1]["final_frame"]["reused"]
             assert final.read_bytes() == b"unrelated"
             final.unlink()
+            # A wrong seed's TRR can have the same grid and a matching file
+            # receipt. The checkpoint must still agree with its positions.
+            last = Path(segments[0][-1])
+            receipt = last.with_name("record.json")
+            original_trr, original_record = last.read_bytes(), receipt.read_bytes()
+            last.write_bytes(Path(segments[1][-1]).read_bytes())
+            swapped = json.loads(original_record)
+            swapped["files"]["trajectory.trr"] = hashlib.sha256(last.read_bytes()).hexdigest()
+            receipt.write_text(json.dumps(swapped))
+            mismatch = await engine(arguments)
+            assert mismatch["status"] == "partial"
+            assert "disagrees" in mismatch["replicas"][0]["final_frame"]["diagnostic"]
+            assert not final.exists() and not mismatch["execution_performed"]
+            last.write_bytes(original_trr)
+            receipt.write_bytes(original_record)
             warmup = locked_seed / "equilibrated" / "record.json"
             previous = warmup.read_bytes()
             incomplete = json.loads(previous)
@@ -296,12 +356,125 @@ def test_openmm_engine_stdio(tmp_path):
             warmup.write_bytes(previous)
             recovered = await engine(arguments)
             assert recovered["replicas"][0]["new_segments"] == 0
-            _check_final_frame(recovered["replicas"][0], 3)
+            _check_final_frame(recovered["replicas"][0], ["Ar"] * 3)
             Path(segments[0][-1]).write_bytes(b"truncated")
             retry = await engine(dict(arguments, execute=True))
             assert retry["status"] == "partial"
             assert "identity changed" in retry["replicas"][0]["error"]
             assert retry["replicas"][1]["new_segments"] == 0
+
+    asyncio.run(invoke())
+
+
+def test_openmm_distance_umbrella_stdio(tmp_path):
+    pytest.importorskip("openmm")
+    md = pytest.importorskip("mdtraj")
+    import numpy as np
+    from mcp.client.stdio import stdio_client
+
+    from mcp import ClientSession
+
+    tool = "md_engine_openmm_run"
+    args = skill_example("chem-md-real-compute-runbook", tool, case="distance_umbrella")
+    (tmp_path / args["coordinate"]).write_text(
+        "Argon\n2\n    1ARG     AR    1   0.100   0.100   0.100\n"
+        "    2ARG     AR    2   1.700   0.100   0.100\n 2 2 2\n"
+    )
+    (tmp_path / args["topology"]).write_text(
+        "[ defaults ]\n1 2 yes 0.5 0.5\n[ atomtypes ]\nAR 18 39.95 0.0 A 0.34 0.99\n"
+        "[ moleculetype ]\nARG 1\n[ atoms ]\n1 AR 1 ARG AR 1 0 39.95\n"
+        "[ system ]\nPair\n[ molecules ]\nARG 2\n"
+    )
+
+    async def invoke():
+        server = router_stdio_parameters(tmp_path, OPENMM_CPU_THREADS="1")
+        async with stdio_client(server) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            await session.call_tool("chem_compute_list_servers", {})
+            schema = await session.call_tool(
+                "chem_compute_list_tools", dict(server="md-engine", tool=tool, detail="input")
+            )
+            props = schema.structuredContent["tools"][0]["inputSchema"]["properties"]
+            assert "distance_umbrella" in props
+            await session.call_tool(
+                "chem_compute_list_tools",
+                dict(server="md-analysis", tool="md_analysis_bias", detail="input"),
+            )
+
+            async def call(options, name=tool):
+                server = "md-engine" if name == tool else "md-analysis"
+                response = await session.call_tool(
+                    "chem_compute_call_tool", dict(server=server, tool=name, arguments=options)
+                )
+                payload = response.structuredContent
+                assert payload["result"] is not None, str(payload["error"])
+                assert not payload["stage_response"]["scientific_qualification_passed"]
+                return payload["result"]
+
+            settings = args["distance_umbrella"]
+            for pair in [[0, 0], [0, 2]]:
+                bad = await call(args | dict(distance_umbrella=settings | dict(distance_pair=pair)))
+                assert bad["status"] == "BLOCK", bad
+            windows = []
+            segment_hashes = []
+            all_distances = []
+            for folder, seed, center in [("window-a", 11, 0.40), ("window-b", 19, 0.42)]:
+                options = args | dict(
+                    distance_umbrella=settings | dict(center=center),
+                    output_dir=folder,
+                    seeds=[seed],
+                )
+                preview = await call(options | dict(execute=False))
+                assert preview["status"] == "planned" and not (tmp_path / folder).exists()
+                first = await call(options)
+                assert first["status"] == "partial", first
+                assert "bias_window" not in first["replicas"][0]
+                incompatible = await call(options | dict(distance_umbrella=settings | dict(k=200)))
+                assert "checkpoint identity" in incompatible["replicas"][0]["error"]
+                result = await call(options)
+                assert result["status"] == "ok", result
+                row = result["replicas"][0]
+                assert row["new_segments"] == row["reused_segments"] == 1
+                _check_final_frame(row, ["Ar"] * 2)
+                windows.append(row["bias_window"])
+                segment_hashes.append([s["files"]["trajectory.trr"] for s in row["segments"]])
+                endpoint = row["umbrella_endpoint"]
+                assert endpoint["molecules"] == 2
+                for item in row["segments"]:
+                    with md.open(item["path"]) as reader:
+                        xyz, _, _, box = reader.read()[:4]
+                    d = xyz[:, 1] - xyz[:, 0]
+                    lengths = box.diagonal(axis1=1, axis2=2)
+                    assert np.all(d[:, 0] > lengths[:, 0] / 2)
+                    d -= lengths * np.rint(d / lengths)
+                    all_distances.extend(np.linalg.norm(d, axis=1))
+                assert endpoint["distance_nm"] == pytest.approx(all_distances[-1], abs=3e-7)
+                assert endpoint["bias_kj_mol"] == pytest.approx(
+                    0.5 * settings["k"] * (all_distances[-1] - center) ** 2, abs=2e-6
+                )
+            edges = np.linspace(0, 1, 51).tolist()
+            request = dict(
+                edges=edges,
+                trajectory_windows=windows,
+                distance_pair=settings["distance_pair"],
+                topology=row["interface_inputs"]["topology"],
+                temperature_k=300,
+                cv_unit="nm",
+                time_range_ps=[0.026, 0.536],
+            )
+            support = await call(request | dict(overlap_only=True), "md_analysis_bias")
+            assert support["overlap_diagnostics"][0]["status"] == "connected"
+            assert not support["pmf_computed"]
+            for method in ("wham", "mbar"):
+                analysis = await call(request | dict(estimator=method), "md_analysis_bias")
+                assert analysis["counts"] == np.histogram(all_distances, edges)[0].tolist()
+                assert sum(analysis["probability_mass"]) == pytest.approx(1)
+                assert [item["samples"] for item in analysis["sources"]] == [256, 256]
+                assert [s["segment_sha256"] for s in analysis["sources"]] == segment_hashes
+                for source in analysis["sources"]:
+                    assert source["topology_sha256"] == row["input_identity"]["coordinate_sha256"]
+                    assert source["selected_step_range"] == [26, 536]
+                assert analysis["scientific_qualification_passed"] is False
 
     asyncio.run(invoke())
 
@@ -375,7 +548,7 @@ def test_amber_openmm_engine_checkpoint(tmp_path):
             assert completed["scientific_qualification_passed"] is False
             assert completed["charge_audit"] == preview["topology"]["charge_audit"]
             for replica in completed["replicas"]:
-                _check_final_frame(replica, 2)
+                _check_final_frame(replica, ["Ar"] * 2)
                 assert replica["last_step"] == 16
                 assert replica["new_segments"] == replica["reused_segments"] == 1
                 handoff = replica["interface_inputs"]
@@ -575,8 +748,28 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
                 output_dir=str(tmp_path / "run"),
                 protocol=protocol,
                 execute=True,
+                export_final_frame=True,
                 seeds=[17, 31],
             )
+            atoms = checked["openmm"]["atom_blocks"]
+            sites = {row["name"]: row["start_index"] for row in atoms}
+            symbols = [
+                element
+                for block in atoms
+                for _ in range(block["count"])
+                for _, element, _ in templates[block["name"]]
+            ]
+            oxygen = sites["SOL"]
+            blocked = await call(
+                "md-engine",
+                "md_engine_openmm_run",
+                run | dict(
+                    execute=False,
+                    distance_umbrella=dict(distance_pair=[oxygen, oxygen + 1], center=0.1, k=100),
+                ),
+            )
+            assert blocked["status"] == "BLOCK" and "pair constraint" in blocked["diagnostic"]
+            assert not Path(run["output_dir"]).exists()
             first = await call("md-engine", "md_engine_openmm_run", run)
             assert first["status"] == "partial", first
             middle = await call("md-engine", "md_engine_openmm_run", run)
@@ -586,6 +779,10 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
             a, b = [row["interface_inputs"] for row in resumed["replicas"]]
             assert [r["reused_segments"] for r in resumed["replicas"]] == [2, 2]
             for replica in resumed["replicas"]:
+                frame = _check_final_frame(replica, symbols)
+                assert frame.get_distance(oxygen, oxygen + 1, mic=True) == pytest.approx(
+                    1.0, abs=1e-3
+                )
                 warmup = replica["equilibration"]
                 assert warmup["thermalization_status"] == "unassessed_from_endpoints"
                 for phase, step in (("NVT", 4), ("NPT", 8)):
@@ -662,8 +859,6 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
                         elapsed_blocks=3,
                     )
                 )
-            atoms = checked["openmm"]["atom_blocks"]
-            sites = {row["name"]: row["start_index"] for row in atoms}
             from openmm import NonbondedForce, app, unit
 
             coordinates = app.GromacsGroFile(str(gro))
