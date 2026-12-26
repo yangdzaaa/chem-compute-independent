@@ -740,11 +740,13 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 已完成的同一运行可开启导出重调，无须重新积分。`max_segments` 默认每种子每次新算一段。`execution_performed` 表示本次启动了最小化或积分，`execution_completed` 表示所有种子已跑完，`files_written` 表示本次写入了检查点段或构型。只补导出时可见 `false / true / true`，再读同一结果则为 `false / true / false`。若 `complete=true` 且 `final_frame.status=blocked`，按诊断检查环境和同名文件，程序保留原文件。核实来源并解决冲突后复用原参数重试。若检查点本身损坏，先恢复原始段及对应记录。
 
+转为周期结构起点时，调用 `structure_convert_with_ase`，把已核验的 `final_frame.path` 传给 `input_path`，指定 `input_format="extxyz"`、`frame=0`、`output_format="vasp"`，用尚不存在的 POSCAR 绝对路径作为 `output_path`。回读并逐项对照元素顺序、晶胞和笛卡尔坐标。混合体系正式建模前还需核对元素分组、赝势顺序及原子映射，重新设置约束、电荷和自旋。
+
 - 在 `parameters.packmol.components` 中，固定电极使用 `fixed=true`、`count=1` 和已定位的 PDB。流动组分可指定 `z_nm=[lo,hi]`，按接触留边前的区域几何体积取整。对照区域浓度 `region_mol_L` 和整盒浓度 `nominal_mol_L`。Packmol 盒为正交盒。已有倾斜 GRO 可单独配合 TOP 和 `parameters.cutoff_nm` 核验最低盒高、约束和力场类型。查看 `atom_blocks` 的零基起点和不含终点的索引范围。
 
 #### OpenMM 距离伞窗
 
-正交周期盒中的两粒子距离可用 `distance_umbrella` 施加单窗谐势。下例在 2 nm 氩盒中用零基索引 0 和 1，沿 x 分别位于 0.1 和 1.7 nm，其余分量相同。跨边界的初始距离为 0.4 nm。先预览，再在独立空目录执行。每窗按同一参数续算至完成。
+正交周期盒中的两粒子距离可用 `distance_umbrella` 施加单窗谐势。下例在 2 nm 立方盒中放置两个中性单原子 Ar 分子，质量 39.95 Da，Lennard-Jones 参数 σ = 0.34 nm、ε = 0.99 kJ/mol。零基索引 0 和 1 的 x 分别为 0.1 和 1.7 nm，y、z 均为 0.1 nm。跨边界的初始距离为 0.4 nm。先预览，再在独立空目录执行。每窗按同一参数续算至完成。
 
 ```json mcp=md_engine_openmm_run case=distance_umbrella
 {
@@ -764,7 +766,9 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 以 `window-b`、种子 19 和中心 0.42 nm 重复上例。将完成的两份 `replicas[].bias_window` 按中心升序放入 `md_analysis_bias.trajectory_windows`，核对各窗的力场、目标温压、拓扑和原子顺序。沿用 `interface_inputs.topology`，传 `distance_pair=[0,1]`、`temperature_k=300`、`cv_unit="nm"`、`time_range_ps=[0.026,0.536]` 和从 0 到 1 nm 间隔 0.02 nm 的 `edges`。先用 `overlap_only=true` 核对连通性。缺少重叠时检查平衡段、补窗或延长采样，再以 `overlap_only=false` 选择 `estimator="wham"` 或 `"mbar"`。
 
-此例检查每窗 256 帧和 `sources[].selected_step_range=[26,536]`，并逐段比对 `segment_sha256`。用 GRO 作分析拓扑时，`topology_sha256` 对应运行的 `coordinate_sha256`，用 PRMTOP 时对应运行的 `topology_sha256`。读入中途文件变化应等写入稳定后重新分析。每窗最多 32 段。分析前选共同的平衡后区间，核对有效样本和分块敏感性。返回的 PMF 未做径向雅可比修正。本例中短轨迹可产生连通直方图，但每窗仅有几个有效样本，不能判定收敛。
+此例检查每窗 256 帧和 `sources[].selected_step_range=[26,536]`，并逐段比对 `segment_sha256`。用 GRO 作分析拓扑时，`topology_sha256` 对应运行的 `coordinate_sha256`，用 PRMTOP 时对应运行的 `topology_sha256`。读入中途文件变化应等写入稳定后重新分析。每窗最多 32 段。分析前选共同的平衡后区间，核对有效样本和分块敏感性。返回的 PMF 未做径向雅可比修正。
+
+在本机 OpenMM 8.6.1 Reference 实测中，分箱宽度从 0.02 降至 0.01 和 0.005 nm 时，邻窗重叠从 7.81% 降至 1.17% 和 0。每窗有效样本估计约 2.8 和 4.5，无法判断 PMF 收敛。用 `min_overlap=0.1` 复核时，首组分箱返回 `weak_neighbor_support`，两种估计器均拒绝计算。这里的 0.1 仅供演示，实际阈值应依据研究目标和采样误差确定。
 
 #### AMBER 输入
 
@@ -1330,6 +1334,8 @@ Use caller-supplied `force_disagreement` to rank retry steps by eV/Å scores com
 ```
 
 Use `pair_event` with two zero-based atom indices, entry and exit distance thresholds, and a time window in fs. Crossings and context stay inside contiguous observed blocks. To reject short excursions, set `persistence_frames` and optionally `persistence_fs`. Check the first threshold crossing, its periodic image and the confirming observation. Use the resulting contact changes as geometric candidates. Electronic bond assignments and kinetic interpretation require separate evidence.
+
+For skew cells, compare `second_atom_image_shift` against the original row lattice vectors. For example, with a = (10, 0, 0) Å and b = (9, 2, 0) Å, a displacement of (3.75, 0, 0) Å has a shorter image (2.75, 2, 0) Å at shift [−1, 1, 0] when both axes are periodic. A 3.5 Å contact threshold includes that image. Review earlier selections from unreduced cells by rerunning selection on the same store. Displacement, finite-difference velocity and i-PI link checks retain the caller's physical bounds and use the reduced basis for image selection.
 
 ```json mcp=md_analysis_aimd case=persistent-contact-change
 {

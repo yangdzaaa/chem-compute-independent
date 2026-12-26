@@ -1,5 +1,6 @@
 """Planar electrode observables for right-handed row-vector cells, nm and ps."""
 
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -9,8 +10,18 @@ def _mic(d, box):
     return d - box * np.rint(d / box)
 
 
+@lru_cache(maxsize=16)
+def _reduced_basis(components):
+    from ase.geometry import minkowski_reduce
+
+    # ASE's fast path tests half the shortest *basis* vector. In a skew
+    # unreduced basis a combination such as b-a may be much shorter.
+    reduced, _ = minkowski_reduce(np.reshape(components, (3, 3)))
+    return reduced
+
+
 def _vectors(d, cell):
-    from ase.geometry import find_mic, minkowski_reduce
+    from ase.geometry import find_mic
 
     if cell.ndim == 3:
         if len(d) == len(cell) and not np.any(cell[:, ~np.eye(3, dtype=bool)]):
@@ -21,9 +32,7 @@ def _vectors(d, cell):
         return np.stack([_vectors(v, c) for v, c in zip(d, cell, strict=True)])
     if np.array_equal(cell, np.diag(cell.diagonal())):
         return _mic(d, cell.diagonal())
-    # ASE's fast path tests half the shortest *basis* vector. In a skew
-    # unreduced basis a combination such as b-a may be much shorter.
-    reduced, _ = minkowski_reduce(cell)
+    reduced = _reduced_basis(tuple(cell.flat))
     rows = d.reshape(-1, 3)
     result = np.empty(rows.shape, dtype=float)
     # Bound the 27-neighbour temporary array when batching a long fixed cell.

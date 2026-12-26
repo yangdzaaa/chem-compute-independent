@@ -118,6 +118,7 @@ def _centroid(beads, options):
             center += bead.positions / len(beads)
         return center, None
     bound = options.max_link_distance_angstrom
+    reduced = reference.cell
     if any(options.pbc):
         reduced, _ = minkowski_reduce(reference.cell, pbc=options.pbc)
         if 2 * bound >= np.linalg.norm(reduced[np.asarray(options.pbc)], axis=1).min():
@@ -128,7 +129,7 @@ def _centroid(beads, options):
         section = slice(start, start + atom_batch)
         positions = np.asarray([bead.positions[section] for bead in beads])
         raw_links = np.roll(positions, -1, axis=0) - positions
-        links, distances = find_mic(raw_links.reshape(-1, 3), reference.cell, options.pbc)
+        links, distances = find_mic(raw_links.reshape(-1, 3), reduced, options.pbc)
         if np.any(distances > bound):
             return None, "ring_link_exceeds_bound"
         links = links.reshape(raw_links.shape)

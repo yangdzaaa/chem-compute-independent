@@ -5,9 +5,8 @@ import math
 from bisect import bisect_left, bisect_right
 
 import numpy as np
-from ase.geometry import find_mic
 
-from .aimd_sampling_interface import InterfaceAnalysis
+from .aimd_sampling_interface import InterfaceAnalysis, _images
 
 
 def pair_geometry(structure, atoms, pbc):
@@ -15,7 +14,7 @@ def pair_geometry(structure, atoms, pbc):
     positions = np.asarray(structure["positions_angstrom"])
     cell = np.asarray(structure["cell_angstrom"])
     raw = positions[second] - positions[first]
-    vector, distance = find_mic(raw, cell, pbc)
+    vector, distance = _images(raw, cell, pbc)
     shift = np.rint(np.linalg.solve(cell.T, vector - raw)).astype(int)
     return float(distance), shift.tolist()
 

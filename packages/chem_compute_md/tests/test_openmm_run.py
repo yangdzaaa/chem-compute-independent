@@ -443,7 +443,7 @@ def test_openmm_distance_umbrella_stdio(tmp_path):
                 for item in row["segments"]:
                     with md.open(item["path"]) as reader:
                         xyz, _, _, box = reader.read()[:4]
-                    d = xyz[:, 1] - xyz[:, 0]
+                    d = xyz[:, 1].astype(float) - xyz[:, 0]
                     lengths = box.diagonal(axis1=1, axis2=2)
                     assert np.all(d[:, 0] > lengths[:, 0] / 2)
                     d -= lengths * np.rint(d / lengths)
@@ -465,7 +465,30 @@ def test_openmm_distance_umbrella_stdio(tmp_path):
             support = await call(request | dict(overlap_only=True), "md_analysis_bias")
             assert support["overlap_diagnostics"][0]["status"] == "connected"
             assert not support["pmf_computed"]
+            for bins in (50, 100, 200):
+                grid = np.linspace(0, 1, bins + 1).tolist()
+                hist = [np.histogram(v, grid)[0] for v in np.split(np.array(all_distances), 2)]
+                overlap = 1 - np.abs(hist[0] - hist[1]).sum() / (2 * 256)
+                diagnosis = await call(
+                    request | dict(edges=grid, min_overlap=0.1, overlap_only=True),
+                    "md_analysis_bias",
+                )
+                report = diagnosis["overlap_diagnostics"][0]
+                assert report["neighbor_overlap"] == pytest.approx([overlap])
+                assert bool(report["weak_pairs"]) == (overlap < 0.1)
+                assert (report["status"] == "disconnected") == (overlap == 0)
+                assert not diagnosis["pmf_computed"]
             for method in ("wham", "mbar"):
+                blocked = await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(
+                        server="md-analysis",
+                        tool="md_analysis_bias",
+                        arguments=request | dict(estimator=method, min_overlap=1.0),
+                    ),
+                )
+                assert blocked.structuredContent["status"] == "error"
+                assert "neighbor overlap below" in str(blocked.structuredContent["error"])
                 analysis = await call(request | dict(estimator=method), "md_analysis_bias")
                 assert analysis["counts"] == np.histogram(all_distances, edges)[0].tolist()
                 assert sum(analysis["probability_mass"]) == pytest.approx(1)

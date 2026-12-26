@@ -9,6 +9,7 @@ import numpy as np
 from ase.geometry import find_mic
 
 from .aimd_models import InterfaceOptions
+from .interface import _vectors
 
 
 def _indices(indices, symbols, expected: Literal["O", "H"] | None = None):
@@ -19,13 +20,21 @@ def _indices(indices, symbols, expected: Literal["O", "H"] | None = None):
     return np.asarray(indices, dtype=int)
 
 
+def _images(displacements, cell, pbc):
+    if all(pbc):
+        vectors = _vectors(displacements, np.asarray(cell))
+        return vectors, np.linalg.norm(vectors, axis=-1)
+    # For partial periodicity ASE uses its general minimum-image algorithm.
+    return find_mic(displacements, cell, pbc)
+
+
 def _distances(positions, cell, pbc, first, second):
-    # Vectorize the MIC in bounded tiles so ASE reduces the cell once per tile.
+    # Vectorize the MIC in bounded tiles.
     batch_size = max(1, 2048 // len(second))
     for start in range(0, len(first), batch_size):
         indices = first[start : start + batch_size]
         displacements = positions[second][None, :, :] - positions[indices][:, None, :]
-        _, distances = find_mic(displacements.reshape(-1, 3), cell, pbc)
+        _, distances = _images(displacements.reshape(-1, 3), cell, pbc)
         for index, row in zip(indices, distances.reshape(len(indices), -1), strict=True):
             yield int(index), row
 

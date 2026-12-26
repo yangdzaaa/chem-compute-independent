@@ -25,7 +25,7 @@ def _interval_displacement(left, right, pbc, bound, affine, check_cell):
     if changed and not affine and not np.allclose(old_cell, new_cell, atol=1e-8, rtol=0):
         return None, "variable_cell_requires_affine_correction"
     cell = (old_cell + new_cell) * 0.5 if affine and changed else old_cell
-    shortest, valid = check_cell(tuple(cell.flat))
+    shortest, valid, basis = check_cell(tuple(cell.flat))
     if not valid:
         return None, "singular_or_ill_conditioned_interval_cell"
     if 2 * bound >= shortest:
@@ -42,7 +42,7 @@ def _interval_displacement(left, right, pbc, bound, affine, check_cell):
     if np.any(needs_image):
         if not any(pbc):
             return None, "observed_step_exceeds_displacement_bound"
-        displacement, lengths = find_mic(raw[needs_image], cell, pbc)
+        displacement, lengths = find_mic(raw[needs_image], basis, pbc)
         if np.any(lengths > bound):
             return None, "observed_step_exceeds_displacement_bound"
         raw[needs_image] = displacement
@@ -54,11 +54,11 @@ def _cell_checks(pbc):
     def check_cell(components):
         cell = np.reshape(components, (3, 3))
         if np.linalg.det(cell) <= 1e-8 or np.linalg.cond(cell) > 1e6:
-            return math.inf, False
+            return math.inf, False, None
         if not any(pbc):
-            return math.inf, True
+            return math.inf, True, cell
         reduced, _ = minkowski_reduce(cell, pbc=pbc)
-        return min(np.linalg.norm(reduced[np.asarray(pbc)], axis=1)), True
+        return min(np.linalg.norm(reduced[np.asarray(pbc)], axis=1)), True, reduced
 
     return check_cell
 

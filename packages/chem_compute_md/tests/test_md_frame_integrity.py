@@ -35,6 +35,96 @@ def test_skew_minimum_image_independent_of_chunking_and_lattice_basis():
     )
 
 
+def test_skew_aimd_contact_distance_respects_nonperiodic_axes():
+    from chem_compute_md.aimd_sampling_interface import _distances
+
+    cell = np.array([[10, 0, 0], [9, 2, 0], [0, 0, 15]])
+    positions = np.array([[0, 0, 0], [3.75, 0, 0]])
+    for pbc, expected in (
+        ((True, True, True), np.hypot(2.75, 2)),
+        ((True, True, False), np.hypot(2.75, 2)),
+        ((True, False, False), 3.75),
+    ):
+        distances = dict(_distances(positions, cell, pbc, np.array([0]), np.array([1])))
+        assert distances[0][0] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    "case", ["persistent-contact-change", "interfacial-displacement", "ipi-centroid"]
+)
+def test_skew_aimd_observations_stdio(tmp_path, case):
+    from ase.cell import Cell
+    from ase.io import read
+    from packages.chem_compute_md.tests.test_aimd_ipi_mcp import _bead
+    from packages.chem_compute_md.tests.test_aimd_mcp import TOOL, _call, _ok, _router
+    from packages.chem_compute_md.tests.test_aimd_pwscf_mcp import _discover, _example
+
+    project = tmp_path.resolve()
+    cell = [[10, 0, 0], [9, 2, 0], [0, 0, 15]]
+    payload = skill_example(SKILL, TOOL, case=case)
+    payload["project_root"] = str(project)
+    request = payload["request"]
+    options = request["options"]
+
+    async def invoke():
+        async with _router(project) as client:
+            assert TOOL in await _discover(client)
+            if case == "ipi-centroid":
+                for i, (x, y) in enumerate(((0, 0), (9.9, 1.1))):
+                    (project / request["bead_paths"][i]).write_text(
+                        _bead(1, i, x, y=y, cellpar=Cell(cell).cellpar())
+                    )
+                options.update(last_step=1, max_link_distance_angstrom=1.11)
+                payload["execute"] = True
+                request["destination"] = "centroids"
+                result = _ok(await _example(client, payload))
+                assert result["frame_count"] == 1, result
+                center = read(project / "centroids/centroids.extxyz")
+                assert center.positions[0] == pytest.approx([-0.05, 0.55, 0], abs=1e-5)
+                return
+            if case == "persistent-contact-change":
+                options["pair_event"].update(enter_angstrom=3.5, leave_angstrom=5.5)
+                frames = ["O 0 0 6\nH 0 0 7"] + ["O 3.75 0 0\nH 3.75 0 1"] * 2
+            else:
+                options.update(last_step=1, max_displacement_angstrom=1.11)
+                frames = ["O 0 0 3\nH 0 0 4", "O 9.9 1.1 3\nH 9.9 1.1 4"]
+            path = project / "observations.xyz"
+            path.write_text(
+                "".join(
+                    f"3\ni={i}, time={i}\nPt 0 0 0\n{frame}\n" for i, frame in enumerate(frames)
+                )
+            )
+            segment = dict(
+                format="cp2k_xyz",
+                path=path.name,
+                expected_last_step=len(frames) - 1,
+                fixed_cell_angstrom=cell,
+                source_kind="synthetic",
+            )
+            _ok(
+                await _call(
+                    client,
+                    project,
+                    "ingest",
+                    execute=True,
+                    store_path=request["store_path"],
+                    segments=[segment],
+                )
+            )
+            observed = _ok(await _example(client, payload))
+            if case == "persistent-contact-change":
+                assert observed["event_page"]["count"] == 1
+                event = observed["event_page"]["items"][0]
+                assert event["distance_angstrom"] == pytest.approx(np.hypot(2.75, 2))
+                assert event["second_atom_image_shift"] == [-1, 1, 0]
+            else:
+                assert observed["contiguous_intervals"] == 1, observed
+                molecule = observed["blocks"][0]["molecules"]["water-fragment"]
+                assert molecule["center_of_mass_vector_angstrom"] == pytest.approx([-0.1, 1.1, 0])
+
+    asyncio.run(invoke())
+
+
 def _frames():
     from ase import Atoms
 
