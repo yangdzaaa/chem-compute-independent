@@ -87,8 +87,27 @@ def remote_task_path_plan(arguments: JsonDict) -> JsonDict:
 
 def remote_task_path_audit(arguments: JsonDict, *, process_executor, remote_executor) -> JsonDict:
     backend = str(arguments.get("backend") or "remote").lower()
+    if backend not in {"local", "remote"}:
+        return {"status": "BLOCK", "blockers": ["backend_must_be_local_or_remote"],
+                "execution": {"status": "not_run"}, "can_promote_to_success": False}
+    target = None
+    if backend == "remote":
+        try:
+            target = normalize_remote_target(optional_string(arguments.get("target")))
+        except ValueError:
+            if arguments.get("fixture_stdout") is None:
+                return {"status": "needs_configuration", "target": None,
+                        "blockers": ["remote_target_not_configured"],
+                        "execution": {"status": "not_run"}, "can_promote_to_success": False}
+            target = "fixture"
     verify_name = bool(optional_string(arguments.get("logical_task_id")))
-    plan_payload = remote_task_path_plan(arguments) if verify_name else remote_task_layout_profile(arguments)
+    explicit_root = optional_string(arguments.get("remote_root"))
+    if verify_name:
+        plan_payload = remote_task_path_plan(arguments)
+    elif explicit_root:
+        plan_payload = {"status": "ok", "remote_root": explicit_root}
+    else:
+        plan_payload = remote_task_layout_profile(arguments)
     if plan_payload.get("status") != "ok":
         return plan_payload
     workdir = str(arguments["workdir"]).rstrip("/")
@@ -189,7 +208,7 @@ def remote_task_path_audit(arguments: JsonDict, *, process_executor, remote_exec
     return {
         "status": status,
         "backend": backend,
-        "target": normalize_remote_target(optional_string(arguments.get("target"))),
+        "target": target,
         "engine": plan["engine"],
         "workdir": workdir,
         "expected_workdir": expected,

@@ -409,7 +409,7 @@ def scheduler_observation_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_task_path_audit",
-            description="Audit whether a local or remote task directory follows the shared layout and engine-specific file-role policy.",
+            description="Audit a task directory against the shared layout. For local audits provide local remote_root and workdir paths. Remote audits require a configured target or fixture.",
             input_schema=object_schema(
                 {
                     "backend": {"type": "string"},

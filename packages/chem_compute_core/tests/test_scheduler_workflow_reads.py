@@ -6,7 +6,8 @@ from jsonschema import validate
 def test_slurm_workflow_skill(tmp_path):
     server = start_mcp_server("compute", env_overrides={
         "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_REMOTE_PROJECT_ROOT": "/project",
-        "CHEM_REMOTE_PROJECT_ROOTS": "",
+        "CHEM_REMOTE_PROJECT_ROOTS": "", "CHEM_REMOTE_SSH_TARGET": "",
+        "CHEM_REMOTE_YZW_SSH_TARGET": "",
     })
     names = ["remote_job_detail", "remote_task_path_audit", "remote_node_status", "remote_scheduler"]
     try:
@@ -24,6 +25,7 @@ def test_slurm_workflow_skill(tmp_path):
             validate(args["arguments"], schemas[name])
             reply = call_mcp_tool(server, "chem_compute_call_tool", args, next(ids))
             assert reply["handler_executed"], reply
+            assert reply["call_status"] == "ok", reply.get("error")
             return reply["result"]
 
         rows = ("JobId=125 ArrayJobId=123 ArrayTaskId=1 JobState=FAILED ExitCode=7:0\n"
@@ -41,6 +43,12 @@ def test_slurm_workflow_skill(tmp_path):
         run.mkdir()
         audit = invoke(names[1], **local)
         assert audit["status"] == "PASS" and audit["expected_workdir"] is None
+        assert audit["target"] is None and audit["execution"]["status"] == "local"
+        unconfigured = invoke(names[1])
+        assert unconfigured["blockers"] == ["remote_target_not_configured"]
+        assert unconfigured["execution"]["status"] == "not_run"
+        assert set(schemas[names[1]]["properties"]["backend"]["enum"]) == {"local", "remote"}
+        assert invoke(names[1], fixture_stdout="")["execution"]["status"] == "fixture"
         assert invoke(names[1], **local, logical_task_id="different")["status"] == "BLOCK"
         run.rmdir()
         run.symlink_to(tmp_path / "exports", target_is_directory=True)
@@ -58,12 +66,22 @@ def test_slurm_workflow_skill(tmp_path):
         compact = invoke(names[2], fields=["nodes.state"], fixture_stdout=node_rows)
         assert [node["node"] for node in compact["nodes"]] == ["n1", "n2"]
         assert compact["parse_status"] == "valid" and "groups" not in compact
-        denied = invoke(names[3])
+        denied = invoke(names[3], target="fixture.invalid")
         assert "authorization_ticket_required" in denied["blockers"]
 
     finally:
         server.terminate()
         server.wait(timeout=10)
+
+
+def test_unknown_layout_backend_does_not_fall_back_to_remote():
+    from _mcp_router_helpers import load_mcp_module
+
+    layout = load_mcp_module("mcp_remote_layout")
+    result = layout.remote_task_path_audit(
+        {"backend": "typo"}, process_executor=None, remote_executor=None
+    )
+    assert result["status"] == "BLOCK" and result["execution"]["status"] == "not_run"
 
 
 def test_truncated_job_detail_cannot_confirm_completion(monkeypatch):
@@ -75,7 +93,7 @@ def test_truncated_job_detail_cannot_confirm_completion(monkeypatch):
     monkeypatch.setattr(remote_cluster, "remote_text_or_fixture", lambda *a, **kw: (
         "JobId=11 JobState=COMPLETED ExitCode=0:0", {"status": "completed", "stdout_truncated": True}
     ))
-    result = remote_cluster.remote_job_detail({"job_ids": ["11"], "target": "default"})
+    result = remote_cluster.remote_job_detail({"job_ids": ["11"], "target": "fixture.invalid"})
     assert result["missing_job_ids"] == ["11"] and not result["jobs"]
     assert result["failed_by_job"]["11"]["primary"]["failure_class"] == "scheduler_output_truncated"
 
@@ -92,7 +110,7 @@ def test_one_second_monitor_still_attempts_first_read(monkeypatch):
         return "", {"status": "failed"}
 
     monkeypatch.setattr(monitor.remote_cluster, "remote_text_or_fixture", run)
-    monitor.remote_slurm_monitor_snapshot({"target": "default", "job_ids": ["31"], "timeout_seconds": 1})
+    monitor.remote_slurm_monitor_snapshot({"target": "fixture.invalid", "job_ids": ["31"], "timeout_seconds": 1})
     assert seen == [0.999]
 
 

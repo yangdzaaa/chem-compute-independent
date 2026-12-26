@@ -55,7 +55,9 @@ Prefer project_cancel for indexed jobs. For an exact unindexed Slurm cancellatio
 {"server":"remote-cluster","tool":"remote_scheduler","arguments":{"scheduler_command":"scancel","args":["123"],"workdir":"/project/calculations/water_01","remote_root":"/project"}}
 ```
 
-Use the configured target or specify it explicitly. Replace sample paths and job IDs with verified values. For an existing run without its original logical ID, inspect the directory layout only. Supply the original logical_task_id, stage_id and run_id to verify the expected name. Missing directories, symlinks and failed inventory probes block confirmation. A layout pass does not validate the inputs.
+For remote operations use the configured target or specify it explicitly. Replace sample paths and job IDs with verified values. To audit a local copy, set `backend="local"` and provide the local absolute paths in `remote_root` and `workdir`. The response reports `target=null` and needs no SSH configuration. For an existing run without its original logical ID, inspect the directory layout only. Supply the original logical_task_id, stage_id and run_id to verify the expected name. Missing directories, symlinks and failed inventory probes block confirmation. A layout pass does not validate the inputs.
+
+When a remote audit reports `remote_target_not_configured`, supply the verified site alias and repeat the read. An unsupported backend stops before any inventory probe.
 
 ```json mcp=remote_task_path_audit
 {"server":"remote-cluster","tool":"remote_task_path_audit","arguments":{"engine":"md","remote_root":"/project","workdir":"/project/calculations/water_01"}}
