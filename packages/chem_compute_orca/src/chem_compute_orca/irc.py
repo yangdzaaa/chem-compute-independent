@@ -8,7 +8,7 @@ from pathlib import Path
 from ase.data import atomic_numbers
 from chem_compute_core.molecular_irc import continuation_seed, printed_path_frames
 
-from .electronic_methods import NORMAL_END, RUN_ERROR
+from .electronic_methods import NORMAL_END, RESULT_LINE, RUN_ERROR
 from .inputs import printed_number
 from .results import (
     IRC_CONVERGED,
@@ -19,6 +19,7 @@ from .results import (
     final_energy_records,
     negative_rotational_entropy,
     printed_vibrations,
+    thermal_records,
     without_credits,
 )
 
@@ -210,11 +211,10 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
     if termination is None or RUN_ERROR.search(segment) or re.search(r"NOT CONVERGED", segment, re.I):
         raise ValueError(role + "_orca_termination_or_layer_invalid")
     directions = list(_DIRECTION.finditer(segment, 0, termination.start()))
-    if role != "observation" and re.search(
-        r"(?im)^[ \t*-]*(?:IRC\b|ORCA TERMINATED NORMALLY|FINAL SINGLE POINT ENERGY|"
-        r"CARTESIAN COORDINATES \(ANGSTROEM\)|VIBRATIONAL FREQUENCIES|THERMOCHEMISTRY\b|"
-        r"(?:Final Gibbs free energy|Total Enthalpy)[ \t]+\.+)",
-        segment[termination.end():],
+    if role != "observation" and (
+        RESULT_LINE.search(segment, termination.end())
+        or re.search(r"(?im)^[ \t*-]*(?:IRC\b|ORCA TERMINATED NORMALLY|THERMOCHEMISTRY\b)",
+                     segment[termination.end():])
     ):
         raise ValueError(role + "_orca_termination_or_layer_invalid")
     state = []
@@ -312,24 +312,29 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
         thermal = vibration_text
         if role in ("stationary", "frequency") and negative_rotational_entropy(thermal):
             raise ValueError("orca_negative_rotational_entropy")
-        thermal_patterns = (
-            rf"Temperature\s+\.+\s*({NUMBER})\s+K\b",
-            rf"Pressure\s+\.+\s*({NUMBER})\s+atm\b",
-            rf"Final Gibbs free energy\s+\.+\s*({NUMBER})\s+Eh\b",
-        )
-        thermal_matches = [re.findall(pattern, thermal, re.I) for pattern in thermal_patterns]
-        if role in ("stationary", "frequency") or any(thermal_matches):
-            if any(len(matches) != 1 for matches in thermal_matches):
+        printed = {}
+        for label, number, unit in thermal_records(thermal):
+            printed.setdefault(label, []).append((number, unit))
+        fields = {"temperature": "k", "pressure": "atm", "final gibbs free energy": "eh"}
+        if role in ("stationary", "frequency") or fields.keys() & printed.keys():
+            if len(re.findall(r"(?im)^[ \t]*THERMOCHEMISTRY\s+AT\b", thermal)) > 1 or any(
+                len(printed.get(label, [])) != 1 or printed[label][0][1] != unit
+                for label, unit in fields.items()
+            ):
                 raise ValueError("orca_single_thermal_block_required")
             record.update(
-                temperature=printed_number(thermal_matches[0][0]),
-                pressure=printed_number(thermal_matches[1][0]),
-                freeenergy=printed_number(thermal_matches[2][0]),
+                temperature=printed["temperature"][0][0],
+                pressure=printed["pressure"][0][0],
+                freeenergy=printed["final gibbs free energy"][0][0],
             )
-        enthalpies = re.findall(rf"(?im)^[ \t]*Total Enthalpy\s+\.+\s*({NUMBER})\s+Eh\b", thermal)
-        if enthalpies and len(set(enthalpies)) == 1:
-            record["enthalpy"] = float(re.sub(r"[dD]", "E", enthalpies[0]))
-        elif len(enthalpies) > 1:
+        enthalpies = set(printed.get("total enthalpy", []))
+        if len(enthalpies) == 1:
+            enthalpy, unit = enthalpies.pop()
+            if unit == "eh":
+                record["enthalpy"] = enthalpy
+            else:
+                record["enthalpy_reason"] = "invalid_printed_enthalpy"
+        elif enthalpies:
             record["enthalpy_reason"] = "ambiguous_printed_enthalpy"
         energies = list(final_energy_records(segment))
         if not energies or energies[-1][1] is None:
@@ -371,11 +376,11 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
             else:
                 record.pop("enthalpy", None)
                 record["enthalpy_reason"] = "ambiguous_printed_enthalpy_correction"
-        corrections = re.findall(rf"(?im)^\s*G-E\(el\)\s*\.+\s*({NUMBER})\s+Eh\b", thermal)
+        corrections = printed.get("g-e(el)")
         if corrections:
             if len(corrections) != 1:
                 raise ValueError("orca_single_gibbs_correction_required")
-            record["printed_gibbs_correction_hartree"] = float(re.sub(r"[dD]", "E", corrections[0]))
+            record["printed_gibbs_correction_hartree"] = corrections[0][0]
         record["quasi_rrho_printed"] = bool(
             re.search(
                 r"quasi[- ]?rrho\s*(?:\.+|:)\s*(?:true|yes|on)|"

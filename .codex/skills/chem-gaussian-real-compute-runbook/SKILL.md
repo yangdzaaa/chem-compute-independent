@@ -37,6 +37,20 @@ Keep the MCP `task_id` and `task_record_ref`; query existing receipts through `c
 
 已完成的项目任务用 `chem_compute_project_status` 核对作业号、工作目录和 Slurm 终态。作业离开活动队列后，`progress_status=unavailable` 仅表示没有实时进度，继续回收日志并检查目标步骤。出现真实目录冲突时先按原作业号对账。
 
+单独检查 Gaussian 提交脚本时，下面的本地预览需要已有输入、票据路径和实际分区名。省略节点时由 Slurm 分配。普通 `remote_submit_gaussian_slurm` 默认分配 1 核。遇到 `nprocshared_exceeds_cpus_per_task`，核对输入的 `%nprocshared`，并按授权设置 `cpus_per_task` 或别名 `cpus`。该入口在提交目录下为本次作业新建独立临时目录，结束时清理。canonical 入口若发现同名作业暂存目录已存在，脚本会停止。核查旧目录的归属和恢复价值，选择新的授权路径，避免清理旧检查点。
+
+```json mcp=remote_submit_gaussian_slurm case=unbound_node
+{"server":"remote-cluster","tool":"remote_submit_gaussian_slurm","arguments":{"backend":"local","target":"cluster","workdir":"/path/to/project","input_file":"water.gjf","job_name":"water","module":"Gaussian/16.A03","resources":{"nodes":1,"ntasks":1,"cpus_per_task":1,"nprocshared":1,"walltime":"00:03:00","partition":"compute"},"authorization_ticket_path":"/path/to/ticket.yaml","dry_run":true,"background_monitor":false}}
+```
+
+远程提交后核对 [sbatch 回执](https://slurm.schedmd.com/sbatch.html)的完整作业号。出现 `scheduler_receipt_unconfirmed` 或 `REVIEW` 时，先对照本人队列、历史记账记录、工作目录和脚本确认是否已提交。即使客户端报错，记账中也可能已经有失败记录。确认无重复任务后再按失败原因恢复。
+
+以下仅用于本地预演，目录名与任务 ID 一致。准备含 `%nprocshared=1` 和 `%mem=512MB` 的水分子输入和有效预览票据。旧格式的 `%C` 提供空闲上限，无法确认保留核时，`node_strategy.cpu_availability` 显示 `unverified`。本例只保留 b。正式作业去掉所有 fixture，核对现场节点、分区、资源与授权。优先使用 `sufficient`，其含义仅为观测时可调度 CPU 足够。需要排队时显式传 `queue_allowed=true` 并核对 `queue_only`，仍不能超过单节点有效容量。
+
+```json mcp=remote_submit_canonical_gaussian_task case=cpu_preview
+{"server":"remote-cluster","tool":"remote_submit_canonical_gaussian_task","arguments":{"backend":"local","target":"cluster","workdir":"/path/to/water_opt_freq","input_file":"water.gjf","logical_task_id":"water_opt_freq","task_family":"opt_freq","authorization_ticket_path":"/path/to/ticket.yaml","authorized_nodes":["a","b"],"fixture_sinfo_stdout":"a|mixed|24|24/0/0/24|compute|none\nb|idle|24|0/24/0/24|compute|none\n","resources":{"cpus_per_task":1,"nprocshared":1,"mem":"1G","walltime":"00:03:00"},"dry_run":true,"background_monitor":false}}
+```
+
 对已回收的极小值候选日志，以下检查读取末段正常终止、SCF 能量、优化与频率记录。Gaussian 16 的 `Freq=HPModes` 还会打印三连字符的高精度位移表，频率与 IR 强度只按常规双连字符表计数。仅有位移表时应回收完整输出。仍须核对几何、模式和方法适用性。若正常终止之后出现无新作业边界的能量或振动结果，`ambiguous_restart_after_termination` 要求分离日志并核实末步。能量单位为 Hartree，频率为 cm⁻¹。
 
 ```json mcp=gaussian_gate_minimum case=hpmodes
@@ -345,6 +359,20 @@ Gaussian 16 自动接续的 Opt/Freq 可省略 `segment_index` 选末段。程�
 Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `operation="multiwfn"`、`source_path`、`resources={"threads":1,"memoryBudgetBytes":536870912}`。规范闭壳层 FCHK 用 `family="reactivity"`、`native_operation="run"`，确认 condensed 可用后再引用冻结轨道 Hirshfeld 指标。ESP 用 `surface/analyze` 与 `parameters={"function":"esp","isovalue":0.001,"quantitativeGrid":{"mode":"spacing","spacingBohr":0.5}}`。RDG 用 `interaction/generate` 与 `parameters={"method":"rdg","fragments":[],"quality":{"mode":"dimensions","dimensions":[20,20,20]}}`。网格仅供试跑。将返回的分析对象作为 `export_data` 的 document，指定 `format="xlsx"` 和新 output_path，三维场保留原 Cube 和 SHA-256。
 
 ### 末段失败与逐步复核
+
+用分子分析的 `import` 将目标段保存到项目内的 `h2.json`，或直接将返回的 `document` 替换下例的 `path`。轨道序号从 0 开始，能量与间隙单位为 eV。分自旋核对 `channels`。缺少占据或轨道能量时，检查 `occupation_unavailable` 或 `missing_energy_indices`，对应间隙留空。先核实原始本征值行和波函数，再重新导入。该间隙是轨道能量差，不能直接当作光学激发能。
+
+```json mcp=visualization_molecular_analysis case=frontier
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"orbitals","path":"h2.json"}}
+```
+
+同一段正常终止后又打印温压、IR 强度或第二个终止标记时，增量轮询与完整重读都会撤回该段能量。重新获取包含作业边界的输出后复核。空频率行不能用于拼接谱线。遇到 `gaussian_invalid_thermal_record`，按最后一个温压块检查缺失、溢出或相互冲突的数值。独立核实过的 SCF 能量仍可用，损坏的热化学项不得代入反应自由能。
+
+用同一 `document` 检查 `thermochemistry.correction_reference`。有 MP 或 CC 总能时，只有打印的热校正和总量能在 0.000002 Eh 内唯一匹配电子能，才派生校正。若缺项或相互矛盾，核实原日志对应方法和段后重新导入，勿从 SCF 行自行相减。见 [GQ11](references/decisions.md) 和 [Gaussian 16 MP2 原始输出](https://github.com/cclib/cclib-data/blob/fe0f0f7fa4a36e3693a6ec36c5ce6250627bd7cf/Gaussian/Gaussian16/mp2_avdz_freq_tight.log#L1765)。大内存作业的 `MaxMem=` 后可能紧跟数字，读取时兼容该写法，勿改原日志。FCHK 只接受段 0 或省略段号。xTB 导出的 `g98.out` 可用于复核振动和 IR，其占位字段不能作为 Gaussian 电子结构或正常结束的证据。
+
+```json mcp=visualization_molecular_analysis case=thermal_table
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"tables","path":"h2.json"}}
+```
 
 用 `visualization_molecular_analysis` 的 `output_summaries`，传 `parameters={"sources":[{"engine":"gaussian","path":"water.log","level":"SCF"}]}`。批量时追加 sources。末段失败可在单项加 `segment_index=0` 回查首段，历史成功不代表重启成功。文件替换后可在 parameters 加 `refresh=true` 强制复核。
 

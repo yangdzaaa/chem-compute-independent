@@ -40,6 +40,7 @@ def capabilities(executable: str | None = None) -> dict[str, Any]:
         "multiwfn_executable_missing" if not path or not path.is_file() else
         "multiwfn_executable_not_executable")
     return {"backend": "Multiwfn", "adapter_version": "ester-studio.multiwfn.v2.2.3", "result_schema": "molecular.native.v1",
+        "artifact_policy": "native-evidence.v2",
         "configured": available, "executable": str(path.absolute()) if path else None,
         "path_candidate": candidate, "configuration_error": reason,
         "configuration_variable": "CHEM_COMPUTE_MULTIWFN_EXECUTABLE", "families": FAMILIES,
@@ -137,14 +138,21 @@ def run(request: dict[str, Any], *, workspace: Path, executable: str | None = No
         "executable": configured["executable"], "workspacePath": str(workspace)}
     closed = None
     artifact_paths = []
+    captured = {}
 
     def retain_outputs():
         destination = workspace / "retained"
         destination.mkdir(exist_ok=True)
         for path in list(workspace.rglob("*")):
-            if (not path.is_file() or path.is_relative_to(destination)
+            if (path.is_symlink() or not path.is_file() or path.is_relative_to(destination)
                 or path.name in {"source.fchk", "source.fch", "source.molden", "source.wfn", "source.wfx", "settings.ini"}):
                 continue
+            # The wavefunction worker leaves its originals behind after the
+            # bounded callback. Keep one byte-exact copy under the stable name.
+            if path.name in captured and path.parent != workspace:
+                raw = captured[path.name]
+                if path.stat().st_size == len(raw) and path.read_bytes() == raw:
+                    continue
             relative = path.relative_to(workspace).as_posix()
             target = destination / (hashlib.sha256(relative.encode()).hexdigest()[:12] + "_" + path.name)
             shutil.copyfile(path, target)
@@ -154,9 +162,11 @@ def run(request: dict[str, Any], *, workspace: Path, executable: str | None = No
         from chem_compute_core._ester.wavefunction_analysis import analyze
 
         def capture(evidence):
-            (workspace / "native-output.txt").write_text(evidence.get("nativeOutput", ""))
-            for name, text in evidence.get("files", {}).items():
-                (workspace / Path(name).name).write_text(text)
+            for name, text in {"native-output.txt": evidence.get("nativeOutput", ""),
+                               **evidence.get("files", {})}.items():
+                basename = Path(name).name
+                captured[basename] = text.encode("utf-8")
+                (workspace / basename).write_bytes(captured[basename])
 
         result = analyze({**opened, "sourcePath": source["sourcePath"],
             "sourceRevision": source["sourceRevision"], "request": parameters, "captureEvidence": True},

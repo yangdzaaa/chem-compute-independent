@@ -115,6 +115,14 @@ def test_fortran_exponents_in_progress_and_printed_quantities(tmp_path):
     assert progress["max_gradient_ratio_trend"] == [0.5]
 
 
+def test_duplicate_final_frequency_tables_do_not_qualify_a_minimum(tmp_path):
+    expected = {"frequency_requested": True}
+    initial = "VIBRATIONAL FREQUENCIES\n0: -120.00 cm**-1\nNORMAL MODES\n"
+    assert assess_output(parse(tmp_path, initial + OUTPUT), expected)["status"] == "pass"
+    duplicate = OUTPUT.replace("VIBRATIONAL FREQUENCIES", initial + "VIBRATIONAL FREQUENCIES")
+    assert "ambiguous_orca_vibration_blocks" in assess_output(parse(tmp_path, duplicate), expected)["blockers"]
+
+
 def test_ts_mode_identity_and_follow_up(tmp_path):
     expected = audit_input("! OptTS Freq\n* xyz 0 1\nHe 0 0 0\n*")
     assert expected["optimization_requested"]

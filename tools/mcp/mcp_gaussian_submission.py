@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import re
 import time
 import uuid
 from dataclasses import dataclass
@@ -55,6 +54,20 @@ from mcp_process import run_process
 from servers.authorization import record_project_execution
 
 
+def _confirmed_job_id(result: JsonDict, scheduler: str = "slurm") -> str | None:
+    if result.get("status") != "completed" or result.get("stdout_truncated") or result.get("exit_code", 0) != 0:
+        return None
+    return parse_scheduler_submit_job_id(str(result.get("stdout") or ""), scheduler=scheduler)
+
+
+def _unconfirmed_receipt() -> JsonDict:
+    return {
+        "blockers": ["scheduler_receipt_unconfirmed"],
+        "resubmission_permitted": False,
+        "next_step": "Reconcile the scheduler queue and accounting by workdir before resubmitting.",
+    }
+
+
 def remote_submit_gaussian_slurm(arguments: JsonDict) -> JsonDict:
     return remote_submit_gaussian_job(arguments, scheduler="slurm")
 
@@ -82,12 +95,12 @@ def remote_submit_gaussian_job(arguments: JsonDict, *, scheduler: str) -> JsonDi
     job_name = str(arguments.get("job_name") or Path(input_file).stem)
     module = str(arguments.get("module") or "Gaussian/16.A03")
     executable = str(arguments.get("executable") or "g16")
-    scratch_root = str(arguments.get("scratch_root") or "$HOME/gaussian_scratch")
+    scratch_root = optional_string(arguments.get("scratch_root"))
     script_path = str(
         arguments.get("script_path")
         or ("gaussian.sbatch" if scheduler == "slurm" else "gaussian.pbs")
     )
-    resource_contract = validate_gaussian_resource_contract(arguments.get("resources"))
+    resource_contract = validate_gaussian_resource_contract(arguments.get("resources"), default_cpus=1)
     if resource_contract["status"] != "PASS":
         return gaussian_remote_boundary(
             {
@@ -101,7 +114,7 @@ def remote_submit_gaussian_job(arguments: JsonDict, *, scheduler: str) -> JsonDi
         )
     runtime = build_gaussian_submit_runtime(
         arguments,
-        {"candidates": [{"cpus": dict(arguments.get("resources") or {}).get("cpus_per_task", 1)}]},
+        {"candidates": [{"cpus": 1}]},
         family=normalize_gaussian_task_family(str(arguments.get("task_family") or "sp")),
     )
     normalized_resources = dict(resource_contract.get("resources") or {})
@@ -280,7 +293,7 @@ def remote_submit_gaussian_job(arguments: JsonDict, *, scheduler: str) -> JsonDi
         tool_id=f"remote-gaussian-{scheduler}-submit",
         side_effect_level="P5_remote_scheduler_write",
     )
-    job_id_match = re.search(r"(?:Submitted batch job|^|\s)(\d+)", str(result.get("stdout") or ""))
+    job_id = _confirmed_job_id(result, scheduler)
     return gaussian_remote_boundary(
         {
             "scheduler": scheduler,
@@ -288,14 +301,15 @@ def remote_submit_gaussian_job(arguments: JsonDict, *, scheduler: str) -> JsonDi
             "workdir": resolved_workdir,
             "requested_workdir": workdir,
             "script_path": remote_script,
-            "job_id": job_id_match.group(1) if job_id_match else None,
+            "job_id": job_id,
+            **({} if job_id else _unconfirmed_receipt()),
             "resource_contract": resource_contract,
             "runtime": runtime,
             "submission": {"command_preview": submit_line, "script_path": remote_script},
             "execution": result,
             "authorization": ticket,
         },
-        status="submitted" if result.get("status") == "completed" else "BLOCK",
+        status="submitted" if job_id else "REVIEW",
         scheduler_completed=False,
         side_effect_level="P5_remote_scheduler_write",
     )
@@ -706,13 +720,17 @@ def _submit_local_canonical_gaussian(arguments, admission, checks, package):
     workdir = Path(admission.raw_workdir).resolve()
     script_path = workdir / admission.script_name
     provenance_path = workdir / admission.provenance_name
+    fixture = arguments.get("fixture_sbatch_stdout")
+    stdout = str(fixture) if fixture is not None else "Submitted batch job LOCAL-G16-SMOKE"
+    job_id = parse_scheduler_submit_job_id(stdout) if fixture is not None else "LOCAL-G16-SMOKE"
+    if not job_id:
+        return gaussian_remote_boundary(
+            {"backend": "local", "workdir": str(workdir), "job_id": None, **_unconfirmed_receipt()},
+            status="REVIEW", scheduler_completed=False, side_effect_level="P0_readonly",
+        )
     script_path.parent.mkdir(parents=True, exist_ok=True)
     provenance_path.parent.mkdir(parents=True, exist_ok=True)
     write_text_lf(script_path, package.script_text)
-    stdout = str(
-        arguments.get("fixture_sbatch_stdout") or "Submitted batch job LOCAL-G16-SMOKE"
-    )
-    job_id = parse_scheduler_submit_job_id(stdout) or "LOCAL-G16-SMOKE"
     package.provenance["job_id"] = job_id
     write_text_lf(provenance_path, json.dumps(package.provenance, indent=2))
     lineage_execution = write_gaussian_recovery_lineage(
@@ -897,7 +915,7 @@ def _submit_remote_canonical_gaussian(arguments, admission, checks, package):
             tool_id="remote-gaussian-canonical-submit",
             side_effect_level="P5_remote_scheduler_write",
         )
-    job_id = parse_scheduler_submit_job_id(str(result.get("stdout") or ""))
+    job_id = _confirmed_job_id(result)
     return _complete_remote_canonical_gaussian(
         arguments, admission, checks, package, remote_script_path=remote_script_path,
         remote_provenance_path=remote_provenance_path, submit_command=submit_command,
@@ -965,7 +983,7 @@ def _complete_remote_canonical_gaussian(arguments, admission, checks, package, *
             stderr=str(result.get("stderr") or ""),
             exit_code=0 if result.get("status") == "completed" else None,
         )
-    status = "submitted" if result.get("status") == "completed" and job_id else "BLOCK"
+    status = "submitted" if job_id else "REVIEW"
     post_submit_blockers = list(post_submit.get("blockers") or [])
     if status == "submitted" and post_submit.get("status") != "PASS":
         status = "REVIEW"
@@ -976,7 +994,7 @@ def _complete_remote_canonical_gaussian(arguments, admission, checks, package, *
         execution_record = record_project_execution(
             {
                 **project_execution_record,
-                "event": "completed" if status in {"submitted", "REVIEW"} else "failed",
+                "event": "completed" if job_id else "failed",
                 "status": status,
                 "job_id": job_id,
                 "result_summary": status,
@@ -1033,8 +1051,9 @@ def _complete_remote_canonical_gaussian(arguments, admission, checks, package, *
                     *post_submit_blockers,
                 ]
                 if job_id
-                else ["scheduler_submit_failed"]
+                else []
             ),
+            **({} if job_id else _unconfirmed_receipt()),
             **({"execution_record": execution_record} if execution_record else {}),
         },
     )

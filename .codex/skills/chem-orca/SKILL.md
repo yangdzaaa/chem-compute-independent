@@ -83,6 +83,8 @@ ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准�
 
 分析附件需保留实际格式后缀。复制同格式、同摘要的材料可以复用结果。后缀变更时按新格式重读，失败时回查附件格式及摘要。
 
+原生电荷检查中，相同文件名且逐字节一致的回调记录和工作目录原件只保留一份。结果中的 `artifacts` 可核对摘要。若 `crosscheck` 仅在 RDG 检查中无法确认阈值，核实 MCP 进程的 `Multiwfnpath` 与实际启动器读取的 `settings.ini` 一致，再复查 `checks` 各项。xTB 水分子的价电子 Molden 示例应使用 8 个表示电子与 `restricted:4`，全电子水分子示例使用 10 个电子与 `restricted:5`。
+
 ```json mcp=visualization_molecular_analysis case=native_charges
 {"project_root":"/path/to/project","operation":"multiwfn","family":"wavefunction","native_operation":"run","source_path":"water.fchk","resources":{"threads":1,"memoryBudgetBytes":536870912},"parameters":{"kind":"charges","method":"hirshfeld"}}
 ```
@@ -181,6 +183,8 @@ ORCA 4.2 的 Raman 表可按打印模式号回读 `Activity`（Å⁴/Da）和 `D
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"detail":"compact","sources":[{"engine":"orca","path":"poll.out","level":"FINAL","include_evidence":true}]}}}
 ```
 
+用此例复查增量或重启输出。正常终止后又出现温度、压力或热化学记录时，先查作业边界，取得完整输出后再读。末行损坏会给出 `orca_invalid_thermal_record`，不能沿用更早打印的 Gibbs 能量。优化前的 Hessian 与优化后的频率分开核对。若收敛后仍有多套频率表，`ambiguous_orca_vibration_blocks` 提示需定位目标几何的单独频率计算，不能仅用最后一表判断极小值或过渡态。
+
 最终能量通过段级校验后，`evidence` 给出同段的末帧和振动观察。原子顺序、虚频与科学验收仍按对应项目核对。`full` 回查可绑定 `expected_segment_sha256`，已变更的段将阻断。批次中单项读量超出 `read_budget_bytes` 时，检查其他条目并单独复跑该项。
 
 同一段同时出现正常终止和异常退出或 SCF 未收敛标记时，能量摘要与光谱分析均不能采信该段。先按作业边界拆分重启日志。遇到频率行损坏、模式编号跳号或 IR 模式重复时，复查完整的 `.out` 和同一计算的 `.hess`，保留可单独核验的能量。
@@ -190,6 +194,8 @@ ORCA 4.2 的 Raman 表可按打印模式号回读 `Activity`（Å⁴/Da）和 `D
 用 `io.read_bytes` 和 `io.final_review_bytes` 区分总源读取与审查重读。`io.inline_review_bytes` 统计随源读取一并审查的字节，包含随后被重启替换的旧段。正常结束后出现新的 IRC 点或能量、且无作业边界时，确认是否拼接了另一份输出再重查。收到 `compressed_log_requires_plain_text` 时，给该行改填同一日志的解压文本，单独重跑。混合引擎分页、失败重试和变化行导出沿用[分子轮询示例](../chem-gaussian-real-compute-runbook/SKILL.md#末段失败与逐步复核)。
 
 `evidence.thermochemistry` 保留当段打印的 K、atm 及 Eh。温度、压力、焓或 Gibbs 自由能缺项时检查 `partial`。出现多套热化学块或同一字段有冲突时检查 `ambiguous_printed_thermochemistry`。扫描只在进度中显示已收敛点，整段 FINAL 仍需独立能量的证据。
+
+[ORCA 4.0 HF 算例](https://github.com/cclib/cclib-data/blob/fe0f0f7fa4a36e3693a6ec36c5ce6250627bd7cf/ORCA/ORCA4.0/hydrogen_fluoride_usesym_anfreq.out)的 `Final Gibbs free enthalpy` 与新版 `Final Gibbs free energy` 都表示 G。`G-E(el)` 取 Eh 列。两者冲突时检查原始温压块。导入后沿用[热校正示例](../chem-gaussian-real-compute-runbook/SKILL.md#末段失败与逐步复核)复核参考电子能。缺少可核实的相关方法参考时保留打印总量，勿用 SCF 能反推校正。单份 `.hess` 只能省略段号或指定 0，驻点及反应资格另用对应 `.out` 核实。
 
 多温度批次沿用[分子构象布居与缓存](../chem-gaussian-real-compute-runbook/SKILL.md#scans-and-fragment-spins)的 `cases`，每案填 `engine="orca"`。使用 `reused_sources` 核对未变来源的解析复用。
 

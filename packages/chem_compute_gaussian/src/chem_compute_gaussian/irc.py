@@ -22,13 +22,11 @@ from .log_metadata import (
     finite_number,
     frequency_observations,
     join_route_lines,
+    parse_log_metadata,
 )
+from .log_segments import RESULT_LINE
 
-_RESULT_AFTER_END = re.compile(
-    r"(?im)^[ \t]*(?:Normal termination of Gaussian|SCF Done:|(?:Standard|Input) orientation:|"
-    r"Frequencies[ \t]+--|Optimization completed\.|Thermal correction to (?:Gibbs Free Energy|Enthalpy)|"
-    r"Sum of electronic and thermal (?:Free Energies|Enthalpies))",
-)
+_RESULT_AFTER_END = re.compile(RESULT_LINE.pattern, re.M)
 _LINE = re.compile(r"[^\r\n]*(?:\r?\n|\r|$)")
 
 
@@ -199,7 +197,7 @@ def _internal_optimization(previous, route, record):
     return opt["route"]
 
 
-def endpoint_record(segment, role, *, family_evidence=None, previous=None):
+def endpoint_record(segment, role, *, family_evidence=None, previous=None, invalid_thermal_fields=None):
     termination = re.search(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*", segment)
     if termination is None or re.search(
         r"Error termination|Optimization stopped|Convergence failure", segment, re.I
@@ -353,6 +351,11 @@ def endpoint_record(segment, role, *, family_evidence=None, previous=None):
             rf"Sum of electronic and thermal Free Energies\s*=\s*({NUMBER})(?=\s|$)",
         )
         thermal_matches = [re.findall(pattern, segment, re.I) for pattern in thermal_patterns]
+        if invalid_thermal_fields is None:
+            invalid_thermal_fields = parse_log_metadata(segment)["invalid_thermal_fields"]
+        invalid = set(invalid_thermal_fields)
+        if invalid - {"thermal_correction_enthalpy_hartree", "sum_electronic_thermal_enthalpy_hartree"}:
+            raise ValueError("gaussian_invalid_thermal_record")
         if role in ("stationary", "frequency") or any(thermal_matches):
             if any(len(matches) != 1 for matches in thermal_matches):
                 raise ValueError("gaussian_single_thermal_block_required")
@@ -376,6 +379,10 @@ def endpoint_record(segment, role, *, family_evidence=None, previous=None):
         elif len(enthalpy_corrections) > 1:
             record.pop("enthalpy", None)
             record["enthalpy_reason"] = "ambiguous_printed_enthalpy_correction"
+        if invalid:
+            record.pop("enthalpy", None)
+            record.pop("printed_enthalpy_correction_hartree", None)
+            record["enthalpy_reason"] = "invalid_printed_enthalpy"
         energies = re.findall(r"(?m)^[ \t]*SCF Done:([^\r\n]*)", segment)
         if record.get("energy_scope") == "oniom":
             total = evidence["oniom_extrapolated_energy_hartree"]

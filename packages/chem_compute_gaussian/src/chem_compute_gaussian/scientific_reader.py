@@ -11,10 +11,11 @@ from cclib.parser import FChk, Gaussian
 from chem_compute_core.molecular_analysis import scientific_json
 
 from chem_compute_gaussian.electronic_summary import COMPOSITE_METHODS, route_methods
+from chem_compute_gaussian.log_metadata import CCLIB_MAXMEM
 from chem_compute_gaussian.log_segments import RESULT_LINE
 from chem_compute_gaussian.toolkit import parse_gaussian_text, parse_spin_diagnostics
 
-VERSION = "gaussian.scientific-reader.v27"
+VERSION = "gaussian.scientific-reader.v28"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
@@ -38,6 +39,8 @@ def _summary_thermochemistry(parsed):
     } <= values.keys()
     if parsed.get("rotational_temperature_overflow"):
         return dict(status="partial", reason="gaussian_rotational_temperature_overflow", **values)
+    if parsed.get("invalid_thermal_fields"):
+        return dict(status="partial", reason="gaussian_invalid_thermal_record", **values)
     return dict(status="available" if complete else "partial" if values else "unavailable", **values)
 
 
@@ -174,6 +177,8 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
     text = raw.decode("utf-8", errors="replace")
     previous = None
     if Path(path).suffix.lower() in {".fchk", ".fch"}:
+        if segment_index is not None and (type(segment_index) is not int or segment_index != 0):
+            raise ValueError("gaussian_segment_index_out_of_range")
         parser, segment, source = FChk, text, {"segment_index": 0, "format": "fchk"}
     elif scoped_segment:
         parser, segment, selected = Gaussian, text, 0
@@ -273,15 +278,26 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
 
         if parser is not Gaussian:
             raise ValueError(irc_role + "_gaussian_termination_invalid")
-        return {**endpoint_record(segment, irc_role, family_evidence=parsed["family_evidence"], previous=previous), "segment": source,
+        record = endpoint_record(
+            segment, irc_role, family_evidence=parsed["family_evidence"], previous=previous,
+            invalid_thermal_fields=parsed["invalid_thermal_fields"],
+        )
+        return {**record, "segment": source,
                 "echoed_candidate_id": _candidate_title(segment),
                 **_spin_values(parsed.get("spin_diagnostics") or {})}
+    if parser is Gaussian and parsed.get("results_after_termination"):
+        raise ValueError("ambiguous_restart_after_termination")
+    if parser is Gaussian and "MaxMem=" in segment:
+        segment = CCLIB_MAXMEM.sub(r"\1 ", segment)
     data = parser(io.StringIO(segment), loglevel=logging.CRITICAL).parse()
     if data is None:
         raise ValueError("gaussian_scientific_data_unavailable")
     values = scientific_json(data.getattributes(tolists=True))
     if parser is Gaussian:
-        values["printed_electronic"]=parsed["printed_electronic"]
+        values["printed_electronic"] = parsed["printed_electronic"]
+        thermal = _summary_thermochemistry(parsed)
+        if thermal["status"] != "unavailable":
+            values["printed_thermochemistry"] = thermal
         family = parsed["family_evidence"]
         if family.get("counterpoise_detected") or "oniom_gridpoints" in family:
             values["energy_scope"] = "fragment_or_layer"

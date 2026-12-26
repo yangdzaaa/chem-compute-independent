@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -98,7 +99,14 @@ def test_windows_backend_request_source_resources_and_native_artifact_replay(tmp
         assert request["sourceRevision"] == digest
         assert request["resources"]["threads"] == 2
         assert request["request"] == {"kind": "charges", "method": "mulliken"}
-        evidence_callback({"nativeOutput": "replayed original protocol transcript", "files": {"source.chg": "H 0 0 0 0"}})
+        # Native capture leaves the exact worker files for the host. The same
+        # transcript must not be archived again under a random worker prefix.
+        work = Path(request["workspacePath"]) / "numerical-worker"
+        work.mkdir()
+        transcript = "replayed original protocol transcript\r\n"
+        (work / "native-output.txt").write_bytes(transcript.encode())
+        (work / "source.chg").write_bytes(b"H 0 0 0 0")
+        evidence_callback({"nativeOutput": transcript, "files": {"source.chg": "H 0 0 0 0"}})
         return {"unit": "e", "sum": 0, "atoms": [{"sourceIndex": 1, "value": 0}]}
     monkeypatch.setattr(native, "analyze", replay)
     result = run({"family": "wavefunction", "source": {"kind": "wavefunction", "sourcePath": str(source), "sourceRevision": digest},
@@ -107,6 +115,9 @@ def test_windows_backend_request_source_resources_and_native_artifact_replay(tmp
     assert len(calls) == 1 and result["status"] == "analyzed"
     assert result["scientific_qualification_passed"] is False
     assert len(result["native_artifact_paths"]) == 2
+    assert {Path(path).read_bytes() for path in result["native_artifact_paths"]} == {
+        b"H 0 0 0 0", b"replayed original protocol transcript\r\n",
+    }
     assert result["binary_sha256"] == hashlib.sha256(executable.read_bytes()).hexdigest()
 
 

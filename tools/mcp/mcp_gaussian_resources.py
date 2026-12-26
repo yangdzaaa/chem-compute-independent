@@ -13,7 +13,14 @@ from mcp_operation_values import optional_string as optional_string
 from mcp_operation_values import positive_int as positive_int
 
 
-def validate_gaussian_resource_contract(resources_value: object) -> JsonDict:
+def gaussian_allocated_cpus(resources: JsonDict, *, default: int = 0) -> int:
+    for key in ("slurm_allocated_cpus", "cpus_per_task", "cpus"):
+        if cpus := positive_int(resources.get(key), default=0):
+            return cpus
+    return default
+
+
+def validate_gaussian_resource_contract(resources_value: object, *, default_cpus: int = 0) -> JsonDict:
     if resources_value is None:
         return {
             "status": "PASS",
@@ -86,10 +93,7 @@ def validate_gaussian_resource_contract(resources_value: object) -> JsonDict:
         "mem_per_cpu"
     ):
         blockers.append("conflicting_memory_modes")
-    cpus = positive_int(resources_value.get("cpus_per_task"), default=0)
-    slurm_cpus = positive_int(resources_value.get("slurm_allocated_cpus"), default=0)
-    if slurm_cpus:
-        cpus = slurm_cpus
+    cpus = gaussian_allocated_cpus(resources_value, default=default_cpus)
     nproc = positive_int(resources_value.get("nprocshared"), default=0)
     gaussian_nproc = positive_int(resources_value.get("gaussian_nprocshared"), default=0)
     if nproc and gaussian_nproc and nproc != gaussian_nproc:
@@ -106,6 +110,22 @@ def validate_gaussian_resource_contract(resources_value: object) -> JsonDict:
         "warnings": warnings,
         "blockers": blockers,
     }
+
+
+def _gaussian_cpu_availability(row: JsonDict) -> tuple[int, int | None, int | None]:
+    """Use %C as a ceiling only when reserved-core accounting is unavailable."""
+    nominal = positive_int(row.get("cpus"), default=0)
+    effective = row.get("effective_cpus")
+    capacity = min(nominal, effective) if type(effective) is int else nominal
+    idle = row.get("schedulable_idle_cpus")
+    if type(idle) is int and 0 <= idle <= capacity:
+        return capacity, idle, idle
+    fields = str(row.get("cpu_state") or "").split("/")
+    if len(fields) == 4 and all(field.isdecimal() for field in fields):
+        allocated, free, other, total = map(int, fields)
+        if allocated + free + other == total == nominal:
+            return capacity, None, max(0, min(free, capacity - allocated))
+    return capacity, None, None
 
 
 def select_gaussian_submit_node(
@@ -128,7 +148,9 @@ def select_gaussian_submit_node(
     from servers.remote_cluster import active_jobs_by_node
 
     active_by_node = active_jobs_by_node(queue_rows, authorized)
-    requested = (arguments.get("resources") or {}).get("partition")
+    resources = arguments.get("resources") or {}
+    requested = resources.get("partition")
+    requested_cpus = gaussian_allocated_cpus(resources)
     partitions = set(str(requested).split(",") if requested else arguments.get("partition_candidates") or [])
     candidates = []
     queue_allowed = bool(arguments.get("queue_allowed") or arguments.get("allow_pending"))
@@ -139,7 +161,15 @@ def select_gaussian_submit_node(
         state = str(row.get("state") or "").lower()
         if state not in {"idle", "mix", "mixed"} and not (queue_allowed and state in {"alloc", "allocated"}):
             continue
-        cpus = positive_int(row.get("cpus"), default=0)
+        cpus, idle, upper_bound = _gaussian_cpu_availability(row)
+        if cpus <= 0 or requested_cpus > cpus:
+            continue
+        pending = (
+            "alloc" in state or upper_bound is None or upper_bound < (requested_cpus or cpus)
+            or (bool(resources.get("exclusive")) and state != "idle")
+        )
+        if pending and not queue_allowed:
+            continue
         state_score = 0 if "idle" in state else 1 if "mix" in state else 2
         if "alloc" in state:
             state_score = 3
@@ -158,6 +188,10 @@ def select_gaussian_submit_node(
                 "state": state,
                 "cpus": cpus,
                 "cpu_state": row.get("cpu_state"),
+                "effective_cpus": row.get("effective_cpus"),
+                "schedulable_idle_cpus": idle,
+                "cpu_availability": "queue_only" if pending else "unverified" if idle is None else "sufficient",
+                "pending_submission": pending,
                 "eligible_partitions": eligible_partitions,
                 "active_jobs": queue_penalty,
                 "cpu_shortfall": cpu_shortfall,
@@ -168,10 +202,8 @@ def select_gaussian_submit_node(
         if queue_allowed and not node_rows and execution.get("status") in {"fixture", "missing_fixture"}:
             fallback_node = authorized_nodes[0]
             resources = dict(arguments.get("resources") or {})
-            cpus = positive_int(
-                resources.get("slurm_allocated_cpus")
-                or resources.get("cpus_per_task")
-                or resources.get("cpus"),
+            cpus = gaussian_allocated_cpus(
+                resources,
                 default=positive_int(resources.get("gaussian_nprocshared"), default=0),
             )
             selected = {
@@ -205,7 +237,11 @@ def select_gaussian_submit_node(
             "execution": execution,
             "resource_policy": resource_policy,
         }
-    selected = sorted(candidates, key=lambda row: (row["score"], str(row["node"])))[0]
+    # Runtime defaults come from the first candidate, so order the returned list too.
+    candidates.sort(key=lambda row: (
+        row["pending_submission"], row["cpu_availability"] == "unverified", row["score"], str(row["node"]),
+    ))
+    selected = candidates[0]
     partition = select_gaussian_partition(arguments, selected, resource_policy)
     return {
         "status": "ok",
@@ -215,7 +251,8 @@ def select_gaussian_submit_node(
         "candidates": candidates,
         "resource_policy": resource_policy,
         "queue_allowed": queue_allowed,
-        "pending_submission": "alloc" in str(selected.get("state") or ""),
+        "pending_submission": selected["pending_submission"],
+        "cpu_availability": selected["cpu_availability"],
         "execution": execution,
         "reason": (
             f"selected {selected['node']} because it is {selected['state']} within the "

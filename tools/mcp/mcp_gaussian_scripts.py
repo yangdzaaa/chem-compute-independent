@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from chem_mcp_shared import JsonDict
-from mcp_gaussian_resources import gaussian_submit_resource_policy
+from mcp_gaussian_resources import gaussian_allocated_cpus, gaussian_submit_resource_policy
 from mcp_operation_values import optional_string as optional_string
 from mcp_operation_values import positive_int as positive_int
 from mcp_operation_values import quote_linux as quote_linux
@@ -17,11 +17,7 @@ def build_gaussian_submit_runtime(
     resources = dict(arguments.get("resources") or {})
     policy = gaussian_submit_resource_policy(family)
     cpus = positive_int((node_strategy.get("candidates") or [{}])[0].get("cpus"), default=32)
-    cpus_per_task = positive_int(resources.get("slurm_allocated_cpus"), default=0)
-    if cpus_per_task <= 0:
-        cpus_per_task = positive_int(resources.get("cpus_per_task"), default=0)
-    if cpus_per_task <= 0:
-        cpus_per_task = positive_int(resources.get("cpus"), default=cpus)
+    cpus_per_task = gaussian_allocated_cpus(resources, default=cpus)
     nprocshared = positive_int(resources.get("gaussian_nprocshared"), default=0)
     if nprocshared <= 0:
         nprocshared = positive_int(resources.get("nprocshared"), default=cpus_per_task)
@@ -80,7 +76,7 @@ def render_gaussian_slurm_script(
     runtime: JsonDict,
     module: str,
     executable: str,
-    scratch_root: str,
+    scratch_root: str | None,
     checkpoint_output_dir: str | None = None,
 ) -> str:
     memory_line = [f"#SBATCH --mem={runtime['memory']}"] if runtime.get("memory") else []
@@ -127,13 +123,13 @@ def render_gaussian_slurm_script(
             ),
             "      ;;",
             "  esac",
-            '  rm -rf "$GAUSS_SCRDIR"',
+            '  rm -rf -- "$GAUSS_SCRDIR"',
             '  exit "$status"',
             "}",
             "trap finalize_gaussian EXIT",
         ]
         if checkpoint_output_dir
-        else ["trap 'rm -rf \"$GAUSS_SCRDIR\"' EXIT"]
+        else ["trap 'rm -rf -- \"$GAUSS_SCRDIR\"' EXIT"]
     )
     return "\n".join(
         [
@@ -143,8 +139,8 @@ def render_gaussian_slurm_script(
             f"#SBATCH --nodes={runtime['nodes']}",
             f"#SBATCH --ntasks={runtime['ntasks']}",
             f"#SBATCH --cpus-per-task={runtime['cpus_per_task']}",
-            f"#SBATCH --nodelist={node}",
-            f"#SBATCH --chdir={workdir}",
+            *([f"#SBATCH --nodelist={node}"] if node else []),
+            *([f"#SBATCH --chdir={workdir}"] if workdir != "$SLURM_SUBMIT_DIR" else []),
             f"#SBATCH --time={runtime['walltime']}",
             *memory_line,
             *mem_per_cpu_line,
@@ -153,11 +149,18 @@ def render_gaussian_slurm_script(
             f"#SBATCH --output={runtime['output']}",
             f"#SBATCH --error={runtime['error']}",
             "set -euo pipefail",
-            f"cd {quote_linux(workdir)}",
+            'cd -- "$SLURM_SUBMIT_DIR"' if workdir == "$SLURM_SUBMIT_DIR" else f"cd {quote_linux(workdir)}",
             f"test -s {quote_linux(input_file)}",
             f"module load {quote_linux(module)}",
-            f"export GAUSS_SCRDIR={gaussian_scratch_root_shell_expr(scratch_root)}/$USER/$SLURM_JOB_ID",
-            'mkdir -p "$GAUSS_SCRDIR"',
+            *([
+                'GAUSS_SCRDIR=$(mktemp -d "$PWD/.g16-$SLURM_JOB_ID.XXXXXXXX")',
+                "export GAUSS_SCRDIR",
+            ] if scratch_root is None else [
+                f"export GAUSS_SCRDIR={gaussian_scratch_root_shell_expr(scratch_root)}/$USER/$SLURM_JOB_ID",
+                # Register cleanup only after claiming a fresh directory.
+                'mkdir -p -- "${GAUSS_SCRDIR%/*}"',
+                'mkdir -m 700 -- "$GAUSS_SCRDIR"',
+            ]),
             *finalize_lines,
             f"{quote_linux(executable)} < {quote_linux(input_file)} > {quote_linux(log_file)}",
             "",
@@ -177,7 +180,7 @@ def build_gaussian_sbatch_command(
     args = [
         "sbatch",
         f"--chdir={workdir}",
-        f"--nodelist={node}",
+        *([f"--nodelist={node}"] if node else []),
         "-p",
         partition,
         "-N",
@@ -223,7 +226,7 @@ def gaussian_scheduler_script(
     partition: str | None = None,
     node: str | None = None,
     executable: str = "g16",
-    scratch_root: str = "$HOME/gaussian_scratch",
+    scratch_root: str | None = None,
 ) -> str:
     if scheduler == "slurm":
         runtime = runtime or {

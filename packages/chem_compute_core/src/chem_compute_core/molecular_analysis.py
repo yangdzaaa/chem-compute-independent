@@ -67,23 +67,32 @@ def frontier_orbitals(document: dict[str, Any]) -> dict[str, Any]:
     energies, homos = data.get("moenergies", []), data.get("homos", [])
     occupations = data.get("mooccs", [])
     channels = []
+    if len(energies) > 2 or len(homos) > 2 or len(occupations) > len(energies):
+        raise ValueError("orbital_spin_channel_count_mismatch")
     for spin, values in enumerate(energies):
+        label = "restricted" if len(energies) == 1 else ("alpha" if spin == 0 else "beta")
         occupied = occupations[spin] if spin < len(occupations) else None
-        homo = homos[min(spin, len(homos) - 1)] if homos else None
+        # cclib uses two HOMO indices on one shared energy axis for ROHF.
+        # On two separate axes a missing beta index cannot be inferred from alpha.
+        indices = homos if len(energies) == 1 else homos[spin:spin + 1]
         if occupied is not None and len(occupied) != len(values):
             raise ValueError("orbital_occupation_energy_count_mismatch")
-        if occupied is None and homo is None:
-            channels.append({"spin": spin, "status": "occupation_unavailable"})
+        if occupied is not None:
+            valid = all(finite(v) and 0 <= v <= (2 if len(energies) == 1 else 1) for v in occupied)
+        else:
+            valid = bool(indices) and all(type(i) is int and -1 <= i < len(values) for i in indices)
+        if not valid:
+            channels.append({"spin": label, "status": "occupation_unavailable",
+                             "homo": None, "lumo": None, "gap": None})
             continue
         rows = []
+        missing = []
         for i, energy in enumerate(values):
-            if not finite(energy):
-                continue
             if occupied is not None:
                 occupation = occupied[i]
                 occupied_flag = occupation > 1e-8
             else:
-                occupied_flag = i <= homo
+                occupied_flag = i <= max(indices)
                 if len(energies) > 1:
                     occupation = int(occupied_flag)
                 elif len(homos) > 1:
@@ -92,12 +101,18 @@ def frontier_orbitals(document: dict[str, Any]) -> dict[str, Any]:
                     occupation = 2 * int(occupied_flag)
                 else:
                     occupation = None
+            if not finite(energy):
+                energy = None
+                missing.append(i)
             rows.append({"index": i, "energy": energy, "occupation": occupation, "occupied": occupied_flag})
         filled = [row for row in rows if row["occupied"]]
         empty = [row for row in rows if not row["occupied"]]
-        h = max(filled, key=lambda row: row["energy"], default=None)
-        lumo = min(empty, key=lambda row: row["energy"], default=None)
-        channels.append({"spin": "restricted" if len(energies) == 1 else ("alpha" if spin == 0 else "beta"),
+        h = (max(filled, key=lambda row: row["energy"], default=None)
+             if all(row["energy"] is not None for row in filled) else None)
+        lumo = (min(empty, key=lambda row: row["energy"], default=None)
+                if all(row["energy"] is not None for row in empty) else None)
+        channels.append({"spin": label,
+            **({"status": "incomplete", "missing_energy_indices": missing} if missing else {}),
             "orbitals": rows, "homo": h, "lumo": lumo,
             "gap": lumo["energy"] - h["energy"] if h and lumo else None,
             "occupation_source": "printed" if occupied is not None else "cclib.homos"})
@@ -315,19 +330,13 @@ def trajectory(document: dict[str, Any], *, coordinate: list[int] | None = None,
 def tables(document: dict[str, Any], *, qh_cutoff_cm1: float | None = None,
            rrho_confirmed: bool = False, exchange: dict | None = None,
            shielding_references_ppm: dict | None = None) -> dict[str, Any]:
-    from .molecular_thermochemistry import entropy_floor, relative_exchange
+    from .molecular_thermochemistry import entropy_floor, relative_exchange, thermal_reference
 
     data = document["data"]
-    electronic_ev = (data.get("scfenergies") or [None])[-1]
-    if data.get("energy_scope") in ("qmmm","fragment_or_layer"):
-        electronic_ev = None
     thermal = {key: data[key] for key in ("enthalpy", "freeenergy", "entropy", "zpve", "temperature", "pressure") if key in data}
-    if electronic_ev is not None:
-        from cclib.parser.utils import convertor
-
-        electronic_hartree = float(convertor(electronic_ev, "eV", "hartree"))
-        thermal["electronic_energy_hartree"] = electronic_hartree
-        thermal["correction_reference"] = "last SCF energy, inverse of cclib's own eV conversion"
+    thermal.update(thermal_reference(data))
+    if "electronic_energy_hartree" in thermal:
+        electronic_hartree = thermal["electronic_energy_hartree"]
         for key in ("enthalpy", "freeenergy"):
             if finite(thermal.get(key)):
                 thermal[key + "_correction_hartree"] = thermal[key] - electronic_hartree

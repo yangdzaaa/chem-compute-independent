@@ -7,6 +7,9 @@ import re
 from typing import Any
 
 NUMBER_PATTERN = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?"
+# G16 can fill the entire fixed-width field. cclib 1.8.1 expects a separate
+# token after MaxMem= on the Link 1 timing line (gaussianparser.py).
+CCLIB_MAXMEM = re.compile(r"(?m)^([ \t]*Leave Link[ \t]+1[ \t]+at[^\r\n]*MaxMem=)(?=\d)")
 THERMAL_LABELS = {
     "zero_point_correction_hartree": "Zero-point correction",
     "thermal_correction_energy_hartree": "Thermal correction to Energy",
@@ -18,11 +21,12 @@ THERMAL_LABELS = {
     "sum_electronic_thermal_gibbs_hartree": "Sum of electronic and thermal Free Energies",
 }
 _THERMAL_PATTERNS = {
-    key: re.compile(rf"^\s*{re.escape(label)}\s*=\s*({NUMBER_PATTERN})(?=\s|$)", re.I)
+    key: re.compile(rf"^\s*{re.escape(label)}\s*=\s*({NUMBER_PATTERN})(?:\s+\(Hartree/Particle\))?\s*$", re.I)
     for key, label in THERMAL_LABELS.items()
 }
+_THERMAL_KEYS = {label.casefold(): key for key, label in THERMAL_LABELS.items()}
 _CONDITIONS = re.compile(
-    rf"Temperature\s+({NUMBER_PATTERN})\s+Kelvin\.\s+Pressure\s+({NUMBER_PATTERN})\s+Atm",
+    rf"Temperature\s+({NUMBER_PATTERN})\s+Kelvin\.\s+Pressure\s+({NUMBER_PATTERN})\s+Atm\.?",
     re.I,
 )
 _CHARGE = re.compile(r"Charge\s*=\s*([+-]?\d+)\s+Multiplicity\s*=\s*(\d+)", re.I)
@@ -113,6 +117,7 @@ class GaussianMetadataScanner:
         self.route_size = 0
         self.collecting_route = False
         self.thermal: dict[str, float | None] = dict.fromkeys(THERMAL_LABELS)
+        self.invalid_thermal_fields: set[str] = set()
         self.rotational_overflow = False
         self.conditions: dict[str, float | None] = dict.fromkeys(
             ("temperature_kelvin", "pressure_atm")
@@ -138,6 +143,7 @@ class GaussianMetadataScanner:
                 self.route_size = 0
                 self.collecting_route = True
                 self.thermal = dict.fromkeys(THERMAL_LABELS)
+                self.invalid_thermal_fields.clear()
                 self.rotational_overflow = False
                 self.conditions = dict.fromkeys(self.conditions)
                 self.charge = self.multiplicity = None
@@ -151,23 +157,36 @@ class GaussianMetadataScanner:
                     self.route_lines.append(line)
                     continue
             lower = stripped.lower()
-            if "temperature" in lower and (conditions := _CONDITIONS.search(line)):
+            if lower.startswith("temperature") and "kelvin." in lower and "pressure" in lower:
                 self.thermal = dict.fromkeys(THERMAL_LABELS)
+                self.invalid_thermal_fields.clear()
                 self.rotational_overflow = False
-                self.conditions = {
-                    "temperature_kelvin": finite_number(conditions[1]),
-                    "pressure_atm": finite_number(conditions[2]),
-                }
+                self.conditions = dict.fromkeys(self.conditions)
+                if conditions := _CONDITIONS.fullmatch(stripped):
+                    try:
+                        self.conditions = {
+                            "temperature_kelvin": finite_number(conditions[1]),
+                            "pressure_atm": finite_number(conditions[2]),
+                        }
+                    except ValueError:
+                        self.invalid_thermal_fields.add("conditions")
+                else:
+                    self.invalid_thermal_fields.add("conditions")
             if lower.startswith("rotational") and ROTATIONAL_OVERFLOW.match(line):
                 self.rotational_overflow = True
             if "charge" in lower and (charge := _CHARGE.search(line)):
                 self.charge, self.multiplicity = int(charge[1]), int(charge[2])
-            if lower.startswith(("zero-point correction", "thermal correction", "sum of electronic")):
-                for key, pattern in _THERMAL_PATTERNS.items():
-                    match = pattern.match(line)
-                    if match:
-                        self.thermal[key] = finite_number(match[1])
-                        break
+            if lower.startswith(("zero-point correction", "thermal correction", "sum of electronic")) and (
+                key := _THERMAL_KEYS.get(lower.partition("=")[0].strip())
+            ):
+                match = _THERMAL_PATTERNS[key].match(line)
+                try:
+                    value = finite_number(match[1]) if match else None
+                except ValueError:
+                    value = None
+                if value is None or self.thermal[key] not in (None, value):
+                    self.invalid_thermal_fields.add(key)
+                self.thermal[key] = None if key in self.invalid_thermal_fields else value
 
     def result(self) -> dict[str, Any]:
         self._finish_route()
@@ -178,6 +197,7 @@ class GaussianMetadataScanner:
             "route_history": list(self.history),
             "route_history_truncated": self.history_truncated,
             "thermochemistry": dict(self.thermal),
+            "invalid_thermal_fields": sorted(self.invalid_thermal_fields),
             "rotational_temperature_overflow": self.rotational_overflow,
             "thermochemistry_available": any(value is not None for value in self.thermal.values()),
             "thermochemistry_requested": any(

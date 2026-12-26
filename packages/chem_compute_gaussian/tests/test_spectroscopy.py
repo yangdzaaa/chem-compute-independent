@@ -22,6 +22,23 @@ def test_compact_bridge_matches_explicit_full_cclib_projection():
     assert compact["data"] == summarize_cclib_data(full["data"])
 
 
+def test_compact_maxmem_is_normalized_only_for_cclib(tmp_path):
+    from chem_compute_gaussian.scientific_reader import read_scientific
+
+    # MaxMem has no separating blank in cclib-data Gaussian16/mp2_avdz_freq_tight.log.
+    first = ARCHIVE.read_text().partition(" Normal termination of Gaussian")[0]
+    raw = (first.replace("MaxMem=   134217728", "MaxMem=174483046400")
+           + " Normal termination of Gaussian 16\n").encode()
+    log = tmp_path / "large_memory.log"
+    log.write_bytes(raw)
+    imported = read_scientific(log.name, raw)["data"]
+    parsed = parse_gaussian_file({"path": str(log), "use_cclib": True})["parsed"]
+    assert parsed["cclib_status"]["status"] == "ok"
+    assert parsed["cclib"]["last_scfenergy_ev"] == imported["scfenergies"][-1]
+    assert parsed["source_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert log.read_bytes() == raw
+
+
 def test_real_frequency_output_keeps_ir_inactive_mode_and_source():
     parsed = parse_gaussian_file({"path": str(ARCHIVE), "use_cclib": True})["parsed"]
     spectrum = parsed["ir_spectrum"]

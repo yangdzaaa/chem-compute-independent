@@ -21,7 +21,7 @@ from chem_compute_core.molecular_spectroscopy import build_infrared_spectrum
 from chem_compute_orca.electronic_methods import NORMAL_END, RESULT_LINE, RUN_ERROR
 from chem_compute_orca.inputs import NUMBER, printed_number
 
-PARSER_CONTRACT = "orca.native-output.v12"
+PARSER_CONTRACT = "orca.native-output.v13"
 
 SCAN_STEP = re.compile(r"^[ \t*=-]*RELAXED SURFACE SCAN\s+(?:STEP|POINT)\s*[:#]?\s*(\d+)\b", re.I)
 IRC_POINT = re.compile(r"^[ \t*=\-]*IRC[ \t]+(?:STEP|POINT)[ \t]*[:#]?[ \t]*(\d+)\b", re.I | re.M)
@@ -29,6 +29,34 @@ IRC_CONVERGED = re.compile(r"(?im)^[ \t*-]*(?:THE )?IRC (?:HAS )?CONVERGED\b")
 ROTATIONAL_ENTROPY = re.compile(
     rf"(?im)^[ \t]*Rotational entropy[ \t]+\.+[ \t]*({NUMBER})[ \t]+Eh\b"
 )
+THERMAL_FIELDS = {
+    "temperature_kelvin": ("Temperature", "K"),
+    "pressure_atm": ("Pressure", "atm"),
+    "sum_electronic_thermal_enthalpy_hartree": ("Total Enthalpy", "Eh"),
+    "sum_electronic_thermal_gibbs_hartree": ("Final Gibbs free energy", "Eh"),
+}
+_THERMAL_LABEL = re.compile(
+    rf"(?im)^[ \t]*({'|'.join(label for label, _ in THERMAL_FIELDS.values())}|Final Gibbs free enthalpy|G-E\(el\))"
+    r"[ \t]*\.+[ \t]*([^\r\n]*)"
+)
+_THERMAL_VALUE = re.compile(rf"({NUMBER})[ \t]+(\S+)[ \t]*")
+_GIBBS_CORRECTION = re.compile(rf"({NUMBER})[ \t]+(Eh)(?:[ \t]+{NUMBER}[ \t]+kcal/mol)?[ \t]*", re.I)
+
+
+def thermal_records(segment: str):
+    """Count broken printed rows too, so an older valid field cannot mask them."""
+    for label, raw in _THERMAL_LABEL.findall(segment):
+        # cclib's ORCA reader recognises both names for G across versions.
+        key = label.casefold().replace("free enthalpy", "free energy")
+        pattern = _GIBBS_CORRECTION if key == "g-e(el)" else _THERMAL_VALUE
+        match = pattern.fullmatch(raw)
+        if match and math.isfinite(number := printed_number(match[1])):
+            yield key, number, match[2].casefold()
+        elif key == "total enthalpy":
+            # Preserve a separately verified G when only H is corrupt.
+            yield key, None, None
+        else:
+            raise ValueError("orca_invalid_thermal_record")
 
 
 SCAN_COORDINATE = re.compile(
@@ -235,7 +263,7 @@ def printed_electronic(text: str) -> dict[str, Any]:
 
 
 def printed_vibrations(text: str) -> dict[str, Any]:
-    headings = list(re.finditer(r"^\s*VIBRATIONAL FREQUENCIES\s*$", text, re.M))
+    headings = list(re.finditer(r"^[ \t]*VIBRATIONAL FREQUENCIES[ \t\r]*$", text, re.M))
     if not headings:
         return {"modes": [], "vibfreqs": [], "reason": "frequency_table_not_printed"}
     section = text[headings[-1].end() :]
@@ -314,6 +342,9 @@ def printed_vibrations(text: str) -> dict[str, Any]:
     result = {
         "modes": list(modes.values()),
         "vibration_table_count": len(headings),
+        "stationary_table_count": sum(
+            heading.start() > converged for heading in headings
+        ) if (converged := text.rfind(OPTIMIZATION_CONVERGED)) >= 0 else len(headings),
         "mode_indices": [m["mode_index"] for m in selected],
         "vibfreqs": [m["frequency_cm1"] for m in selected],
     }
@@ -559,6 +590,8 @@ def assess_output(parsed: dict[str, Any], expected: dict[str, Any]) -> dict[str,
         blockers.append("orca_stationary_frequencies_missing")
     elif expected.get("frequency_requested"):
         frequencies = parsed["vibrations"]["vibfreqs"]
+        if parsed["vibrations"].get("stationary_table_count", 1) > 1:
+            blockers.append("ambiguous_orca_vibration_blocks")
         if not frequencies:
             blockers.append("orca_vibrational_frequencies_missing")
         if ts and sum(value < 0 for value in frequencies) != 1:
