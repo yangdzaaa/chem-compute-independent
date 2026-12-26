@@ -373,6 +373,14 @@ def _execute_invocation_handler(request, authority_receipt, lifecycle_state):
         handler_arguments = dict(request.arguments)
         if internal_execution_scope_active():
             handler_arguments.pop("execution_mode", None)
+        if request.canonical_tool in {"submit_canonical_vasp_task", "remote_submit_canonical_vasp_task"}:
+            # The SDK still needs the original options to register follow-up.
+            # Keep the sealed locator strict for all other keys.
+            for key in (
+                "project_root", "background_monitor", "monitor_max_seconds",
+                "monitor_poll_seconds", "monitor_options",
+            ):
+                handler_arguments.pop(key, None)
         # This fixed adapter consumes an already transferred result. Its
         # output_path is an input and its handler checks project confinement
         # before reading either file. MCP annotations are not an exemption.

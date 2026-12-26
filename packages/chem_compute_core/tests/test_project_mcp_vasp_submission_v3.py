@@ -1,6 +1,12 @@
 from __future__ import annotations
 
-from _mcp_test_helpers import import_vasp_server
+from _mcp_test_helpers import (
+    call_mcp_tool,
+    import_vasp_server,
+    initialize_mcp,
+    skill_example,
+    start_mcp_server,
+)
 from chem_compute_vasp.submission_service import VaspSubmissionLocatorRequest
 
 
@@ -54,6 +60,32 @@ class _RecordingSubmissionServiceFactory:
         if self.service is None:
             raise _BootstrapError("runtime unavailable")
         return self.service
+
+
+def test_monitor_options_stay_outside_the_sealed_vasp_locator(tmp_path):
+    name = "chem_compute_call_tool"
+    example = skill_example(
+        "chem-real-compute-orchestration", "submit_canonical_vasp_task",
+        case="disabled-vasp-service", reference="methods.md",
+    )
+    example["arguments"]["project_root"] = str(tmp_path)
+    with start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_VASP_SUBMISSION_SERVICE_FACTORY": "",
+    }) as proc:
+        initialize_mcp(proc)
+        index = 1
+        for server in ("vasp", "remote-cluster"):
+            for alias in ("submit_canonical_vasp_task", "remote_submit_canonical_vasp_task"):
+                index += 1
+                result = call_mcp_tool(proc, name, dict(example, server=server, tool=alias), index)
+                assert result["call_status"] == "ok", result
+                payload = result["result"]
+                assert payload["submission_performed"] is False
+                assert payload["blockers"] == ["vasp_submission_service_bootstrap_failed"]
+                assert "background_monitor" not in result
+                assert "background_monitor" not in payload
 
 
 def test_vasp_submit_tool_schemas_are_locator_ref_only() -> None:

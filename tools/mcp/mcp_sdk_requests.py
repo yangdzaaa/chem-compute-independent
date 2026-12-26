@@ -215,30 +215,7 @@ def _register_direct_slurm_submit_monitor(
     arguments: Mapping[str, object], payload: JsonDict, *, codex_thread_id: str | None
 ) -> None:
     """Attach follow-up to a direct domain submit using only returned IDs."""
-    monitor_requested = arguments.get("background_monitor", True)
-    if type(monitor_requested) is not bool:
-        payload["background_monitor"] = {
-            "status": "failed",
-            "reason": "background_monitor_invalid",
-            "submission_preserved": True,
-        }
-        return
-    if not monitor_requested:
-        payload["background_monitor"] = {
-            "status": "skipped",
-            "reason": "background_monitor_disabled",
-            "submission_preserved": True,
-        }
-        return
-    project_root = optional_string(arguments.get("project_root"))
-    if not project_root:
-        payload["background_monitor"] = {
-            "status": "failed",
-            "reason": "project_root_required_for_background_monitor",
-            "submission_preserved": True,
-        }
-        return
-
+    # A refused request with no job ID has no submission to preserve.
     ids: list[str] = []
 
     def collect(value: object) -> None:
@@ -263,6 +240,31 @@ def _register_direct_slurm_submit_monitor(
     job_ids = list(dict.fromkeys(ids))
     if not job_ids:
         return
+
+    monitor_requested = arguments.get("background_monitor", True)
+    if type(monitor_requested) is not bool:
+        payload["background_monitor"] = {
+            "status": "failed",
+            "reason": "background_monitor_invalid",
+            "submission_preserved": True,
+        }
+        return
+    if not monitor_requested:
+        payload["background_monitor"] = {
+            "status": "skipped",
+            "reason": "background_monitor_disabled",
+            "submission_preserved": True,
+        }
+        return
+    project_root = optional_string(arguments.get("project_root"))
+    if not project_root:
+        payload["background_monitor"] = {
+            "status": "failed",
+            "reason": "project_root_required_for_background_monitor",
+            "submission_preserved": True,
+        }
+        return
+
     submitted = {
         "scheduler": "slurm",
         "submission_performed": True,

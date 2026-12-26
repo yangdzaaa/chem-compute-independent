@@ -1,5 +1,15 @@
 # Chem Compute shared scientific execution
 
+### VASP submission and monitoring
+
+`submit_canonical_vasp_task` and its alias `remote_submit_canonical_vasp_task` take an existing request ID, locator and sealed reference. The MCP layer uses `project_root`, `background_monitor`, `monitor_max_seconds`, `monitor_poll_seconds` and `monitor_options` for follow-up only. They cannot change the sealed inputs or confer permission to submit. If registration fails after submission, reconcile the returned job ID and repair monitoring without submitting again.
+
+This example is for an isolated adapter test with the submission factory disabled. It must stop at service initialization without a scheduler attempt. A refusal with no job ID has no monitor receipt. Do not use the placeholder reference for a live task.
+
+```json mcp=submit_canonical_vasp_task case=disabled-vasp-service
+{"server":"vasp","tool":"submit_canonical_vasp_task","arguments":{"request_id":"test-monitor-options","submission_locator":"test-only/nonexistent","submission_ref":{"ref_id":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ref_type":"vasp_submission_request"},"project_root":"/project","background_monitor":false,"monitor_max_seconds":600,"monitor_poll_seconds":60,"monitor_options":{"stall_after":5}}}
+```
+
 ### Check for an existing job before a retry
 
 Pass an identifiable task and the relevant active jobs and ledger rows. This local example sends no scheduler request. `COMPLETING`, suspended and requeued jobs still block a repeat submission. For a matching job with an uncertain or truncated state, reconcile its identity and current scheduler status before retrying. A clear result describes only the supplied rows and grants no execution authority.
