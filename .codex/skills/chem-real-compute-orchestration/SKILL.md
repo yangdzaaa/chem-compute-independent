@@ -21,6 +21,8 @@ For interpreting scheduler outcomes, retrieve `review:R17` and `review:R18`, or 
 
 ## Core Rule
 
+连接中断或进程重启后，按[结果恢复与证据核对](references/storage.md)读取原任务、核对输出身份。回执丢失时先对账，不能据此重投。
+
 进程回执的 stdout_bytes_seen 和 stdout_sha256 描述收到的流。普通日志仅展示尾部，检查 stdout_truncated。清单等结构化回读发生 structured_stdout_truncated 时分批查询或走完整文件传输并核对文件哈希。超时或非零退出不能用局部输出推断数据完整，提交状态不明先对账。
 
 项目回收返回 `partial` 时只使用 `artifacts` 中已核对远端清单和本地哈希的文件。按原任务再次执行 `collect`，相同内容可复用。清单不可读时先恢复只读核查，同名文件冲突时保留原件。日志回读失败单独显示 `unavailable`，不能据此判断计算失败。启动诊断和信号扫描需要额外读取文件开头或扫描记录，只有尾部缓存时应补读。作业重排队后需核对新的 `allocation_epoch` 和最新日志，旧进度不能证明重启成功。
