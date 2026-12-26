@@ -116,6 +116,18 @@ class PlotStyle(PlotModel):
 class PlotSource(PlotModel):
     engine: str | None = None
     task_id: str | None = None
+    task_analysis_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    task_ids: list[str] = Field(default_factory=list, exclude_if=lambda v: not v)
+    point_sources: dict[str, dict[str, Any]] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    data_note: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    data_status: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    output_origin: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    analysis_input_identity: dict[str, dict[str, Any]] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    source_ref: dict[str, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    source_sha256: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    sample_index: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    spectrum_parameters: dict[str, Any] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    field_parameters: dict[str, Any] = Field(default_factory=dict, exclude_if=lambda v: not v)
     calculation_id: str | None = None
     analysis_id: str | None = None
     input_identity: dict[str, dict[str, Any]] = Field(default_factory=dict)
@@ -212,7 +224,14 @@ class ScientificPlot(PlotModel):
         for dataset in self.datasets:
             if (dataset.x_unit, dataset.y_unit) != (self.x_axis.unit, self.y_axis.unit):
                 raise ValueError("plot_overlay_requires_matching_units_or_explicit_data_conversion")
+            point_ids = [p.point_id for p in dataset.points if p.point_id is not None]
+            if len(set(point_ids)) != len(point_ids):
+                raise ValueError("plot_point_ids_must_be_unique_within_dataset")
+            if dataset.source.point_sources.keys() - set(point_ids):
+                raise ValueError("plot_point_source_target_missing")
         for annotation in self.annotations:
+            if annotation.point_id is not None and (not annotation.dataset_id or annotation.coordinates != "data"):
+                raise ValueError("plot_point_annotation_requires_dataset_and_data_coordinates")
             if annotation.dataset_id is not None:
                 dataset = next((item for item in self.datasets if item.dataset_id == annotation.dataset_id), None)
                 if dataset is None or (annotation.point_id is not None and not any(
