@@ -20,7 +20,9 @@ def input_evidence(path):
     if len(raw) > 1024 * 1024:
         raise ValueError("CP2K input exceeds the metadata inspection budget")
     values, sections, dependencies = {}, [], {}
-    constraints, bias, thermostat = set(), set(), {}
+    constraints, bias = set(), set()
+    thermostat = None
+    parameters = {}
     for line in raw.decode("utf-8").splitlines():
         if line.lstrip().startswith("@"):
             return dict(
@@ -41,6 +43,10 @@ def input_evidence(path):
             sections.pop()
         elif name.startswith("&"):
             sections.append(name[1:])
+            if sections == ["MOTION", "MD", "THERMOSTAT"]:
+                if thermostat is not None:
+                    raise ValueError("ambiguous CP2K input with multiple MD THERMOSTAT sections")
+                thermostat = {}
             if sections[:2] == ["MOTION", "CONSTRAINT"]:
                 constraints.add("/".join(sections[2:]) or "CONSTRAINT")
             if sections[:3] == ["MOTION", "FREE_ENERGY", "METADYN"] or (
@@ -50,9 +56,10 @@ def input_evidence(path):
         elif sections == ["MOTION", "FREE_ENERGY", "METADYN"] and name == "USE_PLUMED":
             _set(values, name, args)
         elif sections[:3] == ["MOTION", "MD", "THERMOSTAT"]:
-            thermostat.setdefault("kind", sections[-1])
-            if name == "TIMECON":
+            if len(sections) == 3 and name == "TYPE":
                 _set(thermostat, name, args)
+            elif len(sections) == 4 and name == "TIMECON":
+                _set(parameters.setdefault(sections[-1], {}), name, args)
         elif sections == ["GLOBAL"] and name in {"RUN_TYPE", "PROJECT", "PROJECT_NAME"}:
             _set(values, "RUN_TYPE" if name == "RUN_TYPE" else "PROJECT", args)
         elif sections == ["MOTION", "MD"] and name in {"TIMESTEP", "ENSEMBLE"}:
@@ -68,6 +75,17 @@ def input_evidence(path):
             dependencies[args[0]] = "restart_file_name"
     if sections:
         raise ValueError("CP2K input has an unterminated section")
+    if thermostat is not None:
+        # CP2K 7.1 MOTION/MD/THERMOSTAT/TYPE defaults to NOSE even if
+        # another parameter subsection (e.g. &CSVR) is present.
+        kind = _first(thermostat, "TYPE")
+        selected = kind or "NOSE"
+        thermostat = dict(
+            kind=selected,
+            kind_source="explicit" if kind else "cp2k_default",
+            inactive_parameter_sections=sorted(parameters.keys() - {selected}),
+            **parameters.get(selected, {}),
+        )
     timestep = values.get("TIMESTEP")
     dt = None
     if timestep:
@@ -104,6 +122,17 @@ def _set(values, name, args):
 
 def _first(values, name):
     return values[name][0].upper() if name in values else None
+
+
+def thermostat_matches(kind, reported):
+    """Return None when the native thermostat naming convention is unsupported."""
+    aliases = {
+        "CSVR": {"csvr", "canonical sampling/velocity rescaling"},
+        "NOSE": {"nose-hoover", "nose-hoover-chains"},
+    }
+    if kind not in aliases or not reported:
+        return None
+    return reported.casefold().replace("_", "-") in aliases[kind]
 
 
 def crosscheck_input(segment, evidence, frame):
