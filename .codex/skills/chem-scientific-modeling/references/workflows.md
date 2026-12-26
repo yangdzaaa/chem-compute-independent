@@ -27,7 +27,7 @@
 
 以固定第 0 行的 Cu–O 薄板为例，令 `pbc=[true,true,false]`。两份文件应各有一帧，保留整行冻结标记，Cu 应保持位置，允许相差整数个 a、b 晶格向量。沿非周期 c 轴平移一胞会改变几何。若有多帧、丢失冻结标记或固定原子移动，回到原始记录核对实际输入及最终帧。若原件含部分冻结，保留其原生表示，不要将其转成整行冻结。
 
-现有 [MLIP 调度脚本](../../../../tools/mcp/runtime/mlip_relax_dispatch.py) 的 `yzw_mlip_relax.v1` 需要明确的 `schema_version`、`status="executed"` 和 `cpu_only=true`。其 `abs(forces).max()` 是最大绝对笛卡尔分量，记录在 `record.metadata.force_max_ev_per_ang`（eV/Å），`record.max_force_ev_per_angstrom` 留空。用完整力向量和可动自由度复核原子力阈值，导入成功只说明预筛记录可读。
+现有 MLIP 调度脚本（源码 `tools/mcp/runtime/mlip_relax_dispatch.py`）的 `yzw_mlip_relax.v1` 需要明确的 `schema_version`、`status="executed"` 和 `cpu_only=true`。其 `abs(forces).max()` 是最大绝对笛卡尔分量，记录在 `record.metadata.force_max_ev_per_ang`（eV/Å），`record.max_force_ev_per_angstrom` 留空。用完整力向量和可动自由度复核原子力阈值，导入成功只说明预筛记录可读。
 
 ## 随机晶体、缺陷与筛选
 

@@ -86,8 +86,10 @@ Inspect current schemas for operation-specific resource and write limits.
 ### Elastic matrix conventions
 
 - `vasp_modeling_elastic_strains` takes full 3 × 3 deformation matrices in
-  `strain_matrices`. The adapter left-multiplies the row lattice by each
-  matrix. For a 1% increase in the first lattice vector use
+  `strain_matrices`. With row lattice A, the default `lattice_left` uses
+  `F @ A`. Set `deformation_convention="cartesian"` for `A @ F.T` with
+  fixed fractional coordinates. See the [tilted-cell example](../../chem-scientific-modeling/references/workflows.md).
+  For a 1% increase in the first lattice vector under the default convention use
   `[[1.01,0,0],[0,1,0],[0,0,1]]`. Check the resulting lattice and a finite,
   positive determinant before running calculations.
 - `vasp_modeling_elastic_analyze` takes dimensionless symmetric strain
