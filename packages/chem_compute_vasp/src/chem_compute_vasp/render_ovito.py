@@ -188,7 +188,7 @@ def _worker(request_file: Path) -> None:
 
     import numpy as np
     from ovito.io import import_file
-    from ovito.modifiers import PythonModifier, WrapPeriodicImagesModifier
+    from ovito.modifiers import PythonModifier
     from ovito.vis import TachyonRenderer, Viewport
 
     pipeline = import_file(str(raw_path), input_format="vasp")
@@ -235,6 +235,12 @@ def _worker(request_file: Path) -> None:
     )
 
     def apply_fixed_style(_frame: int, mutable_data: Any) -> None:
+        # A tiny negative fractional coordinate on a tilted cell face can
+        # otherwise be drawn one lattice vector away from its manifest.
+        mutable_data.particles_.positions_[:] = (
+            np.asarray(semantic.wrapped_fractional_coordinates)
+            @ np.asarray(semantic.lattice_angstrom)
+        )
         for particle_type in mutable_data.particles_.particle_types_.types_:
             style = species_style(str(particle_type.name), request.profile)
             color = _float_tuple(style["color_rgba"])
@@ -246,7 +252,6 @@ def _worker(request_file: Path) -> None:
             value / 255.0 for value in request.profile.cell_color_rgba[:3]
         )
 
-    pipeline.modifiers.append(WrapPeriodicImagesModifier())
     pipeline.modifiers.append(PythonModifier(function=apply_fixed_style))
     cell_visual = pipeline.compute().cell.vis
 

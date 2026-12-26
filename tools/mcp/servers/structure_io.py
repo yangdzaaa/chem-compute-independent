@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import tempfile
 from pathlib import Path
 
@@ -240,7 +241,7 @@ def structure_run_atomsk(arguments: JsonDict, *, process_executor) -> JsonDict:
         timeout_seconds=int(arguments.get("timeout_seconds") or 120),
         expected_outputs=[str(path) for path in arguments.get("expected_outputs") or []],
         tool_id="atomsk",
-        env_id="windows-wrapper",
+        env_id="windows-wrapper" if os.name == "nt" else "local-command",
         side_effect_level="P2_local_science_tool",
         qualification_boundary="atomsk command result only",
     )

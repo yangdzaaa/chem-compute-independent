@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import os
+import shutil
 import sys
 from contextlib import contextmanager
 from io import StringIO
@@ -84,6 +86,24 @@ def _router(root: Path, *, controlled=False):
     finally:
         process.stdin.close()
         process.wait(timeout=15)
+
+
+def test_local_atomsk_supercell_matches_periodic_distances(tmp_path):
+    if not shutil.which(os.getenv("CHEM_COMPUTE_COMMAND_ATOMSK", "atomsk")):
+        pytest.skip("native Atomsk unavailable")
+    name = "structure_run_atomsk"
+    args = _example(name, "cu_supercell", tmp_path)
+    folder = Path(args["workdir"])
+    folder.mkdir()
+    with _router(tmp_path) as run:
+        result = run(name, args)
+    assert result["status"] == "completed"
+    assert result["env_id"] == ("windows-wrapper" if os.name == "nt" else "local-command")
+    atoms = read(folder / "POSCAR", format="vasp")
+    assert atoms.get_chemical_formula() == "Cu8"
+    assert atoms.cell.lengths() == pytest.approx([7.2, 3.6, 3.6])
+    distances = atoms.get_all_distances(mic=True)
+    assert distances[np.triu_indices(8, 1)].min() == pytest.approx(3.6 / np.sqrt(2))
 
 
 def test_scan_mode_cluster_and_input_recovery(tmp_path):

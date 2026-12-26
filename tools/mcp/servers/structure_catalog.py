@@ -282,7 +282,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_run_atomsk",
-            description="Run the audited atomsk wrapper with explicit arguments.",
+            description="Run the configured local Atomsk executable with explicit arguments and expected outputs.",
             input_schema=object_schema(
                 {
                     "args": {"type": "array", "items": {"type": "string"}},

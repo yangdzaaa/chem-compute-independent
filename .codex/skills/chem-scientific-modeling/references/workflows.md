@@ -2,6 +2,16 @@
 
 调用 `chem_compute_list_tools` 核对现场参数。以下请求经 `chem_compute_call_tool` 执行。示例结构用于复核几何和数据交接，换体系时整体替换快照，包括原子身份、周期边界、约束和内容哈希。路径 `/project` 替换为已核实的本机项目根，每次选新的输出路径。
 
+## Atomsk 超胞和周期边界
+
+使用本机已配置的 Atomsk，在空目录中生成铜超胞。程序找不到时先检查本机命令路径，必要时显式设置 `CHEM_COMPUTE_COMMAND_ATOMSK`。保留已有同名结构。命令成功后独立读回 POSCAR，核对 8 个 Cu、边长 7.2、3.6、3.6 Å 和最近邻距离约 2.546 Å。示例晶格常数仅用于验证几何。
+
+```json mcp=structure_run_atomsk case=cu_supercell
+{"server":"structure","tool":"structure_run_atomsk","arguments":{"workdir":"/project/copper","args":["--create","fcc","3.60","Cu","-duplicate","2","1","1","POSCAR"],"expected_outputs":["POSCAR"],"timeout_seconds":30}}
+```
+
+在斜晶胞的周期边界，渲染使用与结构记录相同的折回分数坐标。顶视图中沿表面法向排列的原子可能互相遮挡。若能见度检查失败，保留原构型并核对侧视、斜视与原始坐标。不能由单张图断言原子缺失，也不能据此放行结构。
+
 ## Cu(111) 和 CO
 
 先用 `structure_python_probe` 复核主要库版本以及 `ase.Atoms`、`pymatgen.core.Structure` 能否导入。离线核对来源时可将已知 POSCAR 作为 `structure_resolve_source_record` 的 `fixture.content`，设置 `fixture.content_format="poscar"`、`write_source_artifact=true` 和新的 `source_artifact_dir`。文本快照保留空白和换行。把返回的 `source_record` 与 `task_family="slab"` 交给 `structure_prepare_canonical_package`，核对原件哈希和规范结构的元素。哈希冲突时保留现存文件，核实原件后在新目录重新建立记录。`fixture_replay` 只代表本地回放。

@@ -1,4 +1,6 @@
+import sys
 from dataclasses import replace
+from importlib.util import find_spec
 from pathlib import Path
 
 import pytest
@@ -6,6 +8,28 @@ from chem_compute_vasp.render_ovito import _require_ovito_profile
 
 import chem_compute_vasp as vasp
 from chem_compute_vasp import render_ovito
+
+
+def test_native_tilted_cell_faces_render_on_the_same_side_as_the_manifest(tmp_path):
+    if find_spec("ovito") is None:
+        pytest.skip("native OVITO unavailable")
+    python = Path(sys.executable)
+    profile = render_ovito.probe_ovito_render_profile(python)
+    source = tmp_path / "POSCAR"
+    # The signed round-off at x=0 used to wrap Cu onto the opposite face.
+    source.write_text(
+        "Cu slab\n1\n5.4 0 -5.4\n0 5.4 -5.4\n0 0 43.2\nCu\n3\nDirect\n"
+        "0 0 0.5\n-1e-15 0.3333333333333333 0.5\n0.6666666666666666 0 0.5\n",
+        encoding="utf-8",
+    )
+    folder = tmp_path / "output"
+    request = vasp.RawVaspRenderRequest.create(
+        raw_source=source, output_directory=folder,
+        profile=profile.for_system_kind("slab", surface_normal=(1.0, 1.0, 1.0)),
+    )
+    render_ovito.render_ovito_raw_vasp(request, python_executable=python)
+    for view in profile.required_view_ids:
+        assert (folder / f"{view}.png").is_file()
 
 
 @pytest.mark.parametrize(
