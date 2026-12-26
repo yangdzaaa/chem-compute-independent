@@ -493,6 +493,24 @@ def _validation_issues(error):
     yield error
 
 
+def _constraint_message(error: jsonschema.ValidationError) -> str:
+    # jsonschema messages often include repr(instance), even for a short object
+    # containing credentials. Only describe the public schema constraint.
+    rule = error.validator or "schema"
+    expected = error.validator_value
+    if isinstance(expected, (str, int, float, list)):
+        rendered = str(expected)
+        if len(rendered) <= 160:
+            if rule == "pattern":
+                return f"does not match pattern {rendered}"
+            if rule in {"minLength", "minItems"}:
+                return f"is too short ({rule} {rendered})"
+            if rule in {"maxLength", "maxItems"}:
+                return f"is too long ({rule} {rendered})"
+            return f"expected {rule} {rendered}"
+    return f"failed {rule} validation"
+
+
 def validate_mcp_arguments(schema: JsonDict, value: Any, *, path: str = "arguments") -> list[str]:
     validator = jsonschema.Draft202012Validator(schema)
     formatted: list[str] = []
@@ -541,13 +559,7 @@ def validate_mcp_arguments(schema: JsonDict, value: Any, *, path: str = "argumen
                     message += ", check alternatives: " + " or ".join(choices)
             formatted.append(message[:512])
             continue
-        message = error.message
-        if len(message) > 512:
-            expected = str(error.validator_value)
-            message = f"failed {error.validator} validation (input omitted)"
-            if len(expected) <= 160:
-                message += f", expected {expected}"
-        formatted.append(f"{location}: {message}")
+        formatted.append(f"{location}: {_constraint_message(error)}")
     return list(dict.fromkeys(formatted))
 
 

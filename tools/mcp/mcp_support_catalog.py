@@ -190,21 +190,34 @@ def local_runtime_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="local_run_python_env",
-            description="Run code, a script, or a module in a registered local Python environment.",
+            description=(
+                "Run exactly one of code, script or module in a registered local Python "
+                "environment. Replace /project with an existing absolute working directory."
+            ),
             input_schema=object_schema(
                 {
-                    "env_id": {"type": "string"},
+                    "env_id": {"type": "string", "pattern": r"\S"},
                     "code": {"type": "string"},
                     "script": {"type": "string"},
                     "module": {"type": "string"},
                     "args": {"type": "array", "items": {"type": "string"}},
-                    "workdir": {"type": "string"},
+                    "workdir": {"type": "string", "pattern": r"\S"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600},
                     "expected_outputs": {"type": "array", "items": {"type": "string"}},
                 },
                 required=["env_id", "workdir"],
-            ),
+            ) | {
+                # The handler strips each value and ignores blank alternatives.
+                "oneOf": [
+                    {"required": [key], "properties": {key: {"pattern": r"\S"}}}
+                    for key in ("code", "script", "module")
+                ],
+            },
             handler=_handlers['local_run_python_env'],
+            examples=({
+                "env_id": "main-python", "workdir": "/project",
+                "code": "import sys; print(sys.version)", "timeout_seconds": 10,
+            },),
         ),
     ]
 
