@@ -43,13 +43,9 @@ from mcp_remote_admission import (
 )
 
 
-def remote_tail_scheduler_logs(
-    arguments: JsonDict, *, process_executor, remote_executor
-) -> JsonDict:
-    backend = str(arguments.get("backend") or "remote").lower()
-    log_path = str(arguments["log_path"])
-    lines = int(arguments.get("lines") or 80)
-    if backend == "local":
+def local_log_tail(log_path: str, lines: int) -> JsonDict:
+    """Read a bounded local log suffix for scheduler and engine previews."""
+    try:
         path = Path(log_path).resolve()
         if not stat.S_ISREG(path.stat().st_mode):
             return {"status": "BLOCK", "blockers": ["scheduler_log_not_regular_file"]}
@@ -70,8 +66,22 @@ def remote_tail_scheduler_logs(
                 newlines += chunk.count(b"\n")
                 chunks.append(chunk)
         content = b"".join(reversed(chunks)).decode("utf-8", errors="replace").splitlines()
-        return {"status": "ok", "backend": backend, "path": str(path), "lines": content[-lines:],
+        return {"status": "ok", "backend": "local", "path": str(path), "lines": content[-lines:],
                 "bytes_read": end - offset, "truncated": offset > 0 and len(content) <= lines}
+    except FileNotFoundError:
+        return {"status": "BLOCK", "blockers": ["missing_input"]}
+    except (OSError, RuntimeError, ValueError):
+        return {"status": "BLOCK", "blockers": ["scheduler_log_unreadable"]}
+
+
+def remote_tail_scheduler_logs(
+    arguments: JsonDict, *, process_executor, remote_executor
+) -> JsonDict:
+    backend = str(arguments.get("backend") or "remote").lower()
+    log_path = str(arguments["log_path"])
+    lines = int(arguments.get("lines") or 80)
+    if backend == "local":
+        return local_log_tail(log_path, lines)
     result = remote_tail_file(
         {
             "target": arguments.get("target"),

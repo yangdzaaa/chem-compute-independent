@@ -1147,14 +1147,14 @@ def real_run_tools(_handlers, native_output_definitions, native_output_schema, s
         ToolSpec(
             name="chem_compute_real_run_preview",
             description=(
-                "Plan or execute a bounded read-only remote file preview through existing MCP "
+                "Plan or execute a bounded local or remote file preview through existing MCP "
                 "tail/log tools without promoting preview text to evidence."
             ),
             input_schema=object_schema(
                 {
                     "engine": {"type": "string"},
                     "target": {"type": "string"},
-                    "backend": {"type": "string"},
+                    "backend": {"type": "string", "enum": ["local", "remote"], "default": "remote"},
                     "path": {"type": "string"},
                     "log_path": {"type": "string"},
                     "lines": {"type": "integer", "minimum": 1, "maximum": 5000},

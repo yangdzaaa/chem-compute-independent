@@ -6,7 +6,42 @@ import pytest
 from _mcp_router_cases import router_project_identity as router_project_identity
 from _mcp_router_cases import write_router_authorization_ticket
 from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module, router_stub_result
-from _mcp_test_helpers import write_completed_vasp_task
+from _mcp_test_helpers import (
+    call_mcp_tool,
+    initialize_mcp,
+    skill_example,
+    start_mcp_server,
+    write_completed_vasp_task,
+)
+
+
+def test_recovered_log_preview_is_bounded_and_never_calls_a_remote_reader(tmp_path):
+    name = "chem_compute_real_run_preview"
+    args = skill_example(
+        "chem-real-compute-orchestration", name, case="recovered-tail", reference="methods.md",
+    )
+    log = tmp_path / "output.log"
+    log.write_bytes(b"x\n" * 100_000 + "末步能量\r\nstep 2\n".encode())
+    with start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_COMMAND_SSH": str(tmp_path / "no-remote-client"),
+    }) as proc:
+        initialize_mcp(proc)
+        for index, engine in enumerate(("vasp", "gaussian"), 2):
+            params = dict(args, engine=engine, path=str(log))
+            plan = call_mcp_tool(proc, name, dict(params, execute=False), index * 5)
+            assert plan["target_tool"]["arguments"]["backend"] == "local"
+            preview = call_mcp_tool(proc, name, params, index * 5 + 1)
+            assert preview["read_only_preview_executed"] and not preview["remote_read_executed"]
+            assert not preview["can_promote_to_success"] and not preview["content_is_claim_evidence"]
+            content = preview["result"]
+            assert content["lines"] == ["末步能量", "step 2"]
+            assert content["bytes_read"] < log.stat().st_size and not content["truncated"]
+            for offset, path in enumerate((tmp_path, tmp_path / "missing"), 2):
+                blocked = call_mcp_tool(proc, name, dict(params, path=str(path)), index * 5 + offset)
+                assert not blocked["read_only_preview_executed"] and not blocked["remote_read_executed"]
+                assert blocked["result"]["blockers"]
 
 
 def test_compute_router_real_run_collect_schema_describes_explicit_execution() -> None:

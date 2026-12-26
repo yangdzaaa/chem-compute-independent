@@ -18,6 +18,7 @@ from mcp_operation_values import optional_string as optional_string
 from mcp_operation_values import positive_int as positive_int
 from mcp_operation_values import quote_linux as quote_linux
 from mcp_operation_values import quote_linux_args as quote_linux_args
+from mcp_scheduler import local_log_tail
 
 
 def remote_gaussian_status(arguments: JsonDict) -> JsonDict:
@@ -59,17 +60,11 @@ def remote_gaussian_tail_log(arguments: JsonDict) -> JsonDict:
     lines = int(arguments.get("lines") or 200)
     log_path = str(arguments["log_path"])
     if backend == "local":
-        path = Path(log_path).resolve()
-        if not path.exists():
-            return gaussian_remote_boundary(
-                {"blockers": ["missing_input"], "log_path": str(path)},
-                status="BLOCK",
-                side_effect_level="P0_readonly",
-            )
-        text_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]
+        result = local_log_tail(log_path, lines)
+        result["log_path"] = result.pop("path", str(Path(log_path).absolute()))
         return gaussian_remote_boundary(
-            {"log_path": str(path), "lines": text_lines},
-            status="ok",
+            result,
+            status=result["status"],
             side_effect_level="P0_readonly",
         )
     result = remote_tail_file(arguments | {"path": log_path, "lines": lines})

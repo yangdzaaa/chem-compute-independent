@@ -1,5 +1,13 @@
 # Chem Compute shared scientific execution
 
+### Preview a recovered log locally
+
+For a downloaded VASP or Gaussian text log, select `backend=local` explicitly. The local tail reader limits bytes and returns the last requested lines. Check `truncated` before interpreting the first returned line. Missing files and non-regular files block preview. The default backend is remote. Use the parser and qualification tools to assess completion and convergence.
+
+```json mcp=chem_compute_real_run_preview case=recovered-tail
+{"engine":"vasp","backend":"local","path":"/project/calculations/Si/OUTCAR","lines":2,"execute":true}
+```
+
 ### VASP submission and monitoring
 
 `submit_canonical_vasp_task` and its alias `remote_submit_canonical_vasp_task` take an existing request ID, locator and sealed reference. The MCP layer uses `project_root`, `background_monitor`, `monitor_max_seconds`, `monitor_poll_seconds` and `monitor_options` for follow-up only. They cannot change the sealed inputs or confer permission to submit. If registration fails after submission, reconcile the returned job ID and repair monitoring without submitting again.

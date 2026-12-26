@@ -910,6 +910,12 @@ def chem_compute_real_run_status(arguments: JsonDict) -> JsonDict:
 
 def chem_compute_real_run_preview(arguments: JsonDict) -> JsonDict:
     engine = normalize_engine_name(arguments.get("engine"))
+    backend = str(arguments.get("backend") or "remote").strip().lower()
+    if backend not in {"local", "remote"}:
+        return lifecycle_planned_response(
+            engine=engine, action="preview", target_tool={}, status="BLOCK",
+            extra={"blockers": ["unsupported_preview_backend"]},
+        )
     path = optional_string(arguments.get("path")) or optional_string(arguments.get("log_path"))
     if not path:
         return lifecycle_planned_response(
@@ -924,7 +930,15 @@ def chem_compute_real_run_preview(arguments: JsonDict) -> JsonDict:
         tool = "remote_gaussian_tail_log"
         target_args = {
             "target": arguments.get("target"),
-            "backend": arguments.get("backend"),
+            "backend": backend,
+            "log_path": path,
+            "lines": arguments.get("lines") or 200,
+        }
+    elif engine == "vasp" and backend == "local":
+        server = "remote-cluster"
+        tool = "remote_tail_scheduler_logs"
+        target_args = {
+            "backend": backend,
             "log_path": path,
             "lines": arguments.get("lines") or 200,
         }
@@ -953,7 +967,6 @@ def chem_compute_real_run_preview(arguments: JsonDict) -> JsonDict:
             target_tool=target_tool,
             extra={"preview_execution_required": True},
         )
-    backend = str(arguments.get("backend") or "remote").lower()
     ticket_path_value = optional_string(arguments.get("authorization_ticket_path"))
     # Log tailing is read-only.  It may proceed without a user-authored
     # ticket; remote path and transport checks remain enforced by the target
