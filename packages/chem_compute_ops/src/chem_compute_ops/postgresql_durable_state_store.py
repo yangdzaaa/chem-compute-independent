@@ -19,6 +19,7 @@ from datetime import datetime
 from typing import Any
 from urllib.parse import urlsplit
 
+from chem_compute_core._postgresql_connections import lock_schema_initialization
 from chem_compute_core.durable_state import (
     DurableStateKey,
     DurableStateRecord,
@@ -183,29 +184,55 @@ class PostgresqlDurableStateStore:
             conditions.append("entity_id = ANY(%s)")
             parameters.append(entity_ids)
         for field, value in (payload_equals or {}).items():
-            conditions.append("payload_json::jsonb #>> %s::text[] = %s")
+            # A numeric lookalike must not match a string run ID.
+            conditions.append("payload_json::jsonb #> %s::text[] = to_jsonb(%s::text)")
             parameters.extend([field.split("."), value])
         filters = " and ".join(conditions)
-        if include_total:
-            total_row = self._fetchone(
-                f"select count(*) from {self.schema}.durable_state_records where " + filters,
-                tuple(parameters),
-            )
-            total = int(total_row[0]) if total_row else 0
+        boundary = ""
         if before:
-            filters += " and (recorded_at < %s or (recorded_at = %s and entity_id < %s))"
-            parameters.extend([before[0], before[0], before[1]])
-        rows = self._fetchall(
-            f"select scope, entity_id, schema_ref, revision, payload_json, payload_sha256, "
-            f"recorded_at from {self.schema}.durable_state_records where " + filters
-            + " order by recorded_at desc, entity_id desc limit %s",
-            (*parameters, limit),
-        )
+            boundary = "(recorded_at, entity_id) < (%s, %s)"
+            parameters.extend(before)
+        table = f"{self.schema}.durable_state_records"
+        if include_total:
+            # One statement, one snapshot. Share only matching keys and
+            # timestamps; load payloads for this page. Preserve the unpaged
+            # count even when the cursor is past the last record.
+            rows = self._fetchall(
+                f"""
+                WITH matched AS (
+                    SELECT entity_id, recorded_at FROM {table} WHERE {filters}
+                ), page AS (
+                    SELECT entity_id, recorded_at FROM matched
+                    {"WHERE " + boundary if boundary else ""}
+                    ORDER BY recorded_at DESC, entity_id DESC LIMIT %s
+                )
+                SELECT r.scope, r.entity_id, r.schema_ref, r.revision, r.payload_json,
+                       r.payload_sha256, r.recorded_at, totals.n
+                FROM (SELECT count(*) AS n FROM matched) totals
+                LEFT JOIN page p ON true
+                LEFT JOIN {table} r ON r.scope = %s AND r.entity_id = p.entity_id
+                ORDER BY p.recorded_at DESC, p.entity_id DESC
+                """,
+                (*parameters, limit, scope),
+            )
+            total = int(rows[0][-1]) if rows else 0
+            if rows and rows[0][0] is None:
+                return [], total
+        else:
+            if boundary:
+                filters += " and " + boundary
+            rows = self._fetchall(
+                "select scope, entity_id, schema_ref, revision, payload_json, payload_sha256, "
+                f"recorded_at from {table} where {filters} "
+                "order by recorded_at desc, entity_id desc limit %s",
+                (*parameters, limit),
+            )
+            total = len(rows)
         records = [
             _record_from_row(row, expected_key=DurableStateKey(scope=row[0], entity_id=row[1]))
             for row in rows
         ]
-        return records, total if include_total else len(records)
+        return records, total
 
     def read_revision(self, key: DurableStateKey, revision: int) -> DurableStateRecord | None:
         checked = DurableStateKey.model_validate(key.model_dump(mode="python"))
@@ -236,36 +263,28 @@ class PostgresqlDurableStateStore:
                 connection.transaction(),
                 connection.cursor() as cursor,
             ):
-                cursor.execute(
-                    f"select scope, entity_id, schema_ref, revision, payload_json, "
+                select_current = (
+                    "select scope, entity_id, schema_ref, revision, payload_json, "
                     f"payload_sha256, recorded_at from {self.schema}.durable_state_records "
-                    "where scope = %s and entity_id = %s for update",
-                    (checked.key.scope, checked.key.entity_id),
+                    "where scope = %s and entity_id = %s for update"
                 )
+                parameters = (checked.key.scope, checked.key.entity_id)
+                cursor.execute(select_current, parameters)
                 row = cursor.fetchone()
                 current = None if row is None else _record_from_row(row, expected_key=checked.key)
-                requested_sha256 = _payload_json_and_sha256(checked.payload)[1]
-                if (
-                    current is not None
-                    and current.schema_ref == checked.schema_ref
-                    and current.payload_sha256 == requested_sha256
-                ):
-                    return DurableStateWriteReceipt(
-                        status=DurableStateWriteStatus.IDEMPOTENT_REPLAY,
-                        current_revision=current.revision,
-                        record=current,
-                    )
+                payload_json, requested_sha256 = _payload_json_and_sha256(checked.payload)
+                outcome = _existing_outcome(current, checked, requested_sha256)
+                if outcome is not None:
+                    return outcome
                 current_revision = 0 if current is None else current.revision
-                if current_revision != checked.expected_revision:
-                    return _conflict(current_revision, current)
-                record = DurableStateRecord.issue(
+                record = DurableStateRecord(
                     key=checked.key,
                     schema_ref=checked.schema_ref,
                     revision=current_revision + 1,
                     payload=checked.payload,
+                    payload_sha256=requested_sha256,
                     recorded_at=checked.recorded_at,
                 )
-                payload_json, _ = _payload_json_and_sha256(record.payload)
                 values = (
                     record.key.scope,
                     record.key.entity_id,
@@ -276,7 +295,8 @@ class PostgresqlDurableStateStore:
                     record.recorded_at.isoformat(),
                 )
                 if current is None:
-                    # A concurrent first writer wins; the loser reports a conflict.
+                    # An absent key has no row to lock. Reread a concurrent
+                    # winner before classifying this attempt as a replay/conflict.
                     cursor.execute(
                         f"insert into {self.schema}.durable_state_records "
                         "(scope, entity_id, schema_ref, revision, payload_json, "
@@ -285,7 +305,16 @@ class PostgresqlDurableStateStore:
                         values,
                     )
                     if cursor.rowcount != 1:
-                        return _conflict(0, None)
+                        cursor.execute(select_current, parameters)
+                        winner = cursor.fetchone()
+                        if winner is None:
+                            raise DurableStateIntegrityError("durable state winner unavailable")
+                        outcome = _existing_outcome(
+                            _record_from_row(winner, expected_key=checked.key), checked, requested_sha256,
+                        )
+                        if outcome is None:
+                            raise DurableStateIntegrityError("durable state winner revision invalid")
+                        return outcome
                     status = DurableStateWriteStatus.CREATED
                 else:
                     cursor.execute(
@@ -300,12 +329,14 @@ class PostgresqlDurableStateStore:
                             "durable state compare-and-set lost its row lock"
                         )
                     status = DurableStateWriteStatus.UPDATED
-                history_json, history_sha256 = (
-                    _payload_json_and_sha256(history_payload)
-                    if history_payload is not None
-                    else (payload_json, record.payload_sha256)
-                )
                 if retain_history:
+                    history_json, history_sha256 = payload_json, record.payload_sha256
+                    if history_payload is not None:
+                        history = DurableStateRecord.issue(
+                            key=record.key, schema_ref=record.schema_ref, revision=record.revision,
+                            payload=history_payload, recorded_at=record.recorded_at,
+                        )
+                        history_json, history_sha256 = _payload_json_and_sha256(history.payload)
                     cursor.execute(
                         f"insert into {self.schema}.durable_state_record_history "
                         "(scope, entity_id, schema_ref, revision, payload_json, "
@@ -340,6 +371,18 @@ class PostgresqlDurableStateStore:
 
     # -- internals -------------------------------------------------------------
 
+    def _tables_present(self, connection: Any) -> bool:
+        (present,) = connection.execute(
+            "select count(*) from pg_catalog.pg_class "
+            "where relnamespace = (select oid from pg_catalog.pg_namespace where nspname = %s) "
+            "and relname in ('durable_state_records', 'durable_state_record_history') "
+            "and relkind in ('r', 'p')",
+            (self.schema,),
+        ).fetchone()
+        if present == 1:
+            raise DurableStateIntegrityError("durable state tables incomplete")
+        return present == 2
+
     def _initialize(self) -> None:
         psycopg = _psycopg()
         statements = [
@@ -357,6 +400,13 @@ class PostgresqlDurableStateStore:
         ]
         try:
             with self._connect() as connection, connection.transaction():
+                # Warm project opens need neither DDL nor an advisory lock.
+                if self._tables_present(connection):
+                    return
+                lock_schema_initialization(connection, self.schema)
+                # A peer may have committed the whole schema while we waited.
+                if self._tables_present(connection):
+                    return
                 for statement in statements:
                     connection.execute(statement)
         except psycopg.Error as exc:
@@ -384,10 +434,21 @@ class PostgresqlDurableStateStore:
                 if self.read_only:
                     connection.execute("set transaction read only")
                 return list(connection.execute(query, params).fetchall())
-        except psycopg.errors.UndefinedTable:
-            # A schema nobody has written to yet holds no records; read-only
-            # stores never create tables, so treat this as empty, not corrupt.
-            return []
+        except psycopg.errors.UndefinedTable as exc:
+            # Only an uninitialized read-only store can safely report no rows.
+            # A missing half of a previously written pair must not reset a task.
+            if self.read_only:
+                try:
+                    with self._connect() as connection, connection.transaction():
+                        connection.execute("set transaction read only")
+                        if not self._tables_present(connection):
+                            return []
+                        # Initialization committed between the failed lookup
+                        # and this probe. Retry only this read, once.
+                        return list(connection.execute(query, params).fetchall())
+                except psycopg.Error as probe_error:
+                    raise DurableStateIntegrityError("durable state read failed") from probe_error
+            raise DurableStateIntegrityError("durable state tables incomplete") from exc
         except psycopg.Error as exc:
             raise DurableStateIntegrityError("durable state read failed") from exc
 
@@ -408,9 +469,18 @@ def _psycopg_pool() -> Any:
     return psycopg_pool
 
 
-def _conflict(
-    current_revision: int, current: DurableStateRecord | None
-) -> DurableStateWriteReceipt:
+def _existing_outcome(
+    current: DurableStateRecord | None, request: DurableStateWriteRequest, digest: str,
+) -> DurableStateWriteReceipt | None:
+    if current is not None and current.schema_ref == request.schema_ref and current.payload_sha256 == digest:
+        return DurableStateWriteReceipt(
+            status=DurableStateWriteStatus.IDEMPOTENT_REPLAY,
+            current_revision=current.revision,
+            record=current,
+        )
+    current_revision = current.revision if current else 0
+    if current_revision == request.expected_revision:
+        return None
     return DurableStateWriteReceipt(
         status=DurableStateWriteStatus.CONFLICT,
         current_revision=current_revision,

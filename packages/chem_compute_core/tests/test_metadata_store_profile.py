@@ -8,6 +8,7 @@ from chem_compute_core import (
     MetadataStoreMigration,
     MetadataStoreMigrationPlan,
     MetadataStoreProfile,
+    MetadataStoreRecord,
     MetadataStoreTransactionRequest,
     SideEffectLevel,
     StoragePlane,
@@ -117,6 +118,34 @@ def test_postgresql_metadata_profile_binds_secrets_schema_and_side_effect_scope(
         _postgresql_profile(
             shared_infrastructure_allowed=True,
             ssl_mode="disable",
+        )
+
+
+@pytest.mark.parametrize("endpoint", ["localhost:0/db", "localhost:65536/db", "localhost:abc/db"])
+def test_postgresql_rejects_invalid_port_before_connection(endpoint):
+    with pytest.raises(ValueError):
+        _postgresql_profile(database_uri="postgresql://" + endpoint)
+
+
+def test_queue_consumers_revalidate_copied_profile_before_connection():
+    from chem_compute_core import PostgresqlQueueConsumer, PostgresqlRunnerRegistry
+
+    pytest.importorskip("psycopg2")
+    profile = _postgresql_profile().model_copy(update={"statement_timeout_ms": 0})
+    for consumer in (PostgresqlRunnerRegistry, PostgresqlQueueConsumer):
+        with pytest.raises(ValueError, match="statement_timeout_ms"):
+            consumer(profile=profile)
+
+
+def test_duplicate_metadata_idempotency_key_is_rejected_before_writing():
+    with pytest.raises(ValueError, match="idempotency"):
+        MetadataStoreTransactionRequest(
+            transaction_id="batch", profile=_postgresql_profile(),
+            requested_side_effect_level=SideEffectLevel.P4,
+            records=tuple(
+                MetadataStoreRecord(record_id=key, record_type="task", authoritative_refs=(key,),
+                                    idempotency_key="same") for key in ("one", "two")
+            ),
         )
 
 

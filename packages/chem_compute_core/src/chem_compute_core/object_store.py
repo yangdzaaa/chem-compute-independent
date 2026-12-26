@@ -6,7 +6,7 @@ from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from typing import Protocol, runtime_checkable
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -358,6 +358,20 @@ class ObjectStoreWriteReceipt(BaseModel):
     def validate_receipt_digest(cls, value: str | None) -> str | None:
         return _validated_sha256(value) if value is not None else None
 
+    @model_validator(mode="after")
+    def validate_storage_evidence(self) -> ObjectStoreWriteReceipt:
+        if self.status == ObjectStoreWriteStatus.DENIED:
+            if self.artifact_receipt is not None or self.retention_verified:
+                raise ValueError("denied write cannot attest storage")
+            return self
+        if self.blockers or self.authorization_gate.status != GateStatus.PASS:
+            raise ValueError("stored artifact requires successful admission")
+        if not self.object_uri or not self.manifest_uri or not self.manifest_sha256:
+            raise ValueError("stored artifact requires object and manifest identity")
+        _check_retention(self)
+        _check_artifact_binding(self, self.byte_size)
+        return self
+
 
 class ObjectStoreReadReceipt(BaseModel):
     model_config = ConfigDict(frozen=True)
@@ -392,6 +406,53 @@ class ObjectStoreReadReceipt(BaseModel):
     @classmethod
     def validate_read_digest(cls, value: str) -> str:
         return _validated_sha256(value)
+
+    @model_validator(mode="after")
+    def validate_read_evidence(self) -> ObjectStoreReadReceipt:
+        _check_retention(self)
+        if self.integrity_verified:
+            _check_artifact_binding(self, len(self.content))
+            if (
+                self.artifact_receipt.media_type != self.media_type
+                or self.artifact_receipt.role != self.role
+                or self.artifact_receipt.producing_run_id != self.producing_run_id
+                or sha256(self.content).hexdigest() != self.content_sha256
+            ):
+                raise ValueError("artifact read content or producing run mismatch")
+        return self
+
+
+def _check_retention(receipt: ObjectStoreReadReceipt | ObjectStoreWriteReceipt) -> None:
+    if not receipt.retention_verified:
+        return
+    if (
+        receipt.retention_mode is None
+        or receipt.retain_until is None
+        or receipt.retain_until.utcoffset() is None
+    ):
+        raise ValueError("verified retention requires a mode and timezone-aware deadline")
+    for uri, version in (
+        (receipt.object_uri, receipt.object_version_id),
+        (receipt.manifest_uri, receipt.manifest_version_id),
+    ):
+        if not uri or not version or not uri.startswith("s3://") or not uri.endswith(
+            "?versionId=" + quote(version, safe="")
+        ):
+            raise ValueError("verified retention requires matching object and manifest versions")
+
+
+def _check_artifact_binding(
+    receipt: ObjectStoreReadReceipt | ObjectStoreWriteReceipt, size: int,
+) -> None:
+    artifact = receipt.artifact_receipt
+    if artifact is None:
+        raise ValueError("stored object requires an artifact receipt")
+    if artifact.sha256 != receipt.content_sha256:
+        raise ValueError("artifact receipt content hash mismatch")
+    if artifact.byte_size != size:
+        raise ValueError("artifact receipt byte size mismatch")
+    if artifact.uri != receipt.object_uri or artifact.producer_ref != receipt.producer_ref:
+        raise ValueError("artifact receipt object URI or producer mismatch")
 
 
 class ObjectStoreRollbackRequest(BaseModel):

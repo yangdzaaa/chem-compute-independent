@@ -62,24 +62,33 @@ def publish_new_bytes(
         raise FileExistsError(f"cannot replace existing destination: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     staging_path = None
+    staged_identity = None
     try:
         with tempfile.NamedTemporaryFile(
             mode="wb", dir=path.parent, prefix=".chem-publish-", suffix=".tmp", delete=False
         ) as handle:
             staging_path = Path(handle.name)
-            written = handle.write(data)
-            if written != len(data):
-                raise OSError("incomplete staging file write")
-            handle.flush()
-            os.fsync(handle.fileno())
+            staged_identity = os.fstat(handle.fileno())
+            current = _write_and_sync(handle, data)
+            if _file_identity(staging_path.lstat()) != _file_identity(current):
+                raise ValueError("staging identity changed before publication")
         os.link(staging_path, path)
-        return written
+        published = path.lstat()
+        if (
+            published.st_nlink != 2
+            or _file_identity(published)[:5] != _file_identity(current)[:5]
+            or _file_identity(staging_path.lstat()) != _file_identity(published)
+        ):
+            raise ValueError("publication identity changed; retain final name")
+        return len(data)
     finally:
-        if staging_path is not None:
+        if staging_path is not None and staged_identity is not None:
             primary_error = sys.exception()
             try:
-                staging_path.unlink(missing_ok=True)
-            except OSError as cleanup_error:
+                if not os.path.samestat(staged_identity, staging_path.lstat()):
+                    raise ValueError("staging identity changed; refusing cleanup")
+                staging_path.unlink()
+            except (OSError, ValueError) as cleanup_error:
                 if primary_error is None:
                     raise
                 primary_error.add_note(f"staging cleanup failed: {cleanup_error}")
@@ -107,6 +116,22 @@ def _file_identity(value: os.stat_result) -> tuple[int, ...]:
         value.st_ctime_ns,
         value.st_nlink,
     )
+
+
+def _write_and_sync(handle: IO[bytes], data: bytes) -> os.stat_result:
+    if handle.write(data) != len(data):
+        raise OSError("incomplete staging file write")
+    handle.flush()
+    fd = handle.fileno()
+    before = os.fstat(fd)
+    os.fsync(fd)
+    after = os.fstat(fd)
+    if (
+        after.st_nlink != 1 or after.st_size != len(data)
+        or _file_identity(before) != _file_identity(after)
+    ):
+        raise ValueError("staging identity changed during sync")
+    return after
 
 
 def _fdopen(descriptor: int, mode: str) -> IO[Any]:
@@ -141,13 +166,8 @@ def _publish_at(
     try:
         with _fdopen(descriptor, "wb") as handle:
             staged_identity = os.fstat(handle.fileno())
-            written = handle.write(data)
-            if written != len(data):
-                raise OSError("incomplete staging file write")
-            handle.flush()
-            os.fsync(handle.fileno())
+            current = _write_and_sync(handle, data)
             before_link = os.stat(staging, dir_fd=parent_fd, follow_symlinks=False)
-            current = os.fstat(handle.fileno())
             if _file_identity(before_link) != _file_identity(current):
                 raise ValueError("pinned staging identity changed")
             if on_staged is not None:
@@ -171,7 +191,7 @@ def _publish_at(
                 or after.st_nlink != 2
             ):
                 raise ValueError("pinned publication identity changed; retain final name")
-        return written
+        return len(data)
     finally:
         primary_error = sys.exception()
         try:
@@ -295,11 +315,11 @@ class PinnedOutputDirectory:
             before = os.fstat(handle.fileno())
             if _file_identity(before_path) != _file_identity(before):
                 raise ValueError("pinned output file changed before read")
-            data = handle.read(max_bytes + 1)
+            data = handle.read(before.st_size + 1)
             after = os.fstat(handle.fileno())
             path_after = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
             if (
-                len(data) > max_bytes
+                len(data) != before.st_size
                 or _file_identity(before) != _file_identity(after)
                 or _file_identity(after) != _file_identity(path_after)
             ):
@@ -314,9 +334,12 @@ class PinnedOutputDirectory:
         alias, retained = _single_name(Path(alias)), _single_name(Path(retained))
         if alias == retained:
             raise ValueError("linked pair requires distinct names")
+        self.verify()
+        before = _file_identity(os.stat(alias, dir_fd=self.fd, follow_symlinks=False))
+        # Both names must bind the same inode before and after the read.
+        # Reading through the second name would duplicate the entire payload.
         data, identity = self._read_bytes(retained, max_bytes=max_bytes, expected_links=2)
-        other, other_identity = self._read_bytes(alias, max_bytes=max_bytes, expected_links=2)
-        if other != data or other_identity != identity:
+        if before != identity:
             raise ValueError("linked pair identity differs")
         if any(
             _file_identity(os.stat(name, dir_fd=self.fd, follow_symlinks=False)) != identity

@@ -21,6 +21,13 @@ class ProvenanceEventCreate(BaseModel):
     evidence_level: str = "dry_run"
     metadata: dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("input_refs", "output_refs")
+    @classmethod
+    def validate_refs(cls, refs: list[str]) -> list[str]:
+        if any(not ref.strip() for ref in refs):
+            raise ValueError("provenance references cannot be blank")
+        return refs
+
     @field_validator("evidence_level")
     @classmethod
     def validate_evidence_level(cls, evidence_level: str) -> str:

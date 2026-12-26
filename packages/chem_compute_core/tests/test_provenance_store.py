@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import get_type_hints
 
@@ -10,7 +11,9 @@ from pydantic import ValidationError
 
 from chem_compute_core import (
     PROVENANCE_STORE_CONTRACT_VERSION,
+    AuthorizationTicketModel,
     DomainRef,
+    ObjectStoreNamespacePolicy,
     ProvenanceGraph,
     ProvenanceGraphEdge,
     ProvenanceGraphNode,
@@ -22,9 +25,103 @@ from chem_compute_core import (
     ProvenanceRelation,
     ProvenanceStore,
     ResultPackage,
+    SideEffectLevel,
+    build_local_object_store_profile,
     canonical_provenance_graph_bytes,
     reconstruct_result_package,
 )
+from chem_compute_ops import ArtifactBackedProvenanceStore, LocalArtifactStoreAdapter
+
+
+@pytest.fixture
+def local_roundtrip(tmp_path):
+    profile = build_local_object_store_profile(
+        profile_id="local.graph", base_path=str(tmp_path / "store"), authorization_ref="local",
+    )
+    store = ArtifactBackedProvenanceStore(
+        artifact_store=LocalArtifactStoreAdapter(profile),
+        profile=profile,
+        namespace_policy=ObjectStoreNamespacePolicy(
+            namespace_id="project", allowed_prefixes=("provenance/",), max_object_bytes=16384,
+        ),
+    )
+    request = ProvenanceGraphWriteRequest(
+        graph=_graph(), producer_ref="analysis", producing_run_id="run.one",
+        authorization_ticket=AuthorizationTicketModel(
+            authorization_ticket_id="ticket.local", approval_decision_ref="approval.local",
+            side_effect_level=SideEffectLevel.P3, allowed_actions=["object_store.write"],
+            runner_profile_refs=[profile.profile_id], resource_limits={"storage_bytes": 16384},
+            target_environment="local", stop_conditions=["fixture only"],
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        ),
+        operator="test", purpose="local readback", idempotency_key="graph.one",
+    )
+    written = store.write(request)
+    loaded = store.read(ProvenanceGraphReadRequest(storage_ref=written.storage_ref))
+    return written, loaded
+
+
+@pytest.mark.parametrize("field", ["profile_id", "namespace_id", "manifest_sha256"])
+def test_storage_identity_survives_receipt_serialization(local_roundtrip, field):
+    for receipt in local_roundtrip:
+        payload = receipt.model_dump()
+        assert type(receipt).model_validate(payload) == receipt
+        payload["artifact_store_receipt"][field] = "a" * 64
+        with pytest.raises(ValidationError):
+            type(receipt).model_validate(payload)
+
+
+@pytest.mark.parametrize("change", ["bytes", "run", "size", "lineage", "graph", "unverified"])
+def test_readback_rejects_disconnected_evidence(local_roundtrip, change):
+    _, loaded = local_roundtrip
+    payload = loaded.model_dump()
+    store = payload["artifact_store_receipt"]
+    if change == "bytes":
+        store["content"] = b"x" * len(store["content"])
+    elif change == "run":
+        store["artifact_receipt"]["producing_run_id"] = "run.other"
+    elif change == "size":
+        store["artifact_receipt"]["byte_size"] += 1
+    elif change == "lineage":
+        payload["result_lineage"]["result_package"]["limitations"] = ["different"]
+    elif change == "graph":
+        payload["graph"]["result_state"] = "changed"
+    else:
+        store["integrity_verified"] = False
+    with pytest.raises(ValidationError):
+        ProvenanceGraphReadReceipt.model_validate(payload)
+
+
+def test_write_receipt_cannot_assert_storage_without_matching_manifest(local_roundtrip):
+    written, _ = local_roundtrip
+    for field, value in (("manifest_uri", None), ("byte_size", 0), ("blockers", ("blocked",))):
+        payload = written.artifact_store_receipt.model_dump()
+        payload[field] = value
+        with pytest.raises(ValidationError):
+            type(written.artifact_store_receipt).model_validate(payload)
+
+
+def test_retention_attestation_requires_both_bound_versions(local_roundtrip):
+    for bundle in local_roundtrip:
+        receipt = bundle.artifact_store_receipt
+        payload = receipt.model_dump()
+        payload["retention_verified"] = True
+        with pytest.raises(ValidationError, match="retention"):
+            type(receipt).model_validate(payload)
+        payload.update(
+            object_uri="s3://bucket/data?versionId=data%2B1",
+            manifest_uri="s3://bucket/manifest?versionId=meta-1",
+            object_version_id="data+1", manifest_version_id="meta-1",
+            retention_mode="GOVERNANCE", retain_until=datetime(2035, 1, 1, tzinfo=UTC),
+        )
+        payload["artifact_receipt"]["uri"] = payload["object_uri"]
+        assert type(receipt).model_validate(payload).retention_verified
+        for field, replacement in (
+            ("object_version_id", "data+2"), ("manifest_version_id", "meta-2"),
+            ("retain_until", datetime(2035, 1, 1)), ("retention_mode", None),
+        ):
+            with pytest.raises(ValidationError, match="retention"):
+                type(receipt).model_validate(payload | {field: replacement})
 
 
 def test_provenance_store_contract_is_versioned_round_trip_port() -> None:

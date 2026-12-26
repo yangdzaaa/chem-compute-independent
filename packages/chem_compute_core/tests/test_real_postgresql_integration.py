@@ -9,8 +9,14 @@ Set CHEM_COMPUTE_TEST_DURABLE_STATE_DSN to an isolated test database.
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from threading import Barrier
 from urllib.parse import urlunsplit
+from uuid import uuid4
 
 import pytest
 
@@ -24,16 +30,24 @@ from chem_compute_core.contracts import (
     SecretRef,
     SecretScope,
 )
+from chem_compute_core.in_memory_runner_dispatcher import MockEngineRunner
 from chem_compute_core.metadata_store import (
     MetadataStoreBackend,
     MetadataStoreProfile,
     StoragePlane,
 )
 from chem_compute_core.postgresql_queue_consumer import PostgresqlQueueConsumer
+from chem_compute_core.postgresql_runner_registry import PostgresqlRunnerRegistry
 from chem_compute_core.queue_consumer import (
     QueueTaskPriority,
     QueueTaskSpec,
     QueueTaskState,
+)
+from chem_compute_core.runner_dispatcher import (
+    RunnerDispatchReceipt,
+    RunnerDispatchRequest,
+    RunnerResponseBindingError,
+    RunnerSubmissionRejectedError,
 )
 
 # Only probe the explicitly configured test database.
@@ -63,6 +77,53 @@ def _queue_ticket(ref: DomainRef) -> AuthorizationTicketModel:
     )
 
 
+def _spec(task_id="parent", dependencies=()):
+    return QueueTaskSpec(
+        task_id=task_id, campaign_id="batch", graph_id="graph", node_id=task_id,
+        engine_family="vasp", runner_profile_ref="local.mock", task_payload={},
+        authorization_ref=DomainRef(ref_type="authorization", ref_id="auth.one"),
+        decision_package_ref=DomainRef(ref_type="research_decision", ref_id="decision.test"),
+        depends_on_task_ids=dependencies,
+    )
+
+
+def _registry(profile):
+    return PostgresqlRunnerRegistry(
+        profile=profile, connection_pool_size=0,
+        authorization_ticket_resolver=lambda ref: _queue_ticket(ref).model_copy(update={
+            "allowed_actions": ["run.submit"], "side_effect_level": SideEffectLevel.P3,
+        }),
+    )
+
+
+def _request():
+    return RunnerDispatchRequest(
+        task_id="job", campaign_id="batch", engine_family="vasp", runner_profile_ref="local.mock",
+        task_payload={"input": "test"}, dispatch_claim_id="claim", queue_task_spec_sha256="a" * 64,
+        authorization_ref=DomainRef(ref_type="authorization", ref_id="auth.run"),
+        decision_package_ref=DomainRef(ref_type="research_decision", ref_id="decision.run"),
+    )
+
+
+def _exit_after_submit(profile, phase):
+    """Only the subprocess runs this fixture. Bypass finally and client cleanup."""
+    class InterruptingRunner(MockEngineRunner):
+        def submit_task(self, **kwargs):
+            run_id = super().submit_task(**kwargs)
+            print(run_id, flush=True)
+            if phase == "before_receipt":
+                os._exit(73)
+            return run_id
+
+    registry = _registry(profile)
+    registry.register_runner(
+        runner_id="local", engine_family="vasp",
+        runner=InterruptingRunner(engine_family="vasp", max_concurrent=1),
+    )
+    assert isinstance(registry.dispatch_task(_request()), RunnerDispatchReceipt)
+    os._exit(73)
+
+
 @pytest.mark.skipif(
     not POSTGRESQL_AVAILABLE,
     reason="Configured PostgreSQL test database unavailable",
@@ -73,8 +134,7 @@ class TestRealPostgresqlIntegration:
     @pytest.fixture
     def test_schema(self) -> str:
         """Generate unique test schema name."""
-        timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
-        return f"test_campaign_queue_{timestamp}"
+        return f"test_campaign_queue_{uuid4().hex}"
 
     @pytest.fixture
     def test_profile(self, test_schema: str, monkeypatch: pytest.MonkeyPatch) -> MetadataStoreProfile:
@@ -116,6 +176,9 @@ class TestRealPostgresqlIntegration:
     @pytest.fixture
     def queue(self, test_profile: MetadataStoreProfile) -> PostgresqlQueueConsumer:
         """Create PostgreSQL queue consumer with test profile."""
+        with psycopg2.connect(TEST_DSN) as connection, connection.cursor() as cursor:
+            cursor.execute("SELECT to_regnamespace(%s)", (test_profile.schema_name,))
+            assert cursor.fetchone() == (None,)
         queue = PostgresqlQueueConsumer(profile=test_profile, authorization_ticket_resolver=_queue_ticket)
         try:
             yield queue
@@ -124,6 +187,460 @@ class TestRealPostgresqlIntegration:
                 connection.close()
             with psycopg2.connect(TEST_DSN) as connection, connection.cursor() as cursor:
                 cursor.execute(psycopg2.sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(psycopg2.sql.Identifier(test_profile.schema_name)))
+
+    def test_profile_timeout_and_connection_recovery(self, queue):
+        timed = PostgresqlQueueConsumer(
+            profile=queue._profile.model_copy(update={"statement_timeout_ms": 1000}),
+            authorization_ticket_resolver=_queue_ticket,
+        )
+        try:
+            timed.enqueue_task(_spec())
+            with psycopg2.connect(TEST_DSN) as other, other.cursor() as cur:
+                cur.execute(f"SELECT * FROM {timed._profile.schema_name}.queue_tasks FOR UPDATE")
+                conn = timed._connections[-1]
+                with conn.cursor() as probe:
+                    probe.execute("SELECT setting FROM pg_settings WHERE name = 'statement_timeout'")
+                    assert probe.fetchone() == ("1000",)
+                conn.rollback()
+                with pytest.raises(psycopg2.errors.QueryCanceled):
+                    timed.claim_ready_task(task_id="parent", claim_id="timeout")
+            assert timed.get_task("parent").dispatch_claim_id is None
+            claim = timed.claim_ready_task(task_id="parent", claim_id="new")
+            assert claim.dispatch_claim_id == "new"
+            with pytest.raises(ValueError, match="dispatch_claim_conflict"):
+                timed.mark_failed(task_id="parent", failure_message="stale", retryable=True)
+            assert timed.get_task("parent") == claim
+        finally:
+            for conn in timed._connections:
+                conn.close()
+
+    @pytest.mark.parametrize("operation", ["cancel", "poll"])
+    def test_unresolved_claim_cannot_be_discarded_by_late_status(self, queue, operation):
+        queue.enqueue_task(_spec())
+        claimed = queue.claim_ready_task(task_id="parent", claim_id="pending")
+        with pytest.raises(ValueError, match="dispatch_claim_conflict"):
+            if operation == "cancel":
+                queue.cancel_task("parent")
+            else:
+                queue.update_runner_state(task_id="parent", runner_state=RunnerQueueState.FAILED)
+        assert queue.get_dispatch_claims() == (claimed,)
+
+    def test_claim_rechecks_parent_receipt_after_listing(self, queue):
+        queue.enqueue_task(_spec())
+        queue.enqueue_task(_spec("child", ("parent",)))
+        queue.mark_dispatched(task_id="parent", run_id="run", runner_profile_ref="local.mock")
+        queue.mark_completed(task_id="parent", evidence_refs=("result",))
+        assert queue.get_ready_tasks()[0].spec.task_id == "child"
+        with psycopg2.connect(TEST_DSN) as other, other.cursor() as cur:
+            cur.execute(
+                f"UPDATE {queue._profile.schema_name}.queue_tasks SET produced_evidence_refs = '[]' "
+                "WHERE task_id = 'parent'"
+            )
+        assert not queue.get_ready_tasks()
+        with pytest.raises(ValueError, match="dependency"):
+            queue.claim_ready_task(task_id="child", claim_id="late")
+        assert not queue.get_dispatch_claims()
+
+    @pytest.mark.parametrize("kind", ["queue", "registry"])
+    def test_warm_open_does_not_repeat_ddl_under_active_worker(self, queue, monkeypatch, kind):
+        profile = queue._profile.model_copy(update={"statement_timeout_ms": 1000})
+        if kind == "queue":
+            queue.enqueue_task(_spec())
+            table = "queue_tasks"
+        else:
+            _registry(profile).get_capabilities(engine_family="vasp")
+            table = "runner_dispatches"
+        calls = []
+        connect = psycopg2.connect
+
+        def count_connect(**kwargs):
+            calls.append(kwargs["database"])
+            return connect(**kwargs)
+
+        with connect(TEST_DSN) as holder, holder.cursor() as cursor:
+            cursor.execute(f"SELECT 1 FROM {profile.schema_name}.{table} FOR UPDATE")
+            with monkeypatch.context() as patch:
+                patch.setattr(psycopg2, "connect", count_connect)
+                if kind == "queue":
+                    peer = PostgresqlQueueConsumer(profile=profile, connection_pool_size=0)
+                    assert peer.get_metrics().ready_count == 1
+                else:
+                    assert _registry(profile).get_capabilities(engine_family="vasp") == ()
+        assert calls == [TEST_PARAMETERS["dbname"]]
+
+    def test_concurrent_schema_creation(self, queue):
+        from chem_compute_ops.postgresql_durable_state_store import PostgresqlDurableStateStore
+
+        barrier = Barrier(4, timeout=10)
+
+        def start(index):
+            barrier.wait()
+            if index >= 2:
+                state = PostgresqlDurableStateStore(dsn=TEST_DSN, schema=queue._profile.schema_name)
+                return tuple(state.read_scope("test"))
+            if index % 2:
+                return _registry(queue._profile).get_capabilities(engine_family="vasp")
+            return PostgresqlQueueConsumer(
+                profile=queue._profile, connection_pool_size=0,
+            ).get_ready_tasks()
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            assert list(pool.map(start, range(4))) == [()] * 4
+
+    def test_concurrent_enqueue_preserves_duplicate_contract(self, queue, monkeypatch):
+        spec = _spec()
+        barrier = Barrier(2, timeout=10)
+        dependencies = queue._dependencies
+
+        def synchronize(*args, **kwargs):
+            barrier.wait()
+            return dependencies(*args, **kwargs)
+
+        def insert():
+            try:
+                return queue.enqueue_task(spec).state
+            except ValueError as exc:
+                assert str(exc) == "Task parent already exists"
+                return "duplicate"
+
+        monkeypatch.setattr(queue, "_dependencies", synchronize)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(insert) for _ in range(2)]
+            assert {f.result(timeout=15) for f in futures} == {QueueTaskState.READY, "duplicate"}
+        assert queue.get_metrics().ready_count == 1
+
+    def test_completion_replay_and_late_observations(self, queue):
+        queue.enqueue_task(_spec())
+        queue.enqueue_task(_spec("child", ("parent",)))
+        active = queue.mark_dispatched(task_id="parent", run_id="run", runner_profile_ref="local.mock")
+        identity = dict(task_id="parent", expected_run_id="run", expected_attempt_id=active.attempt_id)
+        barrier = Barrier(2, timeout=10)
+
+        def finish():
+            barrier.wait()
+            return queue.mark_completed(**identity, evidence_refs=("output",))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(finish) for _ in range(2)]
+            first, second = [f.result(timeout=15) for f in futures]
+        assert first == second
+        assert first.completion_receipt.output_refs == ("output",)
+        with pytest.raises(ValueError, match="conflict"):
+            queue.mark_completed(**identity, evidence_refs=("other",))
+        with pytest.raises(ValueError, match="conflict"):
+            queue.mark_completed(
+                **identity, evidence_refs=("output",),
+                completion_receipt=first.completion_receipt.model_copy(update={"receipt_id": "other"}),
+            )
+        assert queue.get_task("parent") == first
+        assert [row.spec.task_id for row in queue.get_ready_tasks()] == ["child"]
+
+    @pytest.mark.parametrize("operation", ["running", "retry", "cancelled"])
+    def test_terminal_evidence_cannot_be_reopened(self, queue, operation):
+        queue.enqueue_task(_spec())
+        active = queue.mark_dispatched(task_id="parent", run_id="run", runner_profile_ref="local.mock")
+        identity = dict(task_id="parent", expected_run_id="run", expected_attempt_id=active.attempt_id)
+        if operation == "cancelled":
+            terminal = queue.cancel_task(**identity)
+        else:
+            terminal = queue.mark_completed(**identity, evidence_refs=("result",))
+        with pytest.raises(ValueError, match="queue_attempt_identity_mismatch"):
+            if operation == "retry":
+                queue.mark_failed(**identity, failure_message="late", retryable=True)
+            else:
+                queue.update_runner_state(**identity, runner_state=RunnerQueueState.RUNNING)
+        assert queue.get_task("parent") == terminal
+
+    @pytest.mark.parametrize("failure", ["lost_reply", "lost_connection", "rejected"])
+    def test_dispatch_boundary_with_no_receipt(self, queue, monkeypatch, failure):
+        registry = _registry(queue._profile)
+        runner = MockEngineRunner(engine_family="vasp", max_concurrent=1)
+        registry.register_runner(runner_id="local", engine_family="vasp", runner=runner)
+        request = _request()
+        submit = runner.submit_task
+        connect = registry._get_connection
+        connections = []
+
+        def capture():
+            connections.append(connect())
+            return connections[-1]
+
+        def interrupted(**kwargs):
+            if failure == "rejected":
+                raise RunnerSubmissionRejectedError("no side effects")
+            run_id = submit(**kwargs)
+            if failure == "lost_reply":
+                raise TimeoutError("lost acknowledgement")
+            connections[-1].close()
+            return run_id
+
+        with monkeypatch.context() as patch:
+            patch.setattr(registry, "_get_connection", capture)
+            patch.setattr(runner, "submit_task", interrupted)
+            result = registry.dispatch_task(request)
+        peer = _registry(queue._profile)
+        assert peer.recover_dispatch(request) is None
+        capacity, = peer.get_capabilities(engine_family="vasp")
+        if failure == "rejected":
+            assert result.failure_kind == "submission_rejected"
+            assert capacity.available_capacity == 1
+            assert isinstance(registry.dispatch_task(request), RunnerDispatchReceipt)
+        else:
+            assert result.failure_kind == "submission_uncertain"
+            assert peer.dispatch_task(request).failure_kind == "submission_uncertain"
+            assert capacity.available_capacity == 0
+            # Simulate a restarted worker with an empty local run cache.
+            replacement = MockEngineRunner(engine_family="vasp", max_concurrent=1)
+            peer.register_runner(runner_id="local", engine_family="vasp", runner=replacement)
+            assert peer.dispatch_task(request).failure_kind == "submission_uncertain"
+            assert peer.get_capabilities(engine_family="vasp")[0].available_capacity == 0
+            assert not replacement._runs
+        assert len(runner._runs) == 1
+
+    @pytest.mark.parametrize("table", ["runner_registrations", "runner_dispatch_intents"])
+    def test_failed_reservation_rolls_back_before_submission_and_can_retry(self, queue, table):
+        registry = _registry(queue._profile)
+        runner = MockEngineRunner(engine_family="vasp", max_concurrent=1)
+        registry.register_runner(runner_id="local", engine_family="vasp", runner=runner)
+        schema = queue._profile.schema_name
+        check = "current_load = 0" if table == "runner_registrations" else "false"
+        with psycopg2.connect(TEST_DSN) as db, db.cursor() as cur:
+            cur.execute(f"ALTER TABLE {schema}.{table} ADD CONSTRAINT hold CHECK ({check})")
+        failure = registry.dispatch_task(_request())
+        assert failure.failure_kind == "runner_unavailable" and failure.retryable
+        assert not runner._runs and schema not in failure.failure_message
+        assert registry.get_capabilities(engine_family="vasp")[0].available_capacity == 1
+        with psycopg2.connect(TEST_DSN) as db, db.cursor() as cur:
+            cur.execute(f"ALTER TABLE {schema}.{table} DROP CONSTRAINT hold")
+        assert isinstance(registry.dispatch_task(_request()), RunnerDispatchReceipt)
+        assert len(runner._runs) == 1
+
+    @pytest.mark.parametrize("stage", ["insert", "clear_intent", "commit", "legacy_update"])
+    def test_post_submit_sql_failure_preserves_uncertainty(self, queue, stage, monkeypatch):
+        registry = _registry(queue._profile)
+        runner = MockEngineRunner(engine_family="vasp", max_concurrent=1)
+        registry.register_runner(runner_id="local", engine_family="vasp", runner=runner)
+        schema = queue._profile.schema_name
+        request = _request()
+        with psycopg2.connect(TEST_DSN) as db, db.cursor() as cur:
+            if stage == "legacy_update":
+                request = request.model_copy(update={"dispatch_claim_id": None, "queue_task_spec_sha256": None})
+                cur.execute(f"ALTER TABLE {schema}.runner_registrations ADD CHECK (current_load = 0)")
+            elif stage == "insert":
+                cur.execute(f"ALTER TABLE {schema}.runner_dispatches ADD CHECK (false)")
+            elif stage == "clear_intent":
+                cur.execute(
+                    f"CREATE TABLE {schema}.hold_claim (claim text REFERENCES "
+                    f"{schema}.runner_dispatch_intents(dispatch_claim_id))"
+                )
+                submit = runner.submit_task
+
+                def hold_claim(**kwargs):
+                    run_id = submit(**kwargs)
+                    with psycopg2.connect(TEST_DSN) as other, other.cursor() as observer:
+                        observer.execute(f"INSERT INTO {schema}.hold_claim VALUES (%s)", (request.dispatch_claim_id,))
+                    return run_id
+
+                monkeypatch.setattr(runner, "submit_task", hold_claim)
+            else:
+                cur.execute(f"CREATE TABLE {schema}.allowed_run (id text PRIMARY KEY)")
+                cur.execute(
+                    f"ALTER TABLE {schema}.runner_dispatches ADD FOREIGN KEY (run_id) "
+                    f"REFERENCES {schema}.allowed_run(id) DEFERRABLE INITIALLY DEFERRED"
+                )
+        outcome = registry.dispatch_task(request)
+        assert outcome.failure_kind == "submission_uncertain" and not outcome.retryable
+        assert schema not in outcome.failure_message
+        with psycopg2.connect(TEST_DSN) as db, db.cursor() as cur:
+            cur.execute(f"SELECT count(*) FROM {schema}.runner_dispatches")
+            assert cur.fetchone() == (0,)
+            cur.execute(f"SELECT count(*) FROM {schema}.runner_dispatch_intents")
+            assert cur.fetchone() == ((0,) if stage == "legacy_update" else (1,))
+            if stage == "clear_intent":
+                cur.execute(f"SELECT claim FROM {schema}.hold_claim")
+                assert cur.fetchone() == (request.dispatch_claim_id,)
+        if request.dispatch_claim_id:
+            assert registry.dispatch_task(request).failure_kind == "submission_uncertain"
+            assert registry.get_capabilities(engine_family="vasp")[0].available_capacity == 0
+        assert len(runner._runs) == 1
+
+    @pytest.mark.parametrize("phase", ["before_receipt", "after_receipt"])
+    def test_fresh_process_never_resubmits_after_worker_exit(self, queue, phase):
+        worker = subprocess.run(
+            [
+                sys.executable, "-c",
+                "import sys; from test_real_postgresql_integration import MetadataStoreProfile, _exit_after_submit; "
+                "_exit_after_submit(MetadataStoreProfile.model_validate_json(sys.stdin.read()), sys.argv[1])",
+                phase,
+            ],
+            cwd=Path(__file__).parent, input=queue._profile.model_dump_json(),
+            capture_output=True, text=True, timeout=45,
+        )
+        assert worker.returncode == 73, worker.stderr
+        run_id = worker.stdout.strip()
+        assert run_id
+        replacement = MockEngineRunner(engine_family="vasp", max_concurrent=1)
+        peer = _registry(queue._profile)
+        peer.register_runner(runner_id="local", engine_family="vasp", runner=replacement)
+        saved = peer.recover_dispatch(_request())
+        attempt = peer.dispatch_task(_request())
+        if phase == "before_receipt":
+            assert saved is None and attempt.failure_kind == "submission_uncertain"
+        else:
+            assert saved == attempt and saved.run_id == run_id
+        assert not replacement._runs
+        assert peer.get_capabilities(engine_family="vasp")[0].available_capacity == 0
+
+    @pytest.mark.parametrize("lost_at", ["runner_reply", "queue_binding"])
+    def test_campaign_recovery_across_workers(self, queue, monkeypatch, lost_at):
+        from chem_compute_campaign import CampaignDagNodeSpec, CampaignQueueOrchestrator
+
+        nodes = tuple(
+            CampaignDagNodeSpec(
+                node_id=name, engine_family="vasp", owner_package="chem_compute_vasp",
+                node_type="compute_task", task_ref_id=f"task.{name}", task_ref_type="local_test_task",
+                depends_on=dependencies,
+            )
+            for name, dependencies in (("parent", ()), ("child", ("parent",)))
+        )
+        for node in nodes:
+            queue.enqueue_task(_spec(node.node_id, node.depends_on))
+        registry = _registry(queue._profile)
+        runner = MockEngineRunner(engine_family="vasp", max_concurrent=1)
+        registry.register_runner(runner_id="local", engine_family="vasp", runner=runner)
+        campaign = CampaignQueueOrchestrator(queue_consumer=queue, runner_dispatcher=registry)
+        submit = runner.submit_task
+
+        def interrupt(**kwargs):
+            if lost_at == "runner_reply":
+                submit(**kwargs)
+            raise OSError("interrupted")
+
+        with monkeypatch.context() as patch:
+            if lost_at == "runner_reply":
+                patch.setattr(runner, "submit_task", interrupt)
+                failure, = campaign.dispatch_ready_tasks(campaign_id="batch")
+                assert failure.failure_kind == "submission_uncertain"
+            else:
+                patch.setattr(queue, "mark_dispatched", interrupt)
+                with pytest.raises(OSError, match="interrupted"):
+                    campaign.dispatch_ready_tasks(campaign_id="batch")
+        run_id, = runner._runs
+        runner.advance_to_completed(run_id)
+        peer = _registry(queue._profile)
+        peer.register_runner(runner_id="local", engine_family="vasp", runner=runner)
+        restored = CampaignQueueOrchestrator(
+            queue_consumer=PostgresqlQueueConsumer(
+                profile=queue._profile, connection_pool_size=0, authorization_ticket_resolver=_queue_ticket,
+            ),
+            runner_dispatcher=peer,
+        )
+        report, = restored.reconcile_active_tasks(campaign_id="batch", graph_id="graph", nodes=nodes)
+        assert len(runner._runs) == 1
+        if lost_at == "runner_reply":
+            assert report.disposition == "needs_attention"
+            assert queue.get_task("parent").dispatch_claim_id
+            assert queue.get_task("child").state == QueueTaskState.PENDING
+            failure, = restored.dispatch_ready_tasks(campaign_id="batch")
+            assert failure.failure_kind == "dispatch_conflict"
+            assert failure.task_id == "parent"
+            assert list(runner._runs) == [run_id]
+        else:
+            assert report.disposition == "reconciled_completed"
+            assert queue.get_task("parent").completion_receipt.run_id == run_id
+            assert queue.get_task("child").state == QueueTaskState.READY
+            assert peer.get_capabilities(engine_family="vasp")[0].available_capacity == 1
+            child, = restored.dispatch_ready_tasks(campaign_id="batch")
+            assert isinstance(child, RunnerDispatchReceipt)
+            assert child.task_id == "child" and child.run_id != run_id
+            assert len(runner._runs) == 2
+            assert peer.get_capabilities(engine_family="vasp")[0].available_capacity == 0
+
+    @pytest.mark.parametrize("phase", ["reservation", "receipt"])
+    def test_committed_dispatch_survives_lost_commit_ack(self, queue, monkeypatch, phase):
+        registry = _registry(queue._profile)
+        runner = MockEngineRunner(engine_family="vasp", max_concurrent=1)
+        registry.register_runner(runner_id="local", engine_family="vasp", runner=runner)
+        request = _request()
+        connect = registry._get_connection
+
+        class DropAcknowledgement:
+            def __init__(self):
+                self.connection = connect()
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+
+            def commit(self):
+                self.connection.commit()
+                if phase == "reservation" or runner._runs:
+                    self.connection.close()
+                    raise psycopg2.OperationalError("lost commit acknowledgement")
+
+        monkeypatch.setattr(registry, "_get_connection", DropAcknowledgement)
+        assert registry.dispatch_task(request).failure_kind == "submission_uncertain"
+        peer = _registry(queue._profile)
+        saved = peer.recover_dispatch(request)
+        if phase == "reservation":
+            assert saved is None and not runner._runs
+            assert peer.dispatch_task(request).failure_kind == "submission_uncertain"
+            assert peer.get_capabilities(engine_family="vasp")[0].available_capacity == 0
+            return
+        assert isinstance(saved, RunnerDispatchReceipt)
+        assert peer.dispatch_task(request) == saved
+        assert list(runner._runs) == [saved.run_id]
+        with psycopg2.connect(TEST_DSN) as conn, conn.cursor() as cur:
+            cur.execute(
+                f"UPDATE {queue._profile.schema_name}.runner_dispatches "
+                "SET engine_family = 'other' WHERE run_id = %s", (saved.run_id,),
+            )
+        with pytest.raises(ValueError, match="identity_conflict"):
+            peer.recover_dispatch(request)
+
+    def test_artifact_replay_survives_reconnect_and_collection_failure(self, queue, monkeypatch):
+        registry = _registry(queue._profile)
+        runner = MockEngineRunner(engine_family="vasp", max_concurrent=1)
+        registry.register_runner(runner_id="local", engine_family="vasp", runner=runner)
+        dispatch = registry.dispatch_task(_request())
+        assert isinstance(dispatch, RunnerDispatchReceipt)
+        run = dispatch.run_id
+        runner.advance_to_completed(run)
+        assert registry.get_runner_status(run_id=run).is_terminal
+        calls = []
+
+        def collect(run_id):
+            calls.append(run_id)
+            if len(calls) == 1:
+                raise OSError("read interrupted")
+            return (f"result-{len(calls)}",)
+
+        monkeypatch.setattr(runner, "collect_artifacts", collect)
+        with pytest.raises(OSError, match="interrupted"):
+            registry.collect_artifacts(run_id=run)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(registry.collect_artifacts, run_id=run) for _ in range(2)]
+            assert [f.result(timeout=15) for f in futures] == [("result-2",)] * 2
+        assert calls == [run, run]
+        assert _registry(queue._profile).collect_artifacts(run_id=run) == ("result-2",)
+        # Older rows lack a digest. Only matching live evidence can bind one.
+        with psycopg2.connect(TEST_DSN) as conn, conn.cursor() as cur:
+            cur.execute(
+                f"UPDATE {queue._profile.schema_name}.runner_dispatches "
+                "SET collection_sha256 = NULL WHERE run_id = %s", (run,),
+            )
+        with pytest.raises(RunnerResponseBindingError, match="collection_identity"):
+            registry.collect_artifacts(run_id=run)
+        assert calls == [run] * 3
+        monkeypatch.setattr(runner, "collect_artifacts", lambda run_id: ("result-2",))
+        assert registry.collect_artifacts(run_id=run) == ("result-2",)
+        assert _registry(queue._profile).collect_artifacts(run_id=run) == ("result-2",)
+        with psycopg2.connect(TEST_DSN) as conn, conn.cursor() as cur:
+            cur.execute(
+                f"UPDATE {queue._profile.schema_name}.runner_dispatches "
+                "SET evidence_refs = %s WHERE run_id = %s", ('["other-run"]', run),
+            )
+        with pytest.raises(RunnerResponseBindingError, match="collection_identity"):
+            registry.collect_artifacts(run_id=run)
 
     def test_postgresql_queue_enqueue_and_fetch(
         self,
@@ -339,9 +856,6 @@ class TestRealPostgresqlIntegration:
         assert queue.get_task("first").dispatch_claim_id is None
 
     def test_concurrent_parents_release_one_successor(self, queue, monkeypatch):
-        from concurrent.futures import ThreadPoolExecutor
-        from threading import Barrier
-
         spec = QueueTaskSpec(
             task_id="child", campaign_id="batch", graph_id="graph", node_id="child",
             engine_family="vasp", runner_profile_ref="local.mock", task_payload={},
@@ -375,12 +889,7 @@ class TestRealPostgresqlIntegration:
         assert [task.spec.task_id for task in queue.get_ready_tasks()] == ["child"]
 
     def test_registry_dispatch_and_reconnect_with_original_claim(self, queue, monkeypatch):
-        from concurrent.futures import ThreadPoolExecutor
         from threading import Event
-
-        from chem_compute_core.in_memory_runner_dispatcher import MockEngineRunner
-        from chem_compute_core.postgresql_runner_registry import PostgresqlRunnerRegistry
-        from chem_compute_core.runner_dispatcher import RunnerDispatchReceipt, RunnerDispatchRequest
 
         connect = psycopg2.connect
 
@@ -390,28 +899,15 @@ class TestRealPostgresqlIntegration:
             assert kwargs["user"] == TEST_PARAMETERS["user"]
             return connect(**kwargs)
 
-        def registry():
-            return PostgresqlRunnerRegistry(
-                profile=queue._profile, connection_pool_size=0,
-                authorization_ticket_resolver=lambda ref: _queue_ticket(ref).model_copy(update={
-                    "allowed_actions": ["run.submit"], "side_effect_level": SideEffectLevel.P3,
-                }),
-            )
-
         with monkeypatch.context() as patch:
             patch.setattr(psycopg2, "connect", isolated_connect)
-            owner, other = registry(), registry()
+            owner, other = _registry(queue._profile), _registry(queue._profile)
             runner = MockEngineRunner(engine_family="vasp", max_concurrent=1)
             other.register_runner(
                 runner_id="unrelated", engine_family="vasp", runner=MockEngineRunner(engine_family="vasp"),
             )
             owner.register_runner(runner_id="local", engine_family="vasp", runner=runner)
-            request = RunnerDispatchRequest(
-                task_id="job", campaign_id="batch", engine_family="vasp", runner_profile_ref="local.mock",
-                task_payload={"input": "test"}, dispatch_claim_id="claim", queue_task_spec_sha256="a" * 64,
-                authorization_ref=DomainRef(ref_type="authorization", ref_id="auth.run"),
-                decision_package_ref=DomainRef(ref_type="research_decision", ref_id="decision.run"),
-            )
+            request = _request()
             submit = runner.submit_task
             started, release = Event(), Event()
 

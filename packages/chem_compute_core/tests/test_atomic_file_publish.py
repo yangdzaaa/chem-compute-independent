@@ -130,6 +130,38 @@ def test_partial_staging_write_never_becomes_final_file(tmp_path, monkeypatch, f
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.parametrize("failure", ["sync", "link"])
+def test_staging_name_replacement_never_deleted_or_accepted(tmp_path, monkeypatch, failure):
+    from chem_compute_core import file_output
+
+    destination = tmp_path / "result"
+    original = tmp_path / "original"
+    link = file_output.os.link
+
+    def replace():
+        stage, = tmp_path.glob(".chem-publish-*.tmp")
+        stage.rename(original)
+        stage.write_bytes(b"replacement")
+
+    def replaced_link(src, dst):
+        replace()
+        link(src, dst)
+
+    if failure == "link":
+        monkeypatch.setattr(file_output.os, "link", replaced_link)
+    else:
+        monkeypatch.setattr(file_output.os, "fsync", lambda fd: replace())
+    with pytest.raises(ValueError, match="identity"):
+        publish_new_bytes(destination, b"ours")
+    stage, = tmp_path.glob(".chem-publish-*.tmp")
+    assert stage.read_bytes() == b"replacement"
+    assert original.read_bytes() == b"ours"
+    if failure == "sync":
+        assert not destination.exists()
+    else:
+        assert destination.read_bytes() == b"replacement"
+
+
 def test_concurrent_publish_has_one_complete_winner(tmp_path):
     target = tmp_path / "labels.csv"
 

@@ -46,6 +46,12 @@ def _fixture() -> dict:
     return json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
 
 
+@pytest.mark.parametrize("field", ["input_refs", "output_refs"])
+def test_provenance_event_rejects_blank_reference_instead_of_attesting_it(field):
+    with pytest.raises(ValidationError, match="reference"):
+        ProvenanceEventCreate(**(_fixture()["provenance_event"] | {field: [" "]}))
+
+
 def test_fixture_constructs_artifact_receipt_and_provenance_event_without_forbidden_outputs() -> (
     None
 ):

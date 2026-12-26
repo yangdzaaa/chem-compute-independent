@@ -92,37 +92,29 @@ _FORBIDDEN_CURRENT_STATES = {
 }
 
 
+def _transition_state(request: StateTransitionRequest) -> StateTransitionState:
+    if request.current_state in _FORBIDDEN_CURRENT_STATES:
+        raise ValueError(f"{request.current_state} is outside the local state seed boundary")
+    if request.blockers or request.current_state == "blocked":
+        return StateTransitionState.BLOCKED
+    return StateTransitionState.UPDATED
+
+
 def record_state_transition(
     request: StateTransitionRequest,
 ) -> StateTransitionRecordModel:
-    if request.current_state in _FORBIDDEN_CURRENT_STATES:
-        raise ValueError(f"{request.current_state} is outside the local state seed boundary")
-
     return StateTransitionRecordModel(
         **request.model_dump(),
-        transition_state=(
-            StateTransitionState.BLOCKED
-            if request.blockers or request.current_state == "blocked"
-            else StateTransitionState.UPDATED
-        ),
+        transition_state=_transition_state(request),
     )
 
 
 def build_state_explanation(
     transition: StateTransitionRecordModel,
 ) -> StateExplanationModel:
-    return StateExplanationModel(
-        authoritative_ref=transition.authoritative_ref,
-        state_family=transition.state_family,
-        current_state=transition.current_state,
-        previous_state=transition.previous_state,
-        entered_at=transition.entered_at,
-        actor=transition.actor,
-        blockers=transition.blockers,
-        warnings=transition.warnings,
-        next_actions=transition.next_actions,
-        evidence_refs=transition.evidence_refs,
-        qualification_ceiling=transition.qualification_ceiling,
-        participant_status=transition.participant_status,
-        metadata=transition.metadata,
+    snapshot = StateTransitionRecordModel.model_validate(transition.model_dump())
+    if snapshot.transition_state != _transition_state(snapshot):
+        raise ValueError("transition state contradicts recorded blockers")
+    return StateExplanationModel.model_validate(
+        snapshot.model_dump(include=set(StateExplanationModel.model_fields) - {"forbidden_outputs"})
     )
