@@ -61,6 +61,8 @@ python3 -B search.py paper:PMC6018516 --action corrections --part 11 --json
 
 库内引用的 @数字 表示从 0 起的段号，@T数字 表示从 1 起的表序号，@meta 表示记录字段。先区分来源实测、文献推断和教学算例，再用当前输入复核，引用时保留题号和原始记录号。
 
+显式设置的 `CHEM_COMPUTE_KNOWLEDGE_MODELS` 优先。没有指定目录且索引记录的原路径已失效时，从 `~/.local/share/chem-compute/knowledge-models/e5-small-int8-v1.96` 查找同版模型，加载时核对模型与分词器摘要。显式目录无效时先修正路径。可用 `python3 -B search.py "VASP" --mode domain --limit 2 --json` 核对领域检索。重排结果维度错误或出现非有限值时，核实依赖和模型后重试，临时可用 `--mode lexical` 查词。排序得分不表示科学结论的可信度。
+
 按需查[实测案例](references/knowledge-protocol.md)或[历史审阅笔记](references/cases.md)。用上方命令定位题号，按记录和版本复核。历史案例不代表当前计算。
 
 结合具体任务时，传 `action=workflow`、Skill 名作 `query`，用 `other` 填文件名、反应式或论文关键词。此时 `hits` 只含本次检索的候选。未命中时检查 `gaps`，不同组成的建议必须另查。

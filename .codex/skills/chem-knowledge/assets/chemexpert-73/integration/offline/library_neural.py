@@ -31,13 +31,17 @@ def model_root(db: sqlite3.Connection) -> Path | None:
     settings = dict(db.execute("SELECT * FROM config"))
     if settings.get("encoder") != REVISION:
         return None
-    name = os.getenv("CHEM_COMPUTE_KNOWLEDGE_MODELS") or settings.get("model_directory")
-    if not name:
-        return None
-    root = Path(name)
-    if not root.is_absolute() or str(root).startswith(("\\\\", "//")):
-        return None
-    return root if root.is_dir() else None
+    configured = os.getenv("CHEM_COMPUTE_KNOWLEDGE_MODELS")
+    name = configured or settings.get("model_directory")
+    if name:
+        root = Path(name)
+        if root.is_absolute() and not str(root).startswith(("\\\\", "//")) and root.is_dir():
+            return root
+        if configured:
+            return None
+    # A transported snapshot can name a directory on the original machine.
+    local = Path.home() / ".local/share/chem-compute/knowledge-models" / REVISION
+    return local if local.is_dir() else None
 
 
 @lru_cache(maxsize=2)
@@ -92,7 +96,11 @@ def encode(root: Path, documents: list[str], *, query: bool = False) -> Any:
 def rerank(root: Path, query: str, texts: list[str]) -> list[float]:
     if not texts:
         return []
+    import numpy as np
+
     logits, _ = _forward(root, "reranker", [(normalized(query), normalized(s)) for s in texts])
+    if logits.shape != (len(texts), 1) or not np.isfinite(logits).all():
+        raise ValueError("invalid reranker result")
     return logits[:, 0].tolist()
 
 

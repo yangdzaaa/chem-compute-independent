@@ -777,7 +777,8 @@ def search_library(
         or subject not in ("", *SUBJECTS)
         or any(type(v) is not int for v in (limit, offset, min_level, part))
         or not 1 <= limit <= 20
-        or min(offset, part) < 0
+        or not 0 <= offset <= 2**63 - 1 - limit - 20
+        or not 0 <= part < 2**63 - 1
         or not 0 <= min_level <= 5
         or len(query) > 240
         or len(other) > 240
