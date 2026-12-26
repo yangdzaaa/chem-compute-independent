@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import posixpath
 import re
 import shutil
@@ -19,8 +20,16 @@ from chem_compute_vasp.calculation_analysis import (
     incar_values,
     relaxation_overrides,
 )
+from chem_compute_vasp.electronic_native import (
+    MAX_LINE_BYTES,
+    numbers,
+    parse_doscar,
+    parse_eigenval,
+    spectral_lines,
+)
 from chem_compute_vasp.force_metrics import poscar_mask_text
 from chem_compute_vasp.structure_tail import is_ionic_velocity_block
+from chem_compute_vasp.text_output import observe_outcar_completion
 from chem_compute_vasp.vaspkit_runtime import (
     VASPKIT_FIXED_STRUCTURE,
     vaspkit_task_error,
@@ -42,19 +51,55 @@ from servers.vasp import (
 def analysis_script(*, root, workdir, task, inputs, outputs, timeout, analysis_dir):
     config = {"root": root, "workdir": workdir, "task": task,
               "inputs": inputs, "outputs": outputs, "timeout": timeout, "analysis_dir": analysis_dir}
+    native = ""
+    if "EIGENVAL" in inputs:
+        # These are uncompressed, fixed-name files. Ship the same bounded
+        # readers without requiring a package installation on the cluster.
+        native = "\n".join([
+            "from contextlib import contextmanager",
+            "from io import BytesIO",
+            f"MAX_LINE_BYTES = {MAX_LINE_BYTES}",
+            "def open_grid(path): return path.open('rb')",
+            remote_python_functions(
+                spectral_lines, numbers, parse_doscar, parse_eigenval,
+                observe_outcar_completion, vaspkit_source_tables,
+            ),
+        ])
     helpers = remote_python_functions(
         vaspkit_task_error, vaspkit_version_from_output, _run_vaspkit,
-        vaspkit_table_summary, vaspkit_band_gap_summary, analyze_on_cluster,
+        vaspkit_table_summary, vaspkit_band_gap_summary, _table_digest, analyze_on_cluster,
     )
     return "\n".join([
         "set -euo pipefail",
         "python3 - " + quote_linux(json.dumps(config)) + " <<'PY'",
-        "import hashlib, json, math, re, shutil, subprocess, sys, tempfile",
+        "import hashlib, json, math, os, re, shutil, subprocess, sys, tempfile",
         "from pathlib import Path",
+        native,
         helpers,
         "print(json.dumps(analyze_on_cluster(json.loads(sys.argv[1])), allow_nan=False))",
         "PY",
     ])
+
+
+def vaspkit_source_tables(source, task):
+    """Require complete source tables even if VASPKIT would exit zero."""
+    dos = parse_doscar(source / "DOSCAR")
+    if not dos["total_dos_complete"] or dos["total_dos_columns"] not in (3, 5):
+        raise ValueError("vaspkit_doscar_incomplete")
+    if task in {"911", "211", "252"}:
+        bands = parse_eigenval(source / "EIGENVAL")
+        if not bands["band_table_complete"]:
+            raise ValueError("vaspkit_eigenval_incomplete")
+        if 1 + 2 * bands["spin_channels"] != dos["total_dos_columns"]:
+            raise ValueError("vaspkit_spin_channels_mismatch")
+    if task == "911":
+        state = {"completed": False, "reached_required_accuracy": False}
+        with (source / "OUTCAR").open("rb") as stream:
+            stream.seek(max(0, (source / "OUTCAR").stat().st_size - 65536))
+            observe_outcar_completion(state, stream.read(65536).decode("utf-8", "replace"))
+        if not state["completed"]:
+            raise ValueError("vaspkit_outcar_incomplete")
+    return dos
 
 
 def vaspkit_table_summary(name, lines):
@@ -76,6 +121,11 @@ def vaspkit_table_summary(name, lines):
             raise ValueError("vaspkit_table_unparseable:" + name) from exc
         if len(row) < (1 if name == "KLABELS" else 2) or not all(map(math.isfinite, row)):
             raise ValueError("vaspkit_table_unparseable:" + name)
+        if last_row is not None and (
+            len(row) != len(last_row)
+            or ("DOS" in name and row[0] <= last_row[0])
+        ):
+            raise ValueError("vaspkit_table_unparseable:" + name)
         rows += 1
         last_row = row
     min_rows = 2 if name in {"BAND.dat", "REFORMATTED_BAND.dat"} else 1
@@ -86,6 +136,7 @@ def vaspkit_table_summary(name, lines):
 
 def vaspkit_band_gap_summary(output, fermi=None):
     rows = {}
+    fermi_source = "VASPKIT"
     for name, label in (
         ("band_gap_ev", "Band Gap (eV)"), ("vbm_ev", "Eigenvalue of VBM (eV)"),
         ("cbm_ev", "Eigenvalue of CBM (eV)"), ("fermi_energy_ev", "Fermi Energy (eV)"),
@@ -97,7 +148,8 @@ def vaspkit_band_gap_summary(output, fermi=None):
             except ValueError:
                 return None
         elif name == "fermi_energy_ev" and fermi is not None:
-            values = [fermi]
+            fermi_source = "DOSCAR"
+            values = [fermi] * len(rows["band_gap_ev"])
         else:
             return None
         if len(values) not in {1, 2, 3} or not all(map(math.isfinite, values)):
@@ -107,6 +159,7 @@ def vaspkit_band_gap_summary(output, fermi=None):
     if any(len(values) != count for values in rows.values()):
         return None
     summary = {name: values[-1] for name, values in rows.items()}
+    summary["fermi_energy_source"] = fermi_source
     character = re.search(r"(?m)^\s*Band Character:\s*([^\r\n]+)", output)
     if character:
         summary["band_character"] = character[1].strip()
@@ -127,9 +180,19 @@ def vaspkit_band_gap_summary(output, fermi=None):
     return summary
 
 
+def _table_digest(path):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("remote_vaspkit_analysis_destination_conflict")
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for block in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def analyze_on_cluster(config):
     scratch = None
-    keep = False
+    written = False
     try:
         root, source = Path(config["root"]), Path(config["workdir"])
         if (
@@ -145,17 +208,14 @@ def analyze_on_cluster(config):
                 raise ValueError("remote_vaspkit_input_missing_or_unsafe:" + name)
             stat = path.stat()
             inputs[name] = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
-            digest = hashlib.sha256()
-            with path.open("rb") as file:
-                for block in iter(lambda: file.read(1024 * 1024), b""):
-                    digest.update(block)
-            input_identity[name] = {"sha256": digest.hexdigest(), "bytes": stat.st_size, "path": str(path)}
+            input_identity[name] = {"sha256": _table_digest(path), "bytes": stat.st_size, "path": str(path)}
         task = config["task"]
         timeout = config["timeout"]
         destination = Path(config["analysis_dir"])
         if (destination.parent != root / "analyses" or destination.resolve() != destination
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*_\d{2,}", destination.name)):
             raise ValueError("remote_vaspkit_analysis_directory_invalid")
+        dos = vaspkit_source_tables(source, task) if "EIGENVAL" in inputs else None
         scratch = Path(tempfile.mkdtemp(prefix="chem-vaspkit-" + task + "-"))
         for name in inputs:
             (scratch / name).symlink_to(source / name)
@@ -167,11 +227,7 @@ def analyze_on_cluster(config):
             if path.is_symlink() or (stat.st_ino, stat.st_size, stat.st_mtime_ns) != identity:
                 raise ValueError("remote_vaspkit_input_changed:" + name)
         if task == "911":
-            with (source / "DOSCAR").open(encoding="utf-8", errors="replace") as doscar:
-                for _ in range(5):
-                    doscar.readline(65536)
-                fermi = float(doscar.readline(65536).split()[3])
-            summary = vaspkit_band_gap_summary(output, fermi)
+            summary = vaspkit_band_gap_summary(output, dos["fermi_energy"])
             if summary is None:
                 raise ValueError("vaspkit_band_gap_summary_not_parseable")
             return {"status": "completed", "version": version, "artifacts": [],
@@ -195,46 +251,43 @@ def analyze_on_cluster(config):
                 raise ValueError("remote_vaspkit_output_missing:" + name)
             with path.open(encoding="utf-8") as file:
                 summary = vaspkit_table_summary(name, file)
-            digest = hashlib.sha256()
-            with path.open("rb") as file:
-                for block in iter(lambda: file.read(1024 * 1024), b""):
-                    digest.update(block)
             artifacts.append({"name": name, "path": str(path), "size": path.stat().st_size,
-                              "sha256": digest.hexdigest(), "summary": summary, "exists": True})
-        destination.parent.mkdir(exist_ok=True)
-        destination.mkdir(exist_ok=True)
+                              "sha256": _table_digest(path), "summary": summary, "exists": True})
+        if task in {"111", "116"} and len({item["summary"]["rows"] for item in artifacts}) > 1:
+            raise ValueError("vaspkit_dos_output_length_mismatch")
+        # Preflight the whole set. An existing ITDOS must not leave a new
+        # TDOS beside an unrelated result on a blocked retry.
         for item in artifacts:
             path = destination / item["name"]
-            if path.exists() or path.is_symlink():
-                if path.is_symlink() or not path.is_file():
-                    raise ValueError("remote_vaspkit_analysis_destination_conflict")
-                digest = hashlib.sha256(path.read_bytes()).hexdigest()
-                if digest != item["sha256"]:
-                    raise ValueError("remote_vaspkit_analysis_destination_conflict")
-            else:
-                try:
-                    with path.open("xb") as output_file, Path(item["path"]).open("rb") as input_file:
+            item["reused"] = path.exists() or path.is_symlink()
+            if item["reused"] and _table_digest(path) != item["sha256"]:
+                raise ValueError("remote_vaspkit_analysis_destination_conflict")
+        destination.mkdir(parents=True, exist_ok=True)
+        for item in artifacts:
+            path = destination / item["name"]
+            if not item["reused"]:
+                with tempfile.NamedTemporaryFile(dir=destination) as output_file:
+                    with Path(item["path"]).open("rb") as input_file:
                         shutil.copyfileobj(input_file, output_file)
-                except FileExistsError:
-                    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != item["sha256"]:
-                        raise ValueError("remote_vaspkit_analysis_destination_conflict") from None
+                    output_file.flush()
+                    try:
+                        os.link(output_file.name, path)
+                        written = True
+                    except FileExistsError:
+                        item["reused"] = True
             item["path"] = str(path)
-            readback = hashlib.sha256()
-            with path.open("rb") as output_file:
-                for block in iter(lambda: output_file.read(1024 * 1024), b""):
-                    readback.update(block)
-            if readback.hexdigest() != item["sha256"]:
+            if _table_digest(path) != item["sha256"]:
                 raise ValueError("remote_vaspkit_analysis_readback_conflict")
         return {"status": "completed", "version": version, "artifacts": artifacts,
-                "files_written": True, "exit_code": 0, "output_dir": str(destination),
+                "files_written": written, "exit_code": 0, "output_dir": str(destination),
                 "source_dir": str(source), "task": task, "temporary_cleanup": "removed",
                 "input_identity": input_identity}
     except (ValueError, IndexError, OSError) as exc:
         detail = str(exc)
         blocker = detail if re.fullmatch(r"[a-z][a-zA-Z0-9_:.]+", detail) else "remote_vaspkit_analysis_failed"
-        return {"status": "failed", "blockers": [blocker], "artifacts": [], "files_written": False}
+        return {"status": "failed", "blockers": [blocker], "artifacts": [], "files_written": written}
     finally:
-        if scratch is not None and not keep:
+        if scratch is not None:
             shutil.rmtree(str(scratch), ignore_errors=True)
 
 

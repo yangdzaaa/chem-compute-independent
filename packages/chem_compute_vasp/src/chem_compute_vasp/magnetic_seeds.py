@@ -5,8 +5,9 @@ from __future__ import annotations
 import csv
 import hashlib
 import math
+import re
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from importlib.resources import files
 from itertools import combinations
 from pathlib import Path
@@ -14,6 +15,38 @@ from typing import Any
 
 _TABLE = "DFT+U-5-7.csv"
 _TABLE_SHA256 = "16228fddc96a928459c340d4ea3ba2d6739829b73a2bf661a277e5b2e0e4b822"
+
+
+def magmom_blocker(
+    tags: Mapping[str, object], atom_count: int, vasp_version: str | None = None
+) -> str | None:
+    """Count the supplied scalar or spinor components without expanding n*value."""
+    if "MAGMOM" not in tags:
+        return None
+    spinor = any(
+        str(tags.get(tag, "")).strip().strip(".").upper() in {"TRUE", "T", "1", "YES"}
+        for tag in ("LSORBIT", "LNONCOLLINEAR")
+    )
+    count = 0
+    for field in str(tags["MAGMOM"]).split():
+        match = re.fullmatch(
+            r"(?:(\d+)\*)?([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eEdD][+-]?\d+)?)", field
+        )
+        if not match or not math.isfinite(float(match[2].lower().replace("d", "e"))):
+            return "magmom_invalid_value"
+        try:
+            repeat = int(match[1] or "1")
+        except ValueError:
+            return "magmom_invalid_value"
+        if repeat <= 0:
+            return "magmom_invalid_value"
+        count += repeat
+    if count != atom_count * (3 if spinor else 1):
+        return "magmom_count_mismatch"
+    # The LNONCOLLINEAR manual explicitly identifies this release.
+    if spinor and vasp_version == "6.5.0" and str(tags.get("ISPIN", "")).strip() == "2":
+        return "vasp_6_5_0_noncollinear_ispin2_magmom"
+    return None
 
 
 def element_table_magmom(symbols: Sequence[str], counts: Sequence[int]) -> dict[str, Any]:

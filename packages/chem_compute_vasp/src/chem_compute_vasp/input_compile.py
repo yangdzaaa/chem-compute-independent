@@ -46,6 +46,7 @@ from chem_compute_vasp.incar_annotations import (
     render_annotated_incar,
 )
 from chem_compute_vasp.incar_catalog import DEFAULT_VASP_VERSION
+from chem_compute_vasp.magnetic_seeds import magmom_blocker
 from chem_compute_vasp.task_families import (
     ForbiddenSideEffectError,
     QualificationBoundaryError,
@@ -255,7 +256,7 @@ class VaspInputRenderingRequest(BaseModel):
                 raise ValueError("VASP KPOINTS do not match authoritative parameter decisions")
             self.incar_tags = dict(authoritative_incar)
             self.kpoints = authoritative_kpoints
-        _validate_incar_tags(self.incar_tags)
+        _validate_incar_tags(self.incar_tags, self.coordinate_set.atom_count, self.vasp_version)
         return self
 
 
@@ -334,7 +335,7 @@ class VaspExplicitInputRenderingRequest(BaseModel):
             re.fullmatch(r"[A-Z][a-z]?", label) is None for label in self.coordinate_set.atom_labels
         ):
             raise ValueError("project POSCAR labels require explicit element symbols")
-        _validate_incar_tags(self.incar_tags)
+        _validate_incar_tags(self.incar_tags, self.coordinate_set.atom_count, self.vasp_version)
         if any(
             isinstance(v, str) and (not v.strip() or any(c in v for c in "\n\r\x00;#!"))
             for v in self.incar_tags.values()
@@ -1547,7 +1548,9 @@ def _validate_lattice_vectors(vectors: list[tuple[float, float, float]]) -> None
         raise ValueError("lattice_vectors_angstrom must span a non-zero cell volume")
 
 
-def _validate_incar_tags(tags: Mapping[str, str | int | float | bool]) -> None:
+def _validate_incar_tags(
+    tags: Mapping[str, str | int | float | bool], atom_count: int, vasp_version: str | None
+) -> None:
     if not tags:
         raise ValueError("incar_tags must be non-empty")
     for name, value in tags.items():
@@ -1555,6 +1558,8 @@ def _validate_incar_tags(tags: Mapping[str, str | int | float | bool]) -> None:
             raise ValueError("incar_tags keys must be uppercase VASP tag names")
         if isinstance(value, float) and not math.isfinite(value):
             raise ValueError(f"incar_tags.{name} must be finite")
+    if blocker := magmom_blocker(tags, atom_count, vasp_version):
+        raise ValueError(blocker)
 
 
 def _authoritative_vasp_input_values(
