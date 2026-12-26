@@ -375,9 +375,11 @@ def parse_gaussian_module_probe(execution: JsonDict, *, utilities: list[str]) ->
     marker = "__CHEM_GAUSSIAN_PROBE__"
     lines = [line.strip() for line in str(execution.get("stdout") or "").splitlines()]
     records = [line for line in lines if line.startswith(marker)]
-    done_count = lines.count("__CHEM_GAUSSIAN_PROBE_DONE__")
+    done = "__CHEM_GAUSSIAN_PROBE_DONE__"
+    done_count = lines.count(done)
+    raw_exit = execution.get("exit_code")
     try:
-        exit_code = int(cast(Any, execution.get("exit_code")))
+        exit_code = int(raw_exit) if type(raw_exit) in (int, str) else None
     except (TypeError, ValueError):
         exit_code = None
 
@@ -417,6 +419,7 @@ def parse_gaussian_module_probe(execution: JsonDict, *, utilities: list[str]) ->
         if (
             len(module_failed) == 1
             and len(records) == 1
+            and done_count == 0
             and exit_code == expected_exit
             and execution.get("status") == "failed"
         ):
@@ -438,6 +441,12 @@ def parse_gaussian_module_probe(execution: JsonDict, *, utilities: list[str]) ->
             )
         return result
 
+    # A single response starts with module_loaded and ends at the done
+    # marker. Do not join a truncated probe with a later utility record.
+    if records[0] != module_records[0] or lines.index(done) < max(
+        i for i, line in enumerate(lines) if line.startswith(marker)
+    ):
+        return result
     module_parts = module_records[0].split("|", 2)
     if len(module_parts) != 3:
         return result
@@ -447,12 +456,16 @@ def parse_gaussian_module_probe(execution: JsonDict, *, utilities: list[str]) ->
     utility_records = [line for line in records if "|utility_" in line]
     for line in utility_records:
         fields = line.split("|", 3)
-        if len(fields) == 4 and fields[1] == "utility_available" and fields[3]:
+        if len(fields) == 4 and fields[0] == marker and fields[1] == "utility_available" and fields[3]:
             utility, path = fields[2], fields[3]
+            if utility in missing or available.get(utility, path) != path:
+                return result
             available[utility] = path
             seen[utility] = seen.get(utility, 0) + 1
-        elif len(fields) == 3 and fields[1] == "utility_missing":
+        elif len(fields) == 3 and fields[0] == marker and fields[1] == "utility_missing":
             utility = fields[2]
+            if utility in available:
+                return result
             missing.append(utility)
             seen[utility] = seen.get(utility, 0) + 1
         else:
@@ -508,6 +521,8 @@ def is_safe_remote_snapshot_basename(value: str) -> bool:
         bool(value)
         and value == value.strip()
         and value not in {".", ".."}
+        and "|" not in value
+        and value.splitlines() == [value]
         and "\x00" not in value
         and "/" not in value
         and "\\" not in value
@@ -1451,6 +1466,7 @@ def decode_remote_snapshot_stdout(
     current_declared_size: int | None = None
     current_encoded_size = 0
     summary_name: str | None = None
+    seen_summaries: set[str] = set()
     summary_lines: list[str] = []
     summary_size = 0
     metadata: JsonDict = {}
@@ -1480,7 +1496,7 @@ def decode_remote_snapshot_stdout(
             if (
                 len(parts) != 3
                 or parts[1] != "dataset_end_count"
-                or not parts[2].isdigit()
+                or re.fullmatch(r"[0-9]{1,20}", parts[2]) is None
                 or int(parts[2]) > 10000
                 or not isinstance(potcar_metadata, dict)
                 or potcar_metadata.get("reason") != "metadata_only"
@@ -1500,8 +1516,7 @@ def decode_remote_snapshot_stdout(
             _tag, name, size, reason = parts[:4]
             sha256 = parts[4]
             if (
-                not size.isdigit()
-                or int(size) < 0
+                re.fullmatch(r"[0-9]{1,20}", size) is None
                 or reason not in REMOTE_SNAPSHOT_META_REASONS
                 or re.fullmatch(r"[0-9a-fA-F]{64}", sha256) is None
                 or name in metadata
@@ -1524,11 +1539,13 @@ def decode_remote_snapshot_stdout(
                 current_name is not None
                 or summary_name is not None
                 or not is_remote_potcar_summary_name(name)
+                or name in seen_summaries
                 or not isinstance(summary_metadata, dict)
                 or summary_metadata.get("reason") != "metadata_only"
             ):
                 raise RemoteSnapshotDecodeError("remote_snapshot_summary_frame_invalid")
             summary_name = name
+            seen_summaries.add(name)
             summary_lines = []
             summary_size = 0
             continue
@@ -1560,7 +1577,7 @@ def decode_remote_snapshot_stdout(
             if (
                 len(parts) != 3
                 or not is_safe_remote_snapshot_basename(parts[1])
-                or not parts[2].isdigit()
+                or re.fullmatch(r"[0-9]{1,20}", parts[2]) is None
             ):
                 raise RemoteSnapshotDecodeError("remote_snapshot_file_frame_invalid")
             current_name = parts[1]
@@ -1612,6 +1629,8 @@ def decode_remote_snapshot_stdout(
             if summary_size > MAX_REMOTE_POTCAR_SUMMARY_BYTES * 2:
                 raise RemoteSnapshotDecodeError("remote_snapshot_summary_limit_exceeded")
             summary_lines.append(line.strip())
+        elif line.startswith(("__CHEM_FILE", "__CHEM_ENDFILE", "__CHEM_POTCAR", "__CHEM_ENDSUMMARY")):
+            raise RemoteSnapshotDecodeError("remote_snapshot_file_frame_invalid")
     if current_name is not None or summary_name is not None:
         raise RemoteSnapshotDecodeError("remote_snapshot_frame_unclosed")
     if any(
@@ -1620,11 +1639,32 @@ def decode_remote_snapshot_stdout(
         if isinstance(item, dict)
     ):
         raise RemoteSnapshotDecodeError("remote_snapshot_file_body_missing")
-    destination.mkdir(parents=True, exist_ok=True)
-    for name, data in bodies.items():
-        (destination / name).write_bytes(data)
-        metadata[name]["fetched"] = True
-        metadata[name]["reason"] = "fetched"
+    # Never overwrite a different snapshot or follow a local alias. A
+    # duplicate delivery of the same bytes may safely reuse a regular file.
+    try:
+        if destination.is_symlink():
+            raise RemoteSnapshotDecodeError("remote_snapshot_destination_conflict")
+        destination.mkdir(parents=True, exist_ok=True)
+        with ExitStack() as rollback:
+            for name, data in bodies.items():
+                path = destination / name
+                try:
+                    stream = path.open("xb")
+                except FileExistsError as exc:
+                    if path.is_symlink() or not path.is_file() or path.stat().st_size != len(data):
+                        raise RemoteSnapshotDecodeError("remote_snapshot_destination_conflict") from exc
+                    with path.open("rb") as previous:
+                        if hashlib.file_digest(previous, "sha256").hexdigest() != metadata[name]["sha256"]:
+                            raise RemoteSnapshotDecodeError("remote_snapshot_destination_conflict") from exc
+                else:
+                    rollback.callback(path.unlink, missing_ok=True)
+                    with stream:
+                        stream.write(data)
+                metadata[name]["fetched"] = True
+                metadata[name]["reason"] = "fetched"
+            rollback.pop_all()
+    except OSError as exc:
+        raise RemoteSnapshotDecodeError("remote_snapshot_materialization_failed") from exc
     return metadata
 
 

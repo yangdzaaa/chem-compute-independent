@@ -40,7 +40,7 @@ def capabilities(executable: str | None = None) -> dict[str, Any]:
         "multiwfn_executable_missing" if not path or not path.is_file() else
         "multiwfn_executable_not_executable")
     return {"backend": "Multiwfn", "adapter_version": "ester-studio.multiwfn.v2.2.3", "result_schema": "molecular.native.v1",
-        "artifact_policy": "native-evidence.v3",
+        "artifact_policy": "native-evidence.v4",
         "configured": available, "executable": str(path.absolute()) if path else None,
         "path_candidate": candidate, "configuration_error": reason,
         "configuration_variable": "CHEM_COMPUTE_MULTIWFN_EXECUTABLE", "families": FAMILIES,
@@ -108,6 +108,9 @@ def run(request: dict[str, Any], *, workspace: Path, executable: str | None = No
     operation = request.get("operation", "run")
     if family not in FAMILIES:
         raise ValueError("unsupported_multiwfn_analysis_family")
+    supported = ("run",) if family == "wavefunction" else FAMILIES[family]
+    if operation not in supported:
+        raise ValueError("unsupported_multiwfn_native_operation")
     source = request["source"]
     parameters = dict(request.get("parameters") or {})
     resources = request.get("resources")
@@ -223,11 +226,30 @@ def run(request: dict[str, Any], *, workspace: Path, executable: str | None = No
             closed.close()
         closed = None
     elif family in {"excitation", "reactivity"}:
+        companions = request.get("companions") or {}
+        allowed = {"output", "orcaJson", "orcaCis"} if family == "excitation" else set()
+        if set(companions) - allowed or any(not isinstance(item, dict) for item in companions.values()):
+            raise ValueError("unsupported_native_companion")
+        if "resources" in parameters:
+            raise ValueError("native_resources_require_top_level_grant")
         module_name, name = ("excitation_analysis", "ExcitationAnalysisService") if family == "excitation" else ("reactivity_analysis", "ReactivityAnalysisService")
         closed = getattr(importlib.import_module("chem_compute_core._ester." + module_name), name)(str(workspace))
         try:
-            closed.handle({**opened, **request.get("companions", {}), "command": "open"})
+            closed.handle({**companions, **opened, "command": "open"})
             payload = {**parameters, "stamp": stamp}
+            if family == "excitation" and parameters.get("operation") == "nto-field":
+                # The router owns a fresh native session per request. An NTO
+                # generation in another session cannot supply this field.
+                precursor = request.get("analysis_parameters") or {}
+                if (precursor.get("operation") != "nto" or not parameters.get("state")
+                    or precursor.get("state") != parameters["state"] or "generationId" in parameters):
+                    raise ValueError("nto_field_requires_same_state_analysis_parameters")
+                if (type(parameters.get("pairIndex")) is not int or parameters["pairIndex"] < 1
+                    or parameters.get("side") not in ("electron", "hole")):
+                    raise ValueError("nto_field_requires_pair_and_side")
+                parent = {**stamp, "requestId": stamp["requestId"] + ".nto"}
+                closed.handle({"command": "run", "request": {**precursor, "stamp": parent}})
+                payload["generationId"] = parent["requestId"]
             result = closed.handle({**(payload if family=="reactivity" else {"request": payload}), "command": "run"})
             result = _jsonable(result, retain_export)
             retain_outputs()

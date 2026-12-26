@@ -532,7 +532,11 @@ class ExcitationAnalysisService:
         if role!='nto' and np.any(values<0):raise OrbitalError('excitation-density','Native total density contains negative nodes; the density field was not silently clipped.')
         key=request['stamp']['requestId']+':'+role+(':'+pair['spin']+':'+str(pair['index'])+':'+request['side'] if pair else '')
         field=dict(id=key,context={k:request['stamp'][k] for k in CONTEXT_KEYS if k in request['stamp']},state=copy.deepcopy(request['state']),**metadata,validDomain=dict(kind='full-grid',evidence='Native full-system grid, all Cube nodes calculated.'),valuesBinary=packed_values(values))
-        if role=='nto':field.update(pairIndex=pair['index'],spin=pair['spin'],side=request['side'],eigenvalue=pair['eigenvalue'],valueUnit='bohr^-3/2')
+        if role=='nto':
+            field.update(pairIndex=pair['index'], spin=pair['spin'], side=request['side'],
+                         eigenvalue=pair['eigenvalue'], valueUnit='bohr^-3/2', function='nto-amplitude',
+                         source=dict(id=key, name=path.name, revision=sha256_file(path),
+                                     kind='generated-cube', producer='multiwfn'))
         else:field.update(excitationRole=role,function='electron-density',functionLabel='Total hole density' if role=='hole-density' else 'Total excited electron density',valueUnit='bohr^-3',definitionEvidence=dict(kind='native-output',description='Multiwfn total (local + cross term) excitation '+role),source=dict(id=key,name=path.name,revision=sha256_file(path),kind='generated-cube',producer='multiwfn'))
         return field
     def _retain_result(self,result,paths):
