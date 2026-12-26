@@ -59,9 +59,16 @@ def gaussian_log_name(input_file: str) -> str:
     return re.sub(r"\.(gjf|com)$", ".log", input_file, flags=re.IGNORECASE)
 
 
-def parse_scheduler_submit_job_id(stdout: str) -> str | None:
-    match = re.search(r"(?:Submitted batch job|^|\s)(\d+)", stdout)
-    return match.group(1) if match else None
+def parse_scheduler_submit_job_id(stdout: str, *, scheduler: str = "slurm") -> str | None:
+    """This adapter invokes plain sbatch (without --parsable) or single-job qsub."""
+    if scheduler == "pbs":
+        match = re.fullmatch(r"[0-9]+(?:\.[A-Za-z0-9_-]+)*", stdout.strip())
+        return match[0] if match else None
+    receipts = [line.strip() for line in stdout.splitlines() if "Submitted batch job" in line]
+    if scheduler != "slurm" or len(receipts) != 1:
+        return None
+    match = re.fullmatch(r"(?:sbatch:[ \t]+)?Submitted batch job[ \t]+([1-9][0-9]*)", receipts[0])
+    return match[1] if match else None
 
 
 def normalize_remote_submit_backend(value: object) -> str | None:

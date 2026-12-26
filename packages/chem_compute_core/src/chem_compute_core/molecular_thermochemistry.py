@@ -23,6 +23,56 @@ from .molecular_analysis import finite
 EH = physical_constants["Hartree energy"][0]
 
 
+def thermal_reference(data):
+    """Verify G/H minus printed corrections at the precision used by molecular_reactions."""
+    if data.get("energy_scope") in ("qmmm", "fragment_or_layer"):
+        return {}
+    printed = data.get("printed_thermochemistry", {})
+    if printed.get("reason"):
+        return {"correction_reference": printed["reason"]}
+    checks = []
+    for key, name in (("freeenergy", "gibbs"), ("enthalpy", "enthalpy")):
+        total = printed.get(f"sum_electronic_thermal_{name}_hartree")
+        correction = printed.get(f"thermal_correction_{name}_hartree")
+        if finite(total) and finite(data.get(key)) and abs(total - data[key]) > 2e-6:
+            return {"correction_reference": "printed_thermal_total_mismatch"}
+        if finite(total) and finite(correction):
+            checks.append(total - correction)
+
+    electronic = data.get("printed_electronic", {})
+    if electronic.get("composite_totals") or electronic.get("multireference"):
+        return {"correction_reference": "specialized_electronic_reference_required"}
+    correlated = electronic.get("correlated_total_hartree", {})
+    candidates = {}
+    for source in ("scfenergies", "mpenergies", "ccenergies"):
+        if not data.get(source):
+            continue
+        from cclib.parser.utils import convertor
+
+        # cclib stores MP energies by geometry, then by perturbation order.
+        last = data[source][-1]
+        for index, value in enumerate(last if isinstance(last, list) else [last]):
+            if finite(value):
+                label = f"{source}[-1][{index}]" if isinstance(last, list) else f"{source}[-1]"
+                candidates[label] = float(convertor(value, "eV", "hartree"))
+    if not checks and (correlated or data.get("mpenergies") or data.get("ccenergies")):
+        return {"correction_reference": "printed_thermal_correction_required"}
+    if not candidates and not correlated:
+        return {}
+    for method, value in correlated.items():
+        if finite(value) and not any(abs(value - other) < 1e-10 for other in candidates.values()):
+            candidates[method] = value
+    matches = [(label, value) for label, value in candidates.items()
+               if all(abs(value - check) <= 2e-6 for check in checks)]
+    if len(matches) != 1:
+        return {"correction_reference": "ambiguous_or_inconsistent_electronic_reference"}
+    label, energy = matches[0]
+    return {"electronic_energy_hartree": energy, "correction_reference": (
+        f"{label}, verified against printed thermal correction" if checks
+        else "last SCF energy, inverse of cclib's own eV conversion"
+    )}
+
+
 def classical_rotor(points, frequency_cm1, temperature_k, rotor):
     """Replace the quantum RRHO mode (including ZPE) with a classical 1-D rotor."""
     if (
@@ -87,6 +137,8 @@ def classical_rotor(points, frequency_cm1, temperature_k, rotor):
 
 
 def entropy_floor(data, cutoff, confirmed):
+    if reason := data.get("printed_thermochemistry", {}).get("reason"):
+        raise ValueError(reason)
     t, g = data.get("temperature"), data.get("freeenergy")
     modes = data.get("vibfreqs")
     if confirmed is not True or not finite(cutoff) or cutoff <= 0:
@@ -240,6 +292,8 @@ def relative_exchange(
     values = []
     for doc in docs:
         d = doc["data"]
+        if reason := d.get("printed_thermochemistry", {}).get("reason"):
+            raise ValueError(reason)
         if d.get("energy_scope") in ("qmmm", "fragment_or_layer"):
             raise ValueError("exchange_requires_unambiguous_molecular_energy")
         if (

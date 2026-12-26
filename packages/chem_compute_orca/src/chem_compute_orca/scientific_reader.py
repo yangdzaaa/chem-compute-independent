@@ -21,10 +21,9 @@ from chem_compute_orca.electronic_methods import (
 )
 from chem_compute_orca.hess_reader import parse_hess
 from chem_compute_orca.results import (
-    NUMBER,
     OPTIMIZATION_CONVERGED,
     OPTIMIZATION_FAILURE,
-    ROTATIONAL_ENTROPY,
+    THERMAL_FIELDS,
     _cclib,
     current_segment,
     electronic_route,
@@ -32,21 +31,12 @@ from chem_compute_orca.results import (
     negative_rotational_entropy,
     printed_electronic,
     printed_vibrations,
+    termination_evidence,
+    thermal_records,
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v31"
-
-THERMAL_FIELDS = {
-    "temperature_kelvin": ("Temperature", "K"),
-    "pressure_atm": ("Pressure", "atm"),
-    "sum_electronic_thermal_enthalpy_hartree": ("Total Enthalpy", "Eh"),
-    "sum_electronic_thermal_gibbs_hartree": ("Final Gibbs free energy", "Eh"),
-}
-THERMAL_LINE = re.compile(
-    rf"(?im)^[ \t]*({'|'.join(label for label, _ in THERMAL_FIELDS.values())})"
-    rf"[ \t]+\.+[ \t]+({NUMBER})[ \t]+(\S+)[ \t\r]*$"
-)
+VERSION = "orca.scientific-reader.v32"
 
 
 def _summary_thermochemistry(segment):
@@ -54,9 +44,11 @@ def _summary_thermochemistry(segment):
     if len(re.findall(r"(?im)^[ \t]*THERMOCHEMISTRY\s+AT\b", segment)) > 1:
         return dict(status="unavailable", reason="ambiguous_printed_thermochemistry")
     printed = {}
-    for label, value, unit in THERMAL_LINE.findall(segment):
-        number = float(re.sub("[Dd]", "E", value))
-        printed.setdefault(label.casefold(), set()).add((number, unit.casefold()))
+    try:
+        for label, number, unit in thermal_records(segment):
+            printed.setdefault(label, set()).add((number, unit))
+    except ValueError as exc:
+        return dict(status="unavailable", reason=str(exc))
     values = {}
     for key, (label, expected_unit) in THERMAL_FIELDS.items():
         matches = printed.get(label.casefold(), set())
@@ -64,12 +56,18 @@ def _summary_thermochemistry(segment):
             return dict(status="unavailable", reason="ambiguous_printed_thermochemistry")
         if matches:
             number, unit = next(iter(matches))
-            if unit == expected_unit.casefold() and math.isfinite(number):
-                values[key] = number
+            if unit != expected_unit.casefold() or not math.isfinite(number):
+                return dict(status="unavailable", reason="orca_invalid_thermal_record")
+            values[key] = number
+    complete = THERMAL_FIELDS.keys() <= values.keys()
+    if corrections := printed.get("g-e(el)"):
+        if len(corrections) != 1:
+            return dict(status="unavailable", reason="ambiguous_printed_thermochemistry")
+        values["thermal_correction_gibbs_hartree"] = next(iter(corrections))[0]
     if negative_rotational_entropy(segment):
         return dict(status="partial", reason="orca_negative_rotational_entropy", **values)
     return dict(
-        status="available" if values.keys() == THERMAL_FIELDS.keys() else "partial" if values else "unavailable",
+        status="available" if complete else "partial" if values else "unavailable",
         **values,
     )
 
@@ -82,6 +80,7 @@ def _candidate_title(segment):
 _ROUTE = re.compile(r"^[ \t]*(?:\|[ \t]*\d+>[ \t]*)?!([^#\r\n]*)")
 _STATIONARY = "FINAL ENERGY EVALUATION AT THE STATIONARY POINT"
 _OPTIMIZATION_DONE = "OPTIMIZATION RUN DONE"
+_NUMERIC_ROW = re.compile(r"[0-9.+-][0-9DdEe.+ \t-]*")
 _REVIEW_MARKER = re.compile(
     OPTIMIZATION_FAILURE.pattern + "|" + RUN_ERROR.pattern + r"|FINAL SINGLE POINT ENERGY|BSSE|COUNTERPOISE|QM/?MM|"
     r"RELAXED SURFACE SCAN|ORCA TERMINATED NORMALLY|Expectation value of <S\*\*2>|Mayer bond orders|"
@@ -209,9 +208,11 @@ class _SummaryStream:
                 self.tags.add(tag)
             if self.observations is not None:
                 self.observations.consume(line if self.credit_start is None else "\n")
-            if _REVIEW_MARKER.search(line) or RESULT_LINE.match(line) or (
-                self.observations is not None and (THERMAL_LINE.search(line) or ROTATIONAL_ENTROPY.search(line))
-            ):
+            # Matrix rows may carry geometry or mode evidence, but cannot
+            # contain any review label. Keep the Mayer block terminator.
+            if not self.mayer and _NUMERIC_ROW.fullmatch(stripped):
+                continue
+            if _REVIEW_MARKER.search(line) or RESULT_LINE.match(line):
                 self.review_lines.append(line)
                 self.mayer = self.mayer or stripped.casefold().startswith("mayer bond orders")
             elif self.mayer:
@@ -244,6 +245,10 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         return summary.result()
     text = raw.decode("utf-8", errors="replace")
     if Path(path).suffix.lower() == ".hess":
+        if segment_index is not None and (type(segment_index) is not int or segment_index != 0):
+            raise ValueError("orca_segment_index_out_of_range")
+        if spectral or irc_role:
+            raise ValueError("complete_orca_output_required")
         if fragment_energy or summary_level is not None:
             raise ValueError("orca_single_point_output_required")
         return {"data": parse_hess(text), "source": {"segment_index": 0, "format": "hess"}, "parser_version": VERSION}
@@ -304,6 +309,8 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
                 record, "transition_state" if irc_role == "frequency" else irc_role, irc_prepare, segment,
             )
         return record
+    if termination_evidence(segment)[1]:
+        raise ValueError("ambiguous_restart_after_termination")
     read = _cclib(segment)
     if read["status"] != "ok":
         raise ValueError("orca_scientific_data_unavailable:" + str(read.get("reason")))
@@ -311,6 +318,9 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
     if re.search(r"\bQM/?MM\b",without_credits(segment),re.I):
         data["energy_scope"] = "qmmm"
     data["printed_electronic"] = printed_electronic(segment)
+    thermal = _summary_thermochemistry(segment)
+    if thermal["status"] != "unavailable" or "reason" in thermal:
+        data["printed_thermochemistry"] = thermal
     route = electronic_route(segment)
     if evidence := multireference_evidence(segment, route):
         data["printed_electronic"]["multireference"] = evidence

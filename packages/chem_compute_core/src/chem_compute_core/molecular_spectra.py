@@ -322,12 +322,19 @@ def transitions(text, gaussian):
     return rows
 
 
+def _gaussian_frequency_row(line):
+    tokens = line.split()
+    if not tokens or any(re.fullmatch(N, token) is None for token in tokens):
+        raise ValueError("frequency_values_invalid_or_nonfinite")
+    return list(map(num, tokens))
+
+
 def vibrational(text, printed, kind, gaussian):
     key = "vibirs" if kind == "ir" else "vibramans"
     if gaussian:
         freqs, values = [], []
         for group in re.split(rf"(?m)^[ \t]*{GAUSSIAN_FREQUENCY.pattern}[ \t]*", text)[1:]:
-            fs = list(map(num, group.splitlines()[0].split()))
+            fs = _gaussian_frequency_row(group.partition("\n")[0])
             label = r"IR Inten" if kind == "ir" else r"Raman Activ"
             line = re.search(rf"(?m)^[ \t]*{label}\s+--[ \t]*(.+)$", group)
             vals = list(map(num, line[1].split())) if line else []
@@ -437,8 +444,10 @@ def printed_summary(segment, source, engine, printed, geometry_reader, *, observ
         ):
             raise ValueError("ambiguous_orca_vibration_blocks")
         if gaussian:
-            frequencies = [num(v) for line in re.findall(rf"(?m)^[ \t]*{GAUSSIAN_FREQUENCY.pattern}[ \t]*(.+)$", text)
-                           for v in line.split()]
+            frequencies = [
+                value for line in re.findall(rf"(?m)^[ \t]*{GAUSSIAN_FREQUENCY.pattern}(.*)$", text)
+                for value in _gaussian_frequency_row(line)
+            ]
         else:
             frequencies = printed.get("vibfreqs", [])
         if not frequencies or not all(finite(v) for v in frequencies):

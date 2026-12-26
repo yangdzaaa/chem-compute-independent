@@ -22,6 +22,7 @@ from chem_compute_gaussian.family_evidence import (
 )
 from chem_compute_gaussian.geometry_convergence import GaussianGeometryScanner
 from chem_compute_gaussian.log_metadata import (
+    CCLIB_MAXMEM,
     NUMBER_PATTERN,
     GaussianMetadataScanner,
     finite_number,
@@ -719,6 +720,7 @@ def parse_with_cclib_bridge(
     code = r"""
 import json
 import math
+import re
 import sys
 
 def jsonable(value):
@@ -742,11 +744,13 @@ try:
     # cclib rewinds file objects; isolate this step with bounded temporary spooling.
     with tempfile.NamedTemporaryFile(mode="w+", suffix=".log", encoding="utf-8") as segment:
         digest = hashlib.sha256()
+        maxmem = re.compile(sys.argv[6])
         with (sys.stdin.buffer if sys.argv[4] == "stdin" else open(sys.argv[1], "rb")) as source:
             for number, raw in enumerate(source, 1):
                 digest.update(raw)
                 if number >= int(sys.argv[2]):
-                    segment.write(raw.decode("utf-8", errors="replace"))
+                    line = raw.decode("utf-8", errors="replace")
+                    segment.write(maxmem.sub(r"\1 ", line) if "MaxMem=" in line else line)
         if sys.argv[3] and digest.hexdigest() != sys.argv[3]:
             print(json.dumps({"status": "BLOCK", "blockers": ["cclib_source_changed"]}))
             sys.exit(0)
@@ -801,7 +805,7 @@ except Exception as exc:
         completed = subprocess.run(
             [python, "-c", code, str(path), str(segment_start_line), source_sha256 or "",
              "stdin" if source_bytes is not None else "file",
-             "full" if (arguments or {}).get("include_cclib_arrays") else "compact"],
+             "full" if (arguments or {}).get("include_cclib_arrays") else "compact", CCLIB_MAXMEM.pattern],
             text=source_bytes is None,
             **({"input": source_bytes} if source_bytes is not None else {"stdin": subprocess.DEVNULL}),
             capture_output=True,
@@ -909,6 +913,8 @@ def gate_gaussian_result(gate_kind: str, arguments: JsonDict) -> JsonDict:
         blockers.append("frequencies_missing")
     if expectation.get("require_thermochemistry"):
         thermal = parsed.get("thermochemistry") or {}
+        if parsed.get("invalid_thermal_fields"):
+            blockers.append("gaussian_invalid_thermal_record")
         if not parsed.get("thermochemistry_available"):
             blockers.append("thermochemistry_data_missing")
         elif any(thermal.get(key) is None for key in (

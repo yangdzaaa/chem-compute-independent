@@ -38,7 +38,7 @@ def advance(state, raw):
             state.pop("table", None)
             state.pop("scan_step", None)
         offset += len(data)
-        if p["termination"] == "normal" and RESULT_LINE.match(line):
+        if p["termination"] == "normal" and (RESULT_LINE.match(line) or NORMAL_END.match(line)):
             p.update(termination="error", reason="ambiguous_restart_after_termination")
         if "scan_step" in state and line.startswith("FINAL SINGLE POINT ENERGY"):
             state["scan_step"].pop("energy_hartree", None)

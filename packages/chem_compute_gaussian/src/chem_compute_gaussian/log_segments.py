@@ -15,6 +15,8 @@ RESULT_LINE = re.compile(
     r"(?:Standard|Input|Z-Matrix)[ \t]+orientation:|Optimization (?:completed|stopped)\b|"
     r"Center[ \t]+Atomic[ \t]+Forces[ \t]+\(Hartrees/Bohr\)|"
     r"\d+[ \t]+[A-Z][a-z]?[ \t]+Isotropic[ \t]*=|g_iso[ \t]*=|"
+    r"Normal termination of Gaussian\b|Temperature[ \t]+[^\r\n]*Kelvin\.[ \t]+Pressure\b|"
+    r"Rotational temperatures?[ \t]+\(Kelvin\)|IR Inten[ \t]+--|Raman Activ[ \t]+--|"
     r"Thermal correction to|Sum of electronic and|Zero-point correction[ \t]*=|"
     r"Counterpoise corrected energy|BSSE energy|ONIOM:[ \t]*(?:gridpoint|extrapolated energy))"
 )
