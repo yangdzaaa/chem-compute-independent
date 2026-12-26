@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Zixuan Zhang. Ester Studio 2.2.3.
-# Unofficial Chem Compute integration: package-relative imports only.
+# Unofficial Chem Compute integration: see local validation changes in SOURCE.json.
 # See ../ester_studio_LICENSE.txt and SOURCE.json.
 """Pure admission of native Hirshfeld data; no native execution or density model.
 
@@ -87,6 +87,7 @@ def parsing_budget(texts, point_count, atom_count, memory_budget_bytes):
     require(type(point_count) is int and 1 <= point_count, 'budget', 'Native vertex count exceeds the bounded admission profile.')
     # Conservative Python-object/wire overhead, in addition to retained source text.
     estimate = sum(len(text) * 6 for text in texts) + point_count * 2048 + atom_count * 2048
+    require(estimate <= memory_budget_bytes, 'budget', 'Native surface vertices exceed the available parsing memory.')
     return estimate
 
 

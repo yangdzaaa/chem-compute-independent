@@ -40,7 +40,7 @@ def capabilities(executable: str | None = None) -> dict[str, Any]:
         "multiwfn_executable_missing" if not path or not path.is_file() else
         "multiwfn_executable_not_executable")
     return {"backend": "Multiwfn", "adapter_version": "ester-studio.multiwfn.v2.2.3", "result_schema": "molecular.native.v1",
-        "artifact_policy": "native-evidence.v2",
+        "artifact_policy": "native-evidence.v3",
         "configured": available, "executable": str(path.absolute()) if path else None,
         "path_candidate": candidate, "configuration_error": reason,
         "configuration_variable": "CHEM_COMPUTE_MULTIWFN_EXECUTABLE", "families": FAMILIES,
@@ -69,7 +69,7 @@ def backend_identity(executable: str | None = None) -> dict[str, Any]:
     return configured
 
 
-def _jsonable(value):
+def _jsonable(value, retain_export):
     from chem_compute_core._ester.analysis_result_wire import ExportFile, ExportRows, PackedArray
 
     if isinstance(value, PackedArray):
@@ -77,11 +77,11 @@ def _jsonable(value):
     if isinstance(value, ExportRows):
         return {"cube_text": "\n".join(value.rows) + "\n"}
     if isinstance(value, ExportFile):
-        return {"native_export_path": str(value.path), "sha256": value.revision}
+        return {"native_export_path": str(retain_export(value)), "sha256": value.revision}
     if isinstance(value, dict):
-        return {str(key): _jsonable(item) for key, item in value.items()}
+        return {str(key): _jsonable(item, retain_export) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_jsonable(item) for item in value]
+        return [_jsonable(item, retain_export) for item in value]
     if hasattr(value, "tolist"):
         return value.tolist()
     return str(value) if isinstance(value, Path) else value
@@ -116,7 +116,7 @@ def run(request: dict[str, Any], *, workspace: Path, executable: str | None = No
         raise ValueError("explicit_multiwfn_threads_and_memory_budget_required")
     context = dict(source.get("context") or {})
     binary_sha256, settings_sha256 = configured["binary_sha256"], configured["settings_sha256"]
-    analysis_id = "analysis." + identity([family, operation,
+    analysis_id = "analysis." + identity([family, operation, configured.get("artifact_policy"),
         material_identity(source), material_identity(parameters),
         material_identity(request.get("analysis_parameters") or {}),
         resources, binary_sha256, settings_sha256,
@@ -137,14 +137,48 @@ def run(request: dict[str, Any], *, workspace: Path, executable: str | None = No
     opened = {"sessionId": analysis_id, "source": source, "resources": resources,
         "executable": configured["executable"], "workspacePath": str(workspace)}
     closed = None
-    artifact_paths = []
+    retained = {}
     captured = {}
+    destination = workspace / "retained"
+    destination.mkdir(exist_ok=True)
+
+    def artifact_target(path):
+        relative = path.resolve().relative_to(workspace.resolve()).as_posix()
+        return destination / (hashlib.sha256(relative.encode()).hexdigest()[:12] + "_" + path.name)
+
+    def retain_export(export):
+        path = export.path
+        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(workspace.resolve()):
+            raise ValueError("native_export_source_invalid")
+        key = path.resolve()
+        if key in retained:
+            target, revision = retained[key]
+            if export.revision != revision:
+                raise ValueError("native_export_revision_mismatch")
+            return target
+        target = artifact_target(path)
+        try:
+            revision = export.copy_verified(target)
+        except ValueError as exc:
+            raise ValueError("native_export_revision_mismatch") from exc
+        retained[key] = target, revision
+        return target
 
     def retain_outputs():
-        destination = workspace / "retained"
-        destination.mkdir(exist_ok=True)
+        # Both the verified project snapshots and their recipe-named copies
+        # are native inputs. Keep their revisions in provenance only.
+        grid_inputs = set()
+        if family == "grid" and parameters.get("attachments"):
+            from chem_compute_core._ester.grid_generation import recipe_attachment_target
+
+            grid_inputs = {recipe_attachment_target(item) for item in parameters["attachments"]}
         for path in list(workspace.rglob("*")):
+            if grid_inputs:
+                folder, *parts = path.relative_to(workspace).parts
+                if folder.startswith("grid-inputs-") or Path(*parts) in grid_inputs:
+                    continue
             if (path.is_symlink() or not path.is_file() or path.is_relative_to(destination)
+                or path.resolve() in retained
                 or path.name in {"source.fchk", "source.fch", "source.molden", "source.wfn", "source.wfx", "settings.ini"}):
                 continue
             # The wavefunction worker leaves its originals behind after the
@@ -153,10 +187,9 @@ def run(request: dict[str, Any], *, workspace: Path, executable: str | None = No
                 raw = captured[path.name]
                 if path.stat().st_size == len(raw) and path.read_bytes() == raw:
                     continue
-            relative = path.relative_to(workspace).as_posix()
-            target = destination / (hashlib.sha256(relative.encode()).hexdigest()[:12] + "_" + path.name)
+            target = artifact_target(path)
             shutil.copyfile(path, target)
-            artifact_paths.append(target)
+            retained[path.resolve()] = target, None
 
     if family == "wavefunction":
         from chem_compute_core._ester.wavefunction_analysis import analyze
@@ -171,6 +204,7 @@ def run(request: dict[str, Any], *, workspace: Path, executable: str | None = No
         result = analyze({**opened, "sourcePath": source["sourcePath"],
             "sourceRevision": source["sourceRevision"], "request": parameters, "captureEvidence": True},
             evidence_callback=capture)
+        result = _jsonable(result, retain_export)
         retain_outputs()
     elif family == "orbitals":
         from chem_compute_core._ester.orbitals import MultiwfnSession
@@ -178,9 +212,12 @@ def run(request: dict[str, Any], *, workspace: Path, executable: str | None = No
         closed = MultiwfnSession(configured["executable"], source["sourcePath"], parameters["grid"],
             resources["threads"], resources["memoryBudgetBytes"], str(workspace), mode="selected")
         try:
+            if source.get("sourceName"):
+                closed.metadata["sourceName"] = " ".join(Path(source["sourceName"]).name.splitlines())
             result = list(closed.generate(parameters.get("orbital_ids"), selected_only=True))
             for orbital_id in parameters.get("orbital_ids", []):
                 closed.write_cube(orbital_id, workspace / (orbital_id.replace(":", "_") + ".cube"))
+            result = _jsonable(result, retain_export)
             retain_outputs()
         finally:
             closed.close()
@@ -192,7 +229,7 @@ def run(request: dict[str, Any], *, workspace: Path, executable: str | None = No
             closed.handle({**opened, **request.get("companions", {}), "command": "open"})
             payload = {**parameters, "stamp": stamp}
             result = closed.handle({**(payload if family=="reactivity" else {"request": payload}), "command": "run"})
-            result = _jsonable(result)
+            result = _jsonable(result, retain_export)
             retain_outputs()
         finally:
             closed.close()
@@ -209,16 +246,21 @@ def run(request: dict[str, Any], *, workspace: Path, executable: str | None = No
             # Surface region/distribution/generation depend on its numerical analysis.
             if family == "surface" and operation != "analyze":
                 closed.analyze({**request["analysis_parameters"], "stamp": stamp})
-            if family == "interaction" and operation == "contributions":
-                closed.generate({**request["analysis_parameters"], "stamp": stamp})
+            if family == "interaction" and operation == "contributions" and request.get("analysis_parameters"):
+                # Contributions already run their own 2x2x2 predecessor.
+                # Only generate a second display grid when explicitly requested.
+                display = request["analysis_parameters"]
+                if any(display.get(key) != parameters.get(key) for key in ("method", "fragments")):
+                    raise ValueError("interaction_grid_contribution_source_mismatch")
+                closed.generate({**display, "stamp": stamp})
             result = getattr(closed, operation)({**parameters, "stamp": stamp})
-            result = _jsonable(result)
+            result = _jsonable(result, retain_export)
             retain_outputs()
         finally:
             closed.close()
         closed = None
     return {"status": "analyzed", "analysis_id": analysis_id, "backend": configured,
         "schema_version": "molecular.native.v1", "family":family, "source_sha256":source.get("sourceRevision"),
-        "result": _jsonable(result), "native_artifact_paths": [str(path) for path in artifact_paths],
+        "result": result, "native_artifact_paths": [str(path) for path, _ in retained.values()],
         "binary_sha256": binary_sha256, "settings_sha256": settings_sha256,
         "scientific_qualification_passed": False}

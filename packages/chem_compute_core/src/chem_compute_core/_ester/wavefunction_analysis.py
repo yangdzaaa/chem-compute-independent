@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Zixuan Zhang. Ester Studio 2.2.3.
-# Unofficial Chem Compute integration: package-relative imports only.
+# Unofficial Chem Compute integration: see local validation changes in SOURCE.json.
 # See ../ester_studio_LICENSE.txt and SOURCE.json.
 """One bounded, owned numerical analysis. Renderer paths never enter this module.
 
@@ -198,7 +198,10 @@ def parse_bonds(work,metadata):
             columns=list(map(int,parts)); continue
         if columns and parts[0].isdigit() and len(parts)==len(columns)+1:
             row=int(parts[0])
-            for column,value in zip(columns,parts[1:]): values[row,column]=_number(value)
+            for column,value in zip(columns,parts[1:]):
+                if (row, column) in values:
+                    raise OrbitalError('analysis-matrix', 'Duplicate native bond order matrix entry.')
+                values[row,column]=_number(value)
     if set(values)!={(i,j) for i in range(1,count+1) for j in range(1,count+1)}: raise OrbitalError('analysis-matrix','Incomplete bond order matrix.')
     bonds=[]
     for i in range(1,count+1):
@@ -216,9 +219,14 @@ def parse_composition(metadata,output,key):
         i=int(match[1])-1
         if not 0<=i<len(rows) or match[2]!=rows[i]['element'] or i in seen: raise OrbitalError('analysis-atoms','Orbital composition atom mapping is invalid.')
         seen.add(i); rows[i]['value']=_number(match[3])
+    if len(seen) != len(rows):
+        raise OrbitalError('analysis-atoms', 'Incomplete atom composition table at zero print threshold.')
     angular_block=re.search(r'Composition of different types of shells \(%\):(.*?)Composition of each atom:',output,re.S)
     if not angular_block: raise OrbitalError('analysis-output','Native angular composition table is absent.')
-    angular_values={k:_number(v) for k,v in re.findall(r'([spdfghijk]):\s*('+NUMBER+r')',angular_block[1])}
+    angular_entries = re.findall(r'([spdfghijk]):\s*('+NUMBER+r')', angular_block[1])
+    angular_values = {k: _number(v) for k, v in angular_entries}
+    if not angular_values or len(angular_entries) != len(angular_values):
+        raise OrbitalError('analysis-output', 'Missing or duplicate native shell composition values.')
     angular={k:angular_values.get(k,0.) for k in ('s','p','d','f')}; angular['other']=sum(v for k,v in angular_values.items() if k not in angular)
     total=sum(r['value'] for r in rows)
     if abs(total-100)>max(.01,len(rows)*1e-5): raise OrbitalError('analysis-composition-sum','Full orbital atom compositions do not sum to 100 percent.')

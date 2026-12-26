@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Zixuan Zhang. Ester Studio 2.2.3.
-# Unofficial Chem Compute integration: package-relative imports only.
+# Unofficial Chem Compute integration: see local validation changes in SOURCE.json.
 # See ../ester_studio_LICENSE.txt and SOURCE.json.
 """Multiwfn spatial fields with a private source, work directory and process."""
 from collections import deque
@@ -9,6 +9,8 @@ import re
 import shutil
 import tempfile
 import threading
+
+import numpy as np
 
 from .analysis_result_wire import cube_export_file, sha256_file
 from .multiwfn_progress import report_progress
@@ -367,6 +369,9 @@ def reference_header(grid):
     expect(unit in ('bohr', 'angstrom') and vector(origin) and isinstance(axes, list) and len(axes) == 3
            and all(vector(axis) for axis in axes) and vector(dims) and
            all(type(value) is int and 1 <= value < 2**31 for value in dims), 'Invalid reference Cube grid.')
+    determinant = float(np.linalg.det(axes))
+    expect(math.isfinite(determinant) and abs(determinant) >= 1e-15,
+           'Reference Cube axes must span a finite, nonsingular volume.')
     factor = 1 / 0.529177210903 if unit == 'angstrom' else 1
     lines = ['ES Grid geometry reference', 'Coordinates in Bohr', '1 ' + ' '.join(f'{x * factor:.17g}' for x in origin)]
     lines += [str(n) + ' ' + ' '.join(f'{x * factor:.17g}' for x in axis) for n, axis in zip(dims, axes)]
@@ -426,7 +431,7 @@ def write_affine_cube(work, grid, check_current):
             cube.write(' ' + row[3])
             if (index + 1) % nz == 0 or (index % nz + 1) % 6 == 0:
                 cube.write('\n')
-        expect(not values.readline().strip(), 'The native point table contains unexpected trailing data.')
+        expect(not any(row.strip() for row in values), 'The native point table contains unexpected trailing data.')
 
 
 class GridGenerationSession:
@@ -530,6 +535,10 @@ class GridGenerationSession:
         expect(len({str(recipe_attachment_target(entry)).lower() for entry in attachments}) == len(attachments),
                'Duplicate native material names.')
         plan, options, expected = build_plan(spec, grid, self.source['kind'] == 'grid-structure', attachment_names)
+        if shared_grid and grid['mode'] in ('box', 'dimensions', 'reference'):
+            geometry = grid['geometry'] if grid['mode'] == 'reference' else grid
+            expect(math.prod(geometry['dimensions']) * 8 <= self.resources['memoryBudgetBytes'],
+                   'A single exact grid array exceeds the assigned memory budget.')
         expect(not any(row.rstrip().endswith('@reference') for row in plan) or (grid['mode'] == 'reference' and shared_grid and not grid.get('pointMode')),
                '@reference requires a selected axis-aligned reference Cube.')
         settings = self.settings
@@ -623,6 +632,9 @@ class GridGenerationSession:
             parameters['sampling'] = 'native-explicit-points'
         elif grid['mode'] == 'reference' and shared_grid:
             parameters['sampling'] = 'native-reference-cube-grid'
+        # Include the same verified valence/core evidence as surface and
+        # interaction analyses. Never infer total electrons from MO occupancy.
+        parameters.update(getattr(native, 'source_prerequisites', None) or {})
         notices = [line.strip() for line in start.splitlines() if re.search(r'Warning:|EDF|inner-core', line, re.I)]
         if code:
             notices.append(f'Multiwfn exited with code {code}; existing declared outputs are returned for separate read-back.\n' + ''.join(tail)[-1200:])

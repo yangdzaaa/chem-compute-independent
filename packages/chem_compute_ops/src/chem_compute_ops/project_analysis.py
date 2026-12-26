@@ -426,8 +426,21 @@ class ProjectAnalysisService:
         else:
             raw, digest = None, None
         source_descriptor = {"kind": "wavefunction", **(request.get("source_descriptor") or {})}
-        if raw is not None and source_descriptor.get("sourceRevision", digest) != digest:
+        if not isinstance(source_descriptor.get("context", {}), dict):
+            raise ValueError("native_source_context_invalid")
+        if raw is not None and (
+            source_descriptor.get("sourceRevision", digest) != digest
+            or source_descriptor.get("context", {}).get("sourceRevision", digest) != digest
+        ):
             raise ValueError("native_wavefunction_revision_mismatch")
+        if raw is not None and (
+            source_descriptor["kind"] not in {"wavefunction", "grid-wavefunction", "grid-basin-cube"}
+            or request.get("family") == "hirshfeld"
+            or any(key in source_descriptor for key in ("project_path", "sourcePath", "path"))
+        ):
+            raise ValueError("native_source_path_conflicts_with_descriptor")
+        if request.get("family") == "grid" and source_descriptor["kind"] == "structure":
+            source_descriptor["kind"] = "grid-structure"
         work_root = self.files.evidence_root / "molecular-native" / self.files.project_identity
         work_root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="operation-", dir=work_root) as name:
@@ -438,10 +451,11 @@ class ProjectAnalysisService:
                     source.write_bytes(raw)
                 result = multiwfn_backend.inspect_wavefunction(source)
                 result["sourcePath"] = request["source_path"]
+                result["sourceName"] = Path(request["source_path"]).name
                 return self._finish(request, result)
             if source is not None:
                 source_descriptor["sourcePath"], source_descriptor["sourceRevision"] = str(source), digest
-                source_descriptor.setdefault("sourceName", source.name)
+                source_descriptor["sourceName"] = Path(request["source_path"]).name
             elif source_descriptor["kind"] not in {"structure", "grid-structure", "hirshfeld-cluster", "cube-pair"}:
                 raise ValueError("wavefunction_source_path_required")
             else:
@@ -450,11 +464,16 @@ class ProjectAnalysisService:
             staged = {source: raw} if source is not None else {}
             remaining_stage_bytes = max(0, (8 << 20) - len(raw or b""))
 
-            def snapshot(project_path):
+            def snapshot(project_path, *, grid_input=False):
                 nonlocal remaining_stage_bytes
-                if project_path not in snapshots:
+                key = ("grid", project_path) if grid_input else project_path
+                if key not in snapshots:
                     content, revision = self._source(project_path)
-                    target = work / ("material-" + revision + Path(project_path).suffix)
+                    directory = work
+                    if grid_input:
+                        directory = work / "native" / "grid-inputs-project"
+                        directory.mkdir(parents=True, exist_ok=True)
+                    target = directory / ("material-" + revision + Path(project_path).suffix)
                     if target not in staged and not target.exists():
                         # Bound pending companion bytes even for a batch of grids.
                         if len(content) <= remaining_stage_bytes:
@@ -462,18 +481,27 @@ class ProjectAnalysisService:
                             remaining_stage_bytes -= len(content)
                         else:
                             target.write_bytes(content)
-                    snapshots[project_path] = (str(target), revision)
-                return snapshots[project_path]
+                    snapshots[key] = (str(target), revision)
+                return snapshots[key]
 
-            def snapshot_descriptors(value):
+            def snapshot_descriptors(value, *, grid_input=False):
                 if isinstance(value, dict):
                     value = dict(value)
                     if "project_path" in value:
-                        target, revision = snapshot(value.pop("project_path"))
+                        if "sourcePath" in value or "path" in value:
+                            raise ValueError("native_material_conflicting_paths")
+                        target, revision = snapshot(value.pop("project_path"), grid_input=grid_input)
                         for field in ("sourceRevision", "revision"):
                             if field in value and value[field] != revision:
                                 raise ValueError("native_material_revision_mismatch")
-                        value.update(path=target, sourceRevision=revision)
+                        if grid_input:
+                            path = Path(target)
+                            size = len(staged[path]) if path in staged else path.stat().st_size
+                            if value.get("bytes", size) != size:
+                                raise ValueError("native_material_size_mismatch")
+                            value.update(sourcePath=target, sourceRevision=revision, bytes=size)
+                        else:
+                            value.update(path=target, sourceRevision=revision)
                         if "revision" in value:
                             value["revision"] = revision
                     elif "path" in value or "sourcePath" in value:
@@ -493,7 +521,15 @@ class ProjectAnalysisService:
                         raise ValueError("native_material_revision_mismatch")
                     companions[key] = {"path": target, "revision": revision}
             companions = snapshot_descriptors(companions)
-            parameters = snapshot_descriptors(request.get("parameters") or {})
+            parameters = dict(request.get("parameters") or {})
+            if request.get("family") == "grid" and parameters.get("attachments"):
+                attachments = parameters["attachments"]
+                if not isinstance(attachments, list) or not all(
+                    isinstance(item, dict) and "project_path" in item for item in attachments
+                ):
+                    raise ValueError("native_material_requires_project_path")
+                parameters["attachments"] = [snapshot_descriptors(item, grid_input=True) for item in attachments]
+            parameters = snapshot_descriptors(parameters)
             analysis_parameters = snapshot_descriptors(request.get("analysis_parameters") or {})
             stable = multiwfn_backend.material_identity
             backend = multiwfn_backend.backend_identity()
@@ -527,6 +563,9 @@ class ProjectAnalysisService:
                 directory = request.get("artifact_directory") or "04_分析/" + outcome["analysis_id"].replace(".", "_")[:30]
                 from chem_compute_ops.project_file_store import ProjectFileError
 
+                paths = [Path(path) for path in outcome.pop("native_artifact_paths")]
+                if any(path.stat().st_size > self.files.max_file_bytes for path in paths):
+                    raise ProjectFileError("file_size_limit_exceeded", status_code=413)
                 current = ""
                 for part in Path(directory).parts:
                     current = current + "/" + part if current else part
@@ -543,8 +582,8 @@ class ProjectAnalysisService:
                                 or self.files.get(current, content=False).get("type") != "directory"
                             ):
                                 raise
-                artifacts = []
-                for path in map(Path, outcome.pop("native_artifact_paths")):
+                published = {}
+                for path in paths:
                     raw_artifact = path.read_bytes()
                     try:
                         artifact = self._binary(directory + "/" + path.name, raw_artifact)
@@ -554,8 +593,20 @@ class ProjectAnalysisService:
                         # Native reports can include changing run metadata for the same inputs.
                         digest = hashlib.sha256(raw_artifact).hexdigest()
                         artifact = self._binary(f"{directory}/{digest}-{path.name}", raw_artifact)
-                    artifacts.append(artifact)
-                outcome["artifacts"] = artifacts
+                    published[str(path)] = artifact
+                # Cube references point to private copies until publication.
+                # Resolve exact paths, including collision-renamed artifacts.
+                result = outcome.get("result")
+                if isinstance(result, dict):
+                    for item in result.get("artifacts", []):
+                        for entry in (item, item.get("domain", {})):
+                            ref = entry.get("file")
+                            if isinstance(ref, dict) and "native_export_path" in ref:
+                                saved_file = published.get(ref["native_export_path"])
+                                if not saved_file or saved_file["sha256"] != ref.get("sha256"):
+                                    raise ValueError("native_export_revision_mismatch")
+                                ref["native_export_path"] = saved_file["path"]
+                outcome["artifacts"] = list(published.values())
             if outcome["status"] != "blocked":
                 from chem_compute_ops.project_field_store import ProjectFieldStore
 

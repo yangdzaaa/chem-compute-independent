@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Zixuan Zhang. Ester Studio 2.2.3.
-# Unofficial Chem Compute integration: package-relative imports only.
+# Unofficial Chem Compute integration: see local validation changes in SOURCE.json.
 # See ../ester_studio_LICENSE.txt and SOURCE.json.
 """Owned, explicit native NTO and hole/electron analysis.
 
@@ -20,11 +20,12 @@ import threading
 import time
 import numpy as np
 from .analysis_result_wire import packed_values, sha256_file, cube_export_file
-from .orbitals import OrbitalError, MultiwfnSession, inspect_wavefunction, _windows_owned_job
+from .orbitals import OrbitalError, MultiwfnSession, inspect_wavefunction, _windows_owned_job, require_wavefunction_atoms
 from .multiwfn_resources import resolve_resources, require_native_binary_grant, start_multiwfn
 from .multiwfn_progress import NativeProgressScanner
 from .orca_excitation import (parse_orca_output, excitation_mode, validate_orca_wavefunction,
-    companion_snapshot, verify_companion, budget_companions, prepare_rpa, write_selected_adapter, rounding as rounding_orca)
+    companion_snapshot, verify_companion, budget_companions, prepare_rpa, write_selected_adapter,
+    write_tda_adapter, rounding as rounding_orca)
 
 NUMBER=r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?'
 CONTEXT_KEYS=('sourceId','sourceRevision','jobIndex','sourceFrameIndex','generation','documentId','documentRevision','activationEpoch')
@@ -33,7 +34,11 @@ ORCA_STATE=re.compile(r'^\s*STATE\s+(\d+):.*?('+NUMBER+r')\s+eV',re.I)
 COEFF=re.compile(r'^\s*(\d+)([ABab]?)\s*(->|<-)\s*(\d+)([ABab]?)\s+('+NUMBER+r')\s*$')
 
 def _sha(raw): return hashlib.sha256(raw).hexdigest()
-def _num(token): return float(token.replace('D','E').replace('d','e'))
+def _num(token):
+    value = float(token.replace('D', 'E').replace('d', 'e'))
+    if not math.isfinite(value):
+        raise OrbitalError('excitation-number', 'Non-finite excitation value.')
+    return value
 def _finite(token):
     try:
         value=_num(token)
@@ -96,7 +101,12 @@ def parse_excitation_source(text,engine,job_index=None):
             while j<len(lines):
                 c=COEFF.match(lines[j])
                 if c:
-                    a,sa,direction,b,sb,amplitude=c.groups();rows.append(dict(fromIndex=int(a),toIndex=int(b),spin=('alpha' if sa.upper()=='A' else 'beta' if sa.upper()=='B' else 'restricted'),direction=direction,amplitude=_num(amplitude),sourceLine=j+1));j+=1
+                    a,sa,direction,b,sb,amplitude=c.groups()
+                    if sa.upper() != sb.upper():
+                        raise OrbitalError('excitation-spin', 'Mixed spin channels are not supported by this excitation adapter.')
+                    rows.append(dict(fromIndex=int(a),toIndex=int(b),spin=('alpha' if sa.upper()=='A' else 'beta' if sa.upper()=='B' else 'restricted'),direction=direction,amplitude=_num(amplitude),sourceLine=j+1));j+=1
+                elif re.match(r'^\s*\d+[ABab]?\s*(?:->|<-)', lines[j]):
+                    raise OrbitalError('excitation-coefficients', 'Malformed Gaussian configuration coefficient.')
                 elif not rows and ('This state for optimization' in lines[j] or not lines[j].strip()): j+=1
                 else: break
         else:
@@ -108,7 +118,9 @@ def parse_excitation_source(text,engine,job_index=None):
         blocks.append(state)
     if not blocks: raise OrbitalError('excitation-source','No complete printed excited-state header was found.')
     job_ends[job]=len(lines)
-    for block in blocks:block['jobEndSourceLine']=job_ends[block['jobIndex']]
+    for block in blocks:
+        block['jobStartSourceLine'] = job_ends.get(block['jobIndex'] - 1, 0) + 1
+        block['jobEndSourceLine'] = job_ends[block['jobIndex']]
     selected_job=job if job_index is None else job_index
     candidates=[block for block in blocks if block['jobIndex']==selected_job]
     final_batch=candidates[-1]['batch'] if candidates else None
@@ -143,7 +155,7 @@ def select_state(blocks,final,expected,context):
     return block
 
 def validate_gaussian_wavefunction(text,block,metadata):
-    prefix='\n'.join(text.splitlines()[:block['sourceLine']])
+    prefix='\n'.join(text.splitlines()[block.get('jobStartSourceLine', 1) - 1:block['sourceLine']])
     basis=re.findall(r'NBasis=\s*(\d+)',prefix)
     electrons=re.findall(r'(\d+) alpha electrons\s+(\d+) beta electrons',prefix)
     if not basis or int(basis[-1])!=metadata['basisCount']:raise OrbitalError('excitation-basis','Output and wavefunction basis dimensions disagree or are unavailable.')
@@ -162,6 +174,9 @@ def validate_gaussian_wavefunction(text,block,metadata):
     geometries=re.findall(r'(?:Standard|Input) orientation:\s*\n\s*-+\n[^\n]*\n[^\n]*\n\s*-+\n(.*?)\n\s*-+',prefix,re.S)
     if not geometries:raise OrbitalError('excitation-geometry','No complete source orientation precedes the selected excitation.')
     rows=[line.split() for line in geometries[-1].splitlines() if line.strip()]
+    if any(len(row) != 6 or row[0] != str(i) or not row[1].isdigit()
+           or any(not re.fullmatch(NUMBER, token) for token in row[3:]) for i, row in enumerate(rows, 1)):
+        raise OrbitalError('excitation-geometry', 'Incomplete or invalid Gaussian orientation row.')
     if len(rows)!=len(metadata['atoms']) or any(int(row[1])!=atom['atomicNumber'] for row,atom in zip(rows,metadata['atoms'])):raise OrbitalError('excitation-atoms','Output/wavefunction atom order or atomic numbers disagree.')
     target=np.array([[_num(t) for t in row[3:6]] for row in rows]);moving=np.array([a['positionBohr'] for a in metadata['atoms']])*.529177210903
     out_precision = max(_rounding(t) for row in rows for t in row[3:6])
@@ -292,10 +307,10 @@ def parse_metrics(output):
     if not any(m['key']=='hole-integral' for m in metrics) or not any(m['key']=='electron-integral' for m in metrics): raise OrbitalError('excitation-metrics','Native did not report both hole/electron integrals.')
     return metrics
 
-def read_density_cube(path):
+def read_density_cube(path, memory_budget=None):
     # Deferred import keeps the established orbital/resource loading order.
     from .surface_analysis import read_scalar_cube, SurfaceError
-    try: cube=read_scalar_cube(path)
+    try: cube=read_scalar_cube(path, memory_budget)
     except SurfaceError as exc: raise OrbitalError('excitation-cube',str(exc)) from exc
     if cube['datasetId'] is not None or any(d<2 for d in cube['grid']['dimensions']):
         raise OrbitalError('excitation-cube','Native Cube dimensions or scalar dataset are unsupported.')
@@ -505,9 +520,15 @@ class ExcitationAnalysisService:
             if not np.isfinite(span/spacing).all():raise OrbitalError('excitation-grid','Requested spacing exceeds the supported grid size.')
             points=math.prod(int(math.ceil(n/spacing))+1 for n in span)
         estimate=points*256+self.metadata['sourceBytes']*5+self.metadata['basisCount']**2*96+self.retained_memory_bytes()+128*1024**2
+        if estimate > self.resources['memoryBudgetBytes']:
+            raise OrbitalError('excitation-memory', 'Excitation grid exceeds the memory budget. Reduce the grid or allocate more memory.')
         return points
     def _field(self,path,request,role,pair=None):
-        metadata,values=read_density_cube(path)
+        metadata,values=read_density_cube(path, self.resources['memoryBudgetBytes'])
+        require_wavefunction_atoms(metadata['atoms'], self.metadata['atoms'])
+        quality = request.get('quality') or {}
+        if quality.get('mode') == 'dimensions' and metadata['grid']['dimensions'] != quality['dimensions']:
+            raise OrbitalError('excitation-grid', 'Native Cube dimensions differ from the selected excitation grid.')
         if role!='nto' and np.any(values<0):raise OrbitalError('excitation-density','Native total density contains negative nodes; the density field was not silently clipped.')
         key=request['stamp']['requestId']+':'+role+(':'+pair['spin']+':'+str(pair['index'])+':'+request['side'] if pair else '')
         field=dict(id=key,context={k:request['stamp'][k] for k in CONTEXT_KEYS if k in request['stamp']},state=copy.deepcopy(request['state']),**metadata,validDomain=dict(kind='full-grid',evidence='Native full-system grid, all Cube nodes calculated.'),valuesBinary=packed_values(values))
@@ -526,7 +547,7 @@ class ExcitationAnalysisService:
         self._stamp(request['stamp']);self._check_cancel()
         if self.reasons:raise OrbitalError('excitation-prerequisite',' '.join(self.reasons))
         block=select_state(self.blocks,self.final,request['state'],self.context)
-        if self.engine=='orca' and self.json_source:
+        if self.engine=='orca' and (self.json_source or self.cis_source):
             budget_companions(self.json_source,self.cis_source,self.metadata,self.resources['memoryBudgetBytes'],self.retained_memory_bytes())
         geometry=validate_gaussian_wavefunction(self.output_text,block,self.metadata) if self.engine=='gaussian' else validate_orca_wavefunction(self.output_text,block,self.metadata,self.json_source,self.final)
         if self.engine=='gaussian' and not block['coefficients']:raise OrbitalError('excitation-coefficients','Selected printed state contains no usable raw configuration coefficients.')
@@ -535,10 +556,12 @@ class ExcitationAnalysisService:
         if operation=='nto-field':return self._nto_field(request)
         if operation not in ('nto','hole-electron'):raise OrbitalError('excitation-operation','Unsupported excitation operation.')
         work,source=self._work(operation+'-')
-        native_block=block;native_engine='gaussian';selection=['source.out',str(block['index'])];orca_proof=None
+        # Multiwfn auto-selects a lone state. Sending a redundant index shifts
+        # every subsequent menu answer, including the requested grid quality.
+        selection = ['source.out'] + ([str(block['index'])] if len(self.final) > 1 else [])
+        native_block=block;native_engine='gaussian';orca_proof=None
         if self.engine=='orca':
             if self.orca_mode=='rpa':
-                budget_companions(self.json_source,self.cis_source,self.metadata,self.resources['memoryBudgetBytes'],self.retained_memory_bytes())
                 x,y,orca_proof=prepare_rpa(self.json_source,self.cis_source,self.final,block,self.metadata,geometry['coordinateToleranceAngstrom'])
                 options=re.findall(rb'(?mi)^\s*ORCAloadcoeff\s*=\s*([^/\r\n]+)',self.settings)
                 if len(options)!=1:raise OrbitalError('orca-threshold','The actual job settings do not uniquely specify ORCAloadcoeff.')
@@ -552,12 +575,16 @@ class ExcitationAnalysisService:
                     if row['fromSpin']!='a' or row['toSpin']!='a' or not 0<=row['fromIndex']<len(self.metadata['orbitals']) or not 0<=row['toIndex']<len(self.metadata['orbitals']) or self.metadata['orbitals'][row['fromIndex']]['occupation']!=2 or self.metadata['orbitals'][row['toIndex']]['occupation']!=0:raise OrbitalError('orca-tda-coefficients','Printed TDA MO indices/spin do not correspond to the paired Molden occupied/virtual orbitals.')
                     c=row['amplitude'];tol=rounding_orca(row['weightToken'])+2*abs(c)*rounding_orca(row['amplitudeToken'])+rounding_orca(row['amplitudeToken'])**2+1e-11
                     if abs(c*c-row['weight'])>tol:raise OrbitalError('orca-tda-coefficients','Printed TDA signed amplitude and weight disagree.')
-                has_triplet_prompt=bool(re.search(r'Generation of triplets\s*\.{2,}\s*on\b',self.output_text,re.I))
-                if block['multiplicity']==3 and not has_triplet_prompt:raise OrbitalError('orca-native-menu','Triplet selection lacks the verified native ORCA multiplicity prompt.')
-                selection=['source.out']+([str(block['multiplicity'])] if has_triplet_prompt else [])+([str(block['index'])] if sum(b.get('multiplicity')==block['multiplicity'] for b in self.final)>1 else [])
+                # Load only the signed, checked state. A whole-output loader can
+                # select another job/root, and may crash on incomplete ORCA logs.
+                adapter, native_block = write_tda_adapter(work, block)
+                selection = [adapter.name]
                 orca_proof=dict(route='out-tda',sourceStateIndex=block['index'],multiplicity=block['multiplicity'],sourceLine=block['sourceLine'],rpaNorm=2*block['netSquared'],xSquared=2*block['excitationSquared'],ySquared=0.,convention='orca-norm-1; closed-shell-amplitudes/sqrt(2); source-MO+1',printedWeightsChecked=len(block['weights']),maximumPrintedWeightDifference=max(abs(w['amplitude']**2-w['weight']) for w in block['weights']))
+                orca_proof.update(nativeAdapterStateIndex=1, adapterRevision=native_block['blockRevision'])
         def evidence_for(output):
             evidence=parse_native_evidence(output,native_block,self.expected,native_engine)
+            if orca_proof and self.orca_mode == 'tda':
+                evidence['blockRevision'] = block['blockRevision']
             if orca_proof and self.orca_mode=='rpa':
                 evidence.update(blockRevision=block['blockRevision'],coefficientCount=orca_proof['fullCoefficientCount'],nativeCoefficientCount=orca_proof['effectiveCoefficientCount'],excitationSquared=orca_proof['xSquared']/2,deexcitationSquared=orca_proof['ySquared']/2,netSquared=orca_proof['rpaNorm']/2,normalizationDeviation=abs(orca_proof['rpaNorm']/2-self.expected))
             return evidence

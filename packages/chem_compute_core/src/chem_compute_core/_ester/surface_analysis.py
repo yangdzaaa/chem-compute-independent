@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Zixuan Zhang. Ester Studio 2.2.3.
-# Unofficial Chem Compute integration: package-relative imports only.
+# Unofficial Chem Compute integration: see local validation changes in SOURCE.json.
 # See ../ester_studio_LICENSE.txt and SOURCE.json.
 """Owned Multiwfn main-12 adapter. Scientific values come only from native output.
 
@@ -30,10 +30,10 @@ import threading
 import time
 
 import numpy as np
-from .analysis_result_wire import packed_values, packed_mask, write_domain_record, read_domain_record, sha256_file, cube_export_file
+from .analysis_result_wire import PackedArray, packed_values, packed_mask, write_domain_record, read_domain_record, sha256_file, cube_export_file
 from .multiwfn_resources import (resolve_resources, _override, _values, require_native_binary_grant, start_multiwfn,
                                 gxtb_valence_settings, native_output_has_edf)
-from .orbitals import OrbitalError, MultiwfnSession, _windows_owned_job, inspect_wavefunction
+from .orbitals import OrbitalError, MultiwfnSession, _windows_owned_job, inspect_wavefunction, require_wavefunction_atoms
 
 NUMBER = r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[dDeE][+-]?\d+)?'
 VALUE = r'(?:' + NUMBER + r'|NaN|[+-]?Infinity)'
@@ -78,12 +78,15 @@ def half_last_digit(raw):
 def domain_node_mask(domain, count):
     """Validate membership before uint8 conversion (256 must not wrap to zero)."""
     try:
-        if 'maskBinary' in domain:
+        if not isinstance(domain, dict) or len(domain.keys() & {'maskBinary', 'maskBase64', 'mask'}) != 1:
+            raise ValueError('Ambiguous node membership')
+        if isinstance(domain.get('maskBinary'), PackedArray):
             mask = domain['maskBinary'].array
         elif 'maskBase64' in domain:
             mask = np.frombuffer(base64.b64decode(domain['maskBase64'], validate=True), dtype=np.uint8)
         else:
-            values = domain.get('mask', [])
+            # A PackedArray crossing the JSON MCP boundary returns as a list.
+            values = domain.get('maskBinary', domain.get('mask'))
             if not isinstance(values, list) or any(type(value) is not int or value not in (0, 1) for value in values):
                 raise ValueError('Invalid node membership')
             mask = np.asarray(values, dtype=np.uint8)
@@ -141,7 +144,7 @@ def parse_metrics(output):
         area = re.match(r'\s*(Overall surface area|Positive surface area|Negative surface area|Surface area):\s*(' + VALUE + r')\s+Bohr\^2\s*\(\s*(' + VALUE + r')\s+Angstrom\^2\)', text, re.I)
         if area:
             label = area[1]
-            key = 'area' if label.lower() in ('overall surface area', 'surface area') else 'positive-area' if label.startswith('Positive') else 'negative-area'
+            key = 'area' if label.lower() in ('overall surface area', 'surface area') else 'positive-area' if label.lower().startswith('positive') else 'negative-area'
             found[key] = metric(key, label, area[3], 'angstrom^2', 'area', line)
             continue
         volume = re.match(r'\s*(?:Volume|Volume enclosed by the isosurface):\s*(' + VALUE + r')\s+Bohr\^3\s*\(\s*(' + VALUE + r')\s+Angstrom\^3\)', text, re.I)
@@ -192,6 +195,8 @@ def selected_atoms(selection, atom_count):
     indices = selection.get('atomIndices', [])
     if not isinstance(indices, list) or any(isinstance(i, bool) or not isinstance(i, int) or not 1 <= i <= atom_count for i in indices) or len(set(indices)) != len(indices):
         raise SurfaceError('surface-region', 'Surface region atom indices must be unique one-based source ordinals.')
+    if selection['kind'] == 'molecule' and indices:
+        raise SurfaceError('surface-region', 'Whole-molecule regions cannot carry a subset of atoms.')
     if selection['kind'] != 'molecule' and not indices:
         raise SurfaceError('surface-region', 'The selected atom/fragment region is empty.')
     if selection['kind'] == 'atoms' and len(indices) != 1:
@@ -295,8 +300,12 @@ def read_scalar_cube(path, memory_budget=None, coordinate_unit=None, *, allow_at
                 raise SurfaceError('surface-cube-dataset', 'Cube dataset header is missing or has multiple datasets.')
             dataset_id = int(second)
         points = math.prod(dimensions)
-        if enforce_budget and points * np.dtype(np.float64).itemsize > memory_budget:
-            raise SurfaceError('surface-memory', 'The exact basin Cube array exceeds this task’s allocated memory. Its source remains intact.')
+        if (memory_budget is not None or enforce_budget) and (
+                memory_budget is None or points * np.dtype(np.float64).itemsize > memory_budget):
+            raise SurfaceError('surface-memory', 'The exact Cube array exceeds this task’s allocated memory. Its source remains intact.')
+        # Even single-digit tokens require a separator between adjacent nodes.
+        if points * 2 - 1 > initial.st_size:
+            raise SurfaceError('surface-cube', 'Cube dimensions exceed the available scalar data.')
         try: values = np.empty(points, dtype=np.float64)
         except (MemoryError, ValueError, OverflowError) as exc: raise SurfaceError('surface-memory', 'The exact Cube array could not be allocated; its source remains intact.') from exc
         filled = 0
@@ -393,7 +402,7 @@ def write_canonical_surface_cube(cube, target, comments, memory_budget):
 def read_surface_vertex_file(path, memory_budget, with_values=False, current=lambda: None):
     """Native main-12 point order and printed Bohr coordinates are immutable."""
     current(); path = Path(path)
-    if path.is_symlink() or not path.is_file():
+    if path.is_symlink() or not path.is_file() or (memory_budget is not None and path.stat().st_size > memory_budget):
         raise SurfaceError('surface-point-file', 'Native surface point file is missing or exceeds the available parsing budget.')
     raw = path.read_bytes()
     try:
@@ -776,6 +785,8 @@ class SurfaceAnalysisSession:
         if self.source['kind'] == 'wavefunction':
             source = work / ('source.molden' if self.metadata['format'] == 'molden' else 'source.fchk')
             shutil.copyfile(self.source_path, source)
+            if sha256_file(source) != self.metadata['sourceSha256']:
+                raise SurfaceError('surface-source-changed', 'The working wavefunction differs from the inspected source.')
         else:
             source = work / 'shape.cub'; write_native_cube(self.shape, source)
             if self.mapping is not None:
@@ -839,7 +850,9 @@ class SurfaceAnalysisSession:
                 bound = domain.get('restrictedTo') or {}
                 shape_metadata = self.source['shape']['fieldMetadata']
                 shape_revision = shape_metadata.get('source', {}).get('revision', self.shape['revision'])
-                if bound.get('isovalue') != isovalue or (bound.get('shapeSourceRevision') != shape_revision if bound.get('shapeSourceRevision') is not None else bound.get('shapeFieldId') != shape_metadata.get('id')):
+                if bound.get('isovalue') != isovalue or (bound.get('shapeSourceRevision') != shape_revision
+                        if bound.get('shapeSourceRevision') is not None else
+                        not bound.get('shapeFieldId') or bound['shapeFieldId'] != shape_metadata.get('id')):
                     raise SurfaceError('surface-domain', 'The restricted mapping field is bound to another density source or isovalue.')
                 mask = domain_node_mask(domain, self.mapping['values'].size)
                 coverage = crossing_domain_coverage(self.shape['values'], self.shape['grid']['dimensions'], isovalue, mask)
@@ -996,6 +1009,18 @@ class SurfaceAnalysisSession:
 
     def analyze(self, request):
         self._check_stamp(request['stamp'])
+        ids = set()
+        molecule_id = None
+        for selection in request.get('regions', []):
+            selected_atoms(selection, self.atom_count)
+            key = selection.get('id')
+            if (not isinstance(key, str) or not key.strip() or key in ids
+                    or (selection['kind'] != 'molecule' and key == 'molecule')
+                    or (selection['kind'] == 'molecule' and molecule_id is not None)):
+                raise SurfaceError('surface-region', 'Use unique region IDs and at most one whole-molecule selection.')
+            if selection['kind'] == 'molecule':
+                molecule_id = key
+            ids.add(key)
         native, setup, output, spacing, molecule, extrema = self._run_analysis(request)
         regions = [molecule]
         for selection in request.get('regions', []):
@@ -1109,6 +1134,8 @@ class SurfaceAnalysisSession:
             if extension is None:
                 raise SurfaceError('surface-grid', 'Actual native grid boundary is unavailable; no estimated boundary was substituted.')
             dimensions = target_grid_dimensions([a['positionBohr'] for a in self.metadata['atoms']], number(extension[1]), int(grid_answers[1]))
+            if math.prod(dimensions) * 16 > self.resources['memoryBudgetBytes']:
+                raise SurfaceError('surface-memory', 'The density/mapping grid pair exceeds the assigned memory.')
             native.target_grid_plan = dict(targetPoints=int(grid_answers[1]), actualExtensionBohr=number(extension[1]), dimensions=dimensions)
             native.send(['4']); native.wait('or input grid spacing (Bohr)')
             native.send([','.join(map(str, dimensions))])
@@ -1146,6 +1173,8 @@ class SurfaceAnalysisSession:
             dimensions = quality.get('dimensions')
             if not isinstance(dimensions, list) or len(dimensions) != 3 or any(isinstance(value, bool) or not isinstance(value, int) or value < 2 for value in dimensions):
                 raise SurfaceError('surface-grid', 'Custom Cube dimensions require three integer counts of at least two.')
+            if math.prod(dimensions) * 16 > self.resources['memoryBudgetBytes']:
+                raise SurfaceError('surface-memory', 'The density/mapping grid pair exceeds the assigned memory.')
             grid_answers = ['4', ','.join(map(str, dimensions))]
         else:
             raise SurfaceError('surface-grid', 'Unknown Cube quality; no lower quality was substituted.')
@@ -1170,8 +1199,12 @@ class SurfaceAnalysisSession:
             del first
             shape_path, _ = self._export_main5(native, 1, ['8', template.name])
             shape = read_scalar_cube(shape_path, self.resources['memoryBudgetBytes'])
+            require_wavefunction_atoms(shape['atoms'], self.metadata['atoms'])
+            if mode == 'dimensions' and shape['grid']['dimensions'] != dimensions:
+                raise SurfaceError('surface-grid', 'Native density dimensions differ from the selected grid.')
             mapping_path, mapping_output = self._export_main5(native, 12 if request['function'] == 'esp' else 18, ['8', shape_path.name])
-            mapping = read_scalar_cube(mapping_path, self.resources['memoryBudgetBytes']); require_cube_pair(shape, mapping)
+            mapping = read_scalar_cube(mapping_path, self.resources['memoryBudgetBytes'] - shape['values'].nbytes)
+            require_cube_pair(shape, mapping)
             context = _stamp_context(request['stamp'])
             prefix = request['stamp']['analysisId'] + ':' + request['stamp']['requestId']
             shape_id, mapping_id = prefix + ':density', prefix + ':' + request['function']
