@@ -83,11 +83,14 @@ def _umbrella_evidence(sim, run, window, protocol):
         run["bias_window"] = dict(
             path=first,
             continuations=rest,
+            segment_sha256=[segment["files"]["trajectory.trr"] for segment in run["segments"]],
+            distance_pair=window.distance_pair,
             center=window.center,
             k=window.k,
             temperature_k=protocol.temperature_k,
             cv_unit="nm",
             step_interval=protocol.output_stride,
+            step_clock=run["interface_inputs"]["step_clock"],
             expected_last_step=run["last_step"],
         )
 

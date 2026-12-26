@@ -355,6 +355,8 @@ def distance_windows(specs, topology, pair, time_range):
     rows = []
     seen = set()
     for spec in specs:
+        if "distance_pair" in spec and sorted(spec["distance_pair"]) != sorted(pair):
+            raise ValueError("analysis distance_pair differs from umbrella restraint")
         paths = [Path(v).resolve() for v in [spec["path"], *spec.get("continuations", [])]]
         hashes = []
         for path in paths:
@@ -364,14 +366,23 @@ def distance_windows(specs, topology, pair, time_range):
                 raise ValueError("reused umbrella trajectory")
             seen.add(part)
             hashes.append(part)
+        if "segment_sha256" in spec and spec["segment_sha256"] != hashes:
+            raise ValueError("umbrella segment hashes differ from the ordered trajectory list")
         digest = (
             hashes[0] if len(hashes) == 1 else hashlib.sha256("".join(hashes).encode()).hexdigest()
         )
         points = []
         history = []
+        clock = spec.get("step_clock")
         first_step = last_step = None
         for xyz, t, steps, box in blocks(
-            paths, natoms, 256, spec.get("step_interval"), spec.get("expected_last_step"), history
+            paths,
+            natoms,
+            256,
+            spec.get("step_interval"),
+            spec.get("expected_last_step"),
+            history,
+            step_clock=clock,
         ):
             keep = (t >= np.float32(time_range[0])) & (t <= np.float32(time_range[1]))
             if not keep.any():
@@ -385,7 +396,10 @@ def distance_windows(specs, topology, pair, time_range):
                 raise ValueError("invalid periodic cell in umbrella trajectory")
             disp = xyz[keep, pair[0]].astype(float) - xyz[keep, pair[1]]
             distance = np.linalg.norm(_vectors(disp, cells), axis=1)
-            points.extend(np.column_stack([t[keep], distance]).tolist())
+            # XDR stores single-precision times. After blocks validates every
+            # frame, avoid differencing rounded times for the uniform-grid test.
+            times = t[keep] if clock is None else clock["origin_ps"] + selected * clock["dt_ps"]
+            points.extend(np.column_stack([times, distance]).tolist())
         _time_limits(time_range, history[0][-2], history[-1][-1], paths[0].name, np.float32)
         if len(points) < 2:
             raise ValueError("insufficient equilibrated window")
@@ -400,10 +414,11 @@ def distance_windows(specs, topology, pair, time_range):
         rows.append(dict(center=spec["center"], k=spec["k"], samples=[v for _, v in points]))
         sources.append(
             dict(
-                **spec,
+                spec,
                 sha256=digest,
                 topology_sha256=topology_sha256,
                 segment_sha256=hashes,
+                sampling_time_basis="validated_step_clock" if clock is not None else "stored_time",
                 duplicates_removed=sum(row[1] for row in history),
                 samples=len(points),
                 selected_step_range=[first_step, last_step],

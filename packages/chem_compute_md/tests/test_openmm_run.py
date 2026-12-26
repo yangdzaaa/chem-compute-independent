@@ -366,7 +366,8 @@ def test_openmm_engine_stdio(tmp_path):
     asyncio.run(invoke())
 
 
-def test_openmm_distance_umbrella_stdio(tmp_path):
+@pytest.mark.parametrize("case", ["distance_umbrella", "ideal_distance"])
+def test_openmm_distance_umbrella_stdio(tmp_path, case):
     pytest.importorskip("openmm")
     md = pytest.importorskip("mdtraj")
     import numpy as np
@@ -375,13 +376,14 @@ def test_openmm_distance_umbrella_stdio(tmp_path):
     from mcp import ClientSession
 
     tool = "md_engine_openmm_run"
-    args = skill_example("chem-md-real-compute-runbook", tool, case="distance_umbrella")
+    args = skill_example("chem-md-real-compute-runbook", tool, case=case)
+    side, epsilon = (4, 0) if case == "ideal_distance" else (2, 0.99)
     (tmp_path / args["coordinate"]).write_text(
         "Argon\n2\n    1ARG     AR    1   0.100   0.100   0.100\n"
-        "    2ARG     AR    2   1.700   0.100   0.100\n 2 2 2\n"
+        f"    2ARG     AR    2{side - 0.3:8.3f}   0.100   0.100\n {side} {side} {side}\n"
     )
     (tmp_path / args["topology"]).write_text(
-        "[ defaults ]\n1 2 yes 0.5 0.5\n[ atomtypes ]\nAR 18 39.95 0.0 A 0.34 0.99\n"
+        f"[ defaults ]\n1 2 yes 0.5 0.5\n[ atomtypes ]\nAR 18 39.95 0.0 A 0.34 {epsilon}\n"
         "[ moleculetype ]\nARG 1\n[ atoms ]\n1 AR 1 ARG AR 1 0 39.95\n"
         "[ system ]\nPair\n[ molecules ]\nARG 2\n"
     )
@@ -396,20 +398,30 @@ def test_openmm_distance_umbrella_stdio(tmp_path):
             )
             props = schema.structuredContent["tools"][0]["inputSchema"]["properties"]
             assert "distance_umbrella" in props
-            await session.call_tool(
+            analysis_schema = await session.call_tool(
                 "chem_compute_list_tools",
                 dict(server="md-analysis", tool="md_analysis_bias", detail="input"),
             )
+            props = analysis_schema.structuredContent["tools"][0]["inputSchema"]["properties"]
+            window = props["trajectory_windows"]["items"]["properties"]
+            assert {"step_clock", "segment_sha256", "distance_pair"} <= window.keys()
 
-            async def call(options, name=tool):
+            async def call(options, name=tool, *, error=None):
                 server = "md-engine" if name == tool else "md-analysis"
                 response = await session.call_tool(
                     "chem_compute_call_tool", dict(server=server, tool=name, arguments=options)
                 )
                 payload = response.structuredContent
+                if error is not None:
+                    assert payload["status"] == "error" and error in str(payload["error"])
+                    return None
                 assert payload["result"] is not None, str(payload["error"])
                 assert not payload["stage_response"]["scientific_qualification_passed"]
                 return payload["result"]
+
+            if case == "ideal_distance":
+                await _check_ideal_distance(args, call)
+                return
 
             settings = args["distance_umbrella"]
             for pair in [[0, 0], [0, 2]]:
@@ -479,16 +491,11 @@ def test_openmm_distance_umbrella_stdio(tmp_path):
                 assert (report["status"] == "disconnected") == (overlap == 0)
                 assert not diagnosis["pmf_computed"]
             for method in ("wham", "mbar"):
-                blocked = await session.call_tool(
-                    "chem_compute_call_tool",
-                    dict(
-                        server="md-analysis",
-                        tool="md_analysis_bias",
-                        arguments=request | dict(estimator=method, min_overlap=1.0),
-                    ),
+                await call(
+                    request | dict(estimator=method, min_overlap=1.0),
+                    "md_analysis_bias",
+                    error="neighbor overlap below",
                 )
-                assert blocked.structuredContent["status"] == "error"
-                assert "neighbor overlap below" in str(blocked.structuredContent["error"])
                 analysis = await call(request | dict(estimator=method), "md_analysis_bias")
                 assert analysis["counts"] == np.histogram(all_distances, edges)[0].tolist()
                 assert sum(analysis["probability_mass"]) == pytest.approx(1)
@@ -500,6 +507,117 @@ def test_openmm_distance_umbrella_stdio(tmp_path):
                 assert analysis["scientific_qualification_passed"] is False
 
     asyncio.run(invoke())
+
+
+async def _check_ideal_distance(args, call):
+    import mdtraj as md
+    import numpy as np
+
+    grids = [[] for _ in args["seeds"]]
+    for i, center in enumerate((35, 45, 55, 65)):
+        options = args | dict(
+            output_dir=f"r{center}",
+            seeds=[seed + i for seed in args["seeds"]],
+            distance_umbrella=args["distance_umbrella"] | dict(center=center / 100),
+        )
+        assert (await call(options | dict(execute=False)))["status"] == "planned"
+        partial = await call(options)
+        assert partial["status"] == "partial"
+        result = await call(options)
+        assert result["status"] == "ok"
+        for grid, prior, row in zip(grids, partial["replicas"], result["replicas"], strict=True):
+            assert row["new_segments"] == row["reused_segments"] == 2
+            assert row["checkpoint_chain"]["status"] == "verified_parents"
+            assert prior["segments"] == row["segments"][:2]
+            _check_final_frame(row, ["Ar", "Ar"])
+            window = row["bias_window"]
+            assert window["step_clock"] == row["interface_inputs"]["step_clock"]
+            assert window["segment_sha256"] == [s["files"]["trajectory.trr"] for s in row["segments"]]
+            assert window["distance_pair"] == [0, 1]
+            grid.append(window)
+            for segment in row["segments"]:
+                with md.open(segment["path"]) as reader:
+                    xyz, times, steps, cells = reader.read()[:4]
+                thermo = np.loadtxt(segment["thermo_path"], skiprows=1)
+                np.testing.assert_array_equal(steps, thermo[:, 0])
+                np.testing.assert_allclose(times, steps * 0.004, rtol=1e-7)
+                np.testing.assert_allclose(thermo[:, 1], steps * 0.004, atol=1e-9, rtol=0)
+                lengths = cells.diagonal(axis1=1, axis2=2)
+                delta = xyz[:, 1].astype(float) - xyz[:, 0]
+                r = np.linalg.norm(delta - lengths * np.rint(delta / lengths), axis=1)
+                assert np.all(2 * r < lengths.min(axis=1))
+                # No other potential. Use the position precision of the saved TRR.
+                np.testing.assert_allclose(thermo[:, 2], 250 * (r - center / 100) ** 2, atol=2e-4)
+
+    bias = "md_analysis_bias"
+    request = skill_example("chem-md-real-compute-runbook", bias, case="ideal_distance")
+    request["trajectory_windows"] = [window for grid in grids for window in grid]
+    first, second = grids[0][:2]
+    # The 0.08 ps intervals at 370 ps cannot pass the scalar diagnostic's
+    # uniformity test from TRR float32 times alone. Never assume a clock.
+    raw = [{k: v for k, v in w.items() if k != "step_clock"} for w in (first, second)]
+    legacy = await call(request | dict(trajectory_windows=raw), bias)
+    for source in legacy["sources"]:
+        assert source["effective_samples"] is None
+        assert source["sampling_status"] == "time_grid_not_uniform_increasing"
+
+    # Select only the last half. The entire production chain must still be checked.
+    suffix = first["continuations"]
+    missing = first | dict(path=suffix[0], continuations=suffix[1:])
+    missing["segment_sha256"] = first["segment_sha256"][1:]
+    for altered, message in [
+        (missing, "first integrator step"),
+        (first | dict(path=second["path"]), "segment hashes differ"),
+        (first | dict(distance_pair=[0, 2]), "differs from umbrella restraint"),
+        (first | dict(step_clock=first["step_clock"] | dict(dt_ps=0.002)), "XDR time disagrees"),
+    ]:
+        await call(
+            request | dict(trajectory_windows=[altered, second], time_range_ps=[210.08, 370]),
+            bias,
+            error=message,
+        )
+    support = await call(request, bias)
+    assert len(support["overlap_diagnostics"]) == 3 and not support["pmf_computed"]
+    for report in support["overlap_diagnostics"]:
+        assert report["status"] == "connected" and min(report["neighbor_overlap"]) >= 0.25
+    for source in support["sources"]:
+        assert source["sampling_time_basis"] == "validated_step_clock"
+        assert source["selected_step_range"] == [12520, 92500]
+        assert source["time_range_ps"] == pytest.approx([50.08, 370])
+        assert source["samples"] == 4000 and 0 < source["effective_samples"] < 4000
+
+    # Ideal radial density is proportional to r². Integrate over each bin,
+    # then compare only the interior spanned by the restraint centers.
+    edges = np.asarray(request["edges"])
+    truth = -0.00831446261815324 * 300 * np.log(np.diff(edges**3) / np.diff(edges))
+    middle = slice(17, 33)
+    ref = 25
+    for method in ("wham", "mbar"):
+        profile = await call(
+            request | dict(
+                estimator=method, overlap_only=False, reference_bin=ref, blocks=4,
+                replica_pmf_tolerance_kj_mol=0.75,
+            ),
+            bias,
+        )
+        assert not profile["scientific_qualification_passed"]
+        assert sum(profile["counts"]) == 48000
+        pmf = np.asarray(profile["pmf_kj_mol"], float)
+        error = (pmf - pmf[ref] - (truth - truth[ref]))[middle]
+        assert np.sqrt(np.mean(error**2)) < 0.30 and np.max(abs(error)) < 0.60
+        uncertainty = profile["replica_uncertainty"]
+        replicas = np.asarray([r["relative_pmf_kj_mol"][middle] for r in uncertainty["replicas"]])
+        np.testing.assert_allclose(
+            uncertainty["relative_sem_kj_mol"][middle], replicas.std(axis=0, ddof=1) / np.sqrt(3)
+        )
+        assert all(r["time_blocks"]["count"] == 4 for r in uncertainty["replicas"])
+        consistency = uncertainty["consistency"]
+        assert consistency["status"] == "outside_tolerance"
+        assert consistency["outside_tolerance_bins"] == [
+            i for i, span in enumerate(consistency["span_kj_mol"]) if span is not None and span > 0.75
+        ]
+        if method == "mbar":
+            assert profile["state_overlap"]["spectral_gap"] > 0
 
 
 def test_amber_openmm_engine_checkpoint(tmp_path):

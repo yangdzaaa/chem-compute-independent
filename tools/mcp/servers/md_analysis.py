@@ -44,6 +44,12 @@ def tools() -> list[ToolSpec]:
         "time_unit": {"enum": ["fs", "ps", "ns"]},
     }
     temperature = {"type": "number", "exclusiveMinimum": 0}
+    step_clock = object_schema({
+        "dt_ps": {"type": "number", "exclusiveMinimum": 0},
+        "origin_ps": {"type": "number"},
+        "max_step_gap": {"type": "integer", "minimum": 1},
+        "first_step": {"type": "integer", "description": "Optional expected first stored frame before discard. Reject loss of an initial segment."},
+    }, required=["dt_ps", "origin_ps", "max_step_gap"])
     surface = object_schema({
         "axes": {"type": "array", "minItems": 2, "maxItems": 2, "items": object_schema({
             "name": {"type": "string", "minLength": 1, "description": "CV name or exact COLVAR column."},
@@ -92,7 +98,27 @@ def tools() -> list[ToolSpec]:
                     "type": "boolean",
                     "description": "Harmonic WHAM preflight. Return per-replica overlap gaps, zero-based input window indices and candidate centers without solving a PMF.",
                 },
-                "trajectory_windows":{"type":"array","minItems":2,"maxItems":128,"description":"One XTC/TRR path per harmonic center (nm), k in kJ/mol/nm². Supply common topology, zero-based distance_pair and time_range_ps.","items":object_schema({"path":{"type":"string"},"continuations":{"type":"array","maxItems":31,"items":{"type":"string"}},"step_interval":{"type":"integer","minimum":1},"expected_last_step":{"type":"integer"},"temperature_k":{"type":"number","exclusiveMinimum":0},"cv_unit":{"type":"string"},"center":{"type":"number"},"k":{"type":"number"}},required=["path","center","k"])},
+                "trajectory_windows": {
+                    "type": "array", "minItems": 2, "maxItems": 128,
+                    "description": "Ordered XTC/TRR segments per harmonic center (nm), k in kJ/mol/nm². Supply common topology, zero-based distance_pair and time_range_ps. Pass OpenMM bias_window records unchanged.",
+                    "items": object_schema({
+                        "path": {"type": "string"},
+                        "continuations": {"type": "array", "maxItems": 31, "items": {"type": "string"}},
+                        "segment_sha256": {
+                            "type": "array", "minItems": 1, "maxItems": 32,
+                            "items": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                            "description": "Expected digests of path followed by continuations, in order.",
+                        },
+                        "distance_pair": {**indices, "minItems": 2, "maxItems": 2, "description": "Restrained pair. Must match the analysis pair in either order."},
+                        "step_interval": {"type": "integer", "minimum": 1},
+                        "step_clock": step_clock | {
+                            "description": "Check every stored time against origin_ps + dt_ps * step before selecting frames. Use this clock for sampling diagnostics.",
+                        },
+                        "expected_last_step": {"type": "integer"},
+                        "temperature_k": temperature, "cv_unit": {"type": "string"},
+                        "center": {"type": "number"}, "k": {"type": "number"},
+                    }, required=["path", "center", "k"]),
+                },
                 "colvar":object_schema({"path":{"type":"string"},"continuations":{"type":"array","maxItems":31,"items":{"type":"string"},"description":"Ordered restart files with matching time, CV and rbias over any overlap."},"cv":{"type":"string"},"cv_unit":{"type":"string"},"bias":{"type":"string","description":"PLUMED rbias column"},"energy_unit":{"enum":["kJ/mol","kcal/mol"]},"time_unit":{"enum":["fs","ps","ns"]}},required=["path","cv","cv_unit","bias","energy_unit","time_unit"]),
                 "colvar_windows":{"type":"array","minItems":2,"maxItems":64,"items":object_schema({
                     "path":{"type":"string"},"continuations":{"type":"array","maxItems":31,"items":{"type":"string"}},
@@ -181,12 +207,7 @@ def tools() -> list[ToolSpec]:
                     "chunk_frames": {"type":"integer","minimum":1,"maximum":65536,"description":"Maximum raw XTC/TRR frames per read, default 256."},
                     "step_interval": {"type":"integer","minimum":1,"description":"Validate saved integrator step spacing including restart overlaps."},
                     "surface_motion": {"type": "boolean", "description": "Track the selected reference plane's periodic fractional height and candidate nonaffine normal displacement; requires stride=1."},
-                    "step_clock": object_schema({
-                        "dt_ps": {"type": "number", "exclusiveMinimum": 0},
-                        "origin_ps": {"type": "number"},
-                        "max_step_gap": {"type": "integer", "minimum": 1},
-                        "first_step": {"type": "integer", "description": "Optional expected first stored frame before discard. Reject loss of an initial segment."},
-                    }, required=["dt_ps", "origin_ps", "max_step_gap"]) | {
+                    "step_clock": step_clock | {
                         "description": "Validate each XTC/TRR frame against time=origin_ps+dt_ps*step and bound gaps. May accompany the irregular time grid for variable save cadence.",
                     },
                     "expected_last_step": {"type":"integer","description":"Reject an incomplete production trajectory."},
