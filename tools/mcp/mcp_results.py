@@ -144,6 +144,9 @@ def mcp_error_call_result(outcome: JsonDict) -> mcp_types.CallToolResult:
     )
 
 
+_VASP_NODE_SELECTION = ("selected_nodes", "selected_nodes_role", "selected_node_cpu_availability")
+
+
 def _compact_vasp_submission_receipt(submission: JsonDict) -> JsonDict:
     inputs = submission.get("input_set") or {}
     structure = inputs.get("structure") or {}
@@ -160,7 +163,7 @@ def _compact_vasp_submission_receipt(submission: JsonDict) -> JsonDict:
             "task_family",
             "job_id",
             "job_name",
-            "selected_nodes",
+            *_VASP_NODE_SELECTION,
             "eligible_nodes",
             "authorized_nodes",
             "selected_partition",
@@ -329,6 +332,8 @@ def _compact_project_receipt(payload: JsonDict) -> JsonDict:
         if payload.get("job_id") and (status in {"submitted", "already_running"} or reused):
             receipt = {key: payload[key] for key in ("status", "task_id", "job_id")}
             submission = (payload.get("details") or {}).get("submission") or {}
+            if payload.get("engine") == "vasp":
+                receipt.update({key: submission[key] for key in _VASP_NODE_SELECTION if key in submission})
             if submission.get("submitted_script_sha256"):
                 receipt.update({k: submission[k] for k in (
                     "submitted_script_sha256", "script_sha256", "input_sha256",

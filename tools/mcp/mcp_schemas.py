@@ -769,6 +769,16 @@ def project_facade_output_schema(*, compact_submit: bool = False) -> JsonDict:
     if compact_submit:
         schema["properties"].update(
             job_id={"type": "string", "minLength": 1},
+            selected_nodes={"type": "array", "items": {"type": "string"}},
+            selected_nodes_role={
+                "enum": ["recommendation_only", "reviewed_script_nodelist", "scheduler_selected"],
+                "description": "VASP selection policy at preflight. Confirm actual allocation from the scheduler.",
+            },
+            selected_node_cpu_availability={
+                "type": "object",
+                "additionalProperties": {"enum": ["fits_idle_cpus", "queue_required", "unknown"]},
+                "description": "Preflight CPU availability by node when reported. It can change before the job starts.",
+            },
             background_monitor={"type": ["object", "null"]},
             result_summary={"type": "object"},
         )

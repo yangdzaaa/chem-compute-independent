@@ -42,6 +42,18 @@ For a large node snapshot, compare `cpu_state` with the reported `effective_cpus
 {"result_ref":"<result_ref_sha256>","result_path":["result","nodes",0],"fields":["node","cpu_state","effective_cpus","schedulable_idle_cpus"]}
 ```
 
+For VASP, read `selected_nodes` together with `selected_nodes_role` in `prepare_stages.submission_preflight` or `details.submission`. Short successful submit receipts carry the reported fields at the top level. `recommendation_only` ranks candidates, `reviewed_script_nodelist` reflects a reviewed script constraint, and `scheduler_selected` leaves placement to Slurm. Confirm the actual nodes from the job record.
+
+Match `selected_node_cpu_availability` by node name. `fits_idle_cpus` describes the snapshot only. `queue_required` indicates insufficient idle capacity for immediate use. `unknown` or a missing field leaves availability unverified. For oversized preflight receipts substitute the corresponding cached reference below. Reused receipts may describe an earlier observation. Recheck current capacity separately and reconcile uncertain submissions before retrying.
+
+```json mcp=chem_compute_call_tool case=cached-prepare-nodes
+{"result_ref":"<result_ref_sha256>","result_path":["prepare_stages","submission_preflight"],"fields":["selected_nodes","selected_nodes_role","selected_node_cpu_availability"]}
+```
+
+```json mcp=chem_compute_call_tool case=cached-submit-nodes
+{"result_ref":"<result_ref_sha256>","result_path":["details","submission"],"fields":["selected_nodes","selected_nodes_role","selected_node_cpu_availability"]}
+```
+
 本项目由 MCP 统一执行。下文的 Runtime、GUI 和 SDK 是其他版本的适配示例。
 
 ## Discover and execute

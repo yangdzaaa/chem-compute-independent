@@ -201,6 +201,73 @@ def test_node_preview_matches_cached_columns_through_stdio(invoke):
             assert field in selected["selection"]["missing"] and field not in row
 
 
+def test_cached_vasp_prepare_and_submit_keep_node_role_and_availability(invoke, tmp_path, monkeypatch):
+    results = load_mcp_module("mcp_results")
+    delivery = load_mcp_module("mcp_delivery")
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    selection = {
+        "selected_nodes": ["n2", "n1", "n3"],
+        "selected_nodes_role": "recommendation_only",
+        "selected_node_cpu_availability": {
+            "n2": "fits_idle_cpus", "n1": "queue_required", "n3": "unknown",
+        },
+    }
+    for action, container, key in (("prepare", "prepare_stages", "submission_preflight"),
+                                   ("submit", "details", "submission")):
+        name = f"chem_compute_project_{action}"
+        spec = invoke(LIST, {"server": "compute", "tool": name, "detail": "contract"})
+        assert spec["call_with"] == "direct"
+        payload = {
+            "contract_version": results.PROJECT_FACADE_CONTRACT_VERSION,
+            "action": action, "status": "planned", "engine": "vasp", "execution_mode": "assist",
+            "execution_allowed": False, "execute_requested": False, "can_promote_to_success": False,
+            "task_id": "fixture", "run_id": "plan", "task_record_ref": "chem-task://fixture",
+            "warnings": ["large diagnostic" * 500],
+            container: {key: {**selection, "status": "planned", "slurm_script": "not-for-preview"}},
+        }
+        raw = results.mcp_success_call_result(payload)
+        assert raw.structuredContent[container][key] == dict(selection, status="planned")
+        assert "slurm_script" in results.mcp_success_call_result(
+            payload, full_receipt=True
+        ).structuredContent[container][key]
+        preview = delivery.bounded_reply(raw).structuredContent
+        ref = preview["delivery"]["next_call"]["arguments"]
+        args = skill_example(SKILL, CALL, case=f"cached-{action}-nodes", reference="methods.md")
+        read = invoke(CALL, dict(args, **ref))["result"]
+        assert read["source_status"] == "planned"
+        assert not read["value"]["selection"]["missing"]
+        assert read["value"]["data"] == dict(selection, status="planned")
+        assert not read["can_promote_to_success"]
+
+
+@pytest.mark.parametrize("role", ["recommendation_only", "reviewed_script_nodelist", "scheduler_selected"])
+def test_short_vasp_submit_receipt_preserves_only_reported_node_facts(role):
+    results = load_mcp_module("mcp_results")
+    schemas = load_mcp_module("mcp_schemas")
+    selection = {"selected_nodes": [] if role == "scheduler_selected" else ["n1"],
+                 "selected_nodes_role": role}
+    if role == "recommendation_only":
+        selection["selected_node_cpu_availability"] = {"n1": "unknown"}
+    payload = {
+        "contract_version": results.PROJECT_FACADE_CONTRACT_VERSION,
+        "action": "submit", "status": "submitted", "engine": "vasp", "execution_mode": "reproducible",
+        "task_id": "fixture", "job_id": "17", "details": {"submission": selection},
+    }
+    compact = results.mcp_success_call_result(payload).structuredContent
+    assert compact == dict(selection, status="submitted", task_id="fixture", job_id="17")
+    Draft202012Validator(schemas.project_facade_output_schema(compact_submit=True)).validate(compact)
+    reused = results.mcp_success_call_result(dict(payload, status="already_running")).structuredContent
+    assert reused == dict(compact, status="already_running")
+    failed = results.mcp_success_call_result(
+        dict(payload, persistence_status="failed", next_action="reconcile", retry_permitted=False)
+    ).structuredContent
+    assert failed["retry_permitted"] is False and failed["next_action"] == "reconcile"
+    assert failed["selected_nodes_role"] == role and failed["job_id"] == "17"
+    legacy = results.mcp_success_call_result(dict(payload, details={})).structuredContent
+    assert legacy == {"status": "submitted", "task_id": "fixture", "job_id": "17"}
+
+
 def test_full_examples_match_effective_schema_and_summary_advertises_batch(invoke):
     query = {"server": "compute", "tools": ["chem_compute_project_cancel", "chem_compute_list_servers"]}
     cancel, servers = invoke(LIST, dict(query, detail="full"))["tools"]
