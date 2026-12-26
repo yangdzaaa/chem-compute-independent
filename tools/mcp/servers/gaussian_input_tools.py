@@ -93,41 +93,48 @@ def normalize_gaussian_task_family(value: object) -> str:
 
 
 def parse_gaussian_route_for_reason_fields(route: str) -> JsonDict:
-    cleaned = route.strip()
-    cleaned = re.sub(r"^#\s*[a-z]*\s*", "", cleaned, flags=re.I)
-    tokens = [token.strip() for token in cleaned.split() if token.strip()]
-    method = None
-    basis = None
+    from chem_compute_gaussian.log_metadata import _route_metadata
+
+    normalized = re.sub(r"\s*([=,])\s*", r"\1", route.strip())
+    model = _route_metadata(normalized)
+    tokens = model["job_keywords"]
     job_tokens = []
     scf_settings = None
+    options = {}
     for token in tokens:
         lower = token.lower()
-        if "/" in token and method is None:
-            method, basis = token.split("/", 1)
-            continue
         if lower.startswith("opt"):
-            job_tokens.append("opt")
+            job_tokens.append("scan" if "modredundant" in lower else "opt")
+            options["opt_settings"] = token
         elif lower.startswith("freq"):
             job_tokens.append("freq")
+            options["freq"] = token
         elif lower.startswith("td"):
             job_tokens.append("td")
+            options["td_settings"] = token
         elif lower.startswith("irc"):
             job_tokens.append("irc")
+            directions = re.findall(r"\b(?:forward|reverse)\b", lower)
+            options["irc_direction"] = ",".join(directions) if directions else "both"
         elif lower.startswith("scan") or "modredundant" in lower:
             job_tokens.append("scan")
         if lower.startswith("scf"):
             scf_settings = token
+        for name, value in re.findall(r"\b(stepsize|maxpoints|nstates|temperature|scale)=([^,\s)]+)", lower):
+            field = {"nstates": "states", "scale": "scale_factor_policy"}.get(name, name)
+            options[field] = value
     job_type = "_".join(dict.fromkeys(job_tokens)) if job_tokens else "sp"
     return {
-        "method": method,
-        "basis": basis,
+        "method": model["method"],
+        "basis": model["basis"],
         "job_type": job_type,
-        "opt_settings": "opt" if "opt" in job_tokens else None,
-        "freq": "freq" if "freq" in job_tokens else None,
+        "opt_settings": options.get("opt_settings"),
+        "freq": options.get("freq"),
         "scf_settings": scf_settings,
-        "td_settings": "td" if "td" in job_tokens else None,
-        "irc_direction": "irc" if "irc" in job_tokens else None,
+        "td_settings": options.get("td_settings"),
+        "irc_direction": options.get("irc_direction"),
         "modredundant": "scan" if "scan" in job_tokens else None,
+        **options,
     }
 
 
@@ -164,27 +171,21 @@ def gaussian_reason_source_gate(decision_refs: object, manual: object) -> JsonDi
 def gaussian_parameter_reason_coverage(arguments: JsonDict) -> JsonDict:
     route = str(arguments.get("route") or "")
     link0 = arguments.get("link0") if isinstance(arguments.get("link0"), dict) else {}
-    family = normalize_gaussian_task_family(arguments.get("task_family"))
     reasons = normalize_gaussian_reason_mapping(arguments.get("parameter_reasons") or {})
     route_parts = parse_gaussian_route_for_reason_fields(route)
+    family = normalize_gaussian_task_family(arguments.get("task_family") or route_parts["job_type"])
     values = {
-        "method": route_parts.get("method"),
-        "basis": route_parts.get("basis"),
-        "job_type": route_parts.get("job_type"),
+        **route_parts,
         "charge": arguments.get("charge"),
         "multiplicity": arguments.get("multiplicity"),
         "nprocshared": link0.get("nprocshared") or link0.get("%nprocshared"),
         "mem": link0.get("mem") or link0.get("%mem"),
         "chk": link0.get("chk") or link0.get("%chk"),
-        "opt_settings": route_parts.get("opt_settings"),
-        "freq": route_parts.get("freq"),
-        "scf_settings": route_parts.get("scf_settings"),
-        "td_settings": route_parts.get("td_settings"),
-        "irc_direction": route_parts.get("irc_direction"),
-        "modredundant": route_parts.get("modredundant"),
     }
     fields = set(GAUSSIAN_CRITICAL_REASON_FIELDS)
     fields.update(GAUSSIAN_FAMILY_REASON_FIELDS.get(family, set()))
+    for job in route_parts["job_type"].split("_"):
+        fields.update(GAUSSIAN_FAMILY_REASON_FIELDS.get(job, set()))
     missing = []
     covered = []
     for field in sorted(fields):
@@ -230,7 +231,15 @@ def gaussian_parameter_reason_coverage(arguments: JsonDict) -> JsonDict:
 
 def render_handler(kind: str):
     def _handler(arguments: JsonDict) -> JsonDict:
-        return toolkit.write_gaussian_input(kind, arguments)
+        try:
+            return toolkit.write_gaussian_input(kind, arguments)
+        except ValueError as exc:
+            if not str(exc).startswith("gaussian_"):
+                raise
+            return toolkit.boundary_payload(
+                {"blockers": [str(exc)]}, status="BLOCK", side_effect_level="P0_readonly",
+                scientific_gate_status="not_evaluated",
+            )
 
     return _handler
 
@@ -264,27 +273,32 @@ def audit_handler(kind: str):
                 scientific_gate_status="not_evaluated",
                 side_effect_level="P0_readonly",
             )
-        payload = toolkit.audit_input_text(arguments)
+        text = toolkit._load_text_from_args(arguments)
+        payload = toolkit.audit_input_text({**arguments, "text": text}, kind=kind)
         payload["audit_kind"] = kind
         if kind == "resource_policy":
-            warnings = payload.setdefault("warnings", [])
+            from chem_compute_gaussian.input_validation import _memory_mb
+
             max_mem = arguments.get("max_memory_gb")
             max_nproc = arguments.get("max_nprocshared")
-            text = str(arguments.get("text") or "")
-            if (
-                max_mem is not None
-                and (match := re.search(r"%mem=(\d+)\s*gb", text, re.I))
-                and int(match.group(1)) > float(max_mem)
-            ):
-                payload.setdefault("blockers", []).append("memory_exceeds_policy")
-            if (
-                max_nproc is not None
-                and (match := re.search(r"%nprocshared=(\d+)", text, re.I))
-                and int(match.group(1)) > int(max_nproc)
-            ):
-                payload.setdefault("blockers", []).append("nprocshared_exceeds_policy")
-            if not warnings and not payload.get("blockers"):
-                payload["status"] = "PASS"
+            blockers = payload["blockers"]
+            for section in toolkit.LINK1_SEPARATOR.split(text):
+                header = re.split(r"(?m)^[ \t]*#", section, maxsplit=1)[0]
+                if max_mem is not None:
+                    values = re.findall(r"(?im)^[ \t]*%mem[ \t]*=([^\r\n]*)", header)
+                    memory = _memory_mb(values[0].strip()) if len(values) == 1 else 0
+                    if not memory or not values[0].strip().upper().endswith("B"):
+                        blockers.append("gaussian_explicit_memory_bytes_required")
+                    elif memory > 1024 * max_mem:
+                        blockers.append("memory_exceeds_policy")
+                if max_nproc is not None:
+                    values = re.findall(r"(?im)^[ \t]*%nproc(?:shared|s)?[ \t]*=([^\r\n]*)", header)
+                    if len(values) != 1 or not re.fullmatch(r"[1-9]\d*", values[0].strip()):
+                        blockers.append("gaussian_explicit_nprocshared_required")
+                    elif int(values[0]) > max_nproc:
+                        blockers.append("nprocshared_exceeds_policy")
+            payload["blockers"] = list(dict.fromkeys(blockers))
+            payload["status"] = "BLOCK" if blockers else "PASS"
         return payload
 
     return _handler
@@ -329,14 +343,9 @@ def gate_handler(kind: str):
 
 
 def gaussian_classify_error(arguments: JsonDict) -> JsonDict:
-    text = str(arguments.get("log_text") or arguments.get("text") or "")
-    if not text and arguments.get("path"):
-        text = Path(str(arguments["path"])).resolve().read_text(encoding="utf-8", errors="replace")
-    classified = toolkit.classify_error_text(text)
     return toolkit.boundary_payload(
-        classified,
+        toolkit.classify_failure(arguments),
         status="ok",
-        gaussian_normal_termination="normal termination of gaussian" in text.lower(),
         scientific_gate_status="not_evaluated",
         side_effect_level="P0_readonly",
     )

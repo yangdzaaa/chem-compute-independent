@@ -7,6 +7,16 @@ import re
 from typing import Any
 
 NUMBER = r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[DEde][+-]?\d+)?"
+_EXCITED_LABEL = re.compile(r"^[ \t]*Excited State[ \t]+\d+[ \t]*:", re.I | re.M)
+_EXCITED = re.compile(
+    rf"^[ \t]*Excited State[ \t]+(\d+)[ \t]*:[^\r\n]*?[ \t]({NUMBER})[ \t]+eV"
+    rf"[ \t]+({NUMBER})[ \t]+nm[ \t]+f=[ \t]*({NUMBER})(?=\s|$)", re.I | re.M,
+)
+_SHIELDING = re.compile(
+    rf"^[ \t]*(\d+)[ \t]+([A-Z][a-z]?)[ \t]+Isotropic[ \t]*=[ \t]*({NUMBER})(?=\s|$)",
+    re.I | re.M,
+)
+_COMPONENT = re.compile(rf"\b([XYZ]{{2}})[ \t]*=[ \t]*({NUMBER})(?=\s|$)")
 IRC_STEP = re.compile(
     r"(?im)^[ \t]*Point Number[ \t]*(\d+)[ \t]+in[ \t]+(FORWARD|REVERSE)\b"
 )
@@ -48,32 +58,35 @@ def finite_numbers(text: str) -> list[float]:
 def _extract_chunk_evidence(text: str) -> dict[str, Any]:
     lower = text.lower()
     excited = [
-        (int(i), float(e.upper().replace("D", "E")), float(f.upper().replace("D", "E")))
-        for i, e, f in re.findall(
-            rf"Excited State\s+(\d+)\s*:.*?({NUMBER})\s+eV.*?f=\s*({NUMBER})", text, re.I
-        )
+        (int(i), *(float(v.upper().replace("D", "E")) for v in (e, nm, f)))
+        for i, e, nm, f in _EXCITED.findall(text)
     ]
-    shieldings = re.findall(rf"\bIsotropic\s*=\s*({NUMBER})", text, re.I)
-    tensor_components = re.findall(rf"\b(?:XX|YX|ZX|XY|YY|ZY|XZ|YZ|ZZ)\s*=\s*({NUMBER})", text)
+    malformed = len(_EXCITED_LABEL.findall(text)) - len(excited)
+    shieldings = _SHIELDING.findall(text)
     multiplicity = re.findall(r"Multiplicity\s*=\s*(\d+)", text, re.I)
     return {
         "irc_completion_count": len(IRC_COMPLETION.findall(text)),
         "excited_state_count": len(excited),
-        "invalid_excited_state_count": sum(
-            not math.isfinite(e) or not math.isfinite(f) or e <= 0 or f < 0
-            for _, e, f in excited
+        "invalid_excited_state_count": malformed + sum(
+            not all(map(math.isfinite, (e, nm, f))) or i < 1 or e <= 0 or nm <= 0 or f < 0
+            for i, e, nm, f in excited
         ),
         "excited_state_preview": [
             {
                 "state": i,
                 "energy_ev": e if math.isfinite(e) else None,
+                "wavelength_nm": nm if math.isfinite(nm) else None,
                 "oscillator_strength": f if math.isfinite(f) else None,
             }
-            for i, e, f in excited[-12:]
+            for i, e, nm, f in excited[-12:]
         ],
         "nmr_shielding_header": "magnetic shielding" in lower and "ppm" in lower,
         "nmr_isotropic_count": len(shieldings),
-        "nmr_tensor_component_count": len(tensor_components),
+        "nmr_isotropic_preview": [
+            {"atom_number": int(index), "element": element, "shielding_ppm": finite[0]}
+            for index, element, value in shieldings[-12:] if (finite := finite_numbers(value))
+        ],
+        "nmr_tensor_component_count": len(_COMPONENT.findall(text)),
         "counterpoise_corrected_energy_hartree": _last_value(
             text, rf"Counterpoise corrected energy\s*=\s*({NUMBER})"
         ),
@@ -189,20 +202,18 @@ class FamilyEvidenceScanner:
             if "sum of fragments" in lower:
                 self._fragment_sum = _last_value(line, rf"sum of fragments\s*=\s*({NUMBER})")
             self._scan_line(lower.strip())
-            if "isotropic" in lower and "=" in line:
+            if "isotropic" in lower and re.search(r"\bisotropic\s*=", lower):
                 self._finish_tensor()
                 self._tensor = set()
-                self._tensor_invalid = not bool(
-                    re.search(rf"Isotropic\s*=\s*({NUMBER})", line, re.I)
-                    and finite_numbers(line.split("=", 1)[1])
-                )
+                record = _SHIELDING.match(line)
+                self._tensor_invalid = not (record and int(record[1]) > 0 and finite_numbers(record[3]))
             if self._tensor is not None:
-                for name, value in re.findall(
-                    rf"\b(XX|YX|ZX|XY|YY|ZY|XZ|YZ|ZZ)\s*=\s*({NUMBER})", line
-                ):
-                    if not math.isfinite(float(value.replace("D", "E").replace("d", "e"))):
+                for name, value in _COMPONENT.findall(line):
+                    if name in self._tensor or not math.isfinite(float(value.upper().replace("D", "E"))):
                         self._tensor_invalid = True
                     self._tensor.add(name)
+                if len(self._tensor) == 9:
+                    self._finish_tensor()
         merge_family_evidence(self.evidence, part)
 
     def _irc_line(self, line: str) -> None:

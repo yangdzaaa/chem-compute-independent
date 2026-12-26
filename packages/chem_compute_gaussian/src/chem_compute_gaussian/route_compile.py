@@ -20,7 +20,7 @@ _JOB_KEYWORDS: dict[GaussianJobType, str] = {
     GaussianJobType.FREQ: "freq",
     GaussianJobType.OPT_FREQ: "opt freq",
     GaussianJobType.SP: "sp",
-    GaussianJobType.IRC: "irc=(calcfc,forward,reverse)",
+    GaussianJobType.IRC: "irc=calcfc",
     GaussianJobType.TS: "opt=(ts,calcfc,noeigentest) freq",
 }
 

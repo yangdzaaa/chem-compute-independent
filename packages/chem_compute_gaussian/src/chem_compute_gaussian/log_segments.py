@@ -18,6 +18,7 @@ RESULT_LINE = re.compile(
     r"Normal termination of Gaussian\b|Temperature[ \t]+[^\r\n]*Kelvin\.[ \t]+Pressure\b|"
     r"Rotational[ \t]+(?:temperatures?[ \t]+\(Kelvin\)|symmetry[ \t]+number\b)|"
     r"IR Inten[ \t]+--|Raman Activ[ \t]+--|"
+    r"Summary of Natural Population Analysis\b|Wiberg bond index matrix\b|"
     r"Thermal correction to|Sum of electronic and|Zero-point correction[ \t]*=|"
     r"Counterpoise corrected energy|BSSE energy|ONIOM:[ \t]*(?:gridpoint|extrapolated energy))"
 )

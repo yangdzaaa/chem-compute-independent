@@ -4,11 +4,7 @@ PROM-T0034: Build Gaussian thermochemistry evidence package.
 Evidence tests prove Gaussian thermochemistry and recovery claims cannot exceed
 parser, checkpoint, frequency, and artifact evidence.
 
-NOTE: This is a minimal smoke test. The thermochemistry_evidence.py implementation
-has several bugs that need fixing before full end-to-end tests can pass:
-- Multiple attribute access bugs in validation functions
-- Missing fields in model construction
-- These are tracked for future repair.
+The local-store and simulated lifecycle checks live in test_thermochemistry_lineage.py.
 """
 
 from __future__ import annotations
@@ -111,18 +107,6 @@ def test_durable_artifact_evidence_model_exists():
     assert "kind" in model_fields
     assert "write_receipt" in model_fields
     assert "read_receipt" in model_fields
-
-
-# NOTE: Full end-to-end tests that instantiate models and call assemble_gaussian_thermochemistry_evidence
-# are deferred until implementation bugs are fixed. The implementation has known issues with:
-# - Accessing .run_id on submit_result (should be .run_handle.run_id)
-# - Accessing .run_id on collection_result (should be .artifact_bundle.run_id)
-# - Accessing .method_profile_id on MethodProfileRef (should be .profile_id)
-# - Missing ArtifactRole.OUTPUT and ArtifactRole.CHECKPOINT (should use RAW_OUTPUT)
-# - Missing limitations field in ResultPackage construction
-#
-# These issues are documented and tracked for repair. The structural tests above
-# verify that the evidence package architecture is in place and ready for completion.
 
 
 def _finalize_fixture(gate_status=None, log_refs=None):

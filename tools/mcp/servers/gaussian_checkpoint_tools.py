@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import tempfile
 from pathlib import Path
 
@@ -50,7 +49,7 @@ def gaussian_check_chk(arguments: JsonDict) -> JsonDict:
             side_effect_level="P3_remote_read",
         )
     path = Path(chk_path).resolve()
-    if not path.exists():
+    if not path.is_file() or not path.stat().st_size:
         return _block(
             "missing_input",
             {
@@ -64,7 +63,7 @@ def gaussian_check_chk(arguments: JsonDict) -> JsonDict:
     fchk = checkpoint_sidecar_summary(fchk_path)
     log = gaussian_log_sidecar_summary(log_path)
     final_geometry = (
-        parse_fchk_final_geometry(fchk_path) if fchk_path and fchk_path.exists() else {}
+        parse_fchk_final_geometry(fchk_path) if fchk_path and fchk_path.is_file() else {}
     )
     return toolkit.boundary_payload(
         {
@@ -123,7 +122,7 @@ def checkpoint_sidecar_summary(path: Path | None) -> JsonDict:
     if path is None:
         return {"exists": False, "path": None}
     return {
-        "exists": path.exists(),
+        "exists": path.is_file(),
         "path": str(path),
         "size": path.stat().st_size if path.exists() and path.is_file() else None,
     }
@@ -132,41 +131,33 @@ def checkpoint_sidecar_summary(path: Path | None) -> JsonDict:
 def gaussian_log_sidecar_summary(path: Path | None) -> JsonDict:
     if path is None:
         return {"exists": False, "path": None, "normal_termination": None}
-    if not path.exists():
+    if not path.is_file():
         return {"exists": False, "path": str(path), "normal_termination": None}
-    text = path.read_text(encoding="utf-8", errors="replace")
+    summary = toolkit.diagnose_failure({"path": str(path)})
     return {
         "exists": True,
         "path": str(path),
         "size": path.stat().st_size,
-        "normal_termination": "normal termination of gaussian" in text.lower(),
+        "normal_termination": summary["gaussian_normal_termination"],
+        "failure_class": summary["failure_class"],
     }
 
 
 def parse_fchk_final_geometry(path: Path) -> JsonDict:
-    text = path.read_text(encoding="utf-8", errors="replace")
-    atom_match = re.search(r"Number of atoms\s+I\s+(\d+)", text)
-    coord_match = re.search(r"Current cartesian coordinates\s+R\s+N=\s*(\d+)", text)
-    atom_count = int(atom_match.group(1)) if atom_match else None
-    coord_count = int(coord_match.group(1)) if coord_match else None
-    return {
-        "source": str(path),
-        "atom_count": atom_count,
-        "coordinate_count": coord_count,
-        "coordinate_triplets": coord_count // 3 if coord_count else None,
-        "coordinate_count_matches_atoms": bool(
-            atom_count is not None and coord_count is not None and coord_count == atom_count * 3
-        ),
-    }
+    from chem_compute_gaussian.checkpoint import checkpoint_geometry
+
+    return checkpoint_geometry(path)
 
 
 def cube_handler(kind: str):
     def _handler(arguments: JsonDict) -> JsonDict:
+        if kind == "mo" and (type(arguments.get("mo")) is not int or arguments["mo"] < 1):
+            return _block("gaussian_mo_requires_positive_one_based_index", {"tool": "cubegen"})
         cube_arg = {
             "density": "density=scf",
             "spin": "spin=scf",
             "esp": "potential=scf",
-            "mo": f"mo={int(arguments.get('mo') or 1)}",
+            "mo": f"mo={arguments.get('mo')}",
         }[kind]
         return _gaussian_file_utility(
             arguments,
@@ -272,6 +263,8 @@ def _gaussian_file_utility(
             scheduler_completed=None,
             side_effect_level=side_effect_level,
         )
+    if any(Path(path).exists() or Path(path).is_symlink() for path in outputs):
+        return _block("output_path_exists", {"tool": utility, **_developer_utility_boundary(utility)})
     executable = local_command_path(utility)
     if executable == utility and not _command_found(utility):
         return _block(

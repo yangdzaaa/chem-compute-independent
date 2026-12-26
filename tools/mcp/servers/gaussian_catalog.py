@@ -238,10 +238,10 @@ def remote_execution_tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="gaussian_rewrite_link0_resources",
-            description="Rewrite Gaussian Link0 %nprocshared/%mem resources while preserving route and molecular sections.",
+            description="Write a new Gaussian input with adjusted Link0 %nprocshared/%mem, preserving route and molecular sections. Set apply_to_all_link1_sections=false for the first step only.",
             input_schema=object_schema(
                 {
-                    "backend": {"type": "string"},
+                    "backend": {"type": "string", "enum": ["local", "remote"]},
                     "target": {"type": "string"},
                     "input_path": {"type": "string"},
                     "output_path": {"type": "string"},
@@ -408,7 +408,7 @@ def renderer_and_parser_tools() -> list[ToolSpec]:
         ToolSpec(
             name=name,
             description=f"Render Gaussian {kind} input through the shared Gaussian renderer.",
-            input_schema=render_schema({"atom_maps":{"type":"array","items":{"type":"array","items":{"type":"integer","minimum":0}}}} if kind in ("qst2","qst3") else None),
+            input_schema=render_schema(_render_fields(kind)),
             handler=render_handler(kind),
         )
         for name, kind in RENDER_TOOLS.items()
@@ -485,8 +485,8 @@ def recovery_and_checkpoint_tools() -> list[ToolSpec]:
             ),
             ToolSpec(
                 name="gaussian_render_recovery_input",
-                description="Render a real Gaussian recovery input file from a recovery plan.",
-                input_schema=render_schema({"failure_class": {"type": "string"}}),
+                description="Render one SCF recovery with explicit model, geometry, charge and multiplicity. Supply at most one log source. Other failures return a plan without writing.",
+                input_schema=render_schema({"path": {"type": "string"}, "log_text": {"type": "string"}}),
                 handler=toolkit.render_recovery_input,
             ),
             ToolSpec(
@@ -528,8 +528,11 @@ def recovery_and_checkpoint_tools() -> list[ToolSpec]:
             ),
             ToolSpec(
                 name="gaussian_parse_fchk_with_cclib",
-                description="Parse fchk with cclib bridge when supported by the installed cclib.",
-                input_schema=parse_schema(),
+                description="Read formatted checkpoint coordinates (angstrom) and frontier energies (eV) with cclib. Does not verify log termination.",
+                input_schema=object_schema({
+                    key: field for key, field in parse_schema()["properties"].items()
+                    if key in {"path", "max_bytes", "use_cclib", "python", "timeout_seconds"}
+                }, required=["path"]),
                 handler=lambda arguments: toolkit.parse_gaussian_file(arguments, kind="fchk"),
             ),
             ToolSpec(
@@ -572,9 +575,10 @@ def cube_and_conformer_tools() -> list[ToolSpec]:
                     "fchk_path": {"type": "string"},
                     "cube_path": {"type": "string"},
                     "grid": {"type": "string"},
-                    "mo": {"type": "integer"},
+                    **({"mo": {"type": "integer", "minimum": 1,
+                               "description": "Gaussian MO number, 1-based."}} if cube_kind == "mo" else {}),
                 },
-                ["fchk_path", "cube_path"],
+                ["fchk_path", "cube_path"] + (["mo"] if cube_kind == "mo" else []),
             ),
             handler=cube_handler(cube_kind),
         )
@@ -593,6 +597,22 @@ def _gaussian_postprocess_request_schema() -> JsonDict:
     if definitions:
         schema["$defs"] = definitions
     return schema
+
+
+def _render_fields(kind: str) -> JsonDict:
+    if kind in {"qst2", "qst3"}:
+        return {"atom_maps": {"type": "array", "items": {
+            "type": "array", "items": {"type": "integer", "minimum": 0},
+        }}}
+    if kind == "counterpoise":
+        return {"fragment_states": {
+            "type": "array", "minItems": 2,
+            "description": "One charge and multiplicity per fragment, in 1-based Fragment order.",
+            "items": object_schema({
+                "charge": {"type": "integer"}, "multiplicity": {"type": "integer", "minimum": 1},
+            }, required=["charge", "multiplicity"]),
+        }}
+    return {}
 
 
 def render_schema(extra: JsonDict | None = None) -> JsonDict:
@@ -618,7 +638,7 @@ def render_schema(extra: JsonDict | None = None) -> JsonDict:
         "oniom_layers": {
             "oneOf": [
                 {"type": "string"},
-                {"type": "array", "items": {"type": ["string", "object"]}},
+                {"type": "array", "items": {"type": "string"}},
             ]
         },
         "nbo_block": {"type": "string"},

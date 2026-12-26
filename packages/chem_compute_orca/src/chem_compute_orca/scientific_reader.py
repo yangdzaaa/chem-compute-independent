@@ -36,7 +36,7 @@ from chem_compute_orca.results import (
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v33"
+VERSION = "orca.scientific-reader.v34"
 _SYMMETRY_NUMBER = re.compile(
     r"(?im)^[ \t]*Point Group:[^\r\n]*Symmetry Number:([^\r\n]*)"
 )
@@ -189,6 +189,7 @@ def _summary(segment, route, selected, tag, source, include_evidence, *, origina
                                    observations=observations)
         if initial_frequencies_only(segment):
             evidence["vibrations"] = dict(status="unavailable", reason="orca_stationary_frequencies_missing")
+        result["imaginary_count"] = evidence["vibrations"].get("imaginary_count")
         evidence["thermochemistry"] = _summary_thermochemistry(segment)
         result["evidence"] = evidence
     return result

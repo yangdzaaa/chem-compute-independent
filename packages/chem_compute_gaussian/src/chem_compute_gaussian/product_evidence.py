@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from enum import StrEnum
 from hashlib import sha256
+from typing import TYPE_CHECKING
 
 from chem_compute_core.artifact_provenance import (
     EvidencePackageAssemblyModel,
@@ -58,6 +59,9 @@ from chem_compute_core.provenance_store import (
     ProvenanceRelation,
 )
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+if TYPE_CHECKING:
+    from .thermochemistry_evidence import GaussianThermochemistryEvidenceRequest
 
 
 class QualificationBoundaryError(ValueError):
@@ -461,10 +465,9 @@ def assemble_gaussian_product_evidence(
 
     artifact_by_kind = _check_artifact_chain(request, run_id=run_id, blockers=blockers)
 
-    _check_parser_science_chain(request, artifact_by_kind=artifact_by_kind, blockers=blockers)
+    _check_parser_science_chain(request, blockers=blockers)
 
-    submit_authorization_ref = _check_authorization_chain(
-        request, artifact_by_kind=artifact_by_kind, blockers=blockers)
+    submit_authorization_ref = _check_authorization_chain(request, blockers=blockers)
 
     # Validate evidence level
     if request.evidence_level not in _AUTHORIZED_REAL_LEVELS:
@@ -473,12 +476,14 @@ def assemble_gaussian_product_evidence(
             f"evidence_level_must_be_authorized_real_got_{request.evidence_level.value}",
         )
 
+    if request.parser_evidence_level not in _AUTHORIZED_REAL_LEVELS:
+        _add_blocker(blockers, "parser_evidence_not_authorized_real_compute")
+        if request.parser_evidence_level == EvidenceLevel.PARSER_REPLAY:
+            warnings.append("parser_evidence_is_replay_only")
+
     # Derive claim eligibility ceiling
     if blockers:
         claim_eligibility_ceiling = ClaimEligibility.ENGINEERING_VALIDATION
-    elif request.parser_evidence_level == EvidenceLevel.PARSER_REPLAY:
-        claim_eligibility_ceiling = ClaimEligibility.ENGINEERING_VALIDATION
-        warnings.append("parser_evidence_is_replay_only")
     else:
         claim_eligibility_ceiling = ClaimEligibility.INTERNAL_REVIEW
 
@@ -526,10 +531,6 @@ def assemble_gaussian_product_evidence(
         parsed_result_refs = []
         if request.parsed_result_ref is not None:
             parsed_result_refs.append(request.parsed_result_ref)
-        elif request.parsed_result:
-            parsed_result_refs.append(
-                DomainRef(ref_id=f"parsed.result.{request.task_id}", ref_type="parsed_result")
-            )
 
         reference_state_ref = None
         if request.reference_state:
@@ -615,7 +616,15 @@ def _check_runner_chain(
         _add_blocker(blockers, "checkpoint_receipt_required")
     elif request.checkpoint_receipt_ref.ref_type != "checkpoint_receipt":
         _add_blocker(blockers, "checkpoint_receipt_ref_invalid")
+    _check_execution_chain(request, run_id=run_id, blockers=blockers)
 
+
+def _check_execution_chain(
+    request: GaussianProductEvidenceRequest | GaussianThermochemistryEvidenceRequest,
+    *,
+    run_id: str,
+    blockers: list[str],
+) -> None:
     # Validate runner lifecycle and identity chain. Runner models validate their
     # local identities, but product evidence must also bind every stage to the
     # request's task and the one selected run.
@@ -687,16 +696,25 @@ def _check_artifact_chain(
                 f"artifact_identity_role_collision:{receipt.artifact_id}",
             )
 
-    # Collection must contain exactly one copy of each raw output and must
-    # agree with the durable write receipt on the content identity and role.
+    _check_collected_outputs(request, run_id=run_id, blockers=blockers)
+    return artifact_by_kind
+
+
+def _check_collected_outputs(
+    request: GaussianProductEvidenceRequest | GaussianThermochemistryEvidenceRequest,
+    *,
+    run_id: str,
+    blockers: list[str],
+) -> None:
+    """Bind each supplied raw output to one matching collection record."""
     collected_artifacts = request.collection_result.artifact_bundle.artifacts
-    for kind in sorted(_RAW_OUTPUT_KINDS, key=lambda value: value.value):
-        raw_artifact = artifact_by_kind.get(kind)
-        if raw_artifact is None:
-            continue
+    for raw_artifact in request.artifact_evidence:
+        kind = raw_artifact.kind
         receipt = raw_artifact.write_receipt.artifact_receipt
         if receipt is None:
             _add_blocker(blockers, f"collected_artifact_missing:{kind.value}")
+            continue
+        if receipt.role != ArtifactRole.RAW_OUTPUT:
             continue
         matching_collected_artifacts = [
             collected
@@ -715,15 +733,13 @@ def _check_artifact_chain(
         ]
         if not same_id_artifacts:
             _add_blocker(blockers, f"collected_artifact_missing:{kind.value}")
-        elif len(matching_collected_artifacts) != 1:
+        elif len(same_id_artifacts) != 1 or len(matching_collected_artifacts) != 1:
             _add_blocker(blockers, f"collected_artifact_mismatch:{kind.value}")
-    return artifact_by_kind
 
 
 def _check_parser_science_chain(
-    request: GaussianProductEvidenceRequest,
+    request: GaussianProductEvidenceRequest | GaussianThermochemistryEvidenceRequest,
     *,
-    artifact_by_kind: dict[GaussianEvidenceArtifactKind, GaussianDurableArtifactEvidence],
     blockers: list[str],
 ) -> None:
     # Validate parser chain
@@ -732,11 +748,14 @@ def _check_parser_science_chain(
     else:
         if request.parsed_result.task_id != request.task_id:
             _add_blocker(blockers, "parsed_result_task_id_mismatch")
-        if not request.parsed_result.data.get("normal_termination"):
+        if request.parsed_result.data.get("normal_termination") is not True:
             _add_blocker(blockers, "gaussian_normal_termination_required")
+        failure = request.parsed_result.data.get("failure_class")
+        if failure not in (None, "none"):
+            _add_blocker(blockers, f"gaussian_failure_marker:{failure}")
         known_artifact_ids = {
             receipt.artifact_id
-            for artifact in artifact_by_kind.values()
+            for artifact in request.artifact_evidence
             if (receipt := artifact.write_receipt.artifact_receipt) is not None
         }
         for artifact_ref in request.parsed_result.artifact_refs:
@@ -749,8 +768,8 @@ def _check_parser_science_chain(
             _add_blocker(blockers, "parsed_result_artifact_refs_required")
         log_artifact_ids = {
             receipt.artifact_id
-            for kind, artifact in artifact_by_kind.items()
-            if kind == GaussianEvidenceArtifactKind.LOG_FILE
+            for artifact in request.artifact_evidence
+            if artifact.kind.value == GaussianEvidenceArtifactKind.LOG_FILE.value
             and (receipt := artifact.write_receipt.artifact_receipt) is not None
         }
         if log_artifact_ids and not log_artifact_ids.intersection(
@@ -766,13 +785,15 @@ def _check_parser_science_chain(
 
     if request.parsed_result_ref is not None and request.parsed_result is None:
         _add_blocker(blockers, "parsed_result_ref_without_result")
+    if request.parsed_result_ref is None:
+        _add_blocker(blockers, "parsed_result_ref_required")
 
     if not request.parser_version or not request.parser_version.strip():
         _add_blocker(blockers, "parser_version_required")
 
     if request.parser_quality_gate is None:
         _add_blocker(blockers, "parser_quality_gate_required")
-    elif request.parser_quality_gate.status != GateStatus.PASS:
+    elif request.parser_quality_gate.status != GateStatus.PASS or request.parser_quality_gate.blockers:
         _add_blocker(blockers, "parser_quality_gate_failed")
 
     # Validate reference chain
@@ -790,12 +811,12 @@ def _check_parser_science_chain(
     # Validate thermochemistry and frequency chains
     if request.thermochemistry_gate is None:
         _add_blocker(blockers, "thermochemistry_gate_required")
-    elif request.thermochemistry_gate.status != GateStatus.PASS:
+    elif request.thermochemistry_gate.status != GateStatus.PASS or request.thermochemistry_gate.blockers:
         _add_blocker(blockers, "thermochemistry_gate_failed")
 
     if request.frequency_gate is None:
         _add_blocker(blockers, "frequency_gate_required")
-    elif request.frequency_gate.status != GateStatus.PASS:
+    elif request.frequency_gate.status != GateStatus.PASS or request.frequency_gate.blockers:
         _add_blocker(blockers, "frequency_gate_failed")
 
     if request.parsed_result_ref is not None:
@@ -809,9 +830,8 @@ def _check_parser_science_chain(
 
 
 def _check_authorization_chain(
-    request: GaussianProductEvidenceRequest,
+    request: GaussianProductEvidenceRequest | GaussianThermochemistryEvidenceRequest,
     *,
-    artifact_by_kind: dict[GaussianEvidenceArtifactKind, GaussianDurableArtifactEvidence],
     blockers: list[str],
 ) -> DomainRef | None:
     # One authorization receipt must bind the submit, observation, collection,
@@ -835,7 +855,7 @@ def _check_authorization_chain(
         for label, ref in lifecycle_refs:
             if ref is not None and ref != submit_authorization_ref:
                 _add_blocker(blockers, f"authorization_receipt_mismatch:{label}")
-        for artifact in artifact_by_kind.values():
+        for artifact in request.artifact_evidence:
             write_ref = artifact.write_receipt.authorization_receipt_ref
             read_ref = artifact.read_receipt.authorization_receipt_ref
             if write_ref != read_ref:

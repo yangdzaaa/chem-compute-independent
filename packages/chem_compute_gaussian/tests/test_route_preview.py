@@ -64,7 +64,7 @@ def test_gaussian_route_preview_rejects_unknown_job_type() -> None:
 @pytest.mark.parametrize(
     ("job_type", "keywords"),
     [
-        ("irc", "irc=(calcfc,forward,reverse)"),
+        ("irc", "irc=calcfc"),
         ("ts", "opt=(ts,calcfc,noeigentest) freq"),
     ],
 )

@@ -42,6 +42,13 @@ from chem_compute_core.object_store import (
 from chem_compute_core.provenance_store import ProvenanceGraphStorageRef
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .product_evidence import (
+    _check_authorization_chain,
+    _check_collected_outputs,
+    _check_execution_chain,
+    _check_parser_science_chain,
+)
+
 GAUSSIAN_THERMOCHEMISTRY_EVIDENCE_CONTRACT_VERSION = (
     "chem_compute_gaussian.thermochemistry_evidence.v1"
 )
@@ -380,20 +387,6 @@ def _method_profile_domain_ref(method_ref: MethodProfileRef) -> DomainRef:
     )
 
 
-def _validate_runner_chain(
-    request: GaussianThermochemistryEvidenceRequest,
-    blockers: list[str],
-) -> None:
-    """Validate runner submission and terminal status chain."""
-    submit_run_handle = request.submit_result.run_handle
-    if submit_run_handle is None or submit_run_handle.run_id != request.run_handle.run_id:
-        _add_blocker(blockers, "submit_run_id_mismatch")
-    if request.terminal_status.run_id != request.run_handle.run_id:
-        _add_blocker(blockers, "terminal_status_run_id_mismatch")
-    if request.collection_result.artifact_bundle.run_id != request.run_handle.run_id:
-        _add_blocker(blockers, "collection_run_id_mismatch")
-
-
 def _validate_artifact_chain(
     request: GaussianThermochemistryEvidenceRequest,
     artifacts: dict[GaussianEvidenceArtifactKind, GaussianDurableArtifactEvidence],
@@ -408,64 +401,30 @@ def _validate_artifact_chain(
             _add_blocker(blockers, f"artifact_producing_run_mismatch:{artifact.kind.value}")
 
 
-def _validate_parser_chain(
-    request: GaussianThermochemistryEvidenceRequest,
-    artifacts: dict[GaussianEvidenceArtifactKind, GaussianDurableArtifactEvidence],
-    blockers: list[str],
-) -> None:
-    """Validate parser result consistency."""
-    if request.parsed_result is not None:
-        if request.parsed_result.task_id != request.task_id:
-            _add_blocker(blockers, "parsed_result_task_id_mismatch")
-        if GaussianEvidenceArtifactKind.LOG_FILE not in artifacts:
-            _add_blocker(blockers, "parsed_result_without_log_file")
-    if (
-        request.parser_quality_gate is not None
-        and request.parser_quality_gate.status == GateStatus.BLOCKED
-    ):
-        _add_blocker(blockers, "parser_quality_gate_blocked")
-
-
 def _validate_thermochemistry_chain(
     request: GaussianThermochemistryEvidenceRequest,
     blockers: list[str],
 ) -> None:
-    """Validate thermochemistry-specific gates."""
-    if request.frequency_gate is not None and request.frequency_gate.status == GateStatus.BLOCKED:
-        _add_blocker(blockers, "frequency_gate_blocked")
-    if (
-        request.thermochemistry_gate is not None
-        and request.thermochemistry_gate.status == GateStatus.BLOCKED
-    ):
-        _add_blocker(blockers, "thermochemistry_gate_blocked")
-
-    # Thermochemistry requires frequency data
+    """Only explicit parser data may support downstream thermochemistry."""
     if request.parsed_result is not None:
         data = request.parsed_result.data
-        if not data.get("frequency_count"):
+        count = data.get("frequency_count")
+        if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
             _add_blocker(blockers, "frequency_data_required_for_thermochemistry")
-        if not data.get("thermochemistry_available"):
+        if data.get("thermochemistry_available") is not True:
             _add_blocker(blockers, "thermochemistry_data_not_available")
 
-
-def _validate_reference_chain(
-    request: GaussianThermochemistryEvidenceRequest,
-    blockers: list[str],
-) -> None:
-    """Validate reference state binding."""
-    if request.reference_state is None:
-        _add_blocker(blockers, "reference_state_required")
-    if request.method_profile_ref is None:
-        _add_blocker(blockers, "method_profile_required")
-
-
-def _validate_analysis_chain(
-    request: GaussianThermochemistryEvidenceRequest,
-    blockers: list[str],
-) -> None:
-    """Validate analysis result consistency."""
-    if request.analysis_result is not None and request.analysis_result.task_id != request.task_id:
-        _add_blocker(blockers, "analysis_result_task_id_mismatch")
+    analysis = request.analysis_result
+    ref = request.analysis_result_ref
+    if ref is not None and ref.ref_type != "analysis_result":
+        _add_blocker(blockers, "analysis_result_ref_invalid")
+    if (analysis is None) != (ref is None):
+        _add_blocker(blockers, "analysis_result_and_ref_required_together")
+    if analysis is not None:
+        if analysis.task_id != request.task_id:
+            _add_blocker(blockers, "analysis_result_task_id_mismatch")
+        if any(gate.status != GateStatus.PASS or gate.blockers for gate in analysis.gate_results):
+            _add_blocker(blockers, "analysis_gate_failed")
 
 
 def _existing_gate_pairs(
@@ -680,12 +639,13 @@ def assemble_gaussian_thermochemistry_evidence(
             _add_blocker(blockers, f"missing_artifact:{kind.value}")
 
     # Run validation chains
-    _validate_runner_chain(checked, blockers)
+    run_id = checked.run_handle.run_id
+    _check_execution_chain(checked, run_id=run_id, blockers=blockers)
     _validate_artifact_chain(checked, artifact_by_kind, blockers)
-    _validate_parser_chain(checked, artifact_by_kind, blockers)
+    _check_collected_outputs(checked, run_id=run_id, blockers=blockers)
+    _check_parser_science_chain(checked, blockers=blockers)
+    _check_authorization_chain(checked, blockers=blockers)
     _validate_thermochemistry_chain(checked, blockers)
-    _validate_reference_chain(checked, blockers)
-    _validate_analysis_chain(checked, blockers)
 
     # Validate evidence levels
     if checked.evidence_level not in _AUTHORIZED_REAL_LEVELS:

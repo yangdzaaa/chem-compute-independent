@@ -15,7 +15,7 @@ from chem_compute_gaussian.log_metadata import CCLIB_MAXMEM
 from chem_compute_gaussian.log_segments import RESULT_LINE
 from chem_compute_gaussian.toolkit import parse_gaussian_text, parse_spin_diagnostics
 
-VERSION = "gaussian.scientific-reader.v29"
+VERSION = "gaussian.scientific-reader.v30"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
@@ -117,7 +117,11 @@ def _summary(parsed, energy, level, tag, segment, source, include_evidence, obse
         printed_electronic=parsed["printed_electronic"],
         energy_selection=_energy_selection(parsed, level),
         optimization_converged=parsed["optimization_completed"],
-        imaginary_count=parsed["imaginary_frequency_count"],
+        imaginary_count=(
+            parsed["imaginary_frequency_count"]
+            if parsed["frequency_count"] and not parsed["invalid_frequency_count"]
+            else None
+        ),
     )
     if include_evidence:
         from chem_compute_core.molecular_spectra import printed_summary
@@ -125,6 +129,7 @@ def _summary(parsed, energy, level, tag, segment, source, include_evidence, obse
         from .irc import endpoint_record
 
         evidence = printed_summary(segment, source, "gaussian", {}, endpoint_record, observations=observations)
+        result["imaginary_count"] = evidence["vibrations"].get("imaginary_count")
         evidence["thermochemistry"] = _summary_thermochemistry(parsed)
         family = parsed["family_evidence"]
         if family["scan_summary"]:
@@ -291,10 +296,22 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         raise ValueError("ambiguous_restart_after_termination")
     if parser is Gaussian and "MaxMem=" in segment:
         segment = CCLIB_MAXMEM.sub(r"\1 ", segment)
+    if parser is FChk:
+        from .checkpoint import checkpoint_geometry, checkpoint_occupations
+
+        geometry = checkpoint_geometry(Path(path), text=segment)
+        if not geometry["coordinate_count_matches_atoms"]:
+            raise ValueError("fchk_geometry_missing_or_incomplete")
+        if geometry["orbital_error"]:
+            raise ValueError(geometry["orbital_error"])
     data = parser(io.StringIO(segment), loglevel=logging.CRITICAL).parse()
     if data is None:
         raise ValueError("gaussian_scientific_data_unavailable")
     values = scientific_json(data.getattributes(tolists=True))
+    if parser is FChk:
+        if len(values.get("atomnos", [])) != geometry["atom_count"]:
+            raise ValueError("fchk_atom_geometry_mismatch")
+        checkpoint_occupations(values, geometry)
     if parser is Gaussian:
         values["printed_electronic"] = parsed["printed_electronic"]
         thermal = _summary_thermochemistry(parsed)
