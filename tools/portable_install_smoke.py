@@ -511,6 +511,17 @@ async def exercise_aimd_monitor(session, helpers, skill_root, snapshot, project,
     (folder / "started.json").write_text(
         json.dumps({"engine": "cp2k", "input_sha256": "a" * 64}), encoding="utf-8",
     )
+    incomplete = await call(session, tool, args, metrics=metrics)
+    assert incomplete["monitor"]["lifecycle"] == "blocked", incomplete
+    assert "task_record_ref" not in incomplete and "state" not in incomplete
+    (folder / "started.json").write_text(
+        json.dumps({
+            "schema_version": "chem.compute.md.local-aimd.v1",
+            "engine": "cp2k", "task": "md", "run_id": args["aimd_run_id"],
+            "attempt": args["aimd_attempt"], "attempt_path": str(folder.resolve()),
+            "input_sha256": "a" * 64, "request_sha256": "b" * 64,
+        }), encoding="utf-8",
+    )
     (folder / "stdout.log").write_text(" MD| Step number 7\n MD| Time [fs] 3.5\n", encoding="utf-8")
     observed = await call(session, tool, args, metrics=metrics)
     assert observed["state"] == "exit_unconfirmed", observed

@@ -172,7 +172,8 @@ def test_project_monitor_reads_local_aimd_attempt_via_skill(native_case):
     folder = Path(env["CHEM_COMPUTE_EVIDENCE_ROOT"]) / namespace / request["aimd_run_id"] / "attempt-2"
     folder.mkdir(parents=True)
     base = {"engine": "cp2k", "input_sha256": "a" * 64, "task": "md",
-            "run_id": request["aimd_run_id"], "attempt": 2}
+            "schema_version": "chem.compute.md.local-aimd.v1", "request_sha256": "c" * 64,
+            "attempt_path": str(folder.resolve()), "run_id": request["aimd_run_id"], "attempt": 2}
     (folder / "started.json").write_text(json.dumps(base))
     with _server(env, "monitor_disconnect") as disconnected:
         failed = call_mcp_tool(disconnected, MONITOR, request, 3)
