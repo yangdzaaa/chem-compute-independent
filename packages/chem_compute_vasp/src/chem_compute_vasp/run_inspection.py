@@ -111,12 +111,16 @@ def _structure(texts, allowed, rules):
         return result
     try:
         params = incar_values(texts.get("INCAR", ""))
+        static = _number(params.get("NSW"), int) == 0 and _number(params.get("IBRION", "-1"), int) == -1
         comparison = compare_geometry_text(
             texts["POSCAR"], texts["CONTCAR"], rules,
+            fixed_geometry=static,
             allow_cell_change=variable_cell(params) and params.get("NSW", "0") != "0"
             and params.get("IBRION", "-1") != "-1",
         )
         problems = comparison["blockers"]
+        if static:
+            result["scope"] += "_and_static_positions"
         if rules:
             result["scope"] += "_and_requested_bonds"
             result["adsorbate_issues"] = [
@@ -277,6 +281,8 @@ def inspect_job(
             for k in ("label", "window_steps", "theil_sen_slope_ev_per_ang_per_step")
         } if detail_trend else {}
     label = {"down": "improving", "up": "rising", "flat": "flat"}.get(trend.get("label"), "unknown")
+    if nsw == 0 and ibrion in {None, -1}:
+        label = "not_applicable_static"
     electronic = (
         metrics.get("last_electronic_iteration")
         or progress.get("outcar_electronic_step")

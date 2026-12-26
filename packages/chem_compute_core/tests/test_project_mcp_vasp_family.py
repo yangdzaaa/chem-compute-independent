@@ -1084,6 +1084,7 @@ def test_vasp_acceptance_check_accepts_complete_clean_fixture(tmp_path: Path) ->
     )
     (tmp_path / "runbook.md").write_text("method_profile: static\n", encoding="utf-8")
     (tmp_path / "OSZICAR").write_text(
+        "DAV: 1 -1.0 -1e-7 2e-8\n"
         " 1 F= -.10000000E+01 E0= -.10000000E+01 d E =-.100000E-05\n",
         encoding="utf-8",
     )
@@ -1091,8 +1092,8 @@ def test_vasp_acceptance_check_accepts_complete_clean_fixture(tmp_path: Path) ->
         "\n".join(
             [
                 "vasp.6.2.1",
+                "Iteration 1( 1)\naborting loop because EDIFF is reached",
                 "free  energy   TOTEN  =       -1.00000000 eV",
-                "reached required accuracy - stopping structural energy minimisation",
                 "General timing and accounting informations for this job:",
             ]
         ),
@@ -1189,6 +1190,7 @@ def test_vasp_acceptance_check_remote_snapshot_uses_remote_backend(
         encoding="utf-8",
     )
     (tmp_path / "OSZICAR").write_text(
+        "DAV: 1 -1.0 -1e-7 2e-8\n"
         " 1 F= -.10000000E+01 E0= -.10000000E+01 d E =-.100000E-05\n",
         encoding="utf-8",
     )
@@ -1196,7 +1198,8 @@ def test_vasp_acceptance_check_remote_snapshot_uses_remote_backend(
         "\n".join(
             [
                 "vasp.6.2.1",
-                "reached required accuracy - stopping structural energy minimisation",
+                "Iteration 1( 1)\naborting loop because EDIFF is reached",
+                "free energy TOTEN = -1.0 eV",
                 "General timing and accounting informations for this job:",
             ]
         ),
@@ -1206,22 +1209,23 @@ def test_vasp_acceptance_check_remote_snapshot_uses_remote_backend(
         (tmp_path / "POSCAR").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
-    (tmp_path / "runbook.md").write_text("method_profile: static\n", encoding="utf-8")
+    runbook = tmp_path / "prepared.md"
+    runbook.write_text("method_profile: static\n", encoding="utf-8")
     (tmp_path / "vasp.err").write_text("", encoding="utf-8")
     process = start_mcp_server("vasp")
     try:
         initialize_mcp(process)
-        payload = call_mcp_tool(
-            process,
-            "vasp_acceptance_check",
-            {
-                "backend": "remote",
-                "target": "default",
-                "workdir": str(tmp_path),
-                "task_type": "static",
-                "remote_fixture_mode": "local_snapshot",
-            },
-        )
+        arguments = {
+            "backend": "remote",
+            "target": "default",
+            "workdir": str(tmp_path),
+            "task_type": "static",
+            "remote_fixture_mode": "local_snapshot",
+        }
+        missing = call_mcp_tool(process, "vasp_acceptance_check", arguments)
+        assert missing["status"] == "rejected"
+        assert "runbook_missing_method_profile" in missing["profile_summary"]["blockers"]
+        payload = call_mcp_tool(process, "vasp_acceptance_check", {**arguments, "runbook": str(runbook)})
         assert payload["status"] == "accepted"
         assert payload["backend"] == "remote"
         assert payload["source_workdir"] == str(tmp_path)
@@ -1504,12 +1508,18 @@ def test_vasp_task_family_check_static_requires_static_outputs_not_relax_rules(
         )
         assert missing_energy["status"] == "needs_attention"
         assert "static_energy_unparseable" in missing_energy["blockers"]
+        assert "static_electronic_convergence_unverified" in missing_energy["blockers"]
         assert "relax_requires_ionic_steps" not in missing_energy["blockers"]
 
+        (tmp_path / "OSZICAR").write_text(
+            "DAV: 1 -1.0 -1e-7 2e-8\n1 F= -1.0 E0= -1.0 d E = -1e-6\n",
+            encoding="utf-8",
+        )
         (tmp_path / "OUTCAR").write_text(
             "\n".join(
                 [
                     "vasp.6.2.1",
+                    "Iteration 1( 1)\naborting loop because EDIFF is reached",
                     "free  energy   TOTEN  =       -1.00000000 eV",
                     "General timing and accounting informations for this job:",
                 ]
@@ -2550,11 +2560,12 @@ def test_vasp_required_task_family_tools_run_on_fixture(tmp_path: Path) -> None:
         "method_profile: static\ntask_family: static\n", encoding="utf-8"
     )
     (tmp_path / "OSZICAR").write_text(
+        "DAV: 1 -1.0 -1e-7 2e-8\n"
         " 1 F= -.10000000E+01 E0= -.10000000E+01 d E =-.100000E-05\n",
         encoding="utf-8",
     )
     (tmp_path / "OUTCAR").write_text(
-        "reached required accuracy - stopping structural energy minimisation\n"
+        "Iteration 1( 1)\naborting loop because EDIFF is reached\n"
         "free  energy   TOTEN  =      -1.000000 eV\n"
         "General timing and accounting informations for this job:\n",
         encoding="utf-8",

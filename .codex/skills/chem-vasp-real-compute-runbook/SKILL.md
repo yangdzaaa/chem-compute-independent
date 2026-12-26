@@ -82,7 +82,7 @@ To change one retained shard, send `edit_entries` with its `page_ref`. Removed I
 
 Use `ionic_steps=[]` on `vasp_parse_vasprun` for the last closed ionic frame or list up to 20 one-based frame numbers to retain earlier frames. Forces are in eV/Å and positions are fractional. For a complete local directory, enable `compare_local_outputs` to check the last XML frame against OUTCAR, OSZICAR, POSCAR and CONTCAR. Check `output_crosscheck.issues` for source disagreements. If XML is half-written, its last closed calculation remains available for review while final acceptance stays blocked.
 Supply `force_groups` as named sets of one-based atom indices to read constraint-projected maxima by group. Check `final_electronic_review` separately for SCF agreement, explicit convergence and NELM contact. If a newer OSZICAR cycle is pending or the cell or forces disagree, collect matching files from the same completed attempt and repeat the cross-check.
-Positive EDIFFG requires the final adjacent energy pair to agree across the three logs. The structural check also compares fixed fractional coordinates in POSCAR and CONTCAR. Inspect the recent raw-force trend alongside the first windows to review oscillation independently of the stop test.
+For relaxation, positive EDIFFG requires the final adjacent energy pair to agree across the three logs. The structural check also compares fixed fractional coordinates in POSCAR and CONTCAR. Inspect the recent raw-force trend alongside the first windows to review oscillation independently of the stop test.
 With `ionic_steps=[]`, review `dfpt_dielectric` for the dimensionless ion-clamped tensor and the electronic plus ionic tensor when both are present. Recover the complete `LEPSILON` output if a tensor is missing or invalid. `electronic_smearing` reports `SIGMA/k_B` only for executed Fermi–Dirac occupations (`ISMEAR=-1`). The phonon temperature and configurational populations each require their own inputs.
 
 Use a weighted phonopy `mesh.yaml` and explicit `mesh_temperatures_k` to calculate fixed-volume vibrational quantities per primitive cell. Recover the complete mesh if q-point multiplicities, mode coverage or units fail validation. If you supply `pressure_gpa`, the output includes both `F+pV` and vibrational `U+pV` at that volume. Each result omits the static electronic energy.
@@ -414,6 +414,12 @@ Inspect current schemas for operation-specific resource and write limits.
 
 静态计算用同一次运行的 OUTCAR 和 OSZICAR。按 [VASP OSZICAR](https://www.vasp.at/wiki/index.php/OSZICAR) 对照 F 与 TOTEN（eV），按 [EDIFF](https://www.vasp.at/wiki/index.php/EDIFF) 检查末步 dE 与 d eps。若出现 `output_alignment_unverified`，检查 `convergence.evidence.blockers`。末行 F 不可读或缺少对应电子步时，不沿用前一轮收敛结论。先分离拼接的运行记录，或重新回收同一作业的完整文件，再复查收敛。保留单个文件的可用观测，不将不同运行的数值组合用于能量比较。
 
+若静态单点诊断发现多个离子步，或 OUTCAR 的执行模式与静态单点不符，检查是否沿用了弛豫日志。结构停止标记不能证明静态电子收敛。恢复同轮电子迭代数据后再检查。
+
+调用 `vasp_task_family_check` 选择 `task_family=static` 和 `mode=acceptance` 时，`static_electronic_convergence_unverified` 表示需要回查 EDIFF、末轮电子迭代和文件对应关系。用 `remote_vasp_monitor_snapshot` 的 `include_convergence_evidence=true` 读取本人指定作业的完整收敛证据，核对 `ionic_settings` 和电子循环数。监控结果仅用于判断进度，仍需按项目回收和复核。
+
+在 `vasp_inspection` 示例中，静态单点的 `ionic.status=not_applicable_static`。有 CONTCAR 时还会按周期边界核对所有坐标。发现 `static_input_geometry_mismatch` 时，核实作业、POSCAR 和 CONTCAR 的归属后重新回收。
+
 ```json mcp=vasp_diagnose_convergence case=static_alignment
 {"server":"vasp","tool":"vasp_diagnose_convergence","arguments":{"workdir":"/path/to/static","task_type":"static"}}
 ```
@@ -644,11 +650,37 @@ For [finite differences](https://www.vasp.at/wiki/index.php/Phonons_from_finite_
 
 ## Native electronic summaries
 
+检查 [IBRION](https://www.vasp.at/wiki/index.php/IBRION) 和 [NSW](https://www.vasp.at/wiki/index.php/NSW)。单点静态任务通常用 `IBRION=-1`、`NSW=0`。使用上文 `ionic_frames` 对照同轮输出时，`ionic_stop_review.criterion=not_applicable_static` 表示只检查电子收敛，力用于诊断。正负或零 EDIFFG 都不要求静态任务出现离子停止标记。所有原子应保持输入位置，包括可动原子，整晶格平移视为等价。
+
+用 `chem_compute_project_vasp_assess` 的 `stage=static` 复核静态输入与实际执行的参数、晶胞和坐标。检查 `geometry.static_outcar_max_position_delta_ang`，为空说明缺乏可比的 OUTCAR 坐标。若执行设置、原子顺序、坐标或 XML 步数不符，先从原作业恢复匹配的输入和输出。仅凭两次能量接近无法确认任务身份。
+
+自动 Γ 或 Monkhorst-Pack 网格可在 `summary.static_kpoints` 查看 OUTCAR 的网格、偏移与已核对的倒空间点数。不可判定或缺少字段时需单独检查采样。该检查不涵盖不可约点权重或 k 点收敛性。
+
+将 OSZICAR 随静态作业回收。项目验收会核对回收记录中的 OSZICAR，返回 `electronic.oszicar_sha256`，检查电子步、末步 F 和显式正 EDIFF 对应的两项能量变化。未回收时不读取同目录其它 OSZICAR。若 XML 中有电子步、ISMEAR、SIGMA，也应与 OUTCAR 步数及相应的显式输入一致。文件截断或步数冲突时，先核查同一作业完整文件。
+
+已绑定的 KPOINTS 即使未随输出回收，也须与原任务记录一致。静态 Si 两原子验证可用以下方法版本，仅适用于 ENCUT=350 eV、IBRION=-1、NSW=0 且保留完整 vasprun.xml 的工程验证。其它体系应选择相应的研究方法。
+
+```json mcp=chem_compute_project_vasp_assess case=si_static_readback
+{"project_root":"/path/to/project","task_id":"si-static","stage":"static","execute":true,"scientific_spec":{"method_profile":"method.vasp.si-static-validation","method_version":"1"}}
+```
+
+远端 `vasp_acceptance_check` 的快照可能缺少方法说明。若出现 `runbook_missing_method_profile`，先核对任务身份和远端输入哈希，再将同一任务准备时生成的本地 `runbook.md` 绝对路径传给 `runbook`。这里的 `method_profile: static` 描述任务族，不能代替上面项目验收使用的版本化方法。原始方法记录缺失时保留阻塞。
+
+```json mcp=vasp_acceptance_check case=collected_static_acceptance
+{"server":"vasp","tool":"vasp_acceptance_check","arguments":{"backend":"remote","target":"cluster-alias","remote_root":"/authorized/root","workdir":"/authorized/root/calculations/si-static","task_type":"static","runbook":"/path/to/prepared-static/runbook.md"}}
+```
+
 静态能量验收时，若 XML 给出了末步 `e_fr_energy`，需与 OUTCAR 的 `free energy TOTEN` 一致（沿用弛豫的绝对容差 10⁻⁵ eV）。`static_final_vasprun_energy_mismatch` 提示先核对同一轮输出及文件哈希。σ→0 外推能量单独核对，不能替代自由能。
 
 When no spin channel contains both an occupied and an empty state, `band_gap` is null even if the cross-channel `fundamental_band_gap` can be read. Check occupations and the available band range before using either value.
 
-Use a collected static run for a per-spin band and total DOS summary.
+For a collected static run, take both digests from the same `vasp_collection.artifacts` receipt. Check each local SHA-256 against the remote digest before replacing both placeholders. This mode verifies the requested bytes for DOSCAR and EIGENVAL only, up to 128 MB each. It skips other files and excludes `projected_dos`. On a mismatch, verify the task and recollect its outputs. A matching hash alone cannot establish a common task or a converged spectrum.
+
+```json mcp=vasp_parse_dos_band case=collected_static_spectrum
+{"server":"vasp","tool":"vasp_parse_dos_band","arguments":{"workdir":"/path/to/collected-static","source_sha256":{"DOSCAR":"0000000000000000000000000000000000000000000000000000000000000000","EIGENVAL":"1111111111111111111111111111111111111111111111111111111111111111"},"occupancy_cutoff":0.5}}
+```
+
+For an exploratory summary of available files without a collection receipt, omit both digests. An empty directory returns `unavailable`.
 
 ```json mcp=vasp_parse_dos_band case=static_eigenvalues
 {"server":"vasp","tool":"vasp_parse_dos_band","arguments":{"workdir":"/path/to/collected-static","occupancy_cutoff":0.5}}

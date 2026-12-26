@@ -734,7 +734,8 @@ def vasp_family_result(
 
     incar = parse_incar(workdir / "INCAR")
     diagnosis = vasp_diagnose_convergence(
-        {"workdir": str(workdir)}, observe_outcar=collect_method if review_method else None,
+        {"workdir": str(workdir), **({"task_type": "static"} if family == "static" else {})},
+        observe_outcar=collect_method if review_method else None,
     )
     observed_outcar = diagnosis.get("outcar_summary") or {}
     files = {path.name: path for path in workdir.iterdir()} if workdir.exists() else {}

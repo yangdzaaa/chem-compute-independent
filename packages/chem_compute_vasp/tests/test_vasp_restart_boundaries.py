@@ -19,6 +19,107 @@ from .test_electronic_restart import wave
 from .test_monitor_convergence import OUTCAR, POSCAR, write_run
 
 
+def test_static_assessment_checks_only_the_collected_electronic_log(tmp_path):
+    directory(tmp_path)
+    (tmp_path / "INCAR").write_text("NSW=0\nIBRION=-1\nEDIFF=1e-6\nSIGMA=0.05\nISMEAR=0\n")
+    path = tmp_path / "OSZICAR"
+    log = "DAV: 1 -11 2e-7 -1e-7\n1 F= -11 E0= -10.5\n"
+    xml = tmp_path / "vasprun.xml"
+    frame = (
+        '<modeling><parameters><i name="SIGMA">0.05</i><i name="ISMEAR">0</i></parameters>'
+        '<calculation><scstep/><energy><i name="e_fr_energy">-11</i></energy></calculation></modeling>'
+    )
+    xml.write_text(frame)
+
+    def assess():
+        return assess_directory(tmp_path, spec(), stage="static", verify_oszicar=True)
+
+    for changed, issue in (
+        (log.replace("-11 E0", "-12 E0"), "oszicar_outcar_energy_mismatch"),
+        (log + log, "static_oszicar_cycle_unverified"),
+        (log.rstrip(), "oszicar_trailing_record_incomplete"),
+        (log.replace("-1e-7", "1e-6"), "static_oszicar_ediff_not_satisfied"),
+        (log.replace("DAV: 1", "DAV: 2"), "static_oszicar_electronic_step_mismatch"),
+        (log + "DAV: 1 -11 0 0\n", "oszicar_newer_electronic_cycle_pending"),
+    ):
+        path.write_text(changed)
+        assert issue in assess()["blockers"]
+        assert assess_directory(tmp_path, spec(), stage="static")["status"] == "accepted"
+    path.write_text(log)
+    result = assess()
+    assert result["status"] == "accepted", result["blockers"]
+    assert result["electronic"]["oszicar_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    xml.write_text(frame.replace("<scstep/>", "<scstep/><scstep/>"))
+    assert "static_vasprun_electronic_step_mismatch" in assess()["blockers"]
+    xml.write_text(frame.replace("0.05", "0.10"))
+    assert "static_vasprun_setting_mismatch:SIGMA" in assess()["blockers"]
+
+
+def test_static_execution_checks_sampling_in_original_input_directory(tmp_path):
+    root = directory(tmp_path)
+    inputs = root / "inputs"
+    inputs.mkdir()
+    (root / "POSCAR").rename(inputs / "POSCAR")
+    (inputs / "INCAR").write_text("NSW=0\nIBRION=-1\n")
+    grid = "mesh\n0\nGamma\n3 3 3\n0 0 0\n"
+    (root / "KPOINTS").write_text(grid)
+    (root / "OUTCAR").write_text(
+        " generate k-points for: 3 3 3\n k-points in reciprocal lattice and weights: Gamma\n"
+        "0 0 0 0.5\n0.33333333 0 0 0.5\n\n" + outcar()
+    )
+    for requested in (grid.replace("3 3 3", "1 1 1"), grid.replace("0 0 0", "0.5 0 0"), grid):
+        (inputs / "KPOINTS").write_text(requested)
+        result = assess_directory(root, spec(), stage="static", input_directory=inputs)
+        if requested != grid:
+            assert "outcar_kpoints_mismatch" in result["blockers"]
+        else:
+            assert result["status"] == "accepted", result["blockers"]
+            assert result["summary"]["static_kpoints"]["reciprocal_points_checked"] == 2
+
+
+def test_static_execution_requires_the_same_mode_and_geometry_even_at_identical_energy(tmp_path):
+    directory(tmp_path)
+    (tmp_path / "INCAR").write_text("IBRION=-1\nNSW=0\nENCUT=350\n")
+    header = "NSW = 0 number of steps for IOM\nIBRION = -1 ionic relax\nENCUT = 350 eV\n"
+    log = tmp_path / "OUTCAR"
+    log.write_text(header + outcar())
+    xml = tmp_path / "vasprun.xml"
+    settings = '<parameters><i name="NSW">0</i><i name="IBRION">-1</i><i name="ENCUT">350</i></parameters>'
+    frame = (
+        '<calculation><scstep/><energy><i name="e_fr_energy">-11</i></energy>'
+        '<structure><crystal><varray name="basis"><v>10 0 0</v><v>0 10 0</v><v>0 0 10</v></varray>'
+        '</crystal><varray name="positions"><v>0 0 0</v><v>1.1 0 0</v></varray></structure></calculation>'
+    )
+    xml.write_text(f"<modeling>{settings}{frame}</modeling>")
+
+    def assess():
+        return assess_directory(tmp_path, spec(), stage="static")
+
+    good = assess()
+    assert good["status"] == "accepted", good["blockers"]
+    assert good["geometry"]["static_outcar_max_position_delta_ang"] == pytest.approx(0)
+    assert "final_ionic_step" not in good["summary"]
+    log.write_text(header.replace("= 0", "= 8").replace("-1", "2") + outcar())
+    assert "static_outcar_setting_mismatch:NSW" in assess()["blockers"]
+    log.write_text(header.replace("350", "380") + outcar())
+    assert "static_outcar_setting_mismatch:ENCUT" in assess()["blockers"]
+    log.write_text(header + outcar().replace("1 0 0 .04", "1.1 0 0 .04"))
+    assert "static_final_force_geometry_mismatch" in assess()["blockers"]
+    log.write_text(header + outcar())
+    for changed, issue in (
+        (settings + frame * 2, "static_vasprun_step_count_mismatch"),
+        (settings.replace("-1", "2") + frame, "static_vasprun_setting_mismatch:IBRION"),
+        (settings.replace("350", "300") + frame, "static_vasprun_setting_mismatch:ENCUT"),
+        (settings.replace("ENCUT", "ENMAX").replace("350", "300") + frame, "static_vasprun_setting_mismatch:ENCUT"),
+        (settings + frame.replace("1.1", "1.11"), "static_vasprun_geometry_mismatch"),
+        (settings + frame.replace("10 0 0", "11 0 0"), "static_vasprun_cell_mismatch"),
+    ):
+        xml.write_text(f"<modeling>{changed}</modeling>")
+        assert issue in assess()["blockers"]
+    xml.write_text(f"<modeling>{settings}{frame}</modeling>")
+    assert assess()["status"] == "accepted"
+
+
 @pytest.mark.parametrize(("dy", "expected"), [(0, 0), (1, 0), (-1, 0), (0.01, 0.01 * 25.01**0.5)])
 def test_skew_periodic_image_does_not_create_a_frozen_displacement(dy, expected):
     reference = "Si\n1\n10 0 0\n4.9 1 0\n0 0 15\nSi\n1\nSelective dynamics\nDirect\n0 0 0 T F F\n"
@@ -26,6 +127,21 @@ def test_skew_periodic_image_does_not_create_a_frozen_displacement(dy, expected)
     report = calculation_analysis.compare_geometry_text(reference, current, {})
     assert report["frozen_max_displacement_ang"] == pytest.approx(expected)
     assert report["blockers"] == (["frozen_parent_coordinates_changed"] if expected else [])
+
+
+def test_static_monitor_checks_even_free_atoms_and_accepts_periodic_images(tmp_path):
+    write_run(tmp_path)
+    (tmp_path / "INCAR").write_text("IBRION=-1\nNSW=0\nEDIFF=1e-6\n")
+    for x, status in ((.05, "changed"), (10, "intact")):
+        (tmp_path / "CONTCAR").write_text(POSCAR.replace("0 0 1 T", f"{x} 0 1 T"))
+        evidence = _read_convergence(str(tmp_path), [])
+        structure = _structure(evidence["input_texts"], True, {})
+        assert structure["status"] == status
+        assessment = assess_monitor_convergence(evidence)
+        if status == "changed":
+            assert "static_input_geometry_mismatch" in assessment["blockers"]
+        else:
+            assert assessment["status"] == "converged"
 
 
 def test_short_progress_cannot_reuse_pre_restart_force_and_iteration():

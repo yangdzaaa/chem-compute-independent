@@ -174,6 +174,29 @@ def test_ordinary_progress_skips_scan_and_missing_python_evidence_is_unknown(tmp
     assert assess_monitor_convergence(evidence)["status"] == "unknown"
 
 
+def test_static_monitor_rejects_an_old_relaxation_even_after_one_step(tmp_path):
+    write_run(tmp_path)
+    (tmp_path / "INCAR").write_text("IBRION=-1\nNSW=0\nEDIFF=1e-6\n")
+    log = tmp_path / "OUTCAR"
+    original = "NSW = 10 number of steps for IOM\nIBRION = 2 ionic relax\n" + OUTCAR
+    log.write_text(original)
+    program = remote_convergence_program()
+    ast.parse(program, feature_version=(3, 6))
+    remote = subprocess.run(
+        [sys.executable, "-S", "-c", program, str(tmp_path)],
+        check=True, capture_output=True, text=True, timeout=30,
+    )
+    evidence = json.loads(remote.stdout)
+    assert evidence["ionic_settings"] == {"NSW": 10, "IBRION": 2}
+    assert "static_outcar_setting_mismatch:IBRION" in assess_monitor_convergence(evidence)["blockers"]
+    log.write_text("Iteration 1( 1)\nEDIFF is reached\n" + OUTCAR.replace("Iteration 1", "Iteration 2"))
+    assert "static_outcar_step_count_mismatch" in assess_monitor_convergence(
+        _read_convergence(str(tmp_path), [])
+    )["blockers"]
+    log.write_text(original.replace("= 10", "= 0").replace("= 2 ionic", "= -1 ionic"))
+    assert assess_monitor_convergence(_read_convergence(str(tmp_path), []))["status"] == "converged"
+
+
 def test_neb_and_md_need_their_own_qualification(tmp_path):
     write_run(tmp_path)
     (tmp_path / "INCAR").write_text("EDIFF=1e-5\nIBRION=0\nNSW=100\n")

@@ -15,6 +15,7 @@ from typing import Any
 from chem_compute_vasp.calculation_analysis import (
     compare_geometry_text,
     incar_values,
+    static_mode_blockers,
     variable_cell,
 )
 from chem_compute_vasp.force_metrics import ForceMetrics, _mobile_force_norms, poscar_mask_text
@@ -22,6 +23,7 @@ from chem_compute_vasp.text_output import (
     OUTCAR_ERROR_PATTERNS,
     ElectronicCycleTracker,
     IonicStopTracker,
+    collect_ionic_mode,
     ionic_stop_check,
 )
 
@@ -111,6 +113,7 @@ def _read_convergence(workdir: str, patterns: list[Any], live: bool = False) -> 
         if forces.lattice is not None and variable_cell(incar_values(texts["INCAR"])):
             forces.lattice = []
         cycles = ElectronicCycleTracker()
+        settings = {}
         ionic_stop = IonicStopTracker()
         digest = hashlib.sha256()
         compiled = [(name, re.compile(pattern, flags)) for name, pattern, flags in patterns]
@@ -132,6 +135,9 @@ def _read_convergence(workdir: str, patterns: list[Any], live: bool = False) -> 
                 line = raw.decode("utf-8", errors="replace")
                 if line.lstrip().lower().startswith("vasp."):
                     headers += 1
+                    settings.clear()
+                if "=" in line:
+                    collect_ionic_mode(line, settings)
                 if completed and cycles.ITERATION.search(line):
                     raise ValueError("new_cycle_after_termination")
                 previous_cycle = cycles.cycles
@@ -154,7 +160,7 @@ def _read_convergence(workdir: str, patterns: list[Any], live: bool = False) -> 
             electronic["unconfirmed_cycles"] = unconfirmed + int(not cycles.converged)
         result.update(
             status="observed", electronic=electronic, forces=forces.result(), run_headers=headers,
-            ionic_stop=ionic_stop.result(),
+            ionic_stop=ionic_stop.result(), ionic_settings=settings,
             timezone_offset_seconds=time.localtime().tm_gmtoff,
             reached_required_accuracy=accuracy, normal_termination=completed, error_markers=sorted(errors),
             outcar_sha256=digest.hexdigest(), outcar_size=before[2], outcar_mtime=before[3] / 1e9,
@@ -195,7 +201,7 @@ def remote_convergence_program() -> str:
 
     source = "\n".join(inspect.getsource(parser) for parser in (
         ElectronicCycleTracker, IonicStopTracker, ForceMetrics, _mobile_force_norms,
-        poscar_mask_text, incar_values, variable_cell, _live_window, _read_convergence,
+        poscar_mask_text, incar_values, variable_cell, collect_ionic_mode, _live_window, _read_convergence,
     ))
     source = ast.unparse(ast.fix_missing_locations(ClusterSource().visit(ast.parse(source))))
     patterns = [(name, pattern.pattern, pattern.flags) for name, pattern in OUTCAR_ERROR_PATTERNS]
@@ -256,6 +262,12 @@ def assess_monitor_convergence(evidence: dict[str, Any], *, identity: dict[str, 
         if static:
             # Full, stable final-cycle EDIFF evidence is required even before the timing footer.
             result["normal_termination"] = evidence.get("normal_termination", False)
+            blockers.extend(static_mode_blockers(evidence.get("ionic_settings") or {}, "outcar"))
+            if electronic.get("cycles", 0) > 1:
+                blockers.append("static_outcar_step_count_mismatch")
+            if texts.get("CONTCAR"):
+                geometry = compare_geometry_text(texts["POSCAR"], texts["CONTCAR"], {}, fixed_geometry=True)
+                blockers.extend(geometry["blockers"])
         else:
             ediffg = float(values.get("EDIFFG", "0"))
             if not math.isfinite(ediffg) or ediffg == 0:
