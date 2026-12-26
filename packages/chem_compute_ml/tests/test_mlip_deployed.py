@@ -198,14 +198,9 @@ async def _registered_model_stdio(tmp_path, refs):
     mace_float32_example = helpers["skill_example"](
         "chem-ml-real-compute-runbook", "mlip_score_structure", case="registered_mace_float32"
     )
-    skill = "chem-ml-real-compute-runbook"
-    skills_root = tmp_path / "references"
-    (skills_root / skill).mkdir(parents=True)
-    portable = helpers["portable_test_binding"]()
-    installed = portable[1] / "skills" if portable else root / ".codex" / "skills"
-    (skills_root / skill / "SKILL.md").symlink_to(installed / skill / "references" / "methods.md")
     mace_mps_example = helpers["skill_example"](
-        skill, "mlip_score_structure", case="registered_mace_mps_fallback", skills_root=skills_root,
+        "chem-ml-real-compute-runbook", "mlip_score_structure",
+        case="registered_mace_mps_fallback", reference="methods.md",
     )
     atoms = Atoms("Si2", positions=[[0, 0, 0], [2.38, 0.13, 0.06]], cell=[9, 9, 9], pbc=True)
     source = tmp_path / "registered-model-smoke.extxyz"
@@ -254,16 +249,39 @@ async def _registered_model_stdio(tmp_path, refs):
             assert result["publication_ready"] is False
             assert result["selection"]["applicability"]["calibrated_accuracy"] == "insufficient_evidence"
             if ref == "mace/mpa-existing":
+                fallback_args = {
+                    **mace_mps_example, "structure": str(source), "project_root": str(tmp_path),
+                    "expected_weight_sha256": result["selection"]["weights_sha256"],
+                }
+                preview = await client.call_tool("chem_compute_call_tool", {
+                    "server": "mlip", "tool": "mlip_score_structure",
+                    "arguments": {**fallback_args, "dry_run": True},
+                })
+                planned = preview.structuredContent["result"]
+                assert planned["status"] == "preview" and not planned["process_started"], planned
+                assert planned["device"] == "mps" and planned["selection"]["mps_fallback"]
+                assert planned["requested_threads"] == 1 and planned["input_sha256"] == result["input_sha256"]
+                invalid = await client.call_tool("chem_compute_call_tool", {
+                    "server": "mlip", "tool": "mlip_score_structure",
+                    "arguments": {**fallback_args, "dry_run": True, "device": "cpu"},
+                })
+                assert invalid.structuredContent["result"]["blockers"] == [
+                    "local_mps_fallback_requires_mps_device",
+                ]
+                cpu_args = {**fallback_args, "device": "cpu", "mps_fallback": False}
+                for key, value in mace_float32_example.items():
+                    if key != "structure":
+                        assert cpu_args[key] == value
                 precision_result = await client.call_tool("chem_compute_call_tool", {
-                    "server": "mlip", "tool": "mlip_score_structure", "arguments": {
-                        **mace_float32_example, "structure": str(source), "project_root": str(tmp_path),
-                        "record_stress": True,
-                    },
+                    "server": "mlip", "tool": "mlip_score_structure", "arguments": cpu_args,
                 })
                 assert not precision_result.isError, precision_result
                 precision_score = precision_result.structuredContent["result"]
                 assert precision_score["status"] == "ok", precision_score
                 assert precision_score["selection"]["dtype"] == "float32"
+                assert precision_score["device"] == precision_score["requested_device"] == "cpu"
+                assert not precision_score["mps_fallback"]
+                assert np.isfinite(precision_score["records"][0]["stress_tensile_ev_per_angstrom3"]).all()
                 energy_delta = abs(
                     precision_score["records"][0]["energy_ev"] - result["records"][0]["energy_ev"]
                 )
@@ -273,6 +291,8 @@ async def _registered_model_stdio(tmp_path, refs):
                 force_rmse = float(np.sqrt(np.mean(force_delta**2)))
                 assert np.isfinite(energy_delta) and np.isfinite(force_rmse)
                 print(f"{ref}: CPU float64-vs-float32 |dE|={energy_delta:.3g} eV, force RMSE={force_rmse:.3g} eV/angstrom")
+            if os.environ.get("CHEM_COMPUTE_TEST_CPU_ONLY") == "1":
+                continue
             accelerated = await score("mps")
             assert not accelerated.isError, accelerated
             accelerated_result = accelerated.structuredContent["result"]
@@ -291,10 +311,7 @@ async def _registered_model_stdio(tmp_path, refs):
             ):
                 np.testing.assert_allclose(gpu[field], cpu[field], rtol=0, atol=tolerance)
             if ref == "mace/mpa-existing":
-                fallback_args = {
-                    **mace_mps_example, "structure": str(source), "project_root": str(tmp_path),
-                    "checkpoint": True,
-                }
+                fallback_args["checkpoint"] = True
                 fallback = await client.call_tool("chem_compute_call_tool", {
                     "server": "mlip", "tool": "mlip_score_structure", "arguments": fallback_args,
                 })
@@ -380,6 +397,7 @@ async def _deployed_stdio(case):
     )
     request = {
         **sample, "weight_ref": recipe["weight_ref"],
+        "expected_weight_sha256": recipe["weights_sha256"],
         "structure": str(source), "project_root": str(source.parent),
     }
     server = helpers["router_stdio_parameters"](
@@ -443,10 +461,15 @@ async def _deployed_stdio(case):
                 cold["records"][index]["forces_ev_per_angstrom"],
             )
         original = weight.read_bytes()
-        weight.write_bytes(b"truncated")
-        broken = await call(request)
-        assert "local_weights_sha256_mismatch" in broken["blockers"]
-        weight.write_bytes(original)
+        try:
+            weight.write_bytes(b"truncated")
+            broken = await call(request)
+            assert "local_weights_sha256_mismatch" in broken["blockers"]
+        finally:
+            weight.write_bytes(original)
         recovered = await call(request)
         assert recovered["status"] == "ok" and not recovered["model_loaded"]
-        print(f"NequIP cold={cold_seconds:.3f}s warm={warm_seconds:.3f}s load={cold['model_load_seconds']:.3f}s rss={cold.get('worker_peak_rss_bytes')} bytes={len(json.dumps(cold))} sha={recipe['weights_sha256']}")
+        assert recovered["selection"]["weights_sha256"] == recipe["weights_sha256"]
+        print(f"{recipe['model_id']} cold={cold_seconds:.3f}s warm={warm_seconds:.3f}s "
+              f"load={cold['model_load_seconds']:.3f}s rss={cold.get('worker_peak_rss_bytes')} "
+              f"bytes={len(json.dumps(cold))} sha={recipe['weights_sha256']}")

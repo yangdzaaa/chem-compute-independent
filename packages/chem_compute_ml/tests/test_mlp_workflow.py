@@ -2100,18 +2100,19 @@ def test_source_stdio_sevennet_training_recovery_and_feedback(tmp_path):
 
 async def _sevennet_workflow(project, evidence, import_request):
     from mcp.client.stdio import stdio_client
+    from packages.chem_compute_ml.tests._mlp_methods import method_arguments
 
     from mcp import ClientSession, StdioServerParameters
 
+    # The interruption fixture injects a fault into this source server only.
     server = StdioServerParameters(
         command=sys.executable, args=[str(ROOT / "tools/mcp/chem_mcp_server.py")], cwd=ROOT,
         env={**_environment(), "CHEM_COMPUTE_PROJECT_ROOT": str(project),
              "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence.parent)},
     )
-    reference = ROOT / ".codex/skills/chem-ml-real-compute-runbook/references/methods.md"
-    example = json.loads(reference.read_text().split(
-        "```json mcp=ml_train_mlp case=sevennet_step_checkpoint\n", 1
-    )[1].split("```", 1)[0])
+    example = method_arguments(
+        "sevennet_step_checkpoint", project, evidence, evidence, skills_root=ROOT / ".codex" / "skills",
+    )
     async with stdio_client(server) as (reader, writer), ClientSession(reader, writer) as client:
         await client.initialize()
         available = await client.call_tool("chem_compute_list_servers", {"compact": True})
@@ -2125,14 +2126,12 @@ async def _sevennet_workflow(project, evidence, import_request):
         assert "ase_labels" in schema["$defs"]["FrameSet"]["properties"]
 
         async def call(request, *, inspect=False, **options):
+            args = {**example, "request": request, **options}
+            if inspect:
+                args.pop("output_dir")
             response = await client.call_tool("chem_compute_call_tool", {
-                "server": example["server"],
-                "tool": "mlp_read_receipt" if inspect else example["tool"],
-                "arguments": {
-                    "project_root": str(project), "artifact_read_root": str(evidence),
-                    **({} if inspect else {"output_dir": str(evidence)}),
-                    "request": request, **options,
-                },
+                "server": "ml-train", "tool": "mlp_read_receipt" if inspect else "ml_train_mlp",
+                "arguments": args,
             })
             assert not response.isError, response
             assert response.structuredContent["handler_executed"]
@@ -2144,7 +2143,9 @@ async def _sevennet_workflow(project, evidence, import_request):
             inspect=True,
         )
         ase_labels = _ase_partitions(project, label_page["value"]["items"])
-        fit = {**example["arguments"]["request"], "frames": {"imports": [imported["receipt"]]}}
+        fit = example["request"]
+        (imported_ref,) = fit["frames"]["imports"]
+        imported_ref.update(imported["receipt"])
         from_ase = {**fit, "frames": {"ase_labels": ase_labels}}
         wrong = deepcopy(ase_labels)
         source = Path(wrong[0]["path"])

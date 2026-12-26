@@ -2,7 +2,7 @@
 
 ## 如何开始
 
-使用只读服务 `literature-source / literature_local_search`，传入 `action=workflow` 和 `query=chem-ml-real-compute-runbook`。返回的案例用于验证步骤。处理其他体系时，另用该任务的结构或文件替换示例，并重新核对适用条件。
+按[项目知识库](../../chem-knowledge/SKILL.md)定位含索引的 `assets/chemexpert-73`，进入该目录后用共享 Python 做只读检索。若当前工作树仅有 `INDEX_ONLY`，通过 `codex-ops` 的 `codex_ops_list_skills` 定位已登记的共享资料。索引缺失时先查本技能的 [decisions](decisions.md) 和 [cases](cases.md)，记录尚未复核的来源。
 
 原始案例为 `diagnostic:nrr-8616edf37904d431a893`。关联审阅记录为 `review:R15`、`review:R23`、`review:R30`、`review:R107`、`review:R112`、`review:R113`、`review:R114`、`review:R76`。用 `action=get` 逐一读取，需要原文时沿 `links` 取源文件，按 `part` 回读，保留指纹和版本。若来源已变更，重新计算依赖量并记录差异。
 
@@ -11,12 +11,16 @@
 对照问题是“已收敛记录能否混用能量分解字段作为训练标签？”。下面使用存档算例的检索条件。换成当前任务的文件名、体系或论文关键词后，再核对首个候选和其他同名记录。
 
 ```console
-chem-compute knowledge chem-ml-real-compute-runbook --action workflow --kind case --other "Ir_211 NH2 -0.25V 03"
+python3 -B search.py --mode lexical --action workflow chem-ml-real-compute-runbook --kind case --other "Ir_211 NH2 -0.25V 03" --json
+python3 -B search.py --mode lexical --action get case:nrr-000941a4bd231f851ac9 --json
+python3 -B search.py --mode lexical --action get diagnostic:nrr-8616edf37904d431a893 --json
+python3 -B guide.py --extract case:nrr-000941a4bd231f851ac9
+python3 -B guide.py --read ML01
 ```
 
 随 `other` 返回的 `hits` 来自这次检索。用实际命中的 ID、版本和定位回读来源。空页保留缺口，不得用默认示例补位。此算例的核对结果如下。
 
-两个能量字段不同。保留原始单位与偏压，核对势标和参照后再分组，不自动拼接。
+`case:nrr-000941a4bd231f851ac9`（修订 0，`ACS_NRR.json` 偏移 62983600）的 Ir_211 记录标记为已收敛。字段摘录中 `final_energy` 与 `current_energy` 相同。[ML01](decisions.md) 记录的 `Ecomp_energy` 与终态能量不同，摘录未包含该分解字段，复核原值需读取同一原始对象。保留原始单位 `H` 与偏压 `-0.25`，核对势标和参照后再分组。另一个 Ag_111 诊断样本标记为未收敛，`final_energy` 是字符串 `"None"`，不能用非空的当前能填补终态标签。
 
 ## 从笔记回到来源
 
@@ -52,7 +56,7 @@ chem-compute knowledge chem-ml-real-compute-runbook --action workflow --kind cas
 
 - 能量残差取参考值减预测值。分别报告每胞残差、逐胞除以原子数 N 的残差以及逐胞除以 √N 的缩放残差。每项先变换单个残差再计算 MAE、RMSE，写明每胞或每原子的加权规则。√N 缩放不能标为通常的每原子误差。
 - 力误差按全部 3N 个分量和按 N 个残差向量的模分别统计。相同原子掩码、等权三维数据下，向量 RMSE 等于分量 RMSE 的 √3 倍。MAE 不满足这个恒等式。发现分量缺失或原子重排时，先恢复对应关系。
-- 复核 `review:R23` 的公开示例时，若有[剑桥数据](https://doi.org/10.17863/CAM.7453)的 E_F_tests 目录，在源码或便携安装根目录执行 `python tools/assess_knowledge_mlip.py <test_das目录>`。用 `--split train` 和 train_das 目录独立检查训练集。在测试目录命令后加 `--compare-train <train_das目录>`，对齐晶胞、周期边界和逐原子坐标，报告跨集重复帧与剔除后的敏感性结果。仍需另查对称等价、近重复和同一轨迹跨组泄漏。仅有存档预测时，报告为存档重算，列出参考能量、力和行号核验结果。不得据此声称完成了重新训练或复现另一组预测。
+- 复核 `review:R23` 的公开示例时，在上述知识库目录执行 `python3 -B guide.py --replay ML04`，核对跨集重复帧及剔除后的误差。该存档中 450 个测试帧有 3 个与训练集重复，剔除后剩 447 帧。若有[剑桥数据](https://doi.org/10.17863/CAM.7453)的 `E_F_tests` 目录，按 [ML04](decisions.md) 对照 `train_das` 和 `test_das` 的原子顺序、晶胞、周期边界及坐标，另查对称等价、近重复和同一轨迹跨组泄漏。仅有存档预测时，报告为存档重算，列出参考能量、力和行号核验结果。不得据此声称完成了重新训练或复现另一组预测。
 
 ## 证据不足时
 

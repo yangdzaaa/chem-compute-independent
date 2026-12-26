@@ -22,6 +22,7 @@ from packages.chem_compute_core.tests._mcp_test_helpers import (
 )
 from packages.chem_compute_md.tests.test_aimd_local_run import _absolute_segment, _engine
 from packages.chem_compute_md.tests.test_aimd_mcp import _call, _ok
+from packages.chem_compute_ml.tests._mlp_methods import method_arguments
 
 from mcp import ClientSession
 
@@ -81,20 +82,11 @@ async def _exercise(server, project, root, template, engine):
     method = template["protocol"]["method_ref"]
     output = root / "fit"
     output.mkdir()
-    skill = "chem-ml-real-compute-runbook"
-    sample = skill_example(skill, "ml_train_mlp", case="native_static_label", reference="methods.md")
-    sample_feedback = skill_example(
-        skill, "ml_train_mlp", case="single_point_feedback", reference="methods.md"
-    )
-    sample_mace = skill_example(
-        skill, "mlp_read_receipt", case="mace_dataset_partition", reference="methods.md"
-    )
-    sample_neb = skill_example(
-        skill, "ml_train_mlp", case="neb_reaction_path", reference="methods.md"
-    )
-    sample_neb_plan = skill_example(
-        skill, "ml_train_mlp", case="neb_disagreement_relabel", reference="methods.md"
-    )
+    sample = method_arguments("native_static_label", project, root, output)
+    sample_feedback = method_arguments("single_point_feedback", project, root, output)
+    sample_mace = method_arguments("mace_dataset_partition", project, root)
+    sample_neb = method_arguments("neb_reaction_path", project, root, output)
+    sample_neb_plan = method_arguments("neb_disagreement_relabel", project, root, output)
     async with stdio_client(server) as stream, ClientSession(*stream) as client:
         await client.initialize()
         servers = await client.call_tool("chem_compute_list_servers", {"compact": True})
@@ -117,9 +109,7 @@ async def _exercise(server, project, root, template, engine):
 
         async def ml(request, *, inspect=False):
             tool = "mlp_read_receipt" if inspect else "ml_train_mlp"
-            args = {"project_root": str(project), "artifact_read_root": str(root), "request": request}
-            if not inspect:
-                args["output_dir"] = str(output)
+            args = {**(sample_mace if inspect else sample), "request": request}
             reply = await client.call_tool("chem_compute_call_tool", {
                 "server": "ml-train", "tool": tool, "arguments": args,
             })
@@ -258,31 +248,20 @@ async def _exercise(server, project, root, template, engine):
                                "frames": {"imports": [validation]}})
         assert evaluation["status"] == "ok", evaluation
 
-        initial = deepcopy(rows[0]["geometry"])
-        final = deepcopy(initial)
-        initial["positions_angstrom"][1][0] += 0.02
-        final["positions_angstrom"][1][0] += 0.08
-        final["positions_angstrom"][1][1] += 0.12
-
-        neb_settings = {
-            "trajectory_id": "sevennet-neb",
-            "parent_id": "sevennet-h2",
-            "initial": initial,
-            "final": final,
-            "electronic_state": STATE,
+        neb_settings = sample_neb["request"]["settings"]
+        for endpoint in ("initial", "final"):
+            for key in ("species", "pbc"):
+                assert neb_settings[endpoint][key] == rows[0]["geometry"][key]
+            np.testing.assert_allclose(
+                neb_settings[endpoint]["cell_angstrom"], rows[0]["geometry"]["cell_angstrom"],
+                rtol=0, atol=1e-5,
+            )
+        neb_settings.update({
             "internal_images": 2,
-            "steps": 4,
-            "spring_constant": 0.1,
             "fmax_ev_per_angstrom": 1e-12,
             "max_step_angstrom": 0.01,
-            "candidate_count": 2,
-            "fixed_indices": [0],
-        }
-        neb_request = {
-            **sample_neb["request"],
-            "model": model_ref,
-            "settings": {**sample_neb["request"]["settings"], **neb_settings},
-        }
+        })
+        neb_request = {**sample_neb["request"], "model": model_ref}
         neb_full = await ml({**neb_request, "steps": 4})
         neb_first = await ml({**neb_request, "steps": 2})
         assert neb_full["status"] == "ok", neb_full
@@ -301,6 +280,12 @@ async def _exercise(server, project, root, template, engine):
         }, inspect=True)
         assert len(neb_page["value"]["items"]) == 2
 
+        for slot, fitted in zip(
+            sample_neb_plan["request"]["comparison_models"], (model_ref, peer_ref), strict=True,
+        ):
+            assert slot.keys() == fitted.keys()
+            slot["receipt"].update(fitted["receipt"])
+            slot["model_sha256"] = fitted["model_sha256"]
         if engine == "cp2k":
             protected_band = await ml({
                 **neb_request, "steps": 1,
@@ -309,7 +294,7 @@ async def _exercise(server, project, root, template, engine):
             assert protected_band["status"] == "ok", protected_band
             rejected_plan = await ml({
                 **sample_neb_plan["request"], "neb_paths": [protected_band["receipt"]],
-                "comparison_models": [model_ref, peer_ref], "known_labels": [validation],
+                "known_labels": [validation],
             })
             assert rejected_plan["status"] == "empty", rejected_plan
             assert rejected_plan["manifest"]["excluded_protected_holdout"] == 2
@@ -317,7 +302,6 @@ async def _exercise(server, project, root, template, engine):
         neb_plan = await ml({
             **sample_neb_plan["request"],
             "neb_paths": [neb_second["receipt"]],
-            "comparison_models": [model_ref, peer_ref],
             "known_labels": [train, test, validation],
             "local": {"force_disagreement_ev_per_angstrom": 0, "window_steps": 1},
         })
@@ -336,7 +320,7 @@ async def _exercise(server, project, root, template, engine):
             "feedback_plan": neb_plan["receipt"],
             "bindings": [bind(neb_frame, "train")],
             "single_point_feedback": {
-                "method_ref": method, "energy_kind": "potential_ev",
+                **sample_feedback["request"]["single_point_feedback"], "method_ref": method,
                 "labels": [persist(neb_label, "neb-feedback-label")],
             },
         })
@@ -676,6 +660,8 @@ async def _mace_serving(python, work, model_sha, energy, forces, stress):
         await _trained_path_probe(client, work, {
             "weight_ref": reference, "expected_weight_sha256": model_sha,
         })
+        if os.environ.get("CHEM_COMPUTE_TEST_CPU_ONLY") == "1":
+            return
         native, _ = await score(device="mps", dtype="float32")
         if native["status"] != "ok":
             error = native["worker_error"]["error"]

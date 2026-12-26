@@ -6,6 +6,15 @@ Use [shared scientific execution](../../chem-real-compute-orchestration/SKILL.md
 
 ## MLP and MLMD
 
+For the local `ml-train` examples, discover the live tool schema and replace each
+`<…>` with a value from this run. Use absolute paths for the project and an
+existing, dedicated evidence root containing the receipts and labels to read.
+Choose a writable directory under that root for outputs. Send the argument
+objects via `chem_compute_call_tool` with the named tool and server `ml-train`.
+The SevenNet checkpoint example already includes that envelope. Use the digest
+of each actual receipt file and the model digest returned by its fit. Verify the
+registered weight digest separately. On mismatch, check provenance before retrying.
+
 For a Slurm resource survey, check `remote_node_status(include_gpu=true, dedupe=true)` and verify actual partition membership. An observed GPU count is a scheduler snapshot. Confirm the adapter, account, software and device binding independently before reporting accelerated training.
 
 For periodic SevenNet or MatterSim use `mlp_transfer_prepare` on grouped partitions, followed by local `mlp_training`. Keep the installed base digest fixed. See [energy alignment](mlp-transfer/alignment.md), [batch checks](mlp-transfer/batching.md) and [silicon example](mlp-transfer/silicon.md). Compare both validation errors with the aligned baseline. Use `mlp_prediction_prepare` with a collected parent and unlabelled periodic ExtXYZ for `mlp_prediction`. Preserve the energy offset, model, training partition hashes and library versions. See `repo:docs/mlp-transfer.md`.
@@ -28,9 +37,15 @@ Use `operation="neb"` for fixed-cell ASE improved-tangent NEB with FIRE. Keep or
 
 Pass that NEB receipt in `plan_relabel.neb_paths`. `neb_candidates` identifies energy-peak and raw-force-peak images and their neighbors. Scored proposals retain `path_triggers`, image index and distance. `local.window_steps` counts image-index separation on that band. Femtosecond spacing applies only to trajectories. The existing selector excludes protected parent groups and geometries. Label selected images through `single_point_feedback`, add the returned receipt to the training partition, and repeat evaluation on the fixed independent trajectories.
 
-```json mcp=ml_train_mlp case=neb_reaction_path
+The H₂ endpoints below illustrate the input format and a short path test.
+Use endpoints and model references from the same system and method for an
+actual path. Bind two distinct fits with a common energy reference for relabeling.
 
+```json mcp=ml_train_mlp case=neb_reaction_path
 {
+  "project_root": "<local project>",
+  "artifact_read_root": "<existing evidence root>",
+  "output_dir": "<existing evidence directory>",
   "request": {
     "operation": "neb",
     "model": {
@@ -41,8 +56,18 @@ Pass that NEB receipt in `plan_relabel.neb_paths`. `neb_candidates` identifies e
     "settings": {
       "trajectory_id": "mlp-neb-round-1",
       "parent_id": "reaction-parent-1",
-      "initial": "<ordered full-periodic MlpGeometry>",
-      "final": "<ordered full-periodic MlpGeometry>",
+      "initial": {
+        "species": ["H", "H"],
+        "positions_angstrom": [[0, 0, 0], [0.76, 0, 0]],
+        "cell_angstrom": [[6, 0, 0], [0, 6, 0], [0, 0, 6]],
+        "pbc": [true, true, true]
+      },
+      "final": {
+        "species": ["H", "H"],
+        "positions_angstrom": [[0, 0, 0], [0.82, 0.12, 0]],
+        "cell_angstrom": [[6, 0, 0], [0, 6, 0], [0, 0, 6]],
+        "pbc": [true, true, true]
+      },
       "electronic_state": {"charge": 0, "multiplicity": 1},
       "internal_images": 3,
       "spring_constant": 0.1,
@@ -60,11 +85,23 @@ Pass that NEB receipt in `plan_relabel.neb_paths`. `neb_candidates` identifies e
 
 ```json mcp=ml_train_mlp case=neb_disagreement_relabel
 {
+  "project_root": "<local project>",
+  "artifact_read_root": "<existing evidence root>",
+  "output_dir": "<existing evidence directory>",
   "request": {
     "operation": "plan_relabel",
     "segments": [],
     "neb_paths": [{"path": "<NEB receipt>", "sha256": "<receipt SHA-256>"}],
-    "comparison_models": ["<model reference 1>", "<model reference 2>"],
+    "comparison_models": [
+      {
+        "receipt": {"path": "<first fit receipt>", "sha256": "<first receipt SHA-256>"},
+        "model_sha256": "<first model SHA-256>"
+      },
+      {
+        "receipt": {"path": "<second fit receipt>", "sha256": "<second receipt SHA-256>"},
+        "model_sha256": "<second model SHA-256>"
+      }
+    ],
     "budget": {
       "max_candidates": 1,
       "budget": 1,
@@ -81,6 +118,9 @@ MD uses fixed-cell NVE or Langevin NVT. `record_stress=true` requests the native
 
 ```json mcp=ml_train_mlp case=registered_mlp_nvt
 {
+  "project_root": "<local project>",
+  "artifact_read_root": "<existing evidence root>",
+  "output_dir": "<existing evidence directory>",
   "request": {
     "operation": "dynamics",
     "model": {
@@ -120,6 +160,9 @@ MD uses fixed-cell NVE or Langevin NVT. `record_stress=true` requests the native
 
 ```json mcp=ml_train_mlp case=registered_mlp_variable_relax
 {
+  "project_root": "<local project>",
+  "artifact_read_root": "<existing evidence root>",
+  "output_dir": "<existing evidence directory>",
   "request": {
     "operation": "relax",
     "model": {
@@ -149,6 +192,9 @@ MD uses fixed-cell NVE or Langevin NVT. `record_stress=true` requests the native
 
 ```json mcp=ml_train_mlp case=native_static_label
 {
+  "project_root": "<local project>",
+  "artifact_read_root": "<existing evidence root>",
+  "output_dir": "<existing evidence directory>",
   "request": {
     "operation": "import_aimd",
     "report": {"path": "<bound label report>", "sha256": "<report SHA-256>"},
@@ -177,6 +223,9 @@ and pass their receipt as `previous_import` when remaining labels arrive.
 
 ```json mcp=ml_train_mlp case=single_point_feedback
 {
+  "project_root": "<local project>",
+  "artifact_read_root": "<existing evidence root>",
+  "output_dir": "<existing evidence directory>",
   "request": {
     "operation": "import_aimd",
     "energy_reference": "<method-specific energy reference>",
@@ -210,6 +259,8 @@ complete stress coverage before a paired stress-training comparison.
 
 ```json mcp=mlp_read_receipt case=mace_dataset_partition
 {
+  "project_root": "<local project>",
+  "artifact_read_root": "<existing evidence root>",
   "request": {
     "operation": "inspect",
     "receipt": {"path": "<dataset revision receipt>", "sha256": "<revision SHA-256>"},
@@ -265,9 +316,13 @@ registered NVT and NEB. The example below permits CPU fallback for other
 unsupported operations. Other MACE model classes may run entirely on CPU
 when fallback is allowed. Compare against the same CPU weights with
 explicit float32 and report `device`, `requested_device`, `mps_fallback`
-and `runtime_resources.mace_node_energy_dtype`. When a score is reused
+and `runtime_resources.mace_node_energy_dtype` when available. When an MPS score is reused
 without loading the model, `records[].evaluated_device` identifies where it
-was computed. For CPU-only execution, select `device="cpu"`.
+was computed. Use `dry_run=true` to verify the selected input and model
+without starting a calculator. For CPU-only execution, set both `device="cpu"`
+and `mps_fallback=false` before setting `dry_run=false`. A preview cannot
+confirm MPS availability. Pin `expected_weight_sha256` to the verified digest
+when comparing devices.
 
 ```json mcp=mlip_score_structure case=registered_mace_mps_fallback
 {
@@ -292,10 +347,11 @@ Set `checkpoint_every_steps` to persist completed optimizer updates, including t
   "tool": "ml_train_mlp",
   "arguments": {
     "project_root": "<local project>",
+    "artifact_read_root": "<existing evidence root>",
     "output_dir": "<existing evidence directory>",
     "request": {
       "operation": "fit",
-      "frames": {"imports": [{"path": "<import_aimd receipt>", "sha256": "<receipt digest>"}]},
+      "frames": {"imports": [{"path": "<import_aimd receipt>", "sha256": "<receipt SHA-256>"}]},
       "settings": {
         "backend": "sevennet",
         "seed": 11,
