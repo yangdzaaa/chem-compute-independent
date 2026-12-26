@@ -233,7 +233,7 @@ def _validate_invocation(server, requested_tool, tools, arguments, execution_mod
                 code="schema_validation_failed",
                 message="The MCP tool arguments do not match the published input schema.",
                 details={"schema_errors": schema_errors},
-                expected_fields=mcp_expected_fields(tool.input_schema),
+                expected_fields=mcp_expected_fields(validation_schema),
             ),
         }
     return _InvocationRequest(

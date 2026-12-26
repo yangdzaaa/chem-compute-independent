@@ -107,17 +107,26 @@ def _save(body: bytes) -> tuple[str | None, str]:
     return key, "process_only"
 
 
+class _MissingPath(ValueError):
+    def __init__(self, index: int, parent):
+        super().__init__("result_path_missing")
+        if isinstance(parent, list):
+            self.detail = dict(index=index, expected="array_index", length=len(parent))
+        else:
+            self.detail = dict(index=index, expected="object_key" if isinstance(parent, dict) else "end_of_path")
+
+
 def _select(data: bytes, key: str, path: list, fields=None) -> tuple[str, str, str | None]:
     if len(data) > _MAX_DOCUMENT or _key(data) != key:
         raise ValueError("result_ref_integrity_failed")
     document = json.loads(data)
     value = document
-    for part in path:
+    for index, part in enumerate(path):
         if not (
             (isinstance(part, str) and isinstance(value, dict) and part in value)
             or (type(part) is int and isinstance(value, list) and 0 <= part < len(value))
         ):
-            raise ValueError("result_path_missing")
+            raise _MissingPath(index, value)
         value = value[part]
     if fields:
         from chem_compute_core.result_fields import select_result_fields
@@ -126,6 +135,9 @@ def _select(data: bytes, key: str, path: list, fields=None) -> tuple[str, str, s
             raise ValueError("result_fields_require_object_or_array")
         # Keep identifiers, missing evidence and uncertainty beside each selected row.
         selected, selection = select_result_fields(value, fields, {
+            "id", "candidate_id", "server", "tool", "call_with", "handler_executed",
+            "result_reused", "result_version", "execution_reused", "execution_cache_available",
+            "unsuccessful_ids", "missing_count", "SchedulerJobId", "ArrayJobId", "ArrayTaskId",
             "status", "result_status", "task_id", "job_id", "job_ids", "JobId", "workdir",
             "source_status", "observed_at", "blockers", "errors", "warnings", "issues", "error",
             "submission_uncertain", "retry_permitted", "execution_performed", "submission_attempted",
@@ -179,7 +191,9 @@ def _selection(key: str, path: list, fields=None) -> tuple[str, str, str | None]
         if _version(stream) != version:
             raise ValueError("result_ref_integrity_failed")
     selected = _select(data, key, path, fields)
-    if 8192 < sys.getsizeof(selected[0]) <= _MAX_SELECTION_MEMORY:
+    # Small projections of a large receipt are also expensive to inflate and parse.
+    # The cache key includes the scope, exact projection and freshly opened file version.
+    if len(data) > 8192 and sys.getsizeof(selected[0]) <= _MAX_SELECTION_MEMORY:
         with _LOCK:
             _SELECTIONS[identity] = selected
             _SELECTIONS.move_to_end(identity)
@@ -226,6 +240,8 @@ def read_result(arguments: dict) -> dict:
                 result_ref=key, result_path=path, result_offset=offset + len(chunk),
                 **({"fields": fields} if fields else {})))
         return result
+    except _MissingPath as exc:
+        return dict(status="blocked", blockers=[str(exc)], path_error=exc.detail)
     except ValueError as exc:
         return dict(status="blocked", blockers=[str(exc)[:100]])
     except (OSError, EOFError, KeyError, zlib.error):
@@ -260,9 +276,11 @@ _CRITICAL = (
 _ROW = (
     "scheduler_timezone", "estimated_start_time", "StartTime", "SubmitTime",
     "persistence_status", "monitor_recording_error", "submission_uncertain", "submission_attempted",
-    "id", "name", "server", "call_with", "schema_version", "site", "task_id", "job_id", "job_ids",
+    "id", "name", "server", "tool", "call_with", "schema_version", "site", "task_id", "job_id", "job_ids",
+    "local_batch", "execution_reuse_available", "execution_reused", "execution_cache_available",
     "JobId", "SchedulerJobId", "JobState", "ExitCode", "NodeList", "WorkDir", "workdir", "identity", "scheduler_state",
-    "node", "state", "cpu_state", "partitions", "eligible_for_full_node_submit", "eligible_reason",
+    "node", "state", "cpu_state", "effective_cpus", "schedulable_idle_cpus",
+    "partitions", "eligible_for_full_node_submit", "eligible_reason",
     "gres", "gres_used",
     "scheduler_terminal_confirmed", "status", "result_status", "previous_status", "binding_change",
     "updated", "reason", "elapsed", "stage", "next_action", "next_step", "anomalies", "monitor_health",
@@ -342,8 +360,66 @@ def _batch_progress(data: dict, limit: int) -> dict:
     return {"progress": result}
 
 
+def _discovery_controls(data: dict) -> dict:
+    # The continuation can contain 32 pinned versions. Prefer an intact cursor
+    # and reuse positions to a longer preview of schemas already in the cache.
+    controls = {}
+    budget = 11_500
+    for name in ("next_call", "retry_call", "correction_call", "reused_tools", "invalidated_tools", "call_with"):
+        if name in data:
+            size = len(_json(data[name]).encode())
+            if size <= budget:
+                controls[name] = data[name]
+                budget -= size
+    return controls
+
+
+def _error_preview(error: dict) -> dict:
+    """Keep actionable locations when the error object alone exceeds the preview budget."""
+    result = _pick(error, ("code", "message", "retryable"), 512)
+    details = error.get("details")
+    if isinstance(details, dict) and isinstance(errors := details.get("schema_errors"), list):
+        result["details"] = {
+            "schema_errors": [e[:256] for e in errors[:3] if isinstance(e, str)],
+            "schema_error_count": len(errors),
+        }
+    return dict(result, truncated=True)
+
+
+def _batch_failures(data: dict) -> dict:
+    items, unsuccessful = data.get("items"), data.get("unsuccessful_ids")
+    if not isinstance(items, list) or not isinstance(unsuccessful, list) or not unsuccessful:
+        return {}
+    failures = {item for item in unsuccessful if isinstance(item, str)}
+    rows = []
+    budget = 4096
+    for index, item in enumerate(items):
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or item["id"] not in failures:
+            continue
+        row = dict(index=index, **_pick(item, ("id", "server", "tool", "status", "handler_executed"), 520))
+        error = item.get("error")
+        if isinstance(error, dict):
+            if isinstance(code := error.get("code"), str):
+                row["error_code"] = code[:128]
+            details = error.get("details")
+            if isinstance(details, dict) and isinstance(errors := details.get("schema_errors"), list):
+                row["schema_errors"] = [e[:256] for e in errors[:2] if isinstance(e, str)]
+        if isinstance(result := item.get("result"), dict):
+            row.update(_pick(result, ("blockers", "failure_class"), 512))
+        budget -= len(_json(row).encode()) + 1
+        if budget < 0:
+            break
+        rows.append(row)
+    return {"failure_previews": dict(rows=rows, omitted=len(unsuccessful) - len(rows))}
+
+
 def _preview(data: dict, *, snapshot=False) -> dict:
     preview = _pick(data, _CRITICAL, 1536)
+    if "error" not in preview and isinstance(data.get("error"), dict):
+        preview["error"] = _error_preview(data["error"])
+    if data.get("contract_version") == "chem.mcp.discovery.v1":
+        preview.update(_discovery_controls(data))
+    preview.update(_batch_failures(data))
     if isinstance(job := data.get("job_summary"), dict) and job.get("neb_progress") and "job_summary" not in preview:
         preview["job_summary"] = _row(job, snapshot=False)
     preview.update(_batch_progress(data, 1024))
@@ -442,10 +518,13 @@ def bounded_reply(reply: types.CallToolResult, *, full_text=False, full_receipt=
     compact = _short_reply(message, preview, reply.isError)
     if len(compact.model_dump_json(by_alias=True).encode()) > WIRE_LIMIT:
         essential = _pick(data, _CRITICAL, 64)
+        if data.get("contract_version") == "chem.mcp.discovery.v1":
+            essential.update(_discovery_controls(data))
         essential.update(_batch_progress(data, 256))
         if isinstance(data.get("result"), dict):
             essential["result"] = _pick(data["result"], _CRITICAL, 64)
             essential["result"].update(_batch_progress(data["result"], 256))
+            essential["result"].update(_batch_failures(data["result"]))
         essential.update(delivery=delivery, can_promote_to_success=False)
         compact = _short_reply(message, essential, reply.isError)
     return compact
