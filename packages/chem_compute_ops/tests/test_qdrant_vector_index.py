@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -296,9 +297,19 @@ def test_qdrant_vector_index_real_rebuild_snapshot_and_rollback() -> None:
     target_environment = os.getenv(
         "CHEM_COMPUTE_TEST_QDRANT_TARGET_ENVIRONMENT", TARGET_ENVIRONMENT
     )
+    api_key = os.getenv("CHEM_COMPUTE_TEST_QDRANT_API_KEY") or None
     profile = _profile(
         endpoint=endpoint,
         collection_alias=collection_alias,
+        api_key_secret_ref=(
+            SecretRef(
+                secret_id="secret.prom-t0027.qdrant.api-key",
+                env_var="CHEM_COMPUTE_TEST_QDRANT_API_KEY",
+                scope=SecretScope.STAGING,
+            )
+            if api_key
+            else None
+        ),
         authorization_id=authorization_id,
         target_environment=target_environment,
     )
@@ -350,13 +361,14 @@ def test_qdrant_vector_index_real_rebuild_snapshot_and_rollback() -> None:
         rolled_back.model_dump_json()
     )
     assert rolled_back.replacement_collection_deleted is True
-    client = _build_qdrant_client(profile, None)
-    aliases = {alias.alias_name: alias.collection_name for alias in client.get_aliases().aliases}
-    assert aliases[collection_alias] == first.active_collection_name
-    assert client.count(collection_name=collection_alias, exact=True).count == 2
-    snapshots = client.list_snapshots(first.active_collection_name or "")
-    assert any(snapshot.name == second.snapshot.snapshot_name for snapshot in snapshots)
-    client.close()
+    with closing(_build_qdrant_client(profile, api_key)) as client:
+        aliases = {
+            alias.alias_name: alias.collection_name for alias in client.get_aliases().aliases
+        }
+        assert aliases[collection_alias] == first.active_collection_name
+        assert client.count(collection_name=collection_alias, exact=True).count == 2
+        snapshots = client.list_snapshots(first.active_collection_name or "")
+        assert any(snapshot.name == second.snapshot.snapshot_name for snapshot in snapshots)
 
     result_path = os.getenv("CHEM_COMPUTE_PROM_T0027_RESULT_PATH")
     if result_path:

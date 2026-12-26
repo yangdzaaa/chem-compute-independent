@@ -46,7 +46,7 @@ class RedisFencedLeaseStore:
         key_prefix: str,
         max_history_samples: int = 32,
     ) -> None:
-        if not key_prefix or not str(key_prefix).strip():
+        if not key_prefix or not key_prefix.rstrip(":").strip():
             raise ValueError("key_prefix is required")
         self._client = client
         self._prefix = key_prefix.rstrip(":")
@@ -95,17 +95,16 @@ class RedisFencedLeaseStore:
             f"{self._prefix}:warn:{self._scope(campaign_id, task_key)}:{_key_segment(warning_code)}"
         )
 
-    def _load_grant(self, campaign_id: str, task_key: str) -> FencedLeaseGrant | None:
-        raw = self._client.get(self._grant_key(campaign_id, task_key))
-        if not raw:
-            return None
-        return FencedLeaseGrant.model_validate(json.loads(raw))
-
-    def _load_highest(self, campaign_id: str, task_key: str) -> int | None:
-        raw = self._client.get(self._highest_key(campaign_id, task_key))
-        if raw is None:
-            return None
-        return int(raw)
+    @staticmethod
+    def _load_lease(
+        pipe: Any, grant_key: str, highest_key: str
+    ) -> tuple[FencedLeaseGrant | None, int | None]:
+        # WATCH pins a connection. Use GET on it so corrupt key types raise WRONGTYPE
+        # instead of appearing absent and allowing a fencing token to restart at 1.
+        raw = pipe.get(grant_key)
+        highest = pipe.get(highest_key)
+        grant = FencedLeaseGrant.model_validate_json(raw) if raw is not None else None
+        return grant, int(highest) if highest is not None else None
 
     def _store_grant(self, grant: FencedLeaseGrant) -> None:
         key = self._grant_key(grant.key.campaign_id, grant.key.task_key)
@@ -125,13 +124,10 @@ class RedisFencedLeaseStore:
             while True:
                 try:
                     pipe.watch(grant_key, highest_key)
-                    current = self._load_grant(campaign_id, task_key)
-                    highest = self._load_highest(campaign_id, task_key)
+                    current, highest = self._load_lease(pipe, grant_key, highest_key)
                     decision = decide_acquire(request, current=current, highest_token=highest)
-                    if decision.grant is None or decision.status not in {
-                        "acquired",
-                        "idempotent_replay",
-                    }:
+                    # Replaying a grant must not refresh its Redis expiry.
+                    if decision.grant is None or decision.status != "acquired":
                         pipe.unwatch()
                         return decision
                     pipe.multi()
@@ -162,8 +158,7 @@ class RedisFencedLeaseStore:
             while True:
                 try:
                     pipe.watch(grant_key, highest_key)
-                    current = self._load_grant(campaign_id, task_key)
-                    highest = self._load_highest(campaign_id, task_key)
+                    current, highest = self._load_lease(pipe, grant_key, highest_key)
                     decision = decide_renew(request, current=current, highest_token=highest)
                     if decision.grant is None or decision.status != "renewed":
                         pipe.unwatch()
@@ -195,8 +190,7 @@ class RedisFencedLeaseStore:
             while True:
                 try:
                     pipe.watch(grant_key, highest_key)
-                    current = self._load_grant(campaign_id, task_key)
-                    highest = self._load_highest(campaign_id, task_key)
+                    current, highest = self._load_lease(pipe, grant_key, highest_key)
                     decision = decide_release(request, current=current, highest_token=highest)
                     if decision.grant is None or decision.status != "released":
                         pipe.unwatch()
@@ -318,7 +312,9 @@ class RedisFencedLeaseStore:
     def delete_namespace_keys(self) -> int:
         """Delete only keys under the configured prefix. Returns deleted count."""
 
-        pattern = f"{self._prefix}:*"
+        # SCAN MATCH interprets glob characters even inside a namespace prefix.
+        escaped = self._prefix.translate(str.maketrans({c: "\\" + c for c in r"\*?[]"}))
+        pattern = f"{escaped}:*"
         deleted = 0
         for key in self._client.scan_iter(match=pattern, count=100):
             deleted += int(self._client.delete(key))

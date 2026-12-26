@@ -8,7 +8,9 @@ claim-release authority.
 from __future__ import annotations
 
 import os
+import re
 import threading
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -37,26 +39,19 @@ from chem_compute_ops.postgresql_campaign_ledger import (
     campaign_ledger_postgresql_migrations,
 )
 
+from .test_postgresql_metadata_store import _isolated_postgres
+
 PROFILE_ID = "campaign-ledger.postgresql.task-0173-v3"
 AUTHORIZATION_ID = "auth.task-0173-postgresql-campaign-ledger-20260721-v3"
 TARGET_ENVIRONMENT = "database:postgresql:task-0173-v3"
-SCHEMA_NAME = "task_0173_v3"
-DATABASE_NAME = "chem_compute_task0173_v3"
-HOST = "127.0.0.1"
-PORT = 55430
 NOW = datetime(2026, 7, 21, 10, 0, tzinfo=UTC)
 USER_ENV = "CHEM_COMPUTE_TASK0173_POSTGRES_USER"
 PASSWORD_ENV = "CHEM_COMPUTE_TASK0173_POSTGRES_PASSWORD"
-URI_ENV = "CHEM_COMPUTE_TASK0173_POSTGRES_URI"
 
 
-def _require_real_profile() -> str:
-    database_uri = os.getenv(URI_ENV)
-    if not database_uri:
-        pytest.skip("TASK-0173 isolated PostgreSQL acceptance profile is not configured")
-    if not os.getenv(USER_ENV) or not os.getenv(PASSWORD_ENV):
-        pytest.skip("TASK-0173 credential environment is incomplete")
-    return database_uri
+@pytest.fixture
+def ledger_database(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[str, str]]:
+    yield from _isolated_postgres(monkeypatch, "CHEM_COMPUTE_TASK0173_POSTGRES")
 
 
 class _FailAfterEventInsertAdapter(PostgresqlCampaignLedgerAdapter):
@@ -67,8 +62,11 @@ class _FailAfterEventInsertAdapter(PostgresqlCampaignLedgerAdapter):
         raise psycopg.OperationalError("task0173_injected_projection_upsert_failure")
 
 
-def test_task_0173_postgresql_campaign_ledger_real_acceptance() -> None:
-    database_uri = _require_real_profile()
+@pytest.mark.integration
+def test_task_0173_postgresql_campaign_ledger_real_acceptance(
+    ledger_database: tuple[str, str],
+) -> None:
+    database_uri, schema = ledger_database
     migrations = campaign_ledger_postgresql_migrations()
     password = os.environ[PASSWORD_ENV]
     username = os.environ[USER_ENV]
@@ -144,7 +142,7 @@ def test_task_0173_postgresql_campaign_ledger_real_acceptance() -> None:
         rollback_request,
         child_request,
     ]
-    profile = _profile(database_uri=database_uri)
+    profile = _profile(database_uri=database_uri, schema_name=schema)
     ticket = _ticket_for([*planned_requests, register])  # register race uses same request twice
     adapter = PostgresqlCampaignLedgerAdapter(
         profile,
@@ -207,7 +205,7 @@ def test_task_0173_postgresql_campaign_ledger_real_acceptance() -> None:
         # Direct UPDATE of an existing event row must be refused by the append-only trigger.
         with pytest.raises(psycopg.Error) as update_error:
             cursor.execute(
-                f'update "{SCHEMA_NAME}".campaign_transition_events '
+                f'update "{schema}".campaign_transition_events '
                 "set request_sha256 = request_sha256 "
                 "where event_id = %s",
                 (parent_event.event_sha256,),
@@ -218,7 +216,7 @@ def test_task_0173_postgresql_campaign_ledger_real_acceptance() -> None:
 
         with pytest.raises(psycopg.Error) as delete_error:
             cursor.execute(
-                f'delete from "{SCHEMA_NAME}".campaign_transition_events where event_id = %s',
+                f'delete from "{schema}".campaign_transition_events where event_id = %s',
                 (parent_event.event_sha256,),
             )
         assert "append-only" in str(delete_error.value).lower()
@@ -392,6 +390,20 @@ def test_task_0173_postgresql_campaign_ledger_real_acceptance() -> None:
     assert fresh.read_events(rollback_request.campaign_id, rollback_request.task_key) == ()
     print("TASK0173_TRANSACTION_ROLLBACK_OK")
 
+    # Audit the live schema before rollback, excluding unrelated test databases and schemas.
+    with psycopg.connect(
+        database_uri, user=username, password=password, connect_timeout=10
+    ) as connection:
+        size_row = connection.execute(
+            """
+            select sum(pg_total_relation_size(oid)) from pg_class
+            where relnamespace = to_regnamespace(%s) and relkind in ('r', 'm', 'S')
+            """,
+            (schema,),
+        ).fetchone()
+        assert size_row and 0 < int(size_row[0]) <= 16 * 1024 * 1024
+        print("TASK0173_RESOURCE_AUDIT_OK")
+
     # Migration rollback to version 0.
     rollback = adapter.rollback_migrations(migrations, target_version=0)
     assert rollback.status == "rolled_back"
@@ -413,7 +425,7 @@ def test_task_0173_postgresql_campaign_ledger_real_acceptance() -> None:
             where table_schema = %s
               and table_name in ('campaign_transition_events', 'campaign_current_projection')
             """,
-            (SCHEMA_NAME,),
+            (schema,),
         )
         remaining_tables = cursor.fetchone()
         assert remaining_tables is not None
@@ -425,39 +437,32 @@ def test_task_0173_postgresql_campaign_ledger_real_acceptance() -> None:
             where n.nspname = %s
               and p.proname = 'reject_campaign_transition_event_mutation'
             """,
-            (SCHEMA_NAME,),
+            (schema,),
         )
         remaining_functions = cursor.fetchone()
         assert remaining_functions is not None
         assert remaining_functions[0] == 0
-        cursor.execute(
-            """
-            select pg_database_size(%s)
-            """,
-            (DATABASE_NAME,),
-        )
-        size_row = cursor.fetchone()
-        assert size_row is not None
-        assert int(size_row[0]) <= 16 * 1024 * 1024
-        print("TASK0173_RESOURCE_AUDIT_OK")
 
     receipts = [
         adapter.get_authorization_receipt(ref) for ref in adapter.authorization_receipt_refs()
     ]
     serialized = "".join(receipt.model_dump_json() for receipt in receipts)
-    assert password not in serialized
-    assert username not in serialized
-    assert "postgresql://" not in serialized.lower() or password not in serialized
+    if (
+        password in serialized
+        or re.search(rf"(?<!\w){re.escape(username)}(?!\w)", serialized)
+        or "postgresql://" in serialized.lower()
+    ):
+        pytest.fail("campaign ledger authorization receipt contains credentials or a DSN")
     print("TASK0173_CREDENTIAL_REDACTION_OK")
 
 
-def _profile(*, database_uri: str):
+def _profile(*, database_uri: str, schema_name: str):
     return build_postgresql_metadata_store_profile(
         profile_id=PROFILE_ID,
         database_uri=database_uri,
         authorization_ref=AUTHORIZATION_ID,
         target_environment=TARGET_ENVIRONMENT,
-        schema_name=SCHEMA_NAME,
+        schema_name=schema_name,
         username_secret_ref=SecretRef(
             secret_id="secret.task-0173.postgresql.user",
             env_var=USER_ENV,

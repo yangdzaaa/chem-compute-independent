@@ -30,7 +30,13 @@ def test_installed_mcp_cli_with_real_minio_qdrant_redis():
     root = Path(tempfile.mkdtemp(prefix="service-acceptance-", dir=evidence))
     project = root / "project"
     project.mkdir()
-    catalog = json.loads((Path.home() / ".config/chem-compute/services.json").read_text())
+    source_runtime = ServiceRuntime(project)
+    catalog = source_runtime.catalog
+    # Relocate the catalog without changing the base of any relative credential path.
+    for item in [catalog, *catalog["services"].values()]:
+        if item.get("credentials_file"):
+            path = Path(item["credentials_file"]).expanduser()
+            item["credentials_file"] = str(source_runtime.config_path.absolute().parent / path)
     token = uuid.uuid4().hex
     catalog["services"]["minio"]["bucket"] = "cc-service-test-" + token
     catalog["services"]["redis"]["key_prefix"] = "cc-service-test-" + token
