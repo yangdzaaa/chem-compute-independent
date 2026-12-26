@@ -154,8 +154,15 @@ async def _exercise(server, project, root, template, engine):
         async def trajectory(name, distance, steps, split):
             geometry = deepcopy(template["protocol"]["geometry"])
             geometry["positions_angstrom"] = [[2.5, 3, 3], [2.5 + distance, 3, 3]]
+            options = {}
+            if engine == "qe":
+                # Pin the initial state. QE's temperature-only initialization can
+                # change the H2 holdout itself across invocations. Opposite
+                # velocities give zero COM motion and 3/2 kBT for this pair.
+                speed = float(np.sqrt(1.5 * units.kB * 80 / 1.008) * units.fs)
+                options["initial_velocities_angstrom_fs"] = [[0, speed, 0], [0, -speed, 0]]
             md_store = await calculate(name, "md", geometry, steps=2,
-                                       timestep_fs=0.5, temperature_k=80)
+                                       timestep_fs=0.5, temperature_k=80, **options)
             reply = await _call(
                 client, root, "select", store_path=md_store, execute=True, destination=f"select-{name}",
                 detail="full", options={"static_steps": steps, "static_geometry_format": engine,
@@ -218,6 +225,7 @@ async def _exercise(server, project, root, template, engine):
                 ] == "aimd_native_stress_value_mismatch"
             result = await ml(request)
             assert result["status"] == "ok", result
+            assert result["frame_order"] == "time_geometry_v1"
             page = await ml({"operation": "inspect", "receipt": result["receipt"], "section": "frames"},
                             inspect=True)
             originals = {row["frame_id"]: row["label"] for row in report["accepted"]}
@@ -421,6 +429,25 @@ async def _exercise(server, project, root, template, engine):
         assert replay["evaluation_sha256"] == evaluation["evaluation_sha256"]
         assert replay["metrics"]["test"]["overall"]["evaluated"] == 1
         assert replay["generation_comparison"]["diagnosis"] == "regression_detected"
+        decision = replay["generation_comparison"]["force_handoff"]
+        assert decision["decision"] == "retain_previous"
+        assert decision["model_sha256"] == model_ref["model_sha256"]
+        assert decision["exceeded_splits"] == ["test"]
+        score = skill_example(
+            "chem-ml-real-compute-runbook", "ml_train_mlp", case="force_handoff",
+        )["request"]
+        score.update(geometries=[independent_rows[0]["geometry"]], electronic_state=STATE)
+        score["model"].update(model_ref, force_comparison=replay["receipt"])
+        approved = await ml(score)
+        assert approved["status"] == "ok", approved
+        records = await ml({
+            "operation": "inspect", "receipt": approved["receipt"], "section": "records",
+        }, inspect=True)
+        forces = np.asarray(records["value"]["items"][0]["forces_ev_per_angstrom"])
+        rmse = np.sqrt(np.mean((forces - independent_rows[0]["forces"]) ** 2))
+        assert rmse == pytest.approx(decision["by_split"]["test"]["previous_rmse_ev_per_angstrom"])
+        score["model"].update(receipt=retrain["receipt"], model_sha256=retrain["model_sha256"])
+        assert (await ml(score))["code"] == "mlp_force_handoff_model_mismatch"
         print(f"{engine}: NEB {neb_full['accepted_band_image_evaluations']} image evaluations in "
               f"{neb_full['wall_seconds']:.3f}s, final {neb_full['neb_fmax_ev_per_angstrom']:.4g} eV/Å, "
               f"holdout before/after {evaluation['metrics']['test']['overall']} / "

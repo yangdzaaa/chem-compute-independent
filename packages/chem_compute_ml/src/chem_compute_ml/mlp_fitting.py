@@ -877,9 +877,7 @@ def validate_mlp(
                 labeled, result["records"], calibration
             )
         if previous is not None:
-            result["generation_comparison"] = _compare_generations(
-                result["records"], previous, tolerance
-            )
+            result["generation_comparison"] = _generation_review(result, previous, tolerance, expected_sha256)
         return {
             **result,
             "model_sha256": expected_sha256,
@@ -891,6 +889,50 @@ def validate_mlp(
         }
     except (ValueError, RuntimeError, OverflowError, ImportError) as exc:
         return _failure(exc, "independent_evaluation")
+
+
+def _generation_review(current, previous, limits, candidate_sha):
+    """Check pooled force RMSE on each fixed split as well as paired trajectory errors."""
+    comparison = _compare_generations(current["records"], previous, limits)
+    tolerance = comparison["tolerances"].get("force_ev_per_angstrom")
+    by_split = {}
+    exceeded = []
+    count = len(current["records"])
+    complete = comparison["common_supported_frames"] == comparison["paired_frames"]["force_ev_per_angstrom"] == count
+    if complete:
+        for split, metrics in current["metrics"].items():
+            new = metrics["overall"]
+            old = previous.get("metrics", {}).get(split, {}).get("overall", {})
+            field = "force_component_rmse_ev_per_angstrom"
+            if old.get("frames") != new["frames"] or old.get(field) is None:
+                raise MlpError("mlp_generation_evaluation_dataset_mismatch", split)
+            delta = new[field] - old[field]
+            by_split[split] = {
+                "frames": new["frames"],
+                "previous_rmse_ev_per_angstrom": old[field],
+                "candidate_rmse_ev_per_angstrom": new[field],
+                "delta_ev_per_angstrom": delta,
+            }
+            if tolerance is not None and delta > tolerance:
+                exceeded.append(split)
+    decision, chosen = "insufficient_evidence", None
+    if (
+        complete and tolerance is not None
+        and all(comparison["paired_frames"][q] == count for q in comparison["tolerances"])
+    ):
+        if comparison["regressed_trajectories"] or exceeded:
+            decision, chosen = "retain_previous", previous["model_sha256"]
+        else:
+            decision, chosen = "candidate_for_review", candidate_sha
+    if exceeded:
+        comparison["diagnosis"] = "regression_detected"
+    comparison["force_handoff"] = {
+        "decision": decision,
+        "model_sha256": chosen,
+        "by_split": by_split,
+        "exceeded_splits": exceeded,
+    }
+    return comparison
 
 
 def _compare_generations(records, previous, tolerance):

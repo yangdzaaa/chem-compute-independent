@@ -37,6 +37,19 @@ Use `operation="neb"` for fixed-cell ASE improved-tangent NEB with FIRE. Keep or
 
 Pass that NEB receipt in `plan_relabel.neb_paths`. `neb_candidates` identifies energy-peak and raw-force-peak images and their neighbors. Scored proposals retain `path_triggers`, image index and distance. `local.window_steps` counts image-index separation on that band. Femtosecond spacing applies only to trajectories. The existing selector excludes protected parent groups and geometries. Label selected images through `single_point_feedback`, add the returned receipt to the training partition, and repeat evaluation on the fixed independent trajectories.
 
+For a fresh NEB call, verify `execution_performed` and the accepted path.
+An exact cache hit has `reused=true` and `execution_performed=false`.
+Check `neb_fmax_ev_per_angstrom` against `neb_fmax_target_ev_per_angstrom`
+for the interior images. Endpoints remain stationary in the band. Compare
+`endpoint_active_fmax_ev_per_angstrom.initial` and `.final` with the endpoint
+relaxation tolerance under the same `fixed_indices`. Large forces on frozen
+atoms can remain visible in the raw path. If either endpoint needs further
+relaxation, run `relax` separately, verify atom mapping and start a new band.
+A symmetric interpolation can satisfy the projected threshold at step zero.
+Check the energy profile at a second image count and the climbing image's
+mobile forces before interpreting a finite-band maximum. An endpoint maximum
+does not locate a saddle.
+
 The H₂ endpoints below illustrate the input format and a short path test.
 Use endpoints and model references from the same system and method for an
 actual path. Bind two distinct fits with a common energy reference for relabeling.

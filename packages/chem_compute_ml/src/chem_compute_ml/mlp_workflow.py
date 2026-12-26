@@ -85,7 +85,8 @@ from chem_compute_ml.mlp_registered import (
 
 VERSION = "chem.compute.ml.mlp-workflow.v1"
 OPERATION_REVISION = 14
-AIMD_IMPORT_REVISION = 15
+AIMD_IMPORT_REVISION = 16
+GENERATION_COMPARISON_REVISION = 3
 MAX_ARTIFACT_BYTES = 24_000_000
 MAX_CACHED_INSPECTION_BYTES = 1_048_576
 FORCE_PAGE_LIMIT = 16
@@ -101,6 +102,17 @@ class FileRef(MlpInput):
 class ModelRef(MlpInput):
     receipt: FileRef
     model_sha256: SHA256
+
+
+class InferenceModelRef(ModelRef):
+    force_comparison: FileRef | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description=(
+            "Optional validate receipt comparing successive fits on the same holdout. "
+            "Requires a declared force tolerance and a complete comparison. The fitted model "
+            "must match generation_comparison.force_handoff.model_sha256."
+        ),
+    )
 
 
 class ImportRef(FileRef):
@@ -208,7 +220,7 @@ class EvaluateOperation(MlpInput):
 class ScoreOperation(MlpInput):
     operation: Literal["score"]
     geometries: tuple[MlpGeometry, ...] = Field(default=(), max_length=128)
-    model: ModelRef
+    model: InferenceModelRef
     electronic_state: MlpElectronicState | None = None
     trajectory_frame: TrajectoryFrameRef | None = None
 
@@ -227,7 +239,7 @@ class TrajectoryFrameRef(MlpInput):
 class DynamicsOperation(MlpInput):
     operation: Literal["dynamics"]
     settings: DynamicsRequest
-    model: ModelRef | RegisteredMlpModel
+    model: InferenceModelRef | RegisteredMlpModel
     steps: Annotated[int, Field(strict=True, ge=1, le=500)]
     previous: FileRef | None = None
     restart_mode: Literal["continue", "fork"] = "continue"
@@ -242,7 +254,7 @@ class DynamicsOperation(MlpInput):
 class NebOperation(MlpInput):
     operation: Literal["neb"]
     settings: NebRequest
-    model: ModelRef | RegisteredMlpModel
+    model: InferenceModelRef | RegisteredMlpModel
     steps: Annotated[int, Field(strict=True, ge=1, le=100)] | None = None
     previous: FileRef | None = None
 
@@ -250,7 +262,7 @@ class NebOperation(MlpInput):
 class RelaxOperation(MlpInput):
     operation: Literal["relax"]
     settings: RelaxationSettings
-    model: ModelRef | RegisteredMlpModel
+    model: InferenceModelRef | RegisteredMlpModel
 
 
 class AimdEventRef(MlpInput):
@@ -500,6 +512,8 @@ def _source_refs(operation):
         model = getattr(operation, key, None)
         if isinstance(model, ModelRef):
             yield model.receipt
+            if isinstance(model, InferenceModelRef) and model.force_comparison is not None:
+                yield model.force_comparison
     yield from getattr(operation, "neb_paths", ())
     frames = getattr(operation, "frames", None)
     if frames is not None:
@@ -526,6 +540,26 @@ def _model(source, receipts):
     if artifact is None or result.get("model_sha256") != source.model_sha256:
         raise MlpError("mlp_model_provenance_mismatch")
     return artifact, source.model_sha256
+
+
+def _check_force_handoff(model, envelope):
+    evaluation = _result_envelope(envelope, "validate")
+    comparison = evaluation.get("generation_comparison", {})
+    handoff = comparison.get("force_handoff", {})
+    selected = {
+        "retain_previous": comparison.get("previous_model_sha256"),
+        "candidate_for_review": evaluation.get("model_sha256"),
+    }.get(handoff.get("decision"))
+    if not selected or handoff.get("model_sha256") != selected:
+        raise MlpError("mlp_force_handoff_incomplete")
+    if selected != model.model_sha256:
+        raise MlpError("mlp_force_handoff_model_mismatch", handoff["decision"])
+    return {
+        "decision": handoff["decision"],
+        "model_sha256": selected,
+        "evaluation_sha256": evaluation["evaluation_sha256"],
+        "receipt_sha256": model.force_comparison.sha256,
+    }
 
 
 def _plan_force_table(manifest):
@@ -1390,9 +1424,19 @@ def run_mlp_workflow(arguments, *, project: Path):
             isinstance(operation, PlanOperation) and operation.neb_paths
         ):
             request_data["neb_version"] = NEB_VERSION
+        if isinstance(operation, NebOperation):
+            # Keep v2 checkpoints restorable while refreshing old summaries.
+            request_data["neb_endpoint_force_revision"] = 1
         runtime = (
             registered[1]["runtime_versions"] if registered else _runtime(operation, sources, decoded)
         )
+        model = getattr(operation, "model", None)
+        force_handoff = None
+        if isinstance(model, InferenceModelRef) and model.force_comparison is not None:
+            # Validate once before either a cached response or a fresh run.
+            ref = model.force_comparison
+            decoded[ref] = _decode(sources[ref])
+            force_handoff = _check_force_handoff(model, decoded[ref])
         frames = getattr(operation, "frames", None)
         ase_files = {ref.file_ref() for ref in frames.ase_labels} if frames else set()
         if ase_files and ase_files & {ref.file_ref() for ref in frames.imports}:
@@ -1401,7 +1445,7 @@ def run_mlp_workflow(arguments, *, project: Path):
             # Earlier receipts may predate SCF, unit and AIMD binding checks.
             request_data["ase_label_revision"] = 3
         if isinstance(operation, EvaluateOperation) and operation.previous_evaluation:
-            request_data["generation_comparison_revision"] = 2
+            request_data["generation_comparison_revision"] = GENERATION_COMPARISON_REVISION
         if isinstance(operation, ScoreOperation):
             # Old predictions do not bind force order or weights per record.
             request_data["score_identity_revision"] = 2
@@ -1511,6 +1555,8 @@ def run_mlp_workflow(arguments, *, project: Path):
                     and not {"artifact", "holdout_identity", "records"} & result.keys()
                 ):
                     return result
+                if force_handoff:
+                    result["applied_force_handoff"] = force_handoff
                 raw = _receipt_bytes(
                     result, operation=name, request_sha256=request_sha, runtime_versions=runtime
                 )
@@ -1546,12 +1592,11 @@ def run_mlp_workflow(arguments, *, project: Path):
                     directory, result["manifest"], receipt_sha, request_sha
                 )
         comparison = result.get("manifest", {}).get("comparison", {})
-        requested = name in {"fit", "score", "validate", "dynamics", "relax"} or bool(
+        executes_model = name in {"fit", "score", "validate", "dynamics", "relax", "neb"}
+        requested = executes_model or bool(
             isinstance(operation, PlanOperation) and operation.comparison_models
         )
-        performed = not reused and (
-            name in {"fit", "score", "validate", "dynamics", "relax"} or bool(comparison.get("model_loads"))
-        )
+        performed = not reused and (executes_model or bool(comparison.get("model_loads")))
         response = _summary(result) if spec.compact else dict(result)
         response.pop("entries", None)
         response.pop("shards", None)
