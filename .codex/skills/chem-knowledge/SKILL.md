@@ -63,15 +63,23 @@ python3 -B search.py --mode lexical 'Cu(111) NO' --kind reaction --limit 3 --jso
 
 通过 `literature-source` 核对 DOI 时，Crossref 和 OpenAlex 均接受裸 DOI、`doi:` 前缀和 doi.org 链接。返回的 DOI 必须匹配。遇到标识不符或网络故障，核对原始 DOI 并交叉查询，保留未确认状态。对 `retryable=true` 的只读元数据请求可稍后重试。HTTP 429 需等待限流解除，404 先核对标识，证书校验失败时保留 TLS 验证。元数据只用于定位文献，综述和社论只作背景。方法、参数和结论需回查原始证据。
 
-```json
+```json mcp=literature_crossref_work case=doi-lookup
 {"server":"literature-source","tool":"literature_crossref_work","arguments":{"doi":"https://doi.org/10.1103/PhysRevLett.77.3865"}}
 ```
 
 用 OpenAlex 作品号或作品链接查同一篇文献时，可同时传入 DOI 交叉核对。两项标识冲突时停止使用这条记录。
 
-```json
+```json mcp=literature_openalex_work case=doi-lookup
 {"server":"literature-source","tool":"literature_openalex_work","arguments":{"openalex_id":"W1981368803","doi":"10.1103/PhysRevLett.77.3865"}}
 ```
+
+Crossref 和 OpenAlex 保留原始 `doi`，比对时使用 `normalized_doi`。PubMed 的 `term` 接受关键词、`PMID:10062328` 或 `10062328[PMID]`。逐项对照 `ids`、`records[].pmid` 和可用的 `records[].doi`，缺失 DOI 时保留未确认状态。arXiv 预印本需另核对发表版本。
+
+```json mcp=literature_pubmed_summary case=doi-lookup
+{"server":"literature-source","tool":"literature_pubmed_summary","arguments":{"term":"PMID:10062328","retmax":1,"timeout_seconds":20}}
+```
+
+`retmax` 与 `max_results` 默认 1 条，范围 1 到 100 条。`timeout_seconds` 默认 20 秒，范围 1 到 120 秒。PubMed 的检索和摘要共用时间预算。超时、标识冲突或服务错误均不能当作零命中。
 
 1. 首次使用或库已更新时，用 `{"action":"status"}` 检查主题、条数、基础版本和快照。库缺失时说明缺口，保留可独立完成的工作。
 2. 用简短关键词、DOI、ASE ID 搜索。中文和英文均可，多个条件用空格分隔。程序参数、结构编号优先用 `mode=lexical`。概念拓展使用 `semantic`，说明相似命中需要复核。本地优先显式使用 `--mode lexical`。用 `kind`、`subject`、`source`、`min_level` 缩小范围。

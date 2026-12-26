@@ -29,6 +29,14 @@ does not establish comparable reference states, force convergence or scientific
 qualification. Check the output identity and `assessment_status` before reuse.
 If the task store reports an integrity error, keep the original evidence and
 recover the matching snapshot from a verified source before reading again.
+Use the exact snapshot reference returned for the admission and revision.
+An empty, malformed or mismatched reference cannot select the latest snapshot.
+
+Qdrant publication and cleanup use a local lock for cooperating clients
+sharing the same evidence root. If publication is busy, recheck the active
+alias and generation before retrying. Separate roots and external writers
+require coordination. This lock provides no distributed exclusion.
+
 For PostgreSQL, a missing current or history table in an existing pair blocks
 initialization. Restore both from a consistent source. Creating a blank table
 would lose the link to earlier revisions.
