@@ -255,7 +255,13 @@ Do not report `scientifically_successful` unless product evidence and claim gate
 {"server":"gaussian","tool":"gaussian_diagnose_failure","arguments":{"path":"/path/to/project/water.log"}}
 ```
 
-`partial_log` 表示看到了运行记录但还未见终止行。先核对作业状态和文件是否仍在增长，作业已结束时比对远端与本地哈希、标准错误和退出码。分子生成路径用 `chem_compute_project_collect` 显式指定 `artifact_names=["water.log"]`，调度标准错误另用 `remote_tail_scheduler_logs` 核查。`last_entered_link` 只标记最后进入的程序，`scf_energy_count=0` 表示该段未见 SCF Done。两者都不能证明 SCF 失败。保留输入和检查点，确认完整性和任务身份后再评估恢复。
+`partial_log` 表示现有记录无法证明末段完整结束。空文件、刚开始的 Link1 和终止后又出现结果时也会返回此类。先核对作业状态和文件是否仍在增长，作业已结束时比对远端与本地哈希、标准错误和退出码。分子生成路径用 `chem_compute_project_collect` 显式指定 `artifact_names=["water.log"]`，调度标准错误另用 `remote_tail_scheduler_logs` 核查。`last_entered_link` 只标记最后进入的程序，`scf_energy_count=0` 表示该段未见 SCF Done。两者都不能证明 SCF 失败。保留输入和检查点，确认完整性和任务身份后再评估恢复。
+
+诊断与恢复计划每次只提供 `path`、`text`、`log_text` 之一。下例检查一份停在 L101 的日志与手填故障类型的冲突。应返回 `BLOCK`、`failure_class="partial_log"` 和空 `options`。省略手填类型重查。只传故障类型可查通用建议，不能据此认定原作业故障。资格检查优先传文件；传解析结果时须保留布尔终止和优化标记、有限数值及实际整数振动计数。缺失虚频数不能按零处理。
+
+```json mcp=gaussian_rank_recovery_options case=conflicting_diagnosis
+{"server":"gaussian","tool":"gaussian_rank_recovery_options","arguments":{"path":"/path/to/project/failed.log","failure_class":"scf_convergence"}}
+```
 
 对同一份文件获取恢复建议。诊断为 `partial_log` 时不会建议修改路由。若重新回收后末段已正常结束，重新核查优化、振动及热化学证据。
 
@@ -506,6 +512,12 @@ Multiwfn 的 `analysis_reused=true` 表示复核了输入、附属文件、已�
 
 打印焓修正时，`printed_enthalpy_correction_hartree` 应等于打印总焓减同段电子能。若不符，`enthalpy_reason` 给出冲突，动力学交接中的焓证据留空，已核对的 G 可继续使用。核对频率段和电子能后重试。下例的独立极小值需带相同级别、温度和压力的完整频率证据。
 
+下例用同一水样本作自身参照，检验热化学读取与单位换算。ΔG 为零只验证记账。读取最后频率段打印的 `rotational_symmetry_number`。此处的 1 仅复核样本实际采用的值，不能推断水分子的理想对称性。缺少记录时返回空值。构象可指定正整数 `expected_rotational_symmetry_number`，缺失或不符时，该项被阻断。核对优化几何、同位素和引擎的对称性判定后重新做频率分析。保留 `printed_g_hartree`，不要重复添加转动熵修正，不要把对称数当作构象简并度。跨条件 `compare` 会检查对应构象的转动约定。
+
+```json mcp=visualization_molecular_analysis case=water_symmetry
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"reaction_free_energies","engine":"gaussian","parameters":{"method":"HF","basis":"STO-3G","environment":"gas","temperature_k":298.15,"reference":"1atm","target":"1M","include_enthalpy_evidence":true,"species":{"water":{"atomnos":[8,1,1],"charge":0,"multiplicity":1,"role":"minimum","conformers":[{"path":"water.log","degeneracy":1,"expected_rotational_symmetry_number":1}]}},"reactions":[{"label":"self-reference","reactants":{"water":1},"products":{"water":1}}]}}}
+```
+
 ```json mcp=visualization_molecular_analysis case=thermal_reference
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"reaction_free_energies","parameters":{"cases":[{"id":"ambient","engine":"gaussian","parameters":{"method":"HF","basis":"def2-SVP","environment":"gas","temperature_k":298.15,"reference":"1atm","target":"1M","include_enthalpy_evidence":true,"species":{"reactant":{"atomnos":[6,8,1],"charge":0,"multiplicity":2,"role":"minimum","conformers":[{"path":"reactant.out","degeneracy":1}]},"product":{"atomnos":[6,8,1],"charge":0,"multiplicity":2,"role":"minimum","conformers":[{"path":"product.out","degeneracy":1}]}},"reactions":[{"label":"transfer","reactants":{"reactant":1},"products":{"product":1}}]}}]}}}
 ```
@@ -541,6 +553,14 @@ NMR 的 `experimental` 数组每项给来源、数值、ppm 单位、零基原�
 ```json mcp=gaussian_prepare_conformers case=xtb_only_preview
 {"structure":"/path/to/project/methanol.xyz","project_root":"/path/to/project","workdir":"/path/to/project/xtb-prepared","charge":0,"multiplicity":1,"search":false,"dry_run":true,"timeout_seconds":30,"export_molden":true}
 ```
+
+从水分子优化结果 `import` 后用 `export_data` 导出末帧 XYZ，核对元素顺序和电荷、自旋。以下预览只用一个线程，`threads` 可设 1 或 2，默认 2，xTB 和可选的 CREST 顺序执行。候选输入需要单行笛卡尔路由，不能从已有检查点读几何或初猜。
+
+```json mcp=gaussian_prepare_conformers case=water_molden
+{"structure":"/path/to/project/water.xyz","project_root":"/path/to/project","workdir":"/path/to/project/prepare","charge":0,"multiplicity":1,"search":false,"threads":1,"dry_run":true,"timeout_seconds":60,"export_molden":true,"gaussian_route":"# HF/STO-3G Opt Freq"}
+```
+
+核对 `commands` 和 `resource_limits`，准备执行时在原预览参数中设置 `dry_run=false`，工作目录须尚不存在。核对退出码、优化收敛、`integrity_passed` 和 `wavefunction` 中的几何及文件摘要。若读回期间文件被替换，保留失败现场，核查写入进程，在新目录重新生成。生成的 Gaussian 输入尚未执行。
 
 实际构象筛选回包中的 `ensemble_source` 和 `clusters` 记录原生 XYZ 的摘要、代表帧序号和匹配到该代表的帧数。达到 `top_k` 后仍检查余下帧的组成和顺序，未分配的帧计入 `unassigned_after_limit`。将返回的 `output` 作为项目相对 `source_path` 交给 `conformer_inputs`，指定 `output_stem`。Gaussian 的 `parameters` 给出 `route`、`nprocshared` 和 `memory`，ORCA 给出 `keywords`、`nprocs` 和每核 `maxcore_mb`。返回的 `declared_native_frame` 随候选保留。帧数反映搜索采样。集合热化学的 `degeneracy` 用独立确认的等价势阱数，分子转动对称数核对频率输出中纳入的 RRHO 约定，避免重复计入。Boltzmann 权重使用精修自由能。 [CREST 构象熵工作流](https://crest-lab.github.io/crest-docs/page/overview/workflows.html#conformational-entropy-calculations)
 

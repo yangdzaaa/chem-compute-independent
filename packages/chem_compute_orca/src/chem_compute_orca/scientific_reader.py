@@ -30,16 +30,14 @@ from chem_compute_orca.results import (
     initial_frequencies_only,
     negative_rotational_entropy,
     printed_electronic,
+    printed_symmetry_number,
     printed_vibrations,
     termination_evidence,
     thermal_records,
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v34"
-_SYMMETRY_NUMBER = re.compile(
-    r"(?im)^[ \t]*Point Group:[^\r\n]*Symmetry Number:([^\r\n]*)"
-)
+VERSION = "orca.scientific-reader.v35"
 
 
 def _summary_thermochemistry(segment):
@@ -70,14 +68,11 @@ def _summary_thermochemistry(segment):
         values["thermal_correction_gibbs_hartree"] = next(iter(corrections))[0]
     if negative_rotational_entropy(segment):
         return dict(status="partial", reason="orca_negative_rotational_entropy", **values)
-    # ORCA also prints a table of hypothetical S(rot) for sn=1..12.
-    # Only the Point Group line identifies the value used in this calculation.
-    numbers = {row.strip() for row in _SYMMETRY_NUMBER.findall(blocks[-1])}
-    if numbers:
-        number = numbers.pop()
-        if numbers or not re.fullmatch(r"[1-9]\d{0,8}", number):
-            return dict(status="partial", reason="orca_invalid_rotational_symmetry_number", **values)
-        values["rotational_symmetry_number"] = int(number)
+    try:
+        if (symmetry := printed_symmetry_number(blocks[-1])) is not None:
+            values["rotational_symmetry_number"] = symmetry
+    except ValueError as exc:
+        return dict(status="partial", reason=str(exc), **values)
     return dict(
         status="available" if complete else "partial" if values else "unavailable",
         **values,

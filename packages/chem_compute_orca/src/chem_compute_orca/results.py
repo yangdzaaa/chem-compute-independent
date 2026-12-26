@@ -43,6 +43,20 @@ _THERMAL_VALUE = re.compile(rf"({NUMBER})[ \t]+(\S+)[ \t]*")
 _GIBBS_CORRECTION = re.compile(rf"({NUMBER})[ \t]+(Eh)(?:[ \t]+{NUMBER}[ \t]+kcal/mol)?[ \t]*", re.I)
 
 
+def printed_symmetry_number(block: str) -> int | None:
+    """Read the Point Group row in a thermal block, never the trial sn=1..12 table."""
+    numbers = {
+        row.strip()
+        for row in re.findall(r"(?im)^[ \t]*Point Group:[^\r\n]*Symmetry Number:([^\r\n]*)", block)
+    }
+    if not numbers:
+        return None
+    number = numbers.pop()
+    if numbers or not re.fullmatch(r"[1-9]\d{0,8}", number):
+        raise ValueError("orca_invalid_rotational_symmetry_number")
+    return int(number)
+
+
 def thermal_records(segment: str):
     """Count broken printed rows too, so an older valid field cannot mask them."""
     for label, raw in _THERMAL_LABEL.findall(segment):

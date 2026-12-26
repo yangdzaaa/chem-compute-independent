@@ -88,9 +88,21 @@ def _read_energy(row, record, spec, conf, p, shift, engine, summary):
         standard_shift_hartree=shift,
         observed_pressure_atm=record["pressure"],
         observed_temperature_k=record["temperature"],
+        rotational_symmetry_number=record.get("rotational_symmetry_number"),
         route=record["route"],
         state=record["state"],
     )
+    # The printed G already contains the engine's rotational entropy convention.
+    # Never apply a second correction or alter the number of conformational wells.
+    if "expected_rotational_symmetry_number" in conf:
+        expected = conf["expected_rotational_symmetry_number"]
+        if type(expected) is not int or expected < 1:
+            raise ValueError("positive_integer_rotational_symmetry_number_required")
+        row["expected_rotational_symmetry_number"] = expected
+        if row["rotational_symmetry_number"] is None:
+            raise ValueError("printed_rotational_symmetry_number_missing")
+        if row["rotational_symmetry_number"] != expected:
+            raise ValueError("rotational_symmetry_number_mismatch")
     if ts and (minimum := p.get("ts_min_abs_imaginary_cm1")) is not None:
         if not finite(minimum) or minimum <= 0:
             raise ValueError("positive_ts_imaginary_frequency_threshold_required")

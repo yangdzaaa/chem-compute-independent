@@ -15,7 +15,7 @@ from chem_compute_gaussian.log_metadata import CCLIB_MAXMEM
 from chem_compute_gaussian.log_segments import RESULT_LINE
 from chem_compute_gaussian.toolkit import parse_gaussian_text, parse_spin_diagnostics
 
-VERSION = "gaussian.scientific-reader.v30"
+VERSION = "gaussian.scientific-reader.v31"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
@@ -287,7 +287,7 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
             raise ValueError(irc_role + "_gaussian_termination_invalid")
         record = endpoint_record(
             segment, irc_role, family_evidence=parsed["family_evidence"], previous=previous,
-            invalid_thermal_fields=parsed["invalid_thermal_fields"],
+            thermal_metadata=parsed,
         )
         return {**record, "segment": source,
                 "echoed_candidate_id": _candidate_title(segment),

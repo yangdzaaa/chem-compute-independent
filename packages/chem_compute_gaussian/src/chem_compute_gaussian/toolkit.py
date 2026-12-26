@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import subprocess
 import sys
@@ -567,7 +568,6 @@ class GaussianLogScanner:
 
     def _reset(self) -> None:
         self.parsed = _parse_gaussian_segment("", source=self.source)
-        self.invocation_seen = False
         self.metadata = GaussianMetadataScanner()
         self.family = FamilyEvidenceScanner()
         self.electronic = ElectronicSummary()
@@ -643,8 +643,6 @@ class GaussianLogScanner:
         self.geometry.consume(text)
         part = _parse_gaussian_segment(text, source=self.source)
         parsed = self.parsed
-        if not self.invocation_seen:
-            self.invocation_seen = bool(_INVOCATION.search(text))
         for match in _ENTER_LINK.finditer(text):
             parsed["last_entered_link"] = match[1].lower()
         for key in (
@@ -706,9 +704,7 @@ class GaussianLogScanner:
             current.update(failure_class="partial_log", error_markers=["results_after_termination"])
         elif current["normal_termination"] and not current["error_termination"]:
             current.update(failure_class="none", error_markers=[])
-        elif current["failure_class"] == "none" and (
-            self.invocation_seen or current["last_entered_link"] or current["scf_energy_count"]
-        ):
+        elif current["failure_class"] == "none":
             # A live job and a stopped writer can have identical final bytes.
             # Do not infer a failed Link or an SCF failure from missing termination.
             current.update(failure_class="partial_log", error_markers=["termination_missing"])
@@ -735,6 +731,18 @@ def parse_gaussian_text(text: str, *, source: str | None = None) -> JsonDict:
     scanner = GaussianLogScanner(source=source)
     scanner.consume(text)
     return scanner.result()
+
+
+def _clean_termination(parsed: JsonDict) -> bool:
+    return (
+        parsed.get("normal_termination") is True
+        and not parsed.get("error_termination")
+        and not parsed.get("results_after_termination")
+        and not (parsed.get("printed_electronic") or {}).get("correlated_after_termination")
+        and not parsed.get("truncated")
+        and parsed.get("source_unchanged", True) is True
+        and parsed.get("failure_class") != "partial_log"
+    )
 
 
 def parse_gaussian_file(arguments: JsonDict, *, kind: str = "generic") -> JsonDict:
@@ -779,7 +787,7 @@ def parse_gaussian_file(arguments: JsonDict, *, kind: str = "generic") -> JsonDi
     return boundary_payload(
         {"kind": kind, "path": str(path), "parsed": parsed, "input_refs": [str(path)]},
         status="ok",
-        gaussian_normal_termination=bool(parsed["normal_termination"]),
+        gaussian_normal_termination=_clean_termination(parsed),
         scientific_gate_status="not_evaluated",
         side_effect_level="P0_readonly",
     )
@@ -1006,12 +1014,16 @@ def summarize_cclib_data(data: JsonDict) -> JsonDict:
     return summary
 
 
+def _finite_value(value: Any) -> bool:
+    return type(value) in (int, float) and math.isfinite(value)
+
+
 def gate_gaussian_result(gate_kind: str, arguments: JsonDict) -> JsonDict:
     if arguments.get("parsed"):
         parsed = dict(arguments["parsed"])
         source = _optional_string(arguments.get("path"))
-    elif arguments.get("log_text"):
-        parsed = parse_gaussian_text(str(arguments["log_text"]))
+    elif "log_text" in arguments or not arguments.get("path"):
+        parsed = parse_gaussian_text(str(arguments.get("log_text", "")))
         source = None
     else:
         parse_arguments = dict(arguments)
@@ -1033,27 +1045,32 @@ def gate_gaussian_result(gate_kind: str, arguments: JsonDict) -> JsonDict:
         "correlated_after_termination"
     ):
         blockers.append("ambiguous_restart_after_termination")
-    if parsed.get("truncated"):
+    if (
+        parsed.get("truncated") or parsed.get("source_unchanged", True) is not True
+        or parsed.get("failure_class") == "partial_log"
+    ):
         blockers.append("incomplete_log_evidence")
     if parsed.get("invalid_frequency_count"):
         blockers.append("frequency_values_invalid_or_nonfinite")
-    if expectation.get("require_normal") and not parsed.get("normal_termination"):
+    if expectation.get("require_normal") and parsed.get("normal_termination") is not True:
         blockers.append("gaussian_normal_termination_missing")
-    if expectation.get("require_energy") and parsed.get("last_scf_energy_hartree") is None:
+    if expectation.get("require_energy") and not _finite_value(parsed.get("last_scf_energy_hartree")):
         blockers.append("scf_energy_missing")
-    if expectation.get("require_optimization") and not parsed.get("optimization_completed"):
+    if expectation.get("require_optimization") and parsed.get("optimization_completed") is not True:
         blockers.append("optimization_completion_missing")
-    if expectation.get("require_stationary_point") and not parsed.get("stationary_point_found"):
+    if expectation.get("require_stationary_point") and parsed.get("stationary_point_found") is not True:
         blockers.append("stationary_point_missing")
-    if expectation.get("require_freq") and not parsed.get("frequency_count"):
+    count = parsed.get("frequency_count")
+    has_frequencies = type(count) is int and count > 0
+    if expectation.get("require_freq") and not has_frequencies:
         blockers.append("frequencies_missing")
     if expectation.get("require_thermochemistry"):
         thermal = parsed.get("thermochemistry") or {}
         if parsed.get("invalid_thermal_fields"):
             blockers.append("gaussian_invalid_thermal_record")
-        if not parsed.get("thermochemistry_available"):
+        if parsed.get("thermochemistry_available") is not True:
             blockers.append("thermochemistry_data_missing")
-        elif any(thermal.get(key) is None for key in (
+        elif any(not _finite_value(thermal.get(key)) for key in (
             "sum_electronic_thermal_gibbs_hartree", "sum_electronic_thermal_enthalpy_hartree",
         )):
             blockers.append("thermochemistry_data_incomplete")
@@ -1063,16 +1080,18 @@ def gate_gaussian_result(gate_kind: str, arguments: JsonDict) -> JsonDict:
         conditions = parsed.get("conditions") or {}
         if conditions.get("temperature_kelvin") is None:
             blockers.append("temperature_condition_missing")
-        elif conditions["temperature_kelvin"] <= 0:
+        elif not _finite_value(conditions["temperature_kelvin"]) or conditions["temperature_kelvin"] <= 0:
             blockers.append("temperature_condition_invalid")
         if conditions.get("pressure_atm") is None:
             blockers.append("pressure_condition_missing")
-        elif conditions["pressure_atm"] <= 0:
+        elif not _finite_value(conditions["pressure_atm"]) or conditions["pressure_atm"] <= 0:
             blockers.append("pressure_condition_invalid")
-    if "imaginary" in expectation and parsed.get("frequency_count"):
+    if "imaginary" in expectation and has_frequencies:
         expected_imag = int(expectation["imaginary"])
-        actual_imag = int(parsed.get("imaginary_frequency_count") or 0)
-        if actual_imag != expected_imag:
+        actual_imag = parsed.get("imaginary_frequency_count")
+        if type(actual_imag) is not int or not 0 <= actual_imag <= count:
+            blockers.append("imaginary_frequency_count_invalid_or_missing")
+        elif actual_imag != expected_imag:
             blockers.append(f"imaginary_frequency_count_{actual_imag}_expected_{expected_imag}")
     elif "imaginary" in expectation:
         blockers.append("frequency_data_missing")
@@ -1091,16 +1110,12 @@ def gate_gaussian_result(gate_kind: str, arguments: JsonDict) -> JsonDict:
             "input_refs": [source] if source else [],
         },
         status=status,
-        gaussian_normal_termination=bool(parsed.get("normal_termination")),
+        gaussian_normal_termination=_clean_termination(parsed),
         scientific_gate_status=status,
         side_effect_level="P0_readonly",
     )
 
 
-_INVOCATION = re.compile(
-    r"^[ \t]*(?:Entering Gaussian System\b|Link1:\s+Proceeding to internal job step\b|"
-    r"Symbolic Z-matrix:)", re.I | re.M
-)
 _ENTER_LINK = re.compile(
     r"^[ \t]*(?:\(Enter[ \t]+|Entering Link[ \t]+\d+[ \t]*=[ \t]*)"
     r"(?:[^\r\n]*[/\\])?(l\d+\.exe)(?=[) \t\r\n]|$)", re.I | re.M
@@ -1329,15 +1344,17 @@ def _failure_summary(parsed: JsonDict) -> JsonDict:
         "failure_link": parsed["failure_link"],
         "failure_stage": parsed["failure_stage"],
         "scf_energy_count": parsed["scf_energy_count"],
-        "gaussian_normal_termination": bool(
-            parsed["normal_termination"] and not parsed["error_termination"]
-            and not parsed.get("results_after_termination")
-        ),
+        "gaussian_normal_termination": _clean_termination(parsed),
     }
 
 
 def classify_failure(arguments: JsonDict) -> JsonDict:
-    if arguments.get("path") and not (arguments.get("text") or arguments.get("log_text")):
+    if len({"path", "text", "log_text"}.intersection(arguments)) > 1:
+        return {
+            "status": "BLOCK", "blockers": ["gaussian_recovery_ambiguous_log"],
+            "failure_class": "ambiguous_log", "gaussian_normal_termination": False,
+        }
+    if arguments.get("path"):
         scanner = GaussianLogScanner()
         readback = scan_text_log(Path(arguments["path"]), scanner.consume)
         summary = _failure_summary(scanner.result())
@@ -1351,7 +1368,7 @@ def classify_failure(arguments: JsonDict) -> JsonDict:
 def diagnose_failure(arguments: JsonDict) -> JsonDict:
     classified = classify_failure(arguments)
     return boundary_payload(
-        {**classified, "diagnosis": recovery_options(classified["failure_class"])},
+        {**classified, "diagnosis": [] if classified.get("blockers") else recovery_options(classified["failure_class"])},
         status="ok",
         scientific_gate_status="not_evaluated",
         side_effect_level="P0_readonly",
@@ -1359,13 +1376,21 @@ def diagnose_failure(arguments: JsonDict) -> JsonDict:
 
 
 def recovery_plan(arguments: JsonDict) -> JsonDict:
-    failure_class = _optional_string(arguments.get("failure_class"))
-    if not failure_class or failure_class == "auto":
-        failure_class = classify_failure(arguments)["failure_class"]
-    options = recovery_options(failure_class)
+    requested = _optional_string(arguments.get("failure_class"))
+    if {"path", "text", "log_text"}.intersection(arguments) or requested in (None, "auto"):
+        evidence = classify_failure(arguments)
+    else:
+        evidence = {"failure_class": requested}
+    failure_class = evidence["failure_class"]
+    if not evidence.get("blockers") and requested not in (None, "auto", failure_class):
+        evidence.update(
+            requested_failure_class=requested,
+            blockers=["gaussian_recovery_failure_class_conflict"],
+        )
+    blocked = bool(evidence.get("blockers"))
     return boundary_payload(
-        {"failure_class": failure_class, "options": options},
-        status="ok",
+        {**evidence, "options": [] if blocked else recovery_options(failure_class)},
+        status="BLOCK" if blocked else "ok",
         scientific_gate_status="not_evaluated",
         side_effect_level="P0_readonly",
     )
@@ -1408,14 +1433,7 @@ def recovery_options(failure_class: str) -> list[JsonDict]:
 
 
 def render_recovery_input(arguments: JsonDict) -> JsonDict:
-    if arguments.get("path") and arguments.get("log_text"):
-        return boundary_payload(
-            {"blockers": ["gaussian_recovery_ambiguous_log"]},
-            status="BLOCK", side_effect_level="P0_readonly", scientific_gate_status="not_evaluated",
-        )
-    observed = arguments.get("path") or arguments.get("log_text")
-    requested = _optional_string(arguments.get("failure_class"))
-    plan = recovery_plan({**arguments, "failure_class": "auto"} if observed else arguments)
+    plan = recovery_plan(arguments)
 
     def review(reason: str) -> JsonDict:
         return boundary_payload(
@@ -1423,8 +1441,8 @@ def render_recovery_input(arguments: JsonDict) -> JsonDict:
             status="BLOCK", side_effect_level="P0_readonly", scientific_gate_status="not_evaluated",
         )
 
-    if observed and requested not in (None, "auto", plan["failure_class"]):
-        return review("gaussian_recovery_failure_class_conflict")
+    if plan["blockers"]:
+        return review(plan["blockers"][0])
     # Resource directives, basis/ECP changes and checkpoint restarts are not
     # route suffixes. Those require their own explicit inputs and renderers.
     if plan["failure_class"] != "scf_convergence":

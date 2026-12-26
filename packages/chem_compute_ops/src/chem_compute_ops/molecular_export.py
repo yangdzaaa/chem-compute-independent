@@ -80,6 +80,13 @@ def molecular_sheets(book, document):
              for run in runs for name, row in run.get("ensembles", {}).items()),
         )
         table(
+            "Conformers",
+            ["id", "species", "index", "status", "reason", "path", "sha256", "segment_index",
+             "rotational_symmetry_number", "expected_rotational_symmetry_number",
+             "degeneracy", "printed_g_hartree", "g_hartree", "weight"],
+            (dict(id=run["id"], **row) for run in runs for row in run.get("conformers", [])),
+        )
+        table(
             "Cycles",
             [
                 "id",
@@ -658,6 +665,8 @@ def molecular_sheets(book, document):
             "standard_shift_hartree",
             "observed_pressure_atm",
             "observed_temperature_k",
+            "rotational_symmetry_number",
+            "expected_rotational_symmetry_number",
             "qh_shift_hartree",
             "external_rotor",
             "integrated_rotor",
