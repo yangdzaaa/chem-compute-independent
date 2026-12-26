@@ -1,6 +1,9 @@
 """Exercise the Slurm observation through worker persistence and MCP replay."""
 
+import json
 import os
+import subprocess
+import sys
 from time import time
 from types import SimpleNamespace
 
@@ -12,6 +15,71 @@ from jsonschema import validate
 from chem_compute_ops import remote_slurm_monitor
 
 background = fixtures.background
+
+
+@pytest.mark.parametrize("component,raw", [
+    ("heartbeat", "{"), ("heartbeat", "[1]"), ("process", "{"), ("process", "null"),
+    ("process", '["pid"]'), ("process", '{"pid":true}'),
+])
+def test_broken_liveness_metadata_preserves_status_without_restarting(
+    tmp_path, monkeypatch, component, raw,
+):
+    import project_monitor_control as control
+    import project_monitor_registration as registration
+
+    project = tmp_path / "project"
+    project.mkdir()
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(evidence))
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(project))
+    monkeypatch.delenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", raising=False)
+    state = fixtures.monitor_state()
+    state["settings"].update(target="fixture.invalid", monitor_kind="slurm", workdirs=[])
+    state["project_root"] = str(project)
+    args = {"project_root": str(project), "monitor_id": state["monitor_id"]}
+    directory = background._monitor_directory(args, state["monitor_id"])
+    directory.mkdir(parents=True)
+    (directory / "state.json").write_text(json.dumps(state))
+    (directory / "process.json").write_text(json.dumps({"pid": os.getpid()}))
+    (directory / (component + ".json")).write_text(raw)
+
+    def never_restart(_directory):
+        pytest.fail("a damaged worker receipt must not launch a duplicate observer")
+
+    for module in (control, registration):
+        monkeypatch.setattr(module, "_spawn_worker", never_restart)
+    status = control.background_monitor_control(dict(args, action="status"))
+    assert status["monitor"]["status"] == "monitoring" and not status["recent_events"]
+    assert status["worker_heartbeat"] == {"status": "unknown"}
+    recovery = control.background_monitor_control(dict(args, action="recover"))
+    assert recovery["status"] == ("already_running" if component == "heartbeat" else "worker_status_unknown")
+    startup = registration.recover_background_monitors(evidence)
+    assert startup["restarted"] == 0
+    assert bool(startup.get("errors")) == (component == "process")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Unix ps process receipt")
+@pytest.mark.parametrize("response", [
+    SimpleNamespace(returncode=1, stdout=""), SimpleNamespace(returncode=0, stdout=" "),
+    UnicodeDecodeError("utf8", b"\xff", 0, 1, "invalid receipt"),
+])
+def test_unavailable_process_command_cannot_establish_worker_exit(tmp_path, monkeypatch, response):
+    import project_monitor_process as process
+
+    directory = tmp_path / "observer"
+    directory.mkdir()
+    background._atomic_json(directory / "process.json", {
+        "pid": os.getpid(), "command": "/worker/project_background.py", "directory": str(directory),
+    })
+
+    def unavailable(*args, **kwargs):
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    monkeypatch.setattr(process.subprocess, "run", unavailable)
+    assert process._worker_is_alive(directory) is None
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Unix ps process receipt")
@@ -50,6 +118,42 @@ def test_worker_setup_failure_records_recoverable_interruption(tmp_path, monkeyp
     assert failed["status"] == "failed" and failed["error"] == "worker_crash:OSError"
     assert failed["calculation_status"] == "unknown"
     assert len(background._load_events(directory)) == 1
+
+
+@pytest.mark.parametrize("written", [False, True])
+def test_crash_during_poll_preserves_committed_state_and_terminal_event_once(tmp_path, monkeypatch, written):
+    import project_monitor_worker as worker
+
+    directory = tmp_path / "background-monitors" / "monitor.test"
+    directory.mkdir(parents=True)
+    state = fixtures.monitor_state()
+    state["source_sha256"] = worker._source_fingerprint()
+    background.monitor_tick(directory, state, lambda _: fixtures.snapshot(job_state="RUNNING"))
+    background._atomic_json(directory / "state.json", state)
+    append = worker._append_events
+
+    def terminal(_):
+        return fixtures.snapshot(job_state="COMPLETED")
+
+    def interrupt(*args):
+        if written:
+            append(*args)
+        raise OSError("interrupted terminal observation")
+
+    monkeypatch.setattr(worker, "_snapshot_provider", terminal)
+    with monkeypatch.context() as fault:
+        fault.setattr(worker, "_append_events", interrupt)
+        with pytest.raises(OSError, match="interrupted terminal"):
+            worker.run_worker(directory)
+    failed = background._read_state(directory)
+    assert failed["poll_count"] == 1 and failed["last_snapshot_sha256"] == state["last_snapshot_sha256"]
+    assert failed["last_summary"] == state["last_summary"] and not failed.get("terminal_jobs")
+    event = next(e for e in background._load_events(directory) if e["event_type"] == "worker_failed")
+    assert not event.get("snapshot_ref")
+    failed.update(status="monitoring")
+    result = worker.monitor_tick(directory, failed, terminal)
+    assert result["terminal_jobs"] == {"41544": "COMPLETED"}
+    assert len([e for e in background._load_events(directory) if e["event_type"] == "terminal"]) == 1
 
 
 def test_timed_out_transport_cannot_confirm_scheduler_completion():
@@ -155,3 +259,54 @@ def test_skill_status_then_verified_snapshot_after_worker_disconnect(tmp_path, m
         assert verified["snapshot_sha256"] == result["monitor"]["last_snapshot_sha256"]
         assert verified["snapshot"]["jobs"]["lookup_by_job"]["41544"]["JobState"] == "SPECIAL_EXIT"
         assert not verified["can_promote_to_success"]
+
+
+@pytest.mark.parametrize("damage", ["none", "missing", "changed", "malformed"])
+def test_interrupted_monitor_does_not_promote_an_uncommitted_snapshot(tmp_path, monkeypatch, damage):
+    project, evidence = tmp_path / "project", tmp_path / "evidence"
+    project.mkdir()
+    evidence.mkdir()
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(project), "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+           "CHEM_COMPUTE_TASK_AUTHORITY_DSN": ""}
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    tool = "chem_compute_background_monitor"
+    args = skill_example("chem-real-compute-orchestration", tool, case="inspect_interruption")
+    args.update(project_root=str(project))
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server)
+        assert call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)["status"] == "ok"
+        query = {"server": "compute", "tool": tool, "detail": "full"}
+        schema = call_mcp_tool(server, "chem_compute_list_tools", query, 3)["tools"][0]["inputSchema"]
+        directory = background._monitor_directory(args, args["monitor_id"])
+        directory.mkdir(parents=True)
+        state = fixtures.monitor_state()
+        state.update(project_root=str(project), last_snapshot_sha256="a" * 64)
+        state["settings"].update(target="fixture.invalid", monitor_kind="slurm", workdirs=[])
+        with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
+            child.wait(timeout=10)
+        background._atomic_json(directory / "process.json", {"pid": child.pid})
+        path = directory / "latest_snapshot.json"
+        if damage in {"none", "changed"}:
+            background.monitor_tick(directory, state, lambda _: fixtures.snapshot(job_state="RUNNING"))
+        background._atomic_json(directory / "state.json", state)
+        if damage == "changed":
+            # Process died between publication of a new sample and its state receipt.
+            background._atomic_json(path, fixtures.snapshot(job_state="COMPLETED"))
+        if damage == "malformed":
+            path.write_text('{"jobs":')
+        validate(args, schema)
+        status = call_mcp_tool(server, tool, args, 4)
+        assert status["monitor"]["status"] == "failed", status
+        assert status["monitor"]["calculation_status"] == "unknown"
+        event = next(item for item in status["recent_events"] if item["event_type"] == "worker_failed")
+        args.update(action="snapshot", event_id=event["event_id"])
+        validate(args, schema)
+        result = call_mcp_tool(server, tool, args, 5)
+        if damage == "none":
+            assert result["snapshot_sha256"] == state["last_snapshot_sha256"]
+            assert result["snapshot"]["jobs"]["lookup_by_job"]["41544"]["JobState"] == "RUNNING"
+        else:
+            assert event.get("snapshot_sha256") is None and "snapshot_ref" not in event
+            assert result["snapshot"] is None
+        assert not result["can_promote_to_success"]

@@ -21,8 +21,8 @@ from project_monitor_observation import (
 )
 from project_monitor_process import _block_changed_worker, _source_fingerprint, _worker_failure_key
 from project_monitor_store import (
-    _append_event,
     _append_events,
+    _append_lifecycle_event,
     _atomic_json,
     _file_lock,
     _load_events,
@@ -71,8 +71,6 @@ def monitor_tick(
         settings.get("submission_followup") and settings.get("codex_thread_id")
     )
     if now >= float(state["deadline"]):
-        latest_path = directory / "latest_snapshot.json"
-        latest_snapshot = _stored_json(latest_path)
         event = {
             "event_id": uuid.uuid4().hex,
             "monitor_id": str(state["monitor_id"]),
@@ -82,10 +80,6 @@ def monitor_tick(
             "dedupe_key": hashlib.sha256(
                 f"{state['monitor_id']}|monitor_completed|deadline".encode()
             ).hexdigest(),
-            "snapshot_sha256": hashlib.sha256(_json_bytes(latest_snapshot)).hexdigest()
-            if latest_snapshot is not None
-            else None,
-            "snapshot_path": "latest_snapshot.json",
             "details": {
                 "reason": "deadline_reached",
                 "poll_count": state.get("poll_count", 0),
@@ -98,7 +92,7 @@ def monitor_tick(
             "handled": False,
         }
         apply_notification_policy(state, [event], now=now)
-        _append_event(directory, event, latest_snapshot)
+        _append_lifecycle_event(directory, state, event)
         state["suppressed_event_count"] = _suppressed_event_count(directory)
         final_status = "delivery_pending" if needs_delivery_window else "expired"
         state.update(
@@ -285,9 +279,10 @@ def run_worker(directory: Path) -> None:
                         break
                     time.sleep(1)
         except BaseException as exc:
+            # monitor_tick mutates state before persisting its events. A
+            # failed poll cannot become the new checkpoint via this handler.
+            state = _read_state(directory)
             error = f"worker_crash:{type(exc).__name__}"
-            latest_path = directory / "latest_snapshot.json"
-            latest_snapshot = _stored_json(latest_path)
             event = {
                 "event_id": uuid.uuid4().hex,
                 "monitor_id": str(state["monitor_id"]),
@@ -295,14 +290,10 @@ def run_worker(directory: Path) -> None:
                 "severity": "error",
                 "observed_at": _utc_now(),
                 "dedupe_key": _worker_failure_key(state, error),
-                "snapshot_sha256": hashlib.sha256(_json_bytes(latest_snapshot)).hexdigest()
-                if latest_snapshot is not None
-                else None,
-                "snapshot_path": "latest_snapshot.json",
                 "details": {"failure_class": error},
                 "handled": False,
             }
-            _append_event(directory, event, latest_snapshot)
+            _append_lifecycle_event(directory, state, event)
             state.update(interrupted_monitor_status=state["status"], calculation_status="unknown",
                          status="failed", error=error, last_event_id=event["event_id"], updated_at=_utc_now())
             wakeup = _dispatch_pending_wakeups(directory, state)

@@ -18,12 +18,14 @@ import uuid
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from time import monotonic
 from typing import Any, cast
 
 from chem_compute_core.collection_source_attestation import RemoteCollectionObservationV1
 from chem_compute_core.file_output import write_new_bytes
 from chem_compute_core.runtime_support import (
     JsonDict,
+    local_command_path,
     quote_linux,
     quote_linux_args,
     run_process,
@@ -52,7 +54,10 @@ from chem_compute_ops.remote_slurm_monitor import (
     confirmed_slurm_state,
     remote_slurm_monitor_snapshot,
 )
-from chem_compute_ops.task_record_storage import compact_analysis_payload
+from chem_compute_ops.task_record_storage import (
+    compact_analysis_payload,
+    incomplete_collection_names,
+)
 
 
 def file_identity(path: Path) -> JsonDict:
@@ -632,6 +637,10 @@ class ProjectExecutionRuntime:
         return result
 
     def collect(self, arguments: JsonDict, names: list[str], *, require_terminal: bool=True) -> JsonDict:
+        # An explicit timeout covers all remote reads and the copy. Otherwise
+        # retain the individual scheduler, manifest and transfer defaults.
+        budget = arguments.get("timeout_seconds")
+        deadline = monotonic() + budget if type(budget) is int and budget > 0 else None
         observation = self.observe(arguments, []) if arguments.get("backend") != "local" and require_terminal else None
         if observation and not observation.get("scheduler_terminal_confirmed"):
             return _blocked("scheduler_terminal_confirmation_required", scheduler=observation)
@@ -689,9 +698,16 @@ class ProjectExecutionRuntime:
         maximum = arguments.get("max_collection_bytes", 512 * 1024 * 1024)
         if type(maximum) is not int or maximum < 0:
             return _blocked("collection_byte_budget_invalid")
-        manifest = self._manifest(arguments, names, maximum, allow_missing=True)
+        manifest = self._manifest(arguments, names, maximum, allow_missing=True, deadline=deadline)
         if isinstance(manifest, dict) and manifest.get("status") == "blocked":
             return manifest
+        # Engine allowlists include optional files. Once a file appeared in
+        # an interrupted transfer, absence on retry is no longer optional.
+        prior = latest_task(arguments) if arguments.get("task_id") else None
+        expected = incomplete_collection_names(prior or {})
+        missing = sorted(expected.intersection(names).difference(manifest))
+        if missing:
+            return _blocked("artifact_missing_on_retry", missing_artifacts=missing, next_action="collect")
         present = list(manifest)
         if not present:
             return _blocked("collected_outputs_missing_or_invalid")
@@ -718,10 +734,17 @@ class ProjectExecutionRuntime:
             if pending:
                 paths = [str(Path(temporary) / name) for name in pending]
                 try:
-                    receipt = self.transfer(command=["scp", "--",
+                    scp = local_command_path("scp")
+                except ValueError:
+                    return _blocked("artifact_transfer_client_unavailable")
+                remaining = deadline - monotonic() if deadline is not None else 300
+                if remaining <= 0:
+                    return _blocked("collection_timeout", timed_out=True, next_action="collect")
+                try:
+                    receipt = self.transfer(command=[scp, "--",
                         *[f"{arguments['target']}:{remote}/{name}" for name in pending],
                         paths[0] if len(paths) == 1 else temporary + "/"],
-                        timeout_seconds=int(arguments.get("timeout_seconds") or 300), workdir=temporary,
+                        timeout_seconds=remaining, workdir=temporary,
                         expected_outputs=paths, tool_id="scp", env_id="remote:" + arguments["target"],
                         side_effect_level="P2_local_file_write")
                 except (OSError, subprocess.SubprocessError) as exc:
@@ -746,7 +769,7 @@ class ProjectExecutionRuntime:
                 return _blocked("artifact_transfer_failed", failures=failures, transfer=transfer)
             verified_manifest = {name: manifest[name] for name in identity}
             if pending:
-                second = self._manifest(arguments, list(identity), maximum)
+                second = self._manifest(arguments, list(identity), maximum, deadline=deadline)
                 if second.get("status") == "blocked":
                     return {**second, "transfer": transfer}
                 if second != verified_manifest:
@@ -785,7 +808,8 @@ class ProjectExecutionRuntime:
                 "files_written": any(not item["reused"] for item in artifacts),
                 "collection_status": collection_status, "collect_executed": True, "transfer": transfer,
                 "blockers": failures, "next_action": "collect" if failures else "analyze",
-                "artifacts": artifacts, "collection": {"collection_status": collection_status, "artifacts": artifacts},
+                "artifacts": artifacts, "collection": {"collection_status": collection_status, "artifacts": artifacts,
+                    **({"expected_names": sorted(manifest)} if failures else {})},
                 "scheduler_terminal_confirmed": bool(require_terminal), "scientific_qualification_passed": False,
                 "remote_collection_observation": RemoteCollectionObservationV1.issue(
                     engine=arguments["engine"], target=arguments["target"], resolved_remote_workdir=remote,
@@ -800,14 +824,18 @@ class ProjectExecutionRuntime:
             f"path=$(readlink -f -- {quote_linux(arguments['remote_workdir'])})",
             'case "$path" in "$root"/*) ;; *) exit 64;; esac', 'cd -- "$path"'])
 
-    def _manifest(self, arguments: dict[str, Any], names: Any, maximum: Any, *, allow_missing: bool = False) -> Any:
+    def _manifest(self, arguments: dict[str, Any], names: Any, maximum: Any, *,
+                  allow_missing: bool = False, deadline: float | None = None) -> Any:
         command = self._remote_workdir_guard(arguments) + "\n" + quote_linux_args(artifact_manifest_command(names, maximum, allow_missing=allow_missing))
         executor = self.snapshot_executor if (
             self.executor is self._default_executor and self.snapshot_executor is not None
         ) else self.executor
+        remaining = deadline - monotonic() if deadline is not None else int(arguments.get("timeout_seconds") or 120)
+        if remaining <= 0:
+            return _blocked("collection_timeout", timed_out=True, next_action="collect")
         try:
             result = executor(target=arguments["target"], remote_command="bash -lc " + quote_linux("set -euo pipefail\n" + command),
-                timeout_seconds=min(120, int(arguments.get("timeout_seconds") or 120)),
+                timeout_seconds=min(120, remaining),
                 tool_id="project-artifact-manifest", side_effect_level="P3_remote_probe")
         except (OSError, subprocess.SubprocessError) as exc:
             return _blocked("artifact_manifest_unavailable", failure_class=type(exc).__name__)

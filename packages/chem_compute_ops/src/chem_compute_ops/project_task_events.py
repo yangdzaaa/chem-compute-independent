@@ -16,6 +16,8 @@ from chem_compute_core.runtime_support import JsonDict
 from chem_compute_ops import project_task_store as tasks
 from chem_compute_ops.output_identity import safe_file_identity
 from chem_compute_ops.task_record_storage import (
+    incomplete_collection_names,
+    interrupted_artifact_names,
     meaningful_task_change,
     stored_result,
     task_event,
@@ -326,6 +328,20 @@ def _analysis_values(record: Any, previous: Any, result: dict[str, Any], *, acti
         record[key] = result.get(
             key, previous.get(key) if same_calculation and action != "analyze" else None
         )
+    # A verified subset remains usable but does not complete the transfer.
+    # Keep this with the output identity even if a blocked retry replaces
+    # the last operation receipt, and clear it on a new allocation.
+    pending = incomplete_collection_names(previous) if same_calculation else set()
+    collecting = action == "collect" or (action == "analyze" and result.get("collect_executed") is True)
+    if collecting and result.get("collection_status") == "partial":
+        pending.update(record["output_identity"])
+        pending.update(interrupted_artifact_names(result))
+    elif (pending and collecting and (result.get("collection_status") == "completed"
+          or (action == "collect" and result.get("status") == "collected"))
+          and pending.issubset(record["output_identity"])):
+        pending.clear()
+    if pending or "incomplete_collection" in previous:
+        record["incomplete_collection"] = sorted(pending)
     # Analysis inputs are separate from simulation inputs: importing a trajectory
     # cannot create or change the identity of a purported simulation.
     for key in ("analysis_input_identity", "parser_parameters"):

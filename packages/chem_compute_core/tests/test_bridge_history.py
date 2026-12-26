@@ -1,9 +1,10 @@
 import csv
 import json
 import os
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
@@ -55,6 +56,72 @@ def test_history():
     assert run()["status"] == "BLOCK"
 
 
+def _unique_snapshot_keys(pairs):
+    values = dict(pairs)
+    assert len(values) == len(pairs), "duplicate key in archived snapshot"
+    return values
+
+
+def _receipt_snapshot(html, receipts, snapshot):
+    """The project dashboard can include subsequent batches. Join by ID and exact relative path."""
+    decoder = json.JSONDecoder(object_pairs_hook=_unique_snapshot_keys)
+    cached, _ = decoder.raw_decode(html.split("const snapshot=", 1)[1])
+    jobs = cached["jobs"]
+    submitted = {row["job_id"]: row["workdir"] for row in receipts}
+    paths = {row["job_id"]: row["workdir"] for row in snapshot}
+    assert len(submitted) == len(receipts) == len(snapshot) == len(paths)
+    assert len(set(submitted.values())) == len(submitted)
+    assert submitted.keys() == paths.keys() and submitted.keys() <= jobs.keys()
+    assert len({rel for rel, _ in jobs.values()}) == len(jobs)
+    assert dict(Counter(state for _, state in jobs.values())) == cached["counts"]
+    selected = []
+    roots = set()
+    for job, rel in submitted.items():
+        cached_rel, state = jobs[job]
+        relative = PurePosixPath(rel)
+        assert not relative.is_absolute() and ".." not in relative.parts and str(relative) == rel
+        assert cached_rel == rel and paths[job].endswith("/" + rel)
+        roots.add(paths[job].removesuffix("/" + rel))
+        selected.append(dict(job_id=job, workdir=paths[job], state=state))
+    assert len(roots) == 1 and PurePosixPath(roots.pop()).is_absolute()
+    return cached, selected
+
+
+@pytest.mark.parametrize("fault", [
+    "none", "missing", "duplicate", "duplicate_row", "other_job_same_dir",
+    "wrong_workdir", "wrong_root", "short_suffix", "bad_counts",
+])
+def test_archive_snapshot_requires_complete_unambiguous_batch(fault):
+    receipts = [dict(job_id="1", workdir="Cu/NO3")]
+    snapshot = [dict(job_id="1", workdir="/batch/Cu/NO3")]
+    jobs = {"1": ["Cu/NO3", "RUNNING"], "2": ["Ag/NO3", "PENDING"]}
+    if fault == "missing":
+        jobs.pop("1")
+    if fault == "duplicate_row":
+        snapshot *= 2
+    if fault == "other_job_same_dir":
+        jobs["2"][0] = "Cu/NO3"
+    if fault == "wrong_workdir":
+        snapshot[0]["workdir"] = "/batch/Pt/NO3"
+    if fault == "wrong_root":
+        receipts.append(dict(job_id="2", workdir="Ag/NO3"))
+        snapshot.append(dict(job_id="2", workdir="/other/Ag/NO3"))
+    if fault == "short_suffix":
+        jobs["1"][0] = "NO3"
+    counts = Counter(state for _, state in jobs.values())
+    if fault == "bad_counts":
+        counts["RUNNING"] += 1
+    html = "const snapshot=" + json.dumps(dict(jobs=jobs, counts=counts)) + ";"
+    if fault == "duplicate":
+        html = html.replace('"1":', '"1": ["Pt/NO3", "FAILED"], "1":')
+    if fault != "none":
+        with pytest.raises(AssertionError):
+            _receipt_snapshot(html, receipts, snapshot)
+        return
+    _, selected = _receipt_snapshot(html, receipts, snapshot)
+    assert selected == [dict(job_id="1", workdir="/batch/Cu/NO3", state="RUNNING")]
+
+
 @pytest.mark.skipif(not os.getenv("CHEM_RECEIPT_REPLAY"), reason="optional read-only archive")
 def test_local_no3rr_campaign_replay_stdio(tmp_path, monkeypatch):
     root = Path(os.environ["CHEM_RECEIPT_REPLAY"])
@@ -67,21 +134,24 @@ def test_local_no3rr_campaign_replay_stdio(tmp_path, monkeypatch):
         _discover_history(process, hash_tool)
         manifest = json.loads((root / "verify.json").read_text())
         original = json.loads((root / "inputs.json").read_text())["inputs"]
+        assert len(original) == len(manifest) == len({row["rel"] for row in original})
         assert {row["rel"] for row in original} == set(manifest)
         with (root / "sbatch_receipts.tsv").open() as stream:
             receipts = list(csv.DictReader(stream, delimiter="\t"))
         with (root / "slurm_check.tsv").open() as stream:
             snapshot = list(csv.DictReader(stream, delimiter="\t"))
-        assert len({r["job_id"] for r in receipts}) == len(receipts)
-        assert len({r["workdir"] for r in receipts}) == len(receipts)
-        assert {r["job_id"] for r in snapshot} == {r["job_id"] for r in receipts}
+        html = (project / "05_成果/项目导航.html").read_text()
+        cached, selected = _receipt_snapshot(html, receipts, snapshot)
         assert all(not r["dependency"] for r in snapshot)
         batch = project / "03_计算/NO3RR221_20261215"
+        assert batch.resolve(strict=True) == batch
         paths = {
             str(batch / rel / name): (rel, name)
             for rel in manifest
             for name in ("POSCAR", "INCAR", "KPOINTS")
         }
+        assert all(Path(path).is_relative_to(batch) and Path(path).resolve(strict=True) == Path(path)
+                   for path in paths)
         checked = call_mcp_tool(
             process,
             hash_tool,
@@ -90,6 +160,7 @@ def test_local_no3rr_campaign_replay_stdio(tmp_path, monkeypatch):
         )
         observed = {rel: {} for rel in manifest}
         assert len(checked["files"]) == len(paths)
+        assert {item["path"] for item in checked["files"]} == set(paths)
         for item in checked["files"]:
             assert item["status"] == "ok"
             rel, name = paths[item["path"]]
@@ -151,16 +222,8 @@ def test_local_no3rr_campaign_replay_stdio(tmp_path, monkeypatch):
         print(
             f"NO3RR archived replay: {len(report['groups'])} strata, {report['receipts']} attempts"
         )
-        html = (project / "05_成果/项目导航.html").read_text()
-        cached = json.JSONDecoder().raw_decode(html.split("const snapshot=", 1)[1])[0]
-        assert set(cached["jobs"]) == {r["job_id"] for r in receipts}
-        known_paths = {r["job_id"]: r["workdir"] for r in snapshot}
-        assert all(known_paths[job].endswith("/" + rel) for job, (rel, _) in cached["jobs"].items())
         args["efficiency"]["history"].update(
-            snapshot=[
-                dict(job_id=job, workdir=known_paths[job], state=state)
-                for job, (_, state) in cached["jobs"].items()
-            ],
+            snapshot=selected,
             snapshot_observed_s=cached["updated"],
             snapshot_error=cached.get("error"),
             group_by=["metal", "site", "generator", "hardware"],
@@ -169,7 +232,7 @@ def test_local_no3rr_campaign_replay_stdio(tmp_path, monkeypatch):
         latest = call_mcp_tool(process, TOOL, args, 5)["efficiency"]["history"]
         assert latest["current_status"] is latest["scientific_acceptance"] is None
         assert latest["scientific_evidence"] == {"missing_review": 1079}
-        assert latest["historical_states"] == cached["counts"]
+        assert latest["historical_states"] == dict(Counter(row["state"] for row in selected))
         assert latest["snapshot_observed_s"] == cached["updated"]
         assert latest["gpu_hours"]["unknown"] == 1079
         assert len(latest["groups"]) == 5 and latest["group_count"] > 5

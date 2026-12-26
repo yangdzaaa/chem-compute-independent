@@ -33,6 +33,7 @@ from project_monitor_store import (
     _reload_monitor_settings,
     _stored_json,
     _suppressed_event_count,
+    _worker_receipt,
 )
 from project_monitor_values import (
     _json_bytes,
@@ -154,7 +155,7 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
                     "monitor_status": state.get("status"),
                     "can_promote_to_success": False,
                 }
-            if alive or (alive is None and _stored_json(directory / "process.json") is not None):
+            if alive or (alive is None and _worker_receipt(directory / "process.json") is not None):
                 return {
                     "status": "already_running" if alive else "worker_status_unknown",
                     "monitor_id": monitor_id,
@@ -184,11 +185,13 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
     if action == "status":
         if not read_only:
             _refresh_notification_delivery(directory, state)
-        heartbeat = _stored_json(directory / "heartbeat.json") or {}
-        process = _stored_json(directory / "process.json") or {}
+        heartbeat = _worker_receipt(directory / "heartbeat.json") or {}
+        process = _worker_receipt(directory / "process.json") or {}
         stamp = _parse_utc_timestamp(heartbeat.get("heartbeat_at"))
         evidence = {"status": "unknown"}
-        if (stamp and heartbeat.get("monitor_id") == monitor_id and process.get("pid")
+        if (stamp and heartbeat.get("monitor_id") == monitor_id
+                and type(process.get("pid")) is int and 0 < process["pid"] < 2**31
+                and type(heartbeat.get("pid")) is int
                 and heartbeat.get("pid") == process["pid"]):
             # Use the worker's poll interval and snapshot timeout as the
             # observation window. An overdue heartbeat is not proof of exit.

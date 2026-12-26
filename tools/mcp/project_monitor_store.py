@@ -25,6 +25,19 @@ def _stored_json(path: Path):
     return monitor_storage.read(path.parent, path.name)
 
 
+def _worker_receipt(path: Path) -> JsonDict | None:
+    """Only an absent PID receipt is the pre-spawn crash window. Damage is unknown."""
+    try:
+        value = _stored_json(path)
+    except monitor_storage.DurableStateIntegrityError:
+        raise
+    except (OSError, ValueError):
+        return {}
+    if value is None and not path.exists() and not path.is_symlink():
+        return None
+    return value if isinstance(value, dict) else {}
+
+
 @contextlib.contextmanager
 def _file_lock(path: Path, *, blocking: bool = True):
     with path.open("a+b") as stream:
@@ -211,6 +224,24 @@ def _append_event(
     directory: Path, event: JsonDict, snapshot: JsonDict | None = None
 ) -> bool:
     return bool(_append_events(directory, [event], snapshot))
+
+
+def _append_lifecycle_event(directory: Path, state: JsonDict, event: JsonDict) -> None:
+    """An interrupted poll can leave latest ahead of the committed state."""
+    expected = state.get("last_snapshot_sha256")
+    snapshot = None
+    if expected:
+        try:
+            latest = _stored_json(directory / "latest_snapshot.json")
+            if isinstance(latest, dict) and hashlib.sha256(_json_bytes(latest)).hexdigest() == expected:
+                snapshot = latest
+        except monitor_storage.DurableStateIntegrityError:
+            raise
+        except (OSError, ValueError):
+            # A damaged legacy snapshot cannot suppress the worker receipt.
+            pass
+    event["snapshot_sha256"] = expected if snapshot is not None else None
+    _append_event(directory, event, snapshot)
 
 
 def _append_events(

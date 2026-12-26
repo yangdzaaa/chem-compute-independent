@@ -63,6 +63,36 @@ def compact_analysis_payload(result: JsonDict) -> JsonDict:
     return output
 
 
+def incomplete_collection_names(record: JsonDict) -> set[str]:
+    """Restore the expected set, including partial receipts written before it was persisted."""
+    if "incomplete_collection" in record:
+        return set(record["incomplete_collection"])
+    identity = record.get("output_identity")
+    if not identity:
+        return set()
+    receipt = (record.get("operation_results") or {}).get("collect")
+    if (not isinstance(receipt, dict) or receipt.get("collection_status") != "partial"
+            or receipt.get("output_identity") != identity):
+        return set()
+    return set(identity) | interrupted_artifact_names(receipt)
+
+
+def interrupted_artifact_names(receipt: JsonDict) -> set[str]:
+    """Combined analysis and older collectors can carry only named failures."""
+    collection = receipt.get("collection")
+    expected = collection.get("expected_names") if isinstance(collection, dict) else None
+    names = list(expected) if isinstance(expected, list) else []
+    for blocker in receipt.get("blockers") or []:
+        reason, _, name = str(blocker).partition(":")
+        if reason in {
+            "artifact_transfer_failed", "artifact_transfer_hash_mismatch",
+            "artifact_publication_failed", "collected_output_conflict",
+        }:
+            names.append(name)
+    return {name for name in names if isinstance(name, str) and name not in {".", ".."}
+            and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name)}
+
+
 def compact_operation_payload(result: JsonDict) -> JsonDict:
     output = compact_analysis_payload(result)
     collection = output.get("collection")
@@ -184,6 +214,7 @@ def meaningful_task_change(previous: JsonDict, record: JsonDict, result: JsonDic
         "local_terminal_confirmed",
         "input_identity",
         "output_identity",
+        "incomplete_collection",
         "analysis_id",
         "scheduler_terminal_confirmed",
         "submission_uncertain",

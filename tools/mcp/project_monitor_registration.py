@@ -24,7 +24,7 @@ from project_monitor_store import (
     _atomic_json,
     _file_lock,
     _read_state,
-    _stored_json,
+    _worker_receipt,
 )
 from project_monitor_values import (
     _SDK_MONITOR_THREAD,
@@ -143,9 +143,7 @@ def recover_background_monitors(evidence_root: str | Path | None = None) -> Json
                 # this interval a live worker can already hold worker.lock.
                 if alive:
                     continue
-                if alive is None and (
-                    _stored_json(process_path) is not None or process_path.is_symlink()
-                ):
+                if alive is None and _worker_receipt(process_path) is not None:
                     errors.append(f"{directory.name}:worker_status_unknown")
                     continue
                 state = _read_state(directory)
@@ -256,7 +254,7 @@ def _start(arguments: JsonDict) -> JsonDict:
                 # or old artifacts with missing state need explicit recovery.
                 if (str(exc) != "monitor_not_found"
                         or any(path.name != "recovery.lock" for path in directory.iterdir())
-                        or _stored_json(directory / "process.json") is not None):
+                        or _worker_receipt(directory / "process.json") is not None):
                     raise
             else:
                 current = existing["settings"]
