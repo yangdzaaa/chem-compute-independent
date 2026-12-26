@@ -49,6 +49,20 @@ _NATIVE_FAMILIES = (_FREQUENCY_FAMILIES | _RELAXATION_FAMILIES | {
 })
 
 
+def project_endpoint_scalars(
+    summary: dict[str, Any], *, fallback_energy: float | None = None,
+) -> dict[str, Any]:
+    """Keep raw finite-difference steps out of single-structure observations."""
+    settings = summary.get("ionic_settings") or {}
+    if str(settings.get("IBRION")) in {"5", "6"} and str(settings.get("NSW")) != "0":
+        return {"energy_ev": None, "max_force_ev_per_ang": None,
+                "scalar_scope": "finite_difference_series"}
+    energy = summary.get("total_energy_ev")
+    if energy is None and summary.get("run_header_count", 0) <= 1:
+        energy = fallback_energy
+    return {"energy_ev": energy, "max_force_ev_per_ang": summary.get("max_force_ev_per_ang")}
+
+
 def _project_family(arguments: Any) -> str:
     family = str(arguments.get("task_family") or "default").lower()
     if family in {"band", "dos", "hse", "bader", "elf", "locpot"}:
@@ -681,11 +695,12 @@ class VaspProjectEngine(NativeProjectEngine):
             capture_relaxation_step=(family in _RELAXATION_FAMILIES or bound_static) and bool(contents.get("OUTCAR")),
             capture_initial_geometry=family in _FREQUENCY_FAMILIES and bool(prepared.get("parent_geometry")),
         )
-        analysis = {"energy_ev": summary.get("total_energy_ev"),
-            "max_force_ev_per_ang": summary.get("max_force_ev_per_ang"), "outcar_summary": summary,
+        analysis = {**project_endpoint_scalars(summary), "outcar_summary": summary,
             "convergence": payload["parsed_result"]["data"].get("convergence_summary"),
             "scientific_warnings": list(payload.get("parser_quality_gate", {}).get("blockers") or []),
             "qualification_ceiling": "not_qualified"}
+        if analysis.get("scalar_scope") == "finite_difference_series":
+            analysis["scientific_warnings"].append("vasp_finite_difference_no_endpoint")
         if family not in {"static", "band", "dos", "charge_post", "bader", "elf", "locpot"}:
             analysis["specialized_observation"] = _native_method_observation(
                 workdir, family, prepared, summary, contents)

@@ -26,7 +26,7 @@ from mcp_project_context import _project_facade_result_payload as _project_facad
 def _parser_version():
     from mcp_identity import runtime_server_version
 
-    versions = [runtime_server_version(), "vasp.output-alignment.v2"]
+    versions = [runtime_server_version(), "vasp.output-alignment.v3"]
     for lib in ("ase", "pymatgen", "pymatgen-core", "numpy"):
         try:
             versions.append(version(lib))
@@ -646,10 +646,10 @@ def _project_facade_vasp_analysis_result(
         name: (output_dir / name).is_file()
         for name in ("OUTCAR", "OSZICAR", "CONTCAR", "vasprun.xml", "vasp.err")
     }
-    energy = outcar.get("total_energy_ev")
-    if energy is None and outcar.get("run_header_count", 0) <= 1:
-        energy = oszicar.get("last_free_energy")
-    max_force = outcar.get("max_force_ev_per_ang")
+    from chem_compute_vasp.project_engine import project_endpoint_scalars
+
+    scalars = project_endpoint_scalars(outcar, fallback_energy=oszicar.get("last_free_energy"))
+    energy, max_force = scalars["energy_ev"], scalars["max_force_ev_per_ang"]
     health = diagnosis.get("trajectory_health") or {}
     summary = _diagnostic_summary(diagnosis, outcar, health, files)
     warnings: list[str] = []
@@ -665,10 +665,14 @@ def _project_facade_vasp_analysis_result(
         warnings.extend(diagnosis.get("structure_issues") or [])
     if not files["vasprun.xml"]:
         warnings.append("vasp_vasprun_not_collected" if collected else "vasp_vasprun_missing")
-    if energy is None:
-        warnings.append("vasp_energy_missing")
-    if max_force is None:
-        warnings.append("vasp_force_missing")
+    if scalars.get("scalar_scope") == "finite_difference_series":
+        warnings.append("vasp_finite_difference_no_endpoint")
+        summary["force_scope"] = scalars["scalar_scope"]
+    else:
+        if energy is None:
+            warnings.append("vasp_energy_missing")
+        if max_force is None:
+            warnings.append("vasp_force_missing")
     if (
         convergence.get("status") == "not_converged"
         or diagnosis.get("failure_class") == "completed_without_required_accuracy"
@@ -701,8 +705,7 @@ def _project_facade_vasp_analysis_result(
         observations.append("vasp_final_structure_observed")
     return (
         {
-            "energy_ev": energy,
-            "max_force_ev_per_ang": max_force,
+            **scalars,
             "convergence": convergence,
             "failure_class": diagnosis.get("failure_class"),
             "suggested_next_action": diagnosis.get("suggested_next_action"),

@@ -725,6 +725,7 @@ def _project_collect_parse_receipt(payload: JsonDict) -> JsonDict:
                 "analysis_kind",
                 "energy_ev",
                 "max_force_ev_per_ang",
+                "scalar_scope",
                 "normal_termination",
                 "error_termination",
                 "last_scf_energy_hartree",

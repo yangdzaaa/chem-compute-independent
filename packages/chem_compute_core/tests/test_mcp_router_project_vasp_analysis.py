@@ -10,6 +10,41 @@ from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module, router_st
 from chem_compute_core.execution_mode import execution_mode_scope
 
 
+@pytest.mark.parametrize("ibrion", [5, 6])
+@pytest.mark.parametrize("has_energy", [True, False])
+def test_finite_difference_last_step_is_not_a_project_endpoint(tmp_path, ibrion, has_energy):
+    parse = load_mcp_module("mcp_vasp_parse")
+    raw = {
+        "ionic_settings": {"IBRION": ibrion, "NSW": 61},
+        "total_energy_ev": -10.778 if has_energy else None,
+        "max_force_ev_per_ang": 0.20686,
+        "active_max_force_ev_per_ang": 0.20686,
+        "completed": True,
+    }
+    analysis, warnings = parse._project_facade_vasp_analysis_result(
+        {"outcar_summary": raw, "convergence": {"status": "converged", "mode": "frequency_output"}},
+        oszicar={"last_free_energy": -10.778}, output_dir=tmp_path,
+    )
+    assert analysis["energy_ev"] is None and analysis["max_force_ev_per_ang"] is None
+    assert analysis["scalar_scope"] == "finite_difference_series"
+    assert "vasp_finite_difference_no_endpoint" in warnings
+    assert analysis["outcar_summary"] == raw
+    assert not any(item.startswith(("vasp_energy_ev:", "vasp_max_force_ev_per_ang:"))
+                   for item in analysis["observations"])
+    assert analysis["diagnostic_summary"]["force_scope"] == "finite_difference_series"
+
+
+def test_static_project_endpoint_preserves_zero_and_oszicar_fallback(tmp_path):
+    parse = load_mcp_module("mcp_vasp_parse")
+    analysis, warnings = parse._project_facade_vasp_analysis_result(
+        {"outcar_summary": {"ionic_settings": {"IBRION": -1, "NSW": 0},
+                            "max_force_ev_per_ang": 0.0}},
+        oszicar={"last_free_energy": 0.0}, output_dir=tmp_path,
+    )
+    assert analysis["energy_ev"] == analysis["max_force_ev_per_ang"] == 0.0
+    assert "vasp_finite_difference_no_endpoint" not in warnings
+
+
 def test_vasp_reuse_requires_current_bytes_options_and_intact_parse(tmp_path, monkeypatch):
     parse = load_mcp_module("mcp_vasp_parse")
     evidence = tmp_path / "evidence"

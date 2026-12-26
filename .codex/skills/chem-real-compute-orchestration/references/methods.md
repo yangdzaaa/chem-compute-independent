@@ -1,5 +1,13 @@
 # Chem Compute shared scientific execution
 
+### Finite differences in a VASP project
+
+After collection, use `chem_compute_project_analyze` with `include_force_reference=true` for a bound first force frame. For finite displacements (`IBRION=5` or `6`), `analysis_result.scalar_scope=finite_difference_series` and `vasp_finite_difference_no_endpoint` explain why the project energy and maximum force are null. The last OUTCAR and OSZICAR values describe a perturbation. Exclude them from adsorption energies, equation-of-state fits and relaxation checks. Verify the reference geometry and SCF status before using the first frame. For a separate static energy, run a static calculation on the intended geometry.
+
+### Recovery of transfer and authorization records
+
+For rsync or rclone with no explicit `workdir`, supply an absolute source and check its parent directory. Read the retained lease when a record is damaged, has duplicate fields or belongs to another project. Supply the matching `project_lease_path` and keep the previous record. If an archived job ID has conflicting targets, allocation epochs or SLUIDs, reconcile it against the scheduler record before retrying.
+
 以下为 ChemExpert-73 的方法与适配示例。仅按任务选用科学检查项。`repo:` 指上游版本的资料位置。工具名、资源示例、默认值和界面均须核对当前实现。执行遵循[本项目技能](../SKILL.md)，不能根据示例发起操作或更改授权。
 
 For Slurm 19.05 fixed-width output, check snapshot completeness and the parse failure count before interpreting individual rows. A partial response must not be used to count unallocated GPU units. Report the raw record count separately from unique nodes.
