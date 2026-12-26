@@ -21,7 +21,8 @@ from chem_compute_core.contracts import (
     SourceProvider,
 )
 
-from chem_compute_lit.source_route import BACKGROUND_ONLY_SOURCE_TYPES
+from chem_compute_lit.identifiers import normalize_doi
+from chem_compute_lit.source_route import EVIDENCE_CANDIDATE_SOURCE_TYPES
 
 CROSSREF_PROVIDER_ID = "provider.crossref"
 CROSSREF_WORKS_URL = "https://api.crossref.org/works"
@@ -304,19 +305,45 @@ _CROSSREF_WORKS_FIXTURE: tuple[dict[str, object], ...] = (
 )
 
 
+def normalize_crossref_work(record: dict[str, object]) -> dict[str, object]:
+    """Extract matching record identifiers, title and publication date for live and recorded works."""
+    doi = normalize_doi(record.get("DOI"))
+    link = record.get("URL")
+    if (
+        isinstance(link, str)
+        and re.match(r"^https?://(?:dx\.)?doi\.org/", link.strip(), re.I)
+        and normalize_doi(link) != doi
+    ):
+        raise ValueError("Crossref returned a different DOI URL")
+    published = None
+    for key in ("published-print", "published-online", "published"):
+        if _published_year(record.get(key)) is not None:
+            published = record[key]
+            break
+    return {
+        "doi": record.get("DOI"),
+        "normalized_doi": doi,
+        "title": _first_string(record.get("title")) or None,
+        "type": record.get("type"),
+        "published": published,
+        "url": link,
+    }
+
+
 def _normalize_fixture_records(
     records: Sequence[dict[str, object]],
 ) -> list[dict[str, object]]:
     normalized_records: list[dict[str, object]] = []
     for index, record in enumerate(records):
-        raw_doi = record.get("DOI")
-        if not isinstance(raw_doi, str) or not raw_doi.strip():
-            raise ValueError(f"Crossref fixture items[{index}] requires a DOI")
-        doi = raw_doi.strip().lower()
+        try:
+            metadata = normalize_crossref_work(record)
+        except ValueError as exc:
+            raise ValueError(f"Crossref fixture items[{index}] requires a valid DOI") from exc
+        doi = metadata["normalized_doi"]
         source_type = str(record.get("type") or "unknown").strip().lower()
         authors = _authors(record.get("author"))
         quality_notes: list[str] = []
-        primary_evidence_candidate = source_type not in BACKGROUND_ONLY_SOURCE_TYPES
+        primary_evidence_candidate = source_type in EVIDENCE_CANDIDATE_SOURCE_TYPES
         if not primary_evidence_candidate:
             quality_notes.append(
                 f"Source type {source_type} is background-only and not primary claim evidence."
@@ -325,9 +352,9 @@ def _normalize_fixture_records(
             {
                 "record_id": f"crossref:{doi}",
                 "doi": doi,
-                "title": _first_string(record.get("title")),
+                "title": metadata["title"] or "",
                 "container_title": _first_string(record.get("container-title")),
-                "published_year": _published_year(record.get("published")),
+                "published_year": _published_year(metadata["published"]),
                 "author_count": len(authors),
                 "authors": authors,
                 "source_type": source_type,
@@ -363,11 +390,9 @@ def _quality_notes(records: list[dict[str, object]]) -> list[str]:
 
 
 def _first_string(value: object) -> str:
-    if isinstance(value, list) and value:
-        first = value[0]
-        if isinstance(first, str):
-            return first
-    return ""
+    if isinstance(value, list):
+        value = value[0] if value else None
+    return " ".join(value.split()) if isinstance(value, str) else ""
 
 
 def _authors(value: object) -> list[str]:
