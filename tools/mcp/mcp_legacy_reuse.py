@@ -1,6 +1,8 @@
 """Bounded read-only lookup of existing legacy source references."""
 from __future__ import annotations
 
+import base64
+import json
 import os
 import shutil
 import subprocess
@@ -60,9 +62,12 @@ def legacy_search(arguments: JsonDict) -> JsonDict:
                     "--fixed-strings",
                     "--ignore-case",
                     "--line-number",
-                    "--no-heading",
+                    "--json",
+                    "--max-count",
+                    str(max_results - len(results)),
                     "--max-filesize",
                     str(max_file_bytes),
+                    "--",
                     query,
                     str(root),
                 ],
@@ -72,19 +77,27 @@ def legacy_search(arguments: JsonDict) -> JsonDict:
                 timeout=20,
                 check=False,
             )
-            for line in rg_result.stdout.splitlines():
+            for line in rg_result.stdout.split("\n"):
                 if len(results) >= max_results:
                     break
-                try:
-                    raw_path, raw_line, preview = line.split(":", 2)
-                except ValueError:
+                if not line:
                     continue
+                event = json.loads(line)
+                if event["type"] != "match":
+                    continue
+                match = event["data"]
+                raw_path = match["path"].get("text")
+                if raw_path is None:
+                    raw_path = os.fsdecode(base64.b64decode(match["path"]["bytes"]))
+                preview = match["lines"].get("text")
+                if preview is None:
+                    preview = base64.b64decode(match["lines"]["bytes"]).decode(errors="replace")
                 results.append(
                     {
                         "path": raw_path,
                         "root": str(root),
-                        "line": int(raw_line) if raw_line.isdigit() else raw_line,
-                        "preview": compact_text(preview),
+                        "line": match["line_number"],
+                        "preview": compact_text(preview.rstrip("\r\n")),
                     }
                 )
             if len(results) >= max_results:

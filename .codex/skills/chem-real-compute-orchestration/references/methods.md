@@ -1,5 +1,19 @@
 # Chem Compute shared scientific execution
 
+### Local reference and report checks
+
+Use the configured legacy directory for read-only lookup. Treat a leading dash literally. Read the returned path and one-based line with `legacy_read_file`. A historical implementation can inform a decision but does not establish current results.
+
+```json mcp=legacy_search case=literal-legacy-flag
+{"server":"legacy-reuse","tool":"legacy_search","arguments":{"query":"--energy","max_results":3}}
+```
+
+The LaTeX smoke test compiles a fixed document. Read `compiler`, the exit code and the PDF artifact. It prefers pdfLaTeX and can use Tectonic with its local cache when pdfLaTeX is absent. A missing cache requires installing the corresponding resources before retrying. A successful compile checks local availability only.
+
+```json mcp=report_render_latex_smoke case=local-report
+{"server":"report-render","tool":"report_render_latex_smoke","arguments":{"timeout_seconds":30}}
+```
+
 ### Finite differences in a VASP project
 
 After collection, use `chem_compute_project_analyze` with `include_force_reference=true` for a bound first force frame. For finite displacements (`IBRION=5` or `6`), `analysis_result.scalar_scope=finite_difference_series` and `vasp_finite_difference_no_endpoint` explain why the project energy and maximum force are null. The last OUTCAR and OSZICAR values describe a perturbation. Exclude them from adsorption energies, equation-of-state fits and relaxation checks. Verify the reference geometry and SCF status before using the first frame. For a separate static energy, run a static calculation on the intended geometry.

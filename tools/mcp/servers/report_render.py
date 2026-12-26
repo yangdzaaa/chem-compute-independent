@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import json
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -37,7 +38,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="report_render_latex_smoke",
-            description="Compile a minimal LaTeX document with pdflatex as a local availability smoke.",
+            description="Compile a local test document with pdfLaTeX or cached Tectonic. Report the compiler and PDF.",
             input_schema=object_schema(
                 {"timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300}}
             ),
@@ -73,6 +74,7 @@ def report_render_profile(_arguments: JsonDict) -> JsonDict:
         "python": MAIN_PYTHON,
         "commands": {
             "pdflatex": local_command_path("pdflatex"),
+            "tectonic": local_command_path("tectonic"),
             "xelatex": local_command_path("xelatex"),
         },
         "libraries": {"markdown-it-py": "main-python", "reportlab": "main-python"},
@@ -104,6 +106,14 @@ print(output_path)
 
 
 def report_render_latex_smoke(arguments: JsonDict) -> JsonDict:
+    compiler = "pdflatex"
+    executable = local_command_path(compiler)
+    options = ["-interaction=nonstopmode", "-halt-on-error", "-output-directory"]
+    if not shutil.which(executable):
+        fallback = local_command_path("tectonic")
+        if shutil.which(fallback):
+            compiler, executable = "tectonic", fallback
+            options = ["--only-cached", "--untrusted", "--outdir"]
     workdir = Path(tempfile.mkdtemp(prefix="chem-report-latex-"))
     tex_path = workdir / "smoke.tex"
     pdf_path = workdir / "smoke.pdf"
@@ -113,22 +123,16 @@ def report_render_latex_smoke(arguments: JsonDict) -> JsonDict:
         encoding="utf-8",
     )
     result = run_process(
-        command=[
-            local_command_path("pdflatex"),
-            "-interaction=nonstopmode",
-            "-halt-on-error",
-            "-output-directory",
-            str(workdir),
-            str(tex_path),
-        ],
+        command=[executable, *options, str(workdir), str(tex_path)],
         timeout_seconds=int(arguments.get("timeout_seconds") or 60),
-        tool_id="pdflatex",
-        env_id="windows-command",
+        tool_id=compiler,
+        env_id="local-command",
         side_effect_level="P2_local_file_write",
         expected_outputs=[str(pdf_path)],
         workdir=str(workdir),
-        qualification_boundary="pdflatex minimal compile result only",
+        qualification_boundary=f"{compiler} minimal compile result only",
     )
+    result["compiler"] = compiler
     result["workdir"] = str(workdir)
     result["pdf_path"] = str(pdf_path)
     return result
