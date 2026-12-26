@@ -49,12 +49,12 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             "spectroscopy_compare_experiment",
-            "Compare computed and experimental peak positions.",
+            "Compare each experiment to its nearest computed peak in the same units. Zero tolerance requires an exact match.",
             object_schema(
                 {
                     "computed_peaks": {"type": "array", "items": {"type": "object"}},
                     "experimental_peaks": {"type": "array", "items": {"type": "number"}},
-                    "tolerance": {"type": "number"},
+                    "tolerance": {"type": "number", "minimum": 0, "default": 25.0},
                 }
             ),
             spectroscopy_compare_experiment,
@@ -72,21 +72,33 @@ def spectroscopy_profile(_arguments: JsonDict) -> JsonDict:
     )
 
 
+def _number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = float(value.replace("D", "E").replace("d", "e") if isinstance(value, str) else value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def spectroscopy_parse_gaussian_freq(arguments: JsonDict) -> JsonDict:
     text = str(arguments.get("text") or "")
     if arguments.get("path"):
         path = Path(str(arguments["path"])).resolve()
         text = path.read_text(encoding="utf-8", errors="replace")
     peaks = []
-    current_freqs: list[float] = []
+    current = []
     for line in text.splitlines():
-        if "Frequencies --" in line:
-            current_freqs = [float(item) for item in re.findall(r"[+-]?\d+(?:\.\d+)?", line)]
-            peaks.extend({"frequency": value, "intensity": 1.0} for value in current_freqs)
-        if "IR Inten" in line and current_freqs:
-            intensities = [float(item) for item in re.findall(r"[+-]?\d+(?:\.\d+)?", line)]
-            for peak, intensity in zip(peaks[-len(current_freqs) :], intensities, strict=False):
-                peak["intensity"] = intensity
+        if match := re.match(r"\s*Frequencies\s+-{2,}\s+(.*)", line):
+            values = match.group(1).split()
+            current = [{"frequency": _number(item), "intensity": None} for item in values]
+            peaks.extend(current)
+        if current and (match := re.match(r"\s*IR Inten\s+-{2,}\s+(.*)", line)):
+            values = match.group(1).split()
+            for peak, intensity in zip(current, values, strict=False):
+                peak["intensity"] = _number(intensity)
+            current = []
     return boundary(
         {"peaks": peaks, "peak_count": len(peaks)}, status="ok", side_effect_level="P0_readonly"
     )
@@ -101,7 +113,7 @@ def spectroscopy_broaden_ir(arguments: JsonDict) -> JsonDict:
     step = float(arguments.get("step", 2.0))
     if (
         not all(math.isfinite(v) for v in (fwhm, x_min, x_max, step))
-        or fwhm <= 0
+        or sigma <= 0
         or step <= 0
         or x_max < x_min
     ):
@@ -119,14 +131,18 @@ def spectroscopy_broaden_ir(arguments: JsonDict) -> JsonDict:
             status="BLOCK",
             side_effect_level="P0_readonly",
         )
+    values = [(_number(p.get("frequency")), _number(p.get("intensity", 1))) for p in peaks]
+    if any(f is None or intensity is None for f, intensity in values):
+        return boundary(
+            {"blockers": ["invalid_spectrum_peak"]}, status="BLOCK", side_effect_level="P0_readonly"
+        )
     xy = []
     for index in range(int(count_ratio) + 1):
         x = x_min + index * step
         y = 0.0
-        for peak in peaks:
-            freq = float(peak.get("frequency") or 0.0)
-            intensity = float(peak.get("intensity", 1.0))
-            y += intensity * math.exp(-0.5 * ((x - freq) / sigma) ** 2)
+        for freq, intensity in values:
+            z = (x - freq) / sigma
+            y += intensity * math.exp(-0.5 * z * z)
         xy.append([round(x, 6), y])
     return boundary(
         {"xy": xy, "point_count": len(xy)}, status="ok", side_effect_level="P0_readonly"
@@ -153,13 +169,13 @@ def spectroscopy_export_xy(arguments: JsonDict) -> JsonDict:
 
 
 def spectroscopy_compare_experiment(arguments: JsonDict) -> JsonDict:
-    computed = [
-        float(row.get("frequency"))
-        for row in arguments.get("computed_peaks") or []
-        if row.get("frequency") is not None
-    ]
-    experimental = [float(value) for value in arguments.get("experimental_peaks") or []]
-    tolerance = float(arguments.get("tolerance") or 25.0)
+    computed = [_number(row.get("frequency")) for row in arguments.get("computed_peaks") or []]
+    experimental = [_number(value) for value in arguments.get("experimental_peaks") or []]
+    tolerance = _number(arguments.get("tolerance", 25.0))
+    if tolerance is None or tolerance < 0 or None in computed or None in experimental:
+        return boundary(
+            {"blockers": ["invalid_peak_comparison"]}, status="BLOCK", side_effect_level="P0_readonly"
+        )
     matches = []
     for exp in experimental:
         nearest = min(computed, key=lambda value: abs(value - exp)) if computed else None

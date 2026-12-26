@@ -86,12 +86,11 @@ if not _configured_main_python.is_file():
     )
 B_DRIVE_MAIN_PYTHON = _configured_main_python
 B_DRIVE_MAIN_SCRIPTS = B_DRIVE_MAIN_PYTHON.parent
-B_DRIVE_DEFECTS_PYTHON = Path(
-    os.environ.get(
-        "CHEM_COMPUTE_DEFECTS_PYTHON",
-        str(environment_python(B_DRIVE_RUNTIME_ROOT / ".venvs" / "defects")),
-    )
-)
+_defects_python = environment_python(B_DRIVE_RUNTIME_ROOT / ".venvs" / "defects")
+B_DRIVE_DEFECTS_PYTHON = Path(os.environ.get(
+    "CHEM_COMPUTE_DEFECTS_PYTHON",
+    str(_defects_python if _defects_python.is_file() else B_DRIVE_MAIN_PYTHON),
+)).expanduser()
 B_DRIVE_MD_POST_PYTHON = Path(
     os.environ.get(
         "CHEM_COMPUTE_MD_POST_PYTHON",
@@ -302,6 +301,11 @@ def local_command_path(tool_id: str) -> str:
             raise ValueError(f"configured_command_not_found: CHEM_COMPUTE_COMMAND_{key}")
         return resolved
     resolved = shutil.which(tool_id)
+    if resolved is None and tool_id == "defects-python":
+        resolved = shutil.which(str(B_DRIVE_DEFECTS_PYTHON))
+    if resolved is None and tool_id in {"dvc", "pydefect", "shakenbreak", "vise"}:
+        scripts = B_DRIVE_MAIN_SCRIPTS if tool_id == "dvc" else B_DRIVE_DEFECTS_PYTHON.parent
+        resolved = shutil.which(str(scripts / tool_id))
     if resolved is None and tool_id == "vaspkit" and os.name != "nt":
         # Desktop launches can omit the user's bin directory from PATH.
         resolved = shutil.which(str(Path.home() / ".local" / "bin" / "vaspkit"))

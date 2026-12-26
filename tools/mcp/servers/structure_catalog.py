@@ -665,10 +665,10 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_from_pubchem",
-            description="Fetch a PubChem compound record and build coordinates with RDKit/PubChemPy.",
+            description="Resolve a unique PubChem name and embed its isomeric SMILES with RDKit. Return CID and source SMILES.",
             input_schema=object_schema(
                 {
-                    "query": {"type": "string"},
+                    "query": {"type": "string", "minLength": 1},
                     "output_path": {"type": "string"},
                     "output_format": {"type": "string"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600},

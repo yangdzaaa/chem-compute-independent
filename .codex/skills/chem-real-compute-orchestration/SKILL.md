@@ -21,6 +21,8 @@ For interpreting scheduler outcomes, retrieve `review:R17` and `review:R18`, or 
 
 ## Core Rule
 
+桌面运行时可用 `defect_profile` 检查解释器和命令位置，再调用 `defect_python_probe` 核对各库的 `available`。显式指定的 `CHEM_COMPUTE_DEFECTS_PYTHON` 优先。没有独立缺陷环境时使用主解释器。DVC 和缺陷工具在显式命令及 PATH 之外还会查找相应解释器同级的命令。使用 `ml_data_dvc_version` 验证 DVC。探测成功仅能说明本机依赖可用。
+
 连接中断或进程重启后，按[结果恢复与证据核对](references/storage.md)读取原任务、核对输出身份。回执丢失时先对账，不能据此重投。
 
 进程回执的 stdout_bytes_seen 和 stdout_sha256 描述收到的流。普通日志仅展示尾部，检查 stdout_truncated。清单等结构化回读发生 structured_stdout_truncated 时分批查询或走完整文件传输并核对文件哈希。超时或非零退出不能用局部输出推断数据完整，提交状态不明先对账。

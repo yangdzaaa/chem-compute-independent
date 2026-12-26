@@ -23,6 +23,12 @@ Use `chem_compute_project_*` or the applicable domain tool first for every ML op
 
 ## Ordinary Work: assist and reproducible
 
+用 `ml_train_inspect_metrics` 读单个 JSON 对象或其 `metrics` 对象。例如将 `{"metrics":{"rmse":0.02,"mae":0.01}}` 保存为项目中的 metrics.json。零值有效。布尔值、非有限值、重名键、空对象或缺少指定指标时返回 `invalid`，需从训练输出核实原始数值。通过检查只说明格式和必需字段可用，比较模型前再对照单位、划分和样本编号。
+
+```json mcp=ml_train_inspect_metrics case=finite_metrics
+{"server":"ml-train","tool":"ml_train_inspect_metrics","arguments":{"path":"/path/to/project/metrics.json","required_metrics":["rmse"]}}
+```
+
 For repeated local scoring, use `checkpoint=true` and `compact=true` with explicit `threads` and `adsorption.adsorbate_indices`. Inspect `records[].adsorption_summary` for raw and active forces and, after short relaxation, initial and final geometry and identity changes. Use `details_path` and `details_sha256` for atomic data. Cache reuse does not establish model validity.
 
 Chem Compute MCP is actively improving. Confirm an apparent missing or incomplete capability against live discovery, then use the authorized direct route for ordinary work if it can complete the same operation. Record the exact MCP gap and direct-route outcome as described in `chem-real-compute-orchestration`; keep it separate from model or scientific qualification. `controlled` gates still apply.

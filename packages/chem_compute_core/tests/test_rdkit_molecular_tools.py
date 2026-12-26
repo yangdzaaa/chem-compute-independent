@@ -13,6 +13,34 @@ def worker():
     return importlib.import_module("servers.rdkit_molecules")
 
 
+def test_pubchem_retains_stereochemistry_and_identity(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from rdkit import Chem
+
+    pcp = pytest.importorskip("pubchempy")
+    smiles = "C[C@H](O)C(=O)O"
+    compound = SimpleNamespace(cid=123, smiles=smiles, canonical_smiles="CC(O)C(=O)O")
+    records = [compound]
+    monkeypatch.setattr(pcp, "get_compounds", lambda query, namespace: records)
+    output = tmp_path / "chiral.sdf"
+    result = worker().run_request("from_pubchem", {"query": "sample", "output_path": str(output)})
+    assert result["pubchem_cid"] == 123 and result["source_smiles"] == smiles
+    assert result["geometry_source"] == "ETKDGv3"
+    molecule = Chem.SDMolSupplier(str(output))[0]
+    assert Chem.MolToSmiles(molecule) == Chem.MolToSmiles(Chem.MolFromSmiles(smiles))
+    for rows, reason in (
+        ([], "pubchem_not_found"),
+        ([compound, compound], "pubchem_ambiguous_name"),
+        ([SimpleNamespace(canonical_smiles="CC")], "pubchem_isomeric_smiles_missing"),
+    ):
+        records[:] = rows
+        failed = tmp_path / f"{reason}.sdf"
+        result = worker().run_request("from_pubchem", {"query": "sample", "output_path": str(failed)})
+        assert result["blockers"] == [reason]
+        assert not failed.exists()
+
+
 def ethanol():
     from rdkit import Chem
     from rdkit.Chem import AllChem

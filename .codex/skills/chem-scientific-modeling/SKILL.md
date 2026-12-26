@@ -87,6 +87,12 @@ VASP 的选择性动力学始终按 Direct 分量解释，包括 Cartesian 坐�
 
 ## Local scientific references
 
+用 `structure_from_pubchem` 按名称查找唯一化合物。先核对 `pubchem_cid`、`source_smiles` 的手性、同位素和电荷。返回坐标由 RDKit 生成，只是初始构型。需要保存键和手性时选 SDF。遇到同名多条记录或缺少异构 SMILES 时，改用更明确的名称或核实过的 `structure_from_smiles`。示例使用未占用的输出路径，水的 CID 应为 962。
+
+```json mcp=structure_from_pubchem case=water_identity
+{"server":"structure","tool":"structure_from_pubchem","arguments":{"query":"water","output_path":"/project/water.sdf","output_format":"sdf","timeout_seconds":30}}
+```
+
 先按问题查[判断与复算](references/decisions.md)。MOD01–07 选分子状态、构象和电荷，MOD08–16 建晶胞、表面与路径，MOD17–24 检验界面、磁序、溶剂和边界条件。MOD25–32 查 XYZ、轨迹取帧、POSCAR 速度排序、CIF 占据与网格错位。[审阅笔记索引](references/expert.md)另列入门示例。
 
 库内引用的 @数字 表示从 0 起的段号，@T数字 表示从 1 起的表序号，@meta 表示记录字段。先区分来源实测、文献推断和教学算例，再用当前输入复核，引用时保留题号和原始记录号。

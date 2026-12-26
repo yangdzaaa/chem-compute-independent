@@ -81,6 +81,12 @@ Use `field_cache` to inspect a project's rebuildable field cache. Supply `parame
 
 ## Local scientific references
 
+用 `spectroscopy_compare_experiment` 逐个查找最近峰。计算值、实验值和容差须同单位，省略容差时为 25，显式填 0 仅接受完全相同的数值。示例的两个实验峰应分别匹配和不匹配。这是位置对照，不能据此认定振动归属。Gaussian 输出缺少强度时仍可比峰位，强度为 null 的峰不能直接展宽，须先补齐对应频率段的 IR 数据。
+
+```json mcp=spectroscopy_compare_experiment case=exact_peaks
+{"server":"spectroscopy","tool":"spectroscopy_compare_experiment","arguments":{"computed_peaks":[{"frequency":100}],"experimental_peaks":[100,101],"tolerance":0}}
+```
+
 先按问题查[判断与复算](references/decisions.md)。AN01–06 核对电化学信号与归一化，AN07–13 复核电荷、成键和路径，AN14–17 处理统计、表格冲突与声子稳定性。[审阅笔记索引](references/expert.md)另列入门示例。
 
 库内引用的 @数字 表示从 0 起的段号，@T数字 表示从 1 起的表序号，@meta 表示记录字段。先区分来源实测、文献推断和教学算例，再用当前输入复核，引用时保留题号和原始记录号。

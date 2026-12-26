@@ -125,15 +125,22 @@ def prepare_molecule(action: str, args: dict[str, Any]) -> dict[str, Any]:
     if fmt not in {"xyz", "mol", "sdf"}:
         raise PreparationError("unsupported_molecular_output_format")
     args = dict(args)
+    identity = {}
     if action == "from_pubchem":
         import pubchempy as pcp
 
-        compounds = pcp.get_compounds(args["query"], "name", record_type="3d") or pcp.get_compounds(
-            args["query"], "name"
-        )
+        # ETKDG builds its own conformer. PubChem's 3-D records can omit SMILES.
+        compounds = pcp.get_compounds(args["query"], "name")
         if not compounds:
             raise PreparationError("pubchem_not_found")
-        args["smiles"] = compounds[0].canonical_smiles
+        if len(compounds) != 1:
+            raise PreparationError("pubchem_ambiguous_name")
+        record = compounds[0]
+        smiles = getattr(record, "smiles", None) or getattr(record, "isomeric_smiles", None)
+        if not smiles:
+            raise PreparationError("pubchem_isomeric_smiles_missing")
+        args["smiles"] = smiles
+        identity = {"pubchem_cid": record.cid, "source_smiles": smiles}
     embed = args.get("embed_3d", True)
     optimize = args.get("optimize", embed)
     if not embed and optimize:
@@ -212,6 +219,7 @@ def prepare_molecule(action: str, args: dict[str, Any]) -> dict[str, Any]:
             "output_format": fmt,
             "coordinate_dimension": 3 if mol.GetConformer(selected).Is3D() else 2,
             "geometry_source": geometry_source,
+            **identity,
             "conformer_count": len(conf_ids),
             "selected_conformer_id": selected,
             "conformers": results,

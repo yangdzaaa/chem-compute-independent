@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -359,11 +360,11 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="ml_train_inspect_metrics",
-            description="Inspect metrics JSON for required numeric metrics.",
+            description="Inspect unique, finite numeric metrics in a JSON object or its metrics field.",
             input_schema=object_schema(
                 {
                     "path": {"type": "string"},
-                    "required_metrics": {"type": "array", "items": {"type": "string"}},
+                    "required_metrics": {"type": "array", "items": {"type": "string", "minLength": 1}},
                 },
                 required=["path"],
             ),
@@ -1071,13 +1072,41 @@ def ml_train_create_run_manifest(arguments: JsonDict) -> JsonDict:
 
 def ml_train_inspect_metrics(arguments: JsonDict) -> JsonDict:
     path = Path(str(arguments["path"])).resolve()
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    metrics = payload.get("metrics", payload)
-    required = [str(item) for item in arguments.get("required_metrics") or []]
+    required = arguments.get("required_metrics") or []
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate_metric_key")
+        return obj
+
+    blockers = []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+        metrics = payload.get("metrics", payload) if isinstance(payload, dict) else None
+        if not isinstance(metrics, dict) or not metrics:
+            blockers.append("nonempty_metrics_object_required")
+            metrics = {}
+    except OSError:
+        blockers.append("metrics_file_unreadable")
+        metrics = {}
+    except (ValueError, RecursionError) as exc:
+        blockers.append("duplicate_metric_key" if str(exc) == "duplicate_metric_key" else "invalid_metrics_json")
+        metrics = {}
     missing = [name for name in required if name not in metrics]
-    non_numeric = [name for name, value in metrics.items() if not isinstance(value, int | float)]
+    non_numeric = [
+        name for name, value in metrics.items()
+        if type(value) not in (int, float) or (isinstance(value, float) and not math.isfinite(value))
+    ]
+    if missing:
+        blockers.append("required_metrics_missing")
+    if non_numeric:
+        blockers.append("finite_numeric_metrics_required")
+        for name in non_numeric:
+            metrics[name] = None
     return {
-        "status": "ok" if not missing and not non_numeric else "invalid",
+        "status": "invalid" if blockers else "ok",
+        "blockers": blockers,
         "path": str(path),
         "metric_count": len(metrics),
         "missing": missing,
