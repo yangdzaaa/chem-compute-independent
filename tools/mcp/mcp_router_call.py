@@ -44,6 +44,8 @@ def _select_fields(response: JsonDict, fields: list[str]) -> None:
     job_read = response.get("canonical_tool") in {"remote_job_detail", "remote_slurm_queue"}
     if response["status"] != "ok" and not (job_read and response["status"] == "partial"):
         return
+    if response.get("result_status") == "unknown":
+        return
     if not isinstance(result, dict):
         return
     # Preserve complete failure receipts and the identity of any external operation.
@@ -62,14 +64,31 @@ def _select_fields(response: JsonDict, fields: list[str]) -> None:
         "job_id", "JobId", "task_id", "candidate_id", "id", "job_ids", "missing_job_ids",
         "workdir_mismatch_job_ids", "accounting_unavailable", "parse_failures", "issues",
         "fatal_markers", "warning_classes", "failure_reason", "stage_response", "retry_permitted",
+        "force_source", "energy_source", "ionic_steps_source", "threshold_source",
+        "newer_force_block_incomplete", "path_status", "resolved_workdir",
+        "deadline_exceeded", "timed_out", "terminal_state", "freshness_status",
+        "scheduler_terminal_confirmed", "can_unlock_dependencies",
     }
     if response["status"] == "partial":
         keep.update({"failed_by_job", "execution"})
     if response.get("canonical_tool") == "remote_node_status":
         keep.update({"node", "query", "parse_status", "execution_status", "eligible_reason"})
+    if response.get("canonical_tool") in {"remote_vasp_monitor_snapshot", "remote_vasp_progress"}:
+        keep.update({"workdir", "requested_job_ids", "queue_completeness", "errors_by_job"})
     if response.get("canonical_tool") == "remote_job_detail":
         keep.update({"SchedulerJobId", "ArrayJobId", "ArrayTaskId", "scheduler_timezone"})
     response["result"], response["selection"] = select_result_fields(result, fields, keep)
+
+
+def _invalid_mode(exc: ValueError, server, requested_server, tool) -> JsonDict:
+    return mcp_invocation_envelope({
+        "requested_tool": tool, "canonical_tool": None, "compatibility_alias_used": False,
+        "handler_executed": False, "call_status": "error", "result_status": "failed",
+        "error": canonical_mcp_error(
+            code="invalid_execution_mode", message=str(exc),
+            details={"allowed_modes": [item.value for item in ExecutionMode]},
+        ),
+    }, server=server, requested_server=requested_server)
 
 
 def _local_batch(arguments: JsonDict) -> JsonDict:
@@ -77,9 +96,12 @@ def _local_batch(arguments: JsonDict) -> JsonDict:
     requested_server = arguments.get("server")
     server = "compute" if mixed else normalize_compute_server_name(requested_server)
     tool = "chem_compute_call_tool" if mixed else arguments.get("tool", "")
-    mode = normalize_execution_mode(
-        arguments.get("execution_mode"), default=active_execution_mode() or configured_execution_mode()
-    )
+    try:
+        mode = normalize_execution_mode(
+            arguments.get("execution_mode"), default=active_execution_mode() or configured_execution_mode()
+        )
+    except ValueError as exc:
+        return _invalid_mode(exc, server, requested_server, tool)
     common = arguments.get("arguments") or {}
     items = arguments["batch"]
     valid = (
@@ -254,27 +276,7 @@ def _dispatch_domain_call(
             arguments.get("execution_mode"), default=active_execution_mode() or configured_execution_mode()
         )
     except ValueError as exc:
-        outcome = {
-            "requested_tool": raw_tool,
-            "canonical_tool": None,
-            "compatibility_alias_used": False,
-            "handler_executed": False,
-            "call_status": "error",
-            "result_status": "failed",
-            "payload": None,
-            "error": canonical_mcp_error(
-                code="invalid_execution_mode",
-                message=str(exc),
-                details={"allowed_modes": [item.value for item in ExecutionMode]},
-            ),
-        }
-        return mcp_invocation_envelope(
-            outcome,
-            server=server,
-            requested_server=raw_server,
-            server_alias_used=None,
-            execution_mode=execution_mode.value if "execution_mode" in locals() else None,
-        )
+        return _invalid_mode(exc, server, raw_server, raw_tool)
     if server not in compute_domain_servers():
         outcome: JsonDict = {
             "requested_tool": raw_tool,

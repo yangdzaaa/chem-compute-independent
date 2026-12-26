@@ -41,11 +41,15 @@ def mcp_business_result_status(payload: JsonDict) -> str:
     )
     if raw_status in {"block", "blocked", "denied"}:
         return "blocked"
+    # A lifecycle REVIEW can wrap an unconfirmed submission or a failed
+    # readback of a job already accepted by the scheduler.
+    target = payload.get("target_result_status") if payload.get("action") == "submit" else None
     if raw_status in {
         "error",
         "fail",
         "failed",
         "failure",
+        "failed_after_submit",
         "format_error",
         "invalid",
         "invalid_configuration",
@@ -59,7 +63,7 @@ def mcp_business_result_status(payload: JsonDict) -> str:
         "remote_unreachable",
         "permission_denied",
         "scheduler_mismatch",
-    }:
+    } or target == "failed_after_submit":
         return "failed"
     if (
         raw_status
@@ -69,6 +73,7 @@ def mcp_business_result_status(payload: JsonDict) -> str:
             "in_progress",
             "incomplete",
             "uncertain",
+            "submission_result_unknown",
             "partial",
             "partial_ok",
             "partial_failed",
@@ -78,9 +83,11 @@ def mcp_business_result_status(payload: JsonDict) -> str:
         }
         or payload.get("completeness") == "partial"
         or payload.get("submission_uncertain") is True
+        or payload.get("scheduler_submit_outcome_known") is False
+        or target == "submission_result_unknown"
     ):
         return "partial"
-    if raw_status:
+    if raw_status and raw_status != "unknown":
         return "ok"
     return "unknown"
 
@@ -175,10 +182,16 @@ def _compact_vasp_submission_receipt(submission: JsonDict) -> JsonDict:
             "input_identity",
             "submission_attempted",
             "submission_performed",
+            "submission_uncertain",
+            "scheduler_job_id",
+            "scheduler_submit_outcome_known",
+            "resubmission_permitted",
+            "failure_reason",
             "retry_permitted",
             "next_action",
             "recording_error",
             "reviewed_slurm_script_sha256",
+            "submitted_script_sha256",
             "script_sha256",
             "resource_plan_sha256",
             "stack_limit",
