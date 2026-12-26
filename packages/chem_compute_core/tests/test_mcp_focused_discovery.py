@@ -15,6 +15,8 @@ from _mcp_test_helpers import (
     call_mcp_tool,
     initialize_mcp,
     mcp_request,
+    portable_test_binding,
+    router_stdio_parameters,
     skill_example,
     start_mcp_server,
 )
@@ -341,38 +343,74 @@ def test_skill_spectrum_batch_delta_details_and_recovery(tmp_path):
         assert not denied["handler_executed"]
 
 
-def test_inline_cache_recovers_if_stdio_writer_is_killed(tmp_path):
-    import os
+def _local_router(project):
+    return router_stdio_parameters(
+        project, CHEM_COMPUTE_AUTHORITY_DB="", CHEM_COMPUTE_TASK_AUTHORITY_DSN="",
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+
+
+def _instrumented_router(params, setup):
+    """Install a test hook in the same runtime as the ordinary recovery client."""
     import subprocess
-    import sys
+
+    binding = portable_test_binding()
+    if binding:
+        # The manager execs a new interpreter. Use the resolved release launcher
+        # and inject only after it verifies the files and establishes sys.path.
+        entry = binding[1] / "launch.py"
+        bootstrap = """
+import runpy, sys
+entry, setup = sys.argv[1:]
+sys.argv = [entry]
+run = runpy.run_module
+def instrument(name, *args, **kwargs):
+    if name == "chem_mcp_server":
+        runpy.run_module = run
+        exec(setup, {})
+    return run(name, *args, **kwargs)
+runpy.run_module = instrument
+runpy.run_path(entry, run_name="__main__")
+"""
+    else:
+        entry = params.args[0]
+        bootstrap = """
+import runpy, sys
+from pathlib import Path
+entry, setup = sys.argv[1:]
+sys.argv = [entry]
+sys.path.insert(0, str(Path(entry).parent))
+exec(setup, {})
+runpy.run_path(entry, run_name="__main__")
+"""
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("CHEM_", "PYTHON"))}
+    return subprocess.Popen(
+        [params.command, "-I" if binding else "-B", "-c", bootstrap, str(entry), setup],
+        cwd=params.cwd,
+        env={**env, **params.env},
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
+def test_inline_cache_recovers_if_stdio_writer_is_killed(tmp_path):
     from time import monotonic, sleep
 
-    from _mcp_test_helpers import ROOT, mcp_notification
+    from _mcp_test_helpers import mcp_notification
 
     request = skill_example(
         "chem-real-compute-orchestration",
         "md_analysis_diffusion_from_msd",
         case="reusable-inline-msd",
     )
-    env = dict(
-        os.environ,
-        CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path),
-        CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path),
-        CHEM_COMPUTE_AUTHORITY_DB="",
-        CHEM_COMPUTE_TASK_AUTHORITY_DSN="",
-        PYTHONPATH=os.pathsep.join(
-            map(str, [ROOT / "tools/mcp", *sorted((ROOT / "packages").glob("*/src"))])
-        ),
-    )
+    params = _local_router(tmp_path)
     with ExitStack() as stack:
         writer = stack.enter_context(
-            subprocess.Popen(
-                [
-                    sys.executable,
-                    "-B",
-                    "-c",
-                    """
-import os, runpy
+            _instrumented_router(
+                params,
+                """
+import os
 from pathlib import Path
 from time import sleep
 import mcp_read_cache
@@ -383,19 +421,13 @@ def paused(path, key, result):
     sleep(20)
     save(path, key, result)
 mcp_read_cache._write = paused
-runpy.run_path("tools/mcp/chem_mcp_server.py", run_name="__main__")
 """,
-                ],
-                cwd=ROOT,
-                env=env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
             )
         )
         stack.callback(writer.kill)
-        reader = stack.enter_context(start_mcp_server("compute", env_overrides=env))
+        reader = stack.enter_context(start_mcp_server("compute", env_overrides=params.env))
         stack.callback(reader.terminate)
+        versions = []
         for proc in (writer, reader):
             initialize_mcp(proc)
             servers = call_mcp_tool(proc, "chem_compute_list_servers", {"compact": True}, 2)
@@ -414,6 +446,8 @@ runpy.run_path("tools/mcp/chem_mcp_server.py", run_name="__main__")
                 request["arguments"] | request["batch"][0]["arguments"],
                 found["tools"][0]["inputSchema"],
             )
+            versions.append(found["tools"][0]["schema_version"])
+        assert versions[0] == versions[1]
         payload = dict(name="chem_compute_call_tool", arguments=request)
         mcp_notification(writer, dict(jsonrpc="2.0", method="tools/call", id=4, params=payload))
         gate = tmp_path / "writing"
@@ -1588,32 +1622,17 @@ def test_catalog_cache_disk_write_failure_leaves_discovery_usable(tmp_path, monk
 
 
 def test_versioned_read_batch_skill_across_sdk_and_text_clients(tmp_path):
-    import os
-    import sys
-
     import anyio
-    from _mcp_test_helpers import ROOT
     from mcp.client.stdio import stdio_client
 
-    from mcp import ClientSession, StdioServerParameters
+    from mcp import ClientSession
 
     example = skill_example(
         "chem-real-compute-orchestration",
         "vasp_kpoints_plan",
         case="versioned-local-read-batch",
     )
-    environment = dict(
-        CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path),
-        CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path),
-        CHEM_COMPUTE_AUTHORITY_DB="",
-        CHEM_COMPUTE_TASK_AUTHORITY_DSN="",
-        CHEM_COMPUTE_REPO_ROOT=str(ROOT),
-        PYTHONDONTWRITEBYTECODE="1",
-        PYTHONPATH=os.pathsep.join(str(path) for path in sorted((ROOT / "packages").glob("*/src"))),
-    )
-    server = StdioServerParameters(
-        command=sys.executable, args=[str(ROOT / "tools/mcp/chem_mcp_server.py")], env=environment
-    )
+    server = _local_router(tmp_path)
 
     async def first_session():
         async with (
@@ -1654,7 +1673,7 @@ def test_versioned_read_batch_skill_across_sdk_and_text_clients(tmp_path):
     assert [row["result"]["mesh"] for row in old_items] == [[2, 2, 1], [4, 4, 1]]
     assert baseline["can_promote_to_success"] is False
     known = {row["id"]: row["result_version"] for row in old_items}
-    second = start_mcp_server("compute", env_overrides=environment)
+    second = start_mcp_server("compute", env_overrides=server.env)
     try:
         initialize_mcp(second)
 
@@ -1760,25 +1779,14 @@ def test_exact_index_uses_persisted_catalog_without_rebuilding_registry(tmp_path
 
 @pytest.mark.parametrize("disconnect", [False, True], ids=["cancel", "disconnect"])
 def test_stdio_interrupted_local_read_cleans_up_and_recovers(tmp_path, disconnect):
-    import os
-    import subprocess
-    import sys
     from select import select
     from time import monotonic, sleep
 
-    from _mcp_test_helpers import ROOT, mcp_notification
+    from _mcp_test_helpers import mcp_notification
 
-    pythonpath = [ROOT / "tools/mcp", *sorted((ROOT / "packages").glob("*/src"))]
-    env = dict(
-        os.environ,
-        PYTHONPATH=os.pathsep.join(map(str, pythonpath)),
-        CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path),
-        CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path),
-        CHEM_COMPUTE_AUTHORITY_DB="",
-        CHEM_COMPUTE_TASK_AUTHORITY_DSN="",
-    )
+    params = _local_router(tmp_path)
     script = """
-import os, runpy
+import os
 from pathlib import Path
 from time import monotonic, sleep
 import mcp_sdk_requests as adapter
@@ -1800,16 +1808,8 @@ def rendering(payload, **options):
         (root / 'abandoned-response').touch()
     return render(payload, **options)
 adapter.invoke_mcp_tool, adapter.mcp_success_call_result = tracked, rendering
-runpy.run_path('tools/mcp/chem_mcp_server.py', run_name='__main__')
 """
-    proc = subprocess.Popen(
-        [sys.executable, "-B", "-c", script],
-        cwd=ROOT,
-        env=env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
+    proc = _instrumented_router(params, script)
 
     def reached(name):
         deadline = monotonic() + 5
@@ -1863,7 +1863,7 @@ runpy.run_path('tools/mcp/chem_mcp_server.py', run_name='__main__')
             reached("finished")
             with ExitStack() as stack:
                 resumed_process = stack.enter_context(
-                    start_mcp_server("compute", env_overrides=env)
+                    start_mcp_server("compute", env_overrides=params.env)
                 )
                 stack.callback(resumed_process.terminate)
                 initialize_mcp(resumed_process)

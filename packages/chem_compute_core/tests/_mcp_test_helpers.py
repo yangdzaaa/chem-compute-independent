@@ -103,18 +103,26 @@ def skill_example(
     return arguments
 
 
-def skill_example_keys(skills_root: Path) -> list[tuple[str, str, str | None]]:
-    """Locate fenced JSON examples. Reading markers never dispatches their tools."""
+def skill_example_locations(skills_root: Path) -> list[tuple[str, str, str | None, str | None]]:
+    """Inventory every example without widening the default skill_example lookup."""
     pattern = re.compile(r"```json mcp=([a-zA-Z0-9_-]+)(?: case=([a-zA-Z0-9_-]+))?")
     markers = []
     for path in sorted(skills_root.glob("*/SKILL.md")):
-        for line in (line for source in _skill_sources(path.parent)
-                     for line in source.read_text(encoding="utf-8").splitlines()):
-            if line.startswith("```json mcp="):
+        references = path.parent / "references"
+        for source in [path, *sorted(references.rglob("*.md"))]:
+            reference = None if source == path else source.relative_to(references).as_posix()
+            for line in source.read_text(encoding="utf-8").splitlines():
+                if not line.startswith("```json mcp="):
+                    continue
                 match = pattern.fullmatch(line)
-                assert match is not None, f"{path}: malformed MCP example marker {line}"
-                markers.append((path.parent.name, *match.groups()))
+                assert match is not None, f"{source}: malformed MCP example marker {line}"
+                markers.append((path.parent.name, *match.groups(), reference))
     return markers
+
+
+def skill_example_keys(skills_root: Path) -> list[tuple[str, str, str | None]]:
+    """Return the original three-field keys. Bind by location for reference examples."""
+    return [item[:3] for item in skill_example_locations(skills_root)]
 
 
 def persistent_authority_fixture(root: Path) -> tuple[Path, dict[str, object]]:

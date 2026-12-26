@@ -12,6 +12,8 @@ For SevenNet and MatterSim use the local project task lifecycle with one CPU pro
 
 Use `chem_compute_list_servers` for routes and `chem_compute_list_tools` for definitions. A summary identifies eligible batch tools. Use `detail="input"` before constructing requests. Full discovery includes schema-valid examples when available. An empty `examples` list means the arguments must be assembled from the schema and actual project inputs. Never treat example values as execution authorization.
 
+Keep the server and canonical name together. Different domains can expose the same name. For `call_with="direct"` invoke the public tool. For `call_with="chem_compute_call_tool"` use the [domain argument examples](adapter-examples.json) as schema illustrations only. In a batch validate each row against its domain after merging any shared arguments. Blank names in `tool`, `tools` or `selections` fail validation. To browse a domain omit the name selector, then copy the exact name into the [named query](../SKILL.md#任务查询与按需读取).
+
 For a large cross-domain input catalog, use the top-level `next_call` for the next page. `delivery.next_call` reads the current page from cache. If a preview omits a continuation or correction, read the corresponding key via `result_path`, for example `["next_call"]`. Keep `catalog_version` and the returned `execution_mode` fixed. After a mismatch use the returned restart request. A cached tools projection keeps the route alongside the chosen columns. Retain versions only for complete definitions you actually hold.
 
 ```json mcp=chem_compute_list_tools case=cross-domain-input-page
