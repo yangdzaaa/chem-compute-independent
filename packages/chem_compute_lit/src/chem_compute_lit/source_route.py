@@ -34,6 +34,9 @@ DATA_SOURCE_TYPES: Final = {
     "dataset",
     "preprint",
 }
+EVIDENCE_CANDIDATE_SOURCE_TYPES: Final = (
+    PRIMARY_RESEARCH_SOURCE_TYPES | OFFICIAL_REFERENCE_SOURCE_TYPES | DATA_SOURCE_TYPES
+)
 
 
 class SourceRouteRequest(BaseModel):
@@ -155,6 +158,8 @@ def _require_non_empty(value: str, field_name: str) -> None:
 def _require_non_empty_list(value: list[str], field_name: str) -> None:
     if not value:
         raise ValueError(f"{field_name} must be non-empty")
+    for index, item in enumerate(value):
+        _require_non_empty(item, f"{field_name}[{index}]")
 
 
 def _require_non_empty_mapping_key(
@@ -172,8 +177,8 @@ def _with_source_policy_fields(candidate: Mapping[str, object]) -> dict[str, obj
     source_type = str(payload["source_type"]).strip().lower()
     evidence_role = str(payload.get("evidence_role", "background")).strip().lower()
     source_class = _source_class(source_type)
-    if source_class == "background_only":
-        payload.update(source_class=source_class, evidence_level="background_only")
+    if source_class in {"background_only", "unclassified"}:
+        payload.update(source_class=source_class, evidence_level=source_class)
         if reason := _rejection_reason(source_class, evidence_role):
             payload["rejection_reason"] = reason
     payload.setdefault("source_class", source_class)
@@ -196,8 +201,8 @@ def _source_class(source_type: str) -> str:
 
 
 def _evidence_level(source_class: str) -> str:
-    if source_class == "background_only":
-        return "background_only"
+    if source_class in {"background_only", "unclassified"}:
+        return source_class
     return "primary_candidate"
 
 

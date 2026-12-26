@@ -6,10 +6,22 @@ import ssl
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from concurrent.futures import Future
+from threading import BoundedSemaphore, Thread
+from time import monotonic
 
+from chem_compute_lit.crossref import normalize_crossref_work
+from chem_compute_lit.identifiers import normalize_doi as _doi
 from chem_mcp_shared import JsonDict, ToolSpec, object_schema, optional_string
 
 USER_AGENT = "ChemComputeMCP/0.1 (metadata smoke; mailto:example@example.com)"
+_HTTP_SLOTS = BoundedSemaphore(4)
+_TIMEOUT = {
+    "type": "integer", "minimum": 1, "maximum": 120, "default": 20,
+    "description": "Overall metadata time budget in seconds. Individual socket waits use up to 8 seconds.",
+}
+_RESULT_LIMIT = {"type": "integer", "minimum": 1, "maximum": 100, "default": 1}
+_NONBLANK = {"type": "string", "pattern": r"\S"}
 
 
 def tools() -> list[ToolSpec]:
@@ -22,33 +34,35 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="literature_crossref_work",
-            description="Fetch Crossref work metadata by DOI.",
+            description="Fetch Crossref work metadata by DOI. Check normalized_doi before reuse.",
             input_schema=object_schema(
-                {"doi": {"type": "string"}, "timeout_seconds": {"type": "integer"}},
+                {"doi": dict(_NONBLANK), "timeout_seconds": dict(_TIMEOUT)},
                 required=["doi"],
             ),
             handler=literature_crossref_work,
+            examples=({"doi": "https://doi.org/10.1103/PhysRevLett.77.3865"},),
         ),
         ToolSpec(
             name="literature_openalex_work",
             description="Fetch a work by DOI, W-number or openalex.org work URL. Supplied IDs must agree.",
             input_schema=object_schema(
                 {
-                    "doi": {"type": "string"},
-                    "openalex_id": {"type": "string"},
-                    "timeout_seconds": {"type": "integer"},
+                    "doi": dict(_NONBLANK),
+                    "openalex_id": dict(_NONBLANK),
+                    "timeout_seconds": dict(_TIMEOUT),
                 }
-            ),
+            ) | {"anyOf": [{"required": ["doi"]}, {"required": ["openalex_id"]}]},
             handler=literature_openalex_work,
+            examples=({"openalex_id": "W1981368803", "doi": "10.1103/PhysRevLett.77.3865"},),
         ),
         ToolSpec(
             name="literature_arxiv_query",
             description="Query arXiv Atom API and return bounded entry metadata.",
             input_schema=object_schema(
                 {
-                    "query": {"type": "string"},
-                    "max_results": {"type": "integer"},
-                    "timeout_seconds": {"type": "integer"},
+                    "query": dict(_NONBLANK),
+                    "max_results": dict(_RESULT_LIMIT),
+                    "timeout_seconds": dict(_TIMEOUT),
                 },
                 required=["query"],
             ),
@@ -56,16 +70,20 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="literature_pubmed_summary",
-            description="Search PubMed and return bounded NCBI esummary metadata.",
+            description=(
+                "Search PubMed or use PMID:10062328 for an exact record. Search and summary "
+                "share timeout_seconds. Returned records include DOI when available."
+            ),
             input_schema=object_schema(
                 {
-                    "term": {"type": "string"},
-                    "retmax": {"type": "integer"},
-                    "timeout_seconds": {"type": "integer"},
+                    "term": dict(_NONBLANK),
+                    "retmax": dict(_RESULT_LIMIT),
+                    "timeout_seconds": dict(_TIMEOUT),
                 },
                 required=["term"],
             ),
             handler=literature_pubmed_summary,
+            examples=({"term": "PMID:10062328", "retmax": 1},),
         ),
     ]
 
@@ -79,34 +97,17 @@ def literature_source_profile(_arguments: JsonDict) -> JsonDict:
     }
 
 
-def _doi(value: object) -> str:
-    raw = str(value or "").strip()
-    if re.match(r"^https?://(?:dx\.)?doi\.org/", raw, re.I):
-        raw = urllib.parse.unquote(urllib.parse.urlsplit(raw).path[1:])
-    raw = re.sub(r"^doi:\s*", "", raw, flags=re.I)
-    if not re.fullmatch(r"10\.\d+(?:\.\d+)*/\S+", raw):
-        raise ValueError("Expected a DOI or doi.org link")
-    return raw
-
-
 def literature_crossref_work(arguments: JsonDict) -> JsonDict:
     doi = _doi(arguments["doi"])
     url = "https://api.crossref.org/works/" + urllib.parse.quote(doi, safe="")
-    payload = http_json(url, int(arguments.get("timeout_seconds") or 20))
+    payload = http_json(url, arguments.get("timeout_seconds", 20))
     message = payload.get("message", {})
-    if not isinstance(message, dict) or _doi(message.get("DOI")).casefold() != doi.casefold():
+    if payload.get("status", "ok") != "ok" or payload.get("error") or not isinstance(message, dict):
+        raise ValueError("Invalid Crossref work response")
+    metadata = normalize_crossref_work(message)
+    if metadata["normalized_doi"] != doi:
         raise ValueError("Crossref returned a different DOI")
-    return {
-        "status": "ok",
-        "source": "crossref",
-        "doi": message.get("DOI"),
-        "title": first(message.get("title")),
-        "type": message.get("type"),
-        "published": message.get("published-print")
-        or message.get("published-online")
-        or message.get("published"),
-        "url": message.get("URL"),
-    }
+    return {"status": "ok", "source": "crossref", **metadata}
 
 
 def _openalex_work_id(value: object) -> str:
@@ -129,17 +130,26 @@ def literature_openalex_work(arguments: JsonDict) -> JsonDict:
     else:
         raise ValueError("doi or openalex_id is required")
     url = "https://api.openalex.org/works/" + urllib.parse.quote(identifier, safe=":/")
-    payload = http_json(url, int(arguments.get("timeout_seconds") or 20))
-    if doi and _doi(payload.get("doi")).casefold() != doi.casefold():
-        raise ValueError("OpenAlex returned a different DOI")
-    if openalex_id and _openalex_work_id(payload.get("id")) != openalex_id:
+    payload = http_json(url, arguments.get("timeout_seconds", 20))
+    ids = payload.get("ids", {})
+    if payload.get("error") or not isinstance(ids, dict):
+        raise ValueError("Invalid OpenAlex work response")
+    returned_id = _openalex_work_id(payload.get("id"))
+    if (openalex_id and returned_id != openalex_id) or (
+        ids.get("openalex") and _openalex_work_id(ids["openalex"]) != returned_id
+    ):
         raise ValueError("OpenAlex returned a different work ID")
+    returned_doi = _doi(payload["doi"]) if payload.get("doi") else None
+    if (doi and returned_doi != doi) or (ids.get("doi") and _doi(ids["doi"]) != returned_doi):
+        raise ValueError("OpenAlex returned a different DOI")
     return {
         "status": "ok",
         "source": "openalex",
         "id": payload.get("id"),
+        "openalex_id": returned_id,
         "doi": payload.get("doi"),
-        "title": payload.get("title"),
+        "normalized_doi": returned_doi,
+        "title": normalize_space(payload.get("title")),
         "type": payload.get("type"),
         "publication_year": payload.get("publication_year"),
     }
@@ -147,22 +157,30 @@ def literature_openalex_work(arguments: JsonDict) -> JsonDict:
 
 def literature_arxiv_query(arguments: JsonDict) -> JsonDict:
     query = str(arguments["query"])
-    max_results = int(arguments.get("max_results") or 1)
+    max_results = arguments.get("max_results", 1)
     params = urllib.parse.urlencode(
         {"search_query": f"all:{query}", "start": 0, "max_results": max_results}
     )
     text = http_text(
         "https://export.arxiv.org/api/query?" + params,
-        int(arguments.get("timeout_seconds") or 20),
+        arguments.get("timeout_seconds", 20),
     )
     root = ET.fromstring(text)
     ns = {"atom": "http://www.w3.org/2005/Atom"}
+    if root.tag != "{http://www.w3.org/2005/Atom}feed":
+        raise ValueError("Expected an arXiv Atom feed")
     entries = []
     for entry in root.findall("atom:entry", ns):
+        identifier = text_or_none(entry.find("atom:id", ns))
+        title = normalize_space(text_or_none(entry.find("atom:title", ns)))
+        if not title or not re.fullmatch(r"https?://arxiv\.org/abs/\S+", identifier or ""):
+            raise ValueError("Invalid arXiv record or provider error")
+        if len(entries) >= max_results:
+            raise ValueError("arXiv exceeded max_results")
         entries.append(
             {
-                "id": text_or_none(entry.find("atom:id", ns)),
-                "title": normalize_space(text_or_none(entry.find("atom:title", ns))),
+                "id": identifier,
+                "title": title,
                 "published": text_or_none(entry.find("atom:published", ns)),
             }
         )
@@ -175,47 +193,118 @@ def literature_arxiv_query(arguments: JsonDict) -> JsonDict:
     }
 
 
+def _pubmed_record(pmid: str, item: object) -> JsonDict:
+    if not isinstance(item, dict) or item.get("error") or item.get("uid") != pmid:
+        raise ValueError("PubMed returned a missing or mismatched record")
+    title = normalize_space(item.get("title"))
+    identifiers = item.get("articleids", [])
+    if not title or not isinstance(identifiers, list):
+        raise ValueError("PubMed returned incomplete metadata")
+    dois = set()
+    for identifier in identifiers:
+        if not isinstance(identifier, dict):
+            raise ValueError("PubMed returned invalid identifiers")
+        if identifier.get("idtype") == "pubmed" and identifier.get("value") != pmid:
+            raise ValueError("PubMed returned conflicting article identifiers")
+        if identifier.get("idtype") == "doi":
+            dois.add(_doi(identifier.get("value")))
+    if len(dois) > 1:
+        raise ValueError("PubMed returned conflicting DOIs")
+    return {
+        "pmid": pmid, "title": title, "pubdate": item.get("pubdate"),
+        "doi": next(iter(dois), None),
+    }
+
+
 def literature_pubmed_summary(arguments: JsonDict) -> JsonDict:
-    term = str(arguments["term"])
-    retmax = int(arguments.get("retmax") or 1)
-    timeout = int(arguments.get("timeout_seconds") or 20)
+    term = str(arguments["term"]).strip()
+    exact = re.fullmatch(r"PMID:\s*([1-9][0-9]*)|([1-9][0-9]*)\s*\[PMID\]", term, re.I)
+    expected = (exact[1] or exact[2]) if exact else None
+    if not expected and term.lower().startswith("pmid:"):
+        raise ValueError("Expected PMID: followed by a positive numeric identifier")
+    search_term = f"{expected}[PMID]" if expected else term
+    retmax = arguments.get("retmax", 1)
+    timeout = arguments.get("timeout_seconds", 20)
+    deadline = monotonic() + timeout
     search_url = (
         "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?"
         + urllib.parse.urlencode(
-            {"db": "pubmed", "term": term, "retmode": "json", "retmax": retmax}
+            {"db": "pubmed", "term": search_term, "retmode": "json", "retmax": retmax}
         )
     )
     search = http_json(search_url, timeout)
-    ids = search.get("esearchresult", {}).get("idlist", [])
+    result = search.get("esearchresult")
+    if not isinstance(result, dict) or result.get("errorlist") or result.get("error") or result.get("ERROR"):
+        raise ValueError("Invalid PubMed search response")
+    ids = result.get("idlist")
+    if (
+        not isinstance(ids, list)
+        or len(ids) > retmax
+        or not all(isinstance(uid, str) and re.fullmatch(r"[1-9][0-9]*", uid) for uid in ids)
+        or len(ids) != len(set(ids))
+        or (expected and ids and ids != [expected])
+    ):
+        raise ValueError("PubMed returned invalid or mismatched PMIDs")
+    if "count" in result:
+        count = str(result["count"])
+        if not count.isdecimal() or min(int(count), retmax) != len(ids):
+            raise ValueError("PubMed search count and ID list disagree")
     if not ids:
         return {"status": "ok", "source": "pubmed", "term": term, "ids": [], "records": []}
     summary_url = (
         "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?"
         + urllib.parse.urlencode({"db": "pubmed", "id": ",".join(ids), "retmode": "json"})
     )
-    summary = http_json(summary_url, timeout)
-    records = []
-    for pmid in ids:
-        item = summary.get("result", {}).get(pmid, {})
-        records.append({"pmid": pmid, "title": item.get("title"), "pubdate": item.get("pubdate")})
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise TimeoutError("PubMed search exhausted the metadata time budget")
+    summary = http_json(summary_url, remaining)
+    items = summary.get("result")
+    uids = items.get("uids") if isinstance(items, dict) else None
+    if not isinstance(uids, list) or not all(isinstance(uid, str) for uid in uids) or sorted(uids) != sorted(ids):
+        raise ValueError("PubMed summary IDs do not match the search")
+    records = [_pubmed_record(pmid, items.get(pmid)) for pmid in ids]
     return {"status": "ok", "source": "pubmed", "term": term, "ids": ids, "records": records}
 
 
-def http_json(url: str, timeout_seconds: int) -> JsonDict:
-    return json.loads(http_text(url, timeout_seconds))
+def http_json(url: str, timeout_seconds: float) -> JsonDict:
+    payload = json.loads(http_text(url, timeout_seconds))
+    if not isinstance(payload, dict) or payload.get("error") or payload.get("ERROR"):
+        raise ValueError("Metadata service returned an invalid response")
+    return payload
 
 
-def http_text(url: str, timeout_seconds: int) -> str:
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    context = ssl.create_default_context()
-    with urllib.request.urlopen(request, timeout=timeout_seconds, context=context) as response:
-        return response.read().decode("utf-8", errors="replace")
+def http_text(url: str, timeout_seconds: float) -> str:
+    # urllib times out individual connection attempts and socket reads. Keep the
+    # client deadline independent and cap outstanding reads even on slow DNS.
+    deadline = monotonic() + timeout_seconds
+    if not _HTTP_SLOTS.acquire(timeout=timeout_seconds):
+        raise TimeoutError("Metadata request capacity exhausted")
+    result: Future[str] = Future()
 
+    def read() -> None:
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            context = ssl.create_default_context()
+            if monotonic() >= deadline:
+                raise TimeoutError("Metadata request timed out")
+            # Reserve time for alternate addresses and PubMed's summary lookup.
+            with urllib.request.urlopen(request, timeout=min(8, timeout_seconds), context=context) as response:
+                body = response.read()
+            if monotonic() >= deadline:
+                raise TimeoutError("Metadata request timed out")
+            result.set_result(body.decode("utf-8"))
+        except Exception as exc:
+            result.set_exception(exc)
+        finally:
+            _HTTP_SLOTS.release()
 
-def first(value: object) -> object:
-    if isinstance(value, list) and value:
-        return value[0]
-    return value
+    try:
+        Thread(target=read, daemon=True, name="literature-metadata").start()
+    except RuntimeError:
+        _HTTP_SLOTS.release()
+        raise
+    return result.result(timeout=max(0, deadline - monotonic()))
 
 
 def text_or_none(element: ET.Element | None) -> str | None:
@@ -223,4 +312,4 @@ def text_or_none(element: ET.Element | None) -> str | None:
 
 
 def normalize_space(value: str | None) -> str | None:
-    return " ".join(value.split()) if value else value
+    return " ".join(value.split()) if isinstance(value, str) else None
