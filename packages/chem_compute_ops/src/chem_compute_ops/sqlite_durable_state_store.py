@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections.abc import Callable
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from chem_compute_core.durable_state import (
+    DurableStateBindingConflict,
     DurableStateKey,
     DurableStateRecord,
     DurableStateWriteReceipt,
@@ -46,6 +48,25 @@ create table if not exists durable_state_record_history (
 
 class DurableStateIntegrityError(ValueError):
     pass
+
+
+def _apply_with_binding(
+    apply: Callable[[DurableStateWriteRequest, bool, dict[str, object] | None], DurableStateWriteReceipt],
+    request: DurableStateWriteRequest,
+    retain_history: bool,
+    history_payload: dict[str, object] | None,
+    binding: DurableStateWriteRequest | None,
+) -> DurableStateWriteReceipt:
+    """Both stores hold the primary lock until this transaction exits."""
+    result = apply(request, retain_history, history_payload)
+    if binding is None or result.status == DurableStateWriteStatus.CONFLICT:
+        return result
+    checked = DurableStateWriteRequest.model_validate(binding.model_dump(mode="python"))
+    if checked.key == request.key or checked.expected_revision != 0:
+        raise DurableStateIntegrityError("durable state binding must create a separate key")
+    if apply(checked, True, None).status == DurableStateWriteStatus.CONFLICT:
+        raise DurableStateBindingConflict("durable state binding already claimed")
+    return result
 
 
 class SqliteDurableStateStore:
@@ -265,6 +286,7 @@ class SqliteDurableStateStore:
         self,
         request: DurableStateWriteRequest,
         *,
+        binding: DurableStateWriteRequest | None = None,
         retain_history: bool = True,
         history_payload: dict[str, object] | None = None,
     ) -> DurableStateWriteReceipt:
@@ -275,8 +297,12 @@ class SqliteDurableStateStore:
             connection = self._connect()
         except sqlite3.Error as exc:
             raise DurableStateIntegrityError("durable state write open failed") from exc
-        try:
-            connection.execute("begin immediate")
+
+        def apply(
+            checked: DurableStateWriteRequest,
+            retain_history: bool,
+            history_payload: dict[str, object] | None,
+        ) -> DurableStateWriteReceipt:
             row = connection.execute(
                 """
                 select scope, entity_id, schema_ref, revision,
@@ -293,7 +319,6 @@ class SqliteDurableStateStore:
                 and current.schema_ref == checked.schema_ref
                 and current.payload_sha256 == requested_sha256
             ):
-                connection.commit()
                 return DurableStateWriteReceipt(
                     status=DurableStateWriteStatus.IDEMPOTENT_REPLAY,
                     current_revision=current.revision,
@@ -302,7 +327,6 @@ class SqliteDurableStateStore:
 
             current_revision = 0 if current is None else current.revision
             if current_revision != checked.expected_revision:
-                connection.commit()
                 return DurableStateWriteReceipt(
                     status=DurableStateWriteStatus.CONFLICT,
                     current_revision=current_revision,
@@ -384,13 +408,18 @@ class SqliteDurableStateStore:
                         record.recorded_at.isoformat(),
                     ),
                 )
-            connection.commit()
             return DurableStateWriteReceipt(
                 status=status,
                 current_revision=record.revision,
                 record=record,
             )
-        except DurableStateIntegrityError:
+
+        try:
+            connection.execute("begin immediate")
+            result = _apply_with_binding(apply, checked, retain_history, history_payload, binding)
+            connection.commit()
+            return result
+        except (DurableStateIntegrityError, DurableStateBindingConflict):
             connection.rollback()
             raise
         except (sqlite3.Error, ValidationError, TypeError, ValueError) as exc:

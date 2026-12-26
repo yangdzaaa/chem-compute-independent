@@ -100,13 +100,18 @@ def test_republishing_retained_index_invalidates_prior_plans(publishers, stale):
     assert peer.count(collection_name=second.active_collection_name, exact=True).count == 2
 
 
-def test_other_publisher_cannot_enter_checked_alias_switch(publishers, monkeypatch):
+@pytest.mark.parametrize("different_roots", [False, True])
+def test_other_publisher_cannot_enter_checked_alias_switch(
+    publishers, monkeypatch, tmp_path, different_roots
+):
     profile, client, peer = publishers
     publish = client.update_collection_aliases
     other = []
 
     def interleave(**kwargs):
         monkeypatch.setattr(client, "update_collection_aliases", publish)
+        if different_roots:
+            monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "other-project"))
         with ThreadPoolExecutor(max_workers=1) as pool:
             other.append(
                 pool.submit(
