@@ -1372,6 +1372,7 @@ def test_window_pairs(series):
     )
     result = profile(**data)
     assert result["sources"][0]["samples"] == 56
+    assert result["sources"][0]["sampling_time_basis"] == "stored_time"
     with pytest.raises(ValueError, match="requested time range"):
         profile(**(data | dict(time_range_ps=[2, 16.25])))
     assert sum(result["probability_mass"]) == pytest.approx(1)
@@ -1382,6 +1383,14 @@ def test_window_pairs(series):
     replay = profile(**(data | dict(trajectory_windows=[split, windows[1]])))
     assert replay["sources"][0]["duplicates_removed"] == 4
     assert replay["probability_mass"] == pytest.approx(result["probability_mass"])
+    clock = dict(dt_ps=0.0125, origin_ps=0, max_step_gap=20, first_step=0)
+    bound = [w | dict(step_clock=clock, distance_pair=[2, 1]) for w in (split, windows[1])]
+    verified = profile(**(data | dict(trajectory_windows=bound)))
+    assert verified["sources"][0]["sampling_time_basis"] == "validated_step_clock"
+    assert verified["sources"][0]["duplicates_removed"] == 4
+    assert verified["probability_mass"] == pytest.approx(result["probability_mass"])
+    with pytest.raises(ValueError, match="differs from umbrella restraint"):
+        profile(**(data | dict(trajectory_windows=bound, distance_pair=[0, 1])))
     with pytest.raises(ValueError, match="reused"):
         profile(
             **(

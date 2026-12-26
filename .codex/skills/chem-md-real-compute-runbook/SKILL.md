@@ -770,6 +770,40 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 在本机 OpenMM 8.6.1 Reference 实测中，分箱宽度从 0.02 降至 0.01 和 0.005 nm 时，邻窗重叠从 7.81% 降至 1.17% 和 0。每窗有效样本估计约 2.8 和 4.5，无法判断 PMF 收敛。用 `min_overlap=0.1` 复核时，首组分箱返回 `weak_neighbor_support`，两种估计器均拒绝计算。这里的 0.1 仅供演示，实际阈值应依据研究目标和采样误差确定。
 
+#### 可解析的距离分布对照
+
+沿用上面的两个中性粒子，将 ε 设为 0，立方盒边长改为 4 nm，第二个粒子的 x 改为 3.7 nm，另存为 `ideal.gro` 和 `ideal.top`。先预览。下例运行一窗的首两段，原参数再调用一次完成剩余两段。依次用中心 0.35、0.45、0.55、0.65 nm 和对应目录 `r35`、`r45`、`r55`、`r65`，每窗的三个种子在示例基础上分别加 0、1、2、3。
+
+```json mcp=md_engine_openmm_run case=ideal_distance
+{
+  "coordinate": "ideal.gro", "topology": "ideal.top", "output_dir": "r35",
+  "seeds": [111, 211, 311], "max_segments": 2, "execute": true, "export_final_frame": true,
+  "distance_umbrella": {"distance_pair": [0, 1], "center": 0.35, "k": 500},
+  "protocol": {
+    "temperature_k": 300, "pressure_bar": 1, "dt_ps": 0.004, "friction_per_ps": 6,
+    "cutoff_nm": 0.8, "max_force_kj_mol_nm": 1, "em_iterations": 30,
+    "nvt_steps": 2500, "npt_steps": 10000, "barostat_interval": 10000, "platform": "Reference",
+    "production_steps": 80000, "segment_steps": 20000, "output_stride": 20
+  }
+}
+```
+
+按种子 111–114、211–214、311–314 组成三套完整网格，依次把 12 份已完成的 `replicas[].bias_window` 原样追加到以下参数的 `trajectory_windows` 数组，再调用。先看重叠，满足算例要求后改为 `overlap_only=false`，增加 `blocks=4`、`reference_bin=25` 和 `replica_pmf_tolerance_kj_mol=0.75`，分别用 WHAM 和 MBAR 求解。
+
+```json mcp=md_analysis_bias case=ideal_distance
+{
+  "topology": "ideal.gro", "distance_pair": [0, 1], "temperature_k": 300, "cv_unit": "nm",
+  "time_range_ps": [50.08, 370], "min_overlap": 0.25, "overlap_only": true,
+  "edges": [0,0.02,0.04,0.06,0.08,0.10,0.12,0.14,0.16,0.18,0.20,0.22,0.24,0.26,0.28,0.30,0.32,0.34,0.36,0.38,0.40,0.42,0.44,0.46,0.48,0.50,0.52,0.54,0.56,0.58,0.60,0.62,0.64,0.66,0.68,0.70,0.72,0.74,0.76,0.78,0.80,0.82,0.84,0.86,0.88,0.90,0.92,0.94,0.96,0.98,1]
+}
+```
+
+新回执带有 `distance_pair`、有序的 `segment_sha256` 和 `step_clock`。分析在截取区间前核对原子对（可反序）、各段内容、首步和逐帧步号与时间。错配时按原输入复用运行目录，恢复缺段或换回匹配的回执，勿删除校验字段来绕过错误。旧回执和外部轨迹可省略这些字段，相应校验无法执行。`sampling_time_basis="validated_step_clock"` 表示按验证后的步号计算统计时间，避免单精度时间相减引入伪间隔变化。无时钟时沿用原始时间。核对 `selected_step_range=[12520,92500]`、每窗 4000 帧、[距离自相关的有效样本](https://pymbar.readthedocs.io/en/stable/timeseries.html)和分块误差。MBAR 的权重有效样本不包含时间相关修正。
+
+对照区间须小于各帧最短盒边的一半。无相互作用粒子的距离分布正比于[球壳体积](https://manual.gromacs.org/current/reference-manual/analysis/radial-distribution-function.html)。箱 [a,b] 的未修正 PMF 为 −RT ln[(b³−a³)/(b−a)] 加常数。将合并 PMF 和解析值分别减去参考箱的值，比较中心 0.35–0.65 nm 的 16 箱。检查副本跨度、前后半段和分箱宽度敏感性。示例阈值只适用于这个小体系的回归对照，压力耦合尝试很少，不能据此判断体积平衡。
+
+本机 OpenMM 8.6.1 Reference 的三套网格中，邻窗直方图重叠为 45.3%–51.3%，各窗有效距离样本约 555–625。上述 16 箱内，WHAM 和 MBAR 相对解析 PMF 的均方根误差都约为 0.11 kJ/mol。将箱宽改成 0.01 nm 并对齐第 50 箱，中心区间内的误差均约为 0.15 kJ/mol。原网格第 32 箱减第 17 箱的解析差为 −3.088 kJ/mol，MBAR 合并估计为 −3.119 kJ/mol。将分析区间分为 [50.08, 210] 和 [210.08, 370] ps 后分别为 −2.815 和 −3.430 kJ/mol。尾部有缺少副本支持和跨度超出容差的箱，全范围的 `consistency.status` 为 `outside_tolerance`。重叠通过和中心区间的误差都不足以证明全程收敛。
+
 #### AMBER 输入
 
 以下 AMBER 示例用 ParmEd 写出的中性两粒子夹具。先预览，换回配对的文件后重试粒子数或周期盒错误。用 `charge_audit` 携带外部参数记录中的原子索引、名称和电荷，逐项比较 OpenMM 解析后的值。核对零基索引以及带符号电荷，纠正后再运行。预览和执行都执行这项检查。执行后将 `interface_inputs.topology` 中的 PRMTOP 与 TRR 一同交给分析。结束测试前用第二次调用续算两个种子。
