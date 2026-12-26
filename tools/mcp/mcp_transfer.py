@@ -1138,11 +1138,26 @@ def remote_transfer_put(arguments: JsonDict, *, process_executor, remote_executo
     )
 
 
+def _upload_workdir(raw_workdir: str | None, source: str | None) -> str | None:
+    """Bind the client cwd to the exact command instead of assuming the server cwd."""
+    if raw_workdir:
+        return str(Path(raw_workdir).expanduser().resolve())
+    if source and (path := Path(source).expanduser()).is_absolute():
+        return str(path.parent.resolve())
+    return None
+
+
+def _upload_operand(value: str, target: str, workdir: str) -> str:
+    remote_path, _ = remote_transfer_reference_path(value, target=target)
+    if remote_path:
+        return value
+    return str((Path(workdir) / Path(value).expanduser()).resolve())
+
+
 def remote_rsync(arguments: JsonDict, *, process_executor) -> JsonDict:
     target = normalize_remote_target(optional_string(arguments.get("target")))
     args = [str(arg) for arg in arguments.get("args") or ["-avz"]]
     raw_workdir = optional_string(arguments.get("workdir"))
-    workdir = str(Path(raw_workdir).expanduser().resolve()) if raw_workdir else None
     raw_source = str(arguments["source"])
     raw_destination = str(arguments["destination"])
     remote_paths, path_blocker = remote_transfer_reference_paths(
@@ -1169,17 +1184,12 @@ def remote_rsync(arguments: JsonDict, *, process_executor) -> JsonDict:
             remote_source_path=remote_source_path,
         )
 
-    def canonical_local_or_remote(value: str) -> str:
-        remote_path, _blocker = remote_transfer_reference_path(value, target=target)
-        if remote_path:
-            return value
-        path = Path(value).expanduser()
-        if not path.is_absolute():
-            path = Path(workdir or PROJECT_ROOT) / path
-        return str(path.resolve())
+    workdir = _upload_workdir(raw_workdir, raw_source)
+    if workdir is None:
+        return remote_policy_block(failure_class="local_path_policy", blocker="local_workdir_required")
 
-    source = canonical_local_or_remote(raw_source)
-    destination = canonical_local_or_remote(raw_destination)
+    source = _upload_operand(raw_source, target, workdir)
+    destination = _upload_operand(raw_destination, target, workdir)
     timeout_seconds = int(arguments.get("timeout_seconds") or 600)
     expected_artifacts = [str(path) for path in arguments.get("expected_outputs") or []]
     resources = dict(arguments.get("resources") or {})
@@ -1296,26 +1306,11 @@ def remote_rclone(arguments: JsonDict, *, process_executor) -> JsonDict:
     raw_source = optional_string(arguments.get("source"))
     raw_destination = optional_string(arguments.get("destination"))
     raw_workdir = optional_string(arguments.get("workdir"))
-    workdir = str(Path(raw_workdir).expanduser().resolve()) if raw_workdir else None
-
-    def canonical_local_or_remote(value: str | None) -> str | None:
-        if value is None:
-            return None
-        remote_path, _blocker = remote_transfer_reference_path(value, target=target)
-        if remote_path:
-            return value
-        path = Path(value).expanduser()
-        if not path.is_absolute():
-            path = Path(workdir or PROJECT_ROOT) / path
-        return str(path.resolve())
-
-    source = canonical_local_or_remote(raw_source)
-    destination = canonical_local_or_remote(raw_destination)
     if subcommand in one_path_commands:
-        if not source:
+        if not raw_source:
             raise ValueError(f"rclone {subcommand} requires source")
     else:
-        if not source or not destination:
+        if not raw_source or not raw_destination:
             raise ValueError(f"rclone {subcommand} requires source and destination")
     remote_paths, path_blocker = remote_transfer_reference_paths(
         [value for value in [raw_source, raw_destination] if value],
@@ -1344,6 +1339,12 @@ def remote_rclone(arguments: JsonDict, *, process_executor) -> JsonDict:
                 blocker="generic_remote_read_requires_remote_transfer_get",
                 remote_source_path=remote_source_path,
             )
+    workdir = _upload_workdir(raw_workdir, raw_source)
+    if workdir is None:
+        return remote_policy_block(failure_class="local_path_policy", blocker="local_workdir_required")
+
+    source = _upload_operand(raw_source, target, workdir)
+    destination = _upload_operand(raw_destination, target, workdir) if raw_destination else None
     timeout_seconds = int(arguments.get("timeout_seconds") or 600)
     expected_artifacts = [str(path) for path in arguments.get("expected_outputs") or []]
     resources = dict(arguments.get("resources") or {})

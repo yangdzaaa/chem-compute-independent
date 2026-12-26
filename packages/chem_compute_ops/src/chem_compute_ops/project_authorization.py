@@ -108,6 +108,26 @@ class AuthorizationTicketRootPolicyError(ValueError):
         super().__init__(code)
 
 
+class _AuthorizationLoader(yaml.SafeLoader):
+    """An ambiguous scope must not silently use the last YAML key."""
+
+    def construct_mapping(self, node: Any, deep: bool = False) -> Any:
+        values = super().construct_mapping(node, deep=deep)
+        if len(values) != len(node.value):
+            raise yaml.YAMLError("duplicate authorization key")
+        return values
+
+
+def _read_authorization(path: Path, code: str) -> JsonDict:
+    try:
+        value = yaml.load(path.read_text(encoding="utf-8"), Loader=_AuthorizationLoader)
+    except (OSError, yaml.YAMLError, ValueError, OverflowError, RecursionError) as exc:
+        raise AuthorizationTicketRootPolicyError(code) from exc
+    if not isinstance(value, dict):
+        raise AuthorizationTicketRootPolicyError(code)
+    return value
+
+
 @contextmanager
 def project_authorization_scope(project_root: str | None, *, read_only: bool = False) -> Iterator[None]:
     """Carry explicit project identity through nested ticket checks without global env changes."""
@@ -222,6 +242,9 @@ _AUTHORIZATION_ROOT_ERROR_MESSAGES = {
     "project_lease_ttl_invalid": "Project authorization lease duration must be between 1 second and 365 days.",
     "project_lease_end_invalid": "项目授权结束时间必须是未来的带时区 ISO-8601 时间。",
     "project_lease_invalid": "Project authorization lease is invalid.",
+    "project_lease_identity_mismatch": "The requested lease ID does not match the authorization record.",
+    "project_lease_ambiguous": "Several project leases share the latest timestamp. Specify project_lease_path.",
+    "project_lease_revocation_record_invalid": "The project lease revocation record is invalid.",
     "project_lease_project_mismatch": "Project authorization lease belongs to a different project.",
 }
 
@@ -263,7 +286,10 @@ def project_lease_schema() -> dict[str, object]:
         "project_root": {"type": "string"},
         "target": {"type": "string"},
         "remote_root": {"type": "string"},
-        "engines": {"type": "array", "items": {"type": "string"}},
+        "engines": {
+            "type": "array", "items": {"type": "string"},
+            "description": "Omit for the project defaults. An empty list authorizes no engines.",
+        },
         "resource_budget": {"type": "string"},
         "resource_limits": {
             "type": "object",
@@ -288,7 +314,10 @@ def project_lease_schema() -> dict[str, object]:
             "description": "Optional project-wide hard cap. Pending and active reservations count. When full, defer before sbatch without attaching dependencies. Separate from per-job nodes.",
         },
         "walltime_budget": {"type": "string", "description": "Use UNLIMITED for no job time cap and omit resource_limits.max_walltime_minutes."},
-        "allowed_operations": {"type": "array", "items": {"type": "string"}},
+        "allowed_operations": {
+            "type": "array", "items": {"type": "string"},
+            "description": "Omit for the project defaults. An empty list authorizes no operations.",
+        },
         "expected_artifacts": {"type": "array", "items": {"type": "string"}},
         "stop_condition": {"type": "string"},
         "purpose": {"type": "string"},
@@ -436,6 +465,11 @@ _PROJECT_RESOURCE_MINIMUMS = {
 def validate_project_execution_limits(arguments: JsonDict) -> JsonDict:
     """Optional explicit caps; never infer GPU, storage or profiles from text."""
     result: JsonDict = {}
+    maximum_project_nodes = arguments.get("max_concurrent_nodes")
+    if maximum_project_nodes is not None and (
+        type(maximum_project_nodes) is not int or maximum_project_nodes < 1
+    ):
+        raise AuthorizationTicketRootPolicyError("project_concurrency_budget_invalid")
     if "resource_limits" in arguments:
         limits = arguments["resource_limits"]
         required = set(_PROJECT_RESOURCE_MINIMUMS)
@@ -464,6 +498,10 @@ def validate_project_execution_limits(arguments: JsonDict) -> JsonDict:
             raise AuthorizationTicketRootPolicyError("project_runner_profiles_invalid")
         result["runner_profile_refs"] = list(refs)
     return result
+
+
+def _valid_scope_names(values: object) -> bool:
+    return isinstance(values, list) and all(isinstance(item, str) and item.strip() for item in values)
 
 
 def authorization_create_project_lease(arguments: JsonDict) -> JsonDict:
@@ -499,24 +537,23 @@ def authorization_create_project_lease(arguments: JsonDict) -> JsonDict:
         raise AuthorizationTicketRootPolicyError("project_lease_ttl_invalid")
     target = str(arguments["target"]).strip()
     resource_budget = str(arguments["resource_budget"]).strip()
-    maximum_project_nodes = arguments.get("max_concurrent_nodes")
-    if maximum_project_nodes is not None and (
-        type(maximum_project_nodes) is not int or maximum_project_nodes < 1
-    ):
-        raise AuthorizationTicketRootPolicyError("project_concurrency_budget_invalid")
     walltime_budget = str(arguments["walltime_budget"]).strip()
     if not target or not resource_budget or not walltime_budget:
         raise AuthorizationTicketRootPolicyError("project_lease_invalid")
-    engines = [
-        str(item).strip().lower()
-        for item in arguments.get("engines") or PROJECT_LEASE_DEFAULT_ENGINES
-        if str(item).strip()
-    ]
-    operations = [
-        str(item).strip().lower()
-        for item in arguments.get("allowed_operations") or PROJECT_LEASE_DEFAULT_OPERATIONS
-        if str(item).strip()
-    ]
+
+    def scope(field: str, default: tuple[str, ...]) -> list[str]:
+        if field not in arguments:
+            return list(default)
+        values = arguments[field]
+        if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+            raise AuthorizationTicketRootPolicyError("project_lease_invalid")
+        return [value.strip().lower() for value in values if value.strip()]
+
+    engines = scope("engines", PROJECT_LEASE_DEFAULT_ENGINES)
+    operations = scope("allowed_operations", PROJECT_LEASE_DEFAULT_OPERATIONS)
+    artifacts = arguments.get("expected_artifacts", [])
+    if not _valid_scope_names(artifacts):
+        raise AuthorizationTicketRootPolicyError("project_lease_invalid")
     project_digest = hashlib.sha256(str(project_root).encode("utf-8")).hexdigest()[:10]
     lease_id = optional_string(arguments.get("lease_id")) or (
         f"lease.project.{created_at:%Y%m%d%H%M%S}.{project_digest}.{uuid4().hex}"
@@ -531,10 +568,10 @@ def authorization_create_project_lease(arguments: JsonDict) -> JsonDict:
         "engines": engines,
         "resource_budget": resource_budget,
         **execution_limits,
-        "max_concurrent_nodes": maximum_project_nodes,
+        "max_concurrent_nodes": arguments.get("max_concurrent_nodes"),
         "walltime_budget": walltime_budget,
         "allowed_operations": operations,
-        "expected_artifacts": [str(item) for item in arguments.get("expected_artifacts") or []],
+        "expected_artifacts": list(artifacts),
         "stop_condition": str(
             arguments.get("stop_condition")
             or "stop on path, ownership, resource, overwrite, delete, cancel, or scheduler-bypass violation"
@@ -574,6 +611,21 @@ def authorization_create_project_lease(arguments: JsonDict) -> JsonDict:
     }
 
 
+def _lease_project_root(lease: JsonDict) -> Path:
+    value = lease.get("project_root")
+    if (
+        lease.get("authorization_type") != "project_lease"
+        or not isinstance(value, str)
+        or not Path(value).is_absolute()
+        or ".." in Path(value).parts
+    ):
+        raise AuthorizationTicketRootPolicyError("project_lease_invalid")
+    try:
+        return Path(value).resolve()
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise AuthorizationTicketRootPolicyError("project_lease_invalid") from exc
+
+
 def _resolve_project_lease(arguments: JsonDict) -> tuple[Path, Path, str, JsonDict]:
     approved_root, ticket_root_policy_id = configured_approved_ticket_root(arguments)
     lease_path_value = optional_string(arguments.get("project_lease_path")) or optional_string(
@@ -591,9 +643,24 @@ def _resolve_project_lease(arguments: JsonDict) -> tuple[Path, Path, str, JsonDi
         )
     if not candidate.exists() or not candidate.is_file():
         raise FileNotFoundError(str(candidate))
-    lease = yaml.safe_load(candidate.read_text(encoding="utf-8")) or {}
-    if not isinstance(lease, dict) or lease.get("authorization_type") != "project_lease":
+    lease = _read_authorization(candidate, "project_lease_invalid")
+    project_root = _lease_project_root(lease)
+    identifier = lease.get("authorization_id")
+    if (
+        not isinstance(identifier, str) or not identifier.strip()
+        or not _valid_scope_names(lease.get("engines"))
+        or not _valid_scope_names(lease.get("allowed_operations"))
+        or not _valid_scope_names(lease.get("expected_artifacts", []))
+        or any(
+            not isinstance(lease.get(field), str) or not lease[field].strip()
+            for field in ("resource_budget", "walltime_budget", "target")
+        )
+    ):
         raise AuthorizationTicketRootPolicyError("project_lease_invalid")
+    validate_project_execution_limits(lease)
+    requested_id = optional_string(arguments.get("lease_id"))
+    if requested_id and requested_id != identifier:
+        raise AuthorizationTicketRootPolicyError("project_lease_identity_mismatch")
     root = assert_confined_ticket_path(
         Path(str(lease.get("ticket_root") or "")),
         approved_root=approved_root,
@@ -601,7 +668,8 @@ def _resolve_project_lease(arguments: JsonDict) -> tuple[Path, Path, str, JsonDi
     )
     if lease.get("ticket_root_policy_id") != ticket_root_policy_id:
         raise AuthorizationTicketRootPolicyError("authorization_ticket_root_policy_mismatch")
-    if not candidate.is_relative_to(root):
+    # The revocation receipt is bound to this exact filename and directory.
+    if candidate != root / f"{safe_filename(identifier)}.lease.yaml":
         raise AuthorizationTicketRootPolicyError("authorization_ticket_root_binding_mismatch")
     revocation_path = _project_lease_revocation_path(candidate, root=root)
     if revocation_path.exists():
@@ -609,14 +677,15 @@ def _resolve_project_lease(arguments: JsonDict) -> tuple[Path, Path, str, JsonDi
             raise AuthorizationTicketRootPolicyError("project_lease_revocation_record_invalid")
         try:
             revocation = json.loads(revocation_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as error:
+        except (OSError, ValueError, RecursionError) as error:
             raise AuthorizationTicketRootPolicyError("project_lease_revocation_record_invalid") from error
-        if not isinstance(revocation, dict) or revocation.get("lease_id") != lease.get("authorization_id"):
+        if (not isinstance(revocation, dict) or revocation.get("lease_id") != identifier
+                or not revocation.get("revoked_at")):
             raise AuthorizationTicketRootPolicyError("project_lease_revocation_record_invalid")
         lease["revoked_at"] = revocation.get("revoked_at")
         lease["revocation_reason"] = revocation.get("reason")
     current_project_root = resolve_project_root(optional_string(arguments.get("project_root")))
-    if Path(str(lease.get("project_root") or "")).resolve() != current_project_root:
+    if project_root != current_project_root:
         raise AuthorizationTicketRootPolicyError("project_lease_project_mismatch")
     return candidate, root, ticket_root_policy_id, lease
 
@@ -631,7 +700,12 @@ def _project_lease_revocation_path(lease_path: Path, *, root: Path) -> Path:
 def authorization_check_project_lease(arguments: JsonDict) -> JsonDict:
     path, root, ticket_root_policy_id, lease = _resolve_project_lease(arguments)
     now = datetime.now(UTC)
-    expires_at = parse_timestamp(str(lease.get("expires_at") or ""))
+    try:
+        expires_at = parse_timestamp(str(lease.get("expires_at") or ""))
+    except (ValueError, OverflowError) as exc:
+        raise AuthorizationTicketRootPolicyError("project_lease_invalid") from exc
+    if expires_at is not None and expires_at.tzinfo is None:
+        raise AuthorizationTicketRootPolicyError("project_lease_invalid")
     revoked = bool(lease.get("revoked_at"))
     expired = expires_at is None or now > expires_at
     target = optional_string(arguments.get("target"))
@@ -691,9 +765,7 @@ def authorization_check_project_lease(arguments: JsonDict) -> JsonDict:
     expected_artifacts = arguments.get("expected_artifacts")
     artifact_scope = {"request": [], "allowed": lease.get("expected_artifacts") or [], "blockers": []}
     if expected_artifacts is not None:
-        if not isinstance(expected_artifacts, list) or any(
-            not isinstance(item, str) or not item.strip() for item in expected_artifacts
-        ):
+        if not _valid_scope_names(expected_artifacts):
             artifact_scope = {
                 "request": [],
                 "allowed": lease.get("expected_artifacts") or [],
@@ -733,32 +805,29 @@ def authorization_check_project_lease(arguments: JsonDict) -> JsonDict:
 
 
 def _discover_project_lease_path(arguments: JsonDict) -> Path | None:
-    approved_root, _ticket_root_policy_id = configured_approved_ticket_root(arguments)
     search_root, _policy_id = resolve_requested_ticket_root(
         arguments.get("ticket_root"), arguments
     )
-    candidates = []
-    for candidate in search_root.rglob("*.lease.yaml"):
-        try:
-            confined = assert_confined_ticket_path(candidate, approved_root=approved_root)
-        except (OSError, AuthorizationTicketRootPolicyError):
-            continue
-        if confined.is_file():
-            candidates.append(confined)
-    candidates.sort(key=lambda path: path.stat().st_mtime, reverse=True)
-    project_root = resolve_project_root(optional_string(arguments.get("project_root")))
-    for candidate in candidates:
-        try:
-            payload = yaml.safe_load(candidate.read_text(encoding="utf-8")) or {}
-        except (OSError, yaml.YAMLError):
-            continue
-        if (
-            isinstance(payload, dict)
-            and payload.get("authorization_type") == "project_lease"
-            and Path(str(payload.get("project_root") or "")).resolve() == project_root
-        ):
-            return candidate
-    return None
+    # Only the newest record in this project's ticket root may be implicit.
+    # Validate it through the same path as an explicit grant. A damaged or
+    # misplaced current record cannot delegate authority to an older one.
+    try:
+        candidate = None
+        latest = None
+        ambiguous = False
+        for path in search_root.rglob("*.lease.yaml"):
+            modified = path.lstat().st_mtime_ns
+            if latest is None or modified > latest:
+                candidate, latest, ambiguous = path, modified, False
+            elif modified == latest:
+                ambiguous = True
+        if ambiguous:
+            raise AuthorizationTicketRootPolicyError("project_lease_ambiguous")
+        if candidate is None:
+            return None
+        return assert_confined_ticket_path(candidate, approved_root=search_root)
+    except (OSError, RuntimeError) as exc:
+        raise AuthorizationTicketRootPolicyError("project_lease_invalid") from exc
 
 
 def validate_project_lease_scope(
@@ -928,8 +997,9 @@ def issue_project_operation_ticket(
             "ticket_path": None,
         }
     lease_path = Path(str(checked["lease_path"]))
-    lease = yaml.safe_load(lease_path.read_text(encoding="utf-8")) or {}
-    if not isinstance(lease, dict):
+    try:
+        lease = _read_authorization(lease_path, "project_lease_invalid")
+    except AuthorizationTicketRootPolicyError:
         return {
             **checked,
             "mode": "project_lease_internal_ticket",
@@ -1319,9 +1389,7 @@ def resolve_bound_ticket(
         raise FileNotFoundError(str(candidate))
     if not candidate.is_file():
         raise AuthorizationTicketRootPolicyError("authorization_ticket_path_not_file")
-    ticket = yaml.safe_load(candidate.read_text(encoding="utf-8")) or {}
-    if not isinstance(ticket, dict):
-        raise AuthorizationTicketRootPolicyError("authorization_ticket_invalid")
+    ticket = _read_authorization(candidate, "authorization_ticket_invalid")
     root = validate_ticket_root_binding(
         ticket,
         ticket_path=candidate,
@@ -1654,8 +1722,11 @@ def assert_confined_ticket_path(
     if not path.is_absolute() or ".." in path.parts:
         raise AuthorizationTicketRootPolicyError("authorization_ticket_path_invalid")
     lexical_path = Path(os.path.abspath(path))
-    canonical_approved_root = approved_root.resolve(strict=False)
-    canonical_path = lexical_path.resolve(strict=False)
+    try:
+        canonical_approved_root = approved_root.resolve(strict=False)
+        canonical_path = lexical_path.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise AuthorizationTicketRootPolicyError("authorization_ticket_path_invalid") from exc
     # macOS exposes /var as a symlink to /private/var. Compare canonical paths
     # so a request and its configured root can use either spelling, while the
     # reparse-point walk below still rejects user-controlled links.
