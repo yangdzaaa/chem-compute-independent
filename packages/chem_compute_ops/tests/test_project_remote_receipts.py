@@ -222,7 +222,7 @@ def test_explicit_missing_transfer_client_never_falls_back_to_path(application, 
 def test_partial_collection_survives_blocked_retry_and_narrower_read(application, monkeypatch, mode):
     from chem_compute_ops import project_application
 
-    app, _, _, _ = application
+    app, runtime, _, _ = application
     prepare_gaussian(app)
     args, _ = app.hydrate({"task_id": "water", "execute": True})
     save_task_event(args, action="submit", result={"status": "submitted", "job_id": "123"})
@@ -253,6 +253,9 @@ def test_partial_collection_survives_blocked_retry_and_narrower_read(application
     monitor = app._monitor_action(args)
     assert monitor["monitor"]["collection"]["status"] == "partial"
     assert monitor["next_action"] == "collect"
+    blocked = runtime.analyze(args, lambda *_: pytest.fail("partial output reached the parser"))
+    assert blocked["blockers"] == ["collection_incomplete"]
+    assert blocked["next_action"] == "collect" and not blocked.get("output_parsed")
     if mode != "legacy":
         save_task_event(args, action="reconcile", result={
             "status": "observed", "job_ids": ["123"], "scheduler_terminal_confirmed": False,

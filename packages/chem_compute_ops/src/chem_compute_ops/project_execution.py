@@ -857,6 +857,10 @@ class ProjectExecutionRuntime:
         # passes its own receipt separately from untrusted request arguments.
         source = record if collection is None else collection
         identity = source.get("output_identity") or {}
+        expected = incomplete_collection_names(record)
+        if expected and (collection is None or not expected.issubset(identity)):
+            return _blocked("collection_incomplete", next_action="collect", output_parsed=False,
+                            missing_artifacts=sorted(expected.difference(identity)))
         if not identity:
             return _blocked("collected_output_identity_required")
         root = Path(arguments["workdir"])

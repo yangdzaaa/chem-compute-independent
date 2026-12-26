@@ -212,7 +212,7 @@ This skill applies before any real:
 
 使用自定义传输客户端时，项目回收沿用 `CHEM_COMPUTE_COMMAND_SCP`。若返回 `artifact_transfer_client_unavailable`，先修复本机客户端路径，然后仅重试回收，保留原作业。
 
-对远端 `project_collect` 显式设置的 `timeout_seconds` 由调度状态复核、文件清单、传输和传输后复核共享。超时后不再启动下一步，复核不完整时不发布暂存文件。按原任务和文件范围重试回收即可。
+对远端 `project_collect` 显式设置的 `timeout_seconds` 由调度状态复核、文件清单、传输和传输后复核共享。超时后不再启动下一步，复核不完整时不发布暂存文件。分析若返回 `collection_incomplete`，核对 `missing_artifacts` 并按原任务和文件范围重试回收。
 
 按 `event_id` 读取 `worker_failed` 等事件时，只有哈希与已提交状态一致的快照才可用于核对。若 `snapshot` 为空，以该事件的故障详情定位问题，另查最近可信状态。
 
