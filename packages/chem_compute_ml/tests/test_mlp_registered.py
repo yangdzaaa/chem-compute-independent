@@ -15,12 +15,8 @@ from time import perf_counter
 import numpy as np
 import pytest
 from mcp.client.stdio import stdio_client
-from packages.chem_compute_core.tests._mcp_test_helpers import (
-    ROOT,
-    portable_test_binding,
-    router_stdio_parameters,
-    skill_example,
-)
+from packages.chem_compute_core.tests._mcp_test_helpers import router_stdio_parameters
+from packages.chem_compute_ml.tests._mlp_methods import method_arguments
 from packages.chem_compute_ml.tests.test_mlip_deployed import deployed_model  # noqa: F401
 
 from mcp import ClientSession
@@ -71,15 +67,13 @@ def test_native_force_only_stress_rejection_and_recovery(tmp_path):
 
 
 async def _run(root, recipe, *, catalog=None, stressless=False):
-    skill = "chem-ml-real-compute-runbook"
-    skills_root = root / "references"
-    (skills_root / skill).mkdir(parents=True)
-    portable = portable_test_binding()
-    base = portable[1] / "skills" if portable else ROOT / ".codex" / "skills"
-    (skills_root / skill / "SKILL.md").symlink_to(base / skill / "references" / "methods.md")
-    request = skill_example(
-        skill, "ml_train_mlp", case="registered_mlp_nvt", skills_root=skills_root,
-    )["request"]
+    first = root / "first"
+    first.mkdir()
+    nvt = method_arguments("registered_mlp_nvt", root, root, first)
+    relax = method_arguments("registered_mlp_variable_relax", root, root, first)
+    request = nvt["request"]
+    variable_relax = relax["request"]
+    assert variable_relax["model"] == request["model"]
     model = request["model"]
     model.update(weight_ref=recipe["weight_ref"], expected_weight_sha256=recipe["weights_sha256"])
     family = recipe["model_id"]
@@ -88,8 +82,7 @@ async def _run(root, recipe, *, catalog=None, stressless=False):
     if family in {"nequip", "allegro"}:
         model.update(species_to_type_name={"Si": "silicon"}, energy_units_to_eV=1, length_units_to_A=1)
     env = {} if catalog is None else {"CHEM_LOCAL_MODELS_CONFIG": catalog}
-    first = root / "first"
-    first.mkdir()
+    variable_relax["model"] = model
     server = router_stdio_parameters(root, **env)
     async with stdio_client(server) as stream, ClientSession(*stream) as client:
         await client.initialize()
@@ -108,13 +101,13 @@ async def _run(root, recipe, *, catalog=None, stressless=False):
             for option in relax_model.get("anyOf", [])
         )
 
-        async def run(query, *, inspect=False, output=first, compact=True, schema_error=False):
+        async def run(query, *, inspect=False, compact=True, schema_error=False):
             started = perf_counter()
-            args = {
-                "project_root": str(root), "artifact_read_root": str(root), "request": query,
-            }
-            if not inspect:
-                args.update(output_dir=str(output), compact=compact)
+            args = {**(relax if query["operation"] == "relax" else nvt), "request": query}
+            if inspect:
+                args.pop("output_dir")
+            else:
+                args["compact"] = compact
             response = await client.call_tool("chem_compute_call_tool", {
                 "server": "ml-train", "tool": "mlp_read_receipt" if inspect else "ml_train_mlp",
                 "arguments": args,
@@ -136,10 +129,6 @@ async def _run(root, recipe, *, catalog=None, stressless=False):
         if stressless:
             failure, _ = await run(request)
             assert failure["code"] == "registered_mlp_stress_unavailable", failure
-            variable_relax = skill_example(
-                skill, "ml_train_mlp", case="registered_mlp_variable_relax", skills_root=skills_root,
-            )["request"]
-            variable_relax["model"] = model
             relax_failure, _ = await run(variable_relax)
             assert relax_failure["code"] == "registered_mlp_stress_unavailable", relax_failure
             recovered, _ = await run({
@@ -173,10 +162,6 @@ async def _run(root, recipe, *, catalog=None, stressless=False):
         assert replay["reused"] and replay["receipt"] == all_md["receipt"]
 
         if family == "mace":
-            variable_relax = skill_example(
-                skill, "ml_train_mlp", case="registered_mlp_variable_relax", skills_root=skills_root,
-            )["request"]
-            variable_relax["model"] = model
             relaxed, _ = await run(variable_relax)
             assert relaxed["status"] in {"ok", "partial"}, relaxed
             assert relaxed["cell_mode"] == "variable"
@@ -255,6 +240,8 @@ async def _run(root, recipe, *, catalog=None, stressless=False):
                 weight.write_bytes(original)
             restored, _ = await run(neb)
             assert restored["receipt"] == whole["receipt"] and restored["reused"]
+            return
+        if os.environ.get("CHEM_COMPUTE_TEST_CPU_ONLY") == "1":
             return
         strict = {**request, "model": {**model, "device": "mps", "mps_fallback": False}}
         on_mps, elapsed = await run({**strict, "steps": 4})
