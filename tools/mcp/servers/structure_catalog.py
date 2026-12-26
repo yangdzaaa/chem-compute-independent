@@ -9,8 +9,10 @@ from chem_mcp_shared import JsonDict, ToolSpec, object_schema
 from servers.adsorption_policy_schema import adsorption_policy_schema_properties
 
 
-def _structure_review_request_input_schema(_handlers: dict[str, Any]) -> JsonDict:
-    return object_schema(
+def _structure_review_request_input_schema(
+    _handlers: dict[str, Any], *, prepare: bool = False
+) -> JsonDict:
+    schema = object_schema(
         {
             "request_id": {"type": "string"},
             "invocation_kind": {"type": "string", "enum": ["manual", "pre_submit"]},
@@ -47,6 +49,25 @@ def _structure_review_request_input_schema(_handlers: dict[str, Any]) -> JsonDic
         },
         required=["request_id", "invocation_kind", "project_root"],
     )
+    if prepare:
+        schema["properties"].update({
+            "mode": {
+                "type": "string",
+                "enum": ["authority_review", "geometry_preview"],
+                "default": "authority_review",
+                "description": (
+                    "Explicit manual geometry_preview reads one local VASP subject only. "
+                    "Optional input_candidate_locator must match its ordered canonical geometry. "
+                    "Use expected_hashes.review_subject and .input_candidate to pin the file bytes."
+                ),
+            },
+            "preview_system_kind": {
+                "type": "string",
+                "enum": ["slab", "adsorption", "bulk", "generic", "defect"],
+                "description": "Required only for geometry_preview. Sets the orthographic view basis.",
+            },
+        })
+    return schema
 
 
 def tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
@@ -194,8 +215,13 @@ def source_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_review_prepare_vasp",
-            description="Render and persist one project-bound VASP structure review packet, then return the exact three Codex reviewer prompts, strict output schema, evidence bindings, and PNG images. After independently completing all three reviews, call structure_review_finalize_vasp.",
-            input_schema=_structure_review_request_input_schema(_handlers),
+            description=(
+                "Prepare a project-bound VASP packet with three Codex reviewer prompts, schema, "
+                "evidence bindings and PNG images. Only this packet can be finalized after independent "
+                "reviews. Explicit manual geometry_preview returns two unsigned contact sheets and "
+                "three-parser checks without preparing, persisting or approving a review."
+            ),
+            input_schema=_structure_review_request_input_schema(_handlers, prepare=True),
             handler=_handlers["structure_review_prepare_vasp"],
         ),
         ToolSpec(

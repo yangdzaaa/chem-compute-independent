@@ -17,7 +17,7 @@ In a native structure document, select two, three, or four coordinate-table rows
 
 For optimization-derived children use the accepted parent's actual structure and transformation identity. A placeholder geometry or scheduler dependency is not scientific parent acceptance. Separate structural validity, method accuracy, numerical convergence and chemical identity. Use versioned edits, undo/save and shared task/data operations; never overwrite unrelated structures or silently relax a user's constraint.
 
-用[离线候选与结构读回](references/workflows.md)核对缺陷行号、扩胞后的吸附位、局部预优化、能量排序和斜晶胞形变。处理 XYZ 扫描轨迹、振动位移或碰撞检查时，先按同页示例选定单帧。
+用[离线候选与结构读回](references/workflows.md)核对 Atomsk 产物、缺陷行号、扩胞后的吸附位、局部预优化、能量排序和斜晶胞形变。手动检查单个 POSCAR 的遮挡和约束时，按同页示例显式选用 `structure_review_prepare_vasp` 的 `geometry_preview` 模式。预览无法用于签审、提交或恢复。处理 XYZ 扫描轨迹、振动位移或碰撞检查时，先按同页示例选定单帧。
 
 ## 从常规晶胞切面
 

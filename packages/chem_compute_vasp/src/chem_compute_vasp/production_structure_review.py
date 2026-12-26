@@ -5,7 +5,9 @@ import json
 import math
 import shutil
 import tempfile
+from collections import Counter
 from collections.abc import Callable
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -354,6 +356,163 @@ class ProductionVaspStructureReviewRequestResolver:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class _DualRenderer:
+    """Raw-file rendering only. No reviewer, object store or signing identity."""
+
+    main_python: Path
+    ovito_python: Path
+    render_python: Path
+    timeout_seconds: int
+    ovito_renderer: Callable[..., object]
+    pyvista_renderer: Callable[..., object]
+    compare: Callable[..., str]
+
+    def render(
+        self,
+        raw_path: Path,
+        raw_sha256: str,
+        semantic_sha256: str,
+        profiles: tuple[RenderBackendProfile, RenderBackendProfile],
+        outputs: tuple[Path, Path],
+    ) -> tuple[RenderBackendReceipt, RenderBackendReceipt]:
+        def request(index: int) -> RawVaspRenderRequest:
+            # Bind both subprocesses to the digest checked by the caller.
+            return RawVaspRenderRequest(
+                raw_source_locator=str(raw_path),
+                raw_input_sha256=raw_sha256,
+                profile=profiles[index],
+                output_directory=str(outputs[index]),
+            )
+
+        first = _checked_render_receipt(self.ovito_renderer(
+            request(0), python_executable=self.ovito_python, timeout_seconds=self.timeout_seconds,
+        ))
+        second = _checked_render_receipt(self.pyvista_renderer(
+            request(1), main_python_executable=self.main_python,
+            render_python_executable=self.render_python, timeout_seconds=self.timeout_seconds,
+        ))
+        if self.compare(raw_path, raw_sha256, *outputs) != semantic_sha256:
+            raise VaspDualRenderBackendError("semantic consensus mismatch")
+        for receipt, profile in zip((first, second), profiles, strict=True):
+            if receipt.backend_id != profile.backend_id:
+                raise VaspDualRenderBackendError("renderer backend identity mismatch")
+            if receipt.raw_input_sha256 != raw_sha256:
+                raise VaspDualRenderBackendError("render receipt raw hash mismatch")
+            if receipt.semantic_sha256 != semantic_sha256:
+                raise VaspDualRenderBackendError("render receipt semantic hash mismatch")
+        return first, second
+
+
+class GeometryPreviewError(ValueError):
+    """A stable reason for withholding a manual preview, never a review outcome."""
+
+
+def _preview_input(
+    path: Path, expected_hash: str | None
+) -> tuple[str, StructureSemanticRecord]:
+    if path.stat().st_size > 10_000_000:
+        raise GeometryPreviewError("preview_input_too_large")
+    digest = sha256(path.read_bytes()).hexdigest()
+    if expected_hash is not None and expected_hash != digest:
+        raise GeometryPreviewError("preview_input_sha256_mismatch")
+    semantic = parse_pymatgen_vasp_semantic(path, expected_sha256=digest)
+    return digest, semantic
+
+
+def preview_vasp_geometry(
+    request: StructureReviewRequest, *, system_kind: str, main_python: Path, render_python: Path,
+) -> tuple[dict[str, Any], tuple[bytes, ...]]:
+    """Render isolated contact sheets without creating any signable review state."""
+    from .render_ovito import probe_ovito_render_profile
+    from .structure_review_coverage import projected_occlusions
+    from .structure_review_profiles import build_camera_manifest
+
+    if request.engine_family != EngineFamily.VASP or request.invocation_kind != "manual":
+        raise GeometryPreviewError("geometry_preview_requires_manual_invocation")
+    if (
+        not request.review_subject_locator or request.review_subject_ref or request.input_candidate_ref
+        or request.image_sources or request.caller_claims or request.authority_context_ref
+        or request.raw_source_locators not in ((), (request.review_subject_locator,))
+    ):
+        raise GeometryPreviewError("geometry_preview_requires_local_files_only")
+    if system_kind not in ("bulk", "generic", "slab", "adsorption", "defect"):
+        raise GeometryPreviewError("geometry_preview_requires_single_structure_kind")
+    expected = dict(request.expected_hashes)
+    if (
+        set(expected) - {"review_subject", "input_candidate"}
+        or len(expected) != len(request.expected_hashes)
+        or ("input_candidate" in expected and not request.input_candidate_locator)
+    ):
+        raise GeometryPreviewError("preview_expected_hashes_invalid")
+    subject = _controlled_vasp_structure_path(request.review_subject_locator)
+    digest, semantic = _preview_input(subject, expected.get("review_subject"))
+    semantic_hash = semantic.core_semantic_sha256()
+    candidate_hash = None
+    if request.input_candidate_locator is not None:
+        candidate = _controlled_vasp_structure_path(request.input_candidate_locator)
+        candidate_hash, reference = _preview_input(candidate, expected.get("input_candidate"))
+        if reference.species != semantic.species:
+            raise GeometryPreviewError("preview_candidate_species_order_mismatch")
+        if reference.core_semantic_sha256() != semantic_hash:
+            raise GeometryPreviewError("preview_candidate_cell_coordinates_or_constraints_mismatch")
+
+    profiles = (
+        probe_ovito_render_profile(render_python).for_system_kind(system_kind),
+        PYVISTA_RENDER_PROFILE.for_system_kind(system_kind),
+    )
+    renderer = _DualRenderer(
+        main_python, render_python, render_python, 180, render_ovito_raw_vasp,
+        render_pyvista_raw_vasp, _validate_semantic_consensus,
+    )
+    # Only image bytes survive. Neither the signed evidence store nor any
+    # reviewer, submission, installation or resume service is constructed.
+    with tempfile.TemporaryDirectory(prefix="cc-geometry-") as work:
+        outputs = (Path(work) / "ovito", Path(work) / "pyvista")
+        receipts = renderer.render(subject, digest, semantic_hash, profiles, outputs)
+        sheets = tuple((out / "contact-sheet.png").read_bytes() for out in outputs)
+        if sha256(subject.read_bytes()).hexdigest() != digest or (
+            request.input_candidate_locator is not None
+            and sha256(candidate.read_bytes()).hexdigest() != candidate_hash
+        ):
+            raise GeometryPreviewError("preview_input_changed_during_render")
+    # The validated manifest is computed independently for both chains. Use
+    # the consensus geometry to explain which probes are hidden in each view.
+    camera = build_camera_manifest(semantic, profiles[0])
+    occlusions = {}
+    for view in camera["views"]:
+        hidden = projected_occlusions(semantic, view, profiles[0])
+        occlusions[view["view_id"]] = {
+            "count": len(hidden),
+            "hidden_by_row_pairs": [list(pair) for pair in sorted(hidden.items())[:24]],
+        }
+    flags = semantic.selective_dynamics_fixed or ()
+    return {
+        "raw_input_sha256": digest,
+        "semantic_sha256": semantic_hash,
+        "input_candidate_sha256": candidate_hash,
+        "atom_count": semantic.atom_count,
+        "element_counts": dict(Counter(semantic.species)),
+        "direct_fixed_rows": sum(all(row) for row in flags),
+        "direct_partially_fixed_rows": sum(any(row) and not all(row) for row in flags),
+        "parsers": ["ovito", "ase", "pymatgen"],
+        "constraint_parsers": ["ase", "pymatgen"],
+        "system_kind": system_kind,
+        "occlusions_by_view": occlusions,
+        "images": [
+            {
+                "backend_id": receipt.backend_id,
+                "renderer_version": receipt.renderer_version,
+                "media_type": "image/png",
+                "layout": [["TOP", "SIDE-U"], ["SIDE-V", "OBLIQUE"]],
+                "sha256": sha256(sheet).hexdigest(),
+                "byte_count": len(sheet),
+            }
+            for receipt, sheet in zip(receipts, sheets, strict=True)
+        ],
+    }, sheets
+
+
 class VaspDualRenderBackend:
     def __init__(
         self,
@@ -376,13 +535,11 @@ class VaspDualRenderBackend:
         self._ovito_profile = ovito_profile
         self._artifact_writer = artifact_writer
         self._output_root = output_root.resolve(strict=False)
-        self._main_python_executable = main_python_executable
-        self._ovito_python_executable = ovito_python_executable
-        self._render_python_executable = render_python_executable
-        self._ovito_renderer = ovito_renderer
-        self._pyvista_renderer = pyvista_renderer
-        self._consensus_validator = consensus_validator or _validate_semantic_consensus
-        self._timeout_seconds = timeout_seconds
+        self._renderer = _DualRenderer(
+            main_python_executable, ovito_python_executable, render_python_executable,
+            timeout_seconds, ovito_renderer, pyvista_renderer,
+            consensus_validator or _validate_semantic_consensus,
+        )
 
     def run(self, request: ResolvedStructureReviewRequest) -> VaspStructureReviewBackendResult:
         checked = ResolvedStructureReviewRequest.model_validate(request.model_dump(mode="python"))
@@ -413,42 +570,11 @@ class VaspDualRenderBackend:
         ).resolve()
         ovito_output = run_root / "ovito"
         pyvista_output = run_root / "pyvista"
-        ovito_request = RawVaspRenderRequest.create(
-            raw_source=raw_path,
-            output_directory=ovito_output,
-            profile=ovito_profile,
-        )
-        pyvista_request = RawVaspRenderRequest.create(
-            raw_source=raw_path,
-            output_directory=pyvista_output,
-            profile=pyvista_profile,
-        )
         try:
-            ovito_receipt = self._ovito_renderer(
-                ovito_request,
-                python_executable=self._ovito_python_executable,
-                timeout_seconds=self._timeout_seconds,
+            receipts = self._renderer.render(
+                raw_path, actual_sha256, checked.canonical_semantic_sha256,
+                (ovito_profile, pyvista_profile), (ovito_output, pyvista_output),
             )
-            pyvista_receipt = self._pyvista_renderer(
-                pyvista_request,
-                main_python_executable=self._main_python_executable,
-                render_python_executable=self._render_python_executable,
-                timeout_seconds=self._timeout_seconds,
-            )
-            receipts = (
-                _checked_render_receipt(ovito_receipt),
-                _checked_render_receipt(pyvista_receipt),
-            )
-            consensus_sha256 = self._consensus_validator(
-                raw_path,
-                actual_sha256,
-                ovito_output,
-                pyvista_output,
-            )
-            if consensus_sha256 != checked.canonical_semantic_sha256:
-                raise VaspDualRenderBackendError("semantic consensus mismatch")
-            if any(receipt.semantic_sha256 != consensus_sha256 for receipt in receipts):
-                raise VaspDualRenderBackendError("render receipt semantic hash mismatch")
             artifact_refs = self._persist_images(
                 checked.request_id,
                 receipts,
@@ -458,7 +584,8 @@ class VaspDualRenderBackend:
             raise
         except Exception as exc:
             raise VaspDualRenderBackendError("dual-render production backend failed") from exc
-        shutil.rmtree(run_root)
+        finally:
+            shutil.rmtree(run_root)
         return VaspStructureReviewBackendResult(
             render_receipts=receipts,
             artifact_refs=artifact_refs,
@@ -495,61 +622,10 @@ class VaspDualRenderBackend:
                     )
                 ovito_output = run_root / "ovito" / image.image_id
                 pyvista_output = run_root / "pyvista" / image.image_id
-                ovito_receipt = _checked_render_receipt(
-                    self._ovito_renderer(
-                        RawVaspRenderRequest.create(
-                            raw_source=raw_path,
-                            output_directory=ovito_output,
-                            profile=ovito_profile,
-                        ),
-                        python_executable=self._ovito_python_executable,
-                        timeout_seconds=self._timeout_seconds,
-                    )
+                ovito_receipt, pyvista_receipt = self._renderer.render(
+                    raw_path, actual_sha256, image.semantic_sha256,
+                    (ovito_profile, pyvista_profile), (ovito_output, pyvista_output),
                 )
-                pyvista_receipt = _checked_render_receipt(
-                    self._pyvista_renderer(
-                        RawVaspRenderRequest.create(
-                            raw_source=raw_path,
-                            output_directory=pyvista_output,
-                            profile=pyvista_profile,
-                        ),
-                        main_python_executable=self._main_python_executable,
-                        render_python_executable=self._render_python_executable,
-                        timeout_seconds=self._timeout_seconds,
-                    )
-                )
-                receipts = (ovito_receipt, pyvista_receipt)
-                expected_backend_ids = (
-                    ovito_profile.backend_id,
-                    pyvista_profile.backend_id,
-                )
-                for receipt, expected_backend_id in zip(
-                    receipts,
-                    expected_backend_ids,
-                    strict=True,
-                ):
-                    if receipt.backend_id != expected_backend_id:
-                        raise VaspDualRenderBackendError(
-                            f"NEB renderer backend identity mismatch:{image.image_id}"
-                        )
-                    if receipt.raw_input_sha256 != actual_sha256:
-                        raise VaspDualRenderBackendError(
-                            f"NEB render receipt raw hash mismatch:{image.image_id}"
-                        )
-                    if receipt.semantic_sha256 != image.semantic_sha256:
-                        raise VaspDualRenderBackendError(
-                            f"NEB render receipt semantic hash mismatch:{image.image_id}"
-                        )
-                consensus_sha256 = self._consensus_validator(
-                    raw_path,
-                    actual_sha256,
-                    ovito_output,
-                    pyvista_output,
-                )
-                if consensus_sha256 != image.semantic_sha256:
-                    raise VaspDualRenderBackendError(
-                        f"NEB semantic consensus mismatch:{image.image_id}"
-                    )
                 ovito_receipts.append(_bind_receipt_to_image(ovito_receipt, image))
                 pyvista_receipts.append(_bind_receipt_to_image(pyvista_receipt, image))
                 ovito_outputs.append(ovito_output)
@@ -585,7 +661,8 @@ class VaspDualRenderBackend:
             raise
         except Exception as exc:
             raise VaspDualRenderBackendError("NEB dual-render production backend failed") from exc
-        shutil.rmtree(run_root)
+        finally:
+            shutil.rmtree(run_root)
         return VaspStructureReviewBackendResult(
             render_receipts=path_receipts,
             image_render_receipts=image_receipts,

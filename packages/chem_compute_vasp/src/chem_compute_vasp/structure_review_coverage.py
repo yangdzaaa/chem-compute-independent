@@ -108,6 +108,70 @@ def _matches_expected_atom_color(
     return chromaticity_distance_squared <= 0.06**2
 
 
+# The two renderers use identical, opaque, fixed-radius spheres and parallel
+# projection. The inner 72% radius is the region checked for atom color.
+_COLOR_CORE = 0.72
+
+
+def projected_occlusions(
+    semantic: Any, view: Mapping[str, object], profile: RenderBackendProfile
+) -> dict[int, int]:
+    """Map a hidden color probe to a nearer, independently checked atom.
+
+    Work in the actual wrapped render scene, not minimum-image space. Ignore a
+    probe only when its entire inner disk is inside a nearer sphere projection
+    and even the back sphere's front tip is behind the nearer center plane.
+    """
+    look = _vector(view.get("look_direction"), "output_projection_invalid")
+    up = _vector(view.get("up"), "output_projection_invalid")
+    right = (
+        look[1] * up[2] - look[2] * up[1],
+        look[2] * up[0] - look[0] * up[2],
+        look[0] * up[1] - look[1] * up[0],
+    )
+    if any(abs(math.hypot(*axis) - 1.0) > 1e-7 for axis in (look, up, right)):
+        raise RenderIntegrityError(f"{_label(profile)}_output_projection_basis_invalid")
+    radius = float(profile.atom_radius_angstrom)
+    if not math.isfinite(radius) or radius <= 0:
+        raise RenderIntegrityError("invalid_atom_radius")
+    tolerance = radius * (1 - _COLOR_CORE)
+    axes = [
+        tuple(math.sumprod(vector, axis) for vector in semantic.lattice_angstrom)
+        for axis in (look, right, up)
+    ]
+    projected = [
+        (math.sumprod(f, axes[0]), math.sumprod(f, axes[1]), math.sumprod(f, axes[2]), index)
+        for index, f in enumerate(semantic.wrapped_fractional_coordinates)
+    ]
+    # Increasing dot(position, look) moves away from the camera. Index only
+    # the foreground probes so that an invisible atom cannot hide another one.
+    foreground: dict[tuple[int, int], list[tuple[float, float, float, int]]] = {}
+    hidden = {}
+    for depth, x, y, index in sorted(projected):
+        i, j = math.floor(x / tolerance), math.floor(y / tolerance)
+        nearest = next((
+            row
+            for ix in (i - 1, i, i + 1)
+            for iy in (j - 1, j, j + 1)
+            for row in foreground.get((ix, iy), ())
+            if depth - row[0] > radius and math.hypot(x - row[1], y - row[2]) <= tolerance
+        ), None)
+        if nearest is None:
+            foreground.setdefault((i, j), []).append((depth, x, y, index))
+        else:
+            hidden[index] = nearest[3]
+    return hidden
+
+
+def visible_atom_styles(
+    styles: Sequence[Mapping[str, object]], semantic: Any,
+    view: Mapping[str, object], profile: RenderBackendProfile,
+) -> tuple[Mapping[str, object], ...]:
+    hidden = projected_occlusions(semantic, view, profile)
+    visible = {s for i, s in enumerate(semantic.species) if i not in hidden}
+    return tuple(style for style in styles if style["species"] in visible)
+
+
 def validate_projected_render_coverage(
     panel_path: Path,
     *,
@@ -117,7 +181,7 @@ def validate_projected_render_coverage(
     profile: RenderBackendProfile,
 ) -> None:
     """Validate atom projections, safe framing, and visible cell edges."""
-    from PIL import Image
+    from PIL import Image, ImageChops
 
     if not panel_path.is_file():
         raise RenderIntegrityError(f"{_label(profile)}_output_panel_missing")
@@ -161,29 +225,28 @@ def validate_projected_render_coverage(
         return (values[0], values[1], values[2])
 
     with Image.open(panel_path) as source:
-        if source.size != (width, height):
-            raise RenderIntegrityError(f"{_label(profile)}_output_panel_shape_invalid")
-        pixels: list[_RGBA] = list(
-            source.convert("RGBA").get_flattened_data()  # type: ignore[arg-type]
-        )
-
-    background = tuple(int(value) for value in profile.background_rgba)
-    frame_margin = max(2, math.ceil(float(profile.cell_line_width)))
-    for index, observed in enumerate(pixels):
-        if observed == background:
-            continue
-        x = index % width
-        y = index // width
-        if (
-            x < frame_margin
-            or x >= width - frame_margin
-            or y < frame_margin
-            or y >= height - frame_margin
+        # VTK writes an opaque RGB raw screenshot. The canonical artifacts
+        # are checked separately and must still be RGBA on both backends.
+        if source.size != (width, height) or (
+            source.mode != profile.color_mode
+            and not (profile.backend_id == "ase-pyvista-vtk" and source.mode == "RGB")
         ):
-            raise RenderIntegrityError(f"{_label(profile)}_safe_frame_violated:{x, y}")
+            raise RenderIntegrityError(f"{_label(profile)}_output_panel_shape_invalid")
+        image = source.convert("RGBA")
+
+    background = Image.new("RGBA", image.size, profile.background_rgba)
+    frame_margin = max(2, math.ceil(float(profile.cell_line_width)))
+    bounds = ImageChops.difference(image, background).getbbox(alpha_only=False)
+    if bounds and (
+        min(bounds[:2]) < frame_margin or bounds[2] > width - frame_margin
+        or bounds[3] > height - frame_margin
+    ):
+        raise RenderIntegrityError(f"{_label(profile)}_safe_frame_violated:{bounds}")
+    pixels = image.load()
+    hidden = projected_occlusions(semantic, view, profile)
 
     atom_radius_pixels = float(profile.atom_radius_angstrom) * height / (2.0 * parallel_scale)
-    search_radius = max(3, math.ceil(atom_radius_pixels * 0.72))
+    search_radius = max(3, math.ceil(atom_radius_pixels * _COLOR_CORE))
     minimum_matches = max(8, math.ceil(math.pi * search_radius * search_radius * 0.01))
     for atom_index, (symbol, fractional) in enumerate(
         zip(semantic.species, semantic.wrapped_fractional_coordinates, strict=True)
@@ -198,6 +261,8 @@ def validate_projected_render_coverage(
             or center_y + search_radius >= height - frame_margin
         ):
             raise RenderIntegrityError(f"{_label(profile)}_safe_frame_violated:atom_{atom_index}")
+        if atom_index in hidden:
+            continue
         expected_color = _rgba(species_style(symbol, profile)["color_rgba"])
         matches = 0
         left = max(0, math.floor(center_x - search_radius))
@@ -209,8 +274,12 @@ def validate_projected_render_coverage(
             for x in range(left, right_edge):
                 if (x - center_x) ** 2 + (y - center_y) ** 2 > radius_squared:
                     continue
-                if _matches_atom_color(pixels[y * width + x], expected_color):
+                if _matches_atom_color(pixels[x, y], expected_color):
                     matches += 1
+                    if matches >= minimum_matches:
+                        break
+            if matches >= minimum_matches:
+                break
         if matches < minimum_matches:
             raise RenderIntegrityError(
                 f"{_label(profile)}_atom_coverage_missing:{atom_index}:{matches}<{minimum_matches}"
@@ -228,7 +297,7 @@ def validate_projected_render_coverage(
 
 
 def _validate_cell_edges(
-    pixels: Sequence[tuple[int, int, int, int]],
+    pixels: Any,
     *,
     width: int,
     height: int,
@@ -286,7 +355,7 @@ def _validate_cell_edges(
 
 
 def _near_cell_pixel(
-    pixels: Sequence[tuple[int, int, int, int]],
+    pixels: Any,
     *,
     width: int,
     height: int,
@@ -301,7 +370,7 @@ def _near_cell_pixel(
     bottom = min(height, math.ceil(y + radius + 1))
     for row in range(top, bottom):
         for column in range(left, right):
-            observed = pixels[row * width + column]
+            observed = pixels[column, row]
             if observed[3] != 255:
                 continue
             if sum((observed[channel] - expected[channel]) ** 2 for channel in range(3)) <= 40**2:
@@ -345,4 +414,9 @@ def _label(profile: RenderBackendProfile) -> str:
     return "pyvista" if str(profile.backend_id).startswith("ase-") else "ovito"
 
 
-__all__ = ["validate_atom_style_visibility", "validate_projected_render_coverage"]
+__all__ = [
+    "projected_occlusions",
+    "validate_atom_style_visibility",
+    "validate_projected_render_coverage",
+    "visible_atom_styles",
+]

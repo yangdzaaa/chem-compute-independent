@@ -326,29 +326,31 @@ def _pyvista_worker(
         "runtime-b-pyvista-vtk",
         runtime_manifest,
     )
-    for view in _camera_views(camera_manifest):
-        plotter: Any = pv.Plotter(
-            off_screen=True,
-            window_size=[request.profile.image_width, request.profile.image_height],
-        )
-        try:
-            plotter.ren_win.SetMultiSamples(0)
-            plotter.set_background("white")
-            for atom in _mapping_sequence(scene.get("atoms"), "scene_atoms"):
-                color = _rgba_to_hex(atom.get("color_rgba"))
-                sphere = pv.Sphere(
-                    radius=_as_float(atom["radius_angstrom"]),
-                    center=_float_tuple(atom["position_angstrom"]),
-                    theta_resolution=32,
-                    phi_resolution=32,
-                )
-                plotter.add_mesh(
-                    sphere,
-                    color=color,
-                    lighting=False,
-                    smooth_shading=False,
-                )
-            _add_cell_lines(plotter, scene, np, pv)
+    # Only the camera varies. Preserve the same mesh, cell and unlit colors
+    # across views instead of constructing all atoms four times.
+    plotter: Any = pv.Plotter(
+        off_screen=True,
+        window_size=[request.profile.image_width, request.profile.image_height],
+    )
+    try:
+        plotter.ren_win.SetMultiSamples(0)
+        plotter.set_background("white")
+        for atom in _mapping_sequence(scene.get("atoms"), "scene_atoms"):
+            color = _rgba_to_hex(atom.get("color_rgba"))
+            sphere = pv.Sphere(
+                radius=_as_float(atom["radius_angstrom"]),
+                center=_float_tuple(atom["position_angstrom"]),
+                theta_resolution=32,
+                phi_resolution=32,
+            )
+            plotter.add_mesh(
+                sphere,
+                color=color,
+                lighting=False,
+                smooth_shading=False,
+            )
+        _add_cell_lines(plotter, scene, np, pv)
+        for view in _camera_views(camera_manifest):
             _apply_pyvista_camera(plotter, view, target=camera_manifest["target"])
             plotter.render()
             raw_panel = output / f".renderer-{view['view_id']}.png"
@@ -357,8 +359,8 @@ def _pyvista_worker(
                 transparent_background=False,
                 return_img=False,
             )
-        finally:
-            plotter.close()
+    finally:
+        plotter.close()
 
 
 def _apply_pyvista_camera(

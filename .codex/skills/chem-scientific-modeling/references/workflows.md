@@ -10,7 +10,21 @@
 {"server":"structure","tool":"structure_run_atomsk","arguments":{"workdir":"/project/copper","args":["--create","fcc","3.60","Cu","-duplicate","2","1","1","POSCAR"],"expected_outputs":["POSCAR"],"timeout_seconds":30}}
 ```
 
-在斜晶胞的周期边界，渲染使用与结构记录相同的折回分数坐标。顶视图中沿表面法向排列的原子可能互相遮挡。若能见度检查失败，保留原构型并核对侧视、斜视与原始坐标。不能由单张图断言原子缺失，也不能据此放行结构。
+Atomsk 可能遇到参数错误仍返回退出码 0。检查 `status` 和每项 `artifacts`，确认全部预期文件在本次运行中生成且非空。缺件或读回不符时，先核对晶格常数、元素、复制数和输出名，再用空目录重试。
+
+## 单结构几何预览
+
+先用上例的铜超胞检查本机双渲染。预览只接受 `manual` 和项目内的单个本地结构，必须指定 `preview_system_kind`。可选 `bulk`、`generic`、`defect`、`slab` 或 `adsorption`，吸附体系用后者使 TOP 沿表面法向。需要本机可用的 OVITO 和 PyVista 环境，可用 `CHEM_COMPUTE_RENDER_PYTHON` 指向匹配的解释器。
+
+```json mcp=structure_review_prepare_vasp case=copper_preview
+{"server":"structure","tool":"structure_review_prepare_vasp","arguments":{"project_root":"/project/copper","request_id":"copper-geometry","invocation_kind":"manual","mode":"geometry_preview","preview_system_kind":"bulk","review_subject_locator":"/project/copper/POSCAR"}}
+```
+
+按需传 `expected_hashes.review_subject` 锁定原文件 SHA-256。对照同一候选的导出件时，提供 `input_candidate_locator` 和可选的 `expected_hashes.input_candidate`。仅在晶胞、有序元素、折回分数坐标和约束一致时继续。发生错序或哈希变化，先恢复原子映射、核对文件来源。不要把弛豫前后的不同坐标当作同一导出件。Selective dynamics 逐行用三个 T/F，按 Direct 方向读锁定分量。
+
+成功时 `status=geometry_preview`，核对 `geometry` 中的哈希、元素计数、全冻结及部分冻结行数，并查看两张四视图 PNG。两张图从左至右、从上至下均为 TOP、SIDE-U、SIDE-V、OBLIQUE。检查 CO 顶视遮挡时，`geometry.occlusions_by_view` 给出各方向完全被遮住的中心探测区数量，以及前 24 对零基行号 `[被遮挡行,前景行]`。投影按实际折回后的晶胞计算。用侧视、斜视和原始坐标交叉核对。前景缺失、裁切、解析分歧或渲染失败时，保留原构型，按阻断原因检查输入、环境与图像。
+
+预览的 `qualification_ceiling=unsigned_geometry_only`。它不创建审查准备记录或签名凭据，无法证明收敛、放行结构或授权执行。需要正式审查时另用默认 `authority_review` 流程，去掉预览参数。配置缺失时保留阻断，恢复受信配置后重新准备并按审查流程独立复核。
 
 ## Cu(111) 和 CO
 
