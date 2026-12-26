@@ -14,13 +14,16 @@ from typing import Any
 try:
     import psycopg2
     import psycopg2.extras
-    from psycopg2 import sql
 
     PSYCOPG2_AVAILABLE = True
 except ImportError:
     PSYCOPG2_AVAILABLE = False
 
-from chem_compute_core._postgresql_connections import connect_profile, reusable_connection
+from chem_compute_core._postgresql_connections import (
+    connect_profile,
+    needs_schema_setup,
+    reusable_connection,
+)
 from chem_compute_core._queue_authorization import (
     AuthorizationTicketResolver,
     LocalOperationAuthorization,
@@ -44,6 +47,11 @@ from chem_compute_core.recovery_receipts import (
     CompletionOutputReceipt,
     checked_completion_output_receipt,
     new_queue_attempt_id,
+)
+
+_READY_PRIORITY = (
+    "CASE priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 "
+    "WHEN 'normal' THEN 2 WHEN 'low' THEN 3 ELSE 999 END"
 )
 
 
@@ -87,7 +95,7 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
         if profile.backend.value != "postgresql":
             raise ValueError(f"Profile backend must be 'postgresql', got '{profile.backend}'")
 
-        self._profile = profile
+        self._profile = MetadataStoreProfile.model_validate(profile.model_dump(mode="python"))
         self._pool_size = connection_pool_size
         self._connections: list[Any] = []
         self._lock = threading.RLock()
@@ -102,8 +110,9 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
         """Get a database connection from the pool."""
         with self._lock:
             if not self._initialized:
-                self._initialize_schema()
+                connection = self._initialize_schema()
                 self._initialized = True
+                return connection
 
             while self._connections:
                 connection = self._connections.pop()
@@ -120,17 +129,25 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
             else:
                 conn.close()
 
-    def _initialize_schema(self) -> None:
+    def _initialize_schema(self) -> Any:
         conn = connect_profile(self._profile)
 
         try:
             with conn.cursor() as cur:
-                # Create schema if not exists
-                cur.execute(
-                    sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(
-                        sql.Identifier(self._profile.schema_name)
-                    )
-                )
+                if not needs_schema_setup(
+                    cur, self._profile.schema_name, "queue_tasks",
+                    columns=(
+                        "dispatch_claim_contract_version", "dispatch_claim_id", "dispatch_claimed_at",
+                        "attempt_id", "completion_receipt",
+                    ),
+                    relations=(
+                        "idx_queue_tasks_dispatch_claim", "idx_queue_tasks_state",
+                        "idx_queue_tasks_campaign", "idx_queue_tasks_engine_family",
+                        "idx_queue_tasks_ready_order",
+                    ),
+                ):
+                    conn.commit()
+                    return conn
 
                 # Create queue_tasks table
                 cur.execute(f"""
@@ -213,14 +230,16 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                 """)
 
                 cur.execute(f"""
-                    CREATE INDEX IF NOT EXISTS idx_queue_tasks_priority_enqueued
-                    ON {self._profile.schema_name}.queue_tasks(priority, enqueued_at)
-                    WHERE state = 'ready'
+                    CREATE INDEX IF NOT EXISTS idx_queue_tasks_ready_order
+                    ON {self._profile.schema_name}.queue_tasks(({_READY_PRIORITY}), enqueued_at, task_id)
+                    WHERE state = 'ready' AND dispatch_claim_id IS NULL
                 """)
 
                 conn.commit()
-        finally:
+                return conn
+        except BaseException:
             conn.close()
+            raise
 
     def enqueue_task(self, spec: QueueTaskSpec) -> QueueTaskRecord:
         """Add a task to the queue.
@@ -237,14 +256,6 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
         conn = self._get_connection()
         try:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                # Check if task already exists
-                cur.execute(
-                    f"SELECT task_id FROM {self._profile.schema_name}.queue_tasks WHERE task_id = %s",
-                    (spec.task_id,),
-                )
-                if cur.fetchone():
-                    raise ValueError(f"Task {spec.task_id} already exists")
-
                 dependencies = self._dependencies(cur, set(spec.depends_on_task_ids), lock=True)
                 state = (
                     QueueTaskState.READY if _dependencies_collected(spec.depends_on_task_ids, dependencies.get)
@@ -263,7 +274,7 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                         depends_on_task_ids, resource_hints, enqueued_at, state_updated_at
                     ) VALUES (
                         %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
-                    ) RETURNING *
+                    ) ON CONFLICT (task_id) DO NOTHING RETURNING *
                 """,
                     (
                         spec.task_id,
@@ -285,7 +296,10 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                     ),
                 )
 
-                record = self._row_to_record(cur.fetchone())
+                row = cur.fetchone()
+                if row is None:
+                    raise ValueError(f"Task {spec.task_id} already exists")
+                record = self._row_to_record(row)
                 conn.commit()
                 return record
 
@@ -310,9 +324,7 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
         query = f"""
             SELECT * FROM {self._profile.schema_name}.queue_tasks
             WHERE state = 'ready' AND dispatch_claim_id IS NULL {where}
-            ORDER BY CASE priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1
-                     WHEN 'normal' THEN 2 WHEN 'low' THEN 3 ELSE 999 END,
-                     enqueued_at, task_id
+            ORDER BY {_READY_PRIORITY}, enqueued_at, task_id
             FOR UPDATE SKIP LOCKED
         """
         records: list[QueueTaskRecord] = []
@@ -474,6 +486,13 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                 if row is None:
                     raise ValueError("dispatch_claim_conflict")
                 record = self._row_to_record(row)
+                # Listing and claiming are separate transactions. Do not
+                # dispatch on a previously ready but now unbound parent.
+                parents = record.spec.depends_on_task_ids
+                if parents and not _dependencies_collected(
+                    parents, self._dependencies(cur, set(parents), lock=True).get,
+                ):
+                    raise ValueError("queue_dependency_receipt_invalid")
                 self._authorization.authorize(record.spec, action="queue.dispatch")
                 conn.commit()
                 return record
@@ -560,18 +579,23 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                     expected_run_id=expected_run_id,
                     expected_attempt_id=expected_attempt_id,
                 )
-                # Map runner state to task state
+                if current.dispatch_claim_id is not None:
+                    raise ValueError("dispatch_claim_conflict")
+                if current.is_terminal:
+                    if current.runner_state == runner_state:
+                        return current
+                    # Late poll. Let the orchestrator reread the winning attempt.
+                    raise ValueError("queue_attempt_identity_mismatch")
+                # A completed runner still needs an output receipt before
+                # the queue can promote its children.
                 state_mapping = {
                     RunnerQueueState.RUNNING: QueueTaskState.RUNNING,
-                    RunnerQueueState.COMPLETED: QueueTaskState.COMPLETED,
                     RunnerQueueState.FAILED: QueueTaskState.FAILED,
                     RunnerQueueState.CANCELLED: QueueTaskState.CANCELLED,
                     RunnerQueueState.BLOCKED: QueueTaskState.BLOCKED,
                 }
 
                 new_state = state_mapping.get(runner_state)
-                if runner_state == RunnerQueueState.COMPLETED:
-                    new_state = None
                 now = datetime.now(UTC)
 
                 if new_state:
@@ -582,11 +606,10 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                         "updated_at": now,
                     }
 
-                    if new_state == QueueTaskState.RUNNING:
+                    if new_state == QueueTaskState.RUNNING and current.started_at is None:
                         update_fields["started_at"] = now
 
                     if new_state in {
-                        QueueTaskState.COMPLETED,
                         QueueTaskState.FAILED,
                         QueueTaskState.CANCELLED,
                     }:
@@ -623,10 +646,6 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                 if row is None:
                     raise ValueError(f"Task {task_id} not found")
 
-                # Update dependent tasks if completed
-                if new_state == QueueTaskState.COMPLETED:
-                    self._check_and_update_dependents(cur, task_id)
-
                 conn.commit()
                 return self._row_to_record(row)
 
@@ -652,8 +671,7 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                 now = datetime.now(UTC)
                 cur.execute(
                     f"SELECT * FROM {self._profile.schema_name}.queue_tasks "
-                    "WHERE task_id = %s AND state IN ('dispatched', 'running', 'completed') "
-                    "AND completion_receipt IS NULL FOR UPDATE",
+                    "WHERE task_id = %s FOR UPDATE",
                     (task_id,),
                 )
                 current_row = cur.fetchone()
@@ -665,6 +683,18 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                     expected_run_id=expected_run_id,
                     expected_attempt_id=expected_attempt_id,
                 )
+                if current.completion_receipt is not None:
+                    if (
+                        current.state != QueueTaskState.COMPLETED
+                        or current.produced_evidence_refs != evidence_refs
+                        or (completion_receipt is not None and completion_receipt != current.completion_receipt)
+                    ):
+                        raise ValueError("queue_completion_receipt_conflict")
+                    checked_completion_output_receipt(
+                        task_id=task_id, run_id=current.run_id, attempt_id=current.attempt_id,
+                        output_refs=evidence_refs, receipt=current.completion_receipt,
+                    )
+                    return current
                 if current.state not in {
                     QueueTaskState.DISPATCHED,
                     QueueTaskState.RUNNING,
@@ -745,11 +775,16 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                 row = cur.fetchone()
                 if row is None:
                     raise ValueError(f"Task {task_id} not found")
+                current = self._row_to_record(row)
                 _require_current_attempt(
-                    self._row_to_record(row),
+                    current,
                     expected_run_id=expected_run_id,
                     expected_attempt_id=expected_attempt_id,
                 )
+                if current.state in {QueueTaskState.COMPLETED, QueueTaskState.CANCELLED}:
+                    raise ValueError("queue_attempt_identity_mismatch")
+                if current.dispatch_claim_id is not None:
+                    raise ValueError("dispatch_claim_conflict")
 
                 retry_count = row["retry_count"]
                 max_retries = row["max_retries"]
@@ -771,6 +806,7 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                             produced_evidence_refs = '[]'::jsonb,
                             dispatched_at = NULL,
                             started_at = NULL,
+                            completed_at = NULL,
                             failure_message = %s,
                             dispatch_claim_contract_version = NULL,
                             dispatch_claim_id = NULL,
@@ -851,28 +887,19 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
         conn = self._get_connection()
         try:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                # Count tasks by state
+                # Age and counts must describe the same committed snapshot.
                 cur.execute(f"""
                     SELECT
                         state,
-                        COUNT(*) as count
+                        COUNT(*) AS count,
+                        EXTRACT(EPOCH FROM (NOW() - MIN(enqueued_at))) AS age_seconds
                     FROM {self._profile.schema_name}.queue_tasks
                     GROUP BY state
                 """)
 
-                state_counts = {row["state"]: row["count"] for row in cur.fetchall()}
-
-                # Get oldest pending age
-                cur.execute(f"""
-                    SELECT
-                        EXTRACT(EPOCH FROM (NOW() - enqueued_at)) as age_seconds
-                    FROM {self._profile.schema_name}.queue_tasks
-                    WHERE state = 'pending'
-                    ORDER BY enqueued_at
-                    LIMIT 1
-                """)
-                oldest_row = cur.fetchone()
-                oldest_pending = oldest_row["age_seconds"] if oldest_row else None
+                rows = cur.fetchall()
+                state_counts = {row["state"]: row["count"] for row in rows}
+                oldest_pending = next((row["age_seconds"] for row in rows if row["state"] == "pending"), None)
 
                 return QueueConsumerMetrics(
                     pending_count=state_counts.get("pending", 0),
@@ -908,6 +935,8 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                 current_row = cur.fetchone()
                 if current_row is None:
                     raise ValueError(f"Task {task_id} not found or already terminal")
+                if current_row["dispatch_claim_id"] is not None:
+                    raise ValueError("dispatch_claim_conflict")
                 _require_current_attempt(
                     self._row_to_record(current_row),
                     expected_run_id=expected_run_id,

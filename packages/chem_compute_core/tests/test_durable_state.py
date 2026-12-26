@@ -43,3 +43,44 @@ def test_durable_state_write_receipt_rejects_success_without_record() -> None:
             status=status_type.CREATED,
             current_revision=1,
         )
+
+
+def test_record_detaches_nested_payload_before_issuing_receipt():
+    payload = {"metrics": {"energy_ev": -12.3}}
+    record = core.DurableStateRecord.issue(
+        key=core.DurableStateKey(scope="analysis", entity_id="one"),
+        schema_ref="analysis.v1", revision=1, payload=payload, recorded_at=NOW,
+    )
+    payload["metrics"]["energy_ev"] = 0
+    assert record.payload["metrics"]["energy_ev"] == -12.3
+    record.payload["metrics"]["energy_ev"] = 1
+    with pytest.raises(ValidationError, match="hash mismatch"):
+        core.DurableStateWriteReceipt(
+            status=core.DurableStateWriteStatus.CREATED, current_revision=1, record=record,
+        )
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_nonfinite_results_cannot_become_null_during_json_roundtrip(value):
+    with pytest.raises(ValueError):
+        core.DurableStateWriteRequest(
+            key=core.DurableStateKey(scope="analysis", entity_id="one"),
+            schema_ref="analysis.v1", expected_revision=0,
+            payload={"energies": [value]}, recorded_at=NOW,
+        )
+
+
+def test_json_keys_are_checked_without_rewriting_legacy_python_tuples():
+    key = core.DurableStateKey(scope="analysis", entity_id="series")
+    values = ({"index": 2}, {"index": 11})
+    request = core.DurableStateWriteRequest(
+        key=key, schema_ref="analysis.v1", expected_revision=0,
+        payload={"values": values}, recorded_at=NOW,
+    )
+    values[0]["index"] = 0
+    assert request.payload["values"] == ({"index": 2}, {"index": 11})
+    with pytest.raises(ValidationError, match="keys must be strings"):
+        core.DurableStateRecord.issue(
+            key=key, schema_ref="analysis.v1", revision=1,
+            payload={"values": [{2: "two", 11: "eleven"}]}, recorded_at=NOW,
+        )

@@ -41,6 +41,7 @@ class TransactionDatabase:
         }
         self.load = 2
         self.capacity = 0
+        self.intents = {}
         self.max_runs = 2
         self.lock = threading.RLock()
         self.lock_attempt = threading.Event()
@@ -52,7 +53,7 @@ class TransactionDatabase:
         return conn
 
     def snapshot(self):
-        return copy.deepcopy((self.rows, self.load, self.capacity))
+        return copy.deepcopy((self.rows, self.load, self.capacity, self.intents))
 
 
 class TransactionConnection:
@@ -93,16 +94,33 @@ class TransactionConnection:
                 self.database.lock.acquire()
                 self.locked = True
             self.working = list(self.database.snapshot())
+            if ".runner_dispatch_intents" in statement:
+                self.row = self.working[3].get(params[0])
+                return
             self.row = (
                 {"runner_id": "runner.registry.001"}
                 if ".runner_registrations" in statement
                 else copy.deepcopy(self.working[0].get(params[0]))
             )
             return
+        if self.working is None and statement.startswith("INSERT") and ".runner_dispatches " in statement:
+            # The preceding capacity reservation committed before submission.
+            self.working = list(self.database.snapshot())
         assert self.working is not None, "write without a run lookup"
+        if ".runner_dispatch_intents" in statement:
+            if statement.startswith("INSERT"):
+                assert params[0] not in self.working[3]
+                self.working[3][params[0]] = params[1]
+            else:
+                assert statement.startswith("DELETE")
+                assert self.working[3].pop(params[0]) == params[1]
+            self.rowcount = 1
+            return
         if statement.startswith("INSERT"):
             columns = statement.split("(", 1)[1].split(")", 1)[0].replace(" ", "").split(",")
             row = dict(zip(columns, params, strict=True))
+            if row.get("dispatch_claim_id"):
+                assert self.working[3][row["dispatch_claim_id"]] == row["dispatch_request_sha256"]
             assert row["run_id"] not in self.working[0]
             row["completed_at"] = None
             self.working[0][row["run_id"]] = row
@@ -132,7 +150,8 @@ class TransactionConnection:
         self.commits += 1
         if self.fail_at == "commit-before":
             raise OSError("synthetic commit acknowledgement lost before commit")
-        self.database.rows, self.database.load, self.database.capacity = copy.deepcopy(self.working)
+        db = self.database
+        db.rows, db.load, db.capacity, db.intents = copy.deepcopy(self.working)
         self.working = None
         self._unlock()
         if self.fail_at == "commit-after":
@@ -426,4 +445,5 @@ def test_terminal_observation_allows_next_queued_candidate_through_production_di
     assert (db.load, db.capacity) == (2, 0)
     assert db.rows["run.B"]["state"] == "running"
     assert db.rows["run.C"]["state"] == "running"
+    assert not db.intents
     assert runner.calls.count(("submit", "run.C")) == 1

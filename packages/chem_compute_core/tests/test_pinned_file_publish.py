@@ -97,6 +97,31 @@ def test_pinned_publication_reads_complete_unique_file(tmp_path, data):
     assert [p.name for p in tmp_path.iterdir()] == ["output"]
 
 
+@pytest.mark.parametrize("pinned", [True, False])
+@pytest.mark.parametrize("change", ["truncate", "rewrite", "alias"])
+def test_stage_changes_during_fsync_prevent_publication(tmp_path, monkeypatch, pinned, change):
+    def change_stage(fd):
+        if change == "truncate":
+            os.ftruncate(fd, 1)
+        elif change == "rewrite":
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, b"altered!")
+            os.utime(fd, ns=(1, 1))
+        else:
+            stage, = tmp_path.glob(".chem-publish-*.tmp")
+            os.link(stage, tmp_path / "other")
+
+    monkeypatch.setattr(os, "fsync", change_stage)
+    with PinnedOutputDirectory(tmp_path) as directory, pytest.raises(ValueError, match="identity"):
+        if pinned:
+            publish_new_bytes(Path("result"), b"original", parent_fd=directory.fd)
+        else:
+            publish_new_bytes(tmp_path / "result", b"original")
+    assert not (tmp_path / "result").exists()
+    if change == "alias":
+        assert (tmp_path / "other").read_bytes() == b"original"
+
+
 @pytest.mark.parametrize("kind", ["file", "directory", "link", "broken"])
 def test_pinned_publish_never_overwrites_existing_name(tmp_path, kind):
     target = tmp_path / "output"
@@ -322,6 +347,29 @@ def test_pinned_publish_requires_one_safe_filename(tmp_path, name):
     with PinnedOutputDirectory(tmp_path) as directory, pytest.raises(ValueError):
         publish_new_bytes(Path(name), b"content", parent_fd=directory.fd)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_linked_pair_reads_one_inode_once_and_checks_both_names(tmp_path, monkeypatch):
+    retained = tmp_path / "result"
+    retained.write_bytes(b"content")
+    alias = tmp_path / "stage"
+    os.link(retained, alias)
+    with PinnedOutputDirectory(tmp_path) as directory:
+        calls = []
+        read = directory._read_bytes
+
+        def counted(filename, **kwargs):
+            calls.append(filename)
+            return read(filename, **kwargs)
+
+        monkeypatch.setattr(directory, "_read_bytes", counted)
+        data, identity = directory.read_linked_pair("stage", "result", max_bytes=7)
+        assert data == b"content" and identity[6] == 2
+        assert calls == ["result"]
+        alias.rename(tmp_path / "changed")
+        alias.write_bytes(data)
+        with pytest.raises(ValueError):
+            directory.read_linked_pair("stage", "result", max_bytes=7)
 
 
 def test_unsupported_pinned_publication_never_uses_path_fallback(tmp_path, monkeypatch):

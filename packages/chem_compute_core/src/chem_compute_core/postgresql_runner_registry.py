@@ -16,19 +16,23 @@ from typing import Any
 try:
     import psycopg2
     import psycopg2.extras
-    from psycopg2 import sql
 
     PSYCOPG2_AVAILABLE = True
 except ImportError:
     PSYCOPG2_AVAILABLE = False
 
-from chem_compute_core._postgresql_connections import connect_profile, reusable_connection
+from chem_compute_core._postgresql_connections import (
+    connect_profile,
+    needs_schema_setup,
+    reusable_connection,
+)
 from chem_compute_core.authorization import (
     AuthorizationTicketModel,
     build_compute_authorization_from_ticket,
     evaluate_authorization_ticket_for_side_effect,
 )
 from chem_compute_core.contracts import DomainRef, GateStatus, RunnerQueueState, RunnerQueueStatus
+from chem_compute_core.durable_state import durable_state_payload_sha256
 from chem_compute_core.metadata_store import MetadataStoreProfile
 from chem_compute_core.runner_dispatcher import (
     EngineRunnerPort,
@@ -94,7 +98,7 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
         if profile.backend.value != "postgresql":
             raise ValueError(f"Profile backend must be 'postgresql', got '{profile.backend}'")
 
-        self._profile = profile
+        self._profile = MetadataStoreProfile.model_validate(profile.model_dump(mode="python"))
         self._pool_size = connection_pool_size
         self._connections: list[Any] = []
         self._lock = threading.RLock()
@@ -109,8 +113,9 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
         """Get a database connection from the pool."""
         with self._lock:
             if not self._initialized:
-                self._initialize_schema()
+                connection = self._initialize_schema()
                 self._initialized = True
+                return connection
 
             while self._connections:
                 connection = self._connections.pop()
@@ -127,17 +132,22 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
             else:
                 conn.close()
 
-    def _initialize_schema(self) -> None:
+    def _initialize_schema(self) -> Any:
         conn = connect_profile(self._profile)
 
         try:
             with conn.cursor() as cur:
-                # Create schema if not exists
-                cur.execute(
-                    sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(
-                        sql.Identifier(self._profile.schema_name)
-                    )
-                )
+                if not needs_schema_setup(
+                    cur, self._profile.schema_name, "runner_dispatches",
+                    columns=("dispatch_claim_id", "dispatch_request_sha256", "dispatch_receipt", "collection_sha256"),
+                    relations=(
+                        "runner_registrations", "runner_dispatch_intents", "runner_dispatch_claim",
+                        "idx_runner_registrations_engine", "idx_runner_dispatches_task",
+                        "idx_runner_dispatches_state", "idx_runner_dispatches_unreleased",
+                    ),
+                ):
+                    conn.commit()
+                    return conn
 
                 # Create runner_registrations table
                 cur.execute(f"""
@@ -153,6 +163,18 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
                         last_heartbeat TIMESTAMP NOT NULL,
                         registered_at TIMESTAMP NOT NULL DEFAULT NOW(),
                         updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+                    )
+                """)
+
+                # A committed intent survives a lost runner reply or a failed
+                # receipt transaction. It never asserts acceptance or a run ID.
+                cur.execute(f"""
+                    CREATE TABLE IF NOT EXISTS {self._profile.schema_name}.runner_dispatch_intents (
+                        dispatch_claim_id TEXT PRIMARY KEY,
+                        dispatch_request_sha256 TEXT NOT NULL,
+                        task_id TEXT NOT NULL,
+                        runner_id TEXT NOT NULL,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                     )
                 """)
 
@@ -184,7 +206,8 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
                     f"ALTER TABLE {self._profile.schema_name}.runner_dispatches "
                     "ADD COLUMN IF NOT EXISTS dispatch_claim_id TEXT, "
                     "ADD COLUMN IF NOT EXISTS dispatch_request_sha256 TEXT, "
-                    "ADD COLUMN IF NOT EXISTS dispatch_receipt JSONB"
+                    "ADD COLUMN IF NOT EXISTS dispatch_receipt JSONB, "
+                    "ADD COLUMN IF NOT EXISTS collection_sha256 TEXT"
                 )
                 cur.execute(
                     f"CREATE UNIQUE INDEX IF NOT EXISTS runner_dispatch_claim "
@@ -207,10 +230,17 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
                     CREATE INDEX IF NOT EXISTS idx_runner_dispatches_state
                     ON {self._profile.schema_name}.runner_dispatches(state)
                 """)
+                cur.execute(f"""
+                    CREATE INDEX IF NOT EXISTS idx_runner_dispatches_unreleased
+                    ON {self._profile.schema_name}.runner_dispatches(runner_id)
+                    WHERE completed_at IS NULL
+                """)
 
                 conn.commit()
-        finally:
+                return conn
+        except BaseException:
             conn.close()
+            raise
 
     def register_runner(
         self,
@@ -269,6 +299,23 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
                     ),
                 )
 
+                # The upsert holds the registration lock. A restarted runner's
+                # local cache may omit outstanding or uncertain submissions.
+                schema = self._profile.schema_name
+                cur.execute(
+                    f"""
+                    WITH reserved AS (
+                        SELECT (SELECT count(*) FROM {schema}.runner_dispatch_intents WHERE runner_id = %s)
+                             + (SELECT count(*) FROM {schema}.runner_dispatches
+                                WHERE runner_id = %s AND completed_at IS NULL) AS n
+                    )
+                    UPDATE {schema}.runner_registrations
+                    SET current_load = GREATEST(current_load, n),
+                        available_capacity = LEAST(available_capacity, GREATEST(0, max_concurrent_runs - n))
+                    FROM reserved WHERE runner_id = %s AND n > 0
+                    """,
+                    (runner_id, runner_id, runner_id),
+                )
                 conn.commit()
 
                 # Cache runner in memory
@@ -285,7 +332,7 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
         self, cur: Any, request: RunnerDispatchRequest, digest: str,
     ) -> RunnerDispatchReceipt | None:
         cur.execute(
-            f"SELECT run_id, task_id, dispatch_request_sha256, dispatch_receipt "
+            f"SELECT run_id, task_id, engine_family, runner_profile_ref, dispatch_request_sha256, dispatch_receipt "
             f"FROM {self._profile.schema_name}.runner_dispatches WHERE dispatch_claim_id = %s",
             (request.dispatch_claim_id,),
         )
@@ -298,6 +345,8 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
             row["dispatch_request_sha256"] != digest
             or receipt.run_id != row["run_id"]
             or receipt.task_id != row["task_id"]
+            or receipt.engine_family != row["engine_family"]
+            or receipt.runner_profile_ref != row["runner_profile_ref"]
             or any(getattr(receipt, field) != getattr(request, field) for field in (
                 "contract_version", "task_id", "engine_family", "runner_profile_ref",
                 "dispatch_claim_id", "queue_task_spec_sha256",
@@ -401,6 +450,14 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
                     )
                     if not cur.fetchone()["acquired"]:
                         return _submission_uncertain(request)
+                    # Check intent first. A parallel finalizer atomically
+                    # replaces it with a receipt, never leaving a retry gap.
+                    cur.execute(
+                        f"SELECT 1 FROM {self._profile.schema_name}.runner_dispatch_intents "
+                        "WHERE dispatch_claim_id = %s", (request.dispatch_claim_id,),
+                    )
+                    if cur.fetchone():
+                        return _submission_uncertain(request)
                     try:
                         saved = self._saved_dispatch(cur, request, digest)
                     except ValueError:
@@ -452,6 +509,35 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
                         retryable=True,
                     )
 
+                if digest:
+                    # Bound claims commit the reservation before crossing the
+                    # external submission boundary.
+                    try:
+                        self._reserve_capacity(cur, runner_id)
+                        cur.execute(
+                            f"INSERT INTO {self._profile.schema_name}.runner_dispatch_intents "
+                            "(dispatch_claim_id, dispatch_request_sha256, task_id, runner_id) VALUES (%s,%s,%s,%s)",
+                            (request.dispatch_claim_id, digest, request.task_id, runner_id),
+                        )
+                    except psycopg2.errors.UniqueViolation:
+                        # Another reservation cannot be treated as a rejection.
+                        return _submission_uncertain(request)
+                    except psycopg2.Error:
+                        # No commit attempted and no runner called. The finally
+                        # block rolls back the reservation before the caller retries.
+                        return RunnerDispatchFailure(
+                            task_id=request.task_id,
+                            engine_family=request.engine_family,
+                            runner_profile_ref=request.runner_profile_ref,
+                            failure_kind="runner_unavailable",
+                            failure_message="Runner capacity reservation failed before submission.",
+                            retryable=True,
+                        )
+                    try:
+                        conn.commit()
+                    except psycopg2.Error:
+                        return _submission_uncertain(request)
+
                 # Submit task to runner
                 try:
                     run_id = runner.submit_task(
@@ -463,6 +549,14 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
                     )
 
                 except RunnerSubmissionRejectedError:
+                    if digest:
+                        try:
+                            self._release_capacity(cur, runner_id)
+                            self._clear_intent(cur, request, digest)
+                            conn.commit()
+                            committed = True
+                        except (psycopg2.Error, RunnerResponseBindingError):
+                            return _submission_uncertain(request)
                     return RunnerDispatchFailure(
                         task_id=request.task_id,
                         engine_family=request.engine_family,
@@ -516,19 +610,12 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
                         ),
                     )
 
-                    # Update runner load
-                    cur.execute(
-                        f"""
-                        UPDATE {self._profile.schema_name}.runner_registrations
-                        SET
-                            current_load = current_load + 1,
-                            available_capacity = available_capacity - 1,
-                            updated_at = %s
-                        WHERE runner_id = %s
-                    """,
-                        (now, runner_id),
-                    )
-
+                    if digest:
+                        self._clear_intent(cur, request, digest)
+                    else:
+                        # Legacy callers without a durable claim hold the row
+                        # lock throughout and account in the receipt transaction.
+                        self._reserve_capacity(cur, runner_id)
                     conn.commit()
                     committed = True
 
@@ -552,6 +639,23 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
                         conn.close()
             if reusable:
                 self._return_connection(conn)
+
+    def _reserve_capacity(self, cur: Any, runner_id: str) -> None:
+        cur.execute(
+            f"UPDATE {self._profile.schema_name}.runner_registrations "
+            "SET current_load = current_load + 1, available_capacity = available_capacity - 1, "
+            "updated_at = NOW() WHERE runner_id = %s",
+            (runner_id,),
+        )
+
+    def _clear_intent(self, cur: Any, request: RunnerDispatchRequest, digest: str) -> None:
+        cur.execute(
+            f"DELETE FROM {self._profile.schema_name}.runner_dispatch_intents "
+            "WHERE dispatch_claim_id = %s AND dispatch_request_sha256 = %s",
+            (request.dispatch_claim_id, digest),
+        )
+        if cur.rowcount != 1:
+            raise RunnerResponseBindingError("dispatch_claim_identity_conflict")
 
     def _resolve_authorization_ticket(
         self,
@@ -678,16 +782,20 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
             (status.state.value, completed_at, now, run_id),
         )
         if release_capacity:
-            cur.execute(
-                f"""
-                UPDATE {self._profile.schema_name}.runner_registrations
-                SET current_load = GREATEST(0, current_load - 1),
-                    available_capacity = LEAST(max_concurrent_runs, available_capacity + 1),
-                    updated_at = %s
-                WHERE runner_id = %s
-                """,
-                (now, runner_id),
-            )
+            self._release_capacity(cur, runner_id)
+
+    def _release_capacity(self, cur: Any, runner_id: str) -> None:
+        cur.execute(
+            f"""
+            UPDATE {self._profile.schema_name}.runner_registrations
+            SET current_load = GREATEST(0, current_load - 1),
+                available_capacity = LEAST(GREATEST(0, max_concurrent_runs - GREATEST(0, current_load - 1)),
+                                           available_capacity + 1),
+                updated_at = NOW()
+            WHERE runner_id = %s
+            """,
+            (runner_id,),
+        )
 
     def get_capabilities(
         self,
@@ -744,7 +852,9 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
         try:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
-                    f"SELECT runner_id, state FROM {self._profile.schema_name}.runner_dispatches WHERE run_id = %s",
+                    "SELECT runner_id, task_id, state, evidence_refs, collection_sha256 "
+                    f"FROM {self._profile.schema_name}.runner_dispatches "
+                    "WHERE run_id = %s FOR UPDATE",
                     (run_id,),
                 )
                 row = cur.fetchone()
@@ -754,22 +864,35 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
                 if row["state"] not in ("completed", "failed", "cancelled"):
                     raise ValueError(f"Run {run_id} is not in terminal state")
 
+                # Reuse the winning collection after a race or a lost reply,
+                # even when this process has no local runner. Pre-migration
+                # rows have no binding: confirm their refs before reuse.
+                saved = _checked_refs(row["evidence_refs"])
+                if row["collection_sha256"] is not None:
+                    if not saved or row["collection_sha256"] != _collection_digest(run_id, row, saved):
+                        raise RunnerResponseBindingError("runner_collection_identity_mismatch")
+                    return saved
+
                 runner_id = row["runner_id"]
                 runner = self._runner_cache.get(runner_id)
                 if runner is None:
                     raise ValueError(f"Runner {runner_id} no longer available")
 
-                evidence_refs = runner.collect_artifacts(run_id)
+                evidence_refs = _checked_refs(runner.collect_artifacts(run_id))
+                if saved and evidence_refs != saved:
+                    raise RunnerResponseBindingError("runner_collection_identity_mismatch")
+                if not evidence_refs:
+                    return ()
 
                 # Update dispatch with evidence refs
                 now = datetime.now(UTC)
                 cur.execute(
                     f"""
                     UPDATE {self._profile.schema_name}.runner_dispatches
-                    SET evidence_refs = %s, updated_at = %s
+                    SET evidence_refs = %s, collection_sha256 = %s, updated_at = %s
                     WHERE run_id = %s
                 """,
-                    (json.dumps(list(evidence_refs)), now, run_id),
+                    (json.dumps(evidence_refs), _collection_digest(run_id, row, evidence_refs), now, run_id),
                 )
 
                 conn.commit()
@@ -842,3 +965,20 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
 
         finally:
             self._return_connection(conn)
+
+
+def _collection_digest(run_id: str, row: dict[str, Any], refs: tuple[str, ...]) -> str:
+    return durable_state_payload_sha256({
+        "run_id": run_id, "task_id": row["task_id"], "runner_id": row["runner_id"],
+        "state": row["state"], "evidence_refs": refs,
+    })
+
+
+def _checked_refs(refs: object) -> tuple[str, ...]:
+    if (
+        not isinstance(refs, (list, tuple))
+        or any(not isinstance(ref, str) or not ref.strip() for ref in refs)
+        or len(set(refs)) != len(refs)
+    ):
+        raise RunnerResponseBindingError("runner_collection_invalid")
+    return tuple(refs)

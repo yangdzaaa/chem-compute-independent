@@ -66,6 +66,7 @@ class FakeConnection(_Connection):
         self.rollbacks = 0
         self.cursor_instance.execute = self.execute
         self.runner_row = self.cursor_instance.row
+        self.receipt_inserted = False
 
     def execute(self, sql, params):
         self.commands.append((sql, params))
@@ -76,19 +77,24 @@ class FakeConnection(_Connection):
             self.cursor_instance.row = None
         elif ".runner_registrations" in command:
             self.cursor_instance.row = self.runner_row
-        stage = (
-            "insert"
-            if command.startswith("INSERT")
-            else "update"
-            if command.startswith("UPDATE")
-            else "select"
-        )
+        # A bound claim reserves capacity in a separate transaction before
+        # submit. Inject these failures only in the receipt transaction.
+        if command.startswith("INSERT") and ".runner_dispatches " in command:
+            self.receipt_inserted = True
+            stage = "insert"
+        elif command.startswith("DELETE") and ".runner_dispatch_intents " in command:
+            self.cursor_instance.rowcount = 1
+            stage = "clear_intent"
+        elif command.startswith("UPDATE") and self.receipt_inserted:
+            stage = "update"
+        else:
+            return
         if self.fail_at == stage:
             raise ValueError("private database detail")
 
     def commit(self):
         self.commits += 1
-        if self.fail_at == "commit":
+        if self.receipt_inserted and self.fail_at == "commit":
             raise OSError("private commit detail")
 
     def rollback(self):
@@ -227,7 +233,7 @@ def test_post_submit_database_failure_does_not_claim_rejection(monkeypatch, stag
 
 
 @pytest.mark.parametrize("storage", ["memory", "sqlite"])
-@pytest.mark.parametrize("failure_stage", ["submit", "insert", "update", "commit"])
+@pytest.mark.parametrize("failure_stage", ["submit", "insert", "clear_intent", "commit"])
 def test_database_uncertainty_keeps_queue_claim_after_restart(
     monkeypatch, tmp_path, storage, failure_stage
 ):

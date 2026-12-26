@@ -6,9 +6,42 @@ from enum import StrEnum
 from hashlib import sha256
 from typing import Any, Protocol, Self, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 DURABLE_STATE_CONTRACT_VERSION = "chem_compute_core.durable_state.v1"
+_ISSUE_DIGEST = object()
+_PAYLOAD = TypeAdapter(dict[str, Any])
+
+
+def _snapshot(value: dict[str, Any]) -> dict[str, Any]:
+    # JSON coerces numeric keys to strings. Re-sorting those keys on read
+    # can change the digest of the very record that was just committed.
+    snapshot = _PAYLOAD.dump_python(value, mode="json")
+    if snapshot == value:
+        return snapshot
+    # Legacy tuples are JSON arrays. Preserve their Python representation
+    # and let the canonical encoder reject nonfinite or unsupported values.
+    _check_keys(value)
+    return _PAYLOAD.dump_python(value)
+
+
+def _check_keys(value: Any) -> None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError("durable state payload keys must be strings")
+            _check_keys(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _check_keys(item)
 
 
 class _FrozenModel(BaseModel):
@@ -28,6 +61,8 @@ class DurableStateKey(_FrozenModel):
 
 
 class DurableStateRecord(_FrozenModel):
+    model_config = ConfigDict(revalidate_instances="always")
+
     contract_version: str = DURABLE_STATE_CONTRACT_VERSION
     key: DurableStateKey
     schema_ref: str = Field(min_length=1)
@@ -46,14 +81,32 @@ class DurableStateRecord(_FrozenModel):
         payload: dict[str, Any],
         recorded_at: datetime,
     ) -> DurableStateRecord:
-        return cls(
-            key=key,
-            schema_ref=schema_ref,
-            revision=revision,
-            payload=payload,
-            payload_sha256=durable_state_payload_sha256(payload),
-            recorded_at=recorded_at,
-        )
+        return cls.model_validate({
+            "key": key,
+            "schema_ref": schema_ref,
+            "revision": revision,
+            "payload": payload,
+            "payload_sha256": _ISSUE_DIGEST,
+            "recorded_at": recorded_at,
+        })
+
+    @field_validator("payload")
+    @classmethod
+    def detach_payload(cls, value: dict[str, Any]) -> dict[str, Any]:
+        # Frozen models alone still alias nested dictionaries and lists.
+        return _snapshot(value)
+
+    @field_validator("payload_sha256", mode="before")
+    @classmethod
+    def bind_digest(cls, value: Any, info: ValidationInfo) -> Any:
+        # Only issue() can request a new digest. External records must supply
+        # the existing one, and nested receipt validation checks it again.
+        if "payload" not in info.data:
+            return value
+        digest = durable_state_payload_sha256(info.data["payload"])
+        if value is not _ISSUE_DIGEST and value != digest:
+            raise ValueError("durable state payload hash mismatch")
+        return digest
 
     @model_validator(mode="after")
     def validate_record(self) -> Self:
@@ -62,8 +115,6 @@ class DurableStateRecord(_FrozenModel):
         if self.schema_ref != self.schema_ref.strip():
             raise ValueError("durable state schema ref must be normalized")
         _require_aware(self.recorded_at, "recorded_at")
-        if self.payload_sha256 != durable_state_payload_sha256(self.payload):
-            raise ValueError("durable state payload hash mismatch")
         return self
 
 
@@ -79,7 +130,9 @@ class DurableStateWriteRequest(_FrozenModel):
         if self.schema_ref != self.schema_ref.strip():
             raise ValueError("durable state schema ref must be normalized")
         _require_aware(self.recorded_at, "recorded_at")
-        durable_state_payload_sha256(self.payload)
+        payload = _snapshot(self.payload)
+        _payload_bytes(payload)
+        object.__setattr__(self, "payload", payload)
         return self
 
 
@@ -127,15 +180,14 @@ class DurableStateStorePort(Protocol):
     ) -> DurableStateWriteReceipt: ...
 
 
+def _payload_bytes(payload: dict[str, Any]) -> bytes:
+    return json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False,
+    ).encode("utf-8")
+
+
 def durable_state_payload_sha256(payload: dict[str, Any]) -> str:
-    return sha256(
-        json.dumps(
-            payload,
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=True,
-        ).encode("utf-8")
-    ).hexdigest()
+    return sha256(_payload_bytes(payload)).hexdigest()
 
 
 def _require_aware(value: datetime, label: str) -> None:

@@ -73,6 +73,17 @@ def test_fixture_records_state_transition_and_explanation_without_forbidden_outp
     assert FORBIDDEN_OUTPUT_FIELDS.isdisjoint(explanation.model_dump())
 
 
+def test_explanation_snapshots_metadata_and_rejects_contradictory_state() -> None:
+    transition = record_state_transition(StateTransitionRequest(**_fixture()["transition_request"]))
+    transition.metadata["outputs"] = [{"name": "OUTCAR"}]
+    explanation = build_state_explanation(transition)
+    transition.metadata["outputs"][0]["name"] = "changed"
+    assert explanation.metadata["outputs"] == [{"name": "OUTCAR"}]
+    transition.blockers.append("output_missing")
+    with pytest.raises(ValueError, match="transition state"):
+        build_state_explanation(transition)
+
+
 def test_state_transition_requires_authoritative_ref_and_next_actions_for_blocked_state() -> None:
     payload = _fixture()["transition_request"]
     blocked_payload = payload | {

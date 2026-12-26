@@ -66,6 +66,7 @@ class MetadataStoreProfile(BaseModel):
             if (
                 parsed.scheme != "postgresql"
                 or parsed.hostname is None
+                or parsed.port == 0
                 or not parsed.path.strip("/")
             ):
                 raise ValueError("postgresql metadata profiles require a database endpoint")
@@ -186,6 +187,8 @@ class MetadataStoreTransactionRequest(BaseModel):
         record_ids = [record.record_id for record in self.records]
         if len(record_ids) != len(set(record_ids)):
             raise ValueError("metadata transaction records must be unique")
+        if len({record.idempotency_key for record in self.records}) != len(self.records):
+            raise ValueError("metadata transaction idempotency keys must be unique")
         return self
 
 

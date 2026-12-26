@@ -253,6 +253,16 @@ class ProvenanceGraphStorageRef(BaseModel):
             raise ValueError("provenance storage object key must match content hash")
         return self
 
+    def check_storage_identity(self, receipt: ObjectStoreReadReceipt | ObjectStoreWriteReceipt) -> None:
+        if (
+            self.profile_id != receipt.profile_id
+            or self.namespace_id != receipt.namespace_id
+            or self.object_key != receipt.object_key
+            or self.content_sha256 != receipt.content_sha256
+            or self.manifest_sha256 != receipt.manifest_sha256
+        ):
+            raise ValueError("artifact storage identity must match provenance storage ref")
+
 
 class ProvenanceGraphWriteReceipt(BaseModel):
     model_config = ConfigDict(frozen=True)
@@ -286,6 +296,7 @@ class ProvenanceGraphWriteReceipt(BaseModel):
                 raise ValueError("stored provenance graph IDs must match")
             if self.storage_ref.content_sha256 != self.graph_sha256:
                 raise ValueError("stored provenance content hash must match graph hash")
+            self.storage_ref.check_storage_identity(self.artifact_store_receipt)
         elif self.storage_ref is not None:
             raise ValueError("denied provenance writes cannot expose a storage ref")
         return self
@@ -316,10 +327,15 @@ class ProvenanceGraphReadReceipt(BaseModel):
             raise ValueError("read provenance graph ID must match storage ref")
         if self.result_lineage.graph_id != self.graph.graph_id:
             raise ValueError("result lineage graph ID must match provenance graph")
-        if self.artifact_store_receipt.content_sha256 != self.storage_ref.content_sha256:
-            raise ValueError("artifact read content hash must match storage ref")
-        if self.artifact_store_receipt.manifest_sha256 != self.storage_ref.manifest_sha256:
-            raise ValueError("artifact read manifest hash must match storage ref")
+        self.storage_ref.check_storage_identity(self.artifact_store_receipt)
+        if self.integrity_verified:
+            if not self.artifact_store_receipt.integrity_verified:
+                raise ValueError("verified provenance requires verified artifact bytes")
+            graph = _revalidated_graph(self.graph)
+            if _canonical_bytes(graph) != self.artifact_store_receipt.content:
+                raise ValueError("provenance graph does not match stored bytes")
+            if _result_lineage(graph) != self.result_lineage:
+                raise ValueError("result lineage does not match stored graph")
         return self
 
 
@@ -334,7 +350,10 @@ class ProvenanceStore(Protocol):
 
 
 def canonical_provenance_graph_bytes(graph: ProvenanceGraph) -> bytes:
-    validated_graph = _revalidated_graph(graph)
+    return _canonical_bytes(_revalidated_graph(graph))
+
+
+def _canonical_bytes(validated_graph: ProvenanceGraph) -> bytes:
     payload = validated_graph.model_dump(mode="json")
     payload["nodes"] = sorted(
         payload["nodes"],
@@ -364,7 +383,10 @@ def canonical_provenance_graph_bytes(graph: ProvenanceGraph) -> bytes:
 
 
 def reconstruct_result_package(graph: ProvenanceGraph) -> ResultPackageLineage:
-    graph = _revalidated_graph(graph)
+    return _result_lineage(_revalidated_graph(graph))
+
+
+def _result_lineage(graph: ProvenanceGraph) -> ResultPackageLineage:
     refs_by_role = {
         role: _sorted_refs(node.ref for node in graph.nodes if node.role == role)
         for role in ProvenanceNodeRole
