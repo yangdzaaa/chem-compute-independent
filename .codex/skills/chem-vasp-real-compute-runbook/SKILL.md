@@ -415,6 +415,10 @@ Available operations include:
   `vasp_modeling_reevaluation_render` for structure search and VASP input
   rendering handoff.
 
+For elasticity, `strain_matrices` changes meaning between generation and fitting.
+Check the [matrix conventions](references/scientific-operations.md#elastic-matrix-conventions)
+before passing a cell or stress tensor downstream.
+
 These operations return engineering-validation candidates or analysis receipts.
 They do not submit VASP jobs and do not establish a scientific result. The
 ordinary local modeling adapters do not require persisted research authority.

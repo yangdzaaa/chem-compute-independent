@@ -83,6 +83,23 @@ They do not submit VASP jobs and do not establish a scientific result. The
 ordinary local modeling adapters do not require persisted research authority.
 Inspect current schemas for operation-specific resource and write limits.
 
+### Elastic matrix conventions
+
+- `vasp_modeling_elastic_strains` takes full 3 × 3 deformation matrices in
+  `strain_matrices`. The adapter left-multiplies the row lattice by each
+  matrix. For a 1% increase in the first lattice vector use
+  `[[1.01,0,0],[0,1,0],[0,0,1]]`. Check the resulting lattice and a finite,
+  positive determinant before running calculations.
+- `vasp_modeling_elastic_analyze` takes dimensionless symmetric strain
+  tensors in the same field. For the corresponding small uniaxial strain
+  in an axis-aligned orthogonal cell use `[[0.01,0,0],[0,0,0],[0,0,0]]`.
+  Pair each strain with its symmetric stress in GPa in the same frame and
+  order. The strains must span all six independent directions.
+- For tilted cells, check the Cartesian deformation from the original and
+  final lattices before fitting. Never copy the generation matrices directly
+  into the fit. If validation fails, correct the matrix convention or
+  missing directions and reuse the matching, verified stresses.
+
 ## Remote POTCAR Preparation
 
 For remote VASP preparation, a local licensed `POTCAR` is not always required. If the configured remote VASPKIT profile is available, `chem_compute_project_prepare` can stage the other inputs, generate POTCAR on the remote host, and verify safe element order plus redacted hash/size metadata. `execute=false` only previews; `execute=true` performs preparation and still does not submit. POTCAR contents are not returned or copied to the local machine. This route is currently unavailable to `controlled` execution because its remote POTCAR bundle-binding gate is not implemented; do not describe the controlled path as supported.
