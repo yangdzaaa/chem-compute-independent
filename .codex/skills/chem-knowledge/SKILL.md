@@ -33,15 +33,17 @@ python3 -B guide.py --replay VR03
 python3 -B guide.py --parameter MAX_SCF
 python3 -B guide.py --source 'method:VASP.ENCUT@0'
 python3 -B guide.py --extract 'Optimization stopped'
-python3 -B search.py --mode lexical --action workflow chem-orca --other 'ORCA Hessian' --json
+python3 -B search.py --mode lexical --action workflow chem-orca --kind diagnostic --other 'ORCA2.8 dvb' --json
 python3 -B search.py --mode lexical --action get method:VASP.EDIFFG --part 0 --json
+python3 -B search.py --mode hybrid 'CP2K FORCE_EVAL.DFT.SCF.EPS_SCF' --kind method --json
+python3 -B search.py paper:PMC6018516 --action corrections --part 11 --json
 ```
 
 用 `--settings` 查方法段，`--reaction` 按原始 ID 复算。手册 `handbook.html` 可在本地打开。摘录和同来源手册只计一份证据。区分默认值、示例与本次实际值。
 
 本机个人资料与代码分开分发。新克隆若缺索引，仍可读各技能的 decisions、expert 和 cases。按原授权包校验 SHA256SUMS 后，只将 evidence.json、extracts.json、replay.json、reactions.json、handbook.html 和 integration 下的两个 SQLite 文件按原相对位置放入上述目录。无需另装技能。详见[来源声明](assets/chemexpert-73/THIRD_PARTY_NOTICES.md)。语义检索另需可用模型，向量缓存本身不能产生新查询向量。
 
-参考中的 `chem-compute knowledge` 示例可把命令前缀换成 `python3 -B search.py --mode lexical`，先核对 `--help`。库内命令、历史授权和案例仅供查证。实际计算走[当前项目流程](../chem-real-compute-orchestration/SKILL.md)。
+按[只读查询手册](assets/chemexpert-73/docs/knowledge-library.md)选择查询。默认 `lexical` 按词检索，精确方法名和反应方向用 `--mode hybrid`。ORCA 诊断例只定位历史故障。更正例须比较原表和替代表的完整列头、行名和版本，按 `next_offset` 翻页。仅有索引时不能声称核实了原件。指定 `--requirements` 时提供非空 JSON 对象数组，遇到空值或重复字段请修正后复查选定条件。库内命令、历史授权和案例仅供查证。实际计算走[当前项目流程](../chem-real-compute-orchestration/SKILL.md)。
 
 跨领域问题先看[六类研究任务总索引](references/decision-map.md)，按参数选择、物理化学原理、计算经验、错误诊断、建模规则和典型案例定位到具体题号。
 

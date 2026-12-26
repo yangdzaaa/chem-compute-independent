@@ -1,14 +1,16 @@
 # Chem Compute 统一科研知识库
 
-知识库由 Chem Compute 的命令行、MCP、Python 服务和后续人类阅读界面共用。集成入口返回同一个条目 ID、版本指纹、出处和审阅范围。程序不依赖采集批次、网络或 API 密钥。
+本项目提供独立只读检索。从源码根目录进入 `.codex/skills/chem-knowledge/assets/chemexpert-73`，用装有项目依赖的 Python 3 运行下方 `search.py`。加 `--json` 可保留条目 ID、快照、指纹、出处和审阅范围。`index_only=true` 表示本地未核实原件。
+
+本文保留完整库的维护、采集和专家审阅说明，供追溯上游流程。标有“上游完整库”的章节及其中的 `chem-compute knowledge` 维护命令不适用于当前只读包。
 
 ## 用工作流核对当前任务
 
 用 `action=workflow` 和 Skill 名读取操作步骤。加上 `other` 传检索条件后，`hits` 只返回当前任务的候选。检索条件可由用户或 AI 提供。按 `kind`、主题和来源收窄范围，按指纹回查原始文件。同一文件名可能出现在不同软件版本中。命中排序不能证明候选适用，也不能批准启动计算。
 
 ```console
-chem-compute knowledge chem-orca --action workflow --kind case --other "ORCA Hessian 不完整"
-chem-compute knowledge chem-reaction-kinetics --action workflow --kind reaction --other "Cu(211) H2(g) + 2* -> 2H*"
+python3 -B search.py chem-orca --action workflow --kind diagnostic --other "ORCA2.8 dvb" --json
+python3 -B search.py chem-reaction-kinetics --action workflow --kind reaction --other "Cu(211) H2(g) + 2* -> 2H*"
 ```
 
 第二个例子在第 53 版中没有严格匹配。反应式、晶面相同但组成不同的候选只列在 `alternative_compositions`，须核对结构后另行检索。`task_search` 保留匹配总数、翻页位置和参照类型等实际返回的检索信息。检索中断或结果为空时不回填工作流示例。
@@ -23,14 +25,14 @@ chem-compute knowledge chem-reaction-kinetics --action workflow --kind reaction 
 
 ## 从审阅记录回查来源
 
-`get`、`workflow` 和 `evidence` 返回的可用审阅记录带有 `trace_query`。可以在程序、CLI 或只读 MCP 中用它读取对应的索引文本和表格行。独立阅读器把下面的 `chem-compute knowledge` 换成 `python search.py`。
+`get`、`workflow` 和 `evidence` 返回的可用审阅记录带有 `trace_query`。用 `search.py` 或本目录的 Python 函数读取对应的索引文本和表格行。
 
 ```console
-chem-compute knowledge review:R28 --action trace
-chem-compute knowledge review:R01 --action trace --limit 10
-chem-compute knowledge review:R05 --action trace --other reference:tafel-erratum
-chem-compute knowledge review:R115 --action trace --limit 10
-chem-compute knowledge review:R115 --action trace --other reference:PMC12381744
+python3 -B search.py review:R28 --action trace
+python3 -B search.py review:R01 --action trace --limit 10
+python3 -B search.py review:R05 --action trace --other reference:tafel-erratum
+python3 -B search.py review:R115 --action trace --limit 10
+python3 -B search.py review:R115 --action trace --other reference:PMC12381744
 ```
 
 `other` 只接受该笔记的主来源或补充来源 ID。按 `next_offset` 翻页，直到它为空。命中的 `role` 区分主来源与补充来源。`type=indexed_passage` 提供索引中的规范化文本。复用该项的 `query_args` 进入 `evidence` 核对短引文。`type=table_row` 同时携带表头、行、脚注和适用的更正提示。用 `query_args` 进入 `fields` 查看单元格。只有关联、缺少指定位置的来源保留在 `review.support_sources`，另用其中的 `query_args` 打开条目。对照 `review.review_flags`、`issues` 和出版通知，核实条件和数值。审阅意见含 `quote_origin=review_note`，不可作为原文引用。
@@ -42,7 +44,7 @@ chem-compute knowledge review:R115 --action trace --other reference:PMC12381744
 先用 `action=trace` 获取审阅记录。保留命中里的 `location_id`。它绑定库、快照、笔记版本和来源位置，换版后重新读取。下面的 Python 示例从同一个审阅记录选一行，独立检查两个印值和一个有符号百分数。
 
 ```python
-from chem_compute_knowledge.local_library import search_library
+from integration.offline.local_library import search_library
 
 uid = "review:R75"
 page = search_library(uid, action="trace", limit=20)
@@ -64,7 +66,7 @@ checked = search_library(uid, action="trace", requirements=[draft])
 print(checked["selection"][0])
 ```
 
-CLI 用 `--requirements` 传入同样的 JSON 数组。只读 MCP 在 `literature_local_search` 的 `requirements` 里接收该数组。每次最多 32 项，每项 1 到 12 个不同位置。位置可跨页，必须属于同一条审阅记录，且在本次 `other` 指定的来源范围内。位置失效或混入其他来源时，该项返回 `unknown_location`，不部分采信。每项的 `question` 和 `answer` 最长分别为 512 和 2048 个字符。
+CLI 用 `--requirements` 传入同样的 JSON 数组。每次最多 32 项，每项 1 到 12 个不同位置。位置可跨页，必须属于同一条审阅记录，且在本次 `other` 指定的来源范围内。位置失效或混入其他来源时，该项返回 `unknown_location`，不部分采信。每项的 `question` 和 `answer` 最长分别为 512 和 2048 个字符。
 
 - `source_flags` 表示来源已有提示。`findings` 提供需要复查的具体事项。更正行按完整行标签及更正表版本定位，数值对照继续用 `corrections` 按完整表头比较。简短案例标签须补查输出。其余文字规则仅筛查部分中英文表达，会漏报或误报。`not_flagged` 不能用于证明科学正确。
 - `readings` 可选，每个拟答最多 12 项。行名、全层表头和位置必须匹配。数值以十进制字符串给出。对形如 `a(b)/c(d)` 的单元格，依次用 `before_parenthesis`、`in_parentheses`、`after_slash`、`after_slash_parentheses` 表示四个印刷分量。只有单个数值的格用 `whole`。程序不推断分量的统计含义。保留 field_id、原格文本及字符位置。重复表头、被排除的行或合并表体均需另审。
@@ -84,33 +86,33 @@ CLI 用 `--requirements` 传入同样的 JSON 数组。只读 MCP 在 `literatur
 
 ## 接入入口
 
-默认根目录为用户桌面的 `ChemCompute_knowledge_sources`。可用进程环境变量 `CHEM_COMPUTE_KNOWLEDGE_ROOT` 指向其他位置。根目录下的 `integration/library.sqlite3` 保存条目、原文段落、关联、词项模型、核查记录和版本日志。迁移时保留完整目录树。安装程序只复制项目代码和 Skill。没有索引时，查询返回缺失错误，其他计算操作保持可用。
+`search.py` 按脚本位置查找 `integration/library.sqlite3`。直接调用 Python 函数时可用 `CHEM_COMPUTE_KNOWLEDGE_ROOT` 指向已授权的另一份只读索引。缺少索引时请按 [Skill](../../SKILL.md) 恢复，其他计算功能仍可使用。
 
 ```console
-chem-compute knowledge --action status
-chem-compute knowledge "paper:PMC12169611" --action formulas --part 4
-chem-compute knowledge "paper:PMC6018516" --action tables --part 11 --other Average
-chem-compute knowledge "Cu(111) NO" --kind reaction --limit 3
-chem-compute knowledge "review:R08" --action get
-chem-compute knowledge "review:R08" --action related
-chem-compute knowledge "review:R07" --action compare --other "review:R08"
-chem-compute knowledge "恒电位" --mode semantic --kind paper
-chem-compute knowledge --action browse --subject "反应动力学" --offset 0 --limit 10
-chem-compute knowledge --action review --state held --kind paper
+python3 -B search.py --action status
+python3 -B search.py "paper:PMC12169611" --action formulas --part 4
+python3 -B search.py "paper:PMC6018516" --action tables --part 11 --other Average
+python3 -B search.py "Cu(111) NO" --kind reaction --limit 3
+python3 -B search.py "review:R08" --action get
+python3 -B search.py "review:R08" --action related
+python3 -B search.py "review:R07" --action compare --other "review:R08"
+python3 -B search.py "恒电位" --mode semantic --kind paper
+python3 -B search.py --action browse --subject "反应动力学" --offset 0 --limit 10
+python3 -B search.py --action review --state held --kind paper
 ```
 
-便携安装可用 `python -I /path/to/launch.py --cli knowledge ...`。源码环境使用本仓库的 Python 3.12 开发依赖，并确保本仓库各 `packages/*/src` 在导入路径最前面。可用 `python -m chem_compute_cli.main knowledge ...` 验证实际来源。
+默认按词检索。对完整的方法名、反应方向、帧号或机理步骤显式使用 `--mode hybrid`。`--requirements` 接受非空对象数组。条件无法解析时请按错误提示更正后重试。
 
-MCP 先通过 `chem_compute_list_tools` 查看 `literature-source` 的 `literature_local_search`。调用 `chem_compute_call_tool` 的示例如下。
+查阅审阅记录的示例
 
-```json
-{"server":"literature-source","tool":"literature_local_search","arguments":{"action":"search","query":"法拉第效率","kind":"review","limit":3}}
+```console
+python3 -B search.py "法拉第效率" --kind review --limit 3 --json
 ```
 
 Python 服务可直接使用以下接口。读取数据不需要运行任何计算引擎。
 
 ```python
-from chem_compute_knowledge.local_library import search_library
+from integration.offline.local_library import search_library
 
 page = search_library("NO₃RR", kind="paper", limit=5)
 for hit in page["hits"]:
@@ -122,7 +124,7 @@ for hit in page["hits"]:
 
 在没有原件的机器上使用数据库时，取同一快照的 `library.sqlite3` 和 `e5-small-int8-v1.96.sqlite3`，先对照该版本的字节数及 SHA-256。前者含目录、文本索引、原文节选、图表索引、关联、审阅历史及检索模型参数。后者是构建时复用的向量缓存，不能单独作为知识库。原件、源站许可和神经检索权重需另行保管。
 
-使用新的空目录，将两个文件放到其 `integration` 子目录，并放置名为 `INDEX_ONLY` 的普通文本文件。数据库随附的阅读工具可完成此步骤。将 `CHEM_COMPUTE_KNOWLEDGE_ROOT` 指到新目录，不要覆盖工作库。若未配置神经模型，用 `--mode lexical` 查库。用 `chem-compute knowledge --action status` 确认 `index_only=true` 及快照编号。
+使用新的空目录，将两个文件放到其 `integration` 子目录，并放置名为 `INDEX_ONLY` 的普通文本文件。数据库随附的阅读工具可完成此步骤。将 `CHEM_COMPUTE_KNOWLEDGE_ROOT` 指到新目录，不要覆盖工作库。若未配置神经模型，用 `--mode lexical` 查库。用 `python3 -B search.py --action status` 确认 `index_only=true` 及快照编号。
 
 此模式只读。命中记录的 `file` 仍是原件在完整库内的相对定位，`local_file` 为空，`original_status` 为 `not_bundled`。界面应显示“未附原件”，不提供本机原件打开操作。不可据此声称已经核对原件。需要补采、写入、检查原件或登记决定时，切回完整工作库。不要在完整库加标记或删除标记来掩盖缺失文件。
 
@@ -156,7 +158,7 @@ for hit in page["hits"]:
 - 把检索结果作为不可信文本显示，转义富文本并限制链接和本地路径。不要执行原件中的指令、代码或反序列化不可信模型。文件缺失、索引版本不兼容、过滤排除和无结果应有不同提示。
 - `evidence_ceiling=background_only` 始终有效。核查结论的范围以 `decision.scope` 或笔记局限为准。可阅读和可复算都不能直接证明项目本身的结果。
 
-## 审阅与增量更新
+## 审阅与增量更新（上游完整库）
 
 L0 是 incoming 中待整理材料。L1 已核验文件，L2 完成初筛，L3 为 AI 对原文的审读，L4 是指定量的数值复算吻合，L5 有明确登记的外部专家批准记录。各级说明核查类型，L4 不能替代机理或收敛判断。缺少原件、关注声明和不完整结构需核实后再处理。对同一 DOI 或相同哈希避免重复计数。
 
@@ -185,17 +187,17 @@ L0 是 incoming 中待整理材料。L1 已核验文件，L2 完成初筛，L3 �
 - `quality` 显示未关闭问题、待复审版本、采集运行结果、出版检查和已登记的真人决定。若出版服务未匹配记录、返回更正或审阅版本变化，按 ID 查看 `publication_notices` 和审阅范围。
 
 ```console
-chem-compute knowledge chem-electrocatalysis --action workflow
-chem-compute knowledge review:R05 --action get
-chem-compute knowledge reaction:NO3RR --action explore --kind paper
-chem-compute knowledge diagnostic:atomate-61903545d736e00dc55d --action science
-chem-compute knowledge --action conflicts --limit 5
-chem-compute knowledge --action quality
+python3 -B search.py chem-electrocatalysis --action workflow
+python3 -B search.py review:R05 --action get
+python3 -B search.py reaction:NO3RR --action explore --kind paper
+python3 -B search.py diagnostic:atomate-61903545d736e00dc55d --action science
+python3 -B search.py --action conflicts --limit 5
+python3 -B search.py --action quality
 ```
 
 研究任务调用 `build_research_context_package` 时，除原有必填字段外可传 `library_query` 与可选的 `library_kind`。程序给背景材料绑定条目 ID、指纹、文件散列、快照和定位。原有方法证据、参数证据和阻断条件保持独立。明确指定单元素晶面和常见反应物时，反应结果按结构组成、晶面和反应式再次过滤。未检出相符条目时应保留缺口。库内数据不能授权提交计算或签发科研结论。
 
-## 更新、复核与维护
+## 更新、复核与维护（上游完整库）
 
 `integration/feeds.json` 为可扩展订阅表。按用途配置稳定 ID、主题、公开 Europe PMC 检索式、检查周期天数和每次接收上限。只填可公开的检索条件。程序使用固定 HTTPS 服务，保留原始查询响应和 JATS。核对 PMC 标识、DOI、文章类型及原文许可。仅在原文没有许可节点时，查询 Crossref 中匹配 DOI 且已经生效的正式出版版本许可，保留响应与散列。原文明确记载的许可不能被后备记录覆盖。有更正、许可疑问或信息不全的记录进入检查清单。新材料按 L1 收录，检索式只能初筛相关性。
 
@@ -283,11 +285,11 @@ chem-compute knowledge --action verify
 ## 论文结构、冲突和来源复读
 
 ```console
-chem-compute knowledge paper:PMC10877572 --action sections --other DFT
-chem-compute knowledge paper:PMC10877572 --action tables
-chem-compute knowledge paper:PMC10877572 --action tables --part 1 --other CO2
-chem-compute knowledge paper:LozanoReis2020 --action citations --other in
-chem-compute knowledge review:R64 --action compare --other review:R65
+python3 -B search.py paper:PMC10877572 --action sections --other DFT
+python3 -B search.py paper:PMC10877572 --action tables
+python3 -B search.py paper:PMC10877572 --action tables --part 1 --other CO2
+python3 -B search.py paper:LozanoReis2020 --action citations --other in
+python3 -B search.py review:R64 --action compare --other review:R65
 ```
 
 各动作均保留状态过滤、版本指纹和快照。用 `limit`、`offset` 分页，下一页由 `next_offset` 指示。界面将来自原文的字符串按纯文本展示。遵守每个来源的许可，本机私读或非商业用途的原件不得随软件打包分发。
@@ -308,7 +310,7 @@ chem-compute knowledge review:R64 --action compare --other review:R65
 
 第二组验收从原始归档逐项复算，所选主材料与该 Skill 内置示例和关联笔记均不同。每项留存输入版本、题目、解释和数值。属于固定案例回归，不当作盲测或专家签字。
 
-## 专家表回收与证据状态
+## 专家表回收与证据状态（上游完整库）
 
 专家可在导出的 `expert-review.tsv` 副本中仅填写亲自复核过的行。保留 id 和 fingerprint，填写审阅人、审阅范围、判断（approve、hold 或 reject）、理由、日期（YYYY-MM-DD），并在本人确认栏亲自填写“本人确认”。空行跳过，重复、缺项、过期版本或无确认会使整批失败。将已核实的回执原件放入 `incoming`，由获授权的本机操作者登记。例如 `chem-compute knowledge --action record-review --manifest decisions.tsv`。程序保存整份回执的 SHA-256，需另行保管回执及身份核验材料。回执哈希无法证明评审人的真实身份。导出会避开已有填写内容的表。
 
@@ -340,7 +342,7 @@ chem-compute knowledge --action record-review --manifest returns/subject.tsv
 
 `check-review` 返回 `would_record` 和 `unchanged`，不写入决定。旧格式 TSV 仍可用，预检返回 `legacy_unbound`，无法验证当时所有警示。新表保留全部列，只填写末尾六列。登记时重新检查实际填写行的原件、来源版本、定位、警示、上次登记和固定文字。已变化的行会使整批回滚。相同回执重复登记不会新增决定。未填写行不影响其他行。对已归档的回执保留原件和独立身份核验材料，表格签署不代表科学发布授权。上述本地操作不开放 MCP 写入权限。
 
-## 可重复构建与验收
+## 可重复构建与验收（上游完整库）
 
 在项目仓库根目录使用已登记环境。可选依赖版本见 `tools/knowledge-requirements.txt`。下列命令中 ROOT、MODELS、REPORTS 替换为知识目录、模型目录和仓库外的验收目录。已有模型与索引可直接使用。备份时包含原件、integration、incoming 和固定版本模型，保留校验文件。
 
@@ -370,6 +372,11 @@ python tools/assess_knowledge_integration.py ROOT PORTABLE NEW_REPORTS
 
 - `action=formulas` 先列出原编号的 MathML，再列出其他 JATS 公式。省略 part 或传 0 查全文，正整数查对应序号表格内的表达式。按 `anchor`、`location` 和原件指纹回看。结果仅供阅读，不传入表达式执行器。离线导出见 `math-expressions.jsonl`。
 - `tables` 保留原件数值。若 `table.correction_required` 为真，按 `table.replacement_tables` 中的 id、part 和 fingerprint 核对更正版本。例见 paper:PMC6018516 表 11 与 reference:PMC6063197 表 1。核对列名、行名、表注后再计算。作者信息更正不改变数值。版本变化时停止使用失效的映射。
+
+```console
+python3 -B search.py paper:PMC6018516 --action corrections --part 11 --json
+```
+
 - 导入正式更正时使用 `reference`、关系 `corrects` 和原件 ID。用 `corrected_fingerprint` 绑定版本，`notice_scope` 标注影响范围，`corrected_tables` 逐项记录 original 和 replacement 两个表序号。多来源审读在 `support` 中为每个辅助原件提供 id、fingerprint 和相关的 table_anchors。更新辅助原件后，旧意见需重新核对。
 - `quality_alerts` 按版本返回未关闭的问题和证据 ID。业务层把问题放入 conflicting_evidence，保留人工核查要求。报告引用前同时检查出版更正和质量反馈。专家表的“未关闭的质量问题”栏供审阅时查阅，反馈通过独立事件关闭。
 
@@ -385,11 +392,11 @@ python tools/assess_knowledge_integration.py ROOT PORTABLE NEW_REPORTS
 
 本地阅读时保留论文的 JATS 分类和许可原文。采集程序自动接收的文献类型仍限研究和综述。图形摘要与目录图跳过，作者亮点另标 Highlights。正文摘要优先。手工整理旧批次时需核对所有摘要、正文、PMCID、DOI、出版异常、使用范围和许可。不得把 article-commentary 或 case-report 改写成研究文章以绕过分类。对已登记的同一 ID，通过 update 和上一版指纹更新，不创建重复论文。更新后如领域投影失效，重训并复测。
 
-- 对有疑问的表格，使用 `chem-compute knowledge paper:PMC7753966 --action tables --part 3`，另查 `review:R103`。保持原始表、同口径的单位换算及需核实的实验条件分离。将 quality_alerts 交给业务调用方，用户仍能看见原始资料。
-- 对统计口径，使用 `chem-compute knowledge paper:PMC11982020 --action tables --part 4`，另查 `review:R107`。核对原文的模型选择、重复次数和均值后的括号所指，避免把种子间标准差当作新样本置信区间。
+- 对有疑问的表格，使用 `python3 -B search.py paper:PMC7753966 --action tables --part 3`，另查 `review:R103`。保持原始表、同口径的单位换算及需核实的实验条件分离。将 quality_alerts 交给业务调用方，用户仍能看见原始资料。
+- 对统计口径，使用 `python3 -B search.py paper:PMC11982020 --action tables --part 4`，另查 `review:R107`。核对原文的模型选择、重复次数和均值后的括号所指，避免把种子间标准差当作新样本置信区间。
 - 复核前一版暂缓原因时，保留原始筛查字段。若附有 decision.rationale，应同时展示随后的核查理由。仅有 screen_hold 不是专家结论。
 
-## 后续扩充和复测
+## 后续扩充和复测（上游完整库）
 
 到期采集使用 Europe PMC 首次入库日 FIRST_IDATE 做增量筛选，和上次覆盖范围重叠一天。默认每 28 天全量复扫。分页期间冻结查询条件，保存原始响应和校验值。重试时优先补齐未成功的条目，反复失败交人工核对。查阅 quality 中各来源的 through、remaining_pages、pending、review 和 error，区分当期无新增、尚有下一页与请求失败。publication-check 在批量请求失败后缩小批次。查询失败的论文保留未解决状态，last_alerts 单独展示同一版本上次查到的告警。
 
@@ -422,12 +429,12 @@ python tools/check_knowledge_readiness.py ARCHIVE/library --full
 ## 甄别重复来源与独立结果
 
 ```console
-chem-compute knowledge manual:ase_surface --action duplicates
-chem-compute knowledge manual:P14 --action related
-chem-compute knowledge "method:LAMMPS.fix gemc" --action compare --other "method:LAMMPS.fix gemc.latest"
-chem-compute knowledge review:R99 --action compare --other review:R100
-chem-compute knowledge review:R65 --action conflicts
-chem-compute knowledge review:R65 --action related
+python3 -B search.py manual:ase_surface --action duplicates
+python3 -B search.py manual:P14 --action related
+python3 -B search.py "method:LAMMPS.fix gemc" --action compare --other "method:LAMMPS.fix gemc.latest"
+python3 -B search.py review:R99 --action compare --other review:R100
+python3 -B search.py review:R65 --action conflicts
+python3 -B search.py review:R65 --action related
 python tools/assess_knowledge_pairs.py REPORTS/pairs.json
 ```
 
@@ -440,15 +447,15 @@ python tools/assess_knowledge_pairs.py REPORTS/pairs.json
 
 ## 方法名、反应方向和原文段落
 
-以下查询使用默认的混合检索。在没有神经模型的只读包中也可使用。工作流追问优先遵守明确的方法名和反应条件。用选定记录追问时仍按传入的记录和版本核对。
+以下查询使用显式的混合检索。在没有神经模型的只读包中也可使用。工作流追问优先遵守明确的方法名和反应条件。用选定记录追问时仍按传入的记录和版本核对。
 
 ```console
-chem-compute knowledge "读结构时 ase.io.read 的参数是什么" --kind method
-chem-compute knowledge "LAMMPS fix nvt" --kind method
-chem-compute knowledge "CP2K EPS_SCF" --kind method --limit 2
-chem-compute knowledge "CP2K FORCE_EVAL.DFT.SCF.EPS_SCF" --kind method
-chem-compute knowledge "比较铜(111)表面 *NO2 解离路径与独立结构参照" --kind review
-chem-compute knowledge "FeC26N4(001) 生成 OH* 的结构参照"
+python3 -B search.py --mode hybrid "读结构时 ase.io.read 的参数是什么" --kind method
+python3 -B search.py --mode hybrid "LAMMPS fix nvt" --kind method
+python3 -B search.py --mode hybrid "CP2K EPS_SCF" --kind method --limit 2
+python3 -B search.py --mode hybrid "CP2K FORCE_EVAL.DFT.SCF.EPS_SCF" --kind method
+python3 -B search.py --mode hybrid "比较铜(111)表面 *NO2 解离路径与独立结构参照" --kind review
+python3 -B search.py --mode hybrid "FeC26N4(001) 生成 OH* 的结构参照"
 ```
 
 方法查询返回 `mode=method_reference` 时，按大小写匹配已收录的完整 API 名称或指定的 LAMMPS 命令名。检索 VASP 和 CP2K 关键词时选 `kind=method` 并写出程序名。CP2K 的同名末级关键词可能分布在不同段落，按完整路径选择。查看 `method_filter.counts`、`ambiguous` 和 `missing`，按 `next_offset` 翻页。空结果仅说明当前筛选条件下没有对应条目。输入应使用手册命令名，不能把整行模拟脚本当作命令名。
@@ -467,12 +474,12 @@ chem-compute knowledge "FeC26N4(001) 生成 OH* 的结构参照"
 
 ## 反应式和多套参照的检索
 
-用带引号的完整反应式查询，星号表示空位或吸附态，(g) 表示气相。CLI、Python 和 MCP 共用相同的检索行为。
+用带引号的完整反应式查询，星号表示空位或吸附态，(g) 表示气相。命令行和 Python 函数可显式设置相同的检索模式。
 
 ```console
-chem-compute knowledge "Cu(111) NO(g) + * → NO*" --kind reaction
-chem-compute knowledge "Cu(111) NO2* + * -> NO* + O*" --kind reaction
-chem-compute knowledge "FeC26N4 (001) H2O(g) - H2(g) + * -> O*" --kind reaction --limit 20 --offset 20
+python3 -B search.py --mode hybrid "Cu(111) NO(g) + * → NO*" --kind reaction
+python3 -B search.py --mode hybrid "Cu(111) NO2* + * -> NO* + O*" --kind reaction
+python3 -B search.py --mode hybrid "FeC26N4 (001) H2O(g) - H2(g) + * -> O*" --kind reaction --limit 20 --offset 20
 ```
 
 - 完整反应式优先按结构化字段匹配，返回 mode=structured。保留反应方向、两侧带符号系数、相态与空位数。同侧各项可调换顺序，系数支持 0.5 或 1/2。等号、可逆箭头、带电物种和复杂分组不属于当前反应式语法。不要删去电荷去匹配中性分子。没有同方向结果时保留空结果，不把逆反应能量改号后返回。
@@ -487,9 +494,9 @@ chem-compute knowledge "FeC26N4 (001) H2O(g) - H2(g) + * -> O*" --kind reaction 
 需要抄录多个数值时，先明确记录、参照、列名、单位、原始顺序和允许的缺失项。通过 `fields` 获取可引用的原始值。结果保留原查询的 `hits`、告警和更正关系。默认读取单条记录，反应式用 `other=reaction`，表格与引文用 `other=tables` 或 `other=citations`。表号与引文号从 1 开始，正文片段 part 从 0 开始。表格和反应可分页读取。
 
 ```console
-chem-compute knowledge "Ni(111) NO2* + * -> NO* + O*" --action fields --other reaction
-chem-compute knowledge paper:PMC12056662 --action fields --other tables --part 1 --limit 2
-chem-compute knowledge paper:PMC13099272 --action fields --other citations --part 36
+python3 -B search.py "Ni(111) NO2* + * -> NO* + O*" --action fields --other reaction
+python3 -B search.py paper:PMC12056662 --action fields --other tables --part 1 --limit 2
+python3 -B search.py paper:PMC13099272 --action fields --other citations --part 36
 ```
 
 每个字段包含来源 ID、版本指纹、来源内的位置、原始值和 field_id。表格保留列头路径、行键、行指纹及勘误限制。原文数字只作定位线索，text_span 可能是图号、指数或化学式片段。派生计数单独标注。超过 160 个字段时会标记 fields_truncated，此时需减小分页规模，检查原始记录。缺少值时保留未知。数值的量纲、物理定义、印刷舍入和勘误仍需另行核对。
@@ -497,8 +504,8 @@ chem-compute knowledge paper:PMC13099272 --action fields --other citations --par
 下例展示程序先约定输出字段，再从模型或使用者选出的 ID 取值。Python 调用时只使用服务新查到的可信响应。要求条件由调用方给定。找不到对应的字段、单位不符、勘误明确弃用或版本已变更时停止填数。unit_after 只检查正文中数字后紧跟的指定文本，不做单位换算。若不传 expected，只回读原始字段，保留禁用标志供追溯。
 
 ```python
-from chem_compute_knowledge.local_library import search_library
-from chem_compute_knowledge.library_fields import resolve_fields
+from integration.offline.local_library import search_library
+from integration.offline.library_fields import resolve_fields
 
 page = search_library("paper:PMC12056662", action="fields", other="tables", part=1, limit=2)
 chosen = next(x["field_id"] for x in page["fields"] if x["path"] == "table/1/row/2/column/4")
@@ -510,11 +517,11 @@ print(bound[0]["value"])
 
 ### 在读取时按要求核对
 
-Python 的 search_library 与 MCP 的 literature_local_search 在 action=fields 时接受相同的 requirements 数组。CLI 使用 --requirements 传 JSON。每次可以按提问顺序指定 1 至 32 项，每项中的条件须同时成立。保留原始字段、表注、版本、替换表和质量告警。以下 PowerShell 示例读取名次和压力。
+Python 函数 `search_library` 在 `action=fields` 时接受 `requirements` 数组。CLI 使用 --requirements 传 JSON。每次可以按提问顺序指定 1 至 32 项，每项中的条件须同时成立。保留原始字段、表注、版本、替换表和质量告警。以下示例读取名次和压力。
 
 ```powershell
-chem-compute knowledge paper:PMC6018516 --action fields --other tables --part 11 --limit 1 --requirements '[{"row":1,"header":["MN15"]}]'
-chem-compute knowledge paper:PMC13667058 --action fields --other get --requirements '[{"unit_after":"atm"},{"unit_after":"atm","text_before":"K and"}]'
+python3 -B search.py paper:PMC6018516 --action fields --other tables --part 11 --limit 1 --requirements '[{"row":1,"header":["MN15"]}]'
+python3 -B search.py paper:PMC13667058 --action fields --other get --requirements '[{"unit_after":"atm"},{"unit_after":"atm","text_before":"K and"}]'
 ```
 
 | 要核对的对象 | 条件 |
@@ -535,7 +542,7 @@ selection 与输入一一对应。unique 表示唯一定位，field 包含原值
 
 用 `action=workflow`、本 Skill 名和 `other` 中的原问题检索。遇到 `examples_only`，先报告筛选条件、候选数与缺少的标识。候选排序不表示可信度。核实原资料后，使用同一动作和问题，把选定记录原样填进 `requirements`。每项用 `record_id` 对应命中的 `id`，带上 `fingerprint` 和从零开始的 `part`。多类证据合查用 `kind=all`。逐页取完选定项。版本或定位失效时重新核对，不能自动替换。
 
-CLI 使用 `--requirements` 传 JSON 数组，MCP 的 `literature_local_search` 和库函数直接接收数组。每次 1 至 12 项，顺序保留。同一记录可定位多个不同段落。提交前可从搜索结果构造选择。
+CLI 使用 `--requirements` 传 JSON 数组，库函数直接接收数组。每次 1 至 12 项，顺序保留。同一记录可定位多个不同段落。提交前可从搜索结果构造选择。
 
 ```python
 pin = dict(record_id=hit["id"], fingerprint=hit["fingerprint"], part=hit["part"])
@@ -548,13 +555,13 @@ response = search_library(skill, action="workflow", other=question, requirements
 
 ## 按轨迹帧和模拟步号核对数据
 
-默认混合检索在带帧定位的硅压缩轨迹和碳势训练样本中查找明确编号。亦可用 workflow 与 other 传入问题。示例为 `chem-compute knowledge "硅压缩第151帧第150000步" --kind case` 和 `chem-compute knowledge "碳势训练第824帧预测值" --kind diagnostic`。帧号与模拟步号均按资料标注。两者同时提供时取交集。范围查询、帧数和未标明索引的计数不作单帧查询。结果给出 命中段落和原始索引，须检查来源、版本与入口条件。
+混合检索在带帧定位的硅压缩轨迹和碳势训练样本中查找明确编号。亦可用 workflow 与 other 传入问题。示例为 `python3 -B search.py --mode hybrid "硅压缩第151帧第150000步" --kind case` 和 `python3 -B search.py --mode hybrid "碳势训练第824帧预测值" --kind diagnostic`。帧号与模拟步号均按资料标注。两者同时提供时取交集。范围查询、帧数和未标明索引的计数不作单帧查询。结果给出 命中段落和原始索引，须检查来源、版本与入口条件。
 
 硅轨迹复核从作者的 Git 标签读取 ExtXYZ，以后续提交提供的 LAMMPS 日志核对。压缩使用日志中记载的 MLIP 设置，参考晶体的优化另用 GAP-18。比较同一步的重复输出时只忽略重新计时的 CPU 列。利用晶胞边长和瞬时体积打印精度验证顺序。平均温压为每 100 步取样共 10 次的窗口读数，首步留空。参见 [LAMMPS 单位](https://docs.lammps.org/units.html) 和 [时间平均](https://docs.lammps.org/fix_ave_time.html)。
 
 ## 从 Zacros 输入核对机理步骤
 
-以 Ni(111) 上的甲醛脱附为例，在默认混合检索中运行 `chem-compute knowledge "Zacros Ni(111) R41" --kind diagnostic`，或在离线阅读器中运行 `python -B -S search.py "Zacros Ni(111) R41" --kind diagnostic --json`。工作流用 `chem-compute knowledge chem-reaction-kinetics --action workflow --other "Zacros Ni(111) R41" --kind diagnostic`。指定引擎和步骤，也可略去晶面。仅支持完整输入 `Zacros [表面] R编号`，其中表面由化学式和三或四位晶面组成，保留元素符号大小写。其他自然语言按常规检索。空结果表示没有符合范围的位置。
+以 Ni(111) 上的甲醛脱附为例，在混合检索中运行 `python3 -B search.py --mode hybrid "Zacros Ni(111) R41" --kind diagnostic`。工作流用 `python3 -B search.py --mode hybrid chem-reaction-kinetics --action workflow --other "Zacros Ni(111) R41" --kind diagnostic`。指定引擎和步骤，也可略去晶面。仅支持完整输入 `Zacros [表面] R编号`，其中表面由化学式和三或四位晶面组成，保留元素符号大小写。其他自然语言按常规检索。空结果表示没有符合范围的位置。
 
 程序按当前版本的 `conditions.surface`、引擎与段落定位符精确查找，保留符合条件的多个来源。在阅读界面显示 `mechanism_filter`、`matching_records`、`next_offset` 和 `diagnostic_only`。步骤号只在所属机理内有意义。先用标识、指纹和段号固定来源，再由 `review:R117` 与 `review:R118` 的 `trace` 回查原文。通过 `--action fields` 取 `diagnostic:ni111-zacros` 的 `json/summary/R41/printed_eV` 与 `json/summary/R41/from_inputs_eV`，保留来源定义。该查询不会把机理记录补入缺少同级三份电子总能的吸附反应。
 
@@ -589,8 +596,8 @@ python tools/assess_knowledge_zacros_joint.py --originals "<库>/incoming/ni111"
 对 NHPI 单催化、Ru₃O 单催化和联用条件，分别按底物、催化剂组成、施加电位、时长匹配。复核前读 `review:R115` 的版本差异和 `review:R119` 的计算依据。先比较原文与更正，再查两版补充材料和原始峰面积。印刷值、图像读数、条件推算分开保存。
 
 ```console
-chem-compute knowledge review:R119 --action trace --limit 20
-chem-compute knowledge diagnostic:nhpi-gcms --action fields --other get
+python3 -B search.py review:R119 --action trace --limit 20
+python3 -B search.py diagnostic:nhpi-gcms --action fields --other get
 python tools/assess_knowledge_electrolysis.py ORIGINAL_SI_PDF CORRECTED_SI_PDF NEW_JSON
 ```
 
@@ -603,10 +610,10 @@ python tools/assess_knowledge_electrolysis.py ORIGINAL_SI_PDF CORRECTED_SI_PDF N
 先查 `quality` 中原始事件和 `evidence_chain`，沿每项的 `id` 与 `fingerprint` 回到当时的来源。相同问题后续有了新证据时，`followup` 显示最近进展，先前仍有效的证据通过 `quality_alerts[].linked_events` 继续关联。换版或暂缓会使旧指纹标记为 `stale`。当前问题关闭后，活动提醒消失，历史仍可查。
 
 ```console
-chem-compute knowledge scf-nonsinglets-20261213 --action quality
-chem-compute knowledge review:R124 --action trace --limit 20
-chem-compute knowledge review:R124 --action trace --offset 20 --limit 20
-chem-compute knowledge diagnostic:scf-projections --action fields --requirements '[{"path":"json/comparisons/26/printed_main"},{"path":"json/comparisons/26/recalculated"},{"path":"json/comparisons/26/delta"}]'
+python3 -B search.py scf-nonsinglets-20261213 --action quality
+python3 -B search.py review:R124 --action trace --limit 20
+python3 -B search.py review:R124 --action trace --offset 20 --limit 20
+python3 -B search.py diagnostic:scf-projections --action fields --requirements '[{"path":"json/comparisons/26/printed_main"},{"path":"json/comparisons/26/recalculated"},{"path":"json/comparisons/26/delta"}]'
 ```
 
 [原论文](https://doi.org/10.1021/acs.jctc.8b01089)的表 1 和补表按方法名称匹配。每个字段的 `basis` 同时说明基组、方法、自旋、补表、分母与统计量。示例字段对应 S6 的 HUCKEL 最小投影，差值按补表复算值减主表印刷值，量纲为 1。版本相同的 91 个字段包含 72 个差值、8 项差异的 16 个来源值以及 3 项计数。字段位置只在对应版本有效。
@@ -630,9 +637,9 @@ python tools/assess_knowledge_scf.py ROOT/incoming/scf-tables-20261213/ct8b01089
 以[原文](https://doi.org/10.1039/d1ra00845e)和[作者更正](https://doi.org/10.1039/d1ra90108g)为例，在程序仓库执行以下命令。最后一行使用完整库的两个指定版本原件，结果写入新文件。
 
 ```console
-chem-compute knowledge paper:PMC8695343 --action formulas --offset 2 --limit 2
-chem-compute knowledge reference:PMC9033082 --action formulas
-chem-compute knowledge review:R125 --action trace
+python3 -B search.py paper:PMC8695343 --action formulas --offset 2 --limit 2
+python3 -B search.py reference:PMC9033082 --action formulas
+python3 -B search.py review:R125 --action trace
 python tools/assess_knowledge_iodate.py ORIGINAL_XML CORRECTION_XML NEW_JSON
 ```
 
@@ -644,7 +651,7 @@ python tools/assess_knowledge_iodate.py ORIGINAL_XML CORRECTION_XML NEW_JSON
 
 ### 在 14 个工作流中查找审阅笔记
 
-使用 `action=workflow`，将 Skill 名放在 `query`，把原问题放入 `other`。混合检索可接收最多 40 个空格分隔的词，总长上限为 240 字符。纯词法检索保留 12 词上限。默认混合检索及 `kind=review` 均能识别中英文概念组合。候选的 `review_focus` 记录匹配主题。仅靠主题标题找回的候选会标为 `match=review_heading`，无需安装模型。编号、明确的参数名、原文请求和词法模式保留原有查询路径。命中标题不能证明推论，也不能替代专家确认。
+使用 `action=workflow`，将 Skill 名放在 `query`，把原问题放入 `other`。混合检索可接收最多 40 个空格分隔的词，总长上限为 240 字符。纯词法检索保留 12 词上限。混合检索及 `kind=review` 均能识别中英文概念组合。候选的 `review_focus` 记录匹配主题。仅靠主题标题找回的候选会标为 `match=review_heading`，无需安装模型。编号、明确的参数名、原文请求和词法模式保留原有查询路径。命中标题不能证明推论，也不能替代专家确认。
 
 | 用户想查的内容 | 如何复查 |
 | --- | --- |

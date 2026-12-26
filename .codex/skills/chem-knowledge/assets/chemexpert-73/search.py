@@ -9,6 +9,22 @@ from integration.offline.library_store import ALIASES, KINDS
 from integration.offline.local_library import ACTIONS, MODES, search_library
 
 
+def _requirements(text):
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise argparse.ArgumentTypeError("同一个条件中不能重复字段名")
+        return fields
+
+    def invalid_number(value):
+        raise argparse.ArgumentTypeError(f"条件中存在非有限数值 {value}")
+
+    items = json.loads(text, object_pairs_hook=unique_fields, parse_constant=invalid_number)
+    if not isinstance(items, list) or not items or not all(isinstance(item, dict) for item in items):
+        raise argparse.ArgumentTypeError("请提供非空的 JSON 对象数组")
+    return items
+
+
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -24,7 +40,10 @@ def main():
     parser.add_argument("--state", default="available")
     parser.add_argument("--min-level", type=int, default=0)
     parser.add_argument("--other", default="")
-    parser.add_argument("--requirements", default=None, type=json.loads, help="trace、fields、evidence 或 corrections 查询的有序 JSON 条件列表")
+    parser.add_argument(
+        "--requirements", type=_requirements,
+        help="trace、fields、evidence、corrections 或 hybrid 模式 workflow 的有序 JSON 条件列表",
+    )
     parser.add_argument("--part", type=int, default=0)
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--list", action="store_true")
@@ -46,9 +65,12 @@ def main():
         data = search_library(query, **options)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
-    if structured or data.get("action") in ("fields","evidence","corrections","trace") or "hits" not in data or listing or data["action"] in ("workflow","quality","science","compare","assertions","explore","duplicates","conflicts","sections","tables","citations","formulas"):
+    brief = {"search", "get", "browse", "related", "review", "cases", "diagnose"}
+    if structured or listing or data.get("action") not in brief or "hits" not in data:
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return
+    scope = "仅索引 · 未核对原件" if data.get("index_only") else "请核对原件"
+    print(f"快照 {data['snapshot']} · {scope} · 仅供检索参考")
     if not data["hits"]:
         print("当前条件没有匹配结果。")
     for item in data["hits"]:
@@ -58,6 +80,8 @@ def main():
         print(item["id"], item["title"], "·", item["subject"], "·", item["level_label"])
         print(item["locator"], item["excerpt"])
         print(item["file"], item.get("url",""), "\n")
+    if data.get("next_offset") is not None:
+        print(f"下一页请使用 --offset {data['next_offset']}")
 
 if __name__ == "__main__":
     main()
