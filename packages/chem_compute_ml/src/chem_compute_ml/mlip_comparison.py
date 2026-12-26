@@ -38,7 +38,10 @@ def _weight_identity(row):
     # Legacy model_ref includes the head. Keep both parts when a score
     # declares a separate checkpoint name, otherwise accept either spelling.
     model = row.get("model_ref") or row.get("weight_ref")
-    return model, row.get("weight_ref") or model, row.get("weights_sha256")
+    return (
+        model, row.get("weight_ref") or model, row.get("weights_sha256"),
+        row.get("head"), row.get("model_modal"), row.get("config_sha256"),
+    )
 
 
 def _same_prediction(first, other):
@@ -52,6 +55,7 @@ def _same_prediction(first, other):
         first.get(field) == other.get(field)
         for field in (
             "geometry_sha256", "constraints_sha256", "force_basis", "forces_ev_per_angstrom",
+            "charge", "multiplicity", "external_field",
         )
     )
 
@@ -240,6 +244,18 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
         }
         if len(compositions) > 1:
             issues.append({"comparison_group": group, "reason": "mixed_composition"})
+            continue
+        # A consistent weight digest alone does not put a cation and its
+        # neutral parent (or different applied fields) on one ranking scale.
+        conditions = [
+            item["source"] for candidate in candidates.values() for item in candidate.values()
+        ]
+        conflict = next((
+            field for field in ("charge", "multiplicity", "external_field")
+            if any(row.get(field) != conditions[0].get(field) for row in conditions[1:])
+        ), None)
+        if conflict:
+            issues.append(dict(comparison_group=group, reason="mixed_electronic_conditions", field=conflict))
             continue
         for candidate, results in candidates.items():
             if len(results) > 1:

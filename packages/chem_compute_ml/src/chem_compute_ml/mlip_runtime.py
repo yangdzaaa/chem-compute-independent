@@ -89,13 +89,15 @@ def _calibration_schema():
 
 
 def tools() -> list[ToolSpec]:
+    from chem_compute_ml.mlip_availability import FAMILY_SPECS
+
     specifications = [
         ToolSpec(
             name="mlip_runtime_profile",
             description=(
                 "Report the configured MLIP runtime profile, model registry, and optional live probe. "
-                "Set availability_only=true for a read-only local receipt covering MACE, DeepMD, NEP, "
-                "SevenNet, NequIP and Allegro package and weight availability without model loading."
+                "Set availability_only=true for a read-only local receipt covering registered worker "
+                "families plus DeepMD and NEP. Checks package metadata and files without model loading."
             ),
             input_schema=object_schema(
                 {
@@ -120,7 +122,7 @@ def tools() -> list[ToolSpec]:
                         "type": "array", "minItems": 1, "uniqueItems": True,
                         "items": {
                             "type": "string",
-                            "enum": ["mace", "deepmd", "nep", "sevennet", "nequip", "allegro"],
+                            "enum": list(FAMILY_SPECS),
                         },
                     },
                     "verify_weights": {"type": "boolean"},
@@ -197,7 +199,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="mlip_relax_short",
-            description="Run a bounded MLIP relaxation on the configured target or execution_site=local. Local output is an exclusively created, unlabeled ExtXYZ. Check records for model predictions and optimizer convergence.",
+            description="Run a bounded MLIP relaxation on the configured target or execution_site=local. Local output is an exclusively created, unlabeled ExtXYZ or ASE .traj. Check records for model predictions and optimizer convergence.",
             input_schema=object_schema(
                 {
                     "structure": {"type": "string"},
@@ -332,7 +334,11 @@ def tools() -> list[ToolSpec]:
             description="Compare within-model relative energies and tie-aware ranks for equal-composition comparison_group sets including polymorphs. Optional result_rows supported_elements checks declared coverage. For DFT supply model_ref (including head), geometry.species, ordered geometry_sha256 and constraints_sha256 on model rows; optional raw forces_ev_per_angstrom with force_basis=raw on both sides.",
             input_schema=object_schema(
                 {
-                    "result_rows": {"type": "array", "items": {"type": "object"}},
+                    "result_rows": {
+                        "type": "array", "items": {"type": "object"},
+                        "description": "Group by composition, charge, multiplicity and external_field. "
+                        "Keep one weight digest, head, model_modal and config_sha256 per model within each group.",
+                    },
                     "atomic_delta_page": object_schema(
                         {
                             side: object_schema({
@@ -426,6 +432,10 @@ def tools() -> list[ToolSpec]:
                 "compact": {"type":"boolean","description":"Local compact receipts include details_path and details_sha256. With adsorption, read records[].adsorption_summary for geometry, raw and active forces, advice and relaxation identity changes."},
             })
         if specification.name == "mlip_relax_short":
+            specification.input_schema["properties"]["output"]["description"] = (
+                "Local: new unlabeled ExtXYZ by default. Choose .traj for ASE trajectory output "
+                "to retain FixScaled direct-axis constraints. Remote format is unchanged."
+            )
             specification.input_schema["properties"]["expected_weight_sha256"] = {
                 "type": "string", "pattern": "^[0-9a-f]{64}$",
                 "description": "Pin the local weight digest for the relaxation and first-frame reuse.",

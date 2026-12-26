@@ -17,12 +17,10 @@ from ase.io.extxyz import read_extxyz, write_xyz
 from ase.stress import full_3x3_to_voigt_6_stress, voigt_6_to_full_3x3_stress
 from mcp.client.stdio import stdio_client
 from packages.chem_compute_core.tests._mcp_test_helpers import (
-    ROOT,
-    portable_test_binding,
     router_stdio_parameters,
     skill_example,
 )
-from packages.chem_compute_md.tests.test_aimd_local_run import _absolute_segment, _engine, _example
+from packages.chem_compute_md.tests.test_aimd_local_run import _absolute_segment, _engine
 from packages.chem_compute_md.tests.test_aimd_mcp import _call, _ok
 
 from mcp import ClientSession
@@ -36,7 +34,10 @@ def test_native_aimd_static_labels_and_sevennet_feedback(tmp_path, engine):
     root = tmp_path.resolve()
     project = root / "project"
     project.mkdir()
-    template = _example(project, "local-aimd-prepare")
+    template = skill_example(
+        "chem-md-real-compute-runbook", "md_engine_aimd_run", case="local-aimd-prepare",
+        reference="cases.md",
+    )
     template["project_root"] = str(project)
     protocol = template["protocol"]
 
@@ -81,23 +82,18 @@ async def _exercise(server, project, root, template, engine):
     output = root / "fit"
     output.mkdir()
     skill = "chem-ml-real-compute-runbook"
-    skills = root / "skills"
-    (skills / skill).mkdir(parents=True)
-    portable = portable_test_binding()
-    installed = portable[1] / "skills" if portable else ROOT / ".codex" / "skills"
-    (skills / skill / "SKILL.md").symlink_to(installed / skill / "references" / "methods.md")
-    sample = skill_example(skill, "ml_train_mlp", case="native_static_label", skills_root=skills)
+    sample = skill_example(skill, "ml_train_mlp", case="native_static_label", reference="methods.md")
     sample_feedback = skill_example(
-        skill, "ml_train_mlp", case="single_point_feedback", skills_root=skills
+        skill, "ml_train_mlp", case="single_point_feedback", reference="methods.md"
     )
     sample_mace = skill_example(
-        skill, "mlp_read_receipt", case="mace_dataset_partition", skills_root=skills
+        skill, "mlp_read_receipt", case="mace_dataset_partition", reference="methods.md"
     )
     sample_neb = skill_example(
-        skill, "ml_train_mlp", case="neb_reaction_path", skills_root=skills
+        skill, "ml_train_mlp", case="neb_reaction_path", reference="methods.md"
     )
     sample_neb_plan = skill_example(
-        skill, "ml_train_mlp", case="neb_disagreement_relabel", skills_root=skills
+        skill, "ml_train_mlp", case="neb_disagreement_relabel", reference="methods.md"
     )
     async with stdio_client(server) as stream, ClientSession(*stream) as client:
         await client.initialize()
