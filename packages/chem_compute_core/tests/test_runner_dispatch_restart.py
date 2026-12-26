@@ -439,7 +439,7 @@ def test_all_three_source_layers_restart_without_resubmission(tmp_path, operatio
     current.authorization_id = current.authorization_ticket_ref = "ticket.current"
     replies = {
         "status": [RemoteCommandResult(0, "RUNNING\n")],
-        "cancel": [RemoteCommandResult(0)],
+        "cancel": [RemoteCommandResult(0), RemoteCommandResult(0, "CANCELLED\n")],
         "collect": [
             RemoteCommandResult(0, "COMPLETED\n"),
             RemoteCommandResult(
@@ -468,7 +468,9 @@ def test_all_three_source_layers_restart_without_resubmission(tmp_path, operatio
     if operation == "status":
         assert restored.get_runner_status(run_id=receipt.run_id).state == RunnerQueueState.RUNNING
     elif operation == "cancel":
-        assert restored.cancel_run(run_id=receipt.run_id).state == RunnerQueueState.CANCELLED
+        assert restored.cancel_run(run_id=receipt.run_id).state == RunnerQueueState.SUBMITTED
+        assert restored.get_runner_status(run_id=receipt.run_id).state == RunnerQueueState.CANCELLED
+        assert [call[2][0] for call in executor.calls] == ["scancel", "squeue"]
     else:
         assert restored.collect_artifacts(run_id=receipt.run_id) == (
             f"artifact.{receipt.run_id}.slurm-123.out",
@@ -532,7 +534,7 @@ print(json.dumps({"state":state,"log":logs[0].content,"cancel":cancel,"refs":ref
     assert json.loads(result.stdout) == {
         "state": "running",
         "log": "synthetic logs",
-        "cancel": "cancelled",
+        "cancel": "completed",
         "refs": [f"artifact.{receipt.run_id}.slurm-123.out"],
     }
 

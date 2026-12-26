@@ -165,6 +165,14 @@ def evaluate_resource_scope(ticket: JsonDict, resources: JsonDict) -> JsonDict:
         ),
     }
     blockers: list[str] = []
+    node_modes = [resources[k] for k in ("whole_node", "exclusive") if k in resources]
+    if node_modes:
+        if any(type(value) is not bool for value in node_modes):
+            blockers.append("authorization_whole_node_invalid")
+        elif node_modes[0] != node_modes[-1]:
+            blockers.append("authorization_whole_node_conflict")
+        else:
+            request["whole_node"] = node_modes[0]
     if request["nodes"] is not None and limits["nodes"] is None:
         blockers.append("authorization_resource_scope_missing")
     elif request["nodes"] is not None and request["nodes"] > limits["nodes"]:

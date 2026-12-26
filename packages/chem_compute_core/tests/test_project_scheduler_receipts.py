@@ -40,7 +40,7 @@ def task_postgres(monkeypatch):
     monkeypatch.setenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", dsn)
     monkeypatch.setenv("CHEM_COMPUTE_TASK_AUTHORITY_SCHEMA", schema)
     try:
-        yield
+        yield {"CHEM_COMPUTE_TASK_AUTHORITY_DSN": dsn, "CHEM_COMPUTE_TASK_AUTHORITY_SCHEMA": schema}
     finally:
         with connect(dsn) as connection:
             connection.execute(sql.SQL("drop schema {} cascade").format(sql.Identifier(schema)))
@@ -67,6 +67,7 @@ def test_postgres_known_task_preview_restores_restart_identity_without_writes(pr
         assert result["remote_workdir"] == args["remote_workdir"]
     tool = "chem_compute_project_submit"
     with start_mcp_server("compute", env_overrides={
+        **task_postgres,
         "CHEM_COMPUTE_PROJECT_ROOT": key["project_root"], "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
         "CHEM_COMPUTE_EXECUTION_MODE": "assist",
     }) as process:

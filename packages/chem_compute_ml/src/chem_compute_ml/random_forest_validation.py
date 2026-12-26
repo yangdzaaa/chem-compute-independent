@@ -32,6 +32,7 @@ from chem_compute_ml.prediction_evaluation import (
 )
 from chem_compute_ml.random_forest_archive import (
     MlRecoveredRandomForestArchive,
+    _validated_store_receipt,
     read_ml_random_forest_archive,
 )
 
@@ -136,7 +137,7 @@ def _read_output(
     original = artifact_store.read(request)
     if original.integrity_verified is not True or not isinstance(original.content, bytes):
         raise ArtifactStoreIntegrityError("validation unverified output receipt")
-    receipt = ObjectStoreReadReceipt.model_validate(original.model_dump())
+    receipt = _validated_store_receipt(ObjectStoreReadReceipt, original)
     artifact = receipt.artifact_receipt
     if (
         receipt.profile_id != request.profile.profile_id

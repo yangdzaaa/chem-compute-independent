@@ -770,7 +770,7 @@ def test_public_prepare_accepts_cluster_only_potcar_and_runs_preflight(project, 
     monkeypatch.setattr(
         vasp_submission,
         "submit_vasp_job",
-        lambda values, plan_only=False: {"status": "planned"} if plan_only else (
+        lambda values, *, plan_only=False, expected_plan=None: {"status": "planned"} if plan_only else (
             preflight_seen.append(values) or {"status": "planned", "can_submit": True, "blockers": []}
         ),
     )
@@ -889,7 +889,7 @@ def test_public_prepare_generates_missing_potcar_remotely_and_records_identity(
             }
         raise AssertionError(f"unexpected delegated VASP tool: {tool}")
 
-    def preflight(values, *, plan_only=False):
+    def preflight(values, *, plan_only=False, expected_plan=None):
         if plan_only:
             return {"status": "planned"}
         calls.append(("preflight", values))
@@ -1028,7 +1028,9 @@ def test_public_prepare_stops_after_remote_potcar_generation_failure(project, mo
     monkeypatch.setattr("mcp_project_preparation.lifecycle_delegate_tool", delegate)
     monkeypatch.setattr(
         vasp_submission, "submit_vasp_job",
-        lambda values, plan_only=False: {"status": "planned"} if plan_only else calls.append("preflight"),
+        lambda values, *, plan_only=False, expected_plan=None: (
+            {"status": "planned"} if plan_only else calls.append("preflight")
+        ),
     )
     result = server.invoke_mcp_tool(
         "compute",

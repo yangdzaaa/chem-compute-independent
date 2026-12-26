@@ -97,8 +97,16 @@ def chem_compute_project_collect(arguments: JsonDict) -> JsonDict:
         **arguments,
         "execute": arguments.get("execute") is True and not _project_facade_dry_run(arguments),
     }
-    result = chem_compute_project_analyze(analyze_arguments)
+    result = _collect_and_analyze(analyze_arguments)
     return {**result, "action": "collect", "parse_requested": True}
+
+
+@project_authorization_call
+@partial(project_task_call, action_name="analyze")
+def _collect_and_analyze(arguments: JsonDict) -> JsonDict:
+    # Hydration selects the adapter that prepared the task. Never initiate a
+    # download from the standalone analyze tool.
+    return _run_analysis(arguments, native_action="collect")
 
 
 @project_authorization_call
@@ -238,11 +246,14 @@ def chem_compute_project_analyze(arguments: JsonDict) -> JsonDict:
 @project_authorization_call
 @partial(project_task_call, action_name="analyze")
 def _analyze_one(arguments: JsonDict) -> JsonDict:
-    # Compatibility port binding until the public host exports are assembled in R12.
+    return _run_analysis(arguments, native_action="analyze")
+
+
+def _run_analysis(arguments: JsonDict, *, native_action: str) -> JsonDict:
     return implementation_chem_compute_project_analyze(
         arguments,
         engine_call=_project_facade_engine_call,
-        native_application=_shared_project_application_result,
+        native_application=lambda _action, values: _shared_project_application_result(native_action, values),
         delegate=lifecycle_delegate_tool,
         checksum_tool=remote_checksum,
         download=remote_transfer_get,

@@ -4,7 +4,7 @@
 
 检索式号时用 `formulas`。`index` 表示索引顺序，`printed_label` 表示印刷式号。沿 `formula_candidates` 的查询参数取另一版本并核对 `fingerprint` 与 `anchor`。`read_source` 需要回到原件，不能把图片或 TeX 当作空公式。
 
-使用只读服务 `literature-source / literature_local_search`，传入 `action=workflow` 和 `query=chem-knowledge`。返回的案例用于验证步骤。处理其他体系时，另用该任务的结构或文件替换示例，并重新核对适用条件。
+先按[本地只读检索](../../chem-knowledge/SKILL.md#项目内只读检索)定位共享资料，进入 `chem-knowledge/assets/chemexpert-73` 目录后执行下方命令。用当前体系的文件或结构替换示例，并核对适用条件。
 
 原始案例为 `structure:5b779e9d457afea5b2e9e08cbb8fd702`。关联审阅记录为 `review:R01`、`review:R02`、`review:R86`、`review:R98`、`review:R104`、`review:R107`、`review:R108`、`review:R109`、`review:R83`。用 `action=get` 逐一读取，需要原文时沿 `links` 取源文件，按 `part` 回读，保留指纹和版本。若来源已变更，重新计算依赖量并记录差异。
 
@@ -17,7 +17,7 @@
 对照问题是“仅凭这条材料能否逐式验证最大速率近似？”。下面使用存档算例的检索条件。换成当前任务的文件名、体系或论文关键词后，再核对首个候选和其他同名记录。
 
 ```console
-chem-compute knowledge chem-knowledge --action workflow --kind reference --other "maximum rates constituent steps"
+python3 -B search.py --mode lexical chem-knowledge --action workflow --kind reference --other "maximum rates constituent steps" --json
 ```
 
 随 `other` 返回的 `hits` 来自这次检索。用实际命中的 ID、版本和定位回读来源。空页保留缺口，不得用默认示例补位。此算例的核对结果如下。

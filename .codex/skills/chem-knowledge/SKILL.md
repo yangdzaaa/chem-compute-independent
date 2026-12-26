@@ -53,10 +53,10 @@ python3 -B search.py --mode lexical --action get method:VASP.EDIFFG --part 0 --j
 
 结合具体任务时，传 `action=workflow`、Skill 名作 `query`，用 `other` 填文件名、反应式或论文关键词。此时 `hits` 只含本次检索的候选。未命中时检查 `gaps`，不同组成的建议必须另查。
 
-先确定要找的是软件行为、文献结论、计算记录还是故障线索。本地资料用上方只读脚本。仅当实时工具目录有 `literature-source` 的 `literature_local_search` 时，核对完整 schema 后也可用 `chem_compute_call_tool`。
+先确定要找的是软件行为、文献结论、计算记录还是故障线索。检索本地反应记录时，在上方 ChemExpert 目录执行只读查询。
 
-```json
-{"server":"literature-source","tool":"literature_local_search","arguments":{"query":"Cu(111) NO","kind":"reaction","limit":3}}
+```sh
+python3 -B search.py --mode lexical 'Cu(111) NO' --kind reaction --limit 3 --json
 ```
 
 通过 `literature-source` 核对 DOI 时，Crossref 和 OpenAlex 均接受裸 DOI、`doi:` 前缀和 doi.org 链接。返回的 DOI 必须匹配。遇到标识不符或网络故障，核对原始 DOI 并交叉查询，保留未确认状态。对 `retryable=true` 的只读元数据请求可稍后重试。HTTP 429 需等待限流解除，404 先核对标识，证书校验失败时保留 TLS 验证。元数据只用于定位文献，综述和社论只作背景。方法、参数和结论需回查原始证据。

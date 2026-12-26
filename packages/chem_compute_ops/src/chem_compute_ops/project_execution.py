@@ -823,9 +823,12 @@ class ProjectExecutionRuntime:
         except ValueError:
             return _blocked("artifact_manifest_invalid")
 
-    def analyze(self, arguments: JsonDict, parser: Any) -> JsonDict:
+    def analyze(self, arguments: JsonDict, parser: Any, *, collection: JsonDict | None = None) -> JsonDict:
         record = latest_task(arguments) or {}
-        identity = record.get("output_identity") or {}
+        # A combined call has not committed its download event yet. The engine
+        # passes its own receipt separately from untrusted request arguments.
+        source = record if collection is None else collection
+        identity = source.get("output_identity") or {}
         if not identity:
             return _blocked("collected_output_identity_required")
         root = Path(arguments["workdir"])
@@ -876,7 +879,7 @@ class ProjectExecutionRuntime:
             if file_observation(root / name) != observed:
                 return _blocked("output_changed_during_analysis:" + name)
         parser_contract = result.get("parser_contract") or "project-engine-analysis.v1"
-        return compact_analysis_payload({**result, "output_identity": identity, "output_origin": record.get("output_origin"),
+        return compact_analysis_payload({**result, "output_identity": identity, "output_origin": source.get("output_origin"),
                 "output_collected": True, "integrity_passed": True,
                 "parser_contract": parser_contract,
                 "analysis_method_version": arguments.get("analysis_method_version"),

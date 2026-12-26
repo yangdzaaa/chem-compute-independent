@@ -65,6 +65,32 @@ def _project_lease(
     return authorization, lease, context
 
 
+def test_native_exclusive_flag_through_lease_router(tmp_path, monkeypatch):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    _, _, context = _project_lease(tmp_path, monkeypatch)
+    context["lease_path"] = context.pop("project_lease_path")
+    with start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": context["project_root"],
+        "CHEM_COMPUTE_EVIDENCE_ROOT": context["evidence_root"],
+    }) as process:
+        initialize_mcp(process)
+        for i, (flags, expected) in enumerate([
+            ({"exclusive": False}, []),
+            ({"exclusive": True, "whole_node": True}, []),
+            ({"exclusive": False, "whole_node": True}, ["authorization_whole_node_conflict"]),
+            ({"exclusive": True, "ntasks": 9}, ["authorization_resource_budget_exceeded"]),
+        ], start=5):
+            result = call_mcp_tool(process, "chem_compute_call_tool", {
+                "server": "authorization", "tool": "authorization_check_project_lease",
+                "arguments": {**context, "target": "test-cluster", "resources": {"nodes": 1, **flags}},
+            }, i)
+            assert result["call_status"] == "ok", result
+            assert result["result"]["blockers"] == expected
+            if not expected:
+                assert result["result"]["resource_scope"]["request"]["whole_node"] is flags["exclusive"]
+
+
 def test_unlimited_project_lease_keeps_structured_cpu_and_gpu_caps(tmp_path, monkeypatch):
     authorization, _, context = _project_lease(tmp_path, monkeypatch, max_walltime_minutes=None)
     scope = {"target": "test-cluster", "engine": "vasp", "operation": "submit",

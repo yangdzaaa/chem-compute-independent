@@ -854,7 +854,7 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
             description=(
                 "Collect outputs for one project task through the engine-specific transfer boundary. "
                 "Use execute=true to collect, or omit it to preview. Add parse=true to collect "
-                "remote VASP outputs or one Gaussian log and parse them in the same call."
+                "remote VASP, Gaussian or native ORCA outputs and parse verified files in the same call."
             ),
             input_schema={
                 **object_schema(
@@ -887,7 +887,7 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                         "analysis_kind": {
                             "type": "string",
                             "enum": ["output", "convergence", "dos", "neb", "log"],
-                            "description": "Parser choice with parse=true. Defaults to VASP output or Gaussian log.",
+                            "description": "Parser choice with parse=true. Native ORCA uses its project output parser.",
                         },
                         "gaussian_log_name": {
                             "type": "string",

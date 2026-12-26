@@ -931,7 +931,7 @@ def test_prepared_tpr_uses_existing_gromacs_route_and_bound_resources(applicatio
     assert submitted["scheduler_identity"]["owner"] == "fixture"
 
 
-def collect_fixture_outputs(app, runtime, outputs, task_id):
+def collect_fixture_outputs(app, runtime, outputs, task_id, *, collect=True):
     from chem_compute_ops.project_task_store import save_task_event
     args, _ = app.hydrate({"task_id": task_id})
     workdir = args["remote_workdir"]
@@ -962,8 +962,77 @@ def collect_fixture_outputs(app, runtime, outputs, task_id):
         return {"status": "completed", "exit_code": 0}
 
     runtime.executor, runtime.transfer = executor, transfer
+    if not collect:
+        return None
     collected = app.call("collect", {"task_id": task_id, "execute": True})
     return collected
+
+
+@pytest.mark.parametrize("engine", ["orca", "gaussian"])
+def test_native_mcp_collect_parse_binds_first_download_and_rechecks_bytes(application, monkeypatch, engine):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    import chem_mcp_server
+    import mcp_project_adapters
+
+    app, runtime, root, _ = application
+    if engine == "orca":
+        (root / "inputs/water.inp").write_text(
+            "! HF STO-3G SP\n%maxcore 256\n* xyz 0 1\nO 0 0 0\nH 0 0 .95\nH .9 0 -.3\n*\n"
+        )
+        prepared = app.call("prepare", {"task_id": "water", "engine": engine, "execute": True,
+            "input_path": "inputs/water.inp", "input_file": "water.inp",
+            "display_name": "ORCA water", "remote_name": "water_orca"})
+        name, output = "water.out", b"FINAL SINGLE POINT ENERGY -75.0\n****ORCA TERMINATED NORMALLY****\n"
+    else:
+        prepared = prepare_gaussian(app)
+        name, output = "water.log", b"SCF Done: E(RHF) = -75.0\nNormal termination of Gaussian\n"
+    assert prepared["status"] == "prepared", prepared
+    collect_fixture_outputs(app, runtime, {name: output}, "water", collect=False)
+    calls = []
+    monkeypatch.setattr(mcp_project_adapters, "run_remote_process", lambda **kw:
+        calls.append(kw["tool_id"]) or runtime.executor(**kw))
+    monkeypatch.setattr(mcp_project_adapters, "run_process", lambda **kw:
+        calls.append("transfer") or runtime.transfer(**kw))
+    args = {"project_root": str(root), "task_id": "water", "engine": engine,
+            "parse": True, "execute": True, "receipt_detail": "full"}
+    if engine == "orca":
+        from packages.chem_compute_core.tests._mcp_test_helpers import (
+            call_mcp_tool,
+            initialize_mcp,
+            skill_example,
+            start_mcp_server,
+        )
+
+        tool = "chem_compute_project_collect"
+        example = skill_example("chem-real-compute-orchestration", tool, case="native_orca_outputs")
+        example.pop("project_lease_path")
+        args = {**example, "task_id": "water", "project_root": str(root)}
+        with start_mcp_server("compute", env_overrides={
+            "CHEM_COMPUTE_PROJECT_ROOT": str(root),
+            "CHEM_COMPUTE_EVIDENCE_ROOT": str(application[3]),
+            "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
+        }) as process:
+            initialize_mcp(process)
+            preview = call_mcp_tool(process, tool, {**args, "execute": False}, 2)
+            assert preview["status"] == "planned" and not preview["collect_executed"]
+    collect = chem_mcp_server.chem_compute_project_collect
+    assert collect({**args, "execute": False})["status"] == "planned"
+    assert not calls
+    first = collect(args)
+    assert first["status"] == "analyzed", first
+    assert first["output_collected"] and first["output_parsed"] and first["files_written"]
+    assert first["output_identity"][name]["sha256"] == hashlib.sha256(output).hexdigest()
+    assert app.task("water")["output_identity"] == first["output_identity"]
+    assert not first["scientific_qualification_passed"]
+    second = collect(args)
+    assert second["analysis_id"] == first["analysis_id"] and second["analysis_reused"]
+    assert not second["files_written"] and calls.count("transfer") == 1
+    assert all(item["reused"] for item in second["artifacts"])
+    (Path(app.task("water")["context"]["workdir"]) / name).write_bytes(b"changed")
+    blocked = collect(args)
+    assert blocked["status"] == "blocked" and not blocked.get("output_parsed")
+    assert "collected_output_conflict:" + name in blocked["blockers"]
+    assert calls.count("transfer") == 1
 
 
 @pytest.mark.parametrize("engine", ["gaussian", "vasp"])
@@ -1030,6 +1099,19 @@ def test_native_collect_parse_and_new_run_preserve_parent(application, engine, r
     assert not Path(preview["new_workdir"]).exists()
     assert app.task("next") is None
     if recovery_mode == "final_geometry":
+        if engine == "gaussian":
+            from project_host import _recover_geometry
+
+            source, event = app.hydrate({"task_id": "native"})
+            generated = {k: v for k, v in event.items() if k != "preparation_plan"}
+            recovered = _recover_geometry(
+                {**arguments, "_recovery_workdir": preview["new_workdir"],
+                 "new_remote_workdir": preview["new_remote_workdir"], "execute": False},
+                source, generated, runtime.executor,
+            )
+            assert recovered["status"] == "planned", recovered
+            assert recovered["input_identity"] == preview["input_identity"]
+            assert not recovered["submission_performed"]
         artifact = "CONTCAR" if engine == "vasp" else "water.log"
         (old_bundle / artifact).write_bytes(outputs[artifact] + b"\ntampered\n")
         changed = app.call("recover", {**arguments, "execute": True})

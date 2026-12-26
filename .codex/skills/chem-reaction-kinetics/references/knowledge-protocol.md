@@ -4,7 +4,7 @@
 
 判断反应网络前对照 `paper:PMC8695343` 和 `reference:PMC9033082` 的 `formulas`。两个更正式每式各消耗一个碘酸根。用 `review:R125` 核对逐式守恒，保留两个反应的独立计量。质量和电荷平衡不能确定基元步骤、反应速率或速率控制度。
 
-使用只读服务 `literature-source / literature_local_search`，传入 `action=workflow` 和 `query=chem-reaction-kinetics`。返回的案例用于验证步骤。处理其他体系时，另用该任务的结构或文件替换示例，并重新核对适用条件。
+先按[本地只读检索](../../chem-knowledge/SKILL.md#项目内只读检索)定位共享资料，进入 `chem-knowledge/assets/chemexpert-73` 目录后执行下方命令。用当前体系的文件或结构替换示例，并核对适用条件。
 
 原始案例为 `paper:K01`。关联审阅记录为 `review:R05`、`review:R21`、`review:R22`、`review:R84`、`review:R85`、`review:R87`、`review:R91`、`review:R92`、`review:R101`、`review:R80`。用 `action=get` 逐一读取，需要原文时沿 `links` 取源文件，按 `part` 回读，保留指纹和版本。若来源已变更，重新计算依赖量并记录差异。
 
@@ -13,7 +13,7 @@
 对照问题是“能否用附加表面能替换路径起点？”。下面使用存档算例的检索条件。换成当前任务的文件名、体系或论文关键词后，再核对首个候选和其他同名记录。
 
 ```console
-chem-compute knowledge chem-reaction-kinetics --action workflow --kind reaction --other "Cu(211) H2(g) + 2* -> 2H*"
+python3 -B search.py --mode lexical chem-reaction-kinetics --action workflow --kind reaction --other "Cu(211) H2(g) + 2* -> 2H*" --json
 ```
 
 随 `other` 返回的 `hits` 来自这次检索。用实际命中的 ID、版本和定位回读来源。空页保留缺口，不得用默认示例补位。此算例的核对结果如下。

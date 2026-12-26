@@ -17,7 +17,7 @@ from numbers import Integral
 from typing import Any, Literal
 
 from chem_compute_core.contracts import GateStatus
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from chem_compute_core import (
     ArtifactStore,
@@ -216,6 +216,18 @@ def _key(digest: str) -> str:
     return f"ml/training-archives/{digest}.json"
 
 
+def _validated_store_receipt[Receipt: (ObjectStoreReadReceipt, ObjectStoreWriteReceipt)](
+    expected: type[Receipt], original: Receipt
+) -> Receipt:
+    """Recheck the store response without exposing payloads in validation errors."""
+    if not isinstance(original, expected):
+        raise ArtifactStoreIntegrityError("artifact receipt binding mismatch")
+    try:
+        return expected.model_validate(original.model_dump())
+    except ValidationError:
+        raise ArtifactStoreIntegrityError("artifact receipt binding mismatch") from None
+
+
 def _artifact_binding(
     receipt: ObjectStoreWriteReceipt | ObjectStoreReadReceipt,
     *,
@@ -265,7 +277,7 @@ def write_ml_random_forest_archive(
         or request.producing_run_id != spec.training_run_id
     ):
         raise ValueError("archive write metadata binding mismatch")
-    receipt = ObjectStoreWriteReceipt.model_validate(artifact_store.write(request).model_dump())
+    receipt = _validated_store_receipt(ObjectStoreWriteReceipt, artifact_store.write(request))
     if (
         receipt.profile_id != request.profile.profile_id
         or receipt.namespace_id != request.namespace_policy.namespace_id
@@ -310,7 +322,7 @@ def read_ml_random_forest_archive(
         raise ArtifactStoreIntegrityError("archive read profile or key mismatch")
     if type(max_archive_bytes) is not int or not 0 < max_archive_bytes <= 64_000_000:
         raise ValueError("archive caller byte budget exceeded")
-    receipt = ObjectStoreReadReceipt.model_validate(artifact_store.read(request).model_dump())
+    receipt = _validated_store_receipt(ObjectStoreReadReceipt, artifact_store.read(request))
     if (
         receipt.profile_id != request.profile.profile_id
         or receipt.namespace_id != request.namespace_policy.namespace_id

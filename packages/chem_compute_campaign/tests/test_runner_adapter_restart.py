@@ -125,7 +125,7 @@ def test_both_layers_restart_with_original_plan_and_current_authority(tmp_path, 
     responses = {
         "status": [RemoteCommandResult(0, "RUNNING\n")],
         "logs": [RemoteCommandResult(0, "synthetic logs\n")],
-        "cancel": [RemoteCommandResult(0)],
+        "cancel": [RemoteCommandResult(0), RemoteCommandResult(0, "CANCELLED\n")],
         "collect": [
             RemoteCommandResult(0, "COMPLETED\n"),
             RemoteCommandResult(
@@ -150,7 +150,9 @@ def test_both_layers_restart_with_original_plan_and_current_authority(tmp_path, 
     elif operation == "logs":
         assert restarted.stream_logs(run_id)[0].content == "synthetic logs\n"
     elif operation == "cancel":
-        assert restarted.cancel(run_id).state == RunnerQueueState.CANCELLED
+        assert restarted.cancel(run_id).state == RunnerQueueState.SUBMITTED
+        assert restarted.get_status(run_id).state == RunnerQueueState.CANCELLED
+        assert [call[2][0] for call in restarted_executor.calls] == ["scancel", "squeue"]
     else:
         assert restarted.collect_artifacts(run_id) == (f"artifact.{run_id}.slurm-123.out",)
         assert calls == ["run.observe", "run.collect"]
@@ -554,7 +556,9 @@ print(json.dumps({"state":status.state.value,"log":logs[0].content,"refs":refs,"
         "state": "running",
         "log": "synthetic logs",
         "refs": [f"artifact.{run_id}.slurm-123.out"],
-        "cancel": "cancelled",
+        # The collection poll already observed completion. A late cancellation
+        # acknowledgement cannot change the known terminal result.
+        "cancel": "completed",
     }
 
 

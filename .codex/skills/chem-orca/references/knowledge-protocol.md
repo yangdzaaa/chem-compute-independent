@@ -2,16 +2,16 @@
 
 ## 如何开始
 
-使用只读服务 `literature-source / literature_local_search`，传入 `action=workflow` 和 `query=chem-orca`。返回的案例用于验证步骤。处理其他体系时，另用该任务的结构或文件替换示例，并重新核对适用条件。
+先按[本地只读检索](../../chem-knowledge/SKILL.md#项目内只读检索)定位共享资料，进入 `chem-knowledge/assets/chemexpert-73` 目录后执行下方命令。用当前体系的文件或结构替换示例，并核对适用条件。
 
 原始案例为 `case:cclib-1e6a6bafc03b4226e046`。关联审阅记录为 `review:R12`、`review:R13`、`review:R34`、`review:R79`。用 `action=get` 逐一读取，需要原文时沿 `links` 取源文件，按 `part` 回读，保留指纹和版本。若来源已变更，重新计算依赖量并记录差异。
 
 ## 按当前任务查证
 
-对照问题是“正常退出能否确认这个构型是极小值？”。下面使用存档算例的检索条件。换成当前任务的文件名、体系或论文关键词后，再核对首个候选和其他同名记录。
+对照问题是“正常退出能否确认这个构型是极小值？”。上面的 CO₂ 案例用于区分振动模式。下面另查 OR09 的两个位移失败案例，分别核对 `dvb_ir.out` 和 `dvb_raman.out`，不要把它们的诊断归给 CO₂。
 
 ```console
-chem-compute knowledge chem-orca --action workflow --kind case --other "ORCA Hessian 不完整"
+python3 -B search.py --mode lexical chem-orca --action workflow --kind diagnostic --other "ORCA2.8 dvb" --json
 ```
 
 随 `other` 返回的 `hits` 来自这次检索。用实际命中的 ID、版本和定位回读来源。空页保留缺口，不得用默认示例补位。此算例的核对结果如下。

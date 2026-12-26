@@ -194,6 +194,24 @@ This skill applies before any real:
 - remote file mutation or artifact transfer
 - database, object-store, vector-store, or queue-worker side effect
 
+核对项目授权时，`authorization_check_project_lease` 接受原生 Slurm 资源中的布尔值 `exclusive`。同时提供 `whole_node` 时两者必须一致。整节点选项不改变已授权的节点数、核数或时限。
+
+### 回收后直接解析
+
+远程原生 ORCA 任务结束后，可用同一次请求回收并解析。将路径、任务 ID 和授权路径替换为本次准备和提交返回的值。
+
+```json mcp=chem_compute_project_collect case=native_orca_outputs
+{"project_root":"/project","task_id":"water-orca","engine":"orca","project_lease_path":"/evidence/project.lease.yaml","execute":true,"parse":true,"receipt_detail":"full"}
+```
+
+预览时将 `execute` 设为 `false`。仅在回收完整且主输出通过身份核验后读取结果。遇到 `partial` 先补齐回收，遇到 `collected_output_conflict` 核对本地与远端文件来源，保留两份数据。检查 `output_parsed` 和计算自身的收敛信息。再次回收会核对文件并复用内容一致的本地副本。
+
+由分子输入生成器准备的 Gaussian 任务也可用 `recovery_mode=final_geometry` 预览新任务。需要已回收的日志和可核验的原始输入。若最终坐标不完整或原子顺序不符，检查原日志后再决定如何恢复。
+
+使用自定义传输客户端时，项目回收沿用 `CHEM_COMPUTE_COMMAND_SCP`。若返回 `artifact_transfer_client_unavailable`，先修复本机客户端路径，然后仅重试回收，保留原作业。
+
+按 `event_id` 读取 `worker_failed` 等事件时，只有哈希与已提交状态一致的快照才可用于核对。若 `snapshot` 为空，以该事件的故障详情定位问题，另查最近可信状态。
+
 ## 任务查询与按需读取
 
 用 `remote-cluster.remote_project_tree` 查看目录时先传已确认的 `project_root`、`backend="remote"`、`max_depth=0`、`max_entries=1` 核对根目录及属主。根目录计一项，符号链接不展开。只有 `status="ok"` 且 `truncated=false` 才能判断指定深度内的清单完整。截断时按子目录分批读取，失败时核对路径和权限，不依据部分清单判断产物缺失或清理目录。

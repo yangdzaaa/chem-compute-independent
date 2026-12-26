@@ -248,7 +248,13 @@ def _vasp_recovery_constraints(poscar, policy, *, scratch, execute):
 
 def _recover_geometry(arguments, source, record, executor):
     plan = record.get("preparation_plan") or {}
-    if str(plan.get("engine_adapter_version") or "").startswith("chem.compute."):
+    # Generated Gaussian bundles predate native preparation plans. Their
+    # collected logs and original inputs still carry the hashes required by
+    # the molecular recovery port.
+    molecular = (
+        source.get("engine") == "gaussian" and arguments.get("recovery_mode") == "final_geometry"
+    )
+    if molecular or str(plan.get("engine_adapter_version") or "").startswith("chem.compute."):
         from chem_compute_campaign.project_workbench import build_project_engines
         from chem_compute_ops.project_application import ProjectApplication
         from chem_compute_ops.project_execution import ProjectExecutionRuntime

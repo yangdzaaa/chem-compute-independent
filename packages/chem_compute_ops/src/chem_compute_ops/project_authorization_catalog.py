@@ -79,6 +79,7 @@ def tools(handlers: Any) -> list[ToolSpec]:
                         "partition": {"type": "string"},
                         "exclude_nodes": {"type": "array", "items": {"type": "string"}},
                         "whole_node": {"type": "boolean"},
+                        "exclusive": {"type": "boolean", "description": "Native Slurm alias of whole_node. If both are supplied they must agree."},
                     }),
                 }
             ),

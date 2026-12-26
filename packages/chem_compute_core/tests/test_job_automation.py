@@ -112,7 +112,9 @@ def test_full_array_streams_one_guarded_request_without_argv_expansion(project, 
         (path / "INCAR").write_bytes(b"ENCUT=520\n")
         entries.append((
             {"remote_root": str(tmp_path), "remote_workdir": str(path)},
-            {"slurm_script": "#!/bin/bash\n#SBATCH --nodes=1\nset -euo pipefail\nprintf '%s' ok > result\n",
+            # Exceed the argv limit even with short temporary directory names.
+            {"slurm_script": "#!/bin/bash\n#SBATCH --nodes=1\n# " + "x" * 512
+             + "\nset -euo pipefail\nprintf '%s' ok > result\n",
              "input_identity": {"INCAR": {"sha256": hashlib.sha256(b"ENCUT=520\n").hexdigest()}},
              "protected_outputs": ["result"]},
         ))

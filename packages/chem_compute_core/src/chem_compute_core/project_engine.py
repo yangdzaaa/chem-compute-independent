@@ -111,17 +111,54 @@ class NativeProjectEngine:
                 requested = args.get("artifact_names") or self.output_names(args)
                 if not isinstance(requested, list) or any(name not in self.output_names(args) for name in requested):
                     return {"status": "blocked", "blockers": ["artifact_not_in_engine_allowlist"]}
-                return cast(dict[str, Any], self.runtime.collect(args, requested))
+                parse = args.get("parse") is True
+                if parse and (
+                    self.engine_id not in {"orca", "gaussian", "vasp"}
+                    or args.get("backend") == "local"
+                    or any(args.get(key) is not None for key in (
+                        "collector", "submission_output", "source_attestation", "collect_arguments",
+                        "manifest_path", "local_dir",
+                    ))
+                ):
+                    return {"status": "blocked", "blockers": ["collect_parse_requires_standard_collection"]}
+                if parse and args.get("require_authenticated_source"):
+                    return {"status": "blocked", "blockers": ["authenticated_source_required"]}
+                if parse and (args.get("execute") is not True or args.get("dry_run") is True):
+                    return {"status": "planned", "artifact_names": requested, "collect_executed": False}
+                collected = cast(dict[str, Any], self.runtime.collect(args, requested))
+                if not parse or collected.get("status") != "collected" or collected.get("blockers"):
+                    return collected
+                return self._parse_collection(args, collected)
             if action == "analyze":
-                return cast(dict[str, Any], self.runtime.analyze(
-                    {**args, "analysis_method_version": getattr(self, "analysis_version", self.adapter_version),
-                     "analysis_runtime_versions": analysis_runtime_versions(),
-                     "_analysis_input_names": getattr(self, "analysis_input_files", ()),
-                     "_analysis_byte_budget": 64 * 1024 * 1024 if getattr(self, "analysis_reads_bytes", False) else 0}, self.parse))
+                return self._analyze(args)
         except (ValueError, OSError, KeyError, TypeError) as exc:
             return {"status": "blocked", "blockers": [str(exc)], "can_submit": False,
                     "engine": self.engine_id, "engine_adapter_version": self.adapter_version}
         return {"status": "blocked", "blockers": ["engine_project_action_not_supported"]}
+
+    def _parse_collection(self, args: dict[str, Any], collected: dict[str, Any]) -> dict[str, Any]:
+        primary = "OUTCAR" if self.engine_id == "vasp" else self.output_names(args)[0]
+        if not collected.get("integrity_passed") or primary not in (collected.get("output_identity") or {}):
+            return {**collected, "status": "blocked", "output_parsed": False,
+                    "blockers": ["verified_parser_output_required:" + primary], "next_action": "collect"}
+        try:
+            parsed = self._analyze(args, collection=collected)
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            parsed = {"status": "blocked", "output_parsed": False, "blockers": [str(exc)]}
+        # Reused analysis must never replay transport fields from an earlier call.
+        result = {**parsed, **collected, "status": parsed["status"], "blockers": parsed.get("blockers", [])}
+        result.pop("next_action", None)
+        if parsed.get("next_action"):
+            result["next_action"] = parsed["next_action"]
+        return result
+
+    def _analyze(self, args: dict[str, Any], **verified: Any) -> dict[str, Any]:
+        return cast(dict[str, Any], self.runtime.analyze(
+            {**args, "analysis_method_version": getattr(self, "analysis_version", self.adapter_version),
+             "analysis_runtime_versions": analysis_runtime_versions(),
+             "_analysis_input_names": getattr(self, "analysis_input_files", ()),
+             "_analysis_byte_budget": 64 * 1024 * 1024 if getattr(self, "analysis_reads_bytes", False) else 0},
+            self.parse, **verified))
 
     def sources(self, arguments: dict[str, Any]) -> dict[str, Path]:
         raise NotImplementedError
