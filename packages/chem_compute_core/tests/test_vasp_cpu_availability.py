@@ -51,6 +51,42 @@ def strategy(rows, **resources):
     )
 
 
+def test_reserved_cores_survive_engine_planning_and_compact_project_receipts(
+    submission_case, monkeypatch,
+):
+    remote = load_mcp_module("servers.remote_cluster")
+    gaussian = load_mcp_module("mcp_gaussian_resources")
+    results = load_mcp_module("mcp_results")
+    observation = remote.remote_node_status({"fixture_stdout": (
+        "node-a|mix|24|20/4/0/24|short|none\n__CHEM_NODE_CPU__\n"
+        "NodeName=node-a CPUAlloc=20 CPUTot=24 CoreSpecCount=4 CPUSpecList=0-3 ThreadsPerCore=1"
+    )})
+    rows = observation["nodes"]
+    assert rows[0]["effective_cpus"] == 20 and rows[0]["schedulable_idle_cpus"] == 0
+    snapshot = (rows, [], {"node_status": {"status": "completed"}, "queue": {"status": "completed"}})
+    module, args, _, _ = submission_case
+    monkeypatch.setattr(module.vasp, "collect_vasp_scheduler_snapshot", lambda *a: snapshot)
+    plan = module.submit_vasp_job(dict(args, dry_run=True), plan_only=True)
+    for action, container, key in (("prepare", "prepare_stages", "submission_preflight"),
+                                   ("submit", "details", "submission")):
+        compact = results.mcp_success_call_result({
+            "contract_version": results.PROJECT_FACADE_CONTRACT_VERSION,
+            "action": action, "status": "planned", "engine": "vasp", "execution_mode": "assist",
+            "execute_requested": False, "execution_allowed": False, "can_promote_to_success": False,
+            "task_id": "fixture", "run_id": "plan", container: {key: plan},
+        }).structuredContent[container][key]
+        assert compact["selected_nodes_role"] == "recommendation_only"
+        assert compact["selected_node_cpu_availability"] == {"node-a": "queue_required"}
+        assert "slurm_script" not in compact
+    for cpus, expected in [(2, "queue_only"), (21, None)]:
+        result = gaussian.select_gaussian_submit_node(
+            dict(authorized_nodes=["node-a"], queue_allowed=True, resources={"cpus_per_task": cpus}),
+            backend="local", family="sp", target="fixture", scheduler_snapshot=snapshot,
+        )
+        assert result.get("cpu_availability") == expected
+        assert (result["status"] == "blocked") == (expected is None)
+
+
 def test_schedulable_idle_before_queue_or_unknown():
     rows = [node("a", 64, 0), node("b", None, None), node("c", 62, 8)]
     report = strategy(rows)
