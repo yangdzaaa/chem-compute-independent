@@ -43,26 +43,30 @@ _ASE_EXCLUSIVE_WRITE = """
 import os, tempfile
 from pathlib import Path
 from ase.io import write as _ase_write
-def write(filename, atoms, **kwargs):
+def write(filename, atoms, *, verify=None, **kwargs):
     destination = Path(filename).absolute()
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(str(destination))
     with tempfile.TemporaryDirectory(prefix=".ase-new-", dir=destination.parent) as staging:
         staged = Path(staging) / destination.name
         _ase_write(str(staged), atoms, **kwargs)
+        if verify is not None:
+            verify(staged)
         os.link(staged, destination)
 """
 
 
 def structure_convert_with_ase(arguments: JsonDict, *, process_executor) -> JsonDict:
+    from chem_compute_core import project_constraints
+
     if arguments.get("append_input_paths") and "frame" in arguments:
         raise ValueError("trajectory_append_and_single_frame_are_mutually_exclusive")
     code = (
         _ASE_EXCLUSIVE_WRITE
+        + f"\nimport sys\nsys.path.insert(0, {str(Path(project_constraints.__file__).resolve().parents[1])!r})\n"
         + """
 from ase.io import iread, read
 from ase.io.formats import filetype, get_compression
-import sys
 input_path, output_path, input_format, output_format, frame = sys.argv[1:6]
 append_paths = sys.argv[6:]
 if append_paths:
@@ -83,17 +87,31 @@ else:
     atoms = read(input_path, format=input_format or None, index=int(frame) if frame else None)
 output_type = output_format or filetype(str(Path(output_path).absolute()), read=False)
 output_name = Path(get_compression(output_path)[0]).name.upper()
+images = atoms if append_paths else [atoms]
 if output_type == "vasp" and output_name.split(".", 1)[0] != "CONTCAR":
-    for image in atoms if append_paths else [atoms]:
+    for image in images:
         image.set_momenta(None)
-write(output_path, atoms, format=output_type)
+verify = None
+if any(image.constraints for image in images):
+    from chem_compute_core.project_constraints import (
+        prepare_constrained_export, verify_constrained_export,
+    )
+    for image in images:
+        prepare_constrained_export(image, output_type)
+    def verify(staged):
+        frames = iread(staged, index=":", format=output_type)
+        for before, after in zip(images, frames, strict=True):
+            verify_constrained_export(before, after, output_type)
+write(output_path, atoms, format=output_type, verify=verify)
+if verify is not None:
+    print("constraint_round_trip_verified")
 print(f"converted {len(atoms)} frames" if append_paths else f"converted {len(atoms)} atoms")
 """
     )
     input_format = str(arguments.get("input_format") or "")
     output_format = str(arguments.get("output_format") or "")
     workdir = str(Path(str(arguments["output_path"])).absolute().parent)
-    return process_executor(
+    result = process_executor(
         command=[
             MAIN_PYTHON,
             "-c",
@@ -113,6 +131,31 @@ print(f"converted {len(atoms)} frames" if append_paths else f"converted {len(ato
         side_effect_level="P2_local_file_write",
         qualification_boundary="ASE conversion result only",
     )
+    if result["status"] == "completed":
+        if "constraint_round_trip_verified" in result.get("stdout", ""):
+            result["constraint_round_trip"] = "verified"
+    else:
+        for reason in (
+            "constraint_basis_not_representable_in_target",
+            "constraints_not_representable_in_target",
+            "constrained_geometry_round_trip_mismatch",
+            "constraint_round_trip_mismatch",
+            "source_constraint_type_not_supported",
+            "mixed_constraint_bases_not_supported",
+            "fractional_constraints_require_full_rank_cell",
+        ):
+            if reason in (result.get("stderr") or ""):
+                result.update(
+                    blockers=[reason],
+                    constraint_round_trip="blocked",
+                    output_written=False,
+                    next_actions=[
+                        "Use the original constrained structure or export an ASE .traj file.",
+                        "For VASP input retain the original POSCAR/CONTCAR and Direct flags.",
+                    ],
+                )
+                break
+    return result
 
 
 def structure_build_bulk_with_ase(arguments: JsonDict, *, process_executor) -> JsonDict:

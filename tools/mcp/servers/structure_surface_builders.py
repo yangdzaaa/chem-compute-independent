@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 from chem_compute_core.file_output import write_new_text
+from chem_compute_core.project_structure_surface import (
+    DEFAULT_LAYER_TOLERANCE_ANGSTROM,
+    site_centroid,
+    surface_frame,
+)
 from chem_mcp_shared import JsonDict
 
 from servers.structure_candidate_identity import (
@@ -28,6 +34,59 @@ from servers.structure_surface_identity import (
     verify_adsorption_poscar_roundtrip,
 )
 from servers.structure_values import safe_name
+
+
+def _directed_pose(
+    slab: JsonDict, adsorbates: list, placement: JsonDict, surface: JsonDict, height: float
+) -> tuple[str, list[list[float]], JsonDict]:
+    import numpy as np
+    from ase import Atoms
+    from chem_compute_core.project_structure_candidates import orient_adsorbate
+
+    indices = placement.get("site_indices")
+    if (
+        not isinstance(indices, list)
+        or not 1 <= len(indices) <= 4
+        or any(type(i) is not int or not 0 <= i < len(slab["cartesian"]) for i in indices)
+        or len(set(indices)) != len(indices)
+    ):
+        raise ValueError("placement.site_indices must select 1-4 unique slab atoms")
+    binding = placement.get("molecule_index")
+    if type(binding) is not int or not 0 <= binding < len(adsorbates):
+        raise ValueError("placement.molecule_index is outside the adsorbate")
+    normal = surface["surface_normal"]
+    anchor = site_centroid(
+        slab["cartesian"],
+        slab["lattice"],
+        indices,
+        origin=surface["slab_projection_origin_angstrom"],
+    )
+    symbols, positions = zip(*adsorbates, strict=True)
+    molecule = Atoms(list(symbols), positions=positions)
+    direction = placement.get("direction")
+    orientation = orient_adsorbate(
+        molecule,
+        binding,
+        placement.get("molecule_axis"),
+        normal if direction == "surface_normal" else direction,
+    )
+    target = np.asarray(anchor) + height * np.asarray(normal)
+    molecule.translate(target - molecule.positions[binding])
+    site = {1: "top", 2: "bridge", 3: "hollow", 4: "hollow"}[len(indices)]
+    return (
+        site,
+        molecule.positions.tolist(),
+        {
+            "version": "chem.structure.directed_placement.v1",
+            "source_site_indices": indices,
+            "index_base": 0,
+            "site_centroid_angstrom": anchor,
+            "binding_position_angstrom": target.tolist(),
+            "height_reference": "binding_atom_above_site_centroid",
+            "height_angstrom": height,
+            "orientation": orientation,
+        },
+    )
 
 
 def structure_build_slab(arguments: JsonDict, *, process_executor) -> JsonDict:
@@ -101,7 +160,6 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
     slab_path = Path(str(arguments["slab_path"])).resolve()
     adsorbate_path = Path(str(arguments["adsorbate_path"])).resolve()
     output_dir = Path(str(arguments["output_dir"])).resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
     slab = parse_poscar(slab_path)
     adsorbates = read_adsorbate_atoms(adsorbate_path)
     if not adsorbates:
@@ -110,16 +168,26 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
     slab_source_ref = file_sha256_ref(slab_path)
     adsorbate_source_ref = file_sha256_ref(adsorbate_path)
     site_types = [str(site) for site in arguments.get("site_types") or ["top", "bridge", "hollow"]]
-    height = float(arguments.get("height") or 1.8)
+    height = float(arguments.get("height", 1.8))
+    if not math.isfinite(height) or height <= 0:
+        raise ValueError("height must be a positive finite number in angstrom")
+    placement = arguments.get("placement")
+    if placement is not None and ("site_types" in arguments or not isinstance(placement, dict)):
+        raise ValueError("placement requires one explicit site instead of site_types")
     slab_source_indices = list(range(len(slab["atom_symbols"])))
     surface = None
     fixed_source_indices: set[int] = set()
-    if freeze_policy["mode"] == "bottom_layers":
+    normal, _ = surface_frame(slab["lattice"])
+    tilted = math.dist(normal, [0.0, 0.0, 1.0]) > 1e-10
+    if freeze_policy["mode"] == "bottom_layers" or placement is not None or tilted:
         surface = infer_slab_layers(
             slab,
             slab_source_indices,
-            tolerance_angstrom=float(freeze_policy["layer_tolerance_angstrom"]),
+            tolerance_angstrom=float(
+                freeze_policy.get("layer_tolerance_angstrom", DEFAULT_LAYER_TOLERANCE_ANGSTROM)
+            ),
         )
+    if freeze_policy["mode"] == "bottom_layers":
         layer_count = int(freeze_policy["layer_count"])
         if layer_count > len(surface["layers"]):
             raise ValueError(
@@ -131,6 +199,20 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
             for layer in surface["layers"][:layer_count]
             for atom_index in layer["source_atom_indices"]
         }
+    pose = None
+    if placement is not None:
+        site, directed_positions, pose = _directed_pose(
+            slab, adsorbates, placement, surface, height
+        )
+        site_types = [site]
+    output_dir.mkdir(parents=True, exist_ok=True)
+    manifest = output_dir / "adsorption_candidates.json"
+    paths = [
+        output_dir / f"POSCAR.ads_{i:02d}_{safe_name(site)}" for i, site in enumerate(site_types)
+    ]
+    for target in [manifest, *paths]:
+        if target.exists() or target.is_symlink():
+            raise FileExistsError(f"adsorption output already exists: {target}")
     candidates = []
     for index, site in enumerate(site_types):
         candidate = clone_structure(slab)
@@ -152,7 +234,9 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
                 identity["layer_id"] = layer_id
                 if source_index in fixed_source_indices:
                     identity["freeze_policy_layer"] = layer_id
-        if surface is None:
+        if pose is not None:
+            shifted_adsorbates = directed_positions
+        elif surface is None:
             anchor = adsorption_site_anchor(candidate, site)
             z = max(coord[2] for coord in candidate["cartesian"]) + height
             shifted_adsorbates = [
@@ -167,21 +251,12 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
                 site,
                 top_indices=top_indices,
                 surface_normal=normal,
+                surface=surface,
             )
             projection_origin = float(surface["slab_projection_origin_angstrom"])
             top_projection = projection_origin + max(surface["projection_by_source_index"].values())
-            anchor_projection = projection_origin + sum(
-                surface["projection_by_source_index"][atom_index] for atom_index in top_indices
-            ) / len(top_indices)
-            anchor_branch_shift = anchor_projection - sum(
-                anchor[axis] * normal[axis] for axis in range(3)
-            )
-            unwrapped_anchor = [
-                anchor[axis] + anchor_branch_shift * normal[axis] for axis in range(3)
-            ]
             unshifted = [
-                [unwrapped_anchor[axis] + coord[axis] for axis in range(3)]
-                for _symbol, coord in adsorbates
+                [anchor[axis] + coord[axis] for axis in range(3)] for _symbol, coord in adsorbates
             ]
             lowest_adsorbate_projection = min(
                 sum(coord[axis] * normal[axis] for axis in range(3)) for coord in unshifted
@@ -205,7 +280,7 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
                     "source_element": symbol,
                 }
             )
-        if surface is not None:
+        if freeze_policy["mode"] == "bottom_layers":
             candidate["selective_dynamics"] = True
             existing_flags = candidate.get("selective_flags") or []
             if existing_flags and len(existing_flags) != len(slab_source_indices) + len(adsorbates):
@@ -221,7 +296,7 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
             candidate["selective_flags"].extend([[True, True, True] for _ in adsorbates])
             for source_index in fixed_source_indices:
                 candidate["selective_flags"][source_index] = [False, False, False]
-        path = output_dir / f"POSCAR.ads_{index:02d}_{safe_name(site)}"
+        path = paths[index]
         path_preexisted = path.exists() or path.is_symlink()
         write_poscar(path, candidate, f"adsorption candidate {site}")
         normalized = normalize_structure_order(candidate)
@@ -262,6 +337,23 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
             candidate_rank=index,
             candidate_path=path,
         )
+        pose_details = {
+            "automatic_placement": {
+                "version": "chem.structure.automatic_placement.v2",
+                "height_reference": (
+                    "lowest_atom_above_surface_normal" if surface else "xyz_origin_above_max_z"
+                ),
+                "site_identity_requires_review": True,
+            }
+        }
+        if pose is not None:
+            binding_index = next(
+                row["poscar_index"]
+                for row in identity_map
+                if row["role"] == "adsorbate"
+                and row["source_atom_index"] == pose["orientation"]["molecule_index"]
+            )
+            pose_details = {"placement": {**pose, "binding_poscar_index": binding_index}}
         candidates.append(
             structure_builder_candidate_payload(
                 output_path=path,
@@ -272,9 +364,11 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
                     "site_type": site,
                     "height": height,
                     "freeze_policy": freeze_policy,
+                    "placement": placement,
                 },
                 selection_policy=selection_policy,
                 extra={
+                    **pose_details,
                     "site_type": site,
                     "path": str(path),
                     "adsorbate_indices": output_adsorbate_indices,
@@ -287,6 +381,14 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
                     "substrate_indices_index_base": 0,
                     "fixed_atom_indices": output_fixed_indices,
                     "fixed_atom_indices_index_base": 0,
+                    "fully_fixed_atom_indices": [
+                        i
+                        for i in output_fixed_indices
+                        if not any(parsed_output["selective_flags"][i])
+                    ],
+                    "partially_fixed_atom_indices": [
+                        i for i in output_fixed_indices if any(parsed_output["selective_flags"][i])
+                    ],
                     "freeze_policy": freeze_policy,
                     "surface_layer_analysis": surface_summary,
                     "atom_identity_map": identity_map,
@@ -299,7 +401,6 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
                 },
             )
         )
-    manifest = output_dir / "adsorption_candidates.json"
     write_new_text(
         manifest,
         json.dumps(
@@ -339,14 +440,26 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
 def read_adsorbate_atoms(path: Path) -> list[tuple[str, list[float]]]:
     if path.suffix.lower() == ".xyz":
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if len(lines) < 3 or not lines[0].strip().isdigit():
+            raise ValueError("adsorbate requires a single XYZ frame with explicit atom count")
+        count = int(lines[0])
+        if count < 1 or len(lines) < count + 2 or any(line.strip() for line in lines[count + 2 :]):
+            raise ValueError("adsorbate requires a single XYZ frame matching the atom count")
+        if "move_mask:" in lines[1]:
+            raise ValueError("adsorbate move_mask requires explicit constraint mapping")
         atoms = []
-        for line in lines[2:]:
+        for line in lines[2 : count + 2]:
             parts = line.split()
-            if len(parts) >= 4:
-                atoms.append((parts[0], [float(parts[1]), float(parts[2]), float(parts[3])]))
-        if atoms:
-            return atoms
+            if len(parts) < 4:
+                raise ValueError("invalid adsorbate XYZ atom record")
+            position = [float(value) for value in parts[1:4]]
+            if not all(map(math.isfinite, position)):
+                raise ValueError("adsorbate XYZ coordinates must be finite")
+            atoms.append((parts[0], position))
+        return atoms
     structure = parse_poscar(path)
+    if any(not all(flags) for flags in structure["selective_flags"]):
+        raise ValueError("constrained adsorbate requires explicit constraint mapping")
     return list(zip(structure["atom_symbols"], structure["cartesian"], strict=True))
 
 
@@ -356,6 +469,7 @@ def adsorption_site_anchor(
     *,
     top_indices: list[int] | None = None,
     surface_normal: list[float] | None = None,
+    surface: JsonDict | None = None,
 ) -> list[float]:
     cartesian = structure["cartesian"]
     site = site.lower()
@@ -363,22 +477,32 @@ def adsorption_site_anchor(
         return [0.0, 0.0, 0.0]
     if top_indices:
         normal = surface_normal or [0.0, 0.0, 1.0]
-        top_atoms = sorted(
-            (cartesian[index] for index in top_indices),
-            key=lambda coord: sum(coord[axis] * normal[axis] for axis in range(3)),
+        ordered = sorted(
+            top_indices,
+            key=lambda i: (
+                surface["projection_by_source_index"][i]
+                if surface
+                else math.sumprod(cartesian[i], normal)
+            ),
             reverse=True,
         )
-        if site == "top":
-            return list(top_atoms[0])
-        if site == "bridge" and len(top_atoms) >= 2:
-            return [(top_atoms[0][axis] + top_atoms[1][axis]) / 2 for axis in range(3)]
+        top_atoms = [cartesian[i] for i in ordered]
+        if site == "top" or (site == "bridge" and len(top_atoms) >= 2):
+            return site_centroid(
+                cartesian,
+                structure["lattice"],
+                ordered[: 1 if site == "top" else 2],
+                unwrap_c=surface is not None,
+                origin=surface["slab_projection_origin_angstrom"] if surface else None,
+            )
         return [sum(coord[axis] for coord in top_atoms) / len(top_atoms) for axis in range(3)]
     top_atom = max(cartesian, key=lambda coord: coord[2])
     if site == "top":
         return [top_atom[0], top_atom[1], 0.0]
     if site == "bridge" and len(cartesian) >= 2:
-        second = sorted(cartesian, key=lambda coord: coord[2], reverse=True)[1]
-        return [(top_atom[0] + second[0]) / 2, (top_atom[1] + second[1]) / 2, 0.0]
+        ordered = sorted(range(len(cartesian)), key=lambda i: cartesian[i][2], reverse=True)
+        center = site_centroid(cartesian, structure["lattice"], ordered[:2], unwrap_c=False)
+        return [center[0], center[1], 0.0]
     x_center = sum(coord[0] for coord in cartesian) / len(cartesian)
     y_center = sum(coord[1] for coord in cartesian) / len(cartesian)
     return [x_center, y_center, 0.0]

@@ -7,7 +7,11 @@ import json
 from collections.abc import Mapping
 from typing import Any, cast
 
-from chem_compute_core.project_constraints import apply_geometry_constraints, constraints_from_ase
+from chem_compute_core.project_constraints import (
+    apply_geometry_constraints,
+    constraints_from_ase,
+    target_constraints,
+)
 from chem_compute_core.project_scientific import (
     ScientificEditError,
     checked_geometry,
@@ -99,10 +103,11 @@ def write_xyz_structure(
 
     proposed = checked_geometry(geometry)
     original = read_xyz_structure(engine, path, content)
-    proposed.setdefault(
-        "constraints",
-        [item for item in original["constraints"] if item["site_id"] in proposed["site_ids"]],
-    )
+    if "constraints" not in proposed:
+        retained = set(proposed["site_ids"])
+        proposed["constraints"] = [
+            item for item in original["constraints"] if item["site_id"] in retained
+        ]
     if same_geometry(original, proposed):
         return content
     if original["blockers"]:
@@ -138,9 +143,8 @@ def write_xyz_structure(
         raise ScientificEditError("plain_xyz_cannot_represent_periodic_cell")
     if plain and proposed["constraints"]:
         raise ScientificEditError("plain_xyz_cannot_represent_constraints")
-    if any(
-        item["basis"] == "fractional" and not all(item["mask"]) for item in proposed["constraints"]
-    ):
+    proposed["constraints"], losses = target_constraints(proposed, "extxyz")
+    if losses:
         raise ScientificEditError("extxyz_partial_constraints_require_cartesian_components")
     apply_geometry_constraints(edited, proposed["constraints"], proposed["site_ids"])
     buffer = io.StringIO()
@@ -155,11 +159,11 @@ def write_xyz_structure(
         reread = read_xyz_structure(engine, path, encoded)
     except (TypeError, ValueError, KeyError, RuntimeError) as exc:
         raise ScientificEditError("xyz_metadata_cannot_be_written_losslessly") from exc
+    ids = dict(zip(reread["site_ids"], proposed["site_ids"], strict=True))
     mapped = {
         **reread,
         "constraints": [
-            {**item, "site_id": proposed["site_ids"][reread["site_ids"].index(item["site_id"])]}
-            for item in reread["constraints"]
+            {**item, "site_id": ids[item["site_id"]]} for item in reread["constraints"]
         ],
     }
     if not same_geometry(mapped, proposed, atol=1e-8):
