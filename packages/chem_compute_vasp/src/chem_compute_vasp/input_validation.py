@@ -392,15 +392,20 @@ def check_static(
         blockers.append("missing_oszicar")
     if mode != "preflight" and "OUTCAR" not in files and "vasprun.xml" not in files:
         blockers.append("missing_static_output")
-    outcar_text = (
-        files["OUTCAR"].read_text(encoding="utf-8", errors="replace") if "OUTCAR" in files else ""
-    )
-    outcar_summary = summarize_outcar_tail(outcar_text) if outcar_text else {}
-    energy = parse_toten_energy(outcar_text) if outcar_text else None
+    # Consume the same full-file observation as the SCF diagnosis. Rereading a
+    # growing OUTCAR here could pair one run's stopping test with another energy.
+    outcar_summary = diagnosis.get("outcar_summary") or {}
+    energy = outcar_summary.get("total_energy_ev")
     if mode != "preflight" and "OUTCAR" in files and not outcar_summary.get("completed"):
         blockers.append("static_outcar_not_normally_terminated")
     if mode != "preflight" and "OUTCAR" in files and energy is None:
         blockers.append("static_energy_unparseable")
+    if mode == "acceptance":
+        convergence = diagnosis.get("convergence") or {}
+        if convergence.get("status") != "converged" or convergence.get("mode") != "electronic_only":
+            blockers.append("static_electronic_convergence_unverified")
+        if outcar_summary.get("error_markers") or outcar_summary.get("source_unchanged") is False:
+            blockers.append("static_outcar_failed_or_changed")
     if diagnosis.get("failure_class") not in {
         "converged",
         "not_enough_output",

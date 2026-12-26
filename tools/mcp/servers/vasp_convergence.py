@@ -185,6 +185,11 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
     issues, digests = [], {"vasprun.xml": xml["source_sha256"]}
     settings = xml["executed_ionic_settings"]
     ediffg = settings.get("EDIFFG")
+    static = settings.get("IBRION") == -1 or (
+        settings.get("NSW") == 0 and settings.get("IBRION") is None
+    )
+    if static and settings.get("NSW") == 0 and frame["step"] != 1:
+        issues.append("static_vasprun_step_count_mismatch")
     oszicar_steps = None
     active_force = None
     force_groups = {}
@@ -192,6 +197,10 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
         source = stream_outcar_summary(directory / "OUTCAR", capture_relaxation_step=True, history_limit=1,
                                        project_lattice_forces=True, include_final_force_vectors=True)
         digests["OUTCAR"] = source["source_sha256"]
+        for key in ("NSW", "IBRION"):
+            actual = source["ionic_settings"].get(key)
+            if actual is not None and key in settings and actual != settings[key]:
+                issues.append("xml_outcar_setting_mismatch:" + key)
         step = source["final_ionic_step"]
         if not source["source_unchanged"] or not source["completed"] or not step.get("force_table_is_final"):
             issues.append("outcar_final_force_frame_unverified")
@@ -245,7 +254,7 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
             issues.append("xml_oszicar_final_toten_missing")
         elif not math.isclose(rows[-1]["free_energy"], frame["free_energy_ev"], abs_tol=5e-5, rel_tol=5e-8):
             issues.append("xml_oszicar_final_toten_mismatch")
-        if settings.get("IBRION") != 0 and ediffg is not None and ediffg > 0:
+        if not static and settings.get("IBRION") != 0 and ediffg is not None and ediffg > 0:
             adjacent = xml["recent_ionic_free_energies_ev"]
             previous = rows[-2] if len(rows) >= 2 else {}
             if (len(adjacent) != 2 or any(energy is None for energy in adjacent)
@@ -291,6 +300,9 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
             issues.append("outcar_contcar_final_cell_mismatch")
         mask = np.asarray(poscar_free_mask(directory / "CONTCAR", project_lattice=True))
         relative_displacement = final.frac_coords - initial.frac_coords
+        if static and (not np.allclose(initial.lattice.matrix, cell, atol=2e-5, rtol=0)
+                       or np.max(find_mic(relative_displacement @ cell, cell)[1]) > 2e-5):
+            issues.append("static_input_geometry_mismatch")
         fixed_delta = relative_displacement[~mask]
         if np.any(np.abs(fixed_delta - np.rint(fixed_delta)) > 2e-5):
             issues.append("fixed_fractional_coordinate_moved")
@@ -312,6 +324,8 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
     ionic = None
     if settings.get("IBRION") == 0:
         ionic = {"criterion": "not_applicable_md"}
+    elif static:
+        ionic = {"criterion": "not_applicable_static"}
     elif ediffg == 0:
         nsw = settings.get("NSW")
         ionic = {"criterion": "step_count", "requested_steps": nsw, "completed_steps": frame["step"],
@@ -615,21 +629,9 @@ def classify_vasp_convergence(
     if outcar_summary.get("run_header_count", 0) > 1:
         issues.append("outcar_multiple_run_headers")
     if completed and is_static and not is_frequency:
-        import math
+        from chem_compute_vasp.calculation_analysis import static_output_alignment
 
-        # Use the same OSZICAR print tolerance as the XML cross-check.
-        toten = outcar_summary.get("total_energy_ev")
-        free = oszicar_summary.get("last_free_energy")
-        if oszicar_summary.get("ionic_step_count") and free is None:
-            issues.append("oszicar_last_free_energy_invalid")
-        if toten is not None and free is not None and not math.isclose(
-            toten, free, abs_tol=5e-5, rel_tol=5e-8
-        ):
-            issues.append("oszicar_outcar_energy_mismatch")
-        if oszicar_summary.get("ionic_step_count") and oszicar_summary.get("pending_electronic_steps"):
-            issues.append("oszicar_newer_electronic_cycle_pending")
-        if oszicar_summary.get("electronic_step_count") and not oszicar_summary.get("last_electronic_step"):
-            issues.append("oszicar_last_electronic_step_invalid")
+        issues.extend(static_output_alignment(outcar_summary, oszicar_summary))
     if issues:
         return {
             "status": "unknown",
@@ -637,9 +639,9 @@ def classify_vasp_convergence(
             "evidence": {"blockers": issues, "outcar_completed": completed},
             "reason": ", ".join(issues),
         }
-    if ionic_marker and completed and not outcar_summary.get("nelm_reached"):
+    if ionic_marker and not is_static and completed and not outcar_summary.get("nelm_reached"):
         ediffg = float_or_none(incar.get("EDIFFG"))
-        if not is_static and not is_frequency and ediffg is not None:
+        if not is_frequency and ediffg is not None:
             check = ionic_stop_check(ediffg, outcar_summary.get("ionic_stop", {}), outcar_summary)
             cycles = outcar_summary.get("electronic_cycles") or {}
             frames = outcar_summary.get("complete_force_blocks", 0)

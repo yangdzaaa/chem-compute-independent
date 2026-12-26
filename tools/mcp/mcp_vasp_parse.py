@@ -26,7 +26,7 @@ from mcp_project_context import _project_facade_result_payload as _project_facad
 def _parser_version():
     from mcp_identity import runtime_server_version
 
-    versions = [runtime_server_version(), "vasp.output-alignment.v1"]
+    versions = [runtime_server_version(), "vasp.output-alignment.v2"]
     for lib in ("ase", "pymatgen", "pymatgen-core", "numpy"):
         try:
             versions.append(version(lib))

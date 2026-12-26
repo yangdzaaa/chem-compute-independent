@@ -173,16 +173,19 @@ def parse_max_force(text: str) -> float | None:
     return parse_force_metrics(text)["max_force_ev_per_ang"]
 
 
-def parse_dos_band_result(workdir: Path, *, occupancy_cutoff: float | None = None) -> JsonDict:
+def parse_dos_band_result(
+    workdir: Path, *, occupancy_cutoff: float | None = None, native_pair_only: bool = False,
+) -> JsonDict:
     doscar = parse_doscar(workdir / "DOSCAR") if (workdir / "DOSCAR").exists() else None
     eigenval = None
     if (workdir / "EIGENVAL").is_file():
         eigenval = parse_eigenval(workdir / "EIGENVAL", occupancy_cutoff=occupancy_cutoff)
     procar_path = workdir / "PROCAR"
-    procar = parse_procar_summary(procar_path) if procar_path.exists() else None
+    has_procar = not native_pair_only and procar_path.is_file()
+    procar = parse_procar_summary(procar_path) if has_procar else None
     band_center_path = workdir / "BAND_CENTER"
     band_center = None
-    if band_center_path.is_file():
+    if not native_pair_only and band_center_path.is_file():
         try:
             band_center = parse_vaspkit_band_centers(band_center_path)
         except OSError as exc:
@@ -229,24 +232,59 @@ def parse_dos_band_result(workdir: Path, *, occupancy_cutoff: float | None = Non
         "cbm": eigenval.get("cbm") if eigenval else None,
         "kpoint_count": eigenval.get("kpoint_count") if eigenval else None,
         "band_count": eigenval.get("band_count") if eigenval else None,
-        "procar_present": procar_path.exists() and procar_path.stat().st_size > 0,
+        "procar_present": None if native_pair_only else has_procar and procar_path.stat().st_size > 0,
         "procar_summary": procar,
         "sources": {
             "DOSCAR": str(workdir / "DOSCAR") if (workdir / "DOSCAR").exists() else None,
             "EIGENVAL": str(workdir / "EIGENVAL") if (workdir / "EIGENVAL").exists() else None,
-            "PROCAR": str(procar_path) if procar_path.exists() else None,
+            "PROCAR": str(procar_path) if has_procar else None,
         },
     }
+
+
+def _collected_spectrum(workdir: Path, arguments: JsonDict) -> JsonDict:
+    from chem_compute_vasp.electronic_descriptors import unchanged, verified_file
+
+    hashes = arguments["source_sha256"]
+    stamps = []
+    blocked = {"status": "blocked", "can_promote_to_success": False}
+    if "projected_dos" in arguments:
+        return {**blocked, "parser_blockers": ["collected_pair_excludes_projected_dos"]}
+    for name in ("DOSCAR", "EIGENVAL"):
+        try:
+            if (workdir / name).is_symlink():
+                raise ValueError("source_symlink")
+            stamps.append(verified_file(
+                workdir, {"path": name, "source_sha256": hashes[name]}, incremental=True,
+            ))
+        except (OSError, ValueError) as exc:
+            reason = str(exc) if isinstance(exc, ValueError) else "source_unavailable"
+            return {**blocked, "parser_blockers": [reason + ":" + name]}
+    try:
+        result = parse_dos_band_result(
+            workdir, occupancy_cutoff=arguments.get("occupancy_cutoff"), native_pair_only=True,
+        )
+        unchanged(stamps)
+        if any(path.is_symlink() for path, _ in stamps):
+            raise ValueError("source_changed_during_read")
+    except (OSError, ValueError) as exc:
+        reason = str(exc) if isinstance(exc, ValueError) else "source_unavailable"
+        return {**blocked, "parser_blockers": [reason]}
+    return {**result, "source_sha256": hashes, "can_promote_to_success": False}
 
 
 def vasp_parse_dos_band(arguments: JsonDict) -> JsonDict:
     from servers.vasp_input_compiler import _publish_vasp_compiled_inputs
 
     workdir = Path(arguments["workdir"]).resolve()
+    if "source_sha256" in arguments:
+        return _collected_spectrum(workdir, arguments)
     try:
         result = parse_dos_band_result(workdir, occupancy_cutoff=arguments.get("occupancy_cutoff"))
     except ValueError as exc:
         return {"status": "unavailable", "reason": str(exc)}
+    if not arguments.get("projected_dos") and "band_centers" not in result and not any(result["sources"].values()):
+        return {"status": "unavailable", "parser_blockers": ["spectral_sources_missing"]}
     if selection := arguments.get("projected_dos"):
         try:
             paths = [(workdir / selection["file"]).resolve()]

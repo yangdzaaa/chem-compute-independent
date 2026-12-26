@@ -1097,6 +1097,8 @@ class _ProjectVaspActions:
         requested_stage = values.get("stage")
         if requested_stage is not None and requested_stage != stage:
             raise ValueError("scientific_stage_identity_conflict")
+        if stage == "static" and binding and "KPOINTS" in (record.get("input_identity") or {}):
+            required_inputs = tuple(dict.fromkeys((*required_inputs, "KPOINTS")))
         directory, input_directory, binding = resolve_science_directories(
             values, record, stage=stage, required_inputs=required_inputs
         )
@@ -1110,7 +1112,12 @@ class _ProjectVaspActions:
                 assert_no_reparse_path(project, parent)
                 if not parent.resolve().is_relative_to(project):
                     raise ValueError("scientific_parent_outside_project")
-        result = assess_directory(directory, spec, stage=stage, input_directory=input_directory)
+        result = assess_directory(
+            directory, spec, stage=stage, input_directory=input_directory,
+            verify_oszicar=bool(stage == "static" and binding and any(
+                item["name"] == "OSZICAR" for item in binding["artifacts"]
+            )),
+        )
         if model_identity is not None:
             result["model_identity"] = model_identity
             verified = list(MODEL_REQUIRED_INPUT_NAMES)
@@ -1133,6 +1140,10 @@ class _ProjectVaspActions:
             required_inputs=required_inputs,
             assessment_hashes={
                 **result["input_sha256"],
+                **(
+                    {str(directory / "OSZICAR"): result["electronic"]["oszicar_sha256"]}
+                    if "oszicar_sha256" in result["electronic"] else {}
+                ),
                 **(
                     {str(directory / "vasprun.xml"): result["vasprun_xml"]["source_sha256"]}
                     if result["vasprun_xml"]["status"] == "complete"
@@ -1697,7 +1708,7 @@ def _project_vasp_action_tools(actions):
         ),
         ToolSpec(
             "chem_compute_project_vasp_assess",
-            "Check final electronic/ionic convergence, frozen parent, bonds, hydrogen owners and local frequency corrections using a versioned project method.",
+            "Check convergence, fixed single-point geometry and sampling, frozen parent, bonds, hydrogen owners and local frequency corrections using a versioned project method.",
             object_schema(
                 {
                     **common,

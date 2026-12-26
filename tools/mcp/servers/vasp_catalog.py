@@ -1498,10 +1498,15 @@ def output_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_parse_dos_band",
-            description="Summarize DOSCAR, EIGENVAL, PROCAR and BAND_CENTER, or sum selected orbitals in VASPKIT PDOS tables.",
+            description="Summarize native spectra or VASPKIT PDOS. Supply both collected SHA-256 digests to read only DOSCAR and EIGENVAL.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
+                    "source_sha256": object_schema(
+                        {name: {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"}
+                         for name in ("DOSCAR", "EIGENVAL")},
+                        required=["DOSCAR", "EIGENVAL"],
+                    ),
                     "occupancy_cutoff": {
                         "type": "number",
                         "minimum": 0,

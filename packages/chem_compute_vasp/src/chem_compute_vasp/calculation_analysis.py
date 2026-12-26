@@ -265,7 +265,8 @@ def _read_single_vasp(source: Any) -> Any:
 
 
 def compare_geometry_text(
-    reference: str, current: str, spec: dict[str, Any], *, allow_cell_change: bool = False
+    reference: str, current: str, spec: dict[str, Any], *, allow_cell_change: bool = False,
+    fixed_geometry: bool = False,
 ) -> dict[str, Any]:
     import numpy as np
     from ase.geometry import find_mic
@@ -290,6 +291,10 @@ def compare_geometry_text(
     # an allowed translation can contain an entire *frozen* lattice vector.
     # Remove mobile components first, then wrap only the frozen sublattice.
     delta = atoms.get_scaled_positions(wrap=False) - parent.get_scaled_positions(wrap=False)
+    if fixed_geometry:
+        _, motion = find_mic(delta @ atoms.cell.array, atoms.cell, pbc=True)
+        if np.max(motion) > 2e-5:
+            blockers.append("static_input_geometry_mismatch")
     frozen = np.logical_not(mobile)
     frozen_motion = 0.0
     for axes in np.unique(frozen, axis=0):
@@ -646,6 +651,122 @@ def _check_relaxation_geometry(
     return blockers
 
 
+def static_mode_blockers(settings: JsonDict, source: str) -> list[str]:
+    return [
+        f"static_{source}_setting_mismatch:{key}"
+        for key, value in (("NSW", 0), ("IBRION", -1))
+        if key in settings and settings[key] != value
+    ]
+
+
+def static_output_alignment(outcar: JsonDict, oszicar: JsonDict) -> list[str]:
+    """Compare single-point evidence across project and diagnostic parsers."""
+    issues = static_mode_blockers(outcar.get("ionic_settings") or {}, "outcar")
+    if ((outcar.get("trajectory_health") or {}).get("kpoints") or {}).get("status") == "mismatch":
+        issues.append("outcar_kpoints_mismatch")
+    if (outcar.get("electronic_cycles") or {}).get("cycles", 0) > 1:
+        issues.append("static_outcar_step_count_mismatch")
+    rows = oszicar.get("ionic_steps") or []
+    if oszicar.get("ionic_step_count", 0) > 1 or (rows and rows[-1]["step"] != 1):
+        issues.append("static_oszicar_step_count_mismatch")
+    # OSZICAR prints fewer significant digits than OUTCAR.
+    toten = outcar.get("total_energy_ev")
+    free = oszicar.get("last_free_energy")
+    if oszicar.get("ionic_step_count") and free is None:
+        issues.append("oszicar_last_free_energy_invalid")
+    if toten is not None and free is not None and not math.isclose(toten, free, abs_tol=5e-5, rel_tol=5e-8):
+        issues.append("oszicar_outcar_energy_mismatch")
+    if oszicar.get("ionic_step_count") and oszicar.get("pending_electronic_steps"):
+        issues.append("oszicar_newer_electronic_cycle_pending")
+    last = oszicar.get("last_electronic_step")
+    if oszicar.get("electronic_step_count") and not last:
+        issues.append("oszicar_last_electronic_step_invalid")
+    if last and outcar.get("last_electronic_iteration") and last["iteration"] != outcar["last_electronic_iteration"]:
+        issues.append("static_oszicar_electronic_step_mismatch")
+    return issues
+
+
+def _collected_static_scf(path: Path, values: dict[str, str], electronic: JsonDict, blockers: list[str]) -> JsonDict:
+    from chem_compute_vasp.live_log import OszicarSteps
+
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("scientific_input_missing_or_symlink:OSZICAR")
+    history = OszicarSteps(live=True)
+
+    def consume(block: str) -> None:
+        if not block.endswith("\n"):
+            blockers.append("oszicar_trailing_record_incomplete")
+        history.consume(block.splitlines())
+
+    identity = scan_text_log(path, consume)
+    data = history.result()
+    last = data["last_electronic_step"]
+    electronic["oszicar_sha256"] = identity["source_sha256"]
+    if not identity["source_unchanged"] or history.segment != 1 or not data["ionic_steps"] or not last:
+        blockers.append("static_oszicar_cycle_unverified")
+    else:
+        ediff = _finite_outcar_energy_number(values.get("EDIFF", ""))
+        if last["iteration"] != history.last_completed_cycle_electronic_steps:
+            blockers.append("static_oszicar_electronic_step_mismatch")
+        if ediff and ediff > 0 and max(abs(last["delta_energy_ev"]), abs(last["delta_eigenvalue_ev"])) >= ediff:
+            blockers.append("static_oszicar_ediff_not_satisfied")
+    return data
+
+
+def _check_static_execution(
+    poscar: str, values: dict[str, str], geometry: JsonDict, summary: JsonDict,
+    observed: dict[str, str], xml: JsonDict | None,
+) -> list[str]:
+    """Bind a single-point energy to the input structure, even for nearly degenerate runs."""
+    import numpy as np
+    from ase.geometry import find_mic
+
+    blockers = []
+    step = summary.pop("final_ionic_step")
+    settings = summary["ionic_settings"]
+    parameters = (xml or {}).get("executed_ionic_settings", {})
+    blockers.extend(static_mode_blockers(parameters, "vasprun"))
+    # VASP 6.2.1 reports the effective cutoff under parameters.ENMAX.
+    if "ENCUT" in values:
+        for source, evidence in (("outcar", observed), ("vasprun", parameters)):
+            if any(tag in evidence and not outcar_scalar_setting_matches(values["ENCUT"], str(evidence[tag]))
+                   for tag in ("ENCUT", "ENMAX")):
+                blockers.append(f"static_{source}_setting_mismatch:ENCUT")
+    for tag in ("ISMEAR", "SIGMA"):
+        if tag in values and tag in parameters and not outcar_scalar_setting_matches(values[tag], str(parameters[tag])):
+            blockers.append("static_vasprun_setting_mismatch:" + tag)
+    # Older summaries can lack both an effective mode and the original structure.
+    # Never use a companion CONTCAR as a replacement for the actual static input.
+    geometry["static_outcar_max_position_delta_ang"] = None
+    if step and ("NSW" in settings or "IBRION" in settings or step.get("input_positions_direct") is not None):
+        if not step["force_table_complete"] or not step["force_table_is_final"]:
+            blockers.append("static_final_force_geometry_unavailable")
+        else:
+            errors = _check_relaxation_geometry(step, poscar, poscar, allow_cell_change=False)
+            blockers.extend(error.replace("relaxation_", "static_", 1) for error in errors)
+            geometry["static_outcar_max_position_delta_ang"] = step.get("max_position_delta_ang")
+    if not xml:
+        return blockers
+    if xml["calculation_count"] != 1:
+        blockers.append("static_vasprun_step_count_mismatch")
+    atoms = _read_single_vasp(io.StringIO(poscar))
+    if xml["ordered_species"] is not None and xml["ordered_species"] != atoms.get_chemical_symbols():
+        blockers.append("static_vasprun_species_mismatch")
+    frame = xml["last_complete_ionic_frame"]
+    if frame["electronic_steps"] and frame["electronic_steps"] != summary["last_electronic_iteration"]:
+        blockers.append("static_vasprun_electronic_step_mismatch")
+    cell = frame["cell_angstrom"]
+    if cell is not None and (np.shape(cell) != (3, 3) or not np.allclose(cell, atoms.cell, atol=2e-5, rtol=0)):
+        blockers.append("static_vasprun_cell_mismatch")
+    positions = frame["fractional_positions"]
+    if positions is not None and (
+        np.shape(positions) != atoms.positions.shape
+        or np.max(find_mic(np.asarray(positions) @ atoms.cell - atoms.positions, atoms.cell)[1]) > 2e-5
+    ):
+        blockers.append("static_vasprun_geometry_mismatch")
+    return blockers
+
+
 def resolve_scientific_method(spec: dict[str, Any]) -> dict[str, Any] | None:
     if spec.get("method_profile") != "method.vasp.si-static-validation":
         return None
@@ -662,6 +783,7 @@ def assess_directory(
     *,
     stage: str = "relax",
     input_directory: Path | None = None,
+    verify_oszicar: bool = False,
 ) -> dict[str, Any]:
     if stage not in {"relax", "static", "frequency"}:
         raise ValueError("scientific_stage_invalid")
@@ -679,6 +801,11 @@ def assess_directory(
     reference = Path(spec.get("parent_path") or inputs_directory / "POSCAR")
     current = directory / "CONTCAR" if stage == "relax" else inputs_directory / "POSCAR"
     inputs = [reference, current, inputs_directory / "POSCAR", inputs_directory / "INCAR"]
+    kpoints = inputs_directory / "KPOINTS"
+    if stage == "static" and (kpoints.exists() or kpoints.is_symlink()):
+        if kpoints.is_symlink() or not kpoints.is_file():
+            raise ValueError("scientific_input_missing_or_symlink:KPOINTS")
+        inputs.append(kpoints)
     if spec.get("frozen_parent_path"):
         inputs.append(Path(spec["frozen_parent_path"]))
     hashes = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in inputs}
@@ -692,14 +819,21 @@ def assess_directory(
         reference.read_text(), final, spec, allow_cell_change=allow_cell_change
     )
     # Both observers see exactly the same stable byte stream and source digest.
-    consume, electronic_snapshot = _electronic_collector()
+    observed: dict[str, str] = {}
+
+    def static_settings(block: str) -> None:
+        if "ENCUT" in block:
+            collect_outcar_method((line for line in block.splitlines() if "ENCUT" in line), observed)
+
+    consume, electronic_snapshot = _electronic_collector(static_settings if stage == "static" else None)
     identity: JsonDict = {}
     outcar = directory / "OUTCAR"
     initial_stat = outcar.stat()
     summary = stream_outcar_summary(
-        outcar, poscar_path=original_poscar, capture_relaxation_step=stage == "relax",
+        outcar, poscar_path=original_poscar, capture_relaxation_step=stage in {"static", "relax"},
         require_observed_lattice=allow_cell_change,
-        health_options=spec if stage == "relax" else None,
+        history_limit=1 if stage == "static" else None,
+        health_options=spec if stage == "relax" else {} if stage == "static" and kpoints in inputs else None,
         observe=consume, source_out=identity,
     )
     electronic = electronic_snapshot(identity)
@@ -707,9 +841,11 @@ def assess_directory(
     if summary["run_header_count"] > 1:
         blockers.append("outcar_multiple_run_headers")
     health = summary.get("trajectory_health") or {}
+    if stage == "static" and health:
+        summary["static_kpoints"] = summary.pop("trajectory_health")["kpoints"]
     if (health.get("kpoints") or {}).get("status") == "mismatch":
         blockers.append("outcar_kpoints_mismatch")
-    if any(segment["nonconverged_steps"] for segment in health.get("segments", [])):
+    if stage == "relax" and any(segment["nonconverged_steps"] for segment in health.get("segments", [])):
         blockers.append("unconverged_electronic_steps_in_relaxation")
     if method:
         if stage != method["stage"]:
@@ -732,7 +868,8 @@ def assess_directory(
         xml["status"] = "invalid"
         blockers.append("vasprun_xml_not_regular_file")
     elif xml_path.is_file():
-        parsed_xml = stream_vasprun_summary(xml_path)
+        parsed_xml = (stream_vasprun_summary(xml_path, ionic_steps=[]) if stage == "static"
+                      else stream_vasprun_summary(xml_path))
         complete = bool(
             parsed_xml["status"] == "ok"
             and parsed_xml["source_unchanged"]
@@ -754,6 +891,12 @@ def assess_directory(
                 blockers.append("static_final_vasprun_energy_mismatch")
     elif require_xml:
         blockers.append("vasprun_xml_required")
+    if stage == "static":
+        oszicar = _collected_static_scf(directory / "OSZICAR", values, electronic, blockers) if verify_oszicar else {}
+        blockers.extend(static_output_alignment(summary, oszicar))
+        blockers.extend(_check_static_execution(
+            final, values, geometry, summary, observed, parsed_xml if xml["status"] == "complete" else None,
+        ))
     # A companion XML scan can outlast the completed OUTCAR scan.
     final_stat = outcar.stat()
     if not summary["source_unchanged"] or any(

@@ -32,16 +32,23 @@ _LATTICE_TEMPERATURE = re.compile(
 _OUTCAR_TOTAL_ENERGY_RECORD = re.compile(r"free[ \t]+energy[ \t]+TOTEN[ \t]*=[ \t]*(\S*)")
 
 
-def collect_ionic_settings(line: str, settings: JsonDict) -> None:
+def collect_ionic_mode(line: str, settings: JsonDict) -> None:
     """Separate VASP's effective ionic parameters from the INCAR echo."""
     if "NSW" in line:
         match = re.fullmatch(r"\s*NSW\s*=\s*(\d+)\s*(number of steps for IOM)?\s*", line)
         if match:
             settings["NSW" if match[2] else "requested_nsw"] = int(match[1])
+    elif "IBRION" in line:
+        match = re.match(r"\s*IBRION\s*=\s*(-?\d+)\s+ionic relax", line)
+        if match:
+            settings["IBRION"] = int(match[1])
+
+
+def collect_ionic_settings(line: str, settings: JsonDict) -> None:
+    if "NSW" in line or "IBRION" in line:
+        collect_ionic_mode(line, settings)
     elif "NBLOCK" in line and (match := re.match(r"\s*NBLOCK\s*=\s*(\d+);\s*KBLOCK\s*=\s*(\d+)", line)):
         settings.update(NBLOCK=int(match[1]), KBLOCK=int(match[2]))
-    elif "IBRION" in line and (match := re.match(r"\s*IBRION\s*=\s*(-?\d+)\s+ionic relax", line)):
-        settings["IBRION"] = int(match[1])
     elif "POTIM" in line and (match := re.match(r"\s*POTIM\s*=\s*(\S+)\s+time-step for ionic-motion", line)):
         settings["POTIM"] = match[1]
 
@@ -671,7 +678,7 @@ def stream_vasprun_summary(
                 read_vector = True
         if ionic_steps is not None and name == "i" and stack[:2] == ["modeling", "parameters"]:
             key = attributes.get("name")
-            if key in {"NELM", "NSW", "IBRION", "ISIF", "EDIFFG", "ISMEAR", "SIGMA", "LEPSILON"}:
+            if key in {"NELM", "NSW", "IBRION", "ISIF", "EDIFFG", "ISMEAR", "SIGMA", "LEPSILON", "ENCUT", "ENMAX"}:
                 setting_key = key
                 setting_parts.clear()
         if ionic_steps is not None:
