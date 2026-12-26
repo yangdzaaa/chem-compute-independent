@@ -10,6 +10,7 @@ import pytest
 from chem_compute_core.contracts import SecretRef, SecretScope
 from chem_compute_ops.qdrant_vector_index import _build_qdrant_client
 from qdrant_client import QdrantClient, models
+from qdrant_client.http.exceptions import ResponseHandlingException
 
 from chem_compute_core import (
     AuthorizationTicketIssueRequest,
@@ -150,15 +151,18 @@ def test_qdrant_rebuild_is_idempotent_snapshots_and_rolls_back_alias() -> None:
         purpose="PROM-T0027 exact Qdrant alias rollback validation",
         client_factory=lambda _profile, _api_key: client,
     )
-    rolled_back = rollback_adapter.rollback(
-        VectorIndexRollbackRequest(
-            profile=profile,
-            plan=second.rollback_plan,
-            authorization_ticket=None,
-            operator="yangz / Codex",
-            purpose="PROM-T0027 exact Qdrant alias rollback validation",
-        )
+    request = VectorIndexRollbackRequest(
+        profile=profile,
+        plan=second.rollback_plan,
+        authorization_ticket=None,
+        operator="yangz / Codex",
+        purpose="PROM-T0027 exact Qdrant alias rollback validation",
     )
+    missing_snapshot = second.rollback_plan.model_copy(update={"snapshot": None})
+    denied = rollback_adapter.rollback(request.model_copy(update={"plan": missing_snapshot}))
+    assert denied.status == VectorIndexRollbackStatus.DENIED
+    assert not denied.rollback_performed
+    rolled_back = rollback_adapter.rollback(request)
 
     assert rolled_back.status == VectorIndexRollbackStatus.ROLLED_BACK
     assert rolled_back.restored_collection_name == first.active_collection_name
@@ -169,6 +173,116 @@ def test_qdrant_rebuild_is_idempotent_snapshots_and_rolls_back_alias() -> None:
     }
     aliases = {alias.alias_name: alias.collection_name for alias in client.get_aliases().aliases}
     assert aliases[COLLECTION_ALIAS] == first.active_collection_name
+
+
+def test_rebuild_preserves_alias_published_during_staging(monkeypatch: pytest.MonkeyPatch) -> None:
+    profile = _profile()
+    client = QdrantClient(":memory:")
+    client.create_collection(
+        collection_name="other",
+        vectors_config=models.VectorParams(size=3, distance=models.Distance.COSINE),
+    )
+    upsert = client.upsert
+
+    def upsert_and_publish(**kwargs: Any) -> Any:
+        result = upsert(**kwargs)
+        client.update_collection_aliases(
+            change_aliases_operations=[
+                models.CreateAliasOperation(
+                    create_alias=models.CreateAlias(
+                        collection_name="other", alias_name=COLLECTION_ALIAS
+                    )
+                )
+            ]
+        )
+        return result
+
+    monkeypatch.setattr(client, "upsert", upsert_and_publish)
+    adapter = QdrantVectorIndexAdapter(
+        profile,
+        ticket=_ticket(),
+        operator="codex.test",
+        purpose="concurrent index publication",
+        client_factory=lambda *_: client,
+    )
+    receipt = adapter.rebuild(_rebuild_request(profile, version=1))
+    assert receipt.status == VectorIndexRebuildStatus.FAILED
+    assert receipt.blockers == ("qdrant_active_alias_drift",)
+    assert receipt.rebuild_performed and not receipt.alias_switched
+    assert receipt.active_collection_name == "other"
+    assert client.get_aliases().aliases[0].collection_name == "other"
+    client.close()
+
+
+@pytest.mark.parametrize("failure", ["shared", "late_alias", "delete_error"])
+def test_rollback_preserves_collection_and_reports_partial_progress(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    profile = _profile()
+    client = QdrantClient(":memory:")
+    adapter = QdrantVectorIndexAdapter(
+        profile,
+        ticket=_ticket(),
+        operator="codex.test",
+        purpose="shared collection rollback",
+        client_factory=lambda *_: client,
+    )
+    first = adapter.rebuild(_rebuild_request(profile, version=1))
+    assert first.rollback_plan is not None
+    collection = first.rollback_plan.replacement_collection_name
+    rollback = QdrantVectorIndexAdapter(
+        profile,
+        ticket=_ticket(allowed_commands=[_rollback_command(collection)]),
+        operator="codex.test",
+        purpose="shared collection rollback",
+        client_factory=lambda *_: client,
+    )
+    update = client.update_collection_aliases
+
+    def pin() -> None:
+        update(
+            change_aliases_operations=[
+                models.CreateAliasOperation(
+                    create_alias=models.CreateAlias(collection_name=collection, alias_name="other")
+                )
+            ]
+        )
+
+    if failure == "late_alias":
+
+        def switch_and_pin(**kwargs: Any) -> bool:
+            changed = update(**kwargs)
+            pin()
+            return changed
+
+        monkeypatch.setattr(client, "update_collection_aliases", switch_and_pin)
+    elif failure == "delete_error":
+
+        def fail_delete(**_kwargs: Any) -> None:
+            raise ResponseHandlingException(ConnectionError("offline"))
+
+        monkeypatch.setattr(client, "delete_collection", fail_delete)
+    else:
+        pin()
+    result = rollback.rollback(
+        VectorIndexRollbackRequest(
+            profile=profile, plan=first.rollback_plan, operator="codex.test", purpose="rollback"
+        )
+    )
+    assert result.status == VectorIndexRollbackStatus.FAILED
+    assert result.alias_switched is (failure != "shared")
+    assert result.rollback_performed is (failure != "shared")
+    assert not result.replacement_collection_deleted
+    aliases = {alias.alias_name: alias.collection_name for alias in client.get_aliases().aliases}
+    if failure == "delete_error":
+        assert result.failure_class == "ResponseHandlingException"
+        assert "qdrant_operational_error" in result.blockers
+    else:
+        assert "qdrant_replacement_in_use" in result.blockers
+        assert aliases["other"] == collection
+    assert (COLLECTION_ALIAS in aliases) is (failure == "shared")
+    assert client.count(collection_name=collection, exact=True).count == 2
+    client.close()
 
 
 @pytest.mark.integration

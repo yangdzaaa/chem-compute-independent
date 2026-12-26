@@ -406,7 +406,7 @@ class S3ArtifactStoreAdapter:
             allowed_prefixes=request.namespace_policy.allowed_prefixes,
             denied_prefixes=request.namespace_policy.denied_prefixes,
         )
-        _, _, metadata = _read_pair(
+        content, _, metadata = _read_pair(
             client,
             profile=self.profile,
             bucket=bucket,
@@ -416,6 +416,13 @@ class S3ArtifactStoreAdapter:
             manifest_version_id=request.manifest_version_id,
             expected_content_sha256=request.expected_sha256,
             expected_manifest_sha256=request.expected_manifest_sha256,
+        )
+        _validate_read_metadata(
+            metadata,
+            request=request,
+            object_key=object_key,
+            object_version_id=request.object_version_id,
+            content_size=len(content),
         )
         _verify_retention_pair(
             client,
@@ -612,12 +619,14 @@ def _put_retained_object(
     digest = sha256(content).digest()
     digest_hex = digest.hex()
     digest_b64 = base64.b64encode(digest).decode("ascii")
-    response = cast(
-        dict[str, Any],
-        client.put_object(
+    try:
+        # Both HEADs can predate another writer's commit. Let S3 arbitrate
+        # each create, including the manifest, without adding a new version.
+        response: dict[str, Any] = client.put_object(
             Bucket=bucket,
             Key=key,
             Body=content,
+            IfNoneMatch="*",
             ContentType=media_type,
             ChecksumSHA256=digest_b64,
             Metadata={
@@ -626,8 +635,16 @@ def _put_retained_object(
             },
             ObjectLockMode=ObjectStoreRetentionMode.GOVERNANCE.value,
             ObjectLockRetainUntilDate=retain_until,
-        ),
-    )
+        )
+    except ClientError as exc:
+        if _client_error_code(exc) in {
+            "PreconditionFailed",
+            "412",
+            "ConditionalRequestConflict",
+            "409",
+        }:
+            raise ArtifactStoreIntegrityError("concurrent S3 retained write conflict") from exc
+        raise
     response_checksum = response.get("ChecksumSHA256")
     if response_checksum is not None and response_checksum != digest_b64:
         raise ArtifactStoreIntegrityError("S3 put response checksum mismatch")
@@ -731,7 +748,7 @@ def _validate_retry_metadata(
 def _validate_read_metadata(
     metadata: ObjectStoreArtifactMetadata,
     *,
-    request: ObjectStoreReadRequest,
+    request: ObjectStoreReadRequest | ObjectStoreRollbackRequest,
     object_key: str,
     object_version_id: str,
     content_size: int,
