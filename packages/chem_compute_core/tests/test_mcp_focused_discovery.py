@@ -1182,6 +1182,29 @@ def test_discovery_without_posix_ownership_uses_memory_only(monkeypatch, tmp_pat
     assert not (tmp_path / "mcp-schemas").exists()
 
 
+def test_catalog_indexes_keep_reserved_slots_under_schema_pressure(tmp_path, monkeypatch):
+    module = load_mcp_module("mcp_discovery")
+    modes = (module.ExecutionMode.ASSIST, module.ExecutionMode.REPRODUCIBLE)
+    count = len(module.SERVER_CHOICES) * len(modes)
+    monkeypatch.setattr(module, "_SCHEMA_SLOT_COUNT", count + 1)
+    indexes = {
+        module._schema_slot(tmp_path, server, "", mode, "catalog-index", "local")[0]
+        for mode in modes
+        for server in module.SERVER_CHOICES
+    }
+    assert len(indexes) == count
+    for mode in modes:
+        path, key = module._schema_slot(tmp_path, "compute", "", mode, "catalog-index", "local")
+        other, other_key = module._schema_slot(tmp_path, "compute", "", mode, "catalog-index", "other")
+        assert other == path and key != other_key
+        for detail in ("full", "input", "summary"):
+            named, _ = module._schema_slot(
+                tmp_path, "compute", "chem_compute_list_tools", mode, detail, "local"
+            )
+            assert named not in indexes
+            assert int(named.stem, 16) < module._SCHEMA_SLOT_COUNT
+
+
 def test_schema_cache_capacity_and_record_size(tmp_path, monkeypatch):
     module = load_mcp_module("mcp_discovery")
     first = dict(

@@ -136,6 +136,7 @@ _DISCOVERY_SCOPE: str | None = None
 _REFRESH_GENERATIONS: dict[str, int] = {}
 _MAX_SCHEMA_BYTES = 2_000_000
 _SCHEMA_SLOT_COUNT = 4096
+_INDEX_MODES = (ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE)
 _VERSION = re.compile(r"[a-f0-9]{64}\Z")
 _SCHEMA_CONFIG_PATHS = (
     "CHEM_COMPUTE_STRUCTURE_REVIEW_CONFIG",
@@ -257,7 +258,14 @@ def _schema_slot(
 ):
     # A bounded set of slots allows atomic replacement across runtime versions.
     address = _digest([scope, server, name, mode.value, detail])
-    slot = int(address[:8], 16) % _SCHEMA_SLOT_COUNT
+    # A search can span every server. Keep its indexes from evicting one
+    # another or being overwritten by the named schemas fetched afterwards.
+    named_slots = max(1, _SCHEMA_SLOT_COUNT - len(SERVER_CHOICES) * len(_INDEX_MODES))
+    if detail == "catalog-index" and not name and mode in _INDEX_MODES and server in SERVER_CHOICES:
+        slot = named_slots + SERVER_CHOICES.index(server) * len(_INDEX_MODES) + _INDEX_MODES.index(mode)
+    else:
+        slot = int(address[:8], 16) % named_slots
+    slot %= _SCHEMA_SLOT_COUNT
     return directory / f"{slot:03x}.json", _digest([address, _schema_runtime()])
 
 

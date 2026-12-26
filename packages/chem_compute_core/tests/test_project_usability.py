@@ -353,10 +353,12 @@ def test_historical_job_continues_through_adopt_reconcile_and_cancel(project, mo
     wrong_owner_accounting = f"ACCOUNT|123|COMPLETED|0:0|other|{workdir}|"
     terminal_accounting = f"ACCOUNT|123|CANCELLED|0:15|me|{workdir}|"
     accounting_rows = iter([wrong_owner_accounting, terminal_accounting])
+    cancellations = []
 
     def executor(**call):
         command = call["remote_command"]
         if call["tool_id"] == "scancel":
+            cancellations.append(command)
             assert '%i|%u|%Z' in command
             assert "HISTORICAL_JOB_OWNER_MISMATCH" in command
             return {"status": "completed", "stdout": ""}
@@ -379,7 +381,7 @@ def test_historical_job_continues_through_adopt_reconcile_and_cancel(project, mo
         reply = server.invoke_mcp_tool(
             "compute", f"chem_compute_project_{action}", tools, values, execution_mode="assist"
         )
-        assert reply["call_status"] == "ok", reply
+        assert reply["call_status"] == "ok", (action, reply.get("error"))
         return reply["payload"]
 
     missing = invoke("cancel", requested)
@@ -394,6 +396,7 @@ def test_historical_job_continues_through_adopt_reconcile_and_cancel(project, mo
     assert adopted["job_identity"]["source"] == "squeue"
     assert adopted["history_is_authorization"] is False
     assert invoke("cancel", {**identity, "execute": True})["status"] in {"blocked", "missing"}
+    assert not cancellations
 
     reconciled = invoke("reconcile", {**identity, "execute": True})
     assert reconciled["job_ids"] == ["123"]
@@ -414,6 +417,7 @@ def test_historical_job_continues_through_adopt_reconcile_and_cancel(project, mo
     assert lease["status"] == "ok"
     cancelled = invoke("cancel", {**identity, "execute": True, "project_lease_path": lease["lease_path"]})
     assert cancelled["status"] == "cancel_requested"
+    assert len(cancellations) == 1
     assert cancelled["scheduler_terminal_confirmed"] is False
     terminal = invoke("reconcile", {**identity, "execute": True})
     assert terminal["scheduler_terminal_confirmed"] is True

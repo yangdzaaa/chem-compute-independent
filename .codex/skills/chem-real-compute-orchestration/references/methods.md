@@ -10,6 +10,8 @@ For SevenNet and MatterSim use the local project task lifecycle with one CPU pro
 
 ## MCP discovery and cached responses
 
+In assist and reproducible modes each server has a reserved catalog index slot, separate from named schemas. Controlled mode skips the disk cache. A cache miss rebuilds the definition from the current registry. `catalog_cache_hits` counts reused indexes only. Verify execution with the requested tool's own receipt.
+
 Use `chem_compute_list_servers` for routes and `chem_compute_list_tools` for definitions. A summary identifies eligible batch tools. Use `detail="input"` before constructing requests. Full discovery includes schema-valid examples when available. An empty `examples` list means the arguments must be assembled from the schema and actual project inputs. Never treat example values as execution authorization.
 
 Keep the server and canonical name together. Different domains can expose the same name. For `call_with="direct"` invoke the public tool. For `call_with="chem_compute_call_tool"` use the [domain argument examples](adapter-examples.json) as schema illustrations only. In a batch validate each row against its domain after merging any shared arguments. Blank names in `tool`, `tools` or `selections` fail validation. To browse a domain omit the name selector, then copy the exact name into the [named query](../SKILL.md#任务查询与按需读取).
