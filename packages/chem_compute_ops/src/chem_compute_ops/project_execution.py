@@ -63,13 +63,18 @@ from chem_compute_ops.task_record_storage import (
 def file_identity(path: Path) -> JsonDict:
     digest = hashlib.sha256()
     size = 0
-    with path.open("rb") as stream:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if not stat.S_ISREG(path.stat(follow_symlinks=False).st_mode):
+        raise ValueError("file_identity_requires_regular_file")
+    with os.fdopen(os.open(path, flags | getattr(os, "O_BINARY", 0)), "rb") as stream:
         before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("file_identity_requires_regular_file")
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
             size += len(block)
         after = os.fstat(stream.fileno())
-    current = path.stat()
+    current = path.stat(follow_symlinks=False)
     def version(value):
         return (value.st_dev, value.st_ino, value.st_mode, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
     if version(before) != version(after) or version(after) != version(current) or size != after.st_size:
@@ -407,7 +412,8 @@ class ProjectExecutionRuntime:
         if owner is None:
             return _blocked("remote_user_identity_unavailable")
         bundle = Path((record.get("preparation_plan") or {})["local_bundle_dir"])
-        staged = stage_new_remote_files({**arguments, "max_input_file_bytes": 128_000_000,
+        staged = stage_new_remote_files({**arguments, "run_id": "stage." + uuid.uuid4().hex,
+                                        "max_input_file_bytes": 128_000_000,
                                         "_stream_remote_script": True}, self.executor,
             {name: bundle / name for name in record["input_identity"]},
             engine=arguments["engine"], action="project_workbench_stage",
@@ -644,8 +650,20 @@ class ProjectExecutionRuntime:
         observation = self.observe(arguments, []) if arguments.get("backend") != "local" and require_terminal else None
         if observation and not observation.get("scheduler_terminal_confirmed"):
             return _blocked("scheduler_terminal_confirmation_required", scheduler=observation)
-        workdir = Path(arguments["workdir"]).resolve()
         project = Path(arguments["project_root"]).resolve()
+        requested = Path(arguments["workdir"])
+        try:
+            assert_no_reparse_path(project, requested)
+            workdir = requested.resolve()
+            for name in names:
+                if (
+                    not name or Path(name).is_absolute() or Path(name).drive or "\\" in name
+                    or ".." in Path(name).parts or name == "." or Path(name).as_posix() != name
+                ):
+                    return _blocked("collection_artifact_path_invalid")
+                assert_no_reparse_path(project, workdir / name)
+        except (OSError, RuntimeError, ValueError):
+            return _blocked("collection_artifact_path_invalid")
         if not workdir.is_relative_to(project):
             return _blocked("collection_destination_outside_project")
         if arguments.get("execute") is not True:
@@ -688,7 +706,10 @@ class ProjectExecutionRuntime:
             present = [name for name in names if (workdir / name).is_file()]
             if not present:
                 return _blocked("collected_outputs_missing")
-            identity = {name: file_identity(workdir / name) for name in present}
+            try:
+                identity = {name: file_identity(workdir / name) for name in present}
+            except (OSError, ValueError):
+                return _blocked("collection_local_file_changed", next_action="collect")
             return {"status": "collected", "output_identity": identity, "output_origin": "local_import",
                     "output_collected": True, "integrity_passed": True, "files_written": False,
                     "collect_executed": True, "artifacts": [{"name": name, "local_path": str(workdir / name),

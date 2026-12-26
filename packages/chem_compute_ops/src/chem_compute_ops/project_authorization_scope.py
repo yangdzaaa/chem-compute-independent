@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
+from pathlib import PurePosixPath
 
 from chem_compute_core.project_engine import clock_duration_seconds
 from chem_compute_core.runtime_support import JsonDict, optional_string
@@ -31,9 +32,11 @@ def command_allowed(command: str, allowed_commands: list[str]) -> bool:
         allowed_normalized = " ".join(allowed.split())
         if allowed_normalized == "*" or normalized == allowed_normalized:
             return True
-        if allowed_normalized.endswith("*") and normalized.startswith(
-            allowed_normalized[:-1].rstrip()
-        ):
+        if allowed_normalized.endswith(" *"):
+            prefix = allowed_normalized[:-2]
+            if normalized == prefix or normalized.startswith(prefix + " "):
+                return True
+        elif allowed_normalized.endswith("*") and normalized.startswith(allowed_normalized[:-1]):
             return True
     return False
 
@@ -98,9 +101,15 @@ def normalize_scope_text(value: object) -> str:
 
 
 def path_in_scope(path_value: str, scope: str) -> bool:
-    path_text = normalize_path_text(path_value).rstrip("/")
-    scope_text = normalize_path_text(scope)
-    wildcard = scope_text.endswith("*")
+    # These are path values, not the surrounding text from a legacy command.
+    # Stripping punctuation here can make two distinct POSIX names equivalent.
+    if any(not isinstance(value, str) or not value or value != value.strip()
+           or any(char in value for char in "\\\0\r\n")
+           or ".." in PurePosixPath(value).parts for value in (path_value, scope)):
+        return False
+    path_text = path_value.rstrip("/")
+    scope_text = scope
+    wildcard = scope_text.endswith("*") and not scope_text.endswith("/*")
     scope_prefix = scope_text.rstrip("*").rstrip("/")
     if not scope_prefix:
         return False
@@ -272,7 +281,7 @@ def evaluate_artifact_scope(ticket: JsonDict, expected_artifacts: list[str]) -> 
     blockers = []
     for artifact in request:
         lower = artifact.lower()
-        if "*" in allowed_lower or any(lower in allowed_item for allowed_item in allowed_lower):
+        if "*" in allowed_lower or lower in allowed_lower:
             continue
         blockers.append("authorization_artifact_scope_exceeded")
         break

@@ -1,6 +1,7 @@
 """Process receipts for checked local project runs, independent of the client."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -21,6 +22,7 @@ from chem_compute_core.project_engine import clock_duration_seconds
 from chem_compute_ops._file_lock import project_file_lock
 from chem_compute_ops.project_authorization import assert_no_reparse_path
 from chem_compute_ops.project_task_store import task_directory
+from chem_compute_ops.remote_artifact_manifest import _reject_constant, _unique_object
 
 _NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,159}")
 _LOG_TAIL_BYTES = 32 * 1024
@@ -38,7 +40,8 @@ def local_log_tail(workdir: Path, name: str) -> dict[str, Any]:
             if not stat.S_ISREG(before.st_mode):
                 return {"name": name, "status": "unsafe"}
             offset = max(0, before.st_size - _LOG_TAIL_BYTES)
-            stream.seek(offset)
+            stream.seek(max(0, offset - 1))
+            aligned = not offset or stream.read(1) == b"\n"
             raw = stream.read(before.st_size - offset)
             current = path.stat(follow_symlinks=False)
             if (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino) or len(raw) != before.st_size - offset:
@@ -47,10 +50,11 @@ def local_log_tail(workdir: Path, name: str) -> dict[str, Any]:
         return {"name": name, "status": "missing"}
     except OSError:
         return {"name": name, "status": "unavailable"}
-    if offset:
+    if not aligned:
         raw = raw.partition(b"\n")[2]
     return {"name": name, "status": "observed", "text": raw.decode("utf-8", errors="replace"),
-            "bytes_read": before.st_size - offset, "mtime_ns": before.st_mtime_ns,
+            "bytes_read": before.st_size - offset, "boundary_probe_bytes": int(bool(offset)),
+            "mtime_ns": before.st_mtime_ns,
             "truncated": bool(offset), "last_line_complete": raw.endswith(b"\n")}
 
 
@@ -58,15 +62,30 @@ def _publish(path: Path, payload: dict[str, Any]) -> None:
     publish_new_bytes(path, json.dumps(payload, sort_keys=True).encode())
 
 
-def _read(path: Path) -> dict[str, Any] | None:
+def _read(path: Path, *, expected_sha256: str | None = None) -> dict[str, Any] | None:
     if path.is_symlink() or (path.exists() and not path.is_file()):
         raise ValueError("local_run_receipt_invalid")
     try:
-        with path.open("rb") as stream:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags | getattr(os, "O_BINARY", 0)), "rb") as stream:
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError("local_run_receipt_invalid")
             data = stream.read(1024 * 1024 + 1)
     except FileNotFoundError:
         return None
-    result = json.loads(data) if len(data) <= 1024 * 1024 else None
+    after = path.stat(follow_symlinks=False)
+    if (
+        len(data) > 1024 * 1024 or len(data) != before.st_size
+        or (before.st_dev, before.st_ino, before.st_mtime_ns, before.st_ctime_ns)
+        != (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_ctime_ns)
+        or (expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256)
+    ):
+        raise ValueError("local_run_receipt_invalid")
+    try:
+        result = json.loads(data, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+    except RecursionError as exc:
+        raise ValueError("local_run_receipt_invalid") from exc
     if not isinstance(result, dict):
         raise ValueError("local_run_receipt_invalid")
     return result
@@ -149,6 +168,7 @@ def submit_local_run(arguments: dict[str, Any], record: dict[str, Any], outputs:
     claim_path = workdir / ".chem-compute-local-run"
     spec = {
         "id": uuid.uuid4().hex,
+        "task_id": directory.name,
         "project": str(Path(arguments["project_root"]).resolve()),
         "workdir": str(workdir),
         "workdir_identity": [observed_directory.st_dev, observed_directory.st_ino],
@@ -184,8 +204,8 @@ def submit_local_run(arguments: dict[str, Any], record: dict[str, Any], outputs:
         with (directory / "local-worker.log").open("xb") as log:
             child = subprocess.Popen(
                 [sys.executable, "-c",
-                 "from chem_compute_ops.project_local_run import run_worker; import sys; run_worker(sys.argv[1])",
-                 str(spec_path)],
+                 "from chem_compute_ops.project_local_run import run_worker; import sys; run_worker(*sys.argv[1:])",
+                 str(spec_path), hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()],
                 cwd=directory, env=environment, stdin=subprocess.DEVNULL,
                 stdout=log, stderr=log, start_new_session=True,
             )
@@ -197,12 +217,12 @@ def submit_local_run(arguments: dict[str, Any], record: dict[str, Any], outputs:
             "retry_permitted": False, "next_action": "status", "input_identity": record["input_identity"]}
 
 
-def run_worker(spec_file: str) -> None:
+def run_worker(spec_file: str, expected_sha256: str) -> None:
     """Open a single sealed run, hold its process lease and publish exit evidence."""
     spec_path = Path(spec_file)
     directory = spec_path.parent
     with project_file_lock(spec_path):
-        spec = _read(spec_path)
+        spec = _read(spec_path, expected_sha256=expected_sha256)
         if not spec:
             raise ValueError("local_run_intent_missing")
         _publish(directory / "local-worker-start.json", {"id": spec["id"], "pid": os.getpid()})
@@ -287,17 +307,23 @@ def _workdir_matches(spec: dict[str, Any], workdir: Path) -> bool:
 
 
 def observe_local_run(arguments: dict[str, Any]) -> dict[str, Any] | None:
-    directory, _ = task_directory(arguments)
-    path = directory / "local-run.json"
     try:
+        directory, _ = task_directory(arguments)
+        path = directory / "local-run.json"
         spec = _read(path)
         if spec is None:
             return None
         _, workdir = _paths(arguments)
         identifier = spec["id"]
         expected = arguments.get("_project_local_run_id")
+        engine = spec.get("engine", "orca")
+        name = spec["input_file"]
         if (
             spec["workdir"] != str(workdir) or spec["project"] != str(Path(arguments["project_root"]).resolve())
+            or spec.get("task_id", directory.name) != directory.name
+            or engine not in {"orca", "gaussian"} or arguments.get("engine", engine) != engine
+            or not _NAME.fullmatch(name)
+            or not isinstance(spec["outputs"], list) or any(not _NAME.fullmatch(item) for item in spec["outputs"])
             or not re.fullmatch(r"[a-f0-9]{32}", identifier) or (expected and expected != identifier)
             or not _workdir_matches(spec, workdir)
         ):
@@ -306,13 +332,16 @@ def observe_local_run(arguments: dict[str, Any]) -> dict[str, Any] | None:
         if exit_receipt is not None:
             status = exit_receipt["status"]
             outputs = exit_receipt.get("outputs", {})
+            code = exit_receipt["exit_code"]
+            primary = Path(name).stem + (".log" if engine == "gaussian" else ".out")
             if (
                 exit_receipt["id"] != identifier or status not in {"completed", "failed", "timeout"}
-                or (status == "completed" and (exit_receipt.get("exit_code") != 0 or not outputs))
+                or (code is not None and type(code) is not int)
                 or not isinstance(outputs, dict) or outputs.keys() - set(spec["outputs"])
                 or any(not isinstance(row, dict) or type(row.get("bytes")) is not int
-                       or row["bytes"] < 0 or not re.fullmatch(r"[0-9a-f]{64}", str(row.get("sha256")))
+                       or row["bytes"] < 0 or not re.fullmatch(r"[0-9a-f]{64}", row.get("sha256"))
                        for row in outputs.values())
+                or (status == "completed" and (code != 0 or not outputs.get(primary, {}).get("bytes")))
             ):
                 raise ValueError("local_run_receipt_invalid")
             return {"status": exit_receipt["status"], "local_run_id": identifier,
@@ -329,7 +358,9 @@ def observe_local_run(arguments: dict[str, Any]) -> dict[str, Any] | None:
                 return observe_local_run(arguments)
         except BlockingIOError:
             started = _read(directory / "local-engine-start.json")
-            if started and started["id"] != identifier:
+            if started is not None and (
+                started["id"] != identifier or type(started["pid"]) is not int or started["pid"] <= 0
+            ):
                 raise ValueError("local_run_receipt_invalid") from None
             return {"status": "running" if started else "submitted", "local_run_id": identifier,
                     "local_process_status": "running" if started else "starting",
