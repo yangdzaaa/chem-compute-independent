@@ -450,6 +450,14 @@ def test_reissued_current_ticket_cannot_bypass_parent_collection_limits(accepted
         expected_artifacts=["OUTCAR"] if fault == "artifacts" else list(_COLLECT_FILES),
         command_candidates=c["commands"]["run.collect"],
     )
+    if fault == "malformed_artifacts":
+        # A malformed parent now fails before a new ticket can exist.
+        assert issued["status"] == "denied"
+        assert issued["blockers"] == ["project_lease_invalid"]
+        assert issued["ticket_path"] is None
+        with pytest.raises(ValueError):
+            c["resolver"](c["handle"], "run.collect")
+        return
     assert issued["status"] == "authorized", issued
     resolver = ProjectLeaseFixedStateLifecycleAuthorizationResolver(
         **{
@@ -462,6 +470,21 @@ def test_reissued_current_ticket_cannot_bypass_parent_collection_limits(accepted
     )
     with pytest.raises(ValueError, match=expected):
         resolver(c["handle"], "run.collect")
+
+
+def test_collection_rechecks_malformed_artifacts_after_projection(accepted_case, monkeypatch):
+    c = accepted_case
+    auth = c["base"]["authorization"]
+    original = auth.validate_project_operation_projection
+
+    def corrupt_after_projection(ticket, lease, **kwargs):
+        scope = original(ticket, lease, **kwargs)
+        lease["expected_artifacts"] = ["*", {"invalid": "type"}]
+        return scope
+
+    monkeypatch.setattr(auth, "validate_project_operation_projection", corrupt_after_projection)
+    with pytest.raises(ValueError, match="artifacts not authorized"):
+        c["resolver"](c["handle"], "run.collect")
 
 
 def test_second_source_observation_must_preserve_complete_accepted_context(accepted_case):
