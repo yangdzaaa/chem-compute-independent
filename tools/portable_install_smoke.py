@@ -299,42 +299,66 @@ def bind_template(skill, tool, arguments):
 
 
 def skill_bindings(snapshot, source_root, installed_root, helpers):
-    from jsonschema import validate
+    from jsonschema.validators import validator_for
 
-    source_keys = helpers.skill_example_keys(source_root)
-    assert source_keys and source_keys == helpers.skill_example_keys(installed_root)
+    source_keys = helpers.skill_example_locations(source_root)
+    assert source_keys and source_keys == helpers.skill_example_locations(installed_root)
     assert skill_links(source_root) == skill_links(installed_root)
-    by_tool = {
-        item["canonical_name"]: item
-        for rows in snapshot["rows"].values() for item in rows.values()
-    }
+    rows = snapshot["rows"]
+    validators = {}
+
+    def validate(value, schema):
+        # Validate a definition once even when many cases share its large $defs.
+        if id(schema) not in validators:
+            cls = validator_for(schema)
+            cls.check_schema(schema)
+            validators[id(schema)] = cls(schema)
+        validators[id(schema)].validate(value)
+
+    def validate_domain(route, arguments, *, batch=False):
+        server, name = route["server"], route["tool"]
+        assert server != "compute", f"{name} must be called directly"
+        definition = rows[server][name]
+        if batch and "call_with" in definition:
+            assert definition.get("local_batch"), f"{server}/{name} does not support local batches"
+        validate(arguments, definition["inputSchema"])
+
     failures = []
     bound_count = 0
 
-    for skill, tool, case in source_keys:
-        source_args = helpers.skill_example(skill, tool, case=case, skills_root=source_root)
-        assert source_args == helpers.skill_example(skill, tool, case=case, skills_root=installed_root)
+    for skill, tool, case, reference in source_keys:
+        location = f"{skill}/{reference or 'SKILL.md'}/{tool}/{case}"
+        options = {"case": case, "reference": reference}
+        source_args = helpers.skill_example(skill, tool, skills_root=source_root, **options)
+        assert source_args == helpers.skill_example(skill, tool, skills_root=installed_root, **options), location
         try:
             args = bind_template(skill, tool, source_args)
             bound_count += args != source_args
-            if "server" in args and "tool" in args:
+            routed = "server" in args and "tool" in args
+            if routed or tool == "chem_compute_call_tool":
                 validate(args, snapshot["public"]["chem_compute_call_tool"]["inputSchema"])
-                definition = snapshot["rows"][args["server"]][tool]
                 common = args.get("arguments", {})
                 if "batch" in args:
-                    for item in args["batch"]:
-                        validate({**common, **item["arguments"]}, definition["inputSchema"])
-                else:
-                    validate(common, definition["inputSchema"])
+                    batch_location = location
+                    for index, item in enumerate(args["batch"]):
+                        location = f"{batch_location}/batch[{index}]"
+                        route = args if routed else item
+                        validate_domain(route, common | item["arguments"], batch=True)
+                elif routed:
+                    validate_domain(args, common)
             else:
-                validate(args, by_tool[tool]["inputSchema"])
-            if tool == ML_REGRESSION and args["request"].get("interval_contexts"):
-                request = args["request"]
+                servers = [server for server, catalog_rows in rows.items() if tool in catalog_rows]
+                assert servers, f"unknown tool {tool}"
+                assert len(servers) == 1, f"ambiguous tool {tool}, specify server from {servers}"
+                validate(args, rows[servers[0]][tool]["inputSchema"])
+            inputs = args.get("arguments", {}) if routed else args
+            if tool == ML_REGRESSION and inputs.get("request", {}).get("interval_contexts"):
+                request = inputs["request"]
                 unknown = request["interval_contexts"].keys() - set(request["feature_matrix"]["samples"])
                 assert not unknown, f"interval contexts reference unknown samples: {sorted(unknown)}"
         except Exception as exc:
             failures.append(
-                f"{skill}/{tool}/{case}: {getattr(exc, 'json_path', '')} "
+                f"{location}: {getattr(exc, 'json_path', '')} "
                 f"{getattr(exc, 'message', exc)}"
             )
     assert not failures, "\n".join(failures)

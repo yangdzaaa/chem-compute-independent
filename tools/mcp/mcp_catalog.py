@@ -242,17 +242,17 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                         "type": "object", "minProperties": 1, "maxProperties": 32,
                         "additionalProperties": {
                             "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True,
-                            "items": {"type": "string", "minLength": 1},
+                            "items": {"type": "string", "minLength": 1, "pattern": r"\S"},
                         },
                         "description": "Map server names to lists of tools (32 total). Replaces server, tool, tools, query and stage. Defaults to input.",
                     },
                     "tool": {
-                        "type": "string",
+                        "type": "string", "minLength": 1, "pattern": r"\S",
                         "description": "One canonical tool name. Set detail=full for examples and outputs.",
                     },
                     "tools": {
                         "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True,
-                        "items": {"type": "string", "minLength": 1},
+                        "items": {"type": "string", "minLength": 1, "pattern": r"\S"},
                         "description": "Ordered tool names on one server. Omit tool.",
                     },
                     "allow_partial": {

@@ -1314,6 +1314,14 @@ def _discover(
     detail = result["detail"]
     if "selections" in arguments:
         return _selected_tools(arguments, result, execution_mode, catalog)
+    if "tool" in arguments and not requested_tool:
+        return dict(
+            result,
+            error=canonical_mcp_error(
+                code="invalid_tool_selection",
+                message="Use a nonempty tool name or omit tool to browse the catalog.",
+            ),
+        )
     query = arguments.get("query")
     if "query" in arguments and (
         not isinstance(query, str)

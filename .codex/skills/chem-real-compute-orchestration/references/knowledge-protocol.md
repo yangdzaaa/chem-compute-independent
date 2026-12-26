@@ -2,16 +2,16 @@
 
 ## 如何开始
 
-使用只读服务 `literature-source / literature_local_search`，传入 `action=workflow` 和 `query=chem-real-compute-orchestration`。返回的案例用于验证步骤。处理其他体系时，另用该任务的结构或文件替换示例，并重新核对适用条件。
+按[项目内只读检索](../../chem-knowledge/SKILL.md#项目内只读检索)用 `codex-ops` 域的 `codex_ops_list_skills` 定位 `chem-knowledge`。从其 `SKILL.md` 所在目录进入 `assets/chemexpert-73`，用共享 Python 执行下方命令。若缺少只读索引，核对托管安装的共享技能目录，先查[判断与复算](decisions.md)，保留尚未核实的证据缺口。
 
-原始案例为 `diagnostic:atomate-61903545d736e00dc55d`。关联审阅记录为 `review:R17`、`review:R18`、`review:R33`、`review:R69`、`review:R73`。用 `action=get` 逐一读取，需要原文时沿 `links` 取源文件，按 `part` 回读，保留指纹和版本。若来源已变更，重新计算依赖量并记录差异。
+Q-Chem 原始案例可用 `python3 -B search.py --mode lexical --action get diagnostic:atomate-61903545d736e00dc55d --part 0 --json` 读取。将命令中的记录 ID 依次换成关联审阅记录 `review:R17`、`review:R18`、`review:R33`、`review:R69`、`review:R73`。需要原文时沿 `links` 取源文件，按 `part` 回读，保留指纹和版本。若来源已变更，重新计算依赖量并记录差异。
 
 ## 按当前任务查证
 
 对照问题是“末尾正常退出能否把整张势能面标为成功？”。下面使用存档算例的检索条件。换成当前任务的文件名、体系或论文关键词后，再核对首个候选和其他同名记录。
 
 ```console
-chem-compute knowledge chem-real-compute-orchestration --action workflow --kind diagnostic --other "Gaussian09 2D-PES-one-unconverged.log"
+python3 -B search.py --mode lexical chem-real-compute-orchestration --action workflow --kind diagnostic --other "Gaussian09 2D-PES-one-unconverged.log"
 ```
 
 随 `other` 返回的 `hits` 来自这次检索。用实际命中的 ID、版本和定位回读来源。空页保留缺口，不得用默认示例补位。此算例的核对结果如下。

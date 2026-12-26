@@ -44,6 +44,19 @@ def invoke(tmp_path):
         process.wait(timeout=10)
 
 
+def test_blank_tool_selection_never_expands_the_whole_catalog(invoke):
+    discover = load_mcp_module("mcp_discovery").chem_compute_list_tools
+    result = discover({"server": "vasp", "tool": " "}, catalog=pytest.fail)
+    assert result["error"]["code"] == "invalid_tool_selection"
+    for selection in ({"tool": ""}, {"tool": "  "}, {"tools": [" "]}, {"selections": {"vasp": [" "]}}):
+        args = selection if "selections" in selection else {"server": "vasp", **selection}
+        rejected = invoke(LIST, args, invalid=True)
+        assert rejected["error"]["code"] == "schema_validation_failed"
+        assert not rejected["handler_executed"] and "delivery" not in rejected
+    corrected = skill_example(SKILL, LIST, case="reuse_definition")
+    assert [row["name"] for row in invoke(LIST, corrected)["tools"]] == ["vasp_kpoints_plan"]
+
+
 def test_catalog_overflow_preserves_pinned_continuation_and_route(invoke):
     page = skill_example(SKILL, LIST, case="cross-domain-input-page", reference="methods.md")
     vasp = invoke(LIST, dict(server="vasp", detail="input", limit=32))

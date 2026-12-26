@@ -1,5 +1,7 @@
 # Transport-independent project operations
 
+以下 Runtime、Python 模块、CLI 和 `repo:` 路径来自上游适配示例。本项目按[当前 MCP 入口](methods.md#mcp-discovery-and-cached-responses)发现工具。查询项目任务时，先在 `chem-compute` 下读取 `chem_compute_project_tasks` 的输入定义，按[任务查询示例](../SKILL.md#任务查询与按需读取)选择列和范围。不要据此启动示例服务或调用未注册的接口。
+
 The running Runtime provides `GET /api/projects` with per-project capabilities, and the project/action APIs. Use `chem_compute_ops.runtime_client.RuntimeClient` with the URL returned by the existing runtime connector; do not start a second server or assume a fixed port. Native clients use `chem_compute_cli.runtime_connection.connect_runtime`.
 
 ```python
