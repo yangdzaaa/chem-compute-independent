@@ -29,7 +29,7 @@ def _num(text: str) -> float | None:
         value = float(text)
     except ValueError:
         return None
-    return value if math.isfinite(value) else None
+    return value if math.isfinite(value) and value >= 0 else None
 
 
 def measure_outcar_timing(path: str | Path) -> dict[str, Any]:
@@ -38,8 +38,17 @@ def measure_outcar_timing(path: str | Path) -> dict[str, Any]:
     current: list[float] = []
     current_count = 0
     unparsed = 0
+    valid_loops = 0
+    header_seen = False
+    overhead = []
     with Path(path).open("r", encoding="utf-8", errors="replace") as handle:
         for line in handle:
+            if "vasp." in line and line.lstrip().startswith("vasp."):
+                if header_seen or current_count or steps:
+                    raise ValueError("multiple VASP runs in OUTCAR, select one pilot or continuation")
+                header_seen = True
+            if "LOOP" not in line:
+                continue
             m = LOOP_PATTERN.search(line)
             if m:
                 current_count += 1
@@ -48,24 +57,24 @@ def measure_outcar_timing(path: str | Path) -> dict[str, Any]:
                     unparsed += 1
                 else:
                     current.append(value)
+                    valid_loops += 1
                 continue
             m = LOOP_PLUS_PATTERN.search(line)
             if m:
                 ionic_real = _num(m.group(2))
                 if ionic_real is None:
                     unparsed += 1
+                elif current_count and len(current) == current_count:
+                    overhead.append(max(ionic_real - sum(current), 0.0))
                 steps.append({"electronic_steps": current_count, "electronic_seconds": sum(current), "ionic_seconds": ionic_real})
                 current, current_count = [], 0
     all_loop_seconds = [s["electronic_seconds"] for s in steps] + [sum(current)]
     all_loop_count = sum(s["electronic_steps"] for s in steps) + current_count
     later = steps[1:]
+    ionic_times = [s["ionic_seconds"] for s in steps if s["ionic_seconds"] is not None]
     later_ionic = [s["ionic_seconds"] for s in later if s["ionic_seconds"] is not None]
     later_electronic = [s["electronic_steps"] for s in later]
-    per_step_cost = (sum(all_loop_seconds) / max(all_loop_count - unparsed, 1)) if all_loop_count else None
-    overhead = []
-    for s in steps:
-        if s["ionic_seconds"] is not None and s["electronic_steps"]:
-            overhead.append(max(s["ionic_seconds"] - s["electronic_seconds"], 0.0))
+    per_step_cost = sum(all_loop_seconds) / valid_loops if valid_loops else None
     return {
         "electronic_steps": all_loop_count,
         "seconds_per_electronic_step": per_step_cost,
@@ -74,7 +83,7 @@ def measure_outcar_timing(path: str | Path) -> dict[str, Any]:
         "first_scf_lower_bound": current_count if not steps else None,
         "electronic_steps_per_later_ionic_step": (sum(later_electronic) / len(later_electronic)) if later_electronic else None,
         "seconds_per_later_ionic_step": (sum(later_ionic) / len(later_ionic)) if later_ionic else None,
-        "seconds_per_ionic_step": (sum(s["ionic_seconds"] for s in steps if s["ionic_seconds"] is not None) / len(steps)) if steps else None,
+        "seconds_per_ionic_step": (sum(ionic_times) / len(ionic_times)) if ionic_times else None,
         "per_ionic_overhead_seconds": (sum(overhead) / len(overhead)) if overhead else None,
         "partial_step_electronic_steps": current_count if steps else None,
         "unparsed_time_fields": unparsed,
@@ -99,6 +108,13 @@ def estimate_walltime(*, seconds_per_electronic_step: float, expected_ionic_step
     values = [seconds_per_electronic_step, electronic_steps_per_ionic, margin]
     if not all(math.isfinite(v) for v in values) or seconds_per_electronic_step <= 0 or electronic_steps_per_ionic <= 0 or margin < 1 or expected_ionic_steps < 0:
         raise ValueError("step cost and steps per ionic step must be positive and finite; margin >= 1; expected steps >= 0")
+    if completed_ionic_steps < 0 or not math.isfinite(per_ionic_overhead_seconds) or per_ionic_overhead_seconds < 0:
+        raise ValueError("completed steps and ionic overhead must be nonnegative and finite")
+    for name, value in (("requested_hours", requested_hours), ("site_max_hours", site_max_hours),
+                        ("authorized_max_hours", authorized_max_hours), ("first_scf_steps", first_scf_steps),
+                        ("seconds_per_ionic_step", seconds_per_ionic_step)):
+        if value is not None and (not math.isfinite(value) or value <= 0):
+            raise ValueError(f"{name} must be positive and finite")
     for name, cores in (("measured", measured_on_physical_cores), ("target", target_physical_cores)):
         if cores is not None and cores <= 0:
             raise ValueError(f"{name} physical cores must be positive")
@@ -130,10 +146,14 @@ def estimate_walltime(*, seconds_per_electronic_step: float, expected_ionic_step
         by_ionic = (later_steps * seconds_per_ionic_step + first_used * seconds_per_electronic_step) * scale
     seconds = max(by_electronic, by_ionic or 0.0)
     hours_central = seconds / 3600.0
-    hours_recommended = math.ceil(hours_central * margin * 2) / 2 if hours_central else 0.0
+    required_hours = hours_central * margin
+    hours_recommended = math.ceil(required_hours * 2) / 2
     status = "sized"
     ceilings = [h for h in (site_max_hours, authorized_max_hours) if h is not None]
     ceiling = min(ceilings) if ceilings else None
+    # Half-hour scheduling suggestions must not invent a budget overrun.
+    if any(h is not None and h < hours_recommended for h in (ceiling, requested_hours)):
+        hours_recommended = required_hours
     if requested_hours is not None:
         if ceiling is not None and requested_hours > ceiling:
             status = "insufficient"
@@ -144,16 +164,16 @@ def estimate_walltime(*, seconds_per_electronic_step: float, expected_ionic_step
             findings.append({"code": "WALLTIME_BELOW_ESTIMATE", "severity": "error",
                              "message": "Requested limit is shorter than the central estimate; the run is expected to time out.",
                              "requested_hours": requested_hours, "central_hours": round(hours_central, 2)})
-        elif requested_hours < hours_central * margin:
+        elif requested_hours < required_hours:
             status = "tight"
             findings.append({"code": "WALLTIME_WITHOUT_MARGIN", "severity": "warning",
                              "message": "Requested limit covers the central estimate but not the safety margin.",
                              "requested_hours": requested_hours, "recommended_hours": hours_recommended})
-    if ceiling is not None and hours_recommended > ceiling:
+    if ceiling is not None and required_hours > ceiling:
         findings.append({"code": "ESTIMATE_EXCEEDS_LIMIT", "severity": "warning",
-                         "message": "Recommended time exceeds the site or user-authorized limit: one job cannot finish. Plan restart files (LWAVE/LCHARG) and a declared bounded continuation chain within the authorized attempt budget, or more physical cores; a chain beyond the authorized budget is a scope question for the user.",
-                         "limit_hours": ceiling, "recommended_hours": hours_recommended,
-                         "links_needed": math.ceil(hours_recommended / ceiling) if ceiling else None})
+                         "message": "The estimate including the safety margin exceeds the per-job limit. Review checkpoint costs and the authorized attempt budget before planning a continuation.",
+                         "limit_hours": ceiling, "recommended_hours": required_hours,
+                         "links_needed": math.ceil(required_hours / ceiling) if ceiling else None})
         if requested_hours is not None and abs(requested_hours - ceiling) < 1e-9:
             status = "chain_required"
             findings = [f for f in findings if f["code"] != "WALLTIME_BELOW_ESTIMATE"]
@@ -172,6 +192,7 @@ def estimate_walltime(*, seconds_per_electronic_step: float, expected_ionic_step
                    "margin": margin},
         "scaling_note": scaling_note,
         "central_hours": round(hours_central, 2),
+        "central_seconds": seconds,
         "recommended_hours": hours_recommended,
         "policy": "Healthy but short of time: propose (or, inside an existing bounded recovery authorization, submit) one longer continuation within the user's resource limits. Never exceed authorized limits or the attempt budget without asking.",
     }

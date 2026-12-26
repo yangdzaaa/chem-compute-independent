@@ -150,6 +150,17 @@ Every calculation recommendation in prose or a handoff carries `value`, `role`, 
 
 ## Scientific gates
 
+For short pilots inspect `central_seconds` from `scripts/review_runtime.py walltime`. Use
+the unrounded estimate including the requested margin for budget and continuation
+decisions. Half-hour display rounding can exceed a short allocation. `links_needed`
+estimates the number of allocations before restart overhead. It grants no additional
+attempts. Recheck measured LOOP/LOOP+ costs for the actual method and resources.
+Use one VASP launch per OUTCAR. Separate appended restarts before measuring cost
+or subtracting completed steps. Inspect `unparsed_time_fields` for overflow.
+The electronic and ionic averages use their own readable records. Overhead requires
+both a valid ionic time and all electronic times for that step. Re-measure a
+representative pilot if missing timings could bias the limit.
+
 For ML-preoptimized adsorption inputs, use `chem-ml-real-compute-runbook`'s handoff
 criteria: compare a representative target-DFT pilot with the preserved geometric
 baseline before expanding an unvalidated batch. Keep raw/frozen reaction forces

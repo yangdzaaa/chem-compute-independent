@@ -26,6 +26,19 @@ class PortableRebuildTests(unittest.TestCase):
                     self.assertEqual(indexed, 0)
                     self.assertEqual(skipped, 1)
 
+    def test_review_notes_do_not_inherit_confirmed_status(self):
+        import sqlite3
+
+        with sqlite3.connect(ROOT / "index/vasp_knowledge.sqlite3") as connection:
+            for name in ("cases.md", "expert.md", "decisions.md", "knowledge-protocol.md"):
+                with self.subTest(name=name):
+                    self.assertIsNone(connection.execute(
+                        "SELECT status FROM documents WHERE path=?", ("references/" + name,)
+                    ).fetchone())
+                    self.assertEqual(connection.execute(
+                        "SELECT action FROM audit WHERE path=?", (name,)
+                    ).fetchone(), ("skipped",))
+
     def test_relocated_package_rebuilds_same_database_offline(self):
         with tempfile.TemporaryDirectory() as folder:
             relocated = Path(folder) / "relocated"

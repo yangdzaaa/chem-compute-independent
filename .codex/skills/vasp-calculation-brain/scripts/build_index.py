@@ -48,6 +48,13 @@ def internal_evidence(path: str) -> bool:
         candidate.relative_to(PACKAGE_REFERENCES)
     except ValueError:
         return False
+    # Snapshot 73 notes, worked exercises and retrieval instructions point
+    # into a separate knowledge base. Indexing them with the default
+    # "local_reviewed / confirmed" metadata would upgrade unverified notes.
+    if candidate.parent == PACKAGE_REFERENCES and candidate.name in {
+        "cases.md", "expert.md", "decisions.md", "knowledge-protocol.md",
+    }:
+        return True
     if str(candidate).replace("\\", "/").endswith("/cases/proactive-gap-cases.json"):
         return True  # Evaluation answers must not become their own retrieval evidence.
     return any(part in path.replace("\\", "/") for part in ("capability-matrix", "/workflows/catalog.json", "/workflows/composition-review-registry.json", "/method-conflicts.json", "/planning-semantics.md", "/workflow-quality-review.md", "/execution-authorization.md", "/decision-rules/", "retrieval_regression", "adversarial-audit", "manifest.json", "source-catalog.json", "source-metadata-status.json", "corpus-inventory.json", "version-source-state.json", "/evaluation.md", "/contracts.md", "/retrieval.md", "/source-and-license-policy.md"))
