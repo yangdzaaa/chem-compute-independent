@@ -99,6 +99,8 @@ Startup recovery isolates damaged monitor records. If `worker_status_unknown` ap
 
 Use one row per physical node for planning. Check query counts, parse failures and eligible_for_full_node_submit. Missing partitions stay unknown regardless of CPU count. Conflicting rows cannot establish availability. Raw rows remain available with dedupe=false. With include_gpu, gres and gres_used are Slurm strings. Missing or incomplete GRES data gives no device count. For a compact view select fields such as nodes.state and nodes.partitions on the outer call. Node names and parse status are retained. Check omitted rows and retrieve the stored result when needed.
 
+For `include_gpu=true`, the same query handles delimited and fixed-width Slurm output. Require `parse_status="valid"` before comparing nodes. A partial or invalid snapshot cannot establish GPU availability. For CPU-only planning retry with `include_gpu=false` and check CPU state and partition eligibility separately.
+
 VASP strategy and canonical Gaussian preflight use one scheduler snapshot per check. They filter by requested partitions before ranking, and match active allocations by exact hostname. If queue_snapshot_unavailable appears, repeat the observation and reconcile existing jobs in the work directory before retrying. A failed or truncated queue cannot establish that a submission is safe.
 
 ```json mcp=remote_node_status
@@ -171,6 +173,12 @@ This skill applies before any real:
 ## 任务查询与按需读取
 
 用 `remote-cluster.remote_project_tree` 查看目录时先传已确认的 `project_root`、`backend="remote"`、`max_depth=0`、`max_entries=1` 核对根目录及属主。根目录计一项，符号链接不展开。只有 `status="ok"` 且 `truncated=false` 才能判断指定深度内的清单完整。截断时按子目录分批读取，失败时核对路径和权限，不依据部分清单判断产物缺失或清理目录。
+
+旧节点缺少 `head -z` 时自动使用 Bash 按 NUL 分隔记录。核对 `entries[0]` 的 `type="dir"`、`owner` 和 `path`，再结合目标上的 `whoami` 和 `pwd` 结果确认归属和物理路径。深度为零时无法判断子目录是否存在。
+
+```json mcp=remote_project_tree case=root_owner
+{"server":"remote-cluster","tool":"remote_project_tree","arguments":{"backend":"remote","target":"cluster-alias","project_root":"/project","max_depth":0,"max_entries":1}}
+```
 
 实时监控时首次用 `chem_compute_project_status` 传 `task_ids` 或 `status_scope="project"`。后续直接用返回的 `next_observation` 查询变化，保留原项目与执行模式，无需再发整批映射。当前快照翻页用 `next_page_cursor` 作为 `page_cursor`。也可带原筛选条件和上次的 `page_token` 值作为 `since_token`。单个 `task_id` 带增量条件时走单项概览。基线失效时按原选择重查，先核对 `source`、`issues`、计数和变化是否可判定。空变化列表不表示作业结束。
 

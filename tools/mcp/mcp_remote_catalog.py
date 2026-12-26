@@ -221,7 +221,7 @@ def scheduler_observation_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_node_status",
-            description="Return physical Slurm nodes. Set dedupe=false for per-partition rows, include_gpu=true for raw GRES and usage.",
+            description="Return physical Slurm nodes. Set dedupe=false for per-partition rows, include_gpu=true for raw GRES and usage. Check parse_status and query.parse_failure_count before planning. Missing GRES usage is unknown.",
             input_schema=object_schema(
                 {
                     "target": {"type": "string"},

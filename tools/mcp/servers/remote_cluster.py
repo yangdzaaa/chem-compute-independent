@@ -317,6 +317,12 @@ def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
     }
 
 
+_GPU_FIELDS = (
+    ("NodeList", 64), ("StateCompact", 16), ("CPUs", 12), ("CPUsState", 48),
+    ("PartitionName", 64), ("Gres", 256), ("GresUsed", 512), ("Reason", 128),
+)
+
+
 def remote_node_status(arguments: JsonDict) -> JsonDict:
     requested_nodes = [str(node) for node in arguments.get("nodes") or []]
     dedupe = arguments.get("dedupe", True)
@@ -324,8 +330,8 @@ def remote_node_status(arguments: JsonDict) -> JsonDict:
     # %E is a free-text reason, %R is the partition. Request both in one snapshot.
     command = "sinfo -h -N -o '%N|%t|%c|%C|%R|%E'"
     if arguments.get("include_gpu"):
-        command = ("sinfo -h -N -O 'NodeList:64|,StateCompact:16|,CPUs:12|,CPUsState:48|,"
-                   "PartitionName:64|,Gres:256|,GresUsed:512|,Reason:128'")
+        fields = "|,".join(f"{name}:{width}" for name, width in _GPU_FIELDS)
+        command = f"sinfo -h -N -O '{fields}'"
     stdout, execution = remote_text_or_fixture(
         arguments,
         command,
@@ -701,9 +707,18 @@ def remote_project_tree(arguments: JsonDict) -> JsonDict:
         }
     if not project_root or project_root.startswith(("-", "!", "(")):
         raise ValueError("remote_project_tree_requires_directory_path")
+    # Older login nodes lack head -z. Probe against /dev/null, never against
+    # the stream. Read one extra NUL record to distinguish a full page from EOF.
+    limit = max_entries + 1
     find_script = (
         f"set -o pipefail; find {quote_linux(project_root)} -maxdepth {max_depth} "
-        f"-printf '%y:%u|%s|%p\\0' | head -z -n {max_entries + 1}"
+        "-printf '%y:%u|%s|%p\\0' | "
+        f"if head -z -n 0 </dev/null 2>/dev/null; then head -z -n {limit}; else "
+        "export LC_ALL=C; count=0; "
+        "while IFS= read -r -d '' row; do "
+        "printf '%s\\0' \"$row\" || exit 1; "
+        f"if (( ++count == {limit} )); then exit 0; fi; "
+        'done; test -z "$row"; fi'
     )
     stdout, execution = remote_text_or_fixture(
         arguments,
@@ -715,12 +730,17 @@ def remote_project_tree(arguments: JsonDict) -> JsonDict:
     entries = parse_find_rows(stdout, project_root)
     capped = len(entries) > max_entries
     clipped = bool(execution.get("stdout_truncated"))
-    # Only head closing a full pipe can legitimately stop find early.
-    if capped and execution.get("exit_code") == 141 and not execution.get("stderr"):
+    # Only the limiter closing a full pipe can legitimately stop find early.
+    pipe_closed = (
+        len(entries) == limit and not clipped and execution.get("exit_code") == 141
+        and not execution.get("stderr") and stdout.endswith("\0")
+    )
+    if pipe_closed:
         execution = dict(execution, status="completed", failure_class=None, limit_reached=True)
     complete = execution.get("status") in {"fixture", "completed"} and not clipped
     if execution.get("status") != "fixture":
-        complete = complete and bool(entries) and entries[0]["relative_path"] == "."
+        complete = complete and (pipe_closed or execution.get("exit_code", 0) == 0)
+        complete = complete and 0 < len(entries) <= limit and entries[0]["relative_path"] == "."
         complete = complete and stdout.endswith("\0") and len(entries) == stdout.count("\0")
     return {
         "status": "ok" if complete else "failed",
@@ -1062,6 +1082,26 @@ def parse_sinfo_rows(stdout: str) -> list[JsonDict]:
     return rows
 
 
+def _fixed_sinfo_fields(line: str) -> list[str]:
+    """Older sinfo -O emits the requested widths without any suffixes."""
+    if len(line) != sum(width for _, width in _GPU_FIELDS):
+        return []
+    fields = []
+    offset = 0
+    for _, width in _GPU_FIELDS:
+        fields.append(line[offset:offset + width])
+        offset += width
+    # Require unambiguous boundaries and a complete CPU state. A reason
+    # may itself contain pipes or spaces, so never split it on whitespace.
+    if any(not field.endswith(" ") or "|" in field for field in fields[:5]):
+        return []
+    if not fields[2].strip().isdecimal() or not re.fullmatch(
+        r"[0-9]+/[0-9]+/[0-9]+/[0-9]+", fields[3].strip()
+    ):
+        return []
+    return fields
+
+
 def parse_sinfo_rows_with_diagnostics(stdout: str, *, columns: int | None = None) -> tuple[list[JsonDict], list[str]]:
     nodes: list[JsonDict] = []
     failures: list[str] = []
@@ -1069,9 +1109,11 @@ def parse_sinfo_rows_with_diagnostics(stdout: str, *, columns: int | None = None
     for line in stdout.splitlines():
         if not line.strip():
             continue
-        parts = line.split("|", columns - 1 if columns else -1)
         if line.lstrip().lower().startswith(("warning:", "sinfo:")):
             continue
+        parts = line.split("|", columns - 1 if columns else -1)
+        if columns in (None, 8) and "|" not in line[:_GPU_FIELDS[0][1] + 1]:
+            parts = _fixed_sinfo_fields(line)
         if len(parts) not in ({columns} if columns else {5, 6, 8}) or not parts[0].strip() or not parts[1].strip():
             failures.append(line)
             continue
@@ -1091,7 +1133,7 @@ def parse_sinfo_rows_with_diagnostics(stdout: str, *, columns: int | None = None
             row["eligible_partitions"] = [partition]
         if len(parts) == 8:
             row.update(gres=parts[5].strip(), gres_used=parts[6].strip())
-            if columns and (len(row["gres"]) >= 256 or len(row["gres_used"]) >= 512):
+            if any(len(parts[i].strip()) >= _GPU_FIELDS[i][1] for i in (5, 6)):
                 row.update(gres=None, gres_used=None)
                 failures.append("incomplete GRES fields: " + parts[0].strip())
         for node_name in node_names:
