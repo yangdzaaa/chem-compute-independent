@@ -135,6 +135,9 @@ class QdrantVectorIndexAdapter:
             self.profile.collection_name,
             record_set_sha256,
         )
+        collection_created = False
+        snapshot = None
+        alias_switched = False
         try:
             client = self._client()
             active_collection = _active_collection(client, self.profile.collection_name)
@@ -168,7 +171,6 @@ class QdrantVectorIndexAdapter:
                     idempotent_replay=True,
                 )
 
-            collection_created = False
             if _collection_exists(client, target_collection):
                 verification_blockers = _collection_blockers(
                     client,
@@ -241,7 +243,6 @@ class QdrantVectorIndexAdapter:
                         rebuild_performed=True,
                     )
 
-            snapshot = None
             if active_collection is not None:
                 snapshot_description = client.create_snapshot(
                     collection_name=active_collection,
@@ -277,27 +278,39 @@ class QdrantVectorIndexAdapter:
                         snapshot_created=True,
                     )
 
-            _switch_alias(
-                client,
-                alias_name=self.profile.collection_name,
-                active_collection_name=active_collection,
-                target_collection_name=target_collection,
-                timeout_seconds=self.profile.timeout_seconds,
-            )
-            if _active_collection(client, self.profile.collection_name) != target_collection:
+            # Qdrant applies the alias operations atomically but does not
+            # compare the prior target. Recheck after staging and snapshotting.
+            current = _active_collection(client, self.profile.collection_name)
+            if current == active_collection:
+                _switch_alias(
+                    client,
+                    alias_name=self.profile.collection_name,
+                    active_collection_name=active_collection,
+                    target_collection_name=target_collection,
+                    timeout_seconds=self.profile.timeout_seconds,
+                )
+                alias_switched = True
+                current = _active_collection(client, self.profile.collection_name)
+            if not alias_switched or current != target_collection:
+                failure = (
+                    "qdrant_alias_switch_readback_failed"
+                    if alias_switched
+                    else "qdrant_active_alias_drift"
+                )
                 return self._rebuild_receipt(
                     request=request,
                     status=VectorIndexRebuildStatus.FAILED,
                     record_set_sha256=record_set_sha256,
                     authorization_gate=gate,
                     authorization_receipt_ref=authorization_ref,
-                    active_collection_name=active_collection,
+                    active_collection_name=current,
                     previous_collection_name=active_collection,
                     snapshot=snapshot,
-                    blockers=("qdrant_alias_switch_readback_failed",),
-                    failure_class="qdrant_alias_switch_readback_failed",
+                    blockers=(failure,),
+                    failure_class=failure,
                     rebuild_performed=collection_created,
                     snapshot_created=snapshot is not None,
+                    alias_switched=alias_switched,
                 )
 
             plan = _rollback_plan(
@@ -340,6 +353,10 @@ class QdrantVectorIndexAdapter:
                 authorization_receipt_ref=authorization_ref,
                 blockers=("qdrant_operational_error",),
                 failure_class=type(exc).__name__,
+                rebuild_performed=collection_created,
+                snapshot=snapshot,
+                snapshot_created=snapshot is not None,
+                alias_switched=alias_switched,
             )
 
     def rollback(self, request: VectorIndexRollbackRequest) -> VectorIndexRollbackReceipt:
@@ -347,6 +364,19 @@ class QdrantVectorIndexAdapter:
         blockers: list[str] = []
         if request.profile != self.profile:
             blockers.append("adapter_profile_mismatch")
+        previous_collection = request.plan.previous_collection_name
+        replacement_collection = request.plan.replacement_collection_name
+        snapshot = request.plan.snapshot
+        expected_replacement = _physical_collection_name(
+            self.profile.collection_name, request.plan.record_set_sha256
+        )
+        if (
+            replacement_collection != expected_replacement
+            or previous_collection == expected_replacement
+        ):
+            blockers.append("qdrant_rollback_collection_mismatch")
+        if (snapshot.collection_name if snapshot else None) != previous_collection:
+            blockers.append("qdrant_rollback_snapshot_mismatch")
         authorized, authorization_ref = self._authorize(
             action="vector_index.rollback",
             command=command,
@@ -382,13 +412,28 @@ class QdrantVectorIndexAdapter:
                 blockers=unique_blockers,
             )
 
+        alias_switched = False
+
+        def failed(blocker: str, *, failure_class: str | None = None) -> VectorIndexRollbackReceipt:
+            return self._rollback_receipt(
+                request=request,
+                status=VectorIndexRollbackStatus.FAILED,
+                authorization_gate=gate,
+                authorization_receipt_ref=authorization_ref,
+                blockers=(blocker,),
+                failure_class=failure_class or blocker,
+                rollback_performed=alias_switched,
+                alias_switched=alias_switched,
+            )
+
         try:
             client = self._client()
-            active_collection = _active_collection(client, self.profile.collection_name)
-            previous_collection = request.plan.previous_collection_name
-            replacement_collection = request.plan.replacement_collection_name
-            replacement_exists = _collection_exists(client, replacement_collection)
-            if active_collection == previous_collection and not replacement_exists:
+            alias_name = self.profile.collection_name
+            aliases = _alias_targets(client)
+            active_collection = aliases.get(alias_name)
+            if active_collection == previous_collection and not _collection_exists(
+                client, replacement_collection
+            ):
                 return self._rollback_receipt(
                     request=request,
                     status=VectorIndexRollbackStatus.ROLLED_BACK,
@@ -399,37 +444,20 @@ class QdrantVectorIndexAdapter:
                     replacement_collection_deleted=True,
                 )
             if active_collection != replacement_collection:
-                return self._rollback_receipt(
-                    request=request,
-                    status=VectorIndexRollbackStatus.FAILED,
-                    authorization_gate=gate,
-                    authorization_receipt_ref=authorization_ref,
-                    blockers=("qdrant_active_alias_drift",),
-                    failure_class="qdrant_active_alias_drift",
-                )
-            if previous_collection is not None and not _collection_exists(
-                client, previous_collection
+                return failed("qdrant_active_alias_drift")
+            if snapshot is not None:
+                if not _collection_exists(client, snapshot.collection_name):
+                    return failed("qdrant_previous_collection_missing")
+                if not _snapshot_exists(client, snapshot):
+                    return failed("qdrant_rollback_snapshot_missing")
+                aliases = _alias_targets(client)
+                if aliases.get(alias_name) != replacement_collection:
+                    return failed("qdrant_active_alias_drift")
+            if any(
+                name != alias_name and target == replacement_collection
+                for name, target in aliases.items()
             ):
-                return self._rollback_receipt(
-                    request=request,
-                    status=VectorIndexRollbackStatus.FAILED,
-                    authorization_gate=gate,
-                    authorization_receipt_ref=authorization_ref,
-                    blockers=("qdrant_previous_collection_missing",),
-                    failure_class="qdrant_previous_collection_missing",
-                )
-            if request.plan.snapshot is not None and not _snapshot_exists(
-                client, request.plan.snapshot
-            ):
-                return self._rollback_receipt(
-                    request=request,
-                    status=VectorIndexRollbackStatus.FAILED,
-                    authorization_gate=gate,
-                    authorization_receipt_ref=authorization_ref,
-                    blockers=("qdrant_rollback_snapshot_missing",),
-                    failure_class="qdrant_rollback_snapshot_missing",
-                )
-
+                return failed("qdrant_replacement_in_use")
             _switch_alias(
                 client,
                 alias_name=self.profile.collection_name,
@@ -437,34 +465,22 @@ class QdrantVectorIndexAdapter:
                 target_collection_name=previous_collection,
                 timeout_seconds=self.profile.timeout_seconds,
             )
-            if _active_collection(client, self.profile.collection_name) != previous_collection:
-                return self._rollback_receipt(
-                    request=request,
-                    status=VectorIndexRollbackStatus.FAILED,
-                    authorization_gate=gate,
-                    authorization_receipt_ref=authorization_ref,
-                    blockers=("qdrant_rollback_alias_readback_failed",),
-                    failure_class="qdrant_rollback_alias_readback_failed",
-                    rollback_performed=True,
-                    alias_switched=True,
-                )
+            alias_switched = True
+            aliases = _alias_targets(client)
+            if aliases.get(alias_name) != previous_collection:
+                return failed("qdrant_rollback_alias_readback_failed")
 
+            # Qdrant removes all aliases of a deleted collection. A different
+            # alias can be added while our own alias switch is in flight.
+            if replacement_collection in aliases.values():
+                return failed("qdrant_replacement_in_use")
             deleted = client.delete_collection(
                 collection_name=replacement_collection,
                 timeout=self.profile.timeout_seconds,
             )
             replacement_deleted = deleted and not _collection_exists(client, replacement_collection)
             if not replacement_deleted:
-                return self._rollback_receipt(
-                    request=request,
-                    status=VectorIndexRollbackStatus.FAILED,
-                    authorization_gate=gate,
-                    authorization_receipt_ref=authorization_ref,
-                    blockers=("qdrant_replacement_delete_failed",),
-                    failure_class="qdrant_replacement_delete_failed",
-                    rollback_performed=True,
-                    alias_switched=True,
-                )
+                return failed("qdrant_replacement_delete_failed")
             return self._rollback_receipt(
                 request=request,
                 status=VectorIndexRollbackStatus.ROLLED_BACK,
@@ -475,23 +491,9 @@ class QdrantVectorIndexAdapter:
                 replacement_collection_deleted=True,
             )
         except _SecretResolutionError:
-            return self._rollback_receipt(
-                request=request,
-                status=VectorIndexRollbackStatus.FAILED,
-                authorization_gate=gate,
-                authorization_receipt_ref=authorization_ref,
-                blockers=("qdrant_secret_resolution_failed",),
-                failure_class="qdrant_secret_resolution_failed",
-            )
+            return failed("qdrant_secret_resolution_failed")
         except _QDRANT_ERRORS as exc:
-            return self._rollback_receipt(
-                request=request,
-                status=VectorIndexRollbackStatus.FAILED,
-                authorization_gate=gate,
-                authorization_receipt_ref=authorization_ref,
-                blockers=("qdrant_operational_error",),
-                failure_class=type(exc).__name__,
-            )
+            return failed("qdrant_operational_error", failure_class=type(exc).__name__)
 
     def _authorize(
         self,
@@ -747,15 +749,17 @@ def _expected_stored_vector(
     return tuple(value / norm for value in embedding)
 
 
+def _alias_targets(client: Any) -> dict[str, str]:
+    targets: dict[str, str] = {}
+    for alias in client.get_aliases().aliases:
+        if alias.alias_name in targets:
+            raise _QdrantOperationError("Qdrant alias resolves to multiple collections")
+        targets[alias.alias_name] = alias.collection_name
+    return targets
+
+
 def _active_collection(client: Any, alias_name: str) -> str | None:
-    matches = [
-        alias.collection_name
-        for alias in client.get_aliases().aliases
-        if alias.alias_name == alias_name
-    ]
-    if len(matches) > 1:
-        raise _QdrantOperationError("Qdrant alias resolves to multiple collections")
-    return matches[0] if matches else None
+    return _alias_targets(client).get(alias_name)
 
 
 def _collection_exists(client: Any, collection_name: str) -> bool:

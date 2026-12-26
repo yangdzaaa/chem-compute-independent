@@ -15,6 +15,7 @@ from chem_compute_core.contracts import ArtifactRole, SecretRef, SecretScope
 from chem_compute_ops.s3_artifact_store import _build_boto3_s3_client
 
 from chem_compute_core import (
+    ArtifactStoreIntegrityError,
     AuthorizationTicketIssueRequest,
     AuthorizationTicketModel,
     ObjectStoreNamespacePolicy,
@@ -153,6 +154,19 @@ def test_s3_artifact_store_writes_reads_refuses_delete_and_rolls_back_exact_vers
     assert "governance_bypass_required" in refused.blockers
     assert client.delete_calls == []
 
+    # A second historical version can have identical content and retention.
+    # Only the version referenced by the manifest may be deleted.
+    key, version = next(pair for pair in client.versions if pair[1] == write.object_version_id)
+    client.versions[key, "another-version"] = client.versions[key, version].copy()
+    with pytest.raises(ArtifactStoreIntegrityError, match="metadata does not match"):
+        adapter.rollback(
+            rollback_request.model_copy(
+                update={"bypass_governance_retention": True, "object_version_id": "another-version"}
+            )
+        )
+    assert client.delete_calls == []
+    del client.versions[key, "another-version"]
+
     rolled_back = adapter.rollback(
         rollback_request.model_copy(update={"bypass_governance_retention": True})
     )
@@ -182,6 +196,40 @@ def test_s3_artifact_store_writes_reads_refuses_delete_and_rolls_back_exact_vers
     )
     assert "minio-access-value" not in serialized
     assert "minio-secret-value" not in serialized
+
+
+def test_retained_s3_write_cannot_overwrite_a_concurrent_winner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile = _profile()
+    ticket = _ticket()
+    client = _InMemoryS3Client()
+    adapter = S3ArtifactStoreAdapter(
+        profile,
+        ticket=ticket,
+        operator="codex.test",
+        purpose="race between HEAD and conditional PUT",
+        client_factory=lambda *_: client,
+        secret_resolver=lambda ref: ref.secret_id,
+    )
+    request = _write_request(profile, ticket)
+    written = adapter.write(request)
+    before = dict(client.latest)
+
+    def stale_head(**_kwargs: Any) -> None:
+        raise _client_error("404", "HeadObject")
+
+    with monkeypatch.context() as race:
+        race.setattr(client, "head_object", stale_head)
+        with pytest.raises(ArtifactStoreIntegrityError, match="concurrent"):
+            adapter.write(request)
+    assert client.latest == before
+    assert len(client.versions) == 2
+    replay = adapter.write(
+        request.model_copy(update={"expected_existing_manifest_sha256": written.manifest_sha256})
+    )
+    assert replay.object_version_id == written.object_version_id
+    assert replay.manifest_version_id == written.manifest_version_id
 
 
 def test_s3_artifact_store_uses_explicit_secret_resolver_without_environment_fallback(
@@ -547,6 +595,8 @@ class _InMemoryS3Client:
         }
 
     def put_object(self, **kwargs: Any) -> dict[str, Any]:
+        if kwargs.get("IfNoneMatch") == "*" and kwargs["Key"] in self.latest:
+            raise _client_error("PreconditionFailed", "PutObject")
         body = bytes(kwargs["Body"])
         digest_b64 = base64.b64encode(sha256(body).digest()).decode("ascii")
         assert kwargs["ChecksumSHA256"] == digest_b64
