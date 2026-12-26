@@ -14,21 +14,36 @@ const WorkbenchTaskScope = (() => {
     return explicit.length ? explicit : inherited;
   }
 
+  function filterPoints(points, taskId, inherited = []) {
+    const visible = [];
+    let gap = false;
+    for (const point of points || []) {
+      if (!owners(point, inherited).includes(taskId)) {
+        gap = visible.length > 0;
+        continue;
+      }
+      visible.push(gap ? { ...point, break_before: true } : point);
+      gap = false;
+    }
+    return visible;
+  }
+
   function filterSeries(series, taskId, inherited = []) {
     return (series || []).flatMap(item => {
       const bound = owners(item, inherited);
-      const points = (item.points || []).filter(point => owners(point, bound).includes(taskId));
+      const points = filterPoints(item.points, taskId, bound);
       return points.length || (!item.points?.length && bound.includes(taskId)) ? [{ ...item, points }] : [];
     });
   }
 
   function selectProjection(projection, taskId) {
     if (!taskId) return projection;
-    const energy_path = (projection.energy_path || []).filter(item => owners(item).includes(taskId));
+    const energy_path = filterPoints(projection.energy_path, taskId);
     const energy_series = filterSeries(projection.energy_series, taskId);
     const figures = (projection.figures || []).flatMap(item => {
       const series = filterSeries(item.series, taskId, owners(item));
-      return series.length ? [{ ...item, series }] : [];
+      const diagnostic = !item.series?.length && item.data_note && owners(item).includes(taskId);
+      return series.length || diagnostic ? [{ ...item, series }] : [];
     });
     const raw_results = (projection.raw_results || []).filter(item => owners(item).includes(taskId));
     const referenced = new Set([...energy_path, ...energy_series.flatMap(item => item.points), ...raw_results]
@@ -57,11 +72,12 @@ const WorkbenchTaskScope = (() => {
     return { note, bound: Boolean(note && matches(note)), historical: Boolean(note && historical(note)) };
   }
 
-  function currentness(item, projection, inherited = {}) {
+  function currentness(item, projection, inherited = {}, tasksById) {
     const bound = owners(item, owners(inherited));
     const calculation = item.calculation_id || inherited.calculation_id;
-    const tasks = bound.map(id => (projection.tasks || []).find(task => task.task_id === id));
-    if (!calculation || !tasks.length || tasks.some(task => !task?.current_calculation_id)) return "unknown";
+    if (!calculation || !bound.length) return "unknown";
+    const tasks = bound.map(id => tasksById ? tasksById.get(id) : (projection.tasks || []).find(task => task.task_id === id));
+    if (tasks.some(task => !task?.current_calculation_id)) return "unknown";
     const matches = tasks.map(task => task.current_calculation_id === calculation);
     if (matches.every(Boolean)) return "current";
     return matches.every(value => !value) ? "historical" : "unknown";
@@ -72,8 +88,9 @@ const WorkbenchTaskScope = (() => {
   }
 
   function selectResultVersion(projection, mode = "current") {
+    const tasks = new Map((projection.tasks || []).map(task => [task.task_id, task]));
     const allowed = version => mode === "history" ? version === "historical" : version !== "historical";
-    const annotate = (item, inherited = {}) => ({ ...item, result_version: currentness(item, projection, inherited) });
+    const annotate = (item, inherited = {}) => ({ ...item, result_version: currentness(item, projection, inherited, tasks) });
     const rows = (items, status = false) => (items || []).map(item => annotate(item)).filter(item =>
       status && ["operation_status", "scheduler_job_status", "warning", "blocker"].includes(item.type) ? mode !== "history" : allowed(item.result_version));
     // Keep holes and split versions into separate traces; filtering alone would join across a missing state.
@@ -90,7 +107,10 @@ const WorkbenchTaskScope = (() => {
           const id = point.order ?? point.point_id;
           if (seen.has(id)) return [];
           seen.add(id);
-          return [selected.get(id) || { ...point, y: null, energy: null, relative_energy: null, status: "pending", structure_ref: null }];
+          return [selected.get(id) || {
+            point_id: point.point_id, x: point.x, order: point.order, y: null,
+            energy: null, relative_energy: null, status: "pending", structure_ref: null,
+          }];
         });
         return { ...series, series_id: `${series.series_id}:${group}`, label: `${series.label} · ${versionLabel(accepted[0].result_version)}${group.startsWith("historical:") ? ` ${group.slice(-8)}` : ""}`, points: masked };
       });
@@ -98,6 +118,10 @@ const WorkbenchTaskScope = (() => {
     const energy_path = rows(projection.energy_path);
     const energy_series = (projection.energy_series?.length ? projection.energy_series : [{ series_id: "default", label: "反应路径", points: projection.energy_path || [] }]).flatMap(series => seriesVersions(series));
     const figures = (projection.figures || []).flatMap(figure => {
+      if (!figure.series?.length && figure.data_note) {
+        const version = currentness(figure, projection, {}, tasks);
+        return allowed(version) ? [{ ...figure, series: [], version_note: versionLabel(version) }] : [];
+      }
       const series = (figure.series || []).flatMap(item => seriesVersions(item, figure));
       const versions = [...new Set(series.flatMap(item => item.points.filter(point => point.y != null).map(point => point.result_version)))];
       return series.length ? [{ ...figure, series, version_note: versions.map(versionLabel).join("；") || versionLabel(currentness(figure, projection)) }] : [];
@@ -152,6 +176,19 @@ const WorkbenchTaskScope = (() => {
   }
 
   function reconcileSelection(previous, projection) {
+    // The parent workbench passes a project task ID. The projection normally
+    // qualifies it with the engine. Keep an unresolved request scoped, then
+    // pin the exact qualified ID once it arrives, including across reconnects.
+    if (previous.requestedTask) {
+      const requested = previous.requestedTask;
+      const ids = (projection.tasks || []).map(task => task.task_id);
+      const matches = ids.filter(id => id.includes(":") && id.slice(id.indexOf(":") + 1) === requested);
+      const selectedTask = !ids.includes(requested) && matches.length === 1 ? matches[0] : requested;
+      if (selectedTask !== previous.selectedTask || !ids.includes(selectedTask)
+          || previous.projection?.workspace_id !== projection.workspace_id) {
+        return { requestedTask: selectedTask, selectedTask, selectedStructure: null, structureFollowLatest: true, expandedTasks: new Set() };
+      }
+    }
     if (previous.projection?.workspace_id !== projection.workspace_id) {
       return { selectedTask: null, selectedStructure: null, structureFollowLatest: true, expandedTasks: new Set() };
     }

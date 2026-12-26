@@ -69,7 +69,25 @@ const server = http.createServer(async (request, response) => {
     if (url.pathname === "/api/projects") return hubOutage ? json(response, { error: "deliberate_hub_outage" }, 503) : hubAuthorityOutage ? json(response, { projects: [], catalog_errors: [{ source: "postgresql", error: "catalog_authority_unavailable" }] }) : json(response, { projects: [...projects, ...unavailableProjects] });
     if (url.pathname === "/api/tasks") return hubOutage ? json(response, { error: "deliberate_hub_outage" }, 503) : hubAuthorityOutage ? json(response, { tasks: [], project_errors: [{ source: "postgresql", error: "catalog_authority_unavailable" }] }) : json(response, { observed_at: now(), tasks: [...projects.map(project => ({ ...task, project_id: project.id, project_name: project.name, project_root: project.root })), { task_id: "local-prepared", title: "正常本地准备", status: "prepared", engine: "gaussian", job_ids: [], stale: true, scheduler: { state: "Not provided", observed_at: null, stale: true }, project_id: projectId, project_name: projects[0].name, project_root: projects[0].root }], project_errors: [] });
     if (url.pathname === "/projects") return json(response, { schema_version: "chem_compute.ops.workbench_projects.v1", default_project: projectId, projects: projects.map(project => ({ project_id: project.id, title: project.name })) });
-    if (url.pathname === "/projection.json") return json(response, { schema_version: "chem_compute.ops.research_workbench.v1", workspace_id: projectId, title: "阶段0已有结果组件", projection_state: "live", result_state: "unavailable", qualification_ceiling: "not_evaluated", updated_at: now(), tasks: [{ task_id: task.task_id, title: task.title, status: "running", stages: [] }], raw_results: [], figures: [], structures: [], energy_path: [], energy_series: [], blockers: [], warnings: [] });
+    if (url.pathname === "/projection.json") {
+      const selected = "vasp:" + task.task_id, other = "gaussian:other";
+      return json(response, {
+        schema_version: "chem_compute.ops.research_workbench.v1", workspace_id: projectId, title: "阶段0已有结果组件",
+        projection_state: "live", result_state: "unavailable", qualification_ceiling: "not_evaluated", updated_at: now(),
+        tasks: [selected, other].map(task_id => ({ task_id, title: task_id, status: "running", stages: [] })),
+        raw_results: [], structures: [], energy_path: [], energy_series: [], blockers: [], warnings: [],
+        figures: [selected, other, selected].map((owner, i) => ({
+          task_ids: [owner], figure_id: "figure-" + i, title: owner, figure_type: "custom_xy", chart_type: "line",
+          analysis_id: "analysis-" + i, output_origin: "local_import",
+          output_identity: { [i === 1 ? "water.log" : "OUTCAR"]: { bytes: 10, sha256: String(i).repeat(64) } },
+          x_axis_label: "Step", y_axis_label: "Energy", y_axis_unit: i === 1 ? "Hartree" : "eV",
+          data_note: i === 2 ? "未取得测量值" : "",
+          series: [{ series_id: "s", label: "energy", points: (i === 2 ? [null] : [0, null, -1]).map((y, x) => ({
+            x, y, point_id: "sample-" + x, source_ref: { ref_id: "analysis-" + i, ref_type: "run" },
+          })) }],
+        })),
+      });
+    }
     if (url.pathname.startsWith("/api/operations/")) return json(response, { operation_id: "fixture-op", status: "completed", result: { stage_0_mock: true } });
     const match = url.pathname.match(/^\/api\/projects\/([^/]+)\/(contents|structures|parameters|tasks|config)\/?(.*)$/);
     if (match) {
@@ -751,7 +769,23 @@ async function run() {
     assert.deepEqual(recoveryRequests().at(-1).body.arguments, { recovery_mode: "original", new_task_id: "explicit-next-run" });
     fs.writeFileSync(path.join(evidence, "recovery-selection.json"), JSON.stringify({ status: "passed", parent_task_id: "ui-fixture", selections: recoveryCases, cancel_posted: false, advanced_arguments_preserved: true }, null, 2));
     await page.getByRole("button", { name: "结果与历史", exact: true }).click();
-    await page.frameLocator(".wb-results").locator("#workspace-title").waitFor();
+    const results = page.frameLocator(".wb-results");
+    await results.locator('.task-item.active[data-task="vasp:ui-fixture"]').waitFor({ state: "attached" });
+    const figure = results.locator(".scientific-figure:not(.figure-missing)");
+    await figure.locator(".main-svg").first().waitFor();
+    assert.equal(await figure.count(), 1);
+    assert.equal(await results.locator("#figure-total").innerText(), "1");
+    assert.equal(await results.locator(".figure-missing .empty-state").innerText(), "未取得测量值");
+    assert.equal(await results.locator(".figure-missing .main-svg").count(), 0);
+    assert.equal(await figure.locator("h3").innerText(), "vasp:ui-fixture");
+    const trace = await figure.locator(".figure-chart").evaluate(element => ({
+      y: element.data[0].y, unit: element.layout.yaxis.title.text,
+      source: element.data[0].customdata[0][1], connect: element.data[0].connectgaps,
+    }));
+    assert.deepEqual(trace, { y: [0, null, -1], unit: "Energy (eV)", source: "analysis-0", connect: false });
+    await figure.locator(".figure-source summary").click();
+    assert.match(await figure.innerText(), /OUTCAR/);
+    assert.doesNotMatch(await figure.innerText(), /water.log/);
     await page.screenshot({ path: path.join(evidence, "results-pane.png") });
     // Sealed input metadata must reach the real parameter and text editors.
     // Keep this last so writable fixtures still exercise save/conflict/drafts.

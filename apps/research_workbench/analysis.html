@@ -4,11 +4,11 @@
 <title>Chem Compute 高级分析</title><link rel="stylesheet" href="analysis.css">
 <script defer src="analysis.js"></script></head>
 <body><main>
-<nav><a href="workbench.html">返回项目工作台</a></nav>
+<nav><a id="workbench" href="./">返回项目工作台</a></nav>
 <h1>高级分析与出图</h1><p>读取项目中的计算结果，保存分析、图形与场景。人和 Agent 可接续编辑同一文件。</p>
 <form id="analysis-form">
 <div class="fields">
-<label>项目<select id="project" required></select></label>
+<label>项目<select id="project" required><option value="">请选择项目</option></select></label>
 <label>操作<select id="operation"></select></label>
 <label>计算引擎<select id="engine"><option value="gaussian">Gaussian</option><option value="orca">ORCA</option></select></label>
 <label>原始结果路径<input id="source" placeholder="03_计算/water/water.out"></label>
@@ -21,9 +21,10 @@
 <details><summary>更多选项与文件版本</summary>
 <label>附加选项<textarea id="options" rows="6" spellcheck="false">{}</textarea></label>
 <p>修改已有文件时，附加选项中的 base_sha256 使用读取返回的版本。Multiwfn 分析选择 family 和 native_operation。</p></details>
-<button id="run" type="submit">执行</button><span id="status" role="status" aria-live="polite"></span>
+<button id="run" type="submit" disabled>执行</button><span id="status" role="status" aria-live="polite"></span>
 </form>
 <section aria-label="分析结果"><h2>结果</h2><div id="artifacts"></div><pre id="result">请选择项目和操作。</pre>
 <details><summary>编辑当前文档</summary><label>文档<textarea id="document" rows="16" spellcheck="false"></textarea></label>
-<button id="save" type="button">保存文档到当前文件</button></details></section>
+<p id="binding" class="hint"></p>
+<button id="save" type="button" disabled>保存文档到当前文件</button></details></section>
 </main></body></html>

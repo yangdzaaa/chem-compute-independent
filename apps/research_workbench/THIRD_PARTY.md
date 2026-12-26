@@ -116,6 +116,7 @@ FileBrowser/FileEditor/WEAS 工作区，也不改变活动项目、已选任务�
 `tests/hub-live.cjs` 验证实际产品页面和独立普通程序 actor：空服务正常首页、启动后
 发现 Agent 项目、同任务 ID 跨根目录区分、活动项目/同一 dirty editor 不被动态列表
 替换、切换项目保持草稿、点击跨项目任务定位、网页添加目录和目录不可用说明。只在
-`CHEM_COMPUTE_HUB_EVIDENCE` 下创建唯一 fixture，使用给定 `CHEM_COMPUTE_HUB_ACTOR`
-执行最小本地准备，不提交远端计算。已有组件集成脚本还验证总览分类和真实 API 字段
+`CHEM_COMPUTE_HUB_EVIDENCE` 下创建唯一 fixture，默认使用 `tests/hub_actor.py`
+经源码 stdio MCP 执行最小本地准备，也可用 `CHEM_COMPUTE_HUB_ACTOR` 指定兼容脚本。
+不提交远端计算。已有组件集成脚本还验证总览分类和真实 API 字段
 显示，同时保留文件竞争保存与结构 Undo/Redo 回归。

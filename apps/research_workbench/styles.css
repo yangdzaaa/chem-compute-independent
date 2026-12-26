@@ -224,6 +224,10 @@ body { background: var(--page); color: var(--text); font-family: -apple-system, 
 .scientific-figure-heading h3 { font-size: 16px; line-height: 1.45; }
 .scientific-figure figcaption { min-height: 0; padding: 7px 0 0; color: var(--muted); font-family: inherit; font-size: 12px; line-height: 1.5; }
 .figure-summary { display: block; color: #4d6074; font-weight: 600; }
+.figure-point-source, .scientific-figure-heading h3 { overflow-wrap: anywhere; }
+.figure-missing { align-self: start; order: 1; }
+.figure-missing .figure-chart { height: auto; }
+.figure-missing .empty-state { padding: 10px 0; text-align: left; }
 .figure-source { margin-top: 5px; font-family: inherit; }
 .figure-source summary { color: #356b9e; font-size: 11px; }
 .figure-source p { margin: 5px 0 0; max-height: 6.5em; overflow: auto; overflow-wrap: anywhere; white-space: pre-line; }

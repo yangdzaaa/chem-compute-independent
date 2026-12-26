@@ -7,12 +7,17 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { chromium } = require("@playwright/test");
 
-const origin = process.env.CHEM_COMPUTE_LIVE_URL;
+const { loopback, fixture } = require("./live-target.cjs");
+const origin = loopback(process.env.CHEM_COMPUTE_LIVE_URL);
 const evidence = process.env.CHEM_COMPUTE_FRONTEND_EVIDENCE;
 const projectRoot = process.env.CHEM_COMPUTE_LIVE_PROJECT_ROOT;
-if (!origin || !evidence || !projectRoot || !new URL(origin).hostname.match(/^(127\.0\.0\.1|localhost)$/)) throw new Error("Explicit loopback URL, evidence directory and isolated fixture project root are required.");
-if (!fs.realpathSync(projectRoot).startsWith(fs.realpathSync(evidence).split("/frontend-")[0] + "/")) throw new Error("Live fixture must be inside the same explicitly selected evidence tree.");
+if (!evidence || !path.isAbsolute(evidence) || !projectRoot) throw new Error("Explicit evidence directory and isolated fixture project root are required.");
 fs.mkdirSync(evidence, { recursive: true });
+const location = fs.realpathSync(evidence);
+const tree = path.basename(location).startsWith("frontend-") ? path.dirname(location) : location;
+const relative = path.relative(tree, fs.realpathSync(projectRoot));
+if (!relative || relative === ".." || relative.startsWith(".." + path.sep) || tree === path.parse(tree).root)
+  throw new Error("Live fixture must be inside the same explicitly selected evidence tree.");
 const sha = value => crypto.createHash("sha256").update(value).digest("hex");
 const network = [], errors = [], responses = [], requests = [];
 
@@ -27,8 +32,7 @@ async function main() {
   page.on("request", request => { if (request.method() !== "GET") requests.push({ method: request.method(), url: request.url(), body: request.postData() }); });
   await page.route("**/*", route => { const url = route.request().url(); network.push(url); if (!url.startsWith(new URL(origin).origin + "/") && !url.startsWith("data:")) return route.abort(); return route.continue(); });
   try {
-    const project = (await (await fetch(origin + "/api/projects")).json()).projects.find(project => project.root === projectRoot);
-    assert.ok(project, "the service must explicitly register this fixture root");
+    const project = await fixture(origin, projectRoot);
     const api = `${origin}/api/projects/${project.id}`;
     const initialStructure = await (await fetch(api + "/structures/water.gjf")).json();
     const before = fs.readFileSync(path.join(projectRoot, "README.md"), "utf8");
@@ -106,7 +110,9 @@ async function main() {
     await page.getByRole("button", { name: "校验当前配置", exact: true }).click();
     await page.waitForFunction(() => /blocked|missing|required/.test(document.querySelector(".wb-task-body")?.textContent || ""));
     await page.getByRole("button", { name: "结果与历史", exact: true }).click();
-    await page.frameLocator(".wb-results").locator("#workspace-title").waitFor();
+    const results = page.frameLocator(".wb-results");
+    await results.locator(`.task-item.active[data-task="gaussian:${op.result.task_id}"]`).waitFor({ state: "attached" });
+    assert.equal(await results.locator("#all-tasks").getAttribute("aria-pressed"), "false");
     await page.screenshot({ path: path.join(evidence, "production-results.png") });
     await page.getByRole("button", { name: "项目文件", exact: true }).click();
     await page.locator(".jp-DirListing-item").filter({ hasText: "03_计算" }).dblclick();

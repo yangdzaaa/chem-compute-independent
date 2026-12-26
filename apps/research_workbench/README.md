@@ -38,6 +38,14 @@ kernel/session 和 Jupyter 网络服务禁用。草稿按项目保留；显式�
 结果页在单实例 iframe 中复用本目录原 `index.html` / `app.js` 的任务/结果/结构/图表，
 Plotly 与 3Dmol 均为随包本地资源。`/results/index.html?project=<id>&task=<id>&api_base=/`
 明确绑定项目与任务，原只读入口与固定离线报告继续兼容。
+按任务打开时，投影中的任务标识通常带引擎前缀。页面先匹配完整标识，短标识
+只能匹配唯一任务。任务未到达或有多个匹配时保留选择并等待更新，可手动改选
+具体任务或“全部任务”。图表缺失时保留投影提供的原因，缺测说明单独计数。
+
+从项目页进入“高级分析与出图”会带入当前项目。切换项目会在该标签页内分别保留
+各自的文档草稿与读取版本。保存冲突时保留编辑内容，可改填新路径另存，或核实
+磁盘版本后重新读取。重新读取前先保存需要保留的草稿。浏览器关闭后草稿不会持久化。
+场数据剖面全部落在网格外时，核对坐标单位、原点和晶胞后重新采样。
 
 开发在本目录运行 `npm ci --no-audit --no-fund`、`npm run build`、`npm test`。
 `npm run test:integration` 使用真实上游组件和内存 mock 验证 adapter，不能替代后端
@@ -45,6 +53,30 @@ Plotly 与 3Dmol 均为随包本地资源。`/results/index.html?project=<id>&ta
 外置 evidence 和该 evidence 下的隔离测试项目时执行真实本地 UI 验收，不提交远端作业。
 版本、少量 adapter 修正、构建与完整版权说明见 [THIRD_PARTY.md](./THIRD_PARTY.md)，
 发布文件与 hash 以 `workbench-assets/asset-manifest.json` 为准。
+
+### 本机隔离浏览器验收
+
+在本目录运行。使用独立外部临时目录，设置 `CHEM_COMPUTE_FRONTEND_EVIDENCE`
+为其中的绝对目录，按需用 `CHEM_COMPUTE_BROWSER` 指定 Chromium 可执行文件。
+执行 `node tests/live-fixture.cjs /绝对路径/全新目录` 可生成一份合成项目。
+需要多个项目时分别指定未使用的路径。除纯视觉测试外，先用
+`chem-compute workbench start --detach --no-host-profile --evidence-root <隔离路径>`
+启动服务，按需用 `--project` 或总览登记样例，结束后用同一 evidence 路径停止服务。
+隔离进程不应继承日常任务数据库连接或已有项目配置。
+
+| npm run 命令 | 范围与必要条件 |
+| --- | --- |
+| `build:structure-harness`，然后 `test:structure:visual` | 本地测试页面和合成几何。默认覆盖 100 到 100000 个原子，另设 `CHEM_COMPUTE_STRUCTURE_BONDED=1` 检查周期成键。 |
+| `test:structure:live` | 同一测试页面连接本机真实结构 API，检查构建、保存、属性与场数据。 |
+| `test:structure:installed` | 打开服务实际提供的页面，核对运行包哈希、文件保存、结构另存与 PNG。只有服务实际从安装目录启动时才覆盖安装版。 |
+| `test:analysis:live` | 从项目页进入高级分析，另用 `CHEM_COMPUTE_OTHER_PROJECT_ROOT` 指定第二个已登记样例。检查跨项目草稿、并发保存、场外采样恢复和 PNG/PDF 下载。 |
+| `test:workbench:live` | `CHEM_COMPUTE_LIVE_URL` 和 `CHEM_COMPUTE_LIVE_PROJECT_ROOT` 指定服务和全新样例。会修改 README.md 和 water.gjf，准备本机任务并检查历史文件只读。项目放在前端证据目录内，或与 `frontend-*` 证据目录同一隔离根下。 |
+| `test:hub:live` | `CHEM_COMPUTE_HUB_URL` 指向空服务。使用 `$CHEM_COMPUTE_HUB_EVIDENCE/integration/evidence` 作为服务 evidence 路径，设置 `CHEM_COMPUTE_HUB_EXPECT_EMPTY=1`。默认用工作树源码和 `CHEM_COMPUTE_TEST_PYTHON` 启动两个 stdio MCP 客户端，分别进行本机任务准备。 |
+
+结构真实 API、安装页和高级分析测试共用 `CHEM_COMPUTE_WORKBENCH_URL`、
+`CHEM_COMPUTE_WORKBENCH_PROJECT` 与 `CHEM_COMPUTE_WORKBENCH_PROJECT_ROOT`，
+依次填写 loopback 服务地址、`/api/projects` 中的项目 ID 与样例绝对路径。
+这些测试会在样例中写入新文件，不提交计算作业。
 
 ## Legacy read-only projection entry
 

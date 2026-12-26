@@ -97,6 +97,33 @@ test("shared figures evaluate per-point task and calculation bindings", () => {
   assert.equal(scope.selectResultVersion(scope.selectProjection(p, "b"), "history").figures[0].series[0].points[0].y, 2);
 });
 
+test("an excluded version leaves a hole without the old source, uncertainty or file identity", () => {
+  const view = scope.selectResultVersion({
+    tasks: [{ task_id: "a", current_calculation_id: "new" }],
+    figures: [{ task_ids: ["a"], series: [{ points: [
+      { point_id: "1", x: 1, y: 4, calculation_id: "new" },
+      { point_id: "2", x: 2, y: 5, calculation_id: "old", error: 1, source_ref: { ref_id: "old" }, label: "prior" },
+    ] }] }],
+  });
+  const hole = view.figures[0].series[0].points[1];
+  assert.equal(hole.y, null);
+  assert.equal(hole.x, 2);
+  assert.ok(!hole.source_ref && !hole.error && !hole.label && !hole.calculation_id);
+});
+
+test("missing diagnostics retain their task, version and original reason without inventing data", () => {
+  const p = { tasks: [{ task_id: "a", current_calculation_id: "now" }], figures: [
+    { task_ids: ["a"], calculation_id: "now", series: [], data_note: "no intensities" },
+    { task_ids: ["a"], calculation_id: "old", series: [], data_note: "no prior modes" },
+    { task_ids: ["b"], series: [], data_note: "other" },
+    { task_ids: ["a"], series: [{ task_ids: ["b"], points: [{ point_id: "x", y: 1 }] }] },
+  ] };
+  const selected = scope.selectProjection(p, "a");
+  assert.deepEqual(scope.selectResultVersion(selected).figures.map(f => f.data_note), ["no intensities"]);
+  assert.deepEqual(scope.selectResultVersion(selected, "history").figures.map(f => f.data_note), ["no prior modes"]);
+  assert.deepEqual(scope.selectResultVersion(selected).figures[0].series, []);
+});
+
 test("a task includes only bound results, shared points and referenced structures", () => {
   const selected = scope.selectProjection(projection, "a");
   assert.deepEqual(selected.raw_results.map(item => item.result_id), ["ra"]);

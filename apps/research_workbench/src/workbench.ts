@@ -38,6 +38,7 @@ interface Workspace {
 
 class Workbench {
   private readonly projects = document.createElement("select");
+  private readonly analysis = document.createElement("a");
   private readonly projectPath = document.createElement("span");
   private readonly connection = document.createElement("span");
   private readonly message = document.createElement("div");
@@ -65,7 +66,9 @@ class Workbench {
     this.projects.onchange = () => this.projects.value ? this.switchProject(this.projects.value) : this.show("hub");
     this.projectPath.className = "wb-project-root"; this.connection.className = "wb-connection";
     const add = document.createElement("button"); add.textContent = "添加项目"; add.onclick = () => { this.show("hub"); this.hub.showAdd(); };
-    header.append(title, this.projects, add, this.projectPath, this.connection);
+    this.analysis.textContent = "高级分析与出图";
+    this.analysis.href = "./analysis.html";
+    header.append(title, this.projects, add, this.projectPath, this.analysis, this.connection);
     const navigation = document.createElement("nav"); navigation.className = "wb-tabs"; navigation.setAttribute("aria-label", "项目工作步骤");
     for (const [id, label] of [["hub", "全部项目 / 任务总览"], ["files", "项目文件"], ["tasks", "检查 · 提交 · 跟踪"], ["results", "结果与历史"]] as [View, string][]) {
       const button = document.createElement("button"); button.textContent = label; button.onclick = () => this.show(id);
@@ -191,6 +194,9 @@ class Workbench {
     for (const [id, button] of this.tabs) button.setAttribute("aria-pressed", String(id === view || id === "files" && isFileView(view)));
     this.hub.node.hidden = view !== "hub"; this.content.hidden = view === "hub" || view === "results"; this.results.hidden = view !== "results";
     this.projects.value = view === "hub" ? "" : this.active?.api.project.id || "";
+    const analysisUrl = new URL("./analysis.html", location.href);
+    if (this.projects.value) analysisUrl.searchParams.set("project", this.projects.value);
+    this.analysis.href = analysisUrl.href;
     if (view === "hub") { const url = new URL(location.href); url.searchParams.delete("project"); url.searchParams.delete("task"); history.replaceState(null, "", url); }
     this.updateAvailability();
     if (!this.active || view === "hub") { this.updateFileStatus(); return; }

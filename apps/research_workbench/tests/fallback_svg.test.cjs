@@ -78,3 +78,49 @@ test("scientific uncertainty uses asymmetric bars and does not invent missing er
   assert.equal((svg.match(/data-error-bar="true"/g) || []).length, 2);
   assert.doesNotMatch(svg, /NaN|Infinity/);
 });
+
+test("result-version labels preserve the orbital pair and down-spin dash", () => {
+  const scope = require("../task_scope.js");
+  const [up, down] = scope.selectResultVersion({ figures: [{ series: ["↑", "↓"].map(spin => ({
+    label: "Fe d " + spin, series_id: spin, points: [{ point_id: spin, x: 0, y: 1 }],
+  })) }] }).figures[0].series;
+  const first = context.scientificSeriesStyle("dos", up, 0);
+  const second = context.scientificSeriesStyle("dos", down, 1);
+  assert.equal(first.color, second.color);
+  assert.equal(second.dash, "dash");
+  assert.match(render([up, down], "line", "dos"), /stroke-dasharray="5 3"/);
+});
+
+test("negative grouped bars share the zero baseline and stay within the axes", () => {
+  const svg = render(["A", "B"].map(label => ({ label, points: [
+    { x: "first", y: -74.3 }, { x: "last", y: -71.4 },
+  ] })), "bar");
+  const bars = [...svg.matchAll(/<rect x="([^"]+)" y="([^"]+)" width="([^"]+)" height="([^"]+)"/g)];
+  assert.equal(bars.length, 4);
+  for (const [, x, y, width, height] of bars) {
+    assert.ok(+x >= 68 && +x + +width <= 700, "outer bars must not be cropped");
+    assert.ok(+y >= 18 && +y + +height <= 242.1, "zero baseline must be visible");
+  }
+});
+
+test("uncertainty never survives the loss of the underlying measurement", () => {
+  assert.equal(context.scientificSeriesErrors({ points: [{ x: 1, y: null, error: 2 }] }), null);
+});
+
+test("excluding a foreign measurement leaves no interpolated line or foreign label", () => {
+  const scope = require("../task_scope.js");
+  const points = ["a", "b", "a"].map((task, x) => ({ task_ids: [task], point_id: String(x), x, y: x, label: task + "-only" }));
+  const view = scope.selectResultVersion(scope.selectProjection({ figures: [{ chart_type: "line", series: [{ points }] }] }, "a"));
+  const svg = render(view.figures[0].series);
+  assert.match(svg, /<path d="M 68.0 [\d.]+ +M 700.0 [\d.]+"/);
+  assert.doesNotMatch(svg, /b-only/);
+});
+
+test("small spectral intervals retain distinct ticks, a separate axis title and a continuous curve", () => {
+  const svg = render([{ label: "IR", points: [{ x: 5481.1, y: 0 }, { x: 5481.2, y: 0 }] }], "line", "spectrum");
+  const labels = [...svg.matchAll(/y="([^"]+)" text-anchor="middle" font-size="10" fill="#5f5f59">([^<]+)</g)];
+  assert.equal(new Set(labels.map(match => match[2])).size, 5);
+  const titleY = svg.match(/y="([^"]+)" text-anchor="middle" font-size="11" fill="#111111">State/)[1];
+  assert.ok(+titleY - +labels[0][1] >= 13);
+  assert.doesNotMatch(svg, /<circle/);
+});

@@ -58,6 +58,7 @@ const emptyProjection = {
 const state = {
   projection: emptyProjection,
   selectedTask: null,
+  requestedTask: null,
   resultVersion: "current",
   selectedStructure: null,
   structureFollowLatest: true,
@@ -242,6 +243,7 @@ function renderTasks() {
         state.selectedStructure = null;
         state.structureFollowLatest = true;
       }
+      state.requestedTask = null;
       state.selectedTask = button.dataset.task;
       state.expandedTasks.has(button.dataset.task)
         ? state.expandedTasks.delete(button.dataset.task)
@@ -300,7 +302,7 @@ function renderEnergyPath() {
         annotations.push({ x: index, y: point.relative_energy, text: escapeHtml(point.label), showarrow: false, yshift: 15, font: { family: "Georgia, Times New Roman, serif", size: 15, color } });
       }
       const next = byOrder.get(orders[index + 1]);
-      if (point?.relative_energy !== null && point?.relative_energy !== undefined && next?.relative_energy !== null && next?.relative_energy !== undefined) {
+      if (Number.isFinite(point?.relative_energy) && Number.isFinite(next?.relative_energy) && !next.break_before) {
         connectorX.push(index + 0.28, index + 1 - 0.28, null);
         connectorY.push(point.relative_energy, next.relative_energy, null);
       }
@@ -343,12 +345,14 @@ function axisTitle(label, unit) {
 
 function scientificSeriesStyle(figureType, series, index) {
   const colors = ["#2856a3", "#b24d36", "#43836b", "#8a6c9d", "#b07826", "#444444", "#8a4747", "#247e8e", "#6e7b32", "#9b6093", "#5c7190", "#9a6a45", "#40634b", "#66548c", "#984a75", "#548281"];
-  const polarized = figureType === "dos" && /[↑↓]$/.test(series.label || "");
-  const colorIndex = polarized ? Math.floor(index / 2) : index;
-  return { color: series.color || colors[colorIndex % colors.length], dash: polarized && /↓$/.test(series.label) ? "dash" : "solid" };
+  // The result version may follow the VASP spin suffix in the visible legend.
+  const spin = figureType === "dos" && /([↑↓])(?: · |$)/.exec(series.label || "")?.[1];
+  const colorIndex = spin ? Math.floor(index / 2) : index;
+  return { color: series.color || colors[colorIndex % colors.length], dash: spin === "↓" ? "dash" : "solid" };
 }
 
 function scientificPointError(point) {
+  if (!Number.isFinite(point.y)) return null;
   const valid = value => Number.isFinite(value) && value >= 0;
   if (valid(point.error_low) && valid(point.error_high)) return [point.error_low, point.error_high];
   return valid(point.error) ? [point.error, point.error] : null;
@@ -363,8 +367,8 @@ function scientificSeriesErrors(series) {
 function renderFallbackSvg(host, { title, series, chartType, figureType, xAxisLabel, yAxisLabel, xAxisUnit, yAxisUnit }) {
   const width = 720;
   const legendExtra = Math.max(0, Math.ceil(series.length / 4) - 1) * 16;
-  const height = 300 + legendExtra;
-  const margin = { top: 18, right: 20, bottom: 58 + legendExtra, left: 68 };
+  const height = 312 + legendExtra;
+  const margin = { top: 18, right: 20, bottom: 70 + legendExtra, left: 68 };
   const plotWidth = width - margin.left - margin.right;
   const plotHeight = height - margin.top - margin.bottom;
   const points = series.flatMap(item => item.points || []).filter(point => Number.isFinite(point.y));
@@ -375,17 +379,26 @@ function renderFallbackSvg(host, { title, series, chartType, figureType, xAxisLa
   const allPoints = series.flatMap(item => item.points || []);
   const xs = allPoints.map(point => point.x).filter(value => value !== null && value !== "" && Number.isFinite(Number(value))).map(Number);
   const ys = points.flatMap(point => { const error = scientificPointError(point); return error ? [point.y - error[0], point.y + error[1]] : [Number(point.y)]; });
-  const numericX = xs.length === allPoints.length;
+  const bars = chartType === "bar";
+  const numericX = !bars && xs.length === allPoints.length;
   const categories = [...new Set(allPoints.map(point => String(point.x)))];
   const xMin = numericX ? xs.reduce((a, b) => Math.min(a, b), Infinity) : 0;
-  const xMax = numericX ? Math.max(xs.reduce((a, b) => Math.max(a, b), -Infinity), xMin + 1) : Math.max(categories.length - 1, 1);
-  let yMin = ys.reduce((a, b) => Math.min(a, b), figureType === "sampling_diagnostics" ? Infinity : 0);
-  let yMax = ys.reduce((a, b) => Math.max(a, b), figureType === "sampling_diagnostics" ? -Infinity : yMin + 1);
-  if (figureType === "sampling_diagnostics") {
+  const xEnd = numericX ? xs.reduce((a, b) => Math.max(a, b), -Infinity) : categories.length - 1;
+  const xMax = xEnd > xMin ? xEnd : xMin + 1;
+  const tightRange = !bars && figureType === "sampling_diagnostics";
+  let yMin = ys.reduce((a, b) => Math.min(a, b), tightRange ? Infinity : 0);
+  let yMax = ys.reduce((a, b) => Math.max(a, b), tightRange ? -Infinity : 0);
+  if (tightRange) {
     const pad = Math.max((yMax - yMin) * 0.08, Math.abs(yMin) * 1e-12, 1e-12);
     yMin -= pad; yMax += pad;
   }
-  const xPosition = value => margin.left + ((numericX ? Number(value) : categories.indexOf(String(value))) - xMin) / (xMax - xMin) * plotWidth;
+  if (yMax === yMin) yMax = yMin + 1;
+  const categoryIndex = new Map(categories.map((item, i) => [item, i]));
+  const xPosition = value => {
+    const index = numericX ? Number(value) : categoryIndex.get(String(value));
+    const fraction = bars ? (index + 0.5) / categories.length : (index - xMin) / (xMax - xMin);
+    return margin.left + fraction * plotWidth;
+  };
   const yPosition = value => margin.top + (yMax - Number(value)) / (yMax - yMin) * plotHeight;
   const ticks = [0, 0.5, 1].map(fraction => yMin + (yMax - yMin) * fraction);
   const grid = ticks.map(value => `<line x1="${figureType === "dos" ? margin.left - 4 : margin.left}" y1="${yPosition(value).toFixed(1)}" x2="${figureType === "dos" ? margin.left : width - margin.right}" y2="${yPosition(value).toFixed(1)}" stroke="#deded8" stroke-width="1"/><text x="${margin.left - 10}" y="${(yPosition(value) + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="#5f5f59">${value.toFixed(2)}</text>`).join("");
@@ -394,7 +407,7 @@ function renderFallbackSvg(host, { title, series, chartType, figureType, xAxisLa
     const style = scientificSeriesStyle(figureType, item, seriesIndex);
     const color = style.color;
     if (chartType === "bar") {
-      const barWidth = Math.max(10, Math.min(34, plotWidth / Math.max(valid.length * Math.max(series.length, 1) * 1.8, 1)));
+      const barWidth = Math.min(34, plotWidth * 0.8 / (categories.length * series.length));
       return valid.map(point => {
         const x = xPosition(point.x);
         const offset = (seriesIndex - (series.length - 1) / 2) * barWidth;
@@ -406,7 +419,7 @@ function renderFallbackSvg(host, { title, series, chartType, figureType, xAxisLa
     let connected = false;
     const path = chartType === "line" ? (item.points || []).map(point => {
       if (!Number.isFinite(point.y)) { connected = false; return ""; }
-      const command = connected ? "L" : "M";
+      const command = connected && !point.break_before ? "L" : "M";
       connected = true;
       return `${command} ${xPosition(point.x).toFixed(1)} ${yPosition(point.y).toFixed(1)}`;
     }).join(" ") : "";
@@ -416,11 +429,11 @@ function renderFallbackSvg(host, { title, series, chartType, figureType, xAxisLa
       const x = xPosition(point.x), low = yPosition(point.y - error[0]), high = yPosition(point.y + error[1]);
       return `<path data-error-bar="true" d="M ${x} ${low} L ${x} ${high} M ${x - 4} ${low} L ${x + 4} ${low} M ${x - 4} ${high} L ${x + 4} ${high}" stroke="${color}" stroke-width="1.2" fill="none"/>`;
     }).join("");
-    const dots = figureType === "dos" ? "" : valid.map(point => `<circle cx="${xPosition(point.x).toFixed(1)}" cy="${yPosition(point.y).toFixed(1)}" r="3.2" fill="${color}"><title>${escapeHtml(point.label || point.x)}: ${escapeHtml(point.y)}</title></circle>`).join("");
+    const dots = ["dos", "spectrum"].includes(figureType) && chartType === "line" ? "" : valid.map(point => `<circle cx="${xPosition(point.x).toFixed(1)}" cy="${yPosition(point.y).toFixed(1)}" r="3.2" fill="${color}"><title>${escapeHtml(point.label || point.x)}: ${escapeHtml(point.y)}</title></circle>`).join("");
     return `${path ? `<path d="${path}" fill="none" stroke="${color}" stroke-width="2"${style.dash === "dash" ? ' stroke-dasharray="5 3"' : ""}/>` : ""}${errorBars}${dots}`;
   }).join("");
-  const tickValues = numericX ? [0, 0.25, 0.5, 0.75, 1].map(fraction => Number((xMin + (xMax - xMin) * fraction).toPrecision(5))) : [...new Set(allPoints.map(point => point.x))];
-  const xLabels = tickValues.map(value => `<text x="${xPosition(value).toFixed(1)}" y="${height - margin.bottom + 22}" text-anchor="middle" font-size="10" fill="#5f5f59">${escapeHtml(numericX ? Number(Number(value).toPrecision(3)) : value)}</text>`).join("");
+  const tickValues = numericX ? [0, 0.25, 0.5, 0.75, 1].map(fraction => xMin + (xMax - xMin) * fraction) : categories;
+  const xLabels = tickValues.map(value => `<text x="${xPosition(value).toFixed(1)}" y="${height - margin.bottom + 22}" text-anchor="middle" font-size="10" fill="#5f5f59">${escapeHtml(numericX ? Number(value.toPrecision(8)) : value)}</text>`).join("");
   const reference = figureType === "dos" && xMin <= 0 && xMax >= 0 ? `<line x1="${xPosition(0).toFixed(1)}" x2="${xPosition(0).toFixed(1)}" y1="${margin.top}" y2="${margin.top + plotHeight}" stroke="#666666" stroke-dasharray="4 4"/>` : "";
   const legend = series.map((item, index) => `<text x="${margin.left + (index % 4) * 155}" y="${height - 8 - legendExtra + Math.floor(index / 4) * 16}" font-size="10" fill="${scientificSeriesStyle(figureType, item, index).color}">${escapeHtml(item.label)}</text>`).join("");
   host.innerHTML = `<svg style="font-family: Georgia, Times New Roman, serif" viewBox="0 0 ${width} ${height}" role="img" aria-label="${escapeHtml(title)}" xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#ffffff"/><text x="${margin.left}" y="14" font-size="11" fill="#5f5f59">${escapeHtml(title)}</text>${grid}${reference}<line x1="${margin.left}" y1="${margin.top + plotHeight}" x2="${width - margin.right}" y2="${margin.top + plotHeight}" stroke="#111111" stroke-width="1.2"/><line x1="${margin.left}" y1="${margin.top}" x2="${margin.left}" y2="${margin.top + plotHeight}" stroke="#111111" stroke-width="1.2"/>${traces}${xLabels}<text x="${width / 2}" y="${height - 30 - legendExtra}" text-anchor="middle" font-size="11" fill="#111111">${escapeHtml(axisTitle(xAxisLabel, xAxisUnit))}</text><text x="14" y="${height / 2}" text-anchor="middle" font-size="11" fill="#111111" transform="rotate(-90 14 ${height / 2})">${escapeHtml(axisTitle(yAxisLabel, yAxisUnit))}</text>${legend}</svg>`;
@@ -443,7 +456,7 @@ function renderFallbackEnergyChart(host, series) {
   const y = value => margin.top + (yMax - Number(value)) / (yMax - yMin) * (height - margin.top - margin.bottom);
   const palette = ["#2856a3", "#ed4b9b", "#2a7f62", "#8b5a2b"];
   const grid = [0, .5, 1].map(fraction => { const value = yMin + (yMax - yMin) * fraction; return `<line x1="${margin.left}" y1="${y(value).toFixed(1)}" x2="${width - margin.right}" y2="${y(value).toFixed(1)}" stroke="#deded8"/><text x="${margin.left - 10}" y="${(y(value) + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="#5f5f59">${value.toFixed(2)}</text>`; }).join("");
-  const traces = series.map((item, seriesIndex) => { const byOrder = new Map((item.points || []).map(point => [point.order, point])); const color = item.color || palette[seriesIndex % palette.length]; const parts = []; orders.forEach((order, index) => { const point = byOrder.get(order); const next = byOrder.get(orders[index + 1]); if (point?.relative_energy !== null && point?.relative_energy !== undefined) { parts.push(`<line x1="${(x(index) - 18).toFixed(1)}" y1="${y(point.relative_energy).toFixed(1)}" x2="${(x(index) + 18).toFixed(1)}" y2="${y(point.relative_energy).toFixed(1)}" stroke="${color}" stroke-width="3"/><circle cx="${x(index).toFixed(1)}" cy="${y(point.relative_energy).toFixed(1)}" r="4" fill="${color}"/><text x="${x(index).toFixed(1)}" y="${(y(point.relative_energy) - 12).toFixed(1)}" text-anchor="middle" font-size="11" fill="${color}">${escapeHtml(point.label || "")}</text>`); } if (point?.relative_energy !== null && point?.relative_energy !== undefined && next?.relative_energy !== null && next?.relative_energy !== undefined) parts.push(`<line x1="${(x(index) + 18).toFixed(1)}" y1="${y(point.relative_energy).toFixed(1)}" x2="${(x(index + 1) - 18).toFixed(1)}" y2="${y(next.relative_energy).toFixed(1)}" stroke="${color}" stroke-width="1.8" stroke-dasharray="3 3"/>`); }); return parts.join(""); }).join("");
+  const traces = series.map((item, seriesIndex) => { const byOrder = new Map((item.points || []).map(point => [point.order, point])); const color = item.color || palette[seriesIndex % palette.length]; const parts = []; orders.forEach((order, index) => { const point = byOrder.get(order); const next = byOrder.get(orders[index + 1]); if (point?.relative_energy !== null && point?.relative_energy !== undefined) { parts.push(`<line x1="${(x(index) - 18).toFixed(1)}" y1="${y(point.relative_energy).toFixed(1)}" x2="${(x(index) + 18).toFixed(1)}" y2="${y(point.relative_energy).toFixed(1)}" stroke="${color}" stroke-width="3"/><circle cx="${x(index).toFixed(1)}" cy="${y(point.relative_energy).toFixed(1)}" r="4" fill="${color}"/><text x="${x(index).toFixed(1)}" y="${(y(point.relative_energy) - 12).toFixed(1)}" text-anchor="middle" font-size="11" fill="${color}">${escapeHtml(point.label || "")}</text>`); } if (Number.isFinite(point?.relative_energy) && Number.isFinite(next?.relative_energy) && !next.break_before) parts.push(`<line x1="${(x(index) + 18).toFixed(1)}" y1="${y(point.relative_energy).toFixed(1)}" x2="${(x(index + 1) - 18).toFixed(1)}" y2="${y(next.relative_energy).toFixed(1)}" stroke="${color}" stroke-width="1.8" stroke-dasharray="3 3"/>`); }); return parts.join(""); }).join("");
   const labelsMarkup = orders.map((order, index) => `<text x="${x(index).toFixed(1)}" y="${height - margin.bottom + 24}" text-anchor="middle" font-size="11" fill="#5f5f59">${escapeHtml(series.flatMap(item => item.points || []).find(point => point.order === order)?.label || `状态 ${index + 1}`)}</text>`).join("");
   const legend = series.map((item, index) => `<text x="${margin.left + index * 130}" y="${height - 14}" font-size="11" fill="${item.color || palette[index % palette.length]}">${escapeHtml(item.label)}</text>`).join("");
   host.innerHTML = `<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="自由能台阶图" xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#ffffff"/>${grid}<line x1="${margin.left}" y1="${margin.top}" x2="${margin.left}" y2="${height - margin.bottom}" stroke="#111111"/><line x1="${margin.left}" y1="${height - margin.bottom}" x2="${width - margin.right}" y2="${height - margin.bottom}" stroke="#111111"/>${traces}${labelsMarkup}<text x="${width / 2}" y="${height - 38}" text-anchor="middle" font-size="12" fill="#111111">Reaction coordinate</text><text x="16" y="${height / 2}" text-anchor="middle" font-size="12" fill="#111111" transform="rotate(-90 16 ${height / 2})">Free energy (eV)</text>${legend}</svg>`;
@@ -459,7 +472,10 @@ function plotlyTraceId(seriesId) {
 function renderScientificFigures() {
   const figures = state.view.figures || [];
   const gallery = byId("figure-gallery");
-  byId("figure-total").textContent = figures.length;
+  const missing = new Set(figures.filter(figure =>
+    !figure.series.some(series => series.points.some(point => Number.isFinite(point.y)))));
+  byId("figure-total").textContent = figures.length - missing.size;
+  byId("figure-count-note").textContent = missing.size ? `另有 ${missing.size} 项缺测说明` : "按结果类型实时更新";
   if (!figures.length) {
     if (window.Plotly?.purge) gallery.querySelectorAll(".figure-chart").forEach(chart => Plotly.purge(chart));
     gallery.innerHTML = '<p class="empty-state">还没有其他计算图。结果数据到达后会按图形类型自动展示。</p>';
@@ -486,11 +502,12 @@ function renderScientificFigures() {
     card.classList.toggle("scientific-figure-wide", figure.figure_type === "dos" && figure.series.length > 6);
     card.querySelector(".figure-kicker").textContent = figureTypeLabels[figure.figure_type] || "计算结果";
     card.querySelector("h3").textContent = figure.title;
-    card.querySelector(".badge").textContent = `${figure.series.length} 组数据`;
+    card.querySelector(".badge").textContent = missing.has(figure) ? "数据缺失" : `${figure.series.length} 组数据`;
+    card.classList.toggle("figure-missing", missing.has(figure));
     card.querySelector(".figure-chart").setAttribute("aria-label", figure.title);
     const title = String(figure.title || "");
     const shortNote = /E\(sigma|E\(σ/.test(title) ? "E(sigma→0) · 单独列示"
-      : /计算能量/.test(title) ? "TOTEN（计算能量）· 结果观察"
+      : /^VASP .*计算能量/i.test(title) ? "TOTEN（计算能量）· 结果观察"
       : /电子自由能/.test(title) ? "离子步 F · 电子自由能观察"
       : /汇总 d E/.test(title) ? "离子步汇总 dE · 原始汇总值"
       : /最大活动力/.test(title) ? "活动自由度最大力 · 几何收敛核查口径"
@@ -498,16 +515,29 @@ function renderScientificFigures() {
       : /电子自洽/.test(title) ? "电子自洽能量 · SCF 观察"
       : "结果观察 · 科学资格需核查";
     const originLabel = ({ collected: "集群结果收集", local_import: "本地导入" })[figure.output_origin] || "来源未声明";
-    const outputNames = Object.keys(figure.output_identity || {});
+    const outputNames = WorkbenchTaskScope.outputSources(figure).map(file => file.name);
     const parseLabel = figure.parser_contract ? `解析：${figure.parser_contract}` : figure.analysis_id ? "解析：已关联分析记录" : "解析记录：未关联";
     const binding = `来源：${originLabel} · 已绑定输出文件 ${outputNames.length} 个（${outputNames.join("、") || "未提供"}） · ${parseLabel}`;
-    const detail = [binding, figure.version_note, figure.data_note, figure.source_ref ? `图源 ${figure.source_ref.ref_id}` : ""].filter(Boolean).join("\n");
+    const detail = [binding, figure.version_note, figure.data_note, figure.analysis_id ? `分析 ${figure.analysis_id}` : "", figure.source_ref ? `图源 ${figure.source_ref.ref_id}` : ""].filter(Boolean).join("\n");
     card.querySelector("figcaption").innerHTML = `<span class="figure-summary">${escapeHtml(shortNote)}</span><details class="figure-source"><summary>图表说明与来源</summary><p>${escapeHtml(detail)}</p></details><span class="figure-point-source"></span>${outputSourcesHtml(figure)}`;
     gallery.appendChild(card);
   }
 
+  const drawable = figures.filter(figure => {
+    const chart = byId(`figure-${figure.figure_id}`);
+    if (!missing.has(figure)) {
+      chart.querySelector(".empty-state")?.remove();
+      return true;
+    }
+    if (window.Plotly?.purge && chart.data) Plotly.purge(chart);
+    const reason = document.createElement("p");
+    reason.className = "empty-state";
+    reason.textContent = figure.data_note || "暂无可绘制的数据。";
+    chart.replaceChildren(reason);
+    return false;
+  });
   if (!window.Plotly) {
-    figures.forEach(figure => renderFallbackSvg(byId(`figure-${figure.figure_id}`), {
+    drawable.forEach(figure => renderFallbackSvg(byId(`figure-${figure.figure_id}`), {
       title: figure.title,
       series: figure.series,
       chartType: figure.chart_type,
@@ -519,19 +549,23 @@ function renderScientificFigures() {
     }));
     return;
   }
-  figures.forEach(figure => {
+  drawable.forEach(figure => {
     const chart = byId(`figure-${figure.figure_id}`);
     const traces = figure.series.map((series, index) => {
       const style = scientificSeriesStyle(figure.figure_type, series, index);
       const color = style.color;
-      const customdata = series.points.map(point => [point.status || "未标注", point.source_ref?.ref_id || ""]);
+      const points = figure.chart_type === "line" && series.points.some(point => point.break_before)
+        ? series.points.flatMap(point => point.break_before ? [{ x: null, y: null }, point] : [point])
+        : series.points;
+      const customdata = points.map(point => [point.status || "未标注", point.source_ref?.ref_id || ""]);
+      const errors = scientificSeriesErrors({ points });
       const common = {
         uid: plotlyTraceId(series.series_id),
-        x: series.points.map(point => point.x),
-        y: series.points.map(point => point.y),
+        x: points.map(point => point.x),
+        y: points.map(point => point.y),
         customdata,
-        ...(scientificSeriesErrors(series) ? { error_y: scientificSeriesErrors(series) } : {}),
-        text: series.points.map(point => point.label || ""),
+        ...(errors ? { error_y: errors } : {}),
+        text: points.map(point => point.label || ""),
         name: series.label,
         marker: { color, size: 7, line: { color: "#ffffff", width: 0.8 } },
         hovertemplate: "%{text}<br>x: %{x}<br>y: %{y}<br>状态: %{customdata[0]}<br>来源: %{customdata[1]}<extra>%{fullData.name}</extra>",
@@ -576,7 +610,7 @@ function renderScientificFigures() {
       const point = event.points[0];
       const sourceId = point?.customdata?.[1];
       const sourceElement = chart.closest(".scientific-figure")?.querySelector(".figure-point-source");
-      if (sourceElement && sourceId) sourceElement.textContent = ` · 选中来源 ${sourceId}`;
+      if (sourceElement) sourceElement.textContent = sourceId ? ` · 选中来源 ${sourceId}` : " · 选中点未登记来源";
     });
   });
 }
@@ -638,7 +672,8 @@ function outputSourcesHtml(item) {
   if (!files.length) return '<small>输出文件来源待核查</small>';
   const inputs = WorkbenchTaskScope.outputSources({ output_identity: item.input_identity });
   const analysisInputs = WorkbenchTaskScope.outputSources({ output_identity: item.analysis_input_identity });
-  const origin = item.output_origin === "collected" ? "本次收集文件" : "本地导入文件，作业归属待核查";
+  const origin = item.output_origin === "collected" ? "本次收集文件"
+    : item.output_origin === "local_import" ? "本地导入文件，作业归属待核查" : "来源未声明，作业归属待核查";
   const rows = entries => entries.map(file => `<div>${escapeHtml(file.name)} · ${file.bytes ?? "未知"} 字节<br>SHA-256: <code>${escapeHtml(file.sha256)}</code></div>`).join("");
   const key = JSON.stringify([item.analysis_id || "", files, inputs, analysisInputs]);
   const roleLabels = { source: "分析源文件（轨迹或能量）", tpr: "拓扑与运行参数（TPR）", index: "原子组索引" };
@@ -660,13 +695,15 @@ function render() {
   const projection = state.projection;
   byId("save-report").href = projectEndpoint("report.html");
   byId("save-report").hidden = Boolean(state.reportMode || !state.serviceMode || ["demo", "unavailable"].includes(projection.projection_state));
-  state.view = WorkbenchTaskScope.selectResultVersion(WorkbenchTaskScope.selectProjection(projection, state.selectedTask), state.resultVersion);
-  byId("energy-version-note").textContent = `${state.resultVersion === "history" ? "历史结果；按计算来源分别绘制。" : "当前与来源待核查；两类数据分别绘制。"} `;
   const task = projection.tasks.find(item => item.task_id === state.selectedTask);
-  byId("view-scope").textContent = task ? task.title : "全部任务";
+  const unresolved = state.requestedTask && !task;
+  state.view = unresolved ? emptyProjection : WorkbenchTaskScope.selectResultVersion(WorkbenchTaskScope.selectProjection(projection, state.selectedTask), state.resultVersion);
+  byId("energy-version-note").textContent = `${state.resultVersion === "history" ? "历史结果；按计算来源分别绘制。" : "当前与来源待核查；两类数据分别绘制。"} `;
+  byId("view-scope").textContent = task ? task.title : unresolved ? "等待任务结果" : "全部任务";
   byId("all-tasks").setAttribute("aria-pressed", String(!state.selectedTask));
   const unassigned = WorkbenchTaskScope.unassignedCount(projection);
   byId("scope-note").textContent = unassigned ? `有 ${unassigned} 项数据尚未归属任务，仅在“全部任务”中显示。` : "图、结果和结构随任务一起切换。";
+  if (unresolved) byId("scope-note").textContent = "暂时无法唯一匹配所选任务。请核实任务或等待结果更新。";
   byId("workspace-title").textContent = projection.title;
   byId("updated-at").textContent = projection.updated_at || "已更新";
   byId("data-source").textContent = state.dataSource;
@@ -703,7 +740,7 @@ function render() {
 byId("structure-choice").addEventListener("change", event => selectStructure(event.target.value));
 byId("structure-follow").addEventListener("change", event => { state.structureFollowLatest = event.target.checked; render(); });
 
-byId("all-tasks").addEventListener("click", () => { state.selectedTask = null; state.selectedStructure = null; state.structureFollowLatest = true; render(); });
+byId("all-tasks").addEventListener("click", () => { state.requestedTask = null; state.selectedTask = null; state.selectedStructure = null; state.structureFollowLatest = true; render(); });
 
 byId("show-results").addEventListener("click", () => byId("result-table").closest(".results-panel").scrollIntoView({ behavior: "smooth" }));
 byId("result-version").addEventListener("change", event => { state.resultVersion = event.target.value; state.selectedStructure = null; state.structureFollowLatest = true; render(); });
@@ -752,7 +789,8 @@ async function switchProject(projectId, { updateUrl = true } = {}) {
   state.projectStream = null;
   state.projectId = projectId;
   state.projection = { ...emptyProjection, title: state.projects.find(project => project.project_id === projectId)?.title || "科研工作区" };
-  state.selectedTask = updateUrl ? null : new URL(window.location.href).searchParams.get("task");
+  state.requestedTask = updateUrl ? null : new URL(window.location.href).searchParams.get("task") || null;
+  state.selectedTask = state.requestedTask;
   state.selectedStructure = null;
   state.structureFollowLatest = true;
   state.structureSignature = null;
@@ -764,6 +802,7 @@ async function switchProject(projectId, { updateUrl = true } = {}) {
     const url = new URL(window.location.href);
     if (projectId == null) url.searchParams.delete("project");
     else url.searchParams.set("project", projectId);
+    url.searchParams.delete("task");
     window.history.replaceState(null, "", url);
   }
   renderProjects();

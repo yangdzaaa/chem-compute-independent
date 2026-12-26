@@ -24,4 +24,7 @@ test("existing source details show separate analysis roles and retain the scient
   assert.match(html, /不证明轨迹属于某次作业/);
   assert.ok(!html.includes("<script>"));
   assert.match(context.outputSourcesHtml({ ...item, analysis_input_identity: {} }), /分析输入哈希未登记/);
+  const unbound = context.outputSourcesHtml({ ...item, output_origin: null });
+  assert.match(unbound, /来源未声明/);
+  assert.doesNotMatch(unbound, /本地导入文件/);
 });
