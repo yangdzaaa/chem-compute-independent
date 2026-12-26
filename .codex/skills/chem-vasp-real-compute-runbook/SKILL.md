@@ -574,6 +574,12 @@ For remote VASP preparation, a local licensed `POTCAR` is not always required. I
 
 ## VASPKIT Execution Location
 
+本机使用 `vtst_run_script` 时，在独立目录中仅放两个端点，核对晶格、元素顺序、固定轴和周期映射。下面示例只产生一个线性插值中间像，须核对 00、01、02 三个目录，不能据此判断 NEB 力收敛。若返回 `vtst_script_unavailable`，先检查脚本路径和执行权限。运行失败时检查 Perl 和同版本 Vasp.pm 的位置，在未占用的目录中重试。
+
+```json mcp=vtst_run_script case=linear_image
+{"server":"vaspkit-vtst","tool":"vtst_run_script","arguments":{"backend":"local-wrapper","script_name":"nebmake.pl","args":["initial","final","1"],"workdir":"/path/to/project/interpolation","timeout_seconds":30,"expected_outputs":["00/POSCAR","01/POSCAR","02/POSCAR"]}}
+```
+
 原生输入目录和项目提交都保留显式的 `resources.exclusive=true`。超过一天的有界时限可写成 `1-02:03:04`，与 `26:03:04` 等长。审核脚本按总秒数匹配申请时限。原生目录修改独占选项或时限后重新 prepare，确认脚本哈希更新。参见 [Slurm 的 --time 格式](https://slurm.schedmd.com/sbatch.html#OPT_time)。
 
 自动生成的 VASP 脚本指定 `ntasks` 时服从站点分配策略，不再强制整节点独占。显式 `resources.exclusive=true` 请求独占，`whole_node=true` 仍要求独占并从分配结果获取 MPI 进程数。复核脚本保留其原有指令，明确指定的独占选项必须与脚本一致。分区配置可能依然分配整节点，检查实际 AllocCPUS。参见 [Slurm sbatch 的 exclusive 选项](https://slurm.schedmd.com/sbatch.html#OPT_exclusive)。

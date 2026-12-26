@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+import shutil
 from pathlib import Path
 
 from chem_compute_vasp.vaspkit_runtime import (
@@ -192,8 +193,17 @@ def run_backend_command_with_input(
         else:
             wrapper_id = candidate.stem.lower()
             command_path = str(local_tool_registry().get(wrapper_id, {}).get("command") or executable)
+        resolved = shutil.which(command_path)
+        if not resolved:
+            return {
+                "status": "blocked",
+                "blockers": ["vtst_script_unavailable"],
+                "script_name": executable,
+                "exit_code": None,
+                "artifacts": [],
+            }
         result = run_process(
-            command=[command_path, *args],
+            command=[resolved, *args],
             workdir=workdir,
             timeout_seconds=timeout_seconds,
             expected_outputs=expected_outputs,

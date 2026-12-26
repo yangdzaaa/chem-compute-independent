@@ -21,6 +21,20 @@ from _mcp_test_helpers import (
 )
 
 
+def test_missing_local_vtst_script_is_a_diagnostic(tmp_path, monkeypatch):
+    backend = load_mcp_module("mcp_vaspkit_backend")
+    monkeypatch.setattr(backend, "local_tool_registry", lambda: {})
+    monkeypatch.setattr(backend.shutil, "which", lambda _: None)
+    result = backend.run_backend_command_with_input(
+        backend="local-wrapper", executable="nebmake.pl", tool_id="nebmake.pl",
+        args=["initial", "final", "1"], workdir=str(tmp_path), target=None, timeout_seconds=5,
+        stdin_text=None, expected_outputs=[],
+    )
+    assert result["status"] == "blocked"
+    assert result["blockers"] == ["vtst_script_unavailable"]
+    assert result["exit_code"] is None and not result["artifacts"]
+
+
 @pytest.mark.skipif(os.name != "nt", reason="WSL runtime is Windows-only")
 def test_wsl_runtime_mcp_lists_audited_commands_without_running_them() -> None:
     process = start_mcp_server("wsl-runtime")

@@ -3,6 +3,7 @@
 import hashlib
 import itertools
 import json
+import os
 import re
 from pathlib import Path
 
@@ -19,10 +20,15 @@ PLOT = "visualization_scientific_plot"
 def router(tmp_path):
     project = tmp_path / "project"
     project.mkdir()
-    proc = start_mcp_server("compute", env_overrides={
+    env = {
         "CHEM_COMPUTE_PROJECT_ROOT": str(project),
         "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
-    })
+    }
+    # Portable servers strip inherited CHEM_* keys. Forward just the executable
+    # that opted this fixture into native wavefunction tests.
+    if executable := os.environ.get("CHEM_COMPUTE_MULTIWFN_EXECUTABLE"):
+        env["CHEM_COMPUTE_MULTIWFN_EXECUTABLE"] = executable
+    proc = start_mcp_server("compute", env_overrides=env)
     ids = itertools.count(2)
 
     def call(name, **arguments):

@@ -373,7 +373,7 @@ def vaspkit_vtst_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vtst_run_script",
-            description="Run a VTST script such as nebmake.pl, nebresults.pl, or vfin.pl on WSL or remote.",
+            description="Run a supported VTST script via local-wrapper, WSL or remote. Missing local scripts return vtst_script_unavailable.",
             input_schema=object_schema(
                 {
                     "backend": {"type": "string"},
