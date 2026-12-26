@@ -43,9 +43,15 @@ def mcp_business_result_status(payload: JsonDict) -> str:
         return "blocked"
     if raw_status in {
         "error",
+        "fail",
         "failed",
         "failure",
+        "format_error",
         "invalid",
+        "invalid_configuration",
+        "missing_input",
+        "missing_output",
+        "persistence_failed",
         "rejected",
         "parse_empty",
         "remote_unreachable",
@@ -59,6 +65,8 @@ def mcp_business_result_status(payload: JsonDict) -> str:
             "timeout",
             "interrupted",
             "in_progress",
+            "incomplete",
+            "uncertain",
             "partial",
             "partial_ok",
             "partial_failed",
@@ -67,6 +75,7 @@ def mcp_business_result_status(payload: JsonDict) -> str:
             "parse_warning",
         }
         or payload.get("completeness") == "partial"
+        or payload.get("submission_uncertain") is True
     ):
         return "partial"
     if raw_status:

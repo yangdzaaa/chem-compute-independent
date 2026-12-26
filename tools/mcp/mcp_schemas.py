@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 import jsonschema
@@ -88,7 +89,13 @@ def mcp_tool_input_schema(
     strict_path = execution_authority_required(
         server=server, tool=tool.name, arguments=arguments, mode=ExecutionMode.CONTROLLED
     )
-    if not copy_unmodified and not direct_submit and not strict_path:
+    declared_mode = tool.input_schema.get("properties", {}).get("execution_mode")
+    update_default = (
+        isinstance(declared_mode, dict)
+        and "default" in declared_mode
+        and declared_mode["default"] != schema_mode.value
+    )
+    if not copy_unmodified and not direct_submit and not strict_path and not update_default:
         return tool.input_schema
     schema = mcp_dispatch_schema(tool.input_schema)
     if direct_submit:
@@ -121,6 +128,8 @@ def mcp_tool_input_schema(
             }
         )
     if not strict_path:
+        if update_default:
+            schema["properties"]["execution_mode"]["default"] = schema_mode.value
         return schema
     properties = schema.setdefault("properties", {})
     if tool.name == "vasp_input_bundle_compile" or tool.name.startswith("gaussian_render_"):
@@ -279,11 +288,15 @@ def minimal_json_schema_value(schema: JsonDict) -> Any:
     return None
 
 
-def mcp_tool_examples(tool: ToolSpec) -> list[JsonDict]:
+def mcp_tool_examples(tool: ToolSpec, input_schema: JsonDict | None = None) -> list[JsonDict]:
+    """Publish only examples that fit the displayed mode, without inventing authority."""
     if tool.examples:
-        return [dict(example) for example in tool.examples]
-    example = minimal_json_schema_value(tool.input_schema)
-    return [example if isinstance(example, dict) else {}]
+        candidates = [dict(example) for example in tool.examples]
+    else:
+        example = minimal_json_schema_value(tool.input_schema)
+        candidates = [example if isinstance(example, dict) else {}]
+    validator = jsonschema.Draft202012Validator(input_schema if input_schema is not None else tool.input_schema)
+    return [candidate for candidate in candidates if validator.is_valid(candidate)]
 
 
 def _mcp_discovery_schema_summary(schema: object, *, depth: int = 0) -> JsonDict:
@@ -389,7 +402,7 @@ def mcp_sdk_tool(server: str, tool: ToolSpec) -> mcp_types.Tool:
             "chem.compute/contractVersion": "chem.mcp.discovery.v1",
             "chem.compute/canonicalName": tool.name,
         },
-        examples=mcp_tool_examples(tool),
+        examples=mcp_tool_examples(tool, input_schema),
         defaults=json_schema_defaults(input_schema),
     )
 
@@ -425,6 +438,7 @@ def mcp_tool_discovery_row(
     if detail == "summary":
         return {
             "name": tool.name,
+            **batch,
             "description": index["description"],
             "schema_detail": "summary",
             "input_schema_summary": _mcp_discovery_schema_summary(input_schema),
@@ -444,7 +458,7 @@ def mcp_tool_discovery_row(
     return {
         **contract,
         "canonical_name": tool.name,
-        "examples": mcp_tool_examples(tool),
+        "examples": mcp_tool_examples(tool, input_schema),
         "defaults": json_schema_defaults(input_schema),
         "compatibility_aliases": mcp_tool_compatibility_aliases(server, tool.name),
         "alias_status": "deprecated",
@@ -455,13 +469,37 @@ def mcp_expected_fields(schema: JsonDict) -> list[str]:
     return sorted(str(item) for item in schema.get("required") or [])
 
 
+def _validation_issues(error):
+    """Report the selected object variant's child paths, never a dump of the whole batch."""
+    if error.validator == "oneOf" and error.context and isinstance(error.instance, dict):
+        variants = error.validator_value
+        # A single-route batch also has a batch key, but the mixed route
+        # explicitly forbids a top-level tool and server.
+        excluded = {
+            child.schema_path[0] for child in error.context
+            if child.validator == "not" and not child.path and len(child.schema_path) == 2
+        }
+        candidates = [
+            i for i, branch in enumerate(variants)
+            if isinstance(branch, dict) and branch.get("required")
+            and set(branch["required"]) <= error.instance.keys() and i not in excluded
+        ]
+        if len(candidates) == 1 and all(isinstance(v, dict) and v.get("required") for v in variants):
+            selected = [child for child in error.context if child.schema_path and child.schema_path[0] == candidates[0]]
+            if selected:
+                for child in selected:
+                    yield from _validation_issues(child)
+                return
+    yield error
+
+
 def validate_mcp_arguments(schema: JsonDict, value: Any, *, path: str = "arguments") -> list[str]:
     validator = jsonschema.Draft202012Validator(schema)
     formatted: list[str] = []
     reported_required = set()
     for error in sorted(
-        validator.iter_errors(value),
-        key=lambda item: tuple(str(part) for part in item.absolute_path),
+        (issue for failure in validator.iter_errors(value) for issue in _validation_issues(failure)),
+        key=lambda item: tuple((isinstance(part, int), part) for part in item.absolute_path),
     ):
         location = path
         for part in error.absolute_path:
@@ -478,8 +516,30 @@ def validate_mcp_arguments(schema: JsonDict, value: Any, *, path: str = "argumen
             continue
         if error.validator == "additionalProperties" and isinstance(error.instance, dict):
             properties = error.schema.get("properties") or {}
-            for field in sorted(set(error.instance) - set(properties)):
-                formatted.append(f"{location}.{field} is not allowed")
+            patterns = error.schema.get("patternProperties") or {}
+            extra = [field for field in sorted(set(error.instance) - set(properties))
+                     if not any(re.search(pattern, field) for pattern in patterns)]
+            if extra:
+                formatted.extend(f"{location}.{field} is not allowed" for field in extra)
+                continue
+        if error.validator == "not" and isinstance(error.instance, dict) and isinstance(error.validator_value, dict):
+            choices = error.validator_value.get("anyOf", [])
+            if choices and all(
+                isinstance(c, dict) and set(c) == {"required"} and len(c["required"]) == 1
+                for c in choices
+            ):
+                matches = [c["required"][0] for c in choices if c["required"][0] in error.instance]
+                if matches:
+                    formatted.extend(f"{location}.{field} is not allowed" for field in matches)
+                    continue
+        if error.validator in ("oneOf", "anyOf", "not") and isinstance(error.instance, (dict, list)):
+            message = f"{location}: failed {error.validator} validation"
+            if error.validator != "not":
+                choices = [" + ".join(v["required"]) for v in error.validator_value
+                           if isinstance(v, dict) and v.get("required")]
+                if len(choices) == len(error.validator_value):
+                    message += ", check alternatives: " + " or ".join(choices)
+            formatted.append(message[:512])
             continue
         message = error.message
         if len(message) > 512:

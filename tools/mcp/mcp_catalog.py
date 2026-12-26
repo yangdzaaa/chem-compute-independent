@@ -263,9 +263,9 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                         "type": "string",
                         "enum": [*MCP_DISCOVERY_DETAILS, "names"],
                         "description": (
-                            "index (alias names) lists tools, summary lists fields, input returns complete inputSchema, "
+                            "index (alias names) lists tools, summary lists fields and batch capabilities, input returns complete inputSchema, "
                                 "contract includes input and output definitions with annotations. "
-                                "full also includes examples, defaults and aliases."
+                                "full also includes defaults, aliases and schema-valid examples when available."
                         ),
                     },
                     "stage": {"type": "string", "enum": list(MCP_DISCOVERY_STAGE_TOOLS)},
@@ -335,13 +335,13 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                     "result_path": {"type": "array", "maxItems": 24,
                                     "items": {"oneOf": [{"type": "string", "maxLength": 1024},
                                                         {"type": "integer", "minimum": 0}]},
-                                    "description": "Exact keys and zero-based array indices, e.g. [\"jobs\",0,\"progress\"]."},
+                                    "description": "Exact keys and zero-based array indices, e.g. [\"result\",\"items\",0]. On result_path_missing, path_error.index identifies the first invalid component."},
                     "result_offset": {"type": "integer", "minimum": 0,
                                       "description": "Continue the same JSON value using next_call."},
                     "fields": {
                         "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True,
                         "items": {"type": "string", "pattern": r"^[\w-]+(?:\.[\w-]+){0,7}$", "maxLength": 256},
-                        "description": "Select paths or columns, e.g. jobs.JobState. With result_ref, fields are relative to result_path. Read value.data and value.selection.missing. Cached fields list and path each have a 1024-byte JSON limit.",
+                        "description": "Select paths or columns, e.g. jobs.JobState. With result_ref, fields are relative to result_path and keep row IDs, routing and reuse flags. Read value.data and value.selection.missing. Cached fields list and path each have a 1024-byte JSON limit.",
                     },
                     "max_workers": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1,
                                     "description": "Concurrent local batch reads. Results stay in request order."},

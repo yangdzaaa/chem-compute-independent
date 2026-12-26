@@ -8,6 +8,34 @@ Use `remote_node_status` with `include_gpu=true` and `dedupe=true` for a read-on
 
 For SevenNet and MatterSim use the local project task lifecycle with one CPU process or one reserved CUDA device. Confirm matching device identity and selected-state checks before using an analyzed model in a prediction task. Keep validation scores separate from final held-out results. See `repo:docs/mlp-transfer.md`.
 
+## MCP discovery and cached responses
+
+Use `chem_compute_list_servers` for routes and `chem_compute_list_tools` for definitions. A summary identifies eligible batch tools. Use `detail="input"` before constructing requests. Full discovery includes schema-valid examples when available. An empty `examples` list means the arguments must be assembled from the schema and actual project inputs. Never treat example values as execution authorization.
+
+For a large cross-domain input catalog, use the top-level `next_call` for the next page. `delivery.next_call` reads the current page from cache. If a preview omits a continuation or correction, read the corresponding key via `result_path`, for example `["next_call"]`. Keep `catalog_version` and the returned `execution_mode` fixed. After a mismatch use the returned restart request. A cached tools projection keeps the route alongside the chosen columns. Retain versions only for complete definitions you actually hold.
+
+```json mcp=chem_compute_list_tools case=cross-domain-input-page
+{"search_servers":["compute","vasp"],"detail":"input","limit":32}
+```
+
+For an oversized mixed batch, inspect `result.failure_previews` and `omitted`. Its rows carry the zero-based index into `result.items`, including failures outside the first preview. For the complete failed row read `["result","items",index]` under the same reference. For the mesh in the [mixed local reads example](workflows.md#current-mcp-capability-checks), substitute the reference from `delivery.next_call` below. Match each row by ID and route. Keep `source_status`, blockers, reuse flags and `selection.missing` with the selected values. A missing mesh for a spectrum is expected. A Gamma mesh is an input choice and establishes no numerical convergence.
+
+```json mcp=chem_compute_call_tool case=cached-batch-mesh
+{"result_ref":"<result_ref_sha256>","result_path":["result","items"],"fields":["result.mesh"]}
+```
+
+On `result_path_missing`, inspect `path_error.index` for the first invalid path component. Use a zero-based array index below `length` or an exact object key. A rejected outer batch may report `arguments.batch[i]` before any handler runs. Fix the indicated route or argument. For a partial local batch retry only unsuccessful reads after correcting them, keeping their original IDs.
+
+When `error.truncated=true` on a schema rejection, the first few validation errors appear in `error.details.schema_errors`. Check `schema_error_count` and read the full list at `["error","details","schema_errors"]` from the same cached reply.
+
+Missing input or output, invalid configuration and a persistence failure also yield a failed result. Record any existing work before attempting recovery. For `submission_uncertain=true` or a partial receipt, reconcile the task and job identity before considering another submission.
+
+The following local fixture demonstrates malformed scheduler output. The call finishes with `call_status="ok"`, but `result_status="failed"` and `result.parse_status="invalid"`. With partial parsing keep only verified rows. Check the target and format, then repeat the authorized read. A valid filtered `no_nodes` response describes the filter. Neither case establishes cluster capacity.
+
+```json mcp=remote_node_status case=malformed-node-fixture
+{"server":"remote-cluster","tool":"remote_node_status","arguments":{"fixture_stdout":"MALFORMED"}}
+```
+
 本项目由 MCP 统一执行。下文的 Runtime、GUI 和 SDK 是其他版本的适配示例。
 
 ## Discover and execute

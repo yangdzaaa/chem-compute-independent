@@ -13,7 +13,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from difflib import get_close_matches
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
@@ -364,6 +364,7 @@ class _CatalogIndex:
     description_versions: dict[str, str]
     definition_versions: dict[str, str]
     from_disk: bool
+    matches: Callable[[str | None, frozenset[str] | None], tuple[str, ...]]
 
     @classmethod
     def read(cls, rows: dict, *, from_disk: bool):
@@ -377,6 +378,9 @@ class _CatalogIndex:
             },
             {name: row[1] for name, row in rows.items()},
             from_disk,
+            # One catalog snapshot owns its query results. Refresh and scope
+            # changes replace the index, including these ordered name tuples.
+            lru_cache(maxsize=8)(partial(_matching_descriptions, descriptions)),
         )
 
 
@@ -879,7 +883,7 @@ def _mcp_discovery_view(
     if detail == "index":
         index = _catalog_index(server, mode, scope, catalog, loader, directory, generation)
         descriptions, index_from_disk = index.descriptions, index.from_disk
-        selected_names = _matching_descriptions(descriptions, query, stage_tools)
+        selected_names = index.matches(query, stage_tools)
         available_names = index.available
         rows = [mcp_discovery_index_row(name, descriptions[name]) for name in selected_names]
     else:
@@ -1007,7 +1011,7 @@ def _catalog_search(
         matches = [
             (server, name)
             for server, index in catalogs.items()
-            for name in _matching_descriptions(index.descriptions, query, stage_tools)
+            for name in index.matches(query, stage_tools)
         ]
         catalog_version = _digest(
             [
@@ -1292,7 +1296,9 @@ def chem_compute_list_tools(arguments: JsonDict, *, catalog: Callable) -> JsonDi
         )
         return result
     result.update(execution_mode=execution_mode.value, detail=detail)
-    return _discover(arguments, result, execution_mode, catalog, stage)
+    # The SDK moves the request's execution mode into the invocation context.
+    # Pin it again so continuations and restart calls survive a different default.
+    return _discover(dict(arguments, execution_mode=execution_mode.value), result, execution_mode, catalog, stage)
 
 
 def _discover(
