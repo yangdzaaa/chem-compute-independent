@@ -1169,6 +1169,18 @@ Set `anomalies_only=true` or select specific `anomaly_reasons` available in the 
 }
 ```
 
+For a retained VASP collection with a saved scientific specification, reassess the same task without submitting it again.
+
+```json mcp=chem_compute_project_vasp_assess case=retained_assessment
+{
+  "project_root": "/absolute/project",
+  "task_id": "relax-01",
+  "execute": true
+}
+```
+
+For an accepted, recorded assessment, `stage_response` describes local verification of the collected files. Compare `output_hash` with the OUTCAR digest in `output_identity`. The assessment does not start a job or establish scheduler acceptance. Its ceiling is `engineering_validation`, with no claim release. If the files or task binding changed, check the original receipt and collect the correct outputs before reassessing. A stricter failed assessment supersedes the prior qualification.
+
 Default final statement for real-compute tool results:
 
 ```text

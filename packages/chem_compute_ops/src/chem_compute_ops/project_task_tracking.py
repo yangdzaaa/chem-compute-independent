@@ -10,6 +10,7 @@ from typing import Any
 
 from chem_compute_core.file_output import publish_new_bytes
 from chem_compute_core.runtime_support import JsonDict
+from chem_compute_core.stage_response import build_stage_response
 
 from chem_compute_ops import project_task_store as tasks
 from chem_compute_ops._file_lock import project_file_lock
@@ -384,6 +385,40 @@ def release_undispatched_submission(
             "submission_uncertain": False, "retry_permitted": True, "persistence_status": "saved"}
 
 
+def _project_retained_assessment(result: JsonDict, saved: JsonDict) -> None:
+    """Project the local check of pinned files, without implying a new scheduler run."""
+    assessment = tasks._assessment_summary(saved)
+    summary = result.get("summary") or {}
+    digest = summary.get("source_sha256")
+    if (
+        not assessment
+        or assessment != saved.get("assessment")
+        or result.get("status") != "accepted"
+        or result.get("blockers")
+        or result.get("simulation_only")
+        or result.get("source_mode") not in {None, "real.local", "real.remote"}
+        or summary.get("completed") is not True
+        or not digest
+        or digest != assessment["output_identity"].get("OUTCAR", {}).get("sha256")
+    ):
+        return
+    result["stage_response"] = build_stage_response(
+        stage=result.get("stage"),
+        source_mode="real.local",
+        backend="local.file",
+        execution_requested=True,
+        execution_performed=True,
+        execution_completed=True,
+        output_collected=True,
+        output_parsed=True,
+        integrity_passed=True,
+        scientific_qualification_passed=True,
+        evidence_recorded=True,
+        qualification_ceiling=assessment["qualification_ceiling"],
+        output_hash=digest,
+    )
+
+
 def _commit_execution_result(action: Any, hydrated: Any, result: dict[str, Any], record: Any, reservation: Any, retained_pin: Any) -> Any:
     if action == "submit" and (
         tasks._completed_mlip_batch(result, tasks._submission_request_arguments(hydrated))
@@ -456,6 +491,8 @@ def _commit_execution_result(action: Any, hydrated: Any, result: dict[str, Any],
             result[key] = saved.get(key)
         result["event_id"] = saved.get("event_id")
         result["task_event_recorded_at_ns"] = saved["recorded_at_ns"]
+        if action == "assess" and retained_pin is not None:
+            _project_retained_assessment(result, saved)
         if (
             action == "submit" and not saved.get("submission_uncertain")
             and (
@@ -474,6 +511,8 @@ def _commit_execution_result(action: Any, hydrated: Any, result: dict[str, Any],
             result.update(persistence_status="failed", next_action="monitor")
             result.pop("recovery", None)
         if retained_pin is not None:
+            if action == "assess":
+                result.update(scientific_qualification_passed=False, qualification_ceiling="not_qualified")
             result.update(
                 status="blocked",
                 execution_allowed=False,

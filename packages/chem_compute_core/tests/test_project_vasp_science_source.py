@@ -325,6 +325,50 @@ def test_mismatched_collected_force_geometry_cannot_advance(science_source_case,
     assert not latest_task(request | {"task_id": next_task_id})
 
 
+def test_unrecorded_assessment_cannot_keep_engineering_qualification(science_source_case, monkeypatch):
+    from chem_compute_ops import project_task_store
+
+    case = science_source_case
+    _collect(case, monkeypatch)
+
+    def reject(*args, **kwargs):
+        assert kwargs["action"] == "assess"
+        raise OSError("assessment_record_unavailable")
+
+    monkeypatch.setattr(project_task_store, "save_task_event", reject)
+    args = {key: case.arguments[key] for key in ("project_root", "task_id")}
+    result = _public(case, "vasp_assess", dict(args, execute=True))
+    assert result["status"] == "blocked" and result["recording_error"] == "assessment_record_unavailable"
+    assert result["scientific_qualification_passed"] is False
+    assert result["qualification_ceiling"] == "not_qualified"
+
+
+def test_retained_assessment_skill_reports_local_check_and_failed_reassessment(
+    science_source_case, monkeypatch
+):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    case = science_source_case
+    _collect(case, monkeypatch)
+    tool = "chem_compute_project_vasp_assess"
+    args = skill_example("chem-real-compute-orchestration", tool, case="retained_assessment")
+    args.update({key: case.arguments[key] for key in ("project_root", "task_id")})
+    with start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": args["project_root"],
+    }) as process:
+        initialize_mcp(process)
+        accepted = call_mcp_tool(process, tool, args, 1)
+        assert accepted["status"] == "accepted", accepted
+        projection = accepted["stage_response"]
+        assert projection["scientific_qualification_passed"] and not projection["blockers"]
+        assert projection["output_hash"] == accepted["output_identity"]["OUTCAR"]["sha256"]
+        assert not projection["claim_release_allowed"]
+        strict = dict(case.arguments["scientific_spec"], force_threshold_ev_per_ang=0.001)
+        failed = call_mcp_tool(process, tool, dict(args, scientific_spec=strict), 2)
+        assert failed["status"] == "blocked" and not failed["scientific_qualification_passed"]
+        assert not failed["stage_response"]["scientific_qualification_passed"]
+
+
 def test_public_collected_source_reaches_actual_assessment_and_continuation(
     science_source_case, monkeypatch
 ):
@@ -338,6 +382,14 @@ def test_public_collected_source_reaches_actual_assessment_and_continuation(
     assert assessment["scientific_qualification_passed"] is True
     assert assessment["qualification_ceiling"] == "engineering_validation"
     assert assessment["publication_ready"] is False
+    stage = assessment["stage_response"]
+    assert stage["source_mode"] == "real.local" and stage["backend"] == "local.file"
+    assert stage["output_hash"] == hashlib.sha256(case.payloads["OUTCAR"]).hexdigest()
+    assert stage["execution_completed"] and stage["output_parsed"] and stage["integrity_passed"]
+    assert stage["scientific_qualification_passed"] and stage["evidence_recorded"]
+    assert stage["qualification_ceiling"] == assessment["qualification_ceiling"]
+    assert not stage["scheduler_accepted"] and not stage["claim_release_allowed"]
+    assert not stage["blockers"]
     assert "chem.compute.retained-vasp-collection.v1" not in json.dumps(assessment)
     from project_tasks import latest_task, save_task_event, task_recovery_card
 
