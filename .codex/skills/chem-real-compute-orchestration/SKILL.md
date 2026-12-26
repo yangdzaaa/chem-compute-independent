@@ -23,6 +23,8 @@ For interpreting scheduler outcomes, retrieve `review:R17` and `review:R18`, or 
 
 进程回执的 stdout_bytes_seen 和 stdout_sha256 描述收到的流。普通日志仅展示尾部，检查 stdout_truncated。清单等结构化回读发生 structured_stdout_truncated 时分批查询或走完整文件传输并核对文件哈希。超时或非零退出不能用局部输出推断数据完整，提交状态不明先对账。
 
+项目回收返回 `partial` 时只使用 `artifacts` 中已核对远端清单和本地哈希的文件。按原任务再次执行 `collect`，相同内容可复用。清单不可读时先恢复只读核查，同名文件冲突时保留原件。日志回读失败单独显示 `unavailable`，不能据此判断计算失败。启动诊断和信号扫描需要额外读取文件开头或扫描记录，只有尾部缓存时应补读。作业重排队后需核对新的 `allocation_epoch` 和最新日志，旧进度不能证明重启成功。
+
 独立批次和接管批次按 `progress.next_offset` 续页，不能按预览显示的行数跳转。提交时连接中断先按 `progress.reconcile_task_ids` 对账。若摘要只含 `reconcile_task_ids_count`，用原引用和 `result_path=["progress","reconcile_task_ids"]` 取回任务 ID。准备失败与提交回执不明分开处置，其他独立项按 `failure_policy` 继续。
 
 每行提供非空字符串 `task_id` 和独立目录 `remote_workdir`。引擎准备时缺少依赖只影响该项。远程提交超时、空回执或仅收到 `submitted` 却没有作业号时，保留前面成功项的回执，先按原目录对账，避免重投。
@@ -71,6 +73,12 @@ Concurrent downloads can report `destination_file_busy`. Wait for the existing w
 
 Query exact array elements together. JobId identifies the requested element and SchedulerJobId preserves the controller allocation number for array elements. A missing element, truncated response or compressed pending range requires a later observation. All jobs in a Slurm monitor poll share its timeout, including subsecond time left for an individual read. Never resubmit from absence alone.
 
+For a queue check, `timeout_seconds` covers the first read, a transient reconnect and rechecks for missing IDs. If `completeness` is partial, retain matching rows and inspect `missing_job_ids`, `workdir_mismatch_job_ids` and `rechecks`. Retry only the unresolved observations. When using `remote_job_detail`, accounting can fail independently of the controller. Check each source in `failed_by_job`.
+
+```json mcp=remote_slurm_queue case=verify_directory
+{"server":"remote-cluster","tool":"remote_slurm_queue","arguments":{"own_jobs_only":true,"expected_jobs":{"123_0":"/project/run_a","123_1":"/project/run_b"},"timeout_seconds":30}}
+```
+
 For submitted jobs with a UTC receipt and jobs recovered from an exact submit lock with `submit_time_clock="UTC"`, compare SubmitTime in UTC. Historical adoptions retain the site clock. A different active time and accounting time for the same ID leave an interrupted submission unresolved. Reconcile the exact job, owner and resolved work directory before retrying. Do not manually offset a timestamp.
 
 For local scheduler logs request just the last lines. A truncated byte window may cut the first line. Read the original artifact before interpreting a missing marker. For remote reads use `backend="remote"`, the configured target and the authorized absolute `remote_root` containing the log.
@@ -93,11 +101,27 @@ A relative Slurm Command such as ./run.sbatch cannot establish an absolute work 
 
 For repeated observations of exact IDs on one target, group them in a single background monitor with monitor_kind=slurm. It shares the controller connection and requests accounting only for unresolved or inactive allocations. Inspect errors_by_job before acting. A partial read never authorizes resubmission.
 
+The SSH/Slurm runner retains a pending intent across interrupted calls. Recovery across processes needs the durable store. A timeout, multiple receipts, or an unbound cluster-qualified job number requires reconciliation on the original target and directory. For a failed poll, retry observation of the same handle. An accepted cancellation still needs a terminal observation.
+
+A failed identity probe blocks staging. A missing, truncated or timed-out cancellation reply leaves the action unconfirmed. Reconcile it before another scheduler change. A failed manifest read leaves the last scheduler state intact. A confirmed Slurm `TIMEOUT` ends that allocation and requires recovery planning.
+
+When `submission_uncertain=true`, match the target, owner, directory, job ID and submission time before proceeding. Never retry submission on a mismatched identity. A suspended, held or requeued job can still use its directory and project allocation. The [squeue state filter](https://slurm.schedmd.com/squeue.html) includes these reservations in the admission check.
+
+If a worker is interrupted, read its status and pass `latest_snapshot_ref` as `snapshot_ref` with `action="snapshot"` on the same monitor. Verify the returned hash against `monitor.last_snapshot_sha256`. A missing or stale snapshot cannot confirm completion. Use `action="recover"` on that monitor after verifying its binding. `SPECIAL_EXIT` can be held for requeue. Treat `PREEMPTED` as terminal only with explicit `Requeue=0`. A clipped state, conflicting records or `REVOKED` require another observation. See [Slurm state codes](https://slurm.schedmd.com/job_state_codes.html) and [sbatch receipts](https://slurm.schedmd.com/sbatch.html).
+
+```json mcp=chem_compute_background_monitor case=inspect_interruption
+{"action":"status","project_root":"/project","monitor_id":"monitor.test"}
+```
+
 Use `chem_compute_background_monitor(action="events", monitor_id=..., limit=20, unhandled_only=true)` to read the newest unread events. Acknowledge only processed IDs and repeat until empty. Events from one poll share an immutable snapshot. Fetch each distinct `snapshot_ref` once, checking per-job state and exit code separately. The worker reduces its probe timeout near the monitor deadline. An expired monitor does not cancel a job. A completed monitor stays completed on late status, stop or worker calls.
 
 Startup recovery isolates damaged monitor records. If `worker_status_unknown` appears, check the exact worker process and its recorded PID before restoring monitoring. Other monitors can continue. A missing or damaged heartbeat cannot establish that a job stopped.
 
 Use one row per physical node for planning. Check query counts, parse failures and eligible_for_full_node_submit. Missing partitions stay unknown regardless of CPU count. Conflicting rows cannot establish availability. Raw rows remain available with dedupe=false. With include_gpu, gres and gres_used are Slurm strings. Missing or incomplete GRES data gives no device count. For a compact view select fields such as nodes.state and nodes.partitions on the outer call. Node names and parse status are retained. Check omitted rows and retrieve the stored result when needed.
+
+For `include_gpu=true`, the same query handles delimited and fixed-width Slurm output. Require `parse_status="valid"` before comparing nodes. A partial or invalid snapshot cannot establish GPU availability. For CPU-only planning retry with `include_gpu=false` and check CPU state and partition eligibility separately.
+
+For ordinary jobs, compare the request with `effective_cpus` per node and check `schedulable_idle_cpus` for current CPU headroom. Both can be null when the controller lacks specialization information or disagrees with `sinfo`. Zero means no headroom. Raw `cpus`, `cpu_state`, CPU groups and whole-node idle flags alone cannot establish capacity. [Slurm core specialization](https://slurm.schedmd.com/core_spec.html) may reserve all apparently idle CPUs. `CPUEfctv` already accounts for those reservations. Memory, GRES, partition and account limits still apply.
 
 VASP strategy and canonical Gaussian preflight use one scheduler snapshot per check. They filter by requested partitions before ranking, and match active allocations by exact hostname. If queue_snapshot_unavailable appears, repeat the observation and reconcile existing jobs in the work directory before retrying. A failed or truncated queue cannot establish that a submission is safe.
 
@@ -171,6 +195,12 @@ This skill applies before any real:
 ## 任务查询与按需读取
 
 用 `remote-cluster.remote_project_tree` 查看目录时先传已确认的 `project_root`、`backend="remote"`、`max_depth=0`、`max_entries=1` 核对根目录及属主。根目录计一项，符号链接不展开。只有 `status="ok"` 且 `truncated=false` 才能判断指定深度内的清单完整。截断时按子目录分批读取，失败时核对路径和权限，不依据部分清单判断产物缺失或清理目录。
+
+旧节点缺少 `head -z` 时自动使用 Bash 按 NUL 分隔记录。核对 `entries[0]` 的 `type="dir"`、`owner` 和 `path`，再结合目标上的 `whoami` 和 `pwd` 结果确认归属和物理路径。深度为零时无法判断子目录是否存在。
+
+```json mcp=remote_project_tree case=root_owner
+{"server":"remote-cluster","tool":"remote_project_tree","arguments":{"backend":"remote","target":"cluster-alias","project_root":"/project","max_depth":0,"max_entries":1}}
+```
 
 实时监控时首次用 `chem_compute_project_status` 传 `task_ids` 或 `status_scope="project"`。后续直接用返回的 `next_observation` 查询变化，保留原项目与执行模式，无需再发整批映射。当前快照翻页用 `next_page_cursor` 作为 `page_cursor`。也可带原筛选条件和上次的 `page_token` 值作为 `since_token`。单个 `task_id` 带增量条件时走单项概览。基线失效时按原选择重查，先核对 `source`、`issues`、计数和变化是否可判定。空变化列表不表示作业结束。
 

@@ -12,6 +12,11 @@ from typing import Any
 from chem_compute_core.file_output import publish_new_bytes, write_new_bytes
 from chem_compute_core.result_fields import select_result_fields
 from chem_compute_core.runtime_support import quote_linux
+from chem_compute_core.slurm_queue import (
+    SLURM_CLUSTER_SUFFIX,
+    SLURM_JOB_NUMBER,
+    SLURM_TERMINAL_STATES,
+)
 
 from chem_compute_ops import project_task_store as _store
 from chem_compute_ops._file_lock import project_file_lock
@@ -29,7 +34,6 @@ from chem_compute_ops.project_task_store import (
     CONTEXT_FIELDS,
     _calculation_id,
     _safe_input_identity,
-    _scheduler_terminal_stage,
     _task_authority_available,
     _task_authority_key,
     _task_authority_store,
@@ -44,6 +48,7 @@ from chem_compute_ops.project_task_store import (
     task_directory,
     task_recovery_card,
 )
+from chem_compute_ops.remote_slurm_monitor import confirmed_slurm_state
 from chem_compute_ops.task_record_storage import (
     IMPORTED_EVENT_SCOPE,
     SUBMIT_LOCK,
@@ -236,9 +241,17 @@ class _ProjectTaskActions:
 
     def _scheduler_request(self, **kwargs: Any) -> dict[str, Any]:
         try:
-            return self.executor(**kwargs)
+            receipt = self.executor(**kwargs)
         except Exception as exc:
             return {"status": "unknown", "error": type(exc).__name__}
+        if not isinstance(receipt, dict):
+            return {"status": "unknown", "error": "scheduler_receipt_missing"}
+        if receipt.get("status") == "completed" and (
+            receipt.get("timed_out") or receipt.get("exit_code", 0) != 0
+            or (kwargs["tool_id"] != "squeue" and receipt.get("stdout_truncated"))
+        ):
+            return {**receipt, "status": "unknown", "error": "scheduler_receipt_incomplete"}
+        return receipt
 
     def _pending_action(self, job_id: str) -> dict[str, Any]:
         return {**self.blocked("scheduler_action_requires_reconciliation"),
@@ -664,6 +677,7 @@ class _ProjectTaskActions:
             (record.get("preparation_plan") or {}).get("engine_adapter_version") == "chem.compute.md.prepared-tpr.v1"
         ) else SUBMIT_LOCK
         lock_path = str(scheduler_workdir).rstrip("/") + "/" + lock_name + "/job-id"
+        lock_pattern = "^" + SLURM_JOB_NUMBER + "(_[0-9]{1,20})?" + SLURM_CLUSTER_SUFFIX + "$"
         command = "\n".join(
             [
                 "set -euo pipefail",
@@ -675,9 +689,10 @@ class _ProjectTaskActions:
                 'printf "ACCOUNT_USER=%s\\n" "$(id -un)"',
                 "lock_job=''",
                 f"if test -f {quote_linux(lock_path)} && test ! -L {quote_linux(lock_path)}; then",
-                f"lock_job=$(head -c 128 -- {quote_linux(lock_path)})",
+                f"lock_pattern={quote_linux(lock_pattern)}",
+                f"lock_job=$(head -c 129 -- {quote_linux(lock_path)})",
+                'if (( ${#lock_job} > 128 )) || [[ ! "$lock_job" =~ $lock_pattern ]]; then lock_job=""; fi',
                 "lock_job=${lock_job%%;*}",
-                "if [[ ! \"$lock_job\" =~ ^[0-9]+(_[0-9]+)?$ ]]; then lock_job=''; fi",
                 *(
                     [f'if test -n "$lock_job"; then lock_job="${{lock_job}}_{array_index}"; fi']
                     if array_index is not None
@@ -817,10 +832,17 @@ class _ProjectTaskActions:
                     "next_action": "reconcile", "submission_uncertain": bool(record.get("submission_uncertain"))}
         if execution.get("stdout_truncated"):
             return {**self.blocked("scheduler_reconciliation_output_truncated"),
+                    "submission_uncertain": bool(record.get("submission_uncertain")),
                     "next_action": "reconcile", "released_unsent_actions": released}
         if actual != workdir:
             return {**self.blocked("scheduler_reconciliation_workdir_mismatch"), "execution": execution}
         expected_owner = historical_job.get("owner") or (record.get("scheduler_identity") or {}).get("owner") or owner
+        # Legacy adopted jobs may only report the owner in accounting.
+        # Their shell guard already requires the bound account. A lost
+        # submission still needs explicit ownership before binding a new ID.
+        if expected_owner and owner != expected_owner and (owner is not None or not record.get("job_ids")):
+            return {**self.blocked("scheduler_reconciliation_owner_mismatch"), "next_action": "reconcile",
+                    "submission_uncertain": bool(record.get("submission_uncertain"))}
         accounting = {}
         accounting_times = {}
         requeue_candidates = {}
@@ -924,7 +946,7 @@ class _ProjectTaskActions:
         active_jobs = set(matches)
         terminal_jobs = {
             job for job, row in accounting.items() if not queue_unavailable
-            and job not in active_jobs and _scheduler_terminal_stage(row.get("state"))
+            and job not in active_jobs and confirmed_slurm_state(row) in SLURM_TERMINAL_STATES
         }
         if not indexed_jobs and len(set(matches)) > 1:
             return {**self.blocked("scheduler_reconciliation_ambiguous_jobs"),
@@ -971,7 +993,8 @@ class _ProjectTaskActions:
             # cancellation and observation must reject a later reuse of the
             # same number, owner and directory. Never invent a receipt time.
             if (len(indexed_jobs) == 1 and not queue_unavailable and owner and owner == expected_owner
-                    and (not identity or (identity_job == indexed_jobs[0] and identity.get("submission_received_at_utc")))
+                    and (not identity or (identity.get("submission_received_at_utc")
+                         and (identity.get("job_id") is None or identity_job == indexed_jobs[0])))
                     and not identity.get("submit_time")):
                 job = indexed_jobs[0]
                 stamp = accounting_times.get(job) or queue_times.get(job)

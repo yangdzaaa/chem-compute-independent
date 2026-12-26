@@ -7,6 +7,33 @@ import shlex
 
 # Login shell defaults can silently impose a dependency even without -d.
 CLEAR_SLURM_DEPENDENCY_ENV = "unset SBATCH_DEPENDENCY SBATCH_KILL_INV_DEP"
+# Common subset of Python and Bash extended regular expressions. A project
+# lock may also name an array element. sbatch itself returns the parent ID.
+SLURM_JOB_NUMBER = r"[1-9][0-9]{0,19}"
+SLURM_CLUSTER_SUFFIX = r"(;[A-Za-z0-9_.-]+)?"
+SLURM_TERMINAL_STATES = frozenset({
+    "BOOT_FAIL", "CANCELLED", "COMPLETED", "DEADLINE", "FAILED", "NODE_FAIL",
+    "OOM", "OUT_OF_MEMORY", "TIMEOUT",
+})
+
+
+def active_queue_command(*, count_nodes: bool) -> str:
+    """Keep reservations for suspended jobs, requeues and unrecognized states.
+
+    Request all states once. Naming newer flags directly can break squeue on
+    old clients. Only discard rows with a complete, unambiguous terminal state.
+    PREEMPTED alone cannot rule out a requeue.
+    """
+    columns = "%i|%Z|%D|%j|%u" if count_nodes else "%j|%Z"
+    terminal = "|".join(sorted(SLURM_TERMINAL_STATES))
+    select = (
+        f"NF == {columns.count('|') + 2} " + "{ "
+        f"if ($NF ~ /^({terminal})$/) next; " + 'sub(/[|][^|]*$/, "") } {print}'
+    )
+    return (
+        "set -o pipefail; squeue --noheader " + ("--array " if count_nodes else "")
+        + f"--states=all --format='{columns}|%T' | awk -F '[|]' " + shlex.quote(select)
+    )
 
 
 def validate_dependency(value: str) -> str:
@@ -52,7 +79,7 @@ print(reserved)
         'exec 9>"$root/.chem-compute-queue.lock"',
         "flock -x -w 30 9",
         'queue_owner=$(id -un)',
-        'queue=$(squeue --noheader --array --states=PENDING,RUNNING,CONFIGURING,COMPLETING --format="%i|%Z|%D|%j|%u")',
+        f'queue=$({active_queue_command(count_nodes=True)})',
         'queue_conflict_rows=$(while IFS="|" read -r job directory nodes name owner; do '
         'test -z "$job" || printf "%s|%s\\n" "$name" "$directory"; done <<< "$queue")',
         'reserved_nodes=$(printf "%s\\n" "$queue" | python3 -c '

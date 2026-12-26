@@ -190,7 +190,7 @@ def scheduler_observation_tools(_handlers) -> list[ToolSpec]:
     return [
         ToolSpec(
             name="remote_slurm_queue",
-            description="Return a stable parsed Slurm queue view for project/user filtering.",
+            description="Read a Slurm queue with project/user filters. The timeout covers reconnects and expected-job rechecks. Partial results cannot establish absence.",
             input_schema=object_schema(
                 {
                     "target": {"type": "string"},
@@ -221,7 +221,7 @@ def scheduler_observation_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_node_status",
-            description="Return physical Slurm nodes. Set dedupe=false for per-partition rows, include_gpu=true for raw GRES and usage.",
+            description="Return Slurm nodes. cpus and cpu_state are raw sinfo values. For ordinary allocations use effective_cpus and schedulable_idle_cpus (null if unknown). Set dedupe=false for partition rows, include_gpu=true for raw GRES and usage. Check parse_status and query.parse_failure_count. Missing GRES usage is unknown.",
             input_schema=object_schema(
                 {
                     "target": {"type": "string"},

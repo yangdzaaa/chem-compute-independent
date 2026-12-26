@@ -15,6 +15,8 @@ from typing import Any
 
 from chem_compute_core.runtime_support import quote_linux_args, remote_read_path_blocker
 
+from chem_compute_ops.remote_artifact_manifest import _reject_constant, _unique_object
+
 LOG_TAIL_MAX_BYTES = 32768
 LOG_TAIL_MAX_FILES = 4
 LOG_TAIL_FRAME_LIMIT = LOG_TAIL_MAX_FILES * (LOG_TAIL_MAX_BYTES * 2 + 1024)
@@ -124,10 +126,21 @@ def build_remote_log_tail_command(*, workdir: str, names: list[str], remote_root
         or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}", name) for name in names)
     ):
         raise ValueError("log_tail_request_invalid")
+    versions = {}
+    for row in previous or []:
+        name = row.get("name")
+        if name not in names or row.get("status") != "observed" or not row.get("file_version"):
+            continue
+        # An unchanged tail says nothing about earlier startup or MPI failures.
+        if name.startswith("slurm-") and name.endswith(".out"):
+            if (launch_only or scan_signals) and "head" not in row:
+                continue
+            if scan_signals and "scan" not in row:
+                continue
+        versions[name] = row["file_version"]
     return quote_linux_args(
         ["python3", "-c", _TAIL_SOURCE, workdir, json.dumps(names), str(LOG_TAIL_MAX_BYTES),
-         json.dumps({row["name"]: row["file_version"] for row in previous or []
-                     if row.get("status") == "observed" and row.get("file_version")}),
+         json.dumps(versions),
          "signals" if scan_signals else "launch" if launch_only else "tail"]
     )
 
@@ -138,7 +151,7 @@ def decode_remote_log_tails(stdout: str, *, names: list[str],
     if len(stdout.encode("utf-8")) > LOG_TAIL_FRAME_LIMIT:
         raise ValueError("log_tail_response_too_large")
     try:
-        value = json.loads(stdout)
+        value = json.loads(stdout, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
         rows = value["files"]
         if value["schema"] != _SCHEMA or not isinstance(rows, list):
             raise ValueError
@@ -211,12 +224,13 @@ def decode_remote_log_tails(stdout: str, *, names: list[str],
                 if "file_version" in row:
                     if (not isinstance(row["file_version"], list) or len(row["file_version"]) != 5
                             or any(type(value) is not int or value < 0 for value in row["file_version"])
-                            or row["file_version"][2] != row["size_bytes"]):
+                            or row["file_version"][2:4] != [row["size_bytes"], row["mtime_ns"]]
+                            or row.get("last_line_complete") is not (not content or content.endswith(b"\n"))):
                         raise ValueError
                     metadata["file_version"] = row["file_version"]
                     metadata["last_line_complete"] = row.get("last_line_complete") is True
                     metadata["reused"] = False
             decoded.append(metadata)
         return decoded
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
         raise ValueError("log_tail_response_invalid") from exc

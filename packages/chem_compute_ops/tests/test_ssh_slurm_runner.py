@@ -494,6 +494,7 @@ def test_ssh_slurm_runner_delegates_submit_poll_logs_collect_and_cancel(tmp_path
         )
     )
     assert cancelled.cancellation_accepted is True
+    assert cancelled.queue_status.state == RunnerQueueState.RUNNING
     assert cancelled.authorization_receipt_ref is not None
     assert [call[2][0] for call in executor.calls] == [
         "sbatch",
@@ -563,7 +564,8 @@ def test_ssh_slurm_runner_lifecycle_results_bind_event_artifact_and_evidence_ref
     assert submitted.queue_status.state == RunnerQueueState.SUBMITTED
     assert observed.state == RunnerQueueState.RUNNING
     assert collection.queue_status.state == RunnerQueueState.RUNNING
-    assert cancelled.queue_status.state == RunnerQueueState.CANCELLED
+    assert cancelled.cancellation_accepted
+    assert not cancelled.queue_status.is_terminal
     assert {
         submitted.queue_status.run_id,
         observed.run_id,
@@ -891,10 +893,117 @@ def test_ssh_slurm_runner_classifies_submission_timeout(tmp_path) -> None:
     submitted = runner.submit(_request(tmp_path, _authorization()))
 
     assert submitted.run_handle is None
-    assert submitted.queue_status.state == RunnerQueueState.FAILED
+    assert not submitted.queue_status.is_terminal
     assert submitted.failure is not None
     assert submitted.failure.kind == RunnerFailureKind.TIMEOUT
+    assert not submitted.failure.retryable
+    assert submitted.failure.details["submission_uncertain"]
     assert len(executor.calls) == 1
+
+
+@pytest.mark.parametrize("receipt", [
+    RemoteCommandResult(0, "Submitted batch job 42\nSubmitted batch job 43\n"),
+    RemoteCommandResult(0, "Submitted batch job 42_3"),
+    RemoteCommandResult(0, "last run: Submitted batch job 42"),
+    RemoteCommandResult(0, "Submitted batch job 0"),
+    RemoteCommandResult(0, "42"),
+    RemoteCommandResult(0, ""),
+    RemoteCommandResult(255, "Submitted batch job 42"),
+    RemoteCommandResult(124, "Submitted batch job 42", timed_out=True),
+])
+def test_uncertain_submission_never_reissues_in_same_runner(tmp_path, receipt):
+    executor = RecordingRemoteExecutor([receipt, RemoteCommandResult(0, "Submitted batch job 999")])
+    runner = _runner(executor)
+    request = _request(tmp_path, _authorization())
+    result = runner.submit(request)
+    assert result.run_handle is None and not result.queue_status.is_terminal
+    assert result.failure.details["submission_uncertain"] and not result.failure.retryable
+    with pytest.raises(RuntimeError, match="unresolved"):
+        runner.submit(request)
+    assert len(executor.calls) == 1
+
+
+def test_reentrant_submit_during_disconnect_cannot_issue_second_command(tmp_path, monkeypatch):
+    executor = RecordingRemoteExecutor([])
+    runner = _runner(executor)
+    request = _request(tmp_path, _authorization())
+    calls = []
+
+    def disconnect(**kwargs):
+        calls.append(kwargs)
+        assert len(calls) == 1
+        with pytest.raises(RuntimeError, match="unresolved"):
+            runner.submit(request)
+        raise ConnectionResetError
+
+    monkeypatch.setattr(executor, "run", disconnect)
+    with pytest.raises(ConnectionResetError):
+        runner.submit(request)
+    with pytest.raises(RuntimeError, match="unresolved"):
+        runner.submit(request)
+    assert len(calls) == 1
+
+
+def test_process_local_replay_preserves_original_handle_and_blocks_changed_request(tmp_path):
+    executor = RecordingRemoteExecutor([RemoteCommandResult(0, "42\n"), RemoteCommandResult(0, "43\n")])
+    runner = _runner(executor)
+    request = _request(tmp_path, _authorization())
+    request.input_bundle.command_preview.insert(1, "--parsable")
+    accepted = runner.submit(request)
+    assert accepted.run_handle.external_id == "42"
+    assert runner.submit(request) == accepted
+    request.input_bundle.command_preview[-1] = "changed.sh"
+    with pytest.raises(ValueError, match="identity conflict"):
+        runner.submit(request)
+    assert len(executor.calls) == 1
+
+
+@pytest.mark.parametrize("reply", [
+    RemoteCommandResult(0, "COMPLETED\nRUNNING\n"),
+    RemoteCommandResult(0, "COMPLETED+"),
+    RemoteCommandResult(0, "COMPLETED unexpected"),
+    RemoteCommandResult(0, "SPECIAL_EXIT"),
+    RemoteCommandResult(0, "PREEMPTED"),
+    RemoteCommandResult(0, "REVOKED"),
+    RemoteCommandResult(0, "REQUEUED"),
+    RemoteCommandResult(0, "SUSPENDED"),
+    RemoteCommandResult(0, "unknown"),
+    RemoteCommandResult(124, "COMPLETED", timed_out=True),
+    RemoteCommandResult(255, "COMPLETED"),
+])
+@pytest.mark.parametrize("accounting", [False, True])
+def test_unconfirmed_poll_can_resume_without_releasing_job(tmp_path, reply, accounting):
+    responses = [RemoteCommandResult(0, "Submitted batch job 123\n")]
+    if accounting:
+        responses.append(RemoteCommandResult(0))
+    executor = RecordingRemoteExecutor([*responses, reply, RemoteCommandResult(0, "RUNNING\n")])
+    runner = _runner(executor)
+    auth = _authorization()
+    handle = runner.submit(_request(tmp_path, auth)).run_handle
+    request = RunnerPollRequest(run_handle=handle, authorization=auth)
+    status = runner.poll(request)
+    assert not status.is_terminal
+    assert status.queue_position is None
+    assert runner.poll(request).state == RunnerQueueState.RUNNING
+    assert sum(call[2][0] == "sbatch" for call in executor.calls) == 1
+
+
+@pytest.mark.parametrize("result", [RemoteCommandResult(255), RemoteCommandResult(124, timed_out=True)])
+def test_lost_cancellation_receipt_must_be_observed_before_retry(tmp_path, result):
+    executor = RecordingRemoteExecutor([
+        RemoteCommandResult(0, "Submitted batch job 123\n"), result,
+        RemoteCommandResult(0, "CANCELLED by 1000\n"),
+    ])
+    runner = _runner(executor)
+    auth = _authorization()
+    handle = runner.submit(_request(tmp_path, auth)).run_handle
+    cancelled = runner.cancel(RunnerCancelRequest(
+        request_id="ssh-slurm-cancel-001", run_handle=handle, authorization=auth,
+        reason="fixture cancellation",
+    ))
+    assert not cancelled.queue_status.is_terminal and not cancelled.failure.retryable
+    assert cancelled.failure.details["cancellation_uncertain"]
+    assert runner.poll(RunnerPollRequest(run_handle=handle, authorization=auth)).state == RunnerQueueState.CANCELLED
 
 
 def test_ssh_slurm_runner_uses_sacct_for_terminal_timeout_classification(tmp_path) -> None:
@@ -917,6 +1026,7 @@ def test_ssh_slurm_runner_uses_sacct_for_terminal_timeout_classification(tmp_pat
     assert status.state == RunnerQueueState.FAILED
     assert status.failure is not None
     assert status.failure.kind == RunnerFailureKind.TIMEOUT
+    assert not status.failure.retryable
     assert [call[2][0] for call in executor.calls] == ["sbatch", "squeue", "sacct"]
 
 
@@ -932,13 +1042,13 @@ def test_ssh_slurm_runner_uses_sacct_for_terminal_timeout_classification(tmp_pat
         (
             "poll",
             RunnerFailureKind.SCHEDULER_UNREACHABLE,
-            RunnerQueueState.FAILED,
+            RunnerQueueState.OBSERVED,
             True,
         ),
         (
             "collect",
             RunnerFailureKind.COLLECTION_FAILED,
-            RunnerQueueState.FAILED,
+            RunnerQueueState.SUBMITTED,
             True,
         ),
         (

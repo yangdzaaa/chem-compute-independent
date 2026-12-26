@@ -8,6 +8,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
+from threading import Lock
 from typing import Protocol
 
 from chem_compute_core.authorization import (
@@ -62,6 +63,7 @@ from chem_compute_ops.remote_artifact_manifest import (
     parse_artifact_manifest,
     validate_manifest_request,
 )
+from chem_compute_ops.remote_slurm_monitor import SLURM_TERMINAL_STATES, confirmed_slurm_state
 
 SSH_SLURM_TRANSPORT_PROFILE_VERSION = "chem_compute_ops.ssh_slurm_transport_profile.v1"
 SSH_SLURM_RUN_STATE_VERSION = "chem_compute_ops.ssh_slurm_run_state.v1"
@@ -286,7 +288,7 @@ class SshSlurmRunner(RunnerPort):
     and handle recovery. The caller owns the store's project/evidence scope.
     Unresolved intents require reconciliation; they are never auto-submitted.
     Recovery needs the complete original handle and current action authority.
-    Without the pair, the existing process-local behavior is retained.
+    Without the pair, replay protection covers this runner instance only.
     """
 
     def __init__(
@@ -324,6 +326,8 @@ class SshSlurmRunner(RunnerPort):
         self.plugin_id = profile.plugin_id
         self.command_timeout_seconds = profile.command_timeout_seconds
         self._runs: dict[str, _RemoteRunRecord] = {}
+        self._local_submissions: dict[str, _StoredSubmission] = {}
+        self._submission_lock = Lock()
         self._observed_submissions: dict[str, DurableStateRecord] = {}
         self._observed_collections: dict[str, DurableStateRecord] = {}
         self._authorization_receipts = AuthorizationReceiptJournal()
@@ -387,26 +391,33 @@ class SshSlurmRunner(RunnerPort):
         if remote_workdir is None:
             raise ValueError("remote execution binding admitted without a workdir")
 
-        intent = None
+        intent = _StoredSubmission(
+            transport_profile=self.transport_profile,
+            request=request,
+            authorization_receipt=self.get_authorization_receipt(decision.receipt_ref),
+        )
         intent_revision = 0
-        if self._state_store is not None:
-            previous = self._read_submission(run_id)
-            if previous is not None:
-                _, stored = previous
+        # Reserve before transport. A duplicate while the first caller is still
+        # waiting for SSH must not launch another job or block unrelated runs.
+        with self._submission_lock:
+            if self._state_store is None:
+                stored = self._local_submissions.get(run_id)
+            else:
+                previous = self._read_submission(run_id)
+                stored = previous[1] if previous is not None else None
+            if stored is not None:
                 if stored.request.model_dump(exclude={"requested_at"}) != request.model_dump(
                     exclude={"requested_at"}
                 ):
-                    raise ValueError("durable runner submission identity conflict")
+                    raise ValueError("runner submission identity conflict")
                 if stored.result is None:
-                    raise RuntimeError("durable runner submission unresolved; do not resubmit")
+                    raise RuntimeError("runner submission unresolved; do not resubmit")
                 self._restore_submission(run_id, stored)
                 return stored.result.model_copy(deep=True)
-            intent = _StoredSubmission(
-                transport_profile=self.transport_profile,
-                request=request,
-                authorization_receipt=self.get_authorization_receipt(decision.receipt_ref),
-            )
-            intent_revision = self._write_submission(run_id, intent, expected_revision=0)
+            if self._state_store is None:
+                self._local_submissions[run_id] = intent
+            else:
+                intent_revision = self._write_submission(run_id, intent, expected_revision=0)
 
         result = self.executor.run(
             target=self.target,
@@ -414,37 +425,34 @@ class SshSlurmRunner(RunnerPort):
             command=command,
             timeout_seconds=self.command_timeout_seconds,
         )
-        if result.timed_out:
+        job_id = _submitted_job_id(result.stdout, parsable="--parsable" in command)
+        if result.timed_out or result.return_code != 0 or job_id is None:
+            rejected = (
+                not result.timed_out and 0 < result.return_code < 124 and not result.stdout.strip()
+                and result.stderr.lstrip().lower().startswith(
+                    ("sbatch: error: batch job submission failed: invalid ", "sbatch rejected")
+                )
+            )
+            kind = RunnerFailureKind.SUBMISSION_REJECTED if rejected else RunnerFailureKind.UNKNOWN
             failure = _failure(
                 run_id=run_id,
-                kind=RunnerFailureKind.TIMEOUT,
-                message="SSH/Slurm submission timed out.",
-                retryable=True,
-            )
-            return RunnerSubmitResult(
-                request_id=request.request_id,
-                queue_status=_queue_status(
-                    run_id,
-                    RunnerQueueState.FAILED,
-                    failure,
-                    decision.receipt_ref,
+                kind=RunnerFailureKind.TIMEOUT if result.timed_out else kind,
+                message=(
+                    _command_failure_message("SSH/Slurm submission", result) if rejected else
+                    "SSH/Slurm submission unresolved. Reconcile the original directory before retrying."
                 ),
-                failure=failure,
-                authorization_receipt_ref=decision.receipt_ref,
-            )
-        job_id = _submitted_job_id(result.stdout)
-        if result.return_code != 0 or job_id is None:
-            failure = _failure(
-                run_id=run_id,
-                kind=RunnerFailureKind.SUBMISSION_REJECTED,
-                message=_command_failure_message("SSH/Slurm submission", result),
                 retryable=False,
+                details={
+                    "submission_uncertain": not rejected,
+                    "return_code": result.return_code,
+                    **({"candidate_job_id": job_id} if job_id else {}),
+                },
             )
             return RunnerSubmitResult(
                 request_id=request.request_id,
                 queue_status=_queue_status(
                     run_id,
-                    RunnerQueueState.FAILED,
+                    RunnerQueueState.FAILED if rejected else RunnerQueueState.BLOCKED,
                     failure,
                     decision.receipt_ref,
                 ),
@@ -485,137 +493,72 @@ class SshSlurmRunner(RunnerPort):
             canonical_execution_context=handle.canonical_execution_context,
             canonical_execution_chain=handle.canonical_execution_chain,
         )
-        if intent is not None:
-            accepted = intent.model_copy(update={"result": submitted})
-            validate_runner_submit_result(submitted, request=intent.request)
-            self._write_submission(run_id, accepted, expected_revision=intent_revision)
-        self._runs[run_id] = _RemoteRunRecord(
-            handle=handle.model_copy(deep=True),
-            state=RunnerQueueState.SUBMITTED,
-            remote_workdir=remote_workdir,
+        accepted = intent.model_copy(
+            update={"result": validate_runner_submit_result(submitted, request=intent.request)}
         )
+        with self._submission_lock:
+            if self._state_store is None:
+                self._local_submissions[run_id] = accepted
+            else:
+                self._write_submission(run_id, accepted, expected_revision=intent_revision)
+            self._restore_submission(run_id, accepted)
         return submitted
 
     def poll(self, request: RunnerPollRequest) -> RunnerQueueStatus:
         record = self._require_record(request.run_handle)
         queue_command, sacct_command = slurm_observation_commands(record.handle)
-        decision = self._authorization_decision(
-            authorization=request.authorization,
-            action="run.observe",
-            authoritative_refs=[record.handle.run_id],
-            command=queue_command,
-            requested_profile_id=record.handle.runner_profile_id,
-            now=request.requested_at,
-        )
-        if decision.failure is not None:
-            return _queue_status(
-                record.handle.run_id,
-                RunnerQueueState.BLOCKED,
-                decision.failure,
-                decision.receipt_ref,
-            )
-
-        result = self.executor.run(
-            target=self.target,
-            workdir=str(record.remote_workdir),
-            command=queue_command,
-            timeout_seconds=self.command_timeout_seconds,
-        )
-        if result.timed_out:
-            return _queue_status(
-                record.handle.run_id,
-                RunnerQueueState.FAILED,
-                _failure(
-                    run_id=record.handle.run_id,
-                    kind=RunnerFailureKind.TIMEOUT,
-                    message="SSH/Slurm queue poll timed out.",
-                    retryable=True,
-                ),
-                decision.receipt_ref,
-            )
-        if result.return_code != 0:
-            return _queue_status(
-                record.handle.run_id,
-                RunnerQueueState.FAILED,
-                _failure(
-                    run_id=record.handle.run_id,
-                    kind=RunnerFailureKind.SCHEDULER_UNREACHABLE,
-                    message=_command_failure_message("SSH/Slurm queue poll", result),
-                    retryable=True,
-                ),
-                decision.receipt_ref,
-            )
-
-        scheduler_output = result.stdout.strip()
-        if not scheduler_output:
-            accounting_decision = self._authorization_decision(
+        for command, label in ((queue_command, "queue"), (sacct_command, "accounting")):
+            decision = self._authorization_decision(
                 authorization=request.authorization,
                 action="run.observe",
                 authoritative_refs=[record.handle.run_id],
-                command=sacct_command,
+                command=command,
                 requested_profile_id=record.handle.runner_profile_id,
                 now=request.requested_at,
             )
-            if accounting_decision.failure is not None:
+            if decision.failure is not None:
                 return _queue_status(
                     record.handle.run_id,
                     RunnerQueueState.BLOCKED,
-                    accounting_decision.failure,
-                    accounting_decision.receipt_ref,
+                    decision.failure,
+                    decision.receipt_ref,
                 )
-            decision = accounting_decision
             result = self.executor.run(
                 target=self.target,
                 workdir=str(record.remote_workdir),
-                command=sacct_command,
+                command=command,
                 timeout_seconds=self.command_timeout_seconds,
             )
-            if result.timed_out:
+            if result.timed_out or result.return_code != 0:
                 return _queue_status(
                     record.handle.run_id,
-                    RunnerQueueState.FAILED,
+                    RunnerQueueState.OBSERVED,
                     _failure(
                         run_id=record.handle.run_id,
-                        kind=RunnerFailureKind.TIMEOUT,
-                        message="SSH/Slurm accounting poll timed out.",
+                        kind=(RunnerFailureKind.TIMEOUT if result.timed_out
+                              else RunnerFailureKind.SCHEDULER_UNREACHABLE),
+                        message=_command_failure_message(f"SSH/Slurm {label} poll", result),
                         retryable=True,
                     ),
                     decision.receipt_ref,
                 )
-            if result.return_code != 0:
-                return _queue_status(
-                    record.handle.run_id,
-                    RunnerQueueState.FAILED,
-                    _failure(
-                        run_id=record.handle.run_id,
-                        kind=RunnerFailureKind.SCHEDULER_UNREACHABLE,
-                        message=_command_failure_message("SSH/Slurm accounting poll", result),
-                        retryable=True,
-                    ),
-                    decision.receipt_ref,
-                )
-            scheduler_output = result.stdout.strip()
-            if not scheduler_output:
-                return _queue_status(
-                    record.handle.run_id,
-                    RunnerQueueState.FAILED,
-                    _failure(
-                        run_id=record.handle.run_id,
-                        kind=RunnerFailureKind.UNKNOWN,
-                        message="Slurm did not return an accounting state for the submitted job.",
-                        retryable=True,
-                    ),
-                    decision.receipt_ref,
-                )
+            value = result.stdout.strip().upper()
+            if value:
+                break
 
-        state = _scheduler_state(scheduler_output)
-        record.state = state
-        return _queue_status(
+        value = confirmed_slurm_state({"JobState": value})
+        state = _scheduler_state(value)
+        if state != RunnerQueueState.OBSERVED:
+            record.state = state
+        status = _queue_status(
             record.handle.run_id,
             state,
-            _scheduler_failure(record.handle.run_id, scheduler_output),
+            _scheduler_failure(record.handle.run_id, value, state),
             decision.receipt_ref,
         )
+        if not status.failure or state == RunnerQueueState.FAILED:
+            status.scheduler_state = value
+        return status
 
     def stream_logs(self, request: RunnerLogStreamRequest) -> list[RunnerLogChunk]:
         record = self._require_record(request.run_handle)
@@ -728,7 +671,7 @@ class SshSlurmRunner(RunnerPort):
                 artifact_bundle=ArtifactBundle(run_id=record.handle.run_id),
                 queue_status=_queue_status(
                     record.handle.run_id,
-                    RunnerQueueState.FAILED,
+                    record.state,
                     failure,
                     decision.receipt_ref,
                 ),
@@ -752,7 +695,7 @@ class SshSlurmRunner(RunnerPort):
                 artifact_bundle=ArtifactBundle(run_id=record.handle.run_id),
                 queue_status=_queue_status(
                     record.handle.run_id,
-                    RunnerQueueState.FAILED,
+                    record.state,
                     failure,
                     decision.receipt_ref,
                 ),
@@ -1067,11 +1010,13 @@ class SshSlurmRunner(RunnerPort):
             timeout_seconds=self.command_timeout_seconds,
         )
         if result.timed_out or result.return_code != 0:
+            uncertain = result.timed_out or result.return_code in {124, 255} or result.return_code < 0
             failure = _failure(
                 run_id=record.handle.run_id,
                 kind=RunnerFailureKind.CANCELLATION_FAILED,
                 message=_command_failure_message("SSH/Slurm cancellation", result),
-                retryable=True,
+                retryable=not uncertain,
+                details={"cancellation_uncertain": uncertain, "return_code": result.return_code},
             )
             return RunnerCancelResult(
                 request_id=request.request_id,
@@ -1087,7 +1032,8 @@ class SshSlurmRunner(RunnerPort):
                 authorization_receipt_ref=decision.receipt_ref,
             )
 
-        record.state = RunnerQueueState.CANCELLED
+        # scancel acknowledges a request. Only a subsequent poll can establish
+        # the terminal state (the job may also have finished before the signal).
         return RunnerCancelResult(
             request_id=request.request_id,
             run_handle=record.handle,
@@ -1443,8 +1389,7 @@ def _queue_status(
     return RunnerQueueStatus(
         run_id=run_id,
         state=state,
-        queue_position=1 if state == RunnerQueueState.QUEUED else None,
-        scheduler_state=f"SLURM_{state.value.upper()}",
+        scheduler_state=None if state == RunnerQueueState.OBSERVED else f"SLURM_{state.value.upper()}",
         failure=failure,
         authorization_receipt_ref=authorization_receipt_ref,
     )
@@ -1523,39 +1468,49 @@ def _slug(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "-", value).strip("-") or "unknown"
 
 
-def _submitted_job_id(stdout: str) -> str | None:
-    match = re.search(r"Submitted batch job\s+(\d+)", stdout)
+def _submitted_job_id(stdout: str, *, parsable: bool = False) -> str | None:
+    # This runner binds one numeric allocation to the configured target.
+    # A cluster-qualified ID cannot be silently redirected to a local ID.
+    prefix = "" if parsable else r"Submitted batch job[ \t]+"
+    match = re.fullmatch(prefix + r"([1-9][0-9]*)", stdout.strip())
     return match.group(1) if match else None
 
 
-def _scheduler_state(stdout: str) -> RunnerQueueState:
-    value = stdout.strip().upper().splitlines()[0].split()[0].split("+")[0]
-    if value in {"PENDING", "CONFIGURING"}:
+def _scheduler_state(value: str) -> RunnerQueueState:
+    if value in {"PENDING", "CONFIGURING", "REQUEUED", "REQUEUE_HOLD", "REQUEUE_FED", "SPECIAL_EXIT"}:
         return RunnerQueueState.QUEUED
     if value in {"RUNNING", "COMPLETING"}:
         return RunnerQueueState.RUNNING
     if value == "COMPLETED":
         return RunnerQueueState.COMPLETED
-    if value in {"CANCELLED", "PREEMPTED"}:
+    if value == "CANCELLED":
         return RunnerQueueState.CANCELLED
-    return RunnerQueueState.FAILED
+    if value in SLURM_TERMINAL_STATES:
+        return RunnerQueueState.FAILED
+    return RunnerQueueState.OBSERVED
 
 
-def _scheduler_failure(run_id: str, stdout: str) -> RunnerFailure | None:
-    value = stdout.strip().upper().splitlines()[0].split()[0].split("+")[0]
+def _scheduler_failure(run_id: str, value: str, state: RunnerQueueState) -> RunnerFailure | None:
     if value == "TIMEOUT":
         return _failure(
             run_id=run_id,
             kind=RunnerFailureKind.TIMEOUT,
             message="Slurm reported a timeout state.",
-            retryable=True,
+            retryable=False,
         )
-    if value in {"FAILED", "NODE_FAIL", "OUT_OF_MEMORY", "BOOT_FAIL"}:
+    if state == RunnerQueueState.FAILED:
         return _failure(
             run_id=run_id,
             kind=RunnerFailureKind.UNKNOWN,
             message=f"Slurm reported terminal state {value}.",
             retryable=False,
+        )
+    if value == "UNKNOWN":
+        return _failure(
+            run_id=run_id,
+            kind=RunnerFailureKind.UNKNOWN,
+            message="Slurm did not return a single confirmed allocation state. Poll again.",
+            retryable=True,
         )
     return None
 

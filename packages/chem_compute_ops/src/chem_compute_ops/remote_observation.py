@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import re
+import subprocess
+from collections.abc import Callable
+from time import monotonic
 from typing import Any
 
 from chem_compute_core.runtime_support import (
@@ -25,6 +28,19 @@ def slurm_accounting_unavailable(message: object) -> bool:
     return bool(re.search(SLURM_ACCOUNTING_UNAVAILABLE_PATTERN, str(message or ""), re.IGNORECASE))
 
 
+def run_observation(runner: Callable[..., JsonDict], **call: Any) -> JsonDict:
+    """Keep a failed probe local so an earlier independent read remains usable."""
+    try:
+        result = runner(**call)
+    except (OSError, subprocess.SubprocessError) as exc:
+        timed_out = isinstance(exc, (TimeoutError, subprocess.TimeoutExpired))
+        return {"status": "failed", "tool_id": call["tool_id"], "timed_out": timed_out,
+                "failure_class": "timeout" if timed_out else type(exc).__name__}
+    if not isinstance(result, dict):
+        return {"status": "failed", "tool_id": call["tool_id"], "failure_class": "probe_receipt_missing"}
+    return result
+
+
 def remote_text_or_fixture(
     arguments: JsonDict,
     remote_command: str,
@@ -32,6 +48,7 @@ def remote_text_or_fixture(
     tool_id: str,
     side_effect_level: str,
     preserve_stdout: bool = False,
+    clock: Callable[[], float] = monotonic,
 ) -> tuple[str, JsonDict]:
     fixture_stdout = arguments.get("fixture_stdout")
     if fixture_stdout is not None:
@@ -48,17 +65,25 @@ def remote_text_or_fixture(
         tool_id=tool_id,
         side_effect_level=side_effect_level,
     )
-    result = runner(**call)
-    retry = tool_id in {"sinfo", "squeue"} and is_transient_ssh_disconnect(result)
+    scheduler_read = tool_id in {"sinfo", "squeue"}
+    deadline = arguments.get("_read_deadline")
+    if deadline is None and scheduler_read and (preserve_stdout or "timeout_seconds" in arguments):
+        deadline = clock() + call["timeout_seconds"]
+    result = run_observation(runner, **call)
+    retry = (scheduler_read and is_transient_ssh_disconnect(result)
+             and not result.get("timed_out") and not result.get("stdout_truncated"))
+    if retry and deadline is not None:
+        call["timeout_seconds"] = deadline - clock()
+        retry = call["timeout_seconds"] > 0
     if retry:
-        result = runner(**call)
+        result = run_observation(runner, **call)
     receipt = compact_process_result(result)
     if retry:
         receipt["retried_after_ssh_disconnect"] = True
     return str(result.get("stdout") or ""), receipt
 
 def compact_process_result(result: JsonDict) -> JsonDict:
-    return {
+    receipt = {
         "status": result.get("status"),
         "failure_class": result.get("failure_class"),
         "exit_code": result.get("exit_code"),
@@ -67,9 +92,16 @@ def compact_process_result(result: JsonDict) -> JsonDict:
         "command_preview": result.get("command_preview"),
         "stderr": result.get("stderr"),
         "duration_seconds": result.get("duration_seconds"),
+        "timed_out": bool(result.get("timed_out") or result.get("failure_class") == "timeout"),
         "stdout_truncated": bool(result.get("stdout_truncated")),
         "stderr_truncated": bool(result.get("stderr_truncated")),
     }
+    if receipt["status"] == "completed":
+        if receipt["timed_out"]:
+            receipt.update(status="failed", failure_class="scheduler_command_timeout")
+        elif receipt["exit_code"] not in (None, 0):
+            receipt.update(status="failed", failure_class="scheduler_command_exit_nonzero")
+    return receipt
 
 def parse_scontrol_jobs(stdout: str) -> list[JsonDict]:
     logical_lines: list[str] = []

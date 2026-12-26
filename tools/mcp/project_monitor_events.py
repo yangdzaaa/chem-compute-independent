@@ -345,6 +345,10 @@ def _scheduler_events(state, snapshot, summary, queue, status, add):
         elif record is None:
             errors = jobs.get("errors_by_job") if isinstance(jobs.get("errors_by_job"), dict) else {}
             failure = (errors.get(job_id) or {}).get("failure_class")
+            # Count consecutive completed lookups only. A lost poll cannot
+            # bridge two missing-job streaks into a mismatch notification.
+            if failure != "scheduler_job_not_found" or status != "completed":
+                missing_counts.pop(job_id, None)
             if (
                 state["settings"].get("monitor_kind", "vasp") == "vasp"
                 and (

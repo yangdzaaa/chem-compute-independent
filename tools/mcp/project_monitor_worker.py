@@ -243,21 +243,21 @@ def run_worker(directory: Path) -> None:
         state = _read_state(directory)
         if state.get("status") not in RECOVERY_ACTIVE_STATES:
             return
-        _write_heartbeat(directory, state)
-        fingerprint = _source_fingerprint()
-        if fingerprint != state.get("source_sha256"):
-            binding = state.get("sdk_resume_binding")
-            if (
-                _sdk_resume_thread(state)
-                and binding.get("version") == MONITOR_RESUME_VERSION
-                and state["settings"].get("monitor_kind") in {"slurm", "vasp"}
-            ):
-                state.update(source_sha256=fingerprint, updated_at=_utc_now())
-                _save_worker_state(directory, state)
-            else:
-                _block_changed_worker(directory, state)
-                return
         try:
+            _write_heartbeat(directory, state)
+            fingerprint = _source_fingerprint()
+            if fingerprint != state.get("source_sha256"):
+                binding = state.get("sdk_resume_binding")
+                if (
+                    _sdk_resume_thread(state)
+                    and binding.get("version") == MONITOR_RESUME_VERSION
+                    and state["settings"].get("monitor_kind") in {"slurm", "vasp"}
+                ):
+                    state.update(source_sha256=fingerprint, updated_at=_utc_now())
+                    _save_worker_state(directory, state)
+                else:
+                    _block_changed_worker(directory, state)
+                    return
             while True:
                 revision = state.get("settings_revision")
                 state = monitor_tick(directory, state, _snapshot_provider)
