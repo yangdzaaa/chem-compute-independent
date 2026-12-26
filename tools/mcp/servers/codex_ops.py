@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import re
+import tomllib
 from pathlib import Path
 
 from chem_mcp_shared import JsonDict, ToolSpec, object_schema
@@ -53,11 +55,14 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="codex_ops_read_config_snippet",
-            description="Read a bounded snippet of Codex config.toml around a marker.",
+            description=(
+                "Locate a bare key or table name in Codex config.toml. Values and comments "
+                "are redacted. Use context_lines=0 for matching lines only."
+            ),
             input_schema=object_schema(
                 {
                     "marker": {"type": "string"},
-                    "context_lines": {"type": "integer", "minimum": 0, "maximum": 20},
+                    "context_lines": {"type": "integer", "minimum": 0, "maximum": 20, "default": 3},
                 },
                 required=["marker"],
             ),
@@ -138,14 +143,41 @@ def codex_ops_check_wrapper(arguments: JsonDict) -> JsonDict:
     }
 
 
+def _config_outline(text: str) -> list[tuple[str, str]]:
+    """Pair searchable TOML names with redacted display lines at the original offsets."""
+    config = tomllib.loads(text)
+    table = config
+    lines = []
+    for line in text.splitlines():
+        # Multiline values can themselves contain text that looks like a key or header.
+        header = re.fullmatch(r"\s*\[([a-zA-Z0-9_.-]+)\]\s*(?:#.*)?", line)
+        if header:
+            table = config
+            for part in header[1].split("."):
+                table = table.get(part) if isinstance(table, dict) else None
+            if isinstance(table, dict):
+                name = f"[{header[1]}]"
+                lines.append((name, name))
+                continue
+        field = re.match(r"\s*([a-zA-Z0-9_-]+)\s*=", line)
+        if field and isinstance(table, dict) and field[1] in table:
+            lines.append((field[1], f"{field[1]} = [redacted]"))
+        else:
+            lines.append(("", "[redacted]" if line.strip() else ""))
+    return lines
+
+
 def codex_ops_read_config_snippet(arguments: JsonDict) -> JsonDict:
     marker = str(arguments["marker"])
-    context = int(arguments.get("context_lines") or 3)
-    lines = CODEX_CONFIG.read_text(encoding="utf-8", errors="replace").splitlines()
-    matches = [index for index, line in enumerate(lines) if marker in line]
+    context = int(arguments.get("context_lines", 3))
+    try:
+        lines = _config_outline(CODEX_CONFIG.read_text(encoding="utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError):
+        return {"status": "format_error", "marker": marker, "match_count": 0, "snippets": []}
+    matches = [index for index, (name, _) in enumerate(lines) if name and marker in name]
     snippets = []
     for index in matches[:5]:
         start = max(0, index - context)
         end = min(len(lines), index + context + 1)
-        snippets.append({"line": index + 1, "text": "\n".join(lines[start:end])})
+        snippets.append({"line": index + 1, "text": "\n".join(line for _, line in lines[start:end])})
     return {"status": "ok", "marker": marker, "match_count": len(matches), "snippets": snippets}

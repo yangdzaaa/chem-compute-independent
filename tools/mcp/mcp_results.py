@@ -514,6 +514,12 @@ def mcp_success_call_result(
             for key in text_fields
             if structured_content.get(key) is not None
         }
+        # tool_count counts only rows sent in full. A zero can still require
+        # restoring held rows or dropping a previously cached definition.
+        if reused := structured_content.get("reused_tools"):
+            text_payload["reused_tool_count"] = len(reused)
+        if invalidated := structured_content.get("invalidated_tools"):
+            text_payload["invalidated_tool_count"] = len(invalidated)
         text_payload["full_result"] = "structuredContent"
         text_payload["full_text"] = (
             'Repeat with text_mode="full" and omit conditional versions to fetch all selected rows.'

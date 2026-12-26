@@ -43,14 +43,9 @@ def compute_domain_servers() -> list[str]:
     return [server for server in SERVER_CHOICES if server != "compute"]
 
 
-def normalize_compute_server_name(value: Any) -> str:
-    # Accept the underscore spelling used by MCP tool names before removing
-    # the optional router prefix and suffix.
-    text = str(value or "").strip().replace("_", "-")
-    if text.startswith("chem-"):
-        text = text[len("chem-") :]
-    if text.endswith("-mcp"):
-        text = text[: -len("-mcp")]
+def normalize_compute_server_name(value: Any, *, stage: str | None = None) -> str:
+    # Normalize separators before unwrapping aliases, including staged MD discovery.
+    text = raw_compute_server_name(str(value or "").replace("_", "-"))
     aliases = {
         "remote": "remote-cluster",
         "remote-cluster": "remote-cluster",
@@ -59,7 +54,7 @@ def normalize_compute_server_name(value: Any) -> str:
         "transfer": "remote-transfer",
         "remote-transfer": "remote-transfer",
         "compute": "compute",
-        "md": "md-engine",
+        "md": "md-analysis" if stage == "analyze" else "md-engine",
         "literature": "literature-source",
     }
     return aliases.get(text, text)
@@ -72,12 +67,6 @@ def raw_compute_server_name(value: Any) -> str:
     if text.endswith("-mcp"):
         text = text[: -len("-mcp")]
     return text.replace("_", "-")
-
-
-def _discovery_server_name(value: Any, stage: str | None) -> str:
-    if stage == "analyze" and raw_compute_server_name(value) == "md":
-        return "md-analysis"
-    return normalize_compute_server_name(value)
 
 
 def suggest_compute_server(server: str) -> str | None:
@@ -552,7 +541,7 @@ def _client_tool_versions(arguments: JsonDict, stage: str | None) -> dict[tuple[
     result: dict[tuple[str, str], str] = {}
     servers = set()
     for raw_server, tools in groups.items():
-        server = _discovery_server_name(raw_server, stage)
+        server = normalize_compute_server_name(raw_server, stage=stage)
         if (
             server not in SERVER_CHOICES
             or server in servers
@@ -972,7 +961,7 @@ def _catalog_search(
         )
     limit = min(limit, 32)
     servers = (
-        [_discovery_server_name(server, stage) for server in requested] if multi else requested
+        [normalize_compute_server_name(server, stage=stage) for server in requested] if multi else requested
     )
     if len(set(servers)) != len(servers) or any(server not in SERVER_CHOICES for server in servers):
         return dict(
@@ -1269,7 +1258,7 @@ def chem_compute_list_tools(arguments: JsonDict, *, catalog: Callable) -> JsonDi
     raw_server = raw_compute_server_name(arguments.get("server"))
     requested_tool = str(arguments.get("tool") or "").strip() or None
     stage = str(arguments.get("stage") or "").strip().lower() or None
-    server = _discovery_server_name(arguments.get("server"), stage)
+    server = normalize_compute_server_name(arguments.get("server"), stage=stage)
     result: JsonDict = {
         "contract_version": "chem.mcp.discovery.v1",
         "status": "error",
