@@ -5,11 +5,15 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+from functools import partial
 from pathlib import Path
 from types import ModuleType
 
+from chem_compute_core.log_stream import scan_text_log
+from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES
 from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
 from chem_compute_vasp.text_output import (
+    observe_outcar_completion,
     parse_poscar_summary,
     parse_vasp_stderr,
     stream_outcar_summary,
@@ -163,7 +167,10 @@ def vasp_compute_task_audit_local(arguments: JsonDict) -> JsonDict:
         or optional_string(metadata.get("profile") or metadata.get("method_profile"))
         or infer_profile_from_runbook_argument(arguments.get("runbook"), workdir)
     )
+    scheduler = _scheduler_state(arguments)
     monitor_state = vasp_audit_is_monitor_state(arguments, workdir, stage)
+    if scheduler in SLURM_TERMINAL_STATES and stage.lower() in {"running", "pending", "monitor"}:
+        stage = "acceptance"
     readiness = vasp_task_readiness_audit(
         {
             "workdir": str(workdir),
@@ -295,7 +302,17 @@ def vasp_compute_task_audit_local(arguments: JsonDict) -> JsonDict:
         }
     if vibration is not None:
         sections["vibration"] = vibration
-    findings = collect_compute_audit_findings(readiness, dag, canonical, provenance)
+    findings: list[JsonDict] = []
+    if scheduler in SLURM_TERMINAL_STATES:
+        failed = scheduler != "COMPLETED"
+        sections["scheduler"] = {"status": "FAIL" if failed else "PASS", "state": scheduler}
+        if failed:
+            add_audit_finding(
+                findings, "scheduler", "scheduler.terminal_failure", "FAIL", "scheduler_state",
+                scheduler, "confirm the terminal job and inspect retained outputs before recovery",
+                "The scheduler reported failure. Evaluate available calculation evidence separately.",
+            )
+    findings.extend(collect_compute_audit_findings(readiness, dag, canonical, provenance))
     if structure_preflight and structure_preflight.get("status") != "ok":
         structure_preflight_risk = structure_preflight_audit_status(structure_preflight)
         for problem in structure_preflight.get("problems", []):
@@ -387,8 +404,14 @@ def observe_frequency_outcar(outcar: Path, *, summary: JsonDict | None = None) -
     imaginary = summary.get("frequency_imaginary_mode_count", 0)
     tail_only = outcar.name.endswith(".tail")
     complete = bool(summary.get("completed") and not summary.get("truncated") and not tail_only)
+    verified = bool(
+        complete and summary.get("source_unchanged") and summary.get("run_header_count", 0) <= 1
+        and not summary.get("error_markers") and not summary.get("nelm_reached")
+        and summary.get("electronic_cycles", {}).get("all_cycles_converged")
+    )
     return {
-        "status": "REVIEW" if imaginary or not count or not complete else "PASS",
+        "status": "REVIEW" if imaginary or not count or not verified else "PASS",
+        "execution_verified": verified,
         "observation": (
             "imaginary_modes_observed"
             if imaginary
@@ -407,9 +430,16 @@ def observe_frequency_outcar(outcar: Path, *, summary: JsonDict | None = None) -
     }
 
 
+def _scheduler_state(arguments: JsonDict) -> str:
+    raw = str(arguments.get("scheduler_state") or arguments.get("job_state") or "")
+    return raw.strip().upper().partition(" ")[0].removesuffix("+")
+
+
 def vasp_audit_is_monitor_state(arguments: JsonDict, workdir: Path, stage: str) -> bool:
-    scheduler_state = str(arguments.get("scheduler_state") or arguments.get("job_state") or "")
-    if scheduler_state.upper() in {"RUNNING", "PENDING", "CONFIGURING", "COMPLETING"}:
+    scheduler_state = _scheduler_state(arguments)
+    if scheduler_state in SLURM_TERMINAL_STATES:
+        return False
+    if scheduler_state in {"RUNNING", "PENDING", "CONFIGURING", "COMPLETING"}:
         return True
     if stage.lower() in {"running", "pending", "monitor"}:
         return True
@@ -425,15 +455,14 @@ def vasp_relax_has_incomplete_progress(workdir: Path) -> bool:
     has_outcar = any(path.exists() and path.stat().st_size > 0 for path in outcar_candidates)
     if not has_progress and not has_outcar:
         return False
-    tail_text = "\n".join(
-        path.read_text(encoding="utf-8", errors="replace")
-        for path in outcar_candidates
-        if path.exists()
-    ).lower()
-    if "general timing and accounting informations for this job" in tail_text:
-        return False
-    if "reached required accuracy" in tail_text:
-        return False
+    for path in outcar_candidates:
+        if not path.is_file() or not path.stat().st_size:
+            continue
+        summary = {"completed": False, "reached_required_accuracy": False}
+        source = scan_text_log(path, partial(observe_outcar_completion, summary))
+        if source["source_unchanged"] and (summary["completed"] or summary["reached_required_accuracy"]):
+            return False
+        break  # A stale tail cannot complete an active full OUTCAR.
     err_path = workdir / "vasp.err"
     return not (err_path.exists() and parse_vasp_stderr(err_path).get("markers"))
 

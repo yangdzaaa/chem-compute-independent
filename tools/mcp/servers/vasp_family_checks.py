@@ -764,6 +764,17 @@ def vasp_family_result(
         details = result["details"]
         details["electronic_cycles"] = summary.get("electronic_cycles")
         details["energy_ev"] = summary.get("total_energy_ev")
+        if "last_toten_cycle" in summary and (
+            details["energy_ev"] is None or summary["last_toten_cycle"] != details["electronic_cycles"]["cycles"]
+        ):
+            details["energy_ev"] = None
+            result["blockers"].append("final_cycle_toten_invalid_or_missing")
+        if family in {"phonon", "elastic_eos"} and summary.get("ionic_settings", {}).get(
+            "IBRION", int_or_none(incar.get("IBRION"))
+        ) in {5, 6, 7, 8}:
+            details["diagnostic_last_cycle_toten_ev"] = details["energy_ev"]
+            details["energy_ev"] = None
+            result["warnings"].append("response_cycle_not_reference_energy")
         if family == "soc_magnetism":
             details["toten_print_resolution_ev"] = summary.get("toten_print_resolution_ev")
         if not summary.get("completed") or summary.get("error_markers") or summary.get("nelm_reached"):
@@ -1289,12 +1300,48 @@ def check_dos_band(
 ) -> JsonDict:
     blockers = []
     warnings = []
+    declared_points = None
+    xml_rows = None
     if "KPOINTS" not in files:
         blockers.append("missing_kpoints")
-    if mode != "preflight" and not any(
-        name in files for name in ["DOSCAR", "EIGENVAL", "vasprun.xml"]
-    ):
-        blockers.append("missing_dos_band_outputs")
+    if mode != "preflight":
+        native = existing_names(files, ["DOSCAR", "EIGENVAL"])
+        if native:
+            from servers.vasp_output_routes import parse_dos_band_result
+
+            unusable = [name for name in native if files[name].is_symlink() or not files[name].is_file()]
+            if unusable:
+                blockers.extend("spectral_source_not_regular:" + name for name in unusable)
+            else:
+                spectrum = parse_dos_band_result(workdir, native_pair_only=True)
+                blockers.extend(spectrum["parser_blockers"])
+                declared_points = spectrum["declared_dos_point_count"]
+                if ("NEDOS" in incar and declared_points is not None
+                        and int_or_none(incar["NEDOS"]) != declared_points):
+                    blockers.append("doscar_nedos_mismatch")
+        elif "vasprun.xml" in files:
+            from chem_compute_vasp.text_output import stream_vasprun_summary
+
+            path = files["vasprun.xml"]
+            if path.is_symlink() or not path.is_file():
+                blockers.append("vasprun_xml_not_regular_file")
+            else:
+                try:
+                    xml = stream_vasprun_summary(path, inspect_spectra=True)
+                except (OSError, ValueError):
+                    xml = {"status": "unavailable"}
+                xml_rows = xml.get("spectral_rows")
+                if (xml["status"] != "ok" or not xml["source_unchanged"]
+                        or not xml["xml_root_seen"] or not xml["calculation_count"]):
+                    blockers.append("vasprun_xml_incomplete_or_changed")
+                elif xml["invalid_spectral_row"]:
+                    blockers.append("vasprun_xml_spectral_row_invalid")
+                elif not xml_rows or not any(xml_rows.values()):
+                    blockers.append("vasprun_xml_spectral_rows_missing")
+                else:
+                    warnings.append("xml_spectrum_not_verified")
+        else:
+            blockers.append("missing_dos_band_outputs")
     if incar.get("ICHARG") not in {"11", "11 # non-self-consistent"} and "CHGCAR" not in files:
         warnings.append("static_chgcar_prerequisite_not_seen")
     return {
@@ -1305,6 +1352,8 @@ def check_dos_band(
             "icharg": incar.get("ICHARG"),
             "lorbit": incar.get("LORBIT"),
             "nedos": incar.get("NEDOS"),
+            "declared_dos_point_count": declared_points,
+            "xml_spectral_rows": xml_rows,
         },
     }
 
@@ -1409,10 +1458,14 @@ def check_charge_post(
 
     blockers = []
     warnings = []
-    if mode != "preflight" and not any(
-        name in files for name in ["CHGCAR", "AECCAR0", "AECCAR2", "ELFCAR", "LOCPOT"]
-    ):
-        blockers.append("missing_charge_density_artifact")
+    artifacts = existing_names(files, ["CHGCAR", "AECCAR0", "AECCAR2", "ELFCAR", "LOCPOT"])
+    if mode != "preflight":
+        if not artifacts:
+            blockers.append("missing_charge_density_artifact")
+        for name in artifacts:
+            path = files[name]
+            if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+                blockers.append("charge_artifact_unusable:" + name)
     if "CHGCAR" in files and not {"AECCAR0", "AECCAR2"}.issubset(files):
         warnings.append("bader_all_electron_pair_missing")
     if not truthy(incar.get("LAECHG")) and not truthy(incar.get("LELF")) and "LVTOT" not in incar:
@@ -1421,9 +1474,7 @@ def check_charge_post(
         "blockers": blockers,
         "warnings": warnings,
         "details": {
-            "artifacts": existing_names(
-                files, ["CHGCAR", "AECCAR0", "AECCAR2", "ELFCAR", "LOCPOT"]
-            ),
+            "artifacts": artifacts,
             "laechg": incar.get("LAECHG"),
             "lelf": incar.get("LELF"),
             "lvtot": incar.get("LVTOT"),
@@ -1659,6 +1710,8 @@ def check_restart(
     warnings = []
     if "CONTCAR" not in files:
         blockers.append("restart_missing_contcar")
+    elif files["CONTCAR"].is_symlink() or not diagnosis.get("contcar_summary"):
+        blockers.extend(diagnosis.get("structure_issues") or ["restart_unusable_contcar"])
     if "WAVECAR" not in files and "CHGCAR" not in files:
         warnings.append("restart_wave_or_charge_artifacts_not_seen")
     if (diagnosis.get("stderr_summary") or {}).get("markers"):

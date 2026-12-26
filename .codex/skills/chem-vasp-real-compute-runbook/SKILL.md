@@ -650,6 +650,8 @@ Task-family additions:
 
 ## Native vibration readback
 
+对单个或一组频率文件先读 `outcar_frequency_summary` 或 `outcar_frequency_summaries`。`execution_verified` 只核对同一轮电子收敛和终止。请求的文件不可用或明确要求的热校正失败时，总状态为 `partial`，其余观测仍可用。检查态别、自由度与频率单位。遇到残缺的 cm⁻¹ 或 meV 栏、重复模序号或终止标志之后的新电子步时，恢复同一任务完整输出后重读。
+
 For reaction labels, follow the [CHE reference and frequency checks](../chem-electrocatalysis/SKILL.md#参考态与振动修正). Put a harmonic correction on its state at the relevant temperature. The correction already includes ZPE. A state and an edge that cite the same spectrum will fail both `vasp_electrochemistry_derive_label` and ML dataset replay. Remove the duplicate and regenerate the label from the collected receipts.
 
 Use `vasp_parse_phonon` on a collected directory. Read `frequency_source` before comparing spectra. The top level uses THz and falls back to OUTCAR when no phonopy frequencies were found. The OUTCAR summary uses signed cm⁻¹. Imaginary counts remain visible if a thermal correction fails. Check the electronic iterations, termination and all expected modes. Set `transition_state=true` only for a candidate first-order saddle and review the mode direction separately.
@@ -661,6 +663,24 @@ Use `vasp_parse_phonon` on a collected directory. Read `frequency_source` before
 For [finite differences](https://www.vasp.at/wiki/index.php/Phonons_from_finite_differences), use `IBRION=5` for a selective Hessian. Selective flags refer to Cartesian displacements there and lattice directions in relaxation. For a skew cell compare the two spans. If they differ, recompute in a compatible subspace before applying vibrational corrections. [NFREE](https://www.vasp.at/wiki/index.php/NFREE) defaults to 2 for `IBRION=5,6`. Set it explicitly for a reproducible displacement plan. DFPT profiles with `IBRION=7,8` need no displacement count.
 
 ## Native electronic summaries
+
+对回收的非自洽 DOS 任务，先核对输入、显式 NEDOS 与 DOSCAR 声明值和两份原生表的完整性。若只保留了 XML，`xml_spectral_rows` 统计最后一个计算步骤中数值可读的本征值与总 DOS 记录。空表、坏数值或截断时，恢复同一次计算的文件。即使存在数值行，也需要用相应的 DOS 或能带解析核实网格、占据和归一化。下例只适用于非自洽 DOS 方案，自洽静态单点使用下文的静态验收。
+
+```json mcp=vasp_dos_band_check case=collected_dos
+{"server":"vasp","tool":"vasp_dos_band_check","arguments":{"workdir":"/path/to/collected-dos"}}
+```
+
+对 VASPKIT 分自旋投影态密度，两个通道需要来自同次计算的独立文件，并使用相同能量网格。先核对轨道表头和能量零点。导出 DAT 保留原始符号。若通道或请求的导出不可用，总状态为 `partial`，请检查 `projected_dos` 和 `plot_artifact` 后恢复缺失部分。
+
+```json mcp=vasp_parse_dos_band case=signed_pdos
+{"server":"vasp","tool":"vasp_parse_dos_band","arguments":{"workdir":"/path/to/projected","projected_dos":{"file":"UP.dat","spin_down_file":"DN.dat","orbitals":["s","p"],"output_dat":"summed.dat"}}}
+```
+
+电荷后处理会标记空文件、目录及符号链接。固定电荷序列的 OUTCAR 和差分电荷的各份网格分别需要独立文件，硬链接别名仍代表同一份数据。需要 ELF 时显式检查网格。读取失败时先回收同一作业的完整 ELFCAR，CHGCAR 不能替代它。这里只核对文件和网格，未判定成键。
+
+```json mcp=vasp_charge_post_check case=collected_elf
+{"server":"vasp","tool":"vasp_charge_post_check","arguments":{"workdir":"/path/to/collected-charge","inspect_elf":true}}
+```
 
 检查 [IBRION](https://www.vasp.at/wiki/index.php/IBRION) 和 [NSW](https://www.vasp.at/wiki/index.php/NSW)。单点静态任务通常用 `IBRION=-1`、`NSW=0`。使用上文 `ionic_frames` 对照同轮输出时，`ionic_stop_review.criterion=not_applicable_static` 表示只检查电子收敛，力用于诊断。正负或零 EDIFFG 都不要求静态任务出现离子停止标记。所有原子应保持输入位置，包括可动原子，整晶格平移视为等价。
 
@@ -703,6 +723,18 @@ For an exploratory summary of available files without a collection receipt, omit
 Use `chem_compute_project_collect` with `parse=true`, `analysis_kind="dos"` and `vasprun.xml` in `artifact_names` for DOS curves. Keep CHGCAR and WAVECAR on the cluster. Use a fresh collection directory for a mismatched local file or symlink. `files_written=false` is expected when all local files were reused after matching their remote hashes.
 
 ## NEB Extra Gate
+
+本地回收后检查编号缺口、各像的 `parser_blockers` 和最新完整离子步。缺 INCAR 时仍能检出可见编号间的缺像，但无法证明末端之后没有缺像。OSZICAR 末条损坏或有新电子步时，先补齐该像同一轮日志。保留的旧能量仅供诊断。
+
+```json mcp=vasp_neb_check case=collected_images
+{"server":"vasp","tool":"vasp_neb_check","arguments":{"backend":"local","workdir":"/path/to/collected-neb"}}
+```
+
+项目资格复核使用当前计算任务引用和与之绑定的完整证据。只有通过项目上下文、逐文件哈希、路径与势垒等检查才可能返回 `internal_review_candidate`。核对 `energy_convention`，勿混用 TOTEN 和 σ→0。缺证时恢复原任务快照，不能把 MLIP 路径或模型能量当成 VASP 端点及中间像。
+
+```json mcp=vasp_neb_qualify_project case=bound_neb
+{"server":"vasp","tool":"vasp_neb_qualify_project","arguments":{"project_root":"/path/to/project","task_ref":{"ref_id":"task.vasp.neb","ref_type":"calculation_task"}}}
+```
 
 对已登记的远端路径，优先用一次 `vasp_neb_band_diagnostics`，把下例的 `source_dir` 换为 `parent_task_id`。本地回收目录用下例。只读核对连续的 1–32 张中间图像。远端复核登记的 INCAR 和图像 POSCAR 哈希。每图只取最近 8 MiB OUTCAR、1 MiB OSZICAR，按 Iteration、F 与 TOTEN 对齐，避免把下一步的力或切线拼入上一步。缺表、不同步或超出读取范围时检查每图 error 和步号，必要时回收对应文件，避免反复查询相同尾部。
 
@@ -842,6 +874,38 @@ For an incomplete downhill trajectory, read the failed direction's `retry_direct
 For each downhill segment, `effective_settings` lists supported INCAR tags echoed in OUTCAR, including SOC, Hubbard U, and hybrid settings when printed. A differing echo for an explicit segment setting blocks the affected direction. Recover that segment's matching inputs and log, then retry with `reuse_observations=true` to retain unchanged segment observations.
 
 ## Monitoring Rule
+
+本地预检可在执行前发现输入缺项。检查 `findings` 的风险和来源，补齐同一任务缺失的输入、参数依据或结构记录。批量核查时逐项读 `tasks`，`observed` 只表示收到了汇总。
+
+```json mcp=vasp_task_readiness_audit case=local_preflight
+{"server":"vasp","tool":"vasp_task_readiness_audit","arguments":{"workdir":"/path/to/relax","backend":"local","task_family":"relax","stage":"preflight"}}
+```
+
+用同一作业最新调度回执填写 `scheduler_state`。已知终态优先于旧监控阶段及残留文件，调度失败见 `sections.scheduler`。即使调度完成，仍需单独检查收敛和回收状态。
+
+```json mcp=vasp_compute_task_audit case=terminal_relax
+{"server":"vasp","tool":"vasp_compute_task_audit","arguments":{"backend":"local","workdir":"/path/to/collected-relax","task_family":"relax","stage":"relax","scheduler_state":"COMPLETED"}}
+```
+
+几何重启先确认 CONTCAR 完整且元素顺序、分组数目与 POSCAR 一致。文件截断或错配时，先从同一任务恢复结构。检查通过后仍需核实约束及电子检查点兼容性。
+
+```json mcp=vasp_restart_check case=restart_geometry
+{"server":"vasp","tool":"vasp_restart_check","arguments":{"workdir":"/path/to/collected-relax"}}
+```
+
+对 [VASP 有限差分](https://www.vasp.at/wiki/index.php/Phonons_from_finite_differences) 弹性计算，核对 OUTCAR 生效的 IBRION、ISIF、位移步长、首态应力与完整的 TOTAL ELASTIC MODULI。末次扰动的能量、力和应力仅用于诊断，不能作为参考结构的单点结果或收敛证据。频率和弹性家族检查的 `diagnostic_last_cycle_toten_ev` 仅供定位末次扰动，`energy_ev` 留空。弹性解析将首个未扰动循环放在 `reference_state`，缺失时恢复同次完整 OUTCAR。
+
+外压与原始应力单位为 kB，刚度矩阵按 XX、YY、ZZ、YZ、ZX、XY 排列，单位为 GPa。外压或应力非零时保留矩阵并复核载荷条件，不能直接按零应力稳定性解释。需要零压结果时先核实晶胞与残余应力，按目标精度复算。
+
+```json mcp=vasp_parse_elastic_eos case=elastic_response
+{"server":"vasp","tool":"vasp_parse_elastic_eos","arguments":{"workdir":"/path/to/elastic-response"}}
+```
+
+状态方程拟合只取同一轮独立静态 OUTCAR 的体积（Å³）及末步 TOTEN（eV/晶胞）。`retry_labels` 非空时先补齐对应目录的独立输出。确认各体积对应同一组成和数值方法，检查拟合残差和极小值所在区间。
+
+```json mcp=vasp_parse_elastic_eos case=volume_series
+{"server":"vasp","tool":"vasp_parse_elastic_eos","arguments":{"workdir":"/path/to/volume-series","fit":"p3"}}
+```
 
 Report scheduler state directly for an ordinary status request. Use bounded file evidence when diagnosing scientific progress, checkpoint freshness or convergence. For live Slurm step usage, `remote_scheduler` accepts `scheduler_command="sstat"` with one job or step ID and returns per-step AllocCPUS, MaxRSS, AveRSS and AveCPU. Check `usage_status` and `missing_metrics`; unavailable values are not zero and step metrics are not node capacity. Scientific progress diagnosis can use:
 

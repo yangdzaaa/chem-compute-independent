@@ -7,7 +7,7 @@ import importlib.util
 import math
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from functools import partial
 from itertools import pairwise
@@ -35,6 +35,7 @@ from chem_compute_vasp.neb_barrier_qualification import (
     qualify_vasp_neb_barrier,
 )
 from chem_compute_vasp.neb_observation import (
+    NEB_OBSERVATION_MAX_IMAGES,
     RuntimeFatalState,
     VaspNebImageInput,
     VaspNebObservation,
@@ -353,7 +354,29 @@ def _remote_vasp_neb_observation(
         snapshot_runtime_fatal_markers=snapshot_fatal_markers,
         snapshot_runtime_fatal_status=snapshot_fatal_status,
     )
-    return parse_vasp_neb_observation(request)
+    return _indexed_observation(request)
+
+
+def _indexed_observation(
+    request: VaspNebObservationRequest, path_blockers: Iterable[str] = (),
+) -> VaspNebObservation:
+    """Check holes visible even without an INCAR, keeping individual image results."""
+    observation = parse_vasp_neb_observation(request)
+    blockers = list(path_blockers)
+    indices = [int(image.image_id) for image in observation.images]
+    if indices:
+        if max(indices) >= NEB_OBSERVATION_MAX_IMAGES or len(indices) != len(set(indices)):
+            blockers.append("neb_image_indices_invalid")
+        else:
+            blockers.extend(f"missing_neb_image:{i:02d}" for i in range(max(indices)) if i not in indices)
+        if not any(image.role == "internal" for image in observation.images):
+            blockers.append("neb_internal_image_required")
+    if blockers:
+        observation = observation.model_copy(update={
+            "status": VaspNebObservationStatus.PARTIAL if indices else observation.status,
+            "parser_blockers": tuple(dict.fromkeys((*observation.parser_blockers, *blockers))),
+        })
+    return observation
 
 
 def _local_neb_parser_file(
@@ -534,8 +557,8 @@ def _local_vasp_neb_observation(
             path_blockers.extend("unexpected_neb_image:" + name for name in unexpected)
         except (OSError, ValueError) as exc:
             path_blockers.append(str(exc))
-    if len(image_dirs) > 34:
-        raise ValueError("NEB parser supports at most 34 numeric image directories")
+    if len(image_dirs) > NEB_OBSERVATION_MAX_IMAGES:
+        raise ValueError(f"NEB parser supports at most {NEB_OBSERVATION_MAX_IMAGES} numeric image directories")
     path_observations: list[TransportPathObservation] = [
         TransportPathObservation(
             logical_name="neb_workdir",
@@ -580,8 +603,7 @@ def _local_vasp_neb_observation(
                     "image_id": image_dir.name,
                     "role": (
                         "initial"
-                        if (declared is not None and int(image_dir.name) == 0)
-                        or (declared is None and index == 0)
+                        if int(image_dir.name) == 0
                         else "final"
                         if (final_index is not None and int(image_dir.name) == final_index)
                         or (declared is None and index == len(image_dirs) - 1)
@@ -623,13 +645,7 @@ def _local_vasp_neb_observation(
         snapshot_runtime_fatal_markers=snapshot_fatal_markers,
         snapshot_runtime_fatal_status=snapshot_fatal_status,
     )
-    observation = parse_vasp_neb_observation(request)
-    if path_blockers:
-        status = (VaspNebObservationStatus.PARTIAL if observation.images else observation.status)
-        observation = observation.model_copy(update={
-            "status": status, "parser_blockers": (*observation.parser_blockers, *path_blockers),
-        })
-    return observation
+    return _indexed_observation(request, path_blockers)
 
 
 def vasp_parse_neb(arguments: JsonDict) -> JsonDict:

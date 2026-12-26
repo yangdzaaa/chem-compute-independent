@@ -124,6 +124,21 @@ class ElectronicCycleTracker:
         }
 
 
+def observe_outcar_completion(summary: JsonDict, text: str) -> None:
+    """Only the current run and electronic iteration can supply terminal markers."""
+    start = 0
+    if "Iteration" in text or "vasp." in text:
+        for match in re.finditer(r"(?m)^[ \t]*vasp\.\d|Iteration\s+\d+\(\s*\d+\)", text):
+            start = match.end()
+    if start:
+        summary["completed"] = summary["reached_required_accuracy"] = False
+    lower = text[start:].lower()
+    summary["completed"] |= (
+        "general timing and accounting informations" in lower or "voluntary context switches" in lower
+    )
+    summary["reached_required_accuracy"] |= "reached required accuracy" in lower
+
+
 class IonicStopTracker:
     """Bind force and ionic energy to the last two distinct electronic cycles."""
 
@@ -441,12 +456,7 @@ def outcar_collector(
     def consume(text: str) -> None:
         nonlocal tail, temperatures
         window = tail + text
-        lower = window.lower()
-        summary["completed"] |= (
-            "general timing and accounting informations" in lower
-            or "voluntary context switches" in lower
-        )
-        summary["reached_required_accuracy"] |= "reached required accuracy" in lower
+        observe_outcar_completion(summary, text)
         summary["nelm_reached"] |= detect_nelm_reached(window)
         summary["error_markers"] = sorted(
             set(summary["error_markers"] + collect_outcar_error_markers(window))
@@ -515,6 +525,7 @@ def outcar_collector(
             for energy in _OUTCAR_TOTAL_ENERGY_RECORD.finditer(line):
                 # The last record is authoritative even if it is empty or
                 # malformed: never retain an older energy or a numeric prefix.
+                summary["last_toten_cycle"] = cycles.cycles
                 summary["total_energy_ev"] = _finite_outcar_energy_number(energy[1])
                 if summary["total_energy_ev"] is not None:
                     exponent = Decimal(energy[1]).as_tuple().exponent
@@ -607,6 +618,7 @@ def outcar_collector(
 
 def stream_vasprun_summary(
     path: Path, buffer_bytes: int = 2_000_000, *, ionic_steps: list[int] | None = None,
+    inspect_spectra: bool = False,
 ) -> JsonDict:
     """Parse XML events, keeping no calculation trees in memory."""
     parser = expat.ParserCreate()
@@ -646,14 +658,26 @@ def stream_vasprun_summary(
     read_vector = False
     setting_key: str | None = None
     setting_parts: list[str] = []
+    spectral_table: str | None = None
+    spectral_parts: list[str] = []
 
     def start(name: str, attributes: dict[str, str]) -> None:
+        nonlocal spectral_table
         nonlocal reading_version, energy_key, frame, active_array, read_vector, setting_key
         nonlocal reading_atoms, species_cell, species_taken
         if not stack:
             result["xml_root_seen"] = name == "modeling"
         stack.append(name)
+        if inspect_spectra and name == "r":
+            if stack[:4] == ["modeling", "calculation", "eigenvalues", "array"]:
+                spectral_table = "eigenvalues"
+            elif stack[:5] == ["modeling", "calculation", "dos", "total", "array"]:
+                spectral_table = "dos"
+            spectral_parts.clear()
         if stack == ["modeling", "calculation"]:
+            if inspect_spectra:
+                result["spectral_rows"] = {"eigenvalues": 0, "dos": 0}
+                result["invalid_spectral_row"] = False
             calculation_energies.clear()
             calculation_energies.update(dict.fromkeys(_XML_ENERGIES.values()))
             if ionic_steps is not None:
@@ -699,8 +723,18 @@ def stream_vasprun_summary(
             reading_version = True
 
     def end(name: str) -> None:
+        nonlocal spectral_table
         nonlocal reading_version, energy_key, final_frame, active_array, read_vector, setting_key
         nonlocal reading_atoms, species_cell, species_taken
+        if name == "r" and spectral_table is not None:
+            # Check row presence and numeric integrity, without promoting it to
+            # a complete k-grid, occupancy or DOS normalization check.
+            tokens = "".join(spectral_parts).split()
+            if len(tokens) < 2 or any(_finite_outcar_energy_number(token) is None for token in tokens):
+                result["invalid_spectral_row"] = True
+            else:
+                result["spectral_rows"][spectral_table] += 1
+            spectral_table = None
         if species_cell and name == "c":
             ordered_species.append("".join(species_parts).strip())
             species_cell, species_taken = False, True
@@ -750,6 +784,11 @@ def stream_vasprun_summary(
         stack.pop()
 
     def characters(text: str) -> None:
+        if spectral_table is not None:
+            if sum(map(len, spectral_parts)) + len(text) > 1024:
+                result["invalid_spectral_row"] = True
+            else:
+                spectral_parts.append(text)
         if species_cell:
             if sum(map(len, species_parts)) + len(text) > 64:
                 raise ValueError("vasprun_atom_species_exceeds_limit")

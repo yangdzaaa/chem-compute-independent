@@ -206,6 +206,7 @@ def parse_dos_band_result(
         "energy_unit": "eV",
         "fermi_energy": doscar.get("fermi_energy") if doscar else None,
         "total_dos_complete": doscar["total_dos_complete"] if doscar else None,
+        "declared_dos_point_count": doscar["declared_point_count"] if doscar else None,
         "dos_nonempty": bool(doscar and doscar["point_count"] > 0),
         "band_gap": eigenval.get("band_gap") if eigenval else None,
         "fundamental_band_gap": eigenval.get("fundamental_band_gap") if eigenval else None,
@@ -290,9 +291,9 @@ def vasp_parse_dos_band(arguments: JsonDict) -> JsonDict:
             paths = [(workdir / selection["file"]).resolve()]
             if name := selection.get("spin_down_file"):
                 paths.append((workdir / name).resolve())
-            if len(set(paths)) != len(paths) or any(
+            if any(
                 not path.is_relative_to(workdir) or not path.is_file() for path in paths
-            ):
+            ) or (len(paths) == 2 and paths[0].samefile(paths[1])):
                 raise ValueError("distinct_pdos_files_required_under_workdir")
             channels = [vaspkit_projected_dos_sum(path, selection["orbitals"]) for path in paths]
             if len(channels) == 2 and channels[0]["energy_ev"] != channels[1]["energy_ev"]:
@@ -350,9 +351,11 @@ def vasp_parse_dos_band(arguments: JsonDict) -> JsonDict:
                     }
                 except (ImportError, OSError, ValueError) as exc:
                     projection["plot_artifact"] = {"status": "unavailable", "reason": str(exc)}
+                    result["status"] = "partial"
             result["projected_dos"] = projection
         except (ImportError, OSError, ValueError, KeyError) as exc:
             result["projected_dos"] = {"status": "unavailable", "reason": str(exc)}
+            result["status"] = "partial"
     return result
 
 
@@ -667,6 +670,8 @@ def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
                     {"requested_source": name, "status": "unavailable", "reason": str(exc)}
                 )
         result["outcar_frequency_summaries"] = observations
+        if any(item["status"] == "unavailable" for item in observations):
+            result["status"] = "partial"
     try:
         if name := arguments.get("frequency_outcar"):
             outcar = (workdir / name).resolve()
@@ -714,6 +719,7 @@ def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
             else "outcar_frequency_summary"
         )
         result[key] = {"status": "unavailable", "reason": str(exc)}
+        result["status"] = "partial"
     return result
 
 
@@ -823,39 +829,123 @@ def _elastic_tensor(text: str, summary: JsonDict) -> JsonDict | None:
         return {"status": "unavailable", "blockers": [str(exc)]}
 
 
+_VOLUME_MARKER = r"volume[ \t]+of[ \t]+cell[ \t]*:"
+
+
+class _ElasticReadback:
+    """Observe the reference before strain/displacement steps, even outside the tail."""
+
+    _cycle = re.compile(r"Iteration\s+(\d+)\(\s*1\)")
+
+    def __init__(self) -> None:
+        from collections import deque
+
+        self.tail: deque[str] = deque(maxlen=2)
+        self.ibrion: int | None = None
+        self.reference: JsonDict = {}
+        self.reference_closed = False
+
+    def consume(self, block: str) -> None:
+        self.tail.append(block)
+        if self.reference_closed:
+            return
+        for match in re.finditer(r"(?im)^[ \t]*IBRION\s*=\s*(-?\d+)\b", block):
+            self.ibrion = int(match[1])
+        start = 0
+        for match in self._cycle.finditer(block):
+            if self.reference or int(match[1]) != 1:
+                self.reference_closed = True
+                block = block[:match.start()]
+                break
+            self.reference["iteration"] = 1
+            start = match.end()
+        if not self.reference:
+            return
+        text = block[start:]
+        if "in kB" in text:
+            self.reference["stress_kb"] = parse_stress_kb(text)
+        if "external pressure" in text:
+            self.reference["external_pressure_kb"] = last_finite_record_float(text, r"external pressure\s*=")
+        if re.search(_VOLUME_MARKER, text, re.I):
+            self.reference["volume_angstrom3"] = last_finite_record_float(text, _VOLUME_MARKER)
+        if "TOTEN" in text:
+            self.reference["energy_ev"] = parse_toten_energy(text)
+
+
+def _review_tensor_reference(tensor: JsonDict, reference: JsonDict) -> None:
+    """A raw response matrix does not certify unloaded mechanical stability."""
+    stress = reference.get("stress_kb")
+    pressure = reference.get("external_pressure_kb")
+    if pressure or (stress and any(stress)):
+        reason = "nonzero_reference_stress"
+    elif not stress:
+        reason = "reference_stress_unknown"
+    else:
+        return
+    tensor["scope"] = "elastic_response_at_reference_state"
+    if tensor["status"] == "review":
+        tensor["blockers"].append(reason)
+
+
 def parse_elastic_eos_result(workdir: Path, *, fit: str | None = None) -> JsonDict:
     from chem_compute_vasp.text_output import stream_outcar_summary
 
-    from servers.vasp_campaign_snapshot import read_campaign_outcar_tail
-
-    candidate_dirs = [workdir, *[path for path in workdir.iterdir() if path.is_dir()]]
+    candidate_dirs = [workdir]
     rows = []
     retry = []
+    for child in sorted(workdir.iterdir()):
+        if child.is_symlink():
+            if fit and child.is_dir():
+                retry.append(child.name)
+        elif child.is_dir():
+            candidate_dirs.append(child)
     settings = None
-    for directory in sorted(candidate_dirs, key=lambda path: str(path)):
+    for directory in candidate_dirs:
         outcar = directory / "OUTCAR"
-        if not outcar.exists():
-            if fit and directory != workdir and (directory / "POSCAR").exists():
+        if outcar.is_symlink() or not outcar.is_file():
+            if fit and (outcar.is_symlink() or (directory != workdir and (directory / "POSCAR").exists())):
                 retry.append(directory.name)
             continue
-        text = read_campaign_outcar_tail(outcar, 2_000_000)
-        final_cycle = re.split(r"(?im)^\s*vasp\.\d|Iteration\s+\d+\(\s*1\)", text)[-1]
+        # Read stress, volume and energy from the same byte stream as the digest.
+        # The last block may be a single line. Retain the end of its predecessor.
+        readback = _ElasticReadback()
+        summary = stream_outcar_summary(outcar, observe=readback.consume)
+        text = "".join(readback.tail)
+        if len(text) > 2_000_000:
+            text = text[-2_000_000:].partition("\n")[2]
+        run = re.split(r"(?im)^[ \t]*vasp\.\d", text)[-1]
+        final_cycle = re.split(r"(?i)Iteration\s+\d+\(\s*1\)", run)[-1]
+        # A volume may precede the first electronic iteration, but a new
+        # volume without a subsequent energy must not borrow an older TOTEN.
+        energy = parse_toten_energy(re.split(_VOLUME_MARKER, final_cycle, flags=re.I)[-1])
         rows.append(
             {
                 "label": directory.name,
                 "path": str(outcar),
-                "volume": last_finite_record_float(text, r"volume[ \t]+of[ \t]+cell[ \t]*:"),
-                "energy": parse_toten_energy(text),
+                "volume": last_finite_record_float(run, _VOLUME_MARKER),
+                "energy": energy,
                 "stress_kb": parse_stress_kb(final_cycle),
             }
         )
-        summary = stream_outcar_summary(outcar)
         row = rows[-1]
         row["outcar_sha256"] = summary["source_sha256"]
         row["stress_review"] = "unavailable"
-        if tensor := _elastic_tensor(final_cycle, summary):
-            row["elastic_tensor"] = tensor
-        if (row["stress_kb"] and summary["completed"] and not summary["truncated"]
+        single_run = summary["source_unchanged"] and summary["run_header_count"] <= 1
+        tensor = _elastic_tensor(final_cycle, summary) if single_run else None
+        ibrion = summary["ionic_settings"].get("IBRION", readback.ibrion)
+        response = ibrion in {5, 6, 7, 8} or tensor is not None
+        if response:
+            # A final strained configuration is neither the reference nor an EOS point.
+            reference = readback.reference if single_run else {}
+            row.update(energy=None, volume=None, stress_kb=None, reference_state=reference,
+                       eos_exclusion="independent_static_volume_point_required")
+            if tensor is not None:
+                if "stiffness_gpa" in tensor:
+                    _review_tensor_reference(tensor, reference)
+                row["elastic_tensor"] = tensor
+        elif not single_run:
+            row["eos_exclusion"] = "volume_point_changed_or_restarted"
+        if (single_run and row["stress_kb"] and summary["completed"] and not summary["truncated"]
                 and re.search(r"general timing and accounting informations|voluntary context switches", final_cycle, re.I)
                 and not summary["error_markers"] and summary["electronic_cycles"]["all_cycles_converged"]):
             xx, yy, zz, xy, yz, zx = (-x / 10 for x in row["stress_kb"])
@@ -863,13 +953,22 @@ def parse_elastic_eos_result(workdir: Path, *, fit: str | None = None) -> JsonDi
             row["stress_review"] = "review"
         if fit:
             try:
-                signature = [hashlib.sha256((directory / name).read_bytes()).hexdigest()
-                             for name in ("INCAR", "KPOINTS", "POTCAR")]
+                if "eos_exclusion" in row:
+                    raise ValueError(row["eos_exclusion"])
+                signature = []
+                for name in ("INCAR", "KPOINTS", "POTCAR"):
+                    source = directory / name
+                    if not source.resolve().is_relative_to(workdir.resolve()) or not source.is_file():
+                        raise ValueError(f"eos_input_required_under_workdir:{name}")
+                    with source.open("rb") as stream:
+                        signature.append(hashlib.file_digest(stream, "sha256").hexdigest())
                 if settings is None:
                     settings = signature
                 if signature != settings:
                     raise ValueError("eos_settings_mismatch")
                 if (not summary["completed"] or summary["truncated"] or summary["error_markers"]
+                        or not re.search(r"general timing and accounting informations|voluntary context switches",
+                                         final_cycle, re.I)
                         or not summary["electronic_cycles"]["all_cycles_converged"]
                         or row["energy"] is None or not row["volume"] or row["volume"] <= 0):
                     raise ValueError("incomplete_volume_point")
@@ -903,7 +1002,7 @@ def parse_elastic_eos_result(workdir: Path, *, fit: str | None = None) -> JsonDi
         "fit_input": [
             {"label": row["label"], "volume": row["volume"], "energy": row["energy"]}
             for row in rows
-            if row["volume"] is not None and row["energy"] is not None
+            if "eos_exclusion" not in row and row["volume"] is not None and row["energy"] is not None
         ],
         "rows": rows,
     }

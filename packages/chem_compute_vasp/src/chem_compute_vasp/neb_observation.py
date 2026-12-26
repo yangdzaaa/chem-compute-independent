@@ -31,8 +31,7 @@ LocalMomentsState = Literal["observed", "missing", "incomplete", "unknown"]
 
 _FLOAT = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?"
 _IONIC_SUMMARY_PATTERN = re.compile(
-    rf"^\s*({_FLOAT})\s+F=\s*({_FLOAT})\s+E0=\s*({_FLOAT})",
-    re.MULTILINE,
+    rf"\s*(\d+)\s+F\s*=\s*({_FLOAT})\s+E0\s*=\s*({_FLOAT})(?=\s|$)"
 )
 _TOTEN_PATTERN = re.compile(rf"TOTEN\s*=\s*({_FLOAT})\s+eV", re.IGNORECASE)
 _NUMBER_PATTERN = re.compile(_FLOAT)
@@ -402,7 +401,7 @@ def _parse_image(image: VaspNebImageInput) -> VaspNebImageObservation:
     # Old runs and prior ionic cycles cannot supply a restarted image's final forces.
     boundaries = list(re.finditer(r"(?im)^\s*vasp\.\d|Iteration\s+\d+\(\s*1\)", outcar_text))
     final_cycle = outcar_text[boundaries[-1].start():] if boundaries else outcar_text
-    ionic_step, oszicar_energy, oszicar_e0 = _parse_latest_oszicar(oszicar_text)
+    ionic_step, oszicar_energy, oszicar_e0, pending = _parse_latest_oszicar(oszicar_text)
     outcar_energy = _parse_latest_toten(final_cycle)
     sigma = re.findall(r"energy\(sigma->0\)\s*=\s*(\S+)", final_cycle)
     sigma0 = _finite_float(sigma[-1]) if sigma else None
@@ -421,6 +420,10 @@ def _parse_image(image: VaspNebImageInput) -> VaspNebImageObservation:
     blockers: list[str] = []
     if ionic_step is None:
         blockers.append("oszicar_has_no_ionic_step")
+    elif oszicar_energy is None or oszicar_e0 is None:
+        blockers.append("oszicar_last_ionic_step_invalid")
+    if pending:
+        blockers.append("oszicar_newer_electronic_cycle_pending")
     if final_energy is None:
         blockers.append("no_final_energy_observed")
     if max_force is None:
@@ -478,14 +481,22 @@ def _parse_image(image: VaspNebImageInput) -> VaspNebImageObservation:
     )
 
 
-def _parse_latest_oszicar(text: str) -> tuple[int | float | None, float | None, float | None]:
-    matches = list(_IONIC_SUMMARY_PATTERN.finditer(text))
-    if not matches:
-        return None, None, None
-    match = matches[-1]
-    raw_step = float(match.group(1))
-    step: int | float = int(raw_step) if raw_step.is_integer() else raw_step
-    return step, _finite_float(match.group(2)), _finite_float(match.group(3))
+def _parse_latest_oszicar(text: str) -> tuple[int | None, float | None, float | None, bool]:
+    """Retain the last observed step but never fall back past a torn ionic footer."""
+    pending = False
+    for line in reversed(text.splitlines()):
+        if re.match(r"^\s*(DAV|RMM|CG)\s*:", line):
+            pending = True
+        elif footer := re.match(r"^\s*(\d+)\s+F\s*=", line):
+            try:
+                step = int(footer[1])
+            except ValueError:
+                return None, None, None, pending
+            match = _IONIC_SUMMARY_PATTERN.match(line)
+            if not match:
+                return step, None, None, pending
+            return step, _finite_float(match[2]), _finite_float(match[3]), pending
+    return None, None, None, pending
 
 
 def _parse_latest_toten(text: str) -> float | None:
