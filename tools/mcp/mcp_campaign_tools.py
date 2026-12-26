@@ -178,26 +178,43 @@ def nodes_with_matching_jobs(
 
 
 def chem_compute_campaign_idempotency_check(arguments: JsonDict) -> JsonDict:
+    from chem_compute_campaign.result_cost import INPUT_ONLY_STATES
+    from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES
+    from chem_compute_ops.remote_slurm_monitor import confirmed_slurm_state
+
     task = dict(arguments.get("task") or {})
-    active_jobs = [dict(job) for job in arguments.get("active_jobs") or []]
-    ledger_tasks = [dict(item) for item in arguments.get("ledger_tasks") or []]
-    existing = next(
-        (
-            job
-            for job in [*active_jobs, *ledger_tasks]
-            if campaign_job_matches_task(job, task)
-            and str(job.get("state") or "").upper()
-            in {"RUNNING", "PENDING", "SUBMITTED", "CONFIGURING"}
-        ),
-        None,
-    )
-    if existing:
+    unknown = None
+    for source in ("active_jobs", "ledger_tasks"):
+        for job in arguments.get(source) or []:
+            if not campaign_job_matches_task(job, task):
+                continue
+            state = confirmed_slurm_state(job)
+            if state in SLURM_TERMINAL_STATES or state == "PREEMPTED":
+                continue
+            if state == "UNKNOWN":
+                raw = str(job.get("JobState") or job.get("State") or job.get("state") or "").strip().upper()
+                if source == "ledger_tasks" and (
+                    raw in INPUT_ONLY_STATES or raw in {"READY", "DONE", "CLOSED"}
+                ):
+                    continue
+                if raw != "SUBMITTED":
+                    unknown = unknown or job
+                    continue
+            return {
+                "status": "existing_active_job",
+                "can_submit": False,
+                "existing_job": job,
+                "blocking_reasons": ["existing_active_job_same_task"],
+                "safe_replacement_required": True,
+                "can_promote_to_success": False,
+            }
+    if unknown is not None:
         return {
-            "status": "existing_active_job",
+            "status": "blocked",
             "can_submit": False,
-            "existing_job": existing,
-            "blocking_reasons": ["existing_active_job_same_task"],
-            "safe_replacement_required": True,
+            "existing_job": unknown,
+            "blocking_reasons": ["existing_job_state_unconfirmed"],
+            "safe_replacement_required": False,
             "can_promote_to_success": False,
         }
     return {
@@ -211,13 +228,17 @@ def chem_compute_campaign_idempotency_check(arguments: JsonDict) -> JsonDict:
 
 
 def campaign_job_matches_task(job: JsonDict, task: JsonDict) -> bool:
-    for key in ["task_id", "workdir", "input_hash"]:
-        if optional_string(task.get(key)) and optional_string(job.get(key)) == optional_string(
-            task.get(key)
-        ):
+    for key in ("task_id", "workdir", "input_hash"):
+        value = optional_string(task.get(key))
+        if value and value == optional_string(job.get(key)):
             return True
+    workdir = optional_string(task.get("workdir"))
+    if workdir and workdir == optional_string(job.get("WorkDir")):
+        return True
     job_name = optional_string(task.get("job_name")) or optional_string(task.get("task_id"))
-    return bool(job_name and optional_string(job.get("name")) == job_name)
+    return bool(job_name and any(
+        optional_string(job.get(key)) == job_name for key in ("name", "JobName", "job_name")
+    ))
 
 
 def chem_compute_campaign_discover_artifacts(arguments: JsonDict) -> JsonDict:

@@ -1414,7 +1414,16 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
             description="Check whether a campaign task already has an active equivalent job before submit/rehome.",
             input_schema=object_schema(
                 {
-                    "task": {"type": "object"},
+                    "task": {
+                        "type": "object",
+                        "properties": {
+                            key: {"type": "string", "pattern": r"\S"}
+                            for key in ("task_id", "workdir", "job_name", "input_hash")
+                        },
+                        "anyOf": [
+                            {"required": [key]} for key in ("task_id", "workdir", "job_name", "input_hash")
+                        ],
+                    },
                     "active_jobs": {"type": "array", "items": {"type": "object"}},
                     "ledger_tasks": {"type": "array", "items": {"type": "object"}},
                 },

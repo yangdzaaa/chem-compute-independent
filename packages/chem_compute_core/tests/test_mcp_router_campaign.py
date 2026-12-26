@@ -4,7 +4,13 @@ from pathlib import Path
 
 import pytest
 from _mcp_router_cases import router_project_identity as router_project_identity
-from _mcp_test_helpers import call_mcp_tool, initialize_mcp, mcp_request, start_mcp_server
+from _mcp_test_helpers import (
+    call_mcp_tool,
+    initialize_mcp,
+    mcp_request,
+    skill_example,
+    start_mcp_server,
+)
 from chem_compute_core.recovery_receipts import build_completion_output_receipt
 
 
@@ -213,6 +219,48 @@ def test_compute_campaign_resource_policy_evaluator_explains_rejections() -> Non
     rejected = {node["node"]: node["reasons"] for node in payload["rejected_nodes"]}
     assert "node_has_avoided_running_job" in rejected["cn10"]
     assert "node_class_not_allowed" in rejected["cn5"]
+
+
+def test_campaign_checks_transitions_before_considering_a_retry(tmp_path):
+    name = "chem_compute_campaign_idempotency_check"
+    example = skill_example("chem-real-compute-orchestration", name,
+                            case="displaced-task", reference="methods.md")
+    task = example["task"]
+    with start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+    }) as proc:
+        initialize_mcp(proc)
+        transition = call_mcp_tool(proc, name, example, 2)
+        assert transition["status"] == "existing_active_job" and not transition["can_submit"]
+        for index, job in enumerate((
+            {"JobName": task["task_id"], "JobState": "REQUEUED"},
+            {"WorkDir": task["workdir"], "State": "SUSPENDED"},
+            {"task_id": task["task_id"], "state": " stage_out "},
+            {"task_id": task["task_id"], "state": "COMPLET+"},
+            {"task_id": task["task_id"], "state": "SUBMISSION_UNCERTAIN"},
+            {"task_id": task["task_id"]},
+        ), 3):
+            result = call_mcp_tool(proc, name, {"task": task, "active_jobs": [job]}, index)
+            assert result["can_submit"] is False and result["existing_job"] == job
+        ledger = [dict(task, state="READY"), dict(task, state="COMPLETED")]
+        ok = call_mcp_tool(proc, name, {"task": task, "ledger_tasks": ledger}, 10)
+        assert ok["status"] == "clear" and ok["can_submit"]
+        lost = call_mcp_tool(proc, name, {"task": task, "ledger_tasks": [
+            dict(task, state="UNKNOWN"), dict(task, state="COMPLETED"),
+        ]}, 11)
+        assert not lost["can_submit"] and lost["status"] == "blocked"
+        pending = dict(task, state="SUBMITTED")
+        match = call_mcp_tool(proc, name, {
+            "task": task, "ledger_tasks": [dict(task, state="UNKNOWN"), pending],
+        }, 12)
+        assert match["existing_job"] == pending and not match["can_submit"]
+        for index, invalid in enumerate(({}, {"task_id": "   "}, {"description": "none"}), 13):
+            reply = mcp_request(proc, {
+                "jsonrpc": "2.0", "id": index, "method": "tools/call",
+                "params": {"name": name, "arguments": {"task": invalid}},
+            })
+            assert reply["result"]["isError"]
 
 
 def test_compute_campaign_idempotency_check_detects_existing_active_job() -> None:

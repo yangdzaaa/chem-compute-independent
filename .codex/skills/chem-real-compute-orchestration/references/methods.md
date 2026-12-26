@@ -1,5 +1,13 @@
 # Chem Compute shared scientific execution
 
+### Check for an existing job before a retry
+
+Pass an identifiable task and the relevant active jobs and ledger rows. This local example sends no scheduler request. `COMPLETING`, suspended and requeued jobs still block a repeat submission. For a matching job with an uncertain or truncated state, reconcile its identity and current scheduler status before retrying. A clear result describes only the supplied rows and grants no execution authority.
+
+```json mcp=chem_compute_campaign_idempotency_check case=displaced-task
+{"task":{"task_id":"Si-strain","workdir":"/project/calculations/Si_strain_01"},"active_jobs":[{"name":"Si-strain","state":"COMPLETING"}]}
+```
+
 ### Local diagnostics and discovery
 
 For `codex_ops_read_config_snippet` use a public bare key or table name. Set `context_lines=0` for matching lines only. The default is three and the maximum is twenty. Values and comments are redacted. On `format_error` check TOML syntax locally and keep private values out of error reports.
