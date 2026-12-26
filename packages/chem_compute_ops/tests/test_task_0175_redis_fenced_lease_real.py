@@ -9,11 +9,13 @@ from __future__ import annotations
 import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import pytest
 from chem_compute_core.fenced_lease import (
     FencedLeaseAcquireRequest,
     FencedLeaseKey,
+    FencedLeaseReleaseRequest,
     FencedLeaseRenewRequest,
 )
 from chem_compute_core.monitor_trend import ObservationSample, StallSeverity, WarningAction
@@ -27,11 +29,97 @@ NOW = datetime(2026, 7, 21, 15, 0, tzinfo=UTC)
 def _require_real_profile() -> tuple[str, str]:
     url = os.getenv(URI_ENV)
     prefix = os.getenv(PREFIX_ENV)
-    if not url or not prefix:
+    if not url or not prefix or not prefix.rstrip(":").strip():
         pytest.skip("TASK-0175 isolated Redis acceptance profile is not configured")
-    return url, prefix
+    return url, f"{prefix}:{uuid4().hex}"
 
 
+def test_redis_rejects_empty_normalized_namespace() -> None:
+    with pytest.raises(ValueError, match="key_prefix"):
+        RedisFencedLeaseStore(client=object(), key_prefix="::")
+
+
+@pytest.mark.integration
+def test_redis_cleanup_treats_namespace_as_literal() -> None:
+    url, prefix = _require_real_profile()
+    from redis import Redis
+
+    with Redis.from_url(url) as client:
+        own = prefix + "*:grant"
+        sibling = prefix + "a:grant"
+        store = RedisFencedLeaseStore(client=client, key_prefix=prefix + "*")
+        assert client.msetnx({own: "mine", sibling: "sibling"})
+        try:
+            assert store.delete_namespace_keys() == 1
+            assert client.mget(own, sibling) == [None, b"sibling"]
+        finally:
+            client.delete(own, sibling)
+
+
+@pytest.mark.integration
+def test_redis_wrong_type_cannot_reset_highest_token() -> None:
+    url, prefix = _require_real_profile()
+    from redis import Redis, ResponseError
+
+    key = FencedLeaseKey(campaign_id="broken", task_key="task", owner_id="owner")
+    with Redis.from_url(url) as client:
+        store = RedisFencedLeaseStore(client=client, key_prefix=prefix)
+        highest = store._highest_key(key.campaign_id, key.task_key)
+        try:
+            client.rpush(highest, "7")
+            with pytest.raises(ResponseError, match="WRONGTYPE"):
+                store.acquire(
+                    FencedLeaseAcquireRequest(
+                        key=key, requested_at=NOW, ttl_seconds=120, purpose="invalid state"
+                    )
+                )
+            assert client.lrange(highest, 0, -1) == [b"7"]
+            assert not client.exists(store._grant_key(key.campaign_id, key.task_key))
+        finally:
+            store.delete_namespace_keys()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("pool_size", [2, 1])
+def test_redis_replay_preserves_ttl_and_release_fences_old_token(pool_size: int) -> None:
+    url, prefix = _require_real_profile()
+    from redis import Redis
+
+    key = FencedLeaseKey(campaign_id="replay", task_key="task", owner_id="owner")
+    request = FencedLeaseAcquireRequest(key=key, requested_at=NOW, ttl_seconds=120, purpose="retry")
+    with Redis.from_url(url, max_connections=pool_size) as client:
+        store = RedisFencedLeaseStore(client=client, key_prefix=prefix)
+        try:
+            first = store.acquire(request)
+            assert first.status == "acquired"
+            grant_key = store._grant_key(key.campaign_id, key.task_key)
+            # Simulate elapsed time without sleeping or relying on wall-clock precision.
+            assert client.expire(grant_key, 90)
+            replay = store.acquire(request)
+            assert replay.status == "idempotent_replay" and replay.grant == first.grant
+            assert 0 < client.ttl(grant_key) <= 90
+            release = FencedLeaseReleaseRequest(
+                key=key, fencing_token=1, requested_at=NOW + timedelta(seconds=31), reason="done"
+            )
+            assert store.release(release).status == "released"
+            next_request = request.model_copy(update={"requested_at": NOW + timedelta(seconds=32)})
+            second = store.acquire(next_request)
+            assert second.grant and second.grant.fencing_token == 2
+            assert store.release(release).failure_class == "stale_fencing_token"
+            renewed = store.renew(
+                FencedLeaseRenewRequest(
+                    key=key,
+                    fencing_token=2,
+                    requested_at=NOW + timedelta(seconds=34),
+                    ttl_seconds=90,
+                )
+            )
+            assert renewed.status == "renewed"
+        finally:
+            store.delete_namespace_keys()
+
+
+@pytest.mark.integration
 def test_task_0175_redis_fenced_lease_real_acceptance() -> None:
     url, prefix = _require_real_profile()
     store = RedisFencedLeaseStore.from_url(url=url, key_prefix=prefix)

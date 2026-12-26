@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import urlsplit
+from uuid import uuid4
 
+import psycopg
 import pytest
 from chem_compute_core.authorization import (
     AuthorizationTicketIssueRequest,
@@ -11,6 +15,7 @@ from chem_compute_core.authorization import (
     issue_authorization_ticket_from_decision,
 )
 from chem_compute_core.contracts import GateStatus, SecretRef, SecretScope
+from psycopg import sql
 
 from chem_compute_core import (
     MetadataStoreMigration,
@@ -25,6 +30,89 @@ PROFILE_ID = "metadata.postgresql.prom-t0025-v3"
 TARGET_ENVIRONMENT = "database:postgresql:prom-t0025-v3"
 AUTHORIZATION_ID = "auth.prom-t0025-postgresql-v3-20260717"
 SCHEMA_NAME = "prom_t0025_v3"
+
+
+def _isolated_postgres(monkeypatch: pytest.MonkeyPatch, prefix: str) -> Iterator[tuple[str, str]]:
+    """Use an explicit acceptance profile or the local test wrapper's passfile."""
+    uri = os.getenv(prefix + "_URI")
+    endpoint = None
+    user_env, password_env = prefix + "_USER", prefix + "_PASSWORD"
+    if uri:
+        if not os.getenv(user_env) or not os.getenv(password_env):
+            pytest.skip("isolated PostgreSQL credential environment is incomplete")
+        # Validate the credential-free endpoint before opening the setup connection.
+        _profile(database_uri=uri)
+        connection = psycopg.connect(
+            uri, user=os.environ[user_env], password=os.environ[password_env], connect_timeout=10
+        )
+    else:
+        dsn = os.getenv("CHEM_COMPUTE_TEST_DURABLE_STATE_DSN")
+        if not dsn or not os.getenv("PGPASSFILE"):
+            pytest.skip("isolated PostgreSQL acceptance profile is not configured")
+        endpoint = urlsplit(dsn)
+        if (
+            endpoint.scheme != "postgresql"
+            or not endpoint.username
+            or endpoint.hostname != "localhost"
+            or endpoint.port != 54329
+            or endpoint.path != "/chem_compute_test"
+            or endpoint.password is not None
+            or endpoint.query
+            or endpoint.fragment
+        ):
+            pytest.skip("only the local PostgreSQL test wrapper may supply a fallback DSN")
+        uri = endpoint._replace(netloc=endpoint.netloc.rsplit("@", 1)[-1]).geturl()
+        connection = psycopg.connect(dsn, connect_timeout=10)
+
+    with connection:
+        if endpoint is not None:
+            assert connection.info.user == endpoint.username
+            assert connection.execute(
+                "select current_database(), inet_server_port(), host(inet_server_addr())"
+            ).fetchone() in {
+                ("chem_compute_test", 54329, "127.0.0.1"),
+                ("chem_compute_test", 54329, "::1"),
+            }
+            if not connection.info.password:
+                pytest.fail("test wrapper did not authenticate with its passfile")
+            monkeypatch.setenv(user_env, connection.info.user)
+            monkeypatch.setenv(password_env, connection.info.password)
+        schema = "test_metadata_" + uuid4().hex
+        name = sql.Identifier(schema)
+        identity = (
+            "select oid from pg_namespace where nspname = %s and nspowner = current_user::regrole"
+        )
+        assert connection.execute("select to_regnamespace(%s)", (schema,)).fetchone() == (None,)
+        connection.execute(sql.SQL("create schema {}").format(name))
+        owned = connection.execute(identity, (schema,)).fetchone()
+        assert owned
+        connection.commit()
+        try:
+            yield uri, schema
+        finally:
+            assert connection.execute(identity, (schema,)).fetchone() == owned
+            connection.execute(sql.SQL("drop schema {} cascade").format(name))
+            connection.commit()
+            assert connection.execute("select to_regnamespace(%s)", (schema,)).fetchone() == (None,)
+
+
+@pytest.fixture
+def metadata_database(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[str, str]]:
+    yield from _isolated_postgres(monkeypatch, "CHEM_COMPUTE_TEST_POSTGRES")
+
+
+def test_unrelated_durable_state_dsn_never_opens_a_metadata_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CHEM_COMPUTE_TEST_POSTGRES_URI", raising=False)
+    monkeypatch.setenv("PGPASSFILE", "unused")
+    monkeypatch.setenv(
+        "CHEM_COMPUTE_TEST_DURABLE_STATE_DSN",
+        "postgresql://tester@localhost:54329/unrelated",
+    )
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **kw: pytest.fail("unexpected connection"))
+    with pytest.raises(pytest.skip.Exception, match="local PostgreSQL test wrapper"):
+        next(_isolated_postgres(monkeypatch, "CHEM_COMPUTE_TEST_POSTGRES"))
 
 
 def test_postgresql_metadata_store_refuses_unauthorized_write_before_connect(
@@ -67,11 +155,11 @@ def test_postgresql_metadata_store_refuses_unauthorized_write_before_connect(
 
 
 @pytest.mark.integration
-def test_postgresql_metadata_store_real_migrate_idempotency_write_and_rollback() -> None:
-    database_uri = os.getenv("CHEM_COMPUTE_TEST_POSTGRES_URI")
-    if not database_uri:
-        pytest.skip("isolated PostgreSQL acceptance profile is not configured")
-    profile = _profile(database_uri=database_uri)
+def test_postgresql_metadata_store_real_migrate_idempotency_write_and_rollback(
+    metadata_database: tuple[str, str],
+) -> None:
+    database_uri, schema = metadata_database
+    profile = _profile(database_uri=database_uri, schema_name=schema)
     ticket = _ticket()
     adapter = PostgresqlMetadataStoreAdapter(
         profile,
@@ -129,6 +217,24 @@ def test_postgresql_metadata_store_real_migrate_idempotency_write_and_rollback()
     assert record is not None
     assert record.payload == {"state": "created", "source": "PROM-T0025"}
 
+    # A second row conflicting with an existing idempotency key must undo the first.
+    partial = record.model_copy(
+        update={"record_id": "mission.partial", "idempotency_key": "mission.partial:created"}
+    )
+    conflict = adapter.write_records(
+        MetadataStoreTransactionRequest(
+            transaction_id="txn.prom-t0025.real.002",
+            profile=profile,
+            records=(partial, record.model_copy(update={"record_id": "mission.conflict"})),
+            requested_side_effect_level=SideEffectLevel.P4,
+        )
+    )
+    assert conflict.status == "failed"
+    assert conflict.failure_class == "postgresql_integrity_error"
+    assert conflict.database_write_performed is False
+    assert adapter.read_record(partial.record_id) is None
+    assert adapter.read_record(record.record_id) == record
+
     rollback = adapter.rollback_migrations((migration,), target_version=0)
 
     assert rollback.status == "rolled_back"
@@ -141,19 +247,21 @@ def test_postgresql_metadata_store_real_migrate_idempotency_write_and_rollback()
     assert receipts
     assert all(receipt.gate_status == GateStatus.PASS for receipt in receipts)
     serialized = "".join(receipt.model_dump_json() for receipt in receipts)
-    assert os.environ["CHEM_COMPUTE_TEST_POSTGRES_PASSWORD"] not in serialized
+    if os.environ["CHEM_COMPUTE_TEST_POSTGRES_PASSWORD"] in serialized:
+        pytest.fail("metadata authorization receipt contains a credential")
 
 
 def _profile(
     *,
     database_uri: str = "postgresql://127.0.0.1:55427/chem_compute_prom_t0025_v3",
+    schema_name: str = SCHEMA_NAME,
 ) -> MetadataStoreProfile:
     return build_postgresql_metadata_store_profile(
         profile_id=PROFILE_ID,
         database_uri=database_uri,
         authorization_ref=AUTHORIZATION_ID,
         target_environment=TARGET_ENVIRONMENT,
-        schema_name=SCHEMA_NAME,
+        schema_name=schema_name,
         username_secret_ref=SecretRef(
             secret_id="secret.prom-t0025.postgresql.user",
             env_var="CHEM_COMPUTE_TEST_POSTGRES_USER",
@@ -181,6 +289,8 @@ def _ticket(
     commands = allowed_commands or [
         f"metadata.migrate:{PROFILE_ID}:1",
         f"metadata.write:{PROFILE_ID}:txn.prom-t0025.real.001",
+        f"metadata.write:{PROFILE_ID}:txn.prom-t0025.real.002",
+        f"metadata.read:{PROFILE_ID}:mission.partial",
         f"metadata.read:{PROFILE_ID}:mission.prom-t0025.real",
         f"metadata.rollback:{PROFILE_ID}:0",
     ]
