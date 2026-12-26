@@ -11,8 +11,14 @@ from pathlib import Path
 from chem_compute_core.local_process import windows_pid_is_alive as _windows_pid_is_alive
 from chem_mcp_shared import JsonDict
 from project_monitor_delivery import _dispatch_pending_wakeups
-from project_monitor_store import _append_event, _atomic_json, _file_lock, _read_state, _stored_json
-from project_monitor_values import RECOVERY_ACTIVE_STATES, _json_bytes, _utc_now
+from project_monitor_store import (
+    _append_lifecycle_event,
+    _atomic_json,
+    _file_lock,
+    _read_state,
+    _worker_receipt,
+)
+from project_monitor_values import RECOVERY_ACTIVE_STATES, _utc_now
 
 
 def _source_fingerprint() -> str:
@@ -99,7 +105,7 @@ def _worker_is_alive(directory: Path) -> bool | None:
         except BlockingIOError:
             return True
     process_path = directory / "process.json"
-    process = _stored_json(process_path)
+    process = _worker_receipt(process_path)
     if process is None or process_path.is_symlink():
         return None
     pid = process.get("pid") if isinstance(process, dict) else None
@@ -114,12 +120,14 @@ def _worker_is_alive(directory: Path) -> bool | None:
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
-    expected_command = str(process.get("command") or "").strip()
-    expected_directory = str(process.get("directory") or "").strip()
-    if not expected_command and not expected_directory:
+        return None
+    if "command" not in process and "directory" not in process:
         # Legacy records only had a PID; preserve their compatibility.
         return True
+    expected_command = process.get("command")
+    expected_directory = process.get("directory")
+    if not all(isinstance(value, str) and value.strip() for value in (expected_command, expected_directory)):
+        return None
     try:
         result = subprocess.run(
             ["ps", "-p", str(pid), "-o", "command="],
@@ -128,14 +136,16 @@ def _worker_is_alive(directory: Path) -> bool | None:
             text=True,
             timeout=5,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
         return None
-    if result.returncode != 0:
-        return False
     command_line = (result.stdout or "").strip()
+    if result.returncode != 0 or not command_line:
+        # The PID probe succeeded. Wait for an unambiguous exit or a
+        # readable command before deciding whether a replacement is safe.
+        return None
     # _spawn_worker appends these two arguments in order. A recycled PID
     # serving monitor.12 must not hide an interruption of monitor.1.
-    suffix = " ".join(item for item in (expected_command, expected_directory) if item)
+    suffix = f"{expected_command} {expected_directory}"
     return command_line == suffix or command_line.endswith(" " + suffix)
 
 
@@ -171,18 +181,10 @@ def _record_interruption(directory: Path, state: JsonDict) -> JsonDict:
         "severity": "error",
         "observed_at": _utc_now(),
         "dedupe_key": _worker_failure_key(state, error),
-        "snapshot_sha256": state.get("last_snapshot_sha256"),
-        "snapshot_path": "latest_snapshot.json",
         "details": {"failure_class": error},
         "handled": False,
     }
-    latest_path = directory / "latest_snapshot.json"
-    latest_snapshot = _stored_json(latest_path)
-    if latest_snapshot is not None:
-        event["snapshot_sha256"] = hashlib.sha256(_json_bytes(latest_snapshot)).hexdigest()
-        _append_event(directory, event, latest_snapshot)
-    else:
-        _append_event(directory, event)
+    _append_lifecycle_event(directory, state, event)
     state.update(
         interrupted_monitor_status=state["status"],
         calculation_status="unknown",
@@ -210,8 +212,6 @@ def _finalize_requested_stop(directory: Path, state: JsonDict) -> bool:
 
 def _block_changed_worker(directory: Path, state: JsonDict) -> None:
     error = "worker_source_changed"
-    latest_path = directory / "latest_snapshot.json"
-    latest_snapshot = _stored_json(latest_path)
     event = {
         "event_id": uuid.uuid4().hex,
         "monitor_id": str(state["monitor_id"]),
@@ -221,14 +221,10 @@ def _block_changed_worker(directory: Path, state: JsonDict) -> None:
         "dedupe_key": hashlib.sha256(
             f"{state['monitor_id']}|monitor_blocked|{error}".encode()
         ).hexdigest(),
-        "snapshot_sha256": hashlib.sha256(_json_bytes(latest_snapshot)).hexdigest()
-        if latest_snapshot is not None
-        else None,
-        "snapshot_path": "latest_snapshot.json",
         "details": {"failure_class": error},
         "handled": False,
     }
-    _append_event(directory, event, latest_snapshot)
+    _append_lifecycle_event(directory, state, event)
     state.update(status="blocked", error=error, last_event_id=event["event_id"], updated_at=_utc_now())
     # Neither a legacy recipient nor an incompatible delivery queue is reusable.
     _atomic_json(directory / "state.json", state)

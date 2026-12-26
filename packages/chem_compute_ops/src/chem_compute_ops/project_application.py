@@ -43,7 +43,12 @@ from chem_compute_ops.project_task_store import (
 from chem_compute_ops.project_task_store import (
     task_directory as task_directory_for_event,
 )
-from chem_compute_ops.task_record_storage import EVENT_SCHEMA, apply_record_changes, task_record_ref
+from chem_compute_ops.task_record_storage import (
+    EVENT_SCHEMA,
+    apply_record_changes,
+    incomplete_collection_names,
+    task_record_ref,
+)
 
 
 class ProjectApplication:
@@ -424,6 +429,8 @@ class ProjectApplication:
         ))
         collected = bool(not invalidated_outputs and record.get("output_identity") and record.get("output_origin"))
         collection = "collected" if collected else "ready" if terminal and lifecycle == "completed" else "not_ready"
+        if collected and incomplete_collection_names(record):
+            collection = "partial"
         progress = observed.get("progress")
         convergence = self._convergence_summary(progress)
         failure = {
@@ -440,7 +447,7 @@ class ProjectApplication:
             next_action = "reconcile"
         elif lifecycle in {"running", "pending", "submitted"}:
             next_action = "monitor"
-        elif lifecycle == "completed" and collection == "ready":
+        elif lifecycle == "completed" and collection in {"ready", "partial"}:
             next_action = "collect"
         elif lifecycle in {"failed", "cancelled", "timeout"}:
             next_action = "recover"

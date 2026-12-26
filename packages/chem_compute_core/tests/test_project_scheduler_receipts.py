@@ -1879,6 +1879,10 @@ def test_adoption_reconciles_prepared_task_with_partial_input_identity(project):
 @pytest.mark.skipif(not os.getenv("CHEM_JOBSUB_EVENTS"), reason="optional native jobsub receipts")
 def test_historical_jobsub_receipts(project):
     _, args, _ = project
+    # A receipt-only replay must not open licensed potential files. Keep the
+    # original byte-for-byte comparison for full, authorized archive replays.
+    potcar_source = os.getenv("CHEM_JOBSUB_POTCAR_SOURCE", "file")
+    assert potcar_source in {"file", "manifest"}
     base = Path(os.environ["CHEM_JOBSUB_BENCHMARK"])
     with Path(os.environ["CHEM_JOBSUB_EVENTS"]).open() as stream:
         completed = [row for row in map(json.loads, stream)
@@ -1887,9 +1891,13 @@ def test_historical_jobsub_receipts(project):
     observed = json.loads((base / "progress_readonly_20261208.json").read_text())["rows"]
     jobs = {row["task_path"]: row for row in completed}
     checks = {row["job_id"]: row for row in observed}
-    assert len(completed) == len(jobs) == len(checks) == len(cases) == 8
+    assert len(completed) == len(jobs) == len(observed) == len(checks) == len(cases) == 8
+    assert {row["job_id"] for row in completed} == set(checks)
+    assert {case["remote_workdir"] for case in cases} == set(jobs)
+    assert len({case["task_id"] for case in cases}) == len(cases)
     rows = []
     root = base.parents[1].resolve() / "03_计算"
+    potential_digests = {}
     for case in cases:
         record = jobs[case["remote_workdir"]]
         observation = checks[record["job_id"]]
@@ -1897,15 +1905,20 @@ def test_historical_jobsub_receipts(project):
         assert observation["label"] == case["label"]
         directory = Path(case["local_bundle_dir"])
         hashes = case["input_hashes"]
+        mapping = json.dumps(case["potential_mapping"], sort_keys=True)
+        assert potential_digests.setdefault(mapping, hashes["POTCAR"]) == hashes["POTCAR"]
         for name in ("INCAR", "KPOINTS", "POSCAR", "POTCAR"):
-            path = directory / name
-            assert path.resolve().is_relative_to(root)
-            with path.open("rb") as stream:
-                assert hashlib.file_digest(stream, "sha256").hexdigest() == hashes[name]
+            assert re.fullmatch("[a-f0-9]{64}", hashes[name])
+            if name != "POTCAR" or potcar_source == "file":
+                path = directory / name
+                assert path.is_relative_to(root) and path.resolve(strict=True) == path
+                with path.open("rb") as stream:
+                    assert hashlib.file_digest(stream, "sha256").hexdigest() == hashes[name]
             if name in observation["files"]:
                 assert observation["files"][name]["sha256"] == hashes[name]
         rows.append({"task_id": case["task_id"], "target": record["target"], "job_id": record["job_id"],
                      "remote_workdir": record["task_path"], "input_hashes": hashes})
+    assert len(potential_digests) == len(set(potential_digests.values())) == 2
     remote_root = str(PurePosixPath(rows[0]["remote_workdir"]).parents[1])
     _adopt_twice({**args, "remote_root": remote_root}, rows)
 
@@ -1919,11 +1932,18 @@ def test_historical_receipts(project):
     inputs = Path(os.environ["CHEM_RECEIPT_INPUTS"])
     manifest = json.loads((base / "verify.json").read_text())
     with (base / "slurm_check.tsv").open() as stream:
-        jobs = {row["job_id"]: row for row in csv.DictReader(stream, delimiter="\t")}
+        snapshot = list(csv.DictReader(stream, delimiter="\t"))
+        jobs = {row["job_id"]: row for row in snapshot}
     with (base / "sbatch_receipts.tsv").open() as stream:
         receipts = list(csv.DictReader(stream, delimiter="\t"))
-    assert len(receipts) == len(jobs) == 1079
+    assert len(receipts) == len(snapshot) == len(jobs) == 1079
+    assert {row["job_id"] for row in receipts} == set(jobs)
     assert len(manifest) == 1162
+    assert inputs.resolve(strict=True) == inputs
+    for case in manifest:
+        for name in ("INCAR", "KPOINTS", "POSCAR"):
+            path = inputs / case / name
+            assert path.is_relative_to(inputs) and path.resolve(strict=True) == path
     assert {r["workdir"] for r in receipts} == {k for k in manifest if not k.endswith("/00_clean")}
     clean = {path for path in manifest if path.endswith("/00_clean")}
     assert len(clean) == 83

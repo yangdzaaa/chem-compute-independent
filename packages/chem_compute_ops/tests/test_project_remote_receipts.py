@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from chem_compute_ops.job_execution import submit_job_script
 from chem_compute_ops.project_execution import ProjectExecutionRuntime
+from chem_compute_ops.project_task_store import save_task_event
 
 from chem_compute_ops import project_execution
 
@@ -173,6 +174,135 @@ def test_manifest_failure_stops_before_transfer(application, monkeypatch, receip
     monkeypatch.setattr(runtime, "transfer", lambda **kw: pytest.fail("unverified manifest"))
     result = runtime.collect(args, ["water.log"], require_terminal=False)
     assert result["status"] == "blocked" and not result.get("output_collected")
+
+
+@pytest.mark.parametrize("action", ["collect", "analyze"])
+@pytest.mark.parametrize("finish", ["completed", "legacy"])
+def test_partial_receipt_survives_observation_until_verified_retry(
+    application, monkeypatch, action, finish,
+):
+    app, _, _, _ = application
+    prepare_gaussian(app)
+    args, _ = app.hydrate({"task_id": "water", "execute": True})
+    save_task_event(args, action="submit", result={"status": "submitted", "job_id": "123"})
+    observed = {"status": "completed", "scheduler_terminal_confirmed": True,
+                "scheduler_states": ["COMPLETED"], "job_ids": ["123"]}
+    monkeypatch.setattr(app, "_engine_action", lambda name, values: dict(observed))
+    identity = {"water.log": {"sha256": "b" * 64, "bytes": 100}}
+    result = {"output_identity": identity, "output_origin": "collected", "integrity_passed": True,
+              "output_collected": True, "scheduler_terminal_confirmed": True}
+    key = {"task_id": "water", "include_progress": False}
+    if finish == "completed":
+        save_task_event(args, action=action, result={
+            **result, "status": "partial", "collect_executed": True, "collection_status": "partial",
+        })
+        for _ in range(2):
+            monitor = app.call("monitor", key)
+            assert monitor["monitor"]["collection"] == {"status": "partial", "output_identity_bound": True}
+            assert monitor["next_action"] == "collect"
+        result.update(collect_executed=True, collection_status="completed")
+    save_task_event(args, action=action, result={
+        **result, "status": "collected" if action == "collect" else "analyzed",
+    })
+    monitor = app.call("monitor", key)
+    assert monitor["monitor"]["collection"] == {"status": "collected", "output_identity_bound": True}
+    assert monitor["next_action"] == "analyze"
+    assert not monitor.get("scientific_qualification_passed")
+
+
+def test_explicit_missing_transfer_client_never_falls_back_to_path(application, monkeypatch, tmp_path):
+    runtime, args, _ = _collection(application, monkeypatch)
+    monkeypatch.setenv("CHEM_COMPUTE_COMMAND_SCP", str(tmp_path / "unavailable-scp"))
+    monkeypatch.setattr(runtime, "transfer", lambda **_: pytest.fail("unexpected fallback to PATH"))
+    reply = runtime.collect(args, ["water.log"], require_terminal=False)
+    assert reply["blockers"] == ["artifact_transfer_client_unavailable"]
+
+
+@pytest.mark.parametrize("mode", ["legacy", "collect", "analyze"])
+def test_partial_collection_survives_blocked_retry_and_narrower_read(application, monkeypatch, mode):
+    from chem_compute_ops import project_application
+
+    app, _, _, _ = application
+    prepare_gaussian(app)
+    args, _ = app.hydrate({"task_id": "water", "execute": True})
+    save_task_event(args, action="submit", result={"status": "submitted", "job_id": "123"})
+    identity = {"water.log": {"sha256": "b" * 64, "bytes": 100}}
+    subset = {"output_identity": identity, "output_origin": "collected", "collect_executed": True}
+    save_task_event(args, action="analyze" if mode == "analyze" else "collect", result={
+        **subset, "status": "partial", "collection_status": "partial",
+        **({"collection": {"expected_names": ["water.log", "stdout"]}} if mode != "analyze" else {}),
+        "blockers": ["artifact_transfer_failed:stdout"],
+    })
+    if mode == "legacy":
+        record = app.task("water")
+        record.pop("incomplete_collection", None)
+        record["operation_results"]["collect"].pop("collection", None)
+        monkeypatch.setattr(project_application, "latest_task", lambda _: record)
+    else:
+        save_task_event(args, action="collect", result={
+            "status": "blocked", "blockers": ["artifact_manifest_unavailable"],
+        })
+        # A narrower read of the already verified artifact is valid in its own
+        # right. It cannot prove the earlier missing output was recovered.
+        save_task_event(args, action="collect", result={
+            **subset, "status": "collected", "collection_status": "completed",
+        })
+    monkeypatch.setattr(app, "_engine_action", lambda *_: {
+        "status": "completed", "scheduler_terminal_confirmed": True, "scheduler_states": ["COMPLETED"],
+    })
+    monitor = app._monitor_action(args)
+    assert monitor["monitor"]["collection"]["status"] == "partial"
+    assert monitor["next_action"] == "collect"
+    if mode != "legacy":
+        save_task_event(args, action="reconcile", result={
+            "status": "observed", "job_ids": ["123"], "scheduler_terminal_confirmed": False,
+            "verified_requeue_submit_times": {"123": "2026-12-16T11:05:01"},
+            "scheduler_identity": {"job_id": "123", "owner": "fixture", "restarts": "1"},
+        })
+        renewed = app.task("water")
+        assert not renewed.get("incomplete_collection") and not renewed["output_identity"]
+
+
+@pytest.mark.parametrize("expire_after", ["scheduler", "manifest", "scp", None])
+def test_collection_shares_remote_deadline(application, monkeypatch, expire_after):
+    runtime, args, data = _collection(application, monkeypatch)
+    manifest = runtime.executor
+    clock = 0.0
+    calls = []
+
+    def spend(step):
+        nonlocal clock
+        calls.append(step)
+        clock += 1.0 if step == expire_after else 0.25
+
+    def observe(*_args):
+        spend("scheduler")
+        return {"scheduler_terminal_confirmed": True}
+
+    def read(**kwargs):
+        assert kwargs["timeout_seconds"] == 1 - clock
+        spend("manifest")
+        return manifest(**kwargs)
+
+    def transfer(**kwargs):
+        assert kwargs["timeout_seconds"] == 1 - clock
+        spend("scp")
+        Path(kwargs["expected_outputs"][0]).write_bytes(data)
+        return {"status": "completed", "exit_code": 0}
+
+    monkeypatch.setattr(project_execution, "monotonic", lambda: clock)
+    monkeypatch.setattr(runtime, "observe", observe)
+    monkeypatch.setattr(runtime, "executor", read)
+    monkeypatch.setattr(runtime, "transfer", transfer)
+    result = runtime.collect(dict(args, timeout_seconds=1), ["water.log"])
+    steps = ["scheduler", "manifest", "scp", "manifest"]
+    if expire_after:
+        assert calls == steps[:steps.index(expire_after) + 1]
+        assert result["status"] == "blocked" and result["timed_out"]
+        assert not (Path(args["workdir"]) / "water.log").exists()
+    else:
+        assert calls == steps
+        assert result["status"] == "collected"
 
 
 def test_incomplete_transfer_preserves_verified_bytes_and_rechecks_without_scp(application, monkeypatch):
