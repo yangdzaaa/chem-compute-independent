@@ -126,12 +126,12 @@ def _read_convergence(
         if live:
             # Bound the reply as well as the read. A running poll is never
             # terminal convergence evidence and must not export input texts.
-            headers = list(re.finditer(r"(?im)^[ \t]*vasp\.\d", window))
-            forces.consume(window[headers[-1].start():] if headers else window)
+            run_starts = list(re.finditer(r"(?im)^[ \t]*vasp\.\d", window))
+            forces.consume(window[run_starts[-1].start():] if run_starts else window)
             metrics = forces.result()
             metrics["force_history"] = metrics["force_history"][-5:]
             return dict(
-                result, status="window", forces=metrics, run_headers=len(headers),
+                result, status="window", forces=metrics, run_headers=len(run_starts),
                 force_parameters={k: values[k] for k in ("IBRION", "NSW", "EDIFFG") if k in values},
                 timezone_offset_seconds=time.localtime().tm_gmtoff,
                 outcar_size=before[2], outcar_mtime=before[3] / 1e9,
