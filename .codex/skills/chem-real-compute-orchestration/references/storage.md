@@ -5,6 +5,22 @@ After a lost response, first read the task record. A missing record, a stale
 version or a failed integrity check cannot establish that a submission failed.
 Reconcile the original claim, working directory and job before another attempt.
 
+On workbench restart, reopen the same project and check the operation and
+task history. When using the workbench HTTP API, supply a unique request_id
+for submit or cancel. Repeating that ID with the same project, task, action
+and body returns the original operation. A different body conflicts. An
+uncertain operation still requires reconciliation. Without an explicit ID,
+look up the existing operation before taking any further action.
+
+New workbench observations of bound runs have no default one-day cutoff.
+They use status reads only, leaving execution authorization unchanged.
+Existing deadlines, including historical deadlines of unknown origin,
+remain in force. A stopped monitor stays stopped. An expired monitor needs
+explicit recovery according to its own settings. Check the last sampling
+time and the job and working directory before using recorded force values.
+Total and active force maxima can differ for constrained atoms. A previous
+sample or a resumed observation cannot establish convergence.
+
 For a local VASP relaxation with an existing OUTCAR, record the analysis once
 if it has not yet been recorded. Replace the project root and the relative
 output directory with the authorized inputs. This reads local outputs and
@@ -31,6 +47,8 @@ If the task store reports an integrity error, keep the original evidence and
 recover the matching snapshot from a verified source before reading again.
 Use the exact snapshot reference returned for the admission and revision.
 An empty, malformed or mismatched reference cannot select the latest snapshot.
+Recover the corresponding admission revision before continuing an attempt.
+Check the task reference type, executable node and exact ticket membership.
 
 If a saved task and its event disagree on project, task ID, event ID or
 timestamp, stop using that row. Recover the matching event from the original
@@ -115,6 +133,17 @@ model. A changed SQLite write-ahead log can change the vectors even when
 the main database digest matches. If the logical snapshot changed, replan
 from the intact database. A missing or damaged cache entry can be recomputed. On a source
 or vector mismatch, preserve the original index and verify the migration.
+If the selected destination has no valid collection name, verify the copy
+and profile binding before querying. An empty lexical result means the
+preserved local text had no matches. For a local index built with imported
+vectors, provide a nonzero query vector in the same embedding space.
+This example uses a three-dimensional fixture with the first axis as the
+query. Replace it with the real query vector and check each source reference.
+
+```json mcp=services_search_query case=imported_vector_lookup
+{"project_root":"<project_root>","mode":"semantic","vector":[1.0,0.0,0.0],"top_k":1}
+```
+
 Cosine imports require finite nonzero vectors. Publication normalizes
 them before float32 storage and checks each point once by ID on readback.
 Qdrant-only queries check each returned cosine against the original vector

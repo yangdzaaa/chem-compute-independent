@@ -1,0 +1,239 @@
+"""Restart and observation boundaries. No scheduler or solver is contacted."""
+
+import hashlib
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+from chem_compute_core.durable_state import DurableStateKey, DurableStateWriteRequest
+from chem_compute_ops.sqlite_durable_state_store import SqliteDurableStateStore
+from chem_compute_ops.workbench_monitor import observe_projects
+from chem_compute_ops.workbench_service import TASK_SCOPE, WorkbenchProject, WorkbenchService
+
+
+@pytest.fixture
+def bench(tmp_path):
+    root = tmp_path / "project"
+    root.mkdir()
+    monitor = tmp_path / "background-monitors" / "m1"
+    monitor.mkdir(parents=True)
+    store = SqliteDurableStateStore(database_path=tmp_path / "test.sqlite3")
+    calls = []
+    context = {"target": "fixture", "engine": "vasp", "backend": "remote", "remote_workdir": "/jobs/a"}
+    task = {"task_id": "relax", "stage": "running", "job_ids": ["41"], **context, "context": context}
+
+    def call(action, arguments):
+        if action == "tasks":
+            return {"tasks": [task]}
+        calls.append(action)
+        return {"status": "ok"}
+
+    app = SimpleNamespace(call=call, authority_context={"evidence_root": str(tmp_path)})
+    project = WorkbenchProject(root, None, app)
+    services = []
+
+    def start(**options):
+        service = WorkbenchService([project], stores={project.id: store}, evidence_root=tmp_path,
+                                   static_root=root, **options)
+        services.append(service)
+        return service
+
+    def save(key, payload):
+        old = store.read(key)
+        store.compare_and_set(DurableStateWriteRequest(
+            key=key, schema_ref=old.schema_ref if old else "fixture.v1", payload=payload,
+            expected_revision=old.revision if old else 0, recorded_at=datetime.now(UTC),
+        ))
+
+    def component(name, data):
+        task["background_monitor"] = {"monitor_id": "m1", "status": "registered"}
+        prefix = hashlib.sha256(str(monitor.resolve()).encode()).hexdigest() + ":"
+        save(DurableStateKey(scope="background_monitor", entity_id=prefix + name), data)
+
+    key = DurableStateKey(scope="workbench_monitor", entity_id=project.id + ":relax")
+    yield SimpleNamespace(root=root, monitor=monitor, store=store, task=task, calls=calls, project=project,
+                          start=start, save=save, component=component, key=key)
+    for service in services:
+        service.close()
+
+
+@pytest.mark.parametrize("seconds", [None, 1, 86400])
+def test_restart_after_two_days_respects_explicit_limit(bench, monkeypatch, seconds):
+    import chem_compute_ops.workbench_monitor as observer
+
+    first = bench.start(**({"monitor_deadline_seconds": seconds} if seconds else {}))
+    observe_projects(first)
+    previous = bench.store.read(bench.key)
+    first.close()
+
+    class Tomorrow(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(days=2)
+
+    monkeypatch.setattr(observer, "datetime", Tomorrow)
+    restarted = bench.start()
+    observe_projects(restarted)
+    row = bench.store.read(bench.key).payload
+    assert row["started_at"] == previous.payload["started_at"]
+    assert row["run"] == previous.payload["run"]
+    assert row["status"] == ("paused_deadline" if seconds else "observing")
+    assert bench.calls == ["status"] * (1 if seconds else 2)
+
+
+@pytest.mark.parametrize("source", ["state", "settings", "stop", "heartbeat", "receipt", "task"])
+def test_restart_respects_worker_and_stop_signals(bench, source):
+    now = datetime.now(UTC).isoformat()
+    bench.component("state.json", {"monitor_id": "m1", "status": "stopped" if source == "state" else "monitoring"})
+    if source == "settings":
+        bench.component("settings.json", {"revision": 2, "stop_requested": True})
+    elif source == "stop":
+        (bench.monitor / "stop").touch()
+    elif source == "heartbeat":
+        bench.component("process.json", {"pid": os.getpid()})
+        bench.component("heartbeat.json", {"monitor_id": "m1", "heartbeat_at": now, "pid": os.getpid()})
+    elif source == "receipt":
+        bench.save(bench.key, {"status": "stopped", "run": {"job_ids": ["41"], "target": "fixture"}})
+    elif source == "task":
+        bench.task["background_monitor"]["status"] = "stop_requested"
+    observe_projects(bench.start())
+    assert not bench.calls
+    if source == "heartbeat":
+        assert bench.store.read(bench.key).payload["status"] == "external_worker_active"
+    if source == "receipt":
+        assert bench.store.read(bench.key).payload["status"] == "stopped"
+
+
+def test_worker_deadline_can_resume_only_after_worker_state_renewal(bench):
+    now = datetime.now(UTC)
+    state = {"monitor_id": "m1", "project_root": str(bench.root), "status": "expired",
+             "deadline": (now - timedelta(days=1)).timestamp(), "settings": {"poll_seconds": 180}}
+    bench.component("state.json", state)
+    service = bench.start()
+    observe_projects(service)
+    assert not bench.calls
+    assert bench.store.read(bench.key).payload["status"] == "paused_deadline"
+    bench.component("state.json", dict(state, status="starting", deadline=(now + timedelta(hours=1)).timestamp()))
+    bench.component("heartbeat.json", {"monitor_id": "m1", "heartbeat_at": now.isoformat(), "pid": os.getpid()})
+    bench.component("process.json", {"pid": os.getpid() + 1})
+    observe_projects(bench.start())
+    assert bench.calls == ["status"]
+    assert bench.store.read(bench.key).payload["status"] == "observing"
+
+
+def test_reregistered_job_does_not_inherit_stale_monitor(bench):
+    service = bench.start()
+    bench.project.application.task = lambda task_id: dict(bench.task, job_ids=["42"])
+    observe_projects(service)
+    assert not bench.calls and not bench.store.read(bench.key)
+    bench.task["job_ids"] = ["42"]
+    observe_projects(service)
+    assert bench.calls == ["status"]
+    assert bench.store.read(bench.key).payload["run"]["job_ids"] == ["42"]
+
+
+@pytest.mark.parametrize("failure", ["state_link", "directory_link", "array", "deadline", "rebound"])
+def test_untrusted_or_rebound_worker_record_cannot_resume_a_task(bench, failure):
+    bench.task["background_monitor"] = {"monitor_id": "m1", "status": "registered"}
+    state = bench.monitor / "state.json"
+    if failure == "state_link":
+        state.symlink_to(bench.root / "missing")
+    elif failure == "directory_link":
+        bench.monitor.rmdir()
+        bench.monitor.symlink_to(bench.root, target_is_directory=True)
+    elif failure == "array":
+        state.write_text("[]")
+    elif failure == "deadline":
+        state.write_text(json.dumps({"monitor_id": "m1", "deadline": "invalid"}))
+    else:
+        bench.project.application.task = lambda task_id: dict(bench.task, background_monitor={"monitor_id": "m2"})
+    service = bench.start()
+    observe_projects(service)
+    assert not bench.calls and not bench.store.read(bench.key)
+    if failure != "rebound":
+        assert service.events[-1]["event"] == "monitor.error"
+
+
+@pytest.mark.parametrize("action", ["submit", "cancel"])
+def test_same_request_has_one_operation_across_two_instances(bench, action):
+    services = [bench.start(), bench.start()]
+
+    def enqueue(i):
+        return services[i % 2].enqueue(bench.project, "relax", action, {"request_id": "same"})
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        receipts = list(pool.map(enqueue, range(20)))
+    for service in services:
+        service.close()
+    assert len({row["operation_id"] for row in receipts}) == 1
+    assert bench.calls == [action]
+    with pytest.raises(ValueError, match="request_identity_conflict"):
+        bench.start().enqueue(bench.project, "relax", action, {"request_id": "same", "input": "new"})
+    with pytest.raises(ValueError, match="invalid_request_id"):
+        bench.start().enqueue(bench.project, "relax", action, {"request_id": "  "})
+
+
+@pytest.mark.parametrize("drift", [{"task_id": "other"}, {"project_root": "foreign"},
+                                    {"event_id": "other"}, {"project_root_sha256": "f" * 64}])
+def test_overview_keeps_valid_rows_without_cross_project_or_event_rebinding(bench, drift):
+    prefix = hashlib.sha256(str(bench.root).encode()).hexdigest()
+    for task_id, fields in [("a", drift), ("b", {})]:
+        key = DurableStateKey(scope=TASK_SCOPE, entity_id=prefix + ":" + task_id)
+        record = {**bench.task, "task_id": task_id, "project_root": str(bench.root),
+                  "event_id": "original", **fields}
+        bench.save(key, {"record": record, "event_id": "original"})
+    overview = bench.start().task_overview()
+    assert [row["task_id"] for row in overview["tasks"]] == ["b"]
+    assert overview["project_errors"][0]["error"] in {
+        "task_record_project_mismatch", "task_authority_event_identity_invalid",
+    }
+
+
+def test_progress_only_for_exact_workdir_job_and_project(bench):
+    point = {"job_id": "41", "workdir": "/jobs/a", "max_force_ev_per_ang": 0.52,
+             "active_max_force_ev_per_ang": 0.036, "active_max_force_atom_1based": 3,
+             "latest_force_block_complete": True, "force_criterion_status": "above",
+             "active_force_trend": {"label": "falling", "recent_ev_per_ang": [6, 5, 4, 3, 2, 1]},
+             "log": "private"}
+    state = {"monitor_id": "m1", "project_root": str(bench.root),
+             "settings": {"monitor_kind": "vasp", "target": "fixture", "job_ids": ["41"],
+                          "workdirs": ["/jobs/a"]},
+             "last_summary": {"scientific_progress": [dict(point, job_id="42"), point]}}
+    bench.component("state.json", state)
+    prefix = hashlib.sha256(str(bench.root).encode()).hexdigest()
+    bench.save(DurableStateKey(scope=TASK_SCOPE, entity_id=prefix + ":relax"), {"record": bench.task})
+    service = bench.start()
+    row, = service.task_overview()["tasks"]
+    progress = row["scientific_progress"]
+    assert progress == service.call(bench.project, "tasks", {"view": "full"})["tasks"][0]["scientific_progress"]
+    assert "scientific_progress" not in bench.task and "private" not in json.dumps(progress)
+    assert progress["active_max_force_ev_per_ang"] == 0.036
+    assert progress["max_force_ev_per_ang"] == 0.52
+    assert progress["active_force_trend"]["recent_ev_per_ang"] == [5, 4, 3, 2, 1]
+    assert not row["scientific_qualification_passed"]
+    for raw in ({"WorkDir": "/jobs/b"}, {"StartTime": "new"}):
+        bench.task["last_observation"] = {"scheduler": {"jobs": {"lookup_by_job": {"41": raw}}}}
+        bench.component("state.json", dict(state, last_summary={"scientific_progress": [
+            dict(point, allocation_epoch="old"),
+        ]}))
+        assert "scientific_progress" not in service.call(bench.project, "tasks", {"view": "full"})["tasks"][0]
+    del bench.task["last_observation"]
+    bench.component("state.json", state)
+    bench.task["background_monitor"]["monitor_id"] = "../outside"
+    assert "scientific_progress" not in service.call(bench.project, "tasks", {"view": "full"})["tasks"][0]
+    bench.component("settings.json", {"revision": 2, "settings": dict(state["settings"], job_ids=["42"])})
+    assert "scientific_progress" not in service.task_overview()["tasks"][0]
+    bench.component("settings.json", {"revision": 0})
+    for mismatch in (
+        {"project_root": str(bench.root.parent)},
+        {"settings": dict(state["settings"], target="other")},
+        {"last_summary": {"scientific_progress": [dict(point, workdir="/jobs/b")]}},
+        {"last_summary": {"scientific_progress": [dict(point, job_id="141")]}},
+        {"last_summary": {"scientific_progress": [point, point]}},
+    ):
+        bench.component("state.json", {**state, **mismatch})
+        row, = service.task_overview()["tasks"]
+        assert not row.get("scientific_progress")

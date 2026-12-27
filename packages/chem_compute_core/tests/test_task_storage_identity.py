@@ -1,6 +1,10 @@
 """Correctly checksummed payloads must also belong to the selected task."""
 
+import hashlib
+import json
 from copy import deepcopy
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from chem_compute_core.durable_state import DurableStateWriteRequest
@@ -163,3 +167,150 @@ def test_reference_to_unknown_event_does_not_return_latest_task(database_project
     reference = f"chem-task://{current['project_root_sha256']}/{args['task_id']}/{'d' * 32}"
     with pytest.raises(ValueError, match="task_record_missing"):
         tasks.read_task_record(reference, args)
+
+
+def test_unindexed_legacy_file_cannot_bind_another_task_or_event(database_project):
+    from chem_compute_ops import project_task_store as tasks
+
+    _, args, _ = database_project
+    directory, root = tasks.task_directory(args)
+    directory.mkdir(parents=True)
+    event = {"project_root": str(root), "task_id": args["task_id"], "event_id": "a" * 32,
+             "recorded_at_ns": 3, "job_ids": ["5"], "action": "status", "status": "running"}
+    path = directory / f"{3:020d}-{'a' * 32}.json"
+    for changed in ({"task_id": "other"}, {"recorded_at_ns": 4},
+                    {"event_id": "b" * 32}, {"project_root_sha256": "c" * 64}):
+        path.write_text(json.dumps({**event, **changed}))
+        with pytest.raises(ValueError, match="event_identity_invalid"):
+            tasks.latest_task(args)
+    path.write_text(json.dumps({**event, "authority_schema": "v1"}))
+    with pytest.raises(ValueError, match="write_incomplete"):
+        tasks.latest_task(args)
+    path.write_text(json.dumps(event))
+    assert tasks.latest_task(args)["job_ids"] == ["5"]
+
+
+def test_legacy_authority_rechecks_archived_bytes_and_task_scope(database_project):
+    from chem_compute_ops import project_task_store as tasks
+
+    _, args, _ = database_project
+    tasks.save_task_event(args, action="status", result={"status": "running", "job_id": "44"})
+    payload = tasks.read_task_authority(args)["payload"]
+    original = payload.pop("record")
+    directory, _ = tasks.task_directory(args)
+    directory.mkdir(parents=True, exist_ok=True)
+    event = {**original, "event_id": "b" * 32, "recorded_at_ns": 5, "authority_schema": "v1"}
+    path = directory / f"{5:020d}-{'b' * 32}.json"
+    path.write_text(json.dumps(event))
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    compact = dict(payload, event_id="b" * 32, event_recorded_at_ns=5, event_sha256=digest)
+    for changed, reason in (
+        ({"event_sha256": "bad"}, "integrity"), ({"event_sha256": ""}, "integrity"),
+        ({"event_sha256": "0" * 64}, "integrity"), ({"event_id": "bad"}, "identity_invalid"),
+        ({"event_recorded_at_ns": True}, "identity_invalid"), ({"action": "collect"}, "identity_invalid"),
+    ):
+        _replace(tasks, args, payload={**compact, **changed})
+        with pytest.raises(ValueError, match=reason):
+            tasks.latest_task(args)
+    _replace(tasks, args, payload=compact)
+    assert tasks.latest_task(args)["event_id"] == event["event_id"]
+    assert tasks.read_task_record(str(path), args) == event
+    path.write_text("[]")
+    with pytest.raises(ValueError, match="task_record_invalid"):
+        tasks.read_task_record(str(path), args)
+    path.write_text(json.dumps({**event, "project_root": str(directory)}))
+    with pytest.raises(ValueError, match="task_record_project_mismatch"):
+        tasks.read_task_record(str(path), args)
+
+
+def test_selected_task_ids_must_not_fall_back_to_the_context_task(database_project):
+    from chem_compute_ops import project_task_store as tasks
+
+    _, args, _ = database_project
+    tasks.save_task_event(args, action="status", result={"status": "running", "job_id": "44"})
+    for invalid in ([""], [None], [4], ["../other"], [], ["x"] * 101):
+        with pytest.raises(ValueError, match=r"task_ids?_invalid"):
+            tasks.selected_latest_tasks({**args, "task_ids": invalid})
+    for cursor in ("x" * 2049, 4):
+        with pytest.raises(ValueError, match="task_cursor_invalid"):
+            tasks.read_task_authority_page({**args, "cursor": cursor})
+
+
+def test_workbench_reopens_worker_storage_and_respects_stop_after_two_days(database_project, monkeypatch):
+    import monitor_storage
+    from chem_compute_core.durable_state import DurableStateKey
+    from test_storage_recovery_mcp import _workbench
+
+    from chem_compute_ops import project_task_store as tasks
+    from chem_compute_ops import workbench_monitor as observer
+
+    _, args, _ = database_project
+    root = Path(args["project_root"])
+    registration = {"monitor_id": "m1", "status": "registered"}
+    tasks.save_task_event(args, action="submit", result={
+        "status": "submitted", "job_id": "41", "background_monitor": registration,
+    })
+    original = tasks.latest_task(args)
+    issued = datetime.now(UTC)
+    advance = timedelta()
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return issued.astimezone(tz) + advance
+
+    monkeypatch.setattr(observer, "datetime", Clock)
+    observed = []
+    for days in [0, 2, 3]:
+        advance = timedelta(days=days)
+        project, service = _workbench(root)
+        try:
+            app = project.application
+            directory = Path(app.authority_context["evidence_root"]) / "background-monitors/m1"
+            if days == 0:
+                directory.mkdir(parents=True)
+                monitor_storage.write(directory, "state.json", {
+                    "schema_version": "chem.compute.background-monitor.v1", "project_root": str(root),
+                    "settings": {"target": args["target"], "monitor_kind": "vasp",
+                                 "workdirs": [args["remote_workdir"]], "job_ids": ["41"]},
+                    "monitor_id": "m1", "status": "monitoring", "settings_revision": 1,
+                    "last_sampled_at": issued.isoformat(),
+                    "deadline": (issued + timedelta(days=4)).timestamp(),
+                    "last_summary": {"scientific_progress": [{
+                        "workdir": args["remote_workdir"], "job_id": "41", "max_force_ev_per_ang": 0.42,
+                        "active_max_force_ev_per_ang": 0.019, "force_threshold_ev_per_ang": 0.02,
+                        "force_to_threshold_ratio": 0.95, "force_criterion_status": "below_threshold",
+                    }]},
+                })
+            elif days == 3:
+                monitor_storage.write(directory, "settings.json", {"revision": 1, "stop_requested": True})
+            assert not (directory / "state.json").exists()
+            native_call = app.call
+
+            def local_only(action, arguments, native=native_call):
+                if action == "tasks":
+                    return native(action, arguments)
+                assert action == "status"
+                observed.append(arguments["task_id"])
+                return {"status": "running"}
+
+            monkeypatch.setattr(app, "call", local_only)
+            observer.observe_projects(service)
+            row, = service.task_overview()["tasks"]
+            listed, = service.call(project, "tasks", {"view": "full"})["tasks"]
+            detail = service.call(project, "tasks", {"view": "full", "task_id": args["task_id"]})["task"]
+            force = row["scientific_progress"]
+            assert listed["scientific_progress"] == detail["scientific_progress"] == force
+            assert force["active_max_force_ev_per_ang"] == 0.019
+            assert force["sampled_at"] == issued.isoformat()
+            assert not row["scientific_qualification_passed"]
+            assert app.task(args["task_id"]) == original
+            monitor = app.durable_store.read(DurableStateKey(
+                scope="workbench_monitor", entity_id=project.id + ":" + args["task_id"],
+            ))
+            assert monitor.revision == (1 if days == 0 else 2)
+            assert monitor.payload["run"] == {"job_ids": ["41"], "target": args["target"]}
+            assert monitor.payload["started_at"] == issued.isoformat()
+        finally:
+            service.close()
+    assert observed == [args["task_id"], args["task_id"]]

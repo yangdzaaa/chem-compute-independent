@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 from chem_compute_core.durable_state import (
     DurableStateKey,
+    DurableStateStorePort,
     DurableStateWriteRequest,
     DurableStateWriteStatus,
 )
@@ -20,7 +22,7 @@ from ._file_lock import project_file_lock
 from .workbench_service import list_project_tasks, monitor_run, utc_now
 
 if TYPE_CHECKING:
-    from .workbench_service import WorkbenchService
+    from .workbench_service import WorkbenchProject, WorkbenchService
 
 _TERMINAL = {
     "COMPLETED",
@@ -48,7 +50,7 @@ def observe_projects(service: WorkbenchService) -> None:
         if service._stop.is_set():
             return
         try:
-            listing = list_project_tasks(service, project)
+            listing = list_project_tasks(service, project, for_monitor=True)
             if listing.get("has_more"):
                 service.emit("monitor.error", {"project_id": project.id,
                              "code": listing["pagination_status"], "stale": True,
@@ -78,10 +80,9 @@ def observe_projects(service: WorkbenchService) -> None:
                 ):
                     continue
                 legacy = task.get("background_monitor") or {}
-                if legacy.get("monitor_id") and _legacy_worker_is_live(project, legacy["monitor_id"]):
-                    _defer_legacy_monitor(service, project, str(task_id), legacy["monitor_id"], monitor_run(task))
+                if _stopped(legacy):
                     continue
-                candidates.append((project, str(task_id), monitor_run(task)))
+                candidates.append((project, str(task_id), monitor_run(task), legacy.get("monitor_id")))
         except Exception as exc:
             service.emit(
                 "monitor.error",
@@ -101,11 +102,11 @@ def observe_projects(service: WorkbenchService) -> None:
     ordered = candidates[offset:] + candidates[:offset]
     selected = ordered[:16]
     service._monitor_offset = (offset + len(selected)) % len(candidates)
-    for project, task_id, run in selected:
+    for project, task_id, run, monitor_id in selected:
         if service._stop.is_set():
             break
         try:
-            _observe(service, project, task_id, run)
+            _observe(service, project, task_id, run, monitor_id)
         except Exception as exc:
             service.emit(
                 "monitor.error",
@@ -118,27 +119,153 @@ def observe_projects(service: WorkbenchService) -> None:
             )
 
 
-def _legacy_worker_is_live(project: Any, monitor_id: str) -> bool:
-    """Read the existing worker heartbeat; registration alone is not liveness."""
+def _stopped(row: dict[str, Any]) -> bool:
+    return bool(row.get("stop_requested")) or row.get("status") in {
+        "stop_requested", "stopped", "stopping", "cancelled",
+    }
+
+
+def _directory(project: WorkbenchProject, monitor_id: str) -> Path | None:
     evidence = getattr(project.application, "authority_context", {}).get("evidence_root")
-    if not evidence or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", monitor_id):
-        return False
-    base = Path(evidence).resolve()
-    heartbeat_path = base / "background-monitors" / monitor_id / "heartbeat.json"
+    if not evidence or not isinstance(monitor_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", monitor_id):
+        return None
+    directory = Path(evidence).resolve() / "background-monitors" / monitor_id
+    if directory.resolve() != directory:
+        raise ValueError("monitor_directory_redirect")
+    return directory
+
+
+def _component(store: DurableStateStorePort | None, directory: Path, name: str) -> dict[str, Any]:
+    """Use the monitor_storage key contract in the project's own authority, then legacy files."""
+    if store is not None:
+        prefix = hashlib.sha256(str(directory).encode()).hexdigest()
+        record = store.read(DurableStateKey(scope="background_monitor", entity_id=prefix + ":" + name))
+        if record is not None:
+            return record.payload
+    path = directory / name
+    if path.is_symlink():
+        raise ValueError("monitor_component_redirect")
+    if not path.is_file():
+        return {}
+    limit = 16384 if name == "heartbeat.json" else 2 * 1024 * 1024
+    with path.open("rb") as source:
+        body = source.read(limit + 1)
+    if len(body) > limit or not isinstance(data := json.loads(body), dict):
+        raise ValueError("monitor_component_invalid")
+    return data
+
+
+def _worker_state(store: DurableStateStorePort, directory: Path, project: WorkbenchProject) -> dict[str, Any]:
+    state = _component(store, directory, "state.json")
+    if state and (state.get("monitor_id") != directory.name
+                  or state.get("project_root", str(project.root)) != str(project.root)):
+        raise ValueError("monitor_binding_mismatch")
+    update = _component(store, directory, "settings.json")
+    if update.get("revision", 0) > state.get("settings_revision", 0):
+        state = {**state, "settings": update.get("settings") or {}}
+    if update.get("stop_requested") or (directory / "stop").exists():
+        state = {**state, "stop_requested": True}
+    return state
+
+
+def _finite(value: object) -> TypeGuard[float | int]:
+    return isinstance(value, (float, int)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _force_fields(point: dict[str, Any]) -> dict[str, Any]:
+    """Keep only finite force observations, never raw solver/worker output."""
+    fields: dict[str, Any] = {}
+    for key in ("max_force_ev_per_ang", "active_max_force_ev_per_ang",
+                "force_threshold_ev_per_ang", "force_to_threshold_ratio"):
+        if _finite(value := point.get(key)) and value >= 0:
+            fields[key] = value
+    for key in ("max_force_atom_1based", "active_max_force_atom_1based"):
+        if type(value := point.get(key)) is int and value > 0:
+            fields[key] = value
+    for key in ("force_criterion_status", "force_mask_warning"):
+        if isinstance(value := point.get(key), str):
+            fields[key] = value[:256]
+    if type(complete := point.get("latest_force_block_complete")) is bool:
+        fields["latest_force_block_complete"] = complete
+    for name in ("active_force_trend", "raw_force_trend"):
+        trend = point.get(name)
+        if not isinstance(trend, dict) or not isinstance(trend.get("label"), str):
+            continue
+        values = trend.get("recent_ev_per_ang")
+        if isinstance(values, list) and all(_finite(v) and v >= 0 for v in values[-5:]):
+            fields[name] = {"label": trend["label"][:64], "recent_ev_per_ang": values[-5:]}
+    return fields
+
+
+def with_scientific_progress(project: WorkbenchProject, store: DurableStateStorePort, task: dict[str, Any],
+                             row: dict[str, Any]) -> dict[str, Any]:
+    """Join a compact observation by project, target, job and exact working directory."""
     try:
-        if heartbeat_path.is_symlink() or not heartbeat_path.resolve().is_relative_to(base):
+        monitor_id = (task.get("background_monitor") or {}).get("monitor_id")
+        context = task.get("context") or task
+        jobs = task.get("job_ids") or []
+        if not monitor_id or not jobs or context.get("engine") != "vasp":
+            return row
+        job = str(jobs[0])
+        observed = task.get("last_observation") or {}
+        scheduler = (observed.get("scheduler") or {}).get("jobs") or {}
+        raw = (scheduler.get("lookup_by_job") or {}).get(job) or {}
+        workdir = context.get("remote_workdir") or raw.get("WorkDir")
+        if not workdir or raw.get("WorkDir", workdir) != workdir:
+            return row
+        directory = _directory(project, monitor_id)
+        if directory is None:
+            return row
+        state = _worker_state(store, directory, project)
+        settings = state.get("settings") or {}
+        summary = state.get("last_summary") or {}
+        target = context.get("target")
+        if (state.get("project_root") != str(project.root)
+                or not isinstance(settings.get("job_ids"), list) or not isinstance(settings.get("workdirs"), list)
+                or settings.get("monitor_kind") != "vasp" or not target or settings.get("target") != target
+                or summary.get("target", target) != target or job not in settings.get("job_ids", [])
+                or workdir not in settings.get("workdirs", [])):
+            return row
+        points = [p for p in summary.get("scientific_progress", []) if isinstance(p, dict)
+                  and p.get("job_id") == job and p.get("workdir") == workdir]
+        if len(points) != 1:
+            return row
+        epoch = raw.get("allocation_epoch") or raw.get("StartTime")
+        if epoch and points[0].get("allocation_epoch", epoch) != epoch:
+            return row
+        fields = _force_fields(points[0])
+        if fields:
+            stamp = summary.get("observed_at") or state.get("last_sampled_at")
+            return {**row, "scientific_progress": {
+                "job_id": job, "workdir": workdir, **fields,
+                "sampled_at": stamp if isinstance(stamp, str) else None,
+            }}
+    except (AttributeError, OSError, ValueError, TypeError, RuntimeError, OverflowError):
+        # Optional observations must not hide the authority task if unavailable.
+        pass
+    return row
+
+
+def _legacy_worker_is_live(project: WorkbenchProject, monitor_id: str,
+                           store: DurableStateStorePort | None = None, *, poll: int = 45) -> bool:
+    """Read the existing worker heartbeat; registration alone is not liveness."""
+    try:
+        directory = _directory(project, monitor_id)
+        if directory is None:
             return False
-        if heartbeat_path.stat().st_size > 16384:
-            return False
-        heartbeat = json.loads(heartbeat_path.read_text(encoding="utf-8"))
+        heartbeat = _component(store, directory, "heartbeat.json")
         age = (datetime.now(UTC) - datetime.fromisoformat(heartbeat["heartbeat_at"])).total_seconds()
         pid = heartbeat["pid"]
-        if heartbeat.get("monitor_id") != monitor_id or type(pid) is not int or pid <= 0:
+        if heartbeat.get("monitor_id") != monitor_id or type(pid) is not int or not 0 < pid < 2**31:
             return False
-        if not 0 <= age <= 90:
+        if store is not None:
+            process = _component(store, directory, "process.json")
+            if type(process.get("pid")) is not int or process["pid"] != pid:
+                return False
+        if not 0 <= age <= poll + min(300, max(30, poll)):
             return False
         return process_is_alive(pid) is True
-    except (OSError, KeyError, TypeError, ValueError):
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError):
         return False
 
 
@@ -157,6 +284,7 @@ def _defer_legacy_monitor(service: Any, project: Any, task_id: str, monitor_id: 
             schema_ref="chem_compute.workbench.monitor.v1",
             expected_revision=current.revision if current else 0,
             payload={
+                **(current.payload if current and current.payload.get("run") == run else {}),
                 "status": "external_worker_active",
                 "stale": True,
                 "legacy_monitor_id": monitor_id,
@@ -169,7 +297,8 @@ def _defer_legacy_monitor(service: Any, project: Any, task_id: str, monitor_id: 
     )
 
 
-def _observe(service: WorkbenchService, project: Any, task_id: str, run: dict[str, Any]) -> None:
+def _observe(service: WorkbenchService, project: WorkbenchProject, task_id: str, run: dict[str, Any],
+             monitor_id: str | None = None) -> None:
     store = service.operations[project.id].store
     digest = hashlib.sha256((project.id + ":" + task_id).encode()).hexdigest()
     evidence = getattr(project.application, "authority_context", {}).get("evidence_root")
@@ -178,15 +307,42 @@ def _observe(service: WorkbenchService, project: Any, task_id: str, run: dict[st
     with project_file_lock(lock_path):
         current = store.read(key)
         previous = current.payload if current and current.payload.get("run") == run else {}
+        if _stopped(previous) or previous.get("status") == "terminal_observed":
+            return
         now = datetime.now(UTC)
         started_at = previous.get("started_at") or now.isoformat()
-        deadline = (
-            previous.get("deadline")
-            or (now + timedelta(seconds=service.monitor_deadline_seconds)).isoformat()
-        )
+        deadline = previous.get("deadline")
+        if service.monitor_deadline_seconds is not None:
+            limit = datetime.fromisoformat(started_at) + timedelta(seconds=service.monitor_deadline_seconds)
+            if not deadline or limit < datetime.fromisoformat(deadline):
+                deadline = limit.isoformat()
+        expired = bool(deadline and now >= datetime.fromisoformat(deadline))
+        if monitor_id and (directory := _directory(project, monitor_id)) is not None:
+            state = _worker_state(store, directory, project)
+            if _stopped(state):
+                return
+            settings = state.get("settings") or {}
+            if state.get("deadline") is not None:
+                if not _finite(state["deadline"]):
+                    raise ValueError("monitor_deadline_invalid")
+                expired = expired or now.timestamp() >= state["deadline"]
+            if not expired and _legacy_worker_is_live(project, monitor_id, store, poll=settings.get("poll_seconds", 45)):
+                _defer_legacy_monitor(service, project, task_id, monitor_id, run)
+                return
         next_poll = previous.get("next_poll_at")
-        if next_poll and datetime.fromisoformat(next_poll) > now:
+        if expired and previous.get("status") == "paused_deadline":
             return
+        if not expired and next_poll and datetime.fromisoformat(next_poll) > now:
+            return
+        # The listing may predate a concurrent recovery or another run of this task.
+        reader = getattr(project.application, "task", None)
+        if callable(reader):
+            bound = reader(task_id)
+            if not bound or monitor_run(bound) != run:
+                return
+            registration = bound.get("background_monitor") or {}
+            if registration.get("monitor_id") != monitor_id or _stopped(registration):
+                return
         failures = int(previous.get("failures", 0))
         payload = {
             **previous,
@@ -201,7 +357,8 @@ def _observe(service: WorkbenchService, project: Any, task_id: str, run: dict[st
             "deadline": deadline,
         }
         try:
-            if now >= datetime.fromisoformat(deadline):
+            result: dict[str, object]
+            if expired:
                 result = {"status": "blocked", "blockers": ["monitor_deadline_reached"]}
                 payload["status"] = "paused_deadline"
             else:
@@ -229,7 +386,7 @@ def _observe(service: WorkbenchService, project: Any, task_id: str, run: dict[st
         except Exception as exc:
             payload.update({"failures": failures + 1, "error": str(exc)[:500]})
         interval = min(300, service.monitor_seconds * 2 ** min(payload["failures"], 4))
-        payload["next_poll_at"] = (datetime.now(UTC) + timedelta(seconds=interval)).isoformat()
+        payload["next_poll_at"] = None if expired else (datetime.now(UTC) + timedelta(seconds=interval)).isoformat()
         receipt = store.compare_and_set(
             DurableStateWriteRequest(
                 key=key,

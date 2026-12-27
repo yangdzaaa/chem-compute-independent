@@ -1,6 +1,8 @@
 """Persist through the source router, then consume the result in a fresh process."""
 
 import os
+import subprocess
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 from shutil import copyfile
@@ -60,6 +62,96 @@ def _example(process, project, name, case):
     assert tool["name"] == name
     assert query.keys() <= tool["inputSchema"]["properties"].keys()
     return query
+
+
+def _workbench(root):
+    from chem_compute_ops.project_application import ProjectApplication
+    from chem_compute_ops.project_file_store import ProjectFileStore
+    from chem_compute_ops.workbench_service import WorkbenchProject, WorkbenchService
+
+    app = ProjectApplication(root)
+    evidence = root.parent / "evidence"
+    project = WorkbenchProject(root, ProjectFileStore(root, evidence, durable_store=app.durable_store), app)
+    return project, WorkbenchService([project], stores={project.id: app.durable_store},
+                                     evidence_root=evidence, static_root=root)
+
+
+def _lost_receipt(root):
+    project, service = _workbench(root)
+
+    def accept_then_disconnect(action, arguments):
+        assert action == "submit" and arguments["task_id"] == "interrupted"
+        with (root.parent / "deliveries").open("a") as marker:
+            marker.write("accepted\n")
+        os._exit(79)  # durable operation is running, no completion response
+
+    project.application.call = accept_then_disconnect
+    service.enqueue(project, "interrupted", "submit", {"request_id": "delivery-1"})
+    service.close()
+
+
+if __name__ == "__main__":
+    _lost_receipt(Path(sys.argv[1]))
+
+
+def test_native_workbench_reads_mcp_after_lost_receipt(tmp_path, authority, monkeypatch):
+    from chem_compute_ops.project_task_store import analysis_metrics
+    from chem_compute_ops.workbench_api import create_workbench_app
+    from starlette.testclient import TestClient
+
+    root = tmp_path / "project"
+    output = root / "relax-1" / "OUTCAR"
+    output.parent.mkdir(parents=True)
+    copyfile(Path(__file__).resolve().parents[2] / "chem_compute_vasp/tests/fixtures/outcar_minimal_converged.txt",
+             output)
+    with _router(root, authority) as process:
+        name = "chem_compute_project_analyze"
+        result = call_mcp_tool(process, name, _example(process, root, name, "store_local_result"), 4)
+        assert result["status"] == "ok"
+        saved, = result["results"]
+        assert saved["metrics"]["energy_ev"] == pytest.approx(-12.3456)
+    output.write_text("new file, same name")
+    for key, value in authority.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    child = subprocess.run([sys.executable, __file__, str(root)], timeout=30,
+                           env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+    assert child.returncode == 79
+    project, service = _workbench(root)
+    native_call = project.application.call
+    unexpected = []
+
+    def read_only(action, arguments):
+        if action != "tasks":
+            unexpected.append(action)
+            raise AssertionError(action)
+        return native_call(action, arguments)
+
+    monkeypatch.setattr(project.application, "call", read_only)
+    before = project.application.task("relax-1")
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        base = f"/api/projects/{project.id}/tasks/"
+        replay = client.post(base + "interrupted/submit", json={"request_id": "delivery-1"}).json()
+        assert replay["status"] == "uncertain"
+        assert replay["error"]["reconcile_required"]
+        assert client.get("/api/operations/" + replay["operation_id"]).json() == replay
+        row, = client.get("/api/tasks").json()["tasks"]
+        assert row["task_id"] == "relax-1" and not row["scientific_qualification_passed"]
+        detail = client.get(base + "relax-1").json()["task"]
+        assert detail["analysis_id"] == saved["analysis_id"]
+        analysis = detail["operation_results"]["analyze"]
+        assert analysis_metrics(analysis)["energy_ev"] == saved["metrics"]["energy_ev"]
+    assert not unexpected
+    assert project.application.task("relax-1") == before
+    assert (tmp_path / "deliveries").read_text() == "accepted\n"
+    with _router(root, authority) as process:
+        name = "chem_compute_project_tasks"
+        query = _example(process, root, name, "reopen_results")
+        reopened = call_mcp_tool(process, name, query, 4)
+        row, = reopened["tasks"]
+        assert reopened["missing_task_ids"] == ["unconfirmed"]
+        assert row["analysis_id"] == detail["analysis_id"]
+        assert row["metrics"]["energy_ev"] == saved["metrics"]["energy_ev"]
 
 
 def test_replay_completed_move_through_fresh_router(tmp_path, authority):

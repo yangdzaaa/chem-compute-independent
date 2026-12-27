@@ -303,7 +303,7 @@ def test_overview_pages_beyond_one_thousand_and_reports_a_bounded_partial_result
     project_id = service.add_project(str(root))["project_id"]
     prefix = hashlib.sha256(str(root).encode()).hexdigest() + ":"
     records = [SimpleNamespace(key=DurableStateKey(scope="daily_task", entity_id=prefix + f"task-{index:05}"),
-        payload={"task_id": f"task-{index}", "status": "prepared"}, recorded_at=datetime.now(UTC)) for index in range(1005)]
+        payload={"task_id": f"task-{index:05}", "status": "prepared"}, recorded_at=datetime.now(UTC)) for index in range(1005)]
 
     class Pages:
         def read_scope_page(self, scope, *, after_entity_id, limit):
@@ -319,6 +319,7 @@ def test_overview_pages_beyond_one_thousand_and_reports_a_bounded_partial_result
     service.operations[project_id].store = Pages()
     overview = service.task_overview()
     assert len(overview["tasks"]) == 1005 and overview["project_errors"] == []
+    assert {row["task_id"] for row in overview["tasks"]} == {f"task-{i:05}" for i in range(1005)}
     bounded = service.task_overview(limit_per_project=10)
     assert len(bounded["tasks"]) == 10
     assert bounded["project_errors"][0]["error"] == "project_task_overview_truncated_at_10"

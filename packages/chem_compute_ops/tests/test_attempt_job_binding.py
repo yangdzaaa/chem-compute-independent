@@ -1,11 +1,16 @@
 """A rejected CAS must not claim a job, including across processes/backends."""
 
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from threading import Barrier
 
 import pytest
 from chem_compute_core.contracts import DomainRef
-from chem_compute_core.durable_state import DurableStateKey
+from chem_compute_core.durable_state import (
+    DurableStateKey,
+    DurableStateWriteRequest,
+    durable_state_payload_sha256,
+)
 from chem_compute_core.execution_lifecycle import (
     ExecutionActionKind,
     ExecutionAttemptRecord,
@@ -55,6 +60,56 @@ def attempts(reopen):
 
 def _key(job_id):
     return DurableStateKey(scope=EXECUTION_JOB_BINDING_SCOPE, entity_id=job_id)
+
+
+@pytest.mark.parametrize(("field", "value", "reason"), [
+    ("admission.authorization_ticket_refs", [], "authorization"),
+    ("admission.authorization_ticket_refs", "authorization-ticket.persisted.fixture.2", "authorization"),
+    ("admission.authorization_ticket_refs", ["other"], "authorization"),
+    ("admission.task_node_refs", "substring", "node is not admitted"),
+    ("admission.task_node_refs", [], "node is not admitted"),
+    ("admission.admission_state", "blocked", "requires an admitted"),
+    ("admission.admission_id", "another", "admission reference"),
+    ("admission.task_graph_ref", "another", "admission graph"),
+    ("admission.operator", "other", "admission revision"),
+    ("component_revisions.admission", 100, "admission revision"),
+    ("task_graph.task_graph_id", "other", "graph reference"),
+    ("task_graph.nodes", [], "missing or ambiguous"),
+    ("task_graph.nodes", None, "nodes are missing"),
+    ("node.is_executable", False, "not executable"),
+    ("node.task_ref_id", "other", "task reference"),
+    ("node.task_ref_type", "other", "task reference"),
+    ("task_graph.research_decision_package_ref", "other", "decision package"),
+    ("research_decision_package.research_decision_package_id", "other", "persisted package"),
+])
+def test_imported_snapshot_must_preserve_executable_admission_and_task(reopen, field, value, reason):
+    authority = reopen()
+    package, campaign, graph, admission, transition, explanation = _bundle()
+    authority.write_research_decision_package(package)
+    original = _write_snapshot(authority, package, campaign, graph, admission, transition, explanation)
+    node = next(node for node in graph.nodes if node.is_executable)
+    record = original.record
+    envelope = deepcopy(record.payload)
+    snapshot = envelope["object"]
+    group, name = field.split(".")
+    target = (next(n for n in snapshot["task_graph"]["nodes"] if n["node_id"] == node.node_id)
+              if group == "node" else snapshot[group])
+    target[name] = node.node_id + ".other" if value == "substring" else value
+    envelope["object_sha256"] = durable_state_payload_sha256(snapshot)
+    imported = authority.store.compare_and_set(DurableStateWriteRequest(
+        key=record.key, schema_ref=record.schema_ref, expected_revision=record.revision,
+        payload=envelope, recorded_at=record.recorded_at,
+    ))
+    assert imported.current_revision == 2
+    attempt = ExecutionAttemptRecord.issue(
+        **_execution_attempt_common(graph, package, admission, node, imported),
+        action_kind=ExecutionActionKind.PREPARE, action_id="prepare", idempotency_key="prepare",
+        stage=ExecutionLifecycleStage.PREPARED,
+    )
+    with pytest.raises(PersistentTaskAuthorityIntegrityError, match=reason):
+        reopen().write_execution_attempt(attempt)
+    assert reopen().read_execution_attempt(attempt.attempt_ref.ref_id) is None
+    assert reopen().read_task_center_admission(admission.admission_id, revision=1) == admission
 
 
 @pytest.mark.parametrize("same_key", [False, True])

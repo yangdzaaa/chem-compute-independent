@@ -290,14 +290,22 @@ def url_is_loopback(url: str) -> bool:
     return urlsplit(url).hostname in {"127.0.0.1", "localhost", "::1"}
 
 
-def _qdrant_copy(runtime: ServiceRuntime, state: dict[str, Any], profile: str) -> dict[str, Any]:
+def _qdrant_copy(runtime: ServiceRuntime, state: dict[str, Any], profile: str) -> dict[str, str]:
     selected = state.get("qdrant")
     if not selected:
         raise ValueError("selected_index_not_migrated_to_qdrant")
     endpoint = runtime.connection("qdrant", profile).endpoint
-    for copy in [selected, *state.get("qdrant_copies", [])]:
-        if copy["profile"] == profile and copy["endpoint"] == endpoint:
-            return copy
+    candidates = state.get("qdrant_copies", [])
+    if not isinstance(candidates, list):
+        raise ValueError("qdrant_copy_invalid")
+    for candidate in [selected, *candidates]:
+        if not isinstance(candidate, dict):
+            raise ValueError("qdrant_copy_invalid")
+        if candidate.get("profile") == profile and candidate.get("endpoint") == endpoint:
+            collection = candidate.get("collection")
+            if not isinstance(collection, str) or not collection.strip():
+                raise ValueError("qdrant_copy_invalid")
+            return {"profile": profile, "endpoint": endpoint, "collection": collection}
     raise ValueError("stored_service_endpoint_changed")
 
 
@@ -361,7 +369,9 @@ def _cosine(unit: list[float], row: SearchRecord) -> float:
 def query_snapshot(runtime: ServiceRuntime, arguments: dict[str, Any]) -> dict[str, Any]:
     settings = runtime.settings()
     index_id = arguments.get("index_id") or settings.index_id
-    index = runtime.read("service_index", index_id) if index_id else None
+    if not isinstance(index_id, str) or not index_id:
+        raise ValueError("search_index_not_selected")
+    index = runtime.read("service_index", index_id)
     if index is None:
         raise ValueError("search_index_not_selected")
     if index.payload.get("index_id") != index_id:
@@ -383,6 +393,7 @@ def query_snapshot(runtime: ServiceRuntime, arguments: dict[str, Any]) -> dict[s
     mode = arguments.get("mode", "semantic" if vector is not None else "lexical")
     if mode not in {"semantic", "lexical"}:
         raise ValueError("unsupported_search_mode")
+    unit: list[float] = []
     if mode == "semantic":
         if vector is None:
             if snapshot.embedding is None:
@@ -391,6 +402,7 @@ def query_snapshot(runtime: ServiceRuntime, arguments: dict[str, Any]) -> dict[s
         vector = SearchRecord(vector_id="query", source_ref="query", embedding=vector).embedding
         if not vector or snapshot.embedding is None or len(vector) != snapshot.embedding.dimension:
             raise ValueError("query_embedding_dimension_mismatch")
+        unit = _unit_vector(vector)
     selected = None
     if settings.retrieval != "local" and mode == "semantic":
         selected = _qdrant_copy(runtime, index.payload, settings.qdrant_profile)
@@ -401,7 +413,6 @@ def query_snapshot(runtime: ServiceRuntime, arguments: dict[str, Any]) -> dict[s
         return {**cached, "cache_status": "hit"}
     local: list[dict[str, Any]] = []
     terms = re.findall(r"\w+", query.casefold())
-    unit = _unit_vector(vector) if mode == "semantic" else []
     # In remote-only mode, check only the hits. A full second ranking is
     # useful for comparison and unnecessary for a Qdrant-only query.
     local_records = () if selected and settings.retrieval == "qdrant" else snapshot.records
