@@ -111,12 +111,13 @@ def read_runbook(workdir: Path, raw: object) -> str:
 def read_metadata(workdir: Path, raw: object) -> JsonDict:
     candidates = []
     if raw:
-        candidates.append(Path(str(raw)))
+        candidates.append(workdir / str(raw))
     candidates.extend([workdir / "metadata.json", workdir / "run_metadata.json"])
     for path in candidates:
         if path.exists():
             try:
-                return json.loads(path.read_text(encoding="utf-8", errors="replace"))
+                data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+                return data if isinstance(data, dict) else {"_metadata_type": type(data).__name__}
             except json.JSONDecodeError:
                 return {"_parse_error": str(path)}
     return {}

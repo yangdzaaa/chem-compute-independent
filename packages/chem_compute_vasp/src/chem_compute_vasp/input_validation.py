@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+from collections.abc import Mapping
 from pathlib import Path
 
 from chem_compute_core.runtime_support import JsonDict, quote_linux
@@ -324,6 +325,29 @@ def positive_int(value: object, *, default: int) -> int:
     except (TypeError, ValueError):
         return default
     return parsed if parsed > 0 else default
+
+
+def infer_ionic_family(incar: Mapping[str, object]) -> str | None:
+    """Infer only ordinary static or optimization runs from raw or parsed INCAR."""
+    def integer(key: str, default: int) -> int | None:
+        value = incar.get(key, default)
+        if type(value) is int:
+            return value
+        if isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]{1,10}", value.strip()):
+            return int(value)
+        return None
+
+    if integer("IMAGES", 0) != 0 or "ICHAIN" in incar:
+        return None
+    nsw = integer("NSW", 0)
+    if nsw == 0:
+        return "static"
+    if nsw is None or nsw < 0 or integer("IBRION", 0) not in (1, 2, 3):
+        return None
+    isif = integer("ISIF", 2)
+    if isif is None or not 0 <= isif <= 8:
+        return None
+    return "cell_relax" if isif >= 3 else "relax"
 
 
 def normalize_task_family(family: str) -> str:

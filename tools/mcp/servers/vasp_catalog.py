@@ -193,7 +193,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_task_readiness_audit",
-            description="Audit a VASP task directory against the 26-section checklist with PASS/WARN/REVIEW/BLOCK/FAIL/RUNNING/PENDING findings.",
+            description="Audit a VASP task directory against the 26-section checklist. Use the requested task_family, then metadata, then ordinary static or relaxation INCAR tags. Return task_family_source.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
@@ -1836,7 +1836,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_parameter_reason_coverage",
-            description="Check whether critical VASP INCAR/task-family parameters have explicit decision-backed or manual-reproduction reasons before submit.",
+            description="Check critical VASP parameter reasons before submit. Pass task_family for special methods. Ordinary static or relaxation tasks can use INCAR inference.",
             input_schema=object_schema(
                 {
                     "incar": {"type": "object"},
@@ -1846,7 +1846,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     "decision_refs": {"type": "object"},
                     "manual_reproduction_contract": {"type": "object"},
                 },
-                required=["incar", "task_family"],
+                required=["incar"],
             ),
             handler=_handlers["vasp_parameter_reason_coverage"],
         ),
@@ -2178,7 +2178,7 @@ def execution_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_compute_task_audit",
-            description="Merge structure, VASP, remote, postprocess, provenance, dependency DAG, cost, and canonical directory checks into one JSON risk report.",
+            description="Merge structure, VASP, remote, postprocess, provenance, dependency DAG, cost, and canonical directory checks. Report task_family_source from request, metadata, INCAR or unspecified.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},

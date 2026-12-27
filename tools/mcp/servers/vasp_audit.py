@@ -250,7 +250,7 @@ CATALOG: list[JsonDict] = [
 ]
 
 SLAB_FAMILIES = {"slab", "adsorption", "interface", "heterostructure"}
-RELAX_FAMILIES = {"relax", "slab", "adsorption", "interface", "heterostructure", "defect"}
+RELAX_FAMILIES = {"relax", "cell_relax", "slab", "adsorption", "interface", "heterostructure", "defect"}
 STATIC_FAMILIES = {"static"}
 ISOLATED_FAMILIES = {"isolated", "gas", "gas_reference", "reference"}
 
@@ -265,19 +265,33 @@ def rule_catalog(_arguments: JsonDict | None = None) -> JsonDict:
     }
 
 
-def build_task_readiness_audit(arguments: JsonDict) -> JsonDict:
+def build_task_readiness_audit(arguments: JsonDict, *, metadata: JsonDict | None = None) -> JsonDict:
+    from chem_compute_vasp.input_validation import infer_ionic_family
+
     workdir = Path(str(arguments["workdir"])).resolve()
-    raw_family = str(arguments.get("task_family") or "generic").strip().lower().replace("-", "_")
-    family = normalize_family(raw_family)
     stage = str(arguments.get("stage") or "preflight").strip().lower().replace("-", "_")
     runbook_text = read_runbook(workdir, arguments.get("runbook"))
-    metadata = read_metadata(workdir, arguments.get("metadata_path"))
+    if metadata is None:
+        metadata = read_metadata(workdir, arguments.get("metadata_path"))
+    incar = parse_incar(workdir / "INCAR")
+    requested = str(arguments.get("task_family") or "").strip()
+    declared = metadata.get("task_family")
+    declared = declared.strip() if isinstance(declared, str) else ""
+    if requested or declared:
+        source = "request" if requested else "metadata"
+        raw_family = (requested or declared).lower().replace("-", "_")
+    else:
+        settings = incar["settings"]
+        inferred = infer_ionic_family(settings) if settings else None
+        raw_family = inferred or "generic"
+        source = "INCAR" if inferred else "unspecified"
+    family = normalize_family(raw_family)
     files = inventory_files(workdir)
     runbook_keys = text_key_hits(runbook_text)
     for key in runbook_keys:
         runbook_keys[key] = bool(runbook_keys[key] or key in metadata)
     parsed = {
-        "incar": parse_incar(workdir / "INCAR"),
+        "incar": incar,
         "kpoints": parse_kpoints(workdir / "KPOINTS"),
         "poscar": parse_poscar(workdir / "POSCAR"),
         "contcar": parse_poscar(workdir / "CONTCAR"),
@@ -334,6 +348,7 @@ def build_task_readiness_audit(arguments: JsonDict) -> JsonDict:
         "risk_level": overall,
         "workdir": str(workdir),
         "requested_task_family": raw_family,
+        "task_family_source": source,
         "task_family": family,
         "stage": stage,
         "coverage": {
@@ -835,6 +850,13 @@ def check_incar_consistency(context: JsonDict, findings: list[JsonDict]) -> None
     family = context["family"]
     nsw = int_or_none(incar.get("NSW"))
     ibrion = normalized_value(incar.get("IBRION"))
+    if family == "generic" and "NSW" in incar and nsw != 0:
+        add(
+            findings, "incar_consistency", "incar.task_family_required", "REVIEW",
+            str(context["workdir"] / "INCAR"), incar.get("NSW"),
+            "Specify task_family for special ionic methods or correct invalid INCAR tags",
+            "Method-specific checks have not been applied",
+        )
     if family == "static":
         if nsw not in {0, None}:
             add(

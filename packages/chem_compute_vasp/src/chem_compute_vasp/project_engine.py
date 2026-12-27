@@ -19,6 +19,7 @@ from chem_compute_core.runtime_support import quote_linux
 from chem_compute_vasp.input_validation import (
     check_relax,
     check_static,
+    infer_ionic_family,
     launch_limits,
     normalize_task_family,
     parse_potcar_metadata_bytes,
@@ -75,12 +76,8 @@ def _project_family(arguments: Mapping[str, object], *, incar: Mapping[str, obje
                 if not isinstance(prepared, str) or prepared not in {"static", "relax", "cell_relax"}:
                     raise ValueError("vasp_task_family_changed_check_stale")
                 return prepared
-        elif not isinstance(nsw := incar.get("NSW", 0), int) or nsw < 0:
-            return "unspecified"
-        elif nsw > 0:
-            if incar.get("IBRION") in (1, 2, 3):
-                return "cell_relax" if incar.get("ISIF") in (3, 4, 5, 6, 7, 8) else "relax"
-            return "unspecified"
+        else:
+            return infer_ionic_family(incar) or "unspecified"
     if family == "surface_adsorption":
         return "adsorption"
     if family in {"band", "dos", "hse", "bader", "elf", "locpot"}:

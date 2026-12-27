@@ -155,9 +155,6 @@ def vasp_compute_task_audit_local(arguments: JsonDict) -> JsonDict:
 
     workdir = Path(str(arguments["workdir"])).resolve()
     metadata = read_vasp_metadata(workdir, arguments.get("metadata_path"))
-    family = normalize_task_family(
-        str(arguments.get("task_family") or metadata.get("task_family") or "static")
-    )
     stage = str(arguments.get("stage") or metadata.get("stage") or "acceptance")
     preflight_mode = (
         stage.lower() == "preflight" or str(arguments.get("mode") or "").lower() == "preflight"
@@ -171,16 +168,18 @@ def vasp_compute_task_audit_local(arguments: JsonDict) -> JsonDict:
     monitor_state = vasp_audit_is_monitor_state(arguments, workdir, stage)
     if scheduler in SLURM_TERMINAL_STATES and stage.lower() in {"running", "pending", "monitor"}:
         stage = "acceptance"
-    readiness = vasp_task_readiness_audit(
+    readiness = load_vasp_audit_module().build_task_readiness_audit(
         {
             "workdir": str(workdir),
-            "task_family": family,
+            "task_family": arguments.get("task_family"),
             "stage": stage,
             "runbook": arguments.get("runbook"),
             "metadata_path": arguments.get("metadata_path"),
             "site_spec": arguments.get("site_spec") or {},
-        }
+        },
+        metadata=metadata,
     )
+    family = normalize_task_family(readiness["task_family"])
     if preflight_mode:
         readiness = filter_preflight_acceptance_only_findings(readiness)
     if monitor_state:
@@ -225,8 +224,8 @@ def vasp_compute_task_audit_local(arguments: JsonDict) -> JsonDict:
         and vibration is None
         and (snapshot := arguments.get("vibration_snapshot"))
     ):
-        metadata = snapshot.get("file_metadata", {})
-        if any(item.get("exists") for item in metadata.values()):
+        vibration_files = snapshot.get("file_metadata", {})
+        if any(item.get("exists") for item in vibration_files.values()):
             vibration = {
                 "status": "REVIEW",
                 "observation": "insufficient_evidence",
@@ -265,7 +264,7 @@ def vasp_compute_task_audit_local(arguments: JsonDict) -> JsonDict:
             "naming_policy": arguments.get("naming_policy"),
         }
     )
-    structure_preflight = build_structure_preflight_section(workdir, arguments)
+    structure_preflight = build_structure_preflight_section(workdir, {**arguments, "task_family": family})
     provenance = build_provenance_summary(workdir, metadata, readiness)
     sections = {
         "structure": readiness_section_status(readiness, "structure_format"),
@@ -337,6 +336,7 @@ def vasp_compute_task_audit_local(arguments: JsonDict) -> JsonDict:
         "risk_level": status,
         "workdir": str(workdir),
         "task_family": family,
+        "task_family_source": readiness["task_family_source"],
         "stage": stage,
         "profile": profile,
         "sections": sections,

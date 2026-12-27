@@ -995,6 +995,12 @@ For each downhill segment, `effective_settings` lists supported INCAR tags echoe
 
 用同一作业最新调度回执填写 `scheduler_state`。已知终态优先于旧监控阶段及残留文件，调度失败见 `sections.scheduler`。即使调度完成，仍需单独检查收敛和回收状态。
 
+目录预检优先使用显式 `task_family`，其次读取任务目录的元数据。省略两者时，普通静态和几何优化按 [IBRION](https://vasp.at/wiki/IBRION)、NSW 与 [ISIF](https://vasp.at/wiki/ISIF) 判定，`task_family_source` 标出来源。检查已声明的静态输入时仍会报告 NSW 冲突。特殊方法或标签不明时，先核实输入并传入实际任务类型，不能将通用检查当作专项通过。参数理由工具只读取传入的 INCAR 和任务类型。
+
+```json mcp=vasp_compute_task_audit case=infer_ionic
+{"server":"vasp","tool":"vasp_compute_task_audit","arguments":{"backend":"local","workdir":"/path/to/task","stage":"preflight"}}
+```
+
 ```json mcp=vasp_compute_task_audit case=terminal_relax
 {"server":"vasp","tool":"vasp_compute_task_audit","arguments":{"backend":"local","workdir":"/path/to/collected-relax","task_family":"relax","stage":"relax","scheduler_state":"COMPLETED"}}
 ```

@@ -6,6 +6,7 @@ import hashlib
 import re
 from pathlib import Path
 
+from chem_compute_vasp.input_validation import infer_ionic_family
 from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
 from chem_compute_vasp.input_validation import parse_potcar_metadata as parse_potcar_metadata
 from chem_compute_vasp.input_validation import positive_int as positive_int
@@ -154,7 +155,9 @@ def critical_vasp_reason_parameters(family: str, incar: dict[str, str]) -> set[s
 
 def vasp_parameter_reason_coverage(arguments: JsonDict) -> JsonDict:
     incar = normalize_incar_mapping(arguments.get("incar"))
-    family = normalize_task_family(str(arguments.get("task_family") or "static"))
+    requested = str(arguments.get("task_family") or "").strip()
+    inferred = infer_ionic_family(incar) if incar and not requested else None
+    family = normalize_task_family(requested or inferred or "generic")
     reasons = normalize_reason_mapping(
         arguments.get("parameter_reasons") or arguments.get("_reasons") or {}
     )
@@ -181,6 +184,8 @@ def vasp_parameter_reason_coverage(arguments: JsonDict) -> JsonDict:
             }
         )
     blockers = []
+    if not requested and not inferred:
+        blockers.append("explicit_task_family_required")
     if source_gate["status"] != "PASS":
         blockers.append("parameter_reason_source_missing")
     if missing:
@@ -189,6 +194,7 @@ def vasp_parameter_reason_coverage(arguments: JsonDict) -> JsonDict:
         "schema_version": "chem_compute_vasp_parameter_reason_coverage.v1",
         "engine": "vasp",
         "task_family": family,
+        "task_family_source": "request" if requested else "INCAR" if inferred else "unspecified",
         "critical_parameter_names": sorted(critical),
         "covered_parameters": covered,
         "missing_parameters": missing,
