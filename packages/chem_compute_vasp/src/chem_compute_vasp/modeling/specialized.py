@@ -7,6 +7,7 @@ owned by the existing modeling APIs; pymatgen reads VASP's final ionic step.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable
 from io import StringIO
 from itertools import pairwise
 from pathlib import Path
@@ -14,6 +15,7 @@ from typing import Any
 from xml.etree import ElementTree
 
 import numpy as np
+from numpy.typing import NDArray
 
 from chem_compute_vasp.modeling._generated_geometry import _surface_image_shifts
 from chem_compute_vasp.modeling.adapters import snapshot_to_ase
@@ -1329,8 +1331,13 @@ def _entry(key: Any, snapshot: Any, metadata: Any) -> Any:
                 or set(np.flatnonzero(~flags.astype(bool).any(axis=1)))
                 != {i for group in snapshot.constraints for i in group}):
             raise ValueError("invalid_selective_dynamics_flags")
-        partial = [FixScaled(i, mask=np.logical_not(row).tolist())
-                   for i, row in enumerate(flags) if any(row) and not all(row)]
+        # ASE accepts a site index and a fixed-axis mask. VASP uses True for mobile.
+        scaled_constraint: Callable[[int, tuple[bool, bool, bool]], FixScaled] = FixScaled
+        partial = [
+            scaled_constraint(i, (not a, not b, not c))
+            for i, (a, b, c) in enumerate(flags)
+            if (a or b or c) and not (a and b and c)
+        ]
         atoms.set_constraint([*atoms.constraints, *partial])
     # Keep the exact generated atom order, including repeated element blocks.
     write_vasp(output, atoms, direct=True, sort=False)
@@ -1432,7 +1439,8 @@ def read_specialized_observation(directory: str, entry: dict[str, Any], *, obser
         raise ValueError("specialized_outcar_electronic_unconverged")
     xml_path = root / _static_xml_name(root)
     xml_sha256 = _check_final_calculation_xml(xml_path, observe_xml_read)
-    def read_poscar(name):
+
+    def read_poscar(name: str) -> Poscar:
         raw = (root / name).read_bytes()
         validate_vasp_selective_flags(raw.splitlines())
         return Poscar.from_str(raw.decode("utf-8"))
@@ -1483,7 +1491,7 @@ def read_specialized_observation(directory: str, entry: dict[str, Any], *, obser
             raise ValueError("convergence_collected_kpoints_mismatch")
     contcar = read_poscar("CONTCAR")
 
-    def constraint_mask(structure_file):
+    def constraint_mask(structure_file: Poscar) -> NDArray[np.bool_]:
         if structure_file.selective_dynamics is None:
             return np.ones((len(structure_file.structure), 3), dtype=bool)
         return np.asarray(structure_file.selective_dynamics, dtype=bool)
