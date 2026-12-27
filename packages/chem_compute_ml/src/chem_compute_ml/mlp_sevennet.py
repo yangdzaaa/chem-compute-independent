@@ -48,6 +48,11 @@ def predict(model, prepared):
 
     # SevenNet mutates graph fields and differentiates with respect to edge vectors.
     prediction = model(prepared.clone())
+    if (
+        any(prediction.get(k) is None for k in (key.PRED_TOTAL_ENERGY, key.PRED_FORCE, key.PRED_STRESS))
+        or prediction[key.PRED_STRESS].shape != (6,)
+    ):
+        raise MlpError("invalid_training_prediction_shape")
     energy = prediction[key.PRED_TOTAL_ENERGY] / prepared.num_atoms
     # SevenNet 0.12.1 pressure-positive order is xx yy zz xy yz zx.
     xx, yy, zz, yz, xz, xy = -prediction[key.PRED_STRESS][[0, 1, 2, 4, 5, 3]]

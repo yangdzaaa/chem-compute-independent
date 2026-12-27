@@ -11,6 +11,8 @@ from ase.geometry import find_mic
 from ase.neighborlist import neighbor_list
 from scipy.sparse.csgraph import breadth_first_order, connected_components, minimum_spanning_tree
 
+from chem_compute_ml.local_worker import optimizer_constraints
+
 
 def _unit(v):
     v = np.asarray(v, float)
@@ -241,7 +243,9 @@ def describe(a, p):
         "axis": direction.tolist() if axis is not None else None,
         "tilt_deg": float(np.degrees(np.arccos(np.clip(direction @ n, -1, 1)))) if axis else None,
         "constraints": [c.todict()["name"] for c in a.constraints],
-        "free_dof": int(a.get_number_of_degrees_of_freedom()),
+        # ASE sums the removed degrees of freedom of each constraint. Merge
+        # redundant axis locks first, as in the active-force projection.
+        "free_dof": int(3 * len(a) - sum(c.get_removed_dof(a) for c in optimizer_constraints(a))),
         "layers": layers,
         "internal_coordinates": internal,
     }
@@ -397,8 +401,6 @@ def force_metrics(a, p, forces, *, active_forces=None):
     if raw.shape != (len(a), 3) or not np.isfinite(raw).all():
         raise ValueError("invalid_atomic_forces")
     if active_forces is None:
-        from chem_compute_ml.local_worker import optimizer_constraints
-
         active = raw.copy()
         for constraint in optimizer_constraints(a):
             constraint.adjust_forces(a, active)
