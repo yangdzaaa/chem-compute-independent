@@ -108,7 +108,7 @@ def tools(handlers: Any) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="authorization_side_effect_preview",
-            description="Classify command side-effect level before execution.",
+            description="Preview command side effects. An explicit remote backend is at least P3. This classification does not grant authorization.",
             input_schema=object_schema(
                 {
                     "command": {"type": "string"},

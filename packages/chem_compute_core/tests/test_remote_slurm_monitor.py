@@ -82,6 +82,29 @@ def job_result(
     return monitor.remote_slurm_monitor_snapshot({"target": "test-cluster", "job_ids": [job_id]})
 
 
+@pytest.mark.parametrize("probe", ["scontrol", "sacct"])
+@pytest.mark.parametrize(("fault", "error"), [
+    ({"stderr_truncated": True}, "scheduler_output_truncated"),
+    ({"blockers": ["denied"]}, "scheduler_command_blocked"),
+    ({"failure_class": "disconnect"}, "disconnect"),
+])
+def test_incomplete_observation_cannot_report_completion(probe, fault, error):
+    def execute(*, tool_id, **kwargs):
+        if tool_id != f"slurm-{probe}:123":
+            return {"status": "failed", "exit_code": 1}
+        output = (scontrol_row("123", "COMPLETED") if probe == "scontrol"
+                  else SACCT_HEADER + "\n" + sacct_row("123", "COMPLETED"))
+        return {"status": "completed", "exit_code": 0, "stdout": output, **fault}
+
+    result = monitor.remote_slurm_monitor_snapshot({
+        "target": "test-cluster", "job_ids": ["123"], "_executor": execute,
+    })
+    assert result["jobs"]["lookup_by_job"]["123"] is None
+    assert result["status"] == "failed"
+    failed = next(s for s in result["sources"] if s["source_id"] == f"{probe}:123")
+    assert failed["error"]["failure_class"] == error
+
+
 def test_disabled_accounting_preserves_exact_controller_and_is_probed_once(monkeypatch):
     calls = []
 

@@ -1285,8 +1285,18 @@ def _manifest_hashes(manifest: SubmissionInputManifest) -> dict[str, str]:
 
 
 def _require_remote_success(result: RemoteCommandResult, label: str) -> None:
+    if (
+        not isinstance(result, RemoteCommandResult)
+        or type(result.return_code) is not int
+        or type(result.timed_out) is not bool
+        or not isinstance(result.stdout, str)
+        or not isinstance(result.stderr, str)
+    ):
+        raise ValueError(f"{label} returned an invalid remote receipt")
     if result.timed_out:
         raise ValueError(f"{label} timed out")
+    if isinstance(result, UploadNotStarted) and result.return_code == 0:
+        raise ValueError(f"{label} was not started")
     if result.return_code != 0:
         detail = result.stderr.strip() or result.stdout.strip() or "no remote output"
         raise ValueError(f"{label} failed with exit code {result.return_code}: {detail}")

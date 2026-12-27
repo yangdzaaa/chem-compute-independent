@@ -140,6 +140,7 @@ def resolve_remote_transfer_source(
     return implementation_resolve_remote_transfer_source(
         target,
         path,
+        require_canonical_root=bool(remote_root),
         timeout_seconds=timeout_seconds,
         scan_descendants=scan_descendants,
         max_file_bytes=max_file_bytes,
@@ -375,6 +376,7 @@ def remote_gaussian_hash_check(arguments: JsonDict) -> JsonDict:
             "target": arguments.get("target"),
             "location": "local" if backend == "local" else "remote",
             "path": requested_path,
+            "remote_root": arguments.get("remote_root"),
             "algorithm": arguments.get("algorithm") or "sha256",
             "timeout_seconds": arguments.get("timeout_seconds") or 120,
         }

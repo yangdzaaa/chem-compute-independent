@@ -239,6 +239,7 @@ def stage_new_remote_files(arguments: dict[str, Any], executor: Any, files: Any,
     command = "\n".join(
         [
             "set -euo pipefail",
+            "umask 077",
             "unset GLOBIGNORE",
             # Resolve the declared root before writing and require the canonical
             # workdir to remain below it. The file guards reject symlink swaps.

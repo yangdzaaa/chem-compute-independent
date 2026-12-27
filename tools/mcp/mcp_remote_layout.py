@@ -18,7 +18,11 @@ from mcp_operation_values import (
     quote_linux,
     quote_linux_args,
 )
-from mcp_remote_admission import admit_remote_mutation, canonical_remote_mutation_command
+from mcp_remote_admission import (
+    admit_remote_mutation,
+    canonical_remote_mutation_command,
+    complete_remote_receipt,
+)
 
 
 def remote_task_layout_profile(arguments: JsonDict) -> JsonDict:
@@ -290,6 +294,7 @@ def remote_task_materialize_dirs(
         script = "\n".join(
             [
                 "set -euo pipefail",
+                "umask 077",
                 'materialize_block() { printf \'remote_materialize_block|%s\\n\' "$1" >&2; exit "$2"; }',
                 'resolved_configured_root=$(readlink -f -- "$1") || materialize_block configured_root_unresolved 64',
                 'resolved_workdir=$(readlink -f -- "$2") || materialize_block workdir_unresolved 65',
@@ -304,6 +309,7 @@ def remote_task_materialize_dirs(
                 "shift 3",
                 'for requested_dir in "$@"; do',
                 '  canonical_dir=$(readlink -m -- "$requested_dir") || materialize_block directory_unresolved 69',
+                '  [ "$canonical_dir" = "$requested_dir" ] || materialize_block directory_canonical_mismatch 71',
                 '  case "$canonical_dir" in',
                 '    "$resolved_workdir"|"$resolved_workdir"/*) ;;',
                 "    *) materialize_block directory_outside_workdir 70 ;;",
@@ -335,7 +341,7 @@ def remote_task_materialize_dirs(
             side_effect_level="P3_remote_file_write",
         )
     return {
-        "status": "ok" if execution.get("status") == "completed" else "BLOCK",
+        "status": "ok" if backend == "local" or complete_remote_receipt(execution) else "BLOCK",
         "backend": backend,
         "target": normalize_remote_target(optional_string(arguments.get("target"))),
         "plan": layout,

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from chem_mcp_shared import JsonDict, gaussian_module_probe_command, parse_gaussian_module_probe
 from mcp_execution_ports import (
@@ -18,19 +18,14 @@ from mcp_operation_values import optional_string as optional_string
 from mcp_operation_values import positive_int as positive_int
 from mcp_operation_values import quote_linux as quote_linux
 from mcp_operation_values import quote_linux_args as quote_linux_args
+from mcp_remote_admission import complete_remote_receipt
 from mcp_scheduler import local_log_tail
 
 
 def remote_gaussian_status(arguments: JsonDict) -> JsonDict:
     remote_cluster_handlers = get_remote_cluster_handlers()
-    if arguments.get("fixture_stdout"):
-        rows = remote_cluster_handlers.parse_squeue_rows(str(arguments["fixture_stdout"]))
-        return gaussian_remote_boundary(
-            {"jobs": rows, "execution": {"status": "fixture"}},
-            status="ok",
-            scheduler_completed=None,
-            side_effect_level="P3_remote_probe",
-        )
+    if arguments.get("fixture_stdout") is not None:
+        return _gaussian_queue_receipt({"status": "fixture", "stdout": arguments["fixture_stdout"]}, fixture=True)
     job_ids = [str(job_id) for job_id in arguments.get("job_ids") or []]
     if job_ids:
         return remote_cluster_handlers.remote_job_detail(arguments)
@@ -46,10 +41,21 @@ def remote_gaussian_status(arguments: JsonDict) -> JsonDict:
             "timeout_seconds": arguments.get("timeout_seconds") or 120,
         }
     )
-    jobs = remote_cluster_handlers.parse_squeue_rows(str(result.get("stdout") or ""))
+    return _gaussian_queue_receipt(result)
+
+
+def _gaussian_queue_receipt(result: JsonDict | None, *, fixture: bool = False) -> JsonDict:
+    complete = fixture or complete_remote_receipt(result)
+    stdout = result.get("stdout") if isinstance(result, dict) else None
+    jobs, failures = get_remote_cluster_handlers().parse_squeue_rows_with_diagnostics(str(stdout or ""))
+    blockers = []
+    if not complete or not isinstance(stdout, str):
+        blockers.append("queue_observation_unconfirmed")
+    if failures:
+        blockers.append("queue_observation_malformed")
     return gaussian_remote_boundary(
-        {"jobs": jobs, "execution": result},
-        status="ok" if result.get("status") == "completed" else "BLOCK",
+        {"jobs": jobs, "execution": result, "blockers": blockers, "parse_failure_count": len(failures)},
+        status="ok" if not blockers else "partial_ok" if jobs and complete else "BLOCK",
         scheduler_completed=None,
         side_effect_level="P3_remote_probe",
     )
@@ -68,27 +74,39 @@ def remote_gaussian_tail_log(arguments: JsonDict) -> JsonDict:
             side_effect_level="P0_readonly",
         )
     result = remote_tail_file(arguments | {"path": log_path, "lines": lines})
+    valid = complete_remote_receipt(result)
+    blockers = result.get("blockers") if isinstance(result, dict) else None
     return gaussian_remote_boundary(
         {
             "log_path": log_path,
             "execution": result,
-            "lines": str(result.get("stdout") or "").splitlines(),
+            "lines": str(result.get("stdout") or "").splitlines() if valid else [],
+            "blockers": [] if valid else list(blockers or ["log_tail_unconfirmed"]),
         },
-        status="ok" if result.get("status") == "completed" else "BLOCK",
+        status="ok" if valid else "BLOCK",
         side_effect_level="P3_remote_read",
     )
 
 
 def remote_cancel_own_gaussian_job(arguments: JsonDict) -> JsonDict:
     scheduler = str(arguments.get("scheduler") or "slurm").lower()
+    job = str(arguments["job_id"])
+    pattern = {"slurm": r"[1-9][0-9]{0,19}(?:_[0-9]{1,20})?", "pbs": r"[1-9][0-9]*(?:\.[\w.-]+)?"}
+    if scheduler not in pattern or not re.fullmatch(pattern[scheduler], job):
+        return gaussian_remote_boundary(
+            {"blockers": ["invalid_scheduler_or_job_id"], "remote_scheduler_mutation_executed": False},
+            status="BLOCK", side_effect_level="P0_readonly",
+        )
     command = "scancel" if scheduler == "slurm" else "qdel"
     resources = dict(arguments.get("resources") or {})
     result = remote_scheduler(
         {
             "target": arguments.get("target"),
             "scheduler_command": command,
+            "pbs_ctime": arguments.get("pbs_ctime"),
             "args": [str(arguments["job_id"])],
             "workdir": arguments.get("remote_workdir"),
+            "remote_root": arguments.get("remote_root"),
             "timeout_seconds": arguments.get("timeout_seconds") or 120,
             "resources": resources,
             "authorization_ticket": arguments.get("authorization_ticket"),
@@ -100,15 +118,25 @@ def remote_cancel_own_gaussian_job(arguments: JsonDict) -> JsonDict:
             "project_root": arguments.get("project_root"),
         }
     )
+    if not isinstance(result, dict):
+        result = {"status": "unknown", "blockers": ["cancel_receipt_missing"]}
+    accepted = complete_remote_receipt(result)
+    denied = result.get("status") in {"BLOCK", "blocked", "denied"} or result.get(
+        "remote_scheduler_mutation_executed"
+    ) is False
     return gaussian_remote_boundary(
         {
             "scheduler": scheduler,
-            "job_id": str(arguments["job_id"]),
+            "job_id": job,
+            "scheduler_terminal_confirmed": False,
+            "remote_scheduler_mutation_executed": False if denied else True if accepted else None,
+            "retry_permitted": False,
+            "next_action": "review" if denied else "reconcile",
             "execution": result,
             "authorization": result.get("authorization"),
             "blockers": list(result.get("blockers") or []),
         },
-        status="cancelled" if result.get("status") == "completed" else "BLOCK",
+        status="BLOCK" if denied else "cancel_requested" if accepted else "cancel_unconfirmed",
         side_effect_level="P5_remote_scheduler_write",
     )
 
@@ -131,7 +159,7 @@ def remote_gaussian_cleanup_scratch(arguments: JsonDict) -> JsonDict:
         scratch_path,
         timeout_seconds=int(arguments.get("timeout_seconds") or 120),
     )
-    if resolve_result.get("status") != "completed" or not resolve_result.get("path"):
+    if not complete_remote_receipt(resolve_result) or not resolve_result.get("path"):
         return gaussian_remote_boundary(
             {
                 "blockers": ["remote_scratch_path_resolution_failed"],
@@ -142,16 +170,39 @@ def remote_gaussian_cleanup_scratch(arguments: JsonDict) -> JsonDict:
             side_effect_level="P5_remote_file_delete",
         )
     resolved_scratch_path = str(resolve_result["path"])
+    directory = PurePosixPath(resolved_scratch_path)
+    # Accept an individual Gaussian run, never a user, task or shared scratch root.
+    run_leaf = (
+        re.fullmatch(r"\.g16-[1-9][0-9]*\.[A-Za-z0-9]{8}", directory.name)
+        or (directory.parent.name == ".scratch" and re.fullmatch(r"[1-9][0-9]*", directory.name))
+        or (resolved_scratch_path.startswith(("/tmp/", "/scratch/"))
+            and len(directory.parts) >= 4 and re.fullmatch(r"[1-9][0-9]*", directory.name))
+    )
     if (
-        not resolved_scratch_path.startswith(("/tmp/", "/scratch/", "/home/"))
-        or len(resolved_scratch_path) < 8
+        not run_leaf or not directory.is_absolute() or directory.as_posix() != scratch_path
+        or resolved_scratch_path != scratch_path or ".." in directory.parts
+        or scratch_path.startswith("//") or any(c in scratch_path for c in "\r\n\0")
     ):
         return gaussian_remote_boundary(
             {"blockers": ["unsafe_scratch_path"], "scratch_path": resolved_scratch_path},
             status="BLOCK",
             side_effect_level="P5_remote_file_delete",
         )
-    command = f"test -d {quote_linux(resolved_scratch_path)} && rm -rf -- {quote_linux(resolved_scratch_path)}"
+    command = "\n".join([
+        "set -euo pipefail",
+        f"parent={quote_linux(str(directory.parent))}",
+        f"leaf={quote_linux(directory.name)}",
+        'cd -P -- "$parent"',
+        'test "$PWD" = "$parent"',
+        'test ! -L "$leaf" && test -O "$leaf" && test -d "$leaf" || exit 65',
+        'test "$(readlink -f -- "$leaf")" = "$parent/$leaf"',
+        'if ! rmdir -- "$leaf" 2>/dev/null; then',
+        '  test ! -L "$leaf" && test -O "$leaf" && test -d "$leaf" || exit 65',
+        '  rm -rf --one-file-system -- "$leaf"',
+        'fi',
+        'test ! -e "$leaf" && test ! -L "$leaf" || exit 66',
+        'printf "scratch_removed\\n"',
+    ])
     result = run_remote_process(
         target=optional_string(arguments.get("target")),
         remote_command="bash -lc " + quote_linux(command),
@@ -160,14 +211,17 @@ def remote_gaussian_cleanup_scratch(arguments: JsonDict) -> JsonDict:
         tool_id="remote-gaussian-cleanup-scratch",
         side_effect_level="P5_remote_file_delete",
     )
+    removed = complete_remote_receipt(result) and str(result.get("stdout", "")).splitlines()[-1:] == ["scratch_removed"]
     return gaussian_remote_boundary(
         {
             "scratch_path": resolved_scratch_path,
+            "cleanup_confirmed": removed,
+            "blockers": [] if removed else ["scratch_removal_unconfirmed"],
             "requested_scratch_path": scratch_path,
             "execution": result,
             "authorization": ticket,
         },
-        status="ok" if result.get("status") == "completed" else "BLOCK",
+        status="ok" if removed else "BLOCK",
         side_effect_level="P5_remote_file_delete",
     )
 
@@ -187,7 +241,9 @@ def remote_gaussian_module_probe(arguments: JsonDict) -> JsonDict:
         tool_id="remote-gaussian-module-probe",
         side_effect_level="P3_remote_probe",
     )
-    probe = parse_gaussian_module_probe(result, utilities=utilities)
+    probe = parse_gaussian_module_probe(result if isinstance(result, dict) else {}, utilities=utilities)
+    if probe["probe_status"] == "probe_ok" and not complete_remote_receipt(result):
+        probe.update(probe_status="transport_failed", blockers=["gaussian_probe_transport_failed"])
     return gaussian_remote_boundary(
         {
             "module": module,
@@ -206,11 +262,11 @@ def remote_gaussian_scratch_check(arguments: JsonDict) -> JsonDict:
     command = "\n".join(
         [
             "set -euo pipefail",
-            f"scratch={quote_linux(scratch_path)}",
+            'scratch="${GAUSS_SCRDIR:-}"' if scratch_path == "$GAUSS_SCRDIR" else f"scratch={quote_linux(scratch_path)}",
             'scratch="${scratch/#\\$HOME/$HOME}"',
             'scratch="${scratch/#\\~/$HOME}"',
             'scratch="${scratch//\\$USER/$USER}"',
-            'test -d "$scratch"',
+            '[[ "$scratch" = /* ]] && test -d "$scratch" || exit 65',
             'df -h "$scratch"',
             'test -w "$scratch"',
             'printf "\\nresolved_scratch=%s\\n" "$scratch"',
@@ -224,9 +280,12 @@ def remote_gaussian_scratch_check(arguments: JsonDict) -> JsonDict:
         tool_id="remote-gaussian-scratch-check",
         side_effect_level="P3_remote_probe",
     )
+    lines = str(result.get("stdout") or "").splitlines() if complete_remote_receipt(result) else []
+    resolved = lines[-1].removeprefix("resolved_scratch=") if lines and lines[-1].startswith("resolved_scratch=/") else None
     return gaussian_remote_boundary(
-        {"scratch_path": scratch_path, "execution": result},
-        status="ok" if result.get("status") == "completed" else "BLOCK",
+        {"scratch_path": scratch_path, "execution": result, "resolved_scratch": resolved,
+         "blockers": [] if resolved else ["scratch_probe_unconfirmed"]},
+        status="ok" if resolved else "BLOCK",
         side_effect_level="P3_remote_probe",
     )
 
@@ -247,15 +306,20 @@ def remote_rehome_own_pending_gaussian_job(arguments: JsonDict) -> JsonDict:
             }
         )
         jobs = list(detail.get("jobs") or [])
-    job = next(
-        (item for item in jobs if str(item.get("job_id") or item.get("JobId")) == job_id), {}
-    )
+    matches = [item for item in jobs if str(item.get("job_id") or item.get("JobId")) == job_id]
+    job = matches[0] if len(matches) == 1 else {}
     state = str(job.get("state") or job.get("JobState") or "").upper()
     blockers: list[str] = []
-    if not job:
+    if not dry_run:
+        blockers.append("rehome_preview_only")
+    if len(matches) > 1:
+        blockers.append("job_detail_ambiguous")
+    elif not job:
         blockers.append("job_detail_missing")
-    if state and state != "PENDING":
+    if state != "PENDING":
         blockers.append("job_not_pending")
+    if not str(job.get("workdir") or job.get("WorkDir") or "").startswith("/"):
+        blockers.append("job_workdir_missing")
     plan = {
         "old_job_id": job_id,
         "target_node": target_node,
@@ -271,17 +335,18 @@ def remote_rehome_own_pending_gaussian_job(arguments: JsonDict) -> JsonDict:
                 "same_workdir": job.get("workdir") or job.get("WorkDir"),
             },
         ],
-        "dry_run": dry_run,
+        "dry_run": True,
     }
     return gaussian_remote_boundary(
         {
             "job": job,
             "plan": plan,
+            "remote_scheduler_mutation_executed": False,
             "blockers": blockers,
             "status_detail": "planned" if not blockers else "blocked",
         },
         status="planned" if not blockers else "BLOCK",
-        side_effect_level="P0_readonly" if dry_run else "P5_remote_scheduler_write",
+        side_effect_level="P0_readonly",
     )
 
 

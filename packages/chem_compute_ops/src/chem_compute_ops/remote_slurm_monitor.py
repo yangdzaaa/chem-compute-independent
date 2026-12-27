@@ -129,7 +129,8 @@ def _decorate_allocation(row: JsonDict | None) -> JsonDict | None:
 
 
 def _execution_succeeded(execution: JsonDict) -> bool:
-    if execution.get("stdout_truncated") or execution.get("timed_out"):
+    if (execution.get("stdout_truncated") or execution.get("stderr_truncated")
+            or execution.get("timed_out") or execution.get("failure_class") or execution.get("blockers")):
         return False
     if execution.get("status") == "fixture":
         return True
@@ -330,7 +331,8 @@ def _source_record(
             "failure_class": str(
                 execution.get("failure_class")
                 or ("scheduler_command_timeout" if execution.get("timed_out") else "")
-                or ("scheduler_output_truncated" if execution.get("stdout_truncated") else "")
+                or ("scheduler_output_truncated" if execution.get("stdout_truncated") or execution.get("stderr_truncated") else "")
+                or ("scheduler_command_blocked" if execution.get("blockers") else "")
                 or ("scheduler_command_exit_nonzero" if execution.get("status") == "completed" else "scheduler_command_failed")
             )
         }

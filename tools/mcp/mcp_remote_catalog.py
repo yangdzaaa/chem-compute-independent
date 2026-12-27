@@ -19,6 +19,11 @@ ROOT_FIELDS = {
     "remote_run_with_modules": "workdir",
     "remote_scheduler": "workdir",
     "remote_tail_scheduler_logs": "log_path",
+    "remote_gaussian_tail_log": "log_path",
+    "remote_gaussian_hash_check": "path",
+    "remote_cancel_own_gaussian_job": "remote_workdir",
+    "remote_stage_gaussian_bundle": "remote_workdir",
+    "transfer_collect_task_artifacts_with_hash": "source_dir",
     "remote_checksum": "path",
     "remote_transfer_get": "remote_path",
     "remote_transfer_put": "remote_path",
@@ -30,10 +35,11 @@ ROOT_FIELDS = {
 
 
 def scoped_remote_tool(spec: ToolSpec) -> ToolSpec:
-    # SFTP has multiple remote operands. Its handler checks each one against
-    # this root using sftp_batch_remote_paths after parsing the command lines.
-    batch = spec.name == "remote_sftp_batch"
-    field = "batch_lines" if batch else ROOT_FIELDS.get(spec.name)
+    # Multi-operand clients parse and check their own remote references.
+    batch = spec.name in {"remote_sftp_batch", "remote_rsync", "remote_rclone"}
+    field = ROOT_FIELDS.get(spec.name)
+    if batch:
+        field = "batch_lines" if spec.name == "remote_sftp_batch" else "destination"
     if not field:
         return spec
     properties = dict(spec.input_schema["properties"])
@@ -167,11 +173,12 @@ def cluster_and_command_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_scheduler",
-            description="Observe scheduler or cancel exact jobs. scancel requires exact job or array element IDs in args and their actual scheduler workdir. Read-only Slurm sstat accepts one job or step ID and returns structured resource metrics. Generic sbatch/qsub submission requires an engine submission service.",
+            description="Observe scheduler or cancel exact jobs. scancel requires exact job or array element IDs in args and their actual scheduler workdir. qdel requires one full PBS job ID, workdir and original pbs_ctime. Read-only Slurm sstat accepts one job or step ID and returns structured resource metrics. Generic sbatch/qsub submission requires an engine submission service.",
             input_schema=object_schema(
                 {
                     "target": {"type": "string"},
                     "scheduler_command": {"type": "string"},
+                    "pbs_ctime": {"type": "string", "minLength": 1, "description": "Original qstat -f -F json Jobs[full_id].ctime from the submission record."},
                     "args": {"type": "array", "items": {"type": "string"}},
                     "workdir": {"type": "string"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 7200},
@@ -709,12 +716,13 @@ def gaussian_execution_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_cancel_own_gaussian_job",
-            description="Cancel an owned Gaussian scheduler job after authorization ticket validation.",
+            description="Request cancellation of an exact owned Gaussian job. Reconcile cancel_requested or cancel_unconfirmed against scheduler terminal evidence before any retry.",
             input_schema=object_schema(
                 {
                     "target": {"type": "string"},
                     "scheduler": {"type": "string"},
                     "job_id": {"type": "string"},
+                    "pbs_ctime": {"type": "string", "minLength": 1, "description": "Required for PBS with full server-qualified job_id. Supply original qstat ctime."},
                     "remote_workdir": {"type": "string"},
                     "authorization_ticket": {"type": "string"},
                     "authorization_ticket_path": {"type": "string"},
@@ -727,7 +735,7 @@ def gaussian_execution_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_gaussian_cleanup_scratch",
-            description="Clean authorized Gaussian scratch paths after authorization ticket validation.",
+            description="Remove one explicitly authorized owned Gaussian run scratch directory. Supply an absolute physical path for a finished job. Never pass a shared scratch root.",
             input_schema=object_schema(
                 {
                     "target": {"type": "string"},
@@ -755,7 +763,7 @@ def gaussian_execution_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_gaussian_scratch_check",
-            description="Check remote Gaussian scratch directory availability and free-space summary.",
+            description="Check a writable Gaussian scratch directory and free space. Omit scratch_path to probe the remote $GAUSS_SCRDIR. An unset or unconfirmed path blocks the check.",
             input_schema=object_schema(
                 {
                     "target": {"type": "string"},

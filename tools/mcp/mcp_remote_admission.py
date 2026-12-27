@@ -29,6 +29,16 @@ SHORT_SMOKE_PROBE_ARGV = {
 }
 
 
+def complete_remote_receipt(result: object) -> bool:
+    return (
+        isinstance(result, dict) and result.get("status") == "completed"
+        and type(result.get("exit_code")) is int and result["exit_code"] == 0
+        and not any(result.get(key) for key in (
+            "timed_out", "stdout_truncated", "stderr_truncated", "failure_class", "blockers",
+        ))
+    )
+
+
 def engine_specific_submit_required(*, entrypoint: str, requested_command: str) -> JsonDict:
     payload: JsonDict = {
         "status": "BLOCK",

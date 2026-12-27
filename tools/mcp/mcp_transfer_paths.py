@@ -218,6 +218,13 @@ def resolve_remote_transfer_destination(
     return {**result, "path": lines[-1] if lines else None, "remote_root": effective_root}
 
 
+def matches_explicit_source(requested: str, resolved: str, root: str | None) -> bool:
+    """An explicit task path must not resolve to another authorized sibling."""
+    if not root:
+        return True
+    return posixpath.normpath(requested) == resolved and remote_path_under(resolved, root)
+
+
 def _prepare_authorized_stage_transfer(
     arguments: JsonDict,
     *,
@@ -311,6 +318,13 @@ def _prepare_authorized_stage_transfer(
             },
             None,
         )
+    if not matches_explicit_source(requested_workdir, resolved_workdir, transfer_root) or not (
+        matches_explicit_source(requested_remote_path, resolved_remote_path, transfer_root)
+    ):
+        return remote_policy_block(
+            failure_class="remote_path_policy", blocker="remote_stage_path_mismatch",
+            resolved_paths=resolved_paths,
+        ), None
     resolved_authorization = {
         **authorization,
         "resolved_paths": resolved_paths,

@@ -134,6 +134,54 @@ def guarded_scancel(args: list[str], workdir: str) -> str | None:
     return "\n".join(lines)
 
 
+# OpenPBS v23.06.06 src/cmds/qstat.c emits Jobs keyed by the full ID, a
+# Variable_List object and ctime in the server client's local time. Preserve
+# the original ctime spelling and never return the job environment to MCP.
+_PBS_CANCEL = """\
+import json, os, pwd, subprocess, sys
+
+def unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError()
+    return obj
+
+def matches(job, directory, created):
+    if not os.path.isdir(directory) or os.path.realpath(directory) != directory:
+        return False
+    probe = subprocess.run(["qstat", "-f", "-F", "json", job], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, check=True)
+    jobs = json.loads(probe.stdout, object_pairs_hook=unique)["Jobs"]
+    if list(jobs) != [job]:
+        return False
+    row = jobs[job]
+    user, _, host = row["Job_Owner"].partition("@")
+    return (host and user == pwd.getpwuid(os.geteuid()).pw_name
+            and row["Variable_List"]["PBS_O_WORKDIR"] == directory
+            and row["ctime"] == created and row["job_state"] in {"Q", "H", "W", "R", "S"})
+
+try:
+    confirmed = matches(*sys.argv[1:])
+except (KeyError, ValueError, AttributeError, TypeError, OSError, subprocess.SubprocessError):
+    confirmed = False
+if not confirmed:
+    print("PBS_CANCEL_IDENTITY_UNCONFIRMED", file=sys.stderr)
+    sys.exit(65)
+os.execlp("qdel", "qdel", sys.argv[1])
+"""
+
+
+def guarded_qdel(args: list[str], workdir: str, created: str) -> str | None:
+    if (
+        len(args) != 1
+        or not re.fullmatch(r"[1-9][0-9]{0,19}(?:\.[A-Za-z0-9_-]+)+", args[0])
+        or not workdir.startswith("/") or workdir == "/"
+        or not re.fullmatch(r"[A-Za-z]{3} [A-Za-z]{3} [ 0-9][0-9] \d\d:\d\d:\d\d \d{4}", created)
+    ):
+        return None
+    return quote_linux_args(["python3", "-I", "-c", _PBS_CANCEL, args[0], workdir, created])
+
+
 def remote_scheduler(arguments: JsonDict, *, process_executor, remote_executor) -> JsonDict:
     scheduler_command = str(arguments["scheduler_command"])
     if scheduler_command in ENGINE_SPECIFIC_SCHEDULER_SUBMIT_COMMANDS:
@@ -204,6 +252,14 @@ def remote_scheduler(arguments: JsonDict, *, process_executor, remote_executor) 
     timeout_seconds = int(arguments.get("timeout_seconds") or 120)
     if scheduler_command in mutation_commands:
         workdir = optional_string(arguments.get("workdir"))
+        pbs_identity = {}
+        if scheduler_command == "qdel":
+            created = optional_string(arguments.get("pbs_ctime")) or ""
+            pbs_command = guarded_qdel(args, workdir or "", created)
+            if not pbs_command:
+                return {"status": "BLOCK", "blockers": ["exact_pbs_job_id_workdir_and_ctime_required"],
+                        "remote_scheduler_mutation_executed": False}
+            pbs_identity["pbs_ctime"] = created
         expected_artifacts = [str(item) for item in arguments.get("expected_outputs") or []]
         resources = dict(arguments.get("resources") or {})
         remote_paths = [workdir] if workdir else []
@@ -212,6 +268,7 @@ def remote_scheduler(arguments: JsonDict, *, process_executor, remote_executor) 
             scheduler_command=scheduler_command,
             args=args,
             workdir=workdir,
+            **pbs_identity,
             timeout_seconds=timeout_seconds,
             resources=resources,
             expected_artifacts=expected_artifacts,
@@ -236,6 +293,8 @@ def remote_scheduler(arguments: JsonDict, *, process_executor, remote_executor) 
                 return {"status": "BLOCK", "blockers": ["exact_slurm_job_ids_and_workdir_required"],
                         "remote_scheduler_mutation_executed": False}
             command = guarded
+        elif scheduler_command == "qdel":
+            command = pbs_command
         return remote_executor(
             target=target,
             remote_command=command,
@@ -246,8 +305,13 @@ def remote_scheduler(arguments: JsonDict, *, process_executor, remote_executor) 
         )
 
     result = execute(args)
-    if scheduler_command == "scancel" and result.get("exit_code") == 65 and any(
-        reason in str(result.get("stderr")) for reason in ("CANCEL_DIRECTORY_UNCONFIRMED", "JOB_OWNER_OR_WORKDIR_MISMATCH")
+    if scheduler_command in mutation_commands and not isinstance(result, dict):
+        return {"status": "unknown", "blockers": ["cancel_receipt_missing"]}
+    if scheduler_command in mutation_commands and result.get("exit_code") == 65 and any(
+        reason in str(result.get("stderr")) for reason in (
+            "CANCEL_DIRECTORY_UNCONFIRMED", "JOB_OWNER_OR_WORKDIR_MISMATCH",
+            "PBS_CANCEL_IDENTITY_UNCONFIRMED",
+        )
     ):
         return {**result, "status": "BLOCK", "blockers": ["scheduler_cancel_identity_unverified"],
                 "remote_scheduler_mutation_executed": False}

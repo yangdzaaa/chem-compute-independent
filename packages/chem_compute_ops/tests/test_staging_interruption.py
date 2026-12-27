@@ -20,6 +20,7 @@ def _stage(session):
 
 @pytest.mark.parametrize("failure", [
     "timeout", "nonzero", "lost_ack", "lost_readback", "lost_progress", "changed", "mismatched_progress",
+    "missing", "bool_exit", "bad_timeout", "duplicate", "empty", "malformed",
 ])
 def test_unconfirmed_write_is_read_back_before_any_retry(tmp_path, monkeypatch, failure):
     session, context, _, executor, uploader, _ = _session(tmp_path)
@@ -30,6 +31,12 @@ def test_unconfirmed_write_is_read_back_before_any_retry(tmp_path, monkeypatch, 
 
     def interrupted_upload(**kw):
         result = original(**kw)
+        if failure == "missing":
+            return None
+        if failure == "bool_exit":
+            return staging.RemoteCommandResult(return_code=False)
+        if failure == "bad_timeout":
+            return staging.RemoteCommandResult(return_code=0, timed_out=None)
         if failure == "timeout":
             return staging.RemoteCommandResult(return_code=124, timed_out=True)
         if failure == "nonzero":
@@ -41,7 +48,13 @@ def test_unconfirmed_write_is_read_back_before_any_retry(tmp_path, monkeypatch, 
     def interrupted_read(**kw):
         if kw["command"][0] == "sha256sum" and failure in ("lost_readback", "changed"):
             raise TimeoutError("lost hash response")
-        return execute(**kw)
+        result = execute(**kw)
+        if kw["command"][0] == "sha256sum" and failure in ("duplicate", "empty", "malformed"):
+            return staging.RemoteCommandResult(
+                return_code=0,
+                stdout={"duplicate": result.stdout * 2, "empty": "", "malformed": "bad row"}[failure],
+            )
+        return result
 
     def interrupted_progress(attempt, **kw):
         if failure == "lost_progress" and kw.get("uploaded_hashes"):

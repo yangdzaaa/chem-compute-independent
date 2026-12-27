@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,7 @@ from _mcp_test_helpers import (
 )
 from jsonschema import validate
 from test_project_background import background, monitor_state
+from test_project_background import monitor_context as monitor_context
 from test_project_local_native import (
     COLLECT,
     MONITOR,
@@ -66,6 +68,8 @@ if Path(sys.argv[0]).name == "selected-scp":
         if phase == "partial" and name == "stdout":
             lost()
         dest.write_bytes((home / "outputs" / name).read_bytes())
+        if phase == "race" and name == "stdout":
+            (home / "outputs" / name).write_bytes(b"x" * dest.stat().st_size)
     sys.exit()
 
 assert Path(sys.argv[0]).name == "ssh" and args[-2] == "fixture.invalid"
@@ -275,6 +279,22 @@ def test_interrupted_submit_monitor_and_collection(transport, interrupt):
         missing = call(COLLECT, key, 9)
         assert missing["status"] == "blocked" and missing["next_action"] == "collect", missing
         pending_file.write_bytes(saved)
+        if interrupt == "client":
+            # Identical filename and length must not hide a new remote generation.
+            original = home / "outputs" / "water.out"
+            local = Path(prepared["workdir"]) / original.name
+            verified = original.read_bytes()
+            original.write_bytes(b"x" * len(verified))
+            phase.write_text("conflict")
+            changed = call(COLLECT, key, 16)
+            assert "collected_output_conflict:water.out" in changed["blockers"], changed
+            assert local.read_bytes() == verified and "conflict download-" not in trace.read_text()
+            original.write_bytes(verified)
+            phase.write_text("race")
+            race = call(COLLECT, key, 17)
+            assert "remote_outputs_changed_during_collection" in race["blockers"], race
+            assert not (local.parent / "stdout").exists() and local.read_bytes() == verified
+            assert pending_file.read_bytes() == b"x" * len(saved)
         for seq in (10, 11):
             observed = call(MONITOR, monitor, seq)
             assert observed["monitor"]["collection"] == {"status": "partial", "output_identity_bound": True}
@@ -297,7 +317,122 @@ def test_interrupted_submit_monitor_and_collection(transport, interrupt):
             assert complete["output_identity"][name]["sha256"] == hashlib.sha256(expected).hexdigest()
         assert trace.read_text().count("dispatch") == 1
         assert trace.read_text().count("download-water.out") == 1
+        assert trace.read_text().count("finish download-stdout") == 1
         assert "unexpected" not in trace.read_text()
+
+
+@pytest.mark.parametrize(("overrides", "error"), [
+    ({"project_root": "/unrelated"}, "monitor_renewal_binding_mismatch"),
+    ({"max_seconds": True}, "monitor_max_seconds_out_of_range"),
+    ({"max_seconds": 119}, "monitor_max_seconds_out_of_range"),
+    ({"max_seconds": 604801}, "monitor_max_seconds_out_of_range"),
+    ({"target": "different.invalid"}, "monitor_renewal_only_accepts_max_seconds"),
+])
+def test_invalid_renewal_keeps_expired_record(monitor_context, monkeypatch, overrides, error):
+    project, _ = monitor_context
+    state = monitor_state()
+    state["settings"]["poll_seconds"] = 120
+    state.update(status="expired", task_complete=False, completion_reason="deadline_reached",
+                 deadline=time.time() - 60, project_root=str(project.resolve()))
+    args = dict(project_root=state["project_root"], monitor_id=state["monitor_id"],
+                action="recover", max_seconds=3600)
+    directory = background._monitor_directory(args, state["monitor_id"])
+    directory.mkdir(parents=True)
+    background._atomic_json(directory / "state.json", state)
+    monkeypatch.setattr("project_monitor_control._spawn_worker", lambda _: pytest.fail("unexpected renewal"))
+    with pytest.raises(ValueError, match=error):
+        background.background_monitor_control({**args, **overrides})
+    assert background._read_state(directory) == state
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX detached worker process fixture")
+def test_expired_observer_extends_only_its_observation_window(transport, monkeypatch):
+    home, env = transport
+    env["CODEX_APP_RUNTIME_CLI_PATH"] = str(home / "client")
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    project = env["CHEM_COMPUTE_PROJECT_ROOT"]
+    tool = "chem_compute_background_monitor"
+    state = monitor_state()
+    status = skill_example(SKILL, tool, case="inspect_interruption")
+    status.update(project_root=project, monitor_id=state["monitor_id"])
+    day = 86400
+    end = time.time() - 120
+    settings = background._validated_start({
+        "target": TARGET, "monitor_kind": "slurm", "job_ids": ["123"], "poll_seconds": 60,
+        "max_seconds": 3 * day, "codex_thread_id": "thread.fixture", "wake_on": [],
+    })
+    state.update(
+        settings=settings, project_root=project, deadline=end,
+        source_sha256=background._source_fingerprint(), notification_policy_version=1,
+        settings_revision=0, codex_wakeup={"enabled": True, "thread_id": "thread.fixture",
+            "cli_path": env["CODEX_APP_RUNTIME_CLI_PATH"], "wake_on": []},
+    )
+    directory = background._monitor_directory(status, state["monitor_id"])
+    directory.mkdir(parents=True)
+    (home / "stamp").write_text("2026-01-01T00:00:01")
+    (home / "directory").write_text(REMOTE + "/calculations/water_test")
+    phase = home / "phase"
+    trace = home / "trace"
+    background._atomic_json(directory / "state.json", state)
+
+    def snapshot(args):
+        result = background._snapshot_provider(args)
+        result["observed_at"] = datetime.fromtimestamp(when, UTC).isoformat()
+        return result
+
+    # Advance the injected poll clock, retaining real snapshots, state and events.
+    for index, step in enumerate(("initial", "offline", "initial", "expired")):
+        phase.write_text(step)
+        when = end - (3 - index) * day
+        state = background.monitor_tick(directory, background._read_state(directory), snapshot, now=when)
+        background._save_worker_state(directory, state)
+        if step == "initial":
+            assert state["last_summary"]["job_states"] == {"123": "RUNNING"}
+            assert not state["consecutive_observation_failures"]
+            last_valid = state["last_valid_sampled_at"]
+        elif step == "offline":
+            assert state["consecutive_observation_failures"] == 1
+            assert state["last_valid_sampled_at"] == last_valid and not state.get("terminal_jobs")
+    assert state["status"] == "expired" and not state["task_complete"] and state["poll_count"] == 3
+    assert "expired observe" not in trace.read_text()
+    events = background._load_events(directory)
+    assert sum(event["details"].get("reason") == "deadline_reached" for event in events) == 1, events
+    saved = [e["event_id"] for e in events]
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server)
+        schema = _discover(server, [tool])[tool]
+
+        def recover(seq, **options):
+            args = dict(status, action="recover", **options)
+            validate(args, schema)
+            return call_mcp_tool(server, tool, args, seq)
+
+        assert call_mcp_tool(server, tool, status, 4)["monitor"]["status"] == "expired"
+        assert recover(5)["status"] == "not_recoverable"
+        assert recover(6, max_seconds=day, job_ids=["999"])["status"] != "recovered"
+        assert background._read_state(directory)["deadline"] == end
+        phase.write_text("reconnect")
+        try:
+            before = time.time()
+            resumed = recover(7, max_seconds=day)
+            assert resumed["status"] == "recovered", resumed
+            assert resumed["monitor_id"] == state["monitor_id"] and not resumed["remote_job_changed"]
+            _wait_for(lambda: background._read_state(directory)["status"] == "completed")
+            current = call_mcp_tool(server, tool, status, 8)["monitor"]
+            assert current["terminal_jobs"] == {"123": "COMPLETED"} and current["recovery_count"] == 1
+            assert before + day <= current["deadline"] <= time.time() + day
+            assert current["poll_count"] == 4 and current["wake_count"] == 0
+            assert current["settings"] == dict(settings, max_seconds=day)
+            assert recover(9, max_seconds=day)["status"] == "not_recoverable"
+            events = background._load_events(directory)
+            assert [event["event_id"] for event in events[:len(saved)]] == saved
+            assert sum(e["event_type"] == "terminal" for e in events) == 1
+            assert trace.read_text().count("reconnect observe") == 1
+            assert "dispatch" not in trace.read_text()
+        finally:
+            if background._read_state(directory)["status"] in {"monitoring", "running", "starting"}:
+                call_mcp_tool(server, tool, dict(status, action="stop"), 10)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX detached worker process fixture")

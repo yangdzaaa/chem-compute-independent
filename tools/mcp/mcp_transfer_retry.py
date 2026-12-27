@@ -8,7 +8,7 @@ import time
 from chem_mcp_shared import is_transient_ssh_disconnect
 
 
-def checked_transfer_receipt(result):
+def checked_transfer_receipt(result, *, require_full_output=False):
     """Reject incomplete transport outcomes before using stdout or publishing files."""
     if not isinstance(result, dict) or not result.get("status"):
         return {"status": "failed", "failure_class": "transfer_receipt_missing", "artifacts": []}
@@ -17,6 +17,8 @@ def checked_transfer_receipt(result):
     code = result.get("exit_code", 0)
     if result.get("timed_out"):
         failure = "timeout"
+    elif require_full_output and (result.get("stdout_truncated") or result.get("stderr_truncated")):
+        failure = "transfer_receipt_truncated"
     elif type(code) is not int or code != 0 or result.get("failure_class") or result.get("blockers"):
         failure = result.get("failure_class") or "transport_failed"
     else:

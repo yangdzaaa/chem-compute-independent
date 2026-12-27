@@ -38,6 +38,7 @@ from mcp_remote_admission import (
 )
 from mcp_transfer_paths import (
     _RemoteTransferPutReceipt,
+    matches_explicit_source,
     msys_path_if_windows,
     remote_transfer_reference_path,
     remote_transfer_reference_paths,
@@ -1151,8 +1152,8 @@ def _upload_workdir(raw_workdir: str | None, source: str | None) -> str | None:
     return None
 
 
-def _upload_operand(value: str, target: str, workdir: str) -> str:
-    remote_path, _ = remote_transfer_reference_path(value, target=target)
+def _upload_operand(value: str, target: str, workdir: str, remote_root: str | None) -> str:
+    remote_path, _ = remote_transfer_reference_path(value, target=target, remote_root=remote_root)
     if remote_path:
         return value
     return str((Path(workdir) / Path(value).expanduser()).resolve())
@@ -1164,8 +1165,9 @@ def remote_rsync(arguments: JsonDict, *, process_executor) -> JsonDict:
     raw_workdir = optional_string(arguments.get("workdir"))
     raw_source = str(arguments["source"])
     raw_destination = str(arguments["destination"])
+    root = optional_string(arguments.get("remote_root"))
     remote_paths, path_blocker = remote_transfer_reference_paths(
-        [raw_source, raw_destination], target=target
+        [raw_source, raw_destination], target=target, remote_root=root
     )
     if path_blocker:
         return remote_policy_block(
@@ -1174,7 +1176,7 @@ def remote_rsync(arguments: JsonDict, *, process_executor) -> JsonDict:
             source=raw_source,
             destination=raw_destination,
         )
-    remote_source_path, _source_blocker = remote_transfer_reference_path(raw_source, target=target)
+    remote_source_path, _source_blocker = remote_transfer_reference_path(raw_source, target=target, remote_root=root)
     if remote_source_path and is_remote_sensitive_content_name(remote_source_path):
         return remote_policy_block(
             failure_class="remote_read_policy",
@@ -1192,8 +1194,8 @@ def remote_rsync(arguments: JsonDict, *, process_executor) -> JsonDict:
     if workdir is None:
         return remote_policy_block(failure_class="local_path_policy", blocker="local_workdir_required")
 
-    source = _upload_operand(raw_source, target, workdir)
-    destination = _upload_operand(raw_destination, target, workdir)
+    source = _upload_operand(raw_source, target, workdir, root)
+    destination = _upload_operand(raw_destination, target, workdir, root)
     timeout_seconds = int(arguments.get("timeout_seconds") or 600)
     expected_artifacts = [str(path) for path in arguments.get("expected_outputs") or []]
     resources = dict(arguments.get("resources") or {})
@@ -1316,9 +1318,11 @@ def remote_rclone(arguments: JsonDict, *, process_executor) -> JsonDict:
     else:
         if not raw_source or not raw_destination:
             raise ValueError(f"rclone {subcommand} requires source and destination")
+    root = optional_string(arguments.get("remote_root"))
     remote_paths, path_blocker = remote_transfer_reference_paths(
         [value for value in [raw_source, raw_destination] if value],
         target=target,
+        remote_root=root,
     )
     if path_blocker:
         return remote_policy_block(
@@ -1329,7 +1333,7 @@ def remote_rclone(arguments: JsonDict, *, process_executor) -> JsonDict:
         )
     if raw_source:
         remote_source_path, _source_blocker = remote_transfer_reference_path(
-            raw_source, target=target
+            raw_source, target=target, remote_root=root
         )
         if remote_source_path and is_remote_sensitive_content_name(remote_source_path):
             return remote_policy_block(
@@ -1347,8 +1351,8 @@ def remote_rclone(arguments: JsonDict, *, process_executor) -> JsonDict:
     if workdir is None:
         return remote_policy_block(failure_class="local_path_policy", blocker="local_workdir_required")
 
-    source = _upload_operand(raw_source, target, workdir)
-    destination = _upload_operand(raw_destination, target, workdir) if raw_destination else None
+    source = _upload_operand(raw_source, target, workdir, root)
+    destination = _upload_operand(raw_destination, target, workdir, root) if raw_destination else None
     timeout_seconds = int(arguments.get("timeout_seconds") or 600)
     expected_artifacts = [str(path) for path in arguments.get("expected_outputs") or []]
     resources = dict(arguments.get("resources") or {})
@@ -1448,6 +1452,8 @@ def remote_checksum(arguments: JsonDict, *, process_executor, remote_executor) -
             )
         path = str(resolve_result["path"])
         blocker = remote_read_path_blocker(path, remote_root=checksum_root)
+        if not blocker and not matches_explicit_source(requested_path, path, checksum_root):
+            blocker = "remote_checksum_path_mismatch"
         if not blocker and is_remote_sensitive_content_name(path):
             blocker = "remote_sensitive_content_forbidden"
         if blocker:
@@ -1469,9 +1475,16 @@ def remote_checksum(arguments: JsonDict, *, process_executor, remote_executor) -
                 side_effect_level="P3_remote_read",
             )
 
-        result = (
-            attempt_read(checksum, remaining) if deadline is not None else checked_transfer_receipt(checksum(timeout_seconds))
+        result = checked_transfer_receipt(
+            attempt_read(checksum, remaining) if deadline is not None else checksum(timeout_seconds),
+            require_full_output=True,
         )
+        if result["status"] == "completed":
+            length = 64 if algorithm == "sha256" else 32
+            row = str(result.get("stdout") or "").removesuffix("\n")
+            if not re.fullmatch(rf"[a-fA-F0-9]{{{length}}}[ \t]+\*?{re.escape(path)}", row):
+                result = {**result, "status": "failed", "failure_class": "invalid_checksum_output",
+                          "blockers": ["remote_checksum_unverified"], "can_promote_to_success": False}
         return {
             **result,
             "requested_remote_path": requested_path,
@@ -1635,7 +1648,15 @@ def remote_pack(arguments: JsonDict, *, process_executor, remote_executor) -> Js
     )
     if resolved_block:
         return resolved_block
-    lines = ["set -e"]
+    if any(
+        not matches_explicit_source(requested, resolved, arguments.get("remote_root"))
+        for requested, resolved in zip(requested_remote_paths, resolved_remote_paths, strict=True)
+    ):
+        return remote_policy_block(
+            failure_class="remote_path_policy", blocker="remote_pack_path_mismatch",
+            resolved_paths=resolved_remote_paths,
+        )
+    lines = ["set -euo pipefail", "umask 077", "set -C"]
     command_paths = resolved_source_paths
     if resolved_workdir:
         if any(not remote_path_under(path, resolved_workdir) for path in resolved_source_paths):
@@ -1649,8 +1670,20 @@ def remote_pack(arguments: JsonDict, *, process_executor, remote_executor) -> Js
             posixpath.relpath(path, resolved_workdir) for path in resolved_source_paths
         ]
         lines.append(f"cd {quote_linux(resolved_workdir)}")
-    lines.append(quote_linux_args(["tar", "-czf", resolved_archive_path, *command_paths]))
-    lines.append(quote_linux_args(["test", "-f", resolved_archive_path]))
+    # Reuse a byte-identical archive after a lost download. Never truncate an
+    # existing output, even if another collector created it after resolution.
+    stream = quote_linux_args(["tar", "-czf", "-", "--", *command_paths])
+    lines.extend([
+        f"archive={quote_linux(resolved_archive_path)}",
+        'test ! -L "$archive" || exit 73',
+        'if [ -e "$archive" ]; then',
+        '  test -f "$archive" || exit 73',
+        f'  {stream} | cmp -s - "$archive" || exit 73',
+        "else",
+        f'  {stream} > "$archive"',
+        "fi",
+        'test -f "$archive" && test ! -L "$archive"',
+    ])
     result = remote_executor(
         target=target,
         remote_command="bash -lc " + quote_linux("\n".join(lines)),
@@ -1659,6 +1692,9 @@ def remote_pack(arguments: JsonDict, *, process_executor, remote_executor) -> Js
         tool_id="tar",
         side_effect_level="P4_remote_file_write",
     )
+    result = checked_transfer_receipt(result, require_full_output=True)
+    if result.get("exit_code") == 73:
+        result = {**result, "blockers": ["remote_archive_conflict"]}
     return {
         **result,
         "requested_archive_path": archive_path,

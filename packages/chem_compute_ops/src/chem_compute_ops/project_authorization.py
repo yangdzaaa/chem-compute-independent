@@ -1322,12 +1322,16 @@ def validate_authorization_ticket_scope(
 
 def authorization_side_effect_preview(arguments: JsonDict) -> JsonDict:
     command = str(arguments["command"])
+    backend = optional_string(arguments.get("backend"))
+    level = classify_side_effect(command)
+    if (backend or "").lower() == "remote" and level in {"P1_local_process", "P2_local_or_unknown"}:
+        level = "P3_remote_or_transfer"
     return {
         "status": "ok",
         "command": command,
         "target": optional_string(arguments.get("target")),
-        "backend": optional_string(arguments.get("backend")),
-        "side_effect_level": classify_side_effect(command),
+        "backend": backend,
+        "side_effect_level": level,
     }
 
 
