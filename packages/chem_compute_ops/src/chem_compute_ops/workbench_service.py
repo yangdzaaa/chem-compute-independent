@@ -367,6 +367,8 @@ class WorkbenchService:
                 current = self.projects.get(project_id)
             if current is not None:
                 current.assert_identity()
+                with self._registry_lock:
+                    self._catalog_rows[project_id] = dict(row)
                 return current
             if row.get("availability", "available") != "available":
                 raise ValueError(str(row.get("error") or "project_directory_unavailable"))
@@ -385,22 +387,19 @@ class WorkbenchService:
                 mounted_row = register_project(backend, project.root,
                     Path(project.application.authority_context["evidence_root"]))
             operation = OperationStore(backend, project.id)
+            from .workbench_configuration import restore_profile
+
+            # Readers can select a project as soon as its catalog row is visible.
+            # Finish I/O before publishing the three registry entries together.
+            restore_profile(self, project, store=backend)
+            if self._worker is not None:
+                operation.recover()
+                project.files.reconcile()
+            project.assert_identity()
             with self._registry_lock:
                 self.projects[project.id] = project
                 self.operations[project.id] = operation
                 self._catalog_rows[project.id] = mounted_row
-            try:
-                from .workbench_configuration import restore_profile
-
-                restore_profile(self, project)
-                if self._worker is not None:
-                    operation.recover()
-                    project.files.reconcile()
-            except Exception:
-                with self._registry_lock:
-                    self.projects.pop(project.id, None)
-                    self.operations.pop(project.id, None)
-                raise
             self.emit("projects.updated", {"project_ids": sorted(item.id for item in self.project_snapshot())})
             return project
 
@@ -420,9 +419,9 @@ class WorkbenchService:
             before = self.project_summaries()
             for row in rows:
                 project_id = row["project_id"]
-                with self._registry_lock:
-                    self._catalog_rows[project_id] = dict(row)
                 if row.get("availability") != "available":
+                    with self._registry_lock:
+                        self._catalog_rows[project_id] = dict(row)
                     continue
                 signature = json.dumps({key: row.get(key) for key in
                     ("root", "evidence_root", "directory_identity")}, sort_keys=True)
@@ -430,7 +429,8 @@ class WorkbenchService:
                 if (previous_failure and previous_failure[0] == signature
                     and time.monotonic() < previous_failure[2]):
                     with self._registry_lock:
-                        self._catalog_rows[project_id].update(availability="unavailable", error=previous_failure[1])
+                        self._catalog_rows[project_id] = {**row, "availability": "unavailable",
+                                                          "error": previous_failure[1]}
                     continue
                 try:
                     self._mount_project(row)

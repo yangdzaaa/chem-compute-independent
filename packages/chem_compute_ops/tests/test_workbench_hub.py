@@ -217,6 +217,52 @@ def test_catalog_registration_from_another_client_is_discovered_live(hub, tmp_pa
     service.close()
 
 
+@pytest.mark.parametrize("fail_restore", [False, True])
+def test_discovery_publishes_only_fully_mounted_projects(hub, tmp_path, monkeypatch, fail_restore):
+    from chem_compute_cli.workbench import build_project
+    from chem_compute_ops.workbench_catalog import register_project
+
+    from chem_compute_ops import workbench_configuration
+
+    service, config = hub
+    root = tmp_path / "new-project"
+    root.mkdir()
+    external = build_project(root, configuration=config)
+    register_project(external.application.durable_store, root, Path(external.application.authority_context["evidence_root"]))
+    factory = service.project_factory
+    restore = workbench_configuration.restore_profile
+    snapshots = []
+
+    def observe():
+        snapshots.append((service.project_summaries(), service.project_snapshot(), service.operation_snapshot()))
+
+    def build(row):
+        observe()
+        return factory(row)
+
+    def restore_before_publish(*args, **kwargs):
+        observe()
+        if fail_restore:
+            raise ValueError("invalid_profile")
+        restore(*args, **kwargs)
+
+    monkeypatch.setattr(service, "project_factory", build)
+    monkeypatch.setattr(workbench_configuration, "restore_profile", restore_before_publish)
+    try:
+        service.discover_projects()
+        assert snapshots == [([], (), ()), ([], (), ())]
+        summary = service.project_summary(external.id)
+        if fail_restore:
+            assert summary["availability"] == "unavailable" and summary["error"] == "invalid_profile"
+            assert not service.project_snapshot() and not service.operation_snapshot()
+        else:
+            assert summary["availability"] == "available"
+            assert service.project(external.id).root == root
+            assert len(service.operation_snapshot()) == 1
+    finally:
+        service.close()
+
+
 def test_factory_mounts_more_than_a_thousand_tasks_using_project_bound_pages(hub, tmp_path, monkeypatch):
     from chem_compute_cli.workbench import build_project
 

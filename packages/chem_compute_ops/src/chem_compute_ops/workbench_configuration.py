@@ -196,10 +196,11 @@ def configure_project(service: Any, project: Any, action: str, supplied: dict[st
         }
 
 
-def restore_profile(service: Any, project: Any) -> None:
+def restore_profile(service: Any, project: Any, *, store: Any = None) -> None:
     if project.defaults.get("project_lease_path"):
         return
-    store = service.operations[project.id].store
+    if store is None:
+        store = service.operations[project.id].store
     record = store.read(DurableStateKey(scope="workbench_profile", entity_id=project.id))
     if not record:
         return
