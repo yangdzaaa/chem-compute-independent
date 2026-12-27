@@ -67,9 +67,33 @@ class GaussianPostprocessOperation(StrEnum):
 
 class GaussianCubeProperty(StrEnum):
     DENSITY = "density"
+    FULL_DENSITY = "full_density"
     SPIN_DENSITY = "spin_density"
     ELECTROSTATIC_POTENTIAL = "electrostatic_potential"
     MOLECULAR_ORBITAL = "molecular_orbital"
+    ALPHA_ORBITAL = "alpha_orbital"
+    BETA_ORBITAL = "beta_orbital"
+
+
+_ORBITAL_SELECTORS = {
+    GaussianCubeProperty.MOLECULAR_ORBITAL: "mo",
+    GaussianCubeProperty.ALPHA_ORBITAL: "amo",
+    GaussianCubeProperty.BETA_ORBITAL: "bmo",
+}
+
+
+def cube_keyword(kind: GaussianCubeProperty, orbital: int | None = None) -> str:
+    """G16 cubegen distinguishes frozen-core density from FDensity."""
+    if kind in _ORBITAL_SELECTORS:
+        if type(orbital) is not int or orbital < 1:
+            raise ValueError("gaussian_mo_requires_positive_one_based_index")
+        return f"{_ORBITAL_SELECTORS[kind]}={orbital}"
+    return {
+        GaussianCubeProperty.DENSITY: "density=scf",
+        GaussianCubeProperty.FULL_DENSITY: "fdensity=scf",
+        GaussianCubeProperty.SPIN_DENSITY: "spin=scf",
+        GaussianCubeProperty.ELECTROSTATIC_POTENTIAL: "potential=scf",
+    }[kind]
 
 
 class _OperationSpec(NamedTuple):
@@ -306,7 +330,7 @@ class GaussianPostprocessNodeRequest(BaseModel):
     input_artifact: GaussianPostprocessArtifactBinding
     output_relative_path: str = Field(min_length=1)
     cube_property: GaussianCubeProperty | None = None
-    molecular_orbital: int | None = Field(default=None, ge=1)
+    molecular_orbital: int | None = Field(default=None, ge=1, strict=True)
     grid: str = Field(default="0", pattern=r"^[A-Za-z0-9._-]+$")
     module: str = _MODULE
 
@@ -336,12 +360,12 @@ class GaussianPostprocessNodeRequest(BaseModel):
             if self.cube_property is None:
                 raise ValueError("cube_property is required for cube generation")
             if (
-                self.cube_property == GaussianCubeProperty.MOLECULAR_ORBITAL
+                self.cube_property in _ORBITAL_SELECTORS
                 and self.molecular_orbital is None
             ):
                 raise ValueError("molecular_orbital is required for molecular-orbital cubes")
             if (
-                self.cube_property != GaussianCubeProperty.MOLECULAR_ORBITAL
+                self.cube_property not in _ORBITAL_SELECTORS
                 and self.molecular_orbital is not None
             ):
                 raise ValueError("molecular_orbital is valid only for molecular-orbital cubes")
@@ -1015,12 +1039,7 @@ def _build_command_manifest(
     else:
         if request.cube_property is None:
             raise ValueError("cube_property is required for cube generation")
-        cube_argument = {
-            GaussianCubeProperty.DENSITY: "density=scf",
-            GaussianCubeProperty.SPIN_DENSITY: "spin=scf",
-            GaussianCubeProperty.ELECTROSTATIC_POTENTIAL: "potential=scf",
-            GaussianCubeProperty.MOLECULAR_ORBITAL: f"mo={request.molecular_orbital}",
-        }[request.cube_property]
+        cube_argument = cube_keyword(request.cube_property, request.molecular_orbital)
         argv = (spec.utility, "0", cube_argument, source, output, request.grid, "h")
     return GaussianPostprocessCommandManifest.issue(
         operation=request.operation,

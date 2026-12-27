@@ -20,7 +20,7 @@ def test_qst_geometry_order(kind):
     assert "--Link1--" not in text
     assert text.count("\n0 2\n") == n
     assert text.index("H 1.08") < text.index("H 1.85")
-    assert "\nC 0 0 0\nO 2.8 0 0\nH 1.85" in text
+    assert "\nC 0.0 0.0 0.0\nO 2.8 0.0 0.0\nH 1.85" in text
     if n == 3:
         assert text.index("H 1.85") < text.index("H 1.4")
     for bad in [

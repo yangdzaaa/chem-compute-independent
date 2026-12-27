@@ -5,6 +5,14 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 
 # ORCA 计算核对
 
+已有 `.out` 时优先按下方 `thermal_source` 示例只读解析。用 `rows[].energy_hartree` 读取电子能，用 `evidence.thermochemistry.sum_electronic_thermal_gibbs_hartree` 读取打印的 G，同时检查温压、对称数及 `evidence.vibrations.status`。缺频率时保留电子能和已打印的数值，不能据此确认驻点或自由能。与 Gaussian 对照时先统一参考态、对称数及低频处理。
+
+已有 ORCA 单点输入时按原引擎预览，如下例。核对 `input_audit.keywords`、电荷和多重度，避免把 Opt Freq 当作单点。只要分配内存已知，即可核查 `%maxcore` 乘进程数。超过 75% 时告警，超过分配值则阻断。分区或时限缺失见 `configuration_blockers`，`planned` 只表示已生成预览。
+
+```json mcp=chem_compute_project_prepare case=orca_input_review
+{"project_root":"/path/to/project","task_id":"audit-orca-sp","engine":"orca","input_path":"water-sp.inp","resources":{"nodes":1,"ntasks":1,"mem":"1GB"},"execute":false}
+```
+
 工作台修改关键词时会合并多行关键词并保留各行注释。单位切换会换算内嵌原子坐标，外部 xyzfile 需同步检查文件中的长度单位。
 
 单点计算可让 `sample.inp` 引用同名 `sample.xyz`，该坐标文件只属于输入。优化和 IRC 可能生成同名输出，须给初始 XYZ 使用独立文件名。回收将保留存在的 .carthess 和 .bibtex。前者不能直接当作驻点频率证明。资源用对象传入，Slurm 正整数 K 单位保持原值，不能截断为 0M。检查每进程 %maxcore 与进程总数的乘积。
@@ -116,6 +124,12 @@ ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准�
 逐项核对电荷方案、来源修订、轨道编号及积分网格。分析状态、方法或来源冲突、重复轨道、网格不一致或含非有限数时，回查对应 `checks[].reason`。核实输入和产物版本后重新生成有问题的项目。其余通过的项目保留，`reused_checks` 只计复用，`consistent` 只说明这些检查一致。若涉及构象或方法比较，另核对模型、原子映射与态。
 
 用下例回查水的 HF/STO-3G 热化学，同一来源自参照只检验记账。取优化后热化学段 `Point Group` 行的 `Symmetry Number`，忽略备选 `sn=` 表。可选的正整数 `expected_rotational_symmetry_number` 要与该构象打印值一致。缺失或冲突时先核对几何、同位素和计算设定，按需重算频率。报告保留 `printed_g_hartree` 与 `rotational_symmetry_number`，未知值留空。对称数与构象简并度分别处理。跨引擎 `compare` 要求对应构象的约定一致。
+
+`output_summaries` 中电子能可用时，另查 `evidence.thermochemistry.status`。温度与压力各须唯一且为正，温度要与热化学段标题在打印精度内相符。ORCA 可能在 Gibbs 汇总中再次打印总焓，两处须相同。出现 `orca_thermal_temperature_mismatch`、`orca_invalid_thermal_record` 或 `ambiguous_printed_thermochemistry` 时，回查优化完成后的原始热化学段、单位和条件，勿拼接不同温度的记录。
+
+```json mcp=visualization_molecular_analysis case=thermal_source
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"sources":[{"engine":"orca","path":"water.out","level":"FINAL","include_evidence":true}]}}}
+```
 
 ```json mcp=visualization_molecular_analysis case=water_symmetry
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"reaction_free_energies","engine":"orca","parameters":{"method":"HF","basis":"STO-3G","environment":"gas","temperature_k":298.15,"reference":"1atm","target":"1M","include_enthalpy_evidence":true,"species":{"water":{"atomnos":[8,1,1],"charge":0,"multiplicity":1,"role":"minimum","conformers":[{"path":"water.out","degeneracy":1,"expected_rotational_symmetry_number":2}]}},"reactions":[{"label":"self-reference","reactants":{"water":1},"products":{"water":1}}]}}}

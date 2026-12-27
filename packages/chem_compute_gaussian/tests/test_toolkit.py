@@ -61,4 +61,4 @@ def test_write_gaussian_input_terminates_geometry_with_blank_line(tmp_path) -> N
     )
 
     text = output_path.read_text(encoding="utf-8")
-    assert text.endswith("H 0 0 0.74\n\n")
+    assert text.endswith("H 0.0 0.0 0.74\n\n")

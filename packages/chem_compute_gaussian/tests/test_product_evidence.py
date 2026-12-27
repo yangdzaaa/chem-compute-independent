@@ -455,7 +455,7 @@ def _context(tmp_path: Path) -> _FixtureContext:
     parsed_result = ParsedResult(
         task_id=_TASK_ID,
         parser_id="gaussian.parser.v1",
-        data={"normal_termination": True, "frequency_count": 30},
+        data={"normal_termination": True, "frequency_count": 30, "thermochemistry_available": True},
         artifact_refs=[
             next(
                 artifact.write_receipt.artifact_receipt.artifact_id

@@ -244,7 +244,7 @@ def test_qst_mapping_audited_after_render(gaussian):
                         sections=["H 0.0 0 2\nO 0.0 0 0"], atom_maps=[[1, 0]])
     assert rendered["status"] == "ok"
     assert gaussian("audit_qst_atom_order", path=str(destination))["status"] == "ok"
-    changed = destination.read_text().replace("O 0.0 0 0\nH 0.0 0 2", "H 0.0 0 2\nO 0.0 0 0")
+    changed = destination.read_text().replace("O 0.0 0.0 0.0\nH 0.0 0.0 2.0", "H 0.0 0.0 2.0\nO 0.0 0.0 0.0")
     assert "qst_atom_map_mismatch" in gaussian("audit_qst_atom_order", text=changed)["blockers"]
 
 
@@ -314,9 +314,9 @@ def test_multilayer_and_fragment_inputs(gaussian):
     path = gaussian.project / "layers.gjf"
     assert gaussian("render_oniom", output_path=str(path), route="# ONIOM(HF/STO-3G:PM6)",
                     coordinates="He 0.0 0 0\nHe 0.0 0 6", oniom_layers=["H", "L"])["status"] == "ok"
-    assert "He 0.0 0 0 H\nHe 0.0 0 6 L" in path.read_text()
+    assert "He 0.0 0.0 0.0 H\nHe 0.0 0.0 6.0 L" in path.read_text()
     assert gaussian("audit_oniom", path=str(path))["status"] == "ok"
-    invalid = path.read_text().replace("6 L", "6 H")
+    invalid = path.read_text().replace("6.0 L", "6.0 H")
     assert gaussian("audit_oniom", text=invalid)["status"] == "BLOCK"
     path = gaussian.project / "dimer.gjf"
     cp = gaussian("render_counterpoise", case="two_fragments", output_path=str(path))
@@ -352,7 +352,7 @@ def test_scf_recovery_requires_unambiguous_log_and_explicit_state(gaussian):
         assert not path.exists()
     result = gaussian("render_recovery_input", **args, charge=0, multiplicity=2)
     assert result["status"] == "ok"
-    assert "\n0 2\nH 0.0 0 0\n" in path.read_text()
+    assert "\n0 2\nH 0.0 0.0 0.0\n" in path.read_text()
 
 
 def test_after_termination_results_do_not_yield_clean_failure_summary(gaussian):

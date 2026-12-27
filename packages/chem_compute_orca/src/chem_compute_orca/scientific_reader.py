@@ -37,7 +37,7 @@ from chem_compute_orca.results import (
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v36"
+VERSION = "orca.scientific-reader.v38"
 
 
 def _summary_thermochemistry(segment):
@@ -48,12 +48,16 @@ def _summary_thermochemistry(segment):
     printed = {}
     try:
         for label, number, unit in thermal_records(segment):
-            printed.setdefault(label, set()).add((number, unit))
+            # ORCA repeats the same H in its enthalpy and Gibbs summaries.
+            # T, P and G must each occur once, as for the IRC reader.
+            entries = printed.setdefault(label, [])
+            if label != "total enthalpy" or not entries or entries[0] != (number, unit):
+                entries.append((number, unit))
     except ValueError as exc:
         return dict(status="unavailable", reason=str(exc))
     values = {}
     for key, (label, expected_unit) in THERMAL_FIELDS.items():
-        matches = printed.get(label.casefold(), set())
+        matches = printed.get(label.casefold(), [])
         if len(matches) > 1:
             return dict(status="unavailable", reason="ambiguous_printed_thermochemistry")
         if matches:

@@ -110,6 +110,11 @@ def gaussian_remote_slurm_smoke(arguments: JsonDict) -> JsonDict:
     poll_seconds = int(arguments.get("poll_seconds") or min(120, timeout_seconds))
     workdir = optional_string(arguments.get("workdir"))
     workdir_blocker = _gaussian_remote_path_blocker(workdir)
+    if not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", value)
+               for value in (job_name, node, partition, executable)) or not re.fullmatch(
+        r"[A-Za-z0-9_./+-]+", module
+    ):
+        workdir_blocker = "invalid_gaussian_smoke_directive"
     if workdir_blocker:
         return toolkit.boundary_payload(
             {
@@ -127,14 +132,19 @@ def gaussian_remote_slurm_smoke(arguments: JsonDict) -> JsonDict:
     script = "\n".join(
         [
             "set -euo pipefail",
+            "umask 077",
             f"workdir={quote_linux(workdir)}",
             'workdir="${workdir/#\\$HOME/$HOME}"',
             'workdir="${workdir/#\\~/$HOME}"',
             'workdir="${workdir//\\$USER/$USER}"',
-            'mkdir -p "$workdir"',
-            'cd "$workdir"',
+            'test "$(readlink -f -- "$(dirname -- "$workdir")")" = "$(dirname -- "$workdir")"',
+            'mkdir -- "$workdir"',
+            'cd -P -- "$workdir"',
+            'test "$(pwd -P)" = "$workdir"',
             "cat > smoke.gjf <<'GJF'",
             "%chk=smoke.chk",
+            "%mem=256MB",
+            "%nprocshared=1",
             "#p hf/sto-3g sp",
             "",
             "Chem Compute Gaussian Slurm smoke",
@@ -151,19 +161,22 @@ def gaussian_remote_slurm_smoke(arguments: JsonDict) -> JsonDict:
             f"#SBATCH -w {node}",
             "#SBATCH -N 1",
             "#SBATCH -n 1",
+            "#SBATCH --mem=512M",
             "#SBATCH -t 00:03:00",
             "#SBATCH -o smoke.%j.out",
             "#SBATCH -e smoke.%j.err",
             "set -euo pipefail",
             "hostname",
-            f"module load {module} >/dev/null 2>&1 || true",
-            "echo GAUSS_EXEDIR=$GAUSS_EXEDIR",
-            "echo g16root=$g16root",
-            "test -w /tmp && echo TMP_WRITE=ok || echo TMP_WRITE=fail",
+            f"module load {module}",
+            'command -v ' + executable,
+            'export GAUSS_SCRDIR="$PWD/.scratch"',
+            'mkdir -- "$GAUSS_SCRDIR"',
             f"{executable} < smoke.gjf > smoke.log",
             "SBATCH",
             CLEAR_SLURM_DEPENDENCY_ENV,
             'jid=$(sbatch --parsable --chdir="$workdir" gaussian_mcp_smoke.sbatch)',
+            'jid=${jid%%;*}',
+            '[[ "$jid" =~ ^[0-9]+$ ]]',
             'echo "JOB_ID=$jid"',
             f"deadline=$((SECONDS + {poll_seconds}))",
             'while [ "$SECONDS" -lt "$deadline" ]; do',
@@ -185,25 +198,38 @@ def gaussian_remote_slurm_smoke(arguments: JsonDict) -> JsonDict:
         side_effect_level="P5_remote_scheduler_write",
     )
     stdout = str(result.get("stdout") or "")
-    normal = "normal termination of gaussian" in stdout.lower()
-    job_id_match = re.search(r"JOB_ID=(\d+)", stdout)
-    workdir_match = re.search(r"WORKDIR=(.+)", stdout)
-    status = "ok" if result.get("status") == "completed" and normal else "BLOCK"
-    blockers = [] if status == "ok" else ["gaussian_slurm_smoke_failed"]
+    receipt, _, log = stdout.partition("WORKDIR=" + str(workdir) + "\n")
+    ids = re.findall(r"(?m)^JOB_ID=(\d+)$", receipt)
+    job_id = ids[0] if len(ids) == 1 else None
+    records = [line.split("|") for line in receipt.splitlines() if line.partition("|")[0] == job_id]
+    completed = len(records) == 1 and records[0][2:4] == ["COMPLETED", "0:0"]
+    normal = bool(re.search(r"(?im)^[ \t]*Normal termination of Gaussian\b", log)) and not re.search(
+        r"(?im)^[ \t]*Error termination", log,
+    )
+    blockers = []
+    if result.get("status") != "completed" or result.get("stdout_truncated"):
+        blockers.append("gaussian_smoke_transport_incomplete")
+    if not completed:
+        blockers.append("gaussian_smoke_allocation_success_unconfirmed")
+    if not normal:
+        blockers.append("gaussian_smoke_normal_termination_unconfirmed")
+    status = "BLOCK" if blockers else "ok"
     return toolkit.boundary_payload(
         {
             "target": target,
             "node": node,
             "partition": partition,
-            "job_id": job_id_match.group(1) if job_id_match else None,
-            "workdir": workdir_match.group(1).strip() if workdir_match else workdir,
+            "job_id": job_id,
+            "workdir": workdir,
+            "allocation_state": records[0][2] if len(records) == 1 and len(records[0]) >= 4 else None,
+            "allocation_exit_code": records[0][3] if len(records) == 1 and len(records[0]) >= 4 else None,
             "execution": result,
             "authorization": authorization,
             "blockers": blockers,
-            "policy": "Gaussian execution was submitted through Slurm to a compute node.",
+            "policy": "Reconcile the exact workdir and job ID before retrying an unconfirmed smoke.",
         },
         status=status,
-        scheduler_completed=normal,
+        scheduler_completed=completed,
         gaussian_normal_termination=normal,
         scientific_gate_status="not_evaluated",
         side_effect_level="P5_remote_scheduler_write",

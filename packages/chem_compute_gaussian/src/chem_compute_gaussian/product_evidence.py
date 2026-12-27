@@ -748,9 +748,25 @@ def _check_parser_science_chain(
     else:
         if request.parsed_result.task_id != request.task_id:
             _add_blocker(blockers, "parsed_result_task_id_mismatch")
-        if request.parsed_result.data.get("normal_termination") is not True:
+        data = request.parsed_result.data
+        if data.get("normal_termination") is not True:
             _add_blocker(blockers, "gaussian_normal_termination_required")
-        failure = request.parsed_result.data.get("failure_class")
+        if data.get("error_termination"):
+            _add_blocker(blockers, "gaussian_error_termination")
+        if data.get("truncated") or data.get("results_after_termination") or data.get("source_unchanged", True) is not True:
+            _add_blocker(blockers, "incomplete_log_evidence")
+        count = data.get("frequency_count")
+        if type(count) is not int or count <= 0:
+            _add_blocker(blockers, "frequency_data_required_for_thermochemistry")
+        if data.get("invalid_frequency_count"):
+            _add_blocker(blockers, "frequency_values_invalid_or_nonfinite")
+        if data.get("thermochemistry_available") is not True:
+            _add_blocker(blockers, "thermochemistry_data_not_available")
+        if data.get("rotational_temperature_overflow"):
+            _add_blocker(blockers, "gaussian_rotational_temperature_overflow")
+        if data.get("invalid_thermal_fields"):
+            _add_blocker(blockers, "gaussian_invalid_thermal_record")
+        failure = data.get("failure_class")
         if failure not in (None, "none"):
             _add_blocker(blockers, f"gaussian_failure_marker:{failure}")
         known_artifact_ids = {

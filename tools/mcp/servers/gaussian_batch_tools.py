@@ -460,8 +460,18 @@ def remote_rehome_own_pending_gaussian_job(arguments: JsonDict) -> JsonDict:
     )
     state = str(job.get("state") or job.get("JobState") or "").upper()
     blockers: list[str] = []
-    if state and state != "PENDING":
+    if state != "PENDING":
         blockers.append("job_not_pending")
+    directory = job.get("workdir") or job.get("WorkDir")
+    if problem := _gaussian_remote_path_blocker(directory):
+        blockers.append(problem)
+    if not (job.get("UserId") or job.get("user")):
+        blockers.append("job_owner_missing")
+    if not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", value)
+               for value in (target_node, target_partition)):
+        blockers.append("invalid_scheduler_directive")
+    if not dry_run:
+        blockers.append("gaussian_rehome_plan_only")
     if not job:
         blockers.append("job_detail_missing")
     authorization = (
@@ -494,15 +504,15 @@ def remote_rehome_own_pending_gaussian_job(arguments: JsonDict) -> JsonDict:
         "old_job_id": job_id,
         "target_node": target_node,
         "target_partition": target_partition,
-        "supersedes_job_ids": [job_id],
-        "scheduler_actions": [
+        "supersedes_job_ids": [],
+        "scheduler_actions": [] if blockers else [
             {"action": "verify_owner_and_pending", "job_id": job_id},
             {"action": "scancel", "job_id": job_id},
             {
                 "action": "resubmit",
                 "partition": target_partition,
                 "nodelist": target_node,
-                "same_workdir": job.get("workdir") or job.get("WorkDir"),
+                "same_workdir": directory,
             },
         ],
         "dry_run": dry_run,
@@ -511,6 +521,9 @@ def remote_rehome_own_pending_gaussian_job(arguments: JsonDict) -> JsonDict:
         {
             "job": job,
             "plan": plan,
+            "execution_performed": False,
+            "ownership_verified": False,
+            "source": "fixture" if arguments.get("fixture_job_detail_stdout") is not None else "scheduler",
             "authorization": authorization,
             "blockers": blockers,
             "status_detail": "planned" if not blockers else "blocked",
@@ -617,6 +630,7 @@ def stage_and_submit_gaussian_manifest_task(
     # a previous input, follow an output symlink, or deploy over a prior run.
     guard = "\n".join([
         "set -euo pipefail",
+        "umask 077",
         f"root=$(readlink -f -- {quote_linux(remote_root)})",
         'cd -P -- "$root"',
         "for part in " + " ".join(quote_linux(part) for part in relative.parts) + "; do",

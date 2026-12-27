@@ -35,6 +35,13 @@ def _check_qst(route: str, blocks: list[str]) -> dict:
         kind[0].lower(), "\n".join(first), ["\n".join(rows) for _, rows in geometries[1:]],
         [list(range(len(first))) for _ in geometries[1:]], *state, route,
     )
+    for _, rows in geometries[1:]:
+        for row in rows:
+            xyz = row.split()[1:]
+            if re.fullmatch(r"[+-]?\d+", xyz[0]):
+                raise ValueError("gaussian_cartesian_first_coordinate_requires_float")
+            if any(re.fullmatch(r"[+-]?\d+", field) for field in xyz[1:]):
+                raise ValueError("gaussian_cartesian_trailing_coordinate_requires_float")
     return {"geometry_count": count, "atom_count": len(first), "atom_order_scope": "elements_only"}
 
 

@@ -406,14 +406,6 @@ def _validate_thermochemistry_chain(
     blockers: list[str],
 ) -> None:
     """Only explicit parser data may support downstream thermochemistry."""
-    if request.parsed_result is not None:
-        data = request.parsed_result.data
-        count = data.get("frequency_count")
-        if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
-            _add_blocker(blockers, "frequency_data_required_for_thermochemistry")
-        if data.get("thermochemistry_available") is not True:
-            _add_blocker(blockers, "thermochemistry_data_not_available")
-
     analysis = request.analysis_result
     ref = request.analysis_result_ref
     if ref is not None and ref.ref_type != "analysis_result":
