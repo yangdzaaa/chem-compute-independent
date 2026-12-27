@@ -41,14 +41,23 @@ from chem_compute_ops.project_authorization import (
     record_project_execution,
     validate_project_lease_scope,
 )
-from chem_compute_ops.project_remote_inputs import scoped_paths, stage_new_remote_files
+from chem_compute_ops.project_remote_inputs import (
+    scoped_paths,
+    stage_new_remote_files,
+    valid_remote_root,
+)
 from chem_compute_ops.project_task_store import latest_task
 from chem_compute_ops.remote_artifact_manifest import (
     artifact_manifest_command,
     parse_artifact_manifest,
 )
 from chem_compute_ops.remote_log_tail import build_remote_log_tail_command, decode_remote_log_tails
-from chem_compute_ops.remote_observation import matches_submission_window, run_observation
+from chem_compute_ops.remote_observation import (
+    SLURM_ALLOCATION_MISMATCH,
+    complete_remote_receipt,
+    matches_submission_window,
+    run_observation,
+)
 from chem_compute_ops.remote_slurm_monitor import (
     SLURM_TERMINAL_STATES,
     confirmed_slurm_state,
@@ -58,6 +67,12 @@ from chem_compute_ops.task_record_storage import (
     compact_analysis_payload,
     incomplete_collection_names,
 )
+
+
+def _valid_artifact_name(name: str) -> bool:
+    return (isinstance(name, str) and bool(name) and name != "." and "\\" not in name
+            and "\0" not in name and not Path(name).is_absolute() and not Path(name).drive
+            and ".." not in Path(name).parts and Path(name).as_posix() == name)
 
 
 def file_identity(path: Path) -> JsonDict:
@@ -371,8 +386,11 @@ class ProjectExecutionRuntime:
             contents[name] = data
         remote_dependencies = plan.get("check", {}).get("remote_input_identity") or {}
         if remote_dependencies:
-            current = self.inspect_dependencies(arguments, list(remote_dependencies),
-                plan["check"].get("remote_dependency_roots") or [])
+            try:
+                current = self.inspect_dependencies(arguments, list(remote_dependencies),
+                    plan["check"].get("remote_dependency_roots") or [])
+            except ValueError as exc:
+                return _blocked("remote_input_dependency_unverified", reason=str(exc)), record
             if current != remote_dependencies:
                 return _blocked("remote_input_dependency_changed_check_stale", check_stale=True), record
         return None, {**record, "_prepared_contents": contents,
@@ -382,10 +400,7 @@ class ProjectExecutionRuntime:
         receipt = run_observation(self.executor, target=arguments.get("target"), remote_command="id -un",
             timeout_seconds=30, tool_id="project-owner", side_effect_level="P3_remote_probe")
         owner = str(receipt.get("stdout") or "").strip()
-        if (receipt.get("status") != "completed" or type(receipt.get("exit_code", 0)) is not int
-                or receipt.get("exit_code", 0) != 0
-                or receipt.get("timed_out") or receipt.get("stdout_truncated")
-                or not re.fullmatch(r"[A-Za-z0-9_.-]+", owner)):
+        if not complete_remote_receipt(receipt) or not re.fullmatch(r"[A-Za-z0-9_.-]+", owner):
             return None
         return owner
 
@@ -496,17 +511,18 @@ class ProjectExecutionRuntime:
         groups: dict[tuple[str, str], list[str]] = {}
         for raw in paths:
             path = PurePosixPath(raw)
-            if not path.is_absolute() or ".." in path.parts or any(char in raw for char in "\x00\r\n"):
+            if (not path.is_absolute() or str(path) != raw or ".." in path.parts
+                    or any(char in raw for char in "\x00\r\n")):
                 raise ValueError("remote_input_dependency_path_invalid")
-            root = next((root for root in allowed_roots if root.startswith("/") and root != "/"
-                         and (raw == root or raw.startswith(root.rstrip("/") + "/"))), None)
+            root = next((root for root in allowed_roots if valid_remote_root(root)
+                         and raw.startswith(root.rstrip("/") + "/")), None)
             if root is None:
                 raise ValueError("remote_input_dependency_outside_configured_roots")
             groups.setdefault((root, str(path.parent)), []).append(path.name)
         identities = {}
         for (root, parent), names in groups.items():
             facts = self._manifest({**arguments, "remote_root": root, "remote_workdir": parent},
-                                   names, 16 * 1024 * 1024 * 1024)
+                                   names, 16 * 1024 * 1024 * 1024, dependency=True)
             if facts.get("status") == "blocked":
                 raise ValueError("remote_input_dependency_identity_unavailable")
             for name, (digest, size) in facts.items():
@@ -608,7 +624,10 @@ class ProjectExecutionRuntime:
             result["scheduler_identity"] = pending_identity
         # A missing queue row need not hide independent directory logs. A
         # conflicting allocation, however, cannot supply this task's progress.
-        identity_blocked = {"scheduler_job_identity_mismatch", "scheduler_submission_identity_not_bound"}
+        identity_blocked = {
+            "scheduler_job_identity_mismatch", "scheduler_submission_identity_not_bound",
+            "scheduler_job_duplicate", SLURM_ALLOCATION_MISMATCH,
+        }
         if (log_names and not identity_blocked.intersection(result["blockers"])
                 and (arguments.get("include_logs") or (arguments.get("include_progress") and status != "pending"))):
             names = log_names[:4]
@@ -637,9 +656,7 @@ class ProjectExecutionRuntime:
                     timeout_seconds=60, tool_id="project-log-tail", side_effect_level="P3_remote_probe")
                 if not isinstance(execution, dict):
                     raise ValueError("log_tail_receipt_missing")
-                if (execution.get("status") != "completed" or type(execution.get("exit_code")) is not int
-                        or execution["exit_code"] != 0
-                        or execution.get("stdout_truncated") or execution.get("timed_out")):
+                if not complete_remote_receipt(execution):
                     raise ValueError(execution.get("failure_class") or "log_tail_transport_incomplete")
                 result["logs"] = decode_remote_log_tails(
                     str(execution.get("stdout") or ""), names=names, previous=previous_logs
@@ -667,10 +684,7 @@ class ProjectExecutionRuntime:
             assert_no_reparse_path(project, requested)
             workdir = requested.resolve()
             for name in names:
-                if (
-                    not name or Path(name).is_absolute() or Path(name).drive or "\\" in name
-                    or ".." in Path(name).parts or name == "." or Path(name).as_posix() != name
-                ):
+                if not _valid_artifact_name(name):
                     return _blocked("collection_artifact_path_invalid")
                 assert_no_reparse_path(project, workdir / name)
         except (OSError, RuntimeError, ValueError):
@@ -786,8 +800,9 @@ class ProjectExecutionRuntime:
                 transfer = {key: receipt.get(key) for key in ("status", "exit_code", "failure_class", "timed_out")}
                 if transfer["failure_class"] in {"timeout", "TimeoutExpired", "TimeoutError"}:
                     transfer["timed_out"] = True
-                if (transfer["status"] != "completed" or type(transfer["exit_code"]) is not int or transfer["exit_code"] != 0
-                        or transfer["timed_out"]):
+                if not complete_remote_receipt(receipt):
+                    if transfer["status"] == "completed":
+                        transfer.update(status="failed", failure_class=transfer["failure_class"] or "incomplete_receipt")
                     failures.append("artifact_transfer_incomplete")
                 for name in pending:
                     staged = Path(temporary) / name
@@ -851,19 +866,22 @@ class ProjectExecutionRuntime:
                                for name, item in identity.items()],
                 ).model_dump(mode="json")}
 
-    def _remote_workdir_guard(self, arguments: dict[str, Any]) -> Any:
+    def _remote_workdir_guard(self, arguments: dict[str, Any], *, dependency: bool = False) -> Any:
         # Match staging's canonical workdir check even for an alias to another
         # task under the same root. Verify the directory actually entered too.
         workdir = quote_linux(arguments["remote_workdir"].rstrip("/"))
+        # Only explicit input filenames may be read directly under a profile root.
+        pattern = '"$root"|"$root"/*' if dependency else '"$root"/*'
         return "\n".join([f"root=$(readlink -f -- {quote_linux(arguments['remote_root'])})",
             f"path=$(readlink -f -- {workdir})",
             f'[ "$path" = {workdir} ] || exit 64',
-            'case "$path" in "$root"/*) ;; *) exit 64;; esac',
+            f'case "$path" in {pattern}) ;; *) exit 64;; esac',
             'cd -P -- "$path"', '[ "$PWD" = "$path" ] || exit 64'])
 
     def _manifest(self, arguments: dict[str, Any], names: Any, maximum: Any, *,
-                  allow_missing: bool = False, deadline: float | None = None) -> Any:
-        command = self._remote_workdir_guard(arguments) + "\n" + quote_linux_args(artifact_manifest_command(names, maximum, allow_missing=allow_missing))
+                  allow_missing: bool = False, deadline: float | None = None, dependency: bool = False) -> Any:
+        command = self._remote_workdir_guard(arguments, dependency=dependency) + "\n" + quote_linux_args(
+            artifact_manifest_command(names, maximum, allow_missing=allow_missing))
         executor = self.snapshot_executor if (
             self.executor is self._default_executor and self.snapshot_executor is not None
         ) else self.executor
@@ -878,8 +896,7 @@ class ProjectExecutionRuntime:
             return _blocked("artifact_manifest_unavailable", failure_class=type(exc).__name__)
         if not isinstance(result, dict):
             return _blocked("artifact_manifest_unavailable", failure_class="manifest_receipt_missing")
-        if (result.get("status") != "completed" or type(result.get("exit_code")) is not int or result["exit_code"] != 0
-                or result.get("stdout_truncated") or result.get("timed_out")):
+        if not complete_remote_receipt(result):
             return _blocked("artifact_manifest_unavailable", failure_class=result.get("failure_class"),
                             exit_code=result.get("exit_code"), stdout_truncated=bool(result.get("stdout_truncated")))
         try:
@@ -901,33 +918,52 @@ class ProjectExecutionRuntime:
         if not identity:
             return _blocked("collected_output_identity_required")
         root = Path(arguments["workdir"])
+        project = Path(arguments.get("project_root") or root).resolve()
         observations = {}
         contents = {}
         remaining = min(int(arguments.get("_analysis_byte_budget") or 0), 64 * 1024 * 1024)
 
-        def verified_identity(path: Path) -> JsonDict:
+        def verified(name: str, expected: JsonDict) -> bool:
             nonlocal remaining
-            if 0 <= path.stat().st_size <= remaining:
-                raw = path.read_bytes()
-                contents[path.name] = raw
-                remaining -= len(raw)
-                return {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
-            return file_identity(path)
+            if not _valid_artifact_name(name) or not isinstance(expected, dict):
+                return False
+            path = root / name
+            try:
+                assert_no_reparse_path(project, path)
+                if not path.resolve().is_relative_to(project):
+                    return False
+                observed = file_observation(path)
+                size = observed[3]
+                if not stat.S_ISREG(observed[2]) or ("bytes" in expected and (
+                    type(expected["bytes"]) is not int or size != expected["bytes"]
+                )):
+                    return False
+                if size <= remaining:
+                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                    with os.fdopen(os.open(path, flags | getattr(os, "O_BINARY", 0)), "rb") as stream:
+                        raw = stream.read(size + 1)
+                    if len(raw) != size:
+                        return False
+                    contents[name] = raw
+                    remaining -= size
+                    digest = hashlib.sha256(raw).hexdigest()
+                else:
+                    digest = file_identity(path)["sha256"]
+                observations[name] = observed
+                return digest == expected.get("sha256") and file_observation(path) == observed
+            except (OSError, ValueError, RuntimeError):
+                return False
 
         for name, expected in identity.items():
-            path = root / name
-            observations[name] = file_observation(path)
-            if path.is_symlink() or not path.is_file() or verified_identity(path)["sha256"] != expected["sha256"]:
-                return _blocked("collected_output_identity_changed:" + name)
+            if not verified(name, expected):
+                return _blocked(f"collected_output_identity_changed:{name}", next_action="collect")
         inputs = record.get("input_identity") or {}
         selected_inputs = arguments.get("_analysis_input_names")
         if selected_inputs is not None:
             inputs = {name: expected for name, expected in inputs.items() if name in selected_inputs}
         for name, expected in inputs.items():
-            path = root / name
-            observations[name] = file_observation(path)
-            if path.is_symlink() or verified_identity(path)["sha256"] != expected["sha256"]:
-                return _blocked("analysis_input_identity_changed:" + name)
+            if not verified(name, expected):
+                return _blocked(f"analysis_input_identity_changed:{name}")
         # Include all effective options, not just the parser's visible defaults.
         # Request/run bookkeeping cannot affect numerical analysis identity.
         options = {key: value for key, value in arguments.items() if not key.startswith("_")
@@ -945,7 +981,12 @@ class ProjectExecutionRuntime:
             # detect replacement, truncate, rewrite and restoration during
             # parsing without a second whole-file hash. This is not an mtime
             # cache: every separate request verifies the actual content.
-            if file_observation(root / name) != observed:
+            try:
+                assert_no_reparse_path(project, root / name)
+                current = file_observation(root / name)
+            except (OSError, RuntimeError, ValueError):
+                current = None
+            if current != observed:
                 return _blocked("output_changed_during_analysis:" + name)
         parser_contract = result.get("parser_contract") or "project-engine-analysis.v1"
         return compact_analysis_payload({**result, "output_identity": identity, "output_origin": source.get("output_origin"),

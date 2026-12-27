@@ -712,7 +712,10 @@ class ProductionSubmissionStagingSession:
                     content=source_bytes[item.label],
                     timeout_seconds=self.transport_profile.command_timeout_seconds,
                 )
-                if isinstance(result, UploadNotStarted):
+                # Only a definite client startup failure allows a new write.
+                # An ambiguous acknowledgment must keep the pending readback.
+                if (isinstance(result, UploadNotStarted) and _valid_remote_receipt(result)
+                        and not result.timed_out and result.return_code != 0):
                     self._advance_attempt(attempt, pending_upload=None)
                 _require_remote_success(result, f"SCP upload {item.label}")
             observed = self._read_remote_hashes(
@@ -1257,7 +1260,7 @@ def _validate_relative_label(label: str) -> PurePosixPath:
 def _parse_remote_hashes(stdout: str) -> dict[str, str]:
     hashes: dict[str, str] = {}
     for line in stdout.splitlines():
-        match = re.fullmatch(r"([0-9a-fA-F]{64})\s+\*?(.+)", line.strip())
+        match = re.fullmatch(r"([0-9a-fA-F]{64}) [ *](.+)", line)
         if match is None:
             raise ValueError("remote staging hash output is malformed")
         label = match.group(2)
@@ -1284,14 +1287,18 @@ def _manifest_hashes(manifest: SubmissionInputManifest) -> dict[str, str]:
     return {item.label: item.sha256 for item in manifest.files}
 
 
+def _valid_remote_receipt(result: RemoteCommandResult) -> bool:
+    return (
+        isinstance(result, RemoteCommandResult)
+        and type(result.return_code) is int
+        and type(result.timed_out) is bool
+        and isinstance(result.stdout, str)
+        and isinstance(result.stderr, str)
+    )
+
+
 def _require_remote_success(result: RemoteCommandResult, label: str) -> None:
-    if (
-        not isinstance(result, RemoteCommandResult)
-        or type(result.return_code) is not int
-        or type(result.timed_out) is not bool
-        or not isinstance(result.stdout, str)
-        or not isinstance(result.stderr, str)
-    ):
+    if not _valid_remote_receipt(result):
         raise ValueError(f"{label} returned an invalid remote receipt")
     if result.timed_out:
         raise ValueError(f"{label} timed out")

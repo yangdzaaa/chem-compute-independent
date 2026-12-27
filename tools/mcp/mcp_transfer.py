@@ -109,11 +109,50 @@ def _execute_remote_transfer_put(
     }
 
 
-def _copy_new_download_file(source: str, destination: str) -> str:
-    """Publish without replacing a file created while the transfer was in flight."""
-    with open(source, "rb") as reader, open(destination, "xb") as writer:
-        shutil.copyfileobj(reader, writer)
+def _rollback_download(path: Path, created: os.stat_result, *, directory=False):
+    """Remove only our own entry, never a replacement or a nonempty directory."""
+    with suppress(OSError):
+        if os.path.samestat(created, path.lstat()):
+            if directory:
+                path.rmdir()
+            else:
+                path.unlink()
+
+
+def _copy_new_download_file(source: str, destination: str, *, remaining=lambda: None) -> str:
+    """Publish exclusive entries and roll back this copy on failure."""
+    with ExitStack() as rollback:
+        _publish_download(Path(source), Path(destination), remaining, rollback)
+        rollback.pop_all()
     return destination
+
+
+def _copy_download_bytes(reader, writer, remaining):
+    while block := reader.read(1024 * 1024):
+        writer.write(block)
+        remaining()
+
+
+def _publish_download(source: Path, destination: Path, remaining, rollback: ExitStack):
+    remaining()
+    if source.is_symlink():
+        raise ValueError("download_symlink_forbidden")
+    if source.is_dir():
+        destination.mkdir(mode=0o700)
+        created = destination.lstat()
+        rollback.callback(_rollback_download, destination, created, directory=True)
+        for child in source.iterdir():
+            _publish_download(child, destination / child.name, remaining, rollback)
+    elif source.is_file():
+        with source.open("rb") as reader, destination.open("xb") as writer:
+            created = os.fstat(writer.fileno())
+            rollback.callback(_rollback_download, destination, created)
+            _copy_download_bytes(reader, writer, remaining)
+    else:
+        raise ValueError("invalid_download_file")
+    remaining()
+    if not os.path.samestat(created, destination.lstat()):
+        raise ValueError("download_destination_changed")
 
 
 def _local_vasp_structure_path(path: Path) -> Path:
@@ -203,7 +242,7 @@ def _publish_verified_file(
     try:
         with staged.open("rb") as source, destination.open("xb") as output:
             owned = os.fstat(output.fileno())
-            shutil.copyfileobj(source, output, length=1024 * 1024)
+            _copy_download_bytes(source, output, remaining or (lambda: None))
             output.flush()
             os.fsync(output.fileno())
         if readback(destination) != (size, digest):
@@ -348,7 +387,9 @@ def _resume_output(
         older = next(
             (
                 path
-                for path in destination.parent.glob(f".chem-xml-{key}-*/{destination.name}")
+                for folder in destination.parent.glob(f".chem-xml-{key}-*")
+                if re.fullmatch(r"[a-f0-9]{64}", folder.name.removeprefix(f".chem-xml-{key}-"))
+                for path in (folder / destination.name,)
                 if path.parent != directory
                 and not path.parent.is_symlink()
                 and not path.is_symlink()
@@ -971,29 +1012,33 @@ def _get_unverified(
     except ConnectionError:
         result = {"status": "interrupted", "failure_class": "temporarily_unavailable",
                   "artifacts": [], "can_promote_to_success": False}
+    except OSError as exc:
+        result = {"status": "failed", "failure_class": (
+            "local_storage_exhausted" if exc.errno in {errno.ENOSPC, errno.EDQUOT} else "transfer_client_error"
+        )}
     result = checked_transfer_receipt(result)
+    # Process receipts may describe a partial staging path. Only publish the
+    # final destination as an artifact after the local copy also succeeds.
+    result = {**result, "artifacts": [], "can_promote_to_success": False}
     if result.get("status") == "completed":
         try:
-            if staged_path.is_symlink() or (
-                staged_path.is_dir() and any(item.is_symlink() for item in staged_path.rglob("*"))
-            ):
-                raise ValueError("download_symlink_forbidden")
             if "max_bytes" in arguments and (
                 not staged_path.is_file() or staged_path.stat().st_size > arguments["max_bytes"]
             ):
                 raise ValueError("download_file_too_large")
             if local_path_object.parent.resolve() != local_parent:
                 raise ValueError("local_destination_parent_changed")
-            if staged_path.is_dir():
-                shutil.copytree(
-                    staged_path, local_path_object, copy_function=_copy_new_download_file
-                )
-            else:
-                _copy_new_download_file(str(staged_path), final_path)
+            _copy_new_download_file(str(staged_path), final_path, remaining=remaining)
         except (OSError, ValueError) as exc:
+            failure = "download_publish_failed"
+            if isinstance(exc, TimeoutError):
+                failure = "timeout"
+            elif isinstance(exc, OSError) and exc.errno in {errno.ENOSPC, errno.EDQUOT}:
+                failure = "local_storage_exhausted"
             return {
                 **result,
-                "status": "BLOCK",
+                "status": "timeout" if failure == "timeout" else "BLOCK",
+                "failure_class": failure,
                 "blockers": [
                     "local_destination_exists"
                     if isinstance(exc, FileExistsError)

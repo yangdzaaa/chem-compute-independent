@@ -113,6 +113,17 @@ print(json.dumps({"schema": "chem.compute.log-tail.v1", "files": rows}, separato
 """
 
 
+def _valid_version(version: Any) -> bool:
+    return (isinstance(version, list) and len(version) == 5
+            and all(type(value) is int and value >= 0 for value in version))
+
+
+def _reusable_tail(row: dict[str, Any]) -> bool:
+    version = row.get("file_version")
+    return (row.get("status") == "observed" and _valid_version(version)
+            and version[2:4] == [row.get("size_bytes"), row.get("mtime_ns")])
+
+
 def build_remote_log_tail_command(*, workdir: str, names: list[str], remote_root: str,
                                   previous: list[dict[str, Any]] | None = None,
                                   scan_signals: bool = False, launch_only: bool = False) -> str:
@@ -128,8 +139,10 @@ def build_remote_log_tail_command(*, workdir: str, names: list[str], remote_root
         raise ValueError("log_tail_request_invalid")
     versions = {}
     for row in previous or []:
+        if not isinstance(row, dict):
+            continue
         name = row.get("name")
-        if name not in names or row.get("status") != "observed" or not row.get("file_version"):
+        if name not in names or not _reusable_tail(row):
             continue
         # An unchanged tail says nothing about earlier startup or MPI failures.
         if name.startswith("slurm-") and name.endswith(".out"):
@@ -160,12 +173,13 @@ def decode_remote_log_tails(stdout: str, *, names: list[str],
         if len(rows) != len(names) or [row["name"] for row in rows] != names:
             raise ValueError
         decoded = []
-        prior = {row["name"]: row for row in previous or []}
+        prior = {row["name"]: row for row in previous or []
+                 if isinstance(row, dict) and row.get("name") in names and _reusable_tail(row)}
         for row in rows:
             status = row["status"]
             if status == "not_modified":
                 saved = prior.get(row["name"]) or {}
-                if not saved.get("file_version") or saved["file_version"] != row.get("file_version") or saved.get("status") != "observed":
+                if not _valid_version(row.get("file_version")) or saved.get("file_version") != row["file_version"]:
                     raise ValueError
                 decoded.append({**saved, "reused": True})
                 continue
@@ -224,8 +238,7 @@ def decode_remote_log_tails(stdout: str, *, names: list[str],
                         raise ValueError
                     metadata["scan"] = scan
                 if "file_version" in row:
-                    if (not isinstance(row["file_version"], list) or len(row["file_version"]) != 5
-                            or any(type(value) is not int or value < 0 for value in row["file_version"])
+                    if (not _valid_version(row["file_version"])
                             or row["file_version"][2:4] != [row["size_bytes"], row["mtime_ns"]]
                             or row.get("last_line_complete") is not (not content or content.endswith(b"\n"))):
                         raise ValueError

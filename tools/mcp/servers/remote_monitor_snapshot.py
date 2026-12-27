@@ -43,7 +43,10 @@ from chem_compute_ops.remote_observation import (
     SLURM_ACCOUNTING_UNAVAILABLE,
     SLURM_ACCOUNTING_UNAVAILABLE_PATTERN,
     SLURM_ALLOCATION_MISMATCH,
+    SLURM_DETAIL_COLUMNS,
     allocation_conflicts,
+    complete_remote_receipt,
+    run_observation,
     slurm_accounting_unavailable,
 )
 from chem_compute_vasp.custodian_vasp_signatures import CUSTODIAN_VASP_ERROR_PATTERNS
@@ -250,10 +253,18 @@ def _decode_parser_file_frame(
     fields = key.split("|")
     extras = {}
     if len(fields) == 8 and fields[0] == "band3":
-        step, energy, force = json.loads(_decode_hex(fields[7], "neb_force"))
-        if (type(step) is not int or step <= 0 or not math.isfinite(energy)
-                or (force is not None and (not math.isfinite(force) or force < 0))):
-            raise ValueError("invalid NEB force observation")
+        try:
+            observation = json.loads(_decode_hex(fields[7], "neb_force"))
+            if not isinstance(observation, list) or len(observation) != 3:
+                raise ValueError("invalid NEB force observation")
+            step, energy, force = observation
+            if (type(step) is not int or step <= 0
+                    or type(energy) not in (float, int) or not math.isfinite(energy)
+                    or (force is not None and (type(force) not in (float, int)
+                                               or not math.isfinite(force) or force < 0))):
+                raise ValueError("invalid NEB force observation")
+        except (OverflowError, RecursionError) as exc:
+            raise ValueError("invalid NEB force observation") from exc
         extras["neb_force"] = (step, energy, force)
         fields = ["band2", *fields[1:7]]
     if len(fields) == 7 and fields[0] == "band2":
@@ -372,6 +383,15 @@ def _monitor_request_batches(
     return batches
 
 
+def _snapshot_batch_complete(batch: JsonDict) -> bool:
+    # A frame-only adapter has no child process or transport receipt. Native
+    # snapshots always carry a transport receipt and must prove a zero exit.
+    frame_only = "transport_receipt" not in batch and (
+        isinstance(batch.get("_stdout_bytes"), bytes) or isinstance(batch.get("stdout"), str)
+    )
+    return complete_remote_receipt(batch, allow_fixture=True, require_exit_code=not frame_only)
+
+
 def _merge_monitor_executions(executions: list[JsonDict]) -> JsonDict:
     """Merge per-batch transport receipts without hiding a failed batch."""
     if not executions:
@@ -396,6 +416,7 @@ def _merge_monitor_executions(executions: list[JsonDict]) -> JsonDict:
         "status": status,
         "tool_id": executions[0].get("tool_id", "remote-vasp-monitor-snapshot"),
         "batch_count": len(executions),
+        "queue_batch_incomplete": statuses[0] != TransportReceiptStatus.COMPLETED,
         "stdout_truncated": any(bool(item.get("stdout_truncated")) for item in executions),
         "stderr_truncated": any(bool(item.get("stderr_truncated")) for item in executions),
     }
@@ -521,6 +542,7 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
         )
         monitor_lines = int(arguments.get("lines") or DEFAULT_MONITOR_LINES)
         executions: list[JsonDict] = []
+        batch_errors: dict[str, str] = {}
         batch_outputs: list[str | bytes] = []
         for batch_index, (batch_job_ids, batch_workdirs) in enumerate(_monitor_request_batches(
             job_ids,
@@ -559,7 +581,8 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
                 executions.append({"status": "blocked", "failure_class": "monitor_command_too_large"})
                 batch_outputs.append("")
                 continue
-            batch_execution = run_snapshot_process(
+            batch_execution = run_observation(
+                run_snapshot_process,
                 target=target,
                 remote_command="bash -lc " + quoted,
                 timeout_seconds=remaining,
@@ -568,15 +591,26 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
                 observed_at=observed_at,
                 preserve_stdout_bytes=True,
             )
-            raw_stdout = batch_execution.pop("_stdout_bytes", None)
+            if time.monotonic() >= deadline:
+                deadline_exceeded = True
+                batch_execution = {**batch_execution, "timed_out": True}
+            if (_transport_status(batch_execution.get("status")) == TransportReceiptStatus.COMPLETED
+                    and not _snapshot_batch_complete(batch_execution)):
+                failure = ("monitor_deadline_exceeded" if batch_execution.get("timed_out")
+                           else "remote_monitor_transport_incomplete")
+                batch_execution = {**batch_execution, "status": "failed",
+                                   "failure_class": batch_execution.get("failure_class") or failure}
+            if _transport_status(batch_execution.get("status")) == TransportReceiptStatus.FAILED:
+                reason = ("monitor_source_timeout" if batch_execution.get("timed_out") else
+                          str(batch_execution.get("failure_class") or "remote_monitor_transport_failed"))
+                batch_errors.update(dict.fromkeys(batch_workdirs, reason))
+            raw_stdout = batch_execution.get("_stdout_bytes")
             batch_outputs.append(
                 raw_stdout
                 if isinstance(raw_stdout, bytes)
                 else str(batch_execution.get("stdout") or "")
             )
             executions.append(batch_execution)
-            if time.monotonic() >= deadline:
-                deadline_exceeded = True
         execution = _merge_monitor_executions(executions)
     else:
         batch_outputs = [str(arguments.get("fixture_stdout") or "")]
@@ -588,6 +622,7 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
             "stderr_truncated": False,
         }
         executions = [execution]
+        batch_errors = {}
     frames: list[JsonDict] = []
     for batch_number, stdout in enumerate(batch_outputs, 1):
         try:
@@ -653,9 +688,11 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
     if status_only:
         frames = _status_frames(frames, job_ids)
     frames = _ensure_frame_coverage(frames, job_ids=job_ids, workdirs=workdirs)
-    if deadline_exceeded:
-        for frame in frames:
-            if frame.get("failure_class") == "monitor_source_missing":
+    for frame in frames:
+        if frame.get("failure_class") == "monitor_source_missing":
+            if frame["source"] in {"progress", "images"} and frame["key"] in batch_errors:
+                frame["failure_class"] = batch_errors[frame["key"]]
+            elif deadline_exceeded:
                 frame["failure_class"] = "monitor_deadline_exceeded"
     for frame in frames:
         if (
@@ -713,7 +750,7 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
             "BatchHost", "NumNodes", "NNodes", "NumCPUs", "AllocCPUS", "NumTasks", "NTasks", "CPUs/Task",
             "SubmitTime", "StartTime", "EndTime", "RunTime", "ElapsedRaw", "TimeLimit", "Restarts",
             "RestartCnt", "detail_source", "allocation_epoch", "AllocTRES", "TotalCPU", "MaxRSS",
-            "BatchExitCode",
+            "BatchExitCode", "User", "JobIdRaw",
         }
         for field in ("lookup_by_job", "accounting_by_job"):
             for job, row in result["jobs"][field].items():
@@ -941,7 +978,7 @@ def _project_monitor_snapshot(*, cluster, target, observed_at, frames, execution
         sources=sources,
         queue={
             "jobs": queue_jobs,
-            "completeness": "partial" if queue_parse_failures or execution.get("stdout_truncated") else (
+            "completeness": "partial" if queue_parse_failures or execution.get("queue_batch_incomplete") else (
                 "complete" if any(frame["source"] == "queue" and frame["status"] == "observed"
                                   for frame in frames) else "unknown"
             ),
@@ -1102,7 +1139,7 @@ def build_remote_vasp_monitor_snapshot_script(
                     "scheduler_accounting_lookup_failed",
                     "sacct -j "
                     + quote_linux(job_id)
-                    + " --format=JobID,JobName,State,ExitCode,NodeList,WorkDir,Start,Submit,AllocCPUS,AllocTRES,ElapsedRaw,NTasks,TotalCPU,MaxRSS --units=M -P",
+                    + " " + SLURM_DETAIL_COLUMNS + " --units=M -P",
                 ),
             ]
         )
@@ -1324,7 +1361,7 @@ read_control() {
 exec 7< <(run_group read_control "${controls[@]}")
 if [[ -n "$account_ids" ]]; then
   emit_monitor_frame sacct "$account_ids" scheduler_accounting_lookup_failed bash -c \
-    'sacct -j "$1" --format=JobID,JobName,State,ExitCode,NodeList,WorkDir,Start,Submit,AllocCPUS,AllocTRES,ElapsedRaw,NTasks,TotalCPU,MaxRSS --units=M -P' _ "$account_ids"
+    'sacct -j "$1" ''' + SLURM_DETAIL_COLUMNS + r''' --units=M -P' _ "$account_ids"
   # Skip a controller lookup only for one exact, dated terminal allocation
   # absent from a successful, well-formed live queue. Never substitute a step.
   resolved=
@@ -1332,15 +1369,17 @@ if [[ -n "$account_ids" ]]; then
     resolved=$(SCOPE_ROOT="$scope_root/" awk -F'|' '
       NR==1 {
         if ($1!="JobID" || $3!="State" || $4!="ExitCode" || $6!="WorkDir" || $7!="Start" || $8!="Submit") exit
+        for (i=1; i<=NF; i++) if ($i=="JobIDRaw") raw_id=i
         width=NF; next
       }
       $1 ~ /^[0-9]+(_[0-9]+)?$/ {
         seen[$1]++
+        if (raw_id && $1 ~ /^[0-9]+$/ && ("id" $raw_id)!=("id" $1)) next
         if (NF!=width || index($6,ENVIRON["SCOPE_ROOT"])!=1 || $6 ~ /\/\.\.?($|\/)/) next
         if ($7 !~ /^[0-9]+-[0-9]+-[0-9]+T[0-9]+:[0-9]+:[0-9]+$/ ||
             $8 !~ /^[0-9]+-[0-9]+-[0-9]+T[0-9]+:[0-9]+:[0-9]+$/ || $7<$8) next
         if (($3=="COMPLETED" && $4=="0:0") ||
-            ($3 ~ /^(CANCELLED( by [0-9]+)?|FAILED|TIMEOUT|OUT_OF_MEMORY|NODE_FAIL|BOOT_FAIL|DEADLINE|PREEMPTED)$/ && $4 ~ /^[0-9]+:[0-9]+$/)) ok[$1]=1
+            ($3 ~ /^(CANCELLED( by [0-9]+)?|FAILED|TIMEOUT|OUT_OF_MEMORY|NODE_FAIL|BOOT_FAIL|DEADLINE)$/ && $4 ~ /^[0-9]+:[0-9]+$/)) ok[$1]=1
       }
       END {for (j in ok) if (seen[j]==1) printf ",%s,",j}
     ' <<< "$payload")
@@ -2076,7 +2115,7 @@ def _job_observations(
             frame and frame.get("failure_class") == "scheduler_job_duplicate" for frame in (scontrol, sacct)
         )
         account = account_matches[0] if account_matches and not duplicate else None
-        if account and primary_matches and allocation_conflicts(primary_matches[0], account):
+        if account and allocation_conflicts(primary_matches[0] if primary_matches else {"JobId": job_id}, account):
             sacct.update(status="failed", failure_class=SLURM_ALLOCATION_MISMATCH)
             account = None
         if account:
@@ -2192,11 +2231,12 @@ def _progress_observations(
     tasks: list[JsonDict] = []
     for frame in frames:
         if frame["source"] == "progress" and frame["status"] == "observed":
-            tasks.extend(
-                cluster.ensure_vasp_progress_task_coverage(
-                    [frame["key"]], cluster.parse_remote_vasp_progress(frame["payload"])
-                )
+            task, = cluster.ensure_vasp_progress_task_coverage(
+                [frame["key"]], cluster.parse_remote_vasp_progress(frame["payload"])
             )
+            if task.get("status") == "failed":
+                frame.update(status="failed", failure_class=task["error"]["failure_class"])
+            tasks.append(task)
     return tuple(_bounded_progress_task(task, transport_capped=transport_capped) for task in tasks)
 
 

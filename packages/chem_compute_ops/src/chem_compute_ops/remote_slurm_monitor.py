@@ -129,13 +129,7 @@ def _decorate_allocation(row: JsonDict | None) -> JsonDict | None:
 
 
 def _execution_succeeded(execution: JsonDict) -> bool:
-    if (execution.get("stdout_truncated") or execution.get("stderr_truncated")
-            or execution.get("timed_out") or execution.get("failure_class") or execution.get("blockers")):
-        return False
-    if execution.get("status") == "fixture":
-        return True
-    return (execution.get("status") == "completed" and type(execution.get("exit_code")) is int
-            and execution["exit_code"] == 0)
+    return remote_cluster.complete_remote_receipt(execution, allow_fixture=True)
 
 
 def _valid_job_ids(raw: object) -> list[str]:
@@ -213,13 +207,14 @@ def _group_accounting(stdout: str, job_ids: list[str]) -> dict[str, str]:
     return {job: "\n".join(rows) for job, rows in groups.items()}
 
 
-def _sacct_rows(stdout: str, job_id: str) -> tuple[list[JsonDict], bool]:
+def _sacct_rows(stdout: str, job_id: str) -> tuple[list[JsonDict], bool, bool]:
+    """Return exact rows, array children and conflicting numeric identities."""
     lines = [line.strip() for line in stdout.splitlines() if line.strip()]
     if not lines:
-        return [], False
+        return [], False, False
     header = [name.strip() for name in lines[0].split("|")]
     if not any(name.lower() == "jobid" for name in header):
-        return [], False
+        return [], False, False
     identity_mapping = {
         "jobidraw": "JobIdRaw",
         "arrayjobid": "ArrayJobId",
@@ -247,7 +242,7 @@ def _sacct_rows(stdout: str, job_id: str) -> tuple[list[JsonDict], bool]:
         "totalcpu": "TotalCPU",
     }
     metadata_by_id: dict[str, JsonDict] = {}
-    valid_ids: set[str] = set()
+    valid_lines = [lines[0]]
     for line in lines[1:]:
         parts = line.split("|")
         if len(parts) != len(header):
@@ -255,7 +250,13 @@ def _sacct_rows(stdout: str, job_id: str) -> tuple[list[JsonDict], bool]:
         raw = {header[index].lower(): parts[index].strip() for index in range(len(header))}
         record_id = str(raw.get("jobid") or "")
         if record_id:
-            valid_ids.add(record_id)
+            # An array member may have a distinct numeric allocation. Two
+            # plain job numbers cannot alias each other after eviction.
+            allocation = raw.get("jobidraw")
+            if (record_id.isdecimal() and allocation and record_id != allocation
+                    and job_id in (record_id, allocation)):
+                return [], False, True
+            valid_lines.append(line)
             metadata_by_id.setdefault(
                 record_id,
                 {
@@ -264,11 +265,10 @@ def _sacct_rows(stdout: str, job_id: str) -> tuple[list[JsonDict], bool]:
                     if raw.get(input_name) not in (None, "")
                 },
             )
-    parsed_rows = remote_cluster.parse_sacct_jobs(stdout)
+    parsed_rows = remote_cluster.parse_sacct_jobs("\n".join(valid_lines))
     parsed_rows = [
         {**row, **metadata_by_id.get(str(row.get("JobId") or ""), {})}
         for row in parsed_rows
-        if str(row.get("JobId") or row.get("JobID") or "") in valid_ids
     ]
     exact_rows = [
         _canonical_job_record(row, job_id)
@@ -284,7 +284,7 @@ def _sacct_rows(stdout: str, job_id: str) -> tuple[list[JsonDict], bool]:
             str(row.get("JobId") or row.get("JobID") or ""),
         )
     ]
-    return exact_rows, bool(child_rows)
+    return exact_rows, bool(child_rows), False
 
 
 def _has_heterogeneous_identity(row: JsonDict) -> bool:
@@ -326,6 +326,8 @@ def _source_record(
         "exit_code": execution.get("exit_code"),
         "command_preview": execution.get("command_preview"),
     }
+    if execution.get("resource_fields_available") is False:
+        record["resource_fields_available"] = False
     if not succeeded:
         record["error"] = {
             "failure_class": str(
@@ -559,10 +561,13 @@ def remote_slurm_monitor_snapshot(arguments: JsonDict, *, controller_batch=None)
             ]
         )
 
-        account_rows, has_child_rows = _sacct_rows(sacct_stdout, job_id) if sacct_ok else ([], False)
+        account_rows, has_child_rows, conflicting_id = (
+            _sacct_rows(sacct_stdout, job_id) if sacct_ok else ([], False, False)
+        )
         if len(account_rows) > 1:
             sources[-1].update(status="failed", error={"failure_class": "scheduler_job_duplicate"})
-        elif controller_row and account_rows and remote_cluster.allocation_conflicts(controller_row, account_rows[0]):
+        elif conflicting_id or (controller_row and account_rows
+                                and remote_cluster.allocation_conflicts(controller_row, account_rows[0])):
             account_rows = []
             sources[-1].update(
                 status="failed", error={"failure_class": remote_cluster.SLURM_ALLOCATION_MISMATCH},
@@ -574,6 +579,8 @@ def remote_slurm_monitor_snapshot(arguments: JsonDict, *, controller_batch=None)
             duplicate=duplicate,
             has_child_rows=has_child_rows,
         )
+        if conflicting_id and not controller_row and not duplicate:
+            failure = remote_cluster.SLURM_ALLOCATION_MISMATCH
         lookup[job_id] = selected
         accounting_by_job[job_id] = accounting
         if sacct_execution.get("failure_class") == "not_required_for_active_job":
