@@ -5,6 +5,64 @@ description: Design and execute reaction-kinetics models through Chem Compute, d
 
 # Reaction kinetics: MKM and kMC
 
+## Check reaction evidence and task lineage
+
+Discover each domain with `chem_compute_list_tools` at `detail=full`, then pass these envelopes to
+`chem_compute_call_tool`. Inspect the inner `result.status` even if the handler ran successfully.
+The following labels and file names are synthetic.
+
+```json mcp=method_advisor_missing_evidence case=minimum-evidence
+{"server":"method-advisor","tool":"method_advisor_missing_evidence",
+ "arguments":{"required_refs":["geometry","frequencies"],"evidence_refs":["geometry"]}}
+```
+
+Expect `BLOCK` with `frequencies` missing. Add that reference after checking the source and expect
+`PASS` for inventory completeness. Omitting the requirements gives `REVIEW`. The scientific gate
+stays unknown. Check method, basis, charge, multiplicity and stationary point independently.
+
+```json mcp=reaction_profile_missing_nodes case=path-evidence
+{"server":"reaction-profile","tool":"reaction_profile_missing_nodes","arguments":{
+ "hypotheses":[{"name":"path","required_labels":["R","P","C"],"references":["ref"],
+                "barriers":["TS"],"solvation":["S"],"controls":["C"]}],
+ "reference_requirements":{"ref":{"method":"HF","energy_kind":"electronic","geometry_hash":"g",
+                                  "charge":0,"multiplicity":1}},
+ "nodes":[{"label":"R","verified":true,"evidence_ref":"R.log"},
+          {"label":"P","verified":true,"evidence_ref":"P.log"},
+          {"label":"ref","verified":true,"evidence_ref":"ref.log","method":"HF",
+           "energy_kind":"electronic","geometry_hash":"g","charge":0,"multiplicity":1},
+          {"label":"S","verified":true,"evidence_ref":"S.log"},
+          {"label":"TS","verified":true,"evidence_ref":"TS.log"}]}}
+```
+
+Here C is both a required node and a control. Missing C gives `BLOCK`. Appending only
+`{"label":"C"}` gives `REVIEW`. Complete it with
+`"verified":true,"evidence_ref":"C.log"` to obtain `PASS` and `mechanism=not_evaluated`.
+Supply typed `reference_requirements` for quantitative comparisons, including integer charge,
+positive integer multiplicity and temperature in K for G or H. Supply each thermal value as
+`energy_hartree` with the same `temperature_k` and `energy_kind` on all nodes. Keep the
+original SCF, counterpoise and ONIOM records separate from the thermal table. For plot data,
+require unique labels, comparable finite energies in hartree and no rejected gate. A 0.01 Eh
+increase gives 26.255 kJ/mol. Resolve blocked rows before exporting to a fresh path.
+
+```json mcp=qc_workflow_manifest_create case=opt-before-freq
+{"server":"qc-workflow","tool":"qc_workflow_manifest_create","arguments":{
+ "manifest_path":"qc.json","tasks":[{"task_id":"opt","workdir":"opt","status":"completed"},
+ {"task_id":"freq","workdir":"freq","parents":["opt"]}]}}
+```
+
+Replace the path with an unused absolute path inside the project. Empty templates yield no tasks.
+Use nonblank status strings and object metadata when supplied. Validate the same manifest with
+`qc_workflow_manifest_validate`, then call `qc_workflow_next_batch` with a positive batch size.
+Only freq is eligible. `qc_workflow_lineage_export` to a new output path should show opt → freq.
+Resolve missing parents, duplicate IDs and cycles at the source. Check actual optimization
+convergence before running frequencies. For cost replay, keep target, task and job identity
+consistent across attempts and segments. Reconcile conflicting records before summing core-hours.
+
+When replaying `molecular.reaction.v1`, recover the original conformer inventory, segment hashes,
+observed pressure and temperature, integer charge/spin and both IRC endpoints. Regenerate a failed
+report from the source logs. For a unimolecular step compare each rate in s⁻¹ with
+`(kBT/h) exp(−1000 ΔG‡/(RT))` for ΔG‡ in kJ/mol before adding isotope or tunnelling corrections.
+
 ## Closed single-site isomerization from a project receipt
 
 Pass the full `chem_compute_project_free_energy` result to `chem_compute_campaign_plan_followups` in
@@ -17,6 +75,12 @@ inputs or conflicts with the source, recover the original rows and regenerate th
 The transient alone does not establish steady state or turnover frequency.
 
 ## Run and resume spatial kMC through MCP
+
+Keep the original checkpoint, model, seeds and absolute sampling clock together. An event at a
+block boundary belongs to the next block. In a window with just the last event, its tracked first
+hit must equal the event time. On `lattice_checkpoint_last_event_missing` or
+`lattice_checkpoint_first_hit_mismatch`, recover an intact checkpoint or replay from the original
+seeds. Compare the windows and cumulative counts. `events_this_call` counts only the current segment.
 
 Use unique names after trimming leading and trailing whitespace across populations, species, stoichiometry, state energies and transfer coefficients. On `duplicate_normalized_kinetic_key`, resolve the collision in the source. Check every positive site pool against its initial populations. For an underflowed activity, check the pressure or solution units and standard state before solving again.
 
@@ -381,6 +445,10 @@ Use `rate_study.advance_samples` to advance a subset while retaining other sampl
 For size sensitivity, set `options.size_study.larger` to successively larger periodic shapes with disjoint replica seeds and `size_study.tolerance` to the physical tolerances for coverage, pair probability and TOF. Inspect `finite_size.adjacent_comparisons`. Each observable family reports the largest point difference and separate uncertainty evidence from approximate Welch intervals with a Bonferroni adjustment within that family. Sparse replicas, zero estimated variance and intervals crossing the tolerance boundary can leave the comparison unresolved. Adjacent comparisons share ensembles. Resume a partial size study by passing the entire returned checkpoint and the same study definition. The event budget applies to each replica on each call, and `stop_time_s` is an absolute time. Once any replica has passed a proposed stop time, use a later stop time.
 
 ## Fit and replay kinetic conditions
+
+Resume with the unmodified checkpoint and the same physical conditions. A matching digest alone
+cannot verify site balance, sampling times, gas labels or steady-state flags. Recover a consistent
+checkpoint or restart from the measured initial state if these checks fail.
 
 Open-network BDF solves reuse species indices for one or two distinct unit-power factors per direction. Repeated species and higher orders retain the full mass-action product. Keep the chemical stoichiometry intact, including site multiplicities. The optimization leaves integration tolerances and steady-state checks unchanged.
 
@@ -1028,6 +1096,20 @@ For an executable comparison, use the synthetic two-step pathway below. Both res
         {"ts":"release","reactants":{"X":1},"products":{"B":1,"*":1},"forward_barrier_ev":0.79,"imaginary_modes":1,"connectivity_evidence":"synthetic X to B","unit":"eV","temperature_k":300,"method_profile":"test","reference_state":"gas"}
       ]}}}}}
 ```
+
+For a scale check, omit sensitivity and set both `pools.M` and `initial.*` to 1e-14.
+Run the network directly and through `cantera_mapped`. At 0.5 s expect `coverage.X / pools.M`
+near 0.414457624 with the two normalized coverages summing to one. The internal
+`solver_tolerances.policy=site_capacity_v1` scales the absolute error tolerance with available
+capacity, following [SciPy's component tolerance convention](https://docs.scipy.org/doc/scipy/reference/generated/scipy.integrate.solve_ivp.html).
+For the steady check, both solvers divide each absolute derivative and numerical floor by the
+smaller of one and the limiting site capacity per adsorbate. The internal solver also applies this
+rule to film capacity per unit activity. The maximum gives the conservative `residual_s_inv`
+and its numerical floor. The raw maxima remain in `surface_residual_per_site_s` and, for films,
+`film_residual_per_site_s`. At 0.5 s expect about 0.357 s⁻¹ and an unresolved steady check, even
+though the raw surface change is only 3.57e-15 per reference site per second. Recheck old
+small-pool predictions from the original inputs. If the absolute tolerance underflows, revise
+the reference-site unit consistently for amounts, activities, kinetic orders and rate constants.
 
 For comparison put the complete `cantera_mapped` value in each `conditions[].input`. The list and distinct IDs must be valid. A failed physical input retains its ID and reason. Correct that point and retry it separately. Follow the [Cantera 3.1 interface rate units](https://cantera.org/3.1/python/kinetics.html). Use an integer count of one imaginary mode backed by connectivity evidence.
 

@@ -367,13 +367,22 @@ def _load_checkpoint(
         _check_inventory_checkpoint(record, model, compiled, anchor, sampling, site_indices)
         _check_checkpoint_history(record, model, initial, compiled, sampling, groups, anchor)
         for index, (start_s, end_s) in enumerate(sampling.windows()):
+            counts = record.counts[index]
+            last_in_window = record.event_count and start_s <= record.last_event_time_s < end_s
+            if last_in_window and not any(counts):
+                raise ValueError("lattice_checkpoint_last_event_missing")
+            # With one event the tracked rule's first hit is the stored clock
+            # itself, including in a block nested in the production window.
+            single_last = last_in_window and sum(counts) == 1
             for column, (rule, _, _) in enumerate(tracked):
                 time = record.first_hits[index][column]
-                counts = record.counts[index]
                 occurred = bool(counts[2 * rule] or counts[2 * rule + 1])
                 if occurred != (time is not None) or (
                     time is not None
-                    and not (start_s <= time < end_s and time <= record.last_event_time_s)
+                    and (
+                        not (start_s <= time < end_s and 0 < time <= record.last_event_time_s)
+                        or (single_last and time != record.last_event_time_s)
+                    )
                 ):
                     raise ValueError("lattice_checkpoint_first_hit_mismatch")
         if sampling.boundaries:
@@ -413,7 +422,7 @@ def _save_checkpoint(records, fingerprint):
 def _check_checkpoint_history(record, model, initial, compiled, sampling, groups, anchor):
     if not record.event_count and (record.last_event_time_s != 0 or record.state != initial):
         raise ValueError("invalid_lattice_checkpoint_initial_history")
-    if record.event_count and record.last_event_time_s == 0:
+    if record.event_count and not 0 < record.last_event_time_s < sampling.end:
         raise ValueError("invalid_lattice_checkpoint_time")
     if record.event_count:
         inventory = Counter(

@@ -1014,6 +1014,14 @@ def _activity_product(powers):
     return lambda activities: np.prod(activities**powers, axis=1)
 
 
+def _surface_amount_scale(capacity, weights):
+    """Limit each adsorbate by its scarcest pool and preserve the unit-site bound."""
+    limits = np.divide(
+        capacity[:, None], weights, where=weights > 0, out=np.ones(weights.shape)
+    )
+    return np.minimum(1.0, limits.min(axis=0))
+
+
 def open_transient(data, *, integrate_flux=False, linearize=False):
     if "condition_sweep" in data:
         from .kinetic_sweep import condition_sweep
@@ -1089,7 +1097,8 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
     x0 = np.array(list(net.initial.values()))
     capacity = np.array(list(net.pools.values()))
     # The absolute floor must not hide an entire small, positive site pool.
-    if not np.allclose(weights @ x0, capacity, atol=1e-12 * np.minimum(capacity, 1), rtol=1e-10):
+    pool_scale = np.minimum(capacity, 1)
+    if not np.allclose(weights @ x0, capacity, atol=1e-12 * pool_scale, rtol=1e-10):
         raise ValueError("initial_site_balance_failure")
     kf = np.array([r["forward_s_inv"] for r in rates])
     kr = np.array([r["reverse_s_inv"] for r in rates])
@@ -1123,7 +1132,7 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
         reference = np.array(
             [model.reference_amount_per_site.get(name, 0.0) for name in net.initial]
         )
-        if np.any(weights @ reference > capacity + 1e-12):
+        if np.any(weights @ reference > capacity + 1e-12 * pool_scale):
             raise ValueError(f"coverage_barrier_reference_exceeds_site_capacity:{step.ts}")
         offsets[i] = slopes[i] @ reference
 
@@ -1233,17 +1242,22 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
     def bulk_flux(state):
         return exchange_constant * (film_bulk - state[inventory])
 
+    surface_scale = _surface_amount_scale(capacity, weights)
+    film_scale = np.minimum(1.0, film_capacity)
+
     def residual_evidence(change, forward, reverse, supply):
-        residual = float(np.abs(change[:size]).max())
+        absolute = np.abs(change[:size])
+        residual = float((absolute / surface_scale).max())
         gross = surface_stoich_abs @ (forward + reverse)
-        resolution = float(np.spacing(gross).max() * len(rates))
-        result = {}
+        resolution = float((np.spacing(gross) / surface_scale).max() * len(rates))
+        result = {"surface_residual_per_site_s": float(absolute.max())}
         if film:
-            film_residual = float(np.abs(change[film_cols] + supply).max())
+            film_change = np.abs(change[film_cols] + supply)
             film_gross = np.abs(stoich[film_cols]) @ (forward + reverse) + np.abs(supply)
-            film_resolution = float(np.spacing(film_gross).max() * (len(rates) + 1))
-            residual, resolution = max(residual, film_residual), max(resolution, film_resolution)
-            result["film_residual_per_site_s"] = film_residual
+            film_resolution = float((np.spacing(film_gross) / film_scale).max() * (len(rates) + 1))
+            residual = max(residual, float((film_change / film_scale).max()))
+            resolution = max(resolution, film_resolution)
+            result["film_residual_per_site_s"] = float(film_change.max())
         return dict(
             residual_s_inv=residual,
             residual_resolution_s_inv=resolution,
@@ -1264,28 +1278,34 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
                 (change, change[film_cols] + supply, supply, flux if integrate_flux else ())
             )
 
+        initial_state = np.r_[
+            x0, np.zeros_like(fixed), film_initial, np.zeros(len(film)),
+            np.zeros(len(rates) if integrate_flux else 0),
+        ]
+        # Use the same physical scales for BDF absolute errors and residuals.
+        atol = np.full(initial_state.shape, _TRANSIENT_ATOL)
+        atol[:size] *= surface_scale
+        atol[inventory] *= film_scale
+        if np.any(atol <= 0):
+            raise ValueError("kinetic_amount_below_integration_resolution")
         solution = solve_ivp(
             rhs,
             (0, net.time_s),
-            np.r_[
-                x0,
-                np.zeros_like(fixed),
-                film_initial,
-                np.zeros(len(film)),
-                np.zeros(len(rates) if integrate_flux else 0),
-            ],
+            initial_state,
             method="BDF",
             jac=jacobian,
             dense_output=bool(times),
             rtol=_TRANSIENT_RTOL,
-            atol=_TRANSIENT_ATOL,
+            atol=atol,
         )
         if not solution.success:
             raise ValueError(f"integration_failed:{solution.message}")
         surface = solution.y[: len(x0)]
-        if not np.isfinite(solution.y).all() or surface.min() < -1e-11:
+        if not np.isfinite(solution.y).all() or np.any(surface < -1e-11 * surface_scale[:, None]):
             raise ValueError("nonphysical_surface_amount")
-        if not np.allclose(weights @ surface, capacity[:, None], atol=1e-11, rtol=1e-8):
+        if not np.allclose(
+            weights @ surface, capacity[:, None], atol=1e-11 * pool_scale[:, None], rtol=1e-8
+        ):
             raise ValueError("integrated_site_balance_failure")
         if film and (
             solution.y[inventory].min() < -1e-11
@@ -1305,8 +1325,8 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
     for time in sorted(set([*times, net.time_s])) if times else []:
         sampled = solution.sol(time)
         amounts = sampled[: len(x0)]
-        if min(amounts) < -1e-10 or not np.allclose(
-            weights @ amounts, capacity, rtol=1e-8, atol=1e-11
+        if np.any(amounts < -1e-10 * surface_scale) or not np.allclose(
+            weights @ amounts, capacity, rtol=1e-8, atol=1e-11 * pool_scale
         ):
             raise ValueError("invalid_interpolated_coverage")
         amounts = np.maximum(amounts, 0.0)
@@ -1379,6 +1399,13 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
         **({"extent": solution.y[-len(rates) :, -1].tolist()} if integrate_flux else {}),
         "normalization": "per_reference_site",
         "solver": "SciPy BDF",
+        "solver_tolerances": {
+            "policy": "site_capacity_v1",
+            "rtol": _TRANSIENT_RTOL,
+            "default_atol": _TRANSIENT_ATOL,
+            "surface_atol": dict(zip(net.initial, atol[:size].tolist(), strict=True)),
+            "film_inventory_atol": dict(zip(film, atol[inventory].tolist(), strict=True)),
+        },
         "time_s": net.time_s,
         "initial": net.initial,
         "pools": net.pools,

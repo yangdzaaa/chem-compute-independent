@@ -20,6 +20,7 @@ from .open_kinetics import (
     Positive,
     _check_barrier_step,
     _compile,
+    _surface_amount_scale,
     open_transient,
 )
 
@@ -524,6 +525,7 @@ def _mapped_integration(config, ct):
     _validate_products(config.selectivity_products, reservoir)
     density = config.site_density_mol_cm2 * 10
     pool_capacities = np.array(list(network.pools.values()))
+    surface_scale = _surface_amount_scale(pool_capacities, weights)
     capacity = math.fsum(network.pools.values())
     if not math.isfinite(density * capacity) or density * capacity <= 0:
         raise ValueError("cantera_mapping_total_site_density_out_of_range")
@@ -570,9 +572,9 @@ def _mapped_integration(config, ct):
             pool_errors = pool_totals - pool_capacities
             coverage = dict(zip(network.initial, amounts.tolist(), strict=True))
             site_error = math.fsum(amounts) - capacity
-            if not np.allclose(pool_totals, pool_capacities, rtol=1e-9, atol=1e-11) or (
-                amounts.min() < -1e-11
-            ):
+            if not np.allclose(
+                pool_totals, pool_capacities, rtol=1e-9, atol=1e-11 * np.minimum(1, pool_capacities)
+            ) or np.any(amounts < -1e-11 * surface_scale):
                 raise ValueError("cantera_mapped_site_inventory_violation")
             gas_flux = dict(
                 zip(
@@ -595,6 +597,7 @@ def _mapped_integration(config, ct):
                 np.maximum(network.residual_tolerance_s_inv, np.spacing(gross_gas) * len(rates)).tolist(),
                 strict=True,
             ))
+            derivative = np.abs(surface.get_net_production_rates(surface) / density)
             snapshots.append(
                 dict(
                     time_s=time_s,
@@ -605,10 +608,9 @@ def _mapped_integration(config, ct):
                     ),
                     reservoir_production_per_site_s=gas_flux,
                     gas_flux_resolution_per_site_s=gas_floor,
-                    residual_s_inv=float(
-                        np.max(np.abs(surface.get_net_production_rates(surface) / density))
-                    ),
-                    residual_resolution_s_inv=float(np.max(np.spacing(gross))) * len(rates),
+                    surface_residual_per_site_s=float(derivative.max()),
+                    residual_s_inv=float((derivative / surface_scale).max()),
+                    residual_resolution_s_inv=float((np.spacing(gross) / surface_scale).max()) * len(rates),
                     forward_flux_per_site_s=fwd.tolist(),
                     reverse_flux_per_site_s=rev.tolist(),
                     selectivity=_selectivity(config.selectivity_products, gas_flux, gas_floor),
@@ -641,6 +643,7 @@ def _mapped_integration(config, ct):
         history=snapshots,
         endpoint=final,
         steady=dict(
+            residual_policy="site_capacity_v1",
             status="within_endpoint_tolerance"
             if max(final["residual_s_inv"], final["residual_resolution_s_inv"])
             <= network.residual_tolerance_s_inv

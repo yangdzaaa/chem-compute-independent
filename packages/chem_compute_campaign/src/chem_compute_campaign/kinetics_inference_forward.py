@@ -35,6 +35,10 @@ def digest(document, *, stream=False):
     return hasher.hexdigest()
 
 
+class CheckpointError(Exception):
+    """Replay corruption invalidates the fit, not just one optimizer starting point."""
+
+
 class PredictionError(ValueError):
     def __init__(self, condition_id, stage, message, *, observation_id=None, time_s=None):
         super().__init__(message)
@@ -442,6 +446,25 @@ def _share_coverage_integrations(plan, observations):
     )
 
 
+def _check_replayed_condition(request, output):
+    times = request["sample_times_s"]
+    expected = sorted({*times, request["time_s"]}) if times else []
+    names = request["initial"].keys()
+    if (
+        [sample["time_s"] for sample in output["history"]] != expected
+        or output["coverage"].keys() != names
+        or output["yield_per_site"].keys() != request["species"].keys() - names
+        or output["residual_tolerance_s_inv"] != request["residual_tolerance_s_inv"]
+    ):
+        raise CheckpointError("checkpoint_condition_mismatch")
+    for pool, capacity in request["pools"].items():
+        sites = {name: request["species"][name]["sites"].get(pool, 0) for name in names}
+        for row in (output, *output["history"]):
+            total = math.fsum(row["coverage"][name] * count for name, count in sites.items())
+            if not math.isclose(total, capacity, rel_tol=1e-8, abs_tol=1e-11 * min(1, capacity)):
+                raise CheckpointError("checkpoint_site_balance_mismatch")
+
+
 def predict(prepared, parameters, values, solve: Callable, *, with_endpoints=False):
     network = fitted_network(prepared, parameters, values)
     energy_key = digest(
@@ -461,8 +484,11 @@ def predict(prepared, parameters, values, solve: Callable, *, with_endpoints=Fal
         try:
             request = dict(network, time_s=time, sample_times_s=list(samples))
             key = digest([energy_key, time, samples, with_endpoints])
+            integrated = False
 
             def integrate(request=request):
+                nonlocal integrated
+                integrated = True
                 raw = open_transient(request)
                 fields = (
                     "history",
@@ -479,6 +505,8 @@ def predict(prepared, parameters, values, solve: Callable, *, with_endpoints=Fal
                 return {k: raw[k] for k in fields}
 
             outputs[time] = solve(key, integrate)
+            if not integrated:
+                _check_replayed_condition(request, outputs[time])
         except (ValueError, ArithmeticError, RuntimeError) as exc:
             raise PredictionError(item.id, "forward_solver", str(exc), time_s=time) from exc
     if coverage_times:

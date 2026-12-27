@@ -544,11 +544,17 @@ def molecular_transient(data, *, validate_only=False):
         not isinstance(input_thermal, dict) or input_enthalpies is None
     ):
         raise ValueError("independent_gibbs_entropy_requires_complete_enthalpy_evidence")
+    by_species = {}
+    for conformer in report["conformers"]:
+        by_species.setdefault(conformer["species"], []).append(conformer)
+    if by_species.keys() != report["ensembles"].keys():
+        raise ValueError("incomplete_ensemble")
     for name, entry in report["ensembles"].items():
-        rows = [r for r in report["conformers"] if r["species"] == name]
+        rows = by_species[name]
         if (
-            not rows
-            or entry["status"] != "complete"
+            entry["status"] != "complete"
+            or type(entry["requested"]) is not int
+            or type(entry["used"]) is not int
             or not len(rows) == entry["requested"] == entry["used"]
         ):
             raise ValueError("incomplete_ensemble")
@@ -556,8 +562,15 @@ def molecular_transient(data, *, validate_only=False):
         terms, state_enthalpies, state_entropies = [], [], []
         for row in rows:
             key = (row["sha256"], row["segment_index"])
+            state = row["state"]
             if (
                 key in seen
+                or not re.fullmatch(r"[0-9a-f]{64}", row["sha256"])
+                or not isinstance(state, list)
+                or len(state) != 2
+                or any(type(v) is not int for v in state)
+                or state[1] < 1
+                or state != rows[0]["state"]
                 or row["status"] != "used"
                 or type(row["segment_index"]) is not int
                 or row["segment_index"] < 0
@@ -571,7 +584,9 @@ def molecular_transient(data, *, validate_only=False):
                 k in row for k in ("observed_pressure_atm", "observed_temperature_k")
             )
             if (report.get("reader") or has_observed_state) and (
-                not math.isclose(row["observed_temperature_k"], t, rel_tol=0, abs_tol=1e-3)
+                type(row["observed_temperature_k"]) not in (int, float)
+                or type(row["observed_pressure_atm"]) not in (int, float)
+                or not math.isclose(row["observed_temperature_k"], t, rel_tol=0, abs_tol=1e-3)
                 or not math.isclose(
                     row["observed_pressure_atm"], pressure, rel_tol=0, abs_tol=pressure_tol
                 )
@@ -580,7 +595,14 @@ def molecular_transient(data, *, validate_only=False):
             electronic_shift = _electronic_shift(row, c)
             rotor_shift = _rotor_shift(row, c)
             if (
-                not math.isclose(row["standard_shift_hartree"], shift, abs_tol=1e-10)
+                any(
+                    type(row[k]) not in (int, float) or not math.isfinite(row[k])
+                    for k in (
+                        "standard_shift_hartree", "printed_g_hartree", "electronic_hartree",
+                        "thermal_correction_hartree", "g_hartree", "qh_shift_hartree", "bsse_hartree",
+                    )
+                )
+                or not math.isclose(row["standard_shift_hartree"], shift, abs_tol=1e-10)
                 or not math.isclose(
                     g,
                     row["electronic_hartree"] + row["thermal_correction_hartree"],
@@ -644,7 +666,9 @@ def molecular_transient(data, *, validate_only=False):
                     )
                 thermal_sources.setdefault(name, []).append(source)
         energies[name] = float(origin - rt * logsumexp(terms))
-        if not math.isclose(energies[name], entry["g_hartree"], rel_tol=0, abs_tol=1e-9):
+        if type(entry["g_hartree"]) not in (int, float) or not math.isclose(
+            energies[name], entry["g_hartree"], rel_tol=0, abs_tol=1e-9
+        ):
             raise ValueError("inconsistent_ensemble_energy")
         sources[name] = rows
         if input_enthalpies is not None:
@@ -682,7 +706,7 @@ def molecular_transient(data, *, validate_only=False):
             r["status"] != "complete"
             or list(r["reactants"].values()) != [1]
             or list(r["products"].values()) != [1]
-            or any(type(v) is bool for side in ("reactants", "products") for v in r[side].values())
+            or any(type(v) is not int for side in ("reactants", "products") for v in r[side].values())
         ):
             raise ValueError("complete_unimolecular_step_required")
         a, b, ts = next(iter(r["reactants"])), next(iter(r["products"])), r["ts"]
@@ -730,7 +754,7 @@ def molecular_transient(data, *, validate_only=False):
             ("reverse_barrier", rev),
             ("delta_g", fwd - rev),
         ):
-            if not math.isclose(
+            if type(r[field + "_kj_mol"]) not in (int, float) or not math.isclose(
                 r[field + "_kj_mol"], value * elementary_charge * Avogadro / 1000, abs_tol=1e-6
             ):
                 raise ValueError("inconsistent_reaction_energy")

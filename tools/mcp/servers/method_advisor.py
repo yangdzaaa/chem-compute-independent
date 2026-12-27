@@ -65,7 +65,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             "method_advisor_missing_evidence",
-            "List missing evidence for a proposed method.",
+            "Compare explicit evidence IDs. No requirements give REVIEW, gaps give BLOCK, a complete list gives PASS. This does not validate the method.",
             object_schema(
                 {
                     "evidence_refs": {"type": "array", "items": {"type": "string"}},
@@ -152,9 +152,14 @@ def method_advisor_resource_risk(arguments: JsonDict) -> JsonDict:
 
 
 def method_advisor_missing_evidence(arguments: JsonDict) -> JsonDict:
-    evidence = {str(ref) for ref in arguments.get("evidence_refs") or []}
-    required = [str(ref) for ref in arguments.get("required_refs") or []]
-    missing = [ref for ref in required if ref not in evidence]
+    refs = arguments.get("evidence_refs") or []
+    required = arguments.get("required_refs") or []
+    if any(not isinstance(ref, str) or not ref.strip() for ref in (*refs, *required)):
+        return boundary({"missing": [], "blockers": ["invalid_evidence_reference"]}, status="BLOCK")
+    if not required:
+        return boundary({"missing": [], "warnings": ["required_refs_unspecified"]}, status="REVIEW")
+    evidence = set(refs)
+    missing = [ref for ref in dict.fromkeys(required) if ref not in evidence]
     return boundary({"missing": missing}, status="PASS" if not missing else "BLOCK")
 
 

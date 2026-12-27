@@ -5,6 +5,7 @@ import math
 from collections import Counter
 from pathlib import Path
 
+from chem_compute_core.file_output import write_new_text
 from chem_mcp_shared import JsonDict, ToolSpec, object_schema
 
 HARTREE_TO_KJMOL = 2625.49962
@@ -120,7 +121,11 @@ def tools() -> list[ToolSpec]:
 
 def profile_schema(extra: JsonDict | None = None) -> JsonDict:
     props: JsonDict = {
-        "nodes": {"type": "array", "items": {"type": "object"}},
+        "nodes": {
+            "type": "array", "items": {"type": "object"},
+            "description": "Use unique labels. For G or H tables supply explicit energy_hartree "
+            "and a common positive temperature_k. Never infer thermal values from SCF.",
+        },
         "required_labels": {"type": "array", "items": {"type": "string"}},
     }
     props.update(extra or {})
@@ -388,14 +393,60 @@ def _isotope_case_evidence(run):
     return (graphs, models), masses
 
 
+def _excluded(node):
+    return (
+        node.get("verified", True) is not True
+        or node.get("identity_valid", True) is not True
+        or str(node.get("scientific_gate_status", "")).strip().upper()
+        in {"BLOCK", "BLOCKED", "FAIL", "FAILED", "REJECTED"}
+    )
+
+
+def _finite_number(value):
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _reference_matches(key, expected, actual):
+    if key in {"charge", "multiplicity"}:
+        if type(expected) is not int or type(actual) is not int:
+            return False
+        if key == "multiplicity" and expected < 1:
+            return False
+    elif key == "temperature_k":
+        if not _finite_number(expected) or not _finite_number(actual) or expected <= 0:
+            return False
+    elif key in {"method", "energy_kind", "geometry_hash"}:
+        if not isinstance(expected, str) or not expected.strip():
+            return False
+    return expected is not None and expected != "" and expected == actual
+
+
+def _thermal_node(node):
+    return str(node.get("energy_kind", "")).strip().lower() in {
+        "g", "h", "gibbs", "enthalpy", "free_energy", "gibbs_free_energy",
+    }
+
+
 def reaction_profile_energy_table(arguments: JsonDict) -> JsonDict:
     raw = arguments.get("nodes") or []
+    if arguments.get("required_labels"):
+        inventory = reaction_profile_missing_nodes(arguments)
+        if inventory["status"] == "BLOCK":
+            return boundary(
+                {"blockers": ["incomplete_node_inventory"], "missing": inventory["missing"], "table": []},
+                status="BLOCK", side_effect_level="P0_readonly",
+            )
     mixed = [
         field
         for field in ("energy_kind", "method", "temperature_k")
         if any(field in n for n in raw)
-        and (any(n.get(field) is None for n in raw) or len({str(n[field]) for n in raw}) > 1)
+        and not all(_reference_matches(field, raw[0].get(field), n.get(field)) for n in raw)
     ]
+    if raw and _thermal_node(raw[0]) and "temperature_k" not in raw[0]:
+        mixed.append("temperature_k")
     if mixed:
         return boundary(
             {"blockers": ["incomparable_reference_data"], "fields": mixed, "table": []},
@@ -406,6 +457,10 @@ def reaction_profile_energy_table(arguments: JsonDict) -> JsonDict:
     if (
         any(n["energy_source"] == "unresolved" for n in nodes)
         or len({n["energy_source"] for n in nodes}) > 1
+        or any(_excluded(node) for node in raw)
+        or any("label" in node and not isinstance(node["label"], str) for node in raw)
+        or len({node["label"] for node in nodes}) != len(nodes)
+        or any(not node["label"].strip() for node in nodes)
     ):
         return boundary(
             {"blockers": ["incompatible_or_incomplete_energy_sources"], "table": []},
@@ -425,14 +480,20 @@ def reaction_profile_energy_table(arguments: JsonDict) -> JsonDict:
             status="BLOCK",
             side_effect_level="P0_readonly",
         )
+    if len(energies) != len(nodes):
+        return boundary(
+            {"blockers": ["incomplete_node_energies"], "table": []},
+            status="BLOCK", side_effect_level="P0_readonly",
+        )
     reference = min(energies)
     table = []
     for index, node in enumerate(nodes):
-        rel = (
-            None
-            if node["energy_hartree"] is None
-            else (node["energy_hartree"] - reference) * HARTREE_TO_KJMOL
-        )
+        rel = (node["energy_hartree"] - reference) * HARTREE_TO_KJMOL
+        if not math.isfinite(rel):
+            return boundary(
+                {"blockers": ["relative_energy_out_of_range"], "table": []},
+                status="BLOCK", side_effect_level="P0_readonly",
+            )
         table.append({**node, "index": index, "relative_kj_mol": rel})
     return boundary(
         {"table": table, "reference_energy_hartree": reference},
@@ -443,19 +504,26 @@ def reaction_profile_energy_table(arguments: JsonDict) -> JsonDict:
 
 def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
     nodes = arguments.get("nodes") or []
+    identifiers = [node["label"] for node in nodes if "label" in node]
+    identifiers.extend(arguments.get("required_labels") or [])
+    identifiers.extend(arguments.get("reference_requirements") or {})
+    for hypothesis in arguments.get("hypotheses", []):
+        identifiers.append(hypothesis["name"])
+        for key in ("required_labels", "references", "barriers", "solvation", "controls"):
+            identifiers.extend(hypothesis.get(key) or [])
+    if any(not isinstance(key, str) or not key.strip() for key in identifiers):
+        return boundary(
+            {"blockers": ["invalid_node_identifier"], "missing": [], "node_inventory": "incomplete",
+             "mechanism": "not_evaluated", "mechanism_evidence": "insufficient_evidence"},
+            status="BLOCK", side_effect_level="P0_readonly",
+        )
     counts = Counter(str(node["label"]) for node in nodes if node.get("label"))
     labels = set(counts)
     duplicate_labels = {label for label, count in counts.items() if count > 1}
     unusable = {
         node["label"]
         for node in nodes
-        if node.get("label")
-        and (
-            node.get("verified") is False
-            or node.get("identity_valid") is False
-            or str(node.get("scientific_gate_status", "")).upper()
-            in {"BLOCK", "BLOCKED", "FAIL", "FAILED", "REJECTED"}
-        )
+        if node.get("label") and _excluded(node)
     }
     labels.difference_update(duplicate_labels | unusable)
     required = [str(label) for label in arguments.get("required_labels") or []]
@@ -463,6 +531,9 @@ def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
     conflicts = {label: ["ambiguous"] for label in duplicate_labels}
     for label, expected in requirements.items():
         required.append(label)
+        if not isinstance(expected, dict):
+            conflicts[label] = ["invalid_reference_requirement"]
+            continue
         matches = [node for node in nodes if node.get("label") == label]
         fields = {"method", "charge", "multiplicity", "energy_kind", "geometry_hash", *expected}
         if expected.get("energy_kind") != "electronic":
@@ -473,7 +544,7 @@ def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
             mismatch = sorted(
                 key
                 for key in fields
-                if expected.get(key) in (None, "") or matches[0].get(key) != expected[key]
+                if not _reference_matches(key, expected.get(key), matches[0].get(key))
             )
             if mismatch:
                 conflicts[label] = mismatch
@@ -483,7 +554,8 @@ def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
     verified = {
         node["label"]
         for node in nodes
-        if node.get("label") in labels and node.get("verified") is True and node.get("evidence_ref")
+        if node.get("label") in labels and node.get("verified") is True
+        and isinstance(node.get("evidence_ref"), str) and node["evidence_ref"].strip()
     }
     declared = {}
     evidence_gaps = {}
@@ -596,12 +668,10 @@ def reaction_profile_plot_data(arguments: JsonDict) -> JsonDict:
         for row in table.get("table", [])
         if row.get("relative_kj_mol") is not None
     ]
-    if arguments.get("output_path"):
-        path = Path(str(arguments["output_path"])).resolve()
-        path.parent.mkdir(parents=True, exist_ok=True)
+    if table["status"] == "ok" and arguments.get("output_path"):
+        path = Path(str(arguments["output_path"])).absolute()
         try:
-            with path.open("x", encoding="utf-8") as handle:
-                handle.write(json.dumps({"points": points}, indent=2))
+            write_new_text(path, json.dumps({"points": points}, indent=2))
         except FileExistsError:
             return boundary(
                 {"blockers": ["local_output_exists"]},
@@ -620,8 +690,20 @@ def normalize_nodes(raw_nodes: list[object]) -> list[JsonDict]:
     for raw in raw_nodes:
         if not isinstance(raw, dict):
             continue
-        parsed = raw.get("parsed") if isinstance(raw.get("parsed"), dict) else raw
-        family = parsed.get("family_evidence") or {}
+        node = {
+            "label": str(raw.get("label", raw.get("task_id") or len(nodes))),
+            "energy_hartree": None,
+            "gate_status": raw.get("scientific_gate_status"),
+            "energy_source": "unresolved",
+        }
+        nodes.append(node)
+        parsed = raw.get("parsed", raw)
+        if not isinstance(parsed, dict):
+            continue
+        family = parsed.get("family_evidence", {})
+        printed = parsed.get("printed_electronic", {})
+        if not isinstance(family, dict) or not isinstance(printed, dict):
+            continue
         oniom = (
             "oniom_gridpoints" in family
             or family.get("oniom_extrapolated_energy_hartree") is not None
@@ -634,27 +716,25 @@ def normalize_nodes(raw_nodes: list[object]) -> list[JsonDict]:
         energy = parsed.get("last_scf_energy_hartree")
         if oniom or cp or parsed.get("energy_scope") == "qmmm":
             energy, source = None, "unresolved"
-            if oniom and not cp and family.get("oniom_layers_complete"):
+            if oniom and not cp and family.get("oniom_layers_complete") is True:
                 energy = family.get("oniom_extrapolated_energy_hartree")
                 source = "oniom_extrapolated"
-            elif cp and not oniom and family.get("bsse_energy_hartree") is not None:
+            elif cp and not oniom and _finite_number(family.get("bsse_energy_hartree")):
                 energy = family.get("counterpoise_corrected_energy_hartree")
                 source = "counterpoise_corrected"
-            if energy is None or raw.get("scientific_gate_status") == "BLOCK":
+            if energy is None or _thermal_node(raw):
                 source = "unresolved"
-        elif totals := (parsed.get("printed_electronic") or {}).get("correlated_total_hartree"):
+        elif _thermal_node(raw):
+            energy, source = raw.get("energy_hartree"), "explicit_thermal"
+        elif totals := printed.get("correlated_total_hartree"):
             level = raw.get("level")
-            energy = totals.get(level)
+            energy = totals.get(level) if isinstance(totals, dict) and isinstance(level, str) else None
             source = level if energy is not None else "unresolved"
         elif energy is None:
             energy = raw.get("energy_hartree")
-        nodes.append(
-            {
-                "label": str(raw.get("label") or raw.get("task_id") or len(nodes)),
-                "energy_hartree": float(energy) if energy is not None else None,
-                "gate_status": raw.get("scientific_gate_status"),
-                "energy_source": source,
-            }
+        node.update(
+            energy_hartree=float(energy) if _finite_number(energy) else None,
+            energy_source=source,
         )
     return nodes
 
