@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import copy
+from collections.abc import Mapping, Sequence
 import hashlib
 import json
 import math
@@ -15,9 +16,13 @@ import shutil
 import tempfile
 import threading
 import time
+from typing import Never, NotRequired, TypedDict
 
 import numpy as np
-from .analysis_result_wire import packed_values, packed_mask, write_domain_record, read_domain_record, sha256_file, cube_export_file
+from .analysis_result_wire import (
+    CubeExport, PackedArray, cube_export_file, packed_mask, packed_values,
+    read_domain_record, sha256_file, write_domain_record,
+)
 from .multiwfn_progress import report_progress
 from .multiwfn_resources import resolve_resources, _values, require_native_binary_grant
 from .orbitals import inspect_wavefunction
@@ -37,6 +42,36 @@ SYMBOLS = ('X H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Sc Ti V Cr Mn F
 
 class InteractionError(SurfaceError):
     pass
+
+
+class _Grid(TypedDict):
+    dimensions: Sequence[int]
+
+
+class _FieldDescriptor(TypedDict):
+    grid: _Grid
+    validDomain: NotRequired[Mapping[str, object]]
+    valuesBinary: NotRequired[PackedArray]
+
+
+class _CompletedField(TypedDict):
+    analysisId: str
+    path: str
+    revision: str
+    metadataPath: str
+    metadataBytes: int
+    metadataRevision: str
+    descriptor: _FieldDescriptor
+
+
+class _AnalysisStamp(TypedDict):
+    requestId: str
+    analysisId: str
+
+
+class _CubeRequest(TypedDict):
+    stamp: _AnalysisStamp
+    fieldId: str
 
 
 class _ObservedOutputQueue(queue.Queue):
@@ -59,15 +94,15 @@ class _InteractionNativeProcess(NativeSurfaceProcess):
         return super().stop()
 
 
-def reject(code, message):
+def reject(code: str, message: str) -> Never:
     raise InteractionError('interaction-' + code, message)
 
 
-def bounded_id(value):
+def bounded_id(value: object) -> bool:
     return isinstance(value, str) and 0 < len(value) <= 200 and not any(ord(c) < 32 for c in value)
 
 
-def context_of(stamp):
+def context_of(stamp: Mapping[str, object]) -> dict[str, object]:
     return {key: value for key, value in stamp.items() if key not in ('requestId', 'analysisId')}
 
 
@@ -122,7 +157,8 @@ def grid_answers(quality):
     if mode in ('low', 'medium', 'high') and set(quality) == {'mode'}:
         return [{'low': '1', 'medium': '2', 'high': '3'}[mode]]
     spacing = quality.get('spacingBohr')
-    if mode == 'spacing' and set(quality) == {'mode', 'spacingBohr'} and type(spacing) in (int, float) and math.isfinite(spacing) and spacing > 0:
+    if (mode == 'spacing' and set(quality) == {'mode', 'spacingBohr'}
+            and (type(spacing) is int or type(spacing) is float) and math.isfinite(spacing) and spacing > 0):
         return ['4', np.format_float_positional(float(spacing), unique=True, trim='k')]
     dimensions = quality.get('dimensions')
     if mode == 'dimensions' and set(quality) == {'mode', 'dimensions'} and isinstance(dimensions, list) and len(dimensions) == 3 and all(type(value) is int and value >= 2 for value in dimensions):
@@ -257,7 +293,8 @@ class InteractionAnalysisSession:
         self.root = Path(request['workspacePath']).resolve(); self.root.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock(); self.cancelled = threading.Event(); self.closed = False; self.epoch = 0
         self.native = None; self.progress_callback = None; self.backend = dict(name='Multiwfn', version='not-started')
-        self.fields = {}; self.generations = {}; self.work_count = 0; self.native_history = []; self.source_stat = None
+        self.fields: dict[str, _CompletedField] = {}
+        self.generations = {}; self.work_count = 0; self.native_history = []; self.source_stat = None
         if self.source.get('kind') == 'wavefunction':
             self.source_path = Path(self.source['sourcePath']).resolve()
             self.metadata = inspect_wavefunction(self.source_path)
@@ -315,7 +352,7 @@ class InteractionAnalysisSession:
                 resources[key] = grant[key]
         self.resources = resources; self.settings = settings; self.parameters = effective_parameters(settings)
 
-    def _current(self, epoch=None):
+    def _current(self, epoch: int | None = None) -> None:
         if self.closed or self.cancelled.is_set() or epoch is not None and epoch != self.epoch:
             reject('cancelled', 'This interaction operation is closed, stopped or no longer current.')
         if self.source_stat is not None:
@@ -323,7 +360,7 @@ class InteractionAnalysisSession:
             if (stat.st_size, stat.st_mtime_ns) != self.source_stat:
                 reject('source-changed', 'The immutable registered wavefunction changed; open a new session.')
 
-    def _check_stamp(self, stamp):
+    def _check_stamp(self, stamp: object) -> None:
         self._current()
         if not isinstance(stamp, dict) or not bounded_id(stamp.get('requestId')) or not bounded_id(stamp.get('analysisId')) or context_of(stamp) != self.context:
             reject('stamp', 'Interaction request belongs to another source/frame/document generation.')
@@ -595,7 +632,7 @@ class InteractionAnalysisSession:
         finally:
             self._stop_owned(native)
 
-    def _completed_field(self, field_id, analysis_id):
+    def _completed_field(self, field_id: str, analysis_id: str) -> _CompletedField:
         item = self.fields.get(field_id)
         if item is None or item['analysisId'] != analysis_id:
             reject('field', 'This field is not a completed artifact owned by the requested analysis.')
@@ -645,7 +682,7 @@ class InteractionAnalysisSession:
         return dict(stamp=copy.deepcopy(request['stamp']), method=saved['method'], fragments=copy.deepcopy(saved['fragments']), quality=copy.deepcopy(saved['quality']),
                     fields=fields, mapping=mapping, integrals=copy.deepcopy(saved['integrals']), provenance=copy.deepcopy(saved['provenance']))
 
-    def export_cube(self, request):
+    def export_cube(self, request: _CubeRequest) -> CubeExport:
         self._check_stamp(request['stamp'])
         item = self._completed_field(request.get('fieldId'), request['stamp']['analysisId'])
         path = Path(item['path']); metadata = Path(item['metadataPath'])
