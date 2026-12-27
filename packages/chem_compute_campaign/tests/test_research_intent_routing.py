@@ -1,0 +1,128 @@
+"""Exercise the researcher's requested operation independently of method keywords."""
+import pytest
+from chem_compute_campaign.autonomous_planning import (
+    AutonomousResearchRequest,
+    build_autonomous_research_plan,
+)
+
+
+def plan(question, materials=(), **scope):
+    return build_autonomous_research_plan(
+        AutonomousResearchRequest(
+            research_question=question, materials=list(materials), execute_requested=True,
+            available_resources={"project_root": "/project", **scope},
+        )
+    )
+
+
+@pytest.mark.parametrize(("question", "kind"), [
+    ("检查一下这个 VASP 作业是不是卡住了", "project_status"),
+    ("看一下结构是否正常\uff0cvef.pl 看力有没有下降\uff0cOSZICAR 每个离子步电子步是否跑满", "quantum_output_analysis"),
+    ("检查 VASP 的 OUTCAR 和 OSZICAR 收敛情况", "quantum_output_analysis"),
+    ("Ag(111) 上 NO3 的吸附能怎么计算", "surface_adsorption"),
+    ("用 VASP 优化 Ag(111) 上的 NO3\uff0c完成后接静态单点\uff0c再算频率", "vasp_relax_static_frequency"),
+    ("将这个 CONTCAR 续算 100 步", "project_recovery"),
+    ("把没有收敛的任务接着跑\uff0c已经完成的不要重投", "project_recovery"),
+    ("只读取本地 DOSCAR\uff0c画 DOS 和 PDOS", "quantum_output_analysis"),
+    ("计算吸附能\uff0c不要跑 NEB", "surface_adsorption"),
+    ("比较 Cu 和 Ag 在 TiO2 上的单原子稳定性和团簇形成能", "site_stability"),
+    ("用 NEB 算表面扩散势垒", "diffusion"),
+    ("用 Gaussian 优化这个分子并计算频率", "thermochemistry"),
+    ("用 ORCA 做一个单点能", "single_point_energy"),
+    ("把已有的 Gaussian 日志提取成自由能", "quantum_output_analysis"),
+    ("用 GROMACS 跑一段分子动力学", "molecular_dynamics"),
+    ("对已有的轨迹计算扩散系数", "md_trajectory_analysis"),
+    ("用 MACE 对 20 个构型预优化\uff0c然后挑 3 个用 VASP 精修", "ml_dft_screening"),
+    ("计算不同电位和 pH 下的覆盖度与选择性", "surface_coverage"),
+    ("做一张 CHE 自由能图", "che_free_energy"),
+    ("只看 Slurm 队列\uff0c不要提交计算", "scheduler_status"),
+])
+def test_chinese_request_route(question, kind):
+    result = plan(question)
+    assert result.research_task_kind == kind
+    assert not any(step.stage_kind == "submit" for step in result.steps)
+    assert result.steps or result.needs_information
+
+
+@pytest.mark.parametrize("question", [
+    "用 ORCA 做一个单点能", "Calculate single-point energy with ORCA", "计算单点能",
+])
+def test_orca_native_input_and_all_downstream_steps(question):
+    result = plan(question, ["orca.inp"], engine="orca", input_path="orca.inp",
+                  target="cluster", backend="remote", remote_workdir="/jobs/orca")
+    assert not result.needs_information
+    assert [step.stage_kind for step in result.steps] == ["prepare", "submit", "monitor", "collect", "analyze"]
+    assert all(step.arguments["engine"] == "orca" for step in result.steps)
+    assert result.steps[0].arguments["input_path"] == "orca.inp"
+    assert all("input_path" not in step.arguments for step in result.steps[1:])
+    assert {route.engine for route in result.route_candidates} == {"orca"}
+    assert {method.engine for method in result.candidate_methods} == {"orca"}
+
+
+@pytest.mark.parametrize("q,engine,path", [
+    ("ORCA 单点能", "gaussian", "a.inp"),
+    ("用 Gaussian 算单点能", "orca", "a.inp"),
+    ("用 ORCA 计算单点能", "orca", "a.gjf"),
+    ("用 VASP 计算单点能", "vasp", "a.com"),
+])
+def test_conflicts_never_dispatch(q, engine, path):
+    result = plan(q, [path], engine=engine)
+    assert not result.steps and result.needs_information
+
+
+@pytest.mark.parametrize("q", [
+    "不要提交\uff0c只检查 VASP 静态单点能输入",
+    "只检查 VASP 静态单点输入",
+    "Check VASP single point input only, do not submit",
+])
+def test_preflight_only(q):
+    result = plan(q, ["slab/POSCAR"], engine="vasp", input_path="slab/POSCAR")
+    assert not result.needs_information
+    step, = result.steps
+    assert step.tool_name == "chem_compute_project_prepare"
+    assert step.arguments["engine"] == "vasp" and step.arguments["execute"] is False
+    assert step.arguments["input_path"] == "slab/POSCAR"
+
+
+@pytest.mark.parametrize("q", [
+    "从已有 Gaussian 日志提取自由能", "把已有的 Gaussian 日志提取成自由能",
+    "Extract Gibbs free energy from an existing Gaussian log",
+])
+def test_thermochemistry_from_existing_log(q):
+    result = plan(q, ["water.gjf"], log_path="water.log")
+    step, = result.steps
+    assert step.tool_name == "chem_compute_project_analyze"
+    assert step.arguments["engine"] == "gaussian"
+    assert step.arguments["log_path"] == "water.log"
+    assert not result.needs_information
+
+
+@pytest.mark.parametrize("question", ["对已有的轨迹计算扩散系数", "Compute diffusion coefficient from existing MD trajectory"])
+def test_trajectory_not_surface_neb(question):
+    result = plan(question, ["traj.xtc"], engine="md", analysis_source_path="traj.xtc", analysis_kind="msd")
+    assert not result.steps and "gromacs_tpr_path_required" in result.needs_information
+    assert "materials_or_structure_source" not in result.needs_information
+    assert result.research_task_kinds == ["md_trajectory_analysis"]
+    complete = plan(question, ["traj.xtc"], engine="md", analysis_source_path="traj.xtc",
+                    target="cluster", resources={"ntasks": 1}, tpr_path="run.tpr",
+                    remote_workdir="/scratch/run", analysis_output_name="msd.xvg",
+                    analysis_selection="System", analysis_start_ps=0.0, analysis_end_ps=100.0,
+                    msd_restart_ps=1.0, msd_max_lag_ps=50.0, msd_fit_start_ps=5.0, msd_fit_end_ps=45.0)
+    assert not complete.needs_information
+    step, = complete.steps
+    assert step.stage_kind == "analyze" and step.arguments["analysis_kind"] == "msd"
+
+
+@pytest.mark.parametrize("q", ["计算吸附能\uff0c不要跑 NEB", "Calculate adsorption energy without NEB"])
+def test_excluded_neb(q):
+    result = plan(q, ["adsorbate/POSCAR"])
+    assert result.research_task_kinds == ["surface_adsorption"]
+    assert result.steps and result.steps[0].arguments["engine"] == "vasp"
+
+
+@pytest.mark.parametrize("q", ["只看 Slurm 队列\uff0c不要提交计算", "检查一下这个 VASP 作业是不是卡住了"])
+def test_read_only_status(q):
+    step, = plan(q, task_id="current", target="cluster").steps
+    assert step.tool_name == "chem_compute_project_status"
+    assert step.arguments["task_id"] == "current"
+    assert step.arguments["include_progress"] is ("Slurm" not in q)

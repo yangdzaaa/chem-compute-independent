@@ -15,6 +15,32 @@ class _GoalClassification:
     target_properties: list[str]
 
 
+def _positive_goal(text: str) -> str:
+    """Remove excluded methods only. Preserve the user's positive request in the same clause."""
+    return re.sub(
+        r"(?:不要|不用|无需|不需要|禁止|不做|不跑|不算|不使用|排除|"
+        r"\b(?:without|no|exclude|do not|don't)\b)\s*"
+        r"(?:(?:再|重新)?(?:跑|算|做|计算|进行|运行|使用|提交)|(?:running|using|run|use)\s+)?\s*"
+        r"(?:ci[- ]?neb|neb|gaussian|orca|vasp|gromacs|扩散(?:势垒)?|单点(?:能)?|频率|吸附能)"
+        r"(?![a-z0-9_])", " ", text.casefold(),
+    )
+
+
+def _operation_kind(goal: str) -> str | None:
+    """Recognize project operations before matching method words like 'single point'."""
+    if re.search(r"(?:只看|查看|检查|查询|列出|show|inspect|check).{0,16}(?:队列|queue|squeue)", goal):
+        return "scheduler_status"
+    if re.search(r"续算|接着跑|继续计算|重启计算|\b(?:resume|restart)\b", goal):
+        return "project_recovery"
+    if re.search(r"卡住|作业状态|任务进度|\b(?:stalled|job status)\b", goal):
+        return "project_status"
+    if re.search(r"检查|核对|验证|预检|\b(?:check|validate|preflight)\b", goal) and re.search(
+        r"输入|incar|kpoints|potcar|\binputs?\b", goal
+    ):
+        return "input_check"
+    return None
+
+
 def _classify_goal(user_goal_text: str) -> _GoalClassification:
     """Recognize planning topics, without inferring final models or parameters.
 
@@ -22,7 +48,34 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
     boundaries so e.g. "dosage" and "circuit" cannot select DOS and IRC routes.
     Multiple independent topics remain visible to the planning entry point.
     """
-    goal = user_goal_text.casefold()
+    goal = _positive_goal(user_goal_text)
+    operation = _operation_kind(goal)
+    if operation:
+        return _GoalClassification(operation, operation, {"system_class": "project"}, [operation])
+    trajectory_diffusion = bool(
+        re.search(r"轨迹|trajectory|trajectories|\.xtc|\.trr", goal)
+        and re.search(r"扩散系数|diffusion coefficient|diffusivity", goal)
+    )
+    if trajectory_diffusion:
+        goal = re.sub(r"扩散系数|diffusion coefficients?|diffusivity", " msd ", goal)
+    if re.search(r"gaussian|orca", goal) and re.search(
+        r"优化.{0,12}频率|optimi[sz].{0,24}frequenc", goal
+    ):
+        goal += " thermochemistry"
+    if "vasp" in goal and "优化" in goal and "静态" in goal and "频率" in goal:
+        return _GoalClassification("vasp_relax_static_frequency", "relax → static → frequency",
+                                   {"system_class": "periodic_solid"}, ["structure", "energy", "frequencies"])
+    if "团簇" in goal and "形成能" in goal and "稳定性" in goal:
+        return _GoalClassification("site_stability", "site and cluster stability",
+                                   {"system_class": "surface"}, ["formation_energy", "site_stability"])
+    if "vasp" in goal and re.search(r"mace|sevennet|mlip|机器学习势", goal) and re.search(
+        r"预优化|筛选|筛查|screen|pre.?relax", goal
+    ):
+        return _GoalClassification("ml_dft_screening", "ML screening and DFT refinement",
+                                   {"system_class": "candidate_set"}, ["ranking", "dft_energy"])
+    if _goal_has_term(goal, "che") and re.search(r"自由能|free energy", goal):
+        return _GoalClassification("che_free_energy", "computational hydrogen electrode",
+                                   {"system_class": "electrochemistry"}, ["free_energy_diagram"])
     rules = (
         (
             "md_trajectory_analysis",
@@ -171,6 +224,9 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
                 "single point",
                 "sp energy",
                 "单点能",
+                "静态单点",
+                "orca 单点",
+                "orca单点",
                 "单点计算",
                 "单点能量",
             ),
@@ -270,6 +326,9 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
     kinds = {item[0] for item in matches}
     # Keep the more specific route; do not infer an unrelated extra calculation.
     suppressed: set[str] = set()
+    if (existing_quantum_output and "gaussian" in (output_engines or [])
+            and re.search(r"自由能|free energy|gibbs|热化学|thermochemistry", goal)):
+        suppressed.add("thermochemistry")
     if (
         existing_quantum_output
         and "dos" in output_analyses
@@ -356,6 +415,9 @@ def _quantum_output_request(goal: str) -> tuple[list[str] | None, list[str]]:
             "看看",
             "看一下",
             "读取",
+            "提取",
+            "抽取",
+            "extract",
             "绘图",
         )
     )

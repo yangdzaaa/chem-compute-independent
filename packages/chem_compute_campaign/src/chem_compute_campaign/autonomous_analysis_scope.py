@@ -71,6 +71,16 @@ def _quantum_existing_analysis_scope(
         missing.append("quantum_output_engine_required")
         return scope, missing
     scope["engine"] = engine
+    if engine == "gaussian" and any(
+        term in request.research_question.casefold()
+        for term in ("自由能", "free energy", "gibbs", "热化学", "thermochemistry")
+    ):
+        options = scope.setdefault("analyze_arguments", {})
+        checks = options.get("checks", [])
+        if not isinstance(checks, list) or not all(isinstance(check, str) for check in checks):
+            missing.append("gaussian_log_checks_invalid")
+        elif "thermochemistry" not in checks:
+            options["checks"] = [*checks, "thermochemistry"]
     requested: Any = question.target_system.get("requested_quantum_output_analyses") or []
     # The existing VASP DOS facade retains the general output/convergence
     # observations and adds DOS from the same verified source snapshot.
@@ -462,12 +472,15 @@ def _quantum_stage_arguments(
         for key in ("run_id", "timeout_seconds", "execution_mode")
         if scope.get(key) is not None
     }
+    lease = {key: scope[key] for key in ("project_lease_path", "lease_id") if scope.get(key)}
     prepare = {
         **arguments,
         **controls,
+        **lease,
         **{
             key: scope[key]
             for key in (
+                "input_paths",
                 "remote_root",
                 "remote_workdir",
                 "module",
@@ -526,6 +539,7 @@ def _quantum_stage_arguments(
             {
                 **identity,
                 **controls,
+                **(lease if "include_scheduler" not in fields else {}),
                 **{key: scope[key] for key in fields if scope.get(key) is not None},
             }
         )

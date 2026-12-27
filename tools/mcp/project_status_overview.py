@@ -94,6 +94,13 @@ def _project_records(args):
             if task in seen:
                 raise ValueError("task_bindings_changed_retry_overview")
             seen.add(task)
+            # A local log analysis has no allocation to observe. Explicit task
+            # selections and any submission uncertainty still require accounting.
+            context = record.get("context")
+            if (args.get("status_scope") == "project" and isinstance(context, dict)
+                    and context.get("backend") == "local" and not record.get("job_ids")
+                    and not record.get("submission_uncertain")):
+                continue
             yield record
         if not page["has_more"]:
             if len(seen) != expected_total:

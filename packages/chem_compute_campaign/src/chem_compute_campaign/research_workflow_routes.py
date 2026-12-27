@@ -246,6 +246,24 @@ def _diffusion_routes(question: ResearchQuestionModel) -> list[dict[str, object]
 
 
 def _single_point_energy_routes(question: ResearchQuestionModel) -> list[dict[str, object]]:
+    engine = question.target_system.get("single_point_engine")
+    if engine in {"orca", "vasp"}:
+        return [
+            _route_spec(
+                workflow_type=f"{engine}_single_point",
+                modeling_assumptions=["evaluate the selected native input at fixed geometry"],
+                method_profile_candidates=[f"method.{engine}.single_point.v1"],
+                parameter_decision_candidates=(
+                    ["parameter.orca.method", "parameter.orca.basis_set", "parameter.orca.charge_spin"]
+                    if engine == "orca" else ["parameter.vasp.kpoints", "parameter.vasp.encut"]
+                ),
+                required_capabilities=[f"capability.{engine}.output_parsing", "capability.authorization.compute_gate"],
+                required_tools=[f"tool-audit:{engine}"],
+                required_authorizations=[f"authorization.{engine}_compute"],
+                expected_artifacts=[f"{engine}_input_deck", "scf_energy"],
+                expected_evidence_level="calculation_candidate",
+            )
+        ]
     return [
         _route_spec(
             workflow_type="gaussian_single_point",

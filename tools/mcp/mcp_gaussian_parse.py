@@ -234,7 +234,7 @@ def _project_facade_gaussian_analysis_result(
     thermochemistry = parsed.get("thermochemistry")
     if parsed.get("rotational_temperature_overflow"):
         warnings.append("gaussian_rotational_temperature_overflow")
-    if parsed.get("thermochemistry_requested"):
+    if parsed.get("thermochemistry_requested") or "thermochemistry" in (parsed.get("checks") or {}):
         thermal_count = (
             sum(value is not None for value in thermochemistry.values())
             if isinstance(thermochemistry, dict)

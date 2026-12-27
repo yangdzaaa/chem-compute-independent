@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import posixpath
+import re
 from collections.abc import Sequence
 from copy import deepcopy
 from typing import Any
@@ -19,6 +20,104 @@ from chem_compute_campaign.autonomous_analysis_scope import (
 )
 from chem_compute_campaign.autonomous_models import AutonomousResearchRequest, AutonomousToolStep
 from chem_compute_campaign.autonomous_values import _scope_string, _unique_strings
+from chem_compute_campaign.research_goal_classification import _positive_goal
+
+_PROJECT_OPERATIONS = {"scheduler_status", "project_status", "project_recovery", "input_check"}
+
+
+def _project_operation(
+    request: AutonomousResearchRequest, task_kind: str, *, engine: str | None, plan_id: str
+) -> tuple[list[AutonomousToolStep], list[str]]:
+    """Reuse recorded tasks for observation. Input checks and recovery are previews."""
+    scope = request.available_resources
+    root = _scope_string(scope, "project_root", "workspace_root")
+    if not root:
+        return [], ["project_root_required"]
+    task = _scope_string(scope, "task_id", "logical_task_id")
+    args: dict[str, Any] = {"project_root": root, "execute": False}
+    if task:
+        args["task_id"] = task
+    if task_kind == "input_check":
+        if not engine:
+            return [], ["input_engine_required"]
+        if engine not in {"vasp", "gaussian", "orca"}:
+            return [], ["input_engine_unsupported"]
+        names = _resolve_materials(request)
+        if len(names) > 1:
+            return [], ["single_input_selection_required"]
+        for key in ("backend", "target", "remote_root", "remote_workdir", "resources",
+                    "task_family", "source_directory", "local_bundle_dir", "input_bundle_arguments"):
+            if scope.get(key) is not None:
+                args[key] = deepcopy(scope[key])
+        if names:
+            args["input_path"] = names[0]
+        elif not any(args.get(key) for key in ("source_directory", "local_bundle_dir", "input_bundle_arguments")):
+            return [], ["input_path_required"]
+        args.update(engine=engine, task_id=task or "check-" + plan_id.rsplit(".", 1)[-1][:12])
+        if engine == "vasp" and re.search(r"静态|单点|single[- ]point|static", request.research_question, re.I):
+            args.setdefault("task_family", "static")
+        operation = "prepare"
+    elif task_kind == "project_recovery":
+        if not task:
+            return [], ["source_task_id_required"]
+        if not scope.get("new_task_id"):
+            return [], ["new_task_id_required"]
+        for key in ("new_task_id", "new_remote_workdir", "recovery_mode", "incar_overrides",
+                    "parameter_reasons", "electronic_restart_mode"):
+            if scope.get(key) is not None:
+                args[key] = deepcopy(scope[key])
+        if "contcar" in request.research_question.casefold():
+            if args.get("recovery_mode", "final_geometry") != "final_geometry":
+                return [], ["requested_recovery_mode_conflict"]
+            args.setdefault("recovery_mode", "final_geometry")
+            count = re.search(r"续算\s*([1-9][0-9]*)\s*步", request.research_question)
+            if count:
+                nsw = int(count[1])
+                overrides = args.setdefault("incar_overrides", {})
+                if not isinstance(overrides, dict) or overrides.get("NSW", nsw) != nsw:
+                    return [], ["requested_recovery_steps_conflict"]
+                overrides["NSW"] = nsw
+                args.setdefault("parameter_reasons", {}).setdefault("NSW", count[0])
+        if not args.get("recovery_mode"):
+            return [], ["recovery_mode_required"]
+        operation = "recover"
+    else:
+        if not task and task_kind == "project_status" and not scope.get("task_ids"):
+            return [], ["task_id_required"]
+        if scope.get("task_ids"):
+            args["task_ids"] = scope["task_ids"]
+        elif not task:
+            args["status_scope"] = "project"
+        if engine or not task:
+            args["engine"] = engine or "all"
+        args.update(execute=request.execute_requested, include_progress=task_kind == "project_status")
+        if target := _scope_string(scope, "target", "cluster"):
+            args["target"] = target
+        operation = "status"
+    return [AutonomousToolStep(step_id=task_kind, stage_kind=task_kind, arguments=args,
+                               tool_name="chem_compute_project_" + operation)], []
+
+
+def _requested_engine(request: AutonomousResearchRequest) -> tuple[str | None, list[str]]:
+    """A caller-supplied engine cannot silently override a different named engine."""
+    goal = _positive_goal(request.research_question)
+    named = set(re.findall(r"(?<![a-z0-9_])(vasp|gaussian|orca)(?![a-z0-9_])", goal))
+    declared = _scope_string(request.available_resources, "engine")
+    if declared:
+        named.add(declared.casefold())
+    if len(named) > 1:
+        return None, ["requested_engine_conflict"]
+    return next(iter(named), None), []
+
+
+def _forbids_submission(question: str) -> bool:
+    return bool(re.search(
+        r"(?:不要|无需|禁止|不得|不再|不用|不必|不需要|别|不)\s*(?:重新|再次|自动|再)?\s*(?:提交|投递|重投|运行计算)|"
+        r"只(?:分析|检查|查看|读|看|提取|解析|生成输入|预览)|怎么计算|如何计算|"
+        r"(?:不要|不必|禁止|不再|不要再|不用|别|无需)\s*(?:跑|重算|重做|计算|执行)(?!\s*(?:ci-?)?neb)|"
+        r"\b(?:do not|don't|never|without|no)\s+(?:submit(?:ting)?|submission|running|rerun)|"
+        r"\b(?:read[- ]only|dry[- ]run|how (?:do I|to) calculate)\b", question, re.I,
+    ))
 
 _EXECUTABLE_TASK_FAMILIES = frozenset(
     {
@@ -41,6 +140,7 @@ def _default_tool_steps(
     research_task_kind: str,
     plan_id: str,
     materials: Sequence[str] | None = None,
+    calculation_engine: str | None = None,
 ) -> list[AutonomousToolStep]:
     """Build a conservative project-tool chain when Codex did not spell it out.
 
@@ -67,7 +167,7 @@ def _default_tool_steps(
         return _md_trajectory_analysis_steps(
             request, base_task_id=base_task_id, project_root=project_root, plan_id=plan_id
         )
-    engine = {
+    engine = calculation_engine or {
         "surface_adsorption": "vasp",
         "diffusion": "vasp",
         "thermochemistry": "gaussian",
@@ -87,7 +187,7 @@ def _default_tool_steps(
     )
     quantum_scopes = (
         _quantum_material_scopes(request, materials, engine=engine)[0]
-        if engine in {"vasp", "gaussian"}
+        if engine in {"vasp", "gaussian", "orca"}
         else []
     )
     for index, material in enumerate(materials):
@@ -105,6 +205,8 @@ def _default_tool_steps(
             "task_family": research_task_kind,
             "execute": request.execute_requested,
         }
+        if research_task_kind == "single_point_energy" and engine in {"vasp", "orca"}:
+            arguments["task_family"] = "static" if engine == "vasp" else "single_point"
         for key, value in (
             ("project_root", project_root),
             ("target", target),
@@ -140,6 +242,7 @@ def _default_tool_steps(
         material_field = {
             "vasp": "structure_path",
             "gaussian": "input_file",
+            "orca": "input_path",
             "ml": "structure",
             "md": "tpr_path",
         }.get(engine)
@@ -149,6 +252,14 @@ def _default_tool_steps(
                 if engine == "gaussian" and quantum_scopes
                 else material
             )
+        if engine in {"vasp", "gaussian"} and (
+            scope.get("input_path") == material or (
+                engine == "vasp" and research_task_kind == "single_point_energy"
+            )
+        ):
+            arguments.pop("input_file", None)
+            arguments.pop("structure_path", None)
+            arguments["input_path"] = material
         if engine == "gaussian" and (
             material.startswith("smiles:")
             or posixpath.splitext(material)[1].lower() in {".xyz", ".mol", ".sdf"}
@@ -221,7 +332,7 @@ def _resolve_materials(request: AutonomousResearchRequest) -> list[str]:
             candidates.append(value)
         elif isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
             candidates.extend(value)
-    for key in ("structure_path", "input_file", "structure", "material", "tpr_path"):
+    for key in ("structure_path", "input_path", "input_file", "structure", "material", "tpr_path"):
         value = request.available_resources.get(key)
         if isinstance(value, str):
             candidates.append(value)
@@ -353,7 +464,7 @@ def _project_stage_arguments(
         ):
             if scope.get(key) is not None:
                 analyze_arguments[key] = scope[key]
-    if engine in {"vasp", "gaussian"}:
+    if engine in {"vasp", "gaussian", "orca"}:
         (
             arguments,
             submit_arguments,

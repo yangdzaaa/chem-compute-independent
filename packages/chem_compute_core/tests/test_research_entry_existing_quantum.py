@@ -98,6 +98,34 @@ def test_existing_local_output_runs_actual_parser_then_reopens_completed_plan(
     assert calls == ["chem_compute_project_analyze"]
 
 
+def test_gibbs_request_preserves_electronic_energy_and_leaves_queue_empty(project):
+    from _mcp_test_helpers import skill_example
+
+    server, args, _ = project
+    root = Path(args["project_root"])
+    (root / "water.log").write_text(
+        "#p HF/STO-3G SP\n-----\nCharge = 0 Multiplicity = 1\n"
+        "SCF Done: E(RHF) = -74.965 A.U.\nNormal termination of Gaussian 16\n"
+    )
+    request = skill_example("chem-real-compute-orchestration", "chem_compute_research_orchestrate",
+                            case="existing_gaussian_gibbs")
+    reply = server.chem_compute_research_orchestrate({**request, "project_root": str(root)})
+    analyzed, = reply["completed_steps"]
+    assert analyzed["tool_name"] == "chem_compute_project_analyze"
+    result = analyzed["result"]
+    assert result["analysis_result"]["last_scf_energy_hartree"] == pytest.approx(-74.965)
+    assert "gaussian_thermochemistry_unavailable" in result["scientific_warnings"]
+    status = server.chem_compute_research_orchestrate({
+        "research_question": "只看 Slurm 队列\uff0c不要提交计算", "project_root": str(root),
+        "available_resources": {"project_root": str(root)}, "execute": True,
+    })
+    step, = status["completed_steps"]
+    assert step["tool_name"] == "chem_compute_project_status"
+    assert step["result"]["status"] == "ok"
+    assert step["result"]["total"] == step["result"]["reads"] == 0
+    assert not step["result"]["skipped_tasks"]
+
+
 def test_joint_view_retains_ionic_and_dos_results_in_one_bound_analysis(project, monkeypatch):
     """DOS is a fixture oracle here; OSZICAR, facade, authority and projection are real code."""
     import hashlib

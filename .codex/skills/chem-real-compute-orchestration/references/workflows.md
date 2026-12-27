@@ -16,6 +16,25 @@ prepare an explicit revision. Do not substitute a sibling POSCAR.
 
 ## Preserve Research Intent Before Project Tasks
 
+Match the operation before selecting an engine. Keep explicit exclusions in the
+question. For a native ORCA single point, supply the project-relative .inp as
+`available_resources.input_path` and specify `engine=orca`. Check that every
+stage uses ORCA. A VASP input-only check uses a single preparation preview with
+`execute=false`. A queue-only request reads recorded project jobs without
+scanning other users. A continuation previews recovery of the named task.
+Check the source task, new task ID and any requested NSW before resuming.
+For a diffusion coefficient from an existing trajectory, use MSD with the
+matching topology, selection, time range and fit window. Check that no new
+simulation appears in the plan.
+
+For existing Gaussian logs, inspect `analysis_result.thermochemistry` and
+`scientific_warnings`. If the thermal correction is absent, retain the SCF
+energy and leave Gibbs energy unknown. A completed read only reports parsing.
+
+```json mcp=chem_compute_research_orchestrate case=existing_gaussian_gibbs
+{"research_question":"从已有 Gaussian 日志提取自由能","available_resources":{"engine":"gaussian","log_path":"water.log"},"execute":true}
+```
+
 At the first project call, read `chem_compute_research_list_plans(project_root)`.
 If no applicable objective exists, call `chem_compute_research_orchestrate` with the user's
 complete original words in `research_question`, `execute=false`, and the explicit project root.

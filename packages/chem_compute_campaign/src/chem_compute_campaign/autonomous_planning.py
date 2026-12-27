@@ -26,7 +26,11 @@ from chem_compute_campaign.autonomous_models import (
 )
 from chem_compute_campaign.autonomous_tool_steps import (
     _EXECUTABLE_TASK_FAMILIES,
+    _PROJECT_OPERATIONS,
     _default_tool_steps,
+    _forbids_submission,
+    _project_operation,
+    _requested_engine,
     _resolve_materials,
 )
 from chem_compute_campaign.autonomous_values import (
@@ -81,6 +85,38 @@ def build_autonomous_research_plan(
     # target_system is untrusted JSON-shaped data; keep the original duck-typed access.
     requested_task_kinds: Any = question.target_system.get("requested_task_kinds")
     task_kinds = list(requested_task_kinds or [research_task_kind])
+    automatic = not request.steps and recipe is None
+    explicit_engine, engine_errors = _requested_engine(request)
+    operation = automatic and research_task_kind in _PROJECT_OPERATIONS
+    engine: str | None = None
+    preconditions: list[str] = []
+    if operation:
+        preconditions.extend(engine_errors)
+    if automatic and research_task_kind in {
+        "single_point_energy", "thermochemistry", "diffusion", "surface_adsorption", "defect_stability",
+    }:
+        preconditions.extend(engine_errors)
+        engine = explicit_engine or (
+            "gaussian" if research_task_kind in {"single_point_energy", "thermochemistry"} else "vasp"
+        )
+        if research_task_kind == "single_point_energy":
+            sources = _resolve_materials(request)
+            if engine not in {"gaussian", "vasp", "orca"}:
+                preconditions.append("requested_engine_route_unavailable")
+            if engine == "orca" and (len(sources) != 1 or not sources[0].lower().endswith(".inp")):
+                preconditions.append("orca_input_path_required")
+            if any((name.lower().endswith((".gjf", ".com")) and engine != "gaussian")
+                   or (name.lower().endswith(".inp") and engine != "orca")
+                   or (name.lower().endswith((".vasp", ".poscar", "/poscar", "/contcar")) and engine != "vasp")
+                   for name in sources):
+                preconditions.append("input_engine_conflict")
+            if explicit_engine:
+                question = question.model_copy(update={"target_system": {
+                    **question.target_system, "single_point_engine": engine,
+                }})
+                candidate_methods = [method for method in candidate_methods if method.engine == engine]
+        elif engine != ("gaussian" if research_task_kind == "thermochemistry" else "vasp"):
+            preconditions.append("requested_engine_route_unavailable")
     quantum_output_analysis = research_task_kind == "quantum_output_analysis"
     output_scope, output_missing = (
         _quantum_existing_analysis_scope(request, question)
@@ -88,6 +124,13 @@ def build_autonomous_research_plan(
         else ({}, [])
     )
     requested_md_observables: Any = question.target_system.get("requested_md_analysis_kinds") or []
+    if automatic and research_task_kind == "md_trajectory_analysis":
+        if explicit_engine and explicit_engine not in {"gromacs", "md"}:
+            preconditions.append("md_analysis_engine_conflict")
+        if requested_md_observables == ["msd"] and not request.available_resources.get("analysis_kind"):
+            request = request.model_copy(update={"available_resources": {
+                **request.available_resources, "analysis_kind": "msd",
+            }})
     multiple_md_observables = len(requested_md_observables) > 1
     md_observable_mismatch = bool(
         requested_md_observables
@@ -105,6 +148,7 @@ def build_autonomous_research_plan(
                 or multiple_md_observables
                 or md_observable_mismatch
                 or output_missing
+                or preconditions
             ),
             md_analysis_kind=_scope_string(request.available_resources, "analysis_kind"),
             quantum_output_engine=_scope_string(output_scope, "engine"),
@@ -133,8 +177,11 @@ def build_autonomous_research_plan(
         if quantum_output_analysis
         else _resolve_materials(request)
     )
-    if not resolved_materials and not quantum_output_analysis:
+    if not resolved_materials and not quantum_output_analysis and not operation and not trajectory_analysis and (
+        engine != "orca" or "orca_input_path_required" not in preconditions
+    ):
         needs_information.append("materials_or_structure_source")
+    needs_information.extend(preconditions)
     needs_information.extend(output_missing)
     blockers: list[str] = []
     md_missing = (
@@ -157,9 +204,7 @@ def build_autonomous_research_plan(
         _quantum_scope_needs_information(
             request,
             resolved_materials,
-            engine="gaussian"
-            if research_task_kind in {"thermochemistry", "single_point_energy"}
-            else "vasp",
+            engine=engine or "vasp",
         )
         if research_task_kind
         in {
@@ -191,6 +236,7 @@ def build_autonomous_research_plan(
         or (
             []
             if len(task_kinds) > 1
+            or preconditions
             or md_missing
             or analysis_missing
             or quantum_missing
@@ -202,10 +248,19 @@ def build_autonomous_research_plan(
                 research_task_kind=research_task_kind,
                 plan_id=plan_id,
                 materials=resolved_materials,
+                calculation_engine=engine,
             )
         )
     )
-    if not request.steps and recipe is None:
+    if operation:
+        if not preconditions:
+            steps, missing = _project_operation(
+                request, research_task_kind, engine=explicit_engine, plan_id=plan_id
+            )
+            needs_information.extend(missing)
+        route_candidates = []
+        candidate_methods = []
+    elif automatic:
         for task_kind in task_kinds:
             if (
                 task_kind not in _EXECUTABLE_TASK_FAMILIES
@@ -218,6 +273,16 @@ def build_autonomous_research_plan(
                 needs_information.append(f"execution_route_unavailable:{task_kind}")
         if len(task_kinds) > 1:
             needs_information.append("composite_execution_route_unavailable")
+    if _forbids_submission(request.research_question) and any(
+        step.tool_name not in {"chem_compute_project_analyze", "chem_compute_project_status"}
+        and not (step.tool_name in {"chem_compute_project_prepare", "chem_compute_project_recover"}
+                 and step.arguments.get("execute") is False)
+        for step in steps
+    ):
+        steps = []
+        needs_information.append("read_only_request_excludes_execution")
+    if preconditions or "read_only_request_excludes_execution" in needs_information:
+        route_candidates = [route.model_copy(update={"execution_available": False}) for route in route_candidates]
     planning_steps = _build_planning_steps(
         request,
         route_candidates=route_candidates,
@@ -436,6 +501,8 @@ def _route_candidates_for_question(
         connected_routes["quantum_output_analysis"] = (
             f"{quantum_output_engine}_existing_output_analysis"
         )
+    if question.target_system.get("single_point_engine") in {"orca", "vasp"}:
+        connected_routes["single_point_energy"] = f"{question.target_system['single_point_engine']}_single_point"
     candidates = []
     for spec in route_specs_for_question(routed_question):
         workflow_type = str(spec["workflow_type"])
