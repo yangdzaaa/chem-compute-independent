@@ -374,7 +374,7 @@ class SubmissionGateV3(_FrozenModel):
     def validate_v3_decision(self) -> Self:
         request = SubmissionGateV3Request.model_validate(self.request.model_dump(mode="python"))
         blockers = _submission_gate_v3_blockers(request)
-        request_sha = submission_gate_v3_request_sha256(request)
+        request_sha = _checked_request_sha256(request)
         status = SubmissionGateStatus.ADMITTED if not blockers else SubmissionGateStatus.BLOCKED
         expected_decision_sha = _submission_gate_v3_decision_sha256(
             request, request_sha, blockers, status
@@ -496,13 +496,18 @@ def evaluate_submission_gate(request: SubmissionGateRequest) -> SubmissionGateDe
 
 def submission_gate_v3_request_sha256(request: SubmissionGateV3Request) -> str:
     checked = SubmissionGateV3Request.model_validate(request.model_dump(mode="python"))
+    return _checked_request_sha256(checked)
+
+
+def _checked_request_sha256(checked: SubmissionGateV3Request) -> str:
+    """Serialize the local validated copy without rebuilding its full evidence tree."""
     return _sha256_json(checked.model_dump(mode="json"))
 
 
 def evaluate_submission_gate_v3(request: SubmissionGateV3Request) -> SubmissionGateV3:
     checked = SubmissionGateV3Request.model_validate(request.model_dump(mode="python"))
     blockers = _submission_gate_v3_blockers(checked)
-    request_sha = submission_gate_v3_request_sha256(checked)
+    request_sha = _checked_request_sha256(checked)
     status = SubmissionGateStatus.ADMITTED if not blockers else SubmissionGateStatus.BLOCKED
     decision_sha = _submission_gate_v3_decision_sha256(checked, request_sha, blockers, status)
     approval_ref = _submission_approval_binding(checked).approval_ref

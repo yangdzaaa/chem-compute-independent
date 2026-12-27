@@ -260,6 +260,36 @@ def test_submission_gate_v3_admits_only_trusted_post_stage_readback() -> None:
     assert decision.can_release_claim is False
 
 
+def test_gate_serialization_reuses_only_its_own_checked_request(monkeypatch):
+    request = _request()
+    calls = []
+    validate = core.SubmissionGateV3Request.model_validate
+
+    def count(cls, data, *args, **kwargs):
+        calls.append(type(data))
+        return validate(data, *args, **kwargs)
+
+    monkeypatch.setattr(core.SubmissionGateV3Request, "model_validate", classmethod(count))
+    decision = core.evaluate_submission_gate_v3(request)
+    # One boundary for the caller and one for the emitted decision.
+    assert calls == [dict, dict]
+    assert decision.request_sha256 == submission_gate.submission_gate_v3_request_sha256(request)
+    assert len(calls) == 3
+    review = request.final_input_approval.request.structure_review_receipt
+    changed = review.model_copy(update={"content_sha256": "0" * 64})
+    approval_request = request.final_input_approval.request.model_copy(
+        update={"structure_review_receipt": changed}
+    )
+    bad_approval = request.final_input_approval.model_copy(update={"request": approval_request})
+    stale = request.model_copy(update={"final_input_approval": bad_approval})
+    with pytest.raises(ValueError):
+        core.evaluate_submission_gate_v3(stale)
+    with pytest.raises(ValueError):
+        submission_gate.submission_gate_v3_request_sha256(stale)
+    with pytest.raises(ValueError):
+        core.SubmissionGateV3.model_validate({**decision.model_dump(), "request": stale})
+
+
 def test_submission_gate_v3_binding_reuses_the_validated_v2_approval(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -365,6 +365,13 @@ class ResolvedStructureReviewRequirements(_StrictModel):
             "structure_review_authority_snapshot",
             StructureReviewAuthoritySnapshot,
         )
+        return cls._from_checked_snapshot(checked)
+
+    @classmethod
+    def _from_checked_snapshot(
+        cls,
+        checked: ResolvedEvidenceEnvelope[StructureReviewAuthoritySnapshot],
+    ) -> ResolvedStructureReviewRequirements:
         snapshot = checked.content
         values: dict[str, Any] = {
             "task_family": snapshot.task_family,
@@ -389,7 +396,7 @@ class ResolvedStructureReviewRequirements(_StrictModel):
             values["review_profile"] = snapshot.review_profile
         if snapshot.task_decision_ref is not None:
             values["task_decision_ref"] = snapshot.task_decision_ref
-        digest = _sha256_json(_normalized_payload(values))
+        digest = _sha256_json(values)
         return cls(requirements_id=f"structure-review-requirements.{digest}", **values)
 
     @field_validator("authority_snapshot_sha256")
@@ -402,9 +409,7 @@ class ResolvedStructureReviewRequirements(_StrictModel):
         _require_unique(self.required_backend_ids, "required backend")
         _require_unique(self.required_view_ids, "required view")
         _require_unique(self.required_reviewer_roster, "required reviewer")
-        expected = _sha256_json(
-            _normalized_payload(self.model_dump(mode="python", exclude={"requirements_id"}))
-        )
+        expected = _sha256_json(self.model_dump(mode="python", exclude={"requirements_id"}))
         if self.requirements_id != f"structure-review-requirements.{expected}":
             raise ValueError("resolved requirements ID mismatch")
         return self
@@ -444,7 +449,7 @@ class StructureReviewAuthorityResolutionReceipt(_StrictModel):
             "structure_review_authority_snapshot",
             StructureReviewAuthoritySnapshot,
         )
-        requirements = ResolvedStructureReviewRequirements.from_snapshot_evidence(evidence)
+        requirements = ResolvedStructureReviewRequirements._from_checked_snapshot(evidence)
         values: dict[str, Any] = {
             "request": checked_request,
             "request_sha256": canonical_model_sha256(checked_request),
@@ -464,7 +469,7 @@ class StructureReviewAuthorityResolutionReceipt(_StrictModel):
             ),
             "issued_at": issued_at,
         }
-        digest = _sha256_json(_normalized_payload(values))
+        digest = _sha256_json(values)
         return cls(
             receipt_id=f"structure-review-authority.{digest}",
             content_sha256=digest,
@@ -479,7 +484,7 @@ class StructureReviewAuthorityResolutionReceipt(_StrictModel):
             "structure_review_authority_snapshot",
             StructureReviewAuthoritySnapshot,
         )
-        requirements = ResolvedStructureReviewRequirements.from_snapshot_evidence(evidence)
+        requirements = ResolvedStructureReviewRequirements._from_checked_snapshot(evidence)
         if self.request_sha256 != canonical_model_sha256(request):
             raise ValueError("snapshot-derived request hash mismatch")
         if self.authority_snapshot_evidence_ref != evidence.envelope_ref:
@@ -501,9 +506,7 @@ class StructureReviewAuthorityResolutionReceipt(_StrictModel):
         if tuple(sorted(self.blockers)) != expected_claim_blockers:
             raise ValueError("snapshot-derived caller claim blockers mismatch")
         expected = _sha256_json(
-            _normalized_payload(
-                self.model_dump(mode="python", exclude={"receipt_id", "content_sha256"})
-            )
+            self.model_dump(mode="python", exclude={"receipt_id", "content_sha256"})
         )
         if self.content_sha256 != expected:
             raise ValueError("authority receipt content hash mismatch")
@@ -819,9 +822,9 @@ class RenderBackendReceipt(_StrictModel):
     def issue(cls, **values: Any) -> RenderBackendReceipt:
         values.setdefault("warnings", ())
         values.setdefault("limitations", ())
-        package_hash = _sha256_json(_normalized_payload(values))
+        package_hash = _sha256_json(values)
         receipt_values = {**values, "render_package_sha256": package_hash}
-        digest = _sha256_json(_normalized_payload(receipt_values))
+        digest = _sha256_json(receipt_values)
         return cls(
             **receipt_values,
             receipt_id=f"render-backend.{digest}",
@@ -860,11 +863,11 @@ class RenderBackendReceipt(_StrictModel):
             mode="python",
             exclude={"receipt_id", "content_sha256", "render_package_sha256"},
         )
-        package_hash = _sha256_json(_normalized_payload(values))
+        package_hash = _sha256_json(values)
         if self.render_package_sha256 != package_hash:
             raise ValueError("render package hash mismatch")
         receipt_values = {**values, "render_package_sha256": self.render_package_sha256}
-        digest = _sha256_json(_normalized_payload(receipt_values))
+        digest = _sha256_json(receipt_values)
         if self.content_sha256 != digest:
             raise ValueError("render backend content hash mismatch")
         if self.receipt_id != f"render-backend.{digest}":
@@ -932,7 +935,7 @@ class ReviewerAttestation(_StrictModel):
     def issue(cls, **values: Any) -> ReviewerAttestation:
         values.setdefault("valid_until", None)
         values.setdefault("limitations", ())
-        digest = _sha256_json(_normalized_payload(values))
+        digest = _sha256_json(values)
         return cls(
             **values,
             attestation_id=f"reviewer-attestation.{digest}",
@@ -942,9 +945,7 @@ class ReviewerAttestation(_StrictModel):
     @model_validator(mode="after")
     def validate_attestation(self) -> ReviewerAttestation:
         expected = _sha256_json(
-            _normalized_payload(
-                self.model_dump(mode="python", exclude={"attestation_id", "content_sha256"})
-            )
+            self.model_dump(mode="python", exclude={"attestation_id", "content_sha256"})
         )
         if self.content_sha256 != expected:
             raise ValueError("reviewer attestation content hash mismatch")
@@ -1031,7 +1032,7 @@ class ReviewerAuthorityResolutionReceipt(_StrictModel):
         values = _reviewer_authority_values(
             attestation_evidence, authority_snapshot_evidence, issued_at
         )
-        digest = _sha256_json(_normalized_payload(values))
+        digest = _sha256_json(values)
         return cls(
             receipt_id=f"reviewer-authority.{digest}",
             content_sha256=digest,
@@ -1671,7 +1672,7 @@ def _finding_digest(values: dict[str, object]) -> str:
             "reviewer_role",
         )
     }
-    return _sha256_json(_normalized_payload(identity))
+    return _sha256_json(identity)
 
 
 def _require_unique(values: tuple[str, ...], label: str) -> None:

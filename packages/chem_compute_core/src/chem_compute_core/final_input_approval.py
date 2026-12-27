@@ -308,12 +308,10 @@ def _final_input_approval_v2_result(
     consumption_result: StructureReviewConsumptionResult,
     candidate_bindings: tuple[ArtifactDigestBinding, ...],
 ) -> tuple[tuple[str, ...], dict[str, Any]]:
-    base = FinalInputApprovalDecision.model_validate(
-        request.base_approval.model_dump(mode="python")
-    )
-    receipt = StructureReviewReceipt.model_validate(
-        request.structure_review_receipt.model_dump(mode="python")
-    )
+    # Both callers reconstruct the full V2 request from a Python dump. The
+    # nested receipt and base decision have already passed their validators.
+    base = request.base_approval
+    receipt = request.structure_review_receipt
     consumption = StructureReviewConsumptionResult.model_validate(
         consumption_result.model_dump(mode="python")
     )
