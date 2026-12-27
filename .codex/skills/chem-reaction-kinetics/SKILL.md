@@ -63,6 +63,38 @@ observed pressure and temperature, integer charge/spin and both IRC endpoints. R
 report from the source logs. For a unimolecular step compare each rate in s⁻¹ with
 `(kBT/h) exp(−1000 ΔG‡/(RT))` for ΔG‡ in kJ/mol before adding isotope or tunnelling corrections.
 
+## Inspect the cost of a kinetic input
+
+Call `chem_compute_campaign_evidence_matrix` directly on supplied receipts. This synthetic
+path calculation has an elapsed time of 1800 s and only one measured segment.
+
+```json mcp=chem_compute_campaign_evidence_matrix case=kinetic-cost-focus
+{
+  "tasks": [{
+    "system_id":"hop", "attempt":1, "engine":"vasp", "job_id":"12",
+    "remote_workdir":"/offline-archive/hop", "preview":false,
+    "scheduler_receipt":{
+      "JobId":"12", "WorkDir":"/offline-archive/hop", "SLUID":"hop-1",
+      "JobState":"COMPLETED", "ElapsedRaw":1800,
+      "allocation_segments_complete":false,
+      "allocation_segments":[
+        {"segment_id":"first","start_s":0,"end_s":900,"AllocCPUS":4,"AllocTRES":"gres/gpu=2"}
+      ]
+    }
+  }],
+  "efficiency":{"closed":true,"focus_system_ids":["hop","control"]}
+}
+```
+
+In `efficiency.focused_attempts.hop`, expect `cost_status=partial` and
+`cost_bounds.dft_core_hours=[1,null]`. The missing control has `missing_receipts`.
+For this exercise add a second segment from 900 to 1800 s with eight CPUs and one GPU,
+then mark the segments complete. Expect bounds of [3,3] core hours and [0.75,0.75] GPU hours.
+An open allocation or missing attempt leaves the upper bound unknown even when some costs
+are observed. Keep the original job ID, work directory and allocation identity across snapshots.
+Resolve conflicting aliases from the source. Use boolean `preview` and unique nonblank focus IDs.
+Accounting alone cannot qualify a pathway.
+
 ## Closed single-site isomerization from a project receipt
 
 Pass the full `chem_compute_project_free_energy` result to `chem_compute_campaign_plan_followups` in
@@ -800,7 +832,11 @@ Use `molecular_thermal.conformer_ensemble=true` to transfer a complete stationar
 }
 ```
 
-Supply the complete species and reaction steps for the pools in this review fragment.
+For this synthetic two-pool example at 300 K the slow coverage x obeys
+`dx/dt = -(x-0.04)(x-0.22)(x-0.60)` in s⁻¹. The second pool relaxes much faster.
+Check `steady_review.starts` for three roots in the same conservation class, with
+an unstable middle root and attracting outer roots. An unbalanced starting pool
+must be corrected before repeating the comparison.
 
 ```json mcp=chem_compute_campaign_plan_followups case=stiff-steady-review
 {
@@ -810,6 +846,19 @@ Supply the complete species and reaction steps for the pools in this review frag
       "model": "open", "pools": {"M": 1.0, "fast": 1.0}, "time_s": 300.0,
       "residual_tolerance_s_inv": 1e-8,
       "initial": {"*": 1.0, "X*": 0.0, "F": 1.0, "FX": 0.0},
+      "species": {
+        "*":{"formula":"","sites":{"M":1},"charge":0,"g_ev":0,"evidence":"synthetic","temperature_k":300,"unit":"eV","reference_state":"fixture-1bar","method_profile":"test"},
+        "X*":{"formula":"CO","sites":{"M":1},"charge":0,"g_ev":0,"evidence":"synthetic","temperature_k":300,"unit":"eV","reference_state":"fixture-1bar","method_profile":"test"},
+        "F":{"formula":"","sites":{"fast":1},"charge":0,"g_ev":0,"evidence":"synthetic","temperature_k":300,"unit":"eV","reference_state":"fixture-1bar","method_profile":"test"},
+        "FX":{"formula":"CO","sites":{"fast":1},"charge":0,"g_ev":0,"evidence":"synthetic","temperature_k":300,"unit":"eV","reference_state":"fixture-1bar","method_profile":"test"},
+        "A":{"formula":"CO","sites":{},"activity":6.142857142857142,"charge":0,"g_ev":0,"evidence":"synthetic","temperature_k":300,"unit":"eV","reference_state":"fixture-1bar","method_profile":"test"},
+        "B":{"formula":"CO","sites":{},"activity":0.033099297893681046,"charge":0,"g_ev":0,"evidence":"synthetic","temperature_k":300,"unit":"eV","reference_state":"fixture-1bar","method_profile":"test"}
+      },
+      "steps": [
+        {"ts":"autocatalysis","reactants":{"A":1,"*":1,"X*":2},"products":{"X*":3},"forward_barrier_ev":0.8125250737426135,"imaginary_modes":1,"connectivity_evidence":"synthetic","temperature_k":300,"unit":"eV","reference_state":"fixture-1bar","method_profile":"test"},
+        {"ts":"background","reactants":{"B":1,"*":1},"products":{"X*":1},"forward_barrier_ev":0.8091506927755531,"imaginary_modes":1,"connectivity_evidence":"synthetic","temperature_k":300,"unit":"eV","reference_state":"fixture-1bar","method_profile":"test"},
+        {"ts":"fast","reactants":{"B":1,"F":1},"products":{"FX":1},"forward_barrier_ev":0.3270928785094288,"imaginary_modes":1,"connectivity_evidence":"synthetic","temperature_k":300,"unit":"eV","reference_state":"fixture-1bar","method_profile":"test"}
+      ],
       "steady_review": {
         "initials": [
           {"*": 0.78, "X*": 0.22, "F": 1.0, "FX": 0.0},
@@ -875,6 +924,13 @@ On `partial`, resume using `required_followups[0].checkpoint` as `task.handoff.c
 
 To retain a bounded collection of integrations, set `output.forward_cache_entries` and request a checkpoint. For a revised fit, `output.reuse_forward_cache_only=true` reuses matching solver inputs and starts a new optimizer run. The cache requires a matching runtime and checksum. Clear the cache-only flag when resuming the revised fit's checkpoint. Compare `forward_solves` and `reused_forward_solves` to audit reuse.
 
+With `settings.sample_replay.require_training_marginal_support=true`, check each requested
+observation end time against the range of all training end times. Training at 0.25 and 1 s
+supports 0.30 and 0.80 s on this axis. Including 0.01 s with 1 s withholds the condition.
+Inspect `extrapolation.outside` for the first offending value per axis. An unsupported lattice
+end time alone withholds only the spatial replay. Check `lattice_extrapolation` separately.
+Marginal support leaves joint support and steady-state convergence untested.
+
 For a short resume check, run `correlated_adsorption` with `handoff.max_forward_solves=2`.
 Pass its complete returned checkpoint as `handoff.checkpoint` and keep the same budget.
 Compare the active solves with an uninterrupted four-solve run on the same input.
@@ -902,7 +958,19 @@ To propagate converged bootstrap samples, set `settings.sample_replay` with know
 
 Apply this fragment to a fit document with an existing condition `low` and independent holdout measurements. The optional `require_training_marginal_support` withholds replay outside the measured marginal ranges or where a comparison axis lacks training evidence. For mapped kMC, `lattice_extrapolation` assesses the end of the lattice trajectory against measured horizons separately. If only the lattice horizon is outside support, the forward samples remain available. Rebind to a supported time window or extend the independent measurement coverage. Marginal checks leave joint support unassessed.
 
-For a full lattice sample result, retain `rate_context` and `effective_rates` with the source network SHA-256. The forward and reverse rates are per matching lattice assignment in s⁻¹, after applying the named reservoir activities. Fixed activities remain part of the mapping. A film inventory, unrepresented time-dependent conditions or coverage-dependent rates need a separately modeled spatial boundary.
+For a full lattice sample result, retain `rate_context` and `effective_rates` with the source network SHA-256. Check each `rate_basis` before comparing forward and reverse rates in s⁻¹ per matching assignment. A film boundary or coverage-dependent rate needs a separately modeled spatial boundary.
+
+When `sample_replay.lattice.document.inventory` replaces a specified reservoir,
+`rate_context.reservoir_boundary` becomes `finite_inventory`. For example, a reservoir
+starting at amount 1 with `amount_per_activity=2` has activity 0.5 before its first event.
+Its rate table and ratio check use unit finite activity. Inspect
+`replaced_reference_activities` for the original fixed feed and `inventory_model` for the
+actual conversion. Compare each seed's `inventory_by_replica` at its own trajectory time
+with cumulative exchange, refill and balance. A single consumption with no refill leaves
+zero stock. A fit to fixed activities cannot establish support for this dynamic boundary.
+Strict marginal checks mark `inventory/<name>` unassessed and retain the supported forward
+prediction. For an explicitly exploratory run without that guard, keep this limitation
+with the spatial results. Resume interrupted sampling from the returned `resume_handoff`.
 
 ```json mcp=chem_compute_campaign_plan_followups case=fit-bootstrap-holdout
 {
@@ -1125,6 +1193,14 @@ For a historical input, `periodic_review` checks a supplied observation before k
 Each of the three harmonic states needs a lowercase, 64-character hexadecimal OUTCAR digest. Use one-based integer indices for `excluded_imaginary_mode_indices`, an empty list at each minimum and one index at the saddle. When `modes` is present its consecutive indices and boolean imaginary flags must match that list. Check `rates[].neb_evidence.excluded_imaginary_mode_index` and `full_frequency_modes_checked`. The latter indicates a consistency check against all three supplied mode lists. A compact historical receipt omitting a list cannot establish that check. Digest syntax alone cannot verify the original files. For `invalid_neb_frequency_evidence`, re-export the harmonic states from the matching calculations before retrying. Keep the upstream endpoint and downhill checks separate.
 
 Use distinct `qualification_id` values and transition names. The consumer strips leading and trailing whitespace from both before joining the rate to its evidence. Check the emitted `qualification_id`, source direction and frequency digests before downstream replay.
+
+Check blockers on the report, gate, harmonic barriers and endpoint comparison before
+`periodic_review` or rate binding. Recover a consistent source receipt if a blocker remains
+or the image maximum disagrees with the electronic barriers. Preserve the supplied energy
+path and source labels when reversing the network step. Swap the reactant and product,
+set `neb.direction="reverse"`, and check that the signed reaction energy changes sign and
+the thermal rates exchange directions at the same reference state. This review covers
+fixed-reference data. A constant-potential barrier needs separate evidence.
 
 ```json mcp=chem_compute_campaign_plan_followups case=strict-neb-directions
 {

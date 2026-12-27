@@ -3,7 +3,7 @@
 import hashlib
 import json
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from io import StringIO
 from pathlib import PurePath
 from sys import float_info
@@ -325,7 +325,7 @@ def _finite_number(value: object) -> TypeGuard[float]:
     return (type(value) is int or type(value) is float) and -float_info.max <= value <= float_info.max
 
 
-def _require_neb_numbers(*values):
+def _require_neb_numbers(*values: object) -> None:
     """Raw JSON evidence reaches this consumer before the typed open network."""
     if not all(map(_finite_number, values)):
         raise ValueError("invalid_neb_numeric_evidence")
@@ -383,9 +383,20 @@ def _valid_neb_frequencies(state, transition):
     return imaginary == excluded
 
 
-def _check_neb_image_path(report):
+def _neb_gate_open(report: Mapping[str, object]) -> bool:
+    gate = report.get("gate")
+    return (
+        isinstance(gate, dict)
+        and gate.get("status") == "pass"
+        and not gate.get("blockers")
+        and not report.get("blockers")
+        and report.get("qualification_ceiling") == "internal_review_candidate"
+    )
+
+
+def _check_neb_image_path(report: Mapping[str, object]) -> bool:
     """Reconstruct the producer's discrete maximum when path data are present."""
-    transition = report["transition_image_id"]
+    transition = report.get("transition_image_id")
     if not isinstance(transition, str) or not transition.strip():
         raise ValueError("neb_transition_image_id_required")
     if "content_sha256" in report:
@@ -411,15 +422,18 @@ def _check_neb_image_path(report):
         values = report[key]
         if not isinstance(values, (list, tuple)) or len(values) != len(images):
             raise ValueError("neb_image_path_length_mismatch")
-        _require_neb_numbers(*values, report["forward_barrier_ev"], report["reverse_barrier_ev"])
+        forward, reverse = report.get("forward_barrier_ev"), report.get("reverse_barrier_ev")
+        if not _finite_number(forward) or not _finite_number(reverse):
+            raise ValueError("invalid_neb_numeric_evidence")
+        _require_neb_numbers(*values)
         peak = max(range(len(images)), key=values.__getitem__)
         relative = [v - values[0] for v in values]
         if (
             images[peak] != transition
             or (key == "relative_energies_ev" and abs(values[0]) > 1e-9)
-            or not math.isclose(relative[peak], report["forward_barrier_ev"], rel_tol=0, abs_tol=1e-9)
+            or not math.isclose(relative[peak], forward, rel_tol=0, abs_tol=1e-9)
             or not math.isclose(
-                values[peak] - values[-1], report["reverse_barrier_ev"], rel_tol=0, abs_tol=1e-9
+                values[peak] - values[-1], reverse, rel_tol=0, abs_tol=1e-9
             )
             or (reference is not None and any(
                 not math.isclose(a, b, rel_tol=0, abs_tol=1e-9)
@@ -463,16 +477,13 @@ def bind_neb(data):
         if qualification in used_qualifications:
             raise ValueError("periodic_qualification_already_bound_to_channel")
         used_qualifications.add(qualification)
-        if (
-            r["gate"]["status"] != "pass"
-            or r["gate"].get("blockers")
-            or r["qualification_ceiling"] != "internal_review_candidate"
-        ):
+        if not _neb_gate_open(r):
             raise ValueError("neb_not_reviewable")
         path_checked = _check_neb_image_path(r)
         h = r["harmonic_barriers"]
-        if h["status"] != "review":
-            raise ValueError("harmonic_correction_unavailable:" + str(h.get("reason", "missing")))
+        if h["status"] != "review" or h.get("blockers"):
+            reason = h.get("blockers") or h.get("reason", "missing")
+            raise ValueError(f"harmonic_correction_unavailable:{reason}")
         comparison = r["endpoint_comparison"]
         mode = h.get("direction")
         rates = comparison.get("tst") or {}
@@ -1040,18 +1051,28 @@ def review_periodic(data: object) -> dict[str, object]:
         if (
             set(data) - {"neb_qualification", "system_ref", "status"}
             or not isinstance(report, dict)
-            or report["gate"]["status"] != "pass"
-            or report["qualification_ceiling"] != "internal_review_candidate"
+            or not _neb_gate_open(report)
             or report["harmonic_barriers"]["status"] != "review"
+            or report["harmonic_barriers"].get("blockers")
             or not _finite_number(report["harmonic_barriers"]["temperature_k"])
             or report["harmonic_barriers"]["temperature_k"] <= 0
             or report["endpoint_comparison"]["status"] != "review"
+            or report["endpoint_comparison"].get("blockers")
+            or report["endpoint_comparison"].get("constant_potential_barrier", False) is not False
             or not isinstance(report["qualification_id"], str)
-            or not report["qualification_id"]
+            or not report["qualification_id"].strip()
             or not isinstance(data.get("system_ref"), str)
             or not data["system_ref"].strip()
         ):
             raise ValueError("reviewable_system_bound_NEB_receipt_required")
+        if any(k in report for k in ("image_ids", "absolute_energies_ev", "relative_energies_ev")):
+            _check_neb_image_path(report)
+        if all(k in report for k in ("reaction_energy_ev", "forward_barrier_ev", "reverse_barrier_ev")):
+            delta = report["reaction_energy_ev"]
+            forward, reverse = report["forward_barrier_ev"], report["reverse_barrier_ev"]
+            _require_neb_numbers(delta, forward, reverse)
+            if not math.isclose(delta, forward - reverse, rel_tol=0, abs_tol=1e-9):
+                raise ValueError("network_neb_free_energy_mismatch")
         return dict(
             kind="observation",
             type="neb_qualification",

@@ -70,28 +70,46 @@ def condition_coordinates(entry):
     return values
 
 
-def extrapolation(entry, training, *, observation_end_s=None):
+def extrapolation(entry, training, *, observation_end_s=None, finite_reservoirs=()):
     coordinates = condition_coordinates(entry)
-    if observation_end_s is not None:
-        coordinates["observation_end_s"] = observation_end_s
     reference = [condition_coordinates(row) for row in training]
     outside = {}
     unavailable = set().union(*(row.keys() for row in reference)) - coordinates.keys()
+    # The upstream activity is replaced during kMC. A fixed-feed fit cannot
+    # validate the time-dependent inventory, even at the same initial activity.
+    for name in finite_reservoirs:
+        coordinates.pop(f"activity/{name}", None)
+        unavailable.add(f"inventory/{name}")
     for key, value in coordinates.items():
         if any(key not in row for row in reference):
             unavailable.add(key)
             continue
-        if key == "observation_end_s" and observation_end_s is not None:
+        if key == "observation_end_s":
+            # A condition can have early and late observations. Comparing only
+            # terminal times both hides early extrapolation and rejects interpolation.
             axis = [
                 o.time.end_s for condition in training for o in condition.specification.observations
             ]
+            targets = (
+                [observation_end_s] if observation_end_s is not None
+                else sorted({o.time.end_s for o in entry.specification.observations})
+            )
         else:
             axis = [row[key] for row in reference]
+            targets = [value]
         lo, hi = min(axis), max(axis)
-        if (value < lo and not math.isclose(value, lo, abs_tol=1e-12)) or (
-            value > hi and not math.isclose(value, hi, abs_tol=1e-12)
-        ):
-            outside[key] = dict(value=value, training_range=[lo, hi])
+        # A fixed floor can hide orders of magnitude on nonnegative axes.
+        # Retain roundoff tolerance near zero for signed energy and potential shifts.
+        scale_free = key == "observation_end_s" or key.startswith(
+            ("activity/", "film/", "initial/", "pools/")
+        ) or "/reference_amount_per_site/" in key
+        atol = 0.0 if scale_free else 1e-12
+        for target in targets:
+            if (target < lo and not math.isclose(target, lo, abs_tol=atol)) or (
+                target > hi and not math.isclose(target, hi, abs_tol=atol)
+            ):
+                outside[key] = dict(value=target, training_range=[lo, hi])
+                break
     return dict(
         status="outside_marginal_training_range"
         if outside
@@ -167,10 +185,12 @@ def lattice_sample(mapping, forward, sample_id):
     reversible = []
     for rule in sampled["rates"]:
         rates = [rule["forward_s_inv"], rule["reverse_s_inv"]]
-        upstream = rule["provenance"]["upstream_rate"]
-        activities = rule["provenance"]["reservoir_activities"]
+        provenance = rule["provenance"]
+        upstream = provenance["upstream_rate"]
+        activities = provenance["reservoir_activities"]
+        basis = dict(rule_id=rule["rule_id"], rate_basis=provenance["rate_basis"])
         if min(rates) <= 0:
-            reversible.append(dict(rule_id=rule["rule_id"], status="zero_effective_rate"))
+            reversible.append(dict(basis, status="zero_effective_rate"))
             continue
         expected = math.log(upstream["forward_s_inv"]) - math.log(upstream["reverse_s_inv"])
         expected += math.fsum(
@@ -182,7 +202,7 @@ def lattice_sample(mapping, forward, sample_id):
         difference = math.log(rates[0]) - math.log(rates[1]) - expected
         reversible.append(
             dict(
-                rule_id=rule["rule_id"],
+                basis,
                 status="consistent_activity_fold"
                 if abs(difference) <= 1e-10
                 else "rate_ratio_mismatch",
@@ -206,7 +226,7 @@ def lattice_sample(mapping, forward, sample_id):
             temperature_k=convention["temperature_k"],
             reference_state=convention["reference_state"],
             rate_unit="s^-1 per matching lattice assignment",
-            reservoir_boundary="fixed_activity",
+            reservoir_boundary="finite_inventory" if mapping.document.inventory else "fixed_activity",
         ),
         effective_rates=[
             dict(
@@ -214,6 +234,8 @@ def lattice_sample(mapping, forward, sample_id):
                 forward_s_inv=rule["forward_s_inv"],
                 reverse_s_inv=rule["reverse_s_inv"],
                 reservoir_activities=rule["provenance"]["reservoir_activities"],
+                rate_basis=rule["provenance"]["rate_basis"],
+                replaced_reference_activities=rule["provenance"].get("replaced_reference_activities", {}),
             )
             for rule in sampled["rates"]
         ],
@@ -226,6 +248,16 @@ def lattice_sample(mapping, forward, sample_id):
             for row in sampled["replicas"]
         ],
     )
+    if mapping.document.inventory:
+        receipt["inventory_model"] = sampled["inventory_model"]
+        receipt["inventory_by_replica"] = {
+            str(row["seed"]): {
+                key: row[key] for key in (
+                    "trajectory_time_s", "inventory", "inventory_cumulative_exchange", "inventory_balance",
+                )
+            }
+            for row in sampled["replicas"]
+        }
     if sampled["status"] == "partial":
         receipt["resume_handoff"] = dict(
             model="lattice_kmc",
