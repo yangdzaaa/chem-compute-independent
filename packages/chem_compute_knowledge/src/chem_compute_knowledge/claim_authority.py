@@ -26,6 +26,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 CLAIM_AUTHORITY_CONTRACT_VERSION = "chem_compute_knowledge.claim_authority.v3"
 _SHA256_PATTERN = "^[0-9a-f]{64}$"
+_REAL_COMPUTE_LEVELS = {EvidenceLevel.AUTHORIZED_REAL_COMPUTE, EvidenceLevel.REPRODUCED_REAL_COMPUTE}
+_SCREENING_LEVELS = _REAL_COMPUTE_LEVELS | {EvidenceLevel.PARSER_REPLAY, EvidenceLevel.FIXTURE}
 
 
 class ClaimQualificationTier(StrEnum):
@@ -97,9 +99,19 @@ class ClaimQualificationResult(_FrozenModel):
     def validate_flags(self) -> Self:
         if self.fabricated_by_mcp:
             raise ValueError("claim qualification cannot be fabricated by MCP callers")
-        ceiling = EVIDENCE_LEVEL_CEILING.get(self.evidence_level)
-        if ceiling is not None and ELIGIBILITY_RANK[self.claim_eligibility] > ELIGIBILITY_RANK[ceiling]:
-            raise ValueError("claim eligibility exceeds evidence level")
+        ceiling = None
+        if self.evidence_level is not None:
+            ceiling = EVIDENCE_LEVEL_CEILING[self.evidence_level]
+            if ELIGIBILITY_RANK[self.claim_eligibility] > ELIGIBILITY_RANK[ceiling]:
+                raise ValueError("claim eligibility exceeds evidence level")
+            # A general claim ceiling does not establish a computed reaction profile.
+            if self.achieved_tier is not None:
+                allowed = (
+                    _SCREENING_LEVELS if self.achieved_tier is ClaimQualificationTier.SCREENING
+                    else _REAL_COMPUTE_LEVELS
+                )
+                if self.evidence_level not in allowed:
+                    raise ValueError("evidence level cannot support the achieved qualification tier")
         if self.blockers or self.achieved_tier is None:
             expected_eligibility = (
                 ClaimEligibility.BACKGROUND_ONLY if ceiling is ClaimEligibility.BACKGROUND_ONLY
@@ -170,12 +182,7 @@ def evaluate_claim_qualification(request: ClaimQualificationRequest) -> ClaimQua
     evidence = request.evidence
     ceiling = EVIDENCE_LEVEL_CEILING[evidence.evidence_level]
 
-    if evidence.evidence_level not in {
-        EvidenceLevel.AUTHORIZED_REAL_COMPUTE,
-        EvidenceLevel.REPRODUCED_REAL_COMPUTE,
-        EvidenceLevel.PARSER_REPLAY,
-        EvidenceLevel.FIXTURE,
-    }:
+    if evidence.evidence_level not in _SCREENING_LEVELS:
         blockers.append("evidence_level_insufficient_for_tiering")
 
     achieved: ClaimQualificationTier | None = ClaimQualificationTier.SCREENING
@@ -201,10 +208,7 @@ def evaluate_claim_qualification(request: ClaimQualificationRequest) -> ClaimQua
             ClaimQualificationTier.STATIC_PROFILE_READY,
             ClaimQualificationTier.CLAIM_READY,
         }:
-            if evidence.evidence_level not in {
-                EvidenceLevel.AUTHORIZED_REAL_COMPUTE,
-                EvidenceLevel.REPRODUCED_REAL_COMPUTE,
-            }:
+            if evidence.evidence_level not in _REAL_COMPUTE_LEVELS:
                 blockers.append("static_profile_requires_authorized_real_compute")
             if not blockers:
                 achieved = ClaimQualificationTier.STATIC_PROFILE_READY
@@ -327,9 +331,11 @@ def decide_claim_release(request: ClaimReleaseRequest) -> ClaimReleaseResult:
         performed = False
     else:
         release_state = ClaimReleaseState.NEEDS_MORE_EVIDENCE
-        eligibility = min(
-            qualification.claim_eligibility, ClaimEligibility.ENGINEERING_VALIDATION,
-            key=ELIGIBILITY_RANK.__getitem__,
+        eligibility = (
+            ClaimEligibility.BACKGROUND_ONLY
+            if qualification.evidence_level is None
+            or qualification.claim_eligibility is ClaimEligibility.BACKGROUND_ONLY
+            else ClaimEligibility.ENGINEERING_VALIDATION
         )
         performed = False
         if request.requested_decision is ClaimReleaseDecisionKind.RELEASE:
