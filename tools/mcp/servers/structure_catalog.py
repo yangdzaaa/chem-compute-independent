@@ -507,6 +507,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                 "Generate adsorption-site candidate POSCAR files from a slab POSCAR and an adsorbate "
                 "xyz/POSCAR. An explicit bottom_layers freeze_policy identifies slab layers along "
                 "the periodic surface normal, writes Selective Dynamics, and verifies the final POSCAR. "
+                "Automatic v3 uses a periodic nearest bridge or a local Voronoi hollow, requiring review. "
                 "Use placement instead of site_types for one directed pose on explicit source atoms."
             ),
             input_schema=object_schema(
@@ -514,7 +515,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                     "slab_path": {"type": "string"},
                     "adsorbate_path": {"type": "string"},
                     "output_dir": {"type": "string"},
-                    "site_types": {"type": "array", "items": {"type": "string"}},
+                    "site_types": {"type": "array", "items": {"type": "string"}, "description": "Automatic seeds: top, bridge, hollow (case insensitive)."},
                     "height": {
                         "type": "number",
                         "exclusiveMinimum": 0,

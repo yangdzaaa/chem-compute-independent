@@ -54,6 +54,16 @@
 
 核对 `thresholds_angstrom`、实际横向距离及 `constraint_policy_audit`。横向距离默认下限 6 Å，真空间隙下限在任务族吸附入口默认为 10 Å，在单项及批量吸附入口默认为 12 Å。跨入口对照时显式传入相同阈值。高度有正负方向，距离和真空间隙下限需非负，所有阈值须有限。研究孤立吸附时若周期近邻过近，请扩大横向超胞并重新核对冻结行号。
 
+## 周期表面自动候选
+
+用三层 Cu(111) 的 POSCAR.slab 和 C 位于 XYZ 原点、O 沿正 z 轴的 CO.xyz，生成三个几何初猜。
+
+```json mcp=structure_build_adsorption_sites case=auto_sites
+{"server":"structure","tool":"structure_build_adsorption_sites","arguments":{"slab_path":"/project/POSCAR.slab","adsorbate_path":"/project/CO.xyz","output_dir":"/project/automatic","site_types":["top","bridge","hollow"],"height":1.8}}
+```
+
+`automatic_placement.v3` 在最大周期空隙处展开完整 c 矢量，水平无冻结策略时使用距最高原子 0.35 Å 以内的顶层。桥位取一个顶层原子与最近面内邻居的投影中点，空位取其周期 Voronoi 区域的一个近顶点。方法参考 pymatgen 的 AdsorbateSiteFinder 表面网格，采用对偶顶点以保留正方点阵的四重空位。与旧版整胞平均位置可能不同，沿用旧候选时保留原文件和摘要。对理想 Cu(111) 检查最近 Cu 周期像数依次为 1、2、3，对 Cu(100) 空位检查 4 个近邻。起伏或缺陷表面需复核层划分和配位。此入口每类只取一个初猜，不能据此区分 fcc、hcp 或确定最稳定吸附态。已知位点请用显式 `placement`。
+
 ## 含表面 O 的 OH 末态复核
 
 使用 `structure_build_adsorption_sites` 生成的原始 POSCAR 及同批 `adsorption_candidates.json`。示例顺序是 Cu、Cu、表面 O、吸附 O、H。传入清单后按原文件摘要及原子映射提取分组与全冻结行，`selective_dynamics.frozen_direct_axes` 给出零基 Direct 轴。全弛豫时冻结行为空。若没有可核实的映射，请先确认分组，不能按元素猜测。
