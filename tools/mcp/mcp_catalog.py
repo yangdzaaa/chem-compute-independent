@@ -329,7 +329,10 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                 {
                     "server": {"type": "string"},
                     "tool": {"type": "string"},
-                    "arguments": {"type": "object"},
+                    "arguments": {
+                        "type": "object",
+                        "not": {"required": ["execution_binding"]},
+                    },
                     "result_ref": {"type": "string", "pattern": "^[a-f0-9]{64}$",
                                    "description": "Read delivery.next_call without repeating the original operation."},
                     "result_path": {"type": "array", "maxItems": 24,
@@ -381,6 +384,7 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                     "decision_context": {"type": "object"},
                     "execution_binding": {
                         "type": "object",
+                        "description": "Top-level binding for a single controlled domain call. Reuse the attempt and input identity across lifecycle actions. Do not put it inside arguments.",
                         "properties": {
                             "attempt_ref": {"type": "string"},
                             "action_id": {"type": "string"},

@@ -13,6 +13,73 @@ from _mcp_router_cases import router_project_identity as router_project_identity
 from _mcp_router_helpers import _router_authority_context, load_chem_mcp_server, load_mcp_module
 
 
+def test_controlled_stdio_preserves_domain_execution_binding(tmp_path: Path) -> None:
+    from _mcp_test_helpers import (
+        call_mcp_tool,
+        initialize_mcp,
+        instrumented_router,
+        persistent_authority_fixture,
+        router_stdio_parameters,
+    )
+
+    from chem_compute_ops import PersistentTaskAuthority, SqliteDurableStateStore
+
+    database, context = persistent_authority_fixture(tmp_path)
+    params = router_stdio_parameters(tmp_path, CHEM_COMPUTE_AUTHORITY_DB=str(database))
+    # Replace only the transport. The SDK, nested dispatcher and persistence are real.
+    setup = """
+import mcp_router_call
+from chem_mcp_shared import ToolSpec
+
+tool = ToolSpec(
+    name="mlip_prepare_batch_manifest",
+    description="offline batch preparation",
+    input_schema={"type": "object", "additionalProperties": False, "properties": {}},
+    handler=lambda arguments: {"status": "ok"},
+)
+mcp_router_call._domain_catalog = lambda server: {tool.name: tool}
+"""
+    binding = {
+        "attempt_ref": "attempt.ml.stdio",
+        "action_kind": "prepare",
+        "authorization_ref": {
+            "ref_id": "authorization.mcp.gaussian.fixture",
+            "ref_type": "authorization_ticket",
+        },
+        "input_refs": [{"ref_id": "batch.xyz", "ref_type": "input_manifest"}],
+        "input_sha256": "1" * 64,
+    }
+    request = {
+        "server": "mlip",
+        "tool": "mlip_prepare_batch_manifest",
+        "arguments": {},
+        "decision_context": context,
+        "execution_mode": "controlled",
+        "execution_binding": binding,
+    }
+    with instrumented_router(params, setup) as proc:
+        try:
+            initialize_mcp(proc)
+            success = call_mcp_tool(proc, "chem_compute_call_tool", request, 4)
+            assert success["status"] == "ok", success
+            assert success["result"]["execution_lifecycle"]["attempt_ref"] == binding["attempt_ref"]
+            drift = call_mcp_tool(proc, "chem_compute_call_tool", {
+                **request, "execution_binding": {**binding, "input_sha256": "2" * 64},
+            }, 5)
+            assert drift["error"]["code"] == "execution_lifecycle_binding_drift", drift
+            assert drift["handler_executed"] is False
+            misplaced = {**request, "arguments": {"execution_binding": binding}}
+            misplaced.pop("execution_binding")
+            rejected = call_mcp_tool(proc, "chem_compute_call_tool", misplaced, 6)
+            assert rejected["error"]["code"] == "schema_validation_failed", rejected
+            assert rejected["handler_executed"] is False
+        finally:
+            proc.stdin.close()
+    store = SqliteDurableStateStore(database_path=database)
+    history = PersistentTaskAuthority(store=store).read_execution_attempt_history("attempt.ml.stdio")
+    assert [record.stage.value for record in history] == ["prepared"]
+
+
 def test_compute_router_authority_readback_requires_lifecycle_writer_before_handler(
     monkeypatch,
 ) -> None:

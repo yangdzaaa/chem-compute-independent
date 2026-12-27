@@ -41,6 +41,7 @@ _BACKENDS = {
     "ssh.slurm",
     "pymatgen",
     "ase.emt",
+    "local.mlip",
     "chem.structure.local.builder",
     "chem.structure.poscar.parser",
     "vasp",

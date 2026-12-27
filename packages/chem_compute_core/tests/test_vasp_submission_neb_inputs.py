@@ -369,6 +369,62 @@ def test_advancement_and_history_layout():
 
 
 
+def test_new_project_inputs_stay_private_on_group_writable_host(neb_inputs):
+    _, stage, arguments, local, _, execute, _ = neb_inputs
+    root = local.parent / "new-project"
+    remote = root / "calculations" / "neb_private_01"
+    original = local.parent.stat().st_mode
+
+    def group_writable_host(**kwargs):
+        script = shlex.split(kwargs["remote_command"])[2]
+        return execute(remote_command="bash -lc " + shlex.quote("umask 002\n" + script))
+
+    values = {
+        **arguments, "project_root": str(local.parent), "local_bundle_dir": str(local),
+        "remote_root": str(root), "remote_workdir": str(remote), "neb_image_count": 1,
+        "execute": True,
+    }
+    result = stage.stage_remote_inputs(values, group_writable_host)
+    assert result["readback_verified"], result["execution"].get("stderr")
+    for item in (root, *root.rglob("*")):
+        assert item.stat().st_mode & 0o077 == 0, item
+    assert local.parent.stat().st_mode == original
+    root.chmod(0o750)
+    assert stage.stage_remote_inputs(values, group_writable_host)["reused_existing_inputs"]
+    assert root.stat().st_mode & 0o777 == 0o750
+
+
+@pytest.mark.parametrize("fault", ["wrong_bytes", "oversized", "bad_reuse", "hash", "size", "reuse"])
+def test_conflicting_stage_readback_never_verifies(neb_inputs, fault):
+    _, stage, arguments, local, _, execute, _ = neb_inputs
+
+    def inconsistent(**kwargs):
+        result = execute(**kwargs)
+        assert result["status"] == "completed"
+        if fault in ("wrong_bytes", "oversized"):
+            size = "999" if fault == "wrong_bytes" else "9" * 5000
+            result["stdout"] = result["stdout"].replace(
+                f"__CHEM_INPUT_SIZE__ {(local / 'POSCAR').stat().st_size} POSCAR\n",
+                f"__CHEM_INPUT_SIZE__ {size} POSCAR\n",
+            )
+        else:
+            result["stdout"] = {
+                "bad_reuse": "__CHEM_INPUT_REUSED__ true\n",
+                "hash": "0" * 64 + "  POSCAR\n",
+                "size": "__CHEM_INPUT_SIZE__ 999 POSCAR\n",
+                "reuse": "__CHEM_INPUT_REUSED__ 1\n",
+            }[fault] + result["stdout"]
+        return result
+
+    result = stage.stage_remote_inputs({
+        **arguments, "project_root": str(local.parent), "local_bundle_dir": str(local),
+        "remote_workdir": str(local.parent / "calculations" / "candidate_01"),
+        "neb_image_count": 1, "execute": True,
+    }, inconsistent)
+    assert result["status"] == "blocked"
+    assert result["readback_verified"] is False
+
+
 @pytest.mark.parametrize("relative", ["calculations/new_remote_task_01", "calculations/candidate_01"])
 def test_neb_staging_materializes_and_reads_back_all_candidate_bound_images(neb_inputs, relative):
     _, stage, arguments, local, _, execute, _ = neb_inputs

@@ -240,6 +240,10 @@ def test_nested_call_tool_direct_submit_registers_exact_batch_ids(monkeypatch, t
                     "status": "ok",
                     "submissions": [
                         {"status": "submitted", "job_id": "701"},
+                        {"status": "blocked", "job_id": "700"},
+                        {"status": "submission_result_unknown", "job_id": "703"},
+                        {"status": "submitted", "job_id": True},
+                        {"status": "submitted", "job_ids": ["701 702", "0"]},
                         {"status": "submitted", "job_id": "702"},
                     ],
                 },

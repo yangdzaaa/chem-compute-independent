@@ -564,6 +564,11 @@ def test_queue_screening_runs_real_ase_once_and_continues_in_fresh_server(
     handoff = NextStageHandoff.model_validate(final["next_stage_handoffs"][0])
     assert producer.stage_id == "validate-manifest"
     assert consumer.stage_id == "screen-and-prepare-preview"
+    assert (producer.source_mode, producer.backend) == ("mcp.handler", "local")
+    assert (consumer.source_mode, consumer.backend) == ("real.local", "ase.emt")
+    assert not producer.blockers and not consumer.blockers and not final["blockers"]
+    assert not consumer.scientific_qualification_passed
+    assert not consumer.claim_release_allowed
     assert consumer.execution_performed is True
     assert consumer.input_refs == producer.output_refs == handoff.input_refs
     assert consumer.input_hash == output_refs_sha256(producer.output_refs)
@@ -571,6 +576,13 @@ def test_queue_screening_runs_real_ase_once_and_continues_in_fresh_server(
     assert consumer.workflow_id == producer.workflow_id == first["plan_id"]
     assert consumer.output_refs
     assert result["payload"]["ranking"][0]["score"] == pytest.approx(2.554760005591958)
+    summary = consumer.result_summary
+    assert summary["ranking"] == result["payload"]["ranking"]
+    assert summary["selected_candidate_ids"] == ["cu-a"]
+    preview = summary["candidate_prepare_preview"]
+    assert preview == result["payload"]["vasp_prepare_preview"]
+    assert preview["output_sha256"] == consumer.output_refs[0].sha256
+    assert preview["selected_candidates"][0]["candidate_id"] == "cu-a"
     for task, receipt, binding in zip(
         final["queue_tasks"], (producer, consumer), final["stage_bindings"], strict=True
     ):
@@ -590,6 +602,7 @@ def test_queue_screening_runs_real_ase_once_and_continues_in_fresh_server(
         assert repeated["status"] == "completed"
         assert repeated["side_effects_executed"] is False
         assert repeated["queue_tasks"] == final["queue_tasks"]
+        assert repeated["stage_receipts"][-1]["result_summary"] == summary
     assert len(calls) == 1
 
 

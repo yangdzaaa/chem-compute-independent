@@ -9,7 +9,6 @@ from mcp_lifecycle_values import (
     lifecycle_filtered_target_arguments,
     lifecycle_planned_response,
     lifecycle_required_fields_missing,
-    lifecycle_target_result_is_blocking,
     lifecycle_target_tool,
 )
 from mcp_operation_values import optional_string as optional_string
@@ -109,6 +108,16 @@ def gaussian_remote_environment_target_arguments(arguments: JsonDict) -> tuple[J
     return module_args, scratch_args
 
 
+def _complete_probe(result: JsonDict) -> bool:
+    execution = result.get("execution")
+    return (
+        result.get("status") == "ok" and not result.get("blockers")
+        and isinstance(execution, dict) and execution.get("status") == "completed"
+        and type(execution.get("exit_code")) is int and execution["exit_code"] == 0
+        and not execution.get("timed_out") and not execution.get("stdout_truncated")
+    )
+
+
 def lifecycle_gaussian_remote_environment(
     arguments: JsonDict,
 ) -> tuple[JsonDict, JsonDict, JsonDict]:
@@ -131,15 +140,9 @@ def lifecycle_gaussian_remote_environment(
     )
     blockers = []
     module_probe_ok = gaussian_lifecycle_probe_is_valid(module_result)
-    if lifecycle_target_result_is_blocking(
-        call_status=module_probe.get("call_status"),
-        result_status=module_result.get("status"),
-    ) or not module_probe_ok:
+    if module_probe.get("call_status") != "ok" or not _complete_probe(module_result) or not module_probe_ok:
         blockers.append("gaussian_module_probe_failed")
-    if lifecycle_target_result_is_blocking(
-        call_status=scratch_check.get("call_status"),
-        result_status=scratch_result.get("status"),
-    ):
+    if scratch_check.get("call_status") != "ok" or not _complete_probe(scratch_result):
         blockers.append("gaussian_scratch_check_failed")
     return (
         module_probe,
@@ -281,11 +284,18 @@ def chem_compute_real_run_preflight(arguments: JsonDict) -> JsonDict:
     delegated = lifecycle_delegate_tool(server=server, tool=tool, arguments=target_args)
     result = delegated.get("result") if isinstance(delegated.get("result"), dict) else {}
     target_result_status = result.get("status")
-    blocked = lifecycle_target_result_is_blocking(
-        call_status=delegated.get("call_status"),
-        result_status=target_result_status,
+    # A successful MCP exchange may carry a partial, undecided or empty result.
+    blocked = (
+        delegated.get("call_status") != "ok"
+        or delegated.get("result_status") not in (None, "ok")
+        or str(target_result_status).lower() not in ("ok", "pass")
+        or bool(result.get("blockers"))
     )
     extra: JsonDict = {}
+    if blocked:
+        extra["blockers"] = result.get("blockers") or ["preflight_result_unconfirmed"]
+        if delegated.get("error"):
+            extra["target_error"] = delegated["error"]
     if (
         engine == "gaussian"
         and arguments.get("include_remote_environment", True) is not False

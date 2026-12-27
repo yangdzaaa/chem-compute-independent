@@ -21,6 +21,7 @@ from chem_compute_core.workflow_envelope import (
     output_refs_sha256,
 )
 from chem_compute_vasp.modeling import (
+    CandidateScreeningReceipt,
     CandidateStructureManifest,
     VaspCandidatePreparePreview,
     build_vasp_candidate_prepare_preview,
@@ -673,10 +674,75 @@ def default_workflow_recipe_registry() -> WorkflowRecipeRegistry:
     )
 
 
+def _screening_summary(
+    arguments: Mapping[str, Any], result: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Cross-check the summary and any full receipts before issuing the preview reference."""
+    keys = ("backend", "metric", "unit", "top_k", "tie_break", "failure_policy")
+    if any(key not in arguments for key in keys) or arguments["backend"] not in ("ase_emt", "local_mlip"):
+        return None
+    if type(arguments["top_k"]) is not int or type(result.get("top_k", arguments["top_k"])) is not int:
+        return None
+    expected = {key: arguments[key] for key in keys}
+    expected["screening_mode"] = "execute_local"
+    if any(result.get(key, value) != value for key, value in expected.items()):
+        return None
+    if any(result.get(flag, False) is not False for flag in (
+        "remote_upload_performed", "scheduler_submit_performed", "vasp_calculation_performed",
+    )):
+        return None
+    # Older adapters return just the manifest and output hashes. A supplied
+    # full receipt must also agree with those hashes and the requested model.
+    receipt = None
+    preview = None
+    try:
+        if "prescreen_receipt" in result:
+            receipt = CandidateScreeningReceipt.model_validate(result["prescreen_receipt"])
+        if "vasp_prepare_preview" in result:
+            preview = VaspCandidatePreparePreview.model_validate(result["vasp_prepare_preview"])
+            if preview.output_sha256 != result["output_sha256"]:
+                return None
+            if receipt is not None and receipt != preview.screening_receipt:
+                return None
+            receipt = preview.screening_receipt
+    except (TypeError, ValueError):
+        return None
+    if receipt is None:
+        return {} if "ranking" not in result else None
+    expected.update(manifest_id=result["manifest_id"], manifest_sha256=result["manifest_sha256"])
+    if receipt.backend == "local_mlip":
+        model = arguments.get("local_mlip")
+        if not isinstance(model, Mapping):
+            return None
+        expected.update({k: model.get(k) for k in ("model_id", "model_modal", "weights_sha256", "device")})
+    if any(getattr(receipt, key) != value for key, value in expected.items()):
+        return None
+    if result.get("prescreen_output_sha256", receipt.output_sha256) != receipt.output_sha256:
+        return None
+    ranking = [
+        {"candidate_id": item.candidate_id, "rank": item.rank, "score": item.score,
+         "unit": receipt.unit, "structure_sha256": item.structure_sha256}
+        for item in receipt.candidate_scores
+    ]
+    if result.get("ranking", ranking) != ranking:
+        return None
+    summary = {
+        "ranking": ranking,
+        "selected_candidate_ids": list(receipt.selected_candidate_ids),
+        "qualification_ceiling": receipt.qualification_ceiling,
+    }
+    if preview is not None:
+        # Retain the verified structure and scores in the persisted receipt.
+        # An output digest alone cannot be used as a candidate-lifecycle input.
+        summary["candidate_prepare_preview"] = preview.model_dump(mode="json")
+    return summary
+
+
 def _screen_vasp_structure_candidates(
     invocation: WorkflowStepInvocation, invoke_tool: ToolInvoker
 ) -> StageReceipt:
     arguments = dict(invocation.arguments)
+    backend = {"ase_emt": "ase.emt", "local_mlip": "local.mlip"}.get(str(arguments.get("backend")), "local")
     if invocation.recipe_id == VASP_ADSORBATE_STRUCTURE_SCREENING_RECIPE_ID:
         try:
             if "manifest" in arguments:
@@ -687,7 +753,7 @@ def _screen_vasp_structure_candidates(
                     invocation,
                     state="blocked",
                     blockers=(str(exc) or "workflow_adsorbate_request_invalid",),
-                    backend="local.ase_emt",
+                    backend=backend,
                 )
             )
     if invocation.stage.stage_id == "validate-manifest":
@@ -699,7 +765,7 @@ def _screen_vasp_structure_candidates(
                     invocation,
                     state="blocked",
                     blockers=(str(exc) or "workflow_candidate_manifest_invalid",),
-                    backend="local.ase_emt",
+                    backend="local",
                 )
             )
         output = OutputRef(
@@ -713,7 +779,7 @@ def _screen_vasp_structure_candidates(
         )
         return StageReceipt(
             **_base_receipt_values(
-                invocation, state="completed", backend="local.ase_emt"
+                invocation, state="completed", backend="local"
             ),
             output_refs=(output,),
             output_collected=True,
@@ -725,7 +791,7 @@ def _screen_vasp_structure_candidates(
                 invocation,
                 state="blocked",
                 blockers=("workflow_structure_screening_requires_execute_local",),
-                backend="local.ase_emt",
+                backend=backend,
             )
         )
     try:
@@ -753,7 +819,7 @@ def _screen_vasp_structure_candidates(
                 invocation,
                 state="blocked",
                 blockers=(str(exc) or "workflow_candidate_manifest_handoff_mismatch",),
-                backend="local.ase_emt",
+                backend=backend,
             )
         )
     try:
@@ -764,7 +830,7 @@ def _screen_vasp_structure_candidates(
                 invocation,
                 state="failed",
                 blockers=(str(exc) or "workflow_structure_screening_failed",),
-                backend="local.ase_emt",
+                backend=backend,
             ),
             execution_requested=True,
             execution_performed=True,
@@ -775,7 +841,7 @@ def _screen_vasp_structure_candidates(
                 invocation,
                 state="blocked" if result.get("status") == "blocked" else "failed",
                 blockers=_result_blockers(result, "workflow_structure_screening_failed"),
-                backend="local.ase_emt",
+                backend=backend,
             ),
             execution_requested=True,
             execution_performed=bool(result.get("local_backend_executed")),
@@ -794,7 +860,7 @@ def _screen_vasp_structure_candidates(
                 invocation,
                 state="blocked",
                 blockers=("workflow_structure_screening_hash_missing",),
-                backend="local.ase_emt",
+                backend=backend,
             )
         )
     if invocation.recipe_id == VASP_STRUCTURE_SCREENING_RECIPE_ID and (
@@ -806,7 +872,7 @@ def _screen_vasp_structure_candidates(
                 invocation,
                 state="blocked",
                 blockers=("workflow_structure_screening_manifest_mismatch",),
-                backend="local.ase_emt",
+                backend=backend,
             ),
             execution_requested=True,
             execution_performed=True,
@@ -824,11 +890,21 @@ def _screen_vasp_structure_candidates(
                     invocation,
                     state="blocked",
                     blockers=("workflow_generated_candidate_manifest_unverified",),
-                    backend="local.ase_emt",
+                    backend=backend,
                 ),
                 execution_requested=True,
                 execution_performed=True,
             )
+    summary = _screening_summary(arguments, result)
+    if summary is None:
+        return StageReceipt(
+            **_base_receipt_values(
+                invocation, state="blocked", blockers=("workflow_structure_screening_identity_mismatch",),
+                backend=None,
+            ),
+            execution_requested=True,
+            execution_performed=True,
+        )
     output = OutputRef(
         workflow_id=invocation.workflow_id,
         recipe_id=invocation.recipe_id,
@@ -838,14 +914,13 @@ def _screen_vasp_structure_candidates(
         sha256=digest,
         media_type="application/vnd.chem-compute.vasp-candidate-preview+json",
     )
-    values = _base_receipt_values(
-        invocation, state="completed", backend="local.ase_emt"
-    )
-    values["source_mode"] = "local.ase"
-    values["backend"] = "ase_emt"
+    values = _base_receipt_values(invocation, state="completed", backend=backend)
+    if "vasp_prepare_preview" in result:
+        values["source_mode"] = "real.local"
     values["legacy_input_hash"] = manifest_digest
     return StageReceipt(
         **values,
+        result_summary=summary,
         output_refs=(output,),
         execution_requested=True,
         execution_performed=True,

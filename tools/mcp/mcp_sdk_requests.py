@@ -15,7 +15,7 @@ from mcp_discovery import _digest, _schema_scope
 from mcp_discovery import normalize_compute_server_name as normalize_compute_server_name
 from mcp_identity import runtime_server_version as runtime_server_version
 from mcp_invocation import invoke_mcp_tool as invoke_mcp_tool
-from mcp_operation_values import local_read_check_cancelled
+from mcp_operation_values import local_read_check_cancelled, submission_job_id
 from mcp_operation_values import optional_string as optional_string
 from mcp_profiles import _DIRECT_SLURM_SUBMIT_TOOLS as _DIRECT_SLURM_SUBMIT_TOOLS
 from mcp_profiles import _REQUEST_CONTEXT_BINDING_TOOLS as _REQUEST_CONTEXT_BINDING_TOOLS
@@ -220,16 +220,17 @@ def _register_direct_slurm_submit_monitor(
 
     def collect(value: object) -> None:
         if isinstance(value, Mapping):
-            for key in ("job_ids",):
-                raw = value.get(key)
-                if isinstance(raw, (list, tuple)):
-                    for item in raw:
-                        if isinstance(item, (str, int)) and str(item).strip():
-                            ids.append(str(item).strip())
-            for key in ("job_id", "scheduler_job_id"):
-                item = value.get(key)
-                if isinstance(item, (str, int)) and str(item).strip():
-                    ids.append(str(item).strip())
+            status = str(value.get("status") or "").lower()
+            if status in {"submission_result_unknown", "uncertain", "blocked", "block", "rejected"}:
+                return
+            blockers = value.get("blockers")
+            if isinstance(blockers, (list, tuple)) and "scheduler_receipt_unconfirmed" in blockers:
+                return
+            if value.get("submission_performed") is not False and status not in {"failed", "error"}:
+                raw = value.get("job_ids")
+                items = list(raw) if isinstance(raw, (list, tuple)) else []
+                items.extend((value.get("job_id"), value.get("scheduler_job_id")))
+                ids.extend(job for item in items if (job := submission_job_id(item)))
             for key in ("result", "submission", "submissions", "tasks"):
                 collect(value.get(key))
         elif isinstance(value, (list, tuple)):
@@ -298,9 +299,16 @@ async def _handle_sdk_call_tool(
     local_batch_limiter: anyio.CapacityLimiter | None = None,
 ) -> mcp_types.CallToolResult | JsonDict:
     call_arguments = dict(arguments or {})
-    execution_binding = call_arguments.pop("execution_binding", None)
     execution_mode = call_arguments.pop("execution_mode", None)
     canonical_tool = normalize_tool_call_name(server, name, tools)
+    # The router validates and consumes this field when invoking the domain
+    # tool. Removing it here would start a new attempt on every lifecycle step.
+    routed = server == "compute" and canonical_tool == "chem_compute_call_tool"
+    execution_binding = (
+        call_arguments.get("execution_binding")
+        if routed
+        else call_arguments.pop("execution_binding", None)
+    )
     if server == "compute" and canonical_tool == "chem_compute_project_analyze":
         call_arguments.setdefault(
             "receipt_detail", "full" if call_arguments.get("include_force_reference") else "summary"
@@ -308,7 +316,7 @@ async def _handle_sdk_call_tool(
     binding_tool = canonical_tool
     binding_arguments: Mapping[str, object] = call_arguments
     nested_arguments: dict[str, object] | None = None
-    if canonical_tool == "chem_compute_call_tool" and server == "compute":
+    if routed:
         if "batch" in call_arguments and execution_binding is not None:
             return mcp_error_call_result(
                 {
@@ -424,7 +432,7 @@ async def _handle_sdk_call_tool(
                     call_arguments,
                     execution_mode=execution_mode,
                     execution_binding=execution_binding
-                    if isinstance(execution_binding, dict)
+                    if not routed and isinstance(execution_binding, dict)
                     else None,
                 )
         finally:

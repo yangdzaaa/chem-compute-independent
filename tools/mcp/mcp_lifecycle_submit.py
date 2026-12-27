@@ -13,6 +13,7 @@ from mcp_lifecycle_values import (
     lifecycle_target_tool,
 )
 from mcp_operation_values import optional_string as optional_string
+from mcp_operation_values import submission_job_id
 from mcp_project_context import normalize_engine_name as normalize_engine_name
 from mcp_remote_admission import validate_remote_authorization as validate_remote_authorization
 from mcp_router_call import lifecycle_delegate_tool
@@ -150,22 +151,58 @@ def chem_compute_real_run_submit(arguments: JsonDict) -> JsonDict:
             )
     delegated = lifecycle_delegate_tool(server=server, tool=tool, arguments=target_args)
     result = delegated.get("result") if isinstance(delegated.get("result"), dict) else {}
-    target_result_status = str(result.get("status") or "")
+    target_result_status = str(result.get("status") or "").lower()
+    blockers = result.get("blockers") or []
+    submitted = result.get("result") if engine == "vasp" and isinstance(result.get("result"), dict) else result
+    job_id = submission_job_id(submitted.get("job_id") or submitted.get("scheduler_job_id"))
+    call_ok = delegated.get("call_status") == "ok"
     if engine == "vasp":
-        scheduler_submitted = bool(result.get("submission_performed"))
-        scheduler_submit_attempted = bool(result.get("submission_attempted") or scheduler_submitted)
-        submission_result_unknown = target_result_status.lower() == "submission_result_unknown"
+        # A canonical VASP request identifies a single scheduler submission.
+        # Never mix a conflicting summary or a second ID into its monitor.
+        reported = submitted.get("job_ids", [])
+        scheduler_submitted = (
+            call_ok and job_id is not None
+            and result.get("submission_performed") is True
+            and target_result_status in ("evidence_recorded", "job_start_verified", "failed_after_submit")
+            and isinstance(reported, list)
+            and all(submission_job_id(value) == job_id for value in reported)
+            and all(submission_job_id(value) == job_id for value in (
+                submitted.get("scheduler_job_id"), result.get("scheduler_job_id"), result.get("job_id"),
+            ) if value is not None)
+        )
+        scheduler_submit_attempted = (
+            result.get("submission_attempted") is True or result.get("submission_performed") is True
+            or target_result_status in (
+                "submission_result_unknown", "evidence_recorded", "job_start_verified", "failed_after_submit",
+            )
+        )
     else:
-        scheduler_submitted = target_result_status.lower() == "submitted"
-        scheduler_submit_attempted = scheduler_submitted
-        submission_result_unknown = False
+        # Gaussian can return REVIEW after a successful sbatch when the
+        # follow-up check fails, or when no scheduler receipt was received.
+        valid_blockers = isinstance(blockers, (list, tuple))
+        unconfirmed = valid_blockers and "scheduler_receipt_unconfirmed" in blockers
+        post_submit = valid_blockers and (
+            "post_submit_verification_failed" in blockers or "recovery_lineage_write_failed" in blockers
+        )
+        scheduler_submitted = (
+            call_ok and job_id is not None and valid_blockers and not unconfirmed
+            and (target_result_status == "submitted" or (target_result_status == "review" and post_submit))
+        )
+        scheduler_submit_attempted = (
+            post_submit or unconfirmed or target_result_status in (
+                "submitted", "submission_result_unknown", "uncertain",
+            ) or result.get("submission_attempted") is True
+        )
+    submission_result_unknown = scheduler_submit_attempted and not scheduler_submitted
     blocked = lifecycle_target_result_is_blocking(
         call_status=delegated.get("call_status"),
         result_status=target_result_status,
     )
     response_status = (
         "submitted"
-        if scheduler_submitted and target_result_status.lower() == "evidence_recorded"
+        if scheduler_submitted and not blockers and target_result_status in (
+            "evidence_recorded", "job_start_verified", "submitted",
+        )
         else "BLOCK"
         if blocked
         else "REVIEW"
@@ -193,10 +230,12 @@ def chem_compute_real_run_submit(arguments: JsonDict) -> JsonDict:
         "claim_release_performed": False,
         **lifecycle_boundary_fields(),
     }
+    if submission_result_unknown:
+        response.update(resubmission_permitted=False, next_action="reconcile")
     # Direct router submissions have no project-task decorator. When the
     # caller explicitly enables the shared follow-up, register only the exact
     # scheduler ID returned by the submitter; never discover account jobs.
-    if response.get("scheduler_submit_executed") and arguments.get("background_monitor", True):
+    if scheduler_submitted and arguments.get("background_monitor", True):
         if not optional_string(arguments.get("project_root")):
             response["background_monitor"] = {
                 "status": "failed",
@@ -206,25 +245,7 @@ def chem_compute_real_run_submit(arguments: JsonDict) -> JsonDict:
         else:
             from project_background import register_submission_monitor
 
-            submitted = result.get("result") if isinstance(result.get("result"), dict) else result
-            submitted = submitted if isinstance(submitted, dict) else {}
-            raw_job_ids = submitted.get("job_ids")
-            job_ids = (
-                [
-                    str(value)
-                    for value in raw_job_ids
-                    if isinstance(value, (str, int)) and str(value).strip()
-                ]
-                if isinstance(raw_job_ids, list)
-                else []
-            )
-            job_id = submitted.get("job_id") or submitted.get("scheduler_job_id")
-            if (
-                isinstance(job_id, (str, int))
-                and str(job_id).strip()
-                and str(job_id) not in job_ids
-            ):
-                job_ids.insert(0, str(job_id))
+            job_ids = [job_id]
             task_record_path = (
                 submitted.get("task_record_ref")
                 or result.get("task_record_ref")

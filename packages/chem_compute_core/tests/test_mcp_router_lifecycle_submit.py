@@ -12,6 +12,120 @@ from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module, router_st
 from _mcp_test_helpers import write_adsorption_vasp_input_set
 
 
+@pytest.mark.parametrize("result", [
+    {}, {"status": "partial"}, {"status": "needs_attention"},
+    {"status": "ok", "blockers": ["missing_source"]}, {"status": "REVIEW"},
+])
+def test_lifecycle_preflight_requires_explicit_success(monkeypatch, result):
+    preflight = load_mcp_module("mcp_lifecycle_preflight")
+    monkeypatch.setattr(preflight, "lifecycle_delegate_tool", lambda **kw: {
+        "call_status": "ok", "result": result,
+    })
+    outcome = preflight.chem_compute_real_run_preflight({
+        "engine": "gaussian", "manifest_path": "offline.json",
+        "include_remote_environment": False, "execute": True,
+    })
+    assert outcome["status"] == "BLOCK"
+    assert outcome["preflight_is_submit_authorization"] is False
+    assert outcome["result"] == result
+
+
+@pytest.mark.parametrize(("receipt", "status", "confirmed", "known"), [
+    ({"status": "submitted", "job_id": "381"}, "submitted", True, True),
+    ({"status": "REVIEW", "job_id": "381", "blockers": ["post_submit_verification_failed"]},
+     "REVIEW", True, True),
+    ({"status": "REVIEW", "blockers": ["scheduler_receipt_unconfirmed"],
+      "resubmission_permitted": False}, "REVIEW", False, False),
+    ({"status": "submitted", "job_id": True}, "REVIEW", False, False),
+    ({"status": "submitted", "job_id": "381 910"}, "REVIEW", False, False),
+    ({"status": "REVIEW", "job_id": "381", "blockers": ["preflight_failed"],
+      "submission_attempted": True}, "REVIEW", False, False),
+    ({"status": "REVIEW", "job_id": "381", "blockers": 42,
+      "submission_attempted": True}, "REVIEW", False, False),
+    ({"status": "submitted", "job_id": "381", "blockers": ["recovery_lineage_write_failed"]},
+     "REVIEW", True, True),
+])
+def test_lifecycle_gaussian_acknowledgement_controls_monitor(
+    monkeypatch, tmp_path, receipt, status, confirmed, known,
+):
+    submit = load_mcp_module("mcp_lifecycle_submit")
+    monitors = []
+    monkeypatch.setattr(submit, "validate_project_lease_scope", lambda *a, **kw: {
+        "status": "authorized", "lease_path": str(tmp_path / "lease"), "lease_id": "test",
+    })
+    monkeypatch.setattr(submit, "lifecycle_delegate_tool", lambda **kw: {
+        "call_status": "ok", "result": receipt,
+    })
+    monkeypatch.setattr(load_mcp_module("project_background"), "register_submission_monitor",
+                        lambda args, result: monitors.append(result["job_id"]))
+    outcome = submit.chem_compute_real_run_submit({
+        "engine": "gaussian", "project_root": str(tmp_path), "execute": True,
+        "submit_arguments": {"workdir": "/scratch/project/one"},
+    })
+    assert outcome["status"] == status
+    assert outcome["scheduler_submit_attempted"] is True
+    assert outcome["scheduler_submission_confirmed"] is confirmed
+    assert outcome["scheduler_submit_outcome_known"] is known
+    assert monitors == (["381"] if confirmed else [])
+    if not known:
+        assert outcome["resubmission_permitted"] is False
+        assert outcome["next_action"] == "reconcile"
+
+
+@pytest.mark.parametrize("receipt", [
+    {"status": "submission_result_unknown", "submission_performed": True, "job_id": "808"},
+    {"status": "evidence_recorded", "submission_performed": "false", "job_id": "808"},
+    {"status": "evidence_recorded", "submission_performed": True, "job_ids": [True, "808 807"]},
+    {"status": "evidence_recorded", "submission_performed": True},
+    {"status": "evidence_recorded", "submission_performed": True,
+     "scheduler_job_id": "808", "job_ids": ["809"]},
+])
+def test_lifecycle_vasp_ambiguous_receipt_never_starts_monitor(monkeypatch, tmp_path, receipt):
+    submit = load_mcp_module("mcp_lifecycle_submit")
+    monkeypatch.setattr(submit, "lifecycle_delegate_tool", lambda **kw: {
+        "call_status": "ok", "result": {**receipt, "submission_attempted": True},
+    })
+    monkeypatch.setattr(load_mcp_module("project_background"), "register_submission_monitor",
+                        lambda *args: pytest.fail("unverified job"))
+    outcome = submit.chem_compute_real_run_submit({
+        "engine": "vasp", "project_root": str(tmp_path), "execute": True,
+        "request_id": "request", "submission_locator": "sealed",
+        "submission_ref": {"ref_id": "sha256:" + "a" * 64, "ref_type": "vasp_submission_request"},
+    })
+    assert outcome["status"] != "submitted"
+    assert outcome["scheduler_submit_attempted"] is True
+    assert outcome["scheduler_submission_confirmed"] is False
+    assert outcome["resubmission_permitted"] is False
+    assert outcome["next_action"] == "reconcile"
+
+
+@pytest.mark.parametrize("target", ["module_probe", "scratch_check"])
+@pytest.mark.parametrize("fault", [
+    {"exit_code": None}, {"exit_code": False}, {"exit_code": 1},
+    {"timed_out": True}, {"stdout_truncated": True}, {"status": "unknown"},
+])
+def test_gaussian_environment_requires_both_complete_process_receipts(monkeypatch, target, fault):
+    preflight = load_mcp_module("mcp_lifecycle_preflight")
+
+    def delegate(*, tool, **kwargs):
+        execution = {"status": "completed", "exit_code": 0}
+        if tool.endswith(target):
+            execution.update(fault)
+        result = {"status": "ok", "execution": execution}
+        if tool.endswith("module_probe"):
+            result.update(
+                probe_status="probe_ok", module_load_status="loaded", utilities=["g16"],
+                available_utilities={"g16": "/fixture/g16"}, scientific_gate_status="unknown",
+                publication_ready=False, can_promote_to_success=False, can_promote_to_claim_evidence=False,
+            )
+        return {"call_status": "ok", "result": result}
+
+    monkeypatch.setattr(preflight, "lifecycle_delegate_tool", delegate)
+    _, _, check = preflight.lifecycle_gaussian_remote_environment({"utilities": ["g16"]})
+    assert check["remote_environment_status"] == "BLOCK"
+    assert check["remote_environment_blockers"] == [f"gaussian_{target}_failed"]
+
+
 def test_compute_router_real_run_preflight_and_submit_facades_preserve_boundaries(
     monkeypatch,
     tmp_path: Path,
@@ -236,6 +350,7 @@ def test_compute_router_vasp_submit_exposes_and_delegates_locator_ref_only(
                 "status": "evidence_recorded",
                 "submission_attempted": True,
                 "submission_performed": True,
+                "scheduler_job_id": "7311",
                 "resubmission_permitted": False,
                 "can_promote_to_success": False,
                 "can_release_claim": False,
@@ -505,7 +620,7 @@ def test_compute_router_real_run_gaussian_preflight_requires_authorized_remote_e
                 {"status": "ok", "publication_ready": False},
             )
         if tool in {"remote_gaussian_module_probe", "remote_gaussian_scratch_check"}:
-            result = {"status": "ok", "execution": {"status": "completed"}}
+            result = {"status": "ok", "execution": {"status": "completed", "exit_code": 0}}
             if tool == "remote_gaussian_module_probe":
                 result.update(successful_probe)
                 if not probe_is_complete["value"]:

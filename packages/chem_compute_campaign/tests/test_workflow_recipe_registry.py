@@ -1097,6 +1097,46 @@ def test_adsorbate_recipe_retains_local_mlip_weights_runtime_and_optimizer() -> 
     assert result.status == "completed"
     assert calls[0]["backend"] == "local_mlip"
     assert calls[0]["local_mlip"] == inputs["local_mlip"]
+    stage, = result.stage_receipts
+    assert stage.backend == "local.mlip"
+    assert not stage.blockers and not stage.scientific_qualification_passed
+
+
+@pytest.mark.parametrize("override", [
+    {"backend": "local_mlip"},
+    {"screening_mode": "preview"},
+    {"prescreen_receipt": {"backend": "local_mlip"}},
+    {"unit": "Hartree"},
+    {"top_k": True},
+    {"metric": "force"},
+    {"scheduler_submit_performed": True},
+])
+def test_screening_cannot_handoff_conflicting_execution_identity(override) -> None:
+    def screen(tool_name, arguments):
+        return {
+            "status": "ok", "local_backend_executed": True, "backend": "ase_emt",
+            "manifest_id": "manifest-generated", "manifest_sha256": SHA_A,
+            "output_sha256": SHA_B, "candidate_generation": {
+                "status": "ok", "manifest_id": "manifest-generated", "manifest_sha256": SHA_A,
+            },
+            **override,
+        }
+
+    result = orchestrate_autonomous_research(
+        AutonomousResearchRequest(
+            research_question="Screen supported Cu candidates",
+            available_resources={"project_root": "/tmp/fixture"},
+            execute_requested=True,
+            recipe_id=VASP_ADSORBATE_STRUCTURE_SCREENING_RECIPE_ID,
+            recipe_inputs=_adsorbate_recipe_inputs(_adsorbate_recipe_request()),
+        ),
+        screen, recipe_registry=default_workflow_recipe_registry(),
+    )
+    stage, = result.stage_receipts
+    assert stage.state == "blocked"
+    assert not stage.output_refs
+    assert "workflow_structure_screening_identity_mismatch" in stage.blockers
+    assert not stage.scientific_qualification_passed
 
 
 def test_optional_recipe_inputs_preserve_previous_declaration_when_absent() -> None:

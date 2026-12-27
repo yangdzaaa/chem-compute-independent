@@ -87,6 +87,7 @@ def stage_remote_inputs(arguments, executor):
         raise ValueError("local_input_outside_project")
     checks, writes = [], []
     expected_hashes: dict[str, str] = {}
+    expected_sizes: dict[str, int] = {}
     expected_hash_commands: list[str] = []
     staged_names = (*input_names, *sorted(checkpoints), *neb_names)
     staged_dirs = sorted({
@@ -138,6 +139,7 @@ def stage_remote_inputs(arguments, executor):
             data = path.read_bytes()
             digest = hashlib.sha256(data).hexdigest()
             expected_hashes[name] = digest
+            expected_sizes[name] = len(data)
             expected_hash_commands.append(
                 f'test "$(sha256sum -- {quote_linux(workdir + "/" + name)} | cut -d " " -f 1)" = {quote_linux(digest)}'
             )
@@ -155,6 +157,7 @@ def stage_remote_inputs(arguments, executor):
     command = "\n".join(
         [
             "set -euo pipefail",
+            "umask 077",
             # A new project's root may not exist yet; create only the declared
             # root. An existing destination is reusable only when its complete
             # file tree is the expected input tree and every file matches the
@@ -219,22 +222,42 @@ def stage_remote_inputs(arguments, executor):
     sizes = {}
     staging_reused = None
     expected_names = set(staged_names)
+    malformed = False
     for line in str(execution.get("stdout") or "").splitlines():
         match = re.fullmatch(r"([a-f0-9]{64})  ([A-Za-z0-9_./-]+)", line)
-        if match and match[2] in expected_names:
-            hashes[match[2]] = {"sha256": match[1]}
-        size = re.fullmatch(r"__CHEM_INPUT_SIZE__ ([0-9]+) ([A-Za-z0-9_./-]+)", line)
-        if size and size[2] in expected_names and int(size[1]) > 0:
-            sizes[size[2]] = int(size[1])
-        reuse = re.fullmatch(r"__CHEM_INPUT_REUSED__ ([01])", line)
-        if reuse:
-            staging_reused = reuse[1] == "1"
+        if match:
+            # Older transports also reported unstaged metadata sidecars.
+            if match[2] not in expected_names:
+                continue
+            if match[2] in hashes:
+                malformed = True
+            else:
+                hashes[match[2]] = {"sha256": match[1]}
+        elif line.startswith("__CHEM_INPUT_SIZE__"):
+            size = re.fullmatch(r"__CHEM_INPUT_SIZE__ ([1-9][0-9]{0,18}) ([A-Za-z0-9_./-]+)", line)
+            if size and size[2] not in expected_names:
+                continue
+            if not size or size[2] in sizes:
+                malformed = True
+            else:
+                sizes[size[2]] = int(size[1])
+        elif line.startswith("__CHEM_INPUT_REUSED__"):
+            reuse = re.fullmatch(r"__CHEM_INPUT_REUSED__ ([01])", line)
+            if not reuse or staging_reused is not None:
+                malformed = True
+                staging_reused = None
+            else:
+                staging_reused = reuse[1] == "1"
+    if malformed:
+        staging_reused = None
     for name, identity in hashes.items():
         if name in sizes:
             identity["bytes"] = sizes[name]
     verified = (
         execution.get("status") == "completed"
+        and not malformed
         and set(hashes) == set(sizes) == expected_names
+        and all(sizes.get(name) == size for name, size in expected_sizes.items())
         and all(hashes.get(name, {}).get("sha256") == digest for name, digest in expected_hashes.items())
     )
     return {

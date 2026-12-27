@@ -21,6 +21,13 @@ _LOCAL_READ_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="chem-re
 _LOCAL_READ_SLOTS = BoundedSemaphore(16)
 
 
+def submission_job_id(value: object) -> str | None:
+    """Return only an exact Slurm job or array element accepted by the monitor."""
+    if isinstance(value, (int, str)) and re.fullmatch(r"[1-9][0-9]{0,19}(?:_[0-9]{1,20})?", str(value)):
+        return str(value)
+    return None
+
+
 def ordered_local_reads(handler, requests, workers, *, shared_pool=False):
     """Keep a separate authorization context per item and return in input order."""
     if type(workers) is not int or not 1 <= workers <= 8:

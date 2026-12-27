@@ -42,9 +42,35 @@ requires `chem_compute_project_reconcile` before considering another submission.
 execution; do not create a second research executor. Old unbound tasks/plans remain
 `legacy_unbound`; never invent their historical goals.
 
+For a queued local structure screen, `dispatch_limit=0` enqueues without running a stage.
+Use the saved plan and token with `execute=true` and `dispatch_limit=1` to advance one stage.
+Replaying the same continuation returns its saved result. Inspect the completed screening
+stage's `result_summary.ranking` in eV and `selected_candidate_ids`. Pass its unchanged
+`candidate_prepare_preview` and one selected ID as `selected_candidate_id` to the candidate
+lifecycle. Preserve the input and model hashes. Retrieve a large reply via
+`delivery.next_call` with `result_path` pointing at the relevant stage's `result_summary`.
+An old digest-only receipt cannot supply the structure. Recover the original preview or
+run a fresh local screen if it is missing or expired. `ase.emt` and `local.mlip` rank
+candidates within one model. Neither establishes DFT convergence.
+
 After an interrupted submit, cancel or queue adjustment, call the project reconciler
 with the same project and task. A Slurm submit receipt identifies the allocated job.
 Queue acceptance, current settings, and terminal accounting are separate observations.
+
+Check `chem_compute_authority_status` in the session that will run the task.
+`not_required` is expected in assist mode. In controlled mode verify that the
+decision resolver and the execution store are ready before changing state.
+
+```json mcp=chem_compute_authority_status case=execution-context
+{}
+```
+
+For a controlled domain sequence through `chem_compute_call_tool`, put
+`execution_binding` alongside `server`, `tool`, `arguments` and `decision_context`.
+Use a single call per action. Keep the same attempt, authorization and input identity,
+and set the appropriate action kind and action ID for each step. On binding drift
+compare the stored attempt to the original input before proceeding. If an older
+client created multiple attempts, reconcile those records before trying to submit again.
 
 For a prepared remote bundle, check `readback_verified` and the per-file
 byte counts and SHA-256 digests. `remote_input_staging_not_verified` blocks
@@ -53,6 +79,9 @@ for a missing, truncated, timed-out or nonzero transport receipt. If dispatch
 never began, use the same prepared task and verify the existing directory
 against the complete input set. Preserve conflicting files. An interrupted
 retained upload needs a matching readback before the next file can proceed.
+New VASP staging directories are private. Existing directory permissions are preserved.
+Repeated file digests, conflicting byte counts and malformed reuse markers require
+a fresh check against the prepared inputs.
 If a lease, internal ticket or execution record is damaged, check its project,
 target, directory and original authorization before continuing. Keep the
 original records intact and never reuse a run ID for a different attempt.
@@ -574,6 +603,18 @@ For `controlled` work, require a durable authorization record with:
 Use `chem-authorization.authorization_create_ticket`, `authorization_check_ticket`, `authorization_side_effect_preview`, and `authorization_record_execution` when required by the controlled execution contract. For ordinary project work, follow the router's project-scope authorization flow. For bounded developer validation, follow the current repository developer authorization and isolated-directory protocol; neither case requires inventing a second manual ticket.
 
 ## Cross-Engine Lifecycle
+
+For Gaussian `chem_compute_real_run_preflight`, provide the actual task
+`manifest_path` and required task references in `preflight_arguments`.
+Setting `include_remote_environment=false` skips live module and scratch checks.
+An offline pass does not authorize a launch. Treat a partial, blocked or ambiguous
+preflight as incomplete.
+
+After `chem_compute_real_run_submit`, check `scheduler_submission_confirmed` before
+monitoring the exact returned ID. A Gaussian `REVIEW` with a confirmed ID can mean
+the post-submit check failed. Keep that job and inspect the diagnostic. If
+`scheduler_submit_outcome_known=false`, reconcile the existing attempt and directory
+before any retry. Never infer a second job from an ambiguous response.
 
 Every real run must move through this lifecycle:
 
