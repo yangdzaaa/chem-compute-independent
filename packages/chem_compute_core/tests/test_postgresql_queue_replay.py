@@ -19,6 +19,45 @@ class TestQueueRetry:
     test_profile = pg.TestRealPostgresqlIntegration.test_profile
     queue = pg.TestRealPostgresqlIntegration.queue
 
+    def test_rejected_actions_do_not_change_postgres_ownership(self, queue):
+        from .test_queue_storage_recovery import _check_replay_after_rejected_actions
+
+        _check_replay_after_rejected_actions(queue, pg._spec())
+
+    def test_suppressed_child_release_rolls_back_siblings_and_completion(self, queue):
+        from contextlib import closing
+
+        from chem_compute_core._postgresql_connections import connect_profile
+
+        queue.enqueue_task(pg._spec())
+        children = [queue.enqueue_task(pg._spec(name, ("parent",))) for name in ("a", "b")]
+        parent = queue.mark_dispatched(task_id="parent", run_id="r1", runner_profile_ref="local.mock")
+        args = dict(
+            task_id="parent", evidence_refs=("evidence",),
+            expected_run_id="r1", expected_attempt_id=parent.attempt_id,
+        )
+        schema = queue._profile.schema_name
+        with closing(connect_profile(queue._profile)) as db, db.cursor() as cursor:
+            assert schema.startswith("test_campaign_queue_")
+            cursor.execute(
+                f"create function {schema}.ignore_release() returns trigger "
+                "language plpgsql as $$begin return null; end;$$"
+            )
+            cursor.execute(
+                f"create trigger ignore_release before update on {schema}.queue_tasks "
+                f"for each row when (new.task_id='b') execute function {schema}.ignore_release()"
+            )
+            db.commit()
+            with pytest.raises(ValueError, match="queue_dependency_release_incomplete"):
+                queue.mark_completed(**args)
+            assert queue.get_task("parent") == parent
+            assert [queue.get_task(name) for name in ("a", "b")] == children
+            cursor.execute(f"drop trigger ignore_release on {schema}.queue_tasks")
+            db.commit()
+        result = queue.mark_completed(**args)
+        assert result.completion_receipt and queue.mark_completed(**args) == result
+        assert {row.spec.task_id for row in queue.get_ready_tasks()} == {"a", "b"}
+
     def test_child_release_db_error_rolls_back_parent_and_allows_recollection(self, queue):
         from contextlib import closing
 

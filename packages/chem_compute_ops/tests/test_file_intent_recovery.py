@@ -1,11 +1,97 @@
 """Project-file reconciliation must preserve edit order and evidence."""
 
+import errno
+import hashlib
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from chem_compute_ops.project_file_store import ProjectFileError
 
 from .test_project_file_store import _store
+
+
+def test_terminated_writer_cannot_poison_future_revision_bytes(tmp_path):
+    files = _store(tmp_path / "project", tmp_path / "evidence")
+    program = """
+import os, sys
+from pathlib import Path
+from packages.chem_compute_ops.tests.test_project_file_store import _store
+files = _store(Path(sys.argv[1]), Path(sys.argv[2]))
+original = os.fdopen
+def partial(fd, mode, *args, **kwargs):
+    if mode == "wb":
+        os.write(fd, b"part")
+        os._exit(79)
+    return original(fd, mode, *args, **kwargs)
+os.fdopen = partial
+files.save("report", {"content": "partial write test"})
+"""
+    child = subprocess.run(
+        [sys.executable, "-c", program, str(files.root), str(files.evidence_root)],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join([str(Path(__file__).resolve().parents[3]), *sys.path])},
+        timeout=30, check=False,
+    )
+    assert child.returncode == 79
+    assert not (files.root / "report").exists()
+    content = b"partial write test"
+    digest = hashlib.sha256(content).hexdigest()
+    assert not (files.directory / "blobs" / digest).exists()
+    recovered = _store(files.root, files.evidence_root)
+    assert not recovered.reconcile()
+    result = recovered.save("report", {"content": content.decode()})
+    assert recovered.read_revision("report", result["revision_id"]) == content
+    assert len(recovered.list_revisions("report")) == 1
+
+
+def test_existing_damaged_blob_cannot_be_overwritten_by_retry(tmp_path):
+    files = _store(tmp_path / "project", tmp_path / "evidence")
+    digest = hashlib.sha256(b"intended").hexdigest()
+    blob = files.directory / "blobs" / digest
+    blob.write_bytes(b"wrong")
+    with pytest.raises(ProjectFileError, match="revision_blob_integrity_error"):
+        files.save("report", {"content": "intended"})
+    assert blob.read_bytes() == b"wrong"
+    assert not (files.root / "report").exists()
+
+
+@pytest.mark.parametrize("failure", ["collision", "unsupported", "disk_full", "short_write"])
+def test_publication_failure_preserves_existing_evidence_and_project(tmp_path, monkeypatch, failure):
+    files = _store(tmp_path / "project", tmp_path / "evidence")
+    directory = files.directory / "blobs"
+
+    def collide(staged, destination):
+        if failure == "disk_full":
+            raise OSError(errno.ENOSPC, "disk full")
+        destination.write_bytes(b"external")
+        if failure == "unsupported":
+            raise OSError(errno.ENOTSUP, "no hard links")
+        raise FileExistsError
+
+    original = os.fdopen
+
+    def partial(fd, mode):
+        stream = original(fd, mode)
+        stream.write = lambda data: 0
+        return stream
+
+    if failure == "short_write":
+        monkeypatch.setattr(os, "fdopen", partial)
+    else:
+        monkeypatch.setattr(os, "link", collide)
+    if failure == "disk_full":
+        with pytest.raises(OSError, match="disk full"):
+            files.save("report", {"content": "intended"})
+    else:
+        with pytest.raises(ProjectFileError, match="revision_blob_integrity_error"):
+            files.save("report", {"content": "intended"})
+    assert not (files.root / "report").exists()
+    assert [p.read_bytes() for p in directory.iterdir()] == (
+        [b"external"] if failure in {"collision", "unsupported"} else []
+    )
 
 
 def _pending(files, monkeypatch, content="first", base=None):

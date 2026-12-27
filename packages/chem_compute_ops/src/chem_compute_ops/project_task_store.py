@@ -1092,6 +1092,8 @@ _UNREAD_AUTHORITY = object()
 
 def aimd_task_binding(arguments: JsonDict) -> str | None:
     """Find an existing binding in one statement, including older task records."""
+    if not _task_authority_available(arguments):
+        return None
     prefix = _task_authority_key(arguments).entity_id.rsplit(":", 1)[0] + ":"
     rows, _ = _task_authority_store(arguments, read_only=True).read_scope_recent_page(
         TASK_AUTHORITY_SCOPE, entity_prefix=prefix,
@@ -1119,6 +1121,10 @@ def _checked_task_payload(key: Any, payload: JsonDict) -> JsonDict:
         full.get("task_id") != task_id
         or full.get("project_root_sha256") not in (None, "", digest)
         or ("event_id" in payload and full.get("event_id") != payload["event_id"])
+        or any(
+            field in payload and field in full and payload[field] != full[field]
+            for field in ("action", "status")
+        )
         or ("event_recorded_at_ns" in payload
             and full.get("recorded_at_ns") != payload["event_recorded_at_ns"])
     ):
@@ -1352,24 +1358,8 @@ def _latest_from_payload(
                 # existing migration source for those rows; reconstructing it
                 # here keeps a status correction or SSH receipt attachable
                 # without creating a second record store.
-                reconstructed: JsonDict = {}
-                for history in _task_authority_store(arguments, read_only=True).read_history(
-                    _task_authority_key(arguments)
-                ):
-                    historical = history.payload
-                    if isinstance(historical.get("record"), dict):
-                        reconstructed = deepcopy(historical["record"])
-                    elif historical.get("version") == EVENT_SCHEMA and isinstance(
-                        historical.get("changes"), list
-                    ):
-                        reconstructed = apply_record_changes(
-                            reconstructed, historical["changes"]
-                        )
-                    if reconstructed.get("event_id") == event_id:
-                        break
-                if reconstructed.get("event_id") == event_id:
-                    record = _task_record_for_project(reconstructed, project)
-                else:
+                record = _task_history_event(arguments, event_id, project)
+                if record is None:
                     raise ValueError("task_authority_event_missing")
             else:
                 record = _read_task_record(path, project, expected_sha256=digest or None)
@@ -1379,6 +1369,10 @@ def _latest_from_payload(
             record.get("event_id") != event_id
             or record.get("task_id") != directory.name
             or record.get("recorded_at_ns") != timestamp
+            or any(
+                field in payload and field in record and payload[field] != record[field]
+                for field in ("action", "status")
+            )
         ):
             raise ValueError("task_authority_event_identity_invalid")
         return {**record, **research_references(record)}
@@ -1434,10 +1428,19 @@ def read_task_record(reference: str, arguments: JsonDict) -> JsonDict:
     current = latest_task(values)
     if current and (event_id is None or current.get("event_id") == event_id):
         return current
-    key = _task_authority_key(values)
     legacy = _read_imported_task_event(values, str(event_id), project)
     if legacy is not None:
         return legacy
+    historical = _task_history_event(values, str(event_id), project)
+    if historical is None:
+        raise ValueError("task_record_missing")
+    return historical
+
+
+def _task_history_event(values: JsonDict, event_id: str, project: Path) -> JsonDict | None:
+    """Use the same verified delta chain for explicit refs and compact authority recovery."""
+    key = _task_authority_key(values)
+    project_digest, _, task_id = key.entity_id.partition(":")
     reconstructed: JsonDict = {}
     for event in _task_authority_store(values, read_only=True).read_history(key):
         payload = event.payload
@@ -1455,19 +1458,30 @@ def read_task_record(reference: str, arguments: JsonDict) -> JsonDict:
                 if predecessor is None:
                     raise ValueError("task_record_missing")
                 reconstructed = predecessor
+            timestamp = payload.get("recorded_at_ns")
+            if (
+                previous_event_id != reconstructed.get("event_id")
+                or type(timestamp) is not int
+                or timestamp <= (reconstructed.get("recorded_at_ns") or 0)
+                or not isinstance(payload.get("changes"), list)
+            ):
+                raise ValueError("task_authority_event_identity_invalid")
             reconstructed = apply_record_changes(reconstructed, payload["changes"])
             if (
                 payload.get("task_id") != task_id
                 or reconstructed.get("task_id") != task_id
                 or reconstructed.get("event_id") != payload.get("event_id")
                 or reconstructed.get("recorded_at_ns") != payload.get("recorded_at_ns")
+                or reconstructed.get("project_root_sha256") not in (None, "", project_digest)
+                or reconstructed.get("action") != payload.get("action")
+                or reconstructed.get("status") != payload.get("status")
             ):
                 raise ValueError("task_authority_event_identity_invalid")
         elif isinstance(payload.get("record"), dict):
             reconstructed = deepcopy(_checked_task_payload(key, payload)["record"])
         if reconstructed.get("event_id") == event_id:
             return _task_record_for_project(reconstructed, project)
-    raise ValueError("task_record_missing")
+    return None
 
 
 def _read_task_record(

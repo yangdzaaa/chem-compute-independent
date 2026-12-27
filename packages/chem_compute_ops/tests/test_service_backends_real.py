@@ -145,7 +145,7 @@ def test_installed_mcp_cli_with_real_minio_qdrant_redis():
                     "vector_id": "a",
                     "source_ref": "report-a.md",
                     "embedding": [1.0, 0.0, 0.0],
-                    "metadata": {"text": "copper adsorption"},
+                    "metadata": {"text": "copper adsorption", "report": {"units": "eV", "id": "a"}},
                 },
                 {
                     "vector_id": "b",
@@ -180,6 +180,7 @@ def test_installed_mcp_cli_with_real_minio_qdrant_redis():
             cli("migration-activate", args)
             first = await call("search-query", {"vector": [1.0, 0.0, 0.0], "top_k": 1})
             assert first["results"][0]["vector_id"] == "a", first
+            assert first["results"][0]["metadata"]["report"] == records[0]["metadata"]["report"]
             assert first["results"][0]["score"] == pytest.approx(1.0)
             assert first["backend"] == "compare" and first["overlap"] == 1
             repeated = cli("search-query", {"vector": [1.0, 0.0, 0.0], "top_k": 1})

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
 
+from chem_compute_core.file_lock import project_file_lock
 from chem_compute_core.service_backends import ProjectServices
 
 from chem_compute_ops.s3_artifact_store import S3FileTransfer
@@ -25,10 +27,26 @@ def project_path(runtime: ServiceRuntime, value: str, *, existing: bool = True) 
     return resolved
 
 
+def _publish_file(temporary: Path, destination: Path, expected: str) -> None:
+    try:
+        os.link(temporary, destination)
+    except OSError as exc:
+        if exc.errno not in {errno.EPERM, errno.ENOTSUP, errno.EXDEV, errno.ENOSYS}:
+            raise
+        # Some removable filesystems lack hard links. Keep the same
+        # exclusive-create guarantee there, including against external editors.
+        with temporary.open("rb") as source, os.fdopen(
+            os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
+        ) as output:
+            shutil.copyfileobj(source, output)
+        if destination.is_symlink() or file_digest(destination) != expected:
+            raise ValueError("published_file_hash_mismatch") from None
+
+
 def copy_file(source: Path, destination: Path, expected: str) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.exists():
-        if file_digest(destination) != expected:
+    if destination.exists() or destination.is_symlink():
+        if destination.is_symlink() or file_digest(destination) != expected:
             raise ValueError("local_object_hash_mismatch")
         return
     descriptor, name = tempfile.mkstemp(dir=destination.parent, prefix=".copy-")
@@ -38,38 +56,47 @@ def copy_file(source: Path, destination: Path, expected: str) -> None:
             shutil.copyfileobj(content, target)
         if file_digest(temporary) != expected:
             raise ValueError("source_changed_during_copy")
-        os.replace(temporary, destination)
+        try:
+            _publish_file(temporary, destination, expected)
+        except FileExistsError:
+            if destination.is_symlink() or file_digest(destination) != expected:
+                raise ValueError("local_object_hash_mismatch") from None
     finally:
         temporary.unlink(missing_ok=True)
 
 
-def put_file(runtime: ServiceRuntime, source: Path, settings: ProjectServices) -> dict[str, Any]:
+def checked_receipt(artifact_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    sha = payload.get("sha256")
+    if (
+        payload.get("artifact_id") != artifact_id or artifact_id != f"file.{sha}"
+        or not isinstance(sha, str) or len(sha) != 64
+        or any(c not in "0123456789abcdef" for c in sha)
+    ):
+        raise ValueError("file_receipt_identity_mismatch")
+    return payload
+
+
+def put_file(
+    runtime: ServiceRuntime, source: Path, settings: ProjectServices, *, expected_sha256: str | None = None,
+) -> dict[str, Any]:
     runtime.store(write=True)
     sha = file_digest(source)
+    if expected_sha256 is not None and sha != expected_sha256:
+        raise ValueError("migration_source_changed_replan_required")
     artifact_id = "file." + sha
-    old = runtime.read("service_file", artifact_id)
-    receipt: dict[str, Any] = (
-        old.payload
-        if old
-        else {
-            "artifact_id": artifact_id,
-            "sha256": sha,
-            "size": source.stat().st_size,
-            "locations": [],
-            "sources": [],
-        }
-    )
+    receipt: dict[str, Any] = {
+        "artifact_id": artifact_id, "sha256": sha, "size": source.stat().st_size,
+        "locations": [], "sources": [],
+    }
     relative = source.relative_to(runtime.project).as_posix()
-    if relative not in receipt["sources"]:
-        receipt["sources"].append(relative)
     failures: list[dict[str, str]] = []
     for backend in ["local", "minio"] if settings.artifacts == "mirror" else [settings.artifacts]:
         try:
             if backend == "local":
-                directory = runtime.directory
-                if directory is None:
-                    raise ValueError("CHEM_COMPUTE_EVIDENCE_ROOT_required")
-                path = directory / "objects" / sha[:2] / sha
+                assert runtime.directory is not None
+                path = runtime.directory / "objects" / sha[:2] / sha
+                if path.resolve() != path:
+                    raise ValueError("local_object_identity_mismatch")
                 copy_file(source, path, sha)
                 location = {"backend": "local", "path": str(path)}
             else:
@@ -92,9 +119,21 @@ def put_file(runtime: ServiceRuntime, source: Path, settings: ProjectServices) -
                 runtime.verified_use(
                     "minio", settings.minio_profile, "file_put_readback_sha256", artifact_id
                 )
-            if location not in receipt["locations"]:
-                receipt["locations"].append(location)
-            runtime.save("service_file", artifact_id, receipt)
+            # Serialize just the receipt merge, never a remote transfer.
+            assert runtime.database is not None
+            with project_file_lock(runtime.database):
+                old = runtime.read("service_file", artifact_id)
+                updated = checked_receipt(artifact_id, old.payload) if old else {
+                    **receipt, "locations": [], "sources": [],
+                }
+                if relative not in updated["sources"]:
+                    updated["sources"].append(relative)
+                if location not in updated["locations"]:
+                    updated["locations"].append(location)
+                runtime.save(
+                    "service_file", artifact_id, updated, expected_revision=old.revision if old else 0,
+                )
+                receipt = updated
         except Exception as exc:
             failures.append({"backend": backend, "error_type": type(exc).__name__})
     return {
@@ -105,14 +144,27 @@ def put_file(runtime: ServiceRuntime, source: Path, settings: ProjectServices) -
     }
 
 
+def _check_location(runtime: ServiceRuntime, location: dict[str, Any], sha: str) -> None:
+    if location["backend"] == "local":
+        path = Path(location["path"])
+        if runtime.directory is None or path.resolve() != runtime.directory / "objects" / sha[:2] / sha:
+            raise ValueError("local_object_identity_mismatch")
+    elif location["backend"] == "minio":
+        connection = runtime.connection("minio", location["profile"])
+        if connection.endpoint != location["endpoint"] or connection.bucket != location["bucket"]:
+            raise ValueError("stored_service_endpoint_changed")
+        if location["key"] != f"projects/{runtime.project_id}/objects/{sha[:2]}/{sha}":
+            raise ValueError("stored_object_key_mismatch")
+    else:
+        raise ValueError("stored_backend_invalid")
+
+
 def verify_location(runtime: ServiceRuntime, location: dict[str, Any], sha: str) -> None:
+    _check_location(runtime, location, sha)
     if location["backend"] == "local":
         if file_digest(Path(location["path"])) != sha:
             raise ValueError("local_object_hash_mismatch")
     else:
-        connection = runtime.connection("minio", location["profile"])
-        if connection.endpoint != location["endpoint"]:
-            raise ValueError("stored_service_endpoint_changed")
         client = runtime.s3(location["profile"])
         try:
             S3FileTransfer(client, location["bucket"]).verify(location["key"], sha)
@@ -129,10 +181,11 @@ def file_action(runtime: ServiceRuntime, action: str, arguments: dict[str, Any])
     if action == "list":
         store = runtime.store()
         rows = store.read_scope("service_file", limit=10000) if store else []
-        return {"status": "ok", "files": [row.payload for row in rows]}
+        return {"status": "ok", "files": [checked_receipt(row.key.entity_id, row.payload) for row in rows]}
     record = runtime.read("service_file", arguments["artifact_id"])
     if record is None:
         raise ValueError("file_receipt_not_found")
+    checked_receipt(arguments["artifact_id"], record.payload)
     if action == "inspect":
         return {"status": "ok", "receipt": record.payload}
     if action != "get":
@@ -148,13 +201,10 @@ def file_action(runtime: ServiceRuntime, action: str, arguments: dict[str, Any])
     try:
         for location in record.payload["locations"]:
             try:
+                _check_location(runtime, location, record.payload["sha256"])
                 if location["backend"] == "local":
-                    verify_location(runtime, location, record.payload["sha256"])
                     shutil.copyfile(location["path"], temporary)
                 else:
-                    connection = runtime.connection("minio", location["profile"])
-                    if connection.endpoint != location["endpoint"]:
-                        raise ValueError("stored_service_endpoint_changed")
                     client = runtime.s3(location["profile"])
                     try:
                         S3FileTransfer(client, location["bucket"]).download(
@@ -164,9 +214,7 @@ def file_action(runtime: ServiceRuntime, action: str, arguments: dict[str, Any])
                         client.close()
                 if file_digest(temporary) != record.payload["sha256"]:
                     raise ValueError("download_hash_mismatch")
-                # Exclusive creation preserves a file created during the download.
-                with destination.open("xb") as output, temporary.open("rb") as content:
-                    shutil.copyfileobj(content, output)
+                _publish_file(temporary, destination, record.payload["sha256"])
                 return {
                     "status": "ok",
                     "destination": str(destination),

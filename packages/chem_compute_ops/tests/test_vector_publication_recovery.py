@@ -59,6 +59,46 @@ def _fail(**_):
     raise ResponseHandlingException(ConnectionError("reply lost"))
 
 
+def test_duplicate_readback_never_substitutes_for_missing_point(publishers, monkeypatch):
+    profile, client, _ = publishers
+    retrieve = client.retrieve
+
+    def duplicate(**kwargs):
+        records = retrieve(**kwargs)
+        return [records[0], records[0]]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "retrieve", duplicate)
+        failed = _adapter(profile, client).rebuild(_rebuild_request(profile, version=1))
+        assert failed.status == "failed" and not failed.alias_switched
+        assert any("qdrant_unexpected_point" in item for item in failed.blockers)
+    assert _adapter(profile, client).rebuild(_rebuild_request(profile, version=1)).status == "rebuilt"
+
+
+@pytest.mark.parametrize("scale", [1.0e-300, 1.0e300])
+def test_cosine_readback_preserves_direction_before_float32_conversion(publishers, scale):
+    profile, client, _ = publishers
+    original = _rebuild_request(profile, version=1)
+    record = original.records[0].model_copy(update={"embedding": (scale * 3, scale * 4, 0.0)})
+    request = original.model_copy(update={"records": (record, *original.records[1:])})
+    result = _adapter(profile, client).rebuild(request)
+    assert result.status == "rebuilt"
+    points, _ = client.scroll(collection_name=result.active_collection_name, with_vectors=True)
+    point, = [p for p in points if p.payload["vector_id"] == record.vector_id]
+    assert point.vector == pytest.approx([0.6, 0.8, 0.0], abs=1e-6)
+
+
+@pytest.mark.parametrize("bad", [0.0, float("nan"), float("inf")])
+def test_invalid_cosine_embedding_cannot_publish_an_alias(publishers, bad):
+    profile, client, _ = publishers
+    request = _rebuild_request(profile, version=1)
+    record = request.records[0].model_copy(update={"embedding": (bad, 0.0, 0.0)})
+    result = _adapter(profile, client).rebuild(request.model_copy(update={"records": (record,)}))
+    assert "invalid_cosine_embedding" in result.blockers
+    assert not result.alias_switched and not result.rebuild_performed
+    assert not any(c.name.startswith(profile.collection_name) for c in client.get_collections().collections)
+
+
 @pytest.mark.parametrize("lost", ["publish", "rollback", "delete"])
 def test_lost_reply_reconciles_without_repeating_alias_update(publishers, monkeypatch, lost):
     profile, client, peer = publishers

@@ -18,6 +18,7 @@ from chem_compute_core.durable_state import (
     DurableStateRecord,
     DurableStateWriteRequest,
 )
+from chem_compute_core.file_lock import project_file_lock
 from chem_compute_core.service_backends import ProjectServices, ServiceConnection
 from pydantic import ValidationError
 
@@ -48,17 +49,21 @@ class ServiceRuntime:
             or os.environ.get("CHEM_COMPUTE_SERVICES_CONFIG")
             or Path.home() / ".config/chem-compute/services.json"
         ).expanduser()
-        self.catalog: dict[str, Any] = {}
-        if self.config_path.is_file():
-            self.catalog = json.loads(self.config_path.read_text(encoding="utf-8"))
-            if self.catalog.get("schema_version") != "chem_compute.local_services.v1":
-                raise ValueError("unsupported_service_configuration_version")
+        self.catalog = self._load_catalog()
         configured = os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT")
         self.root = Path(configured).expanduser().resolve() if configured else None
         if self.root and (self.root == self.project or self.root.is_relative_to(self.project)):
             raise ValueError("service_state_requires_external_evidence_root")
         self.directory = self.root / "services" / self.project_id if self.root else None
         self.database = self.directory / "state.sqlite3" if self.directory else None
+
+    def _load_catalog(self) -> dict[str, Any]:
+        if not self.config_path.is_file():
+            return {}
+        catalog: dict[str, Any] = json.loads(self.config_path.read_text(encoding="utf-8"))
+        if catalog.get("schema_version") != "chem_compute.local_services.v1":
+            raise ValueError("unsupported_service_configuration_version")
+        return catalog
 
     @overload
     def store(self, *, write: Literal[True]) -> SqliteDurableStateStore: ...
@@ -79,19 +84,24 @@ class ServiceRuntime:
         store = self.store()
         return store.read(DurableStateKey(scope=scope, entity_id=key)) if store else None
 
-    def save(self, scope: str, key: str, payload: dict[str, Any], *, expected_revision: int | None = None) -> int:
+    def save(
+        self, scope: str, key: str, payload: dict[str, Any], *,
+        expected_revision: int | None = None, binding: DurableStateWriteRequest | None = None,
+    ) -> int:
         store = self.store(write=True)
         identity = DurableStateKey(scope=scope, entity_id=key)
-        current = store.read(identity)
-        revision = current.revision if current else 0
+        if expected_revision is None:
+            current = store.read(identity)
+            expected_revision = current.revision if current else 0
         receipt = store.compare_and_set(
             DurableStateWriteRequest(
                 key=identity,
                 schema_ref="chem_compute.services.v1",
                 payload=payload,
-                expected_revision=revision if expected_revision is None else expected_revision,
+                expected_revision=expected_revision,
                 recorded_at=datetime.now(UTC),
-            )
+            ),
+            binding=binding,
         )
         if receipt.status.value == "conflict":
             raise ValueError("service_state_changed_concurrently")
@@ -101,46 +111,90 @@ class ServiceRuntime:
         record = self.read("service_settings", "current")
         return ProjectServices.model_validate(record.payload) if record else ProjectServices()
 
-    def configure(self, patch: dict[str, Any], *, expected_revision: int | None = None) -> dict[str, Any]:
-        selected = ProjectServices.model_validate({**self.settings().model_dump(), **patch})
+    def configure(
+        self, patch: dict[str, Any], *, expected_revision: int | None = None,
+        switch_id: str | None = None,
+    ) -> dict[str, Any]:
+        # Validate malformed requests before creating even the first lock file.
+        ProjectServices.model_validate(patch)
+        if self.database is None:
+            raise ValueError("CHEM_COMPUTE_EVIDENCE_ROOT_required")
+        self.database.parent.mkdir(parents=True, exist_ok=True)
+        with project_file_lock(self.database):
+            current = self.read("service_settings", "current")
+            revision = current.revision if current else 0
+            base = current.payload if current else {}
+            selected = ProjectServices.model_validate({**base, **patch})
+            payload = selected.model_dump(mode="json")
+            if expected_revision is not None and revision != expected_revision:
+                # Identical settings alone do not prove which plan switched them.
+                owner = self.read("service_switch", switch_id) if switch_id else None
+                if (
+                    base == payload and revision == expected_revision + 1
+                    and (switch_id is None or (owner and owner.payload == {
+                        "revision": revision, "settings_sha256": digest(payload),
+                    }))
+                ):
+                    return {"status": "ok", "revision": revision, "settings": payload}
+                raise ValueError("service_state_changed_concurrently")
+            self.profile_fingerprints(selected)
+            binding = None
+            if switch_id and base != payload:
+                binding = DurableStateWriteRequest(
+                    key=DurableStateKey(scope="service_switch", entity_id=switch_id),
+                    schema_ref="chem_compute.services.v1", expected_revision=0,
+                    payload={"revision": revision + 1, "settings_sha256": digest(payload)},
+                    recorded_at=datetime.now(UTC),
+                )
+            revision = self.save(
+                "service_settings", "current", payload, expected_revision=revision, binding=binding,
+            )
+            return {"status": "ok", "revision": revision, "settings": payload}
+
+    def _connection_digest(self, connection: ServiceConnection) -> str:
+        config = connection.model_dump(exclude={"timeout_seconds"})
+        config["credentials_file"] = connection.credentials_file or self.catalog.get("credentials_file")
+        return digest(config)
+
+    def profile_fingerprints(self, selected: ProjectServices, *, preview: bool = False) -> dict[str, str | None]:
+        """Pin destinations by reference, without reading credentials or contacting services."""
+        result: dict[str, str | None] = {}
         for service, used in (
             ("minio", selected.artifacts != "local"),
             ("qdrant", selected.retrieval != "local"),
             ("redis", selected.cache == "redis"),
         ):
             if used:
-                self.connection(service, getattr(selected, service + "_profile"))
-        revision = self.save(
-            "service_settings",
-            "current",
-            selected.model_dump(mode="json"),
-            expected_revision=expected_revision,
-        )
-        return {"status": "ok", "revision": revision, "settings": selected.model_dump(mode="json")}
+                profile = getattr(selected, service + "_profile")
+                key = service + ":" + profile
+                if preview and not self._profile_entry(service, profile):
+                    result[key] = None
+                else:
+                    result[key] = self._connection_digest(self.connection(service, profile))
+        return result
 
     def connect(self, service: str, supplied: dict[str, Any], *, profile: str = "default") -> dict[str, Any]:
         if service not in {"minio", "qdrant", "redis"} or not profile.strip():
             raise ValueError("invalid_service_or_profile_name")
         connection = ServiceConnection.model_validate(supplied)
-        catalog = dict(self.catalog or {"schema_version": "chem_compute.local_services.v1"})
-        if profile == "default":
-            catalog.setdefault("services", {})[service] = connection.model_dump(mode="json")
-        else:
-            catalog.setdefault("profiles", {}).setdefault(profile, {})[service] = (
-                connection.model_dump(mode="json")
-            )
-        # Validate before replacing the catalog. Credentials stay in the referenced file.
-        self.catalog = catalog
-        self.connection(service, profile)
+        self._validate_scheme(service, connection)
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, name = tempfile.mkstemp(dir=self.config_path.parent, prefix=".services-")
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                json.dump(catalog, handle, ensure_ascii=False, indent=2)
-                handle.write("\n")
-            os.replace(name, self.config_path)
-        finally:
-            Path(name).unlink(missing_ok=True)
+        with project_file_lock(self.config_path):
+            catalog = self._load_catalog() or {"schema_version": "chem_compute.local_services.v1"}
+            group = (
+                catalog.setdefault("services", {}) if profile == "default"
+                else catalog.setdefault("profiles", {}).setdefault(profile, {})
+            )
+            group[service] = connection.model_dump(mode="json")
+            descriptor, name = tempfile.mkstemp(dir=self.config_path.parent, prefix=".services-")
+            try:
+                with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                    json.dump(catalog, handle, ensure_ascii=False, indent=2)
+                    handle.write("\n")
+                os.replace(name, self.config_path)
+            finally:
+                Path(name).unlink(missing_ok=True)
+            self.catalog = catalog
         return {
             "status": "ok",
             "config_path": str(self.config_path),
@@ -150,18 +204,24 @@ class ServiceRuntime:
             "project_settings_changed": False,
         }
 
-    def connection(self, service: str, profile: str = "default") -> ServiceConnection:
+    def _profile_entry(self, service: str, profile: str) -> Any:
         if profile == "default":
-            item = self.catalog.get("services", {}).get(service)
-        else:
-            item = self.catalog.get("profiles", {}).get(profile, {}).get(service)
+            return self.catalog.get("services", {}).get(service)
+        return self.catalog.get("profiles", {}).get(profile, {}).get(service)
+
+    def connection(self, service: str, profile: str = "default") -> ServiceConnection:
+        item = self._profile_entry(service, profile)
         if not item:
             raise ValueError("service_profile_not_configured:" + service + ":" + profile)
         result = ServiceConnection.model_validate(item)
+        self._validate_scheme(service, result)
+        return result
+
+    @staticmethod
+    def _validate_scheme(service: str, result: ServiceConnection) -> None:
         parsed = urlsplit(result.endpoint)
         if (service == "redis") != (parsed.scheme in {"redis", "rediss"}):
             raise ValueError("service_endpoint_scheme_mismatch")
-        return result
 
     def verified_use(self, service: str, profile: str, operation: str, ref: str) -> None:
         connection = self.connection(service, profile)
@@ -170,6 +230,7 @@ class ServiceRuntime:
             service + ":" + profile,
             {
                 "endpoint": connection.endpoint,
+                "connection_sha256": self._connection_digest(connection),
                 "operation": operation,
                 "reference": ref,
                 "recorded_at": datetime.now(UTC).isoformat(),
@@ -235,8 +296,8 @@ class ServiceRuntime:
         )
 
     def status(self, *, probe: bool = False) -> dict[str, Any]:
-        settings = self.settings()
         current = self.read("service_settings", "current")
+        settings = ProjectServices.model_validate(current.payload) if current else ProjectServices()
         result: dict[str, Any] = {
             "status": "ok",
             "project_root": str(self.project),
@@ -266,7 +327,7 @@ class ServiceRuntime:
                 feature = self.read(
                     "service_feature", name + ":" + getattr(settings, name + "_profile")
                 )
-                if feature and feature.payload["endpoint"] == connection.endpoint:
+                if feature and feature.payload.get("connection_sha256") == self._connection_digest(connection):
                     item.update(
                         feature_verified=True,
                         feature_evidence=feature.payload,
