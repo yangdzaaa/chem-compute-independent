@@ -258,7 +258,7 @@ class GaussianWorkbenchAdapter:
 
 
 def _container(text: str) -> dict[str, Any]:
-    from ase.units import Bohr
+    from chem_compute_gaussian.toolkit import route_length_unit
 
     lines = text.splitlines(keepends=True)
     first_link = next(
@@ -275,19 +275,12 @@ def _container(text: str) -> dict[str, Any]:
     while route_end < first_link and lines[route_end].strip():
         route_end += 1
     route = "".join(lines[route_start:route_end]).rstrip("\r\n")
-    settings = re.findall(r"\bunits\s*(?:=?\s*\(([^)]*)\)|=\s*([a-z]+))", route, re.I)
-    unit, factor = "angstrom", 1.0
     blockers = []
-    if settings:
-        setting = " ".join(group or single for group, single in settings).lower()
-        bohr = re.search(r"\b(?:au|bohrs?)\b", setting)
-        ang = re.search(r"\b(?:ang|angstroms?)\b", setting)
-        if bohr and ang:
-            blockers.append("gaussian_conflicting_coordinate_units")
-        elif bohr:
-            unit, factor = "bohr", Bohr
-        elif not ang and not re.search(r"\b(?:deg|rad|degrees?|radians?)\b", setting):
-            blockers.append("gaussian_coordinate_units_not_supported")
+    try:
+        unit, factor = route_length_unit(route)
+    except ValueError as exc:
+        unit, factor = "angstrom", 1.0
+        blockers.append(str(exc))
     result: dict[str, Any] = {
         "lines": lines,
         "route_start": route_start,

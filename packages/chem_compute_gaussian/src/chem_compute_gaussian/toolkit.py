@@ -30,7 +30,7 @@ from chem_compute_gaussian.log_metadata import (
     frequency_observations,
     frequency_values,
 )
-from chem_compute_gaussian.log_segments import GaussianLogBoundary
+from chem_compute_gaussian.log_segments import ENTER_LINK, GaussianLogBoundary
 
 JsonDict = dict[str, Any]
 
@@ -164,6 +164,35 @@ def route_for_kind(kind: str, arguments: JsonDict) -> str:
     return "# " + " ".join(route_parts).strip()
 
 
+def route_length_unit(route: str) -> tuple[str, float]:
+    """Return the Cartesian input unit and angstrom per unit."""
+    settings = re.findall(r"\bunits\s*(?:=?\s*\(([^)]*)\)|=\s*([a-z]+))", route, re.I)
+    if settings:
+        setting = " ".join(group or single for group, single in settings).lower()
+        bohr = re.search(r"\b(?:au|bohrs?)\b", setting)
+        ang = re.search(r"\b(?:ang|angstroms?)\b", setting)
+        if bohr and ang:
+            raise ValueError("gaussian_conflicting_coordinate_units")
+        if bohr:
+            from ase.units import Bohr
+
+            return "bohr", Bohr
+        if not ang and not re.search(r"\b(?:deg|rad|degrees?|radians?)\b", setting):
+            raise ValueError("gaussian_coordinate_units_not_supported")
+    return "angstrom", 1.0
+
+
+def candidate_length_factor(route: str) -> float:
+    if (
+        not route.strip().lstrip("#").strip()
+        or "\n" in route or "\r" in route
+        or checkpoint_geometry_mode(route)
+        or re.search(r"\bguess\s*=?\s*(?:\([^()]*\bread\b|read\b)", route, re.I)
+    ):
+        raise ValueError("conformer_single_cartesian_route_required")
+    return route_length_unit(route)[1]
+
+
 def render_gaussian_input(kind: str, arguments: JsonDict) -> RenderedInput:
     if kind in {"checkpoint_restart", "checkpoint_freq", "checkpoint_population"}:
         return render_checkpoint_input(kind, arguments)
@@ -189,6 +218,15 @@ def render_gaussian_input(kind: str, arguments: JsonDict) -> RenderedInput:
     if multiplicity < 1:
         raise ValueError("invalid_multiplicity")
     coordinates = str(arguments.get("coordinates") or "").strip()
+    # molecular_candidates supplies Cartesian angstroms. Direct GJF authors
+    # already supply values in the units specified on their route.
+    if "candidate_id" in arguments:
+        factor = candidate_length_factor(route)
+        if factor != 1.0:
+            coordinates = "\n".join(
+                f"{symbol} {float(x)/factor:.12f} {float(y)/factor:.12f} {float(z)/factor:.12f}"
+                for symbol, x, y, z in (line.split() for line in coordinates.splitlines())
+            )
     if kind == "oniom" and (layers := arguments.get("oniom_layers")):
         labels = layers.splitlines() if isinstance(layers, str) else layers
         rows = coordinates.splitlines()
@@ -643,7 +681,7 @@ class GaussianLogScanner:
         self.geometry.consume(text)
         part = _parse_gaussian_segment(text, source=self.source)
         parsed = self.parsed
-        for match in _ENTER_LINK.finditer(text):
+        for match in ENTER_LINK.finditer(text):
             parsed["last_entered_link"] = match[1].lower()
         for key in (
             "normal_termination",
@@ -1115,11 +1153,6 @@ def gate_gaussian_result(gate_kind: str, arguments: JsonDict) -> JsonDict:
         side_effect_level="P0_readonly",
     )
 
-
-_ENTER_LINK = re.compile(
-    r"^[ \t]*(?:\(Enter[ \t]+|Entering Link[ \t]+\d+[ \t]*=[ \t]*)"
-    r"(?:[^\r\n]*[/\\])?(l\d+\.exe)(?=[) \t\r\n]|$)", re.I | re.M
-)
 
 
 def _error_markers(text: str) -> JsonDict:

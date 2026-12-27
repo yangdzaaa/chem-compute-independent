@@ -7,7 +7,7 @@ from pathlib import Path
 
 from chem_compute_core.log_stream import scan_text_log
 
-from .log_metadata import finite_number
+from .log_metadata import NUMBER_PATTERN, finite_number
 
 _COUNT = re.compile(
     r"^(?:Number of )?(atoms|electrons|alpha electrons|beta electrons|independent functions|"
@@ -15,6 +15,18 @@ _COUNT = re.compile(
 )
 _COORDS = re.compile(r"^Current cartesian coordinates\s+R\s+N=\s*(\d+)\s*$")
 _ORBITALS = re.compile(r"^(Alpha|Beta) Orbital Energies\s+R\s+N=\s*(\d+)\s*$")
+_REAL = re.compile(NUMBER_PATTERN, re.ASCII)
+
+
+def _valid_real(token: str) -> bool:
+    # float() also permits underscores in numeric literals, unlike an FCHK field.
+    if not _REAL.fullmatch(token):
+        return False
+    try:
+        finite_number(token)
+    except ValueError:
+        return False
+    return True
 
 
 def _orbital_error(fields, method, sizes, observed):
@@ -46,9 +58,11 @@ def checkpoint_geometry(
     method = ""
     spin = None
     sizes, counts = {}, {}
+    invalid_orbitals = False
 
     def consume(text):
         nonlocal declared, observed, in_coords, invalid, number, method, spin
+        nonlocal invalid_orbitals
         for line in text.splitlines():
             number += 1
             if number == 2 and len(parts := line.split()) >= 2:
@@ -60,7 +74,9 @@ def checkpoint_geometry(
                 sizes[spin] = int(orbitals[2]) if spin not in sizes else -1
                 counts[spin] = 0
             elif spin:
-                counts[spin] += len(line.split())
+                values = line.split()
+                counts[spin] += len(values)
+                invalid_orbitals |= not all(map(_valid_real, values))
             if field := _COUNT.match(line):
                 invalid |= field[1] in fields
                 fields[field[1]] = int(field[2])
@@ -73,10 +89,7 @@ def checkpoint_geometry(
                     in_coords = False
                     continue
                 for token in line.split():
-                    try:
-                        finite_number(token)
-                    except ValueError:
-                        invalid = True
+                    invalid |= not _valid_real(token)
                     observed += 1
 
     if text is None:
@@ -98,7 +111,9 @@ def checkpoint_geometry(
         "alpha_electrons": fields.get("alpha electrons"),
         "beta_electrons": fields.get("beta electrons"),
         "electrons": fields.get("electrons"),
-        "orbital_error": _orbital_error(fields, method, sizes, counts),
+        "orbital_error": (
+            "fchk_orbital_data_invalid" if invalid_orbitals else _orbital_error(fields, method, sizes, counts)
+        ),
     }
 
 

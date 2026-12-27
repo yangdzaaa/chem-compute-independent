@@ -37,7 +37,7 @@ from chem_compute_orca.results import (
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v35"
+VERSION = "orca.scientific-reader.v36"
 
 
 def _summary_thermochemistry(segment):

@@ -55,6 +55,24 @@ def test_one_thread_preview_matches_both_stages(native_installation, monkeypatch
     assert result["status"] == "ok" and result["retained_count"] == 1
 
 
+def test_xtb_candidate_in_bohr_reopens_as_original_angstrom(native_installation, monkeypatch):
+    import numpy as np
+    from chem_compute_gaussian.workbench_adapter import GaussianWorkbenchAdapter
+
+    args, atoms = native_installation
+    args.update(search=False, gaussian_route="# HF/STO-3G Opt Units=(AU,Deg)")
+
+    def run(command, *, cwd, **kwargs):
+        write(cwd / "xtbopt.xyz", atoms)
+        return subprocess.CompletedProcess(command, 0, "GEOMETRY OPTIMIZATION CONVERGED", "")
+
+    monkeypatch.setattr(conformers, "run_local_process", run)
+    actual = conformers.prepare_conformers({**args, "dry_run": False})
+    deck = Path(actual["gaussian_inputs"][0]["path"])
+    geometry = GaussianWorkbenchAdapter().read_structure(deck.name, deck.read_bytes())
+    np.testing.assert_allclose(geometry["positions"], atoms.positions, atol=1e-10, rtol=0)
+
+
 def test_detect_optimized_geometry_replaced_while_inspecting_wavefunction(
     native_installation, monkeypatch,
 ):
