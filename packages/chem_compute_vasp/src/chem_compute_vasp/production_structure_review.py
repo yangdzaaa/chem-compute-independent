@@ -50,7 +50,11 @@ from .structure_review_rules import (
     load_backend_semantic,
     parse_pymatgen_vasp_semantic,
 )
-from .structure_review_service import VaspStructureReviewBackendResult
+from .structure_review_service import StructureReviewServiceError, VaspStructureReviewBackendResult
+
+
+class _StructureReviewInputChanged(StructureReviewServiceError):
+    blocker = "structure_review_input_changed"
 
 
 class VaspDualRenderBackendError(RuntimeError):
@@ -202,6 +206,31 @@ class ProductionVaspStructureReviewRequestResolver:
             authority_resolution_evidence=authority,
             runtime_fingerprint_sha256=self._runtime_fingerprint_sha256,
         )
+
+    def verify_current_inputs(self, resolved: ResolvedStructureReviewRequest) -> None:
+        """Recheck signed local paths without resolving new authority or writing artifacts."""
+        request = resolved.authority_resolution_evidence.content.request
+        paths = [(binding.logical_path, binding.sha256) for binding in resolved.raw_source_bindings]
+        if request.input_candidate_locator is not None:
+            if resolved.input_candidate_sha256 is None:
+                raise _StructureReviewInputChanged("candidate digest missing")
+            paths.append((request.input_candidate_locator, resolved.input_candidate_sha256))
+        for locator, expected in dict.fromkeys(paths):
+            try:
+                path = _controlled_vasp_structure_path(locator)
+                # MCP binds canonical paths. Never follow a replacement symlink
+                # to read an unreviewed file outside the original project.
+                if path != Path(locator).expanduser().absolute():
+                    raise ValueError("structure input redirected")
+                size = path.stat().st_size
+                if not 0 < size <= self._max_input_bytes:
+                    raise ValueError("invalid input size")
+                with path.open("rb") as stream:
+                    data = stream.read(size + 1)
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise _StructureReviewInputChanged("structure input unavailable") from exc
+            if len(data) != size or sha256(data).hexdigest() != expected:
+                raise _StructureReviewInputChanged("structure input digest changed")
 
     def _resolve_image_sequence(
         self,

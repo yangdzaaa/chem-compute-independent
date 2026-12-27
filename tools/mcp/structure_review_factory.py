@@ -96,6 +96,7 @@ from chem_compute_core import (
     StructureReviewAuthorityContext,
     StructureReviewAuthorityResolutionReceipt,
     StructureReviewAuthoritySnapshot,
+    StructureReviewCurrentEvidence,
     StructureReviewInvocationKind,
     StructureReviewReceipt,
     StructureReviewRequest,
@@ -931,6 +932,7 @@ def build_structure_review_store(
         max_object_bytes=settings.max_object_bytes,
     )
     model_types: dict[str, type[BaseModel]] = {
+        "structure_review_current_evidence": StructureReviewCurrentEvidence,
         "render_backend_receipt": RenderBackendReceipt,
         "reviewer_attestation": ReviewerAttestation,
         "agent_review_receipt": AgentReviewReceipt,
