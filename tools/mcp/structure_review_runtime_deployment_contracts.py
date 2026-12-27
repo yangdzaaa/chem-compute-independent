@@ -70,7 +70,12 @@ class DeploymentFileDigest(BaseModel):
         if "\\" in value:
             raise ValueError("deployment file paths must use forward slashes")
         candidate = Path(value)
-        if candidate.is_absolute() or any(part in {"", ".", ".."} for part in candidate.parts):
+        if (
+            candidate.is_absolute()
+            or ":" in value
+            or "\x00" in value
+            or any(part in {"", ".", ".."} for part in value.split("/"))
+        ):
             raise ValueError("deployment file path must be a normalized relative path")
         if any(part.casefold() == "potcar" for part in candidate.parts):
             raise ValueError("POTCAR-class files are forbidden in the deployment snapshot")

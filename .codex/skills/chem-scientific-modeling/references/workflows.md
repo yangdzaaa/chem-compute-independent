@@ -2,6 +2,78 @@
 
 调用 `chem_compute_list_tools` 核对现场参数。以下请求经 `chem_compute_call_tool` 执行。示例结构用于复核几何和数据交接，换体系时整体替换快照，包括原子身份、周期边界、约束和内容哈希。路径 `/project` 替换为已核实的本机项目根，每次选新的输出路径。
 
+## Materials Project 限量取数
+
+先用 `mp_status` 分别核实网络与认证。mp-api 0.47 的 `MPCoreMCP.fetch_all` 跨 summary、similarity 和 robocrys 聚合整个集合。`mp_fetch_all` 和直接入口 `chem_compute_mp_fetch_all` 都不支持分页，不能传 `limit` 或材料编号限量。小批量查询应先选定 MP ID，再按 ID 分页。每次最多 100 个标识符，化学式和化学体系可能展开为更多结构。
+
+```json mcp=mp_fetch_many case=two_ids
+{"server":"structure","tool":"mp_fetch_many","arguments":{"str_idxs":"mp-149,mp-30"}}
+```
+
+按返回的 `id` 对账，不依赖顺序。mp-api 0.47 可能返回字母编号。保留原始请求和返回编号，按 emmet-core 的 `AlphaID` 数值核对，例如 `mp-149` 和 `mp-aaaaaaft` 同指一条记录。下例检查结构并写入新快照。缺少转换库时使用完全匹配的 ID。
+
+```json mcp=structure_resolve_source_record case=si_alpha
+{"server":"structure","tool":"structure_resolve_source_record","arguments":{"mode":"live","provider_id":"provider.materials-project","record_id":"mp-aaaaaaft","write_source_artifact":true,"source_artifact_dir":"/project/materials"}}
+```
+
+空结果或 `materials_project_no_match` 时检查标识符。请求失败保留已成功的批次，核实认证和网络后只重查缺失的 ID。核对 metadata 中的组成、晶胞、坐标和 POSCAR，未取得结构时不能进入建模。
+
+查询项不能为空。`mp_fetch` 只接受单项，多项改用 `mp_fetch_many`。相图查询报告 `materials_project_phase_diagram_unavailable` 时，核对元素体系和所选热力学方案。不得将缺图解释为无稳定相，也不要把普通请求错误当成认证失败。
+
+将已核实的有序单结构 CIF 交给下游时保留原件。若已有来源记录，直接传该记录及其快照。下例从本机独立文件生成 POSCAR。
+
+```json mcp=structure_prepare_canonical_package case=single_cif
+{"server":"structure","tool":"structure_prepare_canonical_package","arguments":{"source_record":{},"structure_path":"/project/bulk.cif","task_family":"bulk"}}
+```
+
+核对 `structure_package.canonical_object` 的路径、组成和晶胞。程序只复用内容完全相同的常规文件。若目标存在冲突，保留两个来源，在新目录重新转换。若来源记录已有 `raw_hash`，须提供对应原始快照，不能用派生文件替换。多结构或部分占位请先选择明确的有序模型，并记录筛选依据。
+
+## 界面与快照
+
+预先匹配膜和基底的 a、b 矢量，确认 c 正向的法向一致。检查两边的最大周期空隙确为外部真空，跨边界时按完整 c 矢量展开。程序不做晶格匹配或应变优化。下例接收预先准备的两块平板。
+
+```json mcp=structure_build_interface case=matched_stack
+{"server":"structure","tool":"structure_build_interface","arguments":{"film_path":"/project/POSCAR.film","substrate_path":"/project/POSCAR.sub","output_path":"/project/POSCAR.stack","gap":2.0}}
+```
+
+`gap` 是法向层间距，单位 Å。读回时按元素重排后的顺序核对膜与基底的冻结分量。遇到 `interface_constraint_basis_mismatch` 时保留原件并重新匹配基矢。用 `structure_scientific_preflight_by_task_family` 的 `slab` 或 `interface` 和显式 `min_vacuum_thickness` 检查最大周期法向空隙。内部空隙大于外部真空或没有唯一切分面时需单独复核。
+
+```json mcp=structure_remote_adsorption_batch_preflight case=local_snapshot
+{"server":"structure","tool":"structure_remote_adsorption_batch_preflight","arguments":{"workdirs":["/project/snapshot"],"structure_filename":"POSCAR.sub","remote_fixture_mode":"local_snapshot","model_type":"parent"}}
+```
+
+此例只查本机快照，不访问远端。文件名只能是普通结构文件的基名。显式指定的结构文件缺失、为符号链接或超过本机快照大小限制时检查对应目录，不能用其他结构代替。未指定文件名时优先 CONTCAR，缺失时用 POSCAR。敏感文件不读取正文，使用替代结构仅供诊断。快照失败时忽略残留文件。混合批次逐项核对 `problems`、实际采用的原子分组和冻结约束，统计只含成功解析的结构。母体的 review 状态不表示通过吸附审查。
+
+## 吸附预检的阈值和分组
+
+下例用于刻意研究高覆盖度的 Cu/C 小胞。第 0 行 Cu 全冻结，第 1 行 C 全可动，C 位于正向法线一侧。单原子吸附物的内部键列表为空。显式传入横向间距下限 0 Å 只为保留周期近邻，不能据此判断吸附物之间互不影响。
+
+```json mcp=structure_scientific_preflight_by_task_family case=dense_layer
+{"server":"structure","tool":"structure_scientific_preflight_by_task_family","arguments":{"task_family":"adsorption","structure_path":"/project/POSCAR","min_lateral_image_distance":0,"adsorbate_bond_pairs":[],"selective_dynamics_policy":{"groups":[{"name":"Cu","role":"support","indices":[0],"constraint":"fixed"},{"name":"C","role":"adsorbate","indices":[1],"constraint":"mobile"}]}}}
+```
+
+核对 `thresholds_angstrom`、实际横向距离及 `constraint_policy_audit`。横向距离默认下限 6 Å，真空间隙下限在任务族吸附入口默认为 10 Å，在单项及批量吸附入口默认为 12 Å。跨入口对照时显式传入相同阈值。高度有正负方向，距离和真空间隙下限需非负，所有阈值须有限。研究孤立吸附时若周期近邻过近，请扩大横向超胞并重新核对冻结行号。
+
+## 缺陷行号和输出顺序
+
+下例把两层 Ni 膜的第一行替换为 Cu。输入行号从零开始，最终按元素分组。按 `output_to_parent_indices` 逐行核对导出原子的母体编号、`symbols`、`counts` 和冻结标记。新增的间隙原子没有母体编号，记作 `null`。
+
+```json mcp=structure_build_dopant case=first_row
+{"server":"structure","tool":"structure_build_dopant","arguments":{"structure_path":"/project/POSCAR.film","site_index":0,"dopant_symbol":"Cu","output_path":"/project/POSCAR.doped"}}
+```
+
+`structure_build_vacancy_interstitial` 输出两个分别从同一母体出发的候选。空位编号不能重复或删尽全部原子，间隙位置为三个有限分数坐标。两条输出路径都需未占用。生成后仍需检查近邻、局部配位和电荷态。
+
+## Packmol 内联输入
+
+在新目录放入两原子 CO.xyz，键长 1.14 Å。Packmol 21 需要可回卷输入，内联文本自动暂存为独立输入文件。也可单独使用 `args=["-i","packmol.inp"]`。不得同时传入两种输入。
+
+```json mcp=structure_run_packmol case=pack_co
+{"server":"structure","tool":"structure_run_packmol","arguments":{"workdir":"/project/","stdin_text":"tolerance 2.0\nfiletype xyz\noutput packed.xyz\nstructure CO.xyz\n number 2\n inside box 0. 0. 0. 10. 10. 10.\nend structure\n","expected_outputs":["packed.xyz"],"timeout_seconds":30}}
+```
+
+在绝对工作目录内声明新的 `expected_outputs`，确认和输入脚本的输出名一致。未声明的输出不会自动核验。读回两个 CO，确认键长、分子间距、盒内范围和进程输出。若进程退出但文件缺失或未满足装填条件，保留诊断并在新目录调整输入重试。装填不提供平衡或能量证据。
+
 ## Atomsk 超胞和周期边界
 
 使用本机已配置的 Atomsk，在空目录中生成铜超胞。程序找不到时先检查本机命令路径，必要时显式设置 `CHEM_COMPUTE_COMMAND_ATOMSK`。保留已有同名结构。命令成功后独立读回 POSCAR，核对 8 个 Cu、边长 7.2、3.6、3.6 Å 和最近邻距离约 2.546 Å。示例晶格常数仅用于验证几何。
@@ -31,6 +103,8 @@
 调用 `structure_review_finalize_vasp` 时使用原项目和正式准备引用。`reviewer_outputs` 必须包含三个角色各自返回的 `reviewer_role`、`outcome` 和 `findings`。逐条核对发现中的 `evidence_refs` 能回到本次审查包。遇到 `schema_validation_failed` 时按返回的数组下标和字段路径复核原意见。缺字段、缺证据或收到 `invalid_structure_review_outputs` 时，交回对应审阅者补全。没有审查回执时不得放行，审查通过也不授予任务提交权限。
 
 部署检查受阻时，先核对安装清单、受保护身份和设置文件的完整性。初次配置失败只回退本次尚未发布的身份和新建空目录。发现已存在的身份或设置时，不删除、不覆盖，按既有部署流程核对原绑定后再更新。运行时恢复后仍需从受信存储重新核验准备记录，缺少评审意见不能放行。
+
+验收时核对路由和业务状态、双后端八个独立图像引用及哈希、准备引用和回执编号。回执须与本次请求、输入摘要和审查包一致。安装清单、程序目录或身份配置发生重定向时，停止部署，核实真实路径和旧绑定后重试。隔离服务的三角色阻断回放预期返回 `outcome=fail`，仅验证传输、持久化和拒绝路径，不等同独立审查。
 
 ## Cu(111) 和 CO
 

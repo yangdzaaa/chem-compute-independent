@@ -370,6 +370,8 @@ def materialize_runtime(
         previous_runtime_config_sha256 = sha256(runtime_config_path.read_bytes()).hexdigest()
         if previous_runtime_config_sha256 != plan.existing_runtime_config_sha256:
             raise StructureReviewDeploymentError("existing runtime config hash mismatch")
+    if install_manifest_path.is_symlink():
+        raise StructureReviewDeploymentError("install manifest must not be redirected")
     try:
         manifest_bytes = install_manifest_path.read_bytes()
         manifest = json.loads(manifest_bytes.decode("utf-8"))
@@ -457,7 +459,11 @@ def materialize_runtime(
         acl_restrictor(identity_path)
         if identity_path.is_symlink() or sha256(identity_path.read_bytes()).hexdigest() != identity_hash:
             raise StructureReviewDeploymentError("signing identity changed during deployment")
-        if install_manifest_path.read_bytes() != manifest_bytes:
+        if (
+            install_manifest_path.is_symlink()
+            or not install_manifest_path.is_file()
+            or install_manifest_path.read_bytes() != manifest_bytes
+        ):
             raise StructureReviewDeploymentError("install manifest changed during deployment")
         if identity_reused and (
             runtime_config_path.is_symlink()

@@ -9,6 +9,15 @@ from chem_mcp_shared import JsonDict, ToolSpec, object_schema
 from servers.adsorption_policy_schema import adsorption_policy_schema_properties
 
 
+def _clearance_properties() -> JsonDict:
+    return {
+        "min_adsorbate_height": {"type": "number"},
+        "min_adsorbate_slab_distance": {"type": "number", "minimum": 0},
+        "min_lateral_image_distance": {"type": "number", "minimum": 0},
+        "min_vacuum_thickness": {"type": "number", "minimum": 0},
+    }
+
+
 def _structure_review_request_input_schema(
     _handlers: dict[str, Any], *, prepare: bool = False
 ) -> JsonDict:
@@ -164,8 +173,8 @@ def source_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="mp_fetch_many",
             description=(
-                "Fetch up to 100 Materials Project materials by comma-separated IDs, "
-                "formulas, or chemical systems."
+                "Fetch by at most 100 comma-separated identifiers. Formulas and chemical "
+                "systems may expand to many materials. Use explicit MP IDs for bounded batches."
             ),
             input_schema=object_schema(
                 {
@@ -180,7 +189,8 @@ def source_tools(_handlers) -> list[ToolSpec]:
             name="mp_fetch_all",
             description=(
                 "Fetch the Materials Project summary collection with the official MP MCP "
-                "metadata fields. This can return a very large result."
+                "metadata fields. Unfiltered, no paging. Use mp_fetch_many with explicit "
+                "MP IDs for bounded batches."
             ),
             input_schema=object_schema({}),
             handler=_handlers["mp_fetch_all"],
@@ -342,7 +352,10 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_run_packmol",
-            description="Run the audited packmol wrapper with optional stdin.",
+            description=(
+                "Run Packmol with seekable stdin from stdin_text or args ['-i', filename]. "
+                "Use an existing absolute workdir. Declare new expected outputs inside it."
+            ),
             input_schema=object_schema(
                 {
                     "args": {"type": "array", "items": {"type": "string"}},
@@ -350,7 +363,8 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                     "workdir": {"type": "string"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600},
                     "expected_outputs": {"type": "array", "items": {"type": "string"}},
-                }
+                },
+                required=["workdir"],
             ),
             handler=_handlers["structure_run_packmol"],
         ),
@@ -382,10 +396,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                             "maxItems": 2,
                         },
                     },
-                    "min_adsorbate_height": {"type": "number"},
-                    "min_adsorbate_slab_distance": {"type": "number"},
-                    "min_lateral_image_distance": {"type": "number"},
-                    "min_vacuum_thickness": {"type": "number"},
+                    **_clearance_properties(),
                 },
                 required=["structure_path", "adsorbate_indices"],
             ),
@@ -405,10 +416,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                     "potcar_path": {"type": "string"},
                     "adsorbate_indices": {"type": "array", "items": {"type": "integer"}},
                     "slab_indices": {"type": "array", "items": {"type": "integer"}},
-                    "min_adsorbate_height": {"type": "number"},
-                    "min_adsorbate_slab_distance": {"type": "number"},
-                    "min_lateral_image_distance": {"type": "number"},
-                    "min_vacuum_thickness": {"type": "number"},
+                    **_clearance_properties(),
                     "require_selective_dynamics": {"type": "boolean"},
                     "fixed_layer_indices": {"type": "array", "items": {"type": "integer"}},
                     "selective_dynamics_policy": {"type": "object"},
@@ -428,22 +436,19 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_remote_adsorption_batch_preflight",
-            description="Snapshot remote POSCAR/CONTCAR/POTCAR files and run adsorption preflight using explicitly supplied atom indices; unresolved groups remain review items.",
+            description="Check snapshot geometry with explicit atom groups. local_snapshot only reads local files and does not contact any remote target.",
             input_schema=object_schema(
                 {
                     "target": {"type": "string"},
                     "workdirs": {"type": "array", "items": {"type": "string"}},
                     "structure_filename": {"type": "string"},
-                    "remote_fixture_mode": {"type": "string"},
+                    "remote_fixture_mode": {"enum": ["", "local_snapshot"], "type": "string"},
                     "remote_max_file_bytes": {"type": "integer", "minimum": 1024},
                     "task_family": {"type": "string"},
                     "model_type": {"type": "string"},
                     "adsorbate_indices": {"type": "array", "items": {"type": "integer"}},
                     "slab_indices": {"type": "array", "items": {"type": "integer"}},
-                    "min_adsorbate_height": {"type": "number"},
-                    "min_adsorbate_slab_distance": {"type": "number"},
-                    "min_lateral_image_distance": {"type": "number"},
-                    "min_vacuum_thickness": {"type": "number"},
+                    **_clearance_properties(),
                     "require_selective_dynamics": {"type": "boolean"},
                     "fixed_layer_indices": {"type": "array", "items": {"type": "integer"}},
                     "selective_dynamics_policy": {"type": "object"},
@@ -581,13 +586,13 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_build_interface",
-            description="Stack film and substrate POSCAR files with a configurable gap into one interface candidate POSCAR.",
+            description="Stack matched a,b POSCAR slabs along the c-positive normal. Preserve representable Direct constraints. Gap in angstrom.",
             input_schema=object_schema(
                 {
                     "film_path": {"type": "string"},
                     "substrate_path": {"type": "string"},
                     "output_path": {"type": "string"},
-                    "gap": {"type": "number"},
+                    "gap": {"type": "number", "exclusiveMinimum": 0, "default": 2.5},
                 },
                 required=["film_path", "substrate_path", "output_path"],
             ),
@@ -604,7 +609,12 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                     "site_index": {"type": "integer"},
                     "dopant_symbol": {"type": "string"},
                     "interstitial_symbol": {"type": "string"},
-                    "interstitial_frac": {"type": "array", "items": {"type": "number"}},
+                    "interstitial_frac": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "minItems": 3,
+                        "maxItems": 3,
+                    },
                 },
                 required=["structure_path", "output_path", "defect_type"],
             ),
@@ -631,9 +641,19 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                 {
                     "structure_path": {"type": "string"},
                     "output_dir": {"type": "string"},
-                    "vacancy_indices": {"type": "array", "items": {"type": "integer"}},
+                    "vacancy_indices": {
+                        "type": "array",
+                        "items": {"type": "integer", "minimum": 0},
+                        "minItems": 1,
+                        "uniqueItems": True,
+                    },
                     "interstitial_symbol": {"type": "string"},
-                    "interstitial_frac": {"type": "array", "items": {"type": "number"}},
+                    "interstitial_frac": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "minItems": 3,
+                        "maxItems": 3,
+                    },
                 },
                 required=["structure_path", "output_dir"],
             ),
@@ -658,7 +678,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_scientific_preflight_by_task_family",
-            description="Dispatch task-family structure checks; adsorption geometry requires explicit atom indices and reports review when groups or key bond pairs are missing.",
+            description="Dispatch task-family checks. Adsorption accepts explicit indices or constraint groups. Inspect thresholds_angstrom (family vacuum default 10 Å, direct 12 Å).",
             input_schema=object_schema(
                 {
                     "task_family": {"type": "string"},
@@ -677,10 +697,8 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                             "maxItems": 2,
                         },
                     },
-                    "min_adsorbate_height": {"type": "number"},
-                    "min_adsorbate_slab_distance": {"type": "number"},
-                    "min_lateral_image_distance": {"type": "number"},
-                    "min_vacuum_thickness": {"type": "number"},
+                    **_clearance_properties(),
+                    "selective_dynamics_policy": {"type": "object"},
                     "parameters": {"type": "object"},
                     "resources": {"type": "object"},
                     "task_id": {"type": "string"},
