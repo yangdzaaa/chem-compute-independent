@@ -188,7 +188,8 @@ def test_hirshfeld_cache_tracks_selected_radial_references(handoff, monkeypatch,
     radial = backend / "atmrad"
     radial.mkdir()
     neutral = radial / "H_0.rad"
-    neutral.write_text("2\n0 1\n2 0.1\n")
+    grid = "4\n0.000061075260 1\n0.000244330883 0.8\n0.000549856433 0.6\n0.000977801287 "
+    neutral.write_text(grid + "0.1\n")
     monkeypatch.setattr(multiwfn_backend, "backend_identity", lambda: dict(
         configured=True, executable=str(backend / "multiwfn"), binary_sha256="a" * 64, settings_sha256="b" * 64))
     calls = []
@@ -201,9 +202,9 @@ def test_hirshfeld_cache_tracks_selected_radial_references(handoff, monkeypatch,
     args = dict(operation="multiwfn", family="wavefunction", source_path=original.name,
                 parameters=dict(kind="charges", method="hirshfeld-i"))
     assert not service.execute(args)["result"]["analysis_reused"]
-    (radial / "O_0.rad").write_text("2\n0 1\n2 0.1\n")
+    (radial / "O_0.rad").write_text(grid + "0.1\n")
     assert service.execute(args)["result"]["analysis_reused"]
-    neutral.write_text("2\n0 1\n2 0.2\n")
+    neutral.write_text(grid + "0.2\n")
     assert not service.execute(args)["result"]["analysis_reused"]
     neutral.unlink()
     assert not service.execute(args)["result"]["analysis_reused"]

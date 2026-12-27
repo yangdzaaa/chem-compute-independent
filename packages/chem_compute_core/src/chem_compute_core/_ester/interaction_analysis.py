@@ -545,7 +545,8 @@ class InteractionAnalysisSession:
                 self._current(epoch)
                 if request['stamp']['requestId'] in self.generations:
                     reject('generation', 'A generation request id cannot replace an existing completed generation.')
-                self.fields.update(descriptors); self.generations[request['stamp']['requestId']] = saved
+                self.fields.update(copy.deepcopy(descriptors))
+                self.generations[request['stamp']['requestId']] = copy.deepcopy(saved)
             return result
         finally:
             self._stop_owned(native)
@@ -594,13 +595,19 @@ class InteractionAnalysisSession:
         finally:
             self._stop_owned(native)
 
-    def _restore_field(self, field_id, analysis_id):
+    def _completed_field(self, field_id, analysis_id):
         item = self.fields.get(field_id)
         if item is None or item['analysisId'] != analysis_id:
             reject('field', 'This field is not a completed artifact owned by the requested analysis.')
         path = Path(item['path']); metadata_path = Path(item['metadataPath'])
-        if path.is_symlink() or metadata_path.is_symlink() or metadata_path.stat().st_size != item['metadataBytes']:
+        if (path.is_symlink() or metadata_path.is_symlink() or not path.is_file()
+                or not metadata_path.is_file() or metadata_path.stat().st_size != item['metadataBytes']):
             reject('field-changed', 'Owned Cube/domain artifacts were replaced or their bounded size changed.')
+        return item
+
+    def _restore_field(self, field_id, analysis_id):
+        item = self._completed_field(field_id, analysis_id)
+        path = Path(item['path']); metadata_path = Path(item['metadataPath'])
         cube = read_scalar_cube(path, self.resources['memoryBudgetBytes'])
         if cube['revision'] != item['revision']:
             reject('field-changed', 'Completed Cube or bound domain metadata changed; no cached result was restored.')
@@ -617,7 +624,19 @@ class InteractionAnalysisSession:
         if saved is None or saved['analysisId'] != request['stamp']['analysisId']:
             reject('generation', 'Only a completed generation owned by this analysis may be restored.')
         ids = [saved['mappingId'], *saved['fieldIds'].values()]
-        points = sum(math.prod(self.fields[id_]['descriptor']['grid']['dimensions']) for id_ in ids)
+        items = [self._completed_field(key, saved['analysisId']) for key in ids]
+        points = sum(math.prod(item['descriptor']['grid']['dimensions']) for item in items)
+        if points * 8 > self.resources['memoryBudgetBytes']:
+            reject('memory', 'Restoring the complete interaction fields exceeds the assigned memory.')
+        # Cube payloads are hashed during decoding below. Also revalidate
+        # the menu, log, scatter and settings cited by this generation.
+        work = Path(items[0]['path']).parent
+        revisions = {Path(item['path']): item['revision'] for item in items}
+        for artifact in saved['provenance']['rawArtifacts']:
+            raw = work / artifact['name']
+            if (raw.parent != work or raw.is_symlink() or not raw.is_file()
+                    or (revisions[raw] if raw in revisions else sha256_file(raw)) != artifact['revision']):
+                reject('artifact-changed', 'The native artifact identity changed; cached fields were not restored.')
         mapping, mapped_cube = self._restore_field(saved['mappingId'], request['stamp']['analysisId'])
         fields = {}
         for component, id_ in saved['fieldIds'].items():
@@ -628,9 +647,7 @@ class InteractionAnalysisSession:
 
     def export_cube(self, request):
         self._check_stamp(request['stamp'])
-        item = self.fields.get(request.get('fieldId'))
-        if item is None or item['analysisId'] != request['stamp']['analysisId']:
-            reject('field', 'Only a completed field owned by this analysis can be exported.')
+        item = self._completed_field(request.get('fieldId'), request['stamp']['analysisId'])
         path = Path(item['path']); metadata = Path(item['metadataPath'])
         if sha256_file(path) != item['revision'] or sha256_file(metadata) != item['metadataRevision']:
             reject('field-changed', 'Completed Cube or bound domain metadata changed; no export was produced.')

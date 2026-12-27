@@ -116,10 +116,11 @@ def test_hirshfeld_revision_uses_the_staged_valid_state_for_each_element(tmp_pat
     with pytest.raises(OrbitalError, match=r"H_0\.rad"):
         wf.prepare_hirshfeld_densities(executable, H2, work)
     (primary / "H+1.rad").write_text("0\n")
-    (primary / "H_0.rad").write_text("2\n0 1\n1.5 0.2\n")
-    (fallback / "H_0.rad").write_text("2\n0 1\n1.5 0.4\n")
+    radial = "4\n0.000061075260 1\n0.000244330883 0.8\n0.000549856433 0.6\n0.000977801287 "
+    (primary / "H_0.rad").write_text(radial + "0.2\n")
+    (fallback / "H_0.rad").write_text(radial + "0.4\n")
     (primary / "H-1.rad").write_text("2\n0 2\n0 0\n")
-    (fallback / "H-1.rad").write_text("2\n0 2\n1 0\n")
+    (fallback / "H-1.rad").write_text(radial + "0.5\n")
     (primary / "H-2.rad").write_text("2\n0 2\n1 -1\n")
     (primary / "O_0.rad").write_text("2\n0 2\n1 0\n")
     preview, missing = wf.prepare_hirshfeld_densities(executable, H2, None, required=False)

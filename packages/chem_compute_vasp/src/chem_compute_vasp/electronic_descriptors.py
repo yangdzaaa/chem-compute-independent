@@ -533,6 +533,8 @@ def procar_xml_comparison(root, options, native, *, cache=None):
         spinor = bool(params.get("LSORBIT") or params.get("LNONCOLLINEAR"))
         if spinor != bool(options.get("noncollinear")):
             raise ValueError("procar_xml_spin_mismatch")
+        if not spinor and params.get("ISPIN") not in (1, 2):
+            raise ValueError("procar_xml_spin_unavailable")
         spin_ids = [1, -1] if not spinor and params.get("ISPIN") == 2 else [1]
         values = sorted((run.eigenvalues or {}).items(), key=lambda item: -int(item[0]))
         if [int(spin) for spin, _ in values] != spin_ids:
@@ -572,7 +574,7 @@ def procar_xml_comparison(root, options, native, *, cache=None):
         }, allow_nan=False)
 
     key = [
-        "procar_xml.v2", reference["source_sha256"].lower(), selection, native["dimensions"],
+        "procar_xml.v3", reference["source_sha256"].lower(), selection, native["dimensions"],
         options.get("noncollinear", False), parent["source_sha256"].lower() if parent else None,
     ]
     xml = json.loads(cache.get(key, read) if cache else read())
@@ -587,18 +589,31 @@ def procar_xml_comparison(root, options, native, *, cache=None):
     if native["channels"].keys() != xml["channels"].keys():
         raise ValueError("procar_xml_spin_mismatch")
     comparisons = {}
-    tolerance = {"energy_ev": 1e-5, "occupation": 1e-5, "weight": 5.1e-4}
+    # VASP writes eigenvalue rows to four decimals in vasprun.xml and
+    # eight in PROCAR. Bound the two independent rounding errors.
+    xml_rounding = 0.5e-4
+    procar_rounding = 0.5e-8 + 1e-12
     for spin in (options["spin"],) if "spin" in options else native["channels"]:
+        # Only a scalar ISPIN=1 state represents two spins. XML stores a
+        # filling per spin, PROCAR reports their sum. Keep raw channels intact.
+        factor = 2 if spin == "unpolarized" else 1
         observed = dict(native["channels"][spin])
         observed.update(observed.pop("projected_magnetization", {}))
         rows = xml["channels"][spin]
         comparisons[spin] = {}
         for name, values in observed.items():
-            error = None if name not in rows else float(np.max(np.abs(np.asarray(values) - rows[name])))
-            limit = tolerance.get(name, tolerance["weight"])
+            scale = factor if name == "occupation" else 1
+            error = None
+            if name in rows:
+                reference_values = np.asarray(rows[name])
+                if scale != 1:
+                    reference_values = reference_values * scale
+                error = float(np.max(np.abs(np.asarray(values) - reference_values)))
+            limit = xml_rounding * scale + procar_rounding if name in ("energy_ev", "occupation") else 5.1e-4
             comparisons[spin][name] = {
                 "status": "unavailable" if error is None else "matched" if error <= limit else "mismatch",
                 "maximum_absolute_difference": error, "tolerance": limit,
+                **({"xml_to_procar_factor": scale} if name == "occupation" else {}),
                 **({"reason": xml["projection_error"] or "xml_projection_unavailable"} if error is None else {}),
             }
     result = {

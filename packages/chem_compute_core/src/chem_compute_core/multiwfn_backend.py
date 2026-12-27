@@ -227,15 +227,24 @@ def run(request: dict[str, Any], *, workspace: Path, executable: str | None = No
         result = _jsonable(result, retain_export)
         retain_outputs()
     elif family == "orbitals":
-        from chem_compute_core._ester.orbitals import MultiwfnSession
+        from chem_compute_core._ester.orbitals import MultiwfnSession, OrbitalError
 
         closed = MultiwfnSession(configured["executable"], source["sourcePath"], parameters["grid"],
             resources["threads"], resources["memoryBudgetBytes"], str(workspace), mode="selected")
         try:
             if source.get("sourceName"):
                 closed.metadata["sourceName"] = " ".join(Path(source["sourceName"]).name.splitlines())
-            result = list(closed.generate(parameters.get("orbital_ids"), selected_only=True))
-            for orbital_id in parameters.get("orbital_ids", []):
+            ids = parameters.get("orbital_ids")
+            available = {item["id"] for item in closed.metadata["orbitals"]}
+            if (not isinstance(ids, list) or not ids
+                    or any(not isinstance(key, str) or key not in available for key in ids)
+                    or len(set(ids)) != len(ids)):
+                raise OrbitalError("orbital-id", "Select distinct orbital IDs present in this source.")
+            # Selected mode reserves memory one orbital at a time, including
+            # the previous fields cached by this same native session.
+            result = []
+            for orbital_id in ids:
+                result.extend(closed.generate([orbital_id], selected_only=True))
                 closed.write_cube(orbital_id, workspace / (orbital_id.replace(":", "_") + ".cube"))
             result = _jsonable(result, retain_export)
             retain_outputs()

@@ -286,6 +286,8 @@ def site_properties(component, path, source, spec, sites, details=None):
             details["ddec_sum_e"] = math.fsum(arrays["ddec_net"])
     elif component == "bader":
         data = parse_bader_acf(path)
+        if data.get("reason"):
+            raise ValueError(data["reason"])
         if data["atom_count"] != len(source["symbols"]):
             raise ValueError("atom_count_mismatch")
         if data["electron_balance_status"] == "inconsistent":
@@ -1617,7 +1619,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
 
                 cache_version = (
                     "companion.v19" if component in {"cohp", "coop"} else
-                    "companion.v16" if component == "bader" else "companion.v14"
+                    "companion.v17" if component == "bader" else "companion.v14"
                 )
                 if component == "locpot":
                     cache_version = "locpot_observation.v1"

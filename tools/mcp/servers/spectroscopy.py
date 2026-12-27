@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+from decimal import Decimal
 from pathlib import Path
 
 from chem_mcp_shared import JsonDict, ToolSpec, object_schema
@@ -23,7 +24,8 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             "spectroscopy_broaden_ir",
-            "Generate Gaussian-broadened IR XY data.",
+            "Generate Gaussian-broadened IR data on x_min + i*step through x_max inclusive "
+            "when aligned. Peak intensities are heights, not integrated areas.",
             object_schema(
                 {
                     "peaks": {"type": "array", "items": {"type": "object"}},
@@ -37,10 +39,18 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             "spectroscopy_export_xy",
-            "Write spectroscopy XY data to CSV-like text.",
+            "Write finite spectroscopy XY pairs to CSV without truncating extra columns.",
             object_schema(
                 {
-                    "xy": {"type": "array", "items": {"type": "array"}},
+                    "xy": {
+                        "type": "array",
+                        "items": {
+                            "type": "array",
+                            "minItems": 2,
+                            "maxItems": 2,
+                            "items": {"type": "number"},
+                        },
+                    },
                     "output_path": {"type": "string"},
                 },
                 required=["xy", "output_path"],
@@ -120,10 +130,12 @@ def spectroscopy_broaden_ir(arguments: JsonDict) -> JsonDict:
         return boundary(
             {"blockers": ["invalid_spectrum_grid"]}, status="BLOCK", side_effect_level="P0_readonly"
         )
-    count_ratio = (x_max - x_min) / step
+    # Use the requested decimal grid for both the budget and coordinates.
+    # Binary subtraction/division can drop an aligned endpoint (0.3 / 0.1).
+    start, stop, spacing = (Decimal(str(v)) for v in (x_min, x_max, step))
+    count_ratio = (stop - start) / spacing
     if (
-        not math.isfinite(count_ratio)
-        or count_ratio >= 100_000
+        count_ratio >= 100_000
         or (int(count_ratio) + 1) * max(1, len(peaks)) > 10_000_000
     ):
         return boundary(
@@ -138,12 +150,20 @@ def spectroscopy_broaden_ir(arguments: JsonDict) -> JsonDict:
         )
     xy = []
     for index in range(int(count_ratio) + 1):
-        x = x_min + index * step
+        x = float(start + index * spacing)
+        if xy and x <= xy[-1][0]:
+            return boundary(
+                {"blockers": ["invalid_spectrum_grid"]}, status="BLOCK", side_effect_level="P0_readonly"
+            )
         y = 0.0
         for freq, intensity in values:
             z = (x - freq) / sigma
             y += intensity * math.exp(-0.5 * z * z)
-        xy.append([round(x, 6), y])
+        if not math.isfinite(y):
+            return boundary(
+                {"blockers": ["invalid_spectrum_peak"]}, status="BLOCK", side_effect_level="P0_readonly"
+            )
+        xy.append([x, y])
     return boundary(
         {"xy": xy, "point_count": len(xy)}, status="ok", side_effect_level="P0_readonly"
     )
@@ -151,9 +171,16 @@ def spectroscopy_broaden_ir(arguments: JsonDict) -> JsonDict:
 
 def spectroscopy_export_xy(arguments: JsonDict) -> JsonDict:
     path = Path(str(arguments["output_path"])).resolve()
-    path.parent.mkdir(parents=True, exist_ok=True)
     lines = ["x,y"]
-    lines.extend(f"{row[0]},{row[1]}" for row in arguments.get("xy") or [])
+    for row in arguments.get("xy") or []:
+        if not isinstance(row, (list, tuple)) or len(row) != 2 or any(
+            isinstance(v, str) or _number(v) is None for v in row
+        ):
+            return boundary(
+                {"blockers": ["invalid_spectrum_xy"]}, status="BLOCK", side_effect_level="P0_readonly"
+            )
+        lines.append(f"{row[0]},{row[1]}")
+    path.parent.mkdir(parents=True, exist_ok=True)
     try:
         with path.open("x", encoding="utf-8") as handle:
             handle.write("\n".join(lines) + "\n")

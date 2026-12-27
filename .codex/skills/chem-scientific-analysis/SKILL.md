@@ -31,6 +31,20 @@ For ELF, Hirshfeld, orbitals, wavefunctions, vibrations, NEB and phonons discove
 
 ### 项目来源与电荷核验
 
+用实际 `PROCAR` 与同一任务的 `vasprun.xml` 复核投影时，替换路径、两个 SHA-256、费米能和所选原子及轨道。静态网格只能报告采样带隙，绘制高对称路径能带还需要路径计算。下例用 `observation` 直接读取文件。默认入口只探测 PyProcar 和输入，不能由此推断已经生成图片。
+
+```json mcp=pyprocar_band_dos_render case=procar_xml_scalar
+{"server":"electronic-post","tool":"pyprocar_band_dos_render","arguments":{"workdir":"/path/to/project/scf","parse_only":true,"observation":{"source":{"id":"scf","path":"PROCAR","source_sha256":"0000000000000000000000000000000000000000000000000000000000000000"},"atom":1,"orbital":"py","fermi_ev":6.20746339,"compare_xml":{"source":{"id":"scf","path":"vasprun.xml","source_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}}}}}
+```
+
+标量 `ISPIN=1` 的 PROCAR 占据包含两个自旋。比较时把 XML 的每自旋占据乘二，分自旋或非共线分量保持原值，查看 `xml_to_procar_factor`。原始占据与 k 点权重分别保留。比较容限计入 XML 四位与 PROCAR 八位小数的舍入。超差时核对来源、k 点顺序和自旋，不能通过拟合倍率消除差异。数值吻合不能独立证明同源。使用 Sumo 读取 DOS 时显式设置 `adjust_fermi=False` 才能按原始费米能对照，标注轨道投影与全胞总量。
+
+读取已有 VASP Bader 分区时，先按原计算目录核查 ACF.dat 的原子顺序、坐标、电子布居和真空电子数。遇到 `invalid_acf_row` 或 `invalid_acf_summary` 时从同一计算恢复完整原件，重读配对数据。不能把距离或原子体积当作缺失布居。`electron_balance_status=unknown` 表示无法独立闭合电子数。净电荷还需要对应原子顺序的价电子参照。
+
+```json mcp=bader_run_and_parse case=acf_readback
+{"server":"electronic-post","tool":"bader_run_and_parse","arguments":{"workdir":"/path/to/project/bader","parse_only":true}}
+```
+
 回收前核对文件清单。快照中的空文件、缺件、无读权限和超限是不同状态。超限日志的 `.tail` 只能用于检查末段，不能证明此前所有计算段均完整。收到 `remote_snapshot_unrequested_file`、帧截断或目标文件冲突时，核对任务与文件名，在新的隔离位置重新回收，保留已有文件。
 
 按任务读取时使用 `from_task`，核对返回的任务、计算、引擎、输出文件摘要和计算段。对已登记的波函数、场文件或转换输入传 `task_id` 时，所选文件的 SHA-256 必须在该任务输出清单中。遇到错源先对照任务和原始文件，不能删除任务号来绕过核对。跨多个来源的 `family="crosscheck"` 逐项指定 `parameters.sources`，不能共用一个顶层任务号。转换成功后使用 `artifact.path` 和 `wavefunction.sourceSha256` 复读项目文件。原生分析复用会核对产物哈希，发现缺件或错版时保留旧文件，在默认目录重新请求并核对新回执。
@@ -38,6 +52,14 @@ For ELF, Hirshfeld, orbitals, wavefunctions, vibrations, NEB and phonons discove
 下例用后文的受控 H₂ 检查电荷。换成实际文件时对照原子顺序、坐标、总电荷、轨道占据和 `spinAvailable`。有独立自旋表时核对每行 α−β、两通道总数与导出电荷。仅有自旋求和的数据不能补零。Hirshfeld-I 缺少径向密度或未收敛时，先核对缺项与参考态，不自动启动上游计算。
 
 原生线程和内存统一用顶层 `resources` 声明。Hirshfeld-I 复用还核对本体系参与计算的径向密度文件。若准备中参考发生变化，重新请求，记录新的 `atomicDensityRevision`。普通 Mulliken 电荷不读取激发态伴随文件。
+
+Hirshfeld-I 需要各元素不同荷态的球平均密度。按 Multiwfn 手册 3.9.13 和 4.7.4 核查与可执行文件同目录的 `atmrad` 或 `examples/atmrad`。原生程序明确请求的文件优先。若仅有通用报错，返回的常用参考态缺项用于查找数据，不代表迭代必然会用到全部荷态。不得用分子密度、普通 Hirshfeld 的中性原子参考或任意零密度替代。
+
+Multiwfn 2026.7.15 的 `fdens_rad` 按内置坐标插值。用原生 `atmwfn2atmrad` 从对应原子态波函数生成参考，保留内置 200 点网格的前 4–200 点。完全剥离电子的荷态可用零点记录。半径递增但网格不符的文件仍会被排除。核查参考态与方法后重试。
+
+```json mcp=visualization_molecular_analysis case=iterative_charge
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"multiwfn","source_path":"oh.fchk","family":"wavefunction","native_operation":"run","parameters":{"kind":"charges","method":"hirshfeld-i"},"resources":{"threads":1,"memoryBudgetBytes":1258291200}}}
+```
 
 ```json mcp=visualization_molecular_analysis case=native_charge
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"multiwfn","source_path":"h2.molden","family":"wavefunction","native_operation":"run","parameters":{"kind":"charges","method":"mulliken"},"resources":{"threads":1,"memoryBudgetBytes":536870912}}}
@@ -50,6 +72,12 @@ For ELF, Hirshfeld, orbitals, wavefunctions, vibrations, NEB and phonons discove
 ```
 
 ### 从原始轨道核对电子数和激发态
+
+g-xTB 开壳层要核对原始占据数、有效核电荷与程序载入时的总数、α 和 β 电子数。分量之和或差与来源不符时重查原件。GFN2-xTB 的自旋求和表示不能证明独立自旋分量。恢复相互作用场时需要同一分析下的全部 Cube、定义域和原生证据，预算应能同时容纳映射场与各分量。缺件时从同源波函数重新生成，勿单独替换缓存中的一个文件。
+
+使用 `grid` 的 `orbitals` 路由时，Multiwfn 原生相对轨道表达式是 `h`、`h-1`、`l` 或 `l+1`，每次一个，分文件导出。不要和 `family="orbitals"` 的自旋轨道 ID 混用。非正交参考网格以 `result.artifacts` 列出的 `affine.cub` 为准，附带的 2×2×2 核势文件只用于提取原子头。
+
+完整密度网格用 `integrate` 和已核实的 `scalar_unit="e/bohr^3"` 或 `"e/angstrom^3"`。返回的 `integral_e` 已按体积换算为 e；不要再次换算。它只覆盖选定区域和所给密度分量。先核对电子总密度、冻结芯后的价电子密度、自旋密度或差分密度，再选择相应参照量。
 
 先用 `visualization_molecular_analysis` 的 `capabilities` 确认 Multiwfn 已配置，再用 `wavefunction` 检查 `source_path` 的 SHA-256、元素顺序、占据数、自旋与坐标。以下 H₂ 示例取自 `repo:packages/chem_compute_core/tests/test_ester_excitation_identity.py` 的 `MOLDEN` 和 `ORCA` 受控输入，分别保存为项目中的 `h2.molden` 和 `synthetic.out`。应用到研究数据时替换原文件和态标识。
 
@@ -70,6 +98,20 @@ For ELF, Hirshfeld, orbitals, wavefunctions, vibrations, NEB and phonons discove
 文件来源用 `source_path`。直接提供结构、有限簇或配对网格时，改用 `source_descriptor`，避免把另一份波函数的哈希记入结果。自定义网格步骤（`function.route="custom"`）需要额外文件时，将 `name`、`project_path` 和已核实的 `sourceRevision` 放入 `parameters.attachments` 的同一条目。核对 `provenance.rawArtifacts` 的 `native-input` 修订，输出列表只使用项目保存的路径。
 
 ### 从场文件与光谱到可编辑图稿
+
+Phonopy 频率从 `band.yaml`、`mesh.yaml` 或 `qpoints.yaml` 的块式频率记录读取。多个结果并存时用 `frequency_file` 指定采样来源，核对路径、摘要、单位和 q 点范围。单独的 `phonopy.yaml` 可能只有配置。缺测或损坏时虚频数为空，需检查输出后重读。负频计数只描述已采样的数据，不能据此认定动力学稳定。关闭 `parse_only` 只额外探测程序，不生成声子结果。
+
+```json mcp=phonopy_run_and_parse case=band_frequency
+{"server":"electronic-post","tool":"phonopy_run_and_parse","arguments":{"workdir":"/path/to/project/phonons","frequency_file":"band.yaml","parse_only":true}}
+```
+
+启用命令行探测时另查 `run_result`。若频率读取成功但探测失败，返回 `partial`，可继续核查现有频率，检查本机程序入口后再探测。
+
+只核查峰位或峰高时，`spectroscopy_broaden_ir` 用同一单位的频率、半高全宽和步长，按峰高叠加高斯曲线。与 `spectra_batch` 的面积归一化曲线分开比较。横轴从 `x_min` 开始，只在步长正好到达时包含 `x_max`。若返回 `invalid_spectrum_grid`，检查步长及坐标分辨率。导出给 `spectroscopy_export_xy` 时每行仅传两个有限数，缺值先回查原始输出，不能丢列或补零。
+
+```json mcp=spectroscopy_broaden_ir case=aligned_endpoint
+{"server":"spectroscopy","tool":"spectroscopy_broaden_ir","arguments":{"peaks":[{"frequency":0.3,"intensity":9}],"x_min":0,"x_max":0.3,"step":0.1,"fwhm":0.1}}
+```
 
 以下调用在 visualization 域执行。替换项目根目录和输入文件。先核对 `source_sha256`、物理分量、单位、`dimensions` 与 `source_dimensions`。VASP 网格按 `grid_pbc` 声明的晶格方向跨末节点至首节点插值，周期为 N 个步长。无周期声明的 CUBE 越界返回 null，叠加结构的 pbc 不改变场边界。坐标和距离用 Å。仅在有依据时用 `scalar_unit` 声明未提供的单位，已知单位冲突需先转换数据。显示抽样的结果标记 `display_only`，定量操作先取全网格。
 

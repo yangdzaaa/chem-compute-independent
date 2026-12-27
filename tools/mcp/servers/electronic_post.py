@@ -29,6 +29,7 @@ MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
 MAIN_SCRIPTS = B_DRIVE_MAIN_SCRIPTS
 PYPROCAR_PYTHON = str(B_DRIVE_PYPROCAR_PYTHON)
 PYPROCAR_SCRIPTS = B_DRIVE_PYPROCAR_SCRIPTS
+FREQUENCY_FILES = ("band.yaml", "mesh.yaml", "qpoints.yaml", "phonopy.yaml")
 
 
 def source_schema():
@@ -976,10 +977,12 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="phonopy_run_and_parse",
-            description="Run or parse phonopy outputs for frequency and imaginary-mode summary.",
+            description="Summarize existing Phonopy YAML frequency records. Choose frequency_file "
+            "when several result files coexist. Non-parse mode also probes the executable.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
+                    "frequency_file": {"type": "string", "enum": list(FREQUENCY_FILES)},
                     "parse_only": {"type": "boolean"},
                     "timeout_seconds": {"type": "integer"},
                 },
@@ -1038,7 +1041,9 @@ def tools() -> list[ToolSpec]:
             name="pyprocar_band_dos_render",
             description=(
                 "Plan pyprocar rendering or use parse_only observation to read native PROCAR bands "
-                "by one-based atom, exact orbital header, and optional one-based k-point and band indices."
+                "by one-based atom, exact orbital header, and optional one-based k-point and band indices. "
+                "compare_xml reports XML filling converted to the PROCAR convention for comparison only "
+                "(factor two for scalar ISPIN=1, one for collinear spin channels and spinors)."
             ),
             input_schema=object_schema(
                 {
@@ -1531,18 +1536,37 @@ def phonopy_run_and_parse(arguments: JsonDict) -> JsonDict:
         run_result = electronic_run_tool(
             {
                 "tool_id": "phonopy",
-                "args": ["--version"],
+                # The Phonopy 2.48 command has no --version option.
+                "args": ["--help"],
                 "workdir": str(workdir),
                 "timeout_seconds": int(arguments.get("timeout_seconds") or 120),
             }
         )
-    summary = parse_phonopy_summary(
-        first_existing(workdir, ["phonopy.yaml", "band.yaml", "mesh.yaml"])
-    )
+    # Phonopy normally writes configuration to phonopy.yaml. Retain support
+    # for legacy frequency records there only if no result file was found.
+    selected = arguments.get("frequency_file")
+    candidates = [name for name in FREQUENCY_FILES[:-1] if (workdir / name).is_file()]
+    common = {"workdir": str(workdir), "run_result": run_result, "scientifically_qualified": False}
+    if selected is None and len(candidates) > 1:
+        return {**common, "status": "ambiguous_frequency_source", "candidates": candidates}
+    if selected is None:
+        selected = candidates[0] if candidates else "phonopy.yaml"
+    if selected not in FREQUENCY_FILES:
+        raise ValueError("invalid_frequency_file")
+    summary = parse_phonopy_summary(workdir / selected)
+    if not summary["exists"]:
+        status = "missing_output"
+    elif summary["invalid_records"]:
+        status = "invalid_frequencies"
+    elif not summary["frequency_count"]:
+        status = "missing_frequencies"
+    elif run_result is not None and run_result["status"] != "completed":
+        status = "partial"
+    else:
+        status = "ok"
     return {
-        "status": "ok" if summary["exists"] else "missing_output",
-        "workdir": str(workdir),
-        "run_result": run_result,
+        **common,
+        "status": status,
         "summary": summary,
     }
 
@@ -1973,41 +1997,68 @@ def first_existing(workdir: Path, names: list[str]) -> Path:
     return workdir / names[0]
 
 
+_ACF_NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?")
+
+
+def _acf_number(token: str) -> float:
+    if not _ACF_NUMBER.fullmatch(token):
+        raise ValueError("invalid_acf_number")
+    value = float(token.upper().replace("D", "E"))
+    if not math.isfinite(value):
+        raise ValueError("nonfinite_acf_number")
+    return value
+
+
 def parse_bader_acf(path: Path) -> JsonDict:
     if not path.exists():
         return {"exists": False, "path": str(path), "atom_count": 0, "total_charge": None}
     charges = []
     xyz = []
     raw = path.read_bytes()
-    vacuum = None
-    total_e = None
+    totals = {}
+    source = {"exists": True, "path": str(path), "source_sha256": hashlib.sha256(raw).hexdigest()}
     for line in raw.decode("utf-8", errors="replace").splitlines():
-        values = parse_floats(line)
-        if "VACUUM CHARGE:" in line.upper() and len(values) == 1:
-            vacuum = values[0]
-        if "NUMBER OF ELECTRONS:" in line.upper() and len(values) == 1:
-            total_e = values[0]
-        if line.strip() and line.split()[0].isdigit():
-            if (
-                len(values) < 5
-                or values[0] != len(charges) + 1
-                or not all(map(math.isfinite, values))
-            ):
-                return {
-                    "exists": True,
-                    "path": str(path),
-                    "atom_count": 0,
-                    "reason": "invalid_acf_row",
-                }
-            charges.append(values[4])
-            xyz.append(values[1:4])
-    residual = (
-        None if total_e is None or vacuum is None or not charges
-        else math.fsum(charges) + vacuum - total_e
-    )
+        label, _, token = line.partition(":")
+        key = label.strip().upper()
+        if key in {"VACUUM CHARGE", "NUMBER OF ELECTRONS"}:
+            try:
+                value = _acf_number(token.strip())
+            except ValueError:
+                return {**source, "atom_count": 0, "reason": "invalid_acf_summary"}
+            if totals.setdefault(key, value) != value:
+                return {**source, "atom_count": 0, "reason": "invalid_acf_summary"}
+            continue
+        fields = line.split()
+        if not fields or not fields[0].isdigit():
+            continue
+        # ACF is positional. Never let an unreadable population move the
+        # following minimum distance or atomic volume into the charge column.
+        if len(fields) > 1 and fields[1].isalpha():
+            from ase.data import atomic_numbers
+
+            if atomic_numbers.get(fields[1]):
+                fields.pop(1)
+        try:
+            if len(fields) < 5 or int(fields[0]) != len(charges) + 1:
+                raise ValueError("invalid_acf_index")
+            values = [_acf_number(item) for item in fields[1:]]
+        except ValueError:
+            return {**source, "atom_count": 0, "reason": "invalid_acf_row"}
+        charges.append(values[3])
+        xyz.append(values[:3])
+    vacuum = totals.get("VACUUM CHARGE")
+    total_e = totals.get("NUMBER OF ELECTRONS")
+    try:
+        population = math.fsum(charges)
+        residual = (
+            None if total_e is None or vacuum is None or not charges
+            else math.fsum((population, vacuum, -total_e))
+        )
+    except OverflowError:
+        return {**source, "atom_count": 0, "reason": "invalid_acf_summary"}
     tolerance = max(1e-4, (len(charges) + 2) * 5e-6)
     return {
-        "source_sha256": hashlib.sha256(raw).hexdigest(),
+        **source,
         "vacuum_e": vacuum,
         "reported_total_e": total_e,
         "electron_balance_residual_e": residual,
@@ -2017,11 +2068,9 @@ def parse_bader_acf(path: Path) -> JsonDict:
         ),
         "basin_electrons": charges,
         "xyz_angstrom": xyz,
-        "exists": True,
-        "path": str(path),
         "atom_count": len(charges),
         "charges": charges,
-        "total_charge": sum(charges) if charges else None,
+        "total_charge": population if charges else None,
     }
 
 
@@ -2339,21 +2388,36 @@ def parse_lobster_cohp(workdir: Path, label: str, kind="cohp", *, population=Non
 
 
 def parse_phonopy_summary(path: Path) -> JsonDict:
-    if not path.exists():
-        return {"exists": False, "path": str(path), "frequency_count": 0, "imaginary_mode_count": 0}
-    text = path.read_text(encoding="utf-8", errors="replace")
-    frequencies = [
-        float(match.group(1))
-        for match in re.finditer(
-            r"frequency:\s*([+-]?(?:\d+\.\d+|\d+)(?:[Ee][+-]?\d+)?)", text, flags=re.I
-        )
-    ]
+    if not path.is_file():
+        return {"exists": False, "path": str(path), "frequency_count": 0, "imaginary_mode_count": None}
+    # Stream Phonopy's block YAML (mesh.py and band_structure.py). Do not
+    # interpret comments, unit names or the numeric prefix of a broken line.
+    field = re.compile(rb"^\s*(?:-\s+)?frequency\s*:\s*(.*)", re.I)
+    number = re.compile(rb"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?")
+    digest = hashlib.sha256()
+    count = invalid = negative = 0
+    minimum = math.inf
+    with path.open("rb") as stream:
+        for line in stream:
+            digest.update(line)
+            match = field.match(line)
+            if match is None:
+                continue
+            token = match[1].partition(b"#")[0].strip()
+            if not number.fullmatch(token) or not math.isfinite(value := float(token)):
+                invalid += 1
+                continue
+            count += 1
+            negative += value < 0
+            minimum = min(minimum, value)
     return {
         "exists": True,
         "path": str(path),
-        "frequency_count": len(frequencies),
-        "imaginary_mode_count": sum(1 for value in frequencies if value < 0),
-        "min_frequency": min(frequencies) if frequencies else None,
+        "source_sha256": digest.hexdigest(),
+        "frequency_count": count,
+        "invalid_records": invalid,
+        "imaginary_mode_count": negative if count and not invalid else None,
+        "min_frequency": minimum if count and not invalid else None,
     }
 
 
@@ -2408,9 +2472,3 @@ def parse_wannier_summary(win: Path, wout: Path | None) -> JsonDict:
         "win_exists": win.exists(),
         "wout_exists": wout is not None and wout.exists(),
     }
-
-
-def parse_floats(text: str) -> list[float]:
-    return [
-        float(match) for match in re.findall(r"[+-]?(?:\d+\.\d+|\.\d+|\d+)(?:[Ee][+-]?\d+)?", text)
-    ]
