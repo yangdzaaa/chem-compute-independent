@@ -233,8 +233,8 @@ def source_tools(_handlers) -> list[ToolSpec]:
                     "preparation_ref": {
                         "type": "object",
                         "properties": {
-                            "ref_id": {"type": "string"},
-                            "ref_type": {"type": "string"},
+                            "ref_id": {"type": "string", "minLength": 1},
+                            "ref_type": {"type": "string", "const": "vasp_structure_review_preparation"},
                         },
                         "required": ["ref_id", "ref_type"],
                         "additionalProperties": False,
@@ -259,6 +259,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
             name="structure_convert_with_ase",
             description=(
                 "Convert structures, select one frame, or concatenate trajectories using ASE. "
+                "VASP Selective dynamics requires three explicit uppercase T/F flags per atom. "
                 "Constrained frames require verified VASP, ExtXYZ or ASE traj readback. "
                 "For incompatible component bases retain the source or use traj. "
                 "CIF sites must be ordered and fully occupied."
@@ -308,14 +309,23 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_run_atomsk",
-            description="Run the configured local Atomsk executable with explicit arguments and expected outputs.",
+            description=(
+                "Run local Atomsk in an existing absolute workdir. Declare new output files "
+                "inside it (required for --create). Existing outputs and overwrite flags are "
+                "rejected. Check diagnostics and read back the structure before reuse."
+            ),
             input_schema=object_schema(
                 {
                     "args": {"type": "array", "items": {"type": "string"}},
                     "workdir": {"type": "string"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600},
-                    "expected_outputs": {"type": "array", "items": {"type": "string"}},
-                }
+                    "expected_outputs": {
+                        "type": "array", "items": {"type": "string", "minLength": 1},
+                        "uniqueItems": True,
+                        "description": "Distinct new, nonempty files under workdir.",
+                    },
+                },
+                required=["workdir"],
             ),
             handler=_handlers["structure_run_atomsk"],
         ),

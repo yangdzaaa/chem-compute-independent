@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING, Any, SupportsFloat, SupportsIndex, SupportsInt
 if TYPE_CHECKING:
     from PIL import Image
 
+    from chem_compute_core import StructureSemantic
+
 if __package__:
     from .structure_review_coverage import (
         validate_atom_style_visibility,
@@ -38,6 +40,11 @@ if __package__:
     from .structure_review_runtime import (
         validate_runtime_audit,
         write_validated_runtime_audit,
+    )
+    from .structure_review_vasp_input import (
+        SemanticComparisonError,
+        require_sha256,
+        validated_raw_vasp,
     )
 else:
     from structure_review_coverage import (  # type: ignore[no-redef]
@@ -62,6 +69,11 @@ else:
         validate_runtime_audit,
         write_validated_runtime_audit,
     )
+    from structure_review_vasp_input import (  # type: ignore[no-redef]
+        SemanticComparisonError,
+        require_sha256,
+        validated_raw_vasp,
+    )
 
 
 _QUANTIZATION = Decimal("10000000000")
@@ -78,10 +90,6 @@ _SEMANTIC_FIELDS = {
     "wrapped_fractional_q1e10",
     "selective_dynamics_fixed",
 }
-
-
-class SemanticComparisonError(ValueError):
-    """Raised when independent VASP parser semantics disagree."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,7 +120,7 @@ class StructureSemanticRecord:
         ):
             raise SemanticComparisonError("semantic_selective_dynamics_shape_invalid")
         if self.raw_input_sha256 is not None:
-            _require_sha256(self.raw_input_sha256, "raw_input_sha256")
+            require_sha256(self.raw_input_sha256, "raw_input_sha256")
 
     @property
     def atom_count(self) -> int:
@@ -229,9 +237,11 @@ class StructureSemanticRecord:
     def content_sha256(self) -> str:
         return canonical_json_sha256(self.to_dict())
 
-    def core_semantic_sha256(self) -> str:
-        from chem_compute_core import StructureSemantic, canonical_structure_semantic_sha256
+    def to_core_semantic(self) -> StructureSemantic:
+        from chem_compute_core import StructureSemantic
 
+        # Preserve the signed schema's x/y/z keys. They index the three
+        # fractional (Direct) components, even for Cartesian position rows.
         constraints: list[tuple[str, tuple[int, ...]]] = []
         if self.selective_dynamics_fixed is not None:
             for axis, axis_name in enumerate(("x", "y", "z")):
@@ -242,7 +252,7 @@ class StructureSemanticRecord:
                 )
                 if indices:
                     constraints.append((f"selective_fixed_{axis_name}", indices))
-        semantic = StructureSemantic(
+        return StructureSemantic(
             periodic=any(self.pbc),
             pbc=self.pbc,
             lattice=self.lattice_angstrom,
@@ -250,7 +260,11 @@ class StructureSemanticRecord:
             fractional_coordinates=self.wrapped_fractional_coordinates,
             constraints=tuple(constraints),
         )
-        return canonical_structure_semantic_sha256(semantic)
+
+    def core_semantic_sha256(self) -> str:
+        from chem_compute_core import canonical_structure_semantic_sha256
+
+        return canonical_structure_semantic_sha256(self.to_core_semantic())
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,7 +320,7 @@ class ImageIntegrity:
         except (KeyError, TypeError, ValueError) as exc:
             raise RenderIntegrityError("image_integrity_manifest_invalid") from exc
         for field in ("artifact_sha256", "canonical_png_sha256", "pixel_sha256"):
-            _require_sha256(getattr(result, field), field)
+            require_sha256(getattr(result, field), field)
         return result
 
 
@@ -329,8 +343,8 @@ def parse_ase_vasp_semantic(
     *,
     expected_sha256: str,
 ) -> StructureSemanticRecord:
-    raw_bytes = _validated_raw_vasp(raw_path, expected_sha256)
-    selective_present = _has_selective_dynamics(raw_bytes)
+    raw_bytes, flags = validated_raw_vasp(raw_path, expected_sha256)
+    selective_present = flags is not None
     from ase.constraints import FixAtoms, FixScaled
     from ase.io import read
 
@@ -369,7 +383,7 @@ def parse_pymatgen_vasp_semantic(
     *,
     expected_sha256: str,
 ) -> StructureSemanticRecord:
-    raw_bytes = _validated_raw_vasp(raw_path, expected_sha256)
+    raw_bytes, flags = validated_raw_vasp(raw_path, expected_sha256)
     import numpy as np
     from pymatgen.io.vasp.inputs import Poscar
 
@@ -381,8 +395,7 @@ def parse_pymatgen_vasp_semantic(
     selective = poscar.selective_dynamics
     # Poscar drops an all-T mask. Keep the explicit all-mobile Direct rows
     # for agreement with ASE, but never infer a missing non-trivial mask.
-    if selective is None and _has_selective_dynamics(raw_bytes):
-        flags = _selective_rows(raw_bytes.splitlines())
+    if selective is None and flags is not None:
         if any(b"F" in row for row in flags):
             raise SemanticComparisonError("selective_dynamics_mismatch")
         selective = [[True] * 3 for _ in flags]
@@ -453,7 +466,7 @@ def compare_three_parser_semantics(
 
 
 def inspect_rgba_panel(
-    path: Path,
+    path: Path | bytes,
     *,
     expected_atom_styles: Sequence[Mapping[str, object]] | None = None,
 ) -> ImageIntegrity:
@@ -466,7 +479,7 @@ def inspect_rgba_panel(
 
 
 def _inspect_rgba_image(
-    path: Path,
+    path: Path | bytes,
     *,
     expected_size: tuple[int, int],
     require_gate: bool,
@@ -474,7 +487,10 @@ def _inspect_rgba_image(
 ) -> ImageIntegrity:
     from PIL import Image
 
-    artifact_bytes = path.read_bytes()
+    artifact_bytes = path if isinstance(path, bytes) else path.read_bytes()
+    if isinstance(path, bytes):
+        with Image.open(io.BytesIO(artifact_bytes), formats=["PNG"]) as encoded:
+            encoded.verify()
     with Image.open(io.BytesIO(artifact_bytes)) as image:
         if image.size != expected_size:
             raise RenderIntegrityError(f"panel_size_mismatch:{image.size}")
@@ -614,7 +630,7 @@ def build_contact_sheet(
 def validate_raw_vasp_source(raw_path: Path, expected_sha256: str) -> bytes:
     """Validate a raw VASP source without consulting POTCAR or adjacent files."""
 
-    return _validated_raw_vasp(raw_path, expected_sha256)
+    return validated_raw_vasp(raw_path, expected_sha256)[0]
 
 
 def write_backend_manifests(
@@ -1309,50 +1325,6 @@ def _clean_manifest_float(value: float) -> float:
     return 0.0 if rounded == 0.0 else rounded
 
 
-def _validated_raw_vasp(raw_path: Path, expected_sha256: str) -> bytes:
-    _require_sha256(expected_sha256, "raw_input_sha256")
-    raw_bytes = raw_path.read_bytes()
-    if hashlib.sha256(raw_bytes).hexdigest() != expected_sha256:
-        raise SemanticComparisonError("raw_input_sha256_mismatch")
-    lines = raw_bytes.splitlines()
-    if len(lines) < 8:
-        raise SemanticComparisonError("raw_vasp_too_short")
-    species_line = lines[5].decode("ascii", errors="ignore").split()
-    if not species_line or _is_integer(species_line[0]):
-        raise SemanticComparisonError("vasp4_species_evidence_required")
-    if _has_selective_dynamics(raw_bytes):
-        _selective_rows(lines)
-    return raw_bytes
-
-
-def _selective_rows(lines: list[bytes]) -> list[list[bytes]]:
-    # ASE checks for 'F' whereas pymatgen checks for 'T'. Both silently
-    # accept unexpected text, but infer opposite constraints.
-    try:
-        count = sum(int(token) for token in lines[6].split(b"!")[0].split())
-    except ValueError as exc:
-        raise SemanticComparisonError("invalid_atom_counts") from exc
-    rows = [line.split()[3:6] for line in lines[9:9 + count]]
-    if count < 1 or len(rows) != count or any(
-        len(row) != 3 or any(flag not in (b"F", b"T") for flag in row) for row in rows
-    ):
-        raise SemanticComparisonError("invalid_selective_dynamics_flags")
-    return rows
-
-
-def _has_selective_dynamics(raw_bytes: bytes) -> bool:
-    lines = raw_bytes.splitlines()
-    return len(lines) > 7 and lines[7].strip().lower().startswith(b"s")
-
-
-def _is_integer(value: str) -> bool:
-    try:
-        int(value)
-    except ValueError:
-        return False
-    return True
-
-
 def _unchecked_triple[T](values: Iterable[T]) -> tuple[T, T, T]:
     # Shape is validated by StructureSemanticRecord.__post_init__, which must still see
     # wrong-length input to raise its specific semantic error.
@@ -1450,11 +1422,6 @@ def _canonical_png_bytes(image: Image.Image) -> bytes:
         exif=b"",
     )
     return buffer.getvalue()
-
-
-def _require_sha256(value: str, field: str) -> None:
-    if len(value) != 64 or any(character not in "0123456789abcdef" for character in value):
-        raise SemanticComparisonError(f"{field}_must_be_sha256")
 
 
 def _semantic_string(value: object, field: str) -> str:

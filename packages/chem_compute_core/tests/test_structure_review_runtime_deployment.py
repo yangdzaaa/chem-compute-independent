@@ -1491,6 +1491,10 @@ def _plan(tmp_path: Path) -> StructureReviewDeploymentPlan:
 
 
 def _installed_prepare_response() -> dict[str, object]:
+    from io import BytesIO
+
+    from PIL import Image, ImageDraw
+
     roles = (
         "visual_geometry_reviewer",
         "vasp_task_family_reviewer",
@@ -1500,7 +1504,14 @@ def _installed_prepare_response() -> dict[str, object]:
     content = []
     for backend_id in ("ovito-tachyon", "ase-pyvista-vtk"):
         for view_id in ("TOP", "SIDE-U", "SIDE-V", "OBLIQUE"):
-            image_bytes = f"\x89PNG\r\n\x1a\n{backend_id}:{view_id}".encode("latin-1")
+            # A decodable test panel, never a reviewer decision.
+            image = Image.new("RGBA", (1024, 1024), "white")
+            draw = ImageDraw.Draw(image)
+            draw.rectangle((100, 120, 920, 900), outline=(32, 32, 32), width=4)
+            draw.ellipse((420, 420, 560, 560), fill=(66, 133, 200 + len(image_rows)))
+            buffer = BytesIO()
+            image.save(buffer, format="PNG")
+            image_bytes = buffer.getvalue()
             image_sha256 = sha256(image_bytes).hexdigest()
             metadata = {
                 "backend_id": backend_id,
@@ -1530,6 +1541,12 @@ def _installed_prepare_response() -> dict[str, object]:
             )
     domain_result = {
         "status": "prepared_for_codex_review",
+        "execution_authorized": False,
+        "materialization_permitted": False,
+        "runner_dispatch_permitted": False,
+        "scientific_success": False,
+        "claim_release_performed": False,
+        "capability_promotion_performed": False,
         "preparation_ref": {
             "ref_id": "vasp-structure-review-preparation.acceptance",
             "ref_type": "vasp_structure_review_preparation",

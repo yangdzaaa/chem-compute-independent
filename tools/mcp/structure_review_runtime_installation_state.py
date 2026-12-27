@@ -25,6 +25,7 @@ class IndependentInstallationPlan(Protocol):
 
 
 def inspect_independent_installation(root: Path) -> dict[str, str] | None:
+    root = root.resolve(strict=False)
     manifest_path = root / "install-manifest.json"
     identity_path = root / "identity" / "structure-review-ed25519.json"
     runtime_config_path = root / "config" / "structure-review-runtime.json"
@@ -35,9 +36,14 @@ def inspect_independent_installation(root: Path) -> dict[str, str] | None:
     ):
         return None
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        runtime_config = json.loads(runtime_config_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        if any(path.resolve(strict=True) != path for path in required_files):
+            return None
+        manifest_bytes = manifest_path.read_bytes()
+        config_bytes = runtime_config_path.read_bytes()
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+        runtime_config = json.loads(config_bytes.decode("utf-8"))
+        identity_digest = sha256(identity_path.read_bytes()).hexdigest()
+    except (OSError, UnicodeError, json.JSONDecodeError):
         return None
     if not isinstance(manifest, dict) or manifest.get("schema_version") != (
         "chem_compute_mcp.independent_install_manifest.v1"
@@ -56,9 +62,9 @@ def inspect_independent_installation(root: Path) -> dict[str, str] | None:
     except ValueError:
         return None
     return {
-        "install_manifest_sha256": sha256(manifest_path.read_bytes()).hexdigest(),
-        "identity_record_sha256": sha256(identity_path.read_bytes()).hexdigest(),
-        "runtime_config_sha256": sha256(runtime_config_path.read_bytes()).hexdigest(),
+        "install_manifest_sha256": sha256(manifest_bytes).hexdigest(),
+        "identity_record_sha256": identity_digest,
+        "runtime_config_sha256": sha256(config_bytes).hexdigest(),
         "runtime_manifest_binding_sha256": runtime_manifest_binding_sha256,
     }
 

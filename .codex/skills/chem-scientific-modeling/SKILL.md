@@ -77,6 +77,8 @@ ASE 默认生成原胞。此例应得到四个 Cu、三条 3.60 Å 的正交基�
 
 ## 带冻结分量的格式转换
 
+包含 Selective dynamics 时，每个原子行必须有三个大写 T/F。出现 `invalid_selective_dynamics_flags` 时保留原文件，按原始约束记录恢复 Direct 分量后再转换。追加多帧时任一输入的标记错误都会阻止整个输出。
+
 优先把原始 POSCAR 或 CONTCAR 直接交给支持 VASP 约束的下游。必须转换时，向 `chem_compute_call_tool` 传入下例。将路径替换为实际输入和不存在的输出文件。
 
 ```json mcp=structure_convert_with_ase case=constrained_frame

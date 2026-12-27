@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -362,23 +363,26 @@ def materialize_runtime(
     if identity_reused:
         if not plan.allow_independent_install_update:
             raise StructureReviewDeploymentError("identity reuse is not planned")
+        if any(p.resolve(strict=True) != p for p in (identity_path, runtime_config_path)):
+            raise StructureReviewDeploymentError("existing runtime paths must not be redirected")
         if sha256(identity_path.read_bytes()).hexdigest() != (plan.existing_identity_record_sha256):
             raise StructureReviewDeploymentError("existing signing identity hash mismatch")
         previous_runtime_config_sha256 = sha256(runtime_config_path.read_bytes()).hexdigest()
         if previous_runtime_config_sha256 != plan.existing_runtime_config_sha256:
             raise StructureReviewDeploymentError("existing runtime config hash mismatch")
-    else:
-        for directory in (identity_path.parent, runtime_config_path.parent):
-            directory.mkdir(parents=True, exist_ok=False)
     try:
-        manifest = json.loads(install_manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        manifest_bytes = install_manifest_path.read_bytes()
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise StructureReviewDeploymentError("independent MCP install manifest is invalid") from exc
-    if manifest.get("schema_version") != ("chem_compute_mcp.independent_install_manifest.v1"):
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != (
+        "chem_compute_mcp.independent_install_manifest.v1"
+    ):
         raise StructureReviewDeploymentError("independent MCP install manifest schema mismatch")
 
     from tools.mcp.structure_review_factory import (
         StructureReviewRuntimeSettings,
+        create_runtime_identity,
         issue_signed_runtime_config,
         load_signed_runtime_config,
         write_signed_runtime_config,
@@ -400,15 +404,12 @@ def materialize_runtime(
         )
         if previous_runtime_manifest_binding_sha256 != (expected_runtime_manifest_binding_sha256):
             raise StructureReviewDeploymentError("existing runtime manifest binding mismatch")
+        identity_context = nullcontext(identity)
     else:
-        identity = Ed25519SigningIdentity.create(
-            identity_path,
-            protector=protector,
-            clock=lambda: now,
+        identity_context = create_runtime_identity(
+            identity_path, runtime_config_path, protector=protector, now=now
         )
-    acl_restrictor(identity_path)
-
-    install_manifest_sha256 = sha256(install_manifest_path.read_bytes()).hexdigest()
+    install_manifest_sha256 = sha256(manifest_bytes).hexdigest()
 
     profile_suffix = authorization.authorization_id.replace("auth.", "", 1)
     object_store_profile_id = f"structure-review-artifacts.{profile_suffix}"
@@ -449,11 +450,25 @@ def materialize_runtime(
         valid_until=plan.valid_until,
         reviewer_authority_valid_until=plan.reviewer_authority_valid_until,
     )
-    write_signed_runtime_config(
-        runtime_config_path,
-        issue_signed_runtime_config(settings, identity),
-        replace=identity_reused,
-    )
+    with identity_context as identity:
+        identity_hash = sha256(identity_path.read_bytes()).hexdigest()
+        if identity_reused and identity_hash != plan.existing_identity_record_sha256:
+            raise StructureReviewDeploymentError("existing signing identity hash mismatch")
+        acl_restrictor(identity_path)
+        if identity_path.is_symlink() or sha256(identity_path.read_bytes()).hexdigest() != identity_hash:
+            raise StructureReviewDeploymentError("signing identity changed during deployment")
+        if install_manifest_path.read_bytes() != manifest_bytes:
+            raise StructureReviewDeploymentError("install manifest changed during deployment")
+        if identity_reused and (
+            runtime_config_path.is_symlink()
+            or sha256(runtime_config_path.read_bytes()).hexdigest() != previous_runtime_config_sha256
+        ):
+            raise StructureReviewDeploymentError("runtime config changed during deployment")
+        write_signed_runtime_config(
+            runtime_config_path,
+            issue_signed_runtime_config(settings, identity),
+            replace=identity_reused,
+        )
     return StructureReviewMaterializationResult(
         installation_root=installation_root,
         identity_path=identity_path,

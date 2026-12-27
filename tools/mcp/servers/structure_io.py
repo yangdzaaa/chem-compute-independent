@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import math
 import os
+import re
+import stat
 import tempfile
 from pathlib import Path
 
@@ -80,18 +83,34 @@ def ase_with_core() -> str:
 def structure_convert_with_ase(arguments: JsonDict, *, process_executor) -> JsonDict:
     if arguments.get("append_input_paths") and "frame" in arguments:
         raise ValueError("trajectory_append_and_single_frame_are_mutually_exclusive")
+    # Source and portable MCP workers can have different import roots. Reuse
+    # the standalone raw parser without loading the VASP plugin in ASE.
+    vasp_spec = importlib.util.find_spec("chem_compute_vasp")
+    parser_root = str(Path(vasp_spec.origin).parent) if vasp_spec and vasp_spec.origin else None
     code = (
         ase_with_core()
+        + f"vasp_parser_root = {parser_root!r}\n"
         + """
 from ase.io import iread, read
-from ase.io.formats import filetype, get_compression
+from ase.io.formats import filetype, get_compression, open_with_compression
 input_path, output_path, input_format, output_format, frame = sys.argv[1:6]
 append_paths = sys.argv[6:]
+def checked_format(source):
+    fmt = input_format or filetype(source)
+    if fmt == "vasp":
+        if vasp_parser_root is None:
+            raise ImportError("VASP raw input checks unavailable")
+        if vasp_parser_root not in sys.path:
+            sys.path.insert(0, vasp_parser_root)
+        from structure_review_vasp_input import validate_vasp_selective_flags
+        with open_with_compression(source, "rb") as stream:
+            validate_vasp_selective_flags(stream)
+    return fmt
 if append_paths:
     atoms = []
     identity = None
     for source in [input_path, *append_paths]:
-        for snapshot in iread(source, index=":", format=input_format or None):
+        for snapshot in iread(source, index=":", format=checked_format(source)):
             require_ordered_ase_sites(snapshot)
             signature = (tuple(snapshot.numbers), tuple(snapshot.pbc))
             if identity is not None and identity != signature:
@@ -103,7 +122,7 @@ if append_paths:
     if not atoms:
         raise ValueError("trajectory_has_no_frames")
 else:
-    atoms = read(input_path, format=input_format or None, index=int(frame) if frame else None)
+    atoms = read(input_path, format=checked_format(input_path), index=int(frame) if frame else None)
     require_ordered_ase_sites(atoms)
 output_type = output_format or filetype(str(Path(output_path).absolute()), read=False)
 output_name = Path(get_compression(output_path)[0]).name.upper()
@@ -154,6 +173,13 @@ print(f"converted {len(atoms)} frames" if append_paths else f"converted {len(ato
     if result["status"] == "completed":
         if "constraint_round_trip_verified" in result.get("stdout", ""):
             result["constraint_round_trip"] = "verified"
+    elif "invalid_selective_dynamics_flags" in (result.get("stderr") or ""):
+        result.update(
+            blockers=["invalid_selective_dynamics_flags"],
+            constraint_round_trip="blocked",
+            output_written=False,
+            next_actions=["Recover the source Direct T/F triplets before converting."],
+        )
     elif CIF_ORDER_BLOCKER in (result.get("stderr") or ""):
         result.update(
             blockers=[CIF_ORDER_BLOCKER],
@@ -231,20 +257,67 @@ print(f"built {symbol} {crystalstructure or 'fcc'} atoms={len(atoms)}")
     return result
 
 
+def _atomsk_output_ready(requested: Path, target: Path) -> bool:
+    try:
+        if requested.resolve(strict=True) != target:
+            return False
+        info = requested.lstat()
+    except (OSError, RuntimeError):
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_size > 0 and info.st_nlink == 1
+
+
 def structure_run_atomsk(arguments: JsonDict, *, process_executor) -> JsonDict:
-    return process_executor(
-        command=[
-            local_command_path("atomsk"),
-            *[str(arg) for arg in arguments.get("args") or ["--help"]],
-        ],
-        workdir=arguments.get("workdir"),
+    args = [str(arg) for arg in arguments.get("args") or ["--help"]]
+    workdir = Path(arguments.get("workdir") or "")
+    if not workdir.is_absolute() or not workdir.is_dir():
+        raise ValueError("atomsk_existing_absolute_workdir_required")
+    root = workdir.resolve(strict=True)
+    outputs = [str(path) for path in arguments.get("expected_outputs") or []]
+    if "--create" in args and not outputs:
+        raise ValueError("atomsk_create_expected_outputs_required")
+    if any(arg.lower() in {"-ow", "--overwrite", "-overwrite"} for arg in args):
+        raise ValueError("atomsk_overwrite_not_supported")
+    paths: dict[Path, Path] = {}
+    for output in outputs:
+        path = workdir / output
+        target = path.parent.resolve() / path.name
+        if not target.is_relative_to(root) or target in paths:
+            raise ValueError("atomsk_distinct_workdir_outputs_required")
+        if path.is_symlink() or path.exists():
+            raise FileExistsError("atomsk_output_exists")
+        paths[target] = path
+    result = process_executor(
+        command=[local_command_path("atomsk"), *args],
+        workdir=str(workdir),
         timeout_seconds=int(arguments.get("timeout_seconds") or 120),
-        expected_outputs=[str(path) for path in arguments.get("expected_outputs") or []],
+        expected_outputs=outputs,
         tool_id="atomsk",
         env_id="windows-wrapper" if os.name == "nt" else "local-command",
         side_effect_level="P2_local_science_tool",
         qualification_boundary="atomsk command result only",
     )
+    if result["status"] != "completed":
+        return result
+    # Atomsk can print both "terminated successfully" and a non-zero
+    # error summary while returning exit code zero. Keep the process receipt.
+    failure = None
+    diagnostics = "\n".join(result.get(key) or "" for key in ("stdout", "stderr"))
+    if re.search(r"(?mi)^\s*\|?\s*X!X\s+ERROR(?:\s*:|S\s*:\s*[1-9])", diagnostics):
+        failure = "atomsk_reported_error"
+    elif not all(_atomsk_output_ready(path, target) for target, path in paths.items()):
+        failure = "atomsk_expected_output_missing_or_empty"
+    if failure:
+        result.update(
+            status="failed",
+            failure_class=failure,
+            blockers=[failure],
+            next_actions=[
+                "Check Atomsk diagnostics and output names. Preserve any partial files "
+                "and retry with unused output paths in a fresh directory."
+            ],
+        )
+    return result
 
 
 def structure_run_packmol(arguments: JsonDict, *, process_executor) -> JsonDict:
