@@ -516,7 +516,7 @@ def estimate_gromacs_dhdl(spec):
     else:
         row_order = sampled + sorted(target_states)
         indices = {}
-        replica_samples = set() if method == "mbar" else None
+        replica_samples: set[tuple[int, str]] | None = set() if method == "mbar" else None
         for window in windows:
             required = row_order
             if method == "bar":

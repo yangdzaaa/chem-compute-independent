@@ -115,7 +115,7 @@ class StepClock(Input):
     max_step_gap: int = Field(gt=0)
     first_step: int | None = None
 
-    def check_time(self, step, time_ps):
+    def check_time(self, step: int, time_ps: float) -> None:
         # XDR stores single-precision times. Match the producer's tolerance.
         expected = self.origin_ps + step * self.dt_ps
         tolerance = max(1e-7, 2 * float(np.spacing(np.float32(abs(time_ps)))))
@@ -186,6 +186,23 @@ class Analysis(Input):
         ids = self.particle_ids
         if r.lammps_ids is not None and r.lammps_ids != ids:
             raise ValueError("LAMMPS_particle_id_mismatch")
+        grid = r.declared_time_grid or {}
+        engine = grid.get("engine")
+        if (r.lammps_ids is not None) != (engine in ("lammps_real", "lammps_metal")):
+            raise ValueError("LAMMPS_ids_and_native_step_grid_required_together")
+        if r.declared_time_grid is not None and not r.embedded_topology:
+            dt = grid.get("dt")
+            if (
+                engine not in ("openmm", "lammps_real", "lammps_metal")
+                or isinstance(dt, bool)
+                or not isinstance(dt, (int, float))
+                or not math.isfinite(dt)
+                or dt <= 0
+                or type(grid.get("first_step")) is not int
+                or type(grid.get("step_interval")) is not int
+                or grid["step_interval"] <= 0
+            ):
+                raise ValueError("native_step_grid_mismatch")
         selected = self.surface + self.carbon + self.nitrogen
         if (
             len(ids) != len(self.symbols)
@@ -275,8 +292,8 @@ class Analysis(Input):
                 or f.atom_serials != first.atom_serials
             ):
                 raise ValueError("inconsistent_source_or_atom_order")
+            grid = r.declared_time_grid or {}
             if r.embedded_topology:
-                grid = r.declared_time_grid or {}
                 if (
                     self.paths != [self.topology]
                     or f.atom_names != self.symbols
@@ -296,14 +313,10 @@ class Analysis(Input):
                     )
                 ):
                     raise ValueError("AIMD_embedded_topology_or_time_grid_mismatch")
-            elif (grid := r.declared_time_grid) and grid.get("engine") in (
-                "openmm", "lammps_real", "lammps_metal"
-            ):
+            elif grid:
                 dt_ps = grid["dt"] * (0.001 if grid["engine"] == "lammps_real" else 1)
                 if (
-                    dt_ps <= 0
-                    or grid["step_interval"] <= 0
-                    or f.step != grid["first_step"] + f.joined_frame * grid["step_interval"]
+                    f.step != grid["first_step"] + f.joined_frame * grid["step_interval"]
                     or not math.isclose(f.time_ps, f.step * dt_ps, rel_tol=1e-12, abs_tol=1e-10)
                 ):
                     raise ValueError("native_step_grid_mismatch")

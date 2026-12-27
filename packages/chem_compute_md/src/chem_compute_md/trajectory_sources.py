@@ -8,6 +8,7 @@ from math import ceil
 from pathlib import Path
 
 import numpy as np
+from numpy.typing import NDArray
 
 from chem_compute_md.trajectory_state import json_state_numbers
 
@@ -694,7 +695,9 @@ def native_frames(paths, topology, spec, discard, stride, seed, options, analyze
     return dict(seed=seed, duplicates_removed=removed, declared_time_grid=spec, **result)
 
 
-def _same_lammps_image(previous, current, cell):
+def _same_lammps_image(
+    previous: NDArray[np.float64], current: NDArray[np.float64], cell: NDArray[np.float64]
+) -> bool:
     """Allow a wrapped Cartesian atom to be remapped when reading a restart.
 
     LAMMPS dump coordinates may be outside the box until the next neighbor
@@ -742,7 +745,7 @@ def _join_lammps(paths, top, spec):
     typed_frames = 0
     all_frames = 0
     removed = 0
-    cartesian = []
+    cartesian: list[bool] = []
     remapped = 0
     for path in paths:
         source = Path(path)
