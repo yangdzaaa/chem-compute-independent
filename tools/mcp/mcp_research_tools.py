@@ -10,6 +10,7 @@ from mcp_profiles import REGISTERED_RECIPE_IDS as REGISTERED_RECIPE_IDS
 from mcp_research_context import (
     _research_blocked,
     _research_contains_redacted,
+    _research_local_output_identity,
     _research_nonexecution_metadata,
     _research_persistence_error,
     _research_plan_view,
@@ -205,6 +206,42 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
                 store.bind_plan(objective["objective_ref"], plan_payload["plan_id"])
                 saved = store.read(plan.plan_id)
                 latest = saved.get("latest_receipt")
+                execution_request = request.model_copy(update={"steps": plan.steps})
+                if latest and not request.steps and not recipe_id and len(plan.steps) == 1:
+                    step = plan.steps[0]
+                    if step.tool_name == "chem_compute_project_status" or (
+                        step.tool_name in {"chem_compute_project_prepare", "chem_compute_project_recover"}
+                        and step.arguments.get("execute") is False
+                    ):
+                        # A live observation or input preview has no submission to replay.
+                        latest = None
+                    elif (
+                        step.tool_name == "chem_compute_project_analyze"
+                        and step.arguments.get("backend") == "local"
+                        and step.arguments.get("engine") in {"gaussian", "vasp"}
+                    ):
+                        try:
+                            identity = _research_local_output_identity(step.arguments, store.project_root)
+                        except (ValueError, OSError) as exc:
+                            return _research_blocked(
+                                str(exc) if isinstance(exc, ValueError) else "analysis_source_unavailable",
+                                plan=plan_payload,
+                            )
+                        if not _same_analysis(latest, identity):
+                            # The original plan lock also serializes these content-specific reads.
+                            digest = hashlib.sha256(json.dumps(
+                                [plan.plan_id, identity], sort_keys=True
+                            ).encode()).hexdigest()[:24]
+                            child_id = "research-plan." + digest
+                            plan_payload = {
+                                **plan_payload, "plan_id": child_id, "parent_plan_id": plan.plan_id,
+                            }
+                            store.write(plan_payload)
+                            store.bind_plan(objective["objective_ref"], child_id)
+                            saved = store.read(child_id)
+                            latest = saved.get("latest_receipt")
+                            if latest and not _same_analysis(latest, identity):
+                                latest = None
                 if latest:
                     if latest.get("status") in {"waiting", "completed", "partial_failed"}:
                         return {
@@ -220,7 +257,6 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
                         "plan_id": plan.plan_id,
                         "plan_persistence": {"status": "saved", "recoverable": True},
                     }
-                execution_request = request.model_copy(update={"steps": plan.steps})
                 return _run_persisted_research(
                     store, plan_payload, execution_request, dispatch_limit=dispatch_limit
                 )
@@ -261,6 +297,16 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
             else {}
         ),
     }
+
+
+def _same_analysis(receipt: JsonDict, identity: JsonDict) -> bool:
+    steps = receipt.get("completed_steps") or []
+    return (
+        receipt.get("status") == "completed"
+        and len(steps) == 1
+        and steps[0].get("tool_name") == "chem_compute_project_analyze"
+        and (steps[0].get("result") or {}).get("output_identity") == identity
+    )
 
 
 def chem_compute_research_replan(arguments: JsonDict) -> JsonDict:

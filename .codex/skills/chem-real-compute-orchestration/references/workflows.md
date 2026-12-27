@@ -53,6 +53,18 @@ simulation appears in the plan.
 For existing Gaussian logs, inspect `analysis_result.thermochemistry` and
 `scientific_warnings`. If the thermal correction is absent, retain the SCF
 energy and leave Gibbs energy unknown. A completed read only reports parsing.
+An explicit queue read or input preview refreshes the observation. Reopening
+a local Gaussian or VASP analysis checks the parser input hashes, including
+new VASP files. Changed data get a separate plan linked to the original.
+Restore missing files or select the correct source before reading a result.
+
+For an ORCA single point, inspect the preview, then use the same resources
+and task with `execute=true`. Set `available_resources.background_monitor=false`
+when the calling session will follow the job directly. A verified `prepared`
+receipt binds the input and permits submission. A `waiting` response keeps the
+job ID. Pass its plan and resume token to `chem_compute_research_continue`.
+At `analyzed`, check output identity, integrity, normal termination and the
+reported SCF energy. A single point supplies no optimization or frequency check.
 
 ```json mcp=chem_compute_research_orchestrate case=existing_gaussian_gibbs
 {"research_question":"从已有 Gaussian 日志提取自由能","available_resources":{"engine":"gaussian","log_path":"water.log"},"execute":true}
@@ -208,6 +220,14 @@ Read the per-task results before deciding which tasks require a new query.
 Keep each array child ID and its original work directory, including non-ASCII
 characters. Batch status frames measure payloads in bytes.
 For a VASP task, read `job_summary.inspection.scheduler.state` first.
+Match the job and directory to `monitor.last_summary.scientific_progress`.
+Report `active_max_force_ev_per_ang` and `active_max_force_atom_1based` with
+`active_force_trend.recent_ev_per_ang` from up to five complete steps.
+For negative EDIFFG include `force_threshold_ev_per_ang` and
+`force_to_threshold_ratio`. The all-atom `max_force_ev_per_ang` and
+`max_force_atom_1based` include fixed atoms. When the constraint mask or cell
+cannot be verified, leave active force unknown and recheck POSCAR, INCAR and
+OUTCAR. Flag an incomplete last block and date the last complete observation.
 Slurm accounting can show a cancelled allocation with `exit_code="0:0"`.
 When available, `batch_exit_code` reports the separate, uniquely matched
 `.batch` step. A zero allocation code cannot override cancellation.

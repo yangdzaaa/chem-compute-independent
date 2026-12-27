@@ -199,6 +199,14 @@ def _step_succeeded(step: AutonomousToolStep, recorded: AutonomousStepResult) ->
             and bool(recorded.result.get("input_identity"))
             and not recorded.result.get("blockers")
         )
+    if recorded.status == "analyzed":
+        return (
+            step.tool_name == "chem_compute_project_analyze"
+            and recorded.result.get("output_parsed") is True
+            and recorded.result.get("integrity_passed") is True
+            and bool(recorded.result.get("output_identity"))
+            and not recorded.result.get("blockers")
+        )
     successful = {"ok", "completed", "submitted", "running", "planned"}
     if step.stage_kind in {"monitor", "collect"}:
         successful.add("collected")

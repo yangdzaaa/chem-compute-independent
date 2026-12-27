@@ -362,7 +362,7 @@ def _quantum_output_analysis_steps(
             tool_name="chem_compute_project_analyze",
             arguments=arguments,
             stage_kind="analyze",
-            terminal_statuses=["planned", "ok", "completed", "review", "blocked", "failed"],
+            terminal_statuses=["planned", "ok", "analyzed", "completed", "review", "blocked", "failed"],
             result_requirements=["parsed_result_or_scientific_review"],
         )
     ]
@@ -505,7 +505,7 @@ def _material_project_steps(
             tool_name="chem_compute_project_prepare",
             arguments=arguments,
             stage_kind="prepare",
-            terminal_statuses=["planned", "ok", "completed", "blocked", "failed"],
+            terminal_statuses=["planned", "prepared", "ok", "completed", "blocked", "failed"],
             result_requirements=["input_ready_or_explicit_blocker"],
         ),
         AutonomousToolStep(
@@ -565,7 +565,7 @@ def _material_project_steps(
             arguments=analyze_arguments,
             depends_on=[collect_id],
             stage_kind="analyze",
-            terminal_statuses=["planned", "ok", "completed", "review", "blocked", "failed"],
+            terminal_statuses=["planned", "ok", "analyzed", "completed", "review", "blocked", "failed"],
             result_requirements=["parsed_result_or_scientific_review"],
         ),
     ]

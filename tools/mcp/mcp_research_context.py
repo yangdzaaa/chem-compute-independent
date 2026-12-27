@@ -109,6 +109,35 @@ def _research_nonexecution_metadata(plan: JsonDict, *, execute_requested: bool) 
     }
 
 
+def _research_local_output_identity(arguments: JsonDict, root: Path) -> JsonDict:
+    """Recheck local parser inputs on a cache hit. Never read paths from a saved receipt."""
+    from chem_compute_ops.project_execution import file_identity
+    from mcp_project_context import _project_facade_resolve_local_path
+    from mcp_vasp_parse import local_vasp_output_names
+
+    field = "log_path" if arguments["engine"] == "gaussian" else "vasp_output_dir"
+    path, problem = _project_facade_resolve_local_path(
+        arguments.get(field), project_root=root, field=field
+    )
+    if problem or path is None:
+        raise ValueError("analysis_source_outside_project")
+    if field == "log_path":
+        return {path.name: file_identity(path)}
+    names = local_vasp_output_names(path, neb=arguments.get("analysis_kind") == "neb")
+    if len(names) > 1024:
+        raise ValueError("neb_output_artifact_names_invalid")
+    identity = {}
+    for name in names:
+        source = path / name
+        if source.parent.is_symlink():
+            raise ValueError("output_symlink_forbidden")
+        if source.exists() or source.is_symlink():
+            identity[name] = file_identity(source)
+    if not identity:
+        raise ValueError("output_parser_source_missing")
+    return identity
+
+
 def _research_validate_step_scope(steps: list[Any], project_root: str) -> None:
     root = Path(project_root).expanduser().resolve()
     for step in steps:

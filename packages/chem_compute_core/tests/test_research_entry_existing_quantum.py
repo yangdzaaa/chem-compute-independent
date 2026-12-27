@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -96,6 +97,55 @@ def test_existing_local_output_runs_actual_parser_then_reopens_completed_plan(
     assert again["side_effects_executed"] is False
     assert again["completed_steps"][0]["result"]["analysis_id"] == result["analysis_id"]
     assert calls == ["chem_compute_project_analyze"]
+
+    if engine == "gaussian":
+        original_time = source.stat().st_mtime_ns
+        source.write_text(source.read_text().replace("-1.117", "-2.718"))
+        os.utime(source, ns=(original_time, original_time))
+    else:
+        # A previously absent optional file also changes the parser's input.
+        (source / "vasp.err").write_text("note: updated\n")
+    changed = server.chem_compute_research_orchestrate(values)
+    assert changed["status"] == "completed", changed
+    fresh = changed["completed_steps"][0]["result"]
+    assert fresh["output_identity"] != result["output_identity"]
+    assert fresh["analysis_id"] != result["analysis_id"]
+    assert changed["plan_id"] != first["plan_id"]
+    assert changed["plan"]["parent_plan_id"] == first["plan_id"]
+    repeated = server.chem_compute_research_orchestrate(values)
+    assert repeated["plan_id"] == changed["plan_id"]
+    assert repeated["completed_steps"][0]["result"]["analysis_id"] == fresh["analysis_id"]
+    assert calls == ["chem_compute_project_analyze"] * 2
+    if engine == "gaussian":
+        assert fresh["analysis_result"]["last_scf_energy_hartree"] == pytest.approx(-2.718)
+        source.unlink()
+    else:
+        assert "vasp.err" in fresh["output_identity"]
+        source.rename(root / "moved")
+    missing = server.chem_compute_research_orchestrate(values)
+    assert missing["status"] != "completed"
+    assert not any(s.get("result", {}).get("analysis_result") for s in missing.get("completed_steps", []))
+    assert ResearchPlanStore(root).read(first["plan_id"])["latest_receipt"]["status"] == "completed"
+
+
+def test_explicit_queue_read_refreshes_observation_without_replaying_submissions(project, monkeypatch):
+    server, args, _ = project
+    values = {
+        "research_question": "只看 Slurm 队列\uff0c不要提交计算",
+        "available_resources": {"project_root": args["project_root"]},
+        "execute": True,
+    }
+    calls = []
+
+    def observe(server, name, *args, **kwargs):
+        calls.append(name)
+        return {"call_status": "ok", "payload": {"status": "ok", "total": len(calls)}}
+
+    monkeypatch.setattr(load_mcp_module("mcp_research_execution"), "invoke_mcp_tool", observe)
+    for index in (1, 2):
+        reply = server.chem_compute_research_orchestrate(values)
+        assert reply["completed_steps"][0]["result"]["total"] == index
+    assert calls == ["chem_compute_project_status"] * 2
 
 
 def test_gibbs_request_preserves_electronic_energy_and_leaves_queue_empty(project):

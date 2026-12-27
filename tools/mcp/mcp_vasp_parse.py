@@ -22,6 +22,23 @@ from mcp_project_context import _project_facade_projection as _project_facade_pr
 from mcp_project_context import _project_facade_result_payload as _project_facade_result_payload
 
 
+def local_vasp_output_names(output_dir: Path, *, neb: bool) -> list[str]:
+    """Use the same candidate set for parsing and checking an existing analysis."""
+    if not neb:
+        return [
+            "OUTCAR", "OSZICAR", "CONTCAR", "vasprun.xml", "vasp.err",
+            "INCAR", "POSCAR", "KPOINTS", "runbook.md",
+        ]
+    names = ["INCAR", "neb-path.json", "neb.dat", "NEB.dat", "vasp.err"]
+    for directory in sorted(output_dir.iterdir()):
+        if re.fullmatch(r"[0-9]{2,3}", directory.name) and directory.is_dir():
+            names.extend(
+                directory.name + "/" + filename
+                for filename in ("POSCAR", "CONTCAR", "OUTCAR", "OSZICAR", "vasprun.xml", "vasp.err")
+            )
+    return names
+
+
 @lru_cache(maxsize=1)
 def _parser_version():
     from mcp_identity import runtime_server_version
@@ -153,7 +170,7 @@ def _project_facade_vasp_parse_local_outputs(arguments: JsonDict, *, project_roo
             collection=collection,
         delegate=delegate)
 
-    names = ("OUTCAR", "OSZICAR", "CONTCAR", "vasprun.xml", "vasp.err", "INCAR", "POSCAR", "KPOINTS", "runbook.md")
+    names = local_vasp_output_names(output_dir, neb=False)
     try:
         with verified_output_snapshot(
             [output_dir / name for name in names], collection=collection
@@ -314,13 +331,7 @@ def _project_facade_vasp_parse_neb_outputs(arguments: JsonDict, *, project_root:
     if collection is not None:
         names = list(collection.get("expected") or [])
     else:
-        names = ["INCAR", "neb-path.json", "neb.dat", "NEB.dat", "vasp.err"]
-        for directory in sorted(output_dir.iterdir()):
-            if re.fullmatch(r"[0-9]{2,3}", directory.name) and directory.is_dir():
-                names.extend(
-                    directory.name + "/" + filename
-                    for filename in ("POSCAR", "CONTCAR", "OUTCAR", "OSZICAR", "vasprun.xml", "vasp.err")
-                )
+        names = local_vasp_output_names(output_dir, neb=True)
     try:
         if not names or len(names) > 1024 or any(not safe_neb_artifact_name(name) for name in names):
             raise ValueError("neb_output_artifact_names_invalid")

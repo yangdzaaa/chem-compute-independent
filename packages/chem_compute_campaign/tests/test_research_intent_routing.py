@@ -128,18 +128,25 @@ def test_read_only_status(q):
     assert step.arguments["include_progress"] is ("Slurm" not in q)
 
 
-@pytest.mark.parametrize("ready", [True, False, None, "true", 1])
-def test_only_verified_native_prepare_can_enter_submission(ready):
+@pytest.mark.parametrize(("ready", "analysis_change"), [
+    (False, {}), (None, {}), ("true", {}), (1, {}), (True, {}),
+    (True, {"output_parsed": False}), (True, {"integrity_passed": False}),
+    (True, {"output_identity": {}}), (True, {"blockers": ["incomplete"]}),
+])
+def test_only_verified_native_prepare_can_enter_submission(ready, analysis_change):
     from chem_compute_campaign.autonomous_orchestration import orchestrate_autonomous_research
 
     request = AutonomousResearchRequest(
         research_question="用 ORCA 做一个单点能",
         available_resources={"engine": "orca", "input_path": "water.inp",
-                             "project_root": "/project", "project_lease_path": "/scope"},
+                             "project_root": "/project", "project_lease_path": "/scope",
+                             "background_monitor": False},
         execute_requested=True,
     )
     planned = build_autonomous_research_plan(request)
     assert planned.steps[0].arguments["task_family"] == "single_point"
+    assert planned.steps[1].arguments["background_monitor"] is False
+    assert all("background_monitor" not in s.arguments for s in planned.steps if s.stage_kind != "submit")
     seen = []
 
     def invoke(name, args):
@@ -152,13 +159,14 @@ def test_only_verified_native_prepare_can_enter_submission(ready):
             "submit": {"status": "submitted", "job_id": "50"},
             "status": {"status": "completed"},
             "collect": {"status": "collected"},
-            "analyze": {"status": "ok"},
+            "analyze": {"status": "analyzed", "output_parsed": True, "integrity_passed": True,
+                        "output_identity": {"water.out": {"sha256": "b" * 64}}, **analysis_change},
         }[seen[-1]]
 
     receipt = orchestrate_autonomous_research(request.model_copy(update={"steps": planned.steps}), invoke)
     if ready is True:
         assert seen == ["prepare", "submit", "status", "collect", "analyze"]
-        assert receipt.status == "completed"
+        assert (receipt.status == "completed") is (not analysis_change)
     else:
         assert seen == ["prepare"]
         assert receipt.status != "completed"
