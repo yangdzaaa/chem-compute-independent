@@ -826,8 +826,11 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                     )
 
                 row = cur.fetchone()
+                if row is None:
+                    raise ValueError("queue_failure_write_incomplete")
+                record = self._row_to_record(row)
                 conn.commit()
-                return self._row_to_record(row)
+                return record
 
         except Exception:
             conn.rollback()
