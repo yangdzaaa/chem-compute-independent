@@ -144,6 +144,26 @@ def test_invalid_parser_data(evidence, field, value, reason):
     blocked(evidence, reason)
 
 
+@pytest.mark.parametrize(("field", "value", "reason"), [
+    ("frequency_count", True, "frequency_data_required_for_thermochemistry"),
+    ("thermochemistry_available", False, "thermochemistry_data_not_available"),
+    ("invalid_frequency_count", 1, "frequency_values_invalid_or_nonfinite"),
+    ("rotational_temperature_overflow", True, "gaussian_rotational_temperature_overflow"),
+    ("invalid_thermal_fields", ["rotational_symmetry_number"], "gaussian_invalid_thermal_record"),
+    ("truncated", True, "incomplete_log_evidence"),
+    ("source_unchanged", False, "incomplete_log_evidence"),
+    ("error_termination", True, "gaussian_error_termination"),
+])
+def test_gate_receipts_cannot_override_bad_parser_data(evidence, tmp_path, field, value, reason):
+    source = _context(tmp_path / "product").request
+    data = {**source.parsed_result.data, field: value}
+    parsed = source.parsed_result.model_copy(update={"data": data})
+    result = assemble_gaussian_product_evidence(source.model_copy(update={"parsed_result": parsed}))
+    assert reason in result.blockers and result.provenance_graph is None
+    evidence["parsed_result"]["data"][field] = value
+    blocked(evidence, reason)
+
+
 def test_unlinked_analysis_cannot_upgrade_thermochemistry(evidence):
     evidence["analysis_result_ref"] = DomainRef(ref_type="analysis_result", ref_id="unknown")
     blocked(evidence, "analysis_result_and_ref_required_together")

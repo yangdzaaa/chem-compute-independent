@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import tempfile
-from pathlib import Path
+from contextlib import nullcontext
+from pathlib import Path, PurePosixPath
 
+from chem_compute_gaussian.postprocess import GaussianCubeProperty, cube_keyword
 from chem_mcp_shared import (
     JsonDict,
     local_command_path,
@@ -19,7 +21,6 @@ from servers.gaussian_toolkit_runtime import (
     _block,
     _command_found,
     _developer_utility_boundary,
-    _input_exists,
     toolkit,
 )
 
@@ -31,7 +32,8 @@ def gaussian_check_chk(arguments: JsonDict) -> JsonDict:
         module = optional_string(arguments.get("module")) or "Gaussian/16.A03"
         command = "\n".join(
             [
-                f"module load {quote_linux(module)} >/dev/null 2>&1 || true",
+                "set -e",
+                f"module load {quote_linux(module)} >/dev/null",
                 f"test -f {quote_linux(chk_path)}",
                 f"chkchk {quote_linux(chk_path)} >/dev/null",
             ]
@@ -153,19 +155,26 @@ def cube_handler(kind: str):
     def _handler(arguments: JsonDict) -> JsonDict:
         if kind == "mo" and (type(arguments.get("mo")) is not int or arguments["mo"] < 1):
             return _block("gaussian_mo_requires_positive_one_based_index", {"tool": "cubegen"})
-        cube_arg = {
-            "density": "density=scf",
-            "spin": "spin=scf",
-            "esp": "potential=scf",
-            "mo": f"mo={arguments.get('mo')}",
+        prop = {
+            "density": {"frozen_core": "density", "full": "full_density"}.get(
+                arguments.get("density_scope", "frozen_core")
+            ),
+            "spin": "spin_density",
+            "esp": "electrostatic_potential",
+            "mo": {"default": "molecular_orbital", "alpha": "alpha_orbital", "beta": "beta_orbital"}.get(
+                arguments.get("spin", "default")
+            ),
         }[kind]
-        return _gaussian_file_utility(
+        if not prop:
+            return _block("invalid_cube_selector", {"tool": "cubegen"})
+        cube_arg = cube_keyword(GaussianCubeProperty(prop), arguments.get("mo"))
+        result = _gaussian_file_utility(
             arguments,
             utility="cubegen",
             inputs=[str(arguments["fchk_path"])],
             outputs=[str(arguments["cube_path"])],
             remote_args=[
-                "0",
+                "1",
                 cube_arg,
                 str(arguments["fchk_path"]),
                 str(arguments["cube_path"]),
@@ -173,7 +182,7 @@ def cube_handler(kind: str):
                 "h",
             ],
             local_args=[
-                "0",
+                "1",
                 cube_arg,
                 str(arguments["fchk_path"]),
                 str(arguments["cube_path"]),
@@ -181,6 +190,10 @@ def cube_handler(kind: str):
                 "h",
             ],
         )
+
+        result["cube_property"] = prop
+        result["cube_keyword"] = cube_arg
+        return result
 
     return _handler
 
@@ -204,7 +217,10 @@ def _gaussian_file_utility(
     local_args: list[str],
 ) -> JsonDict:
     backend = optional_string(arguments.get("backend")) or "local"
-    missing = [path for path in inputs if not _input_exists(path, backend)]
+    cwd = Path(optional_string(arguments.get("workdir")) or tempfile.gettempdir())
+    missing = [] if backend in {"remote", "ssh"} else [
+        name for name in inputs if not (cwd / name).is_file() or not (cwd / name).stat().st_size
+    ]
     if missing:
         return _block(
             "missing_input",
@@ -216,6 +232,10 @@ def _gaussian_file_utility(
         )
     if backend in {"remote", "ssh"}:
         side_effect_level = "P4_remote_file_write" if outputs else "P3_remote_read"
+        workdir = optional_string(arguments.get("workdir"))
+        paths = [PurePosixPath(workdir or "", path) for path in inputs + outputs]
+        if any(not path.is_absolute() or ".." in path.parts or not path.name for path in paths):
+            return _block("absolute_utility_paths_or_workdir_required", {"tool": utility})
         if outputs:
             authorization = remote_validate_compute_authorization(
                 {
@@ -223,6 +243,7 @@ def _gaussian_file_utility(
                     "authorization_ticket": arguments.get("authorization_ticket"),
                     "authorization_ticket_path": arguments.get("authorization_ticket_path"),
                     "intended_actions": [utility],
+                    "remote_paths": [str(path) for path in paths],
                 }
             )
             if not authorization.get("authorized"):
@@ -240,16 +261,42 @@ def _gaussian_file_utility(
                     side_effect_level=side_effect_level,
                 )
         module = optional_string(arguments.get("module")) or "Gaussian/16.A03"
-        workdir = optional_string(arguments.get("workdir"))
         cd = f"cd {quote_linux(workdir)}" if workdir else ":"
-        command = "\n".join(
-            [
-                f"module load {quote_linux(module)} >/dev/null 2>&1 || true",
-                cd,
-                "command -v " + quote_linux(utility),
-                f"{quote_linux(utility)} " + " ".join(quote_linux(arg) for arg in remote_args),
-            ]
-        )
+        lines = [
+            "set -e",
+            "umask 077",
+            f"module load {quote_linux(module)} >/dev/null",
+            cd,
+            "command -v " + quote_linux(utility) + " >/dev/null",
+            *(
+                f'test "$(cd -P -- {quote_linux(str(parent))} && pwd -P)" = {quote_linux(str(parent))}'
+                for parent in dict.fromkeys(path.parent for path in paths)
+            ),
+            f"test -f {quote_linux(str(paths[0]))}",
+            f"test ! -L {quote_linux(str(paths[0]))}",
+            f"test -s {quote_linux(str(paths[0]))}",
+        ]
+        args = [quote_linux(arg) for arg in remote_args]
+        if outputs:
+            # Generate privately, then publish with a no-replace hard link.
+            # Checking only before launch would still race a concurrent writer.
+            output = paths[-1]
+            lines.extend([
+                f"dest={quote_linux(str(output))}",
+                'if test -e "$dest" || test -L "$dest"; then echo output_path_exists >&2; exit 73; fi',
+                f"stage=$(mktemp -d -- {quote_linux(str(output.parent / '.g16-XXXXXXXX'))})",
+                'export GAUSS_SCRDIR="$stage"',
+                f'file="$stage"/{quote_linux(output.name)}',
+                """trap 'rm -f -- "$file"; rmdir -- "$stage"' EXIT""",
+            ])
+            args[3 if utility == "cubegen" else 1] = '"$file"'
+        lines.append(f"{quote_linux(utility)} " + " ".join(args))
+        if outputs:
+            lines.extend([
+                'test -s "$file" && test -f "$file" && test ! -L "$file" || exit 74',
+                'ln -T -- "$file" "$dest"',
+            ])
+        command = "\n".join(lines)
         result = run_remote_process(
             target=optional_string(arguments.get("target")),
             remote_command="bash -lc " + quote_linux(command),
@@ -257,30 +304,52 @@ def _gaussian_file_utility(
             tool_id=utility,
             side_effect_level=side_effect_level,
         )
+        if result.get("exit_code") in {73, 74}:
+            result["blockers"] = ["output_path_exists" if result["exit_code"] == 73 else "utility_output_missing"]
         return toolkit.boundary_payload(
             {**result, **_developer_utility_boundary(utility)},
             status="ok" if result.get("status") == "completed" else "BLOCK",
             scheduler_completed=None,
             side_effect_level=side_effect_level,
         )
-    if any(Path(path).exists() or Path(path).is_symlink() for path in outputs):
+    dest = cwd / outputs[0] if outputs else None
+    if dest and (dest.exists() or dest.is_symlink()):
         return _block("output_path_exists", {"tool": utility, **_developer_utility_boundary(utility)})
+    if dest and not dest.parent.is_dir():
+        return _block("output_directory_missing", {"tool": utility, **_developer_utility_boundary(utility)})
     executable = local_command_path(utility)
     if executable == utility and not _command_found(utility):
         return _block(
             "missing_command",
             {"tool": utility, **_developer_utility_boundary(utility)},
         )
-    result = run_process(
-        command=[executable, *local_args],
-        workdir=optional_string(arguments.get("workdir")) or tempfile.gettempdir(),
-        timeout_seconds=int(arguments.get("timeout_seconds") or 300),
-        expected_outputs=outputs,
-        tool_id=utility,
-        env_id="local",
-        side_effect_level="P2_local_file_write" if outputs else "P0_readonly",
-        qualification_boundary="Gaussian utility execution only",
-    )
+    stage = tempfile.TemporaryDirectory(dir=dest.parent, prefix=".g16-") if dest else nullcontext()
+    with stage as directory:
+        if dest:
+            generated = Path(directory) / dest.name
+            local_args[3 if utility == "cubegen" else 1] = str(generated)
+        result = run_process(
+            command=[executable, *local_args],
+            workdir=str(cwd),
+            timeout_seconds=int(arguments.get("timeout_seconds") or 300),
+            expected_outputs=[],
+            tool_id=utility,
+            env_id="local",
+            side_effect_level="P2_local_file_write" if outputs else "P0_readonly",
+            qualification_boundary="Gaussian utility execution only",
+        )
+        if dest and result.get("status") == "completed":
+            if generated.is_symlink() or not generated.is_file() or not generated.stat().st_size:
+                result.update(status="BLOCK", blockers=["utility_output_missing"])
+            else:
+                try:
+                    dest.hardlink_to(generated)
+                except FileExistsError:
+                    result.update(status="BLOCK", blockers=["output_path_exists"])
+                except OSError:
+                    result.update(status="BLOCK", blockers=["utility_output_publish_failed"])
+                else:
+                    result["artifacts"] = [{"path": str(dest), "exists": True, "size": generated.stat().st_size}]
     return toolkit.boundary_payload(
         {**result, **_developer_utility_boundary(utility)},
         status="ok" if result.get("status") == "completed" else "BLOCK",

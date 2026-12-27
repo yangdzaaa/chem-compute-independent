@@ -24,7 +24,7 @@ from chem_compute_gaussian.workbench_adapter import GaussianWorkbenchAdapter
 
 class GaussianProjectEngine(NativeProjectEngine):
     engine_id = "gaussian"
-    adapter_version = "chem.compute.gaussian.native-project.v3"
+    adapter_version = "chem.compute.gaussian.native-project.v4"
     analysis_version = "gaussian.toolkit.native.v8"
     analysis_reads_bytes = True
     capabilities: ClassVar[dict[str, Any]] = {
@@ -71,7 +71,9 @@ class GaussianProjectEngine(NativeProjectEngine):
         name = names[0]
         text = contents[name].decode("utf-8")
         resources = resource_blockers(arguments)
-        if resources:
+        # Missing partition or walltime prevents a job script but does not
+        # invalidate the supplied CPU and memory limits for local preflight.
+        if {"resources_object_required", "explicit_ntasks_required", "explicit_memory_required"}.intersection(resources):
             audit = toolkit.audit_input_text({"text": text})
             blockers = list(audit.get("blockers") or [])
         else:

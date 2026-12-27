@@ -137,6 +137,19 @@ def test_malformed_resources_return_structured_configuration_errors():
     assert not result["can_submit"] and "resources_object_required" in result["configuration_blockers"]
 
 
+@pytest.mark.parametrize(("mem", "key", "reason"), [
+    ("640MB", "warnings", "orca_maxcore_above_75_percent_of_allocation"),
+    ("256MB", "blockers", "orca_maxcore_exceeds_allocated_memory"),
+])
+def test_memory_review_does_not_require_queue_information(mem, key, reason):
+    raw = b"! HF STO-3G SP\n%maxcore 512\n* xyz 0 1\nH 0 0 0\nH 0 0 0.74\n*\n"
+    result = OrcaProjectEngine(None).check(
+        {"h2.inp": raw}, {"resources": {"nodes": 1, "ntasks": 1, "mem": mem}},
+    )
+    assert "explicit_walltime_required" in result["configuration_blockers"]
+    assert reason in result[key] and not result["can_submit"]
+
+
 @pytest.mark.parametrize("memory", ["512K", "1048577KB"])
 def test_kilobyte_allocations_are_not_truncated_to_integer_megabytes(memory):
     script = OrcaProjectEngine(None).script({"input_file": "o.inp", "resources": {**RESOURCES, "mem": memory}})

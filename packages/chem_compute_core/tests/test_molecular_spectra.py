@@ -1317,7 +1317,7 @@ def test_gaussian_qst_skill_through_source_stdio(tmp_path):
                 assert reply["handler_executed"] and output.is_file(), reply
         text = output.read_text()
         assert text.count("\n0 2\n") == 3
-        assert "C 0 0 0\nO 2.8 0 0\nH 1.85 0 0" in text
+        assert "C 0.0 0.0 0.0\nO 2.8 0.0 0.0\nH 1.85 0.0 0.0" in text
     finally:
         process.terminate()
         process.wait(timeout=10)

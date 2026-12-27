@@ -16,6 +16,7 @@ from .family_evidence import (
     extract_family_evidence,
     finite_numbers,
 )
+from .geometry_convergence import review_saddle_forces
 from .log_metadata import (
     ROTATIONAL_OVERFLOW,
     _route_metadata,
@@ -36,6 +37,7 @@ _LINE = re.compile(r"[^\r\n]*(?:\r?\n|\r|$)")
 def _printed_directions(segment, role):
     """Split at each completion and preserve whether point labels open or close frames."""
     directions = {}
+    shared_origin = False
     start = 0
     blocker = role + "_incomplete_or_mixed_path"
     for end in IRC_COMPLETION.finditer(segment):
@@ -57,10 +59,17 @@ def _printed_directions(segment, role):
             if pairs:
                 # A one-way reverse calculation also uses Path Number 1. The
                 # explicit direction and the accepted point numbers are decisive.
+                # In a two-way G16 job path 2 resumes from the single printed
+                # TS. Require the explicit transition and all accepted points.
+                resumed = (
+                    shared_origin and direction == "reverse" and pairs[0][2] == "2"
+                    and int(pairs[0][1]) == 1 and "forward" in directions
+                    and "Beginning calculation of the REVERSE path." in segment[start:steps[0].start()]
+                )
                 if (
                     len({pair[2] for pair in pairs}) != 1
                     or len(pairs) != len(IRC_POINT.findall(segment, start, end.start()))
-                    or int(pairs[0][1]) != 0
+                    or (not resumed and int(pairs[0][1]) != 0)
                 ):
                     raise ValueError(blocker)
                 if "PES minimum detected" in segment[steps[-1].end():end.start()]:
@@ -68,8 +77,10 @@ def _printed_directions(segment, role):
                         raise ValueError(blocker)
                     steps.pop()
                     points.pop()
-                if points != [int(pair[1]) for pair in pairs[1:]]:
+                accepted = pairs if resumed else pairs[1:]
+                if points != [int(pair[1]) for pair in accepted]:
                     raise ValueError(blocker)
+                shared_origin = direction == "forward" and pairs[0][2] == "1"
             closes_point = False
         else:
             steps = list(IRC_PROGRESS_PAIR.finditer(segment, start, end.start()))
@@ -94,6 +105,29 @@ def _printed_directions(segment, role):
     if role not in directions or IRC_STEP.search(segment, start) or IRC_POINT.search(segment, start):
         raise ValueError(blocker)
     return directions
+
+
+def _checkpoint_origin(prefix, numbers, role):
+    """Read only the explicit G16 Cartesian echo before L123, never a displaced frame."""
+    from ase.data import atomic_numbers
+
+    marker = "Redundant internal coordinates found in file."
+    if prefix.count(marker) != 1 or "Structure from the checkpoint file:" not in prefix:
+        raise ValueError(role + "_point_geometry_missing")
+    rows = prefix.split(marker, 1)[1].splitlines()[1:]
+    error = role + "_invalid_checkpoint_origin"
+    if len(rows) <= len(numbers) or not rows[len(numbers)].strip().startswith("Recover connectivity"):
+        raise ValueError(error)
+    positions = []
+    for element, line in zip(numbers, rows[:len(numbers)], strict=True):
+        fields = [item.strip() for item in line.split(",")]
+        if (
+            len(fields) != 5 or atomic_numbers.get(fields[0]) != element or fields[1] != "0"
+            or not all(re.fullmatch(NUMBER, value) for value in fields[2:])
+        ):
+            raise ValueError(error)
+        positions.append([finite_number(token) for token in fields[2:]])
+    return numbers, positions
 
 
 def _corrected_path(segment, steps, end, frames, role):
@@ -178,6 +212,9 @@ def _internal_optimization(previous, route, record):
     """Attribute a generated AllCheck frequency to its immediately preceding Opt/Freq."""
     if not previous:
         raise ValueError("gaussian_internal_frequency_parent_missing")
+    # G16 prints the entry to Link 1 just before the generated frequency
+    # banner. Only in that verified context does it belong to the next job.
+    previous = re.sub(r"(?im)^[ \t]*\(Enter[ \t]+(?:[^()\r\n]*[/\\])?l1\.exe\)\s*\Z", "", previous)
     opt = endpoint_record(previous, "optimization")
     before = _route_metadata(opt["route"])
     after = _route_metadata(route)
@@ -258,6 +295,10 @@ def endpoint_record(segment, role, *, family_evidence=None, previous=None, therm
     if internal:
         route = _internal_optimization(previous, route, record)
         record["internal_frequency"] = True
+    if role == "transition_state" or (
+        role in {"stationary", "optimization"} and re.search(r"(?i)\b(?:TS|QST[23])\b", route)
+    ):
+        review_saddle_forces(segment)
     if role in ("optimization", "frequency"):
         if (
             not frames
@@ -310,6 +351,14 @@ def endpoint_record(segment, role, *, family_evidence=None, previous=None, therm
             record["frames"] = [path_frames[bound - 1] for bound in bounds]
             record["points"] = points[1:]
         else:
+            if not offsets or offsets[0] >= steps[0].start():
+                first = next(iter(directions.values()))[2][0].start()
+                if not path_frames or not re.search(r"\bGeom\s*=\s*AllCheck\b", route, re.I):
+                    raise ValueError(role + "_point_geometry_missing")
+                origin = _checkpoint_origin(segment[:first], path_frames[0][0], role)
+                path_frames.insert(0, origin)
+                offsets.insert(0, start)
+                record["checkpoint_origin"] = True
             record["frames"] = printed_path_frames(
                 path_frames, offsets, [step.end() for step in steps], end, role,
             )
@@ -437,6 +486,10 @@ def render_continuation(record, role, settings):
         "", source_route,
     )
     chemistry = method_basis
+    if role in {"forward", "reverse"} and record.get("checkpoint_origin"):
+        # The regenerated endpoint has explicit Cartesian coordinates and a
+        # fresh checkpoint. No restart data is carried into its optimization.
+        source_route = re.sub(r"(?i)(?<!\S)(?:geom=allcheck|guess=read)(?!\S)", "", source_route)
     retained = []
     for token in source_route.split():
         if re.fullmatch(r"(?i)nosymm(?:etry)?|(?:temperature|pressure)=[0-9]+(?:\.[0-9]+)?", token):

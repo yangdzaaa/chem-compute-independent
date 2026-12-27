@@ -5,6 +5,20 @@ description: Use for Gaussian molecular inputs, job execution, monitoring, scans
 
 # Chem Gaussian Real Compute Runbook
 
+## 读取已有日志或只检查输入
+
+用户已提供日志并要求提取自由能时，直接读取原文件。只读解析无需准备新计算。用 `path` 指向完整日志，保留 `parsed.log_scope` 的段号和 `source_sha256`。自由能取 `parsed.thermochemistry.sum_electronic_thermal_gibbs_hartree`，不要误用热修正项。对照 `conditions`、`rotational_symmetry_number`、振动模式和 `parsed.checks.thermochemistry`。没有频率或温度时保留 `last_scf_energy_hartree`，若仍有打印的 G，只列作未核实的观察值。单点能不能代填 G。
+
+```json mcp=gaussian_parse_log_summary case=existing_gibbs
+{"server":"gaussian","tool":"gaussian_parse_log_summary","arguments":{"path":"/path/to/project/water.log","use_cclib":false,"checks":["thermochemistry"]}}
+```
+
+仅有输入时先做预览。单步显式笛卡尔输入的 `input_audit` 会给出电荷、多重度和 `route_metadata`。逐字核对原路由中的溶剂设定，不能从空缺推断具体模型。检查点继承或多步输入要追溯来源。给出核数和内存即可对照 Link 0；未选分区或时限时，仍须读取 `configuration_blockers`。预览不提交。
+
+```json mcp=chem_compute_project_prepare case=gaussian_input_review
+{"project_root":"/path/to/project","task_id":"audit-gaussian-water","engine":"gaussian","input_path":"water.gjf","resources":{"nodes":1,"ntasks":1,"mem":"1024MB"},"execute":false}
+```
+
 ## 科学判断与证据
 
 扫描先核对点号、坐标、偏置和逐点优化证据。驻点验收把构型、频率模式、热化学温压与标准态绑定到同一计算步骤。另见 [ORCA 专项](../chem-orca/SKILL.md)和[分子分析](../chem-scientific-analysis/SKILL.md)。
@@ -235,6 +249,22 @@ Use scheduler state for ordinary status requests. Diagnose Gaussian progress or 
 {"server":"gaussian","tool":"remote_submit_gaussian_batch_from_manifest","arguments":{"target":"cluster","manifest_path":"/path/to/project/manifest.json","authorization_ticket_path":"/path/to/authorization.yaml","dry_run":true,"max_submissions":1,"canonical_molecule_ref":"molecule:oh","charge_spin_readiness_ref":"state:neutral-doublet","charge_spin_readiness_status":"PASS"}}
 ```
 
+只提交已复核清单第一项可用 `gaussian_submit_ready_task`，整批用 `gaussian_submit_ready_batch`。两者默认预览。对照作业、节点和目标目录，确认没有提交状态不明的旧尝试，再在授权范围内将 `dry_run` 改为 false。新建目录使用私有权限。`submitted` 只说明已取得调度回执。
+
+普通笛卡尔坐标的三列均应为实数。G16 A.03 会在读到 `N 1.18 0 0` 时于 L101 报告需要浮点数。结构化坐标生成会为整数添加小数点，原文、Link1 整段和已写入的输入文件不会被自动改写。`gaussian_audit_input` 的 `gaussian_cartesian_trailing_coordinate_requires_float` 警告会在清单提交检查时阻断该项。复核冻结标记后生成新文件，例如 `N 1.18 0.0 0.0`，重新预览并锁定新摘要。只看到 L101 或截断日志无法确诊。
+
+下面的 smoke 会在已核实的测试根下新建一个空子目录并提交 H₂ 单点。仅在本人授权范围内使用，替换站点、分区、空闲节点和票据。若目录存在则停止，不覆盖。按 job_id 核对分配行的 COMPLETED 与 0:0，并单独核对 Gaussian 正常结束。未取到分配行、日志不全或超时，先按工作目录及作业号对账，不能直接重投。
+
+```json mcp=gaussian_remote_slurm_smoke case=isolated_h2
+{"server":"gaussian","tool":"gaussian_remote_slurm_smoke","arguments":{"target":"cluster","module":"Gaussian/16.A03","partition":"compute","node":"cn5","job_name":"g16-test","workdir":"/path/to/project/new-smoke","authorization_ticket_path":"/path/to/ticket.yaml","timeout_seconds":110,"poll_seconds":60,"background_monitor":false}}
+```
+
+两个服务的 remote_rehome_own_pending_gaussian_job 仅出 dry_run=true 计划，要求 PENDING、明确账户和绝对工作目录。计划不证明属主，不取消、重投或替换原作业。若本人已有明确撤销授权，remote_cancel_own_gaussian_job 或 chem_compute_real_run_cancel 须显式给出 remote_root、remote_workdir、job_id、target 和精确票据，cancel_requested、cancel_unconfirmed 均先核终态。scratch_check 只展开精确的 $GAUSS_SCRDIR 或使用绝对路径。cleanup_scratch 只在另有明确授权并已确认作业终止后，指定该作业物理路径 .scratch/<jobid> 的绝对全名。
+
+```json mcp=remote_rehome_own_pending_gaussian_job case=plan_only
+{"server":"gaussian","tool":"remote_rehome_own_pending_gaussian_job","arguments":{"target":"cluster","job_id":"73","target_node":"cn5","target_partition":"cpu","dry_run":true,"fixture_job_detail_stdout":"JobId=73 JobName=g16 UserId=owner(101) WorkDir=/path/to/project/oh JobState=PENDING"}}
+```
+
 Report these states separately:
 
 ```text
@@ -386,6 +416,16 @@ Gaussian 也会在每个已计算点之后打印 `Point Number: n` 和 `Path Num
 
 QST3 依次提供反应物、产物和 TS 猜测。后两个结构各给一个零基 `atom_maps`，让三段遵循反应物原子顺序。若路由同时指定 TS、另一种 QST 或检查点几何，修正路由后重跑本地输入准备。下例只生成输入。
 
+`gaussian_gate_transition_state` 与 `gaussian_gate_qst` 应提供含优化和频率的原始 `path` 或 `log_text`。自动接续的内部频率段须能核对紧前优化的电子态、几何、方法和基组。单独提供频率或解析摘要无法确认驻点来源。QST 检查还需原优化路由含 QST2 或 QST3。核对唯一虚频的位移和 IRC 后再判断连接关系。
+
+清单也会检查各段几何，缺第三段的 QST3 必须先补齐并重新核对顺序。单步输入可用 `gaussian_audit_route` 的 `path` 或 `text` 读取跨行路由；多步要拆开核查。`gaussian_gate_qst` 对照原始日志的几何和频率，检查时需容纳完整输出。
+
+若优化表全为 YES，末个表前的 `Cartesian Forces` 最大值和 RMS 却同时超出表中相应的力阈值，鞍点自动交接将返回 `gaussian_saddle_cartesian_force_review`。这是对完整笛卡尔残余力的独立复查条件，保留优化器在其坐标空间中的原判。查 `geometry_convergence.latest.cartesian_forces` 的 Hartree/Bohr 数值和行号，复核约束、冗余内坐标和虚频方向。可从该几何独立做笛卡尔 TS 优化与频率，再核 IRC 来源。
+
+```json mcp=gaussian_gate_qst case=qst_source
+{"server":"gaussian","tool":"gaussian_gate_qst","arguments":{"path":"/path/to/project/qst3.log","use_cclib":false}}
+```
+
 ```json mcp=gaussian_render_qst3 case=mapped_cartesian
 {"output_path":"/path/to/project/qst3.gjf","method":"HF","basis":"STO-3G","charge":0,"multiplicity":2,"coordinates":"C 0 0 0\nO 2.8 0 0\nH 1.08 0 0","sections":["O 2.8 0 0\nH 1.85 0 0\nC 0 0 0","C 0 0 0\nO 2.8 0 0\nH 1.4 0 0"],"atom_maps":[[2,0,1],[0,1,2]]}
 ```
@@ -409,6 +449,14 @@ Gaussian 16 自动接续的 Opt/Freq 可省略 `segment_index` 选末段。程�
 ```json mcp=visualization_molecular_analysis case=irc_retry
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","engine":"gaussian","source_path":"ts.log","output_stem":"hcn-retry","parameters":{"prepare":{"phase":"paths","electronic_model":{"method":"HF","basis":"6-31G(d)","environment":"gas"},"min_imaginary_cm1":50,"max_steps":90,"nprocshared":1,"memory":"1GB","directions":["reverse"],"gaussian_step_size":5,"gaussian_recalc":8}}}}
 ```
+
+G16 双向路径可共用起点。仅在有明确检查点结构、原子序号和顺序匹配时，才从 `Geom=AllCheck` 的坐标回显补足起点。将文件 SHA-256 填入下例，分别用 forward 和 reverse 准备端点。遇到 `irc_corrector_convergence` 先核对末个已确认点、步长和 Hessian，不能把校正失败的预测坐标当端点。两向相同的键连可能触发 `same_or_indistinguishable_endpoints`，例如 NH₃ 翻转，需另看构型。方向颠倒会触发 `irc_endpoint_assignment_mismatch`。
+
+```json mcp=visualization_molecular_analysis case=checkpoint_endpoint
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","engine":"gaussian","source_path":"isomer.log","output_stem":"hcn","parameters":{"prepare":{"phase":"endpoint","direction":"forward","expected_sha256":"<log.sha256>","electronic_model":{"method":"HF","basis":"STO-3G","environment":"gas"},"min_imaginary_cm1":50,"max_steps":48,"nprocshared":1,"memory":"512MB"}}}}
+```
+
+最低点检查通过后若有 `gaussian_rotational_temperature_overflow`，可核对键连，但热化学不可采用。对近线性分子应检查线性、振动自由度和转动配分函数，按需重新优化并计算频率。证据包遇到截断、来源改变、无效频率、转动溢出或无效热化学记录时，即使已有通过回执也不能提升资格。
 
 ```json mcp=visualization_molecular_analysis case=irc_identity
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","engine":"gaussian","parameters":{"charge":0,"multiplicity":2,"atomnos":[6,8,1],"bond_scale":1.2,"max_rmsd_angstrom":0.1,"sources":{"forward":{"path":"forward.out","atom_map":[0,1,2]},"reverse":{"path":"reverse.out","atom_map":[0,1,2]},"reactant":{"path":"reactant.out","atom_map":[0,1,2]},"product":{"path":"product.out","atom_map":[0,1,2]}},"expected_bonds":{"reactant":[[0,2]],"product":[[1,2]]},"expected_assignment":{"forward":"product","reverse":"reactant"}}}}
@@ -437,6 +485,44 @@ Gaussian 16 自动接续的 Opt/Freq 可省略 `segment_index` 选末段。程�
 ```
 
 Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `operation="multiwfn"`、`source_path`、`resources={"threads":1,"memoryBudgetBytes":536870912}`。规范闭壳层 FCHK 用 `family="reactivity"`、`native_operation="run"`，确认 condensed 可用后再引用冻结轨道 Hirshfeld 指标。ESP 用 `surface/analyze` 与 `parameters={"function":"esp","isovalue":0.001,"quantitativeGrid":{"mode":"spacing","spacingBohr":0.5}}`。RDG 用 `interaction/generate` 与 `parameters={"method":"rdg","fragments":[],"quality":{"mode":"dimensions","dimensions":[20,20,20]}}`。网格仅供试跑。将返回的分析对象作为 `export_data` 的 document，指定 `format="xlsx"` 和新 output_path，三维场保留原 Cube 和 SHA-256。
+
+### 使用同一份检查点核对电子数与轨道
+
+相对文件名以 `workdir` 为准。本机和远端转换均在目标目录下暂存，检查产物非空后以硬链接发布，已有同名目标不会被替换。远端使用无软链接的物理目录和普通输入文件。若文件系统不支持硬链接，保留源文件并选择有权限且支持硬链接的目标目录。Multiwfn 单轨道检查每项给一个 `orbital_ids`，例如对同一份 OH 双重态 FCHK 分两项给 `["alpha:5"]` 与 `["beta:4"]`。先核对实际占据数，不能将零基前线轨道索引直接传给一基的 cubegen。
+
+远端转换先查模块、授权路径和文件身份。每次写到不存在的新文件，先核对回包中的进程退出码，再用 remote_checksum 与 remote_transfer_get 核对远端与本地 SHA-256。若返回 output_path_exists，保留已有结果。目录、模块、路径或输入失败时先查原文件和执行错误。formchk → unfchk → formchk 可能增补对称性记录，要对比几何、电子数、轨道能与系数，不能要求整个文件哈希相同。
+
+```json mcp=gaussian_formchk case=oh_checkpoint
+{"server":"gaussian","tool":"gaussian_formchk","arguments":{"backend":"remote","target":"cluster","workdir":"/path/to/oh","module":"Gaussian/16.A03","authorization_ticket_path":"/path/to/ticket.yaml","chk_path":"oh.chk","fchk_path":"oh.fchk"}}
+```
+
+```json mcp=gaussian_unfchk case=oh_checkpoint
+{"server":"gaussian","tool":"gaussian_unfchk","arguments":{"backend":"remote","target":"cluster","workdir":"/path/to/oh","module":"Gaussian/16.A03","authorization_ticket_path":"/path/to/ticket.yaml","chk_path":"oh.fchk","fchk_path":"round.chk"}}
+```
+
+```json mcp=gaussian_extract_geometry_from_chk case=oh_checkpoint
+{"server":"gaussian","tool":"gaussian_extract_geometry_from_chk","arguments":{"backend":"remote","target":"cluster","workdir":"/path/to/oh","module":"Gaussian/16.A03","authorization_ticket_path":"/path/to/ticket.yaml","chk_path":"oh.chk"}}
+```
+
+```json mcp=gaussian_cube_density case=oh_checkpoint
+{"server":"gaussian","tool":"gaussian_cube_density","arguments":{"backend":"remote","target":"cluster","workdir":"/path/to/oh","module":"Gaussian/16.A03","authorization_ticket_path":"/path/to/ticket.yaml","fchk_path":"oh.fchk","cube_path":"full120.cube","density_scope":"full","grid":"120"}}
+```
+
+```json mcp=gaussian_cube_mo case=oh_checkpoint
+{"server":"gaussian","tool":"gaussian_cube_mo","arguments":{"backend":"remote","target":"cluster","workdir":"/path/to/oh","module":"Gaussian/16.A03","authorization_ticket_path":"/path/to/ticket.yaml","fchk_path":"oh.fchk","cube_path":"alpha5.cube","spin":"alpha","mo":5,"grid":"80"}}
+```
+
+```json mcp=gaussian_cube_spin_density case=oh_checkpoint
+{"server":"gaussian","tool":"gaussian_cube_spin_density","arguments":{"backend":"remote","target":"cluster","workdir":"/path/to/oh","module":"Gaussian/16.A03","authorization_ticket_path":"/path/to/ticket.yaml","fchk_path":"oh.fchk","cube_path":"oh-spin_density.cube","grid":"80"}}
+```
+
+```json mcp=gaussian_cube_esp case=oh_checkpoint
+{"server":"gaussian","tool":"gaussian_cube_esp","arguments":{"backend":"remote","target":"cluster","workdir":"/path/to/oh","module":"Gaussian/16.A03","authorization_ticket_path":"/path/to/ticket.yaml","fchk_path":"oh.fchk","cube_path":"oh-esp.cube","grid":"80"}}
+```
+
+[G16 cubegen 手册](https://gaussian.com/cubegen/) 区分 Density 与 FDensity。默认 density_scope="frozen_core" 保留 Density=SCF。核对全部显式电子时指定 "full" 对应 FDensity=SCF，赝势芯电子不在波函数中。gaussian_build_postprocess_node 的 cube_property 对应 density 或 full_density。开壳层按所选通道给出从 1 起算的 mo。spin="alpha" 和 "beta" 对应 AMO、BMO，正式节点用 alpha_orbital、beta_orbital 和 molecular_orbital 编号。默认 "default" 保留 MO 选择，不能由文件名推定自旋。
+
+本例为 OH 中性双重态，UHF/STO-3G 有 5 个 α 与 4 个 β 电子。由 FCHK 确定占据后可将上例改为 spin="beta"、mo=4 并换新文件名。核对网格原点、三个步长向量和原子顺序。电子密度和自旋密度分别积分，轨道幅值先平方，静电势不用于计数。源网格以 Bohr 表示时用步长矩阵行列式的绝对值作体元。visualization_molecular_analysis 的 integrate 若返回单位 (e/bohr^3)*angstrom^3，需除以每 Bohr 对应的 Å 数的三次方；已转成 e 时不再换算。改变网格密度复核数值收敛。受测 OH 全电子积分在 80³、120³ 时约 8.95、9.00，冻结芯在 80³ 时约 7；这些数值只适用于这个算例。
 
 ### 末段失败与逐步复核
 

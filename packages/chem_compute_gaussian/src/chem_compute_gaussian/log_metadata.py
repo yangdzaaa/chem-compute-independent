@@ -172,6 +172,8 @@ class GaussianMetadataScanner:
                             "temperature_kelvin": finite_number(conditions[1]),
                             "pressure_atm": finite_number(conditions[2]),
                         }
+                        if min(self.conditions.values()) <= 0:
+                            self.invalid_thermal_fields.add("conditions")
                     except ValueError:
                         self.invalid_thermal_fields.add("conditions")
                 else:

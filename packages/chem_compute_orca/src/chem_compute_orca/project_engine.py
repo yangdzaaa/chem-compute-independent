@@ -62,7 +62,7 @@ def memory_mb(value: str) -> int | float:
 
 class OrcaProjectEngine(NativeProjectEngine):
     engine_id = "orca"
-    adapter_version = "chem.compute.orca.native-project.v2"
+    adapter_version = "chem.compute.orca.native-project.v3"
     analysis_version = PARSER_CONTRACT
     analysis_reads_bytes = True
     analysis_input_files = None
@@ -126,7 +126,7 @@ class OrcaProjectEngine(NativeProjectEngine):
             blockers.append("orca_nprocs_resource_mismatch")
         if audit["maxcore_mb"] is None or audit["maxcore_mb"] < 1:
             blockers.append("orca_explicit_maxcore_mb_required")
-        elif not configuration:
+        elif "mem" in resources and "explicit_memory_required" not in configuration:
             total = audit["maxcore_mb"] * audit["nprocs"]
             available = memory_mb(resources["mem"])
             if total > available:

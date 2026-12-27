@@ -16,7 +16,7 @@ from jsonschema import validate
 
 INPUT = (
     "%chk=w.chk\n%mem=512MB\n%nprocshared=2\n# HF/STO-3G Opt\n\nWater\n\n0 1\n"
-    "O 0.0 0 0\nH 0.0 0 0.97\nH 0.938 0 -0.244\n\n"
+    "O 0.0 0.0 0.0\nH 0.0 0.0 0.97\nH 0.938 0.0 -0.244\n\n"
     "--Link1--\n%chk=w.chk\n%mem=512MB\n%nprocshared=2\n# HF/STO-3G Freq Geom=AllCheck Guess=Read\n\n"
 )
 

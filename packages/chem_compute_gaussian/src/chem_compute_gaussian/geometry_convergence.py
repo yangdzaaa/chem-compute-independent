@@ -13,6 +13,21 @@ _ROW = re.compile(
     r"^\s*(Maximum\s+Force|RMS\s+Force|Maximum\s+Displacement|RMS\s+Displacement)\s+(.*)$", re.I
 )
 _FIELDS = {"maximum_force", "rms_force", "maximum_displacement", "rms_displacement"}
+_CARTESIAN = re.compile(r"^\s*Cartesian Forces:\s+Max\s+(\S+)\s+RMS\s+(\S+)\s*$", re.I)
+
+
+def review_saddle_forces(segment: str) -> None:
+    """Flag discordant Cartesian residuals without rewriting the optimizer verdict."""
+    if "Cartesian Forces:" not in segment:
+        return
+    scanner = GaussianGeometryScanner()
+    scanner.consume(segment)
+    table = scanner.result()["latest"]
+    if not table or table["status"] != "all_reported_yes" or "cartesian_forces" not in table:
+        return
+    cartesian = table["cartesian_forces"]
+    if all(cartesian[key] > table["rows"][key]["threshold"] for key in ("maximum_force", "rms_force")):
+        raise ValueError("gaussian_saddle_cartesian_force_review")
 
 
 class GaussianGeometryScanner:
@@ -22,11 +37,24 @@ class GaussianGeometryScanner:
         self.line_number = start_line - 1
         self.table_count = 0
         self.tables: list[dict[str, Any]] = []
+        self._cartesian: dict[str, Any] | None = None
         self._open = False
 
     def consume(self, text: str) -> None:
         for line in text.splitlines():
             self.line_number += 1
+            if "Cartesian Forces:" in line:
+                self._cartesian = None
+                if match := _CARTESIAN.match(line):
+                    try:
+                        maximum, rms = map(finite_number, match.groups())
+                    except ValueError:
+                        continue
+                    if maximum >= rms >= 0:
+                        self._cartesian = dict(
+                            maximum_force=maximum, rms_force=rms, unit="hartree/bohr", line=self.line_number,
+                        )
+                continue
             if _HEADER.match(line):
                 self.tables.append(
                     {
@@ -36,6 +64,9 @@ class GaussianGeometryScanner:
                         "issues": [],
                     }
                 )
+                if self._cartesian is not None:
+                    self.tables[-1]["cartesian_forces"] = self._cartesian
+                    self._cartesian = None
                 self.table_count += 1
                 self.tables = self.tables[-128:]
                 self._open = True

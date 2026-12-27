@@ -13,6 +13,7 @@ import io
 import logging
 import math
 import re
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,7 @@ from chem_compute_core.molecular_spectroscopy import build_infrared_spectrum
 from chem_compute_orca.electronic_methods import NORMAL_END, RESULT_LINE, RUN_ERROR
 from chem_compute_orca.inputs import NUMBER, printed_number
 
-PARSER_CONTRACT = "orca.native-output.v14"
+PARSER_CONTRACT = "orca.native-output.v15"
 
 SCAN_STEP = re.compile(r"^[ \t*=-]*RELAXED SURFACE SCAN\s+(?:STEP|POINT)\s*[:#]?\s*(\d+)\b", re.I)
 IRC_POINT = re.compile(r"^[ \t*=\-]*IRC[ \t]+(?:STEP|POINT)[ \t]*[:#]?[ \t]*(\d+)\b", re.I | re.M)
@@ -41,6 +42,7 @@ _THERMAL_LABEL = re.compile(
 )
 _THERMAL_VALUE = re.compile(rf"({NUMBER})[ \t]+(\S+)[ \t]*")
 _GIBBS_CORRECTION = re.compile(rf"({NUMBER})[ \t]+(Eh)(?:[ \t]+{NUMBER}[ \t]+kcal/mol)?[ \t]*", re.I)
+_THERMAL_HEADING = re.compile(rf"(?im)^[ \t]*THERMOCHEMISTRY[ \t]+AT[ \t]+({NUMBER})[ \t]*K\b")
 
 
 def printed_symmetry_number(block: str) -> int | None:
@@ -59,12 +61,23 @@ def printed_symmetry_number(block: str) -> int | None:
 
 def thermal_records(segment: str):
     """Count broken printed rows too, so an older valid field cannot mask them."""
+    heading = _THERMAL_HEADING.search(segment)
     for label, raw in _THERMAL_LABEL.findall(segment):
         # cclib's ORCA reader recognises both names for G across versions.
         key = label.casefold().replace("free enthalpy", "free energy")
         pattern = _GIBBS_CORRECTION if key == "g-e(el)" else _THERMAL_VALUE
         match = pattern.fullmatch(raw)
         if match and math.isfinite(number := printed_number(match[1])):
+            if key in {"temperature", "pressure"} and number <= 0:
+                raise ValueError("orca_invalid_thermal_record")
+            if key == "temperature" and heading:
+                # Allow rounding to the less precise of the two printed fields.
+                if not 0 < printed_number(heading[1]) < math.inf:
+                    raise ValueError("orca_invalid_thermal_record")
+                header, field = (Decimal(re.sub("[Dd]", "E", x)) for x in (heading[1], match[1]))
+                precision = max(header.as_tuple().exponent, field.as_tuple().exponent)
+                if abs(header - field) > Decimal("0.5").scaleb(precision):
+                    raise ValueError("orca_thermal_temperature_mismatch")
             yield key, number, match[2].casefold()
         elif key == "total enthalpy":
             # Preserve a separately verified G when only H is corrupt.

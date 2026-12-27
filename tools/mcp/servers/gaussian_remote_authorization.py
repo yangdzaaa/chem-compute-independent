@@ -5,6 +5,11 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import Path
 
+from chem_compute_ops.project_authorization import (
+    extract_scope_paths,
+    path_in_scope,
+    ticket_scope_text,
+)
 from chem_mcp_shared import JsonDict, normalize_remote_target, optional_string
 
 from servers.gaussian_toolkit_runtime import toolkit
@@ -75,6 +80,15 @@ def remote_validate_compute_authorization(arguments: JsonDict) -> JsonDict:
         else ""
     )
     blockers: list[str] = []
+    requested = arguments.get("remote_paths") or []
+    if requested:
+        scopes = ticket_data.get("remote_paths", extract_scope_paths(ticket_scope_text(ticket_data)))
+        if not isinstance(scopes, list) or (
+            (scopes or "remote_paths" in ticket_data)
+            and any(not any(isinstance(scope, str) and path_in_scope(path, scope) for scope in scopes)
+                    for path in requested)
+        ):
+            blockers.append("authorization_remote_path_out_of_scope")
     if target and ticket_target not in {target, "any", "*"}:
         blockers.append("target_not_allowed")
     missing_actions = [

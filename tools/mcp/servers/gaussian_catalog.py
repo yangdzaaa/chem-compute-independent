@@ -202,7 +202,7 @@ def remote_execution_tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="gaussian_remote_slurm_smoke",
-            description="Submit a minimal Gaussian smoke through Slurm on an explicit compute node; never runs g16 on the login node.",
+            description="Submit a 1 CPU, 512 MB, 3 minute Gaussian check to an explicit Slurm node in a new directory. Check allocation exit and log termination separately.",
             input_schema=object_schema(
                 {
                     "target": {"type": "string"},
@@ -385,7 +385,7 @@ def remote_execution_tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_rehome_own_pending_gaussian_job",
-            description="Plan safe replacement of an own pending Gaussian Slurm job onto a target node/partition.",
+            description="Preview a pending Gaussian replacement plan only. No owner verification, cancellation or resubmission. dry_run=false is blocked.",
             input_schema=object_schema(
                 {
                     "target": {"type": "string"},
@@ -453,7 +453,10 @@ def renderer_and_parser_tools() -> list[ToolSpec]:
     specs.extend(
         ToolSpec(
             name=name,
-            description=f"Apply Gaussian scientific gate for {kind}.",
+            description=f"Apply Gaussian scientific gate for {kind}." + (
+                " Supply raw Opt/Freq output via path or log_text to verify the stationary point and its route."
+                if kind in {"transition_state", "qst"} else ""
+            ),
             input_schema=parse_schema(),
             handler=gate_handler(kind),
         )
@@ -578,6 +581,14 @@ def cube_and_conformer_tools() -> list[ToolSpec]:
                     "fchk_path": {"type": "string"},
                     "cube_path": {"type": "string"},
                     "grid": {"type": "string"},
+                    **({"density_scope": {
+                        "type": "string", "enum": ["frozen_core", "full"], "default": "frozen_core",
+                        "description": "G16 Density=SCF excludes frozen core. Use full for FDensity=SCF.",
+                    }} if cube_kind == "density" else {}),
+                    **({"spin": {
+                        "type": "string", "enum": ["default", "alpha", "beta"], "default": "default",
+                        "description": "G16 MO, AMO or BMO. Index within the selected channel, starting at one.",
+                    }} if cube_kind == "mo" else {}),
                     **({"mo": {"type": "integer", "minimum": 1,
                                "description": "Gaussian MO number, 1-based."}} if cube_kind == "mo" else {}),
                 },

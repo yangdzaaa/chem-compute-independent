@@ -91,6 +91,13 @@ def _input_checks(
                 break
             route.append(line)
     route_text = " ".join(route)
+    if len(audit["route_lines"]) == 1:
+        from .log_metadata import _route_metadata
+
+        audit["route_metadata"] = _route_metadata(audit["route_lines"][0])
+    if re.search(r"\bqst[23]\b", route_text, re.I):
+        qst = toolkit.audit_input_text({"text": text}, kind="qst_atom_order")
+        blockers.extend(reason for reason in qst["blockers"] if reason not in blockers)
     inherited_geometry = toolkit.checkpoint_geometry_mode(route_text)
     guess_read = bool(re.search(r"\bguess\s*=\s*\(?\s*read\b", route_text, re.I))
     if (
@@ -145,6 +152,7 @@ def _input_checks(
     elif charge_index is not None:
         from ase.data import atomic_numbers, chemical_symbols
 
+        audit.update(charge=charge, multiplicity=multiplicity)
         rows = [line.split() for line in geometry]
         if not all(math.isfinite(float(value)) for row in rows for value in row[1:]):
             blockers.append("gaussian_nonfinite_coordinate")
@@ -168,6 +176,9 @@ def _input_checks(
             "Gaussian can interpret an integer first coordinate as a freeze flag. "
             "Use an explicit floating-point coordinate such as 0.0 or 1e-3; the input was not rewritten."
         )
+    if "gaussian_cartesian_trailing_coordinate_requires_float" in audit.get("warnings", []):
+        blockers.append("gaussian_cartesian_trailing_coordinate_requires_float")
+        audit["geometry_hint"] = "Use explicit real numbers for all three Cartesian coordinates. Input unchanged."
     return audit, blockers, [checkpoint] if checkpoint else []
 
 

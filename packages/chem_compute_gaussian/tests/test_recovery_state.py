@@ -5,14 +5,30 @@ from chem_compute_gaussian.project_engine import GaussianProjectEngine
 from chem_compute_gaussian.toolkit import render_gaussian_input
 
 
+def test_preview_without_queue_information_preserves_declared_state_and_input_errors():
+    raw = (b"%nprocshared=1\n%mem=1GB\n#p UHF/STO-3G SP SCRF=(SMD,Solvent=Water)\n\n"
+           b"H\n\n0 2\nH 0.0 0 0\n\n")
+    result = GaussianProjectEngine(None).check({"h.gjf": raw}, {
+        "resources": {"nodes": 1, "ntasks": 1, "mem": "1GB"},
+    })
+    assert "explicit_partition_required" in result["configuration_blockers"]
+    assert "gaussian_cartesian_trailing_coordinate_requires_float" in result["blockers"]
+    audit = result["input_audit"]
+    assert (audit["charge"], audit["multiplicity"]) == (0, 2)
+    assert audit["route_metadata"]["method"] == "UHF"
+    assert audit["route_metadata"]["basis"] == "STO-3G"
+    assert "SCRF=(SMD,Solvent=Water)" in audit["route_metadata"]["job_keywords"]
+    assert not result["can_submit"]
+
+
 @pytest.mark.parametrize(("state", "atom", "blocker"), [
     ("0 1", "H 0.0 0 0", "charge_multiplicity_electron_parity_mismatch"),
     ("0 4", "H 0.0 0 0", "charge_multiplicity_electron_parity_mismatch"),
     ("0 2", "Xx 0.0 0 0", "gaussian_unknown_element"),
     ("0 2", "H 1e400 0 0", "gaussian_nonfinite_coordinate"),
-    ("0 2", "H 0.0 0 0", None),
-    ("-1 1", "H 0.0 0 0", None),
-    ("+1 2", "2 0.0 0 0", None),
+    ("0 2", "H 0.0 0.0 0.0", None),
+    ("-1 1", "H 0.0 0.0 0.0", None),
+    ("+1 2", "2 0.0 0.0 0.0", None),
     ("+1 1", "2 0.0 0 0", "charge_multiplicity_electron_parity_mismatch"),
     ("+1 1", "999 0.0 0 0", "gaussian_unknown_element"),
 ])
@@ -32,7 +48,7 @@ def test_single_job_checks_cartesian_charge_parity_and_finiteness(state, atom, b
 def test_numeric_title_is_not_the_cartesian_charge_and_atomic_numbers_keep_their_identity():
     from chem_compute_gaussian.workbench_adapter import GaussianWorkbenchAdapter
 
-    text = b"%nprocshared=1\n%mem=1GB\n#p UHF/STO-3G SP\n\n0 1\n\n+1 3\n8 0.0 0 0\n1 0.0 0 1\n\n"
+    text = b"%nprocshared=1\n%mem=1GB\n#p UHF/STO-3G SP\n\n0 1\n\n+1 3\n8 0.0 0.0 0.0\n1 0.0 0.0 1.0\n\n"
     geometry = GaussianWorkbenchAdapter().read_structure("ion.gjf", text)
     assert geometry["symbols"] == ["O", "H"]
     assert geometry["metadata"]["charge"] == 1
@@ -45,7 +61,7 @@ def test_numeric_title_is_not_the_cartesian_charge_and_atomic_numbers_keep_their
 
 def test_single_job_tracks_custom_checkpoint_for_collection_and_protection():
     engine = GaussianProjectEngine(None)
-    text = b"%chk=result.chk\n%nprocshared=1\n%mem=1GB\n#p UHF/STO-3G SP\n\nH\n\n0 2\nH 0.0 0 0\n\n"
+    text = b"%chk=result.chk\n%nprocshared=1\n%mem=1GB\n#p UHF/STO-3G SP\n\nH\n\n0 2\nH 0.0 0.0 0.0\n\n"
     args = {"resources": {"nodes": 1, "ntasks": 1, "mem": "1GB", "partition": "test",
                           "walltime": "00:05:00"}}
     result = engine.check({"h.gjf": text}, args)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -227,6 +228,7 @@ def render_gaussian_input(kind: str, arguments: JsonDict) -> RenderedInput:
                 f"{symbol} {float(x)/factor:.12f} {float(y)/factor:.12f} {float(z)/factor:.12f}"
                 for symbol, x, y, z in (line.split() for line in coordinates.splitlines())
             )
+    coordinates = _cartesian_decimals(coordinates)
     if kind == "oniom" and (layers := arguments.get("oniom_layers")):
         labels = layers.splitlines() if isinstance(layers, str) else layers
         rows = coordinates.splitlines()
@@ -259,7 +261,7 @@ def render_gaussian_input(kind: str, arguments: JsonDict) -> RenderedInput:
     if kind in {"qst2","qst3"}:
         from .qst import mapped_sections
         blocks = mapped_sections(
-            kind, coordinates, sections, arguments.get("atom_maps"),
+            kind, coordinates, [_cartesian_decimals(section) for section in sections], arguments.get("atom_maps"),
             arguments.get("charge", 0), arguments.get("multiplicity", 1), route,
         )
         lines=[*header,route,""]
@@ -405,11 +407,17 @@ def _render_extra_block(value: Any) -> str | None:
 
 def audit_route(arguments: JsonDict) -> JsonDict:
     route = str(arguments.get("route") or "").strip()
+    blockers: list[str] = []
+    if not route and (arguments.get("text") or arguments.get("path")):
+        audit = audit_input_text(arguments)
+        if audit["section_count"] != 1 or len(audit["route_lines"]) > 1:
+            blockers.append("gaussian_route_requires_single_step")
+        elif audit["route_lines"]:
+            route = audit["route_lines"][0]
     normalized = route if route.startswith("#") else f"# {route}" if route else ""
     lower = normalized.lower()
     warnings: list[str] = []
-    blockers: list[str] = []
-    if not normalized:
+    if not normalized and not blockers:
         blockers.append("route_missing")
     if "/" not in normalized and "gen" not in lower and "oniom" not in lower:
         warnings.append("route_lacks_explicit_basis_separator")
@@ -495,6 +503,17 @@ def audit_input_text(arguments: JsonDict, *, kind: str = "input") -> JsonDict:
         state_pattern, text, flags=re.MULTILINE
     ):
         blockers.append("charge_multiplicity_missing")
+    if len(sections) == 1 and not checkpoint_geometry:
+        lines = text.splitlines()
+        index = cartesian_charge_index(lines)
+        if index is not None:
+            for row in lines[index + 1:]:
+                if not row.strip():
+                    break
+                fields = row.split()
+                if len(fields) == 4 and any(token_is_int(val) for val in fields[2:]):
+                    warnings.append("gaussian_cartesian_trailing_coordinate_requires_float")
+                    break
     if kind in {"counterpoise", "oniom", "qst_atom_order"}:
         from .specialized_input import audit_specialized
 
@@ -1056,6 +1075,45 @@ def _finite_value(value: Any) -> bool:
     return type(value) in (int, float) and math.isfinite(value)
 
 
+def _saddle_evidence(kind: str, arguments: JsonDict, parsed: JsonDict) -> list[str]:
+    """Verify the actual Opt/Freq pair, including G16's generated frequency job."""
+    from .qst import OPTIMIZATION
+    from .scientific_reader import read_scientific
+
+    if parsed.get("source_sha256") and arguments.get("path"):
+        raw = arguments.get("_source_bytes")
+        if raw is None:
+            path = Path(arguments["path"])
+            size = parsed.get("source_bytes")
+            if not path.is_file() or path.stat().st_size != size:
+                return ["gaussian_saddle_source_changed"]
+            with path.open("rb") as handle:
+                raw = handle.read(size + 1)
+        if hashlib.sha256(raw).hexdigest() != parsed["source_sha256"]:
+            return ["gaussian_saddle_source_changed"]
+    elif arguments.get("log_text") and not parsed.get("source_sha256"):
+        raw = arguments["log_text"].encode()
+    else:
+        return ["gaussian_saddle_source_required"]
+    try:
+        record = read_scientific("saddle.log", raw, irc_role="transition_state")
+    except ValueError as exc:
+        if str(exc) == "gaussian_saddle_cartesian_force_review":
+            return [str(exc)]
+        return ["gaussian_saddle_optimization_or_frequency_unverified"]
+    modes = record["frequencies_cm1"]
+    if not record["frames"] or sum(value < 0 for value in modes) != 1:
+        return ["gaussian_saddle_geometry_or_modes_unverified"]
+    opts = OPTIMIZATION.findall(record["route"])
+    options = re.findall(r"[\w-]+", "".join(opts[0]).lower()) if len(opts) == 1 else []
+    qst = [opt for opt in options if opt in {"qst2", "qst3"}]
+    if kind == "qst" and (len(qst) != 1 or "ts" in options):
+        return ["gaussian_qst_optimization_required"]
+    if len(opts) != 1 or not re.search(r"\bfreq\b", record["route"], re.I):
+        return ["gaussian_saddle_opt_freq_required"]
+    return []
+
+
 def gate_gaussian_result(gate_kind: str, arguments: JsonDict) -> JsonDict:
     if arguments.get("parsed"):
         parsed = dict(arguments["parsed"])
@@ -1137,6 +1195,10 @@ def gate_gaussian_result(gate_kind: str, arguments: JsonDict) -> JsonDict:
         warnings.append(f"failure_marker:{parsed['failure_class']}")
     if gate_kind == "scan" and parsed.get("failure_stage") == "input_parsing":
         blockers.append("scan_input_parse_error")
+    if gate_kind in {"transition_state", "qst"} and not blockers:
+        blockers.extend(_saddle_evidence(gate_kind, arguments, parsed))
+    if gate_kind == "minimum" and parsed.get("rotational_temperature_overflow"):
+        warnings.append("gaussian_rotational_temperature_overflow")
     status = "PASS" if not blockers else "BLOCK"
     return boundary_payload(
         {
@@ -1161,6 +1223,10 @@ def _error_markers(text: str) -> JsonDict:
     marker_map = {
         "scf_convergence": ["convergence failure", "scf has not converged"],
         "opt_convergence": ["optimization stopped", "maximum number of optimization cycles"],
+        "irc_corrector_convergence": [
+            "maximum number of corrector steps exceded",  # G16 A.03
+            "maximum number of corrector steps exceeded",
+        ],
         "input_parse_error": [
             "wanted a floating point number as input",
             "found an integer as input",
@@ -1262,6 +1328,17 @@ def parse_wavefunction_stability(lower_text: str) -> JsonDict:
         "stable": True if stable_phrase else False if unstable_phrase else None,
         "instability_type": instability_type,
     }
+
+
+def _cartesian_decimals(block: str) -> str:
+    """Render plain Cartesian fields as G16 reals without rounding the input."""
+    rows = [line.split() for line in block.splitlines()]
+    if not rows or not all(len(row) == 4 and all(token_is_float(v) for v in row[1:]) for row in rows):
+        return block  # Preserve Z matrices, freeze flags and annotated records.
+    return "\n".join(
+        " ".join([label, *(v + ".0" if token_is_int(v) else v for v in xyz)])
+        for label, *xyz in rows
+    )
 
 
 def cartesian_charge_index(lines: list[str]) -> int | None:
@@ -1431,6 +1508,9 @@ def recovery_plan(arguments: JsonDict) -> JsonDict:
 
 def recovery_options(failure_class: str) -> list[JsonDict]:
     options: dict[str, list[JsonDict]] = {
+        "irc_corrector_convergence": [
+            {"rank": 1, "action": "review_irc_step_size_and_force_constants", "route_patch": ""},
+        ],
         "scf_convergence": [
             {"rank": 1, "action": "add_scf_xqc", "route_patch": "scf=(xqc,maxcycle=512)"},
             {"rank": 2, "action": "read_guess_if_checkpoint_valid", "route_patch": "guess=read"},
