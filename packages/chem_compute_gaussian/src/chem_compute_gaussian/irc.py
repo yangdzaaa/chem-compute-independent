@@ -107,7 +107,9 @@ def _printed_directions(segment, role):
     return directions
 
 
-def _checkpoint_origin(prefix, numbers, role):
+def _checkpoint_origin(
+    prefix: str, numbers: list[int], role: str,
+) -> tuple[list[int], list[list[float]]]:
     """Read only the explicit G16 Cartesian echo before L123, never a displaced frame."""
     from ase.data import atomic_numbers
 

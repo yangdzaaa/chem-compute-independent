@@ -32,12 +32,18 @@ def test_printed_water_symmetry_and_rounded_header():
     assert row["status"] == "available"
     assert row["rotational_symmetry_number"] == 2
     assert row["thermal_correction_gibbs_hartree"] == pytest.approx(0.00663832)
+    assert evidence(WATER.replace("298.15K", "2.9815D+02K")) == row
 
 
 @pytest.mark.parametrize(("old", "new"), [
     ("1.00 atm", "0.00 atm"),
     ("298.15 K", "-298.15 K"),
     ("298.15K", "318.15K"),
+    ("298.15K", "NaNK"),
+    ("298.15K", "Inf K"),
+    ("298.15K", "*****K"),
+    ("298.15K", "1D999K"),
+    ("298.15K", "298.15 C"),
     ("298.15 K", "298.15 K\nTemperature ... 298.15 K"),
     ("1.00 atm", "1.00 bar"),
     ("Total enthalpy ... -74.93774765 Eh", "Total enthalpy ... -74.00000000 Eh"),

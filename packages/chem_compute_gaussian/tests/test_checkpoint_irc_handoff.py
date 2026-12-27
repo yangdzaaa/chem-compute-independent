@@ -85,11 +85,12 @@ def test_a_frequency_is_not_a_transition_state_optimization():
     assert report["status"] == "BLOCK"
 
 
-def test_nonpositive_pressure_is_not_usable_thermochemistry():
+@pytest.mark.parametrize("pressure", ["0.00000", "-1.00", "1D999", "NaN"])
+def test_invalid_pressure_is_not_usable_thermochemistry(pressure):
     from chem_compute_gaussian.toolkit import parse_gaussian_text
     from packages.chem_compute_gaussian.tests.test_internal_frequency import FREQ
 
-    result = parse_gaussian_text(FREQ.replace("Pressure 1.00000", "Pressure 0.00000"))
+    result = parse_gaussian_text(FREQ.replace("Pressure 1.00000", "Pressure " + pressure))
     assert "conditions" in result["invalid_thermal_fields"]
 
 
@@ -193,6 +194,7 @@ def test_follows_both_directions_from_single_ts(role, sign):
     ("N,0,0.", "C,0,0."),
     ("N,0,0.", "N,-1,0."),
     ("N,0,0.", "N,0,NaN"),
+    ("N,0,0.", "N,0,1D999"),
     ("Recover connectivity", "Missing connectivity"),
     ("Point Number 2 in REVERSE", "Point Number 4 in REVERSE"),
     ("Normal termination", "Error termination"),

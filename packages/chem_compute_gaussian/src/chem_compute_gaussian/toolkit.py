@@ -258,22 +258,19 @@ def render_gaussian_input(kind: str, arguments: JsonDict) -> RenderedInput:
         header.append(f"%nprocshared={int(nproc)}")
 
     sections = [str(section).strip() for section in arguments.get("sections") or []]
+    lines = [*header, route, ""]
     if kind in {"qst2","qst3"}:
         from .qst import mapped_sections
         blocks = mapped_sections(
             kind, coordinates, [_cartesian_decimals(section) for section in sections], arguments.get("atom_maps"),
             arguments.get("charge", 0), arguments.get("multiplicity", 1), route,
         )
-        lines=[*header,route,""]
         for name,block in zip([title,"Product","Transition state guess"],blocks,strict=False):
             lines.extend([name,"",f"{charge} {multiplicity}",block,""])
         for key in ("basis_block","ecp_block"):
             if arguments.get(key):
                 lines.extend([str(arguments[key]).strip(),""])
         return RenderedInput(text="\n".join(lines)+"\n",route=route,title=title)
-    lines: list[str] = []
-    lines.extend(header)
-    lines.extend([route, ""])
     if geometry_mode:
         if coordinates:
             raise ValueError("checkpoint_geometry_conflicts_with_coordinates")
@@ -505,9 +502,9 @@ def audit_input_text(arguments: JsonDict, *, kind: str = "input") -> JsonDict:
         blockers.append("charge_multiplicity_missing")
     if len(sections) == 1 and not checkpoint_geometry:
         lines = text.splitlines()
-        index = cartesian_charge_index(lines)
-        if index is not None:
-            for row in lines[index + 1:]:
+        charge_index = cartesian_charge_index(lines)
+        if charge_index is not None:
+            for row in lines[charge_index + 1:]:
                 if not row.strip():
                     break
                 fields = row.split()
@@ -1100,6 +1097,8 @@ def _saddle_evidence(kind: str, arguments: JsonDict, parsed: JsonDict) -> list[s
     except ValueError as exc:
         if str(exc) == "gaussian_saddle_cartesian_force_review":
             return [str(exc)]
+        return ["gaussian_saddle_optimization_or_frequency_unverified"]
+    if not isinstance(record, dict):
         return ["gaussian_saddle_optimization_or_frequency_unverified"]
     modes = record["frequencies_cm1"]
     if not record["frames"] or sum(value < 0 for value in modes) != 1:
