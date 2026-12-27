@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 from chem_compute_vasp.calculation_analysis import (
@@ -72,7 +73,7 @@ def analysis_script(*, root, workdir, task, inputs, outputs, timeout, analysis_d
     return "\n".join([
         "set -euo pipefail",
         "python3 - " + quote_linux(json.dumps(config)) + " <<'PY'",
-        "import hashlib, json, math, os, re, shutil, subprocess, sys, tempfile",
+        "import hashlib, json, math, os, re, shutil, subprocess, sys, tempfile, time",
         "from pathlib import Path",
         native,
         helpers,
@@ -269,13 +270,17 @@ def analyze_on_cluster(config):
             raise ValueError("remote_vaspkit_workdir_unavailable_or_unsafe")
         inputs = {}
         input_identity = {}
-        for name in config["inputs"]:
+
+        def bind(name):
             path = source / name
             if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
                 raise ValueError("remote_vaspkit_input_missing_or_unsafe:" + name)
             stat = path.stat()
             inputs[name] = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
             input_identity[name] = {"sha256": _table_digest(path), "bytes": stat.st_size, "path": str(path)}
+
+        for name in config["inputs"]:
+            bind(name)
         task = config["task"]
         timeout = config["timeout"]
         destination = Path(config["analysis_dir"])
@@ -283,10 +288,25 @@ def analyze_on_cluster(config):
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*_\d{2,}", destination.name)):
             raise ValueError("remote_vaspkit_analysis_directory_invalid")
         dos = vaspkit_source_tables(source, task) if "DOSCAR" in inputs and "INCAR" in inputs else None
-        scratch = Path(tempfile.mkdtemp(prefix="chem-vaspkit-" + task + "-"))
-        for name in inputs:
-            (scratch / name).symlink_to(source / name)
-        output = _run_vaspkit(scratch, ["vaspkit", "-task", task], timeout=timeout)
+        deadline = time.monotonic() + timeout
+        while True:
+            scratch = Path(tempfile.mkdtemp(prefix="chem-vaspkit-" + task + "-"))
+            for name in inputs:
+                (scratch / name).symlink_to(source / name)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError("remote_vaspkit_timeout")
+            try:
+                output = _run_vaspkit(scratch, ["vaspkit", "-task", task], timeout=remaining)
+                break
+            except ValueError as exc:
+                # Some 1.3.0 binaries also probe PROCAR for total DOS. Avoid
+                # hashing a large projection file unless this build needs it.
+                if (str(exc) != "vaspkit_procar_required" or task not in {"111", "116"}
+                        or "PROCAR" in inputs or not (source / "PROCAR").exists()):
+                    raise
+                bind("PROCAR")
+                shutil.rmtree(str(scratch))
         version = vaspkit_version_from_output(output)
         for name, identity in inputs.items():
             path = source / name

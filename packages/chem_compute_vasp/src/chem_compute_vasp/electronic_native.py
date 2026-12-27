@@ -19,7 +19,11 @@ def spectral_lines(path, *, keep_blank_prefix=0, contents=None):
     with (open_grid(path) if contents is None else BytesIO(contents)) as stream:
         def iter_lines():
             line_number = 0
-            while line := stream.readline(MAX_LINE_BYTES + 1):
+            # Also shipped to VASPKIT hosts with Python 3.6.
+            while True:
+                line = stream.readline(MAX_LINE_BYTES + 1)
+                if not line:
+                    break
                 line_number += 1
                 if len(line) > MAX_LINE_BYTES:
                     raise ValueError("spectral_line_byte_limit")

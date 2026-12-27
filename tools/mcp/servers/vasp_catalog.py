@@ -684,7 +684,15 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     },
                     "modeling_request": {
                         "type": "object",
-                        "description": "For task_family=convergence, supply source_structure, increasing values and axis encut, kpoints, vacuum, layers (add vacuum_angstrom), supercell, volume (EOS), or encut_kpoints (values with two encut and two kpoints levels). Preflight previews bundles. Acceptance checks each generated directory. Keep OUTCAR plain and provide exactly one of vasprun.xml or vasprun.xml.gz.",
+                        "description": (
+                            "For task_family=convergence, supply source_structure, increasing values and axis encut, "
+                            "kpoints, vacuum, layers (add vacuum_angstrom), supercell, volume (EOS), or encut_kpoints "
+                            "(values with two encut and two kpoints levels). Fixed-geometry encut, kpoints and "
+                            "encut_kpoints scans without surface references accept selective_dynamics_flags "
+                            "(N x 3 direct-axis booleans, true for mobile). Fully fixed atoms must match the snapshot. "
+                            "Preflight previews bundles. Acceptance checks each generated directory. "
+                            "Keep OUTCAR plain and provide exactly one of vasprun.xml or vasprun.xml.gz."
+                        ),
                     },
                     "analysis_parameters": {
                         "type": "object",
@@ -1987,7 +1995,10 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_potcar_verify_order",
-            description="Strictly verify POSCAR element order against POTCAR VRHFIN/TITEL entries.",
+            description=(
+                "Verify POSCAR element order against POTCAR VRHFIN/TITEL entries. "
+                "Remote verification requires the same task directory and the exact filename POTCAR."
+            ),
             input_schema=object_schema(
                 {
                     "poscar_path": {"type": "string"},
@@ -2055,11 +2066,11 @@ def execution_tools(_handlers) -> list[ToolSpec]:
                     "reference_state_ref": {"type": "string"},
                     "method_profile_ref": {"type": "string"},
                     "structure_package_ref": {"type": "string"},
-                    "vacuum_angstrom": {"type": "number"},
-                    "vacuum_minimum_angstrom": {"type": "number"},
+                    "vacuum_angstrom": {"type": "number", "minimum": 0},
+                    "vacuum_minimum_angstrom": {"type": "number", "minimum": 0},
                     "coverage_known": {"type": "boolean"},
                     "kpoint_density_ok": {"type": "boolean"},
-                    "force_threshold_ev_per_ang": {"type": "number"},
+                    "force_threshold_ev_per_ang": {"type": "number", "exclusiveMinimum": 0, "default": 0.05},
                 },
                 required=[
                     "task_id",

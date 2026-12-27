@@ -104,6 +104,8 @@ def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> 
         if not _positive(request.get("vacuum_angstrom")):
             raise ValueError("layers_require_fixed_vacuum_angstrom")
     observable = parameters.get("observable")
+    if axis in ("encut", "kpoints") and not observable:
+        allowed.add("selective_dynamics_flags")
     required = {"policy"}
     tolerance_key = "tolerance_ev_per_atom"
     if observable in ("surface_energy", "adsorption_energy"):
@@ -255,6 +257,8 @@ def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> 
             if coefficient < parameters.get("adsorbed_faces", 0):
                 raise ValueError("adsorbed_faces_exceed_molecule_count")
             meta.update(area_angstrom2=area, reference_coefficient=coefficient)
+        if "selective_dynamics_flags" in request:
+            meta["selective_dynamics_flags"] = request["selective_dynamics_flags"]
         series.append(_entry(key, snapshot, meta))
         if observable == "adsorption_energy":
             clean = _snapshot_with_constraints(atoms[atoms.get_tags() == 0], key + "-clean")
@@ -283,7 +287,7 @@ def _cutoff_mesh_series(request: dict[str, Any], parameters: dict[str, Any]) -> 
     from itertools import product
 
     tolerances = {"tolerance_ev_per_atom", "interaction_tolerance_ev_per_atom"}
-    if (set(request) != {"request_id", "source_structure", "axis", "values"}
+    if (set(request) - {"selective_dynamics_flags"} != {"request_id", "source_structure", "axis", "values"}
             or set(parameters) - _review_parameters("encut_kpoints", parameters) != {"policy", *tolerances}
             or any(not _positive(parameters[key]) for key in tolerances)):
         raise ValueError("invalid_cutoff_mesh_review_parameters")
@@ -302,7 +306,9 @@ def _cutoff_mesh_series(request: dict[str, Any], parameters: dict[str, Any]) -> 
     source = LocalStructureSnapshot.model_validate(request["source_structure"])
     if not all(source.pbc) or not source.species:
         raise ValueError("periodic_source_required")
+    constraints = {k: request[k] for k in ("selective_dynamics_flags",) if k in request}
     return [_entry(f"point-{index:03d}", source, {
+        **constraints,
         "role": "scan", "axis": "encut_kpoints", "value": {"encut": cutoff, "kpoints": mesh},
     }) for index, (cutoff, mesh) in enumerate(product(cutoffs, meshes))]
 
@@ -745,6 +751,8 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
         key = entry["key"]
         point = {"key": key, "value": entry["metadata"]["value"], "role": entry["metadata"]["role"],
                  "structure_sha256": entry["structure"]["content_sha256"]}
+        if "selective_dynamics_flags" in entry["metadata"]:
+            point["selective_dynamics_flags"] = entry["metadata"]["selective_dynamics_flags"]
         if preflight:
             point["input_bundle_arguments"] = {"poscar_content": entry["poscar"], **point_input(entry)}
             return point, None, False, None, 0
@@ -817,6 +825,8 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
                 review_artifacts = ["KPOINTS", xml_name]
             elif reason.startswith("convergence_collected_incar_mismatch") or reason == "convergence_actual_encut_mismatch":
                 review_artifacts = ["INCAR", xml_name]
+            elif reason == "invalid_selective_dynamics_flags":
+                review_artifacts = ["POSCAR", "CONTCAR"]
             elif reason.startswith("specialized_output_") and reason.endswith("mismatch"):
                 review_artifacts = ["POSCAR", "CONTCAR", xml_name]
             else:
@@ -1308,8 +1318,22 @@ def _entry(key: Any, snapshot: Any, metadata: Any) -> Any:
     from ase.io.vasp import write_vasp
 
     output = StringIO()
+    atoms = snapshot_to_ase(snapshot)
+    if "selective_dynamics_flags" in metadata:
+        from ase.constraints import FixScaled
+
+        # LocalStructureSnapshot binds whole fixed atoms. Additional axis
+        # masks are meaningful only on scans with unchanged atom order.
+        flags = np.asarray(metadata["selective_dynamics_flags"], dtype=object)
+        if (flags.shape != (len(atoms), 3) or any(type(v) is not bool for v in flags.flat)
+                or set(np.flatnonzero(~flags.astype(bool).any(axis=1)))
+                != {i for group in snapshot.constraints for i in group}):
+            raise ValueError("invalid_selective_dynamics_flags")
+        partial = [FixScaled(i, mask=np.logical_not(row).tolist())
+                   for i, row in enumerate(flags) if any(row) and not all(row)]
+        atoms.set_constraint([*atoms.constraints, *partial])
     # Keep the exact generated atom order, including repeated element blocks.
-    write_vasp(output, snapshot_to_ase(snapshot), direct=True, sort=False)
+    write_vasp(output, atoms, direct=True, sort=False)
     return {"key": key, "structure": snapshot.model_dump(mode="json"),
             "poscar": output.getvalue(), "metadata": metadata}
 
@@ -1393,6 +1417,7 @@ def read_specialized_observation(directory: str, entry: dict[str, Any], *, obser
     from pymatgen.io.vasp.outputs import Vasprun
 
     from chem_compute_vasp.force_metrics import max_mobile_force
+    from chem_compute_vasp.structure_review_vasp_input import validate_vasp_selective_flags
 
     root = Path(directory)
     expected = LocalStructureSnapshot.model_validate(entry["structure"])
@@ -1407,7 +1432,12 @@ def read_specialized_observation(directory: str, entry: dict[str, Any], *, obser
         raise ValueError("specialized_outcar_electronic_unconverged")
     xml_path = root / _static_xml_name(root)
     xml_sha256 = _check_final_calculation_xml(xml_path, observe_xml_read)
-    poscar = Poscar.from_file(root / "POSCAR", check_for_potcar=False)
+    def read_poscar(name):
+        raw = (root / name).read_bytes()
+        validate_vasp_selective_flags(raw.splitlines())
+        return Poscar.from_str(raw.decode("utf-8"))
+
+    poscar = read_poscar("POSCAR")
     run = Vasprun(xml_path, parse_dos=False, parse_eigen=False,
                   parse_projected_eigen=False, parse_potcar_file=False,
                   exception_on_bad_xml=True)
@@ -1421,8 +1451,18 @@ def read_specialized_observation(directory: str, entry: dict[str, Any], *, obser
     axis = metadata.get("axis")
     value = metadata.get("value")
     cutoff = value["encut"] if axis == "encut_kpoints" else value if axis == "encut" else None
-    if cutoff is not None and run.parameters.get("ENCUT") != cutoff:
-        raise ValueError("convergence_actual_encut_mismatch")
+    # In VASP 6 the effective plane-wave cutoff can be named ENMAX in
+    # <parameters>. The <incar> echo alone cannot verify an executed scan.
+    executed = dict(run.parameters)
+    if "axis" in metadata or phonon_force_series:
+        effective = executed.get("ENCUT", executed.get("ENMAX"))
+        if effective is not None or cutoff is not None:
+            if not _positive(effective) or any(
+                other is not None and other != effective
+                for other in (executed.get("ENMAX"), run.incar.get("ENCUT"), cutoff)
+            ):
+                raise ValueError("convergence_actual_encut_mismatch")
+            executed["ENCUT"] = effective
     if ("axis" in metadata or phonon_force_series) and not getattr(run, "kpoints", None):
         raise ValueError("convergence_actual_mesh_missing")
     expected_mesh = metadata.get("reference_kpoints", metadata.get("value") if metadata.get("axis") == "kpoints" else None)
@@ -1433,7 +1473,7 @@ def read_specialized_observation(directory: str, entry: dict[str, Any], *, obser
     if "axis" in metadata or phonon_force_series:
         written = Incar.from_file(root / "INCAR")
         for tag in ("NSW", "IBRION", *_METHOD_TAGS):
-            if tag in written and written[tag] != run.parameters.get(tag, run.incar.get(tag)):
+            if tag in written and written[tag] != executed.get(tag, run.incar.get(tag)):
                 raise ValueError("convergence_collected_incar_mismatch:" + tag)
         planned_mesh = Kpoints.from_file(root / "KPOINTS")
         if (planned_mesh.style.name not in {"Gamma", "Monkhorst"}
@@ -1441,7 +1481,7 @@ def read_specialized_observation(directory: str, entry: dict[str, Any], *, obser
                 or not np.array_equal(planned_mesh.kpts, run.kpoints.kpts)
                 or not np.allclose(planned_mesh.kpts_shift, run.kpoints.kpts_shift, rtol=0, atol=1e-10)):
             raise ValueError("convergence_collected_kpoints_mismatch")
-    contcar = Poscar.from_file(root / "CONTCAR", check_for_potcar=False)
+    contcar = read_poscar("CONTCAR")
 
     def constraint_mask(structure_file):
         if structure_file.selective_dynamics is None:
@@ -1488,7 +1528,7 @@ def read_specialized_observation(directory: str, entry: dict[str, Any], *, obser
             raise ValueError("relaxed_clean_residual_force_too_large")
         evidence["active_max_force_ev_per_ang"] = maximum
     if "axis" in metadata or phonon_force_series:
-        fixed = {key: run.parameters.get(key, run.incar.get(key)) for key in _METHOD_TAGS}
+        fixed = {key: executed.get(key, run.incar.get(key)) for key in _METHOD_TAGS}
         evidence["executed_scan_settings"] = {"ENCUT": fixed["ENCUT"], "mesh": list(run.kpoints.kpts[0])}
         fixed["potcar"] = list(run.potcar_symbols or [])
         if axis in {"encut", "encut_kpoints"} and "reference_coefficient" not in metadata:

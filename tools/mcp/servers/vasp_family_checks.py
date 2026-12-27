@@ -840,7 +840,9 @@ def vasp_family_result(
             from chem_compute_vasp.aimd_trajectory import aimd_method_tags
 
             method_tags = aimd_method_tags(incar, result["details"]["trajectory"])
-        review_outcar_method(effective_settings, method_tags, result)
+        review_outcar_method(
+            effective_settings, method_tags, result, ionic_settings=observed_outcar.get("ionic_settings")
+        )
         if options and "interface_readback" in options:
             from chem_compute_vasp.interface_readback import interface_readback
 

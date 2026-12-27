@@ -7,9 +7,9 @@ import stat
 import tempfile
 from collections.abc import Callable
 from datetime import UTC, datetime
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from pathlib import Path
-from typing import ClassVar
+from typing import BinaryIO, ClassVar
 
 from chem_compute_core.authorization import (
     AuthorizationTicketModel,
@@ -268,15 +268,14 @@ class ImmutableVaspStagingService:
             created = True
             _assert_safe_existing_directory(target)
             for binding in self._expected_source_manifest.files:
-                source_path = source / binding.label
-                data = _read_safe_file(
-                    source_path,
-                    expected_sha256=binding.sha256,
-                    mismatch_prefix="source",
-                )
                 destination = target / binding.label
                 with destination.open("xb") as handle:
-                    handle.write(data)
+                    _verify_staging_file(
+                        source / binding.label,
+                        expected_sha256=binding.sha256,
+                        mismatch_prefix="source",
+                        destination=handle,
+                    )
                     handle.flush()
                     os.fsync(handle.fileno())
             readback = self.readback(staged_locator=target)
@@ -1086,24 +1085,35 @@ def _path_is_link_or_reparse(path: Path) -> bool:
     return bool(attributes & reparse_flag)
 
 
-def _read_safe_file(
+def _verify_staging_file(
     path: Path,
     *,
     expected_sha256: str,
     mismatch_prefix: str,
-) -> bytes:
+    destination: BinaryIO | None = None,
+) -> str:
+    """Bound memory for restart files and hash the same bytes sent to staging."""
     _assert_path_chain_safe(path)
     if not path.is_file():
         raise QualificationBoundaryError(f"{mismatch_prefix}_file_unavailable:{path.name}")
     try:
-        data = path.read_bytes()
+        with path.open("rb") as source:
+            if destination is None:
+                digest = file_digest(source, "sha256")
+            else:
+                digest = sha256()
+                while chunk := source.read(256 * 1024):
+                    digest.update(chunk)
+                    destination.write(chunk)
     except OSError as exc:
-        raise QualificationBoundaryError(f"{mismatch_prefix}_file_read_failed:{path.name}") from exc
+        action = "read" if destination is None else "copy"
+        raise QualificationBoundaryError(f"{mismatch_prefix}_file_{action}_failed:{path.name}") from exc
     if _path_is_link_or_reparse(path):
         raise QualificationBoundaryError(f"staging_path_link_or_reparse:{path}")
-    if sha256(data).hexdigest() != expected_sha256:
+    actual = digest.hexdigest()
+    if actual != expected_sha256:
         raise QualificationBoundaryError(f"{mismatch_prefix}_file_hash_mismatch:{path.name}")
-    return data
+    return actual
 
 
 def _read_submission_manifest(
@@ -1122,7 +1132,7 @@ def _read_submission_manifest(
         raise QualificationBoundaryError(f"{mismatch_prefix}_file_set_mismatch")
     actual_bindings: list[SubmissionHashBinding] = []
     for binding in expected.files:
-        data = _read_safe_file(
+        actual = _verify_staging_file(
             locator / binding.label,
             expected_sha256=binding.sha256,
             mismatch_prefix=mismatch_prefix,
@@ -1130,7 +1140,7 @@ def _read_submission_manifest(
         actual_bindings.append(
             SubmissionHashBinding(
                 label=binding.label,
-                sha256=sha256(data).hexdigest(),
+                sha256=actual,
             )
         )
     return SubmissionInputManifest.issue(

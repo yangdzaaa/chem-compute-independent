@@ -398,10 +398,24 @@ def vasp_potcar_verify_order(arguments: JsonDict) -> JsonDict:
     from servers.vasp_values import is_remote_backend, path_name, path_parent
 
     if is_remote_backend(arguments.get("backend")):
-        target = normalize_remote_target(optional_string(arguments.get("target")))
         source_poscar = str(arguments["poscar_path"])
         source_potcar = str(arguments["potcar_path"])
         source_workdir = path_parent(source_poscar)
+        # The redacted proxy and integrity metadata describe only the task's
+        # own POTCAR. Never attribute them to a different requested source.
+        if (
+            path_parent(source_potcar) != source_workdir
+            or path_name(source_potcar) != "POTCAR"
+            or source_potcar.endswith(("/", "\\"))
+            or source_poscar.endswith(("/", "\\"))
+        ):
+            return {
+                "status": "invalid", "backend": "remote",
+                "problems": ["remote_potcar_path_not_in_snapshot"],
+                "poscar_path": source_poscar, "potcar_path": source_potcar,
+                "can_promote_to_success": False,
+            }
+        target = normalize_remote_target(optional_string(arguments.get("target")))
         snapshot = snapshot_remote_single_vasp_workdir(
             source_workdir=source_workdir,
             target=target,

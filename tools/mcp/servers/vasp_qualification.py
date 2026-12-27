@@ -124,7 +124,7 @@ def vasp_real_adsorption_qualify(arguments: JsonDict) -> JsonDict:
             ),
             coverage_known=bool(arguments.get("coverage_known", False)),
             kpoint_density_ok=bool(arguments.get("kpoint_density_ok", False)),
-            force_threshold_ev_per_ang=float(arguments.get("force_threshold_ev_per_ang") or 0.05),
+            force_threshold_ev_per_ang=float(arguments.get("force_threshold_ev_per_ang", 0.05)),
         )
         package = analyze_vasp_real_adsorption_outputs(request)
     except (KeyError, TypeError, ValueError, ValidationError) as error:

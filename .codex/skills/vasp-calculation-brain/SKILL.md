@@ -152,6 +152,8 @@ Every calculation recommendation in prose or a handoff carries `value`, `role`, 
 
 ## Scientific gates
 
+For DOS and band-gap comparisons, bind the projection files, spin channels and energy reference to the same static calculation. Agreement between VASPKIT versions tests extraction on that k mesh. It does not establish k-point convergence or an optical gap.
+
 For short pilots inspect `central_seconds` from `scripts/review_runtime.py walltime`. Use
 the unrounded estimate including the requested margin for budget and continuation
 decisions. Half-hour display rounding can exceed a short allocation. `links_needed`

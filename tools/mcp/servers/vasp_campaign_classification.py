@@ -50,7 +50,7 @@ def classify_vasp_campaign_local(arguments: JsonDict) -> JsonDict:
 
 def classify_vasp_campaign_dag(arguments: JsonDict) -> JsonDict:
     from servers.vasp_campaign_paths import join_remote_or_local_path
-    from servers.vasp_values import resolve_vasp_backend
+    from servers.vasp_values import is_remote_backend, resolve_vasp_backend
 
     campaign = classify_vasp_campaign(arguments)
     stage_rules = normalize_vasp_stage_rules(
@@ -59,9 +59,9 @@ def classify_vasp_campaign_dag(arguments: JsonDict) -> JsonDict:
     )
     finish_policy = dict(arguments.get("finish_policy") or {})
     backend = str(campaign.get("backend") or resolve_vasp_backend(arguments))
-    target = normalize_remote_target(
-        optional_string(campaign.get("target") or arguments.get("target"))
-    )
+    target = None
+    if is_remote_backend(backend):
+        target = normalize_remote_target(optional_string(campaign.get("target") or arguments.get("target")))
     tasks = []
     summary = empty_vasp_stage_summary()
     for task in campaign.get("tasks", []):
