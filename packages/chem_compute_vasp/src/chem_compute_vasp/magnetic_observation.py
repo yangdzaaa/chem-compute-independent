@@ -1,4 +1,4 @@
-"""Read the final spinor-frame magnetization tables from VASP OUTCAR."""
+"""Read the final collinear or spinor-frame magnetization tables from VASP OUTCAR."""
 
 from __future__ import annotations
 
@@ -48,35 +48,56 @@ def soc_energy_resolution(energies: dict[str, float], resolutions: dict[str, flo
     return {"lowest_printed_label": minimum, "relative_resolution": rows}
 
 
-def spinor_moment_collector():
-    """Attach spinor table parsing to the caller's existing OUTCAR scan."""
+def magnetization_collector(*, collinear: bool = False):
+    """Attach table parsing to the caller's OUTCAR scan, retaining only the final iteration."""
     totals: dict[str, tuple[int, float, float]] = {}
     counts: dict[str, int] = {}
+    moments: list[float] = []
+    spin_conflict = False
+    columns = None
     axis = None
     rows = 0
     summed = 0.0
     valid = False
 
     def consume(text: str) -> None:
-        nonlocal axis, rows, summed, valid
+        nonlocal axis, rows, summed, valid, spin_conflict, columns
         for line in text.splitlines():
-            if re.search(r"^\s*vasp\.\d|\bIteration\s+\d+\(\s*\d+\)", line):
+            header = re.match(r"\s*vasp\.\d", line)
+            if header:
+                spin_conflict = False
+            if header or re.search(r"\bIteration\s+\d+\(\s*\d+\)", line):
                 totals.clear()
                 counts.clear()
+                moments.clear()
                 axis = None
+            if collinear and "=" in line and re.search(
+                r"\b(?:ISPIN\s*=\s*1\b|(?:LSORBIT|LNONCOLLINEAR)\s*=\s*\.?T)", line, re.I
+            ):
+                spin_conflict = True
             if match := re.fullmatch(r"\s*magnetization\s+\(([xyz])\)\s*", line, re.I):
                 axis = match[1].lower()
                 counts[axis] = counts.get(axis, 0) + 1
                 totals.pop(axis, None)
                 rows, summed, valid = 0, 0.0, True
+                columns = None
                 continue
             if axis is None:
                 continue
             fields = line.split()
+            if collinear and fields[:3] == ["#", "of", "ion"]:
+                columns = len(fields) - 2
+                valid &= columns >= 3 and fields[-1] == "tot"
+                continue
+            if collinear and rows and (not fields or (not fields[0].isdigit() and fields[0] != "tot")):
+                if not line.strip().startswith("-"):
+                    axis = None
+                continue
             if not fields or (not fields[0].isdigit() and fields[0] != "tot"):
                 continue
             try:
-                if len(fields) < 5 or not all(math.isfinite(float(token)) for token in fields[1:]):
+                width_ok = len(fields) == columns if collinear else len(fields) >= 5
+                if not width_ok or not all(math.isfinite(float(token)) for token in fields[1:]):
                     raise ValueError
                 value = float(fields[-1])
             except ValueError:
@@ -91,11 +112,23 @@ def spinor_moment_collector():
                 rows += 1
                 valid = valid and int(fields[0]) == rows
                 summed += value
+                if collinear:
+                    moments.append(value)
 
     def result(summary: JsonDict) -> JsonDict:
         if summary["truncated"] or not summary["source_unchanged"]:
             raise ValueError("magnetic_outcar_changed_or_truncated")
         ions = summary["nions"] or 0
+        if collinear:
+            if not summary["completed"] or summary["error_markers"] or not summary["electronic_cycles"]["last_cycle_converged"]:
+                raise ValueError("completed_scf_required_for_site_magnetization")
+            if spin_conflict or counts != {"x": 1}:
+                raise ValueError("final_collinear_magnetization_table_required")
+            # VASP omits the 'tot' row for a single ion.
+            if (not valid or not ions or len(moments) != ions or ("x" not in totals and ions != 1)
+                    or ("x" in totals and abs(totals["x"][1] - summed) > 0.00051 * (ions + 1))):
+                raise ValueError("complete_site_magnetization_table_required")
+            return {"moments_mu_b": moments, "outcar_sha256": summary["source_sha256"]}
         if (ions < 1 or set(totals) != {"x", "y", "z"} or set(counts.values()) != {1}
                 or any(rows != ions or abs(value - summed) > 0.00051 * (ions + 1)
                        for rows, value, summed in totals.values())):

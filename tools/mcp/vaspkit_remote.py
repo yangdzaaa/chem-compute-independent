@@ -52,7 +52,7 @@ def analysis_script(*, root, workdir, task, inputs, outputs, timeout, analysis_d
     config = {"root": root, "workdir": workdir, "task": task,
               "inputs": inputs, "outputs": outputs, "timeout": timeout, "analysis_dir": analysis_dir}
     native = ""
-    if "EIGENVAL" in inputs:
+    if "DOSCAR" in inputs and "INCAR" in inputs:
         # These are uncompressed, fixed-name files. Ship the same bounded
         # readers without requiring a package installation on the cluster.
         native = "\n".join([
@@ -61,13 +61,13 @@ def analysis_script(*, root, workdir, task, inputs, outputs, timeout, analysis_d
             f"MAX_LINE_BYTES = {MAX_LINE_BYTES}",
             "def open_grid(path): return path.open('rb')",
             remote_python_functions(
-                spectral_lines, numbers, parse_doscar, parse_eigenval,
+                spectral_lines, numbers, parse_doscar, parse_eigenval, incar_values,
                 observe_outcar_completion, vaspkit_source_tables,
             ),
         ])
     helpers = remote_python_functions(
         vaspkit_task_error, vaspkit_version_from_output, _run_vaspkit,
-        vaspkit_table_summary, vaspkit_band_gap_summary, _table_digest, analyze_on_cluster,
+        vaspkit_table_summary, dos_table_blocker, vaspkit_band_gap_summary, _table_digest, analyze_on_cluster,
     )
     return "\n".join([
         "set -euo pipefail",
@@ -86,6 +86,16 @@ def vaspkit_source_tables(source, task):
     dos = parse_doscar(source / "DOSCAR")
     if not dos["total_dos_complete"] or dos["total_dos_columns"] not in (3, 5):
         raise ValueError("vaspkit_doscar_incomplete")
+    with (source / "INCAR").open("rb") as stream:
+        settings = stream.read(1024 * 1024 + 1)
+    if len(settings) > 1024 * 1024:
+        raise ValueError("vaspkit_incar_size_limit")
+    tags = incar_values(settings.decode("utf-8", "replace"))
+    spinor = any(tags.get(tag, "").strip(".").upper() in {"T", "TRUE", "1", "YES"}
+                 for tag in ("LSORBIT", "LNONCOLLINEAR"))
+    spin = "1" if spinor else tags.get("ISPIN")
+    if spin in {"1", "2"} and 1 + 2 * int(spin) != dos["total_dos_columns"]:
+        raise ValueError("vaspkit_spin_channels_mismatch")
     if task in {"911", "211", "252"}:
         bands = parse_eigenval(source / "EIGENVAL")
         if not bands["band_table_complete"]:
@@ -95,15 +105,50 @@ def vaspkit_source_tables(source, task):
     if task == "911":
         state = {"completed": False, "reached_required_accuracy": False}
         with (source / "OUTCAR").open("rb") as stream:
-            stream.seek(max(0, (source / "OUTCAR").stat().st_size - 65536))
-            observe_outcar_completion(state, stream.read(65536).decode("utf-8", "replace"))
+            block = stream.read(1024 * 1024)
+            header = block.decode("utf-8", "replace")
+            # Never compare the first run's dimensions to another run's
+            # completion marker. Keep only the partial line and a short tail.
+            runs, partial, tail = 0, b"", b""
+            while block:
+                tail = tail[-65536:] + block
+                lines, _, partial = (partial + block).rpartition(b"\n")
+                if len(partial) > MAX_LINE_BYTES:
+                    raise ValueError("vaspkit_outcar_line_too_long")
+                if b"vasp." in lines:
+                    runs += len(re.findall(rb"(?m)^[ \t]*vasp\.\d", lines))
+                block = stream.read(1024 * 1024)
+            if runs + bool(re.match(rb"[ \t]*vasp\.\d", partial)) > 1:
+                raise ValueError("vaspkit_multiple_outcar_runs")
+            observe_outcar_completion(state, tail[-65536:].decode("utf-8", "replace"))
         if not state["completed"]:
             raise ValueError("vaspkit_outcar_incomplete")
+        # Check VASP's execution echoes, not the user's commented input listing.
+        dimensions = re.search(r"k-points\s+NKPTS\s*=\s*(\d+).*?\bNBANDS\s*=\s*(\d+)", header)
+        if dimensions:
+            for field, count, observed in (
+                ("NKPTS", bands["kpoint_count"], dimensions[1]),
+                ("NBANDS", bands["band_count"], dimensions[2]),
+            ):
+                if int(observed) != count:
+                    raise ValueError("vaspkit_outcar_spectrum_mismatch:" + field)
+        nedos = re.search(r"number of dos\s+NEDOS\s*=\s*(\d+)", header)
+        if nedos and int(nedos[1]) != dos["point_count"]:
+            raise ValueError("vaspkit_outcar_spectrum_mismatch:NEDOS")
+        ispin = re.search(r"(?m)^\s*ISPIN\s*=\s*([12])\s+spin polarized", header)
+        if ispin and not spinor and int(ispin[1]) != bands["spin_channels"]:
+            raise ValueError("vaspkit_spin_channels_mismatch")
+        ibrion = re.search(r"(?m)^\s*IBRION\s*=\s*(-?\d+)\s+ionic relax", header)
+        if (ibrion[1] if ibrion else tags.get("IBRION")) in {"5", "6", "7", "8"}:
+            raise ValueError("vaspkit_response_not_static_spectrum")
+        if ibrion and tags.get("IBRION") and ibrion[1] != tags["IBRION"]:
+            raise ValueError("vaspkit_outcar_spectrum_mismatch:IBRION")
     return dos
 
 
 def vaspkit_table_summary(name, lines):
     rows = 0
+    grid = hashlib.sha256() if "DOS" in name else None
     last_row = None
     label_header = False
     for raw in lines:
@@ -123,15 +168,37 @@ def vaspkit_table_summary(name, lines):
             raise ValueError("vaspkit_table_unparseable:" + name)
         if last_row is not None and (
             len(row) != len(last_row)
-            or ("DOS" in name and row[0] <= last_row[0])
+            or (grid is not None and row[0] <= last_row[0])
         ):
             raise ValueError("vaspkit_table_unparseable:" + name)
+        if grid is not None:
+            # Compare all printed energies, independent of whitespace and signed zero.
+            grid.update(((row[0] or 0.0).hex() + "\n").encode("ascii"))
         rows += 1
         last_row = row
     min_rows = 2 if name in {"BAND.dat", "REFORMATTED_BAND.dat"} else 1
     if rows < min_rows or (name == "KLABELS" and not label_header):
         raise ValueError("vaspkit_table_unparseable:" + name)
-    return {"rows": rows, "last_abscissa": last_row[0], "last_ordinates": last_row[1:5]}
+    result = {"rows": rows, "last_abscissa": last_row[0], "last_ordinates": last_row[1:5]}
+    if grid is not None:
+        result.update(energy_grid_sha256=grid.hexdigest(), columns=len(last_row))
+    return result
+
+
+def dos_table_blocker(task, summaries, dos=None):
+    if task not in {"111", "116"}:
+        return None
+    counts = {item["rows"] for item in summaries}
+    if len(counts) != 1:
+        return "vaspkit_dos_output_length_mismatch"
+    if len({item["energy_grid_sha256"] for item in summaries}) != 1:
+        return "vaspkit_dos_output_grid_mismatch"
+    if dos and dos["point_count"] not in counts:
+        return "vaspkit_dos_output_length_mismatch"
+    widths = {item["columns"] for item in summaries}
+    if len(widths) != 1 or (task == "111" and dos and (dos["total_dos_columns"] + 1) // 2 not in widths):
+        return "vaspkit_dos_output_columns_mismatch"
+    return None
 
 
 def vaspkit_band_gap_summary(output, fermi=None):
@@ -215,7 +282,7 @@ def analyze_on_cluster(config):
         if (destination.parent != root / "analyses" or destination.resolve() != destination
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*_\d{2,}", destination.name)):
             raise ValueError("remote_vaspkit_analysis_directory_invalid")
-        dos = vaspkit_source_tables(source, task) if "EIGENVAL" in inputs else None
+        dos = vaspkit_source_tables(source, task) if "DOSCAR" in inputs and "INCAR" in inputs else None
         scratch = Path(tempfile.mkdtemp(prefix="chem-vaspkit-" + task + "-"))
         for name in inputs:
             (scratch / name).symlink_to(source / name)
@@ -253,8 +320,9 @@ def analyze_on_cluster(config):
                 summary = vaspkit_table_summary(name, file)
             artifacts.append({"name": name, "path": str(path), "size": path.stat().st_size,
                               "sha256": _table_digest(path), "summary": summary, "exists": True})
-        if task in {"111", "116"} and len({item["summary"]["rows"] for item in artifacts}) > 1:
-            raise ValueError("vaspkit_dos_output_length_mismatch")
+        blocker = dos_table_blocker(task, [item["summary"] for item in artifacts], dos)
+        if blocker:
+            raise ValueError(blocker)
         # Preflight the whole set. An existing ITDOS must not leave a new
         # TDOS beside an unrelated result on a blocked retry.
         for item in artifacts:

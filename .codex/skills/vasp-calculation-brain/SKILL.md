@@ -189,6 +189,22 @@ observed reaction endpoint remains useful under its correct branch and label.
 
 ## Adsorption and magnetic controls
 
+先用 `vasp_recommend_task_settings` 指定 `magnetic_order={"mode":"wyckoff"}`，核对输出的元素、Wyckoff 字母和从零开始的位点序号。下例采用常规体心立方 Fe 双原子晶胞，假定两位点同属 `Fe_a`。2 μB 只用于试探初值。分组名称随晶胞和对称性识别而变，换结构后先复查 `groups`。
+
+```json mcp=vasp_recommend_task_settings case=fe_wyckoff
+{"server":"vasp","tool":"vasp_recommend_task_settings","arguments":{"workdir":"/path/to/Fe","task_family":"static","include_element_magmom":true,"magnetic_order":{"mode":"wyckoff","group_moments":{"Fe_a":2.0}}}}
+```
+
+检查 `recommendation.magnetic_order.candidates` 中的平行和反平行初值。共线任务可将审阅后的 `incar_overrides` 交给 [VASP 输入预览](../chem-vasp-real-compute-runbook/SKILL.md#magnetic-seed-preview)。SOC 任务返回 `collinear_candidate_only`，保留标量参考并省略可直接套用的参数。须按 POSCAR 原子顺序和 SAXIS 自旋坐标系指定每个原子的三个分量。按 [MAGMOM](https://www.vasp.at/wiki/MAGMOM) 和 [LNONCOLLINEAR](https://www.vasp.at/wiki/LNONCOLLINEAR) 核对版本，尤其注意 VASP 6.5.0 非共线模式下 `ISPIN=2` 与 `MAGMOM` 的冲突。候选初值和编译成功均不能证明最终磁序或基态。
+
+继承已核对的体相共线磁序时，先用 [位点磁矩检查](../chem-vasp-real-compute-runbook/SKILL.md#collinear-sites) 记录 `outcar_sha256`，逐位核对元素和映射。下例中零基数组 `[0,1]` 按目标 POSCAR 顺序列出来源位点，`scale=1` 保留投影值。按距离传播时可改用 `{"mode":"distance_afm","bulk_workdir":"/path/to/bulk","anchors":{"Fe":0}}`，核对异号近邻距离、冲突和未分配的原子。
+
+```json mcp=vasp_recommend_task_settings case=fe_bulk
+{"server":"vasp","tool":"vasp_recommend_task_settings","arguments":{"workdir":"/path/to/Fe","task_family":"static","magnetic_order":{"mode":"inherit_bulk","bulk_workdir":"/path/to/bulk","bulk_site_map":[0,1],"scale":1}}}
+```
+
+核对 `magnetic_order.source_outcar_sha256` 和审阅时的哈希相同。若结果为 `unavailable` 或 `unresolved`，检查末轮电子收敛、输出完整性、位点对应与锚点。不要用上一轮磁矩替代缺失的末轮磁矩。
+
 Use explicit fragment and anchor maps. In `structure_adsorption_batch_preflight` a `fit_recheck` compares rigid and fitted coordinates in matching atom order. Retain rigid duplicates that separate after fitting. In `structure_build_reaction_complex` use `periodic_search` with project-specific fragment, image, surface and vacuum limits. Check coverage and fixed layers again after expansion. Geometric survival alone cannot establish binding.
 
 For endpoint alignment give `project_vasp_assess` a `scientific_spec.endpoint_alignment` with a verified atom map, stable substrate indices, normal and declared residual tolerance. Review dissociation, migration and spin states separately. Compare spin controls only after reviewing input hashes, NBANDS, numerical settings and execution differences. Distinguish missing mechanistic controls from evidence against a pathway.

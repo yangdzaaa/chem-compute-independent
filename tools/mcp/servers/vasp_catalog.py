@@ -456,7 +456,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                             "force_limit_ev_ang": {"type": "number", "exclusiveMinimum": 0},
                             "project_tasks": {
                                 "type": "object", "additionalProperties": False,
-                                "description": "Local NEB acceptance. Use task IDs from one project's calculation directory. Include both endpoint frequency tasks and temperature_k for fixed-geometry vibrational corrections.",
+                                "description": "Local NEB acceptance requires distinct current calculations from one project and expected_frequency_modes matching the mobile degrees of freedom. Supply both endpoint frequency tasks together with temperature_k for vibrational corrections, or omit all three. Check details.saddle.next_call for missing bindings.",
                                 "properties": {name: {"type": "string", "minLength": 1} for name in (
                                     "path", "initial", "final", "transition_frequency", "initial_frequency", "final_frequency",
                                 )},
@@ -1064,7 +1064,10 @@ def family_gate_tools(_handlers) -> list[ToolSpec]:
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
-                    "include_site_moments": {"type": "boolean"},
+                    "include_site_moments": {
+                        "type": "boolean",
+                        "description": "Read the last completed, electronically converged collinear table with its OUTCAR hash. Check site_magnetization.status independently.",
+                    },
                     "anisotropy_directories": {
                         "type": "array", "minItems": 2, "maxItems": 128, "uniqueItems": True,
                         "items": {"type": "string", "minLength": 1},
@@ -1753,7 +1756,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     },
                     "magnetic_order": {
                         "type": "object",
-                        "description": "Enumerate Wyckoff candidates, inherit bulk moments by site mapping, or propagate AFM from bulk pair distances.",
+                        "description": "Enumerate Wyckoff candidates, inherit bulk moments by site mapping, or propagate AFM from bulk pair distances. These are collinear seeds. SOC candidates omit INCAR overrides and require explicit vectors.",
                         "properties": {
                             "mode": {
                                 "type": "string",
@@ -1766,7 +1769,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                             "symprec_angstrom": {"type": "number", "exclusiveMinimum": 0},
                             "bulk_workdir": {
                                 "type": "string",
-                                "description": "Local bulk calculation or collected copy.",
+                                "description": "Local bulk calculation or collected copy with matching structure and complete, electronically converged final collinear OUTCAR table.",
                             },
                             "bulk_site_map": {
                                 "type": "array",
@@ -1899,7 +1902,10 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                         "type": "object",
                         "additionalProperties": {"type": "string"},
                     },
-                    "incar_overrides": {"type": "object"},
+                    "incar_overrides": {
+                        "type": "object",
+                        "description": "Supply finite MAGMOM values in POSCAR order, one per atom for collinear runs and three for SOC or noncollinear runs. Positive integer repeats such as 2*1.5 are accepted.",
+                    },
                     "parameter_reasons": {
                         "type": "object",
                         "additionalProperties": {"type": "string"},

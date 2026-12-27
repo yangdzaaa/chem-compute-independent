@@ -158,6 +158,8 @@ def local_vaspkit_402_filenames(stdin_text: str | None) -> tuple[str, str] | Non
 
 
 def vaspkit_task_error(output: str) -> str | None:
+    if re.search(r"(?im)^\s*Error:\s+The PROCAR File NOT Exist\b", output):
+        return "vaspkit_procar_required"
     if re.search(r"(?im)^.*(?:atom-indexes to choose.*<=\s*0\]|total atoms:\s*0\s*$)", output):
         return "vaspkit_structure_atom_count_zero"
     if re.search(r"(?im)^.*(?:Error: No atoms were selected|Selections beyond boundaries)", output):
