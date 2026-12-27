@@ -1,5 +1,38 @@
 # Chem Compute shared scientific execution
 
+### CHE 自由能图
+
+只使用同一参考、方法和温度下已有的能量分项。下列教学数据按反应进行顺序给出每个状态相对共同起点的累计能量和累计消耗数。不要输入逐步差值、已校正到目标条件的能量或混合标尺的电位。分别给出基准和各目标的电位标尺。等数质子、电子在固定 RHE 下的 pH 项抵消。不同 pH 下的显式溶剂或带电界面响应不包含在此[固定电荷近似](https://doi.org/10.1021/jp047349j)中。
+
+```json mcp=chem_compute_research_orchestrate case=che-profile
+{
+  "project_root": "/path/to/project",
+  "research_question": "做一张 CHE 自由能图，不要提交",
+  "available_resources": {
+    "free_energy": {
+      "method_profile": "synthetic-HER",
+      "temperature_k": 298.15,
+      "reference_stoichiometry": {"*": {"H2": 0}, "H*": {"H2": -0.5}, "H2 + *": {"H2": -1}},
+      "states": [
+        {"state_id":"*", "temperature_k":298.15, "method_profile":"synthetic-HER", "unit":"eV", "delta_static_ev":0, "delta_frequency_ev":0, "delta_reference_ev":0, "evidence":["synthetic clean surface"]},
+        {"state_id":"H*", "temperature_k":298.15, "method_profile":"synthetic-HER", "unit":"eV", "delta_static_ev":0.2, "delta_frequency_ev":0.04, "delta_reference_ev":-0.04, "evidence":["synthetic hydrogen adsorption"]},
+        {"state_id":"H2 + *", "temperature_k":298.15, "method_profile":"synthetic-HER", "unit":"eV", "delta_static_ev":0, "delta_frequency_ev":0, "delta_reference_ev":0, "evidence":["synthetic evolved hydrogen"]}
+      ],
+      "che_profile": {
+        "basis":"cumulative_from_common_reference",
+        "reference_ref":"synthetic hydrogen reservoir",
+        "reference":{"potential_v":0, "scale":"SHE", "ph":0},
+        "conditions":[{"potential_v":0, "scale":"RHE", "ph":0}, {"potential_v":-0.3, "scale":"RHE", "ph":7}],
+        "counts":{"*":{"electrons":0, "protons":0}, "H*":{"electrons":1, "protons":1}, "H2 + *":{"electrons":2, "protons":2}}
+      }
+    }
+  },
+  "execute": true
+}
+```
+
+已有完整参数时也可以把 `free_energy` 对象直接传给 `chem_compute_project_free_energy`。缺少数据时在重新规划的对应回答中补完整对象。按 `che_profile.state_order` 读取各组能级，基准 `rows` 不变。身份或参考不符时先核实原始状态，解离产物另行归类。将 `che_profile.document` 交给 [绘图工具](../../chem-scientific-visualization/SKILL.md) 的 `save`，再用相同项目和路径 `export`。该图不提供能垒和速率。
+
 For `chem_compute_mp_fetch_many`, supply at most 100 comma-separated identifiers per call.
 For local and WSL commands, use nonempty output paths and pass verification targets
 as paths or pytest node IDs. On `missing_input`, verify that Ruff has input files

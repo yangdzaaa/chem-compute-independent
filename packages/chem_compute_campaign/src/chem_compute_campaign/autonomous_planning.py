@@ -283,7 +283,7 @@ def build_autonomous_research_plan(
     if request.steps and preconditions:
         steps = []
     if _forbids_submission(request.research_question) and any(
-        step.tool_name not in {"chem_compute_project_analyze", "chem_compute_project_status"}
+        step.tool_name not in {"chem_compute_project_analyze", "chem_compute_project_status", "chem_compute_project_free_energy"}
         and not (step.tool_name in {"chem_compute_project_prepare", "chem_compute_project_recover"}
                  and step.arguments.get("execute") is False)
         for step in steps
@@ -390,6 +390,7 @@ def replan_autonomous_research(
         canonical_answers, ensure_ascii=True, sort_keys=True, separators=(",", ":")
     )
     answer_digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    resources = deepcopy(parent.resource_scope)
     materials: list[str] = []
     context: list[dict[str, Any]] = []
     for answer in supplied:
@@ -397,6 +398,8 @@ def replan_autonomous_research(
         if request.reason_code == "materials_or_structure_source":
             values = answer.value if isinstance(answer.value, list) else [answer.value]
             materials.extend(str(value).strip() for value in values)
+        elif request.reason_code in {"che_profile_required", "che_energy_inputs_required"}:
+            resources["free_energy"] = deepcopy(answer.value)
         else:
             context.append({"request_id": answer.request_id, "value": answer.value})
     materials = _unique_strings(materials)
@@ -421,7 +424,7 @@ def replan_autonomous_research(
     child_request = AutonomousResearchRequest(
         research_question=research_question,
         materials=materials,
-        available_resources=deepcopy(parent.resource_scope),
+        available_resources=resources,
         planning_context={
             **parent.planning_context,
             "parent_plan_id": parent.plan_id,
@@ -654,6 +657,13 @@ def _clarification_requests_for_information(
             )
             answer_type = "selection"
             required_for = ["identify-question", "route-selection"]
+        elif reason_code in {"che_profile_required", "che_energy_inputs_required"}:
+            question = (
+                "请提供 free_energy 对象\uff0c包括同一方法和温度的各状态能量分项、来源与参考计量\uff0c"
+                "以及 che_profile 的基准、各状态累计质子和电子消耗数、目标电位标尺和 pH。"
+            )
+            answer_type = "mapping"
+            required_for = ["che_profile"]
         elif reason_code.startswith("execution_route_unavailable:"):
             task_kind = reason_code.split(":", 1)[1]
             question = (

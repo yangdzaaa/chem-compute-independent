@@ -24,7 +24,7 @@ from chem_compute_campaign.research_goal_classification import _positive_goal
 
 _PROJECT_OPERATIONS = {
     "scheduler_status", "project_status", "project_recovery", "input_check",
-    "vasp_relax_static_frequency",
+    "vasp_relax_static_frequency", "che_free_energy",
 }
 
 
@@ -96,6 +96,17 @@ def _project_operation(
     task = _scope_string(scope, "task_id", "logical_task_id")
     if task_kind == "vasp_relax_static_frequency":
         return _vasp_chain(request, root, task, engine)
+    if task_kind == "che_free_energy":
+        inputs = scope.get("free_energy")
+        if not isinstance(inputs, dict) or not isinstance(inputs.get("che_profile"), dict):
+            return [], ["che_profile_required"]
+        required = {"method_profile", "temperature_k", "states", "reference_stoichiometry", "che_profile"}
+        if set(inputs) != required:
+            return [], ["che_energy_inputs_required"]
+        return [AutonomousToolStep(
+            step_id="che_profile", tool_name="chem_compute_project_free_energy",
+            arguments=deepcopy(inputs), stage_kind="analyze",
+        )], []
     args: dict[str, Any] = {"project_root": root, "execute": False}
     if task:
         args["task_id"] = task
@@ -182,6 +193,10 @@ def _explicit_step_conflict(
     }
     for step in request.steps:
         name = step.tool_name
+        if task_kind == "che_free_energy" and (
+            name != "chem_compute_project_free_energy" or not step.arguments.get("che_profile")
+        ):
+            return "requested_operation_conflict"
         if task_kind in {"scheduler_status", "project_status"} and name not in read_tools:
             return "requested_operation_conflict"
         if task_kind in {"quantum_output_analysis", "md_trajectory_analysis"} and name not in analysis_tools:

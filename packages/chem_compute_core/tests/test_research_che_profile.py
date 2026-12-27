@@ -1,0 +1,85 @@
+"""Exercise CHE profiles from the same state records used in molecular handoffs."""
+
+from copy import deepcopy
+
+import pytest
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+from chem_compute_campaign.autonomous_planning import (
+    AutonomousResearchRequest,
+    build_autonomous_research_plan,
+    replan_autonomous_research,
+)
+
+
+def test_che_plan_requests_only_missing_profile():
+    request = AutonomousResearchRequest(
+        research_question="做一张 CHE 自由能图",
+        available_resources={"project_root": "/project"},
+    )
+    plan = build_autonomous_research_plan(request)
+    assert plan.needs_information == ["che_profile_required"]
+    assert not plan.steps
+    answer = profile()
+    revised = replan_autonomous_research(plan, [
+        {"request_id": plan.clarification_requests[0].request_id, "value": answer}
+    ])
+    assert revised.planning_status == "ready"
+    assert revised.steps[0].tool_name == "chem_compute_project_free_energy"
+    assert revised.steps[0].arguments == answer
+
+
+def profile():
+    return skill_example("chem-real-compute-orchestration", "chem_compute_research_orchestrate",
+                         case="che-profile", reference="methods.md")["available_resources"]["free_energy"]
+
+
+def test_che_in_research_and_plot_mcp(tmp_path):
+    request = skill_example("chem-real-compute-orchestration", "chem_compute_research_orchestrate",
+                            case="che-profile", reference="methods.md")
+    request.update(project_root=str(tmp_path), execute=True)
+    with start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}) as proc:
+        initialize_mcp(proc)
+        receipt = call_mcp_tool(proc, "chem_compute_research_orchestrate", request, 2)
+        assert receipt["status"] == "completed"
+        step, = receipt["completed_steps"]
+        assert step["tool_name"] == "chem_compute_project_free_energy"
+        result = step["result"]
+        assert "publication_ready" in result and not result["publication_ready"]
+        first, second = result["che_profile"]["series"]
+        assert first["energies_ev"] == pytest.approx([0.0, 0.2, 0.0])
+        assert second["energies_ev"] == pytest.approx([0.0, -0.1, -0.6])
+        assert [row["delta_g_ev"] for row in result["rows"]] == pytest.approx([0.0, 0.2, 0.0])
+        document = result["che_profile"]["document"]
+        assert document["y_axis"]["unit"] == "eV"
+        assert len(document["datasets"]) == 2
+        left, right = document["datasets"]
+        assert left["points"][1]["x"] < right["points"][0]["x"]
+        assert left["points"][2]["y"] is None
+        checked = call_mcp_tool(proc, "chem_compute_call_tool", {
+            "server": "visualization", "tool": "visualization_scientific_plot",
+            "arguments": {"operation": "validate", "project_root": str(tmp_path), "document": document},
+        }, 3)
+        assert checked["result"]["status"] == "valid"
+        assert checked["result"]["figure_identity"] == result["che_profile"]["figure_identity"]
+
+
+def test_che_shift_reference_and_input_checks():
+    from chem_compute_campaign.free_energy_profile import che_profile
+
+    data = profile()
+    options = data["che_profile"]
+    baseline = {"temperature_k": data["temperature_k"], "method_profile": data["method_profile"],
+                "rows": [dict(row, delta_g_ev=row["delta_static_ev"]) for row in data["states"]]}
+    original = deepcopy(baseline)
+    options["conditions"][0].update(scale="SHE", ph=1.0)
+    corrected = che_profile(baseline, options)
+    assert corrected["series"][0]["energies_ev"][1] == pytest.approx(0.259159, abs=1e-6)
+    assert baseline == original
+    for wrong in [
+        {"counts": {}}, {"counts": {**options["counts"], "alien": {"electrons": 1, "protons": 0}}},
+        {"conditions": options["conditions"][:1] * 2}, {"conditions": []},
+        {"basis": "already_shifted"}, {"reference": dict(options["reference"], potential_v=True)},
+        {"conditions": [{"scale": "RHE", "ph": 7, "potential_v": float("nan")}]},
+    ]:
+        with pytest.raises(ValueError):
+            che_profile(baseline, {**options, **wrong})

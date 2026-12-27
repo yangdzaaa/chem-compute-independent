@@ -1825,6 +1825,7 @@ def research_tools(_handlers) -> list[ToolSpec]:
                 "vasp_output_dir for existing results. Input-only checks preview preparation. "
                 "For a confirmed VASP relaxation followed by static and frequency stages, "
                 "supply workflow_id, max_seconds and the three ordered stages in available_resources. "
+                "For a CHE profile supply available_resources.free_energy using project_free_energy inputs including che_profile. "
                 "Execution saves the chain. Explicit start_on_create also starts the project worker. "
                 "Inspect needs_information and the exact operations before requesting execution. "
                 "The registered recipes are vasp.collect-analyze.v1, "

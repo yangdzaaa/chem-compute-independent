@@ -1639,6 +1639,10 @@ class _ProjectVaspActions:
             checks[name] = {"identity": "graph_preserved" if health else "not_evaluated",
                             "element_balance": "balanced" if formula else "not_evaluated"}
         result["state_checks"] = checks
+        if "che_profile" in arguments:
+            from chem_compute_campaign.free_energy_profile import che_profile
+
+            result["che_profile"] = che_profile(result, arguments["che_profile"])
         return result
 
     def workflow(self, arguments):
@@ -1653,7 +1657,11 @@ def project_vasp_tools(executor, *, facade=None):
 
 
 def _project_vasp_action_tools(actions):
+    from chem_compute_campaign.free_energy_profile import CHEProfile
     from mcp_schemas import neb_restart_schema
+
+    profile_schema = CHEProfile.model_json_schema()
+    profile_definitions = profile_schema.pop("$defs")
 
     tracked_assess = project_task_call(guarded(actions.assess), action_name="assess")
     common = {
@@ -1813,15 +1821,19 @@ def _project_vasp_action_tools(actions):
         ToolSpec(
             "chem_compute_project_free_energy",
             "Sum three signed finite VASP eV components with evidence references. Any per-state reference_stoichiometry must match the supplied reference coefficients. Pass trajectory with complete initial and final undirected bond pairs for identity checks and net_formula plus reference_formulas for elemental balance. Omitted checks remain not_evaluated.",
-            object_schema(
+            {"$defs": profile_definitions, **object_schema(
                 {
                     "states": {"type": "array", "items": {"type": "object"}},
                     "reference_stoichiometry": {"type": "object"},
                     "method_profile": {"type": "string"},
                     "temperature_k": {"type": "number", "exclusiveMinimum": 0},
+                    "che_profile": {**profile_schema, "description": (
+                        "Use cumulative state energies and consumption counts at one reference. "
+                        "Return fixed-charge CHE levels and an editable plot, retaining the baseline rows."
+                    )},
                 },
                 required=["states", "reference_stoichiometry", "method_profile", "temperature_k"],
-            ),
+            )},
             guarded(actions.free_energy),
         ),
     ]
