@@ -30,6 +30,7 @@ from chem_compute_core.runtime_support import (
     quote_linux_args,
 )
 
+from chem_compute_ml.json_records import parse_json_record
 from chem_compute_ml.mlip_comparison import (
     _tie_aware_ranks as _tie_aware_ranks,
 )
@@ -225,10 +226,13 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="mlip_prepare_batch_manifest",
-            description="Create a remote batch manifest for CPU-only MLIP scoring/short relaxation.",
+            description=(
+                "Create a new remote CPU batch manifest without replacing an earlier run. "
+                "Pin result.manifest_sha256 when reading or submitting the saved manifest."
+            ),
             input_schema=object_schema(
                 {
-                    "structures": {"type": "array", "items": {"type": "string"}},
+                    "structures": {"type": "array", "minItems": 1, "items": {"type": "string"}},
                     "manifest_path": {"type": "string"},
                     "target": {"type": "string"},
                     "operation": {"type": "string", "enum": ["score", "relax_short"]},
@@ -254,7 +258,8 @@ def tools() -> list[ToolSpec]:
             name="mlip_submit_batch",
             description=(
                 "Create and execute a CPU-only MLIP batch in one call when structures are supplied. "
-                "Omit structures to resume a prepared manifest. Runs on the configured target without Slurm."
+                "Omit structures for an unrun prepared manifest. Check status before retrying. "
+                "Runs on the configured target without Slurm."
             ),
             input_schema=object_schema(
                 {
@@ -419,6 +424,11 @@ def tools() -> list[ToolSpec]:
             "mlip_relax_short",
         }:
             specification.input_schema["properties"].update(LOCAL_FIELDS)
+        if specification.name in {"mlip_submit_batch", "mlip_batch_status", "mlip_collect_batch_results"}:
+            specification.input_schema["properties"]["manifest_sha256"] = {
+                "type": "string", "pattern": "^[a-f0-9]{64}$",
+                "description": "Expected SHA-256 of a saved manifest. Omit for a new batch.",
+            }
         if specification.name in {"mlip_score_structure", "mlip_relax_short"}:
             specification.input_schema["properties"].update({
                 "adsorption": {"type": "object", "required":["adsorbate_indices"], "description": "Local ASE zero-based adsorbate_indices, optional fragments partition for coadsorption, surface_indices, normal, layers, axis, site_A, ranges by sorted element pair (distance/radii sum), required_contacts, reference_coordinates, force limits."},
@@ -514,11 +524,14 @@ def mlip_runtime_profile(arguments: JsonDict) -> JsonDict:
     }
     if not arguments.get("live_probe"):
         return profile
+    probe_python = quote_linux(MODEL_PYTHONS["chgnet"])
     remote_command = "bash -lc " + quote_linux(
+        f"if [ ! -x {probe_python} ]; then "
+        """echo '{"status":"blocked","failure_class":"mlip_probe_python_unavailable"}'; exit 127; fi; """
         f"MLIP_RUNTIME_ROOT={quote_linux(REMOTE_RUNTIME_ROOT)} "
         # Run with a runtime env Python: the script's `env python3` shebang can resolve
         # to an old system interpreter (e.g. 3.6) that lacks importlib.metadata.
-        f"{quote_linux(MODEL_PYTHONS['chgnet'])} "
+        f"{probe_python} "
         f"{quote_linux(REMOTE_RUNTIME_ROOT + '/scripts/mlip_probe.py')}"
         + (" --load-models" if arguments.get("load_models") else "")
     )
@@ -647,30 +660,40 @@ def _mlip_batch_manifest(arguments: JsonDict, selection: JsonDict) -> JsonDict:
     }
 
 
-def _mlip_batch_manifest_script(manifest_path: str, manifest: JsonDict, *, new: bool) -> str:
+def _mlip_batch_manifest_script(
+    manifest_path: str, manifest: JsonDict, *, emit_receipt: bool = True
+) -> str:
     contents = json.dumps(manifest, indent=2, sort_keys=True)
-    write = (
-        "with path.open('x', encoding='utf-8') as stream: stream.write(contents)"
-        if new
-        else "path.write_text(contents, encoding='utf-8')"
-    )
     return "\n".join(
         [
             "set -euo pipefail",
             f"mkdir -p {quote_linux(str(Path(manifest_path).parent))}",
             "python3 - <<'PY'",
-            "import json, pathlib",
+            "import hashlib, json, os, pathlib",
             f"path = pathlib.Path({manifest_path!r})",
             f"contents = {contents!r}",
-            write,
             "payload = json.loads(contents)",
-            "print(json.dumps({'status':'ok','manifest_path':str(path),'task_count':len(payload['structures']),'summary_path':payload['summary_path'],'results_path':payload['results_path']}))",
+            "try:",
+            "    if any(os.path.lexists(payload[key]) for key in ('summary_path', 'results_path')):",
+            "        raise FileExistsError",
+            "    with path.open('x', encoding='utf-8') as stream: stream.write(contents)",
+            "except FileExistsError:",
+            "    print(json.dumps(dict(status='blocked', failure_class='mlip_batch_path_exists')))",
+            "    raise SystemExit(2)",
+            # A silent runner must not inherit a successful preparation receipt.
+            "" if emit_receipt else "raise SystemExit(0)",
+            "print(json.dumps(dict(status='ok', manifest_path=str(path),",
+            "    manifest_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),",
+            "    task_count=len(payload['structures']), summary_path=payload['summary_path'],",
+            "    results_path=payload['results_path'])))",
             "PY",
         ]
     )
 
 
 def mlip_prepare_batch_manifest(arguments: JsonDict) -> JsonDict:
+    if not arguments.get("structures"):
+        return {"status": "blocked", "blockers": ["mlip_batch_structures_required"]}
     selection = mlip_select_model_weight(arguments)
     if selection["status"] != "ok":
         return selection
@@ -679,7 +702,7 @@ def mlip_prepare_batch_manifest(arguments: JsonDict) -> JsonDict:
     path_check = _validate_mlip_paths([manifest_path, *manifest["structures"]])
     if path_check:
         return path_check
-    script = _mlip_batch_manifest_script(manifest_path, manifest, new=False)
+    script = _mlip_batch_manifest_script(manifest_path, manifest)
     return _run_mlip_remote_shell_script(
         arguments=arguments,
         script=script,
@@ -692,38 +715,112 @@ def mlip_prepare_batch_manifest(arguments: JsonDict) -> JsonDict:
     )
 
 
+def _batch_read_guard(arguments: JsonDict, *, run: bool, digest: str | None = None) -> str:
+    """Validate saved inputs before the deployed runner opens its output paths."""
+    expected = digest or arguments.get("manifest_sha256")
+    selection = {
+        key: arguments[key] for key in ("weight_ref", "operation", "steps", "fmax")
+        if key in arguments
+    }
+    if arguments.get("model"):
+        selection["model"] = _normalize_model(arguments["model"])
+    ready = {
+        model: [name for name, record in weights.items() if record["status"] == "ready"]
+        for model, weights in WEIGHTS.items()
+    }
+    return f"""model=$(python3 - <<'PY'
+import hashlib, json, os, pathlib
+
+def reject(reason):
+    print(json.dumps(dict(status='blocked', failure_class=reason)))
+    raise SystemExit(2)
+
+source = pathlib.Path({arguments['manifest_path']!r})
+root = pathlib.Path({REMOTE_MLIP_ROOT!r}).resolve()
+lease = pathlib.Path(os.environ.get('CHEM_MLIP_LEASE_ROOT', str(root))).resolve()
+def confined(candidate):
+    parents = candidate.resolve().parents
+    return root in parents and lease in parents
+
+if source.is_symlink() or not confined(source) or not source.is_file():
+    reject('mlip_manifest_path_invalid')
+raw = source.read_bytes()
+expected = {expected!r}
+if expected and hashlib.sha256(raw).hexdigest() != expected:
+    reject('mlip_manifest_digest_mismatch')
+try:
+    payload = json.loads(raw.decode('utf-8'))
+except ValueError:
+    reject('mlip_manifest_invalid')
+if not isinstance(payload, dict) or payload.get('operation', 'score') not in ('score', 'relax_short'):
+    reject('mlip_manifest_invalid')
+if {run!r}:
+    ready = {ready!r}
+    if payload.get('weight_ref') not in ready.get(str(payload.get('model')), []):
+        reject('mlip_manifest_weight_unavailable')
+    if any(payload.get(key) != value for key, value in {selection!r}.items()):
+        reject('mlip_manifest_request_mismatch')
+    steps, fmax = payload.get('steps', 20), payload.get('fmax', 0.08)
+    if type(steps) is not int or not 0 <= steps <= 50:
+        reject('mlip_manifest_invalid')
+    if type(fmax) not in (int, float) or not 0.001 <= fmax <= 1:
+        reject('mlip_manifest_invalid')
+items = payload.get('structures')
+if not isinstance(items, list) or not items:
+    reject('mlip_batch_structures_required')
+for item in items:
+    if not isinstance(item, str) or not os.path.isabs(item) or not confined(pathlib.Path(item)):
+        reject('mlip_batch_input_outside_scope')
+for key, extension in [('results_path', '.results.jsonl'), ('summary_path', '.summary.json')]:
+    sidecar = str(source) + extension
+    if payload.get(key, sidecar) != sidecar or os.path.islink(sidecar):
+        reject('mlip_batch_output_path_invalid')
+    if {run!r} and os.path.lexists(sidecar):
+        reject('mlip_batch_path_exists')
+print(payload.get('model', ''))
+PY
+) || {{ printf '%s\\n' "$model"; exit 2; }}"""
+
+
 def mlip_submit_batch(arguments: JsonDict) -> JsonDict:
     manifest_path = str(arguments["manifest_path"])
     selection = None
     manifest = None
     preparation_script = ""
     if "structures" in arguments:
+        if "manifest_sha256" in arguments:
+            return {"status": "blocked", "blockers": ["digest_requires_saved_manifest"]}
         if not arguments.get("structures"):
             return {"status": "blocked", "blockers": ["mlip_batch_structures_required"]}
         selection = mlip_select_model_weight(arguments)
         if selection["status"] != "ok":
             return selection
         manifest = _mlip_batch_manifest(arguments, selection)
-        preparation_script = _mlip_batch_manifest_script(manifest_path, manifest, new=True)
+        preparation_script = _mlip_batch_manifest_script(manifest_path, manifest, emit_receipt=False)
+    digest = (
+        hashlib.sha256(json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")).hexdigest()
+        if manifest is not None else None
+    )
+    library = os.environ.get("CHEM_MLIP_MATGL_LIBRARY_PATH")
+    matgl_env = f"; export LD_LIBRARY_PATH={quote_linux(library)}" if library else ""
     script = "\n".join(
         [
             "set -euo pipefail",
             preparation_script,
-            "model=$(python3 - <<'PY'",
-            "import json",
-            f"payload=json.load(open({manifest_path!r}, encoding='utf-8'))",
-            "print(payload.get('model',''))",
-            "PY",
-            ")",
+            f"lock={quote_linux(manifest_path + '.running')}",
+            'mkdir -- "$lock" || { echo \'{"status":"blocked","failure_class":"mlip_batch_busy"}\'; exit 2; }',
+            """trap 'rmdir -- "$lock"' EXIT""",
+            _batch_read_guard(arguments, run=True, digest=digest),
             'case "$model" in',
-            f"  chgnet) py={quote_linux(MODEL_PYTHONS['chgnet'])}; env_prefix='' ;;",
-            f"  sevennet) py={quote_linux(MODEL_PYTHONS['sevennet'])}; env_prefix='' ;;",
-            f"  mattersim) py={quote_linux(MODEL_PYTHONS['mattersim'])}; env_prefix='' ;;",
-            f"  mace) py={quote_linux(MODEL_PYTHONS['mace'])}; env_prefix='' ;;",
-            f"  matgl) py={quote_linux(MODEL_PYTHONS['matgl'])}; env_prefix='LD_LIBRARY_PATH=/opt/pub/toolkits/anaconda3/lib' ;;",
+            *[
+                f"  {model}) py={quote_linux(python)}{matgl_env if model == 'matgl' else ''} ;;"
+                for model, python in MODEL_PYTHONS.items()
+            ],
             '  *) echo "{\\"status\\":\\"failed\\",\\"failure_class\\":\\"unknown_model_in_manifest\\"}"; exit 2 ;;',
             "esac",
-            f'$env_prefix "$py" {quote_linux(REMOTE_RUNTIME_ROOT + "/scripts/mlip_batch.py")} run {quote_linux(manifest_path)}',
+            """test -x "$py" || { echo '{"status":"blocked","failure_class":"mlip_batch_python_unavailable"}'; exit 127; }""",
+            f'export MLIP_RUNTIME_ROOT={quote_linux(REMOTE_RUNTIME_ROOT)}',
+            f'"$py" {quote_linux(REMOTE_RUNTIME_ROOT + "/scripts/mlip_batch.py")} run {quote_linux(manifest_path)}',
         ]
     )
     result = _run_mlip_remote_shell_script(
@@ -736,13 +833,11 @@ def mlip_submit_batch(arguments: JsonDict) -> JsonDict:
         side_effect_level="P4_remote_file_write",
         selection=selection,
     )
-    if manifest is not None:
+    if manifest is not None and result.get("status") in ("ok", "partial"):
         result.update(
             {
                 "manifest_path": manifest_path,
-                "manifest_sha256": hashlib.sha256(
-                    json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")
-                ).hexdigest(),
+                "manifest_sha256": digest,
                 "task_count": len(manifest["structures"]),
             }
         )
@@ -750,36 +845,28 @@ def mlip_submit_batch(arguments: JsonDict) -> JsonDict:
 
 
 def mlip_batch_status(arguments: JsonDict) -> JsonDict:
-    remote_args = [
-        f"{REMOTE_RUNTIME_ROOT}/scripts/mlip_batch.py",
-        "status",
-        str(arguments["manifest_path"]),
-    ]
-    return _run_mlip_remote_tool(
-        arguments=arguments,
-        command_args=remote_args,
-        timeout_seconds=_bounded_int(
-            arguments.get("timeout_seconds"), default=120, minimum=1, maximum=300
-        ),
-        tool_id="mlip_batch_status",
-        side_effect_level="P3_remote_read",
-        selection=None,
-    )
+    return _read_batch(arguments, "status", "mlip_batch_status")
 
 
 def mlip_collect_batch_results(arguments: JsonDict) -> JsonDict:
+    return _read_batch(arguments, "collect", "mlip_collect_batch_results")
+
+
+def _read_batch(arguments: JsonDict, operation: str, tool_id: str) -> JsonDict:
     remote_args = [
+        "env",
+        f"MLIP_RUNTIME_ROOT={REMOTE_RUNTIME_ROOT}",
         f"{REMOTE_RUNTIME_ROOT}/scripts/mlip_batch.py",
-        "collect",
+        operation,
         str(arguments["manifest_path"]),
     ]
-    return _run_mlip_remote_tool(
+    return _run_mlip_remote_shell_script(
         arguments=arguments,
-        command_args=remote_args,
+        script=_batch_read_guard(arguments, run=False) + "\n" + quote_linux_args(remote_args),
         timeout_seconds=_bounded_int(
             arguments.get("timeout_seconds"), default=120, minimum=1, maximum=300
         ),
-        tool_id="mlip_collect_batch_results",
+        tool_id=tool_id,
         side_effect_level="P3_remote_read",
         selection=None,
     )
@@ -1039,6 +1126,10 @@ def _run_mlip_remote_command(
                 "evidence_boundary": EVIDENCE_BOUNDARY,
                 "can_promote_to_success": False,
             }
+        if lease_root := authorization.get("remote_root"):
+            guarded_command = (
+                f"export CHEM_MLIP_LEASE_ROOT={quote_linux(str(lease_root))}; " + guarded_command
+            )
         project_record_args = {
             "project_lease_path": authorization.get("lease_path"),
             "lease_id": authorization.get("lease_id"),
@@ -1115,6 +1206,13 @@ def _run_mlip_remote_command(
         side_effect_level=side_effect_level,
     )
     wrapped = _wrap_remote_result(result, selection)
+    if tool_id == "mlip_submit_batch" and result.get("status") == "completed":
+        # The synchronous runner has no scheduler ID. Bind controlled submit to
+        # this execution, never to a caller-supplied lifecycle reference.
+        wrapped["run_id"] = (
+            project_record_args["run_id"] if project_record_args is not None
+            else f"mlip_submit_batch.{uuid.uuid4().hex}"
+        )
     if project_record_args is not None:
         status = str(result.get("status") or "failed")
         wrapped["execution_record"] = record_project_execution(
@@ -1219,8 +1317,14 @@ def _validate_assist_remote_target(arguments: JsonDict) -> JsonDict | None:
 
 def _wrap_remote_result(result: JsonDict, selection: JsonDict | None) -> JsonDict:
     parsed = _parse_remote_json_result(result)
+    status = "ok" if result.get("status") == "completed" else "failed"
+    if status == "ok":
+        if not parsed or parsed.get("status") in ("failed", "error", "blocked", "BLOCK"):
+            status = "failed"
+        elif parsed.get("status") in ("partial", "partial_failed"):
+            status = "partial"
     return {
-        "status": "ok" if result.get("status") == "completed" else "failed",
+        "status": status,
         "remote_execution": result,
         "selection": selection,
         "result": parsed,
@@ -1265,16 +1369,18 @@ def _validate_mlip_paths(paths: list[str]) -> JsonDict | None:
     return None
 
 
-def _parse_remote_json_result(result: JsonDict) -> Any:
+def _parse_remote_json_result(result: JsonDict) -> JsonDict | None:
     stdout = str(result.get("stdout") or "").strip()
     if not stdout:
         return None
-    for line in reversed(stdout.splitlines()):
-        text = line.strip()
-        if not text:
-            continue
+    # Deployed tools print a final one-line receipt after any progress lines.
+    # Never fall back to a successful preparation line when the runner failed.
+    try:
+        return parse_json_record(stdout)
+    except (ValueError, RecursionError):
+        if "\n" not in stdout:
+            return None
         try:
-            return json.loads(text)
-        except json.JSONDecodeError:
-            continue
-    return {"raw_stdout_tail": stdout[-4000:]}
+            return parse_json_record(stdout.rsplit("\n", 1)[1])
+        except (ValueError, RecursionError):
+            return None

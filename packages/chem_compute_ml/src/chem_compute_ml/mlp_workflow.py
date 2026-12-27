@@ -1398,6 +1398,9 @@ def run_mlp_workflow(arguments, *, project: Path):
         selected_frames = None
         dataset_holdout = None
         request_data = operation.model_dump(mode="json")
+        if isinstance(operation, AimdOperation):
+            # Do not reuse imports made before strict SCF and raw-label checks.
+            request_data["aimd_numeric_label_revision"] = 1
         if isinstance(operation, (FitOperation, EvaluateOperation)) and operation.frames.dataset:
             frame_set = operation.frames
             document = dataset_loader(

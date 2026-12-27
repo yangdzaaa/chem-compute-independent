@@ -19,6 +19,7 @@ def _module(monkeypatch, name, **attributes):
 def worker_runtime(monkeypatch):
     thread_counts = []
     _module(monkeypatch, "torch", set_num_threads=thread_counts.append)
+    monkeypatch.delenv("CHEM_MLIP_THREADS", raising=False)
     monkeypatch.setenv("OMP_NUM_THREADS", "3")
     distributions = []
 

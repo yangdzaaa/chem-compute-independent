@@ -624,6 +624,11 @@ def _run_payload(payload: Any) -> Any:
     return _evaluate(payload)
 
 
+def finite_json_number(value):
+    # JSON booleans compare equal to 0 and 1, but are not measured quantities.
+    return type(value) in (int, float) and math.isfinite(value)
+
+
 def _read_checkpoint(checkpoint, key, *, record_stress=False):
     envelope = json.loads(checkpoint.read_text())
     data = envelope["record"]
@@ -642,12 +647,13 @@ def _read_checkpoint(checkpoint, key, *, record_stress=False):
     geometry = previous["geometry"]
     n = len(geometry["species"])
     if (
-        not n or not math.isfinite(previous["energy_ev"])
-        or not math.isfinite(previous.get("free_energy_ev", 0))
+        not n or not finite_json_number(previous["energy_ev"])
+        or not finite_json_number(previous.get("free_energy_ev", 0))
+        or not finite_json_number(previous["wall_seconds"]) or previous["wall_seconds"] < 0
         or len(geometry["pbc"]) != 3 or not all(type(value) is bool for value in geometry["pbc"])
         or any(
             len(rows) != size or any(
-                len(row) != 3 or not all(map(math.isfinite, row)) for row in rows
+                len(row) != 3 or not all(map(finite_json_number, row)) for row in rows
             )
             for rows, size in (
                 (previous["forces_ev_per_angstrom"], n),
@@ -659,7 +665,7 @@ def _read_checkpoint(checkpoint, key, *, record_stress=False):
         raise ValueError("checkpoint_invalid_prediction")
     if record_stress:
         stress = previous["stress_tensile_ev_per_angstrom3"]
-        if len(stress) != 6 or not all(map(math.isfinite, stress)):
+        if len(stress) != 6 or not all(map(finite_json_number, stress)):
             raise ValueError("checkpoint_invalid_stress")
     return previous
 

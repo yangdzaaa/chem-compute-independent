@@ -413,7 +413,10 @@ def check_reference(reference, scope, fitted_rows, fitted_predictions, selected,
 def _match_predictions(records, rows, predictions, fold=None):
     import numpy as np
 
-    if not isinstance(records, list) or any(not isinstance(record, dict) for record in records):
+    if not isinstance(records, list) or any(
+        not isinstance(record, dict) or not isinstance(record.get("sample_id"), str)
+        for record in records
+    ):
         raise ValueError("invalid_reference_predictions")
     by_id = {record.get("sample_id"): record for record in records}
     if len(records) != len(by_id):
@@ -423,8 +426,13 @@ def _match_predictions(records, rows, predictions, fold=None):
         expected = record.get("prediction")
         if (
             type(expected) not in (int, float)
-            or (fold is not None and record.get("fold") != fold)
-            or ("label" in record and record["label"] != row.label)
+            or not isfinite(expected)
+            or (fold is not None and (
+                type(record.get("fold")) is not type(fold) or record["fold"] != fold
+            ))
+            or ("label" in record and (
+                type(record["label"]) not in (int, float) or record["label"] != row.label
+            ))
             or not np.isclose(prediction, expected, rtol=1e-12, atol=1e-12)
         ):
             raise ValueError(f"reference_prediction_drift: {row.sample_id}")
