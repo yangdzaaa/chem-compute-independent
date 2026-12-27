@@ -1443,7 +1443,7 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="chem_compute_campaign_discover_artifacts",
-            description="Discover common local campaign artifacts from a task workdir with confidence labels.",
+            description="Discover campaign artifacts in one task directory. Gaussian and ORCA check log markers. Resolve ambiguous_roles before choosing a file.",
             input_schema=object_schema(
                 {"workdir": {"type": "string"}, "engine": {"type": "string"}},
                 required=["workdir"],
@@ -1742,7 +1742,7 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="chem_compute_campaign_hash_manifest",
-            description="Write-free SHA-256 transfer/hash manifest for local campaign artifact paths.",
+            description="Read SHA-256 digests of local artifacts. Relative paths resolve within source_root. Check each file status.",
             input_schema=object_schema(
                 {
                     "paths": {"type": "array", "items": {"type": "string"}},
@@ -1756,7 +1756,8 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
             name="chem_compute_campaign_plan_candidate_structures",
             description=(
                 "Build an engine-neutral candidate-structure manifest from slab/site, "
-                "adsorption, fragment, or scan seeds without writing files or running compute."
+                "adsorption, fragment, or scan seeds without writing files or running compute. "
+                "Use returned task IDs. Repeated IDs are listed in duplicate_task_ids and excluded."
             ),
             input_schema=object_schema(
                 {

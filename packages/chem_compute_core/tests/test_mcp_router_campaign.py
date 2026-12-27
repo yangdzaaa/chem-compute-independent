@@ -65,6 +65,108 @@ def test_compute_router_exposes_generic_campaign_tools() -> None:
     assert "chem_compute_side_effect_policy" in names
 
 
+def test_mixed_quantum_archive_uses_engine_identity_and_manifest_root(tmp_path):
+    import hashlib
+
+    gaussian = tmp_path / "sample.out"
+    orca = tmp_path / "sample.log"
+    gaussian.write_text(" Entering Gaussian System, Link 0=g16\n")
+    orca.write_text(" * O   R   C   A *\n")
+    (tmp_path / "sample.inp").write_text("! HF STO-3G\n")
+    with start_mcp_server("compute") as process:
+        initialize_mcp(process)
+        for engine, expected in (("gaussian", gaussian), ("orca", orca)):
+            result = call_mcp_tool(
+                process, "chem_compute_campaign_discover_artifacts",
+                {"workdir": str(tmp_path), "engine": engine}, 1,
+            )
+            assert result["artifacts"]["log"]["path"] == str(expected)
+            if engine == "orca":
+                assert result["artifacts"]["input"]["path"] == str(tmp_path / "sample.inp")
+        manifest = call_mcp_tool(
+            process, "chem_compute_campaign_hash_manifest",
+            {"source_root": str(tmp_path), "paths": ["sample.log", str(gaussian)]}, 2,
+        )
+        assert [entry["sha256"] for entry in manifest["files"]] == [
+            hashlib.sha256(path.read_bytes()).hexdigest() for path in (orca, gaussian)
+        ]
+        (tmp_path / "second.log").write_bytes(gaussian.read_bytes())
+        ambiguous = call_mcp_tool(
+            process, "chem_compute_campaign_discover_artifacts",
+            {"workdir": str(tmp_path), "engine": "gaussian"}, 3,
+        )
+        assert "log" not in ambiguous["artifacts"]
+        assert set(ambiguous["ambiguous_roles"]["log"]) == {str(gaussian), str(tmp_path / "second.log")}
+        assert "log" in ambiguous["missing_core_roles"]
+
+
+@pytest.mark.parametrize("name", ["plan_dag", "validate_ledger"])
+def test_campaign_ambiguous_parent_never_releases_child_or_runs_twice(name):
+    parent = {
+        "task_id": "parent", "workdir": "/parent", "engine": "vasp", "state": "COMPLETED",
+        "run_id": "run-parent", "attempt_id": "attempt-parent",
+        "completion_receipt": build_completion_output_receipt(
+            task_id="parent", run_id="run-parent", attempt_id="attempt-parent",
+            output_refs=["/parent/OUTCAR"],
+        ).model_dump(mode="json"),
+    }
+    sibling = {"task_id": "sibling", "workdir": "/sibling", "engine": "vasp", "state": "STAGED"}
+    child = {**sibling, "task_id": "child", "workdir": "/child", "deps": ["parent"]}
+    with start_mcp_server("compute") as process:
+        initialize_mcp(process)
+        for i, tasks in enumerate((
+            [{**parent, "state": "FAILED"}, parent, child, sibling],
+            [parent, child, child, sibling],
+        ), 1):
+            args = {"tasks": tasks}
+            payload = call_mcp_tool(
+                process, f"chem_compute_campaign_{name}",
+                {"ledger": args} if name == "validate_ledger" else args, i,
+            )
+            assert payload["ready_task_ids"] == ["sibling"]
+            assert payload["duplicate_task_ids"] == (["parent"] if i == 1 else ["child"])
+
+
+def test_candidate_ids_distinguish_sites_and_isolate_repeated_candidates():
+    with start_mcp_server("compute") as process:
+        initialize_mcp(process)
+        tool = "chem_compute_campaign_plan_candidate_structures"
+        example = skill_example("chem-real-compute-orchestration", tool, case="distinct-sites", reference="methods.md")
+        local = call_mcp_tool(process, tool, example, 10)
+        assert local["candidate_count"] == 2
+        assert all(row["workdir"] is None for row in local["candidate_manifest"])
+        for i, sites in enumerate((["顶位", "桥位"], ["top_A", "top A"], ["top", "top", "bridge"]), 1):
+            data = call_mcp_tool(process, "chem_compute_campaign_plan_candidate_structures", {
+                "remote_root": "/test", "seeds": [{"seed_id": "slab", "engine": "vasp",
+                "task_family": "adsorption", "adsorbates": ["CO"], "sites": sites}],
+            }, i)
+            rows = data["candidate_manifest"]
+            assert len({r["workdir"] for r in rows}) == len(rows)
+            if i == 3:
+                assert data["duplicate_task_ids"] == ["slab__CO__top"]
+                assert [r["site"] for r in rows] == ["bridge"]
+            else:
+                assert [r["site"] for r in rows] == sites
+            if i == 1:
+                assert [r["task_id"] for r in rows] == [r["task_id"] for r in local["candidate_manifest"]]
+
+
+def test_campaign_selection_requires_idle_and_numeric_observations():
+    with start_mcp_server("compute") as process:
+        initialize_mcp(process)
+        result = call_mcp_tool(process, "chem_compute_campaign_evaluate_resource_policy", {
+            "nodes": [{"node": s, "state": s, "cpus": 4} for s in ("IDLE", "idle*", "nonidle", "idle+drain")],
+            "policy": {"only_idle_nodes": True},
+        }, 1)
+        assert [row["node"] for row in result["eligible_nodes"]] == ["IDLE"]
+        tool = "chem_compute_campaign_evaluate_triggers"
+        args = skill_example("chem-real-compute-orchestration", tool, case="force-followup", reference="methods.md")
+        triggers = call_mcp_tool(process, tool, args, 2)
+        assert [row["metric"] for row in triggers["triggered"]] == ["residual", "unfinished"]
+        args["triggers"] = [{"metric": "residual", "op": "??", "value": 0.05}]
+        assert not call_mcp_tool(process, tool, args, 3)["triggered"]
+
+
 def test_compute_campaign_validate_ledger_finds_ready_and_blocked_tasks() -> None:
     process = start_mcp_server("compute")
     try:

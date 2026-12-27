@@ -1,7 +1,10 @@
 """Existing frozen campaign ledger resource and dependency tool adapters."""
 from __future__ import annotations
 
+import hashlib
+import math
 import re
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -12,11 +15,25 @@ from mcp_operation_values import optional_string as optional_string
 from mcp_text_input_hygiene import relative_path_or_name, sha256_file
 
 
+def _duplicate_task_ids(tasks: list[JsonDict]) -> set[str]:
+    counts = Counter(optional_string(t.get("task_id")) for t in tasks)
+    return {key for key, count in counts.items() if key and count > 1}
+
+
+def _task_index(tasks: list[JsonDict]) -> tuple[dict[str, JsonDict], set[str]]:
+    duplicates = _duplicate_task_ids(tasks)
+    # A later row cannot establish which execution of the same ID is authoritative.
+    return {
+        key: task for task in tasks
+        if (key := optional_string(task.get("task_id"))) and key not in duplicates
+    }, duplicates
+
+
 def chem_compute_campaign_validate_ledger(arguments: JsonDict) -> JsonDict:
     ledger = dict(arguments.get("ledger") or {})
     tasks = [dict(task) for task in ledger.get("tasks") or []]
     required = ["task_id", "engine", "workdir", "state"]
-    task_by_id = {str(task.get("task_id")): task for task in tasks if task.get("task_id")}
+    task_by_id, duplicates = _task_index(tasks)
     findings: list[JsonDict] = []
     ready_task_ids: list[str] = []
     blocked_tasks: list[JsonDict] = []
@@ -33,7 +50,11 @@ def chem_compute_campaign_validate_ledger(arguments: JsonDict) -> JsonDict:
         "BLOCKED",
     }
     for index, task in enumerate(tasks):
-        task_id = str(task.get("task_id") or f"row-{index}")
+        task_id = optional_string(task.get("task_id")) or f"row-{index}"
+        if task_id in duplicates:
+            findings.append({"task_id": task_id, "severity": "BLOCK", "code": "duplicate_task_id", "row": index})
+            blocked_tasks.append({"task_id": task_id, "blockers": ["duplicate_task_id"], "row": index})
+            continue
         missing_fields = [field for field in required if not optional_string(task.get(field))]
         if missing_fields:
             findings.append(
@@ -44,8 +65,8 @@ def chem_compute_campaign_validate_ledger(arguments: JsonDict) -> JsonDict:
                     "fields": missing_fields,
                 }
             )
-        deps = [str(dep) for dep in task.get("deps") or []]
-        missing_deps = [dep for dep in deps if dep not in task_by_id]
+        deps = [str(dep).strip() for dep in task.get("deps") or []]
+        missing_deps = [dep for dep in deps if dep not in task_by_id and dep not in duplicates]
         incomplete_deps = [
             dep
             for dep in deps
@@ -60,6 +81,7 @@ def chem_compute_campaign_validate_ledger(arguments: JsonDict) -> JsonDict:
         dependency_blockers = {
             dep: blockers for dep, blockers in dependency_blockers.items() if blockers
         }
+        dependency_blockers.update({dep: ["duplicate_task_id"] for dep in deps if dep in duplicates})
         if missing_deps or incomplete_deps or dependency_blockers:
             blocked_tasks.append(
                 {
@@ -85,6 +107,7 @@ def chem_compute_campaign_validate_ledger(arguments: JsonDict) -> JsonDict:
         "status": "ok" if not any(item["severity"] == "BLOCK" for item in findings) else "BLOCK",
         "campaign_id": ledger.get("campaign_id"),
         "task_count": len(tasks),
+        "duplicate_task_ids": sorted(duplicates),
         "ready_task_ids": ready_task_ids,
         "blocked_tasks": blocked_tasks,
         "findings": findings,
@@ -132,7 +155,7 @@ def chem_compute_campaign_evaluate_resource_policy(arguments: JsonDict) -> JsonD
         node_class = int(node.get("node_class") or node.get("cpus") or 0)
         if allowed_classes and node_class not in allowed_classes:
             reasons.append("node_class_not_allowed")
-        if policy.get("only_idle_nodes") and "idle" not in str(node.get("state") or "").lower():
+        if policy.get("only_idle_nodes") and str(node.get("state") or "").strip().lower() != "idle":
             reasons.append("node_not_idle")
         if (
             policy.get("require_full_node_eligible", True)
@@ -241,6 +264,20 @@ def campaign_job_matches_task(job: JsonDict, task: JsonDict) -> bool:
     ))
 
 
+def _quantum_log_engine(path: Path) -> str | None:
+    """Inspect bounded output markers. File suffixes alone do not identify a program."""
+    with path.open("rb") as stream:
+        text = stream.read(16384)
+        if len(text) == 16384:
+            stream.seek(-4096, 2)
+            text += b"\n" + stream.read(4096)
+    gaussian = b"Entering Gaussian System" in text or b"Normal termination of Gaussian" in text
+    orca = bool(re.search(rb"\bO +R +C +A\b", text)) or b"ORCA TERMINATED NORMALLY" in text
+    if gaussian and orca:
+        return "mixed"
+    return "gaussian" if gaussian else "orca" if orca else None
+
+
 def chem_compute_campaign_discover_artifacts(arguments: JsonDict) -> JsonDict:
     workdir = Path(str(arguments["workdir"])).resolve()
     engine = str(arguments.get("engine") or "").lower()
@@ -254,13 +291,28 @@ def chem_compute_campaign_discover_artifacts(arguments: JsonDict) -> JsonDict:
         "oszicar": ["OSZICAR"],
         "contcar": ["CONTCAR"],
     }
+    if engine == "orca":
+        artifact_patterns = {"log": ["*.log", "*.out"], "input": ["*.inp"], "stderr": ["*.err"], "gbw": ["*.gbw"]}
+    elif engine == "gaussian":
+        artifact_patterns["input"] = ["*.gjf", "*.com"]
     artifacts: JsonDict = {}
+    ambiguous: dict[str, list[str]] = {}
     for role, patterns in artifact_patterns.items():
         candidates: list[Path] = []
         for pattern in patterns:
             candidates.extend(path for path in workdir.glob(pattern) if path.is_file())
         if not candidates:
             continue
+        if engine in {"gaussian", "orca"} and role != "stderr":
+            if role == "log":
+                engines = {path: _quantum_log_engine(path) for path in candidates}
+                matches = [path for path in candidates if engines[path] == engine]
+                candidates = matches or [path for path in candidates if engines[path] is None]
+            if not candidates:
+                continue
+            if len(candidates) > 1:
+                ambiguous[role] = sorted(map(str, candidates))
+                continue
         chosen = max(candidates, key=lambda path: path.stat().st_mtime)
         artifacts[role] = {
             "path": str(chosen),
@@ -269,10 +321,11 @@ def chem_compute_campaign_discover_artifacts(arguments: JsonDict) -> JsonDict:
             "candidates": [str(path) for path in sorted(candidates)],
         }
     return {
-        "status": "ok" if workdir.exists() else "BLOCK",
+        "status": "BLOCK" if not workdir.is_dir() else "partial_ok" if ambiguous else "ok",
         "workdir": str(workdir),
         "engine": engine or None,
         "artifacts": artifacts,
+        "ambiguous_roles": ambiguous,
         "missing_core_roles": missing_core_artifact_roles(engine, artifacts),
         "can_promote_to_success": False,
     }
@@ -289,7 +342,7 @@ def artifact_confidence(*, role: str, engine: str, path: Path) -> str:
 
 
 def missing_core_artifact_roles(engine: str, artifacts: JsonDict) -> list[str]:
-    if engine == "gaussian":
+    if engine in {"gaussian", "orca"}:
         required = ["log"]
     elif engine == "vasp":
         required = ["outcar", "oszicar"]
@@ -497,7 +550,7 @@ def chem_compute_campaign_record_recovery_lineage(arguments: JsonDict) -> JsonDi
 
 def chem_compute_campaign_plan_dag(arguments: JsonDict) -> JsonDict:
     tasks = [dict(task) for task in arguments.get("tasks") or []]
-    task_by_id = {str(task.get("task_id")): task for task in tasks if task.get("task_id")}
+    task_by_id, duplicates = _task_index(tasks)
     terminal = {"COMPLETED", "DONE", "CLOSED"}
     active = {"RUNNING", "PENDING", "SUBMITTED", "CONFIGURING"}
     ready_states = {"STAGED", "READY", "PREPARED"}
@@ -506,10 +559,13 @@ def chem_compute_campaign_plan_dag(arguments: JsonDict) -> JsonDict:
     dependency_blockers: dict[str, dict[str, list[str]]] = {}
     active_ids: list[str] = []
     closed: list[str] = []
-    for task in tasks:
-        task_id = str(task.get("task_id") or "")
+    for index, task in enumerate(tasks):
+        task_id = optional_string(task.get("task_id"))
+        if not task_id or task_id in duplicates:
+            blocked.append(task_id or f"row-{index}")
+            continue
         state = str(task.get("state") or "").upper()
-        deps = [str(dep) for dep in task.get("deps") or []]
+        deps = [str(dep).strip() for dep in task.get("deps") or []]
         blockers_by_dependency = {
             dep: list(_campaign_completion_receipt_blockers(task_by_id[dep], dep))
             for dep in deps
@@ -518,6 +574,7 @@ def chem_compute_campaign_plan_dag(arguments: JsonDict) -> JsonDict:
         blockers_by_dependency = {
             dep: blockers for dep, blockers in blockers_by_dependency.items() if blockers
         }
+        blockers_by_dependency.update({dep: ["duplicate_task_id"] for dep in deps if dep in duplicates})
         dependency_blockers[task_id] = blockers_by_dependency
         deps_satisfied = len(deps) == len([dep for dep in deps if dep in task_by_id]) and not any(
             blockers_by_dependency.values()
@@ -531,9 +588,10 @@ def chem_compute_campaign_plan_dag(arguments: JsonDict) -> JsonDict:
         else:
             blocked.append(task_id)
     return {
-        "status": "ok",
+        "status": "BLOCK" if duplicates else "ok",
+        "duplicate_task_ids": sorted(duplicates),
         "ready_task_ids": ready,
-        "blocked_task_ids": blocked,
+        "blocked_task_ids": list(dict.fromkeys(blocked)),
         "active_task_ids": active_ids,
         "closed_task_ids": closed,
         "dependency_blockers": {
@@ -585,18 +643,27 @@ def chem_compute_campaign_evaluate_triggers(arguments: JsonDict) -> JsonDict:
 def compare_trigger(actual: Any, trigger: JsonDict) -> bool:
     op = str(trigger.get("op") or "==")
     expected = trigger.get("value", trigger.get("threshold"))
-    try:
-        if op == ">=":
-            return float(actual) >= float(expected)
-        if op == ">":
-            return float(actual) > float(expected)
-        if op == "<=":
-            return float(actual) <= float(expected)
-        if op == "<":
-            return float(actual) < float(expected)
-    except (TypeError, ValueError):
+    if actual is None or expected is None:
         return False
-    return actual == expected
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return op == "==" and actual is expected
+    if op == "==":
+        return actual == expected
+    try:
+        actual, expected = float(actual), float(expected)
+        if not math.isfinite(actual) or not math.isfinite(expected):
+            return False
+        if op == ">=":
+            return actual >= expected
+        if op == ">":
+            return actual > expected
+        if op == "<=":
+            return actual <= expected
+        if op == "<":
+            return actual < expected
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return False
 
 
 def chem_compute_campaign_evidence_matrix(arguments: JsonDict) -> JsonDict:
@@ -639,7 +706,11 @@ def chem_compute_campaign_hash_manifest(arguments: JsonDict) -> JsonDict:
     source_root = Path(str(arguments.get("source_root") or ".")).resolve()
     files: list[JsonDict] = []
     for raw_path in arguments.get("paths") or []:
-        path = Path(str(raw_path)).resolve()
+        raw = Path(str(raw_path))
+        path = (source_root / raw).resolve()
+        if not raw.is_absolute() and not path.is_relative_to(source_root):
+            files.append({"path": str(raw), "status": "outside_source_root"})
+            continue
         if not path.is_file():
             files.append({"path": str(path), "status": "missing"})
             continue
@@ -662,13 +733,16 @@ def chem_compute_campaign_hash_manifest(arguments: JsonDict) -> JsonDict:
 
 def chem_compute_campaign_plan_candidate_structures(arguments: JsonDict) -> JsonDict:
     campaign_id = optional_string(arguments.get("campaign_id"))
-    remote_root = optional_string(arguments.get("remote_root")).rstrip("/")
+    remote_root = (optional_string(arguments.get("remote_root")) or "").rstrip("/")
     seeds = [dict(seed) for seed in arguments.get("seeds") or []]
     candidates: list[JsonDict] = []
     for seed in seeds:
         candidates.extend(build_candidate_structure_rows(seed, remote_root=remote_root))
+    duplicates = _duplicate_task_ids(candidates)
+    candidates = [row for row in candidates if row["task_id"] not in duplicates]
     return {
-        "status": "ok",
+        "status": "BLOCK" if duplicates else "ok",
+        "duplicate_task_ids": sorted(duplicates),
         "campaign_id": campaign_id or None,
         "candidate_count": len(candidates),
         "candidate_manifest": candidates,
@@ -780,10 +854,12 @@ def candidate_workdir(remote_root: str, task_id: str) -> str | None:
 
 
 def normalize_candidate_token(value: object) -> str:
-    text = str(value or "").strip()
-    text = re.sub(r"[^A-Za-z0-9_.-]+", "_", text)
-    text = text.strip("_")
-    return text or "candidate"
+    raw = str(value or "").strip()
+    token = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw).strip("_")
+    if raw and (token != raw or token in {".", ".."}):
+        suffix = hashlib.sha256(raw.encode()).hexdigest()[:12]
+        return f"{token.strip('.') or 'candidate'}_{suffix}"
+    return token or "candidate"
 
 
 def normalize_string_list(value: object) -> list[str]:

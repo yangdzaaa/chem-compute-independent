@@ -43,6 +43,34 @@ Pass an identifiable task and the relevant active jobs and ledger rows. This loc
 {"task":{"task_id":"Si-strain","workdir":"/project/calculations/Si_strain_01"},"active_jobs":[{"name":"Si-strain","state":"COMPLETING"}]}
 ```
 
+### Campaign inputs and independent tasks
+
+Keep original site labels and use the returned task IDs and workdirs.
+Names that lose characters during normalization receive a stable digest suffix.
+The manifest can omit `remote_root` for local planning.
+
+```json mcp=chem_compute_campaign_plan_candidate_structures case=distinct-sites
+{"campaign_id":"site-screen","seeds":[{"seed_id":"slab","engine":"vasp","task_family":"adsorption","adsorbates":["CO"],"sites":["顶位","桥位"]}]}
+```
+
+For candidate generation, ledger validation and DAG planning, resolve
+`duplicate_task_ids` before using the affected rows or their dependents.
+Inspect independent `ready_task_ids` separately. A node must have the exact
+idle state for `only_idle_nodes`. Ordered triggers require finite observations
+and thresholds. Boolean equality is separate from numeric comparison.
+
+```json mcp=chem_compute_campaign_evaluate_triggers case=force-followup
+{"metrics":{"force":true,"residual":0.05,"unfinished":false,"invalid":"Infinity"},"triggers":[{"metric":"force","op":">","threshold":0.03},{"metric":"residual","op":">","threshold":0.03},{"metric":"invalid","op":">","threshold":0.03},{"metric":"absent"},{"metric":"unfinished","value":false}]}
+```
+
+Only the residual and the explicit boolean condition should trigger.
+Use `chem_compute_campaign_discover_artifacts` with the intended engine.
+Gaussian and ORCA log discovery checks bounded program markers. Resolve
+`ambiguous_roles` by selecting the intended file for the downstream parser.
+Keep other usable roles. A filename alone cannot establish convergence.
+Supply paths relative to `source_root` or absolute paths to
+`chem_compute_campaign_hash_manifest`. Check each file status and digest.
+
 ### Local diagnostics and discovery
 
 Use `codex_ops_list_mcp_config` to list top-level server names. For `codex_ops_read_config_snippet` choose a nonblank public bare key or table name. Set `context_lines=0` for matching lines only. The default is three and the maximum is twenty. Values and comments are redacted. An empty search result can be valid. For `missing` or `invalid_configuration` check the local file location and access with `codex_ops_profile`. On `format_error` check TOML syntax locally and keep private values out of error reports.
