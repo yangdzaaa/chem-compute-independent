@@ -12,12 +12,60 @@ from chem_mcp_shared import JsonDict
 from servers.structure_poscar import _parse_poscar_bytes
 from servers.structure_source_artifacts import stable_json_hash
 
+from .structure_surface_identity import complete_source_indices
+
+
+def _check_candidate_lineage(candidate: JsonDict, digest: str, masks: list[list[bool]]) -> None:
+    """Verify the builder's independent role, parent and constraint declarations."""
+    receipt = candidate["builder_receipt"]
+    parents = receipt["parent_refs"]
+    verified = candidate["constraint_verification"]
+    if (
+        receipt["operation"] != "build_adsorption_candidate"
+        or receipt["output_hash"] != digest
+        or len(parents) != 2
+        or parents != candidate["lineage"]["parent_refs"]
+        or verified["atom_count"] != len(masks)
+        or verified["blockers"]
+        or verified["checks"].get("selective_dynamics_roundtrip") != "pass"
+        or any(value != "pass" for value in verified["checks"].values())
+    ):
+        raise ValueError("candidate_lineage_mismatch")
+    rows = candidate["atom_identity_map"]
+    for role, name, parent in (
+        ("substrate", "slab", parents[0]),
+        ("adsorbate", "adsorbate", parents[1]),
+    ):
+        group = [row for row in rows if row["role"] == role]
+        if (
+            not complete_source_indices(group)
+            or candidate[role + "_indices"] != [row["poscar_index"] for row in group]
+            or any(
+                row["source_name"] != name
+                or row["source_sha256"] != parent
+                or row["source_element"] != row["element"]
+                for row in group
+            )
+        ):
+            raise ValueError("candidate_parent_mapping_mismatch")
+    constrained = [i for i, flags in enumerate(masks) if not all(flags)]
+    if (
+        candidate["fixed_atom_indices"] != constrained
+        or verified["fixed_atom_indices"] != constrained
+        or candidate["fully_fixed_atom_indices"] != [i for i in constrained if not any(masks[i])]
+        or candidate["partially_fixed_atom_indices"] != [i for i in constrained if any(masks[i])]
+        or set(constrained).intersection(candidate["adsorbate_indices"])
+    ):
+        raise ValueError("candidate_constraint_summary_mismatch")
+
 
 def bind_candidate(arguments: JsonDict, structure: JsonDict, reference: bytes | None) -> JsonDict:
     """Resolve roles by source digest, never by guessing from element names."""
     source = _parse_poscar_bytes(reference) if reference is not None else structure
     digest = "sha256:" + source["source_poscar_sha256"]
     manifest = json.loads(Path(arguments["candidate_manifest_path"]).read_bytes())
+    if manifest.get("identity_schema") != "chem_compute.atom_identity_map.v1":
+        raise ValueError("candidate_identity_schema_mismatch")
     candidates = [
         row
         for row in manifest["candidates"]
@@ -50,13 +98,15 @@ def bind_candidate(arguments: JsonDict, structure: JsonDict, reference: bytes | 
         or sorted(mapping) != list(range(size))
     ):
         raise ValueError("candidate_atom_mapping_incomplete")
-    roles = {"adsorbate": [], "substrate": []}
+    roles: dict[str, list[int]] = {"adsorbate": [], "substrate": []}
     fixed = []
     masks = source["selective_flags"] or [[True] * 3] * size
+    _check_candidate_lineage(candidate, digest, masks)
     for i, row in enumerate(rows):
         j = mapping[i]
         if (
-            row["poscar_index"] != i
+            type(row["poscar_index"]) is not int
+            or row["poscar_index"] != i
             or row["role"] not in roles
             or row["element"] != source["atom_symbols"][i]
             or row["element"] != structure["atom_symbols"][j]

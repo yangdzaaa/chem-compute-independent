@@ -169,7 +169,7 @@ def read_poscar_selective_flag_tokens(path: Path, atom_count: int) -> tuple[bool
     if not lines[cursor].strip().lower().startswith("s"):
         return False, []
     cursor += 2
-    flag_tokens = []
+    flag_tokens: list[list[str]] = []
     for index in range(atom_count):
         line_index = cursor + index
         if line_index >= len(lines):
@@ -178,6 +178,21 @@ def read_poscar_selective_flag_tokens(path: Path, atom_count: int) -> tuple[bool
         parts = lines[line_index].split()
         flag_tokens.append([token.upper() for token in parts[3:6]])
     return True, flag_tokens
+
+
+def complete_source_indices(rows: list[JsonDict]) -> bool:
+    """Each parent atom contributes exactly one row, including repeated elements."""
+    count = len(rows)
+    return (
+        count > 0
+        and all(
+            type(row["source_atom_count"]) is int
+            and row["source_atom_count"] == count
+            and type(row["source_atom_index"]) is int
+            for row in rows
+        )
+        and {row["source_atom_index"] for row in rows} == set(range(count))
+    )
 
 
 def verify_adsorption_poscar_roundtrip(
@@ -242,11 +257,7 @@ def verify_adsorption_poscar_roundtrip(
             if expected_layer is not None and row.get("layer_id") != expected_layer:
                 blockers.append("atom_identity_source_map_mismatch")
     for rows in source_groups.values():
-        source_count = int(rows[0]["source_atom_count"])
-        source_indices = sorted(int(row["source_atom_index"]) for row in rows)
-        if any(
-            int(row["source_atom_count"]) != source_count for row in rows
-        ) or source_indices != list(range(source_count)):
+        if not complete_source_indices(rows):
             blockers.append("atom_identity_source_index_mismatch")
     if actual_symbols != expected_symbols or len(parsed["cartesian"]) != atom_count:
         blockers.append("poscar_atom_order_mismatch")

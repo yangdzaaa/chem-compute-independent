@@ -5,7 +5,8 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -188,6 +189,35 @@ async def _run_installed_mcp_acceptance_session(
     }
 
 
+@contextmanager
+def _temporary_neb_drift(path: Path, expected: bytes) -> Iterator[bytes]:
+    """Change only the single-use fixture copy, never an original or another writer's file."""
+    if not expected or path.resolve(strict=True) != path or not path.is_file():
+        raise StructureReviewDeploymentError("installed NEB drift path invalid")
+    with path.open("r+b", buffering=0) as stream:
+        identity = os.fstat(stream.fileno())
+        if identity.st_nlink != 1 or stream.read() != expected:
+            raise StructureReviewDeploymentError("installed NEB drift fixture mismatch")
+        drifted = expected[:-1] + bytes([expected[-1] ^ 1])
+
+        def check(content: bytes) -> None:
+            stream.seek(0)
+            if not os.path.samestat(identity, path.lstat()) or stream.read() != content:
+                raise StructureReviewDeploymentError("installed NEB drift target changed")
+
+        check(expected)
+        stream.seek(-1, os.SEEK_END)
+        stream.write(drifted[-1:])
+        try:
+            check(drifted)
+            yield drifted
+        finally:
+            check(drifted)
+            stream.seek(-1, os.SEEK_END)
+            stream.write(expected[-1:])
+            check(expected)
+
+
 async def _run_installed_neb_project_acceptance_session(
     plan: InstalledMcpAcceptancePlan,
 ) -> dict[str, object]:
@@ -215,7 +245,11 @@ async def _run_installed_neb_project_acceptance_session(
                         stage = "discovery_call"
                         discovery_result = await session.call_tool(
                             "chem_compute_list_tools",
-                            {"server": "vasp"},
+                            {
+                                "server": "vasp",
+                                "tool": "vasp_neb_qualify_project",
+                                "detail": "input",
+                            },
                             read_timeout_seconds=INSTALLED_MCP_TOOL_TIMEOUT,
                         )
                         discovery = _validate_installed_neb_project_discovery_response(
@@ -225,24 +259,29 @@ async def _run_installed_neb_project_acceptance_session(
                                 )
                             }
                         )
+
+                        async def qualify(*, blocked: bool) -> dict[str, object]:
+                            result = await session.call_tool(
+                                "chem_compute_call_tool",
+                                {
+                                    "server": "vasp",
+                                    "tool": "vasp_neb_qualify_project",
+                                    "arguments": arguments,
+                                },
+                                read_timeout_seconds=INSTALLED_MCP_TOOL_TIMEOUT,
+                            )
+                            return _validate_installed_neb_project_qualification_response(
+                                {
+                                    "result": result.model_dump(
+                                        mode="json", by_alias=True, exclude_none=True
+                                    )
+                                },
+                                expect_blocked=blocked,
+                                expected_task_ref=task_ref,
+                            )
+
                         stage = "candidate_call"
-                        candidate_result = await session.call_tool(
-                            "chem_compute_call_tool",
-                            {
-                                "server": "vasp",
-                                "tool": "vasp_neb_qualify_project",
-                                "arguments": arguments,
-                            },
-                            read_timeout_seconds=INSTALLED_MCP_TOOL_TIMEOUT,
-                        )
-                        candidate = _validate_installed_neb_project_qualification_response(
-                            {
-                                "result": candidate_result.model_dump(
-                                    mode="json", by_alias=True, exclude_none=True
-                                )
-                            },
-                            expect_blocked=False,
-                        )
+                        candidate = await qualify(blocked=False)
                         stage = "drift_materialization"
                         drift_path = (
                             plan.acceptance_project_root
@@ -251,35 +290,16 @@ async def _run_installed_neb_project_acceptance_session(
                             / "01"
                             / "OSZICAR"
                         )
-                        original = drift_path.read_bytes()
-                        if not original:
-                            raise StructureReviewDeploymentError(
-                                "installed NEB drift target is empty"
-                            )
-                        drifted = original[:-1] + bytes([original[-1] ^ 1])
-                        drift_path.write_bytes(drifted)
-                        if drift_path.stat().st_size != len(original):
-                            raise StructureReviewDeploymentError(
-                                "installed NEB drift changed file size"
-                            )
-                        stage = "drift_call"
-                        drift_result = await session.call_tool(
-                            "chem_compute_call_tool",
-                            {
-                                "server": "vasp",
-                                "tool": "vasp_neb_qualify_project",
-                                "arguments": arguments,
-                            },
-                            read_timeout_seconds=INSTALLED_MCP_TOOL_TIMEOUT,
-                        )
-                        drift = _validate_installed_neb_project_qualification_response(
-                            {
-                                "result": drift_result.model_dump(
-                                    mode="json", by_alias=True, exclude_none=True
-                                )
-                            },
-                            expect_blocked=True,
-                        )
+                        from chem_compute_vasp import neb_project_qualification as neb
+
+                        fixtures = Path(neb.__file__).parent / "reference_fixtures"
+                        original = (fixtures / "neb_project_qualification/01/OSZICAR").read_bytes()
+                        with _temporary_neb_drift(drift_path, original) as drifted:
+                            stage = "drift_call"
+                            drift = await qualify(blocked=True)
+                        stage = "restored_candidate_call"
+                        if await qualify(blocked=False) != candidate:
+                            raise StructureReviewDeploymentError("installed NEB replay mismatch")
         except StructureReviewDeploymentError:
             raise
         except Exception as exc:
@@ -300,6 +320,8 @@ async def _run_installed_neb_project_acceptance_session(
         "drift_relative_path": "tasks/installed-automatic-lifecycle/01/OSZICAR",
         "drift_before_sha256": sha256(original).hexdigest(),
         "drift_after_sha256": sha256(drifted).hexdigest(),
+        "drift_restored": True,
+        "candidate_replay_identical": True,
         "drift_size_unchanged": len(original) == len(drifted),
         "acceptance_review_is_scientific_decision": False,
     }
@@ -374,7 +396,8 @@ def _validate_installed_mcp_prepare_response(
     if domain_result.get("status") != "prepared_for_codex_review":
         raise StructureReviewDeploymentError("installed MCP prepare result status mismatch")
     _require_non_authorizing_result(domain_result)
-    if not re.fullmatch("[a-f0-9]{64}", str(domain_result.get("review_packet_sha256"))):
+    packet_digest = domain_result.get("review_packet_sha256")
+    if not isinstance(packet_digest, str) or not re.fullmatch("[a-f0-9]{64}", packet_digest):
         raise StructureReviewDeploymentError("installed MCP packet digest is invalid")
     preparation_ref = domain_result.get("preparation_ref")
     _evidence_id(preparation_ref, "vasp_structure_review_preparation")
@@ -391,7 +414,8 @@ def _validate_installed_mcp_prepare_response(
     ]
     if len(reviewer_prompts) != len(expected_roles) or reviewer_roles != expected_roles:
         raise StructureReviewDeploymentError("installed MCP reviewer roster mismatch")
-    if not isinstance(domain_result.get("output_schema"), dict):
+    schema = domain_result.get("output_schema")
+    if not isinstance(schema, dict) or schema.get("type") != "object":
         raise StructureReviewDeploymentError("installed MCP output schema is missing")
     image_rows = domain_result.get("images")
     if not isinstance(image_rows, list) or not image_rows:
@@ -424,12 +448,14 @@ def _validate_installed_mcp_prepare_response(
     image_content = [item for item in content[1:] if item.get("type") == "image"]
     if len(image_content) != len(expected_bindings):
         raise StructureReviewDeploymentError("installed MCP image content count mismatch")
+    if len(content) != 1 + 2 * len(image_content):
+        raise StructureReviewDeploymentError("installed MCP image caption count mismatch")
     from chem_compute_vasp.structure_review_rules import inspect_rgba_panel
     from PIL import Image
 
     observed_bindings: set[tuple[str, str]] = set()
     image_sha256s: list[str] = []
-    for item in image_content:
+    for index, item in enumerate(image_content):
         metadata = item.get("_meta")
         if not isinstance(metadata, dict):
             raise StructureReviewDeploymentError("installed MCP image metadata is missing")
@@ -451,6 +477,17 @@ def _validate_installed_mcp_prepare_response(
             raise StructureReviewDeploymentError("installed MCP image is not a PNG")
         digest = sha256(pixels).hexdigest()
         expected = expected_bindings[key]
+        caption = content[1 + 2 * index]
+        label = f"backend={key[0]} view={key[1]}"
+        ref = _evidence_id(expected.get("artifact_ref"), "rendered_view_manifest")
+        full_label = f"{label} artifact_ref={ref} sha256={digest}"
+        if (
+            content[2 + 2 * index] is not item
+            or caption.get("type") != "text"
+            or caption.get("_meta") != expected
+            or caption.get("text") not in (label, full_label)
+        ):
+            raise StructureReviewDeploymentError("installed MCP image caption mismatch")
         if (
             digest != expected.get("artifact_sha256")
             or expected.get("media_type") != "image/png"
@@ -595,6 +632,7 @@ def _validate_installed_neb_project_qualification_response(
     response: Mapping[str, object],
     *,
     expect_blocked: bool,
+    expected_task_ref: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
     router_payload, domain_result, _content = _installed_mcp_domain_result(
         response,
@@ -602,6 +640,15 @@ def _validate_installed_neb_project_qualification_response(
         allow_blockers=expect_blocked,
     )
     expected_status = "blocked" if expect_blocked else "internal_review_candidate"
+    if expected_task_ref is not None:
+        from chem_compute_vasp.neb_project_qualification import VaspNebProjectQualificationResult
+
+        if domain_result.get("task_ref") != expected_task_ref:
+            raise StructureReviewDeploymentError("installed NEB project task mismatch")
+        try:
+            VaspNebProjectQualificationResult.model_validate(domain_result)
+        except ValueError as exc:
+            raise StructureReviewDeploymentError("installed NEB result evidence mismatch") from exc
     expected_router_status = "blocked" if expect_blocked else "ok"
     if (
         router_payload.get("status") != expected_router_status
@@ -642,6 +689,7 @@ def _validate_installed_neb_project_qualification_response(
         "status": "pass",
         "router_status": router_payload.get("status"),
         "qualification_status": expected_status,
+        "content_sha256": domain_result.get("content_sha256"),
         "blockers": blockers,
         "full_artifact_readback_verified": domain_result.get("full_artifact_readback_verified"),
         "scientific_success": False,
@@ -689,10 +737,14 @@ def _installed_mcp_domain_result(
     allow_blockers: bool = False,
 ) -> tuple[dict[str, object], dict[str, object], list[dict[str, object]]]:
     router_payload, content = _installed_mcp_payload(response, operation=operation)
-    if operation in {"prepare", "finalize"} and (
-        any(router_payload.get(key) != "ok" for key in ("status", "call_status", "result_status"))
+    if (
+        router_payload.get("call_status") != "ok"
         or router_payload.get("error") is not None
         or router_payload.get("handler_executed", True) is not True
+        or (
+            operation in {"prepare", "finalize"}
+            and any(router_payload.get(key) != "ok" for key in ("status", "result_status"))
+        )
     ):
         raise StructureReviewDeploymentError(f"installed MCP {operation} router status mismatch")
     domain_result = router_payload.get("result")

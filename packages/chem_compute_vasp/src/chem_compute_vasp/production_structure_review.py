@@ -57,6 +57,24 @@ class _StructureReviewInputChanged(StructureReviewServiceError):
     blocker = "structure_review_input_changed"
 
 
+class _ReviewRuntimeChanged(StructureReviewServiceError):
+    blocker = "structure_review_runtime_changed"
+
+
+class _CandidateMismatch(StructureReviewServiceError):
+    blocker = "structure_review_candidate_mismatch"
+
+
+def _check_candidate(path: Path, digest: str, semantic_sha256: str) -> None:
+    """The rendered subject must also represent the ordered candidate and its Direct masks."""
+    try:
+        candidate = parse_pymatgen_vasp_semantic(path, expected_sha256=digest)
+    except (ValueError, OSError, IndexError, TypeError) as exc:
+        raise _CandidateMismatch("invalid VASP input candidate") from exc
+    if candidate.core_semantic_sha256() != semantic_sha256:
+        raise _CandidateMismatch("VASP input candidate differs from the reviewed structure")
+
+
 class VaspDualRenderBackendError(RuntimeError):
     """Fail-closed production adapter boundary for dual-render review."""
 
@@ -130,6 +148,7 @@ class ProductionVaspStructureReviewRequestResolver:
         if expected_subject_sha256 is not None and expected_subject_sha256 != raw_sha256:
             raise ValueError("structure-review authority subject hash mismatch")
         candidate_bytes: bytes | None = None
+        candidate_path: Path | None = None
         input_candidate_sha256: str | None = None
         if checked_request.input_candidate_locator is not None:
             candidate_path = _controlled_vasp_structure_path(
@@ -152,6 +171,13 @@ class ProductionVaspStructureReviewRequestResolver:
             expected_sha256=raw_sha256,
         )
         semantic = semantic_record.to_core_semantic()
+        semantic_sha256 = canonical_structure_semantic_sha256(semantic)
+        if (
+            candidate_path is not None
+            and input_candidate_sha256 is not None
+            and input_candidate_sha256 != raw_sha256
+        ):
+            _check_candidate(candidate_path, input_candidate_sha256, semantic_sha256)
         subject_ref = self._artifact_writer.write_artifact(
             content=raw_bytes,
             object_type="structure_review_input",
@@ -201,7 +227,7 @@ class ProductionVaspStructureReviewRequestResolver:
             raw_source_bindings=(raw_binding,),
             subject_manifest_sha256=subject_manifest_sha256,
             semantic=semantic,
-            canonical_semantic_sha256=canonical_structure_semantic_sha256(semantic),
+            canonical_semantic_sha256=semantic_sha256,
             authority_snapshot_evidence=authority.content.authority_snapshot_evidence,
             authority_resolution_evidence=authority,
             runtime_fingerprint_sha256=self._runtime_fingerprint_sha256,
@@ -209,6 +235,8 @@ class ProductionVaspStructureReviewRequestResolver:
 
     def verify_current_inputs(self, resolved: ResolvedStructureReviewRequest) -> None:
         """Recheck signed local paths without resolving new authority or writing artifacts."""
+        if resolved.runtime_fingerprint_sha256 != self._runtime_fingerprint_sha256:
+            raise _ReviewRuntimeChanged("structure review runtime changed since preparation")
         request = resolved.authority_resolution_evidence.content.request
         paths = [(binding.logical_path, binding.sha256) for binding in resolved.raw_source_bindings]
         if request.input_candidate_locator is not None:
@@ -231,6 +259,10 @@ class ProductionVaspStructureReviewRequestResolver:
                 raise _StructureReviewInputChanged("structure input unavailable") from exc
             if len(data) != size or sha256(data).hexdigest() != expected:
                 raise _StructureReviewInputChanged("structure input digest changed")
+            # Older persisted preparations bound candidate bytes but did not
+            # establish that they described the rendered model.
+            if locator == request.input_candidate_locator and expected != resolved.review_subject_sha256:
+                _check_candidate(path, expected, resolved.canonical_semantic_sha256)
 
     def _resolve_image_sequence(
         self,

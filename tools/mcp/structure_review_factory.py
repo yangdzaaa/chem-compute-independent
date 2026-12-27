@@ -9,6 +9,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Literal
 
+from chem_compute_core.file_output import publish_new_bytes
 from chem_compute_ops.codex_host_structure_reviewer import (
     CODEX_HOST_OUTPUT_SCHEMA_VERSION,
     CODEX_HOST_PROVIDER_ID,
@@ -155,10 +156,13 @@ class StructureReviewProjectPaths(BaseModel):
             self.metadata_database_path,
             self.render_work_root,
         ):
+            resolved = path.resolve(strict=False)
             try:
-                path.resolve(strict=False).relative_to(state_root)
+                resolved.relative_to(state_root)
             except ValueError as exc:
                 raise ValueError("structure-review data path escapes the project") from exc
+            if resolved != path:
+                raise ValueError("structure-review data path redirected")
         return self
 
 
@@ -635,37 +639,39 @@ def write_signed_runtime_config(
     document: SignedStructureReviewRuntimeConfig,
     *,
     replace: bool = False,
+    expected_previous_sha256: str | None = None,
 ) -> None:
     if path.is_symlink():
         raise FileExistsError("runtime config must not be a symbolic link")
     path = path.resolve(strict=False)
     data = _canonical_json_bytes(document.model_dump(mode="json")) + b"\n"
-    path.parent.mkdir(parents=True, exist_ok=True)
     if not replace:
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        created = os.fstat(descriptor)
-        try:
-            with os.fdopen(descriptor, "wb") as stream:
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
-        except BaseException:
-            if path.exists() and os.path.samestat(path.lstat(), created):
-                path.unlink()
-            raise
+        publish_new_bytes(path, data)
         return
+    previous = path.lstat()
+    prior_hash = expected_previous_sha256 or sha256(path.read_bytes()).hexdigest()
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     if temporary.exists():
         raise FileExistsError(f"temporary runtime config already exists: {temporary}")
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    staged = os.fstat(descriptor)
     try:
         with os.fdopen(descriptor, "wb") as stream:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
+        if not os.path.samestat(staged, temporary.lstat()) or temporary.read_bytes() != data:
+            raise StructureReviewBootstrapError("structure_review_config_staging_changed")
+        if (
+            not os.path.samestat(previous, path.lstat())
+            or sha256(path.read_bytes()).hexdigest() != prior_hash
+        ):
+            raise StructureReviewBootstrapError("structure_review_config_target_changed")
         os.replace(temporary, path)
     finally:
-        temporary.unlink(missing_ok=True)
+        with suppress(FileNotFoundError):
+            if os.path.samestat(staged, temporary.lstat()):
+                temporary.unlink()
 
 
 def load_signed_runtime_config(

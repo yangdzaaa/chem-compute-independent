@@ -9,9 +9,11 @@ from chem_mcp_shared import JsonDict
 from servers.structure_builders import structure_scientific_preflight_by_task_family
 from servers.structure_poscar import parse_poscar
 from servers.structure_source_artifacts import (
+    bind_source_record,
     build_source_artifact_ref,
     build_source_artifact_snapshot,
     build_structure_domain_readiness,
+    check_coordinate_basis,
     file_sha256_ref,
     prepare_structure_for_canonical_package,
     source_structure_path,
@@ -192,13 +194,13 @@ def _source_record_next_steps(content_format: str | None) -> list[JsonDict]:
 def structure_prepare_canonical_package(arguments: JsonDict) -> JsonDict:
     source_record = dict(arguments.get("source_record") or {})
     structure_path = source_structure_path(arguments, source_record)
+    source_record, binding_warnings = bind_source_record(structure_path, source_record)
     snapshot = _optional_string(source_record.get("source_artifact_snapshot_path"))
-    digest = file_sha256_ref(Path(snapshot) if snapshot else structure_path)
-    if source_record.get("raw_hash") not in (None, digest):
-        raise ValueError("source_artifact_snapshot_hash_mismatch")
-    source_record["raw_hash"] = digest
     family = str(arguments.get("task_family") or "unknown").lower().replace("-", "_")
-    prepared = prepare_structure_for_canonical_package(structure_path, source_record)
+    declared = _optional_string(arguments.get("coordinate_basis"))
+    prepared = prepare_structure_for_canonical_package(
+        structure_path, source_record, declared_basis=declared
+    )
     # An explicitly supplied local file is already the immutable input snapshot
     # for this handoff.  Keep the same source-artifact/readiness contract used
     # by provider downloads, while allowing users to continue from a POSCAR or
@@ -208,7 +210,13 @@ def structure_prepare_canonical_package(arguments: JsonDict) -> JsonDict:
         source_record["content_format"] = prepared["source_content_format"]
     canonical_structure_path = Path(str(prepared["canonical_structure_path"])).resolve()
     structure = parse_poscar(canonical_structure_path)
-    structure_hash = file_sha256_ref(canonical_structure_path)
+    structure_hash = "sha256:" + structure["source_poscar_sha256"]
+    source_hash = (
+        structure_hash if canonical_structure_path == structure_path else file_sha256_ref(structure_path)
+    )
+    if source_hash != source_record["raw_hash"]:
+        raise ValueError("source_artifact_snapshot_hash_mismatch")
+    basis = check_coordinate_basis(structure["coordinate_mode"], declared)
     source_artifact_ref = _optional_string(
         source_record.get("source_artifact_ref")
     ) or build_source_artifact_ref(source_record)
@@ -239,7 +247,7 @@ def structure_prepare_canonical_package(arguments: JsonDict) -> JsonDict:
         "coordinates_ref": f"{canonical_object_id}:coordinates",
         "cell_ref": f"{canonical_object_id}:cell",
         "pbc": [True, True, True],
-        "coordinate_basis": str(arguments.get("coordinate_basis") or structure["coordinate_mode"]),
+        "coordinate_basis": basis,
         "charge": arguments.get("charge"),
         "spin_multiplicity": arguments.get("spin_multiplicity"),
         "structure_hash": structure_hash,
@@ -262,7 +270,7 @@ def structure_prepare_canonical_package(arguments: JsonDict) -> JsonDict:
         "conversion_rule": prepared["conversion_rule"],
         "unit_transformations": [],
         "loss_of_information": False,
-        "warnings": list(prepared["warnings"]) + gate.get("preflight", {}).get("warnings", []),
+        "warnings": binding_warnings + list(prepared["warnings"]) + gate.get("preflight", {}).get("warnings", []),
         "tool_backend": prepared["tool_backend"],
         "boundary": "developer-tool handoff receipt only; not a persisted product artifact",
         "canonical_structure_path": str(canonical_structure_path),
@@ -367,5 +375,7 @@ def structure_prepare_canonical_package(arguments: JsonDict) -> JsonDict:
             ),
         },
         status="ok" if not blockers else "BLOCK",
-        side_effect_level="P0_readonly",
+        side_effect_level=(
+            "P2_local_file_write" if prepared["source_content_format"] == "cif" else "P0_readonly"
+        ),
     )

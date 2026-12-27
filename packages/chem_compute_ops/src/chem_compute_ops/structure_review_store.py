@@ -5,15 +5,19 @@ import ctypes
 import json
 import os
 import sqlite3
+import stat
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Final, Literal, Protocol, cast, runtime_checkable
+from uuid import uuid4
 
 from chem_compute_core.contracts import ArtifactRole
 from chem_compute_core.evidence_resolution import canonical_model_bytes
+from chem_compute_core.file_output import publish_new_bytes
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -200,8 +204,7 @@ class Ed25519SigningIdentity:
         protector: PrivateKeyProtector,
         clock: Callable[[], datetime],
     ) -> Ed25519SigningIdentity:
-        path = path.resolve(strict=False)
-        if path.exists():
+        if path.is_symlink() or path.exists():
             raise FileExistsError(f"signing identity already exists: {path}")
         private_key = Ed25519PrivateKey.generate()
         private_bytes = private_key.private_bytes(
@@ -238,17 +241,8 @@ class Ed25519SigningIdentity:
                 }
             ),
         )
-        path.parent.mkdir(parents=True, exist_ok=True)
         data = _canonical_json_bytes(record.model_dump(mode="json")) + b"\n"
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            with os.fdopen(descriptor, "wb") as stream:
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
-        except Exception:
-            path.unlink(missing_ok=True)
-            raise
+        publish_new_bytes(path, data)
         return cls(record, private_key)
 
     @classmethod
@@ -524,6 +518,14 @@ class SignedStructureReviewStore:
         )
 
     def initialize(self) -> None:
+        database = _metadata_database_path(self.metadata_profile)
+        if not database.is_file() or database.stat().st_size == 0:
+            root = Path(self.object_store_profile.base_uri.removeprefix("file://"))
+            namespace = root / self.namespace_policy.namespace_id
+            if namespace.is_symlink() or (namespace.is_dir() and any(namespace.iterdir())):
+                raise StructureReviewStoreError(
+                    "structure-review index missing for existing evidence namespace"
+                )
         receipt = apply_local_metadata_migrations(
             self.metadata_profile,
             (
@@ -545,8 +547,7 @@ class SignedStructureReviewStore:
         task_context_ref: DomainRef,
     ) -> None:
         self.inspect(task_context_ref)
-        database_path = _metadata_database_path(self.metadata_profile)
-        with sqlite3.connect(database_path) as connection, connection:
+        with _existing_index(self.metadata_profile, write=True) as connection:
             row = connection.execute(
                 """
                 select task_context_ref_id, task_context_ref_type
@@ -609,8 +610,7 @@ class SignedStructureReviewStore:
             )
 
     def resolve_task_context_ref(self, task_ref: DomainRef) -> DomainRef:
-        database_path = _metadata_database_path(self.metadata_profile)
-        with sqlite3.connect(database_path) as connection:
+        with _existing_index(self.metadata_profile) as connection:
             row = connection.execute(
                 """
                 select task_context_ref_id, task_context_ref_type
@@ -634,8 +634,7 @@ class SignedStructureReviewStore:
         if task_ref.ref_type != "calculation_task":
             raise ValueError("NEB qualification task ref type mismatch")
         self.inspect(qualification_context_ref)
-        database_path = _metadata_database_path(self.metadata_profile)
-        with sqlite3.connect(database_path) as connection, connection:
+        with _existing_index(self.metadata_profile, write=True) as connection:
             row = connection.execute(
                 """
                 select qualification_context_ref_id, qualification_context_ref_type
@@ -694,8 +693,7 @@ class SignedStructureReviewStore:
             )
 
     def resolve_neb_qualification_context_ref(self, task_ref: DomainRef) -> DomainRef:
-        database_path = _metadata_database_path(self.metadata_profile)
-        with sqlite3.connect(database_path) as connection:
+        with _existing_index(self.metadata_profile) as connection:
             row = connection.execute(
                 """
                 select qualification_context_ref_id, qualification_context_ref_type
@@ -716,8 +714,7 @@ class SignedStructureReviewStore:
         task_ref: DomainRef,
         qualification_context_ref: DomainRef,
     ) -> DomainRef | None:
-        database_path = _metadata_database_path(self.metadata_profile)
-        with sqlite3.connect(database_path) as connection:
+        with _existing_index(self.metadata_profile) as connection:
             row = connection.execute(
                 """
                 select
@@ -750,8 +747,7 @@ class SignedStructureReviewStore:
         new_result_ref: DomainRef,
     ) -> None:
         self.inspect(new_result_ref)
-        database_path = _metadata_database_path(self.metadata_profile)
-        with sqlite3.connect(database_path) as connection:
+        with _existing_index(self.metadata_profile, write=True) as connection:
             connection.execute("begin immediate")
             row = connection.execute(
                 """
@@ -806,8 +802,7 @@ class SignedStructureReviewStore:
         if resolved_submission_ref.ref_type != "vasp_resolved_submission":
             raise ValueError("VASP resolved submission ref type mismatch")
         self.inspect(resolved_submission_ref)
-        database_path = _metadata_database_path(self.metadata_profile)
-        with sqlite3.connect(database_path) as connection:
+        with _existing_index(self.metadata_profile, write=True) as connection:
             connection.execute("begin immediate")
             row = connection.execute(
                 """
@@ -862,10 +857,7 @@ class SignedStructureReviewStore:
         request_ref: DomainRef,
     ) -> DomainRef:
         locator = _canonical_submission_locator(request_locator)
-        database_path = _metadata_database_path(self.metadata_profile)
-        with sqlite3.connect(
-            database_path.absolute().as_uri() + "?mode=ro", uri=True
-        ) as connection:
+        with _existing_index(self.metadata_profile) as connection:
             row = connection.execute(
                 """
                 select resolved_submission_ref_id, resolved_submission_ref_type
@@ -915,8 +907,7 @@ class SignedStructureReviewStore:
             raise ValueError("VASP submission evidence ref type mismatch")
         self.inspect(resolved_submission_ref)
         self.inspect(evidence_ref)
-        database_path = _metadata_database_path(self.metadata_profile)
-        with sqlite3.connect(database_path) as connection:
+        with _existing_index(self.metadata_profile, write=True) as connection:
             connection.execute("begin immediate")
             row = connection.execute(
                 """
@@ -970,10 +961,7 @@ class SignedStructureReviewStore:
         locator: str,
         request_ref: DomainRef,
     ) -> tuple[str, str, str | None, str | None]:
-        database_path = _metadata_database_path(self.metadata_profile)
-        with sqlite3.connect(
-            database_path.absolute().as_uri() + "?mode=ro", uri=True
-        ) as connection:
+        with _existing_index(self.metadata_profile) as connection:
             row = connection.execute(
                 """
                 select
@@ -996,8 +984,7 @@ class SignedStructureReviewStore:
         task_ref: DomainRef,
         task_context_ref: DomainRef,
     ) -> DomainRef | None:
-        database_path = _metadata_database_path(self.metadata_profile)
-        with sqlite3.connect(database_path) as connection:
+        with _existing_index(self.metadata_profile) as connection:
             row = connection.execute(
                 """
                 select
@@ -1033,8 +1020,7 @@ class SignedStructureReviewStore:
         self.inspect(new_state_ref)
         if preparation_ref.ref_type != "vasp_structure_review_preparation":
             raise ValueError("structure-review preparation ref type mismatch")
-        database_path = _metadata_database_path(self.metadata_profile)
-        with sqlite3.connect(database_path) as connection:
+        with _existing_index(self.metadata_profile, write=True) as connection:
             connection.execute("begin immediate")
             row = connection.execute(
                 """
@@ -1088,8 +1074,7 @@ class SignedStructureReviewStore:
     ) -> tuple[DomainRef, DomainRef, DomainRef] | None:
         if preparation_ref.ref_type != "vasp_structure_review_preparation":
             raise ValueError("structure-review preparation ref type mismatch")
-        database_path = _metadata_database_path(self.metadata_profile)
-        with sqlite3.connect(database_path) as connection:
+        with _existing_index(self.metadata_profile) as connection:
             row = connection.execute(
                 """
                 select
@@ -1271,6 +1256,7 @@ class SignedStructureReviewStore:
     ) -> DomainRef:
         if object_ref.ref_type != object_type:
             raise EvidenceInvalidError("structure-review object ref type mismatch")
+        database = _index_identity(self.metadata_profile)
         existing = read_local_metadata_record(
             self.metadata_profile,
             _record_id(object_ref),
@@ -1308,7 +1294,10 @@ class SignedStructureReviewStore:
         )
         content_sha256 = sha256(content).hexdigest()
         ref_digest = _json_sha256(object_ref.model_dump(mode="json"))
-        object_key = f"objects/{ref_digest}.bin"
+        # Until the signed index commits, no trusted manifest hash is available
+        # for reusing a failed attempt. Keep the logical ref stable and isolate
+        # new writes from unindexed bytes, including interrupted signatures.
+        object_key = f"objects/{ref_digest}.{uuid4().hex}.bin"
         object_receipt = self._write_cas(
             object_key=object_key,
             content=content,
@@ -1374,6 +1363,10 @@ class SignedStructureReviewStore:
             ),
             idempotency_key=_record_id(object_ref),
         )
+        # The shared metadata writer can create a missing SQLite file.
+        # Do not repopulate a lost or replaced index with this one record.
+        if not os.path.samestat(database, _index_identity(self.metadata_profile)):
+            raise EvidenceUntrustedError("structure-review index changed during publication")
         transaction = write_local_metadata_records(
             MetadataStoreTransactionRequest(
                 transaction_id=f"structure-review-index.{ref_digest}",
@@ -1430,6 +1423,7 @@ class SignedStructureReviewStore:
         self,
         ref: DomainRef,
     ) -> tuple[SignedStructureReviewObject, bytes, _StoredObjectIndex]:
+        _metadata_database_path(self.metadata_profile)
         metadata = read_local_metadata_record(self.metadata_profile, _record_id(ref))
         if metadata is None:
             raise EvidenceNotFoundError("structure-review evidence index was not found")
@@ -1880,11 +1874,35 @@ def _vasp_submission_index_migration() -> MetadataStoreMigration:
     )
 
 
+@contextmanager
+def _existing_index(
+    profile: MetadataStoreProfile, *, write: bool = False
+) -> Iterator[sqlite3.Connection]:
+    """Only migrations create databases. Never replace a missing project index."""
+    uri = _metadata_database_path(profile).absolute().as_uri()
+    mode = "rw" if write else "ro"
+    with closing(sqlite3.connect(f"{uri}?mode={mode}", uri=True)) as connection, connection:
+        yield connection
+
+
 def _metadata_database_path(profile: MetadataStoreProfile) -> Path:
     prefix = "sqlite:///"
     if not profile.database_uri.startswith(prefix):
         raise ValueError("structure-review lifecycle index requires local SQLite")
-    return Path(profile.database_uri.removeprefix(prefix))
+    path = Path(profile.database_uri.removeprefix(prefix))
+    if path.is_symlink():
+        raise EvidenceUntrustedError("structure-review index redirected")
+    return path
+
+
+def _index_identity(profile: MetadataStoreProfile) -> os.stat_result:
+    try:
+        current = _metadata_database_path(profile).lstat()
+    except OSError as exc:
+        raise EvidenceInvalidError("structure-review index unavailable") from exc
+    if not stat.S_ISREG(current.st_mode) or not current.st_size:
+        raise EvidenceInvalidError("structure-review index not initialized")
+    return current
 
 
 def _canonical_submission_locator(value: str) -> str:

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
+from collections.abc import Callable
+from contextlib import suppress
 from hashlib import sha256
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
-if __package__:
+if TYPE_CHECKING or __package__:
     from .structure_review_runtime_deployment_contracts import _require_sha256
 else:
     from structure_review_runtime_deployment_contracts import _require_sha256
@@ -13,6 +16,52 @@ else:
 
 class InstallationStateError(RuntimeError):
     pass
+
+
+def write_new_file(path: Path, content: bytes) -> None:
+    """Exclusive output for the standalone preflight (before package imports)."""
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    created = os.fstat(descriptor)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if not os.path.samestat(path.lstat(), created):
+            raise FileExistsError("deployment output replaced during publication")
+    except BaseException:
+        with suppress(FileNotFoundError):
+            if os.path.samestat(path.lstat(), created):
+                path.unlink()
+        raise
+
+
+def write_update_archive(
+    root: Path, files: dict[str, bytes], write_file: Callable[[Path, bytes], None]
+) -> None:
+    """Only roll back paths created by this archive attempt that still match."""
+    root.mkdir(parents=True, exist_ok=False)
+    directory = root.lstat()
+    created: list[tuple[Path, os.stat_result, bytes]] = []
+    try:
+        for name, data in files.items():
+            path = root / name
+            write_file(path, data)
+            created.append((path, path.lstat(), data))
+        if any(
+            not os.path.samestat(path.lstat(), identity) or path.read_bytes() != data
+            for path, identity, data in created
+        ):
+            raise FileExistsError("installation record changed during archive")
+    except BaseException:
+        for path, identity, data in reversed(created):
+            with suppress(OSError):
+                if os.path.samestat(path.lstat(), identity) and path.read_bytes() == data:
+                    path.unlink()
+        with suppress(OSError):
+            if os.path.samestat(root.lstat(), directory):
+                root.rmdir()
+        raise
 
 
 class IndependentInstallationPlan(Protocol):
