@@ -99,6 +99,10 @@ description: Use for electrocatalysis, electrode potentials, adsorption energies
 
 ## 分段电位下的净反应量与有限薄膜
 
+稳态检查采用 `site_capacity_v1`。将各物种变化率和数值分辨下限分别除以对应的容量尺度，尺度取 1 与容量中的小值，取最严格的分量判定。查看原始 `surface_residual_per_site_s`、`film_residual_per_site_s` 和归一后的 `residual_s_inv`。薄膜初始无反应物时，表面变化率即使为零，库存仍可能在增加。旧版稀少位点或低库存结果需从原始输入重算后再判断稳态。
+
+少数活性位实验中要同时给出位点池容量和初始占位量，逐池按占位数加权核对守恒。用每个物种的占位量除以相应的容量比较不同尺度。读取各段 `solver_tolerances.surface_atol` 和 `film_inventory_atol`，两者分别对应表面物种量和薄膜库存。切断进料后，仍要把膜内残留物与向体相的净交换计入收支。覆盖效应的参考占位量超过位点容量时，回查原始分母和多位点占用数，再从最后一致的状态恢复。可用[动力学 Skill](../chem-reaction-kinetics/SKILL.md) 的 `cantera-pathway` 对照小容量极限。
+
 先向 `chem_compute_campaign_plan_followups` 传入 `{"task":{"task_family":"microkinetics","schema":"potential_protocol"}}` 核对当前字段。以下合成模型用两个不同的 CO 储库 A、B 表示进料与产物。三段电位依次为 0.05、0.20、0 V vs SHE，每段 3 s。吸附态间存在排斥，过渡态能量随覆盖度变化。末段切断 A 的体相进料，薄膜内的剩余 A 仍可参与反应。电位网格只提供插值，`constant_potential_verified` 保持为 `false`。本例没有独立的质子和电子储库。
 
 ```json mcp=chem_compute_campaign_plan_followups case=film-pathway
@@ -133,6 +137,8 @@ description: Use for electrocatalysis, electrode potentials, adsorption energies
 分步 CHE 算例也可去掉顶层 `time_s` 和 `sample_times_s`，增加 `"potential_protocol":{"track_extents":true,"evidence":"synthetic pH step","stages":[{"duration_s":0.02},{"duration_s":0.02,"ph":0}]}`。按质子和电子储库分别核对 `p` 和 `e-transfer` 的净反应量与带符号产量。恒定电位下 pH 变化仍会影响本例的质子转移。
 
 ## 参考态与振动修正
+
+从 NEB 接入动力学时，分别核对反应方向、端点身份、过渡态虚频与反应坐标、各态能量单位及热修正来源。仅有电子能路径时保留路径与势垒，缺失的温度或振动证据须从相应结构补齐后再计算自由能速率。对齐参考态后，正逆自由能势垒之差应等于该方向的反应自由能。
 
 在分步 CHE 算例中检查 `integrated_balance_error` 的 `elements_per_site` 和 `charge_e_per_site`。它们以每个参考位点为单位，合并表面覆盖度变化与储库净产量。分段计算还会用初始覆盖度、最后覆盖度及累计产量检查整个过程。接近零表示该模型的收支闭合，仍须独立检查真实物种和反应方向。
 

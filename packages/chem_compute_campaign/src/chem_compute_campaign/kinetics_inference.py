@@ -33,6 +33,7 @@ from .kinetics_inference_design import (
     prepare_candidate,
 )
 from .kinetics_inference_forward import (
+    CheckpointError,
     PredictionError,
     digest,
     forward_source_sha256,
@@ -1001,6 +1002,57 @@ def _systematic_bias(folds, validation):
     )
 
 
+def _valid_checkpoint_solve(row):
+    """Check the physical fields reused by the likelihood and steady-state tests."""
+    def nonnegative(value):
+        return type(value) in (float, int) and math.isfinite(value) and value >= 0
+
+    def vector(values, names, *, positive=False):
+        return (
+            isinstance(values, dict) and values.keys() == names
+            and all(
+                type(v) in (float, int) and math.isfinite(v) and (not positive or v >= 0)
+                for v in values.values()
+            )
+        )
+
+    if (
+        not isinstance(row, dict) or not isinstance(row.get("history"), list)
+        or not isinstance(row.get("coverage"), dict) or not row["coverage"]
+        or not isinstance(row.get("yield_per_site"), dict) or not row["yield_per_site"]
+    ):
+        return False
+    surface = row["coverage"].keys()
+    gases = row["yield_per_site"].keys()
+    tolerance = row.get("residual_tolerance_s_inv")
+    if (
+        not nonnegative(tolerance) or tolerance == 0
+        or not vector(row["coverage"], surface, positive=True)
+        or not vector(row["yield_per_site"], gases)
+        or not vector(row.get("reservoir_production_per_site_s"), gases)
+        or not vector(row.get("flux_resolution_per_site_s"), gases, positive=True)
+        or any(v < tolerance for v in row["flux_resolution_per_site_s"].values())
+    ):
+        return False
+    last = -1
+    for sample in row["history"]:
+        if not isinstance(sample, dict):
+            return False
+        residual = sample.get("residual_s_inv")
+        floor = sample.get("residual_resolution_s_inv")
+        if (
+            not nonnegative(sample.get("time_s")) or sample["time_s"] <= last
+            or not vector(sample.get("coverage"), surface, positive=True)
+            or not vector(sample.get("production_per_site_s"), gases)
+            or not vector(sample.get("yield_per_site"), gases)
+            or not nonnegative(residual) or not nonnegative(floor)
+            or sample.get("residual_within_tolerance") is not (max(residual, floor) <= tolerance)
+        ):
+            return False
+        last = sample["time_s"]
+    return True
+
+
 class _FitUnits:
     def __init__(
         self,
@@ -1071,9 +1123,9 @@ class _FitUnits:
                     or len(pair) != 2
                     or not isinstance(pair[0], str)
                     or len(pair[0]) != 64
-                    or not isinstance(pair[1], dict)
+                    or not _valid_checkpoint_solve(pair[1])
                     for pair in memo
-                ):
+                ) or len({pair[0] for pair in memo}) != len(memo):
                     raise ValueError("invalid_checkpoint_forward_cache")
                 record_ids = set()
                 all_records = [*payload["records"], *payload["pending_reuse"]]
@@ -1105,17 +1157,7 @@ class _FitUnits:
                     or type(active["forward_solves"]) is not int
                     or active["forward_solves"] < 0
                     or any(
-                        len(key) != 64
-                        or not isinstance(value, dict)
-                        or not {
-                            "history",
-                            "coverage",
-                            "yield_per_site",
-                            "residual_tolerance_s_inv",
-                            "reservoir_production_per_site_s",
-                            "flux_resolution_per_site_s",
-                        }
-                        <= value.keys()
+                        len(key) != 64 or not _valid_checkpoint_solve(value)
                         for key, value in active["solves"].items()
                     )
                 ):
@@ -1991,7 +2033,7 @@ def fit_kinetics(
                 reused_forward_solves=budget.reused,
             )
         return result
-    except (ValueError, TypeError, ArithmeticError) as exc:
+    except (CheckpointError, ValueError, TypeError, ArithmeticError) as exc:
         return dict(_base(problem_hash, "fit"), status="invalid_input", error=_error(exc))
 
     uncertainty = _intervals(settings, replicates, diagnostics, parameters, local)

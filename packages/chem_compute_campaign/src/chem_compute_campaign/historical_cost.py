@@ -15,6 +15,7 @@ from .result_cost import (
     FAILED_STATES,
     _accounting_epoch,
     _cost_bounds,
+    _identity_mismatch,
     _number,
     _outcomes,
     _stats,
@@ -685,7 +686,11 @@ def _check_job_binding(*records):
             if epoch is not None and allocation != epoch:
                 raise ValueError("historical_allocation_epoch_mismatch")
             epoch = allocation
-    return target
+    present = [record for record in records if record is not None]
+    if _identity_mismatch(*present):
+        raise ValueError("historical_job_identity_mismatch")
+    task_id = next((r["task_id"] for r in present if r.get("task_id") is not None), None)
+    return target, task_id
 
 
 def _historical_report(spec):
@@ -737,7 +742,7 @@ def _historical_report(spec):
         allocation = allocations.get(jid)
         review = reviews.get(jid)
         snapshot = snapshots.get(jid)
-        target = _check_job_binding(r, snapshot, allocation, review)
+        target, task_id = _check_job_binding(r, snapshot, allocation, review)
         if jid in requested:
             details[jid] = dict(
                 receipt=r,
@@ -759,6 +764,8 @@ def _historical_report(spec):
                 dict(
                     engine="vasp",
                     job_id=jid,
+                    task_id=task_id,
+                    target=target,
                     remote_workdir=workdir,
                     scheduler_receipt=allocation,
                 )

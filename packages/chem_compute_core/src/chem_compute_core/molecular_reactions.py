@@ -36,7 +36,13 @@ ERRORS = (ValueError, TypeError, KeyError, IndexError, OSError, OverflowError)
 def _read_energy(row, record, spec, conf, p, shift, engine, summary):
     numbers, xyz = record["frames"][-1]
     n = len(numbers)
-    if numbers != spec["atomnos"] or record["state"] != [spec["charge"], spec["multiplicity"]]:
+    expected_state = [spec["charge"], spec["multiplicity"]]
+    if (
+        numbers != spec["atomnos"]
+        or record["state"] != expected_state
+        or any(type(v) is not int for v in (*expected_state, *record["state"]))
+        or any(type(z) is not int or z < 1 for z in (*numbers, *spec["atomnos"]))
+    ):
         raise ValueError("state_or_atom_order_mismatch")
     charge, mult = record["state"]
     nel = sum(numbers) - charge
