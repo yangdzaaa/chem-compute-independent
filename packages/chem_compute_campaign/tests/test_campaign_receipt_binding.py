@@ -30,18 +30,23 @@ def _node(name, dependencies=()):
 def test_an_explicit_foreign_task_and_matching_receipt_do_not_release_a_child():
     nodes = [_node("relax"), _node("freq", ("relax",))]
 
-    def schedule(task):
+    def schedule(task, receipt_task=None):
         refs = ("outcar",)
         identity = dict(task_id=task, run_id="run", attempt_id="attempt")
         parent = CampaignDagNodeResult(
             node_id="relax", state="completed", evidence_refs=refs, **identity,
-            completion_receipt=build_completion_output_receipt(**identity, output_refs=refs),
+            completion_receipt=build_completion_output_receipt(
+                **dict(identity, task_id=receipt_task or task), output_refs=refs
+            ),
         )
         return schedule_multi_engine_campaign_dag(nodes, results=[parent])
 
     wrong = schedule("task.other")
     assert wrong.runnable_node_ids == ()
     assert wrong.nodes[0].blocked_by == ("dependency_completion_task_mismatch",)
+    disguised = schedule("task.other", receipt_task="task.relax")
+    assert disguised.runnable_node_ids == ()
+    assert disguised.nodes[0].blocked_by == ("dependency_completion_task_mismatch",)
     assert schedule("task.relax").runnable_node_ids == ("freq",)
 
 
@@ -99,6 +104,25 @@ def test_conflicting_submit_acknowledgement_preserves_uncertain_execution(tmp_pa
 
 
 @pytest.mark.parametrize("conflict", [
+    {"status": "failed"}, {"scheduler_accepted": False}, {"scheduler_accepted": 0},
+    {"submission_uncertain": True},
+    {"status": "uncertain", "submit_executed": False, "job_id": None},
+    {"status": "uncertain", "submit_executed": False, "submission_uncertain": True,
+     "job_id": None, "details": {}, "retry_permitted": False},
+])
+def test_uncertain_or_contradictory_submission_must_be_reconciled(tmp_path, conflict):
+    request = _invocation(tmp_path, "submit", "prepare", "vasp-prepared-input:a", "prepared_input")
+    result = dict(
+        status="submitted", submit_executed=True, job_id="100",
+        details={"submission": {"submission_performed": True, "job_id": "100"}},
+    )
+    blocked = registry._submit_vasp_candidate(request, lambda *_: result | conflict)
+    assert blocked.state == "blocked" and not blocked.output_refs
+    assert blocked.execution_performed and not blocked.scheduler_accepted
+    assert "workflow_vasp_submission_outcome_unknown_do_not_resubmit" in blocked.blockers
+
+
+@pytest.mark.parametrize("conflict", [
     {"scheduler": {"job_id": "101"}},
     {"scheduler": {"job_id": "100", "state": "RUNNING"}},
     {"status_evidence_complete": False}, {"scheduler_terminal_confirmed": False},
@@ -136,7 +160,10 @@ def test_no_cross_task_collection_or_parse_even_with_identical_bytes(tmp_path):
         analysis_result={"energy_ev": 0}, output_identity={"OUTCAR": {"sha256": sha}},
     )
     assert registry._analyze_vasp_outputs(parse, lambda *_: parsed).state == "completed"
-    for change in ({"task_id": "other"}, {"output_parsed": False}, {"engine": "gaussian"}):
+    for change in (
+        {"task_id": "other"}, {"output_parsed": False}, {"engine": "gaussian"},
+        {"analysis_result": {"task_id": "other", "energy_ev": 0}},
+    ):
         blocked = registry._analyze_vasp_outputs(parse, lambda *_, change=change: parsed | change)
         assert blocked.state == "blocked" and not blocked.output_refs
 
@@ -162,3 +189,12 @@ def test_transfer_mlip_and_analysis_require_consistent_nested_identities():
     )
     with pytest.raises(ValueError, match="analysis_receipt_mismatch"):
         observed_attempt(dict(row, analysis_receipt=analysis))
+    analysis["vasp_collection"] = ["invalid"]
+    with pytest.raises(ValueError, match="analysis_receipt_mismatch"):
+        observed_attempt(dict(row, analysis_receipt=analysis))
+    analysis["vasp_collection"] = dict(
+        collection, result=dict(transfer_summary=summary, task_id="a", remote_workdir="/a")
+    )
+    restored = observed_attempt(dict(task_id="a", analysis_receipt=analysis))
+    assert restored["remote_workdir"] == "/a"
+    assert restored["transfer_s"] == 7 and restored["transfer_bytes"] == 23

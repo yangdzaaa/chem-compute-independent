@@ -468,7 +468,7 @@ def _slurm_gpus(tres):
     return _slurm_count(fields[0]) if fields else None
 
 
-def _allocation_segments(job, engine, bind):
+def _allocation_segments(job, row, bind):
     segments = _unique(job["allocation_segments"], ("segment_id",))
     elapsed = _slurm_count(job.get("ElapsedRaw"))
     complete = job.get("allocation_segments_complete", False)
@@ -477,6 +477,13 @@ def _allocation_segments(job, engine, bind):
     windows = []
     cpu_usage, gpu_usage = [], []
     for segment in segments:
+        epoch = _accounting_epoch(segment)
+        if (
+            segment.get("record_scope") == "step"
+            or (epoch is not None and epoch != _accounting_epoch(job))
+            or _identity_mismatch(row, job, segment)
+        ):
+            raise ValueError("scheduler_allocation_segment_identity_mismatch")
         start, stop = segment["start_s"], segment["end_s"]
         if (
             not _number(start)
@@ -501,7 +508,9 @@ def _allocation_segments(job, engine, bind):
         or any(right[0] != left[1] for left, right in pairwise(windows))
     ):
         raise ValueError("incomplete_scheduler_allocation_segments")
-    key = {"vasp": "dft_core_hours", "dft": "dft_core_hours", "mlip": "mlip_cpu_hours"}.get(engine)
+    key = {"vasp": "dft_core_hours", "dft": "dft_core_hours", "mlip": "mlip_cpu_hours"}.get(
+        row.get("engine")
+    )
     for metric, values in ((key, cpu_usage), ("gpu_hours", gpu_usage)):
         if metric is None:
             continue
@@ -566,9 +575,11 @@ def _scheduler_observation(job):
 
 def _identity_mismatch(row, *receipts):
     """An embedded result may omit outer bindings but cannot contradict them."""
-    for key in ("task_id", "target", "job_id", "remote_workdir"):
-        values = [record[key] for record in (row, *receipts) if record.get(key) is not None]
-        if key == "job_id":
+    for keys in (("task_id",), ("target",), ("job_id", "JobId"), ("remote_workdir", "WorkDir")):
+        values = [
+            record[key] for record in (row, *receipts) for key in keys if record.get(key) is not None
+        ]
+        if "job_id" in keys:
             values = [str(value) for value in values]
         if any(value != values[0] for value in values[1:]):
             return True
@@ -697,10 +708,14 @@ def observed_attempt(task):
         if not isinstance(collection, dict):
             raise ValueError("analysis_receipt_mismatch")
         nested = collection.get("result", collection)
+        analysis = receipt.get("analysis_result")
         if (
             not isinstance(nested, dict)
+            or not isinstance(analysis, dict)
             or not isinstance(nested.get("transfer_summary", {}), dict)
-            or _identity_mismatch(row, receipt, collection, nested, nested.get("transfer_summary", {}))
+            or _identity_mismatch(
+                row, receipt, analysis, collection, nested, nested.get("transfer_summary", {})
+            )
         ):
             raise ValueError("analysis_receipt_mismatch")
         bind("engine", "vasp")
@@ -710,7 +725,6 @@ def observed_attempt(task):
         if nested.get("remote_workdir"):
             bind("remote_workdir", nested["remote_workdir"])
         _transfer_cost(nested.get("transfer_summary") or {}, bind)
-        analysis = receipt["analysis_result"]
         health = analysis.get("trajectory_health") or {}
         segments = health.get("segments", [])
         frame_count = sum(len(segment["frames"]) for segment in segments)
@@ -774,7 +788,7 @@ def observed_attempt(task):
             row["state"] = state
         segmented = "allocation_segments" in job
         if segmented:
-            _allocation_segments(job, row.get("engine"), bind)
+            _allocation_segments(job, row, bind)
         elif state in {"COMPLETED", "RUNNING"} or state in FAILED_STATES:
             for source, target in (("AllocCPUS", "allocated_cpus"), ("ElapsedRaw", "elapsed_s")):
                 value = str(job.get(source))

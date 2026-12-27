@@ -11,7 +11,7 @@ from chem_compute_core.electrochemistry import (
     electrochemical_reservoir_corrections,
     nernst_ev_per_ph,
 )
-from pydantic import Field, model_validator
+from pydantic import BeforeValidator, Field, model_validator
 from scipy.constants import Boltzmann, elementary_charge
 
 from .kinetic_handoff import Input, Name
@@ -119,9 +119,23 @@ def _check_reference_barrier(step, species):
         raise ValueError(f"negative_directional_barrier_at_reference:{step['ts']}")
 
 
+def _condition_request(data):
+    # Both transforms inspect stoichiometry before the downstream OpenNetwork
+    # validation. Use the same Name semantics here, including collision checks.
+    steps = []
+    for raw in data["steps"]:
+        row = dict(raw)
+        if isinstance(row["ts"], str):
+            row["ts"] = row["ts"].strip()
+        for side in ("reactants", "products"):
+            row[side] = Input.distinct_kinetic_keys(row[side])
+        steps.append(row)
+    return dict(data, species=Input.distinct_kinetic_keys(data["species"]), steps=steps)
+
+
 def potential_response(data):
     """Interpolate caller-supplied grand free energies at a declared potential."""
-    request = dict(data)
+    request = _condition_request(data)
     cfg = PotentialResponse.model_validate(request.pop("potential_response"))
     if cfg.require_verified_constant_potential:
         raise ValueError("caller_potential_grid_has_no_verified_constant_potential_evidence")
@@ -212,7 +226,7 @@ def potential_response(data):
 
 
 def condition(data):
-    request = dict(data)
+    request = _condition_request(data)
     cfg = Conditions.model_validate(request.pop("che"))
     for bounds, x in ((cfg.potential_range_v, cfg.potential_v), (cfg.ph_range, cfg.ph)):
         if bounds is not None and not bounds[0] <= x <= bounds[1]:
@@ -553,7 +567,9 @@ def potential_protocol(data, solve):
 class Review(Input):
     products: list[Name] = Field(default_factory=list)
     barrier_covariance_ev2: list[list[float]] | None = None
-    initials: list[dict[Name, float]] = Field(min_length=1)
+    initials: list[Annotated[dict[Name, float], BeforeValidator(Input.distinct_kinetic_keys)]] = Field(
+        min_length=1
+    )
     coverage_tolerance: float = Field(gt=0)
     film_activity_tolerance: float | None = Field(default=None, gt=0)
     product: Name | None = None
@@ -562,6 +578,8 @@ class Review(Input):
 
 def steady_review(data, solve):
     request = dict(data)
+    request["initial"] = Input.distinct_kinetic_keys(request["initial"])
+    request["species"] = Input.distinct_kinetic_keys(request["species"])
     cfg = Review.model_validate(request.pop("steady_review"))
     if bool(request.get("film_boundary")) != (cfg.film_activity_tolerance is not None):
         raise ValueError("film_activity_tolerance_required_only_for_film_review")
