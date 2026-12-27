@@ -31,6 +31,7 @@ from .lattice_kmc_inventory import (
     Reservoirs,
     closed_inventory_trace,
     inventory_schedule,
+    validate_inventory_history,
 )
 from .lattice_kmc_model import (
     Model,
@@ -333,6 +334,7 @@ def _load_checkpoint(
         cells = coverage_cells[site_type]
         groups.append((start, cells, count))
         start += cells
+    site_indices = {site.id: i for i, site in enumerate(compiled.sites)} if model.inventory else {}
     for record in checkpoint.replicas:
         if not record.last_event_time_s <= record.time_s <= model.end_time_s:
             raise ValueError("invalid_lattice_checkpoint_time")
@@ -361,15 +363,8 @@ def _load_checkpoint(
             )
         ):
             raise ValueError("invalid_lattice_checkpoint_observables")
-        if model.inventory and record.inventory and not record.inventory_cumulative_exchange:
-            record.inventory_cumulative_exchange = {
-                name: record.inventory[name]
-                - model.inventory[name].initial_amount
-                - record.inventory_feed.get(name, 0.0)
-                for name in model.inventory
-            }
         anchor = _anchor(boundaries, record.time_s, record.last_event_time_s)
-        _check_inventory_checkpoint(record, model, compiled, anchor)
+        _check_inventory_checkpoint(record, model, compiled, anchor, sampling, site_indices)
         _check_checkpoint_history(record, model, initial, compiled, sampling, groups, anchor)
         for index, (start_s, end_s) in enumerate(sampling.windows()):
             for column, (rule, _, _) in enumerate(tracked):
@@ -428,11 +423,18 @@ def _check_checkpoint_history(record, model, initial, compiled, sampling, groups
             (site.site_type, state)
             for site, state in zip(compiled.sites, record.state, strict=True)
         )
-        for index, rule in enumerate(model.rules):
-            net = sum(row[2 * index] - row[2 * index + 1] for row in record.counts[:2])
-            for role in rule.roles:
-                inventory[role.site_type, role.before] -= net
-                inventory[role.site_type, role.after] += net
+        # Check every disjoint sampling window, not just the endpoint. An
+        # impossible early deficit can cancel in the total production count.
+        windows = [record.counts[0], *record.counts[2:]] if sampling.boundaries else record.counts
+        for row in windows:
+            for index, rule in enumerate(model.rules):
+                net = row[2 * index] - row[2 * index + 1]
+                if net:
+                    for role in rule.roles:
+                        inventory[role.site_type, role.before] -= net
+                        inventory[role.site_type, role.after] += net
+            if any(count < 0 for count in inventory.values()):
+                raise ValueError("lattice_checkpoint_state_inventory_mismatch")
         if inventory != final:
             raise ValueError("lattice_checkpoint_state_inventory_mismatch")
     if record.last_event_time_s < sampling.equilibration and any(record.counts[1]):
@@ -494,9 +496,13 @@ def _anchor(boundaries, time, last_event):
     return max(last_event, boundaries[stage - 1]) if stage else last_event
 
 
-def _check_inventory_checkpoint(record, model, compiled, anchor):
+def _check_inventory_checkpoint(record, model, compiled, anchor, sampling, site_indices):
     if not model.inventory:
-        if record.inventory or record.inventory_feed or record.inventory_events or record.inventory_time_s:
+        if (
+            record.inventory or record.inventory_feed or record.inventory_events
+            or record.inventory_time_s or record.inventory_event_count
+            or record.inventory_cumulative_exchange
+        ):
             raise ValueError("invalid_lattice_checkpoint_inventory")
         return
     if (
@@ -510,14 +516,7 @@ def _check_inventory_checkpoint(record, model, compiled, anchor):
                for name, amount in record.inventory.items())
     ):
         raise ValueError("invalid_lattice_checkpoint_inventory")
-    last = 0.
-    for index, event in enumerate(record.inventory_events):
-        time = event.get("time_s")
-        if event.get("index") != index or not isinstance(time, (int, float)) or not (
-            last < time <= record.last_event_time_s
-        ):
-            raise ValueError("invalid_lattice_checkpoint_inventory_event")
-        last = time
+    validate_inventory_history(record, model, compiled, sampling, site_indices)
     balance = _inventory_balance(
         record, model, compiled, record.inventory, record.inventory_feed
     )

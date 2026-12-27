@@ -318,6 +318,13 @@ def cantera_surface_transient(data):
         }
     except (OSError, RuntimeError, ValueError) as exc:
         raise ValueError(f"cantera_mechanism_load_failed:{exc}") from exc
+    # ThermoPhase bounds apply to all species within a phase. The interface
+    # uses the same temperature for every phase, including adjacent solids.
+    phases = [surface, *surface.adjacent.values()]
+    minimum = max(phase.min_temp for phase in phases)
+    maximum = min(phase.max_temp for phase in phases)
+    if not minimum <= config.temperature_k <= maximum:
+        raise ValueError(f"cantera_temperature_outside_phase_thermo_range:{minimum:g}..{maximum:g}K")
     if not np.isfinite(surface.site_density) or surface.site_density <= 0:
         raise ValueError("cantera_surface_site_density_unavailable")
     gas_names = set(gas.species_names)
@@ -385,6 +392,7 @@ def cantera_surface_transient(data):
         "gas_phase": config.gas_phase,
         "surface_phase": config.surface_phase,
         "temperature_k": config.temperature_k,
+        "thermo_temperature_range_k": {"minimum": minimum, "maximum": maximum},
         "reaction_equations": surface.reaction_equations(),
         "standard_state": {
             "gas_pressure_pa": config.pressure_pa,

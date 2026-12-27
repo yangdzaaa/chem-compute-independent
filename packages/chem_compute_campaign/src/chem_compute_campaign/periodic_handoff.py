@@ -314,7 +314,69 @@ def _valid_neb_frequencies(state, transition):
             return False
         if mode["imaginary"]:
             imaginary.append(index)
+        if "energy_ev" in mode or "cm1" in mode:
+            from scipy.constants import c, electron_volt, h
+
+            # Match the wavenumber/meV rounding used by evaluate_outcar_spectrum.
+            energy = mode.get("energy_ev")
+            wavenumber = mode.get("cm1")
+            if (
+                not _finite_number(energy) or energy <= 0 or not _finite_number(wavenumber)
+                or not math.isclose(
+                    abs(wavenumber) * 100 * c * h / electron_volt,
+                    energy, abs_tol=5e-5, rel_tol=1e-5,
+                )
+            ):
+                return False
     return imaginary == excluded
+
+
+def _check_neb_image_path(report):
+    """Reconstruct the producer's discrete maximum when path data are present."""
+    transition = report["transition_image_id"]
+    if not isinstance(transition, str) or not transition.strip():
+        raise ValueError("neb_transition_image_id_required")
+    if "content_sha256" in report:
+        digest = report["content_sha256"]
+        if (
+            not _outcar_digest(digest)
+            or report["qualification_id"] != f"vasp-neb-barrier-qualification.{digest}"
+        ):
+            raise ValueError("neb_qualification_identity_mismatch")
+    if not any(k in report for k in ("image_ids", "absolute_energies_ev", "relative_energies_ev")):
+        return False  # Compact historical receipts carry only the directional barriers.
+    images = report.get("image_ids")
+    if (
+        not isinstance(images, (list, tuple)) or len(images) < 2
+        or any(not isinstance(i, str) or not i.strip() for i in images)
+        or len(set(images)) != len(images) or transition not in images
+    ):
+        raise ValueError("neb_image_path_identity_mismatch")
+    reference = None
+    for key in ("absolute_energies_ev", "relative_energies_ev"):
+        if key not in report:
+            continue
+        values = report[key]
+        if not isinstance(values, (list, tuple)) or len(values) != len(images):
+            raise ValueError("neb_image_path_length_mismatch")
+        _require_neb_numbers(*values, report["forward_barrier_ev"], report["reverse_barrier_ev"])
+        peak = max(range(len(images)), key=values.__getitem__)
+        relative = [v - values[0] for v in values]
+        if (
+            images[peak] != transition
+            or (key == "relative_energies_ev" and abs(values[0]) > 1e-9)
+            or not math.isclose(relative[peak], report["forward_barrier_ev"], rel_tol=0, abs_tol=1e-9)
+            or not math.isclose(
+                values[peak] - values[-1], report["reverse_barrier_ev"], rel_tol=0, abs_tol=1e-9
+            )
+            or (reference is not None and any(
+                not math.isclose(a, b, rel_tol=0, abs_tol=1e-9)
+                for a, b in zip(reference, relative, strict=True)
+            ))
+        ):
+            raise ValueError("neb_discrete_energy_path_mismatch")
+        reference = relative
+    return reference is not None
 
 
 def bind_neb(data):
@@ -351,9 +413,11 @@ def bind_neb(data):
         used_qualifications.add(qualification)
         if (
             r["gate"]["status"] != "pass"
+            or r["gate"].get("blockers")
             or r["qualification_ceiling"] != "internal_review_candidate"
         ):
             raise ValueError("neb_not_reviewable")
+        path_checked = _check_neb_image_path(r)
         h = r["harmonic_barriers"]
         if h["status"] != "review":
             raise ValueError("harmonic_correction_unavailable:" + str(h.get("reason", "missing")))
@@ -493,6 +557,14 @@ def bind_neb(data):
         if any(not math.isfinite(barrier) or barrier < 0 for barrier in barriers):
             raise ValueError("neb_requires_nonnegative_directional_free_energy_barriers")
         delta = barriers[0] - barriers[1]
+        if "relative_energies_ev" in comparison:
+            profile = comparison["relative_energies_ev"]
+            expected = [0.0, barriers[0], comparison["reaction_free_energy_ev"]]
+            if not isinstance(profile, (list, tuple)) or len(profile) != 3 or any(
+                not _finite_number(value) or not math.isclose(value, goal, rel_tol=0, abs_tol=1e-9)
+                for value, goal in zip(profile, expected, strict=True)
+            ):
+                raise ValueError("inconsistent_neb_harmonic_profile")
         network_delta = species[product]["g_ev"] - species[reactant]["g_ev"]
         source_delta = delta if direction == "forward" else -delta
         closure = delta - comparison["reaction_free_energy_ev"]
@@ -520,6 +592,7 @@ def bind_neb(data):
                 tst["status"] != "review"
                 or tst["scope"] != "unimolecular_harmonic"
                 or tst["transmission_coefficient"] != 1.0
+                or tst.get("temperature_k", h["temperature_k"]) != h["temperature_k"]
             ):
                 raise ValueError("unverified_neb_tst")
             kt = Boltzmann * row["temperature_k"]
@@ -535,6 +608,8 @@ def bind_neb(data):
         evidence[row["ts"]] = dict(
             status="review",
             qualification_id=qualification,
+            transition_image_id=r["transition_image_id"],
+            electronic_path_checked=path_checked,
             upstream_tst=tst,
             forward=h["forward"],
             reverse=h["reverse"],

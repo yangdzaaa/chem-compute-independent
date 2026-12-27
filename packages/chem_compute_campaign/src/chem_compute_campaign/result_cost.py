@@ -564,6 +564,17 @@ def _scheduler_observation(job):
     return by_time[max(by_time)]
 
 
+def _identity_mismatch(row, *receipts):
+    """An embedded result may omit outer bindings but cannot contradict them."""
+    for key in ("task_id", "target", "job_id", "remote_workdir"):
+        values = [record[key] for record in (row, *receipts) if record.get(key) is not None]
+        if key == "job_id":
+            values = [str(value) for value in values]
+        if any(value != values[0] for value in values[1:]):
+            return True
+    return False
+
+
 def _resource_receipts(row, bind):
     transfer = row.pop("collection_receipt", None)
     if transfer is not None:
@@ -576,6 +587,7 @@ def _resource_receipts(row, bind):
             or transfer.get("status") not in {"ok", "completed"}
             or not isinstance(result, dict)
             or not isinstance(result.get("transfer_summary"), dict)
+            or _identity_mismatch(row, transfer, result, result["transfer_summary"])
         ):
             raise ValueError("collection_receipt_cost_identity_mismatch")
         bind("remote_workdir", result.get("remote_workdir"))
@@ -592,6 +604,7 @@ def _resource_receipts(row, bind):
         if (
             not row.get("task_id")
             or mlip.get("task_id") != row["task_id"]
+            or _identity_mismatch(row, mlip, result)
             or result.get("integrity_passed") is not True
             or not isinstance(identities, dict)
             or not isinstance(digest, str)
@@ -680,15 +693,23 @@ def observed_attempt(task):
             or receipt.get("task_id") != row["task_id"]
         ):
             raise ValueError("analysis_receipt_mismatch")
+        collection = receipt.get("vasp_collection") or {}
+        if not isinstance(collection, dict):
+            raise ValueError("analysis_receipt_mismatch")
+        nested = collection.get("result", collection)
+        if (
+            not isinstance(nested, dict)
+            or not isinstance(nested.get("transfer_summary", {}), dict)
+            or _identity_mismatch(row, receipt, collection, nested, nested.get("transfer_summary", {}))
+        ):
+            raise ValueError("analysis_receipt_mismatch")
         bind("engine", "vasp")
         bind("artifact_hash", receipt["output_identity"]["OUTCAR"]["sha256"])
         bind("analysis_id", receipt.get("analysis_id"))
         bind("parse_s", receipt.get("parse_seconds"))
-        collection = receipt.get("vasp_collection") or {}
-        collection = collection.get("result", collection)
-        if collection.get("remote_workdir"):
-            bind("remote_workdir", collection["remote_workdir"])
-        _transfer_cost(collection.get("transfer_summary") or {}, bind)
+        if nested.get("remote_workdir"):
+            bind("remote_workdir", nested["remote_workdir"])
+        _transfer_cost(nested.get("transfer_summary") or {}, bind)
         analysis = receipt["analysis_result"]
         health = analysis.get("trajectory_health") or {}
         segments = health.get("segments", [])
@@ -712,6 +733,7 @@ def observed_attempt(task):
         if (
             not isinstance(job, dict)
             or job.get("record_scope") == "step"
+            or _identity_mismatch(row, job)
             or "." in str(job.get("JobId"))
             or any(ch in str(job.get("JobId")) for ch in "[],%")
             or not row.get("job_id")

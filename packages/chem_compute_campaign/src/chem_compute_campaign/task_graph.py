@@ -378,6 +378,8 @@ class CampaignDagNodeSpec(BaseModel):
         _require_non_empty(self.qualification_ceiling, "qualification_ceiling")
         if self.node_id in self.depends_on:
             raise ValueError("campaign DAG nodes cannot depend on themselves")
+        if len(set(self.depends_on)) != len(self.depends_on):
+            raise ValueError("duplicate campaign DAG dependency")
         if self.final_domain_input_ready:
             raise ValueError("campaign DAG scheduler cannot approve final inputs")
         if self.execution_approved:
@@ -500,6 +502,7 @@ def schedule_multi_engine_campaign_dag(
     graph_id: str = "campaign-dag.multi-engine",
     schedule_id: str | None = None,
     results: tuple[CampaignDagNodeResult, ...] | list[CampaignDagNodeResult] = (),
+    queue_campaign_id: str | None = None,
 ) -> CampaignDagSchedule:
     if not nodes:
         raise ValueError("campaign DAG scheduler requires at least one node")
@@ -519,7 +522,12 @@ def schedule_multi_engine_campaign_dag(
         elif result is not None and waiting_dependencies:
             scheduled = _scheduled_pending_node(spec, waiting_dependencies)
         elif result is not None:
-            receipt_blockers = _completion_receipt_blockers(spec, result)
+            # The binding comes from the plan or its owning queue, never
+            # from the very observation that is being checked.
+            expected_task = (
+                spec.task_ref_id if queue_campaign_id is None else f"{queue_campaign_id}.{node_id}"
+            )
+            receipt_blockers = _completion_receipt_blockers(spec, result, expected_task)
             if receipt_blockers:
                 scheduled = _scheduled_blocked_node(spec, receipt_blockers)
             else:
@@ -559,6 +567,7 @@ def schedule_multi_engine_campaign_dag(
 def _completion_receipt_blockers(
     spec: CampaignDagNodeSpec,
     result: CampaignDagNodeResult,
+    expected_task: str,
 ) -> tuple[str, ...]:
     if result.state != CampaignDagNodeState.COMPLETED:
         return ()
@@ -573,9 +582,14 @@ def _completion_receipt_blockers(
                 "snapshot_stale": result.snapshot_stale,
                 "freshness_status": result.freshness_status,
             },
-            dependency_task_id=result.task_id or spec.task_ref_id,
+            dependency_task_id=expected_task,
         )
     )
+    if (
+        result.task_id is not None and result.task_id != expected_task
+        and "dependency_completion_task_mismatch" not in blockers
+    ):
+        blockers.append("dependency_completion_task_mismatch")
     if blockers or not spec.evidence_output_refs:
         return tuple(blockers)
     receipt = CompletionOutputReceipt.model_validate(result.completion_receipt)

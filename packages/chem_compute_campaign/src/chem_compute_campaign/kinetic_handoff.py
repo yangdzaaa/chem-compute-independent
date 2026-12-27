@@ -6,7 +6,7 @@ from importlib.util import find_spec
 from typing import Annotated, Literal
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from scipy.constants import Boltzmann, Planck, elementary_charge
 from scipy.linalg import expm
 
@@ -19,6 +19,29 @@ class Input(BaseModel):
     model_config = ConfigDict(
         strict=True, allow_inf_nan=False, str_strip_whitespace=True, extra="forbid"
     )
+
+    @field_validator(
+        "initial", "pools", "species", "sites", "site_types", "reactants", "products",
+        "coverage", "surface_coverages", "gas_mole_fractions", "gas_partial_pressures_bar",
+        "net_gas_flux_per_site_s", "reservoir_change", "inventory", "reservoir_activities",
+        "activities", "transfer_coefficients", "state_checks", "reference_stoichiometry",
+        "reference_formulas", "film_boundary", "site_type_pools",
+        "surface_ev", "transition_ev", "species_g_ev", "forward_barriers_ev",
+        "slope_ev_per_amount", "reference_amount_per_site", "interactions_ev_per_amount",
+        mode="before", check_fields=False,
+    )
+    @classmethod
+    def distinct_kinetic_keys(cls, value):
+        # Pydantic strips Name keys before constructing a dict. Detect a
+        # collision before a population, count or activity can disappear.
+        if not isinstance(value, dict) or not value:
+            return value
+        normalized = {
+            (key.strip() if isinstance(key, str) else key): item for key, item in value.items()
+        }
+        if len(normalized) != len(value):
+            raise ValueError("duplicate_normalized_kinetic_key")
+        return normalized
 
 
 class State(Input):
@@ -225,13 +248,19 @@ def _compare(obs, network, coverage, generator):
         matches = [values for point, values in obs.coverage_map if point == obs.descriptor]
         if len(matches) != 1:
             raise ValueError("unique_descriptor_required")
+        if (
+            len({tuple(point) for point, _ in obs.coverage_map}) != len(obs.coverage_map)
+            or any(len(point) != len(obs.descriptor) for point, _ in obs.coverage_map)
+        ):
+            raise ValueError("inconsistent_catmap_descriptor_grid")
+        for _, row in obs.coverage_map:
+            _check_observed_site_balance(row, len(coverage))
         values = matches[0]
     else:
         if obs.time_s != network.time_s or obs.initial != network.initial:
             raise ValueError("transient_context_mismatch")
         values = obs.coverages
-    if not values or min(values) < 0 or max(values) > 1 or abs(sum(values) - 1) > 1e-8:
-        raise ValueError("invalid_observed_site_balance")
+        _check_observed_site_balance(values, len(coverage))
     mapped = dict(zip(obs.species_names, values, strict=True))
     if isinstance(obs, Cantera):
         result["max_abs_difference"] = max(
@@ -244,7 +273,14 @@ def _compare(obs, network, coverage, generator):
     return result
 
 
+def _check_observed_site_balance(values, size):
+    if len(values) != size or min(values) < 0 or max(values) > 1 or abs(math.fsum(values) - 1) > 1e-8:
+        raise ValueError("invalid_observed_site_balance")
+
+
 def eyring_pair(thermal, forward_barrier, reverse_barrier):
+    if thermal <= 0 or not math.isfinite(thermal):
+        raise ValueError("thermal_energy_out_of_range")
     if min(forward_barrier, reverse_barrier) < 0:
         raise ValueError("negative_free_energy_barrier")
     forward, reverse = (

@@ -5,10 +5,14 @@ from bisect import bisect_right
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import pairwise
+from typing import Literal
 
+from pydantic import Field
 from scipy.integrate import quad
 from scipy.optimize import brentq
 from scipy.special import roots_legendre
+
+from .kinetic_handoff import Input, Name
 
 TRACE_LIMIT = 256
 HAZARD_METHOD = "piecewise_polynomial_integrated_propensity.v1"
@@ -238,6 +242,106 @@ class Hazard:
         if any(closing > elapsed for _, _, _, closing in self.channels):
             return None
         return max((closing for _, _, _, closing in self.channels), default=0.)
+
+
+class _AvailableEvent(Input):
+    rule_id: Name
+    direction: Literal["forward", "reverse"]
+    total_propensity_s_inv: float = Field(gt=0)
+
+
+class _InventoryEvent(Input):
+    index: int
+    time_s: float = Field(gt=0)
+    rule_id: Name
+    direction: Literal["forward", "reverse"]
+    sites: list[Name] = Field(min_length=1, max_length=3)
+    before: dict[Name, float]
+    after: dict[Name, float]
+    net_exchange: dict[Name, int]
+    cumulative_exchange: dict[Name, int]
+    rate_per_assignment_s_inv: float = Field(gt=0)
+    available_events: list[_AvailableEvent] = Field(min_length=1)
+
+
+def validate_inventory_history(record, model, compiled, sampling, site_indices):
+    """Bind the bounded reservoir trace to actual channels and window counts.
+
+    Surface-only moves do not appear here. Beyond TRACE_LIMIT only the total
+    event counts and terminal reservoir balance can be checked.
+    """
+    error = "invalid_lattice_checkpoint_inventory_event"
+    rules = {rule.id: i for i, rule in enumerate(model.rules)}
+    expected = sum(
+        row[2 * i] + row[2 * i + 1]
+        for i, rate in enumerate(compiled.rates)
+        if rate.reservoir_change.keys() & model.inventory.keys()
+        for row in record.counts[:2]
+    )
+    if record.inventory_event_count != expected:
+        raise ValueError(error)
+    cumulative = dict.fromkeys(model.inventory, 0)
+    previous = {name: spec.initial_amount for name, spec in model.inventory.items()}
+    seen = {}
+    last = 0.0
+    for index, raw in enumerate(record.inventory_events):
+        try:
+            event = _InventoryEvent.model_validate(raw)
+            rule = rules[event.rule_id]
+            sites = tuple(site_indices[site] for site in event.sites)
+        except (ValueError, KeyError) as exc:
+            raise ValueError(error) from exc
+        sign = 1 if event.direction == "forward" else -1
+        changes = {
+            name: sign * delta
+            for name, delta in compiled.rates[rule].reservoir_change.items()
+            if name in model.inventory
+        }
+        if (
+            event.index != index or not last < event.time_s <= record.last_event_time_s
+            or not changes or event.net_exchange != changes
+            or event.before.keys() != model.inventory.keys() or event.after.keys() != model.inventory.keys()
+            or not any(
+                compiled.instances[i].rule_index == rule and compiled.instances[i].sites == sites
+                for i in compiled.incident_instances[sites[0]]
+            )
+        ):
+            raise ValueError(error)
+        column = 2 * rule + int(sign == -1)
+        for window in sampling.count_rows(event.time_s):
+            key = (window, column)
+            seen[key] = seen.get(key, 0) + 1
+            if seen[key] > record.counts[window][column]:
+                raise ValueError(error)
+        available = {
+            (row.rule_id, row.direction): row.total_propensity_s_inv
+            for row in event.available_events
+        }
+        total = available.get((event.rule_id, event.direction), 0)
+        if (
+            len(available) != len(event.available_events)
+            or any(name not in rules for name, _ in available)
+            or (total < event.rate_per_assignment_s_inv and not math.isclose(
+                total, event.rate_per_assignment_s_inv, rel_tol=1e-12
+            ))
+        ):
+            raise ValueError(error)
+        for name, spec in model.inventory.items():
+            before, after = event.before[name], event.after[name]
+            delta = changes.get(name, 0)
+            cumulative[name] += delta
+            cap = spec.capacity if spec.capacity is not None else math.inf
+            # Refill is nonnegative. If no feed was declared, consecutive
+            # reservoir events must share exactly the previous inventory.
+            if (
+                not previous[name] <= before <= cap or not 0 <= after <= cap
+                or (not spec.refill_stages and not spec.refill_rate_per_s and previous[name] != before)
+                or not math.isclose(before + delta, after, rel_tol=0, abs_tol=math.ulp(before))
+            ):
+                raise ValueError(error)
+        if cumulative != event.cumulative_exchange:
+            raise ValueError(error)
+        last, previous = event.time_s, event.after
 
 
 def closed_inventory_trace(model, compiled, record, metadata, name, source_ref):

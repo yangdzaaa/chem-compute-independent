@@ -70,7 +70,7 @@ class Species(Context):
                 raise ValueError("ideal_solution_activity_requires_exclusive_concentration")
             model = self.ideal_solution
             ratio = model.concentration_mol_L / model.standard_concentration_mol_L
-            if not math.isfinite(ratio):
+            if not math.isfinite(ratio) or (model.concentration_mol_L > 0 and ratio == 0):
                 raise ValueError("ideal_solution_activity_out_of_range")
             return ratio
         if (
@@ -85,8 +85,9 @@ class Species(Context):
             and self.standard_pressure_bar is not None
         ):
             ratio = self.pressure_bar / self.standard_pressure_bar
-            if math.isfinite(ratio):
-                return ratio
+            if not math.isfinite(ratio) or (self.pressure_bar > 0 and ratio == 0):
+                raise ValueError("pressure_activity_out_of_range")
+            return ratio
         raise ValueError("supply_activity_or_pressure_and_standard")
 
 
@@ -1087,7 +1088,8 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
     weights, external, left, right, rates = _compile(net, allow_dynamic=True)
     x0 = np.array(list(net.initial.values()))
     capacity = np.array(list(net.pools.values()))
-    if not np.allclose(weights @ x0, capacity, atol=1e-12, rtol=1e-10):
+    # The absolute floor must not hide an entire small, positive site pool.
+    if not np.allclose(weights @ x0, capacity, atol=1e-12 * np.minimum(capacity, 1), rtol=1e-10):
         raise ValueError("initial_site_balance_failure")
     kf = np.array([r["forward_s_inv"] for r in rates])
     kr = np.array([r["reverse_s_inv"] for r in rates])
