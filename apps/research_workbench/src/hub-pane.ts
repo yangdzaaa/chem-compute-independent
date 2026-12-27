@@ -1,5 +1,5 @@
 import { errorText, HubTask, Project, requestJson, TaskOverview } from "./api";
-import { formatDuration, formatLocalTime, formatResource, formatSource, formatStatus, formatText, rawValue } from "./task-presentation";
+import { formatDuration, formatForceProgress, formatLocalTime, formatResource, formatSource, formatStatus, formatText, rawValue } from "./task-presentation";
 
 type Filter = "all" | "running" | "pending" | "failed" | "attention";
 const filterLabels: [Filter, string][] = [["all", "全部任务"], ["running", "记录为运行中"], ["pending", "记录为排队 / 待运行"], ["failed", "记录为失败"], ["attention", "需处理"]];
@@ -168,6 +168,8 @@ export class HubPane {
         ["采样时间", [formatSource(record.source || task.state_source), formatLocalTime(record.observed_at || record.updated_at)].map(missing).join(" / "), { source: record.source || task.state_source, observed_at: record.observed_at || record.updated_at }],
       ["输入 / 科学资格", [task.input_revision, qualification ? formatStatus(qualification) : task.scientific_qualification_passed === undefined ? undefined : task.scientific_qualification_passed ? "已记录通过" : "未记录通过"].map(missing).join(" / "), { input_revision: task.input_revision, scientific_qualification: qualification, scientific_qualification_passed: task.scientific_qualification_passed }]
     ];
+    const force = formatForceProgress(task);
+    if (force) values.push(["OUTCAR 受力", force, task.scientific_progress ?? task.progress]);
     const fields = document.createElement("dl");
     for (const [key, value, original] of values) { const term = document.createElement("dt"), text = document.createElement("dd"); term.textContent = key; text.textContent = missing(value); const detail = rawValue(original ?? value); if (detail && detail !== text.textContent) text.title = detail; fields.append(term, text); }
     card.append(title, source, fields);

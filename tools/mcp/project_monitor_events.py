@@ -1,14 +1,18 @@
 """Snapshot comparison and candidate event reduction without remote execution."""
 from __future__ import annotations
 
-import contextlib
 import hashlib
+import math
 import re
 import uuid
+from collections import Counter
 from pathlib import PurePosixPath
 
+from chem_compute_vasp.calculation_analysis import incar_values
+from chem_compute_vasp.diagnostic_trends import _force_trend, latest_outcar_segment
 from chem_compute_vasp.fixture_replay import IONIC_SUMMARY_PATTERN, SCF_STEP_PATTERN
 from chem_compute_vasp.force_metrics import parse_force_metrics
+from chem_compute_vasp.monitor_convergence import EVIDENCE_SCHEMA
 from chem_compute_vasp.text_output import detect_nelm_reached
 from chem_compute_vasp.walltime_monitor import (
     WALLTIME_RULE_ID,
@@ -24,13 +28,15 @@ from project_monitor_values import (
     _state_name,
     _utc_now,
 )
-from quantum_job_status import _PENDING
+from quantum_job_status import _PENDING, allocation_job_id
 from servers.remote_slurm_monitor import cancelled_before_start
 
 
 def _vasp_scientific_progress(snapshot: JsonDict, settings: JsonDict) -> list[JsonDict]:
     progress = snapshot.get("progress") or []
-    jobs = (snapshot.get("jobs") or {}).get("lookup_by_job") or {}
+    scheduler = snapshot.get("jobs") or {}
+    jobs = scheduler.get("lookup_by_job") or {}
+    owners = Counter(row.get("WorkDir") for row in jobs.values() if isinstance(row, dict))
     summaries = []
     for job_id in settings["job_ids"]:
         job = jobs.get(job_id) or {}
@@ -46,14 +52,124 @@ def _vasp_scientific_progress(snapshot: JsonDict, settings: JsonDict) -> list[Js
             and item.get("path_status") == "observed"
         ]
         if len(matches) == 1:
-            summary = _vasp_progress_row(job_id, job, matches[0], settings)
+            item = matches[0]
+            evidence = (snapshot.get("convergence_evidence") or {}).get(workdir) or {}
+            allocation = allocation_job_id(job)
+            if (owners[workdir] != 1 or (allocation != job_id and (job.get("JobId") or job.get("JobID")))
+                    or job_id in (scheduler.get("errors_by_job") or {})):
+                continue
+            if workdir not in (settings.get("workdirs") or ()) or not allocation:
+                evidence = {}
+            summary = _vasp_progress_row(job_id, job, item, settings, evidence)
             if band := (snapshot.get("neb_progress") or {}).get(workdir):
                 summary["neb_progress"] = band
             summaries.append(summary)
     return summaries
 
 
-def _vasp_progress_row(job_id: str, job: JsonDict, item: JsonDict, settings: JsonDict) -> JsonDict:
+def _finite(value: object) -> bool:
+    return type(value) in {int, float} and math.isfinite(value)
+
+
+def _force_observation(job: JsonDict, item: JsonDict, outcar: str, evidence: JsonDict) -> JsonDict:
+    """Use a mask only for the same allocation, directory and observed OUTCAR version."""
+    from project_status_overview_evidence import _allocation_started
+
+    path = item["workdir"]
+    meta = (item.get("files") or {}).get("OUTCAR") or {}
+    if (not isinstance(evidence, dict) or evidence.get("workdir") != path
+            or evidence.get("schema") != EVIDENCE_SCHEMA):
+        evidence = {}
+    started = _allocation_started(job, evidence)
+    stamp = evidence.get("outcar_mtime")
+    seen = meta.get("mtime_epoch_seconds")
+    if (meta.get("path_status") not in {None, "observed"} or meta.get("exists") is False
+            or "OUTCAR" in (item.get("excluded_outputs") or ())
+            or (started is not None and _finite(seen) and seen < int(started))):
+        return _force_summary({}, {})
+    mtimes = evidence.get("file_mtime") or {}
+    if (
+        evidence.get("status") in {"window", "observed"}
+        and evidence.get("run_headers") in (0, 1)
+        and meta.get("path_status") == "observed"
+        and meta.get("resolved_path") == str(PurePosixPath(path) / "OUTCAR")
+        and type(meta.get("size")) is int and meta["size"] == evidence.get("outcar_size")
+        and started is not None and _finite(stamp) and stamp >= started and int(stamp) == seen
+        and isinstance(mtimes, dict)
+        and all(_finite(mtimes.get(name)) and mtimes[name] <= started for name in ("INCAR", "POSCAR"))
+        and isinstance(evidence.get("forces"), dict)
+    ):
+        values = evidence.get("force_parameters") or incar_values((evidence.get("input_texts") or {}).get("INCAR", ""))
+        return _force_summary(evidence["forces"], {**values, **(evidence.get("ionic_settings") or {})})
+    try:
+        raw = parse_force_metrics(latest_outcar_segment(outcar)[0])
+    except ValueError:
+        raw = {}
+    return _force_summary(raw, {})
+
+
+def _recent_forces(metrics: JsonDict, field: str) -> JsonDict | None:
+    history = (metrics.get("force_history") or [])[-5:]
+    if not all(isinstance(row, dict) and _finite(row.get(field)) and "step" in row for row in history):
+        return None
+    trend = _force_trend(history, field)
+    if not trend:
+        return None
+    return {"label": trend["label"], "recent_ev_per_ang": [row[field] for row in history]}
+
+
+def _force_summary(metrics: JsonDict, values: JsonDict) -> JsonDict:
+    raw = metrics.get("max_force_ev_per_ang")
+    active = metrics.get("active_max_force_ev_per_ang")
+    atom = metrics.get("active_max_force_atom_1based")
+    warning = metrics.get("force_mask_warning")
+    if metrics.get("active_degrees_of_freedom") == 0:
+        warning = "no_active_directions"
+    if not _finite(raw) or raw < 0:
+        raw = None
+    if warning or raw is None or not _finite(active) or active < 0 or type(atom) is not int or atom < 1:
+        active = atom = None
+        warning = warning or "active_force_unavailable"
+    complete = metrics.get("latest_force_block_complete")
+    if raw is not None and not metrics.get("complete_force_blocks"):
+        # A scalar FORCES summary supplies no evidence of a complete table.
+        complete = None
+    threshold = ratio = None
+    status = "unknown"
+    try:
+        if int(values["NSW"]) <= 0 or int(values["IBRION"]) not in {1, 2, 3}:
+            status = "not_applicable"
+        else:
+            limit = -float(str(values["EDIFFG"]).upper().replace("D", "E"))
+            if math.isfinite(limit) and limit > 0:
+                threshold = limit
+                if active is not None and math.isfinite(active / limit):
+                    ratio = active / limit
+                    status = "below_threshold" if active < limit else "at_or_above_threshold"
+            elif math.isfinite(limit):
+                status = "not_applicable"
+    except (KeyError, TypeError, ValueError, OverflowError):
+        pass
+    if complete is False and raw is not None and metrics.get("complete_force_blocks"):
+        status = "last_complete_step_only"
+    return {
+        "max_force_ev_per_ang": raw,
+        "max_force_atom_1based": metrics.get("max_force_atom_1based") if raw is not None else None,
+        "active_max_force_ev_per_ang": active,
+        "active_max_force_atom_1based": atom,
+        "force_mask_warning": warning,
+        "latest_force_block_complete": complete,
+        "force_threshold_ev_per_ang": threshold,
+        "force_to_threshold_ratio": ratio,
+        "force_criterion_status": status,
+        "raw_force_trend": _recent_forces(metrics, "max_force_ev_per_ang") if raw is not None else None,
+        "active_force_trend": _recent_forces(metrics, "active_max_force_ev_per_ang") if active is not None else None,
+    }
+
+
+def _vasp_progress_row(
+    job_id: str, job: JsonDict, item: JsonDict, settings: JsonDict, evidence: JsonDict | None = None,
+) -> JsonDict:
     files = item.get("files") or {}
     mismatched_files = {
         name for name, details in files.items()
@@ -76,9 +192,6 @@ def _vasp_progress_row(job_id: str, job: JsonDict, item: JsonDict, settings: Jso
     outcar_header = "" if "OUTCAR" in mismatched_files else str(item.get("outcar_nelm") or outcar)
     nelm = re.search(r"\bNELM\s*=\s*(\d+)", outcar_header)
     scf_cap = int(nelm[1]) if nelm else None
-    force = None
-    with contextlib.suppress(ValueError):
-        force = parse_force_metrics(outcar)["max_force_ev_per_ang"]
     log_timestamps = [
         files.get(name, {}).get("mtime_epoch_seconds") for name in ("OUTCAR", "OSZICAR", "vasp.err")
     ]
@@ -106,7 +219,7 @@ def _vasp_progress_row(job_id: str, job: JsonDict, item: JsonDict, settings: Jso
         "allocation_epoch": job.get("allocation_epoch") or job.get("StartTime"),
         "electronic_step": electronic_step,
         "ionic_steps_completed": max(ionic, default=None),
-        "max_force_ev_per_ang": force,
+        **_force_observation(job, item, outcar, evidence or {}),
         "scf_cap_reached": True if detect_nelm_reached(outcar) else (
             electronic_step >= scf_cap if electronic_step is not None and scf_cap is not None else None
         ),

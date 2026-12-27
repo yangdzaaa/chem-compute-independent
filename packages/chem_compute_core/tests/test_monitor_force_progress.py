@@ -1,0 +1,259 @@
+"""Active-direction force diagnostics for the bounded background reader."""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from chem_compute_vasp.monitor_convergence import _read_convergence
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+
+from project_monitor_events import _vasp_scientific_progress
+from servers import remote_monitor_snapshot as monitor
+
+POSCAR = """H2
+1
+5 0 0
+0 5 0
+0 0 5
+H
+2
+Selective dynamics
+Direct
+0 0 0 F F F
+0 0 .3 T T T
+"""
+INCAR = "IBRION=2; NSW=30; EDIFFG=-.03; ISIF=2\n"
+HEADER = " vasp.6.4\n NIONS = 2\n"
+
+
+def _step(value):
+    return f" POSITION TOTAL-FORCE (eV/Angst)\n-----\n0 0 0 3 0 0\n0 0 1.5 0 0 {value}\n-----\n"
+
+
+def _files(tmp_path, poscar=POSCAR, incar=INCAR, suffix=""):
+    for name, content in [("POSCAR", poscar), ("INCAR", incar)]:
+        (tmp_path / name).write_text(content)
+        os.utime(tmp_path / name, (100, 100))
+    (tmp_path / "OUTCAR").write_text(
+        HEADER + "".join(_step(f) for f in (.12, .09, .06, .03, .01)) + suffix
+    )
+    return str(tmp_path.resolve())
+
+
+def _snapshot(root, evidence):
+    path = Path(root, "OUTCAR")
+    job = {"WorkDir": root, "JobId": "123", "JobState": "RUNNING", "StartTime": "1970-01-01T00:02:00Z"}
+    info = {"path_status": "observed", "resolved_path": str(path), "size": path.stat().st_size,
+            "mtime_epoch_seconds": int(path.stat().st_mtime)}
+    return {
+        "jobs": {"lookup_by_job": {"123": job}},
+        "progress": [{"workdir": root, "resolved_workdir": root, "path_status": "observed",
+                      "files": {"OUTCAR": info}, "outcar_tail": path.read_text()}],
+        "convergence_evidence": {root: evidence},
+    }
+
+
+def _row(root, snapshot):
+    return _vasp_scientific_progress(snapshot, {"job_ids": ["123"], "workdirs": [root]})[0]
+
+
+def test_unbound_raw_only(tmp_path):
+    root = _files(tmp_path)
+    row = _row(root, _snapshot(root, {}))
+    assert row["max_force_ev_per_ang"] == 3
+    assert row["max_force_atom_1based"] == 1
+    assert row["active_max_force_ev_per_ang"] is row["force_to_threshold_ratio"] is None
+    assert row["force_mask_warning"] and row["raw_force_trend"]["label"] == "flat"
+
+
+def test_active_background_observation(tmp_path):
+    root = _files(tmp_path)
+    assert _read_convergence(root, [])["status"] == "not_ready"
+    evidence = _read_convergence(root, [], background=True)
+    assert evidence["status"] == "window" and "input_texts" not in evidence
+    row = _row(root, _snapshot(root, evidence))
+    assert row["max_force_ev_per_ang"] == 3
+    assert row["max_force_atom_1based"] == 1
+    assert row["active_max_force_ev_per_ang"] == .01
+    assert row["active_max_force_atom_1based"] == 2
+    assert row["force_threshold_ev_per_ang"] == .03
+    assert row["force_to_threshold_ratio"] == pytest.approx(1 / 3)
+    assert row["force_criterion_status"] == "below_threshold"
+    assert row["active_force_trend"]["recent_ev_per_ang"] == [.12, .09, .06, .03, .01]
+    assert row["active_force_trend"]["label"] == "down"
+    assert row["raw_force_trend"]["label"] == "flat"
+
+
+def test_live_force_transport_is_bounded_across_numeric_band_rows(tmp_path):
+    root = _files(tmp_path, suffix="    11  -42.345E-7    1.23D+4\n" * 80000 + _step(.002))
+    evidence = _read_convergence(root, [], background=True)
+    assert evidence["outcar_size"] > 2_097_152
+    assert len(json.dumps(evidence)) < 4096
+    row = _row(root, _snapshot(root, evidence))
+    assert row["active_max_force_ev_per_ang"] == .002
+    assert row["active_force_trend"]["recent_ev_per_ang"] == [.002]
+
+
+def test_raw_summary_without_table_is_not_an_active_force(tmp_path):
+    root = _files(tmp_path)
+    (tmp_path / "OUTCAR").write_text(HEADER + " FORCES max atom 0.041\n")
+    evidence = _read_convergence(root, [], background=True)
+    row = _row(root, _snapshot(root, evidence))
+    assert row["max_force_ev_per_ang"] == .041
+    assert row["max_force_atom_1based"] is row["active_max_force_ev_per_ang"] is None
+    assert row["latest_force_block_complete"] is row["force_to_threshold_ratio"] is None
+
+
+def test_live_trajectory_with_new_lattice_and_orphaned_header(tmp_path):
+    lattice = " direct lattice vectors   reciprocal lattice vectors\n5 0 0\n0 4 3\n0 0 5\n"
+    root = _files(tmp_path, POSCAR.replace("T T T", "F T F"),
+                  INCAR.replace("ISIF=2", "ISIF=3"), lattice + _step(.01))
+    row = _row(root, _snapshot(root, _read_convergence(root, [], background=True)))
+    assert row["active_max_force_ev_per_ang"] == pytest.approx(.006)
+    assert row["active_force_trend"] is None
+    assert row["raw_force_trend"]["label"] == "flat"
+
+
+def test_adaptive_batch_keeps_matching_job_windows_within_budget():
+    jobs = [str(n) for n in range(101, 109)]
+    paths = ["/test/" + "a" * 110 + str(n) for n in jobs]
+    options = dict(adaptive_sampling=True, include_convergence_evidence=True, include_parser_files=False)
+    assert monitor._monitor_request_batches(jobs, paths, 100, **options) == [(jobs, paths)]
+    script = monitor.build_remote_vasp_monitor_snapshot_script(jobs, paths, 100, **options)
+    assert len(monitor.quote_linux(script).encode()) + 128 <= monitor.MONITOR_REMOTE_COMMAND_MAX_CHARS
+
+
+@pytest.mark.parametrize("invalid", [
+    "started_late", "incar_new", "poscar_new", "wrong_path", "replaced", "size_changed",
+    "ambiguous_job", "alias", "no_start", "changed_job", "unrequested", "no_input", "output_missing",
+])
+def test_cannot_borrow_force_mask(tmp_path, invalid):
+    root = _files(tmp_path)
+    if invalid == "no_input":
+        (tmp_path / "POSCAR").rename(tmp_path / "input")
+        (tmp_path / "POSCAR").symlink_to(tmp_path / "input")
+    evidence = _read_convergence(root, [], background=True)
+    snap = _snapshot(root, evidence)
+    jobs = snap["jobs"]["lookup_by_job"]
+    info = snap["progress"][0]["files"]["OUTCAR"]
+    if invalid == "started_late":
+        jobs["123"]["StartTime"] = "2100-01-01T00:00:00Z"
+    elif invalid in {"incar_new", "poscar_new"}:
+        evidence["file_mtime"][invalid.split("_")[0].upper()] = 121
+    elif invalid == "wrong_path":
+        evidence["workdir"] += "/other"
+    elif invalid == "replaced":
+        evidence["outcar_mtime"] -= 2
+    elif invalid == "size_changed":
+        info["size"] += 30
+    elif invalid == "ambiguous_job":
+        jobs["456"] = dict(jobs["123"], JobId="456")
+    elif invalid == "changed_job":
+        jobs["123"]["JobId"] = "456"
+    elif invalid == "alias":
+        info["resolved_path"] += "-other"
+    elif invalid == "no_start":
+        del jobs["123"]["StartTime"]
+    elif invalid == "output_missing":
+        info["path_status"] = "missing"
+    rows = _vasp_scientific_progress(snap, {"job_ids": ["123"], "workdirs": [] if invalid == "unrequested" else [root]})
+    if invalid in {"ambiguous_job", "changed_job"}:
+        assert not rows
+    else:
+        assert rows[0]["active_max_force_ev_per_ang"] is rows[0]["force_to_threshold_ratio"] is None
+        if invalid in {"started_late", "alias", "output_missing"}:
+            assert rows[0]["max_force_ev_per_ang"] is None
+
+
+@pytest.mark.parametrize(("incar", "status"), [
+    ("IBRION=-1; NSW=0; EDIFFG=-.03", "not_applicable"),
+    ("IBRION=5; NSW=2; EDIFFG=-.03", "not_applicable"),
+    ("IBRION=0; NSW=20; EDIFFG=-.03", "not_applicable"),
+    ("IBRION=2; NSW=20; EDIFFG=.03", "not_applicable"),
+    ("IBRION=2; NSW=20; EDIFFG=-inf", "unknown"),
+    ("IBRION=2; NSW=20", "unknown"),
+])
+def test_non_force_criterion(tmp_path, incar, status):
+    root = _files(tmp_path, incar=incar)
+    row = _row(root, _snapshot(root, _read_convergence(root, [], background=True)))
+    assert row["force_threshold_ev_per_ang"] is row["force_to_threshold_ratio"] is None
+    assert row["force_criterion_status"] == status
+
+
+@pytest.mark.parametrize(("suffix", "active", "status"), [
+    (_step(0), 0, "below_threshold"),
+    (_step(.03), .03, "at_or_above_threshold"),
+    (_step(.3)[:-6], .01, "last_complete_step_only"),
+    (HEADER, None, "unknown"),
+    ("General timing and accounting\n", .01, "below_threshold"),
+])
+def test_last_complete_step(tmp_path, suffix, active, status):
+    root = _files(tmp_path, suffix=suffix)
+    row = _row(root, _snapshot(root, _read_convergence(root, [], background=True)))
+    assert row["active_max_force_ev_per_ang"] == active
+    assert row["force_criterion_status"] == status
+    if suffix == HEADER:
+        assert row["max_force_ev_per_ang"] is None
+    if active == 0:
+        assert row["active_max_force_atom_1based"] == 2 and row["force_to_threshold_ratio"] == 0
+
+
+@pytest.mark.parametrize(("flags", "isif", "expected"), [
+    ("F F F", 2, None), ("F T F", 2, .01 / 2**.5), ("F T F", 3, None),
+])
+def test_skew_and_frozen(tmp_path, flags, isif, expected):
+    root = _files(tmp_path, POSCAR.replace("0 5 0", "0 5 5").replace("T T T", flags),
+                  INCAR.replace("ISIF=2", f"ISIF={isif}"))
+    row = _row(root, _snapshot(root, _read_convergence(root, [], background=True)))
+    if expected is None:
+        assert row["active_max_force_ev_per_ang"] is row["active_force_trend"] is None
+        assert row["force_mask_warning"]
+    else:
+        assert row["active_max_force_ev_per_ang"] == pytest.approx(expected)
+
+
+def _framed(root, controller_id="123", requested="123"):
+    fixture = (
+        'squeue() { :; }\nsacct() { :; }\nsinfo() { :; }\n'
+        'scontrol() { echo "JobId=$CONTROLLER_ID JobState=RUNNING StartTime=1970-01-01T00:02:00 WorkDir=$OBS_DIR"; }\n'
+        'export -f squeue scontrol sacct sinfo\n'
+    )
+    if sys.platform == "darwin":
+        # The Linux transport uses GNU stat. Translate its size/mtime request
+        # to BSD stat for local protocol replay, retaining the actual values.
+        fixture += (
+            'stat() { if [[ "$1" == -c && "$2" == "%s %Y" ]]; then '
+            'command stat -f "%z %m" "$4"; else command stat "$@"; fi; }\nexport -f stat\n'
+        )
+    token = monitor._MONITOR_ROOT.set(str(Path(root).parent))
+    try:
+        options = dict(adaptive_sampling=True, include_convergence_evidence=True, include_parser_files=False)
+        batches = monitor._monitor_request_batches([requested], [root], 100, **options)
+        assert batches == [([requested], [root])]
+        script = monitor.build_remote_vasp_monitor_snapshot_script([requested], [root], 100, **options)
+    finally:
+        monitor._MONITOR_ROOT.reset(token)
+    return subprocess.run(["bash", "-c", fixture + script], capture_output=True, text=True, check=True, timeout=15,
+                          env={**os.environ, "CONTROLLER_ID": controller_id, "OBS_DIR": root, "TZ": "UTC"}).stdout
+
+
+@pytest.mark.parametrize(("requested", "controller_id", "matched"), [
+    ("123", "123", True), ("123", "1234", False),
+    ("123_4", "645 ArrayJobId=123 ArrayTaskId=4", True),
+    ("123_4", "645 ArrayJobId=123 ArrayTaskId=40", False),
+])
+def test_script_only_requests_live_projection_for_exact_job(tmp_path, requested, controller_id, matched):
+    root = _files(tmp_path)
+    stdout = _framed(root, controller_id, requested)
+    frame, = [f for f in monitor.parse_remote_vasp_monitor_frames(stdout) if f["source"] == "convergence"]
+    assert frame["status"] == "observed", frame["payload"][:200]
+    evidence = json.loads(frame["payload"])
+    if not matched:
+        assert evidence["status"] == "not_ready" and "forces" not in evidence
+    else:
+        assert evidence["status"] == "window" and "input_texts" not in evidence
+        assert _row(root, _snapshot(root, evidence))["active_max_force_ev_per_ang"] == .01

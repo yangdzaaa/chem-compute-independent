@@ -23,6 +23,26 @@ class Element {
   get childElementCount() { return this.children.length; }
 }
 const presentation = compile("task-presentation");
+
+test("forces stay with their job, preserve measured zeros and label unresolved constraints", () => {
+  const row = { job_id: "13", workdir: "/test/13", max_force_ev_per_ang: 3, max_force_atom_1based: 1,
+    active_max_force_ev_per_ang: 0, active_max_force_atom_1based: 2, latest_force_block_complete: false,
+    force_threshold_ev_per_ang: .03, force_to_threshold_ratio: 0 };
+  const task = { job_id: "13", remote_workdir: row.workdir, scientific_progress: row };
+  const format = presentation.formatForceProgress;
+  assert.match(format(task), /末步未完整.*活动方向最大力 0 eV\/Å（原子 2）.*0 倍.*原始最大力 3 eV\/Å（原子 1，含固定原子）/);
+  assert.match(format({ job_ids: [13], progress: row }), /原子 2/);
+  for (const overrides of [{ job_id: 14 }, { scheduler: { job_id: 14 } }, { remote_workdir: "/other" },
+      { scientific_progress: [row] }, { scientific_progress: { ...row, max_force_ev_per_ang: null } },
+      { scheduler: { state: "PENDING" } }, { scheduler: { identity_verified: false } }]) {
+    assert.equal(format({ ...task, ...overrides }), undefined);
+  }
+  const unknown = format({ ...task, stale: true, scientific_progress: { ...row, active_max_force_ev_per_ang: null,
+    raw_force_trend: { label: "flat", recent_ev_per_ang: [3, 3, 3, 3, 3] } } });
+  assert.match(unknown, /历史采样.*活动方向最大力未知.*原始力近 5 步.*平稳/);
+  assert.doesNotMatch(unknown, /倍|已收敛|NaN/);
+  assert.match(format({ ...task, scientific_progress: { ...row, force_mask_warning: "no_active_directions" } }), /无活动方向/);
+});
 const { TasksPane } = compile("tasks-pane", name => {
   if (name === "./task-presentation") return presentation;
   if (name === "./api") return { errorText: error => error.message || String(error) };

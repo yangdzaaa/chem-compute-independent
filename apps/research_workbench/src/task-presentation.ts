@@ -246,6 +246,48 @@ export function formatLocalTime(value: unknown): string {
   }
 }
 
+/** Use only a row bound by the task service, never the first job of a monitor. */
+export function formatForceProgress(task: Record<string, any>): string | undefined {
+  const row = task.scientific_progress ?? task.progress?.scientific_progress ?? task.progress;
+  if (!row || typeof row !== "object" || Array.isArray(row) || !row.job_id || !row.workdir) return;
+  const scheduler = task.scheduler || task.scheduler_observation || task.observation || {};
+  const ids = [task.job_id, scheduler.job_id].filter(id => id != null).map(String);
+  const assigned = Array.isArray(task.job_ids) ? task.job_ids.map(String) : [];
+  if ((!ids.length && !assigned.length) || ids.some(id => id !== String(row.job_id)) ||
+      (assigned.length && !assigned.includes(String(row.job_id))) ||
+      [task.remote_workdir, scheduler.workdir].some(path => path && path !== row.workdir) ||
+      scheduler.identity_verified === false || /^(PENDING|CONFIGURING)$/i.test(scheduler.state || task.scheduler_state)) return;
+
+  const valid = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
+  const display = (value: number) => Number(value.toPrecision(4)).toString();
+  const atom = (id: unknown) => valid(id) && Number.isInteger(id) && id > 0 ? `原子 ${id}` : "原子编号未知";
+  const raw = row.max_force_ev_per_ang, active = row.active_max_force_ev_per_ang;
+  if (!valid(raw)) return;
+  const parts: string[] = [];
+  if (task.stale || scheduler.stale || task.monitor?.stale) parts.push("历史采样");
+  if (row.latest_force_block_complete === false) parts.push("末步未完整，仅列最近可用值");
+  const known = valid(active) && !row.force_mask_warning;
+  if (known) {
+    parts.push(`活动方向最大力 ${display(active)} eV/Å（${atom(row.active_max_force_atom_1based)}）`);
+  } else {
+    parts.push(row.force_mask_warning === "no_active_directions" ? "无活动方向" : "活动方向最大力未知（约束或力表未核实）");
+  }
+  if (valid(row.force_threshold_ev_per_ang) && row.force_threshold_ev_per_ang > 0) {
+    const ratio = known && valid(row.force_to_threshold_ratio) ? `（${display(row.force_to_threshold_ratio)} 倍）` : "";
+    parts.push(`力阈值 ${display(row.force_threshold_ev_per_ang)} eV/Å${ratio}`);
+  } else if (row.force_criterion_status === "not_applicable") parts.push("力阈值不适用");
+  else parts.push("力阈值未知");
+  const trend = known ? row.active_force_trend : row.raw_force_trend;
+  const recent = trend?.recent_ev_per_ang;
+  if (Array.isArray(recent) && recent.length > 1 && recent.length <= 5 && recent.every(valid)) {
+    const labels: Record<string, string> = { up: "上升", down: "下降", flat: "平稳" };
+    parts.push(`${known ? "活动方向" : "原始力"}近 ${recent.length} 步 ${recent.map(display).join(" → ")} eV/Å（${labels[trend.label] || "趋势未知"}）`);
+  }
+  parts.push(`原始最大力 ${display(raw)} eV/Å（${atom(row.max_force_atom_1based)}，含固定原子）`);
+  if (row.sampled_at) parts.push(`采样于 ${formatLocalTime(row.sampled_at)}`);
+  return parts.join(" · ");
+}
+
 function numberText(value: unknown): string {
   if (typeof value === "number" && Number.isFinite(value)) return value.toLocaleString();
   return formatText(value);

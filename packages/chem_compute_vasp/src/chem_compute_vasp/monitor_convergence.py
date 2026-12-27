@@ -40,10 +40,15 @@ def _live_window(handle: Any, size: int) -> str:
     table = False
     lattice_rows = 0
     keep = re.compile(
-        rb"Iteration\s+\d+\(|EDIFF|NELM|NIONS|TOTAL-FORCE|free  energy|BRMIX|EDDDAV|ZBRENT|VERY BAD NEWS|^\s*vasp\.",
+        rb"Iteration\s+\d+\(|EDIFF|NELM|NIONS|TOTAL-FORCE|FORCES\s+max\s+atom|"
+        rb"free  energy|BRMIX|EDDDAV|ZBRENT|VERY BAD NEWS|^\s*vasp\.",
         re.I,
     )
     for line in lines:
+        # Numerical band rows cannot match a diagnostic marker. Inside force
+        # and basis tables these same rows are essential for the projection.
+        if not table and not lattice_rows and not line.strip(b" \t\r0123456789.+-EeDd"):
+            continue
         # The basis used for selective dynamics can change during relaxation.
         if b"direct lattice vectors" in line and b"reciprocal lattice vectors" in line:
             lattice_rows = 4
@@ -65,7 +70,9 @@ def _live_window(handle: Any, size: int) -> str:
     return window.decode("utf-8", errors="replace")
 
 
-def _read_convergence(workdir: str, patterns: list[Any], live: bool = False) -> dict[str, Any]:
+def _read_convergence(
+    workdir: str, patterns: list[Any], live: bool = False, *, background: bool = False,
+) -> dict[str, Any]:
     """Also runs remotely with stdlib only; source parsers are embedded unchanged."""
     root = Path(workdir)
     result: dict[str, Any] = {"schema": "chem.compute.vasp.monitor-convergence.v1", "workdir": workdir, "status": "unknown"}
@@ -88,10 +95,12 @@ def _read_convergence(workdir: str, patterns: list[Any], live: bool = False) -> 
             tail = handle.read().decode("utf-8", errors="replace")
         # Ordinary polling never scans the large output. Scan on a native end/convergence marker.
         if not live and not any(marker in tail for marker in ("reached required accuracy", "General timing and accounting", "Voluntary context switches")):
-            return {**result, "status": "not_ready"}
+            if not background:
+                return {**result, "status": "not_ready"}
+            live = True
         texts, identities = {}, {}
         for name in ("INCAR", "POSCAR", "CONTCAR"):
-            if name == "CONTCAR" and not (root / name).exists():
+            if name == "CONTCAR" and ((live and background) or not (root / name).exists()):
                 continue
             path = regular(name)
             if path.stat().st_size > 65536:
@@ -107,11 +116,26 @@ def _read_convergence(workdir: str, patterns: list[Any], live: bool = False) -> 
                     or (after[2] == before[2] and after != before)
                     or any(identity(regular(name)) != value for name, value in identities.items())):
                 raise ValueError("progress_changed_during_read")
-            return dict(result, status="window", input_texts=texts, window=window,
-                        outcar_size=before[2], outcar_mtime=before[3] / 1e9)
+            if not background:
+                return dict(result, status="window", input_texts=texts, window=window,
+                            outcar_size=before[2], outcar_mtime=before[3] / 1e9)
         forces = ForceMetrics.from_poscar(texts["POSCAR"])
-        if forces.lattice is not None and variable_cell(incar_values(texts["INCAR"])):
+        values = incar_values(texts["INCAR"])
+        if forces.lattice is not None and variable_cell(values):
             forces.lattice = []
+        if live:
+            # Bound the reply as well as the read. A running poll is never
+            # terminal convergence evidence and must not export input texts.
+            headers = list(re.finditer(r"(?im)^[ \t]*vasp\.\d", window))
+            forces.consume(window[headers[-1].start():] if headers else window)
+            metrics = forces.result()
+            metrics["force_history"] = metrics["force_history"][-5:]
+            return dict(
+                result, status="window", forces=metrics, run_headers=len(headers),
+                force_parameters={k: values[k] for k in ("IBRION", "NSW", "EDIFFG") if k in values},
+                timezone_offset_seconds=time.localtime().tm_gmtoff,
+                outcar_size=before[2], outcar_mtime=before[3] / 1e9,
+            )
         cycles = ElectronicCycleTracker()
         settings = {}
         ionic_stop = IonicStopTracker()
@@ -227,7 +251,8 @@ def remote_convergence_program() -> str:
             return norm
         """),
         source,
-        f"print(json.dumps(_read_convergence(sys.argv[1], {patterns!r}, sys.argv[2:]==['live']), separators=(',', ':')))",
+        f"print(json.dumps(_read_convergence(sys.argv[1], {patterns!r}, sys.argv[2:]==['live'], "
+        "background=sys.argv[2:]==['background']), separators=(',', ':')))",
     ])
 
 
