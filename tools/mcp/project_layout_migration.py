@@ -359,7 +359,44 @@ def _update_references(root, mappings, links, *, reference_files=(), before_upda
                 replace_text(path, changed)
 
 
-def rebind_records(arguments, mappings):
+def _at_site(data, target):
+    from chem_compute_core.runtime_support import normalize_remote_target
+
+    origins = [data, data.get("settings") or {}, data.get("context") or {}]
+    sites = {normalize_remote_target(origin[key]) for origin in origins
+             for key in ("target", "remote_target") if origin.get(key)}
+    return sites == {normalize_remote_target(target)}
+
+
+def _rebind_site_layout(payload, mappings, target):
+    from project_layout import analysis_request_key
+
+    updated = deepcopy(payload)
+    for item in updated.get("runs", {}).values():
+        if _at_site(item, target) and item.get("remote_workdir"):
+            path = mapped_path(item["remote_workdir"], mappings)
+            if path != item["remote_workdir"]:
+                item.update(remote_workdir=path, remote_name=PurePosixPath(path).name)
+    analyses = {}
+    for key, item in updated.get("analyses", {}).items():
+        if _at_site(item, target):
+            if item.get("remote"):
+                item["remote"] = mapped_path(item["remote"], mappings)
+            sources = item.get("sources") or {}
+            if sources.get("remote_workdir"):
+                new = mapped_path(sources["remote_workdir"], mappings)
+                if new != sources["remote_workdir"]:
+                    sources["remote_workdir"] = new
+                    key = analysis_request_key(sources, item["parameters"])
+        if key in analyses:
+            raise ValueError("migration_binding_conflict")
+        analyses[key] = item
+    if "analyses" in updated:
+        updated["analyses"] = analyses
+    return updated
+
+
+def rebind_records(arguments, mappings, *, remote_target=None):
     from chem_compute_ops._file_lock import project_file_lock
     from project_tasks import (
         _calculation_id,
@@ -373,6 +410,8 @@ def rebind_records(arguments, mappings):
     root = Path(arguments["project_root"]).resolve()
     relative = {str(Path(old).relative_to(root)): str(Path(new).relative_to(root))
                 for old, new in mappings.items() if Path(old).is_relative_to(root) and Path(new).is_relative_to(root)}
+    if remote_target:
+        relative = {}
     for row in read_task_authority_scope(arguments, limit=10000):
         old = row["payload"].get("record")
         if not old:
@@ -381,6 +420,8 @@ def rebind_records(arguments, mappings):
         directory, _ = task_directory(args)
         with project_file_lock(directory / "events"):
             old = latest_task(args)
+            if remote_target and not _at_site(old, remote_target):
+                continue
             record = deepcopy(old)
             for key in ("context", "preparation_plan", "input_identity", "output_identity", "analysis_input_identity", "retained_vasp_collection"):
                 if key in record:
@@ -409,7 +450,7 @@ def rebind_records(arguments, mappings):
     evidence = Path(configured_authorization_context(arguments)["evidence_root"])
     for directory in monitor_storage.registered_directories(evidence):
         state = monitor_storage.read(directory, "state.json")
-        if not state:
+        if not state or (remote_target and not _at_site(state, remote_target)):
             continue
         updated = mapped_document(state, mappings)
         if updated != state:
@@ -417,6 +458,12 @@ def rebind_records(arguments, mappings):
                 raise ValueError("active_monitor_path_migration_pending")
             monitor_storage.write(directory, "state.json", updated)
     backend, key, current = layout_state(arguments)
+    if remote_target:
+        if current:
+            payload = _rebind_site_layout(current.payload, mappings, remote_target)
+            if payload != current.payload and not save_layout_state(backend, key, current, payload):
+                raise ValueError("migration_binding_conflict")
+        return  # Imported local file paths never belong to a remote migration.
     if current:
         payload = mapped_document(current.payload, mappings)
         from project_layout import analysis_request_key
@@ -439,6 +486,52 @@ def rebind_records(arguments, mappings):
             _put(backend, row.key, {**row.payload, "current_path": updated})
 
 
+def _remote_document(execution):
+    """Accept only complete transport receipts containing one JSON object."""
+    if not (
+        isinstance(execution, dict) and execution.get("status") == "completed"
+        and type(execution.get("exit_code")) is int and execution["exit_code"] == 0
+        and not any(execution.get(key) for key in (
+            "timed_out", "stdout_truncated", "stderr_truncated", "failure_class", "blockers",
+        ))
+    ):
+        return None
+    try:
+        body = json.loads(execution.get("stdout"))
+    except (TypeError, ValueError):
+        return None
+    return body if isinstance(body, dict) else None
+
+
+def _remote_tree_identity(value):
+    if not isinstance(value, dict) or value.get(".") != {"directory": True}:
+        return False
+    for name, entry in value.items():
+        if not name or PurePosixPath(name).is_absolute() or ".." in PurePosixPath(name).parts:
+            return False
+        if entry == {"directory": True}:
+            continue
+        if not (
+            isinstance(entry, dict) and set(entry) == {"sha256", "bytes"}
+            and type(entry["bytes"]) is int and entry["bytes"] >= 0
+            and re.fullmatch("[0-9a-f]{64}", str(entry["sha256"]))
+        ):
+            return False
+    return True
+
+
+def _authorize_remote_layout(arguments, root, moves):
+    from chem_compute_ops.project_authorization import validate_project_lease_scope
+
+    lease = validate_project_lease_scope(
+        arguments, target=arguments["target"], engine=arguments.get("engine") or "vasp",
+        operation="prepare", remote_paths=[root, *(m[k] for m in moves for k in ("source", "destination"))],
+    )
+    if lease.get("status") != "authorized":
+        return {**lease, "status": "blocked", "takeover_complete": False, "moves": moves}
+    return None
+
+
 def organize_remote_project(arguments, executor, *, inventory_pass=False):
     """Move own, inactive directories within the already bound remote root."""
     from chem_mcp_shared import quote_linux
@@ -446,14 +539,20 @@ def organize_remote_project(arguments, executor, *, inventory_pass=False):
 
     root = str(arguments.get("remote_root") or "").rstrip("/")
     moves = []
+    reserved = set()
     for item in arguments.get("remote_layout_moves") or []:
         source = str(PurePosixPath(root) / item["source"])
         scoped_paths(arguments, source)
         destination = str(directory_path(root, item["destination"], remote=True))
+        scoped_paths(arguments, destination)
         if PurePosixPath(destination).parent == PurePosixPath(root):
             raise ValueError("remote_migration_run_directory_required")
         if source == destination or PurePosixPath(destination).is_relative_to(source):
             raise ValueError("migration_destination_inside_source")
+        if (PurePosixPath(source).is_relative_to(destination)
+                or _touches_active(source, reserved) or _touches_active(destination, reserved)):
+            raise ValueError("remote_migration_overlapping_paths")
+        reserved.update((source, destination))
         moves.append({"source": source, "destination": destination, "reason": item["reason"]})
     if arguments.get("execute") is not True:
         return {"status": "planned", "moves": moves}
@@ -461,7 +560,9 @@ def organize_remote_project(arguments, executor, *, inventory_pass=False):
         raise ValueError("remote_migration_executor_required")
     if not (arguments.get("project_lease_path") or arguments.get("lease_id")):
         raise ValueError("remote_migration_project_lease_required")
-    digest = hashlib.sha256(json.dumps(moves, sort_keys=True).encode()).hexdigest()
+    if denied := _authorize_remote_layout(arguments, root, moves):
+        return denied
+    digest = hashlib.sha256(json.dumps([arguments["target"], root, moves], sort_keys=True).encode()).hexdigest()
     backend, key, current = layout_state(arguments, "remote-migration:" + digest)
     state = deepcopy(current.payload) if current else {"moves": moves}
     if not current and not save_layout_state(backend, key, current, state):
@@ -470,7 +571,8 @@ def organize_remote_project(arguments, executor, *, inventory_pass=False):
         if item.get("state") == "done":
             continue
         source, destination = item["source"], item["destination"]
-        if _touches_active(source, _active_paths(arguments)):
+        active = _active_paths(arguments)
+        if _touches_active(source, active) or _touches_active(destination, active):
             item["state"] = "pending_active"
             current = backend.read(key)
             if not save_layout_state(backend, key, current, state):
@@ -480,68 +582,111 @@ def organize_remote_project(arguments, executor, *, inventory_pass=False):
         # be recognized by content, without a parallel remote receipt file.
         config = {"root": root, "source": source, "destination": destination,
                   "expected": item.get("identity")}
-        script = "\n".join([
-            "set -euo pipefail",
-            f"test \"$(readlink -f -- {quote_linux(root)})\" = {quote_linux(root)}",
-            f"test \"$(stat -c %U -- {quote_linux(root)})\" = \"$(id -un)\"",
-            'queue=$(squeue -h -u "$(id -un)" -o "%Z")',
-            f"source={quote_linux(source)}",
-            'while IFS= read -r active; do case "$active" in "$source"|"$source"/*) echo MIGRATION_PENDING_ACTIVE >&2; exit 75;; esac; done <<< "$queue"',
-            "python3 - " + quote_linux(json.dumps(config)) + " <<'PY'",
-            "import hashlib,json,os,subprocess,sys",
-            "from pathlib import Path",
-            "c=json.loads(sys.argv[1]); root=Path(c['root']); source=Path(c['source']); dest=Path(c['destination'])",
-            "def identity(base):",
-            " result={}",
-            " for p in [base,*sorted(base.rglob('*'))]:",
-            "  name=str(p.relative_to(base))",
-            "  if p.is_symlink(): raise ValueError('remote_migration_symlink_requires_mapping')",
-            "  if p.is_dir(): result[name]={'directory':True}; continue",
-            "  h=hashlib.sha256()",
-            "  with p.open('rb') as f:",
-            "   for block in iter(lambda:f.read(1048576),b''): h.update(block)",
-            "  result[name]={'sha256':h.hexdigest(),'bytes':p.stat().st_size}",
-            " return result",
-            "base=source if source.exists() else dest",
-            "if base.resolve()!=base or not base.is_dir() or root not in base.parents: raise ValueError('remote_migration_source_invalid')",
-            "expected=c.get('expected') or identity(base)",
-            "if identity(base)!=expected: raise ValueError('remote_migration_identity_conflict')",
-            "if not c.get('expected'): print(json.dumps({'status':'inventoried','identity':expected})); sys.exit(0)",
-            "for role in ('calculations','analyses','exports'):",
-            " p=root/role",
-            " if p.is_symlink(): raise ValueError('remote_migration_top_level_symlink')",
-            " p.mkdir(exist_ok=True)",
-            "if source.exists():",
-            " if dest.exists() or dest.is_symlink(): raise ValueError('remote_migration_destination_conflict')",
-            " if any(len((dest/p.relative_to(source)).relative_to(root).parts)>3 for p in source.rglob('*') if p.is_dir()): raise ValueError('layout_directory_depth_exceeded')",
-            " dest.parent.mkdir(parents=True,exist_ok=True)",
-            " if dest.parent.resolve()!=dest.parent: raise ValueError('remote_migration_parent_symlink')",
-            " subprocess.run(['mv','-nT','--',str(source),str(dest)],check=True)",
-            " if source.exists(): raise ValueError('remote_migration_destination_conflict')",
-            "if identity(dest)!=expected: raise ValueError('remote_migration_readback_failed')",
-            "print(json.dumps({'status':'moved','identity':expected}))",
-            "PY",
-        ])
+        script = f"""set -euo pipefail
+umask 077
+python3 - {quote_linux(json.dumps(config))} <<'PY'
+import hashlib,json,os,pwd,stat,subprocess,sys
+from pathlib import Path
+c=json.loads(sys.argv[1])
+root,source,dest=(Path(c[k]) for k in ('root','source','destination'))
+uid=os.geteuid()
+
+def own(path):
+    st=path.lstat()
+    if st.st_uid!=uid or stat.S_ISLNK(st.st_mode):
+        raise ValueError('remote_migration_owner_or_link_invalid')
+    return st
+
+def checked_dir(path):
+    if not stat.S_ISDIR(own(path).st_mode) or path.resolve()!=path:
+        raise ValueError('remote_migration_directory_invalid')
+
+def idle():
+    user=pwd.getpwuid(uid).pw_name
+    queue=subprocess.check_output(['squeue','-h','-u',user,'-o','%Z'],universal_newlines=True)
+    for line in queue.splitlines():
+        if not line.strip(): continue
+        active=Path(line.strip())
+        if not active.is_absolute() or any(p==active or p in active.parents or active in p.parents for p in (source,dest)):
+            sys.exit('MIGRATION_PENDING_ACTIVE')
+
+def identity(base):
+    checked_dir(base)
+    if root not in base.parents: raise ValueError('remote_migration_source_invalid')
+    result={{}}
+    def visit(p):
+        name=str(p.relative_to(base))
+        st=own(p)
+        if stat.S_ISDIR(st.st_mode):
+            result[name]={{'directory':True}}
+            for child in sorted(p.iterdir()): visit(child)
+        elif stat.S_ISREG(st.st_mode):
+            h=hashlib.sha256()
+            with p.open('rb') as f:
+                for block in iter(lambda:f.read(1048576),b''): h.update(block)
+            result[name]={{'sha256':h.hexdigest(),'bytes':st.st_size}}
+        else:
+            raise ValueError('remote_migration_regular_file_required')
+    visit(base)
+    return result
+
+checked_dir(root)
+idle()
+if source.is_symlink() or dest.is_symlink(): raise ValueError('remote_migration_symlink_requires_mapping')
+expected=c['expected']
+if source.exists():
+    if dest.exists(): raise ValueError('remote_migration_destination_conflict')
+    observed=identity(source)
+    if expected is None:
+        print(json.dumps({{'status':'inventoried','identity':observed}}))
+        sys.exit(0)
+    if observed!=expected: raise ValueError('remote_migration_identity_conflict')
+    if any(len((dest/name).relative_to(root).parts)>3 for name,item in expected.items() if item.get('directory')):
+        raise ValueError('layout_directory_depth_exceeded')
+    for role in ('calculations','analyses','exports'):
+        p=root/role
+        p.mkdir(exist_ok=True)
+        checked_dir(p)
+    dest.parent.mkdir(exist_ok=True)
+    checked_dir(dest.parent)
+    idle()
+    subprocess.run(['mv','-nT','--',str(source),str(dest)],check=True)
+    if source.exists() or source.is_symlink(): raise ValueError('remote_migration_destination_conflict')
+elif expected is None:
+    raise ValueError('remote_migration_source_missing')
+if identity(dest)!=expected: raise ValueError('remote_migration_readback_failed')
+print(json.dumps({{'status':'moved','identity':expected}}))
+PY"""
         execution = mutation(arguments, executor, script, paths=[root, source, destination],
                              engine=arguments.get("engine") or "vasp", action="project_layout_migration")
         item["execution"] = {k: execution.get(k) for k in ("status", "exit_code", "stderr")}
+        observed = _remote_document(execution)
+        expected = item.get("identity")
         if execution.get("status") != "completed":
             item["state"] = "pending_active" if "MIGRATION_PENDING_ACTIVE" in str(execution.get("stderr")) else "blocked"
+        elif (
+            not observed or observed.get("status") != ("moved" if expected is not None else "inventoried")
+            or not _remote_tree_identity(observed.get("identity"))
+            or (expected is not None and observed["identity"] != expected)
+        ):
+            item["state"] = "blocked"
+            item["execution"]["blockers"] = ["remote_migration_receipt_invalid"]
         else:
-            observed = json.loads(execution["stdout"])
             item["identity"] = observed["identity"]
-            item["state"] = "inventoried" if observed["status"] == "inventoried" else "moved"
+            item["state"] = observed["status"]
         current = backend.read(key)
         if not save_layout_state(backend, key, current, state):
             raise ValueError("migration_state_conflict")
         if item["state"] == "moved":
-            rebind_records(arguments, {source: destination})
+            rebind_records(arguments, {source: destination}, remote_target=arguments["target"])
             item["state"] = "done"
             current = backend.read(key)
             if not save_layout_state(backend, key, current, state):
                 raise ValueError("migration_state_conflict")
     if not inventory_pass and any(item.get("state") == "inventoried" for item in state["moves"]):
         return organize_remote_project(arguments, executor, inventory_pass=True)
+    if denied := _authorize_remote_layout(arguments, root, moves):
+        return denied
     retained = json.dumps({
         "root_files": list(arguments.get("retained_root_files") or []),
         "directories": list(arguments.get("retained_directories") or []),
@@ -551,7 +696,10 @@ def organize_remote_project(arguments, executor, *, inventory_pass=False):
         "import json,os,sys",
         "from pathlib import Path",
         "root=Path(sys.argv[1]); policy=json.loads(sys.argv[2]); retained=set(policy['root_files'])|set(policy['directories']); keep=set(policy['directories']); deep=[]; files=0; size=0",
-        "for parent,dirs,names in os.walk(root,followlinks=False):",
+        "if root.resolve()!=root or root.stat().st_uid!=os.geteuid(): raise ValueError('remote_migration_root_invalid')",
+        "def fail(error): raise error",
+        "for parent,dirs,names in os.walk(root,followlinks=False,onerror=fail):",
+        " if any(p.is_symlink() or p.lstat().st_uid!=os.geteuid() for p in (Path(parent)/n for n in dirs+names)): raise ValueError('remote_migration_owner_or_link_invalid')",
         " rel=Path(parent).relative_to(root)",
         " if len(rel.parts)>3 and (not rel.parts or rel.parts[0] not in keep): deep.append(str(rel))",
         " for name in names:",
@@ -568,11 +716,18 @@ def organize_remote_project(arguments, executor, *, inventory_pass=False):
     scanned = executor(target=arguments["target"], remote_command="bash -lc " + quote_linux(scan),
                        timeout_seconds=120, expected_outputs=[], tool_id="project-layout-inventory",
                        side_effect_level="P3_remote_read")
-    observed = json.loads(scanned["stdout"]) if scanned.get("status") == "completed" else None
-    complete = all(item.get("state") == "done" for item in state["moves"]) and observed is not None and not any(
-        observed.get(field) for field in ("unassigned", "deep_directories", "missing_directories"))
+    observed = _remote_document(scanned)
+    if not observed or observed.get("data_access_status") != "complete" or not all(
+        isinstance(observed.get(field), list) for field in ("unassigned", "deep_directories", "missing_directories")
+    ) or not all(type(observed.get(field)) is int and observed[field] >= 0 for field in ("files", "bytes")):
+        observed = None
+    complete = (
+        all(item.get("state") == "done" for item in state["moves"])
+        and observed is not None and observed.get("layout_policy_status") in ("compliant", "exception_recorded")
+        and not any(observed[field] for field in ("unassigned", "deep_directories", "missing_directories"))
+    )
     return {"status": "organized" if complete else "migration_pending", "moves": state["moves"],
-            "inventory": observed, "inventory_status": scanned.get("status"),
+            "inventory": observed, "inventory_status": "completed" if observed else "unavailable",
             "data_access_status": observed.get("data_access_status") if observed else "unavailable",
             "layout_policy_status": observed.get("layout_policy_status") if observed else "unavailable",
             "takeover_complete": complete, "migration_ref": "chem-layout://" + key.entity_id}
@@ -584,7 +739,11 @@ def organize_project(arguments, executor=None):
 
     root = Path(arguments["project_root"]).resolve()
     if arguments.get("remote_layout_moves"):
-        return organize_remote_project(arguments, executor)
+        if arguments.get("execute") is not True:
+            return organize_remote_project(arguments, executor)
+        context = configured_authorization_context(arguments)
+        with project_file_lock(Path(context["evidence_root"]) / "layout-migration"):
+            return organize_remote_project(arguments, executor)
     retained_files = arguments.get("retained_root_files") or []
     retained_dirs = arguments.get("retained_directories") or []
     if arguments.get("execute") is not True:

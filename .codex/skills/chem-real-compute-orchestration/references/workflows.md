@@ -571,6 +571,13 @@ claim the same target and remote calculation path. Collect directly into the bou
 wrappers; reuse identical bytes, preserve conflicts, and keep temporary observations separate.
 For reorganization, use the existing project_tasks `view=layout/organize` and its mapping preview, legacy import,
 reference update and resumable database journal. Preserve human overview content and historical evidence.
+For a remote move, preview `remote_layout_moves` with the exact target and root. Use
+disjoint source and destination directories under the same project lease. Both paths
+must be idle. The first pass inventories the source. An existing destination is
+eligible for recovery only with the matching saved inventory on that site.
+After an interrupted move, retry the same mapping. Inspect `moves`, `inventory_status`
+and `takeover_complete` before relying on the new paths. Preserve conflicting paths
+and reconcile any changed bytes, missing ownership evidence or incomplete scan.
 Move retired local project material to `回收站/<date_purpose>/...`; never empty it or discover it as an input.
 Archive and verify deep retired trees when necessary. Keep active job/monitor paths stable and list pending moves.
 Do not report takeover complete while unresolved material or pending moves remain. Reorganization is performed only
