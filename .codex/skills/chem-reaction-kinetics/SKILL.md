@@ -444,6 +444,165 @@ Use `rate_study.advance_samples` to advance a subset while retaining other sampl
 
 For size sensitivity, set `options.size_study.larger` to successively larger periodic shapes with disjoint replica seeds and `size_study.tolerance` to the physical tolerances for coverage, pair probability and TOF. Inspect `finite_size.adjacent_comparisons`. Each observable family reports the largest point difference and separate uncertainty evidence from approximate Welch intervals with a Bonferroni adjustment within that family. Sparse replicas, zero estimated variance and intervals crossing the tolerance boundary can leave the comparison unresolved. Adjacent comparisons share ensembles. Resume a partial size study by passing the entire returned checkpoint and the same study definition. The event budget applies to each replica on each call, and `stop_time_s` is an absolute time. Once any replica has passed a proposed stop time, use a later stop time.
 
+## Candidate-specific CHE coverage and product selectivity
+
+First run `adsorption-backfill` in the [electrocatalysis Skill](../chem-electrocatalysis/SKILL.md).
+Replace the empty `periodic_state.free_energy` below with its complete returned object. In a
+`bridge_batch`, keep a separate `periodic_review` parent for each candidate receipt and make only
+its own grid depend on that ID. Include both IDs in `detail_ids`. Supply the same system, species,
+temperature, reference and method on each link. A single signed state supplies the missing
+`g_ev` before evaluating the grid. Static energies, reference coefficients and hashes are checked
+again. An explicit potential-response grid or replacement temperature energies would overwrite
+this input and are rejected.
+
+```json mcp=chem_compute_campaign_plan_followups case=adsorption-che-grid
+{
+  "task": {
+    "task_id": "synthetic-H-grid",
+    "task_family": "microkinetics",
+    "gate_status": "PASS",
+    "handoff": {
+      "model": "open",
+      "pools": {"M":1},
+      "initial": {"*":1,"H*":0},
+      "time_s": 8,
+      "residual_tolerance_s_inv": 1e-8,
+      "species": {
+        "*": {"temperature_k":300,"unit":"eV","method_profile":"test","reference_state":"CHE","formula":"","sites":{"M":1},"charge":0,"g_ev":0,"evidence":"fixture"},
+        "H*": {"temperature_k":300,"unit":"eV","method_profile":"test","reference_state":"CHE","formula":"H","sites":{"M":1},"charge":0,"evidence":"fixture"},
+        "H+": {
+          "temperature_k": 300,
+          "unit": "eV",
+          "method_profile": "test",
+          "reference_state": "CHE",
+          "formula": "H",
+          "sites": {},
+          "charge": 1,
+          "g_ev": 0,
+          "evidence": "fixture",
+          "activity": 1
+        },
+        "e": {
+          "temperature_k": 300,
+          "unit": "eV",
+          "method_profile": "test",
+          "reference_state": "CHE",
+          "formula": "",
+          "sites": {},
+          "charge": -1,
+          "g_ev": 0,
+          "evidence": "fixture",
+          "activity": 1
+        },
+        "H2": {
+          "temperature_k": 300,
+          "unit": "eV",
+          "method_profile": "test",
+          "reference_state": "CHE",
+          "formula": "H2",
+          "sites": {},
+          "charge": 0,
+          "g_ev": 0,
+          "evidence": "fixture",
+          "activity": 0
+        },
+        "C2H4": {
+          "temperature_k": 300,
+          "unit": "eV",
+          "method_profile": "test",
+          "reference_state": "CHE",
+          "formula": "C2H4",
+          "sites": {},
+          "charge": 0,
+          "g_ev": 0,
+          "evidence": "fixture",
+          "activity": 1
+        },
+        "C2H6": {
+          "temperature_k": 300,
+          "unit": "eV",
+          "method_profile": "test",
+          "reference_state": "CHE",
+          "formula": "C2H6",
+          "sites": {},
+          "charge": 0,
+          "g_ev": 0,
+          "evidence": "fixture",
+          "activity": 0
+        }
+      },
+      "steps": [
+        {
+          "temperature_k": 300,
+          "unit": "eV",
+          "reference_state": "CHE",
+          "method_profile": "test",
+          "reactants": {"*":1,"H+":1,"e":1},
+          "products": {"H*":1},
+          "ts": "tsC",
+          "forward_barrier_ev": 0.65,
+          "connectivity_evidence": "tsC.irc",
+          "imaginary_modes": 1
+        },
+        {
+          "temperature_k": 300,
+          "unit": "eV",
+          "reference_state": "CHE",
+          "method_profile": "test",
+          "reactants": {"H*":1,"H+":1,"e":1},
+          "products": {"H2":1,"*":1},
+          "ts": "hey",
+          "forward_barrier_ev": 0.71,
+          "connectivity_evidence": "synthetic lumped hey",
+          "imaginary_modes": 1
+        },
+        {
+          "temperature_k": 300,
+          "unit": "eV",
+          "reference_state": "CHE",
+          "method_profile": "test",
+          "reactants": {"H*":2,"C2H4":1},
+          "products": {"C2H6":1,"*":2},
+          "ts": "hyd",
+          "forward_barrier_ev": 0.68,
+          "connectivity_evidence": "synthetic lumped hyd",
+          "imaginary_modes": 1
+        }
+      ],
+      "che": {
+        "temperature_k": 300,
+        "potential_v": 0,
+        "potential_reference_v": 0,
+        "ph": 0,
+        "ph_reference": 0,
+        "convention": {"potential_scale":"SHE","potential_reference_scale":"SHE"},
+        "electron": "e",
+        "proton": "H+",
+        "transfer_coefficients": {"tsC":0.5,"hey":0.5},
+        "model": "linear_free_energy",
+        "reference_ref": "fixture",
+        "potential_range_v": [-0.25,0.25],
+        "ph_range": [0,14]
+      },
+      "sample_times_s": [0,4,8],
+      "periodic_state": {"species":"H*","free_energy":{},"system_ref":"fixture-h"},
+      "condition_sweep": {"potentials_v":[-0.08,0.08],"ph_values":[0,2]},
+      "page": {"limit":4},
+      "steady_review": {"initials":[{"*":0,"H*":1}],"coverage_tolerance":1e-7,"product":"H2","products":["H2","C2H6"],"step_ev":0.00001}
+    }
+  }
+}
+```
+
+This is a synthetic Volmer–Heyrovsky model with a lumped ethylene hydrogenation sink.
+Read each `conditions[].prediction` separately. With zero product activities, test
+`k_ads(1−θ) − (k_des+k_hey)θ − 2 k_hyd θ² = 0`. The rates per reference site per second are
+`k_hey θ` for H₂ and `k_hyd θ²` for C₂H₆ at unit ethylene activity. Check their sum against
+half the electron uptake and normalize positive product fluxes for molar selectivity. Compare
+the end states from both initial coverages. A failed point leaves other conditions intact.
+Restore the missing source, mode or barrier before retrying the affected child. This exercise
+does not verify a catalyst, an elementary hydrogenation mechanism or a constant-potential surface.
+
 ## Fit and replay kinetic conditions
 
 Resume with the unmodified checkpoint and the same physical conditions. A matching digest alone

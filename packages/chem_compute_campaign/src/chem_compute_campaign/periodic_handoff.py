@@ -176,6 +176,10 @@ def bind_periodic_state(data, render, free_energy):
 
     request = dict(data)
     binding = request.pop("periodic_state")
+    if not isinstance(binding, dict):
+        raise ValueError("periodic_state_binding_required")
+    if "free_energy" in binding:
+        return _bind_signed_state(request, binding)
     if (
         binding.get("reference_energy_kind", "e_0_energy") != "e_0_energy"
         or binding.get("reference_applied_corrections")
@@ -265,6 +269,45 @@ def bind_periodic_state(data, render, free_energy):
         particle_ids=plan["particle_ids"],
         selected_frame=selected["md_source"]["selected_frame"],
         input_sha256=plan["input_sha256"],
+    )
+
+
+def _bind_signed_state(request, binding):
+    """Reuse a corrected adsorption state without applying its references twice."""
+    if set(binding) != {"species", "system_ref", "free_energy"}:
+        raise ValueError("provide_one_periodic_energy_source")
+    receipt = binding["free_energy"]
+    name = binding["species"]
+    if not isinstance(receipt, dict) or not isinstance(name, str):
+        raise ValueError("periodic_free_energy_receipt_required")
+    verified = review_periodic(receipt)
+    if set(verified.get("states", {})) != {name}:
+        raise ValueError("single_matching_periodic_state_required")
+    row = verified["states"][name]
+    species = request["species"][name]
+    if (
+        not isinstance(binding["system_ref"], str) or not binding["system_ref"].strip()
+        or binding["system_ref"] != row.get("system_ref")
+        or not row.get("static_sources")
+        or "trajectory" not in row
+        or row.get("net_formula") != species["formula"]
+        or type(row.get("charge")) is not int
+        or type(row.get("imaginary_modes")) is not int or row["imaginary_modes"] != 0
+        or not species["sites"] or any(type(v) is not int for v in row["sites"].values())
+        or any(row[k] != species[k] for k in (
+            "sites", "unit", "method_profile", "reference_state", "charge", "temperature_k",
+        ))
+    ):
+        raise ValueError("periodic_species_or_reference_mismatch")
+    if (
+        "g_ev" in species or "potential_response" in request
+        or (request.get("condition_sweep") or {}).get("temperatures")
+    ):
+        raise ValueError("periodic_free_energy_override")
+    request["species"] = {**request["species"], name: dict(species, g_ev=row["delta_g_ev"])}
+    return request, dict(
+        species=name, system_ref=binding["system_ref"], free_energy=receipt,
+        scientific_qualification_passed=False,
     )
 
 
@@ -878,10 +921,87 @@ def _neb_thermal_grid(report, harmonic, states, network_direction):
     )
 
 
-def review_periodic(data):
-    """Preserve the source qualification ceiling for existing static observations."""
+def _check_periodic_flags(data):
+    if not isinstance(data, dict):
+        raise ValueError("periodic_record_required")
     if data.get("blockers"):
         raise ValueError("source_blocked:" + str(data["blockers"]))
+    if data.get("missing_output") or data.get("output_present", True) is not True:
+        raise ValueError("missing_static_output")
+    if (
+        any(data.get(k, True) is not True for k in ("electronic_converged", "last_cycle_converged"))
+        or str(data.get("scf_status", "converged")).strip().lower() != "converged"
+    ):
+        raise ValueError("electronic_not_converged")
+    if data.get("dissociated") or data.get("excluded_from_target"):
+        raise ValueError("target_species_changed")
+
+
+def _electronic_point(point):
+    """Read the declared electronic energy without reinterpreting it as sigma→0."""
+    _check_periodic_flags(point)
+    if not _finite_number(point.get("energy_ev")):
+        raise ValueError("missing_static_output")
+    frame = point.get("frame_id")
+    if (
+        point.get("electronic_converged") is not True
+        or point.get("status") not in (None, "accepted", "ok")
+        or point.get("applied_corrections") or point.get("energy_unit") != "eV"
+        or point.get("energy_kind") not in ("e_0_energy", "total_energy")
+        or not _outcar_digest(point.get("artifact_sha256"))
+        or (frame is not None and (not isinstance(frame, str) or not frame.strip()))
+        or any(not isinstance(point.get(k), str) or not point[k].strip()
+               for k in ("method_profile", "energy_reference"))
+    ):
+        raise ValueError("periodic_static_source_mismatch")
+    return point["energy_ev"]
+
+
+def _check_static_sources(row):
+    """Recompute the signed electronic term on a common, uncorrected energy scale."""
+    sources = row["static_sources"]
+    coeffs = row["reference_stoichiometry"]
+    if (
+        not isinstance(sources, dict) or set(sources) != {"adsorbed", "support", "references"}
+        or not isinstance(sources["references"], dict)
+        or not isinstance(coeffs, dict) or sources["references"].keys() != coeffs.keys()
+        or not all(map(_finite_number, coeffs.values()))
+    ):
+        raise ValueError("periodic_static_sources_incomplete")
+    points = [sources["adsorbed"], sources["support"], *(sources["references"][k] for k in coeffs)]
+    values = [_electronic_point(p) for p in points]
+    if (
+        not isinstance(row.get("system_ref"), str) or not row["system_ref"].strip()
+        or any(p.get("system_ref") != row["system_ref"] for p in points[:2])
+        or points[0].get("state_id") != row["state_id"]
+    ):
+        raise ValueError("periodic_static_system_mismatch")
+    identities = set()
+    for point in points:
+        artifact = point["artifact_sha256"]
+        frame = point.get("frame_id")
+        if (
+            point["energy_kind"] != points[0]["energy_kind"]
+            or point["method_profile"] != row["method_profile"]
+            or point["energy_reference"] != points[0]["energy_reference"]
+            or artifact not in row["evidence"]
+            or (frame is not None and frame not in row["evidence"])
+            or (artifact, frame) in identities
+        ):
+            raise ValueError("periodic_static_source_mismatch")
+        identities.add((artifact, frame))
+    terms = [values[0], -values[1]]
+    terms.extend(c * value for c, value in zip(coeffs.values(), values[2:], strict=True))
+    total = math.fsum(terms)
+    if not math.isclose(total, row["delta_static_ev"], rel_tol=0, abs_tol=1e-9):
+        raise ValueError("periodic_static_component_mismatch")
+
+
+def review_periodic(data):
+    """Preserve the source qualification ceiling for existing static observations."""
+    from .free_energy_checks import check_elements, check_trajectory
+
+    _check_periodic_flags(data)
     if data.get("status") not in (None, "accepted", "ok"):
         raise ValueError("source_not_accepted:" + str(data["status"]))
     if "neb_qualification" in data:
@@ -914,8 +1034,17 @@ def review_periodic(data):
         if data.get("task_family") != "static" or data.get("status") != "accepted":
             raise ValueError("unverified_static_family")
         data = data["scientific_assessment"]
-        if data.get("blockers") or "summary" not in data:
+        _check_periodic_flags(data)
+        if "summary" not in data:
             raise ValueError("unverified_static_assessment")
+    if data.get("energy_kind") == "total_energy":
+        return dict(
+            kind="observation", energy_kind="total_energy", energy_unit="eV",
+            energy_ev=_electronic_point(data), artifact_sha256=data["artifact_sha256"],
+            electronic_converged=True, method_profile=data["method_profile"],
+            **({"frame_id": data["frame_id"]} if data.get("frame_id") is not None else {}),
+            energy_reference=data["energy_reference"], scientific_qualification_passed=False,
+        )
     if "energy_kind" in data:
         if (
             data["energy_kind"] != "e_0_energy"
@@ -942,6 +1071,7 @@ def review_periodic(data):
             raise ValueError("invalid_free_energy_receipt")
         values = {}
         for row in data["rows"]:
+            _check_periodic_flags(row)
             name = row["state_id"]
             components = (row["delta_static_ev"], row["delta_frequency_ev"], row["delta_reference_ev"])
             if (
@@ -949,7 +1079,8 @@ def review_periodic(data):
                 or not name
                 or not row["reference_state"]
                 or not all(map(_finite_number, (row["temperature_k"], row["delta_g_ev"], *components)))
-                or not row["evidence"]
+                or not isinstance(row["evidence"], list) or not row["evidence"]
+                or any(not isinstance(ref, str) or not ref.strip() for ref in row["evidence"])
                 or any(data[k] != row[k] for k in ("temperature_k", "unit", "method_profile"))
                 or data["state_checks"][name]
                 != {"identity": "graph_preserved", "element_balance": "balanced"}
@@ -962,9 +1093,19 @@ def review_periodic(data):
                 )
             ):
                 raise ValueError("free_energy_evidence_mismatch")
+            if "trajectory" in row:
+                check_trajectory(row["trajectory"], name)
+            if "net_formula" in row:
+                check_elements(name, row["net_formula"], row.get("reference_formulas", {}),
+                               row["reference_stoichiometry"], replay=True)
+            if "static_sources" in row:
+                _check_static_sources(row)
             values[name] = row
         return dict(kind="observation", states=values, scientific_qualification_passed=False)
     summary = data.get("summary", data)
+    if "summary" in data:
+        _check_periodic_flags(summary)
+        _check_periodic_flags(data["electronic"])
     if (
         summary["completed"] is not True
         or summary.get("truncated") is True

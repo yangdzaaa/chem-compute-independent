@@ -19,6 +19,81 @@ description: Use for electrocatalysis, electrode potentials, adsorption energies
 4. 查 `review:R03`、`review:R06`、`review:R24`。实验比较注明电流符号、面积或位点归一、电阻补偿、传质、产物定量窗口、对照与重复。电荷不闭合时报告缺口。用 `kind=curve` 检查原始列名和重复标签。
 5. 交付包含来源的条件对照表、能量拆分和不可比项。动力学推论转至[反应动力学](../chem-reaction-kinetics/SKILL.md)。
 
+## 混合候选批次与氢吸附参考
+
+同一批次先保留每个候选的原始能量、结构身份和日志。用 `chem_compute_campaign_plan_followups` 的 `task_family=bridge_batch` 提交独立的 `periodic_review` 条目，给每条记录唯一的 `task_id`。单个电子总能条目的 `handoff` 可用下例 `static_sources.references.H2` 的格式。总能以 `total_energy` 记录，保留原始能量类型。SCF 失败标 `electronic_converged=false`，解离标 `dissociated=true`，输出缺失标 `missing_output=true`。按条检查 `rows` 和 `details`，只允许通过的候选沿原物种路径继续。解离结构另以实际产物重新定名。不要用既有电子能填补缺失的热修正。
+
+以下数值、方法名、来源哈希和表面结构均为教学夹具。把同一方法和能量基准下的 H* 体系、裸表面和气相参考逐项代入，ΔE = E(H*) − E(*) − ½E(H₂)。`artifact_sha256` 对应原始输出，轨迹多帧时连同 `frame_id` 一起放进 `evidence`。实际应用应单独核实构型、覆盖度、同一计算设置及振动和参考修正。这里只示范固定温度和电位参考点。
+
+```json mcp=chem_compute_project_free_energy case=adsorption-backfill
+{
+  "method_profile": "test",
+  "temperature_k": 300,
+  "reference_stoichiometry": {"H*":{"H2":-0.5}},
+  "states": [
+    {
+      "state_id": "H*",
+      "unit": "eV",
+      "temperature_k": 300,
+      "method_profile": "test",
+      "delta_static_ev": -0.05,
+      "delta_frequency_ev": 0.03,
+      "delta_reference_ev": 0.01,
+      "net_formula": "H",
+      "evidence": [
+        "6d6eb2face2145538f3c77c48ba2a77c096745fa86c88e1059a957b32c1c867a",
+        "5933e4b5b39bd85a2a458c9908e756662a5a15bae34979bdf7212efdfd5e20cf",
+        "ae1a64d34d1c58553d436923cc6eb2386a63892c0bdd3f1a924eb7f7a30ae975",
+        "synthetic frequency shift",
+        "synthetic reference shift"
+      ],
+      "system_ref": "fixture-h",
+      "charge": 0,
+      "sites": {"M":1},
+      "imaginary_modes": 0,
+      "reference_state": "CHE",
+      "trajectory": {"identity":"graph_preserved","retain_original_label":true,"initial":{"bonds":[]},"final":{"bonds":[]}},
+      "static_sources": {
+        "adsorbed": {
+          "energy_kind": "total_energy",
+          "energy_ev": -115.91,
+          "energy_unit": "eV",
+          "artifact_sha256": "6d6eb2face2145538f3c77c48ba2a77c096745fa86c88e1059a957b32c1c867a",
+          "electronic_converged": true,
+          "method_profile": "test",
+          "energy_reference": "test",
+          "system_ref": "fixture-h",
+          "state_id": "H*"
+        },
+        "support": {
+          "energy_kind": "total_energy",
+          "energy_ev": -100,
+          "energy_unit": "eV",
+          "artifact_sha256": "5933e4b5b39bd85a2a458c9908e756662a5a15bae34979bdf7212efdfd5e20cf",
+          "electronic_converged": true,
+          "method_profile": "test",
+          "energy_reference": "test",
+          "system_ref": "fixture-h"
+        },
+        "references": {
+          "H2": {
+            "energy_kind": "total_energy",
+            "energy_ev": -31.72,
+            "energy_unit": "eV",
+            "artifact_sha256": "ae1a64d34d1c58553d436923cc6eb2386a63892c0bdd3f1a924eb7f7a30ae975",
+            "electronic_converged": true,
+            "method_profile": "test",
+            "energy_reference": "test"
+          }
+        }
+      }
+    }
+  ]
+}
+```
+
+每个候选单独调用，读取本例 ΔE = −0.05 eV、ΔG = −0.01 eV 和 `state_checks`。先将完整结果作为 `periodic_review` 的 `handoff` 复核，再交给[动力学示例](../chem-reaction-kinetics/SKILL.md) 的 `adsorption-che-grid`。不要在 `g_ev` 再填一次 ΔG。缺势垒时保留自由能及来源，覆盖度和选择性仍未知。只改变电位或 pH 时可复用同一参考态的完整回执。
+
 ## 分步质子和电子转移
 
 先用 `chem_compute_list_tools` 核对 `compute` 下的 `chem_compute_campaign_plan_followups`。以下教学模型从 pH 2、0.10 V vs RHE 切换到 pH 1、0.05 V vs SHE。质子转移使吸附态带一个正电荷，电子转移恢复电中性。固定储库活度为 1，已知条件下的位移由 `che` 统一施加。各步共享参考温度、能量和标准态。
