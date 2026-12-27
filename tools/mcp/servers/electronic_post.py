@@ -8,6 +8,7 @@ import re
 import shutil
 import tempfile
 import zlib
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from itertools import islice
 from pathlib import Path
@@ -1338,10 +1339,13 @@ def bader_run_and_parse(arguments: JsonDict) -> JsonDict:
             return native_missing(run_result, workdir)
     summary = parse_bader_acf(workdir / "ACF.dat")
     summary.update(reference_evidence)
-    if run_result and summary.get("electron_balance_status") != "consistent":
+    balance = summary.get("electron_balance_status")
+    if balance == "inconsistent" or (run_result and balance != "consistent"):
         return {
-            **native_missing(run_result, workdir),
             "status": "partial",
+            "workdir": str(workdir),
+            "run_result": run_result,
+            "scientifically_qualified": False,
             "reason": "acf_electron_balance_unverified",
             "summary": summary,
         }
@@ -2003,8 +2007,9 @@ _ACF_NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?")
 def _acf_number(token: str) -> float:
     if not _ACF_NUMBER.fullmatch(token):
         raise ValueError("invalid_acf_number")
-    value = float(token.upper().replace("D", "E"))
-    if not math.isfinite(value):
+    normalized = token.upper().replace("D", "E")
+    value = float(normalized)
+    if not math.isfinite(value) or (value == 0 and re.search("[1-9]", normalized.partition("E")[0])):
         raise ValueError("nonfinite_acf_number")
     return value
 
@@ -2012,12 +2017,17 @@ def _acf_number(token: str) -> float:
 def parse_bader_acf(path: Path) -> JsonDict:
     if not path.exists():
         return {"exists": False, "path": str(path), "atom_count": 0, "total_charge": None}
-    charges = []
-    xyz = []
+    charges: list[float] = []
+    xyz: list[list[float]] = []
+    symbols: list[str | None] = []
+    standard_columns = False
     raw = path.read_bytes()
-    totals = {}
+    totals: dict[str, float] = {}
     source = {"exists": True, "path": str(path), "source_sha256": hashlib.sha256(raw).hexdigest()}
     for line in raw.decode("utf-8", errors="replace").splitlines():
+        if re.search(r"\bX\s+Y\s+Z\s+CHARGE\s+MIN\s+DIST\s+ATOMIC\s+VOL\b", line, re.I):
+            standard_columns = True
+            continue
         label, _, token = line.partition(":")
         key = label.strip().upper()
         if key in {"VACUUM CHARGE", "NUMBER OF ELECTRONS"}:
@@ -2030,15 +2040,22 @@ def parse_bader_acf(path: Path) -> JsonDict:
             continue
         fields = line.split()
         if not fields or not fields[0].isdigit():
+            if standard_columns and len(fields) >= 5 and not line.lstrip().startswith("#"):
+                return {**source, "atom_count": 0, "reason": "invalid_acf_row"}
             continue
         # ACF is positional. Never let an unreadable population move the
         # following minimum distance or atomic volume into the charge column.
+        symbol = None
         if len(fields) > 1 and fields[1].isalpha():
             from ase.data import atomic_numbers
 
             if atomic_numbers.get(fields[1]):
-                fields.pop(1)
+                symbol = fields.pop(1)
         try:
+            # The Henkelman header promises XYZ, population, distance and volume.
+            # A blank column otherwise shifts a perfectly finite distance into charge.
+            if standard_columns and len(fields) != 7:
+                raise ValueError("invalid_acf_columns")
             if len(fields) < 5 or int(fields[0]) != len(charges) + 1:
                 raise ValueError("invalid_acf_index")
             values = [_acf_number(item) for item in fields[1:]]
@@ -2046,6 +2063,7 @@ def parse_bader_acf(path: Path) -> JsonDict:
             return {**source, "atom_count": 0, "reason": "invalid_acf_row"}
         charges.append(values[3])
         xyz.append(values[:3])
+        symbols.append(symbol)
     vacuum = totals.get("VACUUM CHARGE")
     total_e = totals.get("NUMBER OF ELECTRONS")
     try:
@@ -2068,6 +2086,7 @@ def parse_bader_acf(path: Path) -> JsonDict:
         ),
         "basin_electrons": charges,
         "xyz_angstrom": xyz,
+        "elements": symbols,
         "atom_count": len(charges),
         "charges": charges,
         "total_charge": population if charges else None,
@@ -2078,6 +2097,8 @@ def bader_valence_deltas(workdir: Path, summary: JsonDict) -> JsonDict:
     """Compare Bader populations to the matching PAW valence populations."""
     from pymatgen.io.vasp.inputs import Poscar, Potcar
 
+    from servers.electronic_dataset import match_positions
+
     poscar = Poscar.from_file(workdir / "POSCAR", check_for_potcar=False)
     potentials = Potcar.from_file(workdir / "POTCAR")
     charges = summary.get("charges") or []
@@ -2087,6 +2108,15 @@ def bader_valence_deltas(workdir: Path, summary: JsonDict) -> JsonDict:
         or poscar.site_symbols != [potential.element for potential in potentials]
     ):
         raise ValueError("bader_poscar_potcar_atom_order_or_count_mismatch")
+    structure = poscar.structure
+    for symbol, site in zip(summary["elements"], structure, strict=True):
+        if symbol is not None and symbol != site.specie.symbol:
+            raise ValueError("bader_poscar_element_mismatch")
+    check_order: Callable[[dict[str, object], list[list[float]]], None] = match_positions
+    check_order(
+        {"lattice_angstrom": structure.lattice.matrix, "fractional": structure.frac_coords},
+        summary["xyz_angstrom"],
+    )
     reference = [
         float(potential.nelectrons)
         for count, potential in zip(poscar.natoms, potentials, strict=True)

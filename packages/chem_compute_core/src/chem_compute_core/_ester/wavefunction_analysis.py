@@ -230,28 +230,79 @@ def parse_charge(work, metadata, output, trusted_expectation=None):
     verify_trusted_native_electrons(output,trusted)
     return dict(unit='e',quantity='net-charge',atoms=rows,sum=total,spinAvailable=bool(spin_block))
 
-def parse_bonds(work,metadata):
-    file=work/'bndmat.txt'
-    if not file.is_file(): raise OrbitalError('analysis-output','Multiwfn did not export its complete bond order matrix.')
-    count=len(metadata['atoms']); values={}; columns=[]
-    for line in file.read_text().splitlines():
-        parts=line.split()
-        if not parts: continue
-        if all(p.isdigit() for p in parts):
-            columns=list(map(int,parts)); continue
-        if columns and parts[0].isdigit() and len(parts)==len(columns)+1:
-            row=int(parts[0])
-            for column,value in zip(columns,parts[1:]):
+def _bond_matrices(path: Path, count: int) -> dict[str, dict[tuple[int, int], float]]:
+    """Read the paged matrices in Multiwfn main-9 bndmat.txt by heading."""
+    channels = {
+        '': 'single', 'for alpha electrons': 'alpha', 'for beta electrons': 'beta',
+        'for all electrons': 'all', 'all electrons': 'all', 'from mixed density': 'mixedDensity',
+    }
+    matrices: dict[str, dict[tuple[int, int], float]] = {}
+    columns: list[int] = []
+    channel = 'single'
+    title = None
+    with path.open(encoding='utf-8-sig') as stream:
+        for line in stream:
+            parts = line.split()
+            if not parts:
+                continue
+            heading = ' '.join(line.strip().strip('*').lower().split())
+            prefix, marker, suffix = heading.partition('bond order matrix')
+            if marker:
+                if title is not None and prefix != title:
+                    raise OrbitalError('analysis-matrix', 'Mixed bond order definitions.')
+                title = prefix
+                channel = channels.get(suffix.strip(), '')
+                if not channel or channel in matrices:
+                    raise OrbitalError('analysis-matrix', 'Duplicate or unknown native bond order matrix.')
+                matrices[channel] = {}
+                columns = []
+                continue
+            if all(p.isdigit() for p in parts):
+                columns = list(map(int, parts))
+                if not all(1 <= col <= count for col in columns):
+                    raise OrbitalError('analysis-matrix', 'Invalid native bond order column.')
+                continue
+            if not parts[0].isdigit():
+                continue
+            row = int(parts[0])
+            if not columns or not 1 <= row <= count or len(parts) != len(columns) + 1:
+                raise OrbitalError('analysis-matrix', 'Incomplete native bond order row.')
+            values = matrices.setdefault(channel, {})
+            for column, value in zip(columns, parts[1:], strict=True):
                 if (row, column) in values:
                     raise OrbitalError('analysis-matrix', 'Duplicate native bond order matrix entry.')
-                values[row,column]=_number(value)
-    if set(values)!={(i,j) for i in range(1,count+1) for j in range(1,count+1)}: raise OrbitalError('analysis-matrix','Incomplete bond order matrix.')
-    bonds=[]
-    for i in range(1,count+1):
-        for j in range(i+1,count+1):
-            if abs(values[i,j]-values[j,i])>1e-5: raise OrbitalError('analysis-matrix','Native bond order matrix is not symmetric.')
-            bonds.append(dict(atomId1=f'a{i}',atomId2=f'a{j}',sourceIndex1=i,sourceIndex2=j,value=values[i,j]))
-    return dict(unit='dimensionless',bonds=bonds)
+                values[row, column] = _number(value)
+    if set(matrices) not in ({'single'}, {'alpha', 'beta', 'all'}, {'alpha', 'beta', 'all', 'mixedDensity'}):
+        raise OrbitalError('analysis-matrix', 'Incomplete native bond order channel inventory.')
+    for values in matrices.values():
+        if len(values) != count * count:
+            raise OrbitalError('analysis-matrix', 'Incomplete bond order matrix.')
+        if any(abs(value - values[j, i]) > 1e-5 for (i, j), value in values.items() if i < j):
+            raise OrbitalError('analysis-matrix', 'Native bond order matrix is not symmetric.')
+    if 'all' in matrices:
+        # Alpha, beta and total are independently rounded to eight decimals.
+        # The mixed-density result is a separate definition, not a total.
+        for key, total in matrices['all'].items():
+            if abs(matrices['alpha'][key] + matrices['beta'][key] - total) > 1.51e-8:
+                raise OrbitalError('analysis-matrix', 'Native spin contributions disagree with total bond order.')
+    return matrices
+
+
+def parse_bonds(work, metadata):
+    file = work / 'bndmat.txt'
+    if not file.is_file():
+        raise OrbitalError('analysis-output', 'Multiwfn did not export its complete bond order matrix.')
+    count = len(metadata['atoms'])
+    matrices = _bond_matrices(file, count)
+    channel = 'all' if 'all' in matrices else 'single'
+    bonds = []
+    for i in range(1, count + 1):
+        for j in range(i + 1, count + 1):
+            bond = dict(atomId1=f'a{i}', atomId2=f'a{j}', sourceIndex1=i, sourceIndex2=j,
+                        value=matrices[channel][i, j])
+            bond.update({name: table[i, j] for name, table in matrices.items() if name != channel})
+            bonds.append(bond)
+    return dict(unit='dimensionless', matrixChannel=channel, bonds=bonds)
 
 def parse_composition(metadata,output,key):
     if not re.search(r'Printing threshold of absolute value:\s*>\s*0\.0+\s*%',output): raise OrbitalError('analysis-threshold','Multiwfn did not confirm a zero composition print threshold.')
@@ -266,10 +317,16 @@ def parse_composition(metadata,output,key):
         raise OrbitalError('analysis-atoms', 'Incomplete atom composition table at zero print threshold.')
     angular_block=re.search(r'Composition of different types of shells \(%\):(.*?)Composition of each atom:',output,re.S)
     if not angular_block: raise OrbitalError('analysis-output','Native angular composition table is absent.')
-    angular_entries = re.findall(r'([spdfghijk]):\s*('+NUMBER+r')', angular_block[1])
+    angular_entries = re.findall(r'([spdfghijk]):\s*('+NUMBER+r')(?=\s|$)', angular_block[1])
+    if len(angular_entries) != len(re.findall(r'[a-zA-Z]:', angular_block[1])):
+        raise OrbitalError('analysis-output', 'A native shell contribution is unreadable or unsupported.')
     angular_values = {k: _number(v) for k, v in angular_entries}
     if not angular_values or len(angular_entries) != len(angular_values):
         raise OrbitalError('analysis-output', 'Missing or duplicate native shell composition values.')
+    # Native shell percentages are printed to three decimals, independently
+    # of the atom table. A valid atom total cannot replace absent shell data.
+    if abs(math.fsum(angular_values.values()) - 100) > len(angular_values) * .00051:
+        raise OrbitalError('analysis-composition-sum', 'Native shell compositions do not sum to 100 percent.')
     angular={k:angular_values.get(k,0.) for k in ('s','p','d','f')}; angular['other']=sum(v for k,v in angular_values.items() if k not in angular)
     total=sum(r['value'] for r in rows)
     if abs(total-100)>max(.01,len(rows)*1e-5): raise OrbitalError('analysis-composition-sum','Full orbital atom compositions do not sum to 100 percent.')
@@ -495,6 +552,8 @@ def analyze(request,progress=None,evidence_callback=None):
             parameters['fittingRadiiAngstromReadback']='; '.join(f'{element}: {radius} ({source})' for element,(source,radius) in dialogue.radii.items())
         if kind=='charges' and method in ('adch','hirshfeld','cm5'): parameters['atomicDensity']='built-in spherical free atoms'
         warnings=[line.strip() for line in output.splitlines() if re.search(r'^\s*(?:Warning:|NOTE:.*(?:EDF|inner-core))',line,re.I)]
+        if kind == 'bond-orders':
+            warnings.extend(line.strip() for line in output.splitlines() if 'floating-point exceptions' in line.lower())
         if bader_plan is not None:
             nna=sum(b['role']=='non-nuclear' for b in result['bader']['basins'])
             if nna: warnings.append(f'检测到 {nna} 个非核电子盆；原子电荷和不包含这些盆的电子数，不能当作分子总净电荷。')

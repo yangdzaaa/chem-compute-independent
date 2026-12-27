@@ -43,11 +43,13 @@ For ELF, Hirshfeld, orbitals, wavefunctions, vibrations, NEB and phonons discove
 
 标量 `ISPIN=1` 的 PROCAR 占据包含两个自旋。比较时把 XML 的每自旋占据乘二，分自旋或非共线分量保持原值，查看 `xml_to_procar_factor`。原始占据与 k 点权重分别保留。比较容限计入 XML 四位与 PROCAR 八位小数的舍入。超差时核对来源、k 点顺序和自旋，不能通过拟合倍率消除差异。数值吻合不能独立证明同源。使用 Sumo 读取 DOS 时显式设置 `adjust_fermi=False` 才能按原始费米能对照，标注轨道投影与全胞总量。
 
-读取已有 VASP Bader 分区时，先按原计算目录核查 ACF.dat 的原子顺序、坐标、电子布居和真空电子数。遇到 `invalid_acf_row` 或 `invalid_acf_summary` 时从同一计算恢复完整原件，重读配对数据。不能把距离或原子体积当作缺失布居。`electron_balance_status=unknown` 表示无法独立闭合电子数。净电荷还需要对应原子顺序的价电子参照。
+读取已有 VASP Bader 分区时，按同一计算目录核查 ACF.dat 的原子顺序、坐标、电子布居和真空电子数。标准表头下缺列会触发 `invalid_acf_row`，不要把距离或体积补入布居。遇到缺列或 `invalid_acf_summary` 时恢复同一计算的完整原件，再重读配对数据。`electron_balance_status=unknown` 表示没有足够信息独立核查闭合。若为 `inconsistent`，解析返回 `partial` 并保留原始布居，暂停使用净电荷。请求 `include_valence_deltas` 时对照 POSCAR、POTCAR、逐原子元素和周期等价坐标。训练交接出现 `pair_observation_unavailable` 时恢复唯一有效的配对来源记录，再核对吸附和清洁表面的文件摘要。
 
 ```json mcp=bader_run_and_parse case=acf_readback
 {"server":"electronic-post","tool":"bader_run_and_parse","arguments":{"workdir":"/path/to/project/bader","parse_only":true}}
 ```
+
+配对描述符交给训练前，核对吸附体系、清洁表面、孤立物三份来源和同一计算口径的能量。出现 `pair_label_identity_mismatch` 时先检查三份摘要、材料和母体编号。出现 `pair_energy_mismatch` 时用原始精度核对吸附体系总能量减去清洁表面与孤立物总能量是否等于标签，单位为 eV/胞。缺项时保留可用的单项描述符，恢复同源数据后再生成训练输入。
 
 回收前核对文件清单。快照中的空文件、缺件、无读权限和超限是不同状态。超限日志的 `.tail` 只能用于检查末段，不能证明此前所有计算段均完整。收到 `remote_snapshot_unrequested_file`、帧截断或目标文件冲突时，核对任务与文件名，在新的隔离位置重新回收，保留已有文件。
 
@@ -77,13 +79,33 @@ Multiwfn 2026.7.15 的 `fdens_rad` 按内置坐标插值。用原生 `atmwfn2atm
 
 ### 从原始轨道核对电子数和激发态
 
+下例使用 OH 双重态 UHF/STO-3G 的 `oh.fchk`。先用 `wavefunction` 核实 O、H 顺序、α 和 β 占据数分别为 5 和 4。同一来源可换用 `wiberg-lowdin` 或 `mulliken` 分别分析，保留方法名。
+
+```json mcp=visualization_molecular_analysis case=native_mayer
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"multiwfn","source_path":"oh.fchk","family":"wavefunction","native_operation":"run","parameters":{"kind":"bond-orders","method":"mayer"},"resources":{"threads":1,"memoryBudgetBytes":536870912}}}
+```
+
+按 Multiwfn 主菜单 9 的 `bndmat.txt` 表头核对。`matrixChannel="all"` 时 `bonds[].value` 取全电子矩阵，α 与 β 分量之和应在输出精度内闭合。`mixedDensity` 属于另一种定义，仅在原件提供时返回。`single` 表示单矩阵，不推断自旋分量。用 `export_data` 导出的 `Bonds` 表核对一基原子序号、无量纲总值和方法，分量保留在分析结果与原始矩阵。重复、缺块或不闭合时核查同一波函数和同一次原生导出。检查 `warnings` 与原始日志，出现浮点异常时保留诊断并独立复核。轨道组成需同时核对逐原子和分壳层百分数。
+
 g-xTB 开壳层要核对原始占据数、有效核电荷与程序载入时的总数、α 和 β 电子数。分量之和或差与来源不符时重查原件。GFN2-xTB 的自旋求和表示不能证明独立自旋分量。恢复相互作用场时需要同一分析下的全部 Cube、定义域和原生证据，预算应能同时容纳映射场与各分量。缺件时从同源波函数重新生成，勿单独替换缓存中的一个文件。
 
-使用 `grid` 的 `orbitals` 路由时，Multiwfn 原生相对轨道表达式是 `h`、`h-1`、`l` 或 `l+1`，每次一个，分文件导出。不要和 `family="orbitals"` 的自旋轨道 ID 混用。非正交参考网格以 `result.artifacts` 列出的 `affine.cub` 为准，附带的 2×2×2 核势文件只用于提取原子头。
+使用 `grid` 的 `orbitals` 路由时，Multiwfn 原生相对轨道表达式是 `h`、`h-1`、`l` 或 `l+1`，每次一个，分文件导出。不要和 `family="orbitals"` 的自旋轨道 ID 混用。`function.options` 只传所选功能实际使用的参数。密度函数 1 无需选项，轨道函数 4 通过 `orbital` 选轨道。线程放在顶层 `resources`。参考网格按 `z-fastest` 顺序读取，非正交网格以 `result.artifacts` 列出的 `affine.cub` 为准，附带的 2×2×2 核势文件只用于提取原子头。若点值表缺行或坐标错位，恢复完整原件再生成，勿补零。
+
+片段贡献的两个方向按传入的 `pair` 排列。逐原子核对其关联的原子对贡献和，再核对全表总和。原生稀疏表可省略零项。遇到不可读的行或部分和不一致，核对 `atmdg.txt`、一基原子序号和片段归属后再用。
 
 完整密度网格用 `integrate` 和已核实的 `scalar_unit="e/bohr^3"` 或 `"e/angstrom^3"`。返回的 `integral_e` 已按体积换算为 e；不要再次换算。它只覆盖选定区域和所给密度分量。先核对电子总密度、冻结芯后的价电子密度、自旋密度或差分密度，再选择相应参照量。
 
 先用 `visualization_molecular_analysis` 的 `capabilities` 确认 Multiwfn 已配置，再用 `wavefunction` 检查 `source_path` 的 SHA-256、元素顺序、占据数、自旋与坐标。以下 H₂ 示例取自 `repo:packages/chem_compute_core/tests/test_ester_excitation_identity.py` 的 `MOLDEN` 和 `ORCA` 受控输入，分别保存为项目中的 `h2.molden` 和 `synthetic.out`。应用到研究数据时替换原文件和态标识。
+
+下例沿用上文的 OH 双重态 `oh.fchk`，以 O、H 两个原子及其原子对作为种子。若读入 FCHK 时报告角动量类型或基组维数冲突，核查原件的 `Shell types` 和独立基函数数。后者允许小于基函数总数，不能超过总数，两种拼写同时存在时数值须一致。应从同一来源重新导出完整文件，避免手动取整或补零。
+
+```json mcp=visualization_molecular_analysis case=native_topology
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"multiwfn","source_path":"oh.fchk","family":"grid","native_operation":"analyze_topology","parameters":{"atomIndices":[1,2],"pathPitchBohr":0.08},"resources":{"threads":1,"memoryBudgetBytes":536870912}}}
+```
+
+孤立体系密度拓扑使用源波函数中从 1 开始的原子编号作为搜索种子。核对 `criticalPoints`、`paths` 和 `provenance.rawArtifacts` 内的 CPprop、paths 及各路径采样表。路径两端以临界点 ID 关联，`toPointId` 缺失时终点归属未知。坐标、步长和弧长用 bohr，`rho` 用 e/bohr³，`laplacian` 用 e/bohr⁵。若临界点、路径编号、坐标或采样距离不一致，回查同一波函数及原始输出，在干净目录重算。搜索命中或 Poincaré–Hopf 关系成立均不能单独证明找齐全部临界点，也不能由单条路径判定成键。
+
+网格模式 `dimensions` 只给三轴点数，原点和步长由 Multiwfn 选取，以输出 Cube 头为准。`spacing` 只给标量步长。需要固定原点、三轴步长及点数时选 `box`。这些模式不能混传参数，避免将未执行的几何条件写进结果。遇到冲突时按所需约束改选模式再运行。
 
 ```json mcp=visualization_molecular_analysis case=native_density
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"multiwfn","source_path":"h2.molden","family":"grid","native_operation":"generate","parameters":{"function":{"route":"main5","function":1},"grid":{"mode":"box","originBohr":[-5,-5,-5],"spacingBohr":[0.25,0.25,0.25],"dimensions":[41,41,41]}},"resources":{"threads":1,"memoryBudgetBytes":536870912}}}

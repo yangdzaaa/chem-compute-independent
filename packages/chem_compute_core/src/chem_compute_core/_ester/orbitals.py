@@ -95,10 +95,12 @@ def _number(raw: str) -> float:
         raise OrbitalError('source-number', 'Wavefunction contains an invalid number.')
     if not math.isfinite(value):
         raise OrbitalError('source-number', 'Wavefunction contains a non-finite number.')
+    if value == 0 and any(c in '123456789' for c in re.split('[eEdD]', raw, maxsplit=1)[0]):
+        raise OrbitalError('source-number', 'A nonzero wavefunction value underflowed its finite representation.')
     return value
 
 
-def _integer(value, minimum=0):
+def _integer(value: object, minimum: int = 0) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or int(value) != value or value < minimum:
         raise OrbitalError('integer', 'Expected a finite integer in the supported range.')
     return int(value)
@@ -204,8 +206,16 @@ def _fchk_metadata(text, *, excitation_evidence=False):
     if any(not 1 <= z < len(SYMBOLS) for z in numbers):
         raise OrbitalError('atom-number', 'Unsupported FCHK atomic number.')
     basis = _integer(required('Number of basis functions'), 1)
+    # Gaussian writers use both spellings. A reduced independent subspace is
+    # legitimate, but cannot exceed the AO dimension or have two ranks.
+    ranks = {_integer(fields[key], 1) for key in ('Number of independent functions', 'Number of independant functions')
+             if key in fields}
+    if len(ranks) > 1 or any(rank > basis for rank in ranks):
+        raise OrbitalError('basis-count', 'Inconsistent FCHK independent basis function count.')
     shells = required('Shell types'); counts = required('Number of primitives per shell'); mapping = required('Shell to atom map')
     def shell_size(shell):
+        if int(shell) != shell:
+            raise OrbitalError('basis-shell', 'FCHK shell types must be integers.')
         shell = int(shell)
         if shell == -1:
             return 4
@@ -311,16 +321,16 @@ def _molden_metadata(text):
     for l, a, b in [(2,'5D','6D'),(3,'7F','10F'),(4,'9G','15G')]:
         if any(a in t for t in tags) and any(b in t for t in tags):
             raise OrbitalError('basis-convention', 'Conflicting Molden spherical/Cartesian declarations.')
-    _, start, end = section('gto'); basis = 0; i = start; atom = None; shell_types = []
+    _, start, end = section('gto'); basis = 0; i = start; atom_index = None; shell_types = []
     while i < end:
         p = lines[i].split(); i += 1
         if not p: continue
         if len(p) == 2 and p[0].isdigit() and p[1] == '0':
-            atom = _integer(int(p[0]),1)
-            if atom > len(atoms): raise OrbitalError('basis-atom', 'Molden GTO references an absent atom.')
+            atom_index = _integer(int(p[0]),1)
+            if atom_index > len(atoms): raise OrbitalError('basis-atom', 'Molden GTO references an absent atom.')
             continue
         shell = p[0].lower()
-        if atom is None or shell not in ('s','p','d','f','g','sp') or len(p) != 3:
+        if atom_index is None or shell not in ('s','p','d','f','g','sp') or len(p) != 3:
             raise OrbitalError('molden-basis', 'Unsupported or incomplete Molden GTO declaration.')
         n = _integer(_number(p[1]),1); _number(p[2])
         for _ in range(n):
@@ -484,19 +494,24 @@ def read_cube(path, expected_grid, return_header=False, *, expected_atoms=None):
         if expected_atoms is not None:
             require_wavefunction_atoms(atoms, expected_atoms)
 
-        def numbers():
-            for line in stream:
-                if '_' in line:
-                    raise ValueError('Invalid Cube number.')
-                yield from map(float, line.replace('D', 'E').replace('d', 'e').split())
-
-        data = numbers()
-        try:
-            values = np.fromiter(data, dtype=np.float64, count=points)
-            extra = next(data, None)
-        except (ValueError, OverflowError) as exc:
-            raise OrbitalError('cube-count', 'Invalid or truncated Multiwfn Cube values.') from exc
-        if extra is not None:
+        # Keep complete lines in each batch. Validate every parsed zero against
+        # its original mantissa, including underflow with a short exponent.
+        values = np.empty(points, dtype=np.float64)
+        filled = 0
+        while lines := stream.readlines(65536):
+            raw = ''.join(lines)
+            tokens = raw.replace('D', 'E').replace('d', 'e').split()
+            end = filled + len(tokens)
+            if '_' in raw or end > points:
+                raise OrbitalError('cube-count', 'Invalid or excess Multiwfn Cube values.')
+            try:
+                values[filled:end] = np.fromiter(map(float, tokens), dtype=np.float64, count=len(tokens))
+            except (ValueError, OverflowError) as exc:
+                raise OrbitalError('cube-count', 'Invalid Multiwfn Cube values.') from exc
+            for index in np.flatnonzero(values[filled:end] == 0):
+                _number(tokens[index])
+            filled = end
+        if filled != points:
             raise OrbitalError('cube-count', 'Multiwfn Cube value count disagrees with the grid.')
         if not np.isfinite(values).all():
             raise OrbitalError('cube-values', 'Multiwfn Cube has non-finite values.')

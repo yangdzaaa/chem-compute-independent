@@ -5,6 +5,7 @@
 from collections import Counter
 from itertools import combinations
 from pathlib import Path
+from typing import TypedDict
 import math
 import re
 import shutil
@@ -25,13 +26,14 @@ from .surface_analysis import (
 BASIN_MENU = 'Calculate orbital compositions contributed by various basins'
 BASIN_INITIAL_MENU = '1 Generate basins and locate attractors'
 TOPOLOGY_MENU = 'Calculate gradient and curvature of electron density along a direction'
-PATH_MENU = 'Export detailed information of all bond paths and CPs'
+# Use the paths submenu heading. Newer menu items are absent in some releases.
+PATH_MENU = '-------- Process paths --------'
 PATH_SELECTOR = 'Input index of a path,'
 POINT_TYPES = {'-3': 'nuclear', '-1': 'bond', '+1': 'ring', '+3': 'cage'}
 ATTRACTOR = re.compile(rf'^\s*(\d+)\s+({NUMBER})\s+({NUMBER})\s+({NUMBER})\s+({NUMBER})\s*$', re.M)
 
 
-def require(condition, message):
+def require(condition: object, message: str) -> None:
     if not condition:
         raise SurfaceError('grid-native-analysis', message)
 
@@ -79,14 +81,20 @@ def provenance(session, details, work, names, notices=()):
                 rawArtifacts=files, notices=list(notices))
 
 
-def basin_attractors(text):
+class _Attractor(TypedDict):
+    id: int
+    positionBohr: list[float]
+    value: float
+
+
+def basin_attractors(text: str) -> list[_Attractor]:
     if 'The attractors after clustering:' in text:
         text = text.rsplit('The attractors after clustering:', 1)[1]
     else:
         require('coordinate (Angstrom)' in text, 'Native attractor coordinates lacked a declared unit.')
         text = text.split('coordinate (Angstrom)', 1)[1]
     text = re.split(r'\n\s*(?:Detecting boundary grids|The number of interbasin grids)', text, maxsplit=1)[0]
-    rows = [dict(id=int(match[1]), positionBohr=[number(value) / BOHR_ANGSTROM for value in match.groups()[1:4]],
+    rows = [_Attractor(id=int(match[1]), positionBohr=[number(value) / BOHR_ANGSTROM for value in match.groups()[1:4]],
                  value=number(match[5])) for match in ATTRACTOR.finditer(text)]
     require(rows and len({row['id'] for row in rows}) == len(rows) and all(row['id'] > 0 for row in rows),
             'Native attractor inventory was empty or ambiguous.')
@@ -224,25 +232,66 @@ def critical_points(text, atom_count):
     return result
 
 
-def exported_positions(text):
+def exported_positions(text: str) -> dict[int, list[list[float]]]:
     rows = iter(line.strip() for line in text.splitlines() if line.strip())
-    count = int(next(rows))
-    result = {}
+
+    def read_count() -> int:
+        raw = next(rows, '')
+        if not re.fullmatch(r'[0-9]{1,10}', raw):
+            raise SurfaceError('grid-native-analysis', 'Missing or invalid native path count.')
+        return int(raw)
+
+    count = read_count()
+    result: dict[int, list[list[float]]] = {}
     for _ in range(count):
-        match = re.fullmatch(r'Path index:\s*(\d+)', next(rows))
-        require(match, 'Invalid native path-coordinate header.')
-        path_id = int(match[1]); points = int(next(rows))
-        require(points > 0 and path_id not in result, 'Invalid native path point count or identity.')
-        positions = [list(map(number,next(rows).split())) for _ in range(points)]
-        require(all(len(position)==3 for position in positions), 'Invalid native path coordinates.')
+        match = re.fullmatch(r'Path index:\s*(\d+)', next(rows, ''))
+        if not match:
+            raise SurfaceError('grid-native-analysis', 'Invalid native path-coordinate header.')
+        path_id = int(match[1])
+        points = read_count()
+        require(points >= 2 and path_id > 0 and path_id not in result, 'Invalid native path point count or identity.')
+        positions = []
+        for _ in range(points):
+            fields = next(rows, '').split()
+            require(len(fields) == 3, 'Missing or invalid native path coordinates.')
+            positions.append([number(field) for field in fields])
         result[path_id] = positions
     require(next(rows,None) is None,'Unexpected native path-coordinate records.')
     return result
 
 
-def path_endpoints(summary):
-    rows = re.finditer(r'#\s*(\d+)\s+CP:\s*(\d+)\s*\(3,[+-]\d\)\s*--->\s*(?:CP:\s*(\d+)\s*\(3,[+-]\d\)|[^\r\n]*?)\s+Length:',summary)
-    return {int(row[1]):(int(row[2]),int(row[3]) if row[3] else None) for row in rows}
+def path_endpoints(summary: str) -> dict[int, tuple[int, int | None]]:
+    rows = re.finditer(r'#\s*(\d+)\s+CP:\s*(\d+)\s*\(3,[+-]\d\)\s*--->\s*([^\r\n]*?)\s+Length:', summary)
+    result: dict[int, tuple[int, int | None]] = {}
+    for row in rows:
+        path_id, first = int(row[1]), int(row[2])
+        require(path_id > 0 and first > 0 and path_id not in result, 'Invalid or duplicated native path identity.')
+        endpoint = row[3].strip()
+        last = None
+        if endpoint.startswith('CP:'):
+            cp = re.fullmatch(r'CP:\s*(\d+)\s*\(3,[+-]\d\)', endpoint)
+            if not cp or int(cp[1]) < 1:
+                raise SurfaceError('grid-native-analysis', 'Incomplete native path endpoint.')
+            last = int(cp[1])
+        result[path_id] = first, last
+    return result
+
+
+class _PathEndpoint(TypedDict):
+    type: str
+    positionBohr: list[float]
+
+
+def validate_path_endpoints(
+    points: dict[int, _PathEndpoint], first: int, last: int | None, positions: list[list[float]]
+) -> None:
+    # paths.txt uses 12 significant digits, CPprop.txt uses 12 decimal places.
+    for cp_id, kind, position in ((first, 'bond', positions[0]), (last, 'nuclear', positions[-1])):
+        if cp_id is None:
+            continue  # Multiwfn reported no assigned endpoint.
+        point = points.get(cp_id)
+        require(point and point['type'] == kind and math.dist(point['positionBohr'], position) < 2e-8,
+                'Native path endpoint differs from its referenced critical point.')
 
 
 def path_values(native, work, path_id, physical_function, positions):
@@ -256,9 +305,14 @@ def path_values(native, work, path_id, physical_function, positions):
     table = [line.split() for line in text.splitlines() if line.strip()]
     require(len(table) == len(positions),'Native sample and path coordinate counts differ.')
     values = []
+    distance = 0.0
     for index,(row,position) in enumerate(zip(table,positions),1):
         require(len(row)==6 and row[0]==str(index) and math.dist(list(map(number,row[1:4])),position)<2e-8,
                 'Native sample coordinate differs from its path node.')
+        if index > 1:
+            distance += math.dist(positions[index - 2], position)
+        # pathvalue.txt stores cumulative arc length with four decimal places.
+        require(abs(number(row[4]) - distance) <= 5.001e-5, 'Native sample distance differs from its path.')
         values.append(number(row[-1]))
     return values,preserved.name
 
@@ -271,8 +325,9 @@ def analyze_topology(session, request):
     require(wave['sourceSha256']==session.source['sourceRevision'], 'Owned topology wavefunction changed.')
     count = len(wave['atoms'])
     seeds = request.get('atomIndices')
-    require(seeds is None or isinstance(seeds,list) and seeds and len(set(seeds))==len(seeds)
-            and all(type(i) is int and 1<=i<=count for i in seeds),'Topology atom seeds must be unique wavefunction atom indices.')
+    require(seeds is None or isinstance(seeds,list) and seeds
+            and all(type(i) is int and 1<=i<=count for i in seeds) and len(set(seeds))==len(seeds),
+            'Topology atom seeds must be unique wavefunction atom indices.')
     step = request.get('pathPitchBohr', .03)
     require(type(step) in (int,float) and math.isfinite(step) and step>0,'Native path step must be finite and positive.')
     source = work/('source.fchk' if wave['format']=='fchk' else 'source.molden')
@@ -303,7 +358,9 @@ def analyze_topology(session, request):
         native.wait(TOPOLOGY_MENU)
         artifact_names.append('CPprop.txt')
         points = critical_points(file_text(work,'CPprop.txt'),count)
-        require(len(points)==sum(map(int,generated.groups())), 'Native CP counts and property inventory differ.')
+        expected = dict(zip(POINT_TYPES.values(), map(int, generated.groups()), strict=True))
+        require(Counter(point['type'] for point in points) == Counter(expected),
+                'Native CP types and property inventory differ.')
     else:
         require('No CP' in summary or 'No critical point' in summary, 'The native topology summary was not recognized.')
     paths = []
@@ -322,13 +379,13 @@ def analyze_topology(session, request):
             coordinates=exported_positions(file_text(work,'paths.txt'))
             artifact_names.append('paths.txt')
             require(set(ends)==set(coordinates) and len(ends)==int(found[1]), 'Native path endpoints and coordinate inventory differ.')
-            point_ids={point['id'] for point in points}
+            point_ids={point['id']: point for point in points}
             native.send(['7'])
             native.wait(PATH_SELECTOR)
             for path_id, positions in coordinates.items():
                 session.current()
                 first,last=ends[path_id]
-                require(first in point_ids and (last is None or last in point_ids),'Path endpoints reference an unknown CP.')
+                validate_path_endpoints(point_ids, first, last, positions)
                 rho,file1=path_values(native,work,path_id,'1',positions)
                 lap,file2=path_values(native,work,path_id,'3',positions)
                 artifact_names.extend((file1,file2))
@@ -352,4 +409,5 @@ def analyze_topology(session, request):
         notices.append('Native Poincare-Hopf verification: '+warning[1].strip())
     evidence=provenance(session, dict(menu=2,sourceFormat=wave['format'],pathPitchBohr=step,seedSearch='selected-atoms-and-pairs' if seeds is not None else 'all-atoms-and-pairs',
                                       atomIndices=seeds or []),work,artifact_names,notices)
-    return dict(kind='topology',stamp=stamp,criticalPoints=points,paths=paths,pathPitchBohr=step,provenance=evidence)
+    return dict(kind='topology',stamp=stamp,criticalPoints=points,paths=paths,pathPitchBohr=step,provenance=evidence,
+                units=dict(positionBohr='bohr', distanceBohr='bohr', lengthBohr='bohr', rho='e/bohr^3', laplacian='e/bohr^5'))

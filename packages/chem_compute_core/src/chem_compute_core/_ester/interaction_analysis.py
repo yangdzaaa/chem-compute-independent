@@ -169,14 +169,15 @@ def grid_answers(quality):
 def effective_parameters(settings):
     """Recognize the legacy absence of overlap screening; verify explicit settings."""
     settings = settings.removeprefix(b'\xef\xbb\xbf')
-    result = {}
+    result: dict[str, float] = {}
+    evidence: dict[str, str] = {}
     for key in ('RDG_maxrho', 'IRI_rhocut', 'IGMvdwscl', 'uservar', 'atomdenscut', 'expcutoff', 'ispecial', 'igenP'):
         values = _values(settings, key)
         if key == 'IGMvdwscl':
             declarations = re.findall(rb'(?mi)^[ \t]*IGMvdwscl\b', settings)
             if not declarations:
                 result[key] = 0
-                result['IGMvdwsclSource'] = 'absent-in-settings-ini'
+                evidence['IGMvdwsclSource'] = 'absent-in-settings-ini'
                 continue
             if len(declarations) != len(values):
                 reject('settings', f'Cannot establish the actual effective {key}; settings were not changed.')
@@ -192,7 +193,7 @@ def effective_parameters(settings):
     if result['ispecial'] != 0 or result['igenP'] != 1:
         reject('settings', 'Special native modes or disabled density-matrix generation are outside this verified profile; settings were not changed.')
     result['IRI_exponent'] = result['uservar'] or 1.1
-    return result
+    return {**result, **evidence}
 
 
 def scalar_rounding_interval(values):
@@ -230,7 +231,6 @@ def parse_integrals(output):
 
 def parse_contributions(text, fragments, pair, elements):
     selected = [next(f for f in fragments if f['id'] == i) for i in pair]
-    positions = [fragments.index(f) + 1 for f in selected]
     blocks = re.split(r'Atomic delta-g indices of fragment\s+(\d+) and percentage contributions', text)
     if len(blocks) != 5:
         reject('contribution', 'Expected exactly two selected native fragment atom blocks.')
@@ -249,13 +249,18 @@ def parse_contributions(text, fragments, pair, elements):
     if len(tail) != 2:
         reject('contribution', 'Native atomic pair contribution block is absent or duplicated.')
     rows = re.findall(r'^\s*(\d+)\s+(\d+)\s*:\s*(' + NUMBER + r')\s*\(\s*(' + percent_token + r')\s*%\s*\)', tail[1], re.M | re.I)
+    if len(rows) != len(re.findall(r'^\s*\d+\s+\d+\s*:', tail[1], re.M)):
+        reject('contribution', 'A native atomic pair contribution is unreadable.')
     pairs = [dict(sourceIndex1=int(i), sourceIndex2=int(j), value=number(v), percent=_percent(p)) for i, j, v, p in rows]
     seen = set()
+    terms: dict[int, list[float]] = {row['sourceIndex']: [] for row in atoms}
     for row in pairs:
         indices = (row['sourceIndex1'], row['sourceIndex2'])
         if indices in seen or indices[0] not in selected[0]['atomIndices'] or indices[1] not in selected[1]['atomIndices']:
             reject('contribution', 'Native atomic pair inventory is duplicated or outside the requested pair.')
         seen.add(indices)
+        for index in indices:
+            terms[index].append(row['value'])
     totals = re.findall(r'Sum of all atomic pair delta-g indices:\s*(' + NUMBER + ')', text)
     if len(totals) != 1:
         reject('contribution', 'Native pair-sum denominator is missing or ambiguous.')
@@ -263,8 +268,14 @@ def parse_contributions(text, fragments, pair, elements):
     if total < 0 or any(row['value'] < 0 or row['percent'] is not None and not 0 <= row['percent'] <= 100 for row in atoms + pairs):
         reject('contribution', 'Native contribution values violate their nonnegative/percentage definition.')
     # Native indices are printed to six decimals and percentages to two.
-    if abs(sum(row['value'] for row in pairs) - total) > (len(pairs) + 1) * .5001e-6:
+    if abs(math.fsum(row['value'] for row in pairs) - total) > (len(pairs) + 1) * .5001e-6:
         reject('contribution', 'Printed pair values disagree with their native sum beyond print precision.')
+    # The native sparse export omits zero terms. A global sum can survive
+    # misassigned pairs, so also check the incident contributions for each atom.
+    for atom in atoms:
+        contributions = terms[atom['sourceIndex']]
+        if abs(math.fsum(contributions) - atom['value']) > (len(contributions) + 1) * .5001e-6:
+            reject('contribution', 'Atomic pair contributions disagree with the native atom totals.')
     if total > 0:
         for row in atoms + pairs:
             tolerance = .0051 + 100 * .5001e-6 * (1 + row['value'] / total) / total
@@ -384,7 +395,7 @@ class InteractionAnalysisSession:
         # NativeSurfaceProcess passes this owned file by basename from work.
         if self.source['kind'] == 'wavefunction':
             shutil.copyfile(self.source_path, source)
-            if hashlib.sha256(source.read_bytes()).hexdigest() != self.metadata['sourceSha256']:
+            if sha256_file(source) != self.metadata['sourceSha256']:
                 reject('source-changed', 'The safe owned wavefunction copy does not match the registered full source.')
         else:
             rows = [str(self.atom_count), 'Ester Studio explicit source structure; promolecular IGM/mIGM route, no quantum wavefunction']

@@ -991,7 +991,11 @@ def training_handoff(paired, analysis, options, config, batch):
         blockers.append("paired_labels_unavailable")
     rows = []
     readback = {}
-    observations = {obs["sample_id"]: obs for obs in analysis["observations"] if not obs["reason"]}
+    observations = {}
+    for obs in analysis["observations"]:
+        sample_id = obs["sample_id"]
+        if not obs["reason"]:
+            observations[sample_id] = obs if sample_id not in observations else None
     conventions = {}
     contexts = set()
     methods = set()
@@ -1003,13 +1007,32 @@ def training_handoff(paired, analysis, options, config, batch):
         if not pair or pair["adsorbed_sha256"] != label["source_sha256"]:
             blockers.append(f"{key}:pair_source_unavailable")
             continue
-        observation = observations[key]
+        observation = observations.get(key)
+        terms = observation.get("terms_ev") if observation else None
+        if (
+            not observation
+            or not (observation.get("clean") or {}).get("source_sha256")
+            or not (observation.get("isolated") or {}).get("source_sha256")
+            or not isinstance(terms, (list, tuple))
+            or len(terms) != 3
+            or not all(type(v) in (float, int) and math.isfinite(v) for v in terms)
+        ):
+            blockers.append(f"{key}:pair_observation_unavailable")
+            continue
+        reference = "isolated:" + observation["isolated"]["source_sha256"].lower()
         if (
             pair["clean_sha256"].lower() != observation["clean"]["source_sha256"].lower()
+            or observation.get("source_sha256", label["source_sha256"]) != label["source_sha256"]
+            or label.get("reference") != reference
             or pair["material_id"] != label["material_id"]
             or pair["parent_id"] != label["parent_id"]
         ):
             blockers.append(f"{key}:pair_label_identity_mismatch")
+            continue
+        # The adsorption analysis uses these same full-precision eV terms.
+        # Do not attach a label to a partial or stale readback.
+        if math.fsum((terms[0], -terms[1], -terms[2])) != label.get("label"):
+            blockers.append(f"{key}:pair_energy_mismatch")
             continue
         if pair["clean_structure_status"] != "matched":
             blockers.append(f"{key}:clean_structure_evidence_required")
@@ -1089,7 +1112,7 @@ def training_handoff(paired, analysis, options, config, batch):
             "adsorbed": {"path": pair["adsorbed_xml_path"], "source_sha256": pair["adsorbed_sha256"]},
             "clean": {"path": pair["clean_xml_path"], "source_sha256": pair["clean_sha256"]},
             "isolated": observation["isolated"],
-            "energy_terms_ev": dict(zip(("adsorbed", "clean", "isolated"), observation["terms_ev"], strict=True)),
+            "energy_terms_ev": dict(zip(("adsorbed", "clean", "isolated"), terms, strict=True)),
             "companions": {
                 side: {
                     "directory": pair["companion_directories"][side],
