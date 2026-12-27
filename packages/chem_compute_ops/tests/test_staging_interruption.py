@@ -18,7 +18,9 @@ def _stage(session):
     return session.stage(source_locator=session.context.source_locator, source_ref=session.context.source_ref)
 
 
-@pytest.mark.parametrize("failure", ["timeout", "nonzero", "lost_ack", "lost_readback", "lost_progress", "changed"])
+@pytest.mark.parametrize("failure", [
+    "timeout", "nonzero", "lost_ack", "lost_readback", "lost_progress", "changed", "mismatched_progress",
+])
 def test_unconfirmed_write_is_read_back_before_any_retry(tmp_path, monkeypatch, failure):
     session, context, _, executor, uploader, _ = _session(tmp_path)
     label = "00/POSCAR"
@@ -32,7 +34,7 @@ def test_unconfirmed_write_is_read_back_before_any_retry(tmp_path, monkeypatch, 
             return staging.RemoteCommandResult(return_code=124, timed_out=True)
         if failure == "nonzero":
             return staging.RemoteCommandResult(return_code=1)
-        if failure == "lost_ack":
+        if failure in {"lost_ack", "mismatched_progress"}:
             raise ConnectionError("lost acknowledgement")
         return result
 
@@ -56,6 +58,15 @@ def test_unconfirmed_write_is_read_back_before_any_retry(tmp_path, monkeypatch, 
     assert not session._descriptor_path().exists()
     assert json.loads(session._attempt_path().read_bytes())["payload"]["pending_upload"] == label
     original_bytes = executor.remote_content[label]
+    if failure == "mismatched_progress":
+        path = session._attempt_path()
+        original_receipt = path.read_bytes()
+        attempt = session._load_attempt(path)
+        session._advance_attempt(attempt, pending_upload=context.expected_staged_manifest.files[1].label)
+        with pytest.raises(ValueError, match="verified prefix"):
+            _stage(session)
+        assert len(uploader.calls) == 1 and not session._descriptor_path().exists()
+        path.write_bytes(original_receipt)
     if failure == "changed":
         executor.remote_content[label] = b"unrelated"
         with pytest.raises(ValueError, match="hash mismatch"):
@@ -168,9 +179,11 @@ def test_staged_receipt_cannot_be_repointed_within_the_same_store(tmp_path, arti
         pytest.skip("symlink unavailable")
     with pytest.raises(ValueError, match="locator mismatch"):
         session.readback(staged_locator=staged.staged_locator)
+    with pytest.raises(ValueError, match="locator mismatch"):
+        _stage(session)
 
 
-@pytest.mark.parametrize("outcome", ["ok", "timeout", "unavailable"])
+@pytest.mark.parametrize("outcome", ["ok", "timeout", "unavailable", "interrupted"])
 def test_openssh_uploader_pins_target_and_cleans_private_temporary(tmp_path, monkeypatch, outcome):
     profile = _transport_profile()
     uploader = staging.OpenSshScpUploader(transport_profile=profile, scp_executable="scp")
@@ -185,18 +198,21 @@ def test_openssh_uploader_pins_target_and_cleans_private_temporary(tmp_path, mon
             raise TimeoutExpired(command, 10, output=b"interrupted", stderr="late")
         if outcome == "unavailable":
             raise FileNotFoundError("offline")
+        if outcome == "interrupted":
+            raise OSError("transport interrupted")
         return CompletedProcess(command, 0, "done", "")
 
     monkeypatch.setattr(staging.subprocess, "run", fake_run)
     args = dict(target=profile.ssh_target, remote_workdir=profile.remote_root + "/fixture/job",
                 relative_path="input.dat", content=b"local fixture", timeout_seconds=10)
     for overrides in ({"target": "other"}, {"relative_path": "../input"}, {"remote_workdir": "/outside"},
-                      {"timeout_seconds": 31}):
+                      {"remote_workdir": profile.remote_root + "/fixture//job"}, {"timeout_seconds": 31}):
         with pytest.raises(ValueError):
             uploader.upload_bytes(**dict(args, **overrides))
     assert not calls
     result = uploader.upload_bytes(**args)
     assert len(calls) == 1 and not calls[0].exists()
-    assert result.return_code == {"ok": 0, "timeout": 124, "unavailable": 127}[outcome]
+    assert result.return_code == {"ok": 0, "timeout": 124, "unavailable": 127, "interrupted": 127}[outcome]
+    assert isinstance(result, staging.UploadNotStarted) == (outcome == "unavailable")
     if outcome == "timeout":
         assert result.timed_out and result.stdout == "interrupted" and result.stderr == "late"

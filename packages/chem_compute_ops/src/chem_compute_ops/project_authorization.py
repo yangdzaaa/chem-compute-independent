@@ -1418,6 +1418,14 @@ def resolve_bound_ticket(
         ticket_root_policy_id=ticket_root_policy_id,
         context_arguments=arguments,
     )
+    # Invalid expiry or a scalar command list must never broaden authorization.
+    try:
+        expires = parse_timestamp(str(ticket.get("expires_at") or ""))
+    except (ValueError, OverflowError) as exc:
+        raise AuthorizationTicketRootPolicyError("authorization_ticket_invalid") from exc
+    if (expires is None or expires.tzinfo is None
+            or not _valid_scope_names(ticket.get("allowed_commands"))):
+        raise AuthorizationTicketRootPolicyError("authorization_ticket_invalid")
     if ticket.get("project_lease_id"):
         parent_path = Path(
             str(

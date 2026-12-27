@@ -79,6 +79,10 @@ elif "__CHEM_INPUT__" in cmd:
     mark("stage")
     data = (home / "project" / "water.inp").read_bytes()
     print("__CHEM_INPUT__", "water.inp", len(data), hashlib.sha256(data).hexdigest(), sep="\t")
+    if phase == "stage_lost":
+        lost()
+    if phase == "stage_resume":
+        print("__CHEM_INPUT_REUSED__ 1")
 elif "sbatch_args=" in cmd:
     mark("dispatch")
     assert path in cmd
@@ -97,6 +101,8 @@ elif "LOCK_JOB=" in cmd:
     if phase == "lost":
         lost()
     stamp = (home / "stamp").read_text()
+    if phase == "same_number_old_job":
+        stamp = "2001-01-01T00:00:00"
     print(f"123|{path}|{stamp}")
 elif "scontrol" in cmd:
     mark("observe")
@@ -167,7 +173,7 @@ def _call(server):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX local executable fixture")
-@pytest.mark.parametrize("interrupt", ["client", "transport"])
+@pytest.mark.parametrize("interrupt", ["client", "transport", "stage"])
 def test_interrupted_submit_monitor_and_collection(transport, interrupt):
     home, env = transport
     project = env["CHEM_COMPUTE_PROJECT_ROOT"]
@@ -191,6 +197,23 @@ def test_interrupted_submit_monitor_and_collection(transport, interrupt):
                         resources=dict(nodes=1, ntasks=1, partition="cpu", mem="256M", walltime="00:01:00")), 6)
         assert prepared["status"] == "prepared", prepared
         (home / "directory").write_text(request["remote_workdir"])
+        if interrupt == "stage":
+            lease_path = Path(receipt["result"]["lease_path"])
+            assert lease_path.resolve().is_relative_to(home / "evidence")
+            original = lease_path.read_bytes()
+            try:
+                lease_path.write_bytes(original + b"target: other\n")
+                damaged = call(SUBMIT, request, 16)
+                assert damaged["status"] == "blocked" and not damaged.get("submit_executed"), damaged
+                assert "stage" not in trace.read_text() and "dispatch" not in trace.read_text()
+            finally:
+                lease_path.write_bytes(original)
+            phase.write_text("stage_lost")
+            interrupted = call(SUBMIT, request, 17)
+            assert interrupted["status"] == "blocked", interrupted
+            assert "remote_input_staging_not_verified" in interrupted["blockers"]
+            assert "dispatch" not in trace.read_text() and not interrupted.get("submit_executed")
+            phase.write_text("stage_resume")
         if interrupt == "client":
             pause = home / "pause"
             pause.touch()
@@ -206,12 +229,19 @@ def test_interrupted_submit_monitor_and_collection(transport, interrupt):
         else:
             submitted = call(SUBMIT, request, 7)
             assert submitted.get("submission_uncertain") and not submitted["retry_permitted"], submitted
+            phase.write_text("lost")
     with start_mcp_server("compute", env_overrides=env) as server:
         call = _call(server)
         example = skill_example(SKILL, RECONCILE, case="scheduler_receipt")
         example.update(task_id=key["task_id"])
         pending = call(RECONCILE, example, 4)
         assert pending["submission_uncertain"] and pending["next_action"] == "reconcile", pending
+        if interrupt == "stage":
+            assert trace.read_text().count(" stage\n") == 2
+            phase.write_text("same_number_old_job")
+            stale = call(RECONCILE, example, 15)
+            assert stale["status"] == "blocked" and stale["submission_uncertain"], stale
+            assert stale["next_action"] == "reconcile" and not stale.get("scheduler_terminal_confirmed")
         phase.write_text("recover")
         recovered = call(RECONCILE, example, 5)
         assert recovered["matching_active_job_ids"] == ["123"], (recovered, trace.read_text())

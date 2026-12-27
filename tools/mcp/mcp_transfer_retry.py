@@ -8,6 +8,23 @@ import time
 from chem_mcp_shared import is_transient_ssh_disconnect
 
 
+def checked_transfer_receipt(result):
+    """Reject incomplete transport outcomes before using stdout or publishing files."""
+    if not isinstance(result, dict) or not result.get("status"):
+        return {"status": "failed", "failure_class": "transfer_receipt_missing", "artifacts": []}
+    if result["status"] != "completed":
+        return result
+    code = result.get("exit_code", 0)
+    if result.get("timed_out"):
+        failure = "timeout"
+    elif type(code) is not int or code != 0 or result.get("failure_class") or result.get("blockers"):
+        failure = result.get("failure_class") or "transport_failed"
+    else:
+        return result
+    return {**result, "status": "failed", "failure_class": failure,
+            "artifacts": [], "can_promote_to_success": False}
+
+
 def read_failure(result):
     details = str(result.get("stderr") or "")
     guard = re.search(r"remote_transfer_read_block\|([a-z_]+)", details)
@@ -41,7 +58,7 @@ def attempt_read(run, remaining, *, retry_timeouts=False):
     """Bound idempotent I/O with one monotonic budget and short capped backoff."""
     for count in range(1, 4):
         try:
-            result = run(remaining())
+            result = checked_transfer_receipt(run(remaining()))
         except (TimeoutError, subprocess.TimeoutExpired):
             result = {"status": "failed", "failure_class": "timeout"}
         except ConnectionError:

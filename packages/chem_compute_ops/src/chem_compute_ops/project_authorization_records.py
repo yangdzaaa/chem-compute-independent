@@ -13,6 +13,7 @@ from typing import Any
 
 import yaml
 from chem_compute_core.runtime_support import JsonDict, optional_string
+from chem_compute_core.slurm_queue import SLURM_JOB_NUMBER
 
 from chem_compute_ops.project_authorization_scope import is_unlimited_slurm_time
 from chem_compute_ops.remote_artifact_manifest import _reject_constant, _unique_object
@@ -313,7 +314,6 @@ def _ssh_submit_command_blockers(
 
 def _ssh_fallback_receipt_fields(arguments: JsonDict) -> tuple[JsonDict, list[str]]:
     from chem_compute_ops.project_authorization import (
-        normalize_path_text,
         parse_walltime_seconds,
         positive_int,
     )
@@ -327,9 +327,10 @@ def _ssh_fallback_receipt_fields(arguments: JsonDict) -> tuple[JsonDict, list[st
     field_errors: list[JsonDict] = []
     if not target:
         blockers.append("authorization_target_mismatch")
-    if not workdir or not workdir.startswith("/") or ".." in PurePosixPath(workdir).parts:
+    if (not workdir or workdir != arguments.get("remote_workdir") or not workdir.startswith("/")
+            or ".." in PurePosixPath(workdir).parts or any(c in workdir for c in "\\\0\r\n")):
         blockers.append("authorization_remote_namespace_required")
-    normalized_workdir = normalize_path_text(workdir)
+    normalized_workdir = (workdir or "").rstrip("/")
     if not isinstance(resources, dict):
         blockers.append("authorization_resource_scope_missing")
         resources = {}
@@ -364,20 +365,28 @@ def _ssh_fallback_receipt_fields(arguments: JsonDict) -> tuple[JsonDict, list[st
     elif (arguments.get("status") in {"completed", "submitted", "accepted", "ok"}) != (receipt.get("return_code") == 0):
         blockers.append("ssh_fallback_job_receipt_mismatch")
         field_errors.append({"field": "job_receipt.return_code", "expected": "0 for successful submit", "observed": receipt.get("return_code")})
-    if arguments.get("return_code") is not None and arguments["return_code"] != receipt.get("return_code"):
+    if arguments.get("return_code") is not None and (
+        type(arguments["return_code"]) is not int or arguments["return_code"] != receipt.get("return_code")
+    ):
         blockers.append("ssh_fallback_job_receipt_mismatch")
     if receipt.get("resources") is not None and receipt["resources"] != resources:
         blockers.append("ssh_fallback_job_receipt_mismatch")
-    job_ids = [str(item) for item in arguments.get("job_ids") or []]
-    if optional_string(arguments.get("job_id")):
-        job_ids.append(str(arguments["job_id"]))
-    receipt_ids = [str(item) for item in receipt.get("job_ids") or []]
-    if optional_string(receipt.get("job_id")):
-        receipt_ids.append(str(receipt["job_id"]))
+
+    def ids_from(row: JsonDict) -> list[str]:
+        items = row.get("job_ids", [])
+        if not isinstance(items, list):
+            blockers.append("ssh_fallback_job_id_invalid")
+            items = []
+        values = [str(item) for item in items]
+        if optional_string(row.get("job_id")):
+            values.append(str(row["job_id"]))
+        return list(dict.fromkeys(values))
+
+    job_ids, receipt_ids = ids_from(arguments), ids_from(receipt)
     if receipt_ids and job_ids and set(receipt_ids) != set(job_ids):
         blockers.append("ssh_fallback_job_receipt_mismatch")
     ids = job_ids or receipt_ids
-    if any(not re.fullmatch(r"[0-9]+(?:_[0-9]+)?", value) for value in ids):
+    if any(not re.fullmatch(SLURM_JOB_NUMBER + r"(?:_[0-9]{1,20})?", value) for value in ids):
         blockers.append("ssh_fallback_job_id_invalid")
     if dry_run is True and ids:
         blockers.append("ssh_fallback_dry_run_has_job_id")
@@ -385,7 +394,7 @@ def _ssh_fallback_receipt_fields(arguments: JsonDict) -> tuple[JsonDict, list[st
         blockers.append("ssh_fallback_job_receipt_required")
     if receipt.get("target") and receipt.get("target") != target:
         blockers.append("ssh_fallback_job_receipt_mismatch")
-    if receipt.get("workdir") and normalize_path_text(receipt.get("workdir")) != normalized_workdir:
+    if receipt.get("workdir") and str(receipt["workdir"]).rstrip("/") != normalized_workdir:
         blockers.append("ssh_fallback_job_receipt_mismatch")
     return {
         "execution_source": "ssh_fallback",
@@ -417,7 +426,6 @@ def _validate_ssh_fallback_record(
     from chem_compute_ops.project_authorization import (
         evaluate_authorization_ticket,
         evaluate_resource_scope,
-        normalize_path_text,
         parse_timestamp,
         path_in_scope,
     )
@@ -431,7 +439,7 @@ def _validate_ssh_fallback_record(
         blockers.append("ssh_fallback_requires_project_submit_lease")
     if target != str(ticket.get("target") or ""):
         blockers.append("authorization_target_mismatch")
-    remote_paths = [normalize_path_text(item) for item in ticket.get("remote_paths") or []]
+    remote_paths = [str(item).rstrip("/") for item in ticket.get("remote_paths") or []]
     if workdir and workdir not in remote_paths:
         blockers.append("authorization_remote_path_out_of_scope")
     resource_result: JsonDict = {"request": {}, "limits": {}, "blockers": []}
@@ -458,7 +466,7 @@ def _validate_ssh_fallback_record(
             blockers.append("project_lease_operation_not_allowed")
         if target != str(lease.get("target") or ""):
             blockers.append("authorization_target_mismatch")
-        remote_root = normalize_path_text(lease.get("remote_root"))
+        remote_root = str(lease.get("remote_root") or "")
         if workdir and remote_root and not path_in_scope(workdir, remote_root):
             blockers.append("authorization_remote_path_out_of_scope")
         if resources:
@@ -638,14 +646,17 @@ def authorization_record_execution(arguments: JsonDict) -> JsonDict:
     with project_file_lock(record_path):
         if record_path.exists() and not record_path.is_file():
             return {"status": "denied", "blockers": ["execution_record_invalid"]}
-        if execution_source == "ssh_fallback" and (task_id or project_lease_path) and record_path.is_file():
-            with record_path.open(encoding="utf-8") as handle:
+        if execution_source == "ssh_fallback" and record_path.is_file():
+            # Older ticket-only receipts may not have a task ID. They still
+            # bind each run ID to a single observed scheduler submission.
+            binding = "lease_id" if project_lease_path else "ticket_path"
+            with record_path.open("rb") as handle:
                 for line in handle:
                     try:
-                        existing = _execution_line(line)
+                        existing = _execution_line(line.decode("utf-8"))
                     except ValueError:
                         return {"status": "denied", "blockers": ["execution_record_invalid"]}
-                    if project_lease_path and existing.get("lease_id") != record["lease_id"]:
+                    if existing.get(binding) != record[binding]:
                         return {"status": "denied", "blockers": ["execution_record_invalid"]}
                     if existing.get("run_id") != record["run_id"]:
                         continue

@@ -48,7 +48,7 @@ from chem_compute_ops.remote_artifact_manifest import (
     parse_artifact_manifest,
 )
 from chem_compute_ops.remote_log_tail import build_remote_log_tail_command, decode_remote_log_tails
-from chem_compute_ops.remote_observation import run_observation
+from chem_compute_ops.remote_observation import matches_submission_window, run_observation
 from chem_compute_ops.remote_slurm_monitor import (
     SLURM_TERMINAL_STATES,
     confirmed_slurm_state,
@@ -382,7 +382,8 @@ class ProjectExecutionRuntime:
         receipt = run_observation(self.executor, target=arguments.get("target"), remote_command="id -un",
             timeout_seconds=30, tool_id="project-owner", side_effect_level="P3_remote_probe")
         owner = str(receipt.get("stdout") or "").strip()
-        if (receipt.get("status") != "completed" or receipt.get("exit_code", 0) != 0
+        if (receipt.get("status") != "completed" or type(receipt.get("exit_code", 0)) is not int
+                or receipt.get("exit_code", 0) != 0
                 or receipt.get("timed_out") or receipt.get("stdout_truncated")
                 or not re.fullmatch(r"[A-Za-z0-9_.-]+", owner)):
             return None
@@ -464,7 +465,12 @@ class ProjectExecutionRuntime:
                                                        "_scheduler_timezone": "UTC"})
             observed = snapshot.get("jobs", {}).get("lookup_by_job", {}).get(job_id) or {}
             observed_owner = str(observed.get("User") or observed.get("UserId") or "").split("(", 1)[0]
-            if observed.get("WorkDir") == workdir and observed_owner == owner and observed.get("SubmitTime"):
+            if (
+                owner and observed.get("WorkDir") == workdir and observed_owner == owner
+                and str(observed.get("JobId")) == str(job_id)
+                and not snapshot.get("jobs", {}).get("errors_by_job", {}).get(str(job_id))
+                and matches_submission_window(scheduler_identity["submission_received_at_utc"], observed.get("SubmitTime"))
+            ):
                 scheduler_identity.update(submit_time=observed["SubmitTime"],
                     allocation_epoch=observed.get("allocation_epoch"),
                     identity_observed_at=snapshot.get("observed_at"))
@@ -553,7 +559,7 @@ class ProjectExecutionRuntime:
                 states.append("UNKNOWN")
                 continue
             owner = str(row.get("User") or row.get("UserId") or "").split("(", 1)[0]
-            if row.get("WorkDir") != arguments.get("remote_workdir") or owner != expected["owner"] or (
+            if str(row.get("JobId")) != str(job) or row.get("WorkDir") != arguments.get("remote_workdir") or owner != expected["owner"] or (
                 expected.get("workdir") and expected["workdir"] != row.get("WorkDir")
             ) or (
                 expected.get("job_id") is not None and str(expected["job_id"]) != str(job)
@@ -569,7 +575,7 @@ class ProjectExecutionRuntime:
                     recent = received and 0 <= (datetime.now(UTC) - datetime.fromisoformat(received)).total_seconds() <= 600
                 except (ValueError, TypeError):
                     recent = False
-                if recent and row.get("SubmitTime"):
+                if recent and matches_submission_window(received, row.get("SubmitTime")):
                     pending_identity = {**expected, "submit_time": row["SubmitTime"],
                         "allocation_epoch": row.get("allocation_epoch"), "identity_observed_at": snapshot.get("observed_at")}
                 else:
@@ -600,7 +606,11 @@ class ProjectExecutionRuntime:
             result.update(retry_permitted=False, next_action="reconcile")
         if pending_identity and result["scheduler_identity_verified"]:
             result["scheduler_identity"] = pending_identity
-        if log_names and (arguments.get("include_logs") or (arguments.get("include_progress") and status != "pending")):
+        # A missing queue row need not hide independent directory logs. A
+        # conflicting allocation, however, cannot supply this task's progress.
+        identity_blocked = {"scheduler_job_identity_mismatch", "scheduler_submission_identity_not_bound"}
+        if (log_names and not identity_blocked.intersection(result["blockers"])
+                and (arguments.get("include_logs") or (arguments.get("include_progress") and status != "pending"))):
             names = log_names[:4]
             previous = record.get("last_observation") or {}
             prior_jobs = ((previous.get("scheduler") or {}).get("jobs") or {}).get("lookup_by_job") or {}
@@ -627,7 +637,8 @@ class ProjectExecutionRuntime:
                     timeout_seconds=60, tool_id="project-log-tail", side_effect_level="P3_remote_probe")
                 if not isinstance(execution, dict):
                     raise ValueError("log_tail_receipt_missing")
-                if (execution.get("status") != "completed" or execution.get("exit_code") != 0
+                if (execution.get("status") != "completed" or type(execution.get("exit_code")) is not int
+                        or execution["exit_code"] != 0
                         or execution.get("stdout_truncated") or execution.get("timed_out")):
                     raise ValueError(execution.get("failure_class") or "log_tail_transport_incomplete")
                 result["logs"] = decode_remote_log_tails(
@@ -775,7 +786,7 @@ class ProjectExecutionRuntime:
                 transfer = {key: receipt.get(key) for key in ("status", "exit_code", "failure_class", "timed_out")}
                 if transfer["failure_class"] in {"timeout", "TimeoutExpired", "TimeoutError"}:
                     transfer["timed_out"] = True
-                if (transfer["status"] != "completed" or transfer["exit_code"] != 0
+                if (transfer["status"] != "completed" or type(transfer["exit_code"]) is not int or transfer["exit_code"] != 0
                         or transfer["timed_out"]):
                     failures.append("artifact_transfer_incomplete")
                 for name in pending:
@@ -841,9 +852,14 @@ class ProjectExecutionRuntime:
                 ).model_dump(mode="json")}
 
     def _remote_workdir_guard(self, arguments: dict[str, Any]) -> Any:
+        # Match staging's canonical workdir check even for an alias to another
+        # task under the same root. Verify the directory actually entered too.
+        workdir = quote_linux(arguments["remote_workdir"].rstrip("/"))
         return "\n".join([f"root=$(readlink -f -- {quote_linux(arguments['remote_root'])})",
-            f"path=$(readlink -f -- {quote_linux(arguments['remote_workdir'])})",
-            'case "$path" in "$root"/*) ;; *) exit 64;; esac', 'cd -- "$path"'])
+            f"path=$(readlink -f -- {workdir})",
+            f'[ "$path" = {workdir} ] || exit 64',
+            'case "$path" in "$root"/*) ;; *) exit 64;; esac',
+            'cd -P -- "$path"', '[ "$PWD" = "$path" ] || exit 64'])
 
     def _manifest(self, arguments: dict[str, Any], names: Any, maximum: Any, *,
                   allow_missing: bool = False, deadline: float | None = None) -> Any:
@@ -862,7 +878,7 @@ class ProjectExecutionRuntime:
             return _blocked("artifact_manifest_unavailable", failure_class=type(exc).__name__)
         if not isinstance(result, dict):
             return _blocked("artifact_manifest_unavailable", failure_class="manifest_receipt_missing")
-        if (result.get("status") != "completed" or result.get("exit_code") != 0
+        if (result.get("status") != "completed" or type(result.get("exit_code")) is not int or result["exit_code"] != 0
                 or result.get("stdout_truncated") or result.get("timed_out")):
             return _blocked("artifact_manifest_unavailable", failure_class=result.get("failure_class"),
                             exit_code=result.get("exit_code"), stdout_truncated=bool(result.get("stdout_truncated")))

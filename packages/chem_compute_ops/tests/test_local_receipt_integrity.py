@@ -1,6 +1,7 @@
 """Task-bound local execution evidence, with no solver or scheduler access."""
 
 import json
+import os
 
 import pytest
 
@@ -66,7 +67,7 @@ def test_exit_receipt_must_belong_to_task_and_contain_primary_output(case, fault
     if fault == "nan":
         raw = '{"pid":NaN,' + raw[1:]
     if fault == "deep":
-        raw = "[" * 2000 + "]" * 2000
+        raw = "[" * 20000 + "]" * 20000
     if fault == "oversize":
         raw += " " * (1024 * 1024)
     path.write_text(raw if fault != "broken" else "{")
@@ -75,6 +76,34 @@ def test_exit_receipt_must_belong_to_task_and_contain_primary_output(case, fault
     assert result["next_action"] == "reconcile" and "local_output_receipt" not in result
     blocked = execution.ProjectExecutionRuntime().collect(args, ["water.out", "stderr"])
     assert blocked["status"] == "blocked" and not blocked.get("output_identity")
+
+
+@pytest.mark.parametrize("target", ["receipt", "output"])
+def test_regular_file_replaced_by_device_before_open(case, monkeypatch, target):
+    args, directory, workdir = case
+    path = (directory / "local-run.json") if target == "receipt" else (workdir / "water.out")
+    path.write_bytes(b"{}")
+    original_open = os.open
+
+    def swapped(filename, *positional, **kwargs):
+        return original_open(os.devnull if filename == path else filename, *positional, **kwargs)
+
+    runtime = execution.ProjectExecutionRuntime()
+    with monkeypatch.context() as m:
+        m.setattr(os, "open", swapped)
+        if target == "receipt":
+            with pytest.raises(ValueError, match="local_run_receipt_invalid"):
+                local._read(path)
+        else:
+            with pytest.raises(ValueError, match="file_identity_requires_regular_file"):
+                execution.file_identity(path)
+            rejected = runtime.collect(args, ["water.out"])
+            assert rejected["blockers"] == ["collection_local_file_changed"]
+            assert rejected["next_action"] == "collect"
+    if target == "output":
+        assert runtime.collect(args, ["water.out"])["integrity_passed"]
+        with pytest.raises(ValueError, match="file_identity_requires_regular_file"):
+            execution.file_identity(workdir)
 
 
 def test_valid_recovered_receipt_and_later_output_change(case):

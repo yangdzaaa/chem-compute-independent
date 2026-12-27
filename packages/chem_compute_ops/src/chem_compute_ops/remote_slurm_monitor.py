@@ -133,7 +133,8 @@ def _execution_succeeded(execution: JsonDict) -> bool:
         return False
     if execution.get("status") == "fixture":
         return True
-    return execution.get("status") == "completed" and execution.get("exit_code") == 0
+    return (execution.get("status") == "completed" and type(execution.get("exit_code")) is int
+            and execution["exit_code"] == 0)
 
 
 def _valid_job_ids(raw: object) -> list[str]:

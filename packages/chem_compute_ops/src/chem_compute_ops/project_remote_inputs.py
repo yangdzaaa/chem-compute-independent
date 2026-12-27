@@ -60,6 +60,33 @@ def mutation(
         # Scientific input bundles often exceed the SSH argv limit. The same
         # fixed guarded operation can consume stdin without changing its scope.
         transport = {"remote_command": "bash -s", "stdin_text": command}
+
+    def execute() -> dict[str, Any]:
+        try:
+            receipt = executor(
+                target=arguments["target"],
+                **transport,
+                timeout_seconds=120,
+                tool_id=action,
+                side_effect_level="P4_remote_write",
+                expected_outputs=[],
+            )
+        except Exception as error:
+            return {"status": "failed", "blockers": ["remote_execution_failed"],
+                    "error_type": type(error).__name__}
+        if not isinstance(receipt, dict):
+            return {"status": "failed", "blockers": ["remote_execution_receipt_missing"]}
+        # Complete-looking checksum lines may have been emitted before a
+        # disconnect. Neither authorization path may promote a partial write.
+        if receipt.get("status") == "completed" and (
+            type(receipt.get("exit_code")) is not int or receipt["exit_code"] != 0
+            or receipt.get("timed_out") or receipt.get("stdout_truncated")
+            or receipt.get("stderr_truncated") or receipt.get("failure_class") or receipt.get("blockers")
+        ):
+            return {**receipt, "status": "failed",
+                    "blockers": receipt.get("blockers") or ["remote_execution_receipt_incomplete"]}
+        return dict(receipt)
+
     # Explicit project leases use the immutable project authorization and
     # correlated execution log. Direct legacy callers retain ticket support.
     if arguments.get("project_lease_path") or arguments.get("lease_id"):
@@ -92,21 +119,7 @@ def mutation(
         started = record_project_execution({**record_arguments, "event": "started"})
         if started.get("status") != "ok":
             return started
-        try:
-            result = executor(
-                target=arguments["target"],
-                **transport,
-                timeout_seconds=120,
-                tool_id=action,
-                side_effect_level="P4_remote_write",
-                expected_outputs=[],
-            )
-        except Exception as error:
-            result = {
-                "status": "failed",
-                "blockers": ["remote_execution_failed"],
-                "error_type": type(error).__name__,
-            }
+        result = execute()
         event = "completed" if result.get("status") == "completed" else "failed"
         result["execution_record"] = record_project_execution(
             {
@@ -141,14 +154,7 @@ def mutation(
         started = authorization_record_execution({**record, "status": "started"})
         if started.get("status") != "ok":
             return started
-        result = executor(
-            target=arguments["target"],
-            **transport,
-            timeout_seconds=120,
-            tool_id=action,
-            side_effect_level="P4_remote_write",
-            expected_outputs=[],
-        )
+        result = execute()
         result["execution_record"] = authorization_record_execution(
             {**record, "status": result.get("status")}
         )
@@ -278,7 +284,13 @@ def stage_new_remote_files(arguments: dict[str, Any], executor: Any, files: Any,
     )
     actual = {}
     malformed = False
+    reuse_marker = None
     for line in str(execution.get("stdout") or "").splitlines():
+        if line.startswith("__CHEM_INPUT_REUSED__"):
+            if reuse_marker is not None or line not in {"__CHEM_INPUT_REUSED__ 0", "__CHEM_INPUT_REUSED__ 1"}:
+                malformed = True
+            reuse_marker = line
+            continue
         if not line.startswith("__CHEM_INPUT__"):
             continue
         prefix, sep, payload = line.partition("\t")
@@ -290,19 +302,20 @@ def stage_new_remote_files(arguments: dict[str, Any], executor: Any, files: Any,
         if (
             name not in expected
             or name in actual
-            or not size_text.isdigit()
+            or size_text != str(expected[name]["size"])
             or not re.fullmatch(r"[a-f0-9]{64}", digest)
         ):
             malformed = True
             continue
-        actual[name] = {"sha256": digest, "size": int(size_text)}
+        actual[name] = {"sha256": digest, "size": expected[name]["size"]}
     record = execution.get("execution_record") or {}
     verified = (
         execution.get("status") == "completed"
-        and record.get("status") == "ok"
+        and isinstance(record, dict) and record.get("status") == "ok"
         and not malformed
         and actual == expected
     )
+    reused = verified and reuse_marker == "__CHEM_INPUT_REUSED__ 1"
     return {
         "status": "prepared" if verified else "blocked",
         "readback_verified": verified,
@@ -319,9 +332,9 @@ def stage_new_remote_files(arguments: dict[str, Any], executor: Any, files: Any,
         "execution": execution,
         "transfer_summary": {
             "planned_files": len(expected),
-            "transferred_files": 0 if "__CHEM_INPUT_REUSED__ 1" in str(execution.get("stdout") or "") else len(expected) if verified else None,
-            "transferred_bytes": 0 if "__CHEM_INPUT_REUSED__ 1" in str(execution.get("stdout") or "") else sum(item["size"] for item in expected.values()) if verified else None,
-            "reused_files": len(expected) if "__CHEM_INPUT_REUSED__ 1" in str(execution.get("stdout") or "") else 0,
+            "transferred_files": 0 if reused else len(expected) if verified else None,
+            "transferred_bytes": 0 if reused else sum(item["size"] for item in expected.values()) if verified else None,
+            "reused_files": len(expected) if reused else 0,
             "temporary_cleanup": "not_needed",
         },
         "blockers": []
