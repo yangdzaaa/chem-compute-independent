@@ -55,6 +55,10 @@ def _run_small_local_vaspkit_analysis(
         LOCAL_VASPKIT_ANALYSIS_INPUTS.get(task_id)
         or LOCAL_VASPKIT_STRUCTURE_INPUTS.get(task_id)
     )
+    # The separately selected macOS 1.3.1 binary probes PROCAR even for total
+    # DOS. Keep the usual 1.5.0 path independent of that potentially large file.
+    if task_id == "111" and Path(executable).name == "vaspkit-1.3.1" and (source / "PROCAR").is_file():
+        names = (*names, "PROCAR")
     output_contract = {
         **LOCAL_VASPKIT_ANALYSIS_OUTPUTS,
         **LOCAL_VASPKIT_STRUCTURE_OUTPUTS,
@@ -133,6 +137,9 @@ def _run_small_local_vaspkit_analysis(
                 files_written=False, artifacts=[],
             )
             if execution["status"] != "completed":
+                if "vaspkit_procar_required" in execution.get("blockers", []) and "PROCAR" not in names:
+                    details["missing_inputs"] = ["PROCAR"]
+                    details["required_inputs"].append("PROCAR")
                 return details
             if task_id in LOCAL_VASPKIT_SUMMARY_TASKS:
                 from vaspkit_remote import vaspkit_band_gap_summary
@@ -214,17 +221,16 @@ def validate_local_vaspkit_artifacts(
     if any(not data or len(data) > LOCAL_VASPKIT_ANALYSIS_MAX_BYTES for data in generated.values()):
         return "vaspkit_local_output_empty_or_oversized"
     if task_id in LOCAL_VASPKIT_ANALYSIS_OUTPUTS:
-        from vaspkit_remote import vaspkit_table_summary
+        from vaspkit_remote import dos_table_blocker, vaspkit_table_summary
 
         names = local_vaspkit_spin_output_names(task_id, input_dir) or LOCAL_VASPKIT_ANALYSIS_OUTPUTS[task_id]
+        summaries = []
         for name in names:
             try:
-                summary = vaspkit_table_summary(name, StringIO(generated.get(name, b"").decode()))
+                summaries.append(vaspkit_table_summary(name, StringIO(generated.get(name, b"").decode())))
             except ValueError:
                 return "vaspkit_table_unparseable:" + name
-            if task_id in {"111", "116"} and dos and summary["rows"] != dos["point_count"]:
-                return "vaspkit_dos_output_length_mismatch"
-        return None
+        return dos_table_blocker(task_id, summaries, dos)
     if task_id in {"608", "609"}:
         summary = generated.get("SYMMETRY", b"").decode("utf-8", errors="replace")
         if task_id == "609":

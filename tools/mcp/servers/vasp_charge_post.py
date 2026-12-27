@@ -23,7 +23,7 @@ from chem_compute_vasp.input_validation import int_or_none as int_or_none
 from chem_compute_vasp.input_validation import (
     parse_potcar_metadata_bytes as parse_potcar_metadata_bytes,
 )
-from chem_compute_vasp.magnetic_seeds import compare_spin_seeds, read_collinear_site_moments
+from chem_compute_vasp.magnetic_seeds import compare_spin_seeds
 from chem_compute_vasp.modeling.electrochemistry import fixed_charge_work_function_series
 from chem_compute_vasp.neb_observation import parse_neb_structure_fingerprint
 from chem_mcp_shared import JsonDict
@@ -133,13 +133,8 @@ def vasp_soc_magnetism_check(arguments: JsonDict) -> JsonDict:
             comparison["fragment_indices_1based"],
             comparison["near_degeneracy_ev"],
         )
-    result = vasp_family_result(workdir, "soc_magnetism", "acceptance")
-    if arguments.get("include_site_moments") is True:
-        try:
-            result["site_magnetization"] = {"status": "ok", **read_collinear_site_moments(workdir)}
-        except (ImportError, OSError, ValueError, KeyError, IndexError) as exc:
-            result["site_magnetization"] = {"status": "unavailable", "reason": str(exc)}
-    return result
+    return vasp_family_result(workdir, "soc_magnetism", "acceptance",
+                              options={"include_site_moments": arguments.get("include_site_moments") is True})
 
 
 def _distinct_files(paths: list[Path]) -> bool:

@@ -41,6 +41,21 @@ def analyze(source, task="911"):
     ("EIGENVAL", lambda data: data.rsplit("2 3 0", 1)[0], "eigenval_incomplete"),
     ("DOSCAR", lambda data: data.replace("1 2 3", "1 NaN 3"), "doscar_incomplete"),
     ("OUTCAR", lambda data: data + "vasp.6.3\nIteration 1( 1)\n", "outcar_incomplete"),
+    ("OUTCAR", lambda data: "k-points NKPTS = 2 number of bands NBANDS= 2\n" + data,
+     "outcar_spectrum_mismatch:NKPTS"),
+    ("OUTCAR", lambda data: "k-points NKPTS = 1 number of bands NBANDS= 3\n" + data,
+     "outcar_spectrum_mismatch:NBANDS"),
+    ("OUTCAR", lambda data: "number of dos NEDOS = 123 number of ions NIONS = 1\n" + data,
+     "outcar_spectrum_mismatch:NEDOS"),
+    ("OUTCAR", lambda data: "IBRION = 6 ionic relax: 0-MD\n" + data,
+     "response_not_static_spectrum"),
+    ("OUTCAR", lambda data: "vasp.6.2\n" + data + "vasp.6.4\n" + data, "multiple_outcar_runs"),
+    ("OUTCAR", lambda data: "ISPIN = 2 spin polarized calculation?\n" + data, "spin_channels_mismatch"),
+    ("INCAR", lambda data: data + "ENCUT=400; ISPIN = 2 ! ISPIN = 1\n", "spin_channels_mismatch"),
+    ("INCAR", lambda data: data + "#" * 1048576, "incar_size_limit"),
+    ("OUTCAR", lambda data: data + "x" * 65537, "outcar_line_too_long"),
+    ("OUTCAR", lambda data: "vasp.6.2\n" + "\n" * (1048576 - 11) + "vasp.6.3\n" + data,
+     "multiple_outcar_runs"),
 ])
 def test_native_table_validated_before_running(source, monkeypatch, name, damage, reason):
     path = source / name
@@ -51,6 +66,32 @@ def test_native_table_validated_before_running(source, monkeypatch, name, damage
     assert report["blockers"] == ["vaspkit_" + reason]
     assert report["exit_code"] is None and not report["artifacts"]
     assert "analysis_summary" not in report
+
+
+def test_ionic_mode_echo_mismatch_and_single_spinor_channel(source):
+    (source / "INCAR").write_text("ISPIN=2; IBRION=2; LSORBIT=.TRUE.\n")
+    (source / "OUTCAR").write_text(
+        " ISPIN = 2 spin polarized calculation?\n IBRION = -1 ionic relax: 0-MD\n"
+        "Iteration 1( 1)\nVoluntary context switches: 2\n"
+    )
+    with pytest.raises(ValueError, match="vaspkit_outcar_spectrum_mismatch:IBRION"):
+        cluster.vaspkit_source_tables(source, "911")
+    (source / "INCAR").write_text("ISPIN=2; IBRION=-1; LSORBIT=.TRUE.\n")
+    assert cluster.vaspkit_source_tables(source, "911")["total_dos_columns"] == 3
+
+
+def test_paired_truncation_compared_to_nedos_without_restricting_band_grids(source):
+    dos = cluster.vaspkit_source_tables(source, "111")
+    check = dict(input_dir=source, input_identity={}, dos=dos)
+    blocker = local.validate_local_vaspkit_artifacts(
+        **check, task_id="111", generated={"TDOS.dat": b"0 1\n", "ITDOS.dat": b"0 0\n"},
+    )
+    assert blocker == "vaspkit_dos_output_length_mismatch"
+    bands = {
+        "BAND.dat": b"0 1\n1 2\n\n0 3\n1 4\n", "REFORMATTED_BAND.dat": b"0 1 3\n1 2 4\n",
+        "KLINES.dat": b"0 -1\n0 2\n", "KLABELS": b"K-Label Distance\nG 0\nX 1\n",
+    }
+    assert local.validate_local_vaspkit_artifacts(**check, task_id="211", generated=bands) is None
 
 
 @pytest.mark.parametrize("printed", [True, False])
@@ -68,7 +109,10 @@ def test_summary_bound_to_native_doscar(source, monkeypatch, printed):
     assert not result["files_written"]
 
 
-@pytest.mark.parametrize("rows", ["0 1\n", "0 1\n1 NaN\n", "0 1\n1 2 3\n", "0 1\n0 2\n"])
+@pytest.mark.parametrize("rows", [
+    "0 1\n", "0 1\n1 NaN\n", "0 1\n1 2 3\n", "0 1\n0 2\n",
+    "0 1\n2 2\n", "0 1 2\n1 2 3\n",
+])
 def test_exit_zero_does_not_publish_incomplete_dos(source, monkeypatch, rows):
     def binary(**kwargs):
         folder = Path(kwargs["workdir"])
@@ -80,6 +124,47 @@ def test_exit_zero_does_not_publish_incomplete_dos(source, monkeypatch, rows):
     assert report["status"] == "failed" and report["exit_code"] == 0
     assert not report["artifacts"] and not report["files_written"]
     assert not (source.parent / "result").exists()
+
+
+def test_legacy_dos_reports_procar_and_uses_only_explicit_legacy_snapshot(source, monkeypatch):
+    from chem_compute_vasp.vaspkit_runtime import vaspkit_task_error
+
+    assert vaspkit_task_error(" Error: The PROCAR File NOT Exist.\n") == "vaspkit_procar_required"
+    (source / "PROCAR").write_text("fixture")
+    observed = []
+
+    def binary(**kwargs):
+        folder = Path(kwargs["workdir"])
+        observed.append((folder / "PROCAR").is_file())
+        return dict(status="failed", workdir=str(folder), exit_code=0)
+
+    monkeypatch.setattr(local, "run_local_vaspkit", binary)
+    assert "PROCAR" not in analyze(source, "111")["input_identity"]
+    report = local._run_small_local_vaspkit_analysis(
+        task_id="111", source=source, destination=source.parent / "result",
+        args=["-task", "111"], timeout_seconds=10, expected_outputs=[],
+        executable="/opt/vaspkit-1.3.1",
+    )
+    assert "PROCAR" in report["input_identity"]
+    assert observed == [False, True]
+
+
+def test_paired_dos_grid_checked_before_cluster_publication(source, monkeypatch):
+    def run(folder, *args, **kwargs):
+        (folder / "TDOS.dat").write_text("0 1\n1 2\n2 3\n")
+        (folder / "ITDOS.dat").write_text("0 1\n1.1 2\n2 4\n")
+        return "VASPKIT Version 1.5.0"
+
+    monkeypatch.setattr(cluster, "_run_vaspkit", run)
+    dest = source.parent / "analyses" / "dos_01"
+    result = cluster.analyze_on_cluster(dict(
+        root=str(source.parent.resolve()), workdir=str(source.resolve()), task="111",
+        inputs=["DOSCAR", "INCAR"], outputs=["TDOS.dat", "ITDOS.dat"], timeout=5,
+        analysis_dir=str(dest.resolve()),
+    ))
+    assert result["status"] == "failed"
+    assert result["blockers"] == ["vaspkit_dos_output_grid_mismatch"]
+    assert not dest.exists()
 
 
 def test_pdos_spin_contract_obeys_last_assignment_on_a_line(source):
@@ -143,3 +228,45 @@ def test_cluster_dos_conflicts_checked_before_publication(source, monkeypatch):
     reused = cluster.analyze_on_cluster(config)
     assert reused["status"] == "completed" and not reused["files_written"]
     assert all(item["reused"] for item in reused["artifacts"])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX cluster wrapper on a local fixture")
+@pytest.mark.parametrize("task,damage,blocker", [
+    ("111", "input", "vaspkit_doscar_incomplete"),
+    ("111", "zeros", "vaspkit_doscar_incomplete"),
+    ("116", "input", "vaspkit_doscar_incomplete"),
+    ("111", "short", "vaspkit_dos_output_length_mismatch"),
+    ("111", "width", "vaspkit_dos_output_columns_mismatch"),
+    ("111", "none", None),
+])
+def test_cluster_dos_script_matches_local_source_and_output_gate(source, task, damage, blocker):
+    root = source.parent.resolve()
+    binary = root / "vaspkit"
+    table = {"short": "0 1", "width": "0 1 2\n1 2 3"}.get(damage, "0 1\n1 2")
+    binary.write_text(
+        f"#!/bin/sh\necho 'VASPKIT Version: 1.5.0'\necho '{table}' > TDOS.dat\n"
+        "cp TDOS.dat ITDOS.dat\ncp TDOS.dat PDOS_ELEMENTS.dat\n"
+    )
+    binary.chmod(0o700)
+    if damage == "input":
+        path = source / "DOSCAR"
+        path.write_text(path.read_text().split("1 2 3")[0])
+    if damage == "zeros":
+        with (source / "DOSCAR").open("wb") as raw:
+            raw.truncate(40 * 1024 * 1024)
+    dest = root / "analyses" / "dos_01"
+    script = cluster.analysis_script(
+        root=str(root), workdir=str(source.resolve()), task=task, timeout=5,
+        inputs=["DOSCAR", "INCAR"], outputs=["TDOS.dat", "ITDOS.dat"], analysis_dir=str(dest),
+    )
+    run = subprocess.run(
+        ["bash", "-c", script], check=True, text=True, capture_output=True,
+        env={**os.environ, "PATH": str(root) + os.pathsep + os.environ["PATH"]}, timeout=15,
+    )
+    report = json.loads(run.stdout)
+    if blocker:
+        assert report["status"] == "failed" and report["blockers"] == [blocker]
+        assert not report["files_written"] and not dest.exists()
+    else:
+        assert report["status"] == "completed"
+        assert all(item["summary"]["rows"] == 2 for item in report["artifacts"])

@@ -25,6 +25,24 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 
 ## Core Rule
 
+### Magnetic seed preview
+
+下例把[双原子 Fe 共线候选](../vasp-calculation-brain/SKILL.md#adsorption-and-magnetic-controls)中的反平行初值交给输入预览。核对 `files.INCAR.content` 的位点顺序，`defer_potcar` 下缺少 PAW 文件，不能提交。这组网格只用于演示参数传递。
+
+```json mcp=vasp_input_bundle_compile case=fe_seed_preview
+{"server":"vasp","tool":"vasp_input_bundle_compile","arguments":{"workdir":"/path/to/preview","poscar_path":"/path/to/Fe/POSCAR","task_family":"static","incar_overrides":{"ISPIN":2,"MAGMOM":"2 -2"},"kpoints":[3,3,3],"defer_potcar":true,"prefer_vaspkit":false,"write":false}}
+```
+
+`vasp_validate_input_set` 会复查已有文件。遇到 `magmom_count_mismatch` 或 `magmom_invalid_value`，先按正整数重复次数核对有限数值总数。共线每原子一个数，SOC 或非共线每原子三个数。不要自动补零或复制末项。明确目标版本时传入 `vasp_version`，再按该版手册核对非共线设置。
+
+<a id="collinear-sites"></a>
+
+检查共线磁矩时单独查看 `site_magnetization.status`、`outcar_sha256`、`species` 和 `moments_mu_b`。磁矩为各原子的局域投影，单位 μB。确认输出和结构来自同次计算，末轮 SCF 收敛且磁矩表完整。若为 `unavailable`，核对最后一次重启、ISPIN 和投影输出，重新收回匹配的文件。原子投影可用于构造候选初值，不能代替晶胞总磁矩或磁基态判断。
+
+```json mcp=vasp_soc_magnetism_check case=collinear_sites
+{"server":"vasp","tool":"vasp_soc_magnetism_check","arguments":{"workdir":"/path/to/bulk","include_site_moments":true}}
+```
+
 For static SOC comparisons, provide a common parent and subdirectories with the same structure, k mesh, potentials and method. Only SAXIS may vary. Inspect `retry_labels` and each row's blocker. Recover a single complete, stable OUTCAR per direction and correct any method mismatch before repeating. The relative TOTEN values in meV/cell describe the requested axes. Confirm final moment directions independently before interpreting magnetic anisotropy.
 
 ```json mcp=vasp_soc_magnetism_check case=static_axes
@@ -728,6 +746,22 @@ For an exploratory summary of available files without a collection receipt, omit
 
 Use `chem_compute_project_collect` with `parse=true`, `analysis_kind="dos"` and `vasprun.xml` in `artifact_names` for DOS curves. Keep CHGCAR and WAVECAR on the cluster. Use a fresh collection directory for a mismatched local file or symlink. `files_written=false` is expected when all local files were reused after matching their remote hashes.
 
+### Local VASPKIT readback
+
+对已回收的小型静态结果，在独立分析目录放入同一计算的 INCAR 和 DOSCAR。任务 111 写出 TDOS.dat 和 ITDOS.dat。核对 `input_identity`、产物哈希、行数和共同能量网格。重复执行仅复用哈希相符的文件。目录冲突时保留旧表，另选干净目录。
+
+```json mcp=vaspkit_run_task case=local_total_dos
+{"server":"vaspkit-vtst","tool":"vaspkit_run_task","arguments":{"backend":"local-wrapper","task_lines":["111"],"workdir":"/path/to/analysis","timeout_seconds":30}}
+```
+
+另加同源 EIGENVAL 和完整 OUTCAR 后，用任务 911 取采样带隙。程序会检查末尾完成标记和重启拼接，并在前 1 MiB 中核对可见的 NKPTS、NBANDS、NEDOS、ISPIN 和 IBRION 回显。若不一致或含多个运行头，重新收回同一静态任务的文件。核对输入和产物哈希，维数相同不能证明来源一致。不要把有限位移或响应计算的末帧当作静态谱。下例演示显式选择已安装的版本，运行前替换可执行文件路径。默认版本可沿用上例的 `vaspkit_run_task` 并改传 `["911"]`。
+
+```json mcp=vaspkit_run_command case=local_gap
+{"server":"vaspkit-vtst","tool":"vaspkit_run_command","arguments":{"backend":"local-wrapper","executable":"/path/to/vaspkit-1.3.1","args":["-task","911"],"workdir":"/path/to/analysis","timeout_seconds":30}}
+```
+
+用 `analysis_summary.fermi_energy_source` 区分工具打印值与同源 DOSCAR 补读值。与原生 `vaspkit_band_postprocess` 比较带边和带隙时保留 eV 与输出精度。缺行、通道不符、末轮未结束或表格错位时重新核对同一任务的文件。退出码 0 仍可能伴随程序报错。本机 1.3.1 的 111 可能要求 PROCAR，收到 `vaspkit_procar_required` 后可用同一计算的 PROCAR 或直接读取原始 DOSCAR，勿拼接其他计算。表格通过检查只说明本次后处理有可读结果。独立复查电子收敛、采样与方法适用性。
+
 ## NEB Extra Gate
 
 本地回收后检查编号缺口、各像的 `parser_blockers` 和最新完整离子步。缺 INCAR 时仍能检出可见编号间的缺像，但无法证明末端之后没有缺像。OSZICAR 末条损坏或有新电子步时，先补齐该像同一轮日志。保留的旧能量仅供诊断。
@@ -831,6 +865,8 @@ If the band job only produced internal outputs, keep the two endpoint jobs separ
 Read `details.saddle` for the TOTEN barriers, signed projections and fixed-geometry harmonic Helmholtz corrections including ZPE. This supports constrained path review. Gas standard states and downhill connectivity need separate evidence. For `vasp_neb_qualify_barrier` inspect `energy_convention` before comparing endpoints. [OSZICAR](https://www.vasp.at/wiki/index.php/OSZICAR) F corresponds to TOTEN, while E0 corresponds to the zero-smearing extrapolation used by pymatgen NEBAnalysis. Compare the matching endpoint field.
 
 Use the same task authority as the original collection. If a task cannot be resolved, check the project root, current calculation ID and retained collection with `chem_compute_project_tasks`. When only the PAW file is absent locally, the matched project input hashes can support read-only review with `potcar_identity_from_verified_project_inputs_only`. The standalone local `input_check_status` remains blocked for a fresh launch until its inputs are complete.
+
+缺绑定时查看 `details.saddle.missing_task_roles` 和 `next_call`。在原项目记录所在环境执行返回的只读查询，核对每个角色独立的当前计算、调度终态及回收目录。若归档已有完整频谱，先恢复正确绑定，避免重复计算。按约束后的活动自由度填写 `expected_frequency_modes`，本例仅一个 H 可动，共三模。要求谐振动修正时必须一起提供两端频率任务和温度。核对 `details.saddle.harmonic` 的状态，受约束路径的 `review` 无法单独证明真实反应连通性。
 
 For NEB, require these before submit:
 

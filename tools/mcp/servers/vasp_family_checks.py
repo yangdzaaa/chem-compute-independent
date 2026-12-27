@@ -722,10 +722,11 @@ def vasp_family_result(
     )
     effective_settings: dict[str, str] = {}
     consume_moment = finish_moment = None
-    if review_method and family == "soc_magnetism" and options and options.get("compare_magnetic_axes"):
-        from chem_compute_vasp.magnetic_observation import spinor_moment_collector
+    site_moments = bool(review_method and family == "soc_magnetism" and options and options.get("include_site_moments"))
+    if review_method and family == "soc_magnetism" and options and (site_moments or options.get("compare_magnetic_axes")):
+        from chem_compute_vasp.magnetic_observation import magnetization_collector
 
-        consume_moment, finish_moment = spinor_moment_collector()
+        consume_moment, finish_moment = magnetization_collector(collinear=site_moments)
 
     def collect_method(block: str) -> None:
         collect_outcar_method(block.splitlines(), effective_settings)
@@ -755,7 +756,36 @@ def vasp_family_result(
                            image_observations=result["details"].get("image_observations", {}))
         except (ValueError, OSError, IndexError, KeyError, TypeError, RuntimeError, StopIteration) as exc:
             saddle["blockers"].append(str(exc) or "incomplete_saddle_evidence")
-            saddle["recovery"] = "Restore the identified image or rerun matching vib at the final saddle geometry."
+            reason = saddle["blockers"][-1]
+            if reason == "both_endpoint_frequencies_and_temperature_required":
+                saddle["recovery"] = (
+                    "Supply both endpoint frequency tasks and temperature_k, or omit all three "
+                    "for an electronic barrier review."
+                )
+            elif reason in {"expected_frequency_modes_required", "frequency_expected_modes_do_not_match_active_dof"}:
+                saddle["recovery"] = "Set expected_frequency_modes from the active degrees of freedom of this path."
+            elif "project_tasks" in saddle and reason.startswith((
+                "unbound_", "saddle_task_", "saddle_potcar_", "saddle_collection_",
+            )):
+                saddle["recovery"] = (
+                    "Check the original project root and task authority, then match distinct current "
+                    "calculation IDs, retained collections and input hashes for the requested roles."
+                )
+                saddle["next_call"] = {
+                    "tool": "chem_compute_project_tasks",
+                    "arguments": {
+                        "project_root": str(workdir.parent.parent),
+                        "task_ids": list(dict.fromkeys(saddle["project_tasks"].values())),
+                        "view": "full",
+                        "fields": [
+                            "calculation_id", "scheduler_terminal_confirmed",
+                            "retained_vasp_collection.calculation_id",
+                            "retained_vasp_collection.directory_relative",
+                        ],
+                    },
+                }
+            else:
+                saddle["recovery"] = "Check image mapping, convergence and the matching vibration at the final saddle geometry."
         result["blockers"].extend(saddle["blockers"])
     if mode != "preflight" and family in {
         "hybrid", "soc_magnetism", "defect", "phonon", "aimd", "elastic_eos"
@@ -825,7 +855,7 @@ def vasp_family_result(
                     result["blockers"].extend(report["blockers"])
                 except (KeyError, OSError, ValueError) as exc:
                     result["blockers"].append(str(exc) or "interface_readback_unavailable")
-        if finish_moment is not None:
+        if finish_moment is not None and not site_moments:
             try:
                 result["details"]["final_magnetization"] = finish_moment(summary)
             except ValueError as exc:
@@ -881,7 +911,19 @@ def vasp_family_result(
             except (OSError, ValueError, TypeError, KeyError, IndexError, ImportError) as exc:
                 blockers.append(str(exc))
     status = "ok" if not blockers else "needs_attention"
+    extra = {}
+    if site_moments:
+        from chem_compute_vasp.magnetic_seeds import read_collinear_site_moments
+
+        try:
+            observation = finish_moment(observed_outcar) if observed_outcar else None
+            extra["site_magnetization"] = {"status": "ok", **read_collinear_site_moments(
+                workdir, observation=observation,
+            )}
+        except (ImportError, OSError, ValueError, KeyError, IndexError) as exc:
+            extra["site_magnetization"] = {"status": "unavailable", "reason": str(exc)}
     return {
+        **extra,
         "status": status,
         "workdir": str(workdir),
         "task_family": family,
@@ -912,7 +954,7 @@ def parse_incar_text(text: str) -> dict[str, str]:
     return incar_values(text)
 
 
-def _project_saddle_runs(root, config, family, mode, options):
+def _project_saddle_runs(root, config, family, mode, options, *, report=None):
     """Resolve separate jobs in one read. Bind every used byte to its own run."""
     import hashlib
 
@@ -925,29 +967,36 @@ def _project_saddle_runs(root, config, family, mode, options):
         raise ValueError("project_tasks_require_local_neb_acceptance")
     project = root.parent.parent
     records = selected_latest_tasks({"project_root": str(project), "task_ids": list(names.values())})
+    missing_roles = [role for role, record in zip(names, records, strict=True) if not record]
+    if missing_roles:
+        if report is not None:
+            report["missing_task_roles"] = missing_roles
+        raise ValueError("unbound_saddle_task:" + missing_roles[0])
     runs, outputs, potentials = {}, {}, set()
+    calculation_ids = set()
     for role, record in zip(names, records, strict=True):
-        record = record or {}
         context = record.get("context") or {}
         collection = record.get("retained_vasp_collection") or {}
         inputs = record.get("input_identity") or {}
         path = project / collection.get("directory_relative", "")
         if (not record.get("calculation_id") or record["calculation_id"] != collection.get("calculation_id")
-                or record.get("submission_uncertain") or not record.get("scheduler_terminal_confirmed")
+                or record["calculation_id"] in calculation_ids
+                or record.get("submission_uncertain") or record.get("scheduler_terminal_confirmed") is not True
                 or collection.get("task_id") != names[role] or context.get("engine") != "vasp"
-                or context.get("remote_workdir") != collection.get("remote_workdir")
-                or context.get("target") != collection.get("target")
+                or not context.get("remote_workdir") or context["remote_workdir"] != collection.get("remote_workdir")
+                or not context.get("target") or context["target"] != collection.get("target")
                 or str(path) != context.get("local_bundle_dir") or path.parent != root.parent
-                or path.resolve(strict=True) != path or path in runs.values()
+                or not path.is_dir() or path.resolve(strict=True) != path or path in runs.values()
                 or (role == "path") != (root == path)):
             raise ValueError("unbound_saddle_task:" + role)
+        calculation_ids.add(record["calculation_id"])
         potential = (inputs.get("POTCAR") or {}).get("sha256")
         prepared = (record.get("preparation_plan") or {}).get("local_hashes") or {}
         if not re.fullmatch(r"[a-f0-9]{64}", str(potential)) or prepared.get("POTCAR") != potential:
             raise ValueError("saddle_potcar_identity_unverified:" + role)
         potentials.add(potential)
         files = ["POSCAR", "INCAR", "KPOINTS"]
-        if (path / "POTCAR").exists():
+        if (path / "POTCAR").exists() or (path / "POTCAR").is_symlink():
             files.append("POTCAR")
         if role == "path":
             from chem_compute_vasp.neb_image_review import image_sequence
@@ -958,11 +1007,16 @@ def _project_saddle_runs(root, config, family, mode, options):
             files.extend(image.name + "/POSCAR" for image in images.values())
         for name in files:
             local = path / name
-            if (local.resolve(strict=True) != local or not local.is_file()
+            if (not local.is_file() or local.resolve(strict=True) != local
                     or hashlib.sha256(local.read_bytes()).hexdigest() != (inputs.get(name) or {}).get("sha256")):
                 raise ValueError("saddle_task_input_changed:" + role + ":" + name)
-        outputs[role] = {item["name"]: item["sha256"] for item in collection.get("artifacts", [])
-                         if item.get("sha256") and item["sha256"] == item.get("remote_sha256")}
+        outputs[role] = {}
+        for item in collection.get("artifacts", []):
+            name = item["name"]
+            if name in outputs[role]:
+                raise ValueError("saddle_collection_duplicate_artifact:" + role)
+            digest = item.get("sha256")
+            outputs[role][name] = digest if digest and digest == item.get("remote_sha256") else None
         runs[role] = path
     if len(potentials) != 1:
         raise ValueError("saddle_potcar_identity_mismatch")
@@ -987,11 +1041,17 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
     from servers.vasp_campaign_snapshot import read_campaign_outcar_tail
 
     config = options["saddle_review"]
-    runs, outputs, potential = _project_saddle_runs(root, config, family, mode, options)
+    if tasks := config.get("project_tasks"):
+        report["project_tasks"] = tasks
+        if "expected_frequency_modes" not in options:
+            raise ValueError("expected_frequency_modes_required")
+        thermal = ("initial_frequency" in tasks, "final_frequency" in tasks, "temperature_k" in options)
+        if any(thermal) and not all(thermal):
+            raise ValueError("both_endpoint_frequencies_and_temperature_required")
+    runs, outputs, potential = _project_saddle_runs(root, config, family, mode, options, report=report)
     references = ["KPOINTS", "POTCAR"]
     if runs:
         references.remove("POTCAR")
-        report["project_tasks"] = config["project_tasks"]
     method = SADDLE_FREQUENCY_METHOD_TAGS
     if family == "neb":
         indexed, missing, unexpected = image_sequence(root, tags.get("IMAGES"))
@@ -1117,6 +1177,8 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
         raise ValueError("saddle_frequency_method_missing")
     if mismatched_saddle_method(tags, vib_tags, allow_tighter_ediff=True):
         raise ValueError("saddle_frequency_method_mismatch")
+    if runs and options["expected_frequency_modes"] != sum(sum(row) for row in path_mask):
+        raise ValueError("frequency_expected_modes_do_not_match_active_dof")
     freq = stream_outcar_summary(vib / "OUTCAR")
     if runs and outputs["transition_frequency"].get("OUTCAR") != freq["source_sha256"]:
         raise ValueError("unbound_transition_frequency")
@@ -1142,8 +1204,6 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
     if np.any(np.abs(ts.cell.scaled_positions(vector)[fixed]) > 1e-7):
         raise ValueError("imaginary_mode_moves_fixed_dof")
     check_hessian_subspace(path_mask, ts.cell, vib_tags["IBRION"])
-    if runs and options["expected_frequency_modes"] != sum(sum(row) for row in path_mask):
-        raise ValueError("frequency_expected_modes_do_not_match_active_dof")
     norm = np.linalg.norm(vector) * np.linalg.norm(tangent)
     if not 0 < norm < math.inf:
         raise ValueError("undefined_tangent_or_mode")
@@ -1158,11 +1218,9 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
     report["signed_neighbor_projections"] = projections
     if projections[0] * projections[1] <= 0 or min(map(abs, projections)) < config["min_overlap"]:
         raise ValueError("mode_does_not_connect_neighbors")
-    if "initial_frequency" in runs or "final_frequency" in runs:
+    if "initial_frequency" in runs:
         from servers.vasp_neb_observation import _evaluate_harmonic_profile
 
-        if not {"initial_frequency", "final_frequency"} <= runs.keys() or "temperature_k" not in options:
-            raise ValueError("both_endpoint_frequencies_and_temperature_required")
         settings = {
             "temperature_k": options["temperature_k"],
             "expected_mode_count": options["expected_frequency_modes"],

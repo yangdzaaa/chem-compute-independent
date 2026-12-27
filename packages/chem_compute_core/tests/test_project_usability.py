@@ -1441,6 +1441,8 @@ def test_project_remote_vaspkit_dos_verifies_derived_tables(project, tmp_path, m
     (source / "INCAR").write_text("ISPIN = 1\n")
     raw = source / "DOSCAR"
     with raw.open("wb") as file:
+        # Keep a valid total DOS ahead of the large, untransferred projection payload.
+        file.write(b"1 1 1 0\n10 1 1 1 0.5\n1e-4\nCAR\nCu\n1 0 2 1 1\n0 0 0\n1 1 1\n")
         file.truncate(40 * 1024 * 1024)
     binary = tmp_path / "vaspkit"
     standard_table = "# Energy DOS\n-1 0\n0 1\n"

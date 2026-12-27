@@ -258,10 +258,12 @@ def wyckoff_magnetic_candidates(
     }
 
 
-def read_collinear_site_moments(workdir: Path) -> dict[str, Any]:
+def read_collinear_site_moments(workdir: Path, *, observation: dict[str, Any] | None = None) -> dict[str, Any]:
     """Return the final per-site OUTCAR magnetization with its ordered species."""
     from pymatgen.io.vasp.inputs import Incar, Poscar
-    from pymatgen.io.vasp.outputs import Outcar
+
+    from chem_compute_vasp.magnetic_observation import magnetization_collector
+    from chem_compute_vasp.text_output import stream_outcar_summary
 
     structure_path = next(
         (workdir / name for name in ("CONTCAR", "CONTCAR-", "POSCAR")
@@ -269,15 +271,18 @@ def read_collinear_site_moments(workdir: Path) -> dict[str, Any]:
         workdir / "POSCAR",
     )
     outcar_path = workdir / "OUTCAR"
-    if not outcar_path.is_file():
+    if observation is None and not outcar_path.is_file():
         outcar_path = workdir / "OUTCAR-"
     settings = Incar.from_file(workdir / "INCAR") if (workdir / "INCAR").is_file() else {}
-    if settings.get("LSORBIT") or settings.get("LNONCOLLINEAR"):
+    if settings.get("LSORBIT") or settings.get("LNONCOLLINEAR") or settings.get("ISPIN") == 1:
         raise ValueError("collinear_site_moments_required")
     structure = Poscar.from_file(structure_path, check_for_potcar=False).structure
-    raw = Outcar(outcar_path).magnetization
-    moments = [float(row["tot"]) for row in raw]
-    if len(moments) != len(structure) or not all(map(math.isfinite, moments)):
+    if observation is None:
+        consume, finish = magnetization_collector(collinear=True)
+        observation = finish(stream_outcar_summary(
+            outcar_path, poscar_path=structure_path, observe=consume, history_limit=1
+        ))
+    if len(observation["moments_mu_b"]) != len(structure):
         raise ValueError("complete_site_magnetization_table_required")
     initial = settings.get("MAGMOM")
     return {
@@ -285,7 +290,7 @@ def read_collinear_site_moments(workdir: Path) -> dict[str, Any]:
         "structure": str(structure_path),
         "initial_magmom": initial if isinstance(initial, list) and len(initial) == len(structure) else None,
         "species": [site.species_string for site in structure],
-        "moments_mu_b": moments,
+        **observation,
         "index_base": 0,
     }
 
@@ -324,6 +329,7 @@ def inherit_collinear_moments(
         "status": "candidate",
         "method": "collinear_bulk_site_mapping.v1",
         "source_outcar": bulk["outcar"],
+        "source_outcar_sha256": bulk["outcar_sha256"],
         "source_structure": bulk["structure"],
         "scale": scale,
         "index_base": 0,
@@ -404,6 +410,7 @@ def propagate_bulk_afm_candidate(
         "status": "unresolved" if unresolved else "candidate",
         "method": "magmom_auto.distance_afm_collinear.v1",
         "source_outcar": state["outcar"],
+        "source_outcar_sha256": state["outcar_sha256"],
         "index_base": 0,
         "elements": diagnostics,
         "candidates": [] if unresolved else [magnetic_candidate("distance_afm", moments)],

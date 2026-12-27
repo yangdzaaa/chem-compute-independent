@@ -1,0 +1,149 @@
+"""Exercise VASP recommendations, postprocessing and task recovery through public stdio."""
+
+import hashlib
+import itertools
+import sys
+
+import pytest
+from _mcp_test_helpers import (
+    call_mcp_tool,
+    initialize_mcp,
+    skill_example,
+    start_mcp_server,
+    write_minimal_vasp_input_set,
+)
+from jsonschema import validate
+
+
+@pytest.fixture(scope="module")
+def public(tmp_path_factory):
+    root = tmp_path_factory.mktemp("vasp-handoff")
+    evidence = tmp_path_factory.mktemp("vasp-evidence")
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(root),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+        "CHEM_COMPUTE_AUTHORITY_DB": str(evidence / "authority.sqlite3"),
+        "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
+    })
+    ids = itertools.count(10)
+
+    def call(tool, arguments):
+        return call_mcp_tool(process, tool, arguments, next(ids))
+
+    def run(name, case, *, skill="chem-vasp-real-compute-runbook", **changes):
+        example = skill_example(skill, name, case=case)
+        schema = call("chem_compute_list_tools", {
+            "server": example["server"], "tools": [name], "detail": "full",
+        })["tools"][0]["inputSchema"]
+        example["arguments"].update(changes)
+        validate(example["arguments"], schema)
+        result = call("chem_compute_call_tool", example)
+        assert result["handler_executed"] and result["call_status"] == "ok"
+        assert result["can_promote_to_success"] is False
+        return result["result"]
+
+    try:
+        initialize_mcp(process)
+        assert {"vasp", "vaspkit-vtst"} <= set(call("chem_compute_list_servers", {"compact": True})["servers"])
+        yield root, run, call
+    finally:
+        process.stdin.close()
+        process.wait(timeout=15)
+
+
+def test_wyckoff_candidate_to_input_preview(public):
+    root, run, _ = public
+    poscar = root / "POSCAR"
+    poscar.write_text("Fe\n1\n2.86 0 0\n0 2.86 0\n0 0 2.86\nFe\n2\nDirect\n0 0 0\n.5 .5 .5\n")
+    params = dict(skill="vasp-calculation-brain", workdir=str(root))
+    rec = run("vasp_recommend_task_settings", "fe_wyckoff", **params)
+    assert rec["status"] == "REVIEW"
+    afm = rec["recommendation"]["magnetic_order"]["candidates"][1]
+    preview = dict(workdir=str(root / "preview"), poscar_path=str(poscar))
+    plan = run("vasp_input_bundle_compile", "fe_seed_preview", **preview)
+    assert plan["status"] == "preview" and plan["deferred_inputs"] == ["POTCAR"]
+    assert "MAGMOM = " + afm["incar_overrides"]["MAGMOM"] in plan["files"]["INCAR"]["content"]
+    soc = run("vasp_recommend_task_settings", "fe_wyckoff", task_family="soc", **params)
+    order = soc["recommendation"]["magnetic_order"]
+    assert order["status"] == "collinear_candidate_only"
+    assert all("incar_overrides" not in seed for seed in order["candidates"])
+    blocked = run("vasp_input_bundle_compile", "fe_seed_preview", task_family="soc", **preview)
+    assert blocked["blockers"] == ["magmom_count_mismatch"]
+    assert not (root / "preview").exists()
+
+
+def test_mapped_bulk_site_moments_use_same_observed_run(public):
+    root, run, _ = public
+    bulk = root / "bulk"
+    bulk.mkdir()
+    (bulk / "POSCAR").write_text("Fe\n1\n2.86 0 0\n0 2.86 0\n0 0 2.86\nFe\n2\nDirect\n0 0 0\n.5 .5 .5\n")
+    (bulk / "INCAR").write_text("ISPIN=2\n")
+    path = bulk / "OUTCAR"
+    path.write_text(
+        "vasp.6.2\nISPIN = 2\nNIONS = 2\nIteration 1( 1)\naborting loop because EDIFF is reached\n"
+        "magnetization (x)\n# of ion   s   p   d   tot\n-----\n1 0 0 2 2\n2 0 0 -2 -2\n"
+        "-----\ntot 0 0 0 0\nVoluntary context switches: 1\n"
+    )
+    skill = "vasp-calculation-brain"
+    params = skill_example(skill, "vasp_recommend_task_settings", case="fe_bulk")["arguments"]
+    params["magnetic_order"]["bulk_workdir"] = str(bulk)
+    params["workdir"] = str(bulk)
+
+    def read():
+        sites = run("vasp_soc_magnetism_check", "collinear_sites", workdir=str(bulk))["site_magnetization"]
+        settings = run("vasp_recommend_task_settings", "fe_bulk", skill=skill, **params)
+        return sites, settings["recommendation"]["magnetic_order"]
+
+    sites, mapping = read()
+    assert sites["status"] == "ok" and sites["species"] == ["Fe", "Fe"]
+    assert sites["outcar_sha256"] == mapping["source_outcar_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert sites["moments_mu_b"] == mapping["candidates"][0]["moments_mu_b"] == [2, -2]
+    path.write_text(path.read_text() + "vasp.6.2\nIteration 1( 1)\n")
+    sites, mapping = read()
+    assert sites["status"] == mapping["status"] == "unavailable"
+    assert "moments_mu_b" not in sites and "candidates" not in mapping
+
+
+def test_next_call_reports_missing_tasks_without_submitting(public):
+    root, run, call = public
+    band = root / "03_计算" / "h3-band_01"
+    write_minimal_vasp_input_set(band)
+    (band / "INCAR").write_text("IMAGES = 3\nIBRION=3\n")
+    review = run("vasp_task_family_check", "neb_project_tasks", workdir=str(band))
+    saddle = review["details"]["saddle"]
+    assert review["scientific_qualification_status"] == "not_evaluated"
+    assert "path" in saddle["missing_task_roles"]
+    request = saddle["next_call"]
+    response = call(request["tool"], request["arguments"])
+    assert response["status"] == "partial"
+    assert response["missing_task_ids"] == request["arguments"]["task_ids"]
+
+
+def test_total_dos_rejects_partial_source_before_launch(public):
+    root, run, _ = public
+    (root / "INCAR").write_text("ISPIN=1\n")
+    (root / "DOSCAR").write_text("h\n" * 5 + "4 -1 2 2.5 1\n0 1 2\n")
+    result = run("vaspkit_run_task", "local_total_dos", workdir=str(root))
+    assert result["blockers"] == ["vaspkit_doscar_incomplete"]
+    assert result["exit_code"] is None and not result["artifacts"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX fixture executable")
+def test_legacy_gap_reads_unprinted_fermi_level_from_same_snapshot(public):
+    root, run, _ = public
+    job = root / "band"
+    job.mkdir()
+    (job / "INCAR").write_text("ISPIN=1\n")
+    (job / "DOSCAR").write_text("h\n" * 5 + "4 -1 2 2.5 1\n0 1 2\n1 2 3\n")
+    (job / "EIGENVAL").write_text("1 1 1 1\n" + "h\n"*4 + "2 1 2\n\n0 0 0 1\n1 2 1\n2 3 0\n")
+    (job / "OUTCAR").write_text("Voluntary context switches: 2\n")
+    binary = root / "vaspkit-1.3.1"
+    binary.write_text(
+        "#!/bin/sh\ncat <<'END'\nVASPKIT Version: 1.3.1\nBand Gap (eV): 1.0\n"
+        "Eigenvalue of VBM (eV): 2.0\nEigenvalue of CBM (eV): 3.0\nEND\n"
+    )
+    binary.chmod(0o700)
+    result = run("vaspkit_run_command", "local_gap", executable=str(binary), workdir=str(job))
+    assert result["status"] == "completed"
+    assert result["analysis_summary"]["fermi_energy_source"] == "DOSCAR"
+    assert result["analysis_summary"]["fermi_energy_ev"] == 2.5
