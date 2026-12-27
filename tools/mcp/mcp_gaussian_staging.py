@@ -21,6 +21,11 @@ from mcp_operation_values import file_sha256 as file_sha256
 from mcp_operation_values import optional_string as optional_string
 from mcp_operation_values import quote_linux as quote_linux
 from mcp_transfer_ports import _execute_remote_transfer_put, _prepare_authorized_stage_transfer
+from mcp_transfer_retry import checked_transfer_receipt
+
+
+def _stage_receipt(result: JsonDict | None) -> JsonDict:
+    return checked_transfer_receipt(result, require_full_output=True)
 
 
 def remote_stage_gaussian_bundle(arguments: JsonDict) -> JsonDict:
@@ -164,13 +169,18 @@ def remote_stage_gaussian_bundle(arguments: JsonDict) -> JsonDict:
             tool_id="remote-gaussian-stage-mkdir",
             side_effect_level="P3_remote_file_write",
         )
-        reused = mkdir_result.get("status") == "completed" and (
-            "__CHEM_INPUT_REUSED__ 1" in str(mkdir_result.get("stdout") or "").splitlines()
-        )
+        mkdir_result = _stage_receipt(mkdir_result)
+        markers = [line for line in str(mkdir_result.get("stdout") or "").splitlines()
+                   if line.startswith("__CHEM_INPUT_REUSED__")]
+        if mkdir_result["status"] == "completed" and markers not in (
+            ["__CHEM_INPUT_REUSED__ 0"], ["__CHEM_INPUT_REUSED__ 1"]
+        ):
+            mkdir_result = {**mkdir_result, "status": "failed", "failure_class": "stage_marker_invalid"}
+        reused = mkdir_result["status"] == "completed" and markers == ["__CHEM_INPUT_REUSED__ 1"]
         if reused:
             put_result = {"status": "completed", "reason": "matching_inputs_reused"}
         elif mkdir_result.get("status") == "completed":
-            put_result = _execute_remote_transfer_put(stage_transfer.transfer)
+            put_result = _stage_receipt(_execute_remote_transfer_put(stage_transfer.transfer))
         else:
             put_result = {"status": "skipped", "reason": "remote_stage_mkdir_failed"}
     unpack_result = (
@@ -181,9 +191,10 @@ def remote_stage_gaussian_bundle(arguments: JsonDict) -> JsonDict:
                 "\n".join(
                     [
                         "set -euo pipefail",
+                        "umask 077",
                         "trap " + quote_linux("rm -f -- " + quote_linux(remote_archive)) + " EXIT",
                         f"mkdir -p {quote_linux(resolved_remote_workdir)}",
-                        f"tar -xzf {quote_linux(remote_archive)} -C {quote_linux(resolved_remote_workdir)}",
+                        f"tar --keep-old-files --no-same-permissions -xzf {quote_linux(remote_archive)} -C {quote_linux(resolved_remote_workdir)}",
                         f"rm -f -- {quote_linux(remote_archive)}",
                     ]
                 )
@@ -196,6 +207,7 @@ def remote_stage_gaussian_bundle(arguments: JsonDict) -> JsonDict:
         if put_result.get("status") == "completed" and not reused
         else {"status": "skipped", "reason": "remote_stage_transfer_failed"}
     )
+    unpack_result = _stage_receipt(unpack_result)
     if reused:
         unpack_result = {"status": "completed", "reason": "matching_inputs_reused"}
     readback_result: JsonDict = {"status": "skipped", "reason": "remote_stage_transfer_failed"}
@@ -213,6 +225,7 @@ def remote_stage_gaussian_bundle(arguments: JsonDict) -> JsonDict:
             tool_id="remote-gaussian-stage-readback",
             side_effect_level="P3_remote_read",
         )
+        readback_result = _stage_receipt(readback_result)
         readback_files, readback_blockers = _parse_gaussian_stage_readback(
             readback_result, staged_files
         )
@@ -355,6 +368,7 @@ def _build_gaussian_stage_directory_command(
         ])
     return "\n".join([
         "set -euo pipefail",
+        "umask 077",
         f"if [ -e {quote_linux(remote_workdir)} ] || [ -L {quote_linux(remote_workdir)} ]; then",
         "  printf 'gaussian_stage_check|existing_directory\\n'",
         f"  [ -d {quote_linux(remote_workdir)} ] && [ ! -L {quote_linux(remote_workdir)} ] || exit 73",
@@ -414,7 +428,7 @@ def _build_gaussian_stage_readback_command(
             "set -euo pipefail",
             f"cd -- {quote_linux(remote_workdir)}",
             "for relative_path in " + names + "; do",
-            '  if [ ! -f "$relative_path" ]; then',
+            '  if [ ! -f "$relative_path" ] || [ -L "$relative_path" ]; then',
             "    printf 'gaussian_stage_readback_block|missing|%s\\n' \"$relative_path\" >&2",
             "    exit 74",
             "  fi",
@@ -427,12 +441,14 @@ def _build_gaussian_stage_readback_command(
 
 
 def _parse_gaussian_stage_readback(
-    result: JsonDict, expected_files: list[JsonDict]
+    result: JsonDict | None, expected_files: list[JsonDict]
 ) -> tuple[list[JsonDict], list[str]]:
     expected = {str(item["relative_path"]).replace("\\", "/"): item for item in expected_files}
     files: list[JsonDict] = []
     blockers: list[str] = []
-    if result.get("status") not in {"completed", "ok"}:
+    result = _stage_receipt(result)
+    seen = set()
+    if result["status"] != "completed":
         blockers.append("remote_stage_readback_failed")
     for raw_line in str(result.get("stdout") or "").splitlines():
         parts = raw_line.split("\t")
@@ -443,6 +459,10 @@ def _parse_gaussian_stage_readback(
         if relative_path not in expected:
             blockers.append(f"remote_stage_readback_unexpected_file:{relative_path}")
             continue
+        if relative_path in seen:
+            blockers.append(f"remote_stage_readback_duplicate_file:{relative_path}")
+            continue
+        seen.add(relative_path)
         try:
             byte_size = int(raw_size)
         except ValueError:

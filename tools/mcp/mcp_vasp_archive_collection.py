@@ -25,7 +25,9 @@ from mcp_remote_admission import (
 from mcp_remote_admission import remote_policy_block as remote_policy_block
 from mcp_remote_admission import validate_remote_authorization as validate_remote_authorization
 from mcp_transfer import _local_vasp_structure_path as _local_vasp_structure_path
+from mcp_transfer_paths import matches_explicit_source
 from mcp_transfer_ports import remote_transfer_get, resolve_remote_transfer_source
+from mcp_transfer_retry import checked_transfer_receipt
 from servers.authorization import (
     assert_no_reparse_path,
     path_in_scope,
@@ -290,9 +292,11 @@ def _authorize_vasp_archive_source(arguments, *, backend, remote_workdir, local_
     workdir_result = resolve_remote_transfer_source(
         optional_string(arguments.get("target")),
         remote_workdir,
+        remote_root=optional_string(arguments.get("remote_root")),
         timeout_seconds=int(arguments.get("timeout_seconds") or 120),
         scan_descendants=False,
     )
+    workdir_result = checked_transfer_receipt(workdir_result, require_full_output=True)
     if workdir_result.get("status") != "completed" or not workdir_result.get("path"):
         return remote_policy_block(
             failure_class="remote_read_policy",
@@ -309,6 +313,11 @@ def _authorize_vasp_archive_source(arguments, *, backend, remote_workdir, local_
             requested_remote_path=remote_workdir,
             resolved_remote_path=resolved_workdir,
             authorization=authorization,
+        )
+    if not matches_explicit_source(remote_workdir, resolved_workdir, arguments.get("remote_root")):
+        return remote_policy_block(
+            failure_class="remote_read_policy", blocker="remote_workdir_resolution_mismatch",
+            requested_remote_path=remote_workdir, resolved_remote_path=resolved_workdir,
         )
     authorization = {
         **authorization,
@@ -431,6 +440,11 @@ def _list_vasp_archive_sources(arguments, *, backend, remote_workdir, local_dir,
         tool_id="remote-list-vasp-artifacts",
         side_effect_level="P3_remote_read",
     )
+    list_result = checked_transfer_receipt(list_result, require_full_output=True)
+    if list_result["status"] != "completed":
+        return remote_policy_block(
+            failure_class="remote_read_policy", blocker="remote_listing_failed", list_result=list_result,
+        )
     existing_remote_artifacts = [
         line.strip() for line in str(list_result.get("stdout") or "").splitlines() if line.strip()
     ]
@@ -464,8 +478,10 @@ def _list_vasp_archive_sources(arguments, *, backend, remote_workdir, local_dir,
         artifact_result = resolve_remote_transfer_source(
             optional_string(arguments.get("target")),
             requested_artifact_path,
+            remote_root=optional_string(arguments.get("remote_root")),
             timeout_seconds=int(arguments.get("timeout_seconds") or 120),
         )
+        artifact_result = checked_transfer_receipt(artifact_result, require_full_output=True)
         if artifact_result.get("status") != "completed" or not artifact_result.get("path"):
             return remote_policy_block(
                 failure_class="remote_read_policy",
@@ -475,9 +491,11 @@ def _list_vasp_archive_sources(arguments, *, backend, remote_workdir, local_dir,
                 resolve_result=artifact_result,
             )
         resolved_artifact_path = str(artifact_result["path"])
-        if not remote_path_under(
-            resolved_artifact_path, remote_workdir
-        ) or is_remote_sensitive_content_name(resolved_artifact_path):
+        if (
+            not remote_path_under(resolved_artifact_path, remote_workdir)
+            or is_remote_sensitive_content_name(resolved_artifact_path)
+            or not matches_explicit_source(requested_artifact_path, resolved_artifact_path, arguments.get("remote_root"))
+        ):
             return remote_policy_block(
                 failure_class="remote_read_policy",
                 blocker="remote_artifact_outside_workdir",
@@ -504,7 +522,7 @@ def _pack_vasp_artifact_archive(arguments, *, remote_workdir, archive_template, 
             "set -e",
             f"archive=$(mktemp {quote_linux(archive_template)})",
             f"cd {quote_linux(remote_workdir)}",
-            f'tar -czf "$archive" {remote_paths}',
+            f'tar -czf "$archive" -- {remote_paths}',
             'printf "%s\\n" "$archive"',
         ]
     )
@@ -539,6 +557,7 @@ def _pack_vasp_artifact_archive(arguments, *, remote_workdir, archive_template, 
         tool_id="remote-pack-vasp-artifacts",
         side_effect_level="P4_remote_file_write",
     )
+    pack_result = checked_transfer_receipt(pack_result, require_full_output=True)
     if pack_result.get("status") != "completed":
         return remote_policy_block(
             failure_class="remote_archive_policy",
@@ -577,9 +596,11 @@ def _pack_vasp_artifact_archive(arguments, *, remote_workdir, archive_template, 
     archive_result = resolve_remote_transfer_source(
         optional_string(arguments.get("target")),
         remote_archive,
+        remote_root=optional_string(arguments.get("remote_root")),
         timeout_seconds=int(arguments.get("timeout_seconds") or 120),
         scan_descendants=False,
     )
+    archive_result = checked_transfer_receipt(archive_result, require_full_output=True)
     if archive_result.get("status") != "completed" or not archive_result.get("path"):
         return remote_policy_block(
             failure_class="remote_archive_policy",
@@ -590,6 +611,7 @@ def _pack_vasp_artifact_archive(arguments, *, remote_workdir, archive_template, 
     resolved_remote_archive = str(archive_result["path"])
     if (
         not remote_path_under(resolved_remote_archive, remote_workdir)
+        or resolved_remote_archive != remote_archive
         or re.fullmatch(
             r"\.chem_compute_vasp_artifacts\.[A-Za-z0-9]+",
             posixpath.basename(resolved_remote_archive),
@@ -612,6 +634,7 @@ def _download_vasp_artifact_archive(arguments, *, backend, local_dir, archive, e
         {
             "target": arguments.get("target"),
             "remote_path": remote_archive,
+            "remote_root": arguments.get("remote_root"),
             "local_path": str(archive),
             "allowed_local_root": str(local_dir),
             "method": "scp",
@@ -645,6 +668,7 @@ def _download_vasp_artifact_archive(arguments, *, backend, local_dir, archive, e
         tool_id="remote-cleanup-vasp-artifact-archive",
         side_effect_level="P4_remote_file_write",
     )
+    get_result = checked_transfer_receipt(get_result)
     if get_result.get("status") != "completed" or not archive.is_file():
         return {
             "status": "failed",

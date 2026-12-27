@@ -94,6 +94,8 @@ def test_remote_stage_uses_outer_wildcard_ticket_without_low_level_put_authoriza
         if kwargs["tool_id"] == "remote-gaussian-stage-readback":
             path = bundle / "h2.gjf"
             stdout = f"h2.gjf\t{path.stat().st_size}\t{server.file_sha256(path)}\n"
+        elif kwargs["tool_id"] == "remote-gaussian-stage-mkdir":
+            stdout = "__CHEM_INPUT_REUSED__ 0\n"
         else:
             stdout = ""
         return {"status": "completed", "stdout": stdout, "stderr": "", "exit_code": 0}
@@ -474,7 +476,7 @@ def test_materialize_ticket_covers_every_derived_remote_path(
     monkeypatch.setattr(
         load_mcp_module("mcp_remote_operations"),
         "run_remote_process",
-        lambda **kwargs: calls.append(kwargs) or {"status": "completed"},
+        lambda **kwargs: calls.append(kwargs) or {"status": "completed", "exit_code": 0},
     )
 
     missing = server.remote_task_materialize_dirs(base)
@@ -1527,7 +1529,7 @@ def test_remote_cancel_gaussian_job_binds_exact_scheduler_job(
     monkeypatch.setattr(
         load_mcp_module("mcp_execution_ports"),
         "run_remote_process",
-        lambda **kwargs: scheduler_calls.append(kwargs) or {"status": "completed"},
+        lambda **kwargs: scheduler_calls.append(kwargs) or {"status": "completed", "exit_code": 0},
     )
     base = {
         "target": "default",
@@ -1558,7 +1560,8 @@ def test_remote_cancel_gaussian_job_binds_exact_scheduler_job(
         {**base, "authorization_ticket_path": str(ticket)}
     )
 
-    assert allowed["status"] == "cancelled"
+    assert allowed["status"] == "cancel_requested"
+    assert allowed["scheduler_terminal_confirmed"] is False
     assert len(scheduler_calls) == 1
     script = scheduler_calls[0]["remote_command"]
     assert "squeue --local" in script and "readlink -f" in script
@@ -1571,7 +1574,10 @@ def test_remote_gaussian_scratch_check_is_read_only(monkeypatch: Any) -> None:
     monkeypatch.setattr(
         load_mcp_module("mcp_gaussian_observation"),
         "run_remote_process",
-        lambda **kwargs: calls.append(kwargs) or {"status": "completed"},
+        lambda **kwargs: calls.append(kwargs) or {
+            "status": "completed", "exit_code": 0,
+            "stdout": "resolved_scratch=/home/gengzi/yzw/security/scratch\n",
+        },
     )
 
     payload = server.remote_gaussian_scratch_check(
@@ -1612,7 +1618,7 @@ def test_remote_checksum_confines_remote_hashes_to_safe_configured_paths(
         "run_remote_process",
         lambda **kwargs: (
             checksum_calls.append(kwargs)
-            or {"status": "completed", "stdout": "abc123  result.log\n"}
+            or {"status": "completed", "stdout": f"{'a' * 64}  {safe_path}\n"}
         ),
     )
     base = {

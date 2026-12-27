@@ -58,8 +58,11 @@ def record_project_execution(arguments: JsonDict) -> JsonDict:
     resources = arguments.get("resources")
     if resources is not None and not isinstance(resources, dict):
         return {"status": "denied", "blockers": ["authorization_resource_scope_invalid"]}
-    remote_paths = arguments.get("remote_paths") or []
-    if not isinstance(remote_paths, list) or any(not optional_string(path) for path in remote_paths):
+    remote_paths = arguments.get("remote_paths", [])
+    task_path = optional_string(arguments.get("task_path"))
+    if (not isinstance(remote_paths, list)
+            or any(not isinstance(path, str) or not path.strip() for path in remote_paths)
+            or (task_path and task_path not in remote_paths)):
         return {"status": "denied", "blockers": ["project_execution_remote_paths_invalid"]}
     if event == "started":
         checked = validate_project_lease_scope(
@@ -108,7 +111,7 @@ def record_project_execution(arguments: JsonDict) -> JsonDict:
         "action": optional_string(arguments.get("action")),
         "engine": str(arguments["engine"]),
         "target": str(arguments["target"]),
-        "task_path": optional_string(arguments.get("task_path")),
+        "task_path": task_path,
         "remote_paths": list(dict.fromkeys(str(path) for path in remote_paths)),
         "resources": dict(resources or {}),
         "job_id": optional_string(arguments.get("job_id")),
@@ -159,13 +162,19 @@ def record_project_execution(arguments: JsonDict) -> JsonDict:
                     "lease_id",
                     "run_id",
                     "operation",
+                    "action",
                     "engine",
                     "target",
                     "task_path",
                     "remote_paths",
                     "resources",
                 )
-                if any(started_record.get(name) != record.get(name) for name in identity_fields):
+                # A submit can acquire its job ID after dispatch. A cancellation
+                # or adjustment must retain the already bound job identity.
+                if any(started_record.get(name) != record.get(name) for name in identity_fields) or any(
+                    started_record.get(name) and started_record[name] != record[name]
+                    for name in ("job_id", "job_ids")
+                ):
                     return {"status": "denied", "blockers": ["project_execution_identity_mismatch"]}
             flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
             descriptor = os.open(record_path, flags, 0o600)

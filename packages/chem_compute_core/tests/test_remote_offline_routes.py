@@ -74,7 +74,9 @@ if tool == "ssh":
         print("__CHEM_GAUSSIAN_PROBE__|utility_available|g16|/fixture/g16")
         print("__CHEM_GAUSSIAN_PROBE_DONE__")
         sys.exit()
-    assert str(root) in cmd or str(root) in operands, cmd[:80]
+    assert str(root) in cmd or any(
+        Path(arg).is_absolute() and Path(arg).resolve().is_relative_to(root) for arg in operands
+    ), cmd[:80]
     if "module load" in cmd:
         cmd = 'module() { [[ "$1" == "load" && "$2" == "fixture/1" ]]; }\n' + cmd
     assert not any(x in cmd for x in ("qsub", "sbatch", "scancel", "qdel", "rm -", "scontrol update"))

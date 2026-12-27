@@ -112,6 +112,7 @@ def transfer_collect_task_artifacts_with_hash(arguments: JsonDict) -> JsonDict:
         "backend": backend,
         "target": target,
         "remote_workdir": source_dir,
+        "remote_root": arguments.get("remote_root"),
         "local_dir": str(local_dir),
         "artifact_names": artifact_names,
         "timeout_seconds": timeout_seconds,
@@ -166,6 +167,7 @@ def transfer_collect_task_artifacts_with_hash(arguments: JsonDict) -> JsonDict:
                         "location": "remote",
                         "target": target,
                         "path": remote_path,
+                        "remote_root": arguments.get("remote_root"),
                         "algorithm": "sha256",
                         "timeout_seconds": timeout_seconds,
                     }

@@ -415,7 +415,9 @@ def chem_compute_real_run_cancel(arguments: JsonDict) -> JsonDict:
             "target",
             "scheduler",
             "job_id",
+            "pbs_ctime",
             "remote_workdir",
+            "remote_root",
             "authorization_ticket",
             "authorization_ticket_path",
             "timeout_seconds",
@@ -483,17 +485,25 @@ def chem_compute_real_run_cancel(arguments: JsonDict) -> JsonDict:
         arguments=target_args,
     )
     result = delegated.get("result") if isinstance(delegated.get("result"), dict) else {}
-    cancelled = delegated.get("call_status") == "ok" and result.get("status") == "cancelled"
+    status = result.get("status")
+    if status in {"BLOCK", "blocked", "denied"} or result.get("remote_scheduler_mutation_executed") is False:
+        status = "BLOCK"
+    elif status != "cancel_requested" or delegated.get("call_status") != "ok":
+        status = "cancel_unconfirmed"
+    executed = True if status == "cancel_requested" else None if status == "cancel_unconfirmed" else False
     return lifecycle_result_response(
         engine=engine,
         action="cancel",
         target_tool=target_tool,
         delegated=delegated,
         extra={
-            "status": "cancelled" if cancelled else "BLOCK",
-            "side_effects_executed": cancelled,
-            "mutating_side_effects_executed": cancelled,
-            "remote_scheduler_mutation_executed": cancelled,
+            "status": status,
+            "side_effects_executed": executed,
+            "mutating_side_effects_executed": executed,
+            "remote_scheduler_mutation_executed": executed,
+            "scheduler_terminal_confirmed": False,
+            "next_action": "review" if status == "BLOCK" else "reconcile",
+            "retry_permitted": False,
             "authorization_preserved": True,
             "claim_release_performed": False,
         },

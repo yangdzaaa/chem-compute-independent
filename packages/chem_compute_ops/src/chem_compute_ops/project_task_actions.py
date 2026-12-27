@@ -272,6 +272,7 @@ class _ProjectTaskActions:
         if receipt.get("status") == "completed" and (
             receipt.get("timed_out") or type(receipt.get("exit_code", 0)) is not int
             or receipt.get("exit_code", 0) != 0
+            or receipt.get("stderr_truncated") or receipt.get("failure_class") or receipt.get("blockers")
             or (kwargs["tool_id"] != "squeue" and receipt.get("stdout_truncated"))
         ):
             return {**receipt, "status": "unknown", "error": "scheduler_receipt_incomplete"}

@@ -21,6 +21,8 @@ from mcp_remote_admission import (
     canonical_remote_mutation_command as canonical_remote_mutation_command,
 )
 from mcp_transfer import _local_vasp_structure_path as _local_vasp_structure_path
+from mcp_transfer_paths import matches_explicit_source
+from mcp_transfer_retry import checked_transfer_receipt
 from servers.authorization import assert_no_reparse_path
 
 
@@ -332,12 +334,16 @@ def _collect_remote_named_artifacts(*, arguments, backend, source_dir, local_dir
             status="BLOCK",
             side_effect_level="P4_remote_file_write",
         )
+    root = optional_string(arguments.get("remote_root"))
     resolve_result = resolve_source(
         target,
         source_dir,
+        **({"remote_root": root} if root else {}),
         timeout_seconds=timeout_seconds,
     )
-    if resolve_result.get("status") != "completed" or not resolve_result.get("path"):
+    resolve_result = checked_transfer_receipt(resolve_result, require_full_output=True)
+    if (resolve_result["status"] != "completed" or not resolve_result.get("path")
+            or not matches_explicit_source(source_dir, resolve_result["path"], root)):
         return gaussian_boundary(
             {
                 "blockers": ["remote_source_dir_resolution_failed"],
@@ -395,6 +401,12 @@ def _collect_remote_named_artifacts(*, arguments, backend, source_dir, local_dir
         tool_id="remote-list-gaussian-artifacts",
         side_effect_level="P3_remote_read",
     )
+    list_result = checked_transfer_receipt(list_result, require_full_output=True)
+    if list_result["status"] != "completed":
+        return gaussian_boundary(
+            {"blockers": ["remote_listing_failed"], "list_result": list_result, "artifacts": []},
+            status="BLOCK", side_effect_level="P3_remote_read",
+        )
     existing = [
         line.strip() for line in str(list_result.get("stdout") or "").splitlines() if line.strip()
     ]
@@ -415,6 +427,7 @@ def _download_named_artifact_archive(*, arguments, backend, source_dir, requeste
         {
             "target": target,
             "archive_path": remote_archive,
+            "remote_root": arguments.get("remote_root"),
             "paths": existing,
             "workdir": source_dir,
             "timeout_seconds": timeout_seconds,
@@ -429,7 +442,10 @@ def _download_named_artifact_archive(*, arguments, backend, source_dir, requeste
             "project_root": arguments.get("project_root"),
         }
     )
-    if pack_result.get("status") not in {"completed", "ok"}:
+    if isinstance(pack_result, dict) and pack_result.get("status") == "ok":
+        pack_result = {**pack_result, "status": "completed"}
+    pack_result = checked_transfer_receipt(pack_result, require_full_output=True)
+    if pack_result["status"] != "completed":
         return gaussian_boundary(
             {
                 "blockers": list(pack_result.get("blockers") or ["remote_pack_failed"]),
@@ -445,12 +461,14 @@ def _download_named_artifact_archive(*, arguments, backend, source_dir, requeste
         {
             "target": target,
             "remote_path": remote_archive,
+            "remote_root": arguments.get("remote_root"),
             "local_path": str(archive),
             "allowed_local_root": str(local_dir),
             "method": "scp",
             "timeout_seconds": timeout_seconds,
         }
     )
+    get_result = checked_transfer_receipt(get_result)
     if get_result.get("status") != "completed" or not archive.is_file():
         return gaussian_boundary(
             {
