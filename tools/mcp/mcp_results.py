@@ -31,11 +31,22 @@ def canonical_mcp_error(
     }
 
 
+def _submission_result(payload: JsonDict) -> JsonDict:
+    """Find the delegated receipt in a lifecycle or project submit response."""
+    if payload.get("action") != "submit":
+        return payload
+    details = payload.get("details")
+    if isinstance(details, dict) and isinstance(details.get("submission"), dict):
+        return details["submission"]
+    result = payload.get("result")
+    return result if isinstance(result, dict) else payload
+
+
 def mcp_business_result_status(payload: JsonDict) -> str:
     gate = payload.get("gate")
     gate_status = gate.get("status") if isinstance(gate, dict) else None
     raw_status = (
-        str(payload.get("status") or payload.get("call_status") or gate_status or "")
+        str(payload.get("status") or payload.get("call_status") or gate_status or payload.get("gate_status") or "")
         .strip()
         .lower()
     )
@@ -43,7 +54,14 @@ def mcp_business_result_status(payload: JsonDict) -> str:
         return "blocked"
     # A lifecycle REVIEW can wrap an unconfirmed submission or a failed
     # readback of a job already accepted by the scheduler.
-    target = payload.get("target_result_status") if payload.get("action") == "submit" else None
+    submission = _submission_result(payload)
+    target = ""
+    if payload.get("action") == "submit":
+        if raw_status in {"cancelled", "canceled"}:
+            return "failed"
+        nested_status = submission.get("status") if submission is not payload else None
+        target = str(nested_status or payload.get("target_result_status") or "").strip().lower()
+    blockers = submission.get("blockers")
     if raw_status in {
         "error",
         "fail",
@@ -84,7 +102,10 @@ def mcp_business_result_status(payload: JsonDict) -> str:
         or payload.get("completeness") == "partial"
         or payload.get("submission_uncertain") is True
         or payload.get("scheduler_submit_outcome_known") is False
-        or target == "submission_result_unknown"
+        or target in {"submission_result_unknown", "uncertain"}
+        or submission.get("submission_uncertain") is True
+        or submission.get("scheduler_submit_outcome_known") is False
+        or (isinstance(blockers, (list, tuple)) and "scheduler_receipt_unconfirmed" in blockers)
     ):
         return "partial"
     if raw_status and raw_status != "unknown":
@@ -187,8 +208,10 @@ def _compact_vasp_submission_receipt(submission: JsonDict) -> JsonDict:
             "scheduler_submit_outcome_known",
             "resubmission_permitted",
             "failure_reason",
+            "evidence_ref",
             "retry_permitted",
             "next_action",
+            "next_step",
             "recording_error",
             "reviewed_slurm_script_sha256",
             "submitted_script_sha256",
@@ -204,6 +227,11 @@ def _compact_vasp_submission_receipt(submission: JsonDict) -> JsonDict:
         )
         if key in submission
     }
+    request = submission.get("request")
+    if isinstance(request, dict) and "submission_locator" in request:
+        receipt["request"] = {
+            key: request[key] for key in ("request_id", "submission_locator", "submission_ref") if key in request
+        }
     if structure:
         receipt["structure"] = {
             key: structure[key]
@@ -343,6 +371,10 @@ def _compact_project_receipt(payload: JsonDict) -> JsonDict:
             }
         return receipt
     if payload.get("action") == "submit":
+        # A reused job ID also occurs on failed terminal jobs and uncertain
+        # submissions. Keep the recovery instructions in those receipts.
+        if mcp_business_result_status(payload) != "ok":
+            return dict(payload)
         reused = payload.get("submission_reused") is True
         if payload.get("job_id") and (status in {"submitted", "already_running"} or reused):
             receipt = {key: payload[key] for key in ("status", "task_id", "job_id")}

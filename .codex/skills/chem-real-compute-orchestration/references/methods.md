@@ -20,6 +20,10 @@ This example is for an isolated adapter test with the submission factory disable
 
 ### Check for an existing job before a retry
 
+For routed calls inspect `call_status`, `result_status` and the original scheduler receipt separately. A completed request can return `partial` for `submission_result_unknown` or `scheduler_receipt_unconfirmed`. A failed readback (`failed_after_submit`) returns `failed` even if the scheduler accepted a job. An explicit block stays blocked. A reused job ID can identify an earlier failed or cancelled run.
+
+Before retrying, match the original request ID, workdir, submitted script digest and job ID against queue and accounting records. Use `details.submission` on project receipts. Retain `failure_reason`, `next_step` or `next_action` and honor any `retry_permitted=false` or `resubmission_permitted=false`. For a preview use its existing reference to read the whole submission record. Do not repeat the submit operation to expand a receipt.
+
 Pass an identifiable task and the relevant active jobs and ledger rows. This local example sends no scheduler request. `COMPLETING`, suspended and requeued jobs still block a repeat submission. For a matching job with an uncertain or truncated state, reconcile its identity and current scheduler status before retrying. A clear result describes only the supplied rows and grants no execution authority.
 
 ```json mcp=chem_compute_campaign_idempotency_check case=displaced-task
@@ -28,7 +32,11 @@ Pass an identifiable task and the relevant active jobs and ledger rows. This loc
 
 ### Local diagnostics and discovery
 
-For `codex_ops_read_config_snippet` use a public bare key or table name. Set `context_lines=0` for matching lines only. The default is three and the maximum is twenty. Values and comments are redacted. On `format_error` check TOML syntax locally and keep private values out of error reports.
+Use `codex_ops_list_mcp_config` to list top-level server names. For `codex_ops_read_config_snippet` choose a nonblank public bare key or table name. Set `context_lines=0` for matching lines only. The default is three and the maximum is twenty. Values and comments are redacted. An empty search result can be valid. For `missing` or `invalid_configuration` check the local file location and access with `codex_ops_profile`. On `format_error` check TOML syntax locally and keep private values out of error reports.
+
+```json mcp=codex_ops_read_config_snippet case=config-marker
+{"server":"codex-ops","tool":"codex_ops_read_config_snippet","arguments":{"marker":"mcp_servers","context_lines":0}}
+```
 
 With `stage=analyze`, the `md` and `chem_md_mcp` aliases resolve to `md-analysis`. Use the returned canonical route. In summary mode `tool_count` counts definitions sent in full. When reported, `reused_tool_count` and `invalidated_tool_count` tell you how many rows to restore or discard using the corresponding arrays in `structuredContent`. Only advertise versions for definitions and results you still hold. For a small inline read, cached execution reuse can cost more than running it again. Use `unsuccessful_items` and `schema_errors` to identify affected rows before retrying.
 
@@ -70,7 +78,13 @@ For SevenNet and MatterSim use the local project task lifecycle with one CPU pro
 
 ## MCP discovery and cached responses
 
+For `vasp_parameter_reason_coverage` or `gaussian_parameter_reason_coverage`, read `gate_status` and `missing_parameters`. Missing reasons or sources produce `result_status="blocked"`. Supply the actual reasons and decision references, or the applicable manual reproduction contract, and repeat the audit. A pass applies only to the parameter rationale. See the [Gaussian IRC example](../../chem-gaussian-real-compute-runbook/SKILL.md#parameter-reason-gate).
+
+On direct monitor reads, select the required columns and keep the job identity, `workdir`, `force_source` and freshness evidence with the values. A partial result or unknown source requires checking the full observation before inferring convergence. For cached values explicitly request the diagnostic fields needed for a decision.
+
 In assist and reproducible modes each server has a reserved catalog index slot, separate from named schemas. Controlled mode skips the disk cache. A cache miss rebuilds the definition from the current registry. `catalog_cache_hits` counts reused indexes only. Verify execution with the requested tool's own receipt.
+
+In controlled mode, discovery can still summarize definitions. Local batch replies retain the complete text even when `text_mode="summary"` was requested. Read the individual rows under `result.items` and use `unsuccessful_ids` to locate failures. Do not expect result versions or execution reuse in this mode. A client with a bounded response may still receive a cached reference for a large reply.
 
 Use `chem_compute_list_servers` for routes and `chem_compute_list_tools` for definitions. A summary identifies eligible batch tools. Use `detail="input"` before constructing requests. Full discovery includes schema-valid examples when available. An empty `examples` list means the arguments must be assembled from the schema and actual project inputs. Never treat example values as execution authorization.
 

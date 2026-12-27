@@ -62,7 +62,7 @@ def tools() -> list[ToolSpec]:
             ),
             input_schema=object_schema(
                 {
-                    "marker": {"type": "string"},
+                    "marker": {"type": "string", "pattern": r"\S"},
                     "context_lines": {"type": "integer", "minimum": 0, "maximum": 20, "default": 3},
                 },
                 required=["marker"],
@@ -82,20 +82,29 @@ def codex_ops_profile(_arguments: JsonDict) -> JsonDict:
     }
 
 
-def codex_ops_list_mcp_config(_arguments: JsonDict) -> JsonDict:
-    # Header-like text can occur inside private multiline values. Only expose
-    # actual server table names, never lines of unparsed configuration.
+def _read_config() -> tuple[str, str, JsonDict]:
     try:
-        tables = tomllib.loads(CODEX_CONFIG.read_text(encoding="utf-8")).get("mcp_servers", {})
+        if not stat.S_ISREG(CODEX_CONFIG.stat().st_mode):
+            return "invalid_configuration", "", {}
+        text = CODEX_CONFIG.read_text(encoding="utf-8")
+        return "ok", text, tomllib.loads(text)
     except FileNotFoundError:
-        tables = {}
+        return "missing", "", {}
+    except OSError:
+        return "invalid_configuration", "", {}
     except (tomllib.TOMLDecodeError, UnicodeDecodeError):
-        tables = None
+        return "format_error", "", {}
+
+
+def codex_ops_list_mcp_config(_arguments: JsonDict) -> JsonDict:
+    # Only expose actual server table names, never lines of unparsed configuration.
+    status, _, config = _read_config()
+    tables = config.get("mcp_servers", {})
     if not isinstance(tables, dict) or not all(isinstance(value, dict) for value in tables.values()):
-        return {"status": "format_error", "config_path": str(CODEX_CONFIG), "server_count": 0, "servers": []}
+        status, tables = "format_error", {}
     servers = list(tables)
     return {
-        "status": "ok",
+        "status": status,
         "config_path": str(CODEX_CONFIG),
         "server_count": len(servers),
         "servers": servers,
@@ -143,7 +152,7 @@ def codex_ops_check_wrapper(arguments: JsonDict) -> JsonDict:
         info = resolved.stat()
     except (FileNotFoundError, NotADirectoryError):
         info = None
-    except (ValueError, RuntimeError):
+    except (OSError, ValueError, RuntimeError):
         return {"status": "invalid", "script": script, "exists": None, "size": None}
     exists = info is not None and stat.S_ISREG(info.st_mode)
     return {
@@ -155,37 +164,51 @@ def codex_ops_check_wrapper(arguments: JsonDict) -> JsonDict:
     }
 
 
+# Apply only after tomllib validation. Mask all strings, including a triple
+# quote or a comment marker inside another string, without shifting line numbers.
+_TOML_LITERAL = re.compile(
+    r'#[^\n]*'
+    r'|"""(?:\\[\s\S]|(?!""")[^\\])*"{3,5}'
+    r"|'''[\s\S]*?'{3,5}"
+    r'|"(?:\\.|[^"\\])*"'
+    r"|'[^']*'"
+)
+
+
 def _config_outline(text: str) -> list[tuple[str, str]]:
     """Pair searchable TOML names with redacted display lines at the original offsets."""
-    config = tomllib.loads(text)
-    table = config
+    outline = _TOML_LITERAL.sub(lambda m: "" if m[0].startswith("#") else "*" + "\n" * m[0].count("\n"), text)
     lines = []
-    for line in text.splitlines():
-        # Multiline values can themselves contain text that looks like a key or header.
-        header = re.fullmatch(r"\s*\[([a-zA-Z0-9_.-]+)\]\s*(?:#.*)?", line)
+    depth = 0
+    for line, original in zip(outline.split("\n"), text.split("\n"), strict=True):
+        # A numeric array element such as [123] also looks like a table.
+        in_array = depth > 0
+        depth += line.count("[") - line.count("]")
+        if in_array:
+            lines.append(("", "[redacted]" if original.strip() else ""))
+            continue
+        header = re.fullmatch(r"\s*\[([a-zA-Z0-9_.-]+)\]\s*", line)
         if header:
-            table = config
-            for part in header[1].split("."):
-                table = table.get(part) if isinstance(table, dict) else None
-            if isinstance(table, dict):
-                name = f"[{header[1]}]"
-                lines.append((name, name))
-                continue
+            name = f"[{header[1]}]"
+            lines.append((name, name))
+            continue
         field = re.match(r"\s*([a-zA-Z0-9_-]+)\s*=", line)
-        if field and isinstance(table, dict) and field[1] in table:
+        if field:
             lines.append((field[1], f"{field[1]} = [redacted]"))
         else:
-            lines.append(("", "[redacted]" if line.strip() else ""))
+            lines.append(("", "[redacted]" if original.strip() else ""))
+    if text.endswith("\n"):
+        lines.pop()
     return lines
 
 
 def codex_ops_read_config_snippet(arguments: JsonDict) -> JsonDict:
     marker = str(arguments["marker"])
     context = int(arguments.get("context_lines", 3))
-    try:
-        lines = _config_outline(CODEX_CONFIG.read_text(encoding="utf-8"))
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError):
-        return {"status": "format_error", "marker": marker, "match_count": 0, "snippets": []}
+    status, text, _ = _read_config()
+    if status != "ok":
+        return {"status": status, "marker": marker, "match_count": 0, "snippets": []}
+    lines = _config_outline(text)
     matches = [index for index, (name, _) in enumerate(lines) if name and marker in name]
     snippets = []
     for index in matches[:5]:

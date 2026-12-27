@@ -5,11 +5,12 @@ import pytest
 from _mcp_router_helpers import load_mcp_module
 from _submission_lifecycle_cases import _handler_submit
 from _submission_lifecycle_cases import submission_case as submission_case
+from chem_compute_core.execution_mode import execution_mode_scope
 from chem_compute_ops.ssh_slurm_runner import RemoteCommandResult
 from jsonschema import Draft202012Validator
 
 
-def test_unconfirmed_submit_is_partial_even_when_the_transport_completed(submission_case, monkeypatch):
+def test_unconfirmed_submit_is_partial_even_when_the_transport_completed(submission_case, monkeypatch, tmp_path):
     case = submission_case
     router = load_mcp_module("mcp_router_call")
     call = router.chem_compute_call_tool
@@ -35,6 +36,30 @@ def test_unconfirmed_submit_is_partial_even_when_the_transport_completed(submiss
     assert delegated["status"] == delegated["result_status"] == "partial"
     assert not delegated["can_promote_to_success"]
     assert case.server.mcp_business_result_status(outer) in {"partial", "blocked"}
+    with execution_mode_scope("assist"):
+        project = load_mcp_module("mcp_project_context")._project_facade_projection(
+            action="submit", project_root=tmp_path, task_id="fixture", engine="vasp",
+            workdir=tmp_path, backend="remote", execution_allowed=True, delegated=outer,
+        )
+    compact = case.server.mcp_success_call_result(project).structuredContent
+    assert compact["status"] == "uncertain" and compact["retry_permitted"] is False
+    assert compact["next_action"] == "reconcile"
+    submitted = compact["details"]["submission"]
+    assert submitted["request"] == case.request.model_dump(mode="json")
+    assert submitted["failure_reason"] == result["failure_reason"]
+    assert submitted["resubmission_permitted"] is False
+    assert "saga" not in submitted and "runner_result" not in submitted
+    # Stress the bounded response path without a second submission.
+    large = dict(project, warnings=["fixture " * 5000])
+    delivery = load_mcp_module("mcp_delivery")
+    preview = delivery.bounded_reply(case.server.mcp_success_call_result(large)).structuredContent
+    assert preview["status"] == "uncertain" and preview["submission_uncertain"]
+    assert preview["next_action"] == "reconcile" and preview["retry_permitted"] is False
+    ref = preview["delivery"]["next_call"]["arguments"]
+    read = call(dict(ref, result_path=["details", "submission"]))
+    assert read["result"]["source_status"] == "uncertain" and read["result"]["value"] == submitted
+    assert read["result"]["can_promote_to_success"] is False
+    assert len(case.executor.calls) == 1
 
 
 @pytest.mark.parametrize("receipt, expected", [
@@ -43,6 +68,10 @@ def test_unconfirmed_submit_is_partial_even_when_the_transport_completed(submiss
     ({"status": "REVIEW", "scheduler_submit_outcome_known": False}, "partial"),
     ({"status": "REVIEW", "action": "submit", "target_result_status": "failed_after_submit"}, "failed"),
     ({"status": "REVIEW", "action": "submit", "target_result_status": "submission_result_unknown"}, "partial"),
+    ({"status": "REVIEW", "action": "submit", "result": {"scheduler_submit_outcome_known": False}}, "partial"),
+    ({"status": "ok", "action": "submit", "result": {"submission_uncertain": True}}, "partial"),
+    ({"status": "cancelled", "action": "cancel"}, "ok"),
+    ({"status": "ok", "gate_status": "BLOCK"}, "ok"),
     ({"status": "BLOCK", "scheduler_submit_outcome_known": False}, "blocked"),
     ({"status": "unknown"}, "unknown"),
     ({"status": "evidence_recorded", "submission_performed": True}, "ok"),
@@ -77,8 +106,16 @@ def test_submission_digest_and_preparation_facts_survive_receipt_projection():
             "files": {"POSCAR": {"sha256": "d" * 64, "content": large}},
         },
     }
-    prepare = _facade("prepare", status="prepared", prepare_stages={"submission_preflight": submission})
-    compact = render(prepare).structuredContent["prepare_stages"]["submission_preflight"]
+    stages = {
+        "submission_preflight": submission,
+        "local_check": {"status": "ok", "readback_verified": True, "raw": large},
+        "neb_review": {"status": "review", "path_sha256": "c" * 64, "warnings": ["check_images"], "raw": large},
+    }
+    prepare = _facade("prepare", status="prepared", prepare_stages=stages)
+    prepared = render(prepare).structuredContent["prepare_stages"]
+    assert prepared["local_check"] == {"status": "ok", "readback_verified": True}
+    assert prepared["neb_review"] == {"status": "review", "path_sha256": "c" * 64, "warnings": ["check_images"]}
+    compact = prepared["submission_preflight"]
     assert compact["structure"] == {"atom_count": 3, "fixed_atom_count": 1}
     assert compact["jobsub"] == {"profile": "fixture", "script_filename": "job.sh"}
     assert compact["adsorption_centering"] == {
@@ -154,3 +191,88 @@ def test_partial_single_request_in_summary_mode_keeps_diagnostics():
     reply = results.mcp_success_call_result(response, summarize_local_read_text=True)
     assert json.loads(reply.content[0].text) == reply.structuredContent
     assert reply.structuredContent["result"] == result
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled", "uncertain", "submission_result_unknown"])
+def test_reused_non_success_job_keeps_reconciliation_evidence(status):
+    results = load_mcp_module("mcp_results")
+    details = {"submission": {
+        "status": status, "scheduler_job_id": "123", "resubmission_permitted": False,
+        "failure_reason": "readback", "submitted_script_sha256": "a" * 64,
+        "scheduler_submit_outcome_known": status in {"failed", "cancelled"},
+    }}
+    payload = _facade(
+        "submit", status=status, submission_reused=True, job_id="123",
+        retry_permitted=False, next_action="reconcile", blockers=["check_job"],
+        details=details,
+    )
+    expected = "failed" if status in {"failed", "cancelled"} else "partial"
+    assert results.mcp_business_result_status(payload) == expected
+    for full in (False, True):
+        reply = results.mcp_success_call_result(payload, full_receipt=full)
+        data = reply.structuredContent
+        assert data["job_id"] == "123" and data["submission_reused"] is True
+        assert data["blockers"] == ["check_job"] and data["next_action"] == "reconcile"
+        assert data["retry_permitted"] is False and data["details"] == details
+        assert json.loads(reply.content[0].text) == data
+        schema = load_mcp_module("mcp_schemas").project_facade_output_schema(compact_submit=True)
+        Draft202012Validator(schema).validate(data)
+
+
+def test_fields_do_not_hide_scheduler_only_identity_or_reconciliation_instructions():
+    router = load_mcp_module("mcp_router_call")
+    payload = {"status": "evidence_recorded", "scheduler_job_id": "521",
+               "submitted_script_sha256": "a" * 64, "resubmission_permitted": False}
+    response = {"status": "ok", "result_status": "ok", "result": payload}
+    router._select_fields(response, ["status"])
+    assert response["result"] == payload and "selection" not in response
+
+
+def test_gaussian_unconfirmed_local_fixture_keeps_diagnostics_at_every_layer(tmp_path):
+    from types import SimpleNamespace
+
+    module = load_mcp_module("mcp_gaussian_submission")
+    admission = SimpleNamespace(raw_workdir=tmp_path, script_name="run.sh", provenance_name="run.json")
+    result = module._submit_local_canonical_gaussian(
+        {"fixture_sbatch_stdout": "warning: 2 cpus"}, admission, None, None,
+    )
+    assert result["status"] == "REVIEW" and not list(tmp_path.iterdir())
+    lifecycle = {"action": "submit", "status": "REVIEW", "result": result, "target_result_status": "REVIEW"}
+    project = _facade("submit", status="review", details={"submission": result})
+    results = load_mcp_module("mcp_results")
+    for layer in (result, lifecycle, project):
+        assert results.mcp_business_result_status(layer) == "partial"
+    short = results.mcp_success_call_result(project).structuredContent["details"]["submission"]
+    assert short["next_step"] == result["next_step"]
+    assert short["workdir"] == str(tmp_path) and short["resubmission_permitted"] is False
+    assert short["blockers"] == ["scheduler_receipt_unconfirmed"]
+
+
+def test_accepted_job_does_not_hide_a_failed_readback():
+    results = load_mcp_module("mcp_results")
+    details = {"submission": {"status": "failed_after_submit", "scheduler_job_id": "987",
+                              "submission_performed": True, "failure_reason": "invalid_job_start",
+                              "resubmission_permitted": False, "evidence_ref": "fixture/record"}}
+    project = _facade("submit", status="submitted", job_id="987", scheduler_accepted=True, details=details)
+    assert results.mcp_business_result_status(project) == "failed"
+    receipt = results.mcp_success_call_result(project).structuredContent
+    assert receipt["scheduler_accepted"] and receipt["job_id"] == "987"
+    assert receipt["details"] == details and not receipt["can_promote_to_success"]
+
+
+def test_failed_status_distinguishes_incomplete_log_scan_from_confirmed_cause():
+    render = load_mcp_module("mcp_results").mcp_success_call_result
+    diagnosis = {
+        "status": "review", "scheduler_exit_code": "1:0", "phase": "startup",
+        "root_cause_confirmed": False, "signal_scan_complete": False,
+        "next_action": "inspect_log", "retry_performed": False,
+    }
+    payload = _facade(
+        "status", status="failed", job_id="123", job_summary={"status": "failed"},
+        details={"failure_diagnosis": dict(diagnosis, stderr_tail="large" * 3000)},
+    )
+    short = render(payload).structuredContent
+    assert short["failure_diagnosis"] == diagnosis
+    assert short["job_id"] == "123" and short["can_promote_to_success"] is False
+    full = render(payload, full_receipt=True).structuredContent
+    assert full["details"]["failure_diagnosis"]["stderr_tail"] == "large" * 3000
