@@ -577,7 +577,9 @@ def _normalize_submission_request(arguments, result, *, render_only, plan_only):
         "target": target,
         "workdir": workdir,
         "remote_root": root,
-        "resources": {**resources, "mem": resources.get("mem")},
+        # Adding an absent memory key breaks the caller's exact receipt
+        # binding and causes an attempt to record the same submission twice.
+        "resources": dict(resources),
     }
     has_lease = bool(checked.get("project_lease_path") or checked.get("lease_id"))
     if has_lease:

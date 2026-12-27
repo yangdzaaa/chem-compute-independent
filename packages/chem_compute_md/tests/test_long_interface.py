@@ -11,7 +11,7 @@ def series(tmp_path):
         "system\n4\n    1ELE     AU    1   0.000   0.000   0.000\n    2MOL      C    2   0.100   0.100   0.100\n    2MOL      N    3   0.200   0.100   0.100\n    3SOL      O    4   0.200   0.500   0.500\n 2 2 2\n"
     )
 
-    def write(name, idx, bad=False, spacing=0.25):
+    def write(name, idx, bad=False, spacing=0.25, pair_dx=0.1):
         path = str(tmp_path / name)
         ids = np.array(idx)
         xyz = np.array(
@@ -19,7 +19,7 @@ def series(tmp_path):
                 [
                     [0, 0, 0],
                     [0.1 * i, 0, 0.2 if i % 4 else 0.55],
-                    [0.1 * i + 0.1, 0, 0.4],
+                    [0.1 * i + pair_dx, 0, 0.4],
                     [1, 1, 1],
                 ]
                 for i in idx
@@ -1356,8 +1356,8 @@ def test_window_pairs(series):
 
     args, write = series
     windows = [
-        dict(path=write(name, range(64)), center=center, k=10)
-        for name, center in [("a.xtc", 0.1), ("b.trr", 0.3)]
+        dict(path=write("a.xtc", range(64)), center=0.1, k=10),
+        dict(path=write("b.trr", range(64), pair_dx=0.12), center=0.3, k=10),
     ]
     data = dict(
         trajectory_windows=windows,
@@ -1405,6 +1405,9 @@ def test_window_pairs(series):
         )
     with pytest.raises(ValueError, match="reused"):
         profile(**(data | dict(trajectory_windows=[windows[0], windows[0]])))
+    duplicate = windows[1] | dict(path=write("duplicate.trr", range(64)))
+    with pytest.raises(ValueError, match="reused umbrella trajectory"):
+        profile(**(data | dict(trajectory_windows=[windows[0], duplicate])))
 
 
 def test_engine_units(series, tmp_path):

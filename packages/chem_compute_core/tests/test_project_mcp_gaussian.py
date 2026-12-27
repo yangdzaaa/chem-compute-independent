@@ -1018,11 +1018,21 @@ def test_gaussian_expert_mcp_renders_parses_gates_and_recovers(tmp_path: Path) -
         assert failure["status"] == "ok"
         assert failure["failure_class"] in {"link9999", "unknown_failure"}
 
-        recovery = call_mcp_tool(
+        conflict = call_mcp_tool(
             process,
             "gaussian_recovery_plan",
             {"failure_class": "scf_convergence", "path": str(log)},
             5,
+        )
+        assert conflict["status"] == "BLOCK" and not conflict["options"]
+        assert "gaussian_recovery_failure_class_conflict" in conflict["blockers"]
+        failed = tmp_path / "water_scf_failure.log"
+        failed.write_text("Convergence failure -- run terminated.\nError termination via Lnk1e in l502.exe\n")
+        recovery = call_mcp_tool(
+            process,
+            "gaussian_recovery_plan",
+            {"failure_class": "scf_convergence", "path": str(failed)},
+            6,
         )
         assert recovery["status"] == "ok"
         assert recovery["options"]

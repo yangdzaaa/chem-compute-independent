@@ -7,6 +7,7 @@ import os
 import shlex
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from _mcp_test_helpers import import_vasp_server, write_minimal_vasp_input_set
@@ -263,6 +264,11 @@ def test_retry_protocol(recorded_band, tmp_path):
         request["arguments"]["project_lease_path"] = lease["lease_path"]
         attempted = call_mcp_tool(process, "chem_compute_call_tool", request, 5)["result"]
         assert attempted.get("status") == "uncertain", attempted.get("blockers")
+        log = Path(lease["lease_path"]).with_name("isolated-band.project-execution.jsonl")
+        events = [row for line in log.read_text().splitlines()
+                  if (row := json.loads(line))["operation"] == "submit"]
+        assert [row["status"] for row in events] == ["started", "uncertain"]
+        assert events[0]["run_id"] == events[1]["run_id"]
         submitted, = job.parent.glob("*/retry-script")
         assert "ulimit -S -s unlimited" in submitted.read_text()
         assert "LSCALAPACK = .FALSE." in (submitted.parent / "INCAR").read_text()

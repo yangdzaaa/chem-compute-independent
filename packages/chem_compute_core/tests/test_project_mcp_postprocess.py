@@ -415,8 +415,9 @@ def test_projected_dos_uses_version_specific_local_and_remote_inputs(
 
     local_workdir = tmp_path / "local-results"
     local_workdir.mkdir()
+    doscar = "1 1 1 0\n10 1 1 1 0.5\n1e-4\nCAR\nCu\n1 0 2 1 1\n0 0 0\n1 1 1\n"
     for name, contents in {
-        "DOSCAR": "local DOS data\n",
+        "DOSCAR": doscar,
         "INCAR": "ISPIN = 1\n",
         "POSCAR": "local structure\n",
     }.items():
@@ -452,7 +453,7 @@ def test_projected_dos_uses_version_specific_local_and_remote_inputs(
     remote_workdir.mkdir(parents=True)
     raw_doscar = "remote DOSCAR payload must remain on the cluster\n"
     for name, contents in {
-        "DOSCAR": raw_doscar,
+        "DOSCAR": doscar.replace("Cu\n", raw_doscar),
         "INCAR": "ISPIN = 1\n",
         "POSCAR": "remote structure\n",
     }.items():

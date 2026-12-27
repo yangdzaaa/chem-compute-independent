@@ -437,17 +437,26 @@ def test_reissued_current_ticket_cannot_bypass_parent_collection_limits(accepted
     _change(c["lease"], **changes)
     # Reissue from the actual current parent: do not mistake a stale parent hash
     # or stale issuer ID denial for validation of the specific parent limit.
+    if fault == "artifact_glob":
+        too_broad = c["base"]["authorization"].issue_project_operation_ticket(
+            c["args"], action="run.collect", engine="vasp", operation="collect",
+            target="synthetic.invalid",
+            remote_paths=[c["handle"].remote_execution_binding.remote_workdir],
+            expected_artifacts=list(_COLLECT_FILES),
+            command_candidates=c["commands"]["run.collect"],
+        )
+        assert too_broad["status"] == "denied" and not too_broad["ticket_path"]
+        assert "authorization_artifact_scope_exceeded" in too_broad["blockers"]
+    requested = (changes["expected_artifacts"] if fault in {"artifacts", "artifact_glob"}
+                 else list(_COLLECT_FILES))
     issued = c["base"]["authorization"].issue_project_operation_ticket(
-        {
-            **c["args"],
-            **({"expected_artifacts": ["OUTCAR"]} if fault == "artifacts" else {}),
-        },
+        {**c["args"], "expected_artifacts": requested},
         action="run.collect",
         engine="vasp",
         operation="collect",
         target="synthetic.invalid",
         remote_paths=[c["handle"].remote_execution_binding.remote_workdir],
-        expected_artifacts=["OUTCAR"] if fault == "artifacts" else list(_COLLECT_FILES),
+        expected_artifacts=requested,
         command_candidates=c["commands"]["run.collect"],
     )
     if fault == "malformed_artifacts":

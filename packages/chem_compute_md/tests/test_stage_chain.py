@@ -194,6 +194,10 @@ def test_pipeline(tmp_path):
     stub = """gmx() {
       local cmd=$1
       shift
+      if [[ $cmd == energy ]]; then
+        local term end
+        read -r term && read -r end && [[ $term == Density && $end == 0 ]] || return 66
+      fi
       while (( $# )); do
         case "$1" in
           -o) if [[ $cmd == energy ]]; then

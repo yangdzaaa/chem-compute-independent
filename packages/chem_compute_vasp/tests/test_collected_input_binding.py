@@ -43,6 +43,8 @@ def with_inputs(original):
     # Keep the collected fixture's three atoms, but provide all geometry explicitly.
     payload["canonical_structure"]["element_symbols"] = ["Pt", "Pt", "H"]
     payload["coordinate_set"]["atom_labels"] = ["Pt", "Pt", "H"]
+    payload["incar_tags"]["MAGMOM"] = "1 2 0"
+    payload["parameter_reasons"]["MAGMOM"] = "按合成样例的 Pt Pt H 顺序设置两个不同的金属初始磁矩和零氢初始磁矩。"
     payload["coordinate_set"]["coordinates"] = [[0, 0, 0], [0.5, 0.5, 0.1], [0.25, 0.25, 0.4]]
     payload["selective_dynamics_flags"] = [
         [False, False, False],
