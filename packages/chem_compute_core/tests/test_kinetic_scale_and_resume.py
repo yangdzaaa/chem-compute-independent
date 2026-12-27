@@ -104,13 +104,17 @@ def test_staged_fit_rejects_nonphysical_cache_and_preserves_good_checkpoint(run)
     assert partial["forward_solves"] == 1
     for kind in (
         "negative", "time", "gas", "resolution", "steady", "cache", "duplicate", "balance", "grid",
-        "malformed_sample",
+        "malformed_sample", "none", "overflow",
     ):
         checkpoint = deepcopy(original)
         active = checkpoint["active"]
         key, value = next(iter(active["solves"].items()))
         reason = "invalid_checkpoint_active_unit"
-        if kind == "negative":
+        if kind == "none":
+            value["history"][0]["residual_s_inv"] = None
+        elif kind == "overflow":
+            value["history"][0]["residual_resolution_s_inv"] = 10**400
+        elif kind == "negative":
             value["coverage"]["*"] = -1
         elif kind == "malformed_sample":
             value["history"][0] = None
@@ -138,6 +142,30 @@ def test_staged_fit_rejects_nonphysical_cache_and_preserves_good_checkpoint(run)
     straight = run(handoff | {"max_forward_solves": 2}, status="partial")
     assert resumed["checkpoint"]["active"] == straight["checkpoint"]["active"]
     assert resumed["reused_forward_solves"] >= 1
+
+
+def test_same_grid_different_solve_or_species_result_cannot_be_replayed(run):
+    handoff = example("correlated_adsorption")
+    handoff["max_forward_solves"] = 2
+    original = run(handoff, status="partial")["checkpoint"]
+    for defect in ("swap", "coverage", "yield"):
+        checkpoint = deepcopy(original)
+        solves = checkpoint["active"]["solves"]
+        first, second = solves
+        assert solves[first]["coverage"] != solves[second]["coverage"]
+        if defect == "swap":
+            solves[first], solves[second] = solves[second], solves[first]
+        elif defect == "coverage":
+            coverage = solves[first]["coverage"]
+            coverage["*"], coverage["X*"] = coverage["X*"], coverage["*"]
+        else:
+            solves[first]["yield_per_site"]["CO"] = -77
+        checkpoint.pop("sha256")
+        checkpoint["sha256"] = digest(checkpoint, stream=True)
+        run(handoff | {"checkpoint": checkpoint}, "checkpoint_solve_binding_mismatch")
+    resumed = run(handoff | {"checkpoint": original}, status="partial")
+    straight = run(handoff | {"max_forward_solves": 4}, status="partial")
+    assert resumed["checkpoint"]["active"] == straight["checkpoint"]["active"]
 
 
 def test_fit_requires_physical_observation_units_windows_and_parameter_bounds(run):

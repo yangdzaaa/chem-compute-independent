@@ -15,9 +15,10 @@ import json
 import math
 import sys
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Set
 from copy import deepcopy
 from inspect import getsource
+from typing import TypeGuard
 
 import numpy as np
 import scipy
@@ -1002,18 +1003,21 @@ def _systematic_bias(folds, validation):
     )
 
 
-def _valid_checkpoint_solve(row):
+def _valid_checkpoint_solve(row: object) -> bool:
     """Check the physical fields reused by the likelihood and steady-state tests."""
-    def nonnegative(value):
-        return type(value) in (float, int) and math.isfinite(value) and value >= 0
+    def finite(value: object) -> TypeGuard[float]:
+        # Compare before converting an unbounded JSON integer to a solver float.
+        return (type(value) is float or type(value) is int) and (
+            -sys.float_info.max <= value <= sys.float_info.max
+        )
 
-    def vector(values, names, *, positive=False):
+    def nonnegative(value: object) -> TypeGuard[float]:
+        return finite(value) and value >= 0
+
+    def vector(values: object, names: Set[str], *, positive: bool = False) -> bool:
         return (
             isinstance(values, dict) and values.keys() == names
-            and all(
-                type(v) in (float, int) and math.isfinite(v) and (not positive or v >= 0)
-                for v in values.values()
-            )
+            and all(finite(v) and (not positive or v >= 0) for v in values.values())
         )
 
     if (

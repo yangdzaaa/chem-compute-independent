@@ -3,9 +3,11 @@
 import hashlib
 import json
 import math
+from collections.abc import Callable
 from io import StringIO
 from pathlib import PurePath
 from sys import float_info
+from typing import Protocol, TypedDict, TypeGuard
 
 import numpy as np
 from ase.io import read
@@ -272,7 +274,9 @@ def bind_periodic_state(data, render, free_energy):
     )
 
 
-def _bind_signed_state(request, binding):
+def _bind_signed_state(
+    request: dict[str, object], binding: dict[str, object]
+) -> tuple[dict[str, object], dict[str, object]]:
     """Reuse a corrected adsorption state without applying its references twice."""
     if set(binding) != {"species", "system_ref", "free_energy"}:
         raise ValueError("provide_one_periodic_energy_source")
@@ -281,10 +285,14 @@ def _bind_signed_state(request, binding):
     if not isinstance(receipt, dict) or not isinstance(name, str):
         raise ValueError("periodic_free_energy_receipt_required")
     verified = review_periodic(receipt)
-    if set(verified.get("states", {})) != {name}:
+    states = verified.get("states")
+    if not isinstance(states, dict) or set(states) != {name}:
         raise ValueError("single_matching_periodic_state_required")
-    row = verified["states"][name]
-    species = request["species"][name]
+    row = states[name]
+    network = request["species"]
+    if not isinstance(network, dict) or not isinstance(network.get(name), dict):
+        raise ValueError("periodic_species_or_reference_mismatch")
+    species = network[name]
     if (
         not isinstance(binding["system_ref"], str) or not binding["system_ref"].strip()
         or binding["system_ref"] != row.get("system_ref")
@@ -299,21 +307,22 @@ def _bind_signed_state(request, binding):
         ))
     ):
         raise ValueError("periodic_species_or_reference_mismatch")
+    sweep = request.get("condition_sweep", {})
     if (
         "g_ev" in species or "potential_response" in request
-        or (request.get("condition_sweep") or {}).get("temperatures")
+        or not isinstance(sweep, dict) or sweep.get("temperatures")
     ):
         raise ValueError("periodic_free_energy_override")
-    request["species"] = {**request["species"], name: dict(species, g_ev=row["delta_g_ev"])}
+    request["species"] = {**network, name: dict(species, g_ev=row["delta_g_ev"])}
     return request, dict(
         species=name, system_ref=binding["system_ref"], free_energy=receipt,
         scientific_qualification_passed=False,
     )
 
 
-def _finite_number(value):
+def _finite_number(value: object) -> TypeGuard[float]:
     """Reject JSON booleans, non-finite values and integers too large for float."""
-    return type(value) in (int, float) and -float_info.max <= value <= float_info.max
+    return (type(value) is int or type(value) is float) and -float_info.max <= value <= float_info.max
 
 
 def _require_neb_numbers(*values):
@@ -322,7 +331,7 @@ def _require_neb_numbers(*values):
         raise ValueError("invalid_neb_numeric_evidence")
 
 
-def _outcar_digest(value):
+def _outcar_digest(value: object) -> bool:
     return (
         isinstance(value, str)
         and len(value) == 64
@@ -921,7 +930,7 @@ def _neb_thermal_grid(report, harmonic, states, network_direction):
     )
 
 
-def _check_periodic_flags(data):
+def _check_periodic_flags(data: object) -> None:
     if not isinstance(data, dict):
         raise ValueError("periodic_record_required")
     if data.get("blockers"):
@@ -937,10 +946,11 @@ def _check_periodic_flags(data):
         raise ValueError("target_species_changed")
 
 
-def _electronic_point(point):
+def _electronic_point(point: dict[str, object]) -> float:
     """Read the declared electronic energy without reinterpreting it as sigma→0."""
     _check_periodic_flags(point)
-    if not _finite_number(point.get("energy_ev")):
+    energy = point.get("energy_ev")
+    if not _finite_number(energy):
         raise ValueError("missing_static_output")
     frame = point.get("frame_id")
     if (
@@ -950,14 +960,24 @@ def _electronic_point(point):
         or point.get("energy_kind") not in ("e_0_energy", "total_energy")
         or not _outcar_digest(point.get("artifact_sha256"))
         or (frame is not None and (not isinstance(frame, str) or not frame.strip()))
-        or any(not isinstance(point.get(k), str) or not point[k].strip()
-               for k in ("method_profile", "energy_reference"))
+        or any(not isinstance(value, str) or not value.strip()
+               for value in (point.get("method_profile"), point.get("energy_reference")))
     ):
         raise ValueError("periodic_static_source_mismatch")
-    return point["energy_ev"]
+    return energy
 
 
-def _check_static_sources(row):
+class _SignedState(TypedDict):
+    static_sources: dict[str, object]
+    reference_stoichiometry: dict[str, float]
+    system_ref: str
+    state_id: str
+    method_profile: str
+    evidence: list[str]
+    delta_static_ev: float
+
+
+def _check_static_sources(row: _SignedState) -> None:
     """Recompute the signed electronic term on a common, uncorrected energy scale."""
     sources = row["static_sources"]
     coeffs = row["reference_stoichiometry"]
@@ -997,10 +1017,21 @@ def _check_static_sources(row):
         raise ValueError("periodic_static_component_mismatch")
 
 
-def review_periodic(data):
+class _ElementCheck(Protocol):
+    def __call__(
+        self, name: str, formula: str, formulas: dict[str, str],
+        coefficients: dict[str, float], *, replay: bool,
+    ) -> None: ...
+
+
+def review_periodic(data: object) -> dict[str, object]:
     """Preserve the source qualification ceiling for existing static observations."""
     from .free_energy_checks import check_elements, check_trajectory
 
+    validate_elements: _ElementCheck = check_elements
+    validate_trajectory: Callable[[dict[str, object], str], None] = check_trajectory
+    if not isinstance(data, dict):
+        raise ValueError("periodic_record_required")
     _check_periodic_flags(data)
     if data.get("status") not in (None, "accepted", "ok"):
         raise ValueError("source_not_accepted:" + str(data["status"]))
@@ -1033,10 +1064,11 @@ def review_periodic(data):
     if "scientific_assessment" in data:
         if data.get("task_family") != "static" or data.get("status") != "accepted":
             raise ValueError("unverified_static_family")
-        data = data["scientific_assessment"]
-        _check_periodic_flags(data)
-        if "summary" not in data:
+        assessment = data["scientific_assessment"]
+        _check_periodic_flags(assessment)
+        if not isinstance(assessment, dict) or "summary" not in assessment:
             raise ValueError("unverified_static_assessment")
+        data = assessment
     if data.get("energy_kind") == "total_energy":
         return dict(
             kind="observation", energy_kind="total_energy", energy_unit="eV",
@@ -1094,10 +1126,10 @@ def review_periodic(data):
             ):
                 raise ValueError("free_energy_evidence_mismatch")
             if "trajectory" in row:
-                check_trajectory(row["trajectory"], name)
+                validate_trajectory(row["trajectory"], name)
             if "net_formula" in row:
-                check_elements(name, row["net_formula"], row.get("reference_formulas", {}),
-                               row["reference_stoichiometry"], replay=True)
+                validate_elements(name, row["net_formula"], row.get("reference_formulas", {}),
+                                  row["reference_stoichiometry"], replay=True)
             if "static_sources" in row:
                 _check_static_sources(row)
             values[name] = row
