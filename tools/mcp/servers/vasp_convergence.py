@@ -570,7 +570,9 @@ def frequency_science_review(
     imaginary_within_policy = (
         None if allowed_imaginary is None else len(significant_imaginary) <= allowed_imaginary
     )
-    blockers: list[str] = []
+    blockers: list[str] = list(outcar_summary.get("frequency_mode_blockers", []))
+    if outcar_summary.get("frequency_zero_mode_count") and "zero_frequency_requires_explicit_method" not in blockers:
+        blockers.append("zero_frequency_requires_explicit_method")
     if expected is not None and mode_count_complete is False:
         blockers.append("frequency_mode_count_mismatch")
     if allowed_imaginary is not None and imaginary_within_policy is False:
@@ -586,6 +588,7 @@ def frequency_science_review(
         "policy_configured": configured,
         "expected_mode_count": expected,
         "observed_mode_count": observed,
+        "zero_mode_count": outcar_summary.get("frequency_zero_mode_count", 0),
         "mode_count_complete": mode_count_complete,
         "allowed_imaginary_mode_count": allowed_imaginary,
         "imaginary_mode_tolerance_cm1": tolerance,

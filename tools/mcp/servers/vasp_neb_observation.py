@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from functools import partial
 from itertools import pairwise
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from chem_compute_core.monitor_snapshot import MonitorLogObservation, MonitorSnapshotReceipt
 from chem_compute_core.transport_observation import (
@@ -56,6 +56,10 @@ from chem_mcp_shared import (
 from pydantic import ValidationError
 
 from chem_compute_core import DomainRef
+
+if TYPE_CHECKING:
+    import numpy as np
+    from numpy.typing import NDArray
 
 _neb_project_qualification_runtime_factory: Callable[[Path], object] | None = None
 
@@ -744,6 +748,12 @@ def _bind_frequency_structures(request, result, locations):
             fingerprint = parse_neb_structure_fingerprint(raw.decode("utf-8"), source_file=image.structure.source_file)
             if fingerprint != image.structure:
                 raise ValueError("frequency_geometry_mismatch")
+            # A detached copy may confirm, but never override, the collected input.
+            collected = Path(harmonic["states"][state]["outcar"]).with_name("POSCAR")
+            if collected != path and (collected.exists() or collected.is_symlink()):
+                path = collected
+                if path.is_symlink() or not path.is_file() or path.read_bytes() != raw:
+                    raise ValueError("frequency_collected_poscar_conflict")
             text = raw.decode("utf-8")
             mask = poscar_mask_text(text, project_lattice=True)
             if any(not all(row) for row in mask):
@@ -753,7 +763,8 @@ def _bind_frequency_structures(request, result, locations):
                 check_hessian_subspace(mask, read_vasp(StringIO(text)).cell, tags.get("IBRION"))
         except (OSError, ValueError) as exc:
             reason = "frequency_geometry_missing" if isinstance(exc, OSError) else "frequency_geometry_mismatch"
-            if str(exc) in {"cartesian_hessian_differs_from_relaxation_subspace", "selective_displacements_require_ibrion5"}:
+            if str(exc) in {"frequency_collected_poscar_conflict", "cartesian_hessian_differs_from_relaxation_subspace",
+                            "selective_displacements_require_ibrion5"}:
                 reason = str(exc)
             failures[state] = [{"reason": reason + ":" + state, "path": str(path), "artifact": "POSCAR"}]
         else:
@@ -808,7 +819,9 @@ def _frequency_artifact_recovery(harmonic, failures):
     }
 
 
-def _frequency_replay(path, reuse, identity, compute):
+def _frequency_replay(
+    path: Path, reuse: bool | None, identity: str | list[object], compute: Callable[[], JsonDict],
+) -> tuple[JsonDict, bool, int]:
     from importlib.metadata import version
 
     from chem_compute_vasp.modeling.specialized import replay_observation
@@ -823,6 +836,8 @@ def _frequency_replay(path, reuse, identity, compute):
             if not folder.is_symlink():
                 digest = hashlib.sha256()
                 for module in (calculation_analysis, neb_image_review, text_output):
+                    if not module.__file__:
+                        raise OSError("frequency_cache_source_unavailable")
                     digest.update(Path(module.__file__).read_bytes())
                 digest.update(version("scipy").encode())
                 cache = folder, digest.hexdigest()
@@ -844,6 +859,19 @@ def _frequency_replay(path, reuse, identity, compute):
     return data, reused, 0 if reused else stamps[path.name][1]
 
 
+def _transition_mode(
+    path: Path, count: int, expected: str, reuse: bool | None,
+) -> tuple[NDArray[np.float64], dict[str, bool | int]]:
+    import numpy as np
+    from chem_compute_vasp.neb_image_review import read_imaginary_mode
+
+    observed, reused, bytes_read = _frequency_replay(
+        path, reuse, ["mode_vector", count, expected],
+        lambda: {"vector": read_imaginary_mode(path, count, expected_sha256=expected).tolist()},
+    )
+    return np.asarray(observed["vector"], dtype=float), {"reused": reused, "outcar_bytes_read": bytes_read}
+
+
 def _direction(request, result, corrections):
     from io import StringIO
 
@@ -851,7 +879,7 @@ def _direction(request, result, corrections):
     from ase.geometry import find_mic
     from ase.io.vasp import read_vasp
     from chem_compute_vasp.force_metrics import poscar_mask_text
-    from chem_compute_vasp.neb_image_review import assert_periodic_atom_mapping, read_imaginary_mode
+    from chem_compute_vasp.neb_image_review import assert_periodic_atom_mapping
 
     spec = corrections["direction"]
     geometries = []
@@ -897,13 +925,9 @@ def _direction(request, result, corrections):
     path = Path(corrections["transition_outcar"]).resolve()
     harmonic = result["harmonic_barriers"]
     expected = harmonic["states"]["transition"]["outcar_sha256"]
-    observed, reused, bytes_read = _frequency_replay(
-        path, corrections.get("reuse_frequency_observations"), ["mode_vector", len(ts), expected],
-        lambda: {"vector": read_imaginary_mode(path, len(ts), expected_sha256=expected).tolist()},
-    )
-    values = np.asarray(observed["vector"], dtype=float)
+    values, mode_replay = _transition_mode(path, len(ts), expected, corrections.get("reuse_frequency_observations"))
     if "frequency_replay" in harmonic:
-        harmonic["frequency_replay"]["transition_mode"] = {"reused": reused, "outcar_bytes_read": bytes_read}
+        harmonic["frequency_replay"]["transition_mode"] = mode_replay
     if (values.shape != (len(ts),6) or not np.isfinite(values).all()
             or max(find_mic(values[:,:3]-ts.positions, ts.cell)[1]) > 1e-4):
         raise ValueError("mode_position_mismatch")

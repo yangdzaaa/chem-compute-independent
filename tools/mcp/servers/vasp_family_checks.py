@@ -822,8 +822,10 @@ def vasp_family_result(
                 result["blockers"].append("aimd_energy_or_temperature_steps_incomplete")
         if family == "phonon" and incar.get("IBRION") in {"5", "6", "7", "8"}:
             details["mode_count"] = summary.get("frequency_mode_count", 0)
-            if summary.get("frequency_zero_mode_count"):
-                result["warnings"].append("zero_frequency_requires_explicit_method")
+            details["zero_mode_count"] = summary.get("frequency_zero_mode_count", 0)
+            for issue in summary.get("frequency_mode_blockers", []):
+                target = "warnings" if issue == "zero_frequency_requires_explicit_method" else "blockers"
+                result[target].append(issue)
             details["imaginary_count"] = summary.get("frequency_imaginary_mode_count", 0)
             if not details["mode_count"]:
                 result["blockers"].append("phonon_modes_missing")
@@ -1011,8 +1013,11 @@ def _project_saddle_runs(root, config, family, mode, options, *, report=None):
             files.extend(image.name + "/POSCAR" for image in images.values())
         for name in files:
             local = path / name
+            expected = (inputs.get(name) or {}).get("sha256")
+            if name in prepared and prepared[name] != expected:
+                raise ValueError("saddle_task_preparation_mismatch:" + role + ":" + name)
             if (not local.is_file() or local.resolve(strict=True) != local
-                    or hashlib.sha256(local.read_bytes()).hexdigest() != (inputs.get(name) or {}).get("sha256")):
+                    or hashlib.sha256(local.read_bytes()).hexdigest() != expected):
                 raise ValueError("saddle_task_input_changed:" + role + ":" + name)
         outputs[role] = {}
         for item in collection.get("artifacts", []):
@@ -1036,13 +1041,10 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
     from ase.io.vasp import read_vasp
     from chem_compute_vasp.calculation_analysis import _check_relaxation_geometry
     from chem_compute_vasp.force_metrics import check_hessian_subspace, poscar_mask_text
-    from chem_compute_vasp.neb_image_review import (
-        assert_periodic_atom_mapping,
-        image_sequence,
-        read_imaginary_mode,
-    )
+    from chem_compute_vasp.neb_image_review import assert_periodic_atom_mapping, image_sequence
 
     from servers.vasp_campaign_snapshot import read_campaign_outcar_tail
+    from servers.vasp_neb_observation import _frequency_replay, _transition_mode
 
     config = options["saddle_review"]
     if tasks := config.get("project_tasks"):
@@ -1148,6 +1150,8 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
             raise ValueError("endpoint_force_unverified_or_excessive:" + label)
         row.update(energy_ev=energies[-1], outcar_sha256=summary["source_sha256"],
                    max_force_ev_ang=summary["active_max_force_ev_per_ang"])
+    if path_mask is None:
+        raise ValueError("missing_or_duplicate_image")
     fixed = ~np.asarray(path_mask, dtype=bool)
     reference_positions = geometries[0].get_scaled_positions(wrap=False)
     for atoms in geometries[1:]:
@@ -1181,9 +1185,15 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
         raise ValueError("saddle_frequency_method_missing")
     if mismatched_saddle_method(tags, vib_tags, allow_tighter_ediff=True):
         raise ValueError("saddle_frequency_method_mismatch")
-    if runs and options["expected_frequency_modes"] != sum(sum(row) for row in path_mask):
+    if runs and options["expected_frequency_modes"] != sum(1 for flags in path_mask for free in flags if free):
         raise ValueError("frequency_expected_modes_do_not_match_active_dof")
-    freq = stream_outcar_summary(vib / "OUTCAR")
+    reuse = options.get("reuse_observations", False)
+    freq_path = vib / "OUTCAR"
+    freq, reused, size = _frequency_replay(
+        freq_path, reuse, "saddle_summary", lambda: stream_outcar_summary(freq_path, history_limit=1),
+    )
+    if reuse:
+        report["frequency_replay"] = {"transition_summary": {"reused": reused, "outcar_bytes_read": size}}
     if runs and outputs["transition_frequency"].get("OUTCAR") != freq["source_sha256"]:
         raise ValueError("unbound_transition_frequency")
     if (not freq["completed"] or not freq["source_unchanged"] or freq["truncated"] or freq["error_markers"]
@@ -1199,7 +1209,11 @@ def _review_saddle(root, family, tags, mode, options, report, *, image_observati
             or poscar_mask_text((vib / "POSCAR").read_text(), project_lattice=True) != path_mask
             or any((vib / name).read_bytes() != (root / name).read_bytes() for name in references)):
         raise ValueError("saddle_frequency_reference_mismatch")
-    values = read_imaginary_mode(vib / "OUTCAR", len(ts), expected_sha256=freq["source_sha256"])
+    values, mode_replay = _transition_mode(freq_path, len(ts), freq["source_sha256"], reuse)
+    if reuse:
+        report["frequency_replay"]["transition_mode"] = mode_replay
+    if freq.get("frequency_mode_blockers"):
+        raise ValueError(freq["frequency_mode_blockers"][0])
     if (values.shape != (len(ts), 6) or not np.isfinite(values).all()
             or np.max(find_mic(values[:, :3]-ts.positions, ts.cell)[1]) > 1e-4):
         raise ValueError("mode_coordinates_mismatch")
@@ -2021,8 +2035,8 @@ def method_evidence(
             blockers.append("frequency_mode_count_missing_or_mismatch")
         if details["imaginary_count"] != int(family == "ts_frequency"):
             blockers.append("unexpected_imaginary_mode_count")
-        if summary.get("frequency_zero_mode_count"):
-            blockers.append("zero_frequency_requires_explicit_method")
+        details["zero_mode_count"] = summary.get("frequency_zero_mode_count", 0)
+        blockers.extend(summary.get("frequency_mode_blockers", []))
         grid = options.get("harmonic_grid")
         if not blockers and ("temperature_k" in options or grid):
             try:

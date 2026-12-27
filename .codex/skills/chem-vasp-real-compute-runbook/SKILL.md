@@ -111,6 +111,18 @@ With `ionic_steps=[]`, review `dfpt_dielectric` for the dimensionless ion-clampe
 
 Use a weighted phonopy `mesh.yaml` and explicit `mesh_temperatures_k` to calculate fixed-volume vibrational quantities per primitive cell. Recover the complete mesh if q-point multiplicities, mode coverage or units fail validation. If you supply `pressure_gpa`, the output includes both `F+pV` and vibrational `U+pV` at that volume. Each result omits the static electronic energy.
 
+Use the phonon family parser to inspect OUTCAR modes even when a phonopy force-constant file is absent. For postprocessing, `ready` checks for a nonempty regular local input. Restore missing, empty, linked or directory entries from the correct collection. A ready step still needs a content check.
+
+```json mcp=vasp_postprocess_route case=phonon_readiness
+{"server":"vasp","tool":"vasp_postprocess_route","arguments":{"workdir":"/path/to/collected-phonons","task_family":"phonon"}}
+```
+
+```json mcp=vasp_parse_phonon case=weighted_mesh
+{"server":"vasp","tool":"vasp_parse_phonon","arguments":{"workdir":"/path/to/collected-phonons","mesh_temperatures_k":[0,0.05,300],"pressure_gpa":2,"interpolate_k":[150]}}
+```
+
+Check `mesh_review` for THz frequencies, primitive-cell normalization and `excluded_gamma_zero_modes`. The mesh sum omits up to three exact Γ zeros. Verify that they are translations. Other zeros and any negative frequencies prevent thermal rows. Review the corresponding q points, modes and convergence before inferring a phase instability. The low-temperature rows approach the zero-point energy for positive modes. Compare `interpolation.error_ev` with your energy tolerance. If a requested harmonic mesh check fails after the transport tensor was read, `phono3py.status` is `blocked`. The retained tensor is diagnostic only. Recover the matching mesh and check the primitive lattice and hashes before reuse.
+
 For finite-temperature volume effects, use `qha` with `vasp_parse_phonon`. Supply at least five strictly increasing `volume_points` for the same composition and unit-cell atom count. Each point carries `static_energy_ev` per cell and fixed-volume phonon arrays on the shared `temperatures_k` grid. `free_energy_kj_mol` is phonon Helmholtz free energy, while `entropy_j_mol_k` and `heat_capacity_j_mol_k` are per mole of the same cell. Use `eos=vinet`, `murnaghan`, or `birch_murnaghan`, and an optional signed `pressure_gpa`. The response reports equilibrium volume, Gibbs free energy, bulk modulus, thermal expansion, heat capacity at pressure, and Gruneisen curves. Declared imaginary modes block the fit. Missing arrays and mixed atom counts report their affected inputs. For a temperature whose fitted minimum falls outside the sampled volumes, the reply retains the fixed-volume energy samples and withholds the extrapolated equilibrium quantities. Static EOS and phonon-grid convergence remain separate checks. [Phonopy QHA API](https://phonopy.github.io/phonopy/qha.html)
 
 ```json mcp=vasp_parse_phonon case=phonon_qha
@@ -480,6 +492,8 @@ Inspect current schemas for operation-specific resource and write limits.
 
 振动验收按完整频谱统计超过容差的虚频，`imaginary_modes_cm1` 只展示前 20 条，实际数量看 `frequency_review.imaginary_mode_count`。示例为 21 个预期模式的极小值检验，按实际振动自由度和研究目的选择预期模式数、允许虚频数及容差。省略 `task_type` 时依据 INCAR 的 IBRION 识别频率计算。核对振型后再用于热力学校正。
 
+查看 `frequency_review.zero_mode_count` 和 `blockers`。精确零频单独列出，不计入虚频容差。即使电子步全部收敛、预期模式齐全，也需要先复核活动自由度与零模的物理来源。频谱达标后仍须分别核查输入和任务执行状态。
+
 ```json mcp=vasp_acceptance_check case=full_spectrum
 {"server":"vasp","tool":"vasp_acceptance_check","arguments":{"backend":"local","workdir":"/path/to/frequency","expected_frequency_modes":21,"allowed_imaginary_mode_count":0,"imaginary_mode_tolerance_cm1":1,"require_contcar":false}}
 ```
@@ -740,6 +754,8 @@ For reaction labels, follow the [CHE reference and frequency checks](../chem-ele
 
 Use `vasp_parse_phonon` on a collected directory. Read `frequency_source` before comparing spectra. The top level uses THz and falls back to OUTCAR when no phonopy frequencies were found. The OUTCAR summary uses signed cm⁻¹. Imaginary counts remain visible if a thermal correction fails. Check the electronic iterations, termination and all expected modes. Set `transition_state=true` only for a candidate first-order saddle and review the mode direction separately.
 
+Read `spectrum_source_issues` for failed optional sources in the search order `phonopy.yaml`, `band.yaml`, then OUTCAR. An intact fallback can still supply frequencies. Harmonic state corrections always use the specified OUTCAR. Inspect `outcar_frequency_summary.mode_blockers` even when `execution_verified` is true. Recover missing, duplicated, malformed or sign-inconsistent records from the original output. An exact zero can coexist with zero imaginary modes and requires an explicit treatment of the vibrational subspace before a correction is usable.
+
 ```json mcp=vasp_parse_phonon case=neb_native_modes
 {"server":"vasp","tool":"vasp_parse_phonon","arguments":{"workdir":"/path/to/project/03_计算/h3-fd-s_01","temperature_k":298.15,"expected_mode_count":3,"transition_state":true}}
 ```
@@ -805,6 +821,8 @@ For a collected static run, take both digests from the same `vasp_collection.art
 ```
 
 For an exploratory summary of available files without a collection receipt, omit both digests. An empty directory returns `unavailable`.
+
+An unreadable PROCAR header leaves the independent DOS and band edges available. Check `procar_summary.status` and `scope`. A `head_and_tail` count describes only sampled projection rows. Use the full projection reader to verify orbital weights and spin channels.
 
 ```json mcp=vasp_parse_dos_band case=static_eigenvalues
 {"server":"vasp","tool":"vasp_parse_dos_band","arguments":{"workdir":"/path/to/collected-static","occupancy_cutoff":0.5}}
@@ -933,6 +951,10 @@ If the band job only produced internal outputs, keep the two endpoint jobs separ
 ```
 
 Read `details.saddle` for the TOTEN barriers, signed projections and fixed-geometry harmonic Helmholtz corrections including ZPE. This supports constrained path review. Gas standard states and downhill connectivity need separate evidence. For `vasp_neb_qualify_barrier` inspect `energy_convention` before comparing endpoints. [OSZICAR](https://www.vasp.at/wiki/index.php/OSZICAR) F corresponds to TOTEN, while E0 corresponds to the zero-smearing extrapolation used by pymatgen NEBAnalysis. Compare the matching endpoint field.
+
+With `reuse_observations`, inspect `details.saddle.frequency_replay` for the transition summary and mode vector. The byte counters cover those reads only. The project still checks the task, prepared input digests and collected artifacts. Resolve `saddle_task_preparation_mismatch` by selecting the calculation that used those inputs. For a separate harmonic request, an external structure copy must agree byte-for-byte with an existing POSCAR beside its frequency OUTCAR. On `frequency_collected_poscar_conflict`, recover the input from that run and repeat the geometry check.
+
+The saddle force limit applies to the endpoints and the peak. On the remaining images, the reported active Cartesian force may include a component along the path. Check the NEB convergence evidence separately and verify whether climbing was enabled in the actual band run.
 
 Use the same task authority as the original collection. If a task cannot be resolved, check the project root, current calculation ID and retained collection with `chem_compute_project_tasks`. When only the PAW file is absent locally, the matched project input hashes can support read-only review with `potcar_identity_from_verified_project_inputs_only`. The standalone local `input_check_status` remains blocked for a fresh launch until its inputs are complete.
 
@@ -1532,5 +1554,9 @@ Report the requested operation, useful result, applicable checks, and remaining 
 | Using MLIP-relaxed structure as final DFT evidence | Treat as screening or input proposal only |
 | Parser found final energy | Still run result qualification |
 ### QHA reference and transport handoff
+Use a distinct unit-cell structure digest for each volume when supplying hashes. A null entry in `point_imaginary_mode_count` means the count was not supplied. Only an explicit zero records no imaginary modes under the applied criterion. Review the mesh and tolerance before using the fitted curve.
+
+Each conductivity mesh and source reference in `transport_handoff` must be distinct. A failed handoff can leave the thermal fit available with `status=partial`. Inspect the nested reason and replace the affected source. For `equilibrium_transport`, supply one source per temperature. A duplicate blocks the ambiguous temperature and leaves other temperatures available.
+
 The QHA reply also exposes `pressure_volume_ev_per_cell` for each sampled static cell. The transport comparison from `native_force_series` exposes `mesh_convergence_status` beside the spectral differences, so a partial or non-converged mesh cannot be mistaken for a qualified conductivity.
 Declare `reference_ref` when several volume points share a reviewed static/phonon reference. `energy_reference` is fixed to `same_unit_cell_total`, so static energy remains eV per cell and is not silently mixed with per-atom or per-formula-unit data. Returned source digests and references remain attached to each volume point. Optional `transport_handoff` binds a thermal-conductivity comparison to one named QHA volume and a subset of QHA temperatures. It requires at least two symmetric positive-semidefinite conductivity tensors, reports the finest mesh and spectral differences, and marks the handoff `not_converged` when the declared tolerance fails. QHA supplies volume and temperature identity. Force-constant, scattering, boundary and transport scientific qualification remain separate.

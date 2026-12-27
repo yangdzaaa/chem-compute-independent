@@ -182,7 +182,12 @@ def parse_dos_band_result(
         eigenval = parse_eigenval(workdir / "EIGENVAL", occupancy_cutoff=occupancy_cutoff)
     procar_path = workdir / "PROCAR"
     has_procar = not native_pair_only and procar_path.is_file()
-    procar = parse_procar_summary(procar_path) if has_procar else None
+    procar = None
+    if has_procar:
+        try:
+            procar = parse_procar_summary(procar_path)
+        except OSError:
+            procar = {"status": "unavailable", "path": str(procar_path), "reason": "procar_read_failed"}
     band_center_path = workdir / "BAND_CENTER"
     band_center = None
     if not native_pair_only and band_center_path.is_file():
@@ -233,7 +238,7 @@ def parse_dos_band_result(
         "cbm": eigenval.get("cbm") if eigenval else None,
         "kpoint_count": eigenval.get("kpoint_count") if eigenval else None,
         "band_count": eigenval.get("band_count") if eigenval else None,
-        "procar_present": None if native_pair_only else has_procar and procar_path.stat().st_size > 0,
+        "procar_present": None if native_pair_only else bool(procar and procar.get("size")),
         "procar_summary": procar,
         "sources": {
             "DOSCAR": str(workdir / "DOSCAR") if (workdir / "DOSCAR").exists() else None,
@@ -383,25 +388,39 @@ def parse_vaspkit_band_centers(path: Path) -> JsonDict:
 
 
 def parse_procar_summary(path: Path) -> JsonDict:
-    text = read_bounded(path, 2_000_000)
+    limit = 2_000_000
+    size = path.stat().st_size
+    text = read_bounded(path, limit)
     header = re.search(
-        r"#\s*of\s*k-points:\s*(\d+).*?#\s*of\s*bands:\s*(\d+).*?#\s*of\s*ions:\s*(\d+)",
+        r"^\s*#\s*of\s*k-points:\s*(\d{1,12})\s*#\s*of\s*bands:\s*(\d{1,12})"
+        r"\s*#\s*of\s*ions:\s*(\d{1,12})\s*$",
         text,
-        flags=re.I | re.S,
+        flags=re.I | re.M,
     )
-    projection_rows = [
-        line
-        for line in text.splitlines()
-        if line.strip().lower().startswith("tot") and len(parse_floats(line)) >= 2
-    ]
+    valid_header = header and all(int(value) > 0 for value in header.groups())
+    projection_rows = 0
+    if valid_header:
+        for line in text.splitlines():
+            if line.lstrip()[:3].lower() != "tot":
+                continue
+            fields = line.split()
+            if len(fields) >= 3 and fields[0].lower() == "tot":
+                try:
+                    if all(math.isfinite(float(token.replace("D", "E").replace("d", "e"))) for token in fields[1:]):
+                        projection_rows += 1
+                except ValueError:
+                    continue
     return {
+        "status": "review" if valid_header else "unavailable",
+        **({} if valid_header else {"reason": "procar_header_missing_or_invalid"}),
         "path": str(path),
-        "size": path.stat().st_size,
+        "size": size,
+        "scope": "head_and_tail" if size > limit else "full_file_summary",
         "kpoint_count": int(header.group(1)) if header else None,
         "band_count": int(header.group(2)) if header else None,
         "ion_count": int(header.group(3)) if header else None,
         "has_projection_weights": bool(projection_rows),
-        "projection_row_count": len(projection_rows),
+        "projection_row_count": projection_rows,
     }
 
 
@@ -423,34 +442,51 @@ def vasp_parse_aimd(arguments: JsonDict) -> JsonDict:
     return result
 
 
+def _phonopy_number(value: object) -> float:
+    # PyYAML may leave exponential notation as text. Booleans are not measurements.
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError("invalid_phonopy_number")
+    try:
+        number = float(value)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError("invalid_phonopy_number") from exc
+    if not math.isfinite(number):
+        raise ValueError("invalid_phonopy_number")
+    return number
+
+
 def _mesh_thermal(path: Path, temperatures: list[float], options: JsonDict) -> JsonDict:
     import numpy as np
     import yaml
-    from phonopy.phonon.thermal_properties import mode_cv, mode_F, mode_S, mode_ZPE
+    from phonopy.phonon.thermal_properties import mode_ZPE
     from phonopy.physical_units import get_physical_units
 
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("phonopy_mesh_regular_file_required")
     raw = path.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     if options.get("mesh_source_sha256", digest).lower() != digest:
         raise ValueError("phonopy_mesh_source_digest_mismatch")
     try:
         mesh = yaml.safe_load(raw)
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, RecursionError) as exc:
         raise ValueError("invalid_mesh_yaml") from exc
     if not isinstance(mesh, dict) or mesh.get("frequency_unit", "THz") != "THz":
         raise ValueError("mesh_requires_thz")
     points, grid, atoms = mesh["phonon"], mesh["mesh"], mesh["natom"]
-    if (len(grid) != 3 or any(type(n) is not int or n < 1 for n in grid)
+    if (not isinstance(grid, list) or len(grid) != 3 or any(type(n) is not int or n < 1 for n in grid)
+            or not isinstance(points, list) or type(mesh["nqpoint"]) is not int
             or len(points) != mesh["nqpoint"] or type(atoms) is not int or atoms < 1):
         raise ValueError("invalid_mesh_dimensions")
     weights, bands, positions = [], [], set()
     for point in points:
-        q = tuple(round(float(x) % 1, 10) % 1 for x in point["q-position"])
+        if not isinstance(point["q-position"], list) or not isinstance(point["band"], list):
+            raise ValueError("invalid_q_point_or_mode_coverage")
+        q = tuple(round(_phonopy_number(x) % 1, 10) % 1 for x in point["q-position"])
         weight = point["weight"]
-        modes = [float(b["frequency"]) for b in point["band"]]
+        modes = [_phonopy_number(b["frequency"]) for b in point["band"]]
         if (len(q) != 3 or not all(map(math.isfinite, q)) or q in positions
-                or type(weight) is not int or weight < 1 or len(modes) != 3 * atoms
-                or not all(map(math.isfinite, modes))):
+                or type(weight) is not int or weight < 1 or len(modes) != 3 * atoms):
             raise ValueError("invalid_q_point_or_mode_coverage")
         if modes.count(0) > (3 if not any(q) else 0):
             raise ValueError("unresolved_zero_modes")
@@ -461,6 +497,7 @@ def _mesh_thermal(path: Path, temperatures: list[float], options: JsonDict) -> J
         raise ValueError("mesh_weight_sum_mismatch")
     frequencies = np.asarray(bands)
     result = dict(mesh=grid, source_sha256=digest, maximum_thz=float(frequencies.max()),
+                  frequency_unit="THz", phase_stability_verified=False,
                   normalization="per_primitive_cell", minimum_thz=float(frequencies.min()),
                   imaginary_modes=int((frequencies < 0).sum()),
                   excluded_gamma_zero_modes=int((frequencies == 0).sum()),
@@ -483,17 +520,17 @@ def _mesh_thermal(path: Path, temperatures: list[float], options: JsonDict) -> J
                     vector = np.asarray(band["eigenvector"], dtype=float)
                     if vector.shape != (atoms,3,2) or not np.isfinite(vector).all():
                         raise ValueError("invalid_complex_mode_shape")
-                    weights = np.square(vector).sum(axis=(1,2))
-                    if not 0 < weights.sum() < math.inf:
+                    atom_weights = np.square(vector).sum(axis=(1,2))
+                    if not 0 < atom_weights.sum() < math.inf:
                         raise ValueError("invalid_complex_mode_norm")
-                    row.update(status="normalized_squared_eigenvector", atom_weights=(weights/weights.sum()).tolist())
+                    row.update(status="normalized_squared_eigenvector",
+                               atom_weights=(atom_weights / atom_weights.sum()).tolist())
                 projections.append(row)
         result["imaginary_projections"] = projections
         return dict(result, status="blocked", blockers=["imaginary_modes_on_mesh"])
     positive = frequencies > 0
     threshold = options.get("soft_mode_threshold_thz", 0)
-    result.update(frequency_unit="THz", soft_mode_threshold_thz=threshold,
-                  energy_unit="eV/primitive_cell", phase_stability_verified=False)
+    result.update(soft_mode_threshold_thz=threshold, energy_unit="eV/primitive_cell")
     if np.any(positive & (frequencies <= threshold)):
         return dict(result, status="blocked", blockers=["soft_modes_require_anharmonic_review"])
     pressure_fields = {}
@@ -518,14 +555,30 @@ def _mesh_thermal(path: Path, temperatures: list[float], options: JsonDict) -> J
         raise ValueError("no_positive_modes")
     factors = np.broadcast_to(np.asarray(weights)[:, None], frequencies.shape)[positive] / sum(weights)
     zpe = float(factors @ mode_ZPE(0, energies))
+    kb = get_physical_units().KB
+
+    def thermal_terms(temperature: float) -> tuple[float, float, float]:
+        # Phonopy mode_F, mode_S and mode_cv in exp(-x) form. Neither exp(x)
+        # nor sinh(x/2) is representable for all modes at low temperature.
+        kt = kb * temperature
+        if not kt:
+            return zpe, 0.0, 0.0
+        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+            x = energies / kt
+            half = np.exp(-0.5 * x)
+            denominator = -np.expm1(-x)
+            log_term = np.log(denominator)
+            amplitude = np.multiply(x, half, out=np.zeros_like(x), where=np.isfinite(x)) / denominator
+            free = zpe + kt * float(factors @ log_term)
+            entropy = kb * float(factors @ (amplitude * half - log_term))
+            cv = kb * float(factors @ (amplitude * amplitude))
+        return free, entropy, cv
+
     rows = []
     for t in temperatures:
         if not 0 <= t < math.inf:
             raise ValueError("invalid_temperature")
-        free, entropy, cv = zpe, 0.0, 0.0
-        if t:
-            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-                free, entropy, cv = (float(factors @ fn(t, energies)) for fn in (mode_F, mode_S, mode_cv))
+        free, entropy, cv = thermal_terms(t)
         internal = free + t * entropy
         if not all(map(math.isfinite, (free, entropy, cv, internal))):
             raise ValueError("thermal_terms_outside_numeric_range")
@@ -555,7 +608,7 @@ def _mesh_thermal(path: Path, temperatures: list[float], options: JsonDict) -> J
                 interpolation.append(item)
                 continue
             value = float(np.interp(t, axis, free_values))
-            direct = float(factors @ mode_F(t, energies)) if t else zpe
+            direct = thermal_terms(t)[0]
             if not math.isfinite(direct):
                 raise ValueError("interpolation_check_outside_numeric_range")
             item.update(status="linear", helmholtz_ev=value, direct_ev=direct, error_ev=value-direct)
@@ -633,7 +686,13 @@ def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
 
             transport = read_thermal_conductivity(workdir, spec)
             if check := spec.get("harmonic_mesh"):
-                _review_transport_harmonic_mesh(workdir, transport, check)
+                try:
+                    _review_transport_harmonic_mesh(workdir, transport, check)
+                except (ImportError, OSError, KeyError, TypeError, ValueError, ArithmeticError) as exc:
+                    # A failed independent harmonic check blocks reuse of the
+                    # transport result but does not invalidate the tensor bytes.
+                    transport.update(status="blocked", reason=str(exc),
+                                     harmonic_mesh={"status": "unavailable", "blockers": [str(exc)]})
             result["phono3py"] = transport
             if transport["status"] != "review":
                 result["status"] = "partial"
@@ -684,9 +743,12 @@ def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
             )
         if outcar is None:
             if "temperature_k" not in arguments:
+                if (result["spectrum_source_issues"] and not result["frequency_count"]
+                        and not result["force_constants_present"] and not arguments.keys() - {"workdir"}):
+                    result["status"] = "unavailable"
                 return result
             raise ValueError("frequency_outcar_missing")
-        summary = {}
+        summary: JsonDict = {}
         try:
             if "temperature_k" in arguments:
                 spectrum = read_outcar_spectrum(outcar, summary_out=summary)
@@ -700,6 +762,7 @@ def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
                     frequency_source=outcar.name,
                     frequency_count=observation["observed_mode_count"],
                     imaginary_mode_count=observation["imaginary_mode_count"],
+                    zero_mode_count=observation["zero_mode_count"],
                     min_frequency=observation["min_frequency_cm1"] / _THZ_TO_CM1,
                     imaginary_modes=[value / _THZ_TO_CM1 for value in observation["imaginary_modes_cm1"]],
                     spectrum_review=observation["observation"],
@@ -752,25 +815,40 @@ def _review_transport_harmonic_mesh(workdir: Path, report: JsonDict, check: Json
 
 def parse_phonon_result(workdir: Path) -> JsonDict:
     force_constants = workdir / "FORCE_CONSTANTS"
-    phonopy_yaml = workdir / "phonopy.yaml"
-    if not phonopy_yaml.exists():
-        phonopy_yaml = workdir / "band.yaml"
-    frequencies = parse_phonopy_frequencies(phonopy_yaml) if phonopy_yaml.exists() else []
-    if not frequencies and (workdir / "band.yaml").is_file():
-        phonopy_yaml = workdir / "band.yaml"
-        frequencies = parse_phonopy_frequencies(phonopy_yaml)
-    imaginary = [value for value in frequencies if value < -1e-6]
+    issues = {}
+    frequencies: list[float] = []
+    source = None
+    for name in ("phonopy.yaml", "band.yaml"):
+        path = workdir / name
+        try:
+            if path.is_symlink():
+                raise ValueError("symlink_not_supported")
+            if not path.exists():
+                continue
+            if not path.is_file():
+                raise ValueError("regular_file_required")
+            frequencies = parse_phonopy_frequencies(path)
+            source = path
+            if frequencies:
+                break
+        except (OSError, ValueError) as exc:
+            issues[name] = str(exc)
+    imaginary = [value for value in frequencies if value < 0]
+    zeros = frequencies.count(0.0)
     return {
         "status": "ok",
         "workdir": str(workdir),
-        "force_constants_present": force_constants.exists() and force_constants.stat().st_size > 0,
-        "phonopy_yaml": str(phonopy_yaml) if phonopy_yaml.exists() else None,
+        "force_constants_present": _usable_postprocess_input(force_constants),
+        "phonopy_yaml": str(source) if source else None,
+        "spectrum_source_issues": issues,
         "frequency_count": len(frequencies),
-        "frequency_source": phonopy_yaml.name if frequencies else None,
+        "frequency_source": source.name if source and frequencies else None,
         "frequency_unit": "THz",
         "spectrum_review": "missing" if not frequencies else (
-            "imaginary_modes_observed" if imaginary else "no_imaginary_modes_observed"
+            "imaginary_modes_observed" if imaginary else
+            "zero_modes_observed" if zeros else "no_imaginary_modes_observed"
         ),
+        "zero_mode_count": zeros,
         "imaginary_mode_count": len(imaginary),
         "min_frequency": min(frequencies) if frequencies else None,
         "imaginary_modes": imaginary[:20],
@@ -778,11 +856,44 @@ def parse_phonon_result(workdir: Path) -> JsonDict:
 
 
 def parse_phonopy_frequencies(path: Path) -> list[float]:
-    frequencies = []
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        match = re.search(r"frequency:\s*([+-]?(?:\d+\.\d+|\.\d+|\d+)(?:[Ee][+-]?\d+)?)", line)
-        if match:
-            frequencies.append(float(match.group(1)))
+    """Read phonopy band rows or a flat export of frequency scalars in THz."""
+    import yaml
+
+    # A phonopy.yaml can be a force-constant dump without a spectrum.
+    # Avoid constructing that entire object just to fall back to band.yaml.
+    with path.open(encoding="utf-8") as stream:
+        key = re.compile(r"""\bfrequency\b["']?\s*:""")
+        if not any("frequency" in line and key.search(line) for line in stream):
+            return []
+        stream.seek(0)
+        try:
+            data = yaml.load(stream, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+        except (yaml.YAMLError, RecursionError) as exc:
+            raise ValueError("invalid_phonopy_yaml") from exc
+        if not isinstance(data, dict):
+            raise ValueError("invalid_phonopy_spectrum")
+        if data.get("frequency_unit", "THz") != "THz":
+            raise ValueError("phonopy_spectrum_requires_thz")
+        if "phonon" not in data:
+            if "frequency" not in data:
+                return []
+            # Legacy exports repeat the same scalar key, which a mapping loses.
+            stream.seek(0)
+            return [_phonopy_number(line.split(":", 1)[1].split("#", 1)[0])
+                    for line in stream if line.lstrip().startswith("frequency:")]
+    points = data["phonon"]
+    atoms, count = data.get("natom"), data.get("nqpoint")
+    if (not isinstance(points, list) or not points or (count is not None and (
+            type(count) is not int or count != len(points)))
+            or (atoms is not None and (type(atoms) is not int or atoms <= 0))):
+        raise ValueError("invalid_phonopy_spectrum_dimensions")
+    frequencies: list[float] = []
+    for point in points:
+        bands = point.get("band") if isinstance(point, dict) else None
+        if (not isinstance(bands, list) or not bands or (atoms and len(bands) != 3 * atoms)
+                or any(not isinstance(band, dict) or "frequency" not in band for band in bands)):
+            raise ValueError("incomplete_phonopy_spectrum")
+        frequencies.extend(_phonopy_number(band["frequency"]) for band in bands)
     return frequencies
 
 
@@ -1042,7 +1153,7 @@ def parse_family_output(family: str, workdir: Path, runbook: str | None = None) 
     if family == "aimd":
         return parse_aimd_result(workdir)
     if family == "phonon":
-        return parse_phonon_result(workdir)
+        return vasp_parse_phonon({"workdir": str(workdir)})
     if family == "elastic_eos":
         return parse_elastic_eos_result(workdir)
     if family == "restart":
@@ -1059,17 +1170,13 @@ def build_postprocess_route(workdir: Path, family: str) -> JsonDict:
     steps = []
     for tool in tools:
         required_files = POSTPROCESS_INPUTS.get(tool, [])
+        missing = [name for name in required_files if not _usable_postprocess_input(workdir / name)]
         steps.append(
             {
                 "tool": tool,
                 "required_inputs": required_files,
-                "ready": postprocess_tool_ready(
-                    tool,
-                    {path.name: path for path in workdir.iterdir()} if workdir.exists() else {},
-                ),
-                "missing_inputs": [
-                    name for name in required_files if not (workdir / name).exists()
-                ],
+                "ready": not missing,
+                "missing_inputs": missing,
             }
         )
     return {
@@ -1081,8 +1188,12 @@ def build_postprocess_route(workdir: Path, family: str) -> JsonDict:
     }
 
 
+def _usable_postprocess_input(path: Path) -> bool:
+    try:
+        return not path.is_symlink() and path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
 def postprocess_tool_ready(tool: str, files: dict[str, Path]) -> bool:
-    required = POSTPROCESS_INPUTS.get(tool, [])
-    if not required:
-        return True
-    return any(name in files for name in required)
+    return all(name in files and _usable_postprocess_input(files[name]) for name in POSTPROCESS_INPUTS.get(tool, []))

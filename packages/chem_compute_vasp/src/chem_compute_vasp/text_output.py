@@ -406,6 +406,7 @@ def outcar_collector(
         "ionic_settings": {},
         "nions": None,
         "frequency_mode_count": 0,
+        "frequency_mode_blockers": [],
         "frequency_imaginary_mode_count": 0,
         "frequency_imaginary_modes_cm1": [],
     }
@@ -452,6 +453,10 @@ def outcar_collector(
         if relaxation is not None and checkpoint.get("relaxation"):
             vars(relaxation).update(checkpoint["relaxation"])
         tail, temperatures = checkpoint["tail"], checkpoint["temperatures"]
+
+    def frequency_issue(reason: str) -> None:
+        if reason not in summary["frequency_mode_blockers"]:
+            summary["frequency_mode_blockers"].append(reason)
 
     def consume(text: str) -> None:
         nonlocal tail, temperatures
@@ -519,9 +524,19 @@ def outcar_collector(
                         else frequency_thz * _THZ_TO_CM1
                     )
                     if math.isfinite(frequency_cm1):
+                        if mode_index in frequency_modes:
+                            frequency_issue("duplicate_frequency_mode_index")
+                        if not frequency_match["imaginary"] and frequency_thz * frequency_cm1 < 0:
+                            frequency_issue("frequency_sign_mismatch")
                         frequency_modes[mode_index] = (
                             -abs(frequency_cm1) if frequency_match["imaginary"] else frequency_cm1
                         )
+                    else:
+                        frequency_issue("invalid_frequency_mode_record")
+                else:
+                    frequency_issue("invalid_frequency_mode_record")
+            elif "=" in line and "f" in line and re.match(r"^\s*\d+\s+f(?:/i)?\s*=", line):
+                frequency_issue("invalid_frequency_mode_record")
             for energy in _OUTCAR_TOTAL_ENERGY_RECORD.finditer(line):
                 # The last record is authoritative even if it is empty or
                 # malformed: never retain an older energy or a numeric prefix.
@@ -612,7 +627,15 @@ def outcar_collector(
                 forces={key: value for key, value in vars(forces).items() if key not in {"mask", "last_active"}},
                 relaxation=vars(relaxation) if relaxation is not None else None,
             )
-        return summary
+        # Completeness can change when an incremental reader gets another mode.
+        # Keep these derived issues out of the saved checkpoint.
+        result = summary.copy()
+        result["frequency_mode_blockers"] = list(summary["frequency_mode_blockers"])
+        if frequencies and max(frequency_modes) != len(frequencies):
+            result["frequency_mode_blockers"].append("frequency_mode_index_gap")
+        if result["frequency_zero_mode_count"]:
+            result["frequency_mode_blockers"].append("zero_frequency_requires_explicit_method")
+        return result
 
     return consume, snapshot
 
