@@ -13,6 +13,8 @@ description: Use for Chem Compute method and workflow research, local literature
 
 把适用条件、必要步骤、可省操作和反例交给[科学审阅](../chem-scientific-review/SKILL.md)或对应引擎。开发时依项目的 `docs/23_OPEN_SOURCE_REUSE_POLICY.md` 选择复用方式，用现有测试验证取舍。单次查证无需入库或另建报告。
 
+在 `assets/chemexpert-73` 目录用 `python3 -B search.py "ORCA Hessian incomplete" --action diagnose --mode hybrid --json` 核对明确的日志错误。若 `gaps` 含 `case_diagnostic_index_unavailable`，请按文件名查找候选并回读原始输出。此时无法根据空结果判断是否有频率计算错误。默认的词法检索只用于定位。
+
 ## 核对主张与证据
 
 用 `chem-compute claim review --binding` 核对历史结果与当前主张。只有主张明确引用、未标为反证且来源未被拒绝的记录可以计入 `positive_evidence_record_refs`。仅有反证时该列表为空，仍保留全部原始记录供追溯。核对 `max_claim_eligibility` 和 `release_blockers` 后再判断支持范围。批次中最强证据的等级不能代表每条主张的支持等级，草稿也不会因存在强证据自动升级。

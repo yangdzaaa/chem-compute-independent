@@ -181,7 +181,7 @@ def _selector(q, kind, engine):
     return None
 
 
-def _examples(db, root, filters, q, signal, criteria, engine, records):
+def _examples(db, root, filters, q, signal, criteria, engine, records, report):
     where, args = filters
     if signal == "review_link":
         seen = set()
@@ -208,8 +208,7 @@ def _examples(db, root, filters, q, signal, criteria, engine, records):
                 )
         return
     if signal == "orca_incomplete_hessian":
-        report = diagnostics.load(root)
-        for row in diagnostics.matches(db, root, signal, where, args):
+        for row in diagnostics.matches(db, root, signal, where, args, report=report):
             if diagnostics.evidence(report, row)["normal_exit"]:
                 yield row, 0, {}
         return
@@ -335,10 +334,11 @@ def resolve(db, root, skill, question, kind, filters, limit, offset, requirement
             return None
         signal, criteria = choice
     records = _index(root, db)
+    report = diagnostics.load(root) if signal == "orca_incomplete_hessian" else None
     if selected:
         rows = list(_selected(db, filters, requirements, engine))
     else:
-        rows = _examples(db, root, filters, q, signal, criteria, engine, records)
+        rows = _examples(db, root, filters, q, signal, criteria, engine, records, report)
     hits = []
     counts = Counter()
     count = 0
@@ -371,6 +371,8 @@ def resolve(db, root, skill, question, kind, filters, limit, offset, requirement
         next_offset=offset + limit if offset + limit < count else None,
     )
     gaps = [] if hits else ["no_task_matches_on_page"]
+    if signal == "orca_incomplete_hessian" and not report:
+        gaps.append("case_diagnostic_index_unavailable")
     if not records and signal in {
         "gaussian_termination",
         "energy_fields",

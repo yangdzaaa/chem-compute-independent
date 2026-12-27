@@ -19,6 +19,8 @@ python3 -B search.py chem-reaction-kinetics --action workflow --kind reaction --
 
 ### 从日志核查频率失败
 
+命令行用 `--mode hybrid` 进行精确日志诊断。若结果包含 `case_diagnostic_index_unavailable`，当前库缺少所需的诊断索引。可改用文件名定位候选并检查原始输出。
+
 在完整库中运行 `python tools/replay_knowledge_diagnostics.py ROOT`，然后重新导出目录、执行工作流复测、联测与验收。程序读取当前可用的 ORCA 输出与诊断记录，核对原件和压缩成员摘要。按输出内容去重，以最后一个作业段为准，分别记录明确的 Hessian 不完整警告和数值频率读取错误。缺少警告不能证明整个计算正确。新日志或修订版本需要重新检查。
 
 `cases` 或 `diagnose` 支持检索 `ORCA Hessian incomplete` 和 `ORCA_NUMFREQ 输入读取失败`。受影响的版本在 `case_diagnostic` 中给出原件摘要、段落、首次及末次行号和出现次数。次数指日志中的报错行数，不推断损坏文件数。科学读取器隔离这些段的振动和热化学量，原生解析器保留打印模式以便排障。研究任务仅把告警列作背景与待复核事项。

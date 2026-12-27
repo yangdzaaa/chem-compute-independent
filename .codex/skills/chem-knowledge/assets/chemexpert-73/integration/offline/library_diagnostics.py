@@ -45,8 +45,9 @@ def signal(query):
     return None
 
 
-def matches(db, root, code, where, args):
-    report = load(root)
+def matches(db, root, code, where, args, *, report=None):
+    if report is None:
+        report = load(root)
     found = {}
     for uid in sorted(report.get("bindings", {})):
         row = db.execute(

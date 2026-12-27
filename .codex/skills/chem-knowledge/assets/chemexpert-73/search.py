@@ -71,7 +71,9 @@ def main():
         return
     scope = "仅索引 · 未核对原件" if data.get("index_only") else "请核对原件"
     print(f"快照 {data['snapshot']} · {scope} · 仅供检索参考")
-    if not data["hits"]:
+    if "case_diagnostic_index_unavailable" in data.get("gaps", []):
+        print("缺少日志诊断索引。请核对原始输出。")
+    elif not data["hits"]:
         print("当前条件没有匹配结果。")
     for item in data["hits"]:
         if "id" not in item:

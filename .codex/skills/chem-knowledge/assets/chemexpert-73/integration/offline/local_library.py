@@ -1015,7 +1015,7 @@ def search_library(
                     },
                     "hits": task["hits"],
                     "returned": task["returned"],
-                    "gaps": [] if task["hits"] else ["no_task_matches_on_page"],
+                    "gaps": task.get("gaps", []) + ([] if task["hits"] else ["no_task_matches_on_page"]),
                     "authorizes_execution": False,
                     "requires_case_verification": True,
                 }
@@ -1155,8 +1155,13 @@ def search_library(
             and mode == "hybrid"
             and state == "available"
             and (code := diagnostics.signal(query))
-            and (candidates := diagnostics.matches(db, root, code, where, args))
         ):
+            # Exact log diagnostics require evidence bound to the selected file.
+            # An empty lookup must not turn into a similarity search.
+            report = diagnostics.load(root)
+            candidates = diagnostics.matches(db, root, code, where, args, report=report)
+            if not report:
+                result["gaps"] = ["case_diagnostic_index_unavailable"]
             result.update(
                 mode="diagnostic",
                 signal=code,
