@@ -46,7 +46,7 @@ from chem_compute_ml.portable_forest import versions
 from chem_compute_ml.regression_cache import RegressionCache as FeatureExplanationCache
 
 _METHOD = "chem.compute.ml.feature_explanation.v1"
-_REVISION = 14
+_REVISION = 15
 _SHAP_BACKGROUND_LIMIT = 100
 _INTERACTION_COLUMN_LIMIT = 16
 _INTERACTION_SAMPLE_LIMIT = 16

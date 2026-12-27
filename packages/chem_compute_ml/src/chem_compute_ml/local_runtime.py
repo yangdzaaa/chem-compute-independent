@@ -24,6 +24,7 @@ from chem_compute_ml.local_worker import (
     artifact_stats,
     finite_json_number,
     optimizer_constraints,
+    ordered_geometry,
     read_ase_frames,
 )
 
@@ -124,8 +125,9 @@ def local_select(arguments: dict[str, Any]) -> dict[str, Any]:
 
 def local_inference(arguments: dict[str, Any], *, relax: bool = False) -> dict[str, Any]:
     """Keep inference in the model environment; only ASE structure IO is used here."""
+    execution = {"process_started": False, "execution_performed": False}
     try:
-        return _local_inference(arguments, relax=relax)
+        return _local_inference(arguments, relax=relax, execution=execution)
     except (
         ValueError,
         OverflowError,
@@ -138,6 +140,7 @@ def local_inference(arguments: dict[str, Any], *, relax: bool = False) -> dict[s
         subprocess.TimeoutExpired,
     ) as exc:
         return {
+            **execution,
             "status": "failed",
             "failure_class": type(exc).__name__,
             "blockers": [str(exc)],
@@ -246,8 +249,10 @@ def local_score_many(arguments: dict[str, Any]) -> dict[str, Any]:
                 allowance = min(per_model_limit, (remaining + weights_remaining - 1) // weights_remaining)
             item = score(ref, allowance)
             if allowance is not None:
-                # An interrupted worker may have consumed its whole allowance.
-                count = item.get("new_frames", 0 if item["status"] == "preview" else allowance)
+                # Reserve the allowance on interruption or uncertain launch. A rejected
+                # weight cannot consume frames before its process has started.
+                unstarted = item.get("process_started") is False or item["status"] == "preview"
+                count = item.get("new_frames", 0 if unstarted else allowance)
                 charged_frames += count
                 remaining -= count
                 item.update(frame_allowance=allowance, budget_charged_frames=count)
@@ -436,7 +441,9 @@ def _verify_source_after_worker(source, expected, snapshot):
             raise ValueError("local_inference_inputs_changed")
 
 
-def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any]:
+def _local_inference(
+    arguments: dict[str, Any], *, relax: bool, execution: dict[str, bool],
+) -> dict[str, Any]:
     import numpy as np
     from ase.constraints import FixAtoms, FixCartesian, FixScaled
     from ase.io import read, write
@@ -679,6 +686,12 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             image_shifts=(scan_origin.positions[ids] - unwrap(scan_origin, ids)).tolist(),
         )
     if arguments.get("checkpoint"):
+        if not relax and not scan:
+            # Bind scores to the input without importing ASE on warm worker hits.
+            for candidate, frame in zip(payload["candidates"], frames, strict=True):
+                candidate["geometry_sha256"] = hashlib.sha256(
+                    json.dumps(ordered_geometry(frame), sort_keys=True).encode()
+                ).hexdigest()
         key = hashlib.sha256(
             json.dumps(
                 [
@@ -708,11 +721,15 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
     # Timestamps guard this load only. A restored, byte-identical checkpoint
     # can reuse scores after SHA-256 verification.
     payload["verified_artifacts"] = stamps
+    input_text = json.dumps(payload, allow_nan=False)
+    timeout = min(max(int(arguments.get("timeout_seconds", 600)), 1), 1800)
+    # Once dispatched, leave launch status unknown until the runner returns.
+    execution.clear()
     try:
         completed = run_local_process(
             [recipe["python"], "-I", str(Path(__file__).with_name("local_worker.py"))],
-            input_text=json.dumps(payload, allow_nan=False),
-            timeout=min(max(int(arguments.get("timeout_seconds", 600)), 1), 1800),
+            input_text=input_text,
+            timeout=timeout,
             env=env,
             cwd=root,
         )
@@ -721,13 +738,13 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
             **result, "status": "failed", "source_mode": "unknown",
             "failure_class": type(exc).__name__, "blockers": ["local_mlip_runtime_unavailable"],
         }
+    execution.update(process_started=True, execution_performed=True)
     result.update(
         {
             "exit_code": completed.returncode,
             "stderr_tail": completed.stderr[-4000:],
             "source_mode": "real.local",
-            "execution_performed": True,
-            "process_started": True,
+            **execution,
         }
     )
     try:

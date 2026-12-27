@@ -1,10 +1,11 @@
 """Split conformal intervals based on one maximum residual per independent group."""
 
 from collections import defaultdict
+from collections.abc import Sequence
 from fractions import Fraction
 from math import ceil, isfinite
 from statistics import mean
-from typing import Literal
+from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -41,20 +42,33 @@ class Calibration(BaseModel):
     holdout_by: list[Literal["element", "facet", "species"]] = Field(default_factory=list)
 
 
-def components(rows):
+class _SplitRow(Protocol):
+    @property
+    def split(self) -> str | None: ...
+
+
+def components(
+    rows: Sequence[_SplitRow], *, missing_group_ids: frozenset[str] = frozenset()
+) -> list[int]:
     from scipy.cluster.hierarchy import DisjointSet
 
     groups = DisjointSet(range(len(rows)))
-    first = {}
+    first: dict[tuple[str, str], int] = {}
     for i, row in enumerate(rows):
         for field in ("material_id", "parent_id", "rotation_group", "sample_id", "source_sha256"):
             value = getattr(row, field, None)
             if value is not None:
+                if (
+                    missing_group_ids
+                    and field in {"material_id", "parent_id", "rotation_group"}
+                    and value.lower() in missing_group_ids
+                ):
+                    continue
                 if field == "source_sha256":
                     value = value.lower()
                 groups.merge(i, first.setdefault((field, value), i))
     ids = [groups[i] for i in range(len(rows))]
-    splits = {}
+    splits: dict[int, str | None] = {}
     for group, row in zip(ids, rows, strict=True):
         if splits.setdefault(group, row.split) != row.split:
             raise ValueError("material_parent_or_rotation_leakage")

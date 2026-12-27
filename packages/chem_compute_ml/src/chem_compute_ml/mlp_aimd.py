@@ -379,7 +379,7 @@ def import_aimd_labels(
         if frame_id not in originals:
             raise MlpError("aimd_feedback_label_outside_plan", frame_id)
         time_fs = originals[frame_id].get("time_fs")
-        if time_fs is not None and (type(time_fs) not in (float, int) or not math.isfinite(time_fs)):
+        if time_fs is not None and not finite_json_number(time_fs):
             raise MlpError("aimd_invalid_frame_time", frame_id)
         return time_fs is None, time_fs, digest(row["geometry"]), frame_id
 
@@ -424,11 +424,12 @@ def _event_candidates(selections):
                 raise MlpError("aimd_source_trajectory_group_mismatch", origin)
             event = row.get("pair_event") or row.get("interface_event")
             if (
-                event is None
-                or type(row["step"]) is not int
+                not isinstance(event, dict)
+                or type(row.get("step")) is not int
                 or row["step"] < 0
-                or not math.isfinite(row["time_fs"])
-                or not math.isfinite(event["time_fs"])
+                or not finite_json_number(row.get("time_fs"))
+                or not finite_json_number(event.get("time_fs"))
+                or not finite_json_number(event.get("relative_time_fs"))
                 or not math.isclose(
                     row["time_fs"] - event["time_fs"], event["relative_time_fs"], abs_tol=1e-8
                 )
@@ -967,17 +968,13 @@ def _disagreement_scores(pool, models, diagnostics, previous_scoring, isolate_mo
             )
             energy = prediction.get("energy_ev") if isinstance(prediction, dict) else None
             if (
-                type(energy) not in {int, float}
-                or not math.isfinite(energy)
+                not finite_json_number(energy)
                 or not isinstance(forces, list)
                 or len(forces) != len(geometry.species)
                 or any(
                     not isinstance(vector, list)
                     or len(vector) != 3
-                    or any(
-                        type(value) not in {int, float} or not math.isfinite(value)
-                        for value in vector
-                    )
+                    or not all(map(finite_json_number, vector))
                     for vector in forces
                 )
             ):
@@ -1046,10 +1043,9 @@ def relabel_extxyz(frames):
     stream = io.StringIO()
     for frame in frames:
         atoms = _geometry(frame["geometry"]).to_ase()
-        atoms.info.update(
-            aimd_frame_id=frame["frame_id"],
-            candidate_ref=frame["source"]["candidate_ref"],
-            label_status="unlabeled",
-        )
+        atoms.info.update(aimd_frame_id=frame["frame_id"], label_status="unlabeled")
+        # AIMD events retain the source frame ID without a model-generated candidate ref.
+        if candidate := frame["source"].get("candidate_ref"):
+            atoms.info["candidate_ref"] = candidate
         write_extxyz(stream, atoms, write_results=False)
     return stream.getvalue()
