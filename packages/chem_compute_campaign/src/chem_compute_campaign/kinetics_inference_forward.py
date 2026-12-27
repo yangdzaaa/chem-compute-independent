@@ -6,6 +6,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from inspect import getsource
+from typing import TypedDict
 
 import numpy as np
 from scipy.constants import Boltzmann
@@ -24,7 +25,7 @@ def forward_source_sha256():
     )
 
 
-def digest(document, *, stream=False):
+def digest(document: object, *, stream: bool = False) -> str:
     if not stream:
         encoded = json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False)
         return hashlib.sha256(encoded.encode()).hexdigest()
@@ -446,7 +447,39 @@ def _share_coverage_integrations(plan, observations):
     )
 
 
-def _check_replayed_condition(request, output):
+class _SurfaceSpecies(TypedDict):
+    sites: dict[str, int]
+    g_ev: float
+
+
+class _EnergyStep(TypedDict):
+    forward_barrier_ev: float
+
+
+class _SolveRequest(TypedDict):
+    initial: dict[str, float]
+    species: dict[str, _SurfaceSpecies]
+    steps: list[_EnergyStep]
+    pools: dict[str, float]
+    time_s: float
+    sample_times_s: list[float]
+    residual_tolerance_s_inv: float
+
+
+class _Sample(TypedDict):
+    time_s: float
+    coverage: dict[str, float]
+
+
+class _StoredSolve(TypedDict):
+    history: list[_Sample]
+    coverage: dict[str, float]
+    yield_per_site: dict[str, float]
+    residual_tolerance_s_inv: float
+    solve_sha256: str
+
+
+def _check_replayed_condition(request: _SolveRequest, output: _StoredSolve, key: str) -> None:
     times = request["sample_times_s"]
     expected = sorted({*times, request["time_s"]}) if times else []
     names = request["initial"].keys()
@@ -459,14 +492,18 @@ def _check_replayed_condition(request, output):
         raise CheckpointError("checkpoint_condition_mismatch")
     for pool, capacity in request["pools"].items():
         sites = {name: request["species"][name]["sites"].get(pool, 0) for name in names}
-        for row in (output, *output["history"]):
-            total = math.fsum(row["coverage"][name] * count for name, count in sites.items())
+        for coverage in (output["coverage"], *(row["coverage"] for row in output["history"])):
+            total = math.fsum(coverage[name] * count for name, count in sites.items())
             if not math.isclose(total, capacity, rel_tol=1e-8, abs_tol=1e-11 * min(1, capacity)):
                 raise CheckpointError("checkpoint_site_balance_mismatch")
+    # Distinct parameter trials can have the same time grid, species and total sites.
+    fields = {name: value for name, value in output.items() if name != "solve_sha256"}
+    if output.get("solve_sha256") != digest([key, fields]):
+        raise CheckpointError("checkpoint_solve_binding_mismatch")
 
 
 def predict(prepared, parameters, values, solve: Callable, *, with_endpoints=False):
-    network = fitted_network(prepared, parameters, values)
+    network: _SolveRequest = fitted_network(prepared, parameters, values)
     energy_key = digest(
         [
             prepared.forward_key,
@@ -482,11 +519,15 @@ def predict(prepared, parameters, values, solve: Callable, *, with_endpoints=Fal
         plan, coverage_times = _share_coverage_integrations(plan, item.observations)
     for time, samples in plan.items():
         try:
-            request = dict(network, time_s=time, sample_times_s=list(samples))
+            request: _SolveRequest = {
+                **network, "time_s": time, "sample_times_s": list(samples),
+            }
             key = digest([energy_key, time, samples, with_endpoints])
             integrated = False
 
-            def integrate(request=request):
+            def integrate(
+                request: _SolveRequest = request, solve_key: str = key
+            ) -> dict[str, object]:
                 nonlocal integrated
                 integrated = True
                 raw = open_transient(request)
@@ -502,11 +543,13 @@ def predict(prepared, parameters, values, solve: Callable, *, with_endpoints=Fal
                     fields += ("residual_s_inv", "reservoir_activities", "pool_totals", "rates")
                     if "film_boundary" in raw:
                         fields += ("film_boundary",)
-                return {k: raw[k] for k in fields}
+                result = {k: raw[k] for k in fields}
+                result["solve_sha256"] = digest([solve_key, result])
+                return result
 
             outputs[time] = solve(key, integrate)
             if not integrated:
-                _check_replayed_condition(request, outputs[time])
+                _check_replayed_condition(request, outputs[time], key)
         except (ValueError, ArithmeticError, RuntimeError) as exc:
             raise PredictionError(item.id, "forward_solver", str(exc), time_s=time) from exc
     if coverage_times:

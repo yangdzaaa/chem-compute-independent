@@ -3,6 +3,7 @@
 import math
 import re
 from collections import Counter
+from typing import NotRequired, TypedDict
 
 import numpy as np
 from ase.data import atomic_numbers
@@ -465,6 +466,36 @@ def _check_molecular_modes(row, *, saddle):
                 raise ValueError("molecular_imaginary_mode_mismatch")
 
 
+class _Endpoint(TypedDict):
+    sha256: str
+    segment: dict[str, int]
+
+
+class _IRC(TypedDict):
+    status: str
+    records: dict[str, _Endpoint]
+
+
+class _Conformer(TypedDict):
+    species: str
+    sha256: str
+    segment_index: int
+    status: str
+    state: list[int]
+    degeneracy: int
+    imaginary_cm1: list[float]
+    observed_temperature_k: NotRequired[float]
+    observed_pressure_atm: NotRequired[float]
+    standard_shift_hartree: float
+    printed_g_hartree: float
+    electronic_hartree: float
+    thermal_correction_hartree: float
+    g_hartree: float
+    qh_shift_hartree: float
+    bsse_hartree: float
+    irc: NotRequired[_IRC]
+
+
 def molecular_transient(data, *, validate_only=False):
     report = _receipt(data["molecular"])
     if report["schema_version"] == "molecular.cycles.v1":
@@ -544,7 +575,7 @@ def molecular_transient(data, *, validate_only=False):
         not isinstance(input_thermal, dict) or input_enthalpies is None
     ):
         raise ValueError("independent_gibbs_entropy_requires_complete_enthalpy_evidence")
-    by_species = {}
+    by_species: dict[str, list[_Conformer]] = {}
     for conformer in report["conformers"]:
         by_species.setdefault(conformer["species"], []).append(conformer)
     if by_species.keys() != report["ensembles"].keys():
@@ -596,10 +627,11 @@ def molecular_transient(data, *, validate_only=False):
             rotor_shift = _rotor_shift(row, c)
             if (
                 any(
-                    type(row[k]) not in (int, float) or not math.isfinite(row[k])
-                    for k in (
-                        "standard_shift_hartree", "printed_g_hartree", "electronic_hartree",
-                        "thermal_correction_hartree", "g_hartree", "qh_shift_hartree", "bsse_hartree",
+                    type(value) not in (int, float) or not math.isfinite(value)
+                    for value in (
+                        row["standard_shift_hartree"], row["printed_g_hartree"],
+                        row["electronic_hartree"], row["thermal_correction_hartree"],
+                        row["g_hartree"], row["qh_shift_hartree"], row["bsse_hartree"],
                     )
                 )
                 or not math.isclose(row["standard_shift_hartree"], shift, abs_tol=1e-10)

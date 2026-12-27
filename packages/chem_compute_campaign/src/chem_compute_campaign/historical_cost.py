@@ -7,6 +7,7 @@ import zlib
 from collections import Counter, defaultdict
 from itertools import batched
 from pathlib import PurePosixPath
+from typing import Protocol
 
 from .bridge_snapshot import Snapshot, _digest, _encode
 from .result_cost import (
@@ -664,6 +665,10 @@ def _validate_observation_metadata(spec):
     return observed, error
 
 
+class _CheckIdentity(Protocol):
+    def __call__(self, row: dict[str, object], /, *receipts: dict[str, object]) -> bool: ...
+
+
 def _check_job_binding(*records):
     """Older exports omit site and epoch. Never combine contradictory explicit identities."""
     target = epoch = None
@@ -687,7 +692,8 @@ def _check_job_binding(*records):
                 raise ValueError("historical_allocation_epoch_mismatch")
             epoch = allocation
     present = [record for record in records if record is not None]
-    if _identity_mismatch(*present):
+    check_identity: _CheckIdentity = _identity_mismatch
+    if check_identity(*present):
         raise ValueError("historical_job_identity_mismatch")
     task_id = next((r["task_id"] for r in present if r.get("task_id") is not None), None)
     return target, task_id

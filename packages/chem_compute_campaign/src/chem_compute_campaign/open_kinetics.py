@@ -1014,12 +1014,15 @@ def _activity_product(powers):
     return lambda activities: np.prod(activities**powers, axis=1)
 
 
-def _surface_amount_scale(capacity, weights):
+def _surface_amount_scale(
+    capacity: np.ndarray[tuple[int], np.dtype[np.float64]],
+    weights: np.ndarray[tuple[int, int], np.dtype[np.int_]],
+) -> np.ndarray[tuple[int], np.dtype[np.float64]]:
     """Limit each adsorbate by its scarcest pool and preserve the unit-site bound."""
     limits = np.divide(
         capacity[:, None], weights, where=weights > 0, out=np.ones(weights.shape)
     )
-    return np.minimum(1.0, limits.min(axis=0))
+    return np.asarray(np.minimum(1.0, limits.min(axis=0)), dtype=np.float64)
 
 
 def open_transient(data, *, integrate_flux=False, linearize=False):
