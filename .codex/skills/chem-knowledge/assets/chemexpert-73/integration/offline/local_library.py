@@ -830,6 +830,8 @@ def search_library(
             state=state,
             mode=mode,
         )
+        if operation == "citations" and any(hit["n"] != part for hit in response["hits"]):
+            raise ValueError("citation number differs from requested part")
         view = field_view(response)
         if requirements is not None:
             view["selection"] = select_fields(view, requirements, offset=offset)

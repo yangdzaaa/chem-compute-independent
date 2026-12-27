@@ -136,6 +136,60 @@ def test_jats_identity_readback_and_index_only(library, tmp_path):
     assert store.sha(path) == before
 
 
+def test_citation_pages_and_field_numbers_do_not_depend_on_local_copy_count(library, tmp_path):
+    from integration.offline import library_documents as documents
+    from integration.offline import library_science as science
+    from integration.offline import library_store as store
+
+    search, path = library
+    article = tmp_path / "citations.xml"
+    article.write_text("""<article xmlns:xlink="http://www.w3.org/1999/xlink">
+        <body><sec><title>Methods</title><p>Cutoff.</p></sec></body>
+        <back><ref-list>
+          <ref id="R1"><ext-link>https://doi.org/10.1234/DUP</ext-link></ref>
+          <ref id="R2"><pub-id pub-id-type="doi">10.1234/SECOND</pub-id>
+            <related-article related-article-type="correction" xlink:href="PMC2345"/></ref>
+          <ref id="R3"><article-title>Unlinked source</article-title></ref>
+        </ref-list></back></article>""", encoding="utf-8")
+    with store.connect(tmp_path, write=True) as db:
+        for name in ("citing", "copy-b", "copy-a"):
+            source = article if name == "citing" else tmp_path / "paper.xml"
+            store.materialize(db, {
+                "id": "paper:" + name, "subject": "周期 DFT", "title": name,
+                "meta": {"file": source.name, "sha256": store.sha(source),
+                         "doi": "10.1234/citing" if name == "citing" else "10.1234/dup"},
+                "parts": [("Methods", "Cutoff.")],
+            })
+        documents.sync(db, tmp_path)
+        science.sync(db)
+    before = store.sha(path)
+    field = search("paper:citing", action="fields", other="citations", part=2)
+    assert field["fields"][0]["path"] == "citation/2"
+    assert field["hits"][0]["ref"] == "R2" and field["hits"][0]["local_id"] == "paper:second"
+    assert field["fields"][1]["path"] == "citation/2/notice/0"
+    assert field["fields"][1]["value"] == "PMC2345"
+    pages = [search("paper:citing", action="citations", limit=1, offset=n) for n in range(3)]
+    assert [p["next_offset"] for p in pages] == [1, 2, None]
+    first, second, third = [p["hits"][0] for p in pages]
+    assert first["local_id"] is None and first["local_ids"] == ["paper:copy-a", "paper:copy-b"]
+    assert "jats_notices" not in first and "jats_notices" not in third
+    assert search("paper:citing", action="citations")["hits"] == [first, second, third]
+    assert second == field["hits"][0] and third["local_id"] is None
+    assert search("paper:copy-a", action="citations", other="in")["hits"][0]["local_id"] == "paper:citing"
+    assert not search("paper:citing", action="fields", other="citations", part=4)["hits"]
+    with store.connect(tmp_path) as db:
+        assert documents.stats(db)["local_citations"] == 2
+    assert before == store.sha(path)
+    with store.connect(tmp_path, write=True) as db:
+        db.execute("UPDATE records SET state='held' WHERE id='paper:copy-a'")
+    unique = search("paper:citing", action="fields", other="citations", part=1)["hits"][0]
+    assert unique["local_id"] == "paper:copy-b" and "local_ids" not in unique
+    with store.connect(tmp_path, write=True) as db:
+        db.execute("DELETE FROM citations WHERE ref='R1'")
+    with pytest.raises(ValueError, match="citation number"):
+        search("paper:citing", action="fields", other="citations", part=1)
+
+
 def test_quality_issue_reopens_after_evidence_is_held(library, tmp_path):
     from integration.offline import library_quality as quality
     from integration.offline import library_store as store

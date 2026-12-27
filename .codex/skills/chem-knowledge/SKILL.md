@@ -63,6 +63,8 @@ description: Use for Chem Compute method and workflow research, local literature
 
 分页时保留查询条件与快照，按 `next_offset` 继续。查看 `history`、`related`、`explore`、`assertions` 等列表时，最后一页的 `next_offset` 为 `null`。检索向量维度不符或含非有限值时，先用 `--mode lexical` 回查原文。表格行或列头与锚点不符时，停止引用该行，在可信快照上核对原表与更正记录。证据被暂缓或版本变化后，用 `--action quality` 核对重新出现的问题。
 
+用 `citations` 逐条查看原文的参考文献，或用 `--action fields --other citations --part 2` 指定第 2 条。一个 DOI 对应多份可用本地记录时，`local_id` 为空，`local_ids` 列出候选。核对版本与更正记录后再选用。如果引文编号错位，停止引用并检查索引与原文。
+
 用 `corrections` 对照同一来源的原表和更正表时，按完整表头与行名匹配。任一版本缺行或行指纹不符时，重新核对原表和更正通知。用 `trace` 核算差值时检查被引用的两个单元格、方向和单位。算术一致不能证明单位兼容。
 
 指南按技能筛选时也遵守 `--limit`，需要完整目录时用 `--list`。按图像序列复算时，反应能须与末帧减首帧一致。离散最高点用于描述采样路径，不能填补缺失的活化能。
