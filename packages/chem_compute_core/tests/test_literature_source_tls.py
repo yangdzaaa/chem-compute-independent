@@ -73,8 +73,9 @@ class _MockResponse:
     def __exit__(self, *_exc_info: object) -> None:
         return None
 
-    def read(self) -> bytes:
-        return self.body
+    def read(self, size: int) -> bytes:
+        assert size > 0
+        return self.body[:size]
 
 
 def _invoke_arxiv(monkeypatch: pytest.MonkeyPatch, urlopen):

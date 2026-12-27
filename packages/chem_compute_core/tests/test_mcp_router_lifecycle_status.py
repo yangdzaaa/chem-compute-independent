@@ -375,16 +375,29 @@ def test_compute_router_real_run_status_combines_vasp_scheduler_and_progress() -
             "job_ids": ["23456"],
             "execute": True,
             "scheduler_arguments": {
-                "fixture_stdout": "23456 user gaussian debug COMPLETED 0:00 1 node001"
+                "fixture_stdout": "23456|debug|gaussian|user|COMPLETED|0:00|1|node001|/scratch/g16"
             },
             "progress_arguments": {"job_ids": []},
         }
     )
     assert gaussian_scheduler_only["status"] == "REVIEW"
+    assert gaussian_scheduler_only["scheduler_evidence_observed"] is True
     assert gaussian_scheduler_only["status_evidence_complete"] is False
     assert "engine_progress_evidence_missing" in gaussian_scheduler_only["status_evidence_blockers"]
     assert gaussian_scheduler_only["scheduler_completed_is_scientific_success"] is False
     assert gaussian_scheduler_only["publication_ready"] is False
+
+    malformed = mcp_server.chem_compute_real_run_status(
+        {
+            "engine": "gaussian",
+            "job_ids": ["23456"],
+            "execute": True,
+            "scheduler_arguments": {"fixture_stdout": "23456 user gaussian debug COMPLETED 0:00 1 node001"},
+            "progress_arguments": {"job_ids": []},
+        }
+    )
+    assert malformed["status"] == "BLOCK"
+    assert "queue_observation_malformed" in malformed["status_evidence_blockers"]
 
 
 def test_compute_router_real_run_status_blocks_target_tool_exceptions(

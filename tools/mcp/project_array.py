@@ -284,12 +284,12 @@ def _submit_project_array(arguments, executor, facade):
         from project_vasp import mutation
 
         created = mutation(
-            prepared[0],
+            {**prepared[0], "remote_workdir": control},
             executor,
             "set -euo pipefail\n"
             + f"root=$(readlink -f -- {quote_linux(prepared[0]['remote_root'])})\npath=$(readlink -m -- {quote_linux(control)})\n"
             + 'case "$path" in "$root"/*) ;; *) exit 64;; esac\n'
-            + f"mkdir -- {quote_linux(control)}",
+            + f"mkdir -m 700 -- {quote_linux(control)}",
             paths=[control],
         )
         if created.get("status") == "completed":

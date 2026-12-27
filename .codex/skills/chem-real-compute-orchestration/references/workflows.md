@@ -480,6 +480,9 @@ to enforce submission order or a node budget. Native project arrays use VASP.
 Check each preparation and submission result. Missing, denied, uncertain or
 blocked preparation never starts a job. An array requires distinct task and
 control paths and one scheduler configuration after restoring saved tasks.
+The prepare event for the new private control directory (mode 0700) must
+identify `array_workdir` as its sole path. Each submission event retains its
+child directory. On a control-path conflict, reconcile before retrying.
 Large array requests stream the guarded shell group through SSH standard
 input. The script sent to [sbatch](https://slurm.schedmd.com/sbatch.html)
 retains the individual startup checks. A lost SSH response still requires

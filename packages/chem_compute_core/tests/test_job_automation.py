@@ -765,6 +765,14 @@ def test_array_uses_real_scoped_tickets_and_strict_transport_signature(
         return
 
     assert result["submission_performed"], result
+    creation_events = [
+        row for line in log_path.read_text().splitlines()
+        if (row := json.loads(line))["operation"] == "prepare"
+    ]
+    assert [row["event"] for row in creation_events] == ["started", "completed"]
+    for row in creation_events:
+        assert row["task_path"] == values["array_workdir"]
+        assert row["remote_paths"] == [values["array_workdir"]]
     assert "--array=0-1%1" in scheduler_calls[0]
     assert "--dependency" not in scheduler_calls[0]
     assert ("reserved_nodes=" in scheduler_calls[0]) == (cap is not None)
