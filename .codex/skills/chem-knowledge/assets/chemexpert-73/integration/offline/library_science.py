@@ -5,12 +5,14 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 from collections import defaultdict
 from pathlib import Path
 
-from .library_store import digest, embedding_matrix, normalized, packed
+from .library_fields import NUMBER, POWER, UNIT_EXTENSION, detached_power
+from .library_store import digest, embedding_matrix, first_passage, normalized, packed
 
 VERSION = "science-v1"
 # Controlled bilingual terms. Abbreviations are matched as tokens, with long names retained.
@@ -130,8 +132,12 @@ ENTITY_RE = re.compile(
     + r")(?![a-zA-Z0-9])"
 )
 VALUE = re.compile(
-    r"(?<![\w.])([+−-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)(?:\s*±\s*(\d+(?:\.\d+)?))?\s*(mA\s*(?:/|·)?\s*cm[−^-]*2|mV\s*(?:dec(?:ade)?[−^-]*1|/\s*dec(?:ade)?)|eV/Å|kJ/mol|kcal/mol|meV|eV|mV|V|K|°C|Å|nm|fs|ps|ns|bar|atm|mol/L|mM|M|%)(?![\w/])"
+    rf"(?<![\w.+−-])([+−-]?{NUMBER})(?:\s*±\s*({NUMBER}))?\s*"
+    r"(mA\s*(?:/|·)?\s*cm[−^-]*2|mV\s*(?:dec(?:ade)?[−^-]*1|/\s*dec(?:ade)?)|"
+    r"eV\s*(?:Å\^?[−-][12]|(?:atom|unit|K)\^?[−-]1)|Å\^?[−-][12]|mM\s*s\^?[−-]1|"
+    r"eV/Å|kJ/mol|kcal/mol|meV|eV|mV|V|K|°C|Å|nm|fs|ps|ns|bar|atm|mol/L|mM|M|%)(?![\w/])"
 )
+RECHECK = re.compile(r"[×±−^]|[xX]\s*10|[a-zA-ZÅ\d]-\d|\d[eE]\+?\d")
 PH = re.compile(r"\bpH\s*(?:of|=|~|≈|:)?\s*(\d{1,2}(?:\.\d+)?)", re.I)
 QUALIFIER = re.compile(
     r"may |might |suggest\w* |could |possibly |propos\w* |likely |hypothe|可能|推测", re.I
@@ -200,14 +206,28 @@ def entities(text: str) -> dict[str, str]:
     return out
 
 
+def _quantity(number: str) -> float:
+    literal = re.sub(POWER, "e", number).replace("−", "-")
+    value = float(literal)
+    if value == 0 and re.search("[1-9]", literal.lower().partition("e")[0]):
+        return math.nan  # Underflow cannot establish a zero measurement.
+    return value
+
+
 def measurements(text: str, part: int) -> list[dict]:
     output = []
     for m in VALUE.finditer(text):
+        if detached_power(text, m.start()) or UNIT_EXTENSION.match(text, m.end()):
+            continue
+        value = _quantity(m[1])
+        error = _quantity(m[2]) if m[2] else None
+        if not math.isfinite(value) or (error is not None and not math.isfinite(error)):
+            continue
         context = text[max(0, m.start() - 65) : m.end() + 70]
         output.append(
             dict(
-                value=float(m[1].replace("−", "-")),
-                error=float(m[2]) if m[2] else None,
+                value=value,
+                error=error,
                 unit=m[3],
                 context=context,
                 part=part,
@@ -248,8 +268,19 @@ def _causal(text: str, part: int) -> list[tuple]:
     return rows
 
 
+def _finite_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (float, int)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def comparison_key(row: sqlite3.Row, m: dict) -> tuple | None:
     if row["kind"] == "reaction" and m.get("reaction_eV") is not None and m.get("equation"):
+        if not _finite_number(m["reaction_eV"]):
+            return None
         family = [m.get(v) for v in ("composition", "facet", "equation")]
         conditions = {k: m.get(k) for k in ("functional", "engine", "structure_ids", "basis")}
         return digest(packed(family)), packed(conditions), float(m["reaction_eV"]), "eV"
@@ -258,7 +289,7 @@ def comparison_key(row: sqlite3.Row, m: dict) -> tuple | None:
         isinstance(fields, dict)
         and fields.get("observable")
         and fields.get("system")
-        and isinstance(fields.get("value"), (float, int))
+        and _finite_number(fields.get("value"))
         and m.get("units")
     ):
         raw = dict(fields)
@@ -574,7 +605,7 @@ def comparison(a: dict, b: dict) -> dict:
         verdict = "different_reference_basis"
     elif changes:
         verdict = "different_conditions"
-    elif any(v is None or v == "" or v == {} for v in left.values()):
+    elif any(v is None or v == "" or v == {} or v == [] for v in left.values()):
         verdict = "insufficient_context"
     elif "structure_ids" in left:
         verdict = (
@@ -584,7 +615,7 @@ def comparison(a: dict, b: dict) -> dict:
         )
     else:
         tolerance = left.get("absolute_tolerance")
-        if not isinstance(tolerance, (int, float)) or tolerance < 0:
+        if not _finite_number(tolerance) or tolerance < 0:
             verdict = "tolerance_unspecified"
         else:
             verdict = (
@@ -639,6 +670,27 @@ def compare_ids(db: sqlite3.Connection, first: str, second: str) -> dict:
     return comparison(*keys)
 
 
+def _recheck_quantities(db: sqlite3.Connection, fp: str, data: dict) -> None:
+    """Older snapshots may have indexed an exponent or uncertainty as the value."""
+    items = data.get("quantities", [])
+    affected = {q["part"] for q in items if RECHECK.search(q["context"])}
+    if not affected:
+        return
+    rid = db.execute("SELECT rid FROM records WHERE fp=?", (fp,)).fetchone()[0]
+    checked = []
+    seen = set()
+    for item in items:
+        part = item["part"]
+        if part not in affected:
+            checked.append(item)
+        elif part not in seen:
+            _, body = first_passage(db, rid, part)
+            checked.extend(measurements(" ".join(body.split()), part))
+            seen.add(part)
+    data["quantities"] = checked[:24]
+    data["rechecked_quantity_parts"] = sorted(seen)
+
+
 def detail(db: sqlite3.Connection, fp: str) -> dict:
     if not ready(db):
         return {}
@@ -646,6 +698,7 @@ def detail(db: sqlite3.Connection, fp: str) -> dict:
     if not row:
         return {}
     data = json.loads(row[0])
+    _recheck_quantities(db, fp, data)
     section_context(db, fp, data)
     data["entities"] = [
         dict(r)

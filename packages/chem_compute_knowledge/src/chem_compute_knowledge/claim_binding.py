@@ -7,7 +7,7 @@ from chem_compute_core.contracts import ELIGIBILITY_RANK, ClaimEligibility, Clai
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from chem_compute_knowledge.claim_service import ClaimModel
-from chem_compute_knowledge.evidence_service import EvidenceRecordModel
+from chem_compute_knowledge.evidence_service import EvidenceRecordModel, EvidenceRef
 
 _FORBIDDEN_CLAIM_BINDING_OUTPUTS: Final = [
     "RunHandle",
@@ -33,12 +33,12 @@ _REQUIRED_ELIGIBILITY_BY_STATE: Final = {
 class ClaimEvidenceBindingCreate(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    binding_id: str = Field(min_length=1)
+    binding_id: EvidenceRef
     claim: ClaimModel
     evidence_records: list[EvidenceRecordModel] = Field(min_length=1)
-    knowledge_binding_package_refs: list[str] = Field(min_length=1)
-    negative_evidence_record_refs: list[str] = Field(default_factory=list)
-    rejected_source_refs: list[str] = Field(default_factory=list)
+    knowledge_binding_package_refs: list[EvidenceRef] = Field(min_length=1)
+    negative_evidence_record_refs: list[EvidenceRef] = Field(default_factory=list)
+    rejected_source_refs: list[EvidenceRef] = Field(default_factory=list)
     requested_release_state: ClaimReleaseState = ClaimReleaseState.DRAFT
     no_claim_release: bool = True
 
@@ -77,10 +77,23 @@ class ClaimEvidenceBindingModel(ClaimEvidenceBindingCreate):
         default_factory=lambda: list(_FORBIDDEN_CLAIM_BINDING_OUTPUTS)
     )
 
+    @model_validator(mode="after")
+    def validate_review_summary(self) -> ClaimEvidenceBindingModel:
+        positive, ceiling, blockers = _review_summary(self)
+        if (
+            self.positive_evidence_record_refs != positive
+            or self.max_claim_eligibility != ceiling
+            or self.release_blockers != blockers
+            or self.release_eligible != (not blockers)
+            or not set(_FORBIDDEN_CLAIM_BINDING_OUTPUTS).issubset(self.forbidden_outputs)
+        ):
+            raise ValueError("claim review summary differs from bound evidence")
+        return self
 
-def build_claim_evidence_binding(
+
+def _review_summary(
     request: ClaimEvidenceBindingCreate,
-) -> ClaimEvidenceBindingModel:
+) -> tuple[list[str], ClaimEligibility, list[str]]:
     cited = set(request.claim.evidence_record_refs) - set(request.negative_evidence_record_refs)
     rejected = set(request.rejected_source_refs)
     positive_records = [
@@ -97,6 +110,13 @@ def build_claim_evidence_binding(
         max_claim_eligibility=max_claim_eligibility,
     )
 
+    return positive_refs, max_claim_eligibility, release_blockers
+
+
+def build_claim_evidence_binding(
+    request: ClaimEvidenceBindingCreate,
+) -> ClaimEvidenceBindingModel:
+    positive_refs, max_claim_eligibility, release_blockers = _review_summary(request)
     return ClaimEvidenceBindingModel(
         **request.model_dump(),
         positive_evidence_record_refs=positive_refs,

@@ -5,7 +5,6 @@ import argparse
 import hashlib
 import json
 import math
-import os
 import re
 import sys
 import unicodedata
@@ -170,6 +169,13 @@ def read_table(search, record, position, snapshot, fp, location):
 
 
 def lookup(index, key):
+    from integration.offline.library_store import reader_root
+
+    with reader_root(ROOT):
+        return _lookup(index, key)
+
+
+def _lookup(index, key):
     location = index["locations"].get(key)
     candidate = next((r for r in index.get("settings", []) if r["ref"] == key), None)
     parameter = index.get("parameters", {}).get(key)
@@ -179,11 +185,10 @@ def lookup(index, key):
     info = index["sources"].get(record)
     if not part.isdecimal() and (not location or not info or not info.get("fingerprint")):
         raise ValueError("Unverified source: " + key)
-    os.environ["CHEM_COMPUTE_KNOWLEDGE_ROOT"] = str(ROOT)
     from integration.offline.local_library import search_library
 
     position = int(part) if part.isdecimal() else 0
-    result = search_library(record, action="get", mode="lexical", part=position)
+    result = search_library(record, action="evidence", mode="lexical", part=position)
     if result.get("snapshot") != index["snapshot"] or len(result.get("hits", [])) != 1:
         raise ValueError("Snapshot or record unavailable: " + key)
     hit = result["hits"][0]
@@ -193,18 +198,25 @@ def lookup(index, key):
         or hit.get("state") != "available"
         or hit.get("original_status") != "not_bundled"
         or (
+            parameter
+            and (not parameter.get("source_hash") or hit.get("source_hash") != parameter["source_hash"])
+        )
+        or (
             info
             and any(hit.get(k) != info.get(k) for k in ("fingerprint", "sha256", "member_sha256"))
         )
     ):
         raise ValueError("Unverified source: " + key)
+    # Keep review warnings and the exact passage ID, without duplicating the excerpt.
+    hit.pop("spans")
+    hit.pop("spans_truncated")
     if part.isdecimal():
         digest = hashlib.sha256(hit["excerpt"].encode()).hexdigest()
         if any(digest != x["text_sha256"] for x in (location, candidate, parameter) if x):
             raise ValueError("Changed passage: " + key)
     else:
         # Do not substitute the first indexed passage for an unbundled archive member.
-        for name in ("excerpt", "part", "parts"):
+        for name in ("excerpt", "part", "parts", "passage_id"):
             hit.pop(name, None)
         hit["locator"] = location["locator"]
         if part.startswith("T"):
@@ -222,7 +234,14 @@ def lookup(index, key):
         hit["method_context"] = {k: v for k, v in parameter.items() if k != "description"}
     if record in index.get("highlights", {}):
         hit["extracted"] = index["highlights"][record]
-    return dict(citation=key, snapshot=index["snapshot"], record=hit)
+    return dict(
+        citation=key,
+        snapshot=index["snapshot"],
+        record=hit,
+        evidence_ceiling=result["evidence_ceiling"],
+        authorizes_execution=result["authorizes_execution"],
+        answer_verified=result["answer_verified"],
+    )
 
 
 def extracted(data, query, limit):

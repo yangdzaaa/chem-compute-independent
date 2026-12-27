@@ -10,7 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from .library_store import embedding_matrix, first_passage, normalized, sha
+from .library_store import first_passage, normalized, rank_embeddings, sha
 
 REVISION = "e5-small-int8-v1.96"
 FILES = {
@@ -177,25 +177,26 @@ def nearest(
         weight = db.execute(
             "SELECT weights FROM domain_encoder WHERE encoder=?", (REVISION,)
         ).fetchone()
-        if not weight or hashlib.sha256(weight[0]).hexdigest() != checksum:
+        if (
+            not weight
+            or not isinstance(weight[0], bytes)
+            or len(weight[0]) != 384 * 384 * 4
+            or hashlib.sha256(weight[0]).hexdigest() != checksum
+        ):
             raise ValueError("invalid domain projection")
         vector = np.einsum(
             "i,ij->j", vector, np.frombuffer(weight[0], dtype="<f4").reshape(384, 384)
         )
-        vector /= max(float(np.linalg.norm(vector)), 1e-10)
+        norm = float(np.linalg.norm(vector))
+        if not np.isfinite(norm) or norm <= 1e-10:
+            raise ValueError("invalid domain projection direction")
+        vector /= norm
     rows = db.execute(
         f"""SELECT r.rid,d.embedding FROM current r JOIN dense d ON r.fp=d.fp
         WHERE {where} ORDER BY r.rid""",
         args,
-    ).fetchall()
-    if not rows:
-        return {}
-    array = embedding_matrix(rows, 384)
-    values = np.einsum("ij,j->i", array, vector)
-    if not np.isfinite(values).all():
-        raise ValueError("non-finite embedding similarity")
-    top = np.argsort(-values, kind="stable")[:cap]
-    return {rows[i][0]: float(values[i]) for i in top}
+    )
+    return rank_embeddings(rows, vector, cap)
 
 
 def configure(db: sqlite3.Connection, model_dir: Path) -> None:

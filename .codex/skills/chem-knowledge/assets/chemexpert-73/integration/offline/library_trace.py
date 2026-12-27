@@ -25,9 +25,13 @@ def _manual_parts(db, root, meta, locator, parts):
         return []
     name = meta["reader"]
     asset = db.execute("SELECT sha256 FROM assets WHERE file=?", (name,)).fetchone()
-    data = local(root, name).read_bytes()
-    text = data.decode("utf8")
-    if not asset or digest(text) != asset[0]:
+    if not asset:
+        return []
+    try:
+        text = local(root, name).read_bytes().decode("utf8")
+    except (OSError, UnicodeError):
+        return []
+    if digest(text) != asset[0]:
         return []
     lines = text.splitlines()
     start, end = int(m[1]) - 1, int(m[2] or m[1])
@@ -54,7 +58,9 @@ def _manual_parts(db, root, meta, locator, parts):
 def _legacy_parts(db, root, row, note):
     meta = json.loads(row["meta"])
     loc = note.get("locator", "")
-    if not loc or not all(meta.get(k) and meta[k] == note.get(k) for k in ("file", "sha256")):
+    if not isinstance(loc, str) or not loc.strip():
+        return []
+    if not all(meta.get(k) and meta[k] == note.get(k) for k in ("file", "sha256")):
         return []
     parts = list(
         db.execute(
@@ -151,6 +157,8 @@ def _legacy(root, result, review, row):
 
 
 def _passage(db, result, row, a):
+    if type(a["part"]) is not int or not 0 <= a["part"] < 2**63 - 1:
+        raise ValueError("invalid passage index")
     loc, body = first_passage(db, row["rid"], a["part"])
     if not body.strip() or a["locator"] != loc or a["text_sha256"] != digest(body):
         raise ValueError("passage changed")
@@ -165,6 +173,10 @@ def _passage(db, result, row, a):
 
 def _table(db, row, a):
     ordinal, line = a["ordinal"], a["line"]
+    if type(ordinal) is not int or not 1 <= ordinal < 2**63 - 1:
+        raise ValueError("invalid table number")
+    if type(line) is not int or not 1 <= line <= 2**63 - 1 - 20:
+        raise ValueError("invalid table line")
     data = documents.read(db, row, "tables", ordinal, "", 1, line - 1)
     cells = data["hits"][0]
     raw = db.execute(
@@ -233,6 +245,9 @@ def trace_view(db, root, result, record, review, other, limit, offset, requireme
             pins = meta if role == "primary" else support[uid]
             text = pins.get("anchors", [])
             tables = pins.get("table_anchors", [])
+        if not isinstance(text, list) or not isinstance(tables, list):
+            issues.append(dict(id=uid, reason="invalid_locations"))
+            continue
         s["location_count"] = len(text) + len(tables)
         if not text and not tables:
             if role == "primary":

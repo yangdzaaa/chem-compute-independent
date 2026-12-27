@@ -251,10 +251,32 @@ def _has_jats_formulas(db):
 
 def expression_query(db):
     """Keep old MathML ordinals and anchors stable across in-place upgrades."""
-    base = "SELECT fp,n,tab,item FROM math_expressions"
+    base = "SELECT fp,n,tab,item,'MathML' AS source FROM math_expressions"
     if _has_jats_formulas(db):
-        base += " UNION ALL SELECT fp,n,tab,item FROM jats_expressions"
+        base += " UNION ALL SELECT fp,n,tab,item,'JATS' FROM jats_expressions"
     return base
+
+
+def _checked_expression(fp, n, tab, raw, source):
+    item = json.loads(raw)
+    if not isinstance(item, dict) or item.get("index") != n or item.get("table") != tab:
+        raise ValueError(f"changed {source} expression")
+    anchor = item.pop("anchor", None)
+    if source == "MathML":
+        # The original MathML digest predates the explicit display status.
+        text = item.get("expression")
+        status = "linearized" if text else "read_source"
+        if item.get("status") != status or set(item) != {
+            "index", "table", "location", "expression", "status"
+        }:
+            raise ValueError("changed MathML expression")
+        payload = [fp, "math", n, tab, item["location"], text]
+    else:
+        payload = [fp, "jats", item]
+    if anchor != digest(packed(payload)):
+        raise ValueError(f"changed {source} expression")
+    item["anchor"] = anchor
+    return item
 
 
 def _script_text(node):
@@ -722,8 +744,10 @@ def _formula_candidates(db, record, rows):
 
     def labels(fp):
         out = {}
-        for (raw,) in db.execute("SELECT item FROM jats_expressions WHERE fp=? ORDER BY n", (fp,)):
-            item = json.loads(raw)
+        for n, tab, raw in db.execute(
+            "SELECT n,tab,item FROM jats_expressions WHERE fp=? ORDER BY n", (fp,)
+        ):
+            item = _checked_expression(fp, n, tab, raw, "JATS")
             label = item.get("printed_label")
             if label:
                 out.setdefault(label, []).append(item)
@@ -772,7 +796,7 @@ def read(db, record, action, part, other, limit, offset):
     embedded = source_notices(db, fp)
     if embedded:
         result["jats_notices"] = embedded
-    if record["kind"] == "reference" and (targets := corrected_sources(db, record["id"])):
+    if targets := corrected_sources(db, record["id"]):
         result["corrected_sources"] = targets
     refs = notices(db, record["id"])
     if refs:
@@ -793,9 +817,9 @@ def read(db, record, action, part, other, limit, offset):
         )
         page = finish(
             [
-                json.loads(r[0])
+                _checked_expression(fp, *r)
                 for r in db.execute(
-                    f"""SELECT item FROM ({expression_query(db)})
+                    f"""SELECT n,tab,item,source FROM ({expression_query(db)})
                    WHERE fp=? AND (?=0 OR tab=?) AND instr(lower(item),lower(?))>0 ORDER BY n LIMIT ? OFFSET ?""",
                     (fp, part, part, other, limit + 1, offset),
                 )
@@ -914,6 +938,9 @@ def verify(db):
         ).fetchone()
     ):
         raise ValueError("missing MathML entries")
+    if _formula_tables(db):
+        for fp, n, tab, raw in db.execute("SELECT fp,n,tab,item FROM math_expressions"):
+            _checked_expression(fp, n, tab, raw, "MathML")
     if _has_jats_formulas(db):
         if db.execute("""SELECT 1 FROM jats_formula_sources j LEFT JOIN math_sources m USING(fp)
           WHERE m.fp IS NULL OR j.total!=(SELECT count(*) FROM jats_expressions e WHERE e.fp=j.fp)
@@ -922,14 +949,9 @@ def verify(db):
             raise ValueError("missing JATS expression")
         for fp, n, tab, raw, total in db.execute("""SELECT e.fp,e.n,e.tab,e.item,j.total
             FROM jats_expressions e LEFT JOIN jats_formula_sources j USING(fp)"""):
-            data = json.loads(raw)
-            if (
-                total is None
-                or n != data.get("index")
-                or tab != data.get("table")
-                or data.pop("anchor", None) != digest(packed([fp, "jats", data]))
-            ):
+            if total is None:
                 raise ValueError("changed JATS expression")
+            _checked_expression(fp, n, tab, raw, "JATS")
     for fp, n, descriptor in db.execute("SELECT fp,ordinal,descriptor FROM paper_tables"):
         prefix = digest(packed([fp, descriptor]))
         total = 0

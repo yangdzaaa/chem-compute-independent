@@ -73,9 +73,9 @@ CLI 用 `--requirements` 传入同样的 JSON 数组。每次最多 32 项，每
 - `source_flags` 表示来源已有提示。`findings` 提供需要复查的具体事项。更正行按完整行标签及更正表版本定位，数值对照继续用 `corrections` 按完整表头比较。简短案例标签须补查输出。其余文字规则仅筛查部分中英文表达，会漏报或误报。`not_flagged` 不能用于证明科学正确。
 - `readings` 可选，每个拟答最多 12 项。行名、全层表头和位置必须匹配。数值以十进制字符串给出。对形如 `a(b)/c(d)` 的单元格，依次用 `before_parenthesis`、`in_parentheses`、`after_slash`、`after_slash_parentheses` 表示四个印刷分量。只有单个数值的格用 `whole`。程序不推断分量的统计含义。保留 field_id、原格文本及字符位置。重复表头、被排除的行或合并表体均需另审。
 - `calculation` 使用本项 `readings` 中从 1 起算的两个序号。程序使用原表分量复算，即使拟报数值有误也不把它当输入。`difference` 为左减右，`signed_percent` 为 100 × (左 − 右) / 右，右值为零时停止。保留 0 到 15 位小数，恰好居中时舍入到偶数。核对范围限于显式传入的数值。单位相容性、公式选择和答复中的其他数字仍须单独核查。
-- 程序调用 `build_research_context_package` 时可传 `library_drafts={uid: [draft]}`，多篇合计最多 32 项。也可直接用 `library_query` 检索。审阅记录的来源、告警和定位统计放在 `background_evidence` 的 `review_trace`，不写入拟答全文。失效位置和具体疑点进入 `conflicting_evidence`。来源告警与具体答复的疑点分列。方法依据、参数依据和执行权限保持原有规则。
+- 本项目先用 `search_library` 核查来源和位置。调用 `build_research_context_package` 时，`library_query` 和 `library_drafts` 不会触发检索。将审阅笔记作为背景来源交给来源质量检查，使用已登记的 `source_ref`。另外保留快照、条目指纹、`passage_id` 或 `location_id`，通过 `conflicting_evidence` 显式传入需要复核的事项。缺少方法或参数依据时保留对应缺口。
 
-## 复查模型出错的算例
+## 复查模型出错的算例（上游完整库）
 
 在开发环境执行 `python tools/assess_knowledge_trace.py <知识库目录>`，可分别对完整工作库和恢复后的只读副本取证。输出的七项检查对应第 52 版问答复测的六个错误和一条依据不足的引文。每次按当前快照从审阅记录回查，保留来源指纹、定位编号或案例摘要、版本绑定及告警。位置不匹配、查询间快照改变或材料超出本次检查范围时应重新审阅。已有预期值用于检查版本漂移。
 
@@ -126,7 +126,7 @@ for hit in page["hits"]:
 
 在没有原件的机器上使用数据库时，取同一快照的 `library.sqlite3` 和 `e5-small-int8-v1.96.sqlite3`，先对照该版本的字节数及 SHA-256。前者含目录、文本索引、原文节选、图表索引、关联、审阅历史及检索模型参数。后者是构建时复用的向量缓存，不能单独作为知识库。原件、源站许可和神经检索权重需另行保管。
 
-使用新的空目录，将两个文件放到其 `integration` 子目录，并放置名为 `INDEX_ONLY` 的普通文本文件。数据库随附的阅读工具可完成此步骤。将 `CHEM_COMPUTE_KNOWLEDGE_ROOT` 指到新目录，不要覆盖工作库。若未配置神经模型，用 `--mode lexical` 查库。用 `python3 -B search.py --action status` 确认 `index_only=true` 及快照编号。
+使用新的空目录，将两个文件放到其 `integration` 子目录，并放置名为 `INDEX_ONLY` 的普通文本文件。不要覆盖工作库。直接调用 Python 函数时将 `CHEM_COMPUTE_KNOWLEDGE_ROOT` 指到新目录，用 `search_library(action="status")` 确认 `index_only=true` 及快照编号。若使用随库脚本，从放置索引的阅读器目录运行 `python3 -B search.py --action status`。脚本按自身位置选库，不会修改后续 Python 查询的目录。若未配置神经模型，用 `--mode lexical` 查库。
 
 此模式只读。命中记录的 `file` 仍是原件在完整库内的相对定位，`local_file` 为空，`original_status` 为 `not_bundled`。界面应显示“未附原件”，不提供本机原件打开操作。不可据此声称已经核对原件。需要补采、写入、检查原件或登记决定时，切回完整工作库。不要在完整库加标记或删除标记来掩盖缺失文件。
 
@@ -197,7 +197,7 @@ python3 -B search.py --action conflicts --limit 5
 python3 -B search.py --action quality
 ```
 
-研究任务调用 `build_research_context_package` 时，除原有必填字段外可传 `library_query` 与可选的 `library_kind`。程序给背景材料绑定条目 ID、指纹、文件散列、快照和定位。原有方法证据、参数证据和阻断条件保持独立。明确指定单元素晶面和常见反应物时，反应结果按结构组成、晶面和反应式再次过滤。未检出相符条目时应保留缺口。库内数据不能授权提交计算或签发科研结论。
+明确指定单元素晶面和常见反应物时，核对结构组成、晶面和反应式。未检出相符条目时应保留缺口。库内数据不能授权提交计算或签发科研结论。
 
 ## 更新、复核与维护（上游完整库）
 

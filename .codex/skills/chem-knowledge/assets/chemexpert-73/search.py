@@ -1,11 +1,11 @@
 """Read-only standalone access to the Chem Compute catalogue."""
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 
-from integration.offline.library_store import ALIASES, KINDS
+from integration.offline.library_evidence import WARNING_KEYS
+from integration.offline.library_store import ALIASES, KINDS, reader_root
 from integration.offline.local_library import ACTIONS, MODES, search_library
 
 
@@ -28,7 +28,6 @@ def _requirements(text):
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    os.environ["CHEM_COMPUTE_KNOWLEDGE_ROOT"] = str(Path(__file__).resolve().parent)
     parser = argparse.ArgumentParser(description="按主题、DOI、参数、结构和案例检索 Chem Compute 知识库")
     parser.add_argument("words", nargs="*")
     parser.add_argument("--id", "--source", dest="source", default="")
@@ -62,7 +61,8 @@ def main():
     if not options["action"]:
         options["action"] = "sources" if listing else "search" if query else "browse" if options["source"] else "status"
     try:
-        data = search_library(query, **options)
+        with reader_root(index.parent.parent):
+            data = search_library(query, **options)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     brief = {"search", "get", "browse", "related", "review", "cases", "diagnose"}
@@ -80,6 +80,10 @@ def main():
             print(item)
             continue
         print(item["id"], item["title"], "·", item["subject"], "·", item["level_label"])
+        if notices := [key for key in WARNING_KEYS if item.get(key)]:
+            print("需复核 · 使用 --json 查看详情", *notices)
+        if item.get("trace_query"):
+            print("审阅笔记 · 原文位置请用 --action trace 回查", item["id"])
         print(item["locator"], item["excerpt"])
         print(item["file"], item.get("url",""), "\n")
     if data.get("next_offset") is not None:

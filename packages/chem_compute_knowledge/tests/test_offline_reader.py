@@ -63,6 +63,7 @@ def test_text_result_identifies_its_scope_and_continuation(reader, monkeypatch, 
         return {
             "action": "search", "index_only": True, "snapshot": 73, "next_offset": 5,
             "hits": [dict(id="entry", title="A", subject="B", level_label="C",
+                          quality_alerts=[{"review_required": True}], trace_query={"query": "entry"},
                           locator="p.1", excerpt="value", file="local")],
         }
 
@@ -72,6 +73,7 @@ def test_text_result_identifies_its_scope_and_continuation(reader, monkeypatch, 
     output = capsys.readouterr().out
     assert "entry" in output and "快照 73" in output
     assert "仅索引" in output and "--offset 5" in output
+    assert "--json" in output and "quality_alerts" in output and "--action trace" in output
 
 
 @pytest.fixture
@@ -313,7 +315,14 @@ def test_correction_checks_every_row_in_both_versions(library, tmp_path):
             "links": [(uid, "corrects")],
         })
         documents.sync(db, tmp_path)
+        documents.verify_mappings(db, "paper:correction")
     page = search(uid, action="corrections", part=1, limit=1)
+    replacement = search("paper:correction", action="evidence")["hits"][0]
+    assert "correction_record" in replacement["review_flags"]
+    linked, = replacement["corrected_sources"]
+    assert linked["id"] == uid and linked["fingerprint"] == fp
+    assert search("paper:correction", action="tables", part=1)["corrected_sources"] == [linked]
+    assert search(**linked["queries"][0])["all_counts"] == page["all_counts"]
     assert page["all_counts"] == {"same_printed_value": 1, "changed": 1, "only_replacement": 1}
     assert page["comparison_status"] == "mapped" and page["next_offset"] == 1
     assert not page["authorizes_execution"] and not page["answer_verified"]
@@ -454,3 +463,392 @@ def test_zero_embedding_cannot_be_indexed_as_cosine_direction(reader, tmp_path, 
         np.zeros((1, 2, 384), dtype="<f4"), np.ones((1, 2), dtype="<f4")))
     with pytest.raises(ValueError, match="encoder"):
         library_neural.encode(tmp_path, ["example"])
+
+
+@pytest.mark.parametrize(("quantity", "expected", "error"), [
+    ("1 \u00d7 10\u22125", 1e-5, None),
+    ("\u22121.5E\u22123", -0.0015, None),
+    ("1.2 x 10^-4", 0.00012, None),
+    ("1.5 ± 1e-2", 1.5, 0.01),
+    ("\u2212.25 ± .04", -0.25, 0.04),
+    ("0.05 ± 0.02", 0.05, 0.02),
+])
+def test_literal_scientific_notation(reader, quantity, expected, error):
+    from integration.offline import library_fields, library_science
+
+    text = f"Energy = {quantity} eV"
+    item, = library_science.measurements(text, 8)
+    assert item == dict(value=expected, error=error, unit="eV", context=text, part=8)
+    assert [m[0] for m in library_fields.SPAN.finditer(text)] == quantity.split(" ± ")
+
+
+def test_read_old_exponent_summary_from_bound_passage(library, tmp_path):
+    from integration.offline import library_science as science
+    from integration.offline import library_store as store
+
+    search, db_path = library
+    uid = "paper:threshold"
+    text = "Converged at 1 \u00d7 10\u22125 eV."
+    with store.connect(tmp_path, write=True) as db:
+        store.materialize(db, {
+            "id": uid, "subject": "周期 DFT", "title": "Threshold",
+            "meta": {"file": "paper.xml", "sha256": store.sha(tmp_path / "paper.xml")},
+            "parts": [("Settings", "Cutoff 400 eV."), ("Tolerance", text)],
+        })
+        assert science.sync(db) == 1
+        fp = db.execute("SELECT fp FROM current WHERE id=?", (uid,)).fetchone()[0]
+        db.execute("UPDATE science SET detail=json_set(detail,'$.quantities[1].value',5) WHERE fp=?", (fp,))
+    (tmp_path / "integration/INDEX_ONLY").touch()
+    before = store.sha(db_path)
+    view = search(uid, action="fields", part=1, requirements=[{"unit_after": "eV"}])
+    quantities = view["hits"][0]["science"]["quantities"]
+    assert [(q["part"], q["value"]) for q in quantities] == [(0, 400), (1, 1e-5)]
+    selected, = view["selection"]
+    assert selected["status"] == "unique" and selected["field"]["value"] == "1 \u00d7 10\u22125"
+    assert selected["field"]["path"] == f"part/1/chars/{text.index('1')}:{text.index(' eV')}"
+    pid = search(uid, action="evidence", part=1)["hits"][0]["passage_id"]
+    full, cut, tail = search(uid, action="evidence", part=1, requirements=[
+        {"passage_id": pid, "quote": text[13:-1]},
+        {"passage_id": pid, "quote": "5 eV"},
+        {"passage_id": pid, "quote": "1 \u00d7 10"},
+    ])["selection"]
+    assert full["status"] == "located"
+    for truncated in (cut, tail):
+        assert truncated["status"] == "needs_review"
+        assert "partial_numeric_span" in truncated["flags"]
+    assert store.sha(db_path) == before
+
+
+def test_measurements_reject_detached_exponents_and_incomplete_units(reader):
+    from integration.offline import library_fields, library_science
+
+    for phrase in ("0.32 \u00d7 102 M", "0.4 M\u22121\u00b7s\u22121", "1e999 V", "1e-999 eV"):
+        assert library_science.measurements(phrase, 0) == []
+    value, = library_science.measurements("1 x 10^-2 eV Å\u22121", 2)
+    assert value["value"] == 0.01 and value["unit"] == "eV Å\u22121"
+    assert library_science.measurements("Energy max 100 eV", 0)[0]["value"] == 100.0
+    fields = library_fields._record(dict(kind="paper", part=2, excerpt="0.32 \u00d7 102 M"))
+    assert all(value != "102" for _, value, _ in fields)
+
+
+@pytest.mark.parametrize("unit", ["eV Å\u22122", "eV K\u22121", "mM s^-1", "eV unit-1", "Å\u22122"])
+def test_compound_units_survive_readback_and_selection(reader, unit):
+    from integration.offline import library_evidence, library_fields, library_science
+
+    text = "Tolerance 2.0 x 10^-2 " + unit
+    value, = library_science.measurements(text, 0)
+    assert value["value"] == 0.02 and value["unit"] == unit
+    item = dict(id="paper:test", kind="paper", fingerprint="f", part=0, excerpt=text)
+    view = library_fields.field_view(dict(action="get", base="b", snapshot=73, hits=[item]))
+    full, partial = library_fields.select_fields(
+        view, [dict(unit_after=unit), dict(unit_after=unit.split()[0] if " " in unit else "Å")], offset=0
+    )
+    assert full["status"] == "unique" and partial["status"] == "missing"
+    passage = dict(item, review_flags=[], review_sources=[], support_sources=[], human_reviewed=False,
+                   locator="Tolerance", passage_id="p")
+    clipped = library_evidence._resolve(
+        {"passage_id": "p", "quote": text[:-2]}, {"p": passage}, {}, ""
+    )
+    assert clipped["status"] == "needs_review" and "partial_unit" in clipped["flags"]
+
+
+def test_bound_method_issue_on_search_and_literal_quote(library, tmp_path, monkeypatch):
+    from integration.offline import library_quality as quality
+    from integration.offline import library_store as store
+
+    search, _ = library
+    uid = "method:cutoff"
+    with store.connect(tmp_path, write=True) as db:
+        for name in (uid, "method:tested"):
+            store.materialize(db, {
+                "id": name, "subject": "周期 DFT", "title": "Energy cutoff",
+                "meta": {"file": "paper.xml", "sha256": store.sha(tmp_path / "paper.xml")},
+                "parts": [("Parameter", "Cutoff 400 eV.")],
+            })
+        fp = db.execute("SELECT fp FROM current WHERE id=?", (uid,)).fetchone()[0]
+        issue = dict(event_id="one", task="cutoff", outcome="wrong_unit", id=uid,
+                     fingerprint=fp, note="check unit")
+        payload, _ = quality.validate(db, [issue])
+        db.execute("INSERT INTO history(created,action,payload) VALUES('test','feedback',?)",
+                   (store.packed(payload),))
+
+    logs = []
+    events = quality.events
+
+    def counted(db):
+        logs.append(1)
+        return events(db)
+
+    monkeypatch.setattr(quality, "events", counted)
+    results = search("cutoff", kind="method", mode="lexical")["hits"]
+    assert [r["id"] for r in results if r.get("quality_alerts")] == [uid]
+    assert len(logs) == 1
+    pid = search(uid, action="evidence")["hits"][0]["passage_id"]
+    selected, = search(uid, action="evidence", requirements=[
+        {"passage_id": pid, "quote": "400 eV"}
+    ])["selection"]
+    assert selected["status"] == "needs_review" and selected["flags"] == ["open_quality_issue"]
+    assert selected["citation"]["quality_alerts"][0]["event_id"] == "one"
+
+
+def test_science_comparison_requires_real_values_and_context(reader):
+    from integration.offline.library_science import comparison, comparison_key
+
+    scope = dict(system="Pd", observable="cutoff", absolute_tolerance=0.05)
+    for bad in (True, float("inf")):
+        assert comparison_key({"kind": "case"}, dict(conditions=dict(scope, value=bad), units="eV")) is None
+    for extra, verdict in [
+        ({}, "within_reported_tolerance"),
+        ({"absolute_tolerance": True}, "tolerance_unspecified"),
+        ({"structure_ids": []}, "insufficient_context"),
+        ({"structure_ids": ["A", "B"]}, "numeric_conflict_candidate"),
+    ]:
+        a = dict(conditions=json.dumps(scope | extra), amount=0.01, unit="eV", family="Pd")
+        answer = comparison(a, dict(a, amount=0.02))
+        assert answer["verdict"] == verdict and answer["review_required"]
+        if verdict in {"tolerance_unspecified", "insufficient_context"}:
+            assert answer["right_minus_left"] is None
+
+
+def test_guide_checks_unlisted_parameter_provenance(guide, library, tmp_path, monkeypatch):
+    import os
+
+    from integration.offline import library_store as store
+
+    uid = "method:energy"
+    key = uid + "@0"
+    text = "Energy tolerance"
+    with store.connect(tmp_path, write=True) as db:
+        store.materialize(db, {
+            "id": uid, "subject": "周期 DFT", "title": "Threshold",
+            "meta": {"file": "paper.xml", "sha256": store.sha(tmp_path / "paper.xml"),
+                     "source_hash": "a" * 64},
+            "parts": [("Tolerance", text)],
+        })
+    (tmp_path / "integration/INDEX_ONLY").touch()
+    index = {"snapshot": 0, "locations": {}, "sources": {}, "parameters": {
+        key: {"source_hash": "b" * 64, "text_sha256": store.digest(text)},
+    }}
+    outside = str(tmp_path / "outside")
+    monkeypatch.setenv("CHEM_COMPUTE_KNOWLEDGE_ROOT", outside)
+    with pytest.raises(ValueError, match="Unverified source"):
+        guide["lookup"](index, key)
+    assert os.environ["CHEM_COMPUTE_KNOWLEDGE_ROOT"] == outside
+    index["parameters"][key]["source_hash"] = "a" * 64
+    result = guide["lookup"](index, key)
+    assert result["record"]["method_context"]["source_hash"] == "a" * 64
+    assert result["evidence_ceiling"] == "background_only" and not result["authorizes_execution"]
+    assert os.environ["CHEM_COMPUTE_KNOWLEDGE_ROOT"] == outside
+
+
+def test_legacy_trace_needs_registered_transcript_and_matching_manifest(library, tmp_path):
+    from integration.offline import library_store as store
+    from integration.offline import library_trace as trace
+
+    search, _ = library
+    uid = "review:old"
+    book = tmp_path / "manual.txt"
+    book.write_text("Intro\nParameter 400 eV\nConclusion", encoding="utf8")
+    meta = {"file": "paper.xml", "sha256": store.sha(tmp_path / "paper.xml")}
+    source = dict(meta, reader=book.name)
+    with store.connect(tmp_path, write=True) as db:
+        store.materialize(db, {
+            "id": "manual:old", "subject": "周期 DFT", "title": "Manual",
+            "meta": source, "parts": [("p.1", "Intro"), ("p.2", "Parameter 400 eV Conclusion")],
+        })
+        store.materialize(db, {
+            "id": uid, "subject": "周期 DFT", "title": "Old review",
+            "meta": dict(meta, locator="第 2 行"), "links": [("manual:old", "reviews")],
+            "parts": [("Note", "Review of parameter")],
+        })
+        db.execute("INSERT INTO assets VALUES(?,?,?)", (book.name, store.sha(book), book.stat().st_size))
+    assert search(uid, action="trace")["issues"][0]["reason"] == "no_verified_location"
+    with store.connect(tmp_path) as db:
+        name = trace.export_locations(db, tmp_path, search(action="status"))
+    cache = tmp_path / "integration" / name
+    (tmp_path / "database.json").write_text(json.dumps({"exports": {name: store.sha(cache)}}))
+    (tmp_path / "integration/INDEX_ONLY").touch()
+    view = search(uid, action="trace")
+    hit, = view["hits"]
+    assert hit["binding"] == "link_only" and hit["part"] == 1
+    assert "review_source_unpinned" in view["review"]["review_flags"]
+    source = search(**hit["query_args"])["hits"][0]
+    assert source["passage_id"] == hit["passage_id"] and source["excerpt"] == hit["excerpt"]
+    cache.write_text(cache.read_text().replace("p.2", "p.1"))
+    assert not search(uid, action="trace")["hits"]
+
+
+@pytest.mark.parametrize("bad_part", [False, 2**63, "0"])
+def test_trace_refuses_invalid_anchor_without_losing_other_hits(library, tmp_path, bad_part):
+    from integration.offline import library_store as store
+
+    search, _ = library
+    source = search("paper:first", action="get")["hits"][0]
+    anchor = dict(part=0, locator=source["locator"], text_sha256=store.digest(source["excerpt"]))
+    meta = {"file": "paper.xml", "sha256": store.sha(tmp_path / "paper.xml"),
+            "source_fp": source["fingerprint"], "anchors": [dict(anchor, part=bad_part), anchor]}
+    with store.connect(tmp_path, write=True) as db:
+        store.materialize(db, {
+            "id": "review:note", "subject": "周期 DFT", "title": "Review of paper", "meta": meta,
+            "links": [("paper:first", "reviews")], "parts": [("Note", "Cutoff")],
+        })
+    view = search("review:note", action="trace")
+    assert view["total"] == 1 and view["issues"][0]["reason"] == "passage_mismatch"
+    assert view["hits"][0]["query_args"] == dict(action="evidence", query="paper:first", part=0)
+    with sqlite3.connect(tmp_path / store.INDEX) as db:
+        db.execute("UPDATE records SET state='held' WHERE id='paper:first'")
+    view = search("review:note", action="trace")
+    assert not view["hits"] and view["issues"] == [{"id": "paper:first", "reason": "unavailable"}]
+    assert "review_source_requires_check" in view["review"]["review_flags"]
+
+
+@pytest.mark.parametrize("changed", ["math_expressions", "jats_expressions"])
+def test_formula_read_and_correction_recheck_anchors(library, tmp_path, changed):
+    from integration.offline import library_documents as docs
+    from integration.offline import library_store as store
+
+    search, _ = library
+    base = "paper:formula"
+    replacement = "paper:replacement"
+    with store.connect(tmp_path, write=True) as db:
+        for uid, exponent in ((base, "2"), (replacement, "3")):
+            xml = tmp_path / f"equation-{exponent}.xml"
+            xml.write_text(f"""<article xmlns:m="http://www.w3.org/1998/Math/MathML"><body>
+              <p><m:math><m:mfrac><m:mi>a</m:mi><m:mn>2</m:mn></m:mfrac></m:math></p>
+              <disp-formula><label>1</label>A<sup>{exponent}</sup> + B</disp-formula>
+              <disp-formula><label>2</label><graphic/></disp-formula>
+            </body></article>""")
+            meta = dict(file=xml.name, sha256=store.sha(xml))
+            if uid == replacement:
+                meta["corrected_fingerprint"] = db.execute(
+                    "SELECT fp FROM current WHERE id=?", (base,)
+                ).fetchone()[0]
+            store.materialize(db, {
+                "id": uid, "subject": "周期 DFT", "title": "Equation", "meta": meta,
+                "links": [] if uid == base else [(base, "corrects")],
+                "parts": [("Summary", "Check the printed equation")],
+            })
+        docs.sync(db, tmp_path)
+        docs.verify(db)
+    view = search(base, action="formulas")
+    formula, eq, graphic = view["hits"]
+    assert formula["expression"] == "(a) / (2)" and view["display_only"]
+    assert eq["expression"] == "A^{2} + B" and graphic["status"] == "read_source"
+    link, = eq["formula_candidates"]
+    assert not link["automatic_replacement"] and link["review_required"]
+    current, = search(**link["query_args"])["hits"]
+    assert current["anchor"] == link["anchor"] and current["expression"] == "A^{3} + B"
+
+    def tamper(db, uid):
+        db.execute(f"""UPDATE {changed} SET item=json_set(item,'$.expression','unverified')
+                   WHERE fp=(SELECT fp FROM current WHERE id=?) AND n=?""",
+                   (uid, 1 if changed == "math_expressions" else 2))
+        assert db.total_changes == 1
+
+    with store.connect(tmp_path, write=True) as db:
+        tamper(db, replacement)
+    with pytest.raises(ValueError, match=r"changed .* expression"):
+        search(replacement, action="formulas")
+    if changed == "jats_expressions":
+        with pytest.raises(ValueError, match="changed JATS expression"):
+            search(base, action="formulas")
+    with store.connect(tmp_path) as db, pytest.raises(ValueError, match=r"changed .* expression"):
+        docs.verify(db)
+
+
+def test_projection_cannot_rank_arbitrary_records_on_zero_direction(library, tmp_path, monkeypatch):
+    import hashlib
+
+    import numpy as np
+    from integration.offline import library_neural as neural
+    from integration.offline import library_store as store
+
+    query = np.eye(1, 384, dtype="<f4")
+    monkeypatch.setattr(neural, "encode", lambda *a, **kw: query)
+    weights = np.zeros((384, 384), dtype="<f4").tobytes()
+    with store.connect(tmp_path, write=True) as db:
+        neural.configure(db, tmp_path)
+        db.execute("CREATE TABLE domain_encoder(encoder TEXT PRIMARY KEY, weights BLOB)")
+        db.execute("INSERT INTO domain_encoder VALUES(?,?)", (neural.REVISION, weights))
+        db.execute("INSERT INTO config VALUES('projection',?)", (hashlib.sha256(weights).hexdigest(),))
+        db.execute("INSERT INTO dense SELECT fp,? FROM current", (query.tobytes(),))
+    search, _ = library
+    with pytest.raises(ValueError, match="invalid domain projection"):
+        search("palladium", mode="domain")
+    assert search("palladium", mode="lexical")["returned"] == 2
+
+
+def test_semantic_ranking_respects_cutoff_and_ties_across_pages(reader, monkeypatch):
+    import numpy as np
+    from integration.offline import local_library
+
+    query = np.array([1.0, 0.0], dtype="<f4")
+    monkeypatch.setattr(local_library, "embed", lambda *a: query)
+    with sqlite3.connect(":memory:") as db:
+        db.execute("CREATE TABLE current(rid INTEGER PRIMARY KEY)")
+        db.execute("CREATE TABLE vectors(rid INTEGER PRIMARY KEY, embedding BLOB)")
+        db.executemany("INSERT INTO current VALUES(?)", ((i,) for i in range(4100)))
+        db.executemany("INSERT INTO vectors VALUES(?,?)", (
+            (i, struct.pack("<ff", 1.0 if i in (1, 4097) else 0.1, 0)) for i in range(4100)
+        ))
+        assert list(local_library._semantic(db, "abc", "1", [], 3)) == [1, 4097]
+        db.execute("UPDATE vectors SET embedding=? WHERE rid=4099", (b"x",))
+        with pytest.raises(ValueError, match="embedding dimensions"):
+            local_library._semantic(db, "abc", "1", [], 1)
+    db.close()
+
+
+def test_quality_pagination_uses_filtered_matches(library, tmp_path):
+    from integration.offline import library_quality as quality
+    from integration.offline import library_store as store
+
+    search, _ = library
+    observations = [
+        dict(event_id=str(i), task="methods", query=name, note="not located", outcome="miss")
+        for i, name in enumerate(("ENCUT A", "EDIFFG", "ENCUT B"))
+    ]
+    with store.connect(tmp_path, write=True) as db:
+        payload, _ = quality.validate(db, observations)
+        db.execute("INSERT INTO history(created,action,payload) VALUES('test','feedback',?)",
+                   (store.packed(payload),))
+    page = search("encut", action="quality", limit=1)
+    assert page["open_issues"] == 3 and page["matched"] == 2
+    assert page["returned"] == 1 and page["offset"] == 0 and page["next_offset"] == 1
+    last = search("encut", action="quality", limit=1, offset=page["next_offset"])
+    assert last["offset"] == 1 and last["next_offset"] is None
+    assert [p["hits"][0]["event_id"] for p in (page, last)] == ["0", "2"]
+
+
+@pytest.mark.parametrize("missing", ["license", "version", "receipt", "none"])
+def test_feed_review_requires_source_and_receipt_details(library, tmp_path, missing):
+    from integration.offline import library_store as store
+
+    search, _ = library
+    uid = "paper:PMC101"
+    digest = "a" * 64 if missing != "receipt" else ""
+    xml_hash = store.sha(tmp_path / "paper.xml")
+    doi = "10.1234/version"
+    event = dict(id=uid, doi=doi, reason="missing_license", status="rights_or_identifier_review",
+                 isOpenAccess="Y", response_sha256=digest, observation=digest + ":0")
+    proof = dict(observation=event["observation"], doi=doi, xml_sha256=xml_hash)
+    meta = dict(file="paper.xml", sha256=xml_hash, doi=doi, feed_license=proof)
+    if missing != "license":
+        meta["license"] = "fixture license"
+    if missing != "version":
+        proof["version"] = meta["version"] = "v1"
+    with store.connect(tmp_path, write=True) as db:
+        store.materialize(db, {
+            "id": uid, "subject": "周期 DFT", "title": "Palladium", "meta": meta,
+            "parts": [("Abstract", "Methods")],
+        })
+    rec = dict(feed="fixture", run_at="2026-01-01", next_check="2026-01-02",
+               response_sha256=digest, events=[event])
+    (tmp_path / "integration/feed-status.json").write_text(json.dumps({"sample": rec}))
+    feed, = search(action="quality")["feeds"]
+    if missing == "none":
+        assert not feed["review"] and feed["resolved_licenses"][0]["tracking"] == "verified_license"
+        with store.connect(tmp_path, write=True) as db:
+            db.execute("UPDATE records SET state='held' WHERE id=?", (uid,))
+        feed, = search(action="quality")["feeds"]
+    assert feed["review"][0]["tracking"] == "unlinked"
+    assert "resolved_licenses" not in feed

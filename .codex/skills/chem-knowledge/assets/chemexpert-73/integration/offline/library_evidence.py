@@ -10,8 +10,9 @@ from __future__ import annotations
 import re
 
 from .library_documents import corrected_sources, source_notices
-from .library_fields import MAX_REQUIREMENTS
+from .library_fields import MAX_REQUIREMENTS, SPAN
 from .library_quality import notice_alerts, quality_alerts
+from .library_science import VALUE
 from .library_store import digest, first_passage, normalized, packed
 
 MAX_QUOTE = 512
@@ -149,6 +150,15 @@ def _resolve(req, passages, spans, query):
             # Only advertise reusable IDs for the spans proposed on this page.
             del span["span_id"]
     flags = _screens(req, span["text"], query + "\n" + record["excerpt"])
+    # A literal suffix such as "5 eV" can come from an exponent, not a measurement.
+    start, end = span["start"], span["end"]
+    if any(
+        m.start() < start < m.end() or m.start() < end < m.end()
+        for m in SPAN.finditer(record["excerpt"])
+    ):
+        flags.append("partial_numeric_span")
+    if any(m.start(3) < end < m.end(3) for m in VALUE.finditer(record["excerpt"])):
+        flags.append("partial_unit")
     flags.extend(record["review_flags"])
     if not req.get("min_chars", 1) <= len(span["text"]) <= req.get("max_chars", MAX_QUOTE):
         flags.append("length_out_of_range")
@@ -254,7 +264,6 @@ def _warnings(db, root, hit):
         }
         if row["kind"] in ("paper", "reference"):
             upstream["jats_notices"] = source_notices(db, fp)
-        if row["kind"] == "reference":
             upstream["corrected_sources"] = corrected_sources(db, uid)
         source.update({k: v for k, v in upstream.items() if v})
     for alert in hit.get("publication_notices", []):
