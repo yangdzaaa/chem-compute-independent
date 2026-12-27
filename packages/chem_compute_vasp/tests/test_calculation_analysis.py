@@ -289,6 +289,69 @@ def test_relaxation_xml_integrity_is_independent_of_outcar_convergence(tmp_path)
     assert blocked["blockers"] == ["vasprun_xml_incomplete_or_changed"]
 
 
+def test_derive_force_threshold_only_from_finite_negative_ediffg(tmp_path):
+    root = directory(tmp_path)
+    request = spec()
+    del request["force_threshold_ev_per_ang"]
+    for value in ("", "EDIFFG=0", "EDIFFG=0.05", "EDIFFG=-Inf", "EDIFFG=oops"):
+        (root / "INCAR").write_text("IBRION=2\n" + value)
+        with pytest.raises(ValueError, match="force_threshold"):
+            assess_directory(root, request)
+    (root / "INCAR").write_text("IBRION=2\nEDIFFG=-5E-2\n")
+    row = assess_directory(root, request)
+    assert row["status"] == "accepted", row["blockers"]
+    assert row["force_threshold_ev_per_ang"] == 0.05
+    assert row["force_threshold_source"] == "INCAR.EDIFFG"
+    assert row["method_profile_source"] == "caller_declared"
+    assert row["original_species_status"] == "declared_checks_passed"
+    assert row["retain_original_label"] is True
+    assert assess_directory(root, {**request, "force_threshold_ev_per_ang": 0.02})["status"] == "blocked"
+    for key in ("method_profile", "method_version"):
+        with pytest.raises(ValueError, match="explicit_method"):
+            assess_directory(root, {**request, key: "  "})
+    out = root / "OUTCAR"
+    out.write_text(" EDIFFG = -0.02 stopping-criterion for IOM\n" + out.read_text())
+    assert "relaxation_ediffg_mismatch" in assess_directory(root, request)["blockers"]
+    (root / "INCAR").write_text("IBRION=2\n")
+    result = assess_directory(root, request)
+    assert result["force_threshold_source"] == "OUTCAR.EDIFFG"
+    assert result["force_threshold_ev_per_ang"] == 0.02
+    assert "active_force_not_converged" in result["blockers"]
+
+
+@pytest.mark.parametrize("xml", ["<modeling><calculation>", "<modeling><calculation/></modeling>"])
+def test_optional_xml_and_declared_identity_are_independent(tmp_path, xml):
+    root = directory(tmp_path)
+    (root / "vasprun.xml").write_text(xml)
+    result = assess_directory(root, spec())
+    assert result["result_readable"] and result["warnings"]
+    assert result["status"] == "accepted"
+    assert assess_directory(root, {**spec(), "require_vasprun_xml": True})["status"] == "blocked"
+    (root / "CONTCAR").write_text(structure(h=2.2))
+    log = root / "OUTCAR"
+    log.write_text(log.read_text().replace("1 0 0 .04", "2.2 0 0 .04"))
+    changed = assess_directory(root, spec())
+    assert changed["result_readable"] and changed["status"] == "blocked"
+    assert changed["original_species_status"] == "changed"
+    assert changed["retain_original_label"] is False
+    unchecked = assess_directory(root, {**spec(), "bonds": [], "hydrogen_owners": []})
+    assert unchecked["status"] == "accepted"
+    assert unchecked["original_species_status"] == "not_evaluated"
+    assert unchecked["retain_original_label"] is None
+
+
+def test_frequency_requires_compatible_active_subspace(tmp_path):
+    root = directory(tmp_path, cycles=7)
+    tilted = structure().replace("10 0 0\n0 10 0", "6 6 0\n-6 6 0").replace("T T T", "T F F")
+    (root / "POSCAR").write_text(tilted)
+    log = root / "OUTCAR"
+    log.write_text("\n".join(line for line in log.read_text().splitlines() if not line.startswith(("2 f ", "3 f "))))
+    row = assess_directory(root, spec(), stage="frequency")
+    assert "frequency_mode_count_mismatch" not in row["blockers"]
+    assert "cartesian_hessian_differs_from_relaxation_subspace" in row["blockers"]
+    assert row["thermochemistry"] is None
+
+
 def test_frozen_parent_motion_is_rejected():
     assert (
         "frozen_parent_coordinates_changed"

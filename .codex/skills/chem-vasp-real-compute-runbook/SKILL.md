@@ -15,6 +15,10 @@ NEB 恢复计划没有指定内存时，提交记录沿用原资源字段。若�
 
 结合[本机 MCP 工作流](references/vasp-mcp-workflows.md)核对磁态、频率、NEB 与电荷分析。弛豫时负 EDIFFG 用活动方向力阈值，正值比较相邻完整离子步的汇总能量，零值按步数停止。同一步重复打印的 TOTEN 不能算作两步。吸附能比较还要核对物种、参照和数值设置。
 
+原生完整输入包可从 NSW>0 且 IBRION=1、2、3 推断优化，记录在 `prepared_task_family` 与 `task_family_source`。显式类型优先。其他离子方法须给出具体类型，扩散应选择实际路径方法。表面吸附还须核实位点和分子。远程提交明确指定类型，有限差分用 `phonon`，计算后另用 `frequency` 验收局部振动。提交前审计传 `stage=preflight`，确认待生成的后处理文件和当前依赖，计算后按目标复核。
+
+详细巡检对照 `ionic.raw_force_trend` 和 `ionic.active_force_trend`，用 `raw_max_force_atom` 和 `active_max_force_atom` 定位各自的一基原子编号。电子步数达到 NELM 的 90% 会提示 `scf.near_nelm`。若全部循环有 EDIFF 证据且其余终态检查通过，保留收敛分类与独立告警。缺证据时先核实最后循环和错误日志。
+
 先按问题查[判断与复算](references/decisions.md)。VR01–07 排查 VASP 停止、力、网格与系综，VR08–11 核对电荷、态密度和并行，VR12–15 分别处理 QE 与 CP2K。VR16–17 区分 CP2K 的迭代上限、精度、裸关键词与示例。[审阅笔记索引](references/expert.md)另列入门示例。
 
 按需查[实测案例](references/knowledge-protocol.md)或[历史审阅笔记](references/cases.md)。在[项目知识库](../chem-knowledge/SKILL.md)目录用 `python3 -B guide.py --skill chem-vasp-real-compute-runbook`定位题号，按记录和版本复核。历史案例不代表当前计算。
@@ -406,6 +410,12 @@ For adsorption referenced to an ideal gas, supply `gas_reference` with `pressure
 
 To evaluate a fixed-cell frequency spectrum on a temperature grid, supply the collected directory with the actual expected mode count and review the soft-mode threshold. The example uses one active mode. With an explicit pressure, the review reports vibrational internal energy plus the supplied pressure times the POSCAR cell volume. This fixed-volume term excludes thermal expansion, electronic energy and other contributions to the total enthalpy.
 
+局部振动先核对预期模式数。下例只适用于已核实一个活动分量的算例。零频须查位移、恢复力和声学平移处理，不能直接用于热校正。IBRION=5 的选择标记对应笛卡尔方向，斜晶胞优化时相同标记对应晶格方向，须另核实两者张成的子空间。末扰动能量仅见 `diagnostic_last_cycle_toten_ev`。需要参考能量时回到同结构的静态作业。
+
+```json mcp=vasp_task_family_check case=one_coordinate
+{"server":"vasp","tool":"vasp_task_family_check","arguments":{"backend":"local","workdir":"/path/to/selected-displacements","mode":"acceptance","task_family":"frequency","expected_frequency_modes":1}}
+```
+
 ```json mcp=vasp_task_family_check case=harmonic_grid
 {"server":"vasp","tool":"vasp_task_family_check","arguments":{"backend":"local","workdir":"/path/to/frequency","task_family":"frequency","expected_frequency_modes":1,"harmonic_grid":{"temperatures_k":[200,300,400],"minimum_frequency_cm1":50,"require_active_mode_count":true,"pressure_gpa":1}}}
 ```
@@ -511,6 +521,8 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 ```
 
 在已回收的同一弛豫中执行 `chem_compute_project_vasp_assess` 可按新容差复核。保留提交时的 `scientific_spec` 和计算 ID。完成复核后，后续复核与 `chem_compute_project_advance` 默认沿用最近一次实际计算过的标准，包括未通过的标准。替换条件时给出完整 `scientific_spec`。新输入或重提后重新回收，不能沿用上一作业的资格。
+
+方法名与版本必须非空，`method_profile_source=caller_declared` 只表示用户声明。省略活动力阈值时从有限负 EDIFFG 派生，优先取 OUTCAR，缺失时查 INCAR，核对 `force_threshold_source`。两者冲突须查实际输入。弛豫时可选 XML 稳定但截断或缺末能，检查 warnings 和独立 OUTCAR 证据。必需 XML、读时改变、与末态能量冲突仍阻断。结果可读性见 `result_readable`，原物种资格另看 `original_species_status`。未声明键或氢归属时 `retain_original_label` 为 null，发生已声明断键或迁氢则为 false，须按实际物种重新审查。
 
 ```json mcp=chem_compute_project_vasp_assess case=tilted_relax
 {

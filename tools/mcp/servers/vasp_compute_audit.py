@@ -276,7 +276,9 @@ def vasp_compute_task_audit_local(arguments: JsonDict) -> JsonDict:
         },
         "remote": readiness_section_status(readiness, "slurm_submit"),
         "postprocess": {
-            "status": postprocess_status_to_risk(postprocess),
+            "status": postprocess_status_to_risk(
+                postprocess, future_outputs=preflight_mode and family in {"phonon", "dos_band"}
+            ),
             "steps": postprocess.get("steps", []),
         },
         "provenance": provenance,
@@ -1020,10 +1022,10 @@ def family_acceptance_to_risk(payload: JsonDict) -> str:
     return "BLOCK" if blockers else "REVIEW"
 
 
-def postprocess_status_to_risk(payload: JsonDict) -> str:
+def postprocess_status_to_risk(payload: JsonDict, *, future_outputs: bool = False) -> str:
     for step in payload.get("steps", []):
         if step.get("missing_inputs"):
-            return "BLOCK"
+            return "REVIEW" if future_outputs else "BLOCK"
     return "PASS"
 
 

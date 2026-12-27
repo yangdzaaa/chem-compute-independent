@@ -822,6 +822,8 @@ def vasp_family_result(
                 result["blockers"].append("aimd_energy_or_temperature_steps_incomplete")
         if family == "phonon" and incar.get("IBRION") in {"5", "6", "7", "8"}:
             details["mode_count"] = summary.get("frequency_mode_count", 0)
+            if summary.get("frequency_zero_mode_count"):
+                result["warnings"].append("zero_frequency_requires_explicit_method")
             details["imaginary_count"] = summary.get("frequency_imaginary_mode_count", 0)
             if not details["mode_count"]:
                 result["blockers"].append("phonon_modes_missing")
@@ -1969,6 +1971,10 @@ def method_evidence(
         return result
     details.update(normal_termination=summary.get("completed"), energy_ev=summary.get("total_energy_ev"),
                    source_sha256=summary["source_sha256"])
+    if family in {"frequency", "ts_frequency"}:
+        details["diagnostic_last_cycle_toten_ev"] = details["energy_ev"]
+        details["energy_ev"] = None
+        warnings.append("response_cycle_not_reference_energy")
     if (not summary.get("completed") or summary.get("error_markers") or summary.get("nelm_reached")
             or summary["run_header_count"] > 1 or summary["truncated"] or not summary["source_unchanged"]):
         blockers.append("method_outcar_incomplete_or_failed")
@@ -2015,6 +2021,8 @@ def method_evidence(
             blockers.append("frequency_mode_count_missing_or_mismatch")
         if details["imaginary_count"] != int(family == "ts_frequency"):
             blockers.append("unexpected_imaginary_mode_count")
+        if summary.get("frequency_zero_mode_count"):
+            blockers.append("zero_frequency_requires_explicit_method")
         grid = options.get("harmonic_grid")
         if not blockers and ("temperature_k" in options or grid):
             try:

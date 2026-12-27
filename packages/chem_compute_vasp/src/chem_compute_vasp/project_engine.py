@@ -6,6 +6,7 @@ import hashlib
 import math
 import os
 import re
+from collections.abc import Mapping
 from io import BytesIO, StringIO, TextIOWrapper
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -63,8 +64,25 @@ def project_endpoint_scalars(
     return {"energy_ev": energy, "max_force_ev_per_ang": summary.get("max_force_ev_per_ang")}
 
 
-def _project_family(arguments: Any) -> str:
+def _project_family(arguments: Mapping[str, object], *, incar: Mapping[str, object] | None = None) -> str:
     family = str(arguments.get("task_family") or "default").lower()
+    if family == "default":
+        if incar is None:
+            preparation = arguments.get("_project_preparation_plan")
+            plan = preparation.get("check") if isinstance(preparation, dict) else None
+            if isinstance(plan, dict) and plan.get("task_family_source") == "INCAR":
+                prepared = plan.get("prepared_task_family")
+                if not isinstance(prepared, str) or prepared not in {"static", "relax", "cell_relax"}:
+                    raise ValueError("vasp_task_family_changed_check_stale")
+                return prepared
+        elif not isinstance(nsw := incar.get("NSW", 0), int) or nsw < 0:
+            return "unspecified"
+        elif nsw > 0:
+            if incar.get("IBRION") in (1, 2, 3):
+                return "cell_relax" if incar.get("ISIF") in (3, 4, 5, 6, 7, 8) else "relax"
+            return "unspecified"
+    if family == "surface_adsorption":
+        return "adsorption"
     if family in {"band", "dos", "hse", "bader", "elf", "locpot"}:
         return family
     if family in {"default", "sp", "single_point"}:
@@ -347,6 +365,8 @@ def _native_method_observation(workdir: Path, family: str, prepared: dict[str, A
         elif expected is None or mode_count != expected:
             blockers.append("frequency_mode_count_unverified")
         result["expected_mode_count"] = expected
+        if summary.get("frequency_zero_mode_count"):
+            blockers.append("zero_frequency_requires_explicit_method")
         if family == "ts_frequency" and imaginary_count != 1:
             blockers.append("single_saddle_imaginary_mode_required")
         elif imaginary_count and family != "ts_frequency":
@@ -493,8 +513,10 @@ class VaspProjectEngine(NativeProjectEngine):
             blockers.append("potcar_order_or_dataset_count_mismatch")
         if int(incar.get("IMAGES", 0)):
             blockers.append("neb_requires_existing_specialized_project_handler")
-        family = _project_family(arguments)
-        if family not in _NATIVE_FAMILIES:
+        family = _project_family(arguments, incar=incar)
+        if family == "unspecified":
+            blockers.append("explicit_task_family_required")
+        elif family not in _NATIVE_FAMILIES:
             blockers.append("native_vasp_project_task_family_not_connected")
         family_outputs = _FAMILY_OUTPUTS.get(family, ())
         conflicts = contents.keys() & (set((*_BASE_OUTPUTS, *_ELECTRONIC_OUTPUTS, *family_outputs)) - _ELECTRONIC_INPUTS)
@@ -539,6 +561,8 @@ class VaspProjectEngine(NativeProjectEngine):
                 "input_file": "POSCAR", "atom_count": len(structure.structure),
                 "task_family_check": task_family_check,
                 "prepared_task_family": family,
+                "task_family_source": "INCAR" if str(arguments.get("task_family") or "default").lower() == "default"
+                else "explicit",
                 "expected_frequency_modes": expected_modes,
                 "parent_artifact_inputs": parent_inputs,
                 "parent_geometry": parent_geometry,

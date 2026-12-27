@@ -142,10 +142,11 @@ def summarize_output_trends(
 ) -> dict[str, Any]:
     outcar = outcar or {}
     force_history = outcar.get("force_history", [])
-    force_field = "max_force_ev_per_ang"
+    raw_force = _force_trend(force_history, "max_force_ev_per_ang")
+    active_force = None
     if outcar.get("active_degrees_of_freedom"):
-        force_field = "active_max_force_ev_per_ang"
-    force = _force_trend(force_history, force_field)
+        active_force = _force_trend(force_history, "active_max_force_ev_per_ang")
+    force = active_force if outcar.get("active_degrees_of_freedom") else raw_force
     energies = [
         step["free_energy"]
         for step in (oszicar or {}).get("ionic_steps", [])
@@ -158,6 +159,8 @@ def summarize_output_trends(
         "status": "ok" if force or energy or timing else "insufficient_evidence",
         "schema_version": "chem.compute.vasp.output-trends.v1",
         "force_trend": force,
+        "raw_force_trend": raw_force,
+        "active_force_trend": active_force,
         "energy_trend": energy,
         "timing": timing,
     }
