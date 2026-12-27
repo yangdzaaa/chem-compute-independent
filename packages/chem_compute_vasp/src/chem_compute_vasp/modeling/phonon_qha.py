@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections import Counter
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -155,8 +156,7 @@ def _match_equilibrium_transport(workdir, conditions, requests, tolerance):
     from chem_compute_vasp.phonon_transport import read_thermal_conductivity
 
     by_temperature = {row["temperature_k"]: row for row in requests}
-    if len(by_temperature) != len(requests):
-        raise ValueError("phonon_qha_transport_temperatures_must_be_distinct")
+    counts = Counter(row["temperature_k"] for row in requests)
     sources = {}
 
     def read_once(request):
@@ -167,6 +167,11 @@ def _match_equilibrium_transport(workdir, conditions, requests, tolerance):
 
     for condition in conditions:
         temperature = condition["temperature_k"]
+        if counts[temperature] > 1:
+            condition["transport"] = {
+                "status": "unavailable", "reason": "phonon_qha_transport_temperatures_must_be_distinct",
+            }
+            continue
         if "equilibrium_volume_angstrom3" not in condition:
             condition["transport"] = {"status": "unavailable", "reason": condition["status"]}
             continue
@@ -269,6 +274,10 @@ def _transport_handoff(points: list[dict[str, Any]], temperatures: np.ndarray, s
         if np.any(np.linalg.eigvalsh(tensor) < -1e-10):
             raise ValueError("phonon_qha_transport_tensor_not_positive_semidefinite")
         rows.append({"source_ref": row.get("source_ref"), "mesh": mesh, "tensor": tensor})
+    if len({tuple(row["mesh"]) for row in rows}) != len(rows):
+        raise ValueError("phonon_qha_transport_meshes_must_be_distinct")
+    if len({row["source_ref"] for row in rows}) != len(rows):
+        raise ValueError("phonon_qha_transport_sources_must_be_distinct")
     reference = max(rows, key=lambda row: math.prod(row["mesh"]))
     compared = []
     for row in rows:
@@ -369,6 +378,11 @@ def solve_qha(spec: dict[str, Any], *, workdir: Path | None = None) -> dict[str,
         any(key in point for key in ("force_directory", "force_plan_sha256", "born_sha256")) for point in points
     ):
         raise ValueError("phonon_qha_collected_options_require_force_series")
+    # The lattice is part of each unit-cell structure, so one file cannot
+    # substantiate multiple distinct volumes in the same series.
+    known_hashes = [point["structure_sha256"].lower() for point in points if point.get("structure_sha256")]
+    if len(set(known_hashes)) != len(known_hashes):
+        raise ValueError("phonon_qha_duplicate_volume_structure")
     energies = np.asarray([point.get("static_energy_ev") for point in points], dtype=float)
     if not np.isfinite(energies).all():
         raise ValueError("phonon_qha_static_energies_invalid")
@@ -404,10 +418,8 @@ def solve_qha(spec: dict[str, Any], *, workdir: Path | None = None) -> dict[str,
     heat_capacity = _finite_array(
         [point.get("heat_capacity_j_mol_k") for point in points], shape[::-1], "heat_capacity"
     ).T
-    imaginary = np.asarray(
-        [point.get("imaginary_mode_count", 0) for point in points], dtype=int
-    )
-    if np.any(imaginary < 0):
+    imaginary = [point.get("imaginary_mode_count") for point in points]
+    if any(count is not None and (type(count) is not int or count < 0) for count in imaginary):
         raise ValueError("phonon_qha_imaginary_mode_count_invalid")
     if "pressure_gpa" in spec and (
         not isinstance(spec["pressure_gpa"], (int, float))
@@ -440,15 +452,15 @@ def solve_qha(spec: dict[str, Any], *, workdir: Path | None = None) -> dict[str,
     source_sha256 = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
-    if np.any(imaginary):
+    if any(imaginary):
         return {
             "status": "blocked", "source_sha256": source_sha256,
             "blockers": ["imaginary_modes_require_anharmonic_review"],
-            "point_imaginary_mode_count": imaginary.tolist(), "volume_angstrom3": volumes.tolist(),
+            "point_imaginary_mode_count": imaginary, "volume_angstrom3": volumes.tolist(),
             "static_energy_ev_per_cell": energies.tolist(), "scientific_qualification_status": "not_evaluated",
             "retry_points": [{"source_ref": refs[index], "reason": "imaginary_modes_require_anharmonic_review",
                               "recovery": "recollect_force_set_or_use_anharmonic_phonon_method"}
-                             for index in np.flatnonzero(imaginary)],
+                             for index, count in enumerate(imaginary) if count],
         }
     qha = QHA(
         volumes,
@@ -523,7 +535,7 @@ def solve_qha(spec: dict[str, Any], *, workdir: Path | None = None) -> dict[str,
         "gruneisen_parameter": select(qha.gruneisen_temperature, derivative_mask),
         "helmholtz_volume_ev_per_cell": helmholtz[np.searchsorted(temperatures, output_temperatures[selected])].tolist(),
         "retry_temperatures_k": np.union1d(omitted, output_temperatures[selected & ~supported]).tolist(),
-        "point_imaginary_mode_count": imaginary.tolist(),
+        "point_imaginary_mode_count": imaginary,
         "volume_point_sources": [
             {"source_ref": point["source_ref"], **({"structure_sha256": point["structure_sha256"]}
              if point.get("structure_sha256") else {})}
@@ -543,7 +555,16 @@ def solve_qha(spec: dict[str, Any], *, workdir: Path | None = None) -> dict[str,
     if point_references or reference_ref:
         result["reference_ref"] = reference_ref or point_references[0]
     result["energy_reference"] = energy_reference
-    result["transport_handoff"] = _transport_handoff(points, temperatures, spec)
+    try:
+        result["transport_handoff"] = _transport_handoff(points, temperatures, spec)
+    except (ValueError, np.linalg.LinAlgError) as exc:
+        # A separate fixed-volume transport comparison cannot invalidate
+        # the thermal volume fit. Never promote the failed comparison.
+        result["transport_handoff"] = {"status": "unavailable", "reason": str(exc)}
+        result["reason"] = str(exc)
+        result["blockers"].append(str(exc))
+        if result["status"] == "review":
+            result["status"] = "partial"
     if result["transport_handoff"].get("status") == "partial":
         result["blockers"].append("transport_mesh_not_converged")
         if result["status"] == "review":
@@ -565,7 +586,8 @@ def solve_qha(spec: dict[str, Any], *, workdir: Path | None = None) -> dict[str,
         if not 0 <= tolerance < math.inf:
             raise ValueError("phonon_qha_transport_volume_tolerance_invalid")
         conditions = _equilibrium_conditions(
-            [row["temperature_k"] for row in requests], output_temperatures[selected], volume_temperature[selected],
+            list(dict.fromkeys(row["temperature_k"] for row in requests)),
+            output_temperatures[selected], volume_temperature[selected],
             supported[selected], volumes, refs, omitted,
         )
         _match_equilibrium_transport(workdir, conditions, requests, tolerance)

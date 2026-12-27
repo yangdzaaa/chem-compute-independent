@@ -200,6 +200,8 @@ def read_outcar_spectrum(outcar: Path, *, summary_out: dict[str, Any] | None = N
             or summary["run_header_count"] > 1 or not parsed["source"]["source_unchanged"]
             or parsed["source"]["truncated"] or not parsed["all_cycles_converged"]):
         raise ValueError("frequency_outcar_incomplete_changed_or_unconverged")
+    if summary["frequency_mode_blockers"]:
+        raise ValueError(summary["frequency_mode_blockers"][0])
     return {"outcar": str(outcar), "outcar_sha256": digest, "modes": parsed["modes"]}
 
 
@@ -227,6 +229,8 @@ def evaluate_outcar_spectrum(
     modes, digest = spectrum["modes"], spectrum["outcar_sha256"]
     if not modes or [m["index"] for m in modes] != list(range(1, expected_mode_count + 1)):
         raise ValueError("frequency_mode_count_mismatch")
+    if any(mode["cm1"] == 0 for mode in modes):
+        raise ValueError("zero_frequency_requires_explicit_method")
     if any(not math.isfinite(mode["energy_ev"]) or mode["energy_ev"] <= 0 for mode in modes):
         raise ValueError("nonpositive_or_nonfinite_frequency_energy")
     from scipy.constants import c, electron_volt, h
@@ -1030,6 +1034,7 @@ def assess_directory(
                     blockers.append("relaxation_final_vasprun_energy_mismatch")
     thermochemistry = None
     if stage == "frequency":
+        blockers.extend(summary["frequency_mode_blockers"])
         if values.get("IBRION") != "5":
             blockers.append("local_frequency_requires_ibrion_5")
         mask = poscar_free_mask(inputs_directory / "POSCAR", project_lattice=True)

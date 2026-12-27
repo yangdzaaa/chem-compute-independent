@@ -404,6 +404,8 @@ def observe_frequency_outcar(outcar: Path, *, summary: JsonDict | None = None) -
         summary = stream_outcar_summary(outcar, 2_000_000)
     count = summary.get("frequency_mode_count", 0)
     imaginary = summary.get("frequency_imaginary_mode_count", 0)
+    zero = summary.get("frequency_zero_mode_count", 0)
+    issues = summary.get("frequency_mode_blockers", [])
     tail_only = outcar.name.endswith(".tail")
     complete = bool(summary.get("completed") and not summary.get("truncated") and not tail_only)
     verified = bool(
@@ -412,11 +414,17 @@ def observe_frequency_outcar(outcar: Path, *, summary: JsonDict | None = None) -
         and summary.get("electronic_cycles", {}).get("all_cycles_converged")
     )
     return {
-        "status": "REVIEW" if imaginary or not count or not verified else "PASS",
+        "status": "REVIEW" if issues or zero or imaginary or not count or not verified else "PASS",
         "execution_verified": verified,
+        "zero_mode_count": zero,
+        "mode_blockers": issues,
         "observation": (
             "imaginary_modes_observed"
             if imaginary
+            else "zero_modes_observed"
+            if zero
+            else "inconsistent_mode_records"
+            if issues
             else "no_imaginary_modes_observed"
             if count
             else "insufficient_evidence"

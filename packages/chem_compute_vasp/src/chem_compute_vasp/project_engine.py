@@ -365,7 +365,8 @@ def _native_method_observation(workdir: Path, family: str, prepared: dict[str, A
         elif expected is None or mode_count != expected:
             blockers.append("frequency_mode_count_unverified")
         result["expected_mode_count"] = expected
-        if summary.get("frequency_zero_mode_count"):
+        blockers.extend(summary.get("frequency_mode_blockers", []))
+        if summary.get("frequency_zero_mode_count") and "zero_frequency_requires_explicit_method" not in blockers:
             blockers.append("zero_frequency_requires_explicit_method")
         if family == "ts_frequency" and imaginary_count != 1:
             blockers.append("single_saddle_imaginary_mode_required")
