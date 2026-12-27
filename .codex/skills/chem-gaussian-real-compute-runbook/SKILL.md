@@ -89,6 +89,10 @@ Use `gaussian_parse_log_summary` with `checks=["minimum","thermochemistry"]` for
 
 `output_summaries` 的 `imaginary_count` 为打印频率中负值的个数。空值表示缺少可读的完整频率信息。单点输出不能据此判断极小值。用 `include_evidence=true` 对照 `evidence.vibrations` 中的频率、源段和可用状态。
 
+复用 `parsed` 时，`frequencies_cm1` 可以是全量值或原解析器保留的末 12 个模式。频率数和虚频总数必须与可见值相容。若出现 `frequency_count_mismatch` 或 `imaginary_frequency_count_mismatch`，用同一段完整日志重新解析，不能用截短列表的负值数覆盖总数。
+
+若 `evidence.thermochemistry.qualification_blockers` 含 `vibrations_unavailable`，温压及 H、G 即使打印齐全也只供核对。保留对应段的电子能，补查同一结构、方法和电子态的完整频率。后续温压行残缺或单位错误时，不能沿用上一温度的 G，先核对原日志末段。出现 `gaussian_log_contains_orca_output` 时核对来源、拆分混合输出，用相符引擎读取单独日志。组装详细热化学证据时核对日志哈希及温压、H、G，旧检查回执不能替代这些字段。
+
 `spectra_batch` 按选中计算段回显的方法和基组核对来源。若 Opt Freq 输入写 `HF`，内部频率段回显 `RHF/STO-3G`，应按该段提供 `method="RHF"` 和 `basis="STO-3G"`。出现 `method_or_basis_not_confirmed` 时先核对段号和完整路由。
 
 热化学资格要求正的温度、压力及最终 H、G。仅有零点能时仍可单独使用该项。出现 `gaussian_rotational_temperature_overflow` 时检查转动温度星号、结构线性和模式数。对预期线性分子，从共线初猜重新优化并核查 3N−5 个振动模式。弯曲分子使用 3N−6 个模式，勿强制拉直。[Gaussian 热化学推导](https://gaussian.com/wp-content/uploads/dl/thermo.pdf)
@@ -676,7 +680,33 @@ NMR 的 `experimental` 数组每项给来源、数值、ppm 单位、零基原�
 
 在 `reaction_free_energies` 确认 `rrho_confirmed=true` 后可替换一个正频率模式。构象的 `rotor` 指定 `stationary_sha256`、`segment_index`、`temperature_k`、零基 `mode_index`、`frequency_cm1`、`scan_path`、`scan_sha256` 和 `method`。CSV 表头为 `degree,kj_mol`，首点对应该驻点，角度递增并覆盖整圈。外部修正填 `replacement_minus_rrho_kj_mol`。从势能曲线积分则填 `model="classical_1d_v1"`、同级别的 `basis` 和 `environment`、`moment_amu_angstrom2`、`symmetry_number` 及 `separate_conformer_wells=false`。最大步长 30°，闭合偏差和首点相对最低点均须在 0.5 kJ/mol 内。核对转子模态和惯量来源，避免把同一势阱同时计入构象配分。模型采用经典一维转子，并替换含零点能的谐振子贡献。准谐修正与转子修正互斥。
 
-用 `gaussian_freq_from_chk` 生成续算输入，提供项目内新 `output_path`、`old_checkpoint`、`checkpoint`、`method`、`basis`、`memory` 和 `nprocshared`。源检查点放在输入旁，新检查点使用输入主名。默认 `Geom=AllCheck` 继承标题和电荷自旋。自定义 `Geom=Check` 时明确填 `charge` 和 `multiplicity`。用 `chem_compute_project_prepare` 检查来源摘要，实际电子态与新方法用输出复核。
+对直接提供的笛卡尔坐标，数值遵循路线长度单位。候选结构坐标以 Å 传入，`Units=(AU,Deg)` 会转换为 bohr。若长度单位未知或冲突，先核对原坐标，角度单位不能替代长度单位。`!` 注释只到行尾，续行中的单位和检查点选项仍生效。自动重试时确认新增 SCF 选项位于注释之前，`GenECP` 和 `NBORead` 等关键词写在有效路线中。
+
+`gaussian_audit_charge_multiplicity` 的 `electron_count` 是已扣除电荷的实际电子数，例如水阳离子有 9 个电子，双重态满足奇偶性。若计数与多重度冲突，先核对元素和总电荷。此检查不能判定基态。
+
+```json mcp=gaussian_audit_charge_multiplicity case=water_cation
+{"server":"gaussian","tool":"gaussian_audit_charge_multiplicity","arguments":{"charge":1,"multiplicity":2,"electron_count":9}}
+```
+
+对显式 ModRedundant 扫描，传完整输入以核查该步的原子编号。下例对 H₂ 键长从 0.74 Å 起每步增加 0.1 Å。检查一基原子编号、初值、正步数和非零有限步长。只有约束片段时无法核对原子数上限。Link1 每段按本段坐标复核。
+
+```json mcp=gaussian_audit_modredundant case=hydrogen_scan
+{"server":"gaussian","tool":"gaussian_audit_modredundant","arguments":{"text":"#p HF/STO-3G Opt=ModRedundant\n\nHydrogen scan\n\n0 1\nH 0.0 0.0 0.0\nH 0.0 0.0 0.74\n\nB 1 2 0.74 S 3 0.1\n\n"}}
+```
+
+用 `gaussian_freq_from_chk` 生成续算输入，提供项目内新 `output_path`、`old_checkpoint`、`checkpoint`、`memory` 和 `nprocshared`，并给出 `method` 和 `basis` 或完整 `route`。源检查点放在输入旁，新检查点使用输入主名。默认 `Geom=AllCheck` 继承标题和电荷自旋，分段续算时后面留空行。自定义 `Geom=Check` 时明确填 `charge` 和 `multiplicity`，只写标题和电荷多重度，不重复写坐标。用 `chem_compute_project_prepare` 检查来源摘要，实际电子态与新方法用输出复核。
+
+自定义路线会替换默认关键词。频率和布居分析分别显式保留 `Freq`、`Pop`。括号内几何选项顺序不限，同一段只能选 `Check`（或 `Checkpoint`）与 `AllCheck` 中的一种。多段作业逐段核实几何及 `Guess=(...,Read)` 使用的检查点来自上一段。SCF 恢复只接收单个明确模型，涉及检查点或多段输入时分别复核后用对应渲染工具。
+
+```json mcp=gaussian_freq_from_chk case=water_frequency
+{"server":"gaussian","tool":"gaussian_freq_from_chk","arguments":{"old_checkpoint":"water.chk","checkpoint":"water-freq.chk","output_path":"/path/to/project/water-freq.gjf","memory":"1GB","nprocshared":1,"route":"#p HF/STO-3G Freq Geom=(NoCrowd,AllCheck) Guess=Read"}}
+```
+
+```json mcp=gaussian_pop_from_chk case=water_population
+{"server":"gaussian","tool":"gaussian_pop_from_chk","arguments":{"old_checkpoint":"water.chk","checkpoint":"water-pop.chk","output_path":"/path/to/project/water-pop.gjf","memory":"1GB","nprocshared":1,"charge":0,"multiplicity":1,"route":"#p HF/STO-3G Pop=Full Geom=Checkpoint Guess=Read"}}
+```
+
+`gaussian_build_postprocess_node` 只生成计划。暂存清单中不能有重名路径或预放目标文件，源文件角色须与计划一致。输入需非空，输出名须与输入名有大小写以外的区别。已有输出或同名符号链接会阻断脚本，先确认已有产物是否可复用，确需重做则选新名称重新生成计划及绑定。
 
 用 `conformer_inputs` 传候选 XYZ 和已定立体构型的 SMILES。若要保留批次中正常构象，设 `parameters.skip_invalid_frames=true`，逐帧读 `reason`、`duplicate_of` 与输入文件摘要。UV-Vis 如需每纳米振子强度密度，设 `spectra_batch` 单项的 `options={"axis":"nm","wavelength_density":true}`。比较时核对 XLSX 的 `wavelength_view` 和 `y_unit`。展宽仍在 eV 域。
 

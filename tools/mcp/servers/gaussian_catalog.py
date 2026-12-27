@@ -420,7 +420,7 @@ def renderer_and_parser_tools() -> list[ToolSpec]:
         ToolSpec(
             name=name,
             description=f"Audit Gaussian {kind} input semantics.",
-            input_schema=audit_schema(),
+            input_schema=audit_schema({"modredundant": {"type": "string"}} if kind == "modredundant" else None),
             handler=audit_handler(kind),
         )
         for name, kind in AUDIT_TOOLS.items()
@@ -557,13 +557,13 @@ def recovery_and_checkpoint_tools() -> list[ToolSpec]:
             ),
             ToolSpec(
                 name="gaussian_freq_from_chk",
-                description="Render frequency-from-checkpoint Gaussian input.",
+                description="Render frequency-from-checkpoint Gaussian input. Explicit routes must include Freq.",
                 input_schema=checkpoint_input_schema(),
                 handler=lambda arguments: _checkpoint_render(arguments, "freq"),
             ),
             ToolSpec(
                 name="gaussian_pop_from_chk",
-                description="Render population-analysis-from-checkpoint Gaussian input.",
+                description="Render population analysis from a checkpoint. Explicit routes must include Pop.",
                 input_schema=checkpoint_input_schema(),
                 handler=lambda arguments: _checkpoint_render(arguments, "pop=full"),
             ),
@@ -683,7 +683,7 @@ def audit_schema(extra: JsonDict | None = None) -> JsonDict:
         "route": {"type": "string"},
         "charge": {"type": "integer"},
         "multiplicity": {"type": "integer"},
-        "electron_count": {"type": "integer"},
+        "electron_count": {"type": "integer", "description": "Actual electron count after ionic charge adjustment."},
         "basis": {"type": "string"},
         "ecp_elements": {"type": "array", "items": {"type": "string"}},
         "max_memory_gb": {"type": "number"},

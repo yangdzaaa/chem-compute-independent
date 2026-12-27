@@ -13,9 +13,13 @@ from chem_compute_core.molecular_analysis import scientific_json
 from chem_compute_gaussian.electronic_summary import COMPOSITE_METHODS, route_methods
 from chem_compute_gaussian.log_metadata import CCLIB_MAXMEM
 from chem_compute_gaussian.log_segments import RESULT_LINE
-from chem_compute_gaussian.toolkit import parse_gaussian_text, parse_spin_diagnostics
+from chem_compute_gaussian.toolkit import (
+    contains_orca_output,
+    parse_gaussian_text,
+    parse_spin_diagnostics,
+)
 
-VERSION = "gaussian.scientific-reader.v35"
+VERSION = "gaussian.scientific-reader.v36"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
@@ -52,6 +56,8 @@ def _candidate_title(segment):
 
 
 def _accepted_energy(parsed, level):
+    if parsed.get("foreign_engine_output"):
+        raise ValueError("gaussian_log_contains_orca_output")
     if not parsed["normal_termination"] or parsed["error_termination"]:
         raise ValueError("complete_gaussian_output_required")
     if parsed["printed_electronic"]["correlated_after_termination"]:
@@ -131,6 +137,8 @@ def _summary(parsed, energy, level, tag, segment, source, include_evidence, obse
         evidence = printed_summary(segment, source, "gaussian", {}, endpoint_record, observations=observations)
         result["imaginary_count"] = evidence["vibrations"].get("imaginary_count")
         evidence["thermochemistry"] = _summary_thermochemistry(parsed)
+        if evidence["thermochemistry"]["status"] == "available" and evidence["vibrations"]["status"] != "available":
+            evidence["thermochemistry"]["qualification_blockers"] = ["vibrations_unavailable"]
         family = parsed["family_evidence"]
         if family["scan_summary"]:
             tables = family["scan_segments"]
@@ -183,6 +191,7 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         return summary.result()
     text = raw.decode("utf-8", errors="replace")
     previous = None
+    parser: type[Gaussian] | type[FChk]
     if Path(path).suffix.lower() in {".fchk", ".fch"}:
         if segment_index is not None and (type(segment_index) is not int or segment_index != 0):
             raise ValueError("gaussian_segment_index_out_of_range")
@@ -212,6 +221,8 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         source = {"policy": "current_segment_only", "segment_index": selected,
             "segment_count": len(starts), "start_line": first_line + 1, "end_line": end_line}
         parser = Gaussian
+    if parser is Gaussian and contains_orca_output(segment):
+        raise ValueError("gaussian_log_contains_orca_output")
     if spectral:
         lower = segment.lower()
         ending = _NORMAL_END.search(segment)

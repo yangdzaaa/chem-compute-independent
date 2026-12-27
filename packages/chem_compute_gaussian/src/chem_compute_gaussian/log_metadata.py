@@ -25,6 +25,11 @@ _THERMAL_PATTERNS = {
     for key, label in THERMAL_LABELS.items()
 }
 _THERMAL_KEYS = {label.casefold(): key for key, label in THERMAL_LABELS.items()}
+# A damaged or incomplete new T/P line still starts a new block. Keep
+# composite-method "Temperature= ... Pressure= ..." records separate.
+THERMAL_HEADER = re.compile(
+    r"(?:Temperature|Pressure)[ \t]+(?=[+*.\d-]|[^=\r\n]*\b(?:Kelvin|Pressure|Atm)\b)", re.I,
+)
 _CONDITIONS = re.compile(
     rf"Temperature\s+({NUMBER_PATTERN})\s+Kelvin\.\s+Pressure\s+({NUMBER_PATTERN})\s+Atm\.?",
     re.I,
@@ -160,7 +165,7 @@ class GaussianMetadataScanner:
                     self.route_lines.append(line)
                     continue
             lower = stripped.lower()
-            if lower.startswith("temperature") and "kelvin." in lower and "pressure" in lower:
+            if lower.startswith(("temperature", "pressure")) and THERMAL_HEADER.match(stripped):
                 self.thermal = dict.fromkeys(THERMAL_LABELS)
                 self.symmetry_number = None
                 self.invalid_thermal_fields.clear()

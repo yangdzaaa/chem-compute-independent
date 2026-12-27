@@ -800,7 +800,7 @@ def _input_artifact_gate(
     blockers = []
     if request.input_artifact.role != spec.input_role:
         blockers.append("gaussian_postprocess_input_role_mismatch")
-    if request.input_artifact.relative_path == request.output_relative_path:
+    if request.input_artifact.relative_path.casefold() == request.output_relative_path.casefold():
         blockers.append("gaussian_postprocess_output_overwrites_input")
     return _gate(
         "gaussian.checkpoint_postprocess.input_artifact",
@@ -830,10 +830,13 @@ def _staged_bundle_gate(
         blockers.append("gaussian_postprocess_staged_task_mismatch")
     if bundle.command_preview != expected_command:
         blockers.append("gaussian_postprocess_staged_command_mismatch")
-    manifest_paths = {item.relative_path for item in bundle.file_manifest}
-    if plan.input_artifact.relative_path not in manifest_paths:
+    manifest_roles = {item.relative_path: item.role for item in bundle.file_manifest}
+    staged_paths = set(manifest_roles)
+    if plan.input_artifact.relative_path not in manifest_roles:
         blockers.append("gaussian_postprocess_staged_input_missing")
-    if plan.script_relative_path not in manifest_paths:
+    elif manifest_roles[plan.input_artifact.relative_path] != plan.input_artifact.role:
+        blockers.append("gaussian_postprocess_staged_input_role_mismatch")
+    if plan.script_relative_path not in manifest_roles:
         blockers.append("gaussian_postprocess_staged_script_missing")
     if plan.input_artifact.artifact_ref.ref_id not in bundle.artifact_refs:
         blockers.append("gaussian_postprocess_staged_artifact_ref_missing")
@@ -849,6 +852,7 @@ def _staged_bundle_gate(
             checked_readback.manifest.model_dump(mode="python")
         )
         file_hashes = {item.label: item.sha256 for item in manifest.files}
+        staged_paths.update(file_hashes)
         if file_hashes.get(plan.input_artifact.relative_path) != plan.input_artifact.sha256:
             blockers.append("gaussian_postprocess_staged_input_digest_mismatch")
         if file_hashes.get(plan.script_relative_path) != plan.script_sha256:
@@ -884,6 +888,11 @@ def _staged_bundle_gate(
                 blockers.append("gaussian_postprocess_staging_service_identity_mismatch")
             if binding.scheduler_identity != checked_readback.scheduler_identity:
                 blockers.append("gaussian_postprocess_scheduler_identity_mismatch")
+    staged_names = {name.casefold() for name in staged_paths}
+    if len(staged_names) != len(staged_paths) or len(manifest_roles) != len(bundle.file_manifest):
+        blockers.append("gaussian_postprocess_duplicate_staged_path")
+    if plan.output_relative_path.casefold() in staged_names:
+        blockers.append("gaussian_postprocess_staged_output_conflict")
     return _gate(
         "gaussian.checkpoint_postprocess.staging",
         blockers,
@@ -1071,7 +1080,11 @@ def _render_script(
             "#SBATCH --error=gaussian-postprocess.%j.err",
             "set -euo pipefail",
             f"module load {request.module}",
+            "set -o noclobber",
             f"test -f {request.input_artifact.relative_path}",
+            f"test -s {request.input_artifact.relative_path}",
+            f"test ! -e {request.output_relative_path}",
+            f"test ! -L {request.output_relative_path}",
             f"command -v {command_manifest.utility} >/dev/null",
             command,
             f"test -s {request.output_relative_path}",

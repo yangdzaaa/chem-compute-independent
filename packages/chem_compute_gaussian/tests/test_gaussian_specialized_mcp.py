@@ -205,6 +205,46 @@ def test_audit_does_not_pass_a_different_family(gaussian):
     assert {"stepsize", "maxpoints", "irc_direction"} <= set(params["missing_parameters"])
 
 
+@pytest.mark.parametrize(("tool", "case", "inherits"), [
+    ("freq_from_chk", "water_frequency", True), ("pop_from_chk", "water_population", False),
+])
+def test_checkpoint_skill_produces_auditable_state(gaussian, tool, case, inherits):
+    path = gaussian.project / (case + ".gjf")
+    result = gaussian(tool, case=case, output_path=str(path))
+    assert result["status"] == "ok" and result["scientific_gate_status"] == "unknown"
+    audit = gaussian("audit_input", path=str(path))
+    assert audit["checkpoint_geometry"] and audit["checkpoint_charge_multiplicity"] is inherits
+    assert not audit["blockers"]
+    assert path.read_text().endswith("Guess=Read\n\n" if inherits else "0 1\n\n")
+
+
+def test_charge_and_modredundant_examples(gaussian):
+    result = gaussian("audit_charge_multiplicity", case="water_cation")
+    assert result["status"] == "PASS" and result["electron_count"] == 9
+    odd = gaussian("audit_charge_multiplicity", case="water_cation", multiplicity=1)
+    assert "charge_multiplicity_electron_parity_mismatch" in odd["blockers"]
+    result = gaussian("audit_modredundant", case="hydrogen_scan")
+    assert result["status"] == "ok" and not result["modredundant_findings"]
+    assert gaussian("audit_modredundant", modredundant="B 1 2 1.0 S 0 0.1")["blockers"] == [
+        "modredundant_scan_grid_invalid",
+    ]
+
+
+def test_mixed_engine_input_cannot_supply_thermal_evidence(gaussian):
+    result = gaussian("parse_log_summary", log_text="****ORCA TERMINATED NORMALLY****\n",
+                      checks=["thermochemistry"])
+    assert result["status"] == "BLOCK"
+    assert "gaussian_log_contains_orca_output" in result["parsed"]["checks"]["thermochemistry"]["blockers"]
+
+
+def test_wrong_checkpoint_task_blocks_without_side_effects(gaussian):
+    path = gaussian.project / "wrong.gjf"
+    result = gaussian("freq_from_chk", case="water_frequency", output_path=str(path),
+                      route="# HF/STO-3G SP Geom=AllCheck")
+    assert result["status"] == "BLOCK" and result["blockers"] == ["checkpoint_freq_keyword_required"]
+    assert result["side_effect_level"] == "P0_readonly" and not path.exists()
+
+
 def test_link1_preserves_own_resources_and_checks_inheritance(gaussian):
     destination = gaussian.project / "oh-chain.gjf"
     response = gaussian("render_link1", case="oh_chain", output_path=str(destination))
@@ -239,6 +279,11 @@ def test_link1_preserves_own_resources_and_checks_inheritance(gaussian):
 
 def test_qst_mapping_audited_after_render(gaussian):
     destination = gaussian.project / "mapped.gjf"
+    invalid = gaussian("render_qst2", output_path=str(destination), route="# HF/STO-3G SP ! opt=qst2",
+                       coordinates="O 0.0 0 0\nH 0.0 0 1", multiplicity=2,
+                       sections=["H 0.0 0 2\nO 0.0 0 0"], atom_maps=[[1, 0]])
+    assert "qst_route_requires_matching_cartesian_optimization" in invalid["blockers"]
+    assert not destination.exists()
     rendered = gaussian("render_qst2", output_path=str(destination),
                         coordinates="O 0.0 0 0\nH 0.0 0 1", multiplicity=2,
                         sections=["H 0.0 0 2\nO 0.0 0 0"], atom_maps=[[1, 0]])
@@ -308,6 +353,11 @@ def test_property_routes_and_blank_line_separators(gaussian):
         assert keyword in rendered["route"].lower()
         assert "\n\n\n" not in path.read_text()
         assert path.read_text().endswith("\n\n")
+        if kind in {"nbo", "genecp"}:
+            bad = root / ("commented-" + kind + ".gjf")
+            result = gaussian("render_" + kind, coordinates=coords, output_path=str(bad),
+                              route="# HF/STO-3G SP ! " + keyword, **extra)
+            assert result["status"] == "BLOCK" and not bad.exists()
 
 
 def test_multilayer_and_fragment_inputs(gaussian):
@@ -331,6 +381,15 @@ def test_scf_patch_is_used_on_supplied_route(gaussian):
     reply = gaussian("render_recovery_input", case="scf_retry", output_path=str(path))
     assert reply["status"] == "ok"
     assert "#p HF/STO-3G Opt scf=(xqc,maxcycle=512)" in path.read_text()
+
+
+def test_scf_retry_places_patch_before_inline_comment(gaussian):
+    path = gaussian.project / "inline-comment.gjf"
+    reply = gaussian("render_recovery_input", case="scf_retry", output_path=str(path),
+                     route="#p HF/STO-3G Opt ! keep this note")
+    assert reply["status"] == "ok"
+    route, _, note = path.read_text().splitlines()[0].partition("!")
+    assert "scf=" in route.lower() and note.strip() == "keep this note"
 
 
 def test_scf_recovery_requires_unambiguous_log_and_explicit_state(gaussian):

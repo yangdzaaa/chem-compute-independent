@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import re
 import subprocess
 import sys
@@ -34,6 +33,17 @@ from chem_compute_gaussian.log_metadata import (
 from chem_compute_gaussian.log_segments import ENTER_LINK, GaussianLogBoundary
 
 JsonDict = dict[str, Any]
+
+_FREQUENCY_PREVIEW_SIZE = 12
+
+_ORCA_MARKERS = re.compile(
+    r"(?m)^[ \t]*(?:\**ORCA TERMINATED NORMALLY\b|FINAL SINGLE POINT ENERGY[ \t]+[+*.\d-])"
+)
+
+
+def contains_orca_output(segment: str) -> bool:
+    return ("ORCA TERMINATED" in segment or "FINAL SINGLE POINT" in segment) and bool(_ORCA_MARKERS.search(segment))
+
 
 DEFAULT_MAIN_PYTHON = r"B:\Chem_Compute\.venv-main\Scripts\python.exe"
 
@@ -165,21 +175,35 @@ def route_for_kind(kind: str, arguments: JsonDict) -> str:
     return "# " + " ".join(route_parts).strip()
 
 
+def route_keywords(route: str) -> str:
+    """Discard inline comments before joining physical route lines."""
+    if "!" not in route and "\n" not in route and "\r" not in route:
+        return route
+    return " ".join(line.partition("!")[0].strip() for line in route.splitlines()).strip()
+
+
 def route_length_unit(route: str) -> tuple[str, float]:
     """Return the Cartesian input unit and angstrom per unit."""
-    settings = re.findall(r"\bunits\s*(?:=?\s*\(([^)]*)\)|=\s*([a-z]+))", route, re.I)
-    if settings:
-        setting = " ".join(group or single for group, single in settings).lower()
-        bohr = re.search(r"\b(?:au|bohrs?)\b", setting)
-        ang = re.search(r"\b(?:ang|angstroms?)\b", setting)
-        if bohr and ang:
+    if "units" not in route.lower():
+        return "angstrom", 1.0
+    route = route_keywords(route)
+    settings = re.findall(r"\bunits\b\s*(?:=?\s*\(([^()]*)\)|=\s*([^\s,()]+))", route, re.I)
+    # An angular unit does not validate the length option alongside it.
+    options = {
+        word for group, single in settings
+        for word in re.split(r"[\s,]+", (group or single).strip().lower())
+    }
+    if len(settings) != len(re.findall(r"\bunits\b", route, re.I)) or any(
+        not re.fullmatch(r"au|bohrs?|ang|angstroms?|deg|rad|degrees?|radians?", word)
+        for word in options
+    ):
+        raise ValueError("gaussian_coordinate_units_not_supported")
+    if options & {"au", "bohr", "bohrs"}:
+        if options & {"ang", "angstrom", "angstroms"}:
             raise ValueError("gaussian_conflicting_coordinate_units")
-        if bohr:
-            from ase.units import Bohr
+        from ase.units import Bohr
 
-            return "bohr", Bohr
-        if not ang and not re.search(r"\b(?:deg|rad|degrees?|radians?)\b", setting):
-            raise ValueError("gaussian_coordinate_units_not_supported")
+        return "bohr", Bohr
     return "angstrom", 1.0
 
 
@@ -188,7 +212,7 @@ def candidate_length_factor(route: str) -> float:
         not route.strip().lstrip("#").strip()
         or "\n" in route or "\r" in route
         or checkpoint_geometry_mode(route)
-        or re.search(r"\bguess\s*=?\s*(?:\([^()]*\bread\b|read\b)", route, re.I)
+        or reads_checkpoint_guess(route)
     ):
         raise ValueError("conformer_single_cartesian_route_required")
     return route_length_unit(route)[1]
@@ -228,6 +252,8 @@ def render_gaussian_input(kind: str, arguments: JsonDict) -> RenderedInput:
                 f"{symbol} {float(x)/factor:.12f} {float(y)/factor:.12f} {float(z)/factor:.12f}"
                 for symbol, x, y, z in (line.split() for line in coordinates.splitlines())
             )
+    else:
+        route_length_unit(route)
     coordinates = _cartesian_decimals(coordinates)
     if kind == "oniom" and (layers := arguments.get("oniom_layers")):
         labels = layers.splitlines() if isinstance(layers, str) else layers
@@ -239,11 +265,13 @@ def render_gaussian_input(kind: str, arguments: JsonDict) -> RenderedInput:
         )
     if kind == "genecp" and not (
         arguments.get("basis_block") and arguments.get("ecp_block")
-        and re.search(r"\bgenecp\b", route, re.I)
+        and re.search(r"\bgenecp\b", route_keywords(route), re.I)
         and str(arguments["basis_block"]).rstrip().endswith(("****", "++++"))
     ):
         raise ValueError("gaussian_genecp_requires_basis_and_ecp_blocks")
-    if kind == "nbo" and arguments.get("nbo_block") and not re.search(r"\bnbo(?:6|7)?read\b", route, re.I):
+    if kind == "nbo" and arguments.get("nbo_block") and not re.search(
+        r"\bnbo(?:6|7)?read\b", route_keywords(route), re.I,
+    ):
         raise ValueError("gaussian_nbo_block_requires_nboread")
     geometry_mode = checkpoint_geometry_mode(route)
     if not coordinates and not geometry_mode:
@@ -296,9 +324,28 @@ def render_gaussian_input(kind: str, arguments: JsonDict) -> RenderedInput:
     return RenderedInput(text="\n".join(lines).rstrip() + "\n\n", route=route, title=title)
 
 
+def _checkpoint_modes(route: str) -> set[str]:
+    """Read all geometry options in one route, independent of their order."""
+    return {
+        mode.casefold().removesuffix("point")
+        for group, single in re.findall(
+            r"\bgeom\s*(?:=?\s*\(([^()]*)\)|=\s*(\w+))", route_keywords(route), re.I,
+        )
+        for mode in re.findall(r"\b(?:allcheck|check(?:point)?)\b", group or single, re.I)
+    }
+
+
 def checkpoint_geometry_mode(route: str) -> str | None:
-    match = re.search(r"\bgeom\s*=\s*\(?\s*(allcheck|check(?:point)?)\b", route, re.I)
-    return match[1].lower().removesuffix("point") if match else None
+    modes = _checkpoint_modes(route)
+    if len(modes) > 1:
+        raise ValueError("gaussian_conflicting_checkpoint_geometry")
+    return next(iter(modes), None)
+
+
+def reads_checkpoint_guess(route: str) -> bool:
+    return bool(re.search(
+        r"\bguess\s*(?:=?\s*\([^()]*\bread\b|=\s*read\b)", route_keywords(route), re.I,
+    ))
 
 
 def checkpoint_basename(name: str) -> bool:
@@ -334,6 +381,13 @@ def render_checkpoint_input(kind: str, arguments: JsonDict) -> RenderedInput:
     mode = checkpoint_geometry_mode(route)
     if not mode or not route.startswith("#") or "\n" in route or "\r" in route:
         raise ValueError("single_gaussian_checkpoint_route_required")
+    route_length_unit(route)
+    # An explicit route replaces the default job keywords in their entirety.
+    keywords = re.sub(r"^#(?:[pnt](?=\s))?", "", route_keywords(route), flags=re.I)
+    if kind == "checkpoint_freq" and not re.search(r"(?<!\S)freq(?:uency|uencies)?(?=[\s=(,]|$)", keywords, re.I):
+        raise ValueError("checkpoint_freq_keyword_required")
+    if kind == "checkpoint_population" and not re.search(r"(?<!\S)pop(?:ulation)?(?=[\s=(,]|$)", keywords, re.I):
+        raise ValueError("checkpoint_population_keyword_required")
 
     lines = [f"%oldchk={previous}", f"%chk={checkpoint}"]
     if memory := _optional_string(arguments.get("memory")):
@@ -365,8 +419,11 @@ def _checkpoint_state(lines: list[str], mode: str, arguments: JsonDict) -> str:
 
 def write_gaussian_input(kind: str, arguments: JsonDict) -> JsonDict:
     output_path = Path(str(arguments["output_path"])).absolute()
-    rendered = render_gaussian_input(kind, arguments)
-    if kind in {"link1", "counterpoise", "oniom", "qst2", "qst3"}:
+    return _write_rendered_input(kind, output_path, render_gaussian_input(kind, arguments))
+
+
+def _write_rendered_input(kind: str, output_path: Path, rendered: RenderedInput) -> JsonDict:
+    if kind in {"link1", "counterpoise", "oniom", "qst2", "qst3", "scan_modredundant"}:
         audit_kind = "qst_atom_order" if kind.startswith("qst") else kind
         audit = audit_input_text({"text": rendered.text}, kind=audit_kind)
         if audit["blockers"]:
@@ -411,6 +468,7 @@ def audit_route(arguments: JsonDict) -> JsonDict:
             blockers.append("gaussian_route_requires_single_step")
         elif audit["route_lines"]:
             route = audit["route_lines"][0]
+    route = route_keywords(route)
     normalized = route if route.startswith("#") else f"# {route}" if route else ""
     lower = normalized.lower()
     warnings: list[str] = []
@@ -420,10 +478,14 @@ def audit_route(arguments: JsonDict) -> JsonDict:
         warnings.append("route_lacks_explicit_basis_separator")
     if not any(token in lower for token in ["opt", "freq", "sp", "irc", "td", "nmr", "epr"]):
         warnings.append("route_lacks_obvious_job_type")
-    has_checkpoint_geometry = bool(
-        re.search(r"\bgeom\s*=\s*(?:\(\s*)?(?:allcheck|check|checkpoint)\b", lower)
-    )
-    if "guess=read" in lower and not has_checkpoint_geometry:
+    modes = _checkpoint_modes(normalized)
+    try:
+        route_length_unit(normalized)
+    except ValueError as exc:
+        blockers.append(str(exc))
+    if len(modes) > 1:
+        blockers.append("gaussian_conflicting_checkpoint_geometry")
+    if reads_checkpoint_guess(normalized) and not modes:
         warnings.append("guess_read_without_geom_check")
     return boundary_payload(
         {"route": normalized, "warnings": warnings, "blockers": blockers,
@@ -435,6 +497,17 @@ def audit_route(arguments: JsonDict) -> JsonDict:
 
 
 LINK1_SEPARATOR = re.compile(r"^[ \t]*--Link1--[ \t]*\r?(?:\n|$)", re.I | re.M)
+
+
+def checkpoint_payload_blockers(mode: str, payload: str) -> list[str]:
+    """Project continuations support inherited geometry without trailing blocks."""
+    payload = payload.strip()
+    if mode == "allcheck":
+        return ["geom_allcheck_requires_empty_molecule_section"] if payload else []
+    blocks = re.split(r"\n[ \t]*\n", payload)
+    if len(blocks) != 2 or not re.fullmatch(r"[ \t]*[+-]?\d+[ \t]+[1-9]\d*", blocks[1]):
+        return ["geom_check_requires_title_charge_and_multiplicity"]
+    return []
 
 
 def audit_input_text(arguments: JsonDict, *, kind: str = "input") -> JsonDict:
@@ -462,11 +535,20 @@ def audit_input_text(arguments: JsonDict, *, kind: str = "input") -> JsonDict:
                     issues.append("gaussian_link1_invalid_checkpoint")
                 if re.search(r"(?im)^[ \t]*%oldchk\b", section):
                     issues.append("gaussian_link1_external_checkpoint_requires_specialized_path")
-                reads_checkpoint = checkpoint_geometry_mode(route) or re.search(
-                    r"\bguess\s*=\s*\(?\s*read\b", route, re.I
-                )
+                reads_checkpoint = step["checkpoint_geometry"] or reads_checkpoint_guess(route)
                 if reads_checkpoint and (not previous or previous != name):
                     issues.append("gaussian_link1_checkpoint_not_produced_by_previous_step")
+                if step["checkpoint_geometry"] and not issues:
+                    mode = checkpoint_geometry_mode(route)
+                    if mode:
+                        lines = iter(section.splitlines())
+                        for line in lines:
+                            if line.strip().startswith("#"):
+                                break
+                        for line in lines:
+                            if not line.strip():
+                                break
+                        issues.extend(checkpoint_payload_blockers(mode, "\n".join(lines)))
                 previous = name
                 steps.append({"index": index, "checkpoint": name, "blockers": issues})
                 blockers.extend(issues)
@@ -488,9 +570,18 @@ def audit_input_text(arguments: JsonDict, *, kind: str = "input") -> JsonDict:
                     if not continuation.strip():
                         break
                     route.append(continuation.strip())
-                route_lines.append(" ".join(route))
-    checkpoint_geometry = uses_checkpoint_geometry(lower)
-    checkpoint_charge_multiplicity = checkpoint_geometry_mode(" ".join(route_lines)) == "allcheck"
+                route_lines.append(route_keywords("\n".join(route)))
+    modes = [_checkpoint_modes(route) for route in route_lines]
+    for route in route_lines:
+        try:
+            route_length_unit(route)
+        except ValueError as exc:
+            if str(exc) not in blockers:
+                blockers.append(str(exc))
+    if any(len(options) > 1 for options in modes) and "gaussian_conflicting_checkpoint_geometry" not in blockers:
+        blockers.append("gaussian_conflicting_checkpoint_geometry")
+    checkpoint_geometry = any(modes)
+    checkpoint_charge_multiplicity = {"allcheck"} in modes
     if not route_lines and len(sections) == 1:
         blockers.append("route_missing")
     multi_state = re.search(r"\b(?:counterpoise|oniom)\b", " ".join(route_lines), re.I)
@@ -523,8 +614,9 @@ def audit_input_text(arguments: JsonDict, *, kind: str = "input") -> JsonDict:
     if "oniom" in lower and not re.search(r"\b[HLM]\b", text):
         warnings.append("oniom_layer_markers_not_detected")
     modredundant_findings = audit_modredundant_scan_lines(text)
-    if modredundant_findings:
-        blockers.append("modredundant_scan_initial_value_missing")
+    for finding in modredundant_findings:
+        if finding["finding"] not in blockers:
+            blockers.append(finding["finding"])
     return boundary_payload(
         {
             "route_lines": route_lines,
@@ -553,13 +645,17 @@ def audit_charge_multiplicity(arguments: JsonDict) -> JsonDict:
     if multiplicity < 1:
         blockers.append("invalid_multiplicity")
     if electron_count is not None:
-        parity = (int(electron_count) - charge) % 2
-        if (multiplicity % 2) == parity:
-            warnings.append("charge_multiplicity_parity_unusual")
+        # electron_count is N, already adjusted for ionic charge.
+        unpaired = multiplicity - 1
+        if type(electron_count) is not int or electron_count < 0:
+            blockers.append("invalid_electron_count")
+        elif multiplicity > 0 and (unpaired > electron_count or (electron_count - unpaired) % 2):
+            blockers.append("charge_multiplicity_electron_parity_mismatch")
     return boundary_payload(
         {
             "charge": charge,
             "multiplicity": multiplicity,
+            "electron_count": electron_count,
             "warnings": warnings,
             "blockers": blockers,
         },
@@ -592,7 +688,7 @@ def _parse_gaussian_segment(text: str, *, source: str | None = None) -> JsonDict
         "scf_energy_count": len(scf_records),
         "frequency_count": len(freq_values),
         "invalid_frequency_count": invalid_frequency_count,
-        "frequencies_cm1": freq_values[-12:],
+        "frequencies_cm1": freq_values[-_FREQUENCY_PREVIEW_SIZE:],
         "imaginary_frequency_count": sum(1 for value in freq_values if value < 0),
         "optimization_completed": "optimization completed" in lower,
         "stationary_point_found": "stationary point found" in lower,
@@ -697,6 +793,8 @@ class GaussianLogScanner:
         self.geometry.consume(text)
         part = _parse_gaussian_segment(text, source=self.source)
         parsed = self.parsed
+        if contains_orca_output(text):
+            parsed["foreign_engine_output"] = "orca"
         for match in ENTER_LINK.finditer(text):
             parsed["last_entered_link"] = match[1].lower()
         for key in (
@@ -718,7 +816,7 @@ class GaussianLogScanner:
         frequencies = frequency_values(text) if self.all_frequencies else part["frequencies_cm1"]
         parsed["frequencies_cm1"] += frequencies
         if not self.all_frequencies:
-            parsed["frequencies_cm1"] = parsed["frequencies_cm1"][-12:]
+            parsed["frequencies_cm1"] = parsed["frequencies_cm1"][-_FREQUENCY_PREVIEW_SIZE:]
         parsed["error_markers"] = sorted(set(parsed["error_markers"] + part["error_markers"]))
         # A generic exit line can occur in a later read buffer than the cause.
         if part["failure_class"] != "none" and (
@@ -754,7 +852,9 @@ class GaussianLogScanner:
         if self.electronic.results_after_termination or self.electronic.post_termination_energy:
             current["results_after_termination"] = True
         current["geometry_convergence"] = self.geometry.result()
-        if current.get("results_after_termination") and not current["error_termination"]:
+        if current.get("foreign_engine_output"):
+            current.update(failure_class="engine_mismatch", error_markers=["gaussian_log_contains_orca_output"])
+        elif current.get("results_after_termination") and not current["error_termination"]:
             current.update(failure_class="partial_log", error_markers=["results_after_termination"])
         elif current["normal_termination"] and not current["error_termination"]:
             current.update(failure_class="none", error_markers=[])
@@ -790,6 +890,7 @@ def parse_gaussian_text(text: str, *, source: str | None = None) -> JsonDict:
 def _clean_termination(parsed: JsonDict) -> bool:
     return (
         parsed.get("normal_termination") is True
+        and not parsed.get("foreign_engine_output")
         and not parsed.get("error_termination")
         and not parsed.get("results_after_termination")
         and not (parsed.get("printed_electronic") or {}).get("correlated_after_termination")
@@ -808,6 +909,12 @@ def parse_gaussian_file(arguments: JsonDict, *, kind: str = "generic") -> JsonDi
     readback = scan_text_log(path, scanner.consume, buffer_bytes=limit, contents=arguments.get("_source_bytes"))
     parsed = scanner.result()
     parsed.update(readback)
+    if parsed.get("foreign_engine_output"):
+        return boundary_payload(
+            {"kind": kind, "path": str(path), "parsed": parsed, "input_refs": [str(path)],
+             "blockers": ["gaussian_log_contains_orca_output"]},
+            status="BLOCK", gaussian_normal_termination=False, side_effect_level="P0_readonly",
+        )
     cclib_data = (
         parse_with_cclib_bridge(
             path,
@@ -1068,8 +1175,44 @@ def summarize_cclib_data(data: JsonDict) -> JsonDict:
     return summary
 
 
-def _finite_value(value: Any) -> bool:
-    return type(value) in (int, float) and math.isfinite(value)
+def _finite_value(value: object) -> bool:
+    # Parsed JSON can also carry arbitrary-precision integers.
+    return (type(value) is int or type(value) is float) and abs(value) <= sys.float_info.max
+
+
+def frequency_consistency_blocker(data: JsonDict) -> str | None:
+    """Accept full modes, the parser's bounded tail, or a compact count-only record."""
+    if "frequencies_cm1" not in data:
+        return None
+    values = data["frequencies_cm1"]
+    count = data.get("frequency_count")
+    if not isinstance(values, (list, tuple)) or not all(_finite_value(value) for value in values):
+        return "frequency_values_invalid_or_nonfinite"
+    if type(count) is not int or len(values) not in (count, min(count, _FREQUENCY_PREVIEW_SIZE)):
+        return "frequency_count_mismatch"
+    if "imaginary_frequency_count" in data:
+        total = data["imaginary_frequency_count"]
+        seen = sum(value < 0 for value in values)
+        if type(total) is not int or not seen <= total <= seen + count - len(values):
+            return "imaginary_frequency_count_mismatch"
+    return None
+
+
+def thermal_totals_complete(thermal: object) -> bool:
+    return isinstance(thermal, dict) and all(_finite_value(thermal.get(key)) for key in (
+        "sum_electronic_thermal_gibbs_hartree", "sum_electronic_thermal_enthalpy_hartree",
+    ))
+
+
+def thermal_condition_blockers(conditions: object) -> list[str]:
+    blockers = []
+    for field, label in (("temperature_kelvin", "temperature"), ("pressure_atm", "pressure")):
+        value = conditions.get(field) if isinstance(conditions, dict) else None
+        if value is None:
+            blockers.append(f"{label}_condition_missing")
+        elif not _finite_value(value) or value <= 0:
+            blockers.append(f"{label}_condition_invalid")
+    return blockers
 
 
 def _saddle_evidence(kind: str, arguments: JsonDict, parsed: JsonDict) -> list[str]:
@@ -1133,6 +1276,8 @@ def gate_gaussian_result(gate_kind: str, arguments: JsonDict) -> JsonDict:
     if gate_kind not in GATE_EXPECTATIONS:
         blockers.append("unknown_gate_kind")
     blockers.extend(family_blockers(gate_kind, parsed, arguments))
+    if parsed.get("foreign_engine_output"):
+        blockers.append("gaussian_log_contains_orca_output")
     if gate_kind == "irc" and not linked_irc and not blockers:
         blockers.append("irc_endpoint_identity_requires_irc_endpoints")
     if parsed.get("error_termination"):
@@ -1158,30 +1303,25 @@ def gate_gaussian_result(gate_kind: str, arguments: JsonDict) -> JsonDict:
         blockers.append("stationary_point_missing")
     count = parsed.get("frequency_count")
     has_frequencies = type(count) is int and count > 0
+    if (
+        (expectation.get("require_freq") or "imaginary" in expectation)
+        and (reason := frequency_consistency_blocker(parsed))
+        and reason not in blockers
+    ):
+        blockers.append(reason)
     if expectation.get("require_freq") and not has_frequencies:
         blockers.append("frequencies_missing")
     if expectation.get("require_thermochemistry"):
-        thermal = parsed.get("thermochemistry") or {}
         if parsed.get("invalid_thermal_fields"):
             blockers.append("gaussian_invalid_thermal_record")
         if parsed.get("thermochemistry_available") is not True:
             blockers.append("thermochemistry_data_missing")
-        elif any(not _finite_value(thermal.get(key)) for key in (
-            "sum_electronic_thermal_gibbs_hartree", "sum_electronic_thermal_enthalpy_hartree",
-        )):
+        elif not thermal_totals_complete(parsed.get("thermochemistry")):
             blockers.append("thermochemistry_data_incomplete")
         if parsed.get("rotational_temperature_overflow"):
             blockers.append("gaussian_rotational_temperature_overflow")
     if expectation.get("require_conditions"):
-        conditions = parsed.get("conditions") or {}
-        if conditions.get("temperature_kelvin") is None:
-            blockers.append("temperature_condition_missing")
-        elif not _finite_value(conditions["temperature_kelvin"]) or conditions["temperature_kelvin"] <= 0:
-            blockers.append("temperature_condition_invalid")
-        if conditions.get("pressure_atm") is None:
-            blockers.append("pressure_condition_missing")
-        elif not _finite_value(conditions["pressure_atm"]) or conditions["pressure_atm"] <= 0:
-            blockers.append("pressure_condition_invalid")
+        blockers.extend(thermal_condition_blockers(parsed.get("conditions")))
     if "imaginary" in expectation and has_frequencies:
         expected_imag = int(expectation["imaginary"])
         actual_imag = parsed.get("imaginary_frequency_count")
@@ -1266,55 +1406,66 @@ def _error_markers(text: str) -> JsonDict:
 
 
 def audit_modredundant_scan_lines(text: str) -> list[JsonDict]:
-    atom_count = gaussian_cartesian_atom_count(text)
     findings: list[JsonDict] = []
+    if LINK1_SEPARATOR.search(text):
+        offset = 0
+        for section in LINK1_SEPARATOR.split(text):
+            for finding in audit_modredundant_scan_lines(section):
+                finding["line_number"] += offset
+                findings.append(finding)
+            offset += section.count("\n") + 1
+        return findings
+
+    atom_count = gaussian_cartesian_atom_count(text)
+    arity = {"B": 2, "A": 3, "D": 4, "L": 4, "O": 4}
     for line_number, line in enumerate(text.splitlines()):
-        tokens = line.split()
-        if len(tokens) < 5 or tokens[0].upper() not in {"B", "A", "D", "L", "O"}:
+        tokens = line.partition("!")[0].upper().split()
+        if not tokens or tokens[0] not in arity:
             continue
-        scan_index = next((index for index, token in enumerate(tokens) if token.upper() == "S"), -1)
-        if scan_index < 0 or scan_index + 2 >= len(tokens):
+        kind = tokens[0]
+        end = arity[kind] + 1
+        atom_tokens = tokens[1:end]
+        if len(atom_tokens) < end - 1 or not all(token_is_int(token) for token in atom_tokens):
             continue
-        atom_tokens = tokens[1:scan_index]
-        atom_indices = [int(token) for token in atom_tokens if token.isdigit()]
-        after_scan = tokens[scan_index + 1 :]
-        integer_then_float = (
-            len(after_scan) >= 2 and token_is_int(after_scan[0]) and token_is_float(after_scan[1])
-        )
-        if integer_then_float:
-            if scan_line_has_explicit_initial_value(tokens, scan_index):
-                continue
-            findings.append(
-                {
-                    "line_number": line_number,
-                    "line": line,
-                    "offending_token": after_scan[0],
-                    "atom_count": atom_count,
-                    "atom_indices": atom_indices,
-                    "finding": "modredundant_scan_initial_value_missing",
-                    "severity": "BLOCK",
-                    "suggested_fix": (
-                        "Verify ModRedundant scan atom indices and field order; Gaussian l101 "
-                        "reports this pattern as a floating-point parse error when the scan "
-                        "record is interpreted in the wrong slot."
-                    ),
-                }
-            )
+        indices = [int(token) for token in atom_tokens]
+        fields = tokens[end:]
+        if not fields or ("S" not in fields and fields != ["F"]):
+            continue
+        if kind in {"B", "A", "D"} and (
+            len(set(indices)) != len(indices) or min(indices) < 1 or (atom_count and max(indices) > atom_count)
+        ):
+            reason = "modredundant_atom_index_invalid"
+            offending = " ".join(atom_tokens)
+            fix = "Check the distinct one-based atom indices in this job step."
+        elif fields == ["F"]:
+            continue
+        elif fields[0] == "S":
+            reason = "modredundant_scan_initial_value_missing"
+            offending = fields[1] if len(fields) > 1 else "S"
+            fix = "Verify the initial coordinate and field order against the intended scan."
+        else:
+            try:
+                start, action, steps, increment = fields
+                if (action == "S" and token_is_int(steps) and int(steps) > 0
+                        and re.fullmatch(NUMBER_PATTERN, start) and re.fullmatch(NUMBER_PATTERN, increment)):
+                    finite_number(start)
+                    if finite_number(increment) != 0:
+                        continue
+            except ValueError:
+                pass
+            reason = "modredundant_scan_grid_invalid"
+            offending = " ".join(fields)
+            fix = "Use a finite initial value, S, a positive step count and a finite nonzero increment."
+        findings.append({
+            "line_number": line_number, "line": line, "offending_token": offending,
+            "atom_count": atom_count, "atom_indices": indices, "finding": reason,
+            "severity": "BLOCK", "suggested_fix": fix,
+        })
     return findings
 
 
-def uses_checkpoint_geometry(lower_text: str) -> bool:
-    compact = re.sub(r"\s+", "", lower_text)
-    return "geom=check" in compact or "geom=allcheck" in compact
-
-
-def scan_line_has_explicit_initial_value(tokens: list[str], scan_index: int) -> bool:
-    atom_index_counts = {"B": 2, "A": 3, "D": 4, "L": 4, "O": 4}
-    coordinate = tokens[0].upper()
-    expected_atoms = atom_index_counts.get(coordinate)
-    if expected_atoms is None:
-        return False
-    return scan_index == expected_atoms + 2 and token_is_float(tokens[scan_index - 1])
+def uses_checkpoint_geometry(route: str) -> bool:
+    return bool(_checkpoint_modes(route))
 
 
 def infer_gaussian_job_type(lower_text: str) -> str | None:
@@ -1589,12 +1740,21 @@ def render_recovery_input(arguments: JsonDict) -> JsonDict:
     ):
         return review("gaussian_recovery_requires_single_explicit_model")
     route = route_for_kind("input", arguments)
-    if checkpoint_geometry_mode(route):
+    if uses_checkpoint_geometry(route) or reads_checkpoint_guess(route):
         return review("gaussian_recovery_requires_explicit_geometry_and_state")
-    if re.search(r"(?i)\bscf\b|[\r\n]", route):
+    keywords, marker, comment = route.partition("!")
+    if re.search(r"(?i)\bscf\b", keywords) or re.search(r"[\r\n]", route):
         return review("gaussian_recovery_review_existing_scf_or_multiline_route")
-    patched = route + " " + plan["options"][0]["route_patch"]
-    rendered = write_gaussian_input("input", {**arguments, "route": patched})
+    patched = keywords.rstrip() + " " + plan["options"][0]["route_patch"]
+    if marker:
+        patched += " !" + comment
+    try:
+        retry = render_gaussian_input("input", {**arguments, "route": patched})
+    except ValueError as exc:
+        return review(str(exc))
+    if LINK1_SEPARATOR.search(retry.text):
+        return review("gaussian_recovery_requires_single_explicit_model")
+    rendered = _write_rendered_input("input", Path(str(arguments["output_path"])).absolute(), retry)
     rendered["recovery_plan"] = plan
     return rendered
 

@@ -139,7 +139,7 @@ class GaussianDurableArtifactEvidence(BaseModel):
             raise ValueError("Gaussian durable artifact requires an artifact receipt")
         if write.manifest_sha256 is None:
             raise ValueError("Gaussian durable artifact requires a manifest hash")
-        if not read.integrity_verified:
+        if read.integrity_verified is not True:
             raise ValueError("Gaussian durable artifact readback must verify integrity")
 
         comparable_fields = (

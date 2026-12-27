@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+from .log_metadata import THERMAL_HEADER
+
 _BOUNDARY = re.compile(
     r"^\s*(?:Entering Gaussian System\b|"
     r"Link1:\s+Proceeding to internal job step number\s+\d+\b|--Link1--\s*$)",
@@ -24,7 +26,7 @@ RESULT_LINE = re.compile(
     r"(?:Standard|Input|Z-Matrix)[ \t]+orientation:|Optimization (?:completed|stopped)\b|"
     r"Center[ \t]+Atomic[ \t]+Forces[ \t]+\(Hartrees/Bohr\)|"
     r"\d+[ \t]+[A-Z][a-z]?[ \t]+Isotropic[ \t]*=|g_iso[ \t]*=|"
-    r"Normal termination of Gaussian\b|Temperature[ \t]+[^\r\n]*Kelvin\.[ \t]+Pressure\b|"
+    r"Normal termination of Gaussian\b|" + THERMAL_HEADER.pattern + r"|"
     r"Rotational[ \t]+(?:temperatures?[ \t]+\(Kelvin\)|symmetry[ \t]+number\b)|"
     r"IR Inten[ \t]+--|Raman Activ[ \t]+--|"
     r"Summary of Natural Population Analysis\b|Wiberg bond index matrix\b|"

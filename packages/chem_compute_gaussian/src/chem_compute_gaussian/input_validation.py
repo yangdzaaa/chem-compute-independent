@@ -90,7 +90,7 @@ def _input_checks(
                 end = index
                 break
             route.append(line)
-    route_text = " ".join(route)
+    route_text = toolkit.route_keywords("\n".join(route))
     if len(audit["route_lines"]) == 1:
         from .log_metadata import _route_metadata
 
@@ -98,8 +98,10 @@ def _input_checks(
     if re.search(r"\bqst[23]\b", route_text, re.I):
         qst = toolkit.audit_input_text({"text": text}, kind="qst_atom_order")
         blockers.extend(reason for reason in qst["blockers"] if reason not in blockers)
+    if "gaussian_conflicting_checkpoint_geometry" in blockers:
+        return audit, blockers, []
     inherited_geometry = toolkit.checkpoint_geometry_mode(route_text)
-    guess_read = bool(re.search(r"\bguess\s*=\s*\(?\s*read\b", route_text, re.I))
+    guess_read = toolkit.reads_checkpoint_guess(route_text)
     if (
         re.search(r"--link1--|\bexternal\s*=", text, re.I)
         or any(line.strip().startswith("@") for line in lines)
@@ -122,12 +124,7 @@ def _input_checks(
             blockers.append("checkpoint_must_differ_from_old_checkpoint")
         audit["checkpoint_state_evidence"] = "requires_output_verification"
         if inherited_geometry:
-            payload = "\n".join(lines[end:]).strip()
-            if inherited_geometry == "allcheck":
-                if payload:
-                    blockers.append("geom_allcheck_requires_empty_molecule_section")
-            elif not re.fullmatch(r".+?\n[ \t]*\n[ \t]*[+-]?\d+[ \t]+[1-9]\d*", payload, re.S):
-                blockers.append("geom_check_requires_title_charge_and_multiplicity")
+            blockers.extend(toolkit.checkpoint_payload_blockers(inherited_geometry, "\n".join(lines[end:])))
             return audit, blockers, [checkpoint] if checkpoint else []
     charge_index = toolkit.cartesian_charge_index(lines)
     geometry: list[str] = []

@@ -62,7 +62,7 @@ def memory_mb(value: str) -> int | float:
 
 class OrcaProjectEngine(NativeProjectEngine):
     engine_id = "orca"
-    adapter_version = "chem.compute.orca.native-project.v3"
+    adapter_version = "chem.compute.orca.native-project.v4"
     analysis_version = PARSER_CONTRACT
     analysis_reads_bytes = True
     analysis_input_files = None
@@ -149,6 +149,10 @@ class OrcaProjectEngine(NativeProjectEngine):
                         geometry_blockers(atoms, audit["charge"], audit["multiplicity"])
                     )
                     audit["atom_count"] = len(atoms)
+                    if audit["constraints_requested"] or audit["scan_requested"]:
+                        checked = inspect_input(text, external_atom_count=len(atoms))
+                        blockers.extend(checked["blockers"])
+                        audit["blockers"] = list(dict.fromkeys(audit["blockers"] + checked["blockers"]))
         base = re.search(r'(?im)^\s*%base\s+"?([^"\s]+)"?', text)
         if base and base[1] != Path(name).stem:
             blockers.append("orca_base_must_match_input_stem")
