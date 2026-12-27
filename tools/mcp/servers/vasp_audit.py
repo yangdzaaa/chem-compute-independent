@@ -302,8 +302,10 @@ def build_task_readiness_audit(arguments: JsonDict, *, metadata: JsonDict | None
         "runbook_keys": runbook_keys,
     }
     findings: list[JsonDict] = []
+    handling_notices: list[JsonDict] = []
     context = {
         "workdir": workdir,
+        "handling_notices": handling_notices,
         "raw_family": raw_family,
         "family": family,
         "stage": stage,
@@ -359,6 +361,7 @@ def build_task_readiness_audit(arguments: JsonDict, *, metadata: JsonDict | None
         "risk_levels": RISK_LEVELS,
         "sections": sections,
         "findings": findings,
+        "handling_notices": handling_notices,
         "recommended_followup_tools": recommended_followup_tools(sections),
         "parsed": compact_parsed(parsed),
         "artifact_inventory": files,
@@ -402,8 +405,9 @@ def check_directory_integrity(context: JsonDict, findings: list[JsonDict]) -> No
                 "Critical input is unusable",
             )
     if files["POTCAR"]["exists"]:
+        # A required input's redistribution rule is independent of input readiness.
         add(
-            findings,
+            context["handling_notices"] if stage == "preflight" else findings,
             "directory_integrity",
             "directory.potcar_git_guard",
             "WARN",
@@ -1389,8 +1393,9 @@ def check_provenance(context: JsonDict, findings: list[JsonDict]) -> None:
         "logical_item": "logical item",
         "parent_stage": "parent stage",
         "input_source": "input source",
-        "job_id": "job id",
     }
+    if context["stage"] != "preflight":
+        required["job_id"] = "job id"
     for key, label in required.items():
         if not keys.get(key):
             add(

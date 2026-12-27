@@ -102,6 +102,13 @@ def vasp_task_readiness_audit(arguments: JsonDict) -> JsonDict:
 def vasp_compute_task_audit(arguments: JsonDict) -> JsonDict:
     from servers.vasp_values import is_remote_backend, resolve_vasp_backend
 
+    # Resolve the stage before selecting files for a remote snapshot or a local batch.
+    stage = optional_string(arguments.get("stage"))
+    if stage:
+        arguments = {**arguments, "stage": stage.lower()}
+    elif str(arguments.get("mode") or "").strip().lower() == "preflight":
+        arguments = {**arguments, "stage": "preflight"}
+
     if directories := arguments.get("task_directories"):
         if is_remote_backend(resolve_vasp_backend(arguments)):
             return {
@@ -130,6 +137,7 @@ def vasp_compute_task_audit_batch(arguments: JsonDict, directories: list[str]) -
                     "status": result["status"],
                     "task_family": result["task_family"],
                     "findings": result["findings"],
+                    "handling_notices": result["handling_notices"],
                     "vibration": result["sections"].get("vibration"),
                 }
             )
@@ -155,10 +163,8 @@ def vasp_compute_task_audit_local(arguments: JsonDict) -> JsonDict:
 
     workdir = Path(str(arguments["workdir"])).resolve()
     metadata = read_vasp_metadata(workdir, arguments.get("metadata_path"))
-    stage = str(arguments.get("stage") or metadata.get("stage") or "acceptance")
-    preflight_mode = (
-        stage.lower() == "preflight" or str(arguments.get("mode") or "").lower() == "preflight"
-    )
+    stage = str(arguments.get("stage") or metadata.get("stage") or "acceptance").strip()
+    preflight_mode = stage.lower() == "preflight"
     profile = (
         optional_string(arguments.get("profile"))
         or optional_string(metadata.get("profile") or metadata.get("method_profile"))
@@ -341,6 +347,7 @@ def vasp_compute_task_audit_local(arguments: JsonDict) -> JsonDict:
         "profile": profile,
         "sections": sections,
         "findings": findings,
+        "handling_notices": readiness.get("handling_notices", []),
         "structure": {
             "readiness_section": sections["structure"],
             "preflight": structure_preflight,
@@ -362,9 +369,7 @@ def vasp_compute_task_audit_local(arguments: JsonDict) -> JsonDict:
 def vasp_compute_task_audit_remote(arguments: JsonDict) -> JsonDict:
     from servers.vasp_values import slugify_logical_task_id
 
-    preflight = any(
-        str(arguments.get(key) or "").lower() == "preflight" for key in ("stage", "mode")
-    )
+    preflight = arguments.get("stage") == "preflight"
     return vasp_remote_audit.run_remote_compute_task_audit(
         {**arguments, "include_vibration_snapshot": not preflight},
         local_audit=vasp_compute_task_audit_local,
@@ -1018,6 +1023,12 @@ def readiness_section_status(readiness: JsonDict, section_id: str) -> JsonDict:
 
 def family_acceptance_to_risk(payload: JsonDict) -> str:
     status = str(payload.get("status") or "").lower()
+    if payload.get("mode") == "preflight":
+        if payload.get("blockers"):
+            return "BLOCK"
+        check = payload.get("family_check") or {}
+        if status == "ok" and check.get("input_check_status") == "passed":
+            return "WARN" if payload.get("warnings") else "PASS"
     if status == "accepted":
         return "PASS"
     if status == "running":

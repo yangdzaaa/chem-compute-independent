@@ -15,6 +15,12 @@ description: Use for periodic DFT preparation, VASP job execution, monitoring, r
 
 ## 科学判断与证据
 
+输入检查用 `stage=preflight`，没有作业号和计算输出属于预期情况。`vasp_compute_task_audit` 也接受 `mode=preflight`，显式 `stage` 优先。输入通过后仍需查看 `handling_notices`，POTCAR 不得提交到 Git。出现 `remote_snapshot_incomplete` 时核实本阶段必需的文件后重试。计算完成后用 `stage=acceptance` 核对实际作业、输出、收敛和来源，不能引用预检通过作为结果验收。
+
+```json mcp=vasp_task_readiness_audit case=inputs_before_submission
+{"server":"vasp","tool":"vasp_task_readiness_audit","arguments":{"workdir":"/path/to/project/static_01","backend":"local","stage":"preflight","task_family":"static"}}
+```
+
 NEB 恢复计划没有指定内存时，提交记录沿用原资源字段。若旧版授权票据约定了内存上限，必须在计划中明确申请量。遇到 `authorization_memory_scope_invalid` 时先核对上限，补齐内存后重新准备。项目和引擎共用同一条提交记录。若返回 `uncertain` 或 `execution_record_run_id_conflict`，保留原目录和记录，先核对该任务的执行历史、调度器作业号与工作目录。未确认前不要重新提交。
 
 独立弛豫、静态和频率任务按要求的先后顺序提交，默认不设置 Slurm 依赖。转阶段先核对上游结果、结构和输入身份，不自动继承父作业号。只有用户明确指定时才填写调度依赖。若返回 `project_concurrency_limit_reached`，保留已准备输入，额度释放后重试该未提交项。

@@ -1,6 +1,8 @@
 """Audit the selected run without silently replacing an optimization by a static task."""
 
+import hashlib
 import json
+from pathlib import Path
 
 import pytest
 from _mcp_test_helpers import (
@@ -33,6 +35,107 @@ def test_incar_family_and_explicit_override_across_audits(tmp_path, isif, family
         assert "incar.static_nsw_not_zero" not in str(inferred)
     coverage = vasp.vasp_parameter_reason_coverage({"incar": settings})
     assert coverage["task_family"] == family and coverage["task_family_source"] == "INCAR"
+
+
+def test_audit_streams_digests_and_reads_only_the_requested_output_suffix(tmp_path, monkeypatch):
+    import_vasp_server()
+    from servers.vasp_audit_utils import file_record, parse_outcar, read_bounded
+
+    output = tmp_path / "OUTCAR"
+    data = b"header\n" + b"X" * 2_100_000 + b"\n free energy TOTEN = -5.51312 eV\n"
+    output.write_bytes(data)
+    expected = hashlib.sha256(data).hexdigest()
+    read_bytes = Path.read_bytes
+
+    def no_bulk_read(self):
+        assert self != output, "OUTCAR should not be materialized to hash it or read its tail"
+        return read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", no_bulk_read)
+    assert file_record(output)["sha256"] == expected
+    assert read_bounded(output, 36) == data[-36:].decode()
+    assert read_bounded(output, 0) == ""
+    assert parse_outcar(output)["toten"] == pytest.approx(-5.51312)
+    output.write_bytes("Si 氧".encode())
+    assert read_bounded(output, 32) == "Si 氧"
+    assert read_bounded(output, 2) == "Si 氧".encode()[-2:].decode(errors="replace")
+
+
+def test_job_identity_matters_after_submission_not_before(tmp_path):
+    vasp = import_vasp_server()
+    write_minimal_vasp_input_set(tmp_path)
+    data = {"workdir": str(tmp_path), "backend": "local", "task_family": "static"}
+    for audit in (vasp.vasp_task_readiness_audit, vasp.vasp_compute_task_audit):
+        before = audit(dict(data, stage="preflight"))
+        after = audit(dict(data, stage="acceptance"))
+        assert "provenance.missing_job_id" not in str(before["findings"])
+        assert "provenance.missing_job_id" in str(after["findings"])
+        assert "directory.missing_output.OUTCAR" in str(after["findings"])
+        assert "directory.potcar_git_guard" in str(before)
+    explicit = vasp.vasp_compute_task_audit(dict(data, mode="preflight"))
+    assert explicit["stage"] == "preflight"
+    assert "provenance.missing_job_id" not in str(explicit["findings"])
+
+
+def test_preflight_separates_file_handling_and_future_outputs_from_input_quality(tmp_path):
+    vasp = import_vasp_server()
+    workdir = tmp_path / "h_static_01"
+    write_minimal_vasp_input_set(workdir)
+    (workdir / "INCAR").write_text("ENCUT=400\nNSW=0\nIBRION=-1\nEDIFF=1E-6\nISMEAR=0\nSIGMA=0.05\n")
+    (workdir / "POTCAR").write_text("VRHFIN =H: s1\nENMAX = 280.00\nEnd of Dataset\n")
+    (workdir / "runbook.md").write_text("method_profile: static\n")
+    (workdir / "submit.slurm").write_text(
+        "#SBATCH --ntasks=1\n#SBATCH --time=00:02:00\nmodule load VASP\nvasp_std\n"
+    )
+    (workdir / "metadata.json").write_text(json.dumps({
+        "stage": "preflight", "stage_id": "static", "logical_task_id": workdir.name,
+        "logical_item": "h", "input_source": "synthetic", "parent_stage": "relax",
+        "task_family": "static", "dependencies": [
+            {"task_id": "h_relax", "task_family": "relax", "status": "accepted"}
+        ],
+    }))
+    args = {"workdir": str(workdir), "backend": "local", "stage": "preflight"}
+    for audit in (vasp.vasp_task_readiness_audit, vasp.vasp_compute_task_audit):
+        report = audit(args)
+        assert report["status"] == "PASS", report["findings"]
+        assert report["handling_notices"][0]["check_id"] == "directory.potcar_git_guard"
+        assert report["can_promote_to_success"] is False
+        if "vasp" in report:
+            assert report["vasp"]["family_check"]["scientific_qualification_status"] == "not_evaluated"
+            assert not report["vasp"]["warnings"]
+    batch = vasp.vasp_compute_task_audit(dict(
+        args, workdir=str(tmp_path), task_directories=[workdir.name]
+    ))
+    assert batch["tasks"][0]["handling_notices"][0]["check_id"] == "directory.potcar_git_guard"
+    (workdir / "POTCAR").write_text("VRHFIN =He: s2\nENMAX = 280.00\nEnd of Dataset\n")
+    for audit in (vasp.vasp_task_readiness_audit, vasp.vasp_compute_task_audit):
+        assert audit(args)["status"] in {"BLOCK", "FAIL"}
+
+
+def test_remote_preflight_mode_does_not_require_the_future_outcar(tmp_path, monkeypatch):
+    vasp = import_vasp_server()
+    from servers import vasp_remote_audit
+
+    write_minimal_vasp_input_set(tmp_path)
+    source = "/work/example/static"
+    row = {"name": "OUTCAR", "read_status": "timeout"}
+
+    def snapshot(**kwargs):
+        return {
+            "source_workdir": source, "local_workdir": str(tmp_path), "status": "completed",
+            "execution": {}, "files": [row],
+        }
+
+    monkeypatch.setattr(vasp_remote_audit, "snapshot_remote_vasp_workdir", snapshot)
+    args = {"workdir": source, "mode": "preflight", "backend": "remote", "target": "fixture-site"}
+    result = vasp.vasp_compute_task_audit(args)
+    assert result["stage"] == "preflight"
+    assert "provenance.missing_job_id" not in str(result["findings"])
+    assert vasp.vasp_compute_task_audit(dict(args, stage="acceptance"))["blockers"] == [
+        "remote_snapshot_incomplete"
+    ]
+    row["name"] = "INCAR"
+    assert vasp.vasp_compute_task_audit(args)["blockers"] == ["remote_snapshot_incomplete"]
 
 
 def test_audit_reuses_metadata_from_task_directory(tmp_path):

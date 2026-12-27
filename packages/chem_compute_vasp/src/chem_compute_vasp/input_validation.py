@@ -430,12 +430,13 @@ def check_static(
             blockers.append("static_electronic_convergence_unverified")
         if outcar_summary.get("error_markers") or outcar_summary.get("source_unchanged") is False:
             blockers.append("static_outcar_failed_or_changed")
-    if diagnosis.get("failure_class") not in {
+    failure = diagnosis.get("failure_class")
+    if failure not in {
         "converged",
         "not_enough_output",
         "converged_missing_contcar",
         "completed_without_required_accuracy",
-    }:
+    } and not (mode == "preflight" and failure == "missing_outputs"):
         warnings.append("static_diagnosis_not_clean")
     return {
         "blockers": blockers,
@@ -460,7 +461,10 @@ def check_relax(
         blockers.append("missing_contcar")
     if mode != "preflight" and "OSZICAR" not in files:
         blockers.append("missing_oszicar")
-    if diagnosis.get("failure_class") not in {"converged", "not_enough_output"}:
+    failure = diagnosis.get("failure_class")
+    if failure not in {"converged", "not_enough_output"} and not (
+        mode == "preflight" and failure == "missing_outputs"
+    ):
         warnings.append("relax_diagnosis_not_clean")
     return {
         "blockers": blockers,

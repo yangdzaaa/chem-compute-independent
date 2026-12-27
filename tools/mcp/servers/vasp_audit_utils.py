@@ -91,7 +91,10 @@ def file_record(path: Path, remote_metadata: JsonDict | None = None) -> JsonDict
             }
         return {"path": str(path), "exists": False, "size": 0, "sha256": None}
     size = path.stat().st_size
-    digest = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+    digest = None
+    if path.is_file():
+        with path.open("rb") as handle:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
     return {"path": str(path), "exists": True, "size": size, "sha256": digest, "fetched": True}
 
 
@@ -482,8 +485,12 @@ def text_key_hits(text: str) -> JsonDict:
 
 
 def read_bounded(path: Path, max_bytes: int) -> str:
-    data = path.read_bytes()
-    return data[-max_bytes:].decode("utf-8", errors="replace")
+    if max_bytes <= 0:
+        return ""
+    with path.open("rb") as handle:
+        size = handle.seek(0, 2)
+        handle.seek(max(0, size - max_bytes))
+        return handle.read(min(size, max_bytes)).decode("utf-8", errors="replace")
 
 
 def fatal_markers(text: str) -> list[str]:

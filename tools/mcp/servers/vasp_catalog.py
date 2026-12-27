@@ -193,7 +193,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_task_readiness_audit",
-            description="Audit a VASP task directory against the 26-section checklist. Use the requested task_family, then metadata, then ordinary static or relaxation INCAR tags. Return task_family_source.",
+            description="Audit a VASP task directory against the 26-section checklist. Use the requested task_family, then metadata, then ordinary static or relaxation INCAR tags. Return task_family_source. Preflight omits future job IDs and reports POTCAR handling separately in handling_notices.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
@@ -2187,7 +2187,7 @@ def execution_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_compute_task_audit",
-            description="Merge structure, VASP, remote, postprocess, provenance, dependency DAG, cost, and canonical directory checks. Report task_family_source from request, metadata, INCAR or unspecified.",
+            description="Merge structure, VASP, remote, postprocess, provenance, dependency DAG, cost, and canonical directory checks. Report task_family_source from request, metadata, INCAR or unspecified. Explicit stage takes priority over mode=preflight. Preflight PASS applies to inputs only. Read handling_notices for POTCAR restrictions.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
