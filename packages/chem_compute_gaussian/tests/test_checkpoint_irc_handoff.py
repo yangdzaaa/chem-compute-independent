@@ -128,6 +128,24 @@ def test_qst_large_cartesian_residual_requires_stationary_point_review():
     assert gate_gaussian_result("qst", {"log_text": ok})["status"] == "PASS"
 
 
+def test_link1_initial_command_after_freq_belongs_to_the_next_job():
+    from chem_compute_gaussian.scientific_reader import read_scientific
+    from chem_compute_gaussian.toolkit import parse_gaussian_text
+    from packages.chem_compute_gaussian.tests.test_internal_frequency import FREQ, OPT
+
+    header = " Initial command:\n /opt/g16/l1.exe in\n Entering Link 1 = /opt/g16/l1.exe PID= 42.\n"
+    log = OPT + FREQ + header + path_log()
+    ts = read_scientific("path.log", log.encode(), segment_index=1, irc_role="transition_state")
+    assert ts["frequencies_cm1"][0] == -1081
+    assert ts["segment"]["segment_count"] == 3
+    assert parse_gaussian_text(log)["log_scope"]["segment_index"] == 2
+    partial = parse_gaussian_text(OPT + FREQ + header)
+    assert not partial["normal_termination"] and not partial["frequency_count"]
+    with pytest.raises(ValueError, match="termination_invalid"):
+        read_scientific("path.log", log.replace(" Initial command:", "").encode(),
+                        segment_index=1, irc_role="transition_state")
+
+
 def path_log():
     lines = [
         "#p HF/STO-3G IRC=(RCFC,MaxPoints=24) Geom=AllCheck Guess=Read NoSymm",
