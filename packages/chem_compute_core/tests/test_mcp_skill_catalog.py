@@ -46,6 +46,47 @@ def test_reference_locations_do_not_change_default_lookup(tmp_path):
         skill_bindings(snapshot, src, dest, helpers)
 
 
+def test_binding_reads_each_document_once_and_reloads_next_time(tmp_path, monkeypatch):
+    roots = (tmp_path / "source", tmp_path / "installed")
+    files = []
+    for root in roots:
+        entry = root / "sample/SKILL.md"
+        ref = root / "sample/references/workflows.md"
+        _example(entry, "read", {"x": 1})
+        _example(ref, "read", {"x": 2})
+        entry.write_text(entry.read_text().replace("demo", "first") + "[more](references/workflows.md)\n")
+        files.extend([entry, ref])
+    reads = []
+    original = Path.read_text
+
+    def count(path, *args, **kwargs):
+        if path in files:
+            reads.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", count)
+    assert skill_bindings(_snapshot(), *roots, helpers)["examples"] == 2
+    assert sorted(reads) == sorted(files)
+    reads.clear()
+    skill_bindings(_snapshot(), roots[0], roots[0], helpers)
+    assert sorted(reads) == sorted(files[:2])
+    _example(files[-1], "read", {"x": 3})
+    with pytest.raises(AssertionError, match=r"workflows\.md"):
+        skill_bindings(_snapshot(), *roots, helpers)
+
+
+def test_bulk_lookup_rejects_duplicate_default_marker_and_unclosed_example(tmp_path):
+    entry = tmp_path / "sample/SKILL.md"
+    ref = entry.parent / "references/workflows.md"
+    for file in (entry, ref):
+        _example(file, "read", {"x": 1})
+    with pytest.raises(AssertionError, match="exactly one"):
+        skill_bindings(_snapshot(), tmp_path, tmp_path, helpers)
+    ref.write_text('```json mcp=read case=unique\n{"x":1}\n')
+    with pytest.raises(ValueError, match="unclosed"):
+        skill_bindings(_snapshot(), tmp_path, tmp_path, helpers)
+
+
 def test_binding_reports_ambiguous_domain_and_validates_mixed_batch_rows(tmp_path):
     snapshot = _snapshot()
     snapshot["rows"]["two"] = {"read": {"canonical_name": "read", "inputSchema": {"required": ["y"]}}}

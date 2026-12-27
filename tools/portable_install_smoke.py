@@ -138,7 +138,11 @@ async def catalog(session):
     return snapshot, metrics
 
 
-def skill_links(skills_root):
+def _markdown(path):
+    return path.read_text(encoding="utf-8")
+
+
+def skill_links(skills_root, read_text=_markdown):
     import re
     from urllib.parse import unquote
 
@@ -146,7 +150,7 @@ def skill_links(skills_root):
     links = set()
     for path in skills_root.rglob("*.md"):
         rel = path.relative_to(skills_root).as_posix()
-        for raw in re.findall(r"\]\(([^()\s]+)\)", path.read_text(encoding="utf-8")):
+        for raw in re.findall(r"\]\(([^()\s]+)\)", read_text(path)):
             target = unquote(raw.split("#", 1)[0])
             if not target or ":" in target or target.startswith("/"):
                 continue
@@ -298,12 +302,25 @@ def bind_template(skill, tool, arguments):
     return bound
 
 
+def _skill_snapshot(root, helpers):
+    # Share text only between the marker and link checks in this single scan.
+    from functools import cache
+
+    read = cache(_markdown)
+    examples = helpers.skill_example_inventory(root, read)
+    return examples, skill_links(root, read)
+
+
 def skill_bindings(snapshot, source_root, installed_root, helpers):
     from jsonschema.validators import validator_for
 
-    source_keys = helpers.skill_example_locations(source_root)
-    assert source_keys and source_keys == helpers.skill_example_locations(installed_root)
-    assert skill_links(source_root) == skill_links(installed_root)
+    source_root, installed_root = source_root.resolve(), installed_root.resolve()
+    source, links = _skill_snapshot(source_root, helpers)
+    installed = source
+    if installed_root != source_root:
+        installed, installed_links = _skill_snapshot(installed_root, helpers)
+        assert links == installed_links
+    assert source and list(source) == list(installed)
     rows = snapshot["rows"]
     validators = {}
 
@@ -326,11 +343,10 @@ def skill_bindings(snapshot, source_root, installed_root, helpers):
     failures = []
     bound_count = 0
 
-    for skill, tool, case, reference in source_keys:
+    for key, source_args in source.items():
+        skill, tool, case, reference = key
         location = f"{skill}/{reference or 'SKILL.md'}/{tool}/{case}"
-        options = {"case": case, "reference": reference}
-        source_args = helpers.skill_example(skill, tool, skills_root=source_root, **options)
-        assert source_args == helpers.skill_example(skill, tool, skills_root=installed_root, **options), location
+        assert source_args == installed[key], location
         try:
             args = bind_template(skill, tool, source_args)
             bound_count += args != source_args
@@ -362,7 +378,7 @@ def skill_bindings(snapshot, source_root, installed_root, helpers):
                 f"{getattr(exc, 'message', exc)}"
             )
     assert not failures, "\n".join(failures)
-    return {"examples": len(source_keys), "templates_bound": bound_count}
+    return {"examples": len(source), "templates_bound": bound_count}
 
 
 async def exercise_read_only(session, helpers, skill_root, project, *, source_version=None):

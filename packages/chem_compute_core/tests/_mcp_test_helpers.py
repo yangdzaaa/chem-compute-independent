@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
@@ -140,28 +141,62 @@ def skill_example(
              for line in source.read_text(encoding="utf-8").splitlines()]
     assert lines.count(marker) == 1, f"{path} needs exactly one {marker} example"
     start = lines.index(marker) + 1
-    arguments = json.loads("\n".join(lines[start:lines.index("```", start)]))
+    return _example_arguments(lines, start, path, example, marker)
+
+
+def _example_arguments(
+    lines: list[str], start: int, path: Path, example: str, marker: str
+) -> dict[str, Any]:
+    try:
+        end = lines.index("```", start)
+    except ValueError as exc:
+        raise ValueError(f"{path}: unclosed {marker} example") from exc
+    arguments = json.loads("\n".join(lines[start:end]))
     assert isinstance(arguments, dict)
     if "server" in arguments and "tool" in arguments:
         assert arguments["tool"] == example, f"{path} tool does not match {marker}"
     return arguments
 
 
-def skill_example_locations(skills_root: Path) -> list[tuple[str, str, str | None, str | None]]:
-    """Inventory every example without widening the default skill_example lookup."""
+_ExampleKey = tuple[str, str, str | None, str | None]
+
+
+def _skill_markers(
+    skills_root: Path, read_text: Callable[[Path], str]
+) -> Iterator[tuple[_ExampleKey, Path, list[str], int]]:
     pattern = re.compile(r"```json mcp=([a-zA-Z0-9_-]+)(?: case=([a-zA-Z0-9_-]+))?")
-    markers = []
     for path in sorted(skills_root.glob("*/SKILL.md")):
         references = path.parent / "references"
         for source in [path, *sorted(references.rglob("*.md"))]:
             reference = None if source == path else source.relative_to(references).as_posix()
-            for line in source.read_text(encoding="utf-8").splitlines():
+            lines = read_text(source).splitlines()
+            for start, line in enumerate(lines, 1):
                 if not line.startswith("```json mcp="):
                     continue
                 match = pattern.fullmatch(line)
                 assert match is not None, f"{source}: malformed MCP example marker {line}"
-                markers.append((path.parent.name, *match.groups(), reference))
-    return markers
+                yield (path.parent.name, match[1], match[2], reference), source, lines, start
+
+
+def skill_example_locations(skills_root: Path) -> list[tuple[str, str, str | None, str | None]]:
+    """Inventory every example without widening the default skill_example lookup."""
+    return [key for key, *_ in _skill_markers(skills_root, lambda p: p.read_text(encoding="utf-8"))]
+
+
+def skill_example_inventory(
+    skills_root: Path, read_text: Callable[[Path], str]
+) -> dict[_ExampleKey, dict[str, Any]]:
+    """Parse one validation snapshot, preserving default and explicit reference scopes."""
+    examples: dict[_ExampleKey, dict[str, Any]] = {}
+    seen: set[_ExampleKey] = set()
+    for key, source, lines, start in _skill_markers(skills_root, read_text):
+        skill, tool, case, ref = key
+        scope = (skill, tool, case, None if ref == "workflows.md" else ref)
+        marker = lines[start - 1]
+        assert scope not in seen, f"{source} needs exactly one {marker} example"
+        seen.add(scope)
+        examples[key] = _example_arguments(lines, start, source, tool, marker)
+    return examples
 
 
 def skill_example_keys(skills_root: Path) -> list[tuple[str, str, str | None]]:
