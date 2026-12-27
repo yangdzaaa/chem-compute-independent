@@ -196,6 +196,7 @@ def chem_compute_project_analyze(arguments: JsonDict) -> JsonDict:
     rows = []
     allowed = False
     retry = []
+    review = []
     analyses = ordered_local_reads(_analyze_one, requests, workers)
     for child, result in zip(requests, analyses, strict=True):
         allowed |= result.get("execution_allowed") is True
@@ -217,13 +218,27 @@ def chem_compute_project_analyze(arguments: JsonDict) -> JsonDict:
             if k in result
         }
         row["task_id"] = child["task_id"]
+        unverified = bool(result.get("recording_error") or result.get("persistence_status") == "failed")
+        if unverified:
+            # A reference can already exist when the read-back fails. Do not
+            # present it as a verified record or encourage an automatic retry.
+            if row.get("status") in {"ok", "completed"}:
+                row["status"] = "partial"
+            row.update(
+                persistence_status="failed",
+                retry_permitted=False,
+                blockers=[*(row.get("blockers") or []), "analysis_record_unverified"],
+            )
         row["analysis_recorded"] = bool(
-            result.get("status") in {"ok", "completed"}
+            not unverified
+            and result.get("status") in {"ok", "completed"}
             and result.get("analysis_result")
             and result.get("task_record_ref")
         )
         if row["analysis_recorded"]:
             row["metrics"] = analysis_metrics(result)
+        elif unverified:
+            review.append(child["task_id"])
         else:
             retry.append(child["task_id"])
         rows.append(row)
@@ -234,11 +249,12 @@ def chem_compute_project_analyze(arguments: JsonDict) -> JsonDict:
     )
     return dict(
         base,
-        status="ok" if not retry else "blocked" if len(retry) == len(rows) else "partial",
+        status="ok" if not (retry or review) else "blocked" if len(retry) == len(rows) else "partial",
         results=rows,
         total=len(rows),
-        recorded_count=len(rows) - len(retry),
+        recorded_count=len(rows) - len(retry) - len(review),
         retry_task_ids=retry,
+        **({"review_task_ids": review} if review else {}),
     )
 
 

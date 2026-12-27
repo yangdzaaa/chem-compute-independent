@@ -266,6 +266,8 @@ This skill applies before any real:
 
 通过 `chem_compute_project_tasks` 查指定任务时传入有序的 `task_ids`。默认多项返回简短状态卡。单项 `task_id` 提供后续调用，`view=results` 读取已记录的分析结果。需要原始设置时，直接选择 `view=full` 中的路径。根据 `missing_task_ids` 和每行的 `missing_fields` 只补查缺项。未采集的数值保持未知。以下示例读取已保存的任务上下文，无需拉取整份提交记录。
 
+批量分析返回 `review_task_ids` 时，先用下方查询核对这些任务的记录和输出来源。`analysis_record_unverified` 表示写入或回读未确认，即使已有引用也不计入 `recorded_count`。这类任务不列入 `retry_task_ids`。核实缺失后只补做对应的本地分析，不重提计算。
+
 ```json mcp=chem_compute_project_tasks case=task_columns
 {
   "project_root": "<project_root>",

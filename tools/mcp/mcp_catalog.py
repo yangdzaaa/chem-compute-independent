@@ -933,7 +933,8 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                 "Run one bounded MD energy/MSD/RDF analysis with cluster GROMACS, parse a Gaussian "
                 "log, or inspect collected VASP outputs/DOS from the project/cluster, then return "
                 "non-promoting observations plus scientific warnings. For a batch, replace task_id "
-                "with local_outputs mapping task IDs to project-local files or directories."
+                "with local_outputs mapping task IDs to project-local files or directories. "
+                "Check review_task_ids against saved records before retrying unverified writes."
             ),
             input_schema=object_schema(
                 {

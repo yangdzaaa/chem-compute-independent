@@ -50,10 +50,47 @@ def test_parallel_project_analysis_preserves_scope_order_and_failure(project, mo
         execute=True, max_workers=2, task_family="relax",
     ))
     assert result["max_workers"] == 2
-    assert result["recorded_count"] == 2
+    assert result["recorded_count"] == 2, [(r["task_id"], r["status"], r.get("blockers")) for r in result["results"]]
     assert result["retry_task_ids"] == ["missing"]
     assert [r["task_id"] for r in result["results"]] == ["first", "next", "missing"]
     assert context.get() == "parent"
+
+
+@pytest.mark.parametrize("readback", [False, True])
+def test_analysis_batch_reports_unverified_persistence_even_after_write(project, monkeypatch, readback):
+    from chem_compute_ops import project_task_store
+
+    server, args = project
+    original = project_task_store.save_task_event
+    written = set()
+
+    def save(values, **kwargs):
+        if values["task_id"] == "first" and not readback:
+            raise OSError("cannot save task")
+        ref = original(values, **kwargs)
+        written.add(values["task_id"])
+        return ref
+
+    read = project_task_store.read_task_record
+
+    def checked_read(ref, values, *args, **kwargs):
+        if readback and values.get("task_id") == "first" and "first" in written:
+            raise ValueError("cannot verify task")
+        return read(ref, values, *args, **kwargs)
+
+    monkeypatch.setattr(project_task_store, "save_task_event", save)
+    monkeypatch.setattr(project_task_store, "read_task_record", checked_read)
+    result = server.chem_compute_project_analyze(dict(
+        args, local_outputs={"first": "a", "next": "b"}, execute=True, task_family="relax",
+    ))
+    first, second = result["results"]
+    assert first["status"] == "partial" and not first["analysis_recorded"], first
+    assert first["persistence_status"] == "failed" and first["retry_permitted"] is False
+    assert "analysis_record_unverified" in first["blockers"]
+    assert "metrics" not in first and second["analysis_recorded"]
+    assert result["status"] == "partial" and result["recorded_count"] == 1
+    assert result["review_task_ids"] == ["first"] and result["retry_task_ids"] == []
+    assert ("first" in written) == readback
 
 
 def test_local_batch_retains_good_results_and_reuses_their_parses(project):
