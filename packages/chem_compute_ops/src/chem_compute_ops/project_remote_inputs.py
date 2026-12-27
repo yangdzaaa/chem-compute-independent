@@ -18,6 +18,13 @@ from chem_compute_ops.project_authorization import (
     record_project_execution,
     validate_project_lease_scope,
 )
+from chem_compute_ops.remote_observation import complete_remote_receipt
+
+
+def valid_remote_root(root: str) -> bool:
+    path = PurePosixPath(root)
+    return (path.anchor == "/" and len(path.parts) > 1 and ".." not in path.parts
+            and str(path) == root.rstrip("/") and not any(c in root for c in "\x00\r\n"))
 
 
 def scoped_paths(arguments: dict[str, Any], *paths: Any) -> Any:
@@ -25,11 +32,13 @@ def scoped_paths(arguments: dict[str, Any], *paths: Any) -> Any:
     target = str(arguments.get("target") or "")
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*", target):
         raise ValueError("explicit_remote_target_required")
-    if not root.startswith("/") or root == "/" or ".." in PurePosixPath(root).parts:
+    if not valid_remote_root(root):
         raise ValueError("remote_root_invalid")
     for path in paths:
         if (
             not str(path).startswith(root.rstrip("/") + "/")
+            or str(PurePosixPath(path)) != str(path).rstrip("/")
+            or str(path).rstrip("/") == root.rstrip("/")
             or any(c in str(path) for c in "\x00\n\r")
             or ".." in PurePosixPath(path).parts
         ):
@@ -78,11 +87,7 @@ def mutation(
             return {"status": "failed", "blockers": ["remote_execution_receipt_missing"]}
         # Complete-looking checksum lines may have been emitted before a
         # disconnect. Neither authorization path may promote a partial write.
-        if receipt.get("status") == "completed" and (
-            type(receipt.get("exit_code")) is not int or receipt["exit_code"] != 0
-            or receipt.get("timed_out") or receipt.get("stdout_truncated")
-            or receipt.get("stderr_truncated") or receipt.get("failure_class") or receipt.get("blockers")
-        ):
+        if receipt.get("status") == "completed" and not complete_remote_receipt(receipt):
             return {**receipt, "status": "failed",
                     "blockers": receipt.get("blockers") or ["remote_execution_receipt_incomplete"]}
         return dict(receipt)
@@ -174,25 +179,27 @@ def stage_new_remote_files(arguments: dict[str, Any], executor: Any, files: Any,
     local_cache: dict[Path, tuple[bytes, str, int]] = {}
     if not files:
         raise ValueError("local_input_files_required")
+    max_file_bytes = arguments.get("max_input_file_bytes", 2_000_000)
+    if type(max_file_bytes) is not int or not 1 <= max_file_bytes <= 128_000_000:
+        raise ValueError("local_input_byte_budget_invalid")
     for name, source in files.items():
         if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name):
             raise ValueError("input_basename_invalid")
         path = Path(source)
         if path.is_symlink() or not path.resolve().is_relative_to(project):
             raise ValueError("local_input_outside_project")
-        max_file_bytes = int(arguments.get("max_input_file_bytes") or 2_000_000)
-        if not 1 <= max_file_bytes <= 128_000_000:
-            raise ValueError("local_input_byte_budget_invalid")
         if not path.is_file() or not 0 < path.stat().st_size <= max_file_bytes:
             raise ValueError("local_input_missing_or_unsafe")
         resolved = path.resolve()
-        cached = local_cache.get(resolved)
+        # Frozen bytes belong to a bundle name, not necessarily a unique source.
+        cached = local_cache.get(resolved) if contents is None else None
         if cached is None:
             data = contents[name] if contents is not None else path.read_bytes()
             if not 0 < len(data) <= max_file_bytes:
                 raise ValueError("local_input_missing_or_unsafe")
             cached = (data, hashlib.sha256(data).hexdigest(), len(data))
-            local_cache[resolved] = cached
+            if contents is None:
+                local_cache[resolved] = cached
         data, digest, size = cached
         expected[name] = {"sha256": digest, "size": size}
         destination = quote_linux(workdir + "/" + name)

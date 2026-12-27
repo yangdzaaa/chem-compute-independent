@@ -22,6 +22,7 @@ from chem_compute_core.transport_observation import (
 from chem_compute_ops.remote_observation import (
     SLURM_ACCOUNTING_UNAVAILABLE,
     SLURM_ALLOCATION_MISMATCH,
+    SLURM_DETAIL_COLUMNS,
     allocation_conflicts,
     matching_scontrol_jobs,
     run_observation,
@@ -96,7 +97,7 @@ def _queue_and_accounting_command(ids: list[str], fields: str, timeout: int) -> 
           }' <<< "$payload")
   if [[ -n "$absent" ]]; then
     emit_monitor_frame sacct absent accounting_read_failed sacct -u "$owner" -j "$absent" \
-      --format=JobID,JobName,State,ExitCode,NodeList,WorkDir,Start,Submit,AllocCPUS,AllocTRES,ElapsedRaw,NTasks,TotalCPU,MaxRSS --units=M -P
+      """ + SLURM_DETAIL_COLUMNS + r""" --units=M -P
   fi
 fi""",
     ], timeout, timeout)
@@ -110,11 +111,19 @@ def _terminal_allocations(payload: str, wanted: set[str]) -> JsonDict:
         return {}
     if any(line.count("|") != lines[0].count("|") for line in lines):
         return {}
+    columns = lines[0].split("|")
+    conflicts = set()
+    if "JobIDRaw" in columns:
+        index = columns.index("JobIDRaw")
+        for line in lines[1:]:
+            fields = line.split("|")
+            if fields[0] in wanted and fields[0].isdecimal() and fields[index] != fields[0]:
+                conflicts.add(fields[0])
     seen = set()
     confirmed = {}
     for row in parse_sacct_jobs(payload):
         job = row["JobId"]
-        if job not in wanted:
+        if job not in wanted or job in conflicts:
             continue
         if job in seen:
             confirmed.pop(job, None)
@@ -588,9 +597,6 @@ def apply_partition_topology(nodes: list[JsonDict], topology: dict[str, list[str
             node["eligible_partitions"] = partitions
 
 
-_ACCOUNTING_COLUMNS = "--format=JobID,JobName,State,ExitCode,NodeList,WorkDir,Start,Submit,AllocCPUS,AllocTRES,ElapsedRaw,NTasks,TotalCPU,MaxRSS"
-
-
 class _JobDetailBatch:
     """Serve individual controller/accounting probes from one request-local SSH stream."""
 
@@ -617,7 +623,7 @@ class _JobDetailBatch:
             commands.extend([
                 "ids=" + quote_linux(",".join(self.job_ids)),
                 'emit_monitor_frame sacct "$ids" scheduler_accounting_lookup_failed sacct -j "$ids" '
-                + _ACCOUNTING_COLUMNS + " --units=M -P",
+                + SLURM_DETAIL_COLUMNS + " --units=M -P",
             ])
         result = run_observation(
             run_remote_snapshot_process,
@@ -723,7 +729,7 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
                     "sacct",
                     "-j",
                     job_id,
-                    _ACCOUNTING_COLUMNS,
+                    SLURM_DETAIL_COLUMNS,
                     "--units=M",
                     "-P",
                 ]
@@ -742,7 +748,7 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
             sacct_jobs = [j for j in parse_sacct_jobs(sacct_stdout) if j["JobId"] == job_id]
             if len(sacct_jobs) > 1:
                 sacct_execution.update(status="failed", failure_class="scheduler_job_duplicate")
-            elif parsed_jobs and sacct_jobs and allocation_conflicts(parsed_jobs[0], sacct_jobs[0]):
+            elif sacct_jobs and allocation_conflicts(parsed_jobs[0] if parsed_jobs else {"JobId": job_id}, sacct_jobs[0]):
                 sacct_execution.update(status="failed", failure_class=SLURM_ALLOCATION_MISMATCH)
             elif parsed_jobs:
                 jobs[-1]["accounting"] = sacct_jobs[0] if sacct_jobs else None
@@ -1012,7 +1018,8 @@ def remote_vasp_progress(arguments: JsonDict) -> JsonDict:
         )
         for task in parsed_tasks
     ]
-    execution_ok = execution.get("status") in {"fixture", "completed"}
+    execution_ok = (execution.get("status") in {"fixture", "completed"}
+                    and not execution.get("stdout_truncated"))
     task_rows_missing = any(task.get("status") == "failed" for task in tasks)
     scope_ambiguous = any(
         isinstance(task.get("error"), dict)
@@ -1716,10 +1723,11 @@ def build_remote_vasp_progress_script(
         'hex_path() { printf "%s" "$1" | od -An -v -tx1 | tr -d " \\n"; }',
         f"resolved_root=$(readlink -f -- {quote_linux(remote_root)}) || exit 64",
     ]
-    for workdir in ([""] if exact_path_argument else workdirs):
+    if exact_path_argument or workdirs:
+        requested_paths = '"$@"' if exact_path_argument else quote_linux_args(workdirs)
         script_lines.extend(
             [
-                'for requested in "$@"; do' if exact_path_argument else f"requested={quote_linux(workdir)}",
+                f"for requested in {requested_paths}; do",
                 'requested_hex=$(hex_path "$requested")',
                 'if [ -e "$requested" ] || [ -L "$requested" ]; then',
                 '  if ! resolved_workdir=$(readlink -f -- "$requested"); then',
@@ -1753,34 +1761,27 @@ def build_remote_vasp_progress_script(
                 '  if [ -f "$probe_workdir/$f" ]; then has_progress_file=1; break; fi',
                 'done',
                 'if [ "$has_progress_file" -eq 0 ]; then',
-                '  candidate_paths=$(find "$resolved_workdir" -mindepth 1 -maxdepth 2 -type d -print 2>/dev/null | while IFS= read -r candidate; do',
+                '  candidates=()',
+                '  candidate_count=0',
+                "  while IFS= read -r -d '' candidate; do",
                 '    for f in OUTCAR OSZICAR vasp.err CONTCAR vasprun.xml; do',
-                '      if [ -f "$candidate/$f" ]; then printf "%s\\n" "$candidate"; break; fi',
+                '      if [ -f "$candidate/$f" ]; then candidates[candidate_count++]="$candidate"; break; fi',
                 '    done',
-                '  done | sort -u)',
-                '  candidate_count=$(printf "%s\\n" "$candidate_paths" | sed "/^$/d" | wc -l | tr -d " ")',
+                '  done < <(find "$resolved_workdir" -mindepth 1 -maxdepth 2 -type d -print0 2>/dev/null)',
                 '  if [ "$candidate_count" -gt 1 ]; then',
                 '    printf \'__CHEM_TASK_META__|%s|failed||progress_scope_ambiguous\\n\' "$requested_hex"',
-                '    while IFS= read -r candidate; do [ -n "$candidate" ] && printf \'__CHEM_CANDIDATE__|%s\\n\' "$(hex_path "$candidate")"; done <<EOF',
-                '$candidate_paths',
-                'EOF',
-                '    # Keep the task failed; do not select an arbitrary candidate.',
-                '    has_progress_file=1',
-                '    resolved_workdir=""',
+                '    for candidate in "${candidates[@]}"; do printf \'__CHEM_CANDIDATE__|%s\\n\' "$(hex_path "$candidate")"; done',
+                '    continue',
                 '  elif [ "$candidate_count" -eq 1 ]; then',
-                '    probe_workdir=$(printf "%s\\n" "$candidate_paths" | sed -n "1p")',
-                '    has_progress_file=1',
+                '    probe_workdir="${candidates[0]}"',
                 '  fi',
                 'fi',
             ])
         script_lines.extend(
             [
-                'if [ "${candidate_count:-0}" -le 1 ]; then',
                 '  resolved_workdir="$probe_workdir"',
                 '  resolved_hex=$(hex_path "$resolved_workdir")',
                 '  printf \'__CHEM_TASK_META__|%s|observed|%s|\\n\' "$requested_hex" "$resolved_hex"',
-                'fi',
-                'if [ "${candidate_count:-0}" -le 1 ]; then',
                 f"for f in {' '.join(VASP_PROGRESS_FILENAMES)}; do",
                 '  file_path="$resolved_workdir/$f"',
                 '  if [ -f "$file_path" ]; then',
@@ -1803,8 +1804,6 @@ def build_remote_vasp_progress_script(
                 "    printf '__CHEM_FILE_META__|%s|missing|||remote_file_missing\\n' \"$f\"",
                 "  fi",
                 "done",
-                'fi',
-                'if [ "${candidate_count:-0}" -le 1 ]; then',
                 "for f in OUTCAR OSZICAR vasp.err; do",
                 '  file_path="$resolved_workdir/$f"',
                 '  if [ -f "$file_path" ]; then',
@@ -1830,11 +1829,9 @@ def build_remote_vasp_progress_script(
                 ),
                 "  fi",
                 "done",
-                'fi',
+                "done",
             ]
         )
-    if exact_path_argument:
-        script_lines.append("done")
     return "\n".join(script_lines)
 
 
@@ -1892,6 +1889,8 @@ def parse_remote_vasp_progress(stdout: str) -> list[JsonDict]:
                 "oszicar_tail": "",
                 "vasp_err_tail": "",
             }
+            if status == TransportPathStatus.OBSERVED and not resolved_workdir:
+                current["invalid_row"] = True
             if status != TransportPathStatus.OBSERVED:
                 current["error"] = {
                     "failure_class": failure_class
@@ -1938,9 +1937,11 @@ def parse_remote_vasp_progress(stdout: str) -> list[JsonDict]:
         if line.startswith("__CHEM_FILE_META__|"):
             parts = line.split("|", 6)
             if len(parts) < 6:
+                current["invalid_row"] = True
                 continue
             _tag, name, path_status, size, resolved_hex, failure_class = parts[:6]
-            if name not in VASP_PROGRESS_FILENAMES:
+            if name not in VASP_PROGRESS_FILENAMES or name in current["files"]:
+                current["invalid_row"] = True
                 continue
             try:
                 status = TransportPathStatus(path_status)
@@ -1948,6 +1949,12 @@ def parse_remote_vasp_progress(stdout: str) -> list[JsonDict]:
                     bytes.fromhex(resolved_hex).decode("utf-8") if resolved_hex else None
                 )
             except (UnicodeDecodeError, ValueError):
+                current["invalid_row"] = True
+                continue
+            if status == TransportPathStatus.OBSERVED and (
+                not resolved_path or not re.fullmatch(r"[0-9]{1,19}", size)
+            ):
+                current["invalid_row"] = True
                 continue
             file_payload: JsonDict = {
                 "exists": True
@@ -1955,12 +1962,12 @@ def parse_remote_vasp_progress(stdout: str) -> list[JsonDict]:
                 else False
                 if status == TransportPathStatus.MISSING
                 else None,
-                "size": int(size) if size.isdigit() else None,
+                "size": int(size) if status == TransportPathStatus.OBSERVED else None,
                 "requested_path": posixpath.join(str(current["workdir"]), name),
                 "resolved_path": resolved_path,
                 "path_status": status.value,
             }
-            if len(parts) == 7 and parts[6].isdigit() and status == TransportPathStatus.OBSERVED:
+            if len(parts) == 7 and re.fullmatch(r"[0-9]{1,19}", parts[6]) and status == TransportPathStatus.OBSERVED:
                 file_payload["mtime_epoch_seconds"] = int(parts[6])
             if status == TransportPathStatus.FAILED:
                 file_payload["error"] = {
@@ -1985,8 +1992,13 @@ def parse_remote_vasp_progress(stdout: str) -> list[JsonDict]:
             current[key] = "\n".join([*current.get(key, "").splitlines()[-19:], line.split("|", 1)[1][:256]])
             continue
         if line.startswith("__CHEM_FILE__|"):
-            _, path, size = line.split("|", 2)
+            path, separator, size = line.removeprefix("__CHEM_FILE__|").rpartition("|")
             name = path.rsplit("/", 1)[-1]
+            if (not separator or name not in VASP_PROGRESS_FILENAMES or name in current["files"]
+                    or path != posixpath.join(current["workdir"], name)
+                    or (size != "MISSING" and not re.fullmatch(r"[0-9]{1,19}", size))):
+                current["invalid_row"] = True
+                continue
             current["files"][name] = {
                 "exists": size != "MISSING",
                 "size": int(size) if size.isdigit() else None,
@@ -2000,32 +2012,33 @@ def parse_remote_vasp_progress(stdout: str) -> list[JsonDict]:
             tail_lines = []
             continue
     if current is not None:
+        if current_tail:
+            current["invalid_row"] = True
         tasks.append(current)
-    return tasks
+    return [_progress_failure(task["workdir"], "remote_progress_invalid_row")
+            if task.get("invalid_row") else task for task in tasks]
+
+
+def _progress_failure(workdir: str, reason: str) -> JsonDict:
+    return {
+        "status": "failed", "workdir": workdir, "resolved_workdir": None, "path_status": "failed",
+        "files": {}, "outcar_tail": "", "oszicar_tail": "", "vasp_err_tail": "",
+        "error": {"failure_class": reason, "message": "remote progress requires one complete row for this workdir"},
+    }
 
 
 def ensure_vasp_progress_task_coverage(
     requested_workdirs: list[str], parsed_tasks: list[JsonDict]
 ) -> list[JsonDict]:
-    by_workdir = {str(task.get("workdir")): task for task in parsed_tasks}
+    by_workdir = {}
+    for task in parsed_tasks:
+        key = str(task.get("workdir"))
+        by_workdir[key] = _progress_failure(key, "remote_progress_duplicate_row") if key in by_workdir else task
     covered = []
     for workdir in requested_workdirs:
         task = by_workdir.get(str(workdir))
         if task is None:
-            task = {
-                "status": "failed",
-                "workdir": str(workdir),
-                "resolved_workdir": None,
-                "path_status": "failed",
-                "files": {},
-                "outcar_tail": "",
-                "oszicar_tail": "",
-                "vasp_err_tail": "",
-                "error": {
-                    "failure_class": "remote_progress_missing_row",
-                    "message": "remote progress command did not return a row for this workdir",
-                },
-            }
+            task = _progress_failure(str(workdir), "remote_progress_missing_row")
         else:
             task.setdefault("status", "ok")
         covered.append(task)

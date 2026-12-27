@@ -20,6 +20,12 @@ from chem_compute_core.runtime_support import (
 
 SLURM_ACCOUNTING_UNAVAILABLE = "scheduler_accounting_unavailable"
 SLURM_ALLOCATION_MISMATCH = "scheduler_allocation_identity_mismatch"
+# Keep the first eight fields stable for streaming Slurm filters. Identity
+# columns are also needed to check a reused job number against scontrol.
+SLURM_DETAIL_COLUMNS = (
+    "--format=JobID,JobName,State,ExitCode,NodeList,WorkDir,Start,Submit,"
+    "AllocCPUS,AllocTRES,ElapsedRaw,NTasks,TotalCPU,MaxRSS,User,JobIDRaw"
+)
 SLURM_ACCOUNTING_UNAVAILABLE_PATTERN = (
     r"[Aa]ccounting storage is disabled|sacct: command not found|"
     r"(slurmdbd|slurm_persist_conn|[Pp]roblem talking to the database).*[Cc]onnection refused"
@@ -68,6 +74,22 @@ def allocation_conflicts(controller: JsonDict, accounting: JsonDict) -> bool:
         if left != right and all(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", t) for t in (left, right)):
             return True
     return False
+
+
+def complete_remote_receipt(receipt: JsonDict, *, allow_fixture: bool = False,
+                            require_exit_code: bool = True) -> bool:
+    """A complete stdout frame alone cannot confirm transport success."""
+    if any(receipt.get(key) for key in (
+        "stdout_truncated", "stderr_truncated", "timed_out", "failure_class", "blockers"
+    )):
+        return False
+    if allow_fixture and receipt.get("status") == "fixture":
+        return True
+    if receipt.get("status") != "completed":
+        return False
+    if not require_exit_code and "exit_code" not in receipt:
+        return True
+    return type(receipt.get("exit_code")) is int and receipt["exit_code"] == 0
 
 
 def run_observation(runner: Callable[..., JsonDict], **call: Any) -> JsonDict:
@@ -141,10 +163,14 @@ def compact_process_result(result: JsonDict) -> JsonDict:
     if receipt["status"] == "completed":
         if receipt["timed_out"]:
             receipt.update(status="failed", failure_class="scheduler_command_timeout")
-        elif receipt["exit_code"] is not None and (type(receipt["exit_code"]) is not int or receipt["exit_code"] != 0):
+        elif receipt["exit_code"] is None and ("transport_receipt" in result or "exit_code" in result):
+            receipt.update(status="failed", failure_class="scheduler_exit_code_missing")
+        elif "exit_code" in result and (type(receipt["exit_code"]) is not int or receipt["exit_code"] != 0):
             receipt.update(status="failed", failure_class="scheduler_command_exit_nonzero")
         elif result.get("blockers"):
             receipt.update(status="failed", failure_class=receipt["failure_class"] or "scheduler_command_blocked")
+        elif receipt["stderr_truncated"] or receipt["failure_class"]:
+            receipt.update(status="failed", failure_class=receipt["failure_class"] or "scheduler_output_truncated")
     return receipt
 
 def parse_scontrol_jobs(stdout: str) -> list[JsonDict]:
