@@ -21,6 +21,11 @@ def _run(workdir, script, time="2", *, expect=0):
     gmx() {
         local method=$1
         shift
+        if [[ "$method" == energy ]]; then
+            local term end
+            read -r term && read -r end || return 64
+            [[ "$term" == Density && "$end" == 0 ]] || return 64
+        fi
         while (( $# )); do
             case "$1" in
               -o) if [[ "$method" == energy ]]; then
@@ -79,6 +84,7 @@ def test_equilibration_recheck_cannot_count_duplicate_or_invalid_times(stages, t
     ]["replicas"][0]["bash"]
     result = _run(stages, script, time, expect=70)
     assert "npt_Density_UNSTABLE" in result.stderr
+    assert "| gmx energy" not in script
     _run(stages, script)
     assert not list(stages.glob(".md-check.*"))
 
@@ -191,6 +197,7 @@ gromacs_runtime.run_remote_process = analyze
             )
             preview = call(preflight, args)
             script = preview["pipeline"]["replicas"][0]["bash"]
+            assert "<<< $'Temperature\\n0'" in script
             subprocess.run(["bash", "-n"], input=script, text=True, check=True, cwd=tmp_path)
             request = dict(
                 remote_root=str(tmp_path),

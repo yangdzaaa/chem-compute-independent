@@ -953,6 +953,8 @@ OpenMM 原生生产回执的 `interface_inputs.step_clock.first_step` 是首个�
 
 GROMACS 恢复时按当前种子和阶段核对输入与检查点清单。遇到 `INPUT_MISMATCH` 或 `RESTART_MISMATCH`，恢复同一副本对应的完整文件。平衡末段还需时间严格递增且观测值有效，退出码 70 时先排查重复拼接、时间回退和单位。分析输出为空或摘要不唯一时不要继续交接，核对分析命令、组选择和源轨迹后重新导出。
 
+平衡复核在 Bash 中直接向 `gmx energy` 输入物理量和结束标记。若返回 `*_UNSTABLE`，先检查 XVG 时间是否有限且严格递增，再复核尾段样本数、均值和漂移。若提取命令失败，先查 EDR 和所选物理量，再用原种子的 `resume` 复核，不重跑已完成的生产段。
+
 ```json mcp=md_system_preflight case=gromacs_contiguous_trr
 {
   "system_asset_ref": "periodic fixture",

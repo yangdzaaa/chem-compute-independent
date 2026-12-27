@@ -182,7 +182,9 @@ def _checks(base, checks, *, replay=False):
         ):
             raise ValueError("invalid equilibrium bounds or even tail count required")
         output = ('"$check_dir"/' if replay else "") + f"{base}.{term}.xvg"
-        yield f"printf '{term}\\n0\\n' | gmx energy -f {base}.edr -xvg none -o {output}"
+        # Pass the complete selection before starting the reader. A process
+        # exiting early must report its own status, not a pipefail from printf.
+        yield f"gmx energy -f {base}.edr -xvg none -o {output} <<< $'{term}\\n0'"
         yield (
             f"tail -n {count} {output} | awk -v n={count} -v lo={low} -v hi={high} -v tol={drift} "
             r"""'function number(v) {return v ~ /^[-+]?[0-9]+([.][0-9]*)?([Ee][-+]?[0-9]+)?$/}
