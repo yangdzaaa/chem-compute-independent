@@ -406,7 +406,7 @@ def replan_autonomous_research(
         if request.reason_code == "materials_or_structure_source":
             values = answer.value if isinstance(answer.value, list) else [answer.value]
             materials.extend(str(value).strip() for value in values)
-        elif request.reason_code in {"che_profile_required", "che_energy_inputs_required"}:
+        elif request.reason_code in {"che_profile_required", "che_energy_inputs_required", "site_comparison_required"}:
             resources["free_energy"] = deepcopy(answer.value)
         elif request.reason_code == "kinetic_task_required":
             resources["kinetic_task"] = deepcopy(answer.value)
@@ -669,6 +669,13 @@ def _clarification_requests_for_information(
             )
             answer_type = "selection"
             required_for = ["identify-question", "route-selection"]
+        elif reason_code == "site_comparison_required":
+            question = (
+                "请提供同一载体、方法和能量定义的 free_energy 数据。用 site_comparison 指明载体及各元素"
+                "的单原子参考构型。逐态列出净增元素、每原子参考态的有符号计量、能量分项和来源。"
+            )
+            answer_type = "mapping"
+            required_for = ["site_comparison"]
         elif reason_code in {"che_profile_required", "che_energy_inputs_required"}:
             question = (
                 "请提供 free_energy 对象\uff0c包括同一方法和温度的各状态能量分项、来源与参考计量\uff0c"

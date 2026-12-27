@@ -11,6 +11,46 @@ from chem_compute_campaign.autonomous_planning import (
 )
 
 
+def test_site_comparison_through_research_and_energy_tools(tmp_path):
+    args = skill_example("chem-real-compute-orchestration", "chem_compute_research_orchestrate",
+                         case="site-comparison", reference="methods.md")
+    args["project_root"] = str(tmp_path)
+    energy = args["available_resources"]["free_energy"]
+    request = AutonomousResearchRequest(
+        research_question=args["research_question"], available_resources={"project_root": str(tmp_path)}
+    )
+    initial = build_autonomous_research_plan(request)
+    assert initial.needs_information == ["site_comparison_required"]
+    revised = replan_autonomous_research(
+        initial, [{"request_id": initial.clarification_requests[0].request_id, "value": energy}]
+    )
+    assert revised.steps[0].arguments == energy
+    with start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}) as proc:
+        initialize_mcp(proc)
+        call = call_mcp_tool(proc, "chem_compute_research_orchestrate", args, 2)
+        assert call["status"] == "completed"
+        result = call["completed_steps"][0]["result"]["site_comparison"]
+        assert result["kinetics_evaluated"] is False
+        cu, cu2, ag, ag2 = result["rows"]
+        assert cu["aggregation_ev"] is ag["aggregation_ev"] is None
+        assert cu2["formation_per_atom_ev"] == pytest.approx(-0.35)
+        assert cu2["aggregation_ev"] == pytest.approx(-0.3)
+        assert ag2["aggregation_ev"] == pytest.approx(0.2)
+        for index, edit in enumerate([
+            {"support_id": "other"}, {"delta_reference_ev": 9}, {"delta_frequency_ev": 0.1},
+            {"net_formula": "Cu3"}, {"net_formula": None},
+        ], 3):
+            broken = deepcopy(energy)
+            broken["states"][1].update(edit)
+            failure = call_mcp_tool(proc, "chem_compute_project_free_energy", broken, index)
+            assert failure["status"] == "blocked"
+        for i, question in enumerate(["Cu 和 Au 在 TiO2", "Cu 和 Ag 在 MgO"], 8):
+            args["research_question"] = "比较 " + question + " 上的单原子稳定性和团簇形成能"
+            response = call_mcp_tool(proc, "chem_compute_research_orchestrate", args, i)
+            assert response["plan"]["needs_information"] == ["site_comparison_required"]
+            assert not response.get("completed_steps")
+
+
 def test_che_plan_requests_only_missing_profile():
     request = AutonomousResearchRequest(
         research_question="做一张 CHE 自由能图",

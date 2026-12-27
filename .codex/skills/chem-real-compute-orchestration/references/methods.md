@@ -2,6 +2,31 @@
 
 跨版本复用 Multiwfn 表面分区或 VASP Bader 数据时，用原始波函数或匹配的 ACF.dat 和结构重新读取。程序会跳过旧版分区和电荷缓存，并保留其他分析缓存。原件不完整时只恢复所缺原件，勿把先前导出的电荷表当作独立验证。
 
+### 单原子与团簇
+
+以下数字仅演示算式。每个状态用同一裸载体作差，参考金属按每个原子计。电子能模式显式将振动项置零，不代表振动贡献消失。需要自由能时选择 `gibbs` 并提供相同温度和参考约定下的热修正。核对实际构型、缺陷、超胞、电荷、自旋和金属参考来源，不能仅凭文字标签判断模型一致。
+
+```json mcp=chem_compute_research_orchestrate case=site-comparison
+{
+  "project_root": "/path/to/project",
+  "research_question": "比较 Cu 和 Ag 在 TiO2 上的单原子稳定性和团簇形成能",
+  "available_resources": {"free_energy": {
+    "method_profile": "synthetic", "temperature_k": 298.15,
+    "site_comparison": {"support_id":"slab-a","support_formula":"TiO2","energy_kind":"electronic","monomers":{"Cu":"Cu1","Ag":"Ag1"}},
+    "reference_stoichiometry": {"Cu1":{"bulk-Cu":-1},"Cu2":{"bulk-Cu":-2},"Ag1":{"bulk-Ag":-1},"Ag2":{"bulk-Ag":-2}},
+    "states": [
+      {"state_id":"Cu1","support_id":"slab-a","net_formula":"Cu","reference_formulas":{"bulk-Cu":"Cu"},"method_profile":"synthetic","temperature_k":298.15,"unit":"eV","delta_static_ev":-4.2,"delta_frequency_ev":0,"delta_reference_ev":4,"evidence":["synthetic Cu1"]},
+      {"state_id":"Cu2","support_id":"slab-a","net_formula":"Cu2","reference_formulas":{"bulk-Cu":"Cu"},"method_profile":"synthetic","temperature_k":298.15,"unit":"eV","delta_static_ev":-8.7,"delta_frequency_ev":0,"delta_reference_ev":8,"evidence":["synthetic Cu2"]},
+      {"state_id":"Ag1","support_id":"slab-a","net_formula":"Ag","reference_formulas":{"bulk-Ag":"Ag"},"method_profile":"synthetic","temperature_k":298.15,"unit":"eV","delta_static_ev":-3.1,"delta_frequency_ev":0,"delta_reference_ev":3,"evidence":["synthetic Ag1"]},
+      {"state_id":"Ag2","support_id":"slab-a","net_formula":"Ag2","reference_formulas":{"bulk-Ag":"Ag"},"method_profile":"synthetic","temperature_k":298.15,"unit":"eV","delta_static_ev":-6.0,"delta_frequency_ev":0,"delta_reference_ev":6,"evidence":["synthetic Ag2"]}
+    ]
+  }},
+  "execute": true
+}
+```
+
+在 `site_comparison.rows` 读取每个团簇的形成能、每原子形成能及聚集能。按 [单原子与团簇比较的能量循环](https://doi.org/10.1021/acs.chemrev.6c00369)，这里采用 n 个分散单原子负载体系变为一个 n 原子团簇负载体系和 n−1 个裸载体的方向。聚集能为团簇形成能减去 n 倍同金属单原子形成能。本例两种二聚体分别为 −0.30、+0.20 eV。负值只表示在给定模型下聚集降低能量，不给出扩散势垒或速率。参考不一致时先恢复同一套参考和原始记录。
+
 ### 从势函数预筛到 VASP 候选
 
 ```json mcp=chem_compute_research_orchestrate case=ml-dft-handoff

@@ -1,4 +1,4 @@
-"""Fixed-charge CHE profiles from signed state energies sharing one reference."""
+"""CHE profiles and supported metal comparisons from signed state energies."""
 
 from __future__ import annotations
 
@@ -14,6 +14,66 @@ from pydantic import BaseModel, ConfigDict, Field
 
 class _ProfileInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False, frozen=True)
+
+
+class SiteComparison(_ProfileInput):
+    support_id: str = Field(pattern=r"\S")
+    support_formula: str = Field(pattern=r"\S")
+    monomers: dict[str, str] = Field(min_length=1)
+    energy_kind: Literal["electronic", "gibbs"]
+
+
+def site_comparison(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    """Compare n M/S with Mn/S + (n-1) S. No gas/bulk convention is inferred."""
+    from ase.formula import Formula
+
+    config = SiteComparison.model_validate(profile)
+    rows = baseline["rows"]
+    by_id = {row["state_id"]: row for row in rows}
+    info: dict[str, tuple[str, int, str]] = {}
+    for row in rows:
+        name = row["state_id"]
+        if row.get("support_id") != config.support_id:
+            raise ValueError(f"site_support_mismatch:{name}")
+        if config.energy_kind == "electronic" and row["delta_frequency_ev"] != 0:
+            raise ValueError(f"electronic_comparison_contains_thermal_term:{name}")
+        if not row.get("net_formula"):
+            raise ValueError(f"site_metal_formula_required:{name}")
+        counts = Formula(row["net_formula"], strict=True).count()
+        refs = row["reference_stoichiometry"]
+        if len(counts) != 1 or len(refs) != 1:
+            raise ValueError(f"single_element_site_series_required:{name}")
+        metal, size = next(iter(counts.items()))
+        reference, coefficient = next(iter(refs.items()))
+        if metal not in config.monomers or size < 1 or coefficient != -size:
+            raise ValueError(f"site_reference_per_atom_required:{name}")
+        info[name] = metal, size, reference
+    for metal, monomer in config.monomers.items():
+        if monomer not in info or info[monomer][:2] != (metal, 1):
+            raise ValueError(f"site_monomer_mismatch:{metal}")
+        if not any(element == metal and n > 1 for element, n, _ in info.values()):
+            raise ValueError(f"site_cluster_required:{metal}")
+    comparisons = []
+    for name, (metal, size, reference) in info.items():
+        state = by_id[name]
+        monomer = config.monomers[metal]
+        single = by_id[monomer]
+        if info[monomer][2] != reference or not math.isclose(
+            state["delta_reference_ev"] / size, single["delta_reference_ev"], rel_tol=0, abs_tol=1e-8
+        ):
+            raise ValueError(f"site_reservoir_mismatch:{name}")
+        total = state["delta_g_ev"]
+        difference = total - size * single["delta_g_ev"]
+        if not math.isfinite(difference):
+            raise ValueError(f"site_comparison_nonfinite:{name}")
+        comparisons.append({
+            "metal": metal, "size": size, "state_id": name, "monomer_id": monomer,
+            "reference": reference, "formation_ev": total, "formation_per_atom_ev": total / size,
+            "aggregation_ev": difference if size > 1 else None,
+            "relative_to_monomer_per_atom_ev": difference / size,
+        })
+    return {**config.model_dump(), "rows": comparisons, "kinetics_evaluated": False,
+            "aggregation_reaction": "n M/S -> Mn/S + (n-1) S"}
 
 
 class Reservoir(_ProfileInput):

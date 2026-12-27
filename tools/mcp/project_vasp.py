@@ -1639,6 +1639,12 @@ class _ProjectVaspActions:
             checks[name] = {"identity": "graph_preserved" if health else "not_evaluated",
                             "element_balance": "balanced" if formula else "not_evaluated"}
         result["state_checks"] = checks
+        if "site_comparison" in arguments:
+            from chem_compute_campaign.free_energy_profile import site_comparison
+
+            if "che_profile" in arguments:
+                raise ValueError("choose_site_comparison_or_che_profile")
+            result["site_comparison"] = site_comparison(result, arguments["site_comparison"])
         if "che_profile" in arguments:
             from chem_compute_campaign.free_energy_profile import che_profile
 
@@ -1657,7 +1663,7 @@ def project_vasp_tools(executor, *, facade=None):
 
 
 def _project_vasp_action_tools(actions):
-    from chem_compute_campaign.free_energy_profile import CHEProfile
+    from chem_compute_campaign.free_energy_profile import CHEProfile, SiteComparison
     from mcp_schemas import neb_restart_schema
 
     profile_schema = CHEProfile.model_json_schema()
@@ -1827,6 +1833,10 @@ def _project_vasp_action_tools(actions):
                     "reference_stoichiometry": {"type": "object"},
                     "method_profile": {"type": "string"},
                     "temperature_k": {"type": "number", "exclusiveMinimum": 0},
+                    "site_comparison": {**SiteComparison.model_json_schema(), "description": (
+                        "Compare supported clusters with specified monomers. Supply support_id and net_formula "
+                        "in every row, using the same bare support and one per-atom reservoir for each metal."
+                    )},
                     "che_profile": {**profile_schema, "description": (
                         "Use cumulative state energies and consumption counts at one reference. "
                         "Return fixed-charge CHE levels and an editable plot, retaining the baseline rows."

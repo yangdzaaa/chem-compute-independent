@@ -24,7 +24,7 @@ from chem_compute_campaign.research_goal_classification import _positive_goal
 
 _PROJECT_OPERATIONS = {
     "scheduler_status", "project_status", "project_recovery", "input_check",
-    "vasp_relax_static_frequency", "che_free_energy", "ml_dft_screening",
+    "vasp_relax_static_frequency", "che_free_energy", "ml_dft_screening", "site_stability",
 }
 
 
@@ -172,15 +172,27 @@ def _project_operation(
         return ([step], []) if step else ([], ["kinetic_task_required"])
     if task_kind == "vasp_relax_static_frequency":
         return _vasp_chain(request, root, task, engine)
-    if task_kind == "che_free_energy":
+    if task_kind in {"che_free_energy", "site_stability"}:
         inputs = scope.get("free_energy")
-        if not isinstance(inputs, dict) or not isinstance(inputs.get("che_profile"), dict):
-            return [], ["che_profile_required"]
-        required = {"method_profile", "temperature_k", "states", "reference_stoichiometry", "che_profile"}
+        key = "che_profile" if task_kind == "che_free_energy" else "site_comparison"
+        if not isinstance(inputs, dict) or not isinstance(inputs.get(key), dict):
+            return [], [key + "_required"]
+        required = {"method_profile", "temperature_k", "states", "reference_stoichiometry", key}
         if set(inputs) != required:
-            return [], ["che_energy_inputs_required"]
+            return [], ["che_energy_inputs_required" if key == "che_profile" else "site_comparison_required"]
+        if key == "site_comparison":
+            from chem_compute_campaign.free_energy_profile import SiteComparison
+
+            try:
+                series = SiteComparison.model_validate(inputs[key])
+            except ValueError:
+                return [], ["site_comparison_required"]
+            names = re.findall(r"(?<![A-Za-z0-9])(?:[A-Z][a-z]?\d*)+(?![A-Za-z0-9])", request.research_question)
+            if any(symbol != series.support_formula and symbol not in series.monomers
+                   for symbol in names if symbol not in {"VASP", "DFT"}):
+                return [], ["site_comparison_required"]
         return [AutonomousToolStep(
-            step_id="che_profile", tool_name="chem_compute_project_free_energy",
+            step_id=key, tool_name="chem_compute_project_free_energy",
             arguments=deepcopy(inputs), stage_kind="analyze",
         )], []
     args: dict[str, Any] = {"project_root": root, "execute": False}
@@ -269,7 +281,7 @@ def _explicit_step_conflict(
     }
     for step in request.steps:
         name = step.tool_name
-        if _wants_selectivity(request, task_kind) or task_kind == "ml_dft_screening":
+        if _wants_selectivity(request, task_kind) or task_kind in {"ml_dft_screening", "site_stability"}:
             return "requested_operation_conflict"
         if task_kind == "che_free_energy" and (
             name != "chem_compute_project_free_energy" or not step.arguments.get("che_profile")
