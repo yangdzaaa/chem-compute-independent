@@ -51,7 +51,7 @@ dev = [
 [tool.pytest.ini_options]
 addopts = "-ra --strict-markers --strict-config --import-mode=importlib"
 testpaths = ["packages"]
-pythonpath = ["."]
+pythonpath = [".", ".codex/skills/vasp-calculation-brain/src"]
 markers = [
   "real_compute: tests that may contact real compute infrastructure",
   "integration: integration tests requiring services",
