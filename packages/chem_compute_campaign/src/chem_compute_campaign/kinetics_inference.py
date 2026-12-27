@@ -1791,7 +1791,10 @@ def _sample_replay(prepared, specification, replicates, validation, local, units
             continue
         mapping = mappings.get(identifier)
         spatial_applicability = (
-            extrapolation(entry, train, observation_end_s=mapping.document.end_time_s)
+            extrapolation(
+                entry, train, observation_end_s=mapping.document.end_time_s,
+                finite_reservoirs=mapping.document.inventory,
+            )
             if mapping is not None
             else None
         )

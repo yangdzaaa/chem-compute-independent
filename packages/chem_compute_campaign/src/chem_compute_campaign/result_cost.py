@@ -1,11 +1,13 @@
 """Observed attempt costs, with explicit open cohorts and independent labels."""
 
 from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
 from fractions import Fraction
 from itertools import pairwise
 from math import isclose
 from statistics import mean
 from sys import float_info
+from typing import TypedDict, TypeGuard
 
 DIMENSIONS = (
     "metal",
@@ -97,8 +99,8 @@ def _rate(n, d):
     return n / d if n is not None and d else None
 
 
-def _number(value):
-    return type(value) in (int, float) and -float_info.max <= value <= float_info.max
+def _number(value: object) -> TypeGuard[float]:
+    return (type(value) is int or type(value) is float) and -float_info.max <= value <= float_info.max
 
 
 def _outcomes(values, closed):
@@ -222,10 +224,24 @@ def reused_allocation_costs(rows):
     return result
 
 
-def _stats(rows, key, *, validate=True):
-    values = [value for row in rows if (value := row.get(key)) is not None]
-    if validate and any(not _number(value) or value < 0 for value in values):
-        raise ValueError(f"invalid_cost_or_count: {key}")
+class _CostStats(TypedDict):
+    n: int
+    unknown: int
+    sum: float | None
+    mean: float | None
+
+
+def _stats(
+    rows: Sequence[Mapping[str, object]], key: str, *, validate: bool = True
+) -> _CostStats:
+    values = []
+    for row in rows:
+        value = row.get(key)
+        if value is None:
+            continue
+        if not _number(value) or (validate and value < 0):
+            raise ValueError(f"invalid_cost_or_count: {key}")
+        values.append(value)
     n = len(values)
     total = sum(values)
     if not _number(total):
@@ -234,7 +250,7 @@ def _stats(rows, key, *, validate=True):
         "n": n,
         "unknown": len(rows) - n,
         "sum": total if n else None,
-        "mean": _rate(total, n),
+        "mean": total / n if n else None,
     }
 
 
@@ -425,8 +441,11 @@ def scientific_attempt_decisions(ordered_attempts):
     return list(reversed(decisions))
 
 
-def _cost_bounds(rows, key, complete):
-    exact = _stats(rows, key)
+def _cost_bounds(
+    rows: Sequence[Mapping[str, object]], key: str, complete: bool, *, exact: _CostStats | None = None
+) -> list[float | None]:
+    if exact is None:
+        exact = _stats(rows, key)
     lower_key = key + "_lower"
     partial_rows = []
     for row in rows:
@@ -438,7 +457,7 @@ def _cost_bounds(rows, key, complete):
             raise ValueError(f"invalid_cost_or_count:{lower_key}")
         if total is None:
             partial_rows.append(row)
-        elif value > total and not isclose(value, total):
+        elif not _number(total) or (value > total and not isclose(value, total)):
             raise ValueError(f"observed_lower_bound_exceeds_total:{key}")
     partial = _stats(partial_rows, lower_key, validate=False)
     lower = (exact["sum"] or 0) + (partial["sum"] or 0)
@@ -522,9 +541,13 @@ def _allocation_segments(job, row, bind):
     bind("elapsed_s", elapsed)
 
 
-def _accounting_epoch(row):
+def _accounting_epoch(row: Mapping[str, object]) -> str | None:
     native = row.get("SLUID")
     normalized = row.get("allocation_epoch")
+    if native is not None and (not isinstance(native, str) or not native.strip()):
+        raise ValueError("invalid_scheduler_allocation_epoch")
+    if normalized is not None and (not isinstance(normalized, str) or not normalized.strip()):
+        raise ValueError("invalid_scheduler_allocation_epoch")
     if native is not None and normalized is not None and native != normalized:
         raise ValueError("conflicting_scheduler_allocation_epoch")
     return native or normalized
@@ -549,7 +572,10 @@ def _scheduler_observation(job):
     by_time = {}
     epoch = _accounting_epoch(job)
     for obs in observations:
-        if not isinstance(obs, dict) or any(obs.get(key) != job.get(key) for key in binding):
+        if (
+            not isinstance(obs, dict) or any(obs.get(key) != job.get(key) for key in binding)
+            or _identity_mismatch(job, obs)
+        ):
             raise ValueError("scheduler_accounting_observation_identity_mismatch")
         if _accounting_epoch(obs) != epoch or obs.get("record_scope") == "step":
             raise ValueError("scheduler_accounting_observation_identity_mismatch")
@@ -573,7 +599,7 @@ def _scheduler_observation(job):
     return by_time[max(by_time)]
 
 
-def _identity_mismatch(row, *receipts):
+def _identity_mismatch(row: Mapping[str, object], *receipts: Mapping[str, object]) -> bool:
     """An embedded result may omit outer bindings but cannot contradict them."""
     for keys in (("task_id",), ("target",), ("job_id", "JobId"), ("remote_workdir", "WorkDir")):
         values = [
@@ -762,9 +788,10 @@ def observed_attempt(task):
         bind("accounting_source_ref", job.get("source_ref"))
         bind("accounting_observed_s", job.get("observed_s"))
         epoch = _accounting_epoch(job)
+        declared_epoch = _accounting_epoch(row)
+        if declared_epoch is not None and epoch is not None and declared_epoch != epoch:
+            raise ValueError("scheduler_receipt_mismatch")
         if epoch is not None:
-            if type(epoch) is not str or not epoch.strip():
-                raise ValueError("invalid_scheduler_allocation_epoch")
             bind("allocation_epoch", epoch)
             row["_verified_allocation_epoch"] = epoch
         bind("scheduler_state", state)
@@ -836,6 +863,11 @@ def observed_attempt(task):
             if row.get(key) is not None:
                 row[key] *= share["fraction"]
     return row
+
+
+def _accounting_finished(row: Mapping[str, object]) -> bool:
+    state = row.get("scheduler_state") or str(row.get("state") or "UNKNOWN").strip().upper()
+    return state not in _OPEN_ACCOUNTING_STATES
 
 
 def summarize(rows, closed, attempts, gaps, costs, queue_bounds):
@@ -927,15 +959,7 @@ def summarize(rows, closed, attempts, gaps, costs, queue_bounds):
         "final_rate": outcomes["final_rate"],
         "resolved": closed and outcomes["pending"] == 0,
     }
-    resource_closed = (
-        closed
-        and not gaps
-        and all(
-            (row.get("scheduler_state") or str(row.get("state") or "UNKNOWN").strip().upper())
-            not in _OPEN_ACCOUNTING_STATES
-            for row in rows
-        )
-    )
+    resource_closed = closed and not gaps and all(map(_accounting_finished, rows))
     core = total["sum"] if complete and resource_closed and not total["unknown"] else None
     per_result = {}
     for metric in (
@@ -1402,11 +1426,18 @@ def _comparison_window(rows, window, closed):
     )
 
 
+def _is_preview(task: dict[str, object]) -> bool:
+    flag = task.get("preview", False)
+    if type(flag) is not bool:
+        raise ValueError("preview_must_be_boolean")
+    return flag
+
+
 def evaluate_efficiency(tasks, options):
     from .historical_cost import history, recoveries
 
     rows = _unique(
-        (observed_attempt(t) for t in tasks if not t.get("preview")), ("system_id", "attempt")
+        (observed_attempt(t) for t in tasks if not _is_preview(t)), ("system_id", "attempt")
     )
     check_distinct_allocations(rows)
     queue = defaultdict(list)
@@ -1474,7 +1505,7 @@ def evaluate_efficiency(tasks, options):
         if (
             not isinstance(ids, list)
             or not ids
-            or any(not isinstance(key, str) or not key for key in ids)
+            or any(not isinstance(key, str) or not key.strip() for key in ids)
             or len(ids) != len(set(ids))
         ):
             raise ValueError("focus_system_ids_requires_unique_nonempty_ids")
@@ -1486,12 +1517,22 @@ def evaluate_efficiency(tasks, options):
                 for metric in ("dft_core_hours", "mlip_cpu_hours", "gpu_hours", "mcp_s")
             }
             status = "missing_receipts"
+            complete = closed and key not in gaps and all(map(_accounting_finished, group))
             if group:
                 status = "observed" if any(r["n"] for r in measured.values()) else "missing_costs"
+                if any(
+                    row.get(metric) is None and row.get(metric + "_lower") is not None
+                    for row in group for metric in measured
+                ):
+                    status = "partial"
             focused[key] = dict(
                 attempts=len(group),
                 cost_status=status,
                 costs=measured,
+                cost_bounds={
+                    metric: _cost_bounds(group, metric, complete, exact=stats)
+                    for metric, stats in measured.items()
+                },
                 states=dict(Counter(row.get("state") or "unknown" for row in group)),
                 accounting_sources=[
                     {

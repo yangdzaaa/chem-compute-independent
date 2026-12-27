@@ -174,6 +174,8 @@ description: Use for electrocatalysis, electrode potentials, adsorption energies
 
 ## 分段电位下的净反应量与有限薄膜
 
+将下方的薄膜网络用于参数拟合时，保留每个工况的膜初始活度、交换速率和单位活度库存。用 `sample_replay.require_training_marginal_support=true` 检查各轴范围。例如训练位点池容量均为 10⁻¹⁴、预测容量为 8×10⁻¹⁴ 时，查看 `extrapolation.outside` 里的 `pools/` 和 `initial/` 条目。即使归一化覆盖度相近，也要保留容量外推标记。各观测终点和格点模拟终点分别核对。薄膜交换需要显式动力学，不能直接换成固定储库速率。
+
 稳态检查采用 `site_capacity_v1`。将各物种变化率和数值分辨下限分别除以对应的容量尺度，尺度取 1 与容量中的小值，取最严格的分量判定。查看原始 `surface_residual_per_site_s`、`film_residual_per_site_s` 和归一后的 `residual_s_inv`。薄膜初始无反应物时，表面变化率即使为零，库存仍可能在增加。旧版稀少位点或低库存结果需从原始输入重算后再判断稳态。
 
 少数活性位实验中要同时给出位点池容量和初始占位量，逐池按占位数加权核对守恒。用每个物种的占位量除以相应的容量比较不同尺度。读取各段 `solver_tolerances.surface_atol` 和 `film_inventory_atol`，两者分别对应表面物种量和薄膜库存。切断进料后，仍要把膜内残留物与向体相的净交换计入收支。覆盖效应的参考占位量超过位点容量时，回查原始分母和多位点占用数，再从最后一致的状态恢复。可用[动力学 Skill](../chem-reaction-kinetics/SKILL.md) 的 `cantera-pathway` 对照小容量极限。
