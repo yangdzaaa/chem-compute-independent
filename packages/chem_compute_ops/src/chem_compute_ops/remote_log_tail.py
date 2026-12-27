@@ -11,7 +11,7 @@ import hashlib
 import json
 import posixpath
 import re
-from typing import Any
+from typing import Any, TypeGuard
 
 from chem_compute_core.runtime_support import quote_linux_args, remote_read_path_blocker
 
@@ -113,7 +113,7 @@ print(json.dumps({"schema": "chem.compute.log-tail.v1", "files": rows}, separato
 """
 
 
-def _valid_version(version: Any) -> bool:
+def _valid_version(version: object) -> TypeGuard[list[int]]:
     return (isinstance(version, list) and len(version) == 5
             and all(type(value) is int and value >= 0 for value in version))
 
