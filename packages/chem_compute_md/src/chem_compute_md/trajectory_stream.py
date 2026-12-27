@@ -25,11 +25,16 @@ def xdr_discard_time(discard_ps):
 
 
 def _read(stream, count, atoms, read_stats=None):
-    xyz, t, s, box = stream.read(n_frames=count)[:4]
+    try:
+        xyz, t, s, box = stream.read(n_frames=count)[:4]
+    except IndexError as exc:
+        raise ValueError("incomplete XDR coordinate record") from exc
     if read_stats is not None:
         read_stats["decoded_frames"] += len(t)
     if len(t) != count or xyz.shape[1] != atoms or box is None or not np.isfinite(t).all():
         raise ValueError("incomplete frames, invalid periodic cell or atom count mismatch")
+    if not np.isfinite(xyz).all() or not np.isfinite(box).all():
+        raise ValueError("nonfinite XDR coordinates or periodic cell")
     return xyz, t.astype(float), s.astype(np.int64), box
 
 
@@ -66,14 +71,22 @@ def _overlap(md, prior, current, t, atoms, chunk, step_interval, read=_read):
     return matched
 
 
+def update_xdr_digest(digest, array):
+    """Use the same signed-zero convention as exact restart comparisons."""
+    canonical = np.ascontiguousarray(array, dtype="<f4")
+    negative_zero = canonical.view("<u4") == 0x80000000
+    if negative_zero.any():
+        canonical = canonical.copy()
+        canonical[negative_zero] = 0
+    digest.update(canonical)
+
+
 def _frame_digest(xyz, box):
     digest = hashlib.sha256()
     for array in (xyz, box):
         if not np.isfinite(array).all():
             return None
-        canonical = array.copy()
-        canonical[(array == 0) & np.signbit(array)] = 0
-        digest.update(canonical.astype("<f4", copy=False).tobytes())
+        update_xdr_digest(digest, array)
     return digest.hexdigest()
 
 
@@ -149,7 +162,7 @@ def blocks(
 ):
     import mdtraj as md
 
-    from chem_compute_md.online import check_step_clock, validate_step_clock
+    from chem_compute_md.online import check_step_clock, check_trr_records, validate_step_clock
 
     validate_step_clock(step_clock)
     if not 1 <= chunk_frames <= 65536 or (step_interval is not None and step_interval < 1):
@@ -164,8 +177,14 @@ def blocks(
     for path in map(str, paths):
         if Path(path).suffix.lower() not in {".xtc", ".trr"}:
             raise ValueError("supply ordered XTC/TRR files")
+        records = check_trr_records(path, atoms) if Path(path).suffix.lower() == ".trr" else None
         with md.open(path, "r") as f:
-            count = len(f)
+            try:
+                count = len(f)
+            except IndexError as exc:
+                raise ValueError("invalid XDR frame index") from exc
+            if records is not None and count != records:
+                raise ValueError("TRR coordinate record count differs from index")
             if not count:
                 raise ValueError("empty segment")
             _check_tail(path, f.offsets[-1], read_stats)
@@ -229,7 +248,7 @@ def _rolling(
 ):
     import mdtraj as md
 
-    from chem_compute_md.online import growing_blocks
+    from chem_compute_md.online import check_trr_records, growing_blocks
 
     prior = state
     trail = join_tail if join_tail is not None else []
@@ -254,6 +273,9 @@ def _rolling(
         else:
             skip = 0
             if history:
+                trr = Path(path).suffix.lower() == ".trr"
+                if trr:
+                    check_trr_records(path, atoms, first_only=True)
                 with md.open(path, "r") as stream:
                     start = read(stream, 1, atoms)[1][0]
                 if start <= previous:
@@ -266,6 +288,8 @@ def _rolling(
                         if read_stats is not None:
                             read_stats["overlap_fingerprint_frames"] += skip
                     else:
+                        if trr:
+                            check_trr_records(path, atoms, allow_partial=True)
                         with md.open(path, "r") as stream:
                             skip = _overlap(
                                 md,
@@ -1093,6 +1117,13 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         else:
             raise ValueError("resume state does not match analysis settings")
     old_files = state.get("files", [])
+    if (
+        not growing
+        and not replay_reason
+        and not state.get("trr_coordinates_checked")
+        and any(Path(row[0]).suffix.lower() == ".trr" for row in old_files)
+    ):
+        replay_reason = "trr_coordinates_unverified"
     old_segments = state.get("segments", [])
     matching = 0
     for old, current in zip(old_files, files, strict=False):
@@ -1466,6 +1497,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         **snapshot(),
         config=config,
         files=files,
+        trr_coordinates_checked=True,
         checkpoints=checkpoints,
         segments=[row[1:] for row in history],
     )

@@ -60,7 +60,7 @@ def _prepare_umbrella(prepared, info, window):
     return gro, top, mm.XmlSerializer.serialize(system)
 
 
-def _umbrella_evidence(sim, run, window, protocol):
+def _umbrella_evidence(sim, run, window, protocol, topology_info):
     import numpy as np
     from openmm import unit
 
@@ -79,6 +79,8 @@ def _umbrella_evidence(sim, run, window, protocol):
         molecules=len(sim.context.getMolecules()),
     )
     if run["complete"]:
+        from chem_compute_md.trajectory_sources import umbrella_window_digest
+
         first, *rest = run["interface_inputs"]["paths"]
         run["bias_window"] = dict(
             path=first,
@@ -92,6 +94,24 @@ def _umbrella_evidence(sim, run, window, protocol):
             step_interval=protocol.output_stride,
             step_clock=run["interface_inputs"]["step_clock"],
             expected_last_step=run["last_step"],
+        )
+        record = run["bias_window"]
+        order = topology_info["atom_order_sha256"]
+        # Compare the force-field sources, including TOP includes. The resolved
+        # XML contains the starting box and the bias itself, which vary by window.
+        ensemble = hashlib.sha256(
+            json.dumps(
+                [
+                    [item["sha256"] for item in topology_info["topology_sources"]],
+                    protocol.cutoff_nm,
+                    protocol.pressure_bar,
+                ]
+            ).encode()
+        ).hexdigest()
+        record["openmm_source"] = dict(
+            atom_order_sha256=order,
+            ensemble_sha256=ensemble,
+            window_sha256=umbrella_window_digest(record, record["segment_sha256"], order, ensemble),
         )
 
 
@@ -418,9 +438,12 @@ def _export_final_frame(seed_dir, numbers, run, sim, protocol):
     from ase.io import write
     from openmm import unit
 
+    from chem_compute_md.online import check_trr_records
+
     last = run["segments"][-1]
+    records = check_trr_records(last["path"], len(numbers))
     with md.open(last["path"], "r") as reader:
-        if len(reader) != protocol.segment_steps // protocol.output_stride:
+        if len(reader) != records or records != protocol.segment_steps // protocol.output_stride:
             raise ValueError("unexpected final TRR frame count")
         reader.seek(len(reader) - 1)
         xyz, times, steps, boxes = reader.read(n_frames=1)[:4]
@@ -612,7 +635,7 @@ def _advance(
         input_identity=identity,
     )
     if umbrella is not None:
-        _umbrella_evidence(sim, run, umbrella, protocol)
+        _umbrella_evidence(sim, run, umbrella, protocol, topology_info)
     if numbers is not None and run["complete"]:
         try:
             run["final_frame"] = _export_final_frame(seed_dir, numbers, run, sim, protocol)
@@ -669,10 +692,16 @@ def run_openmm(arguments):
     numbers = _explicit_elements(prepared[1], amber) if export else None
     umbrella = None
     if "distance_umbrella" in arguments:
+        from chem_compute_md.trajectory_sources import umbrella_atom_order
+
         umbrella = DistanceUmbrella.model_validate(arguments["distance_umbrella"])
         if protocol.production_steps // protocol.segment_steps > 32:
             raise ValueError("distance umbrella analysis supports up to 32 TRR segments per window")
         prepared = _prepare_umbrella(prepared, topology_info, umbrella)
+        topology_info["atom_order_sha256"] = umbrella_atom_order(
+            topology if amber else coordinate,
+            topology_info["topology_sha256" if amber else "coordinate_sha256"],
+        )
     if arguments.get("execute") is not True:
         return dict(
             status="planned",

@@ -93,7 +93,7 @@ def tools() -> list[ToolSpec]:
                 "time_range_ps":{**edges,"maxItems":2,"description":"Inclusive analysis interval after equilibration."},
                 "min_overlap":{"type":"number","minimum":0,"maximum":1},
                 "estimator":{"enum":["wham","mbar"],"description":"Harmonic windows only for MBAR. WHAM is the default. Unbinned MBAR requires PyMBAR and up to two million reduced-energy entries per solve."},
-                "replica_pmf_tolerance_kj_mol":{"type":"number","minimum":0,"description":"Optional range tolerance across harmonic replicate PMFs aligned to the shared reference bin."},
+                "replica_pmf_tolerance_kj_mol":{"type":"number","minimum":0,"description":"Optional range tolerance across replica PMFs aligned to the reference bin. Reports contiguous supported_bin_ranges and reference_interval with full replica and requested block support."},
                 "overlap_only": {
                     "type": "boolean",
                     "description": "Harmonic WHAM preflight. Return per-replica overlap gaps, zero-based input window indices and candidate centers without solving a PMF.",
@@ -104,6 +104,13 @@ def tools() -> list[ToolSpec]:
                     "items": object_schema({
                         "path": {"type": "string"},
                         "continuations": {"type": "array", "maxItems": 31, "items": {"type": "string"}},
+                        "openmm_source": object_schema(
+                            {
+                                name: {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+                                for name in ("atom_order_sha256", "ensemble_sha256", "window_sha256")
+                            },
+                            required=["atom_order_sha256", "ensemble_sha256", "window_sha256"],
+                        ) | {"description": "Pass the complete OpenMM bias_window unchanged, including step_clock, step_interval and expected_last_step. Checks atom order, force-field sources, cutoff, pressure, restraint and sampling clock against the ordered segments."},
                         "segment_sha256": {
                             "type": "array", "minItems": 1, "maxItems": 32,
                             "items": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
@@ -152,7 +159,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_interface",
-            description="Read ordered local XTC/TRR segments with MDTraj. Right-handed triclinic or changing cell, one surface layer, normal a cross b. Zero-based indices and frames. Atomic C/N density, SEM, survival, laboratory and nonaffine MSD, optional RDF, orientation, fit and H bonds. discard_ps is absolute start time.",
+            description="Read ordered local XTC/TRR segments with coordinates and periodic box on every record. Right-handed triclinic or changing cell, one surface layer, normal a cross b. Zero-based indices and frames. Atomic C/N density, SEM, survival, laboratory and nonaffine MSD, optional RDF, orientation, fit and H bonds. discard_ps is absolute start time.",
             input_schema=object_schema(
                 {
                     "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
@@ -361,7 +368,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_energy_table",
-            description="Summarize a table column. For local LAMMPS text logs set lammps_final_step to check and summarize separate thermo runs in native units.",
+            description="Summarize a table column. For local LAMMPS text logs set lammps_final_step to check engine errors and integer steps in each thermo run. Check collected stdout and stderr separately.",
             input_schema=object_schema(
                 {
                     "path": {"type": "string"},

@@ -1,7 +1,14 @@
 """Inspect completed LAMMPS thermo blocks separately across restarts."""
 
-import numpy as np
-from pymatgen.io.lammps.outputs import parse_lammps_log
+import re
+
+# LAMMPS Error::one includes a rank, sometimes also tagged by the launcher.
+# Match diagnostic lines, excluding echoed input, comments and variable names.
+ENGINE_ERROR = re.compile(
+    r"^[ \t]*(?:(?:\[\d+(?:,\d+)?\](?:<(?:stdout|stderr)>:)?|\d+:)[ \t]*)?"
+    r"(?:ERROR\b|(?:WARNING(?: on proc \d+)?:[ \t]*)?Lost atoms\b)",
+    re.MULTILINE,
+)
 
 
 def _conversion(column, style):
@@ -19,6 +26,9 @@ def _conversion(column, style):
 
 
 def thermo_runs(path, column, expected_step, style=None, continuous=False):
+    import numpy as np
+    from pymatgen.io.lammps.outputs import parse_lammps_log
+
     if path.stat().st_size > 32 * 1024**2:
         raise ValueError("LAMMPS log exceeds 32 MiB")
     with path.open() as stream:
@@ -26,7 +36,7 @@ def thermo_runs(path, column, expected_step, style=None, continuous=False):
             words = line.split()
             if style and words[:1] == ["units"] and words[1:2] != [style]:
                 raise ValueError("LAMMPS unit declaration conflicts with log")
-            if "ERROR" in line or "Lost atoms" in line:
+            if ENGINE_ERROR.search(line):
                 raise ValueError("engine error or lost atoms")
     result = []
     for table in parse_lammps_log(str(path)):
@@ -36,6 +46,8 @@ def thermo_runs(path, column, expected_step, style=None, continuous=False):
         steps = table.Step.to_numpy(dtype=float)
         if not np.isfinite([steps, values]).all() or np.any(np.diff(steps) <= 0):
             raise ValueError("nonfinite thermo or non-increasing steps")
+        if not np.equal(steps, np.trunc(steps)).all():
+            raise ValueError("non-integer thermo step")
         extra = {}
         if continuous and result:
             if steps[0] != result[-1]["end_step"] or not np.isclose(
