@@ -82,11 +82,14 @@ def test_grid_selection_does_not_capture_coverage_only():
 def test_stdio_partial_page_and_repaired_grid(tmp_path):
     args = skill_example("chem-real-compute-orchestration", "chem_compute_research_orchestrate",
                          case="coverage-selectivity", reference="methods.md")
-    args.update(project_root=str(tmp_path), execute=True)
+    args.update(project_root=str(tmp_path))
+    args["available_resources"]["project_root"] = str(tmp_path)
     task = network()
-    args["available_resources"] = {"kinetic_task": task}
     with start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}) as proc:
         initialize_mcp(proc)
+        preview = call_mcp_tool(proc, "chem_compute_research_orchestrate", args, 2)
+        assert preview["plan"]["needs_information"] == ["kinetic_task_required"]
+        args.update(execute=True, available_resources={"kinetic_task": task})
         first = call_mcp_tool(proc, "chem_compute_research_orchestrate", args, 3)
         assert first["status"] == "partial_failed"
         assert not first["side_effects_executed"]

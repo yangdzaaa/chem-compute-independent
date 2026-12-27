@@ -8,6 +8,7 @@
 {
   "project_root": "/path/to/project",
   "research_question": "计算不同电位和 pH 下的覆盖度与选择性，不要提交",
+  "available_resources": {"project_root": "/path/to/project"},
   "execute": false
 }
 ```
