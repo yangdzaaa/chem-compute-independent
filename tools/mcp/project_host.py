@@ -191,17 +191,21 @@ def _monitor_openmm_checkpoints(arguments):
                 raise ValueError("OpenMM production segments contain a gap")
             latest_step = present[-1] if present else first
             latest = start
-            if present:
-                latest_directory = seed_directory / f"production-{latest_step:09}"
+            unchecked = []
+            parent = start["files"]["state.chk"]
+            for step in present:
+                latest_directory = seed_directory / f"production-{step:09}"
                 latest = checked_record(
                     latest_directory,
-                    identity, latest_step - protocol.segment_steps, latest_step,
+                    identity, step - protocol.segment_steps, step,
                     ("state.chk", "trajectory.trr", "thermo.tsv"),
                 )
-                if len(present) == 1 and latest.get("parent_checkpoint_sha256") not in (
-                    None, start["files"]["state.chk"]
-                ):
-                    raise ValueError("OpenMM first segment checkpoint parent mismatch")
+                if "parent_checkpoint_sha256" not in latest:
+                    unchecked.append(step)
+                elif latest["parent_checkpoint_sha256"] != parent:
+                    raise ValueError(f"OpenMM checkpoint parent mismatch at {latest_directory.name}")
+                parent = latest["files"]["state.chk"]
+            if present:
                 row["outputs"] = {name: {"path": str(latest_directory / name), "sha256": digest}
                                   for name, digest in latest["files"].items()}
             row.update(
@@ -210,6 +214,11 @@ def _monitor_openmm_checkpoints(arguments):
                 last_time_ps=latest_step * protocol.dt_ps,
                 checkpoint_sha256=latest["files"]["state.chk"],
                 production_segment_verified=bool(present),
+                checkpoint_chain={
+                    "status": "unrecorded_parents" if unchecked else "verified_parents",
+                    "unverified_parent_end_steps": unchecked,
+                    "bitwise_continuation_verified": False,
+                },
             )
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             row.update(status="output_unverified", diagnostic=str(exc))

@@ -237,10 +237,14 @@ For local OpenMM, use a lowercase task ID and pass the original seeds to the
 monitor. Call with `execute=false` to get the project's `output_dir` for the
 original runner. Set `execute=true` to verify existing checkpoints and bind the
 run to the task. Later calls can use the task ID alone.
-The monitor reports each replica's latest verified segment, native step and time
-in ps. A checkpoint records the saved state. Live process status and ensemble
-convergence remain unknown. Missing or damaged checkpoint files suppress
-continuation for the affected replica. Resume a returned seed with the original
+The monitor checks each completed segment in order against the recorded
+checkpoint, trajectory and thermodynamic file hashes. It reports the latest
+verified step and time in ps per replica. `checkpoint_chain.status=verified_parents`
+confirms the recorded parent links. For older segments, inspect
+`unrecorded_parents` and `unverified_parent_end_steps`. Neither proves bitwise
+continuation, a live process or ensemble convergence. Missing or damaged segments
+and inconsistent parent hashes suppress continuation for the affected replica.
+Resume a returned seed with the original
 coordinate, topology, protocol and output directory through `md_engine_openmm_run`.
 The runner verifies the full checkpoint chain before continuing. Binary
 checkpoints require a compatible OpenMM version, platform and system.

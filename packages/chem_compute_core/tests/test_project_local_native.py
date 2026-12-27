@@ -430,7 +430,34 @@ def test_project_monitor_tracks_real_openmm_checkpoints(native_case):
         batch_bytes = len(json.dumps(saved, ensure_ascii=False).encode())
         print(f"Saved monitor, 2 tasks: 2 calls {individual_ms:.1f} ms / {individual_bytes} B; "
               f"1 call {batch_ms:.1f} ms / {batch_bytes} B")
-        checkpoint = Path(continued["replicas"][0]["segments"][-1]["checkpoint_path"])
+        segments = continued["replicas"][0]["segments"]
+        checkpoint = Path(segments[-1]["checkpoint_path"])
+        before = Path(segments[0]["path"])
+        original = before.read_bytes()
+        before.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+        earlier_damage = call_mcp_tool(process, MONITOR, monitor, 23)
+        assert [r["status"] for r in earlier_damage["replicas"]] == ["output_unverified", "completed"]
+        assert earlier_damage["recovery"]["resume_seeds"] == []
+        before.write_bytes(original)
+        latest_record = checkpoint.with_name("record.json")
+        record = json.loads(latest_record.read_bytes())
+        latest_record.write_text(json.dumps({**record, "parent_checkpoint_sha256": "0" * 64}))
+        broken_chain = call_mcp_tool(process, MONITOR, monitor, 24)
+        assert broken_chain["replicas"][0]["status"] == "output_unverified"
+        assert "parent mismatch" in broken_chain["replicas"][0]["diagnostic"]
+        assert "outputs" not in broken_chain["replicas"][0]
+        assert broken_chain["recovery"]["resume_seeds"] == []
+        legacy_record = dict(record)
+        legacy_record.pop("parent_checkpoint_sha256")
+        latest_record.write_text(json.dumps(legacy_record))
+        legacy = call_mcp_tool(process, MONITOR, monitor, 25)
+        assert legacy["replicas"][0]["checkpoint_chain"]["status"] == "unrecorded_parents"
+        assert legacy["replicas"][0]["checkpoint_chain"]["unverified_parent_end_steps"] == [record["end_step"]]
+        latest_record.write_text(json.dumps(record))
+        verified = call_mcp_tool(process, MONITOR, monitor, 26)
+        assert verified["status"] == "completed"
+        assert verified["replicas"][0]["checkpoint_chain"]["status"] == "verified_parents"
+        assert verified["replicas"][0]["checkpoint_chain"]["bitwise_continuation_verified"] is False
         checkpoint.unlink()
         damaged = call_mcp_tool(process, MONITOR, monitor, 9)
         assert [row["status"] for row in damaged["replicas"]] == ["output_unverified", "completed"], damaged
