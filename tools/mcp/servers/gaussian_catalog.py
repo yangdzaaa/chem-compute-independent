@@ -477,7 +477,7 @@ def recovery_and_checkpoint_tools() -> list[ToolSpec]:
             ),
             ToolSpec(
                 name="gaussian_recovery_plan",
-                description="Generate ranked Gaussian recovery options from a failure class or log.",
+                description="Rank recovery options from one Gaussian log or a class alone. A class contradicting the log blocks all options.",
                 input_schema=audit_schema(
                     {"failure_class": {"type": "string"}, "path": {"type": "string"}}
                 ),
@@ -491,7 +491,7 @@ def recovery_and_checkpoint_tools() -> list[ToolSpec]:
             ),
             ToolSpec(
                 name="gaussian_rank_recovery_options",
-                description="Rank Gaussian recovery options for a failure class or log.",
+                description="Rank recovery options for one log or a class alone. Check observed and requested classes before applying changes.",
                 input_schema=audit_schema({"failure_class": {"type": "string"}}),
                 handler=toolkit.recovery_plan,
             ),

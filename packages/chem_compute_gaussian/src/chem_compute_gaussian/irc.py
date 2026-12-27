@@ -197,7 +197,7 @@ def _internal_optimization(previous, route, record):
     return opt["route"]
 
 
-def endpoint_record(segment, role, *, family_evidence=None, previous=None, invalid_thermal_fields=None):
+def endpoint_record(segment, role, *, family_evidence=None, previous=None, thermal_metadata=None):
     termination = re.search(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*", segment)
     if termination is None or re.search(
         r"Error termination|Optimization stopped|Convergence failure", segment, re.I
@@ -351,9 +351,9 @@ def endpoint_record(segment, role, *, family_evidence=None, previous=None, inval
             rf"Sum of electronic and thermal Free Energies\s*=\s*({NUMBER})(?=\s|$)",
         )
         thermal_matches = [re.findall(pattern, segment, re.I) for pattern in thermal_patterns]
-        if invalid_thermal_fields is None:
-            invalid_thermal_fields = parse_log_metadata(segment)["invalid_thermal_fields"]
-        invalid = set(invalid_thermal_fields)
+        if thermal_metadata is None:
+            thermal_metadata = parse_log_metadata(segment)
+        invalid = set(thermal_metadata["invalid_thermal_fields"])
         if invalid - {"thermal_correction_enthalpy_hartree", "sum_electronic_thermal_enthalpy_hartree"}:
             raise ValueError("gaussian_invalid_thermal_record")
         if role in ("stationary", "frequency") or any(thermal_matches):
@@ -363,6 +363,7 @@ def endpoint_record(segment, role, *, family_evidence=None, previous=None, inval
                 temperature=finite_number(thermal_matches[0][0]),
                 pressure=finite_number(thermal_matches[1][0]),
                 freeenergy=finite_number(thermal_matches[2][0]),
+                rotational_symmetry_number=thermal_metadata.get("rotational_symmetry_number"),
             )
         enthalpies = re.findall(rf"(?im)^[ \t]*Sum of electronic and thermal Enthalpies\s*=\s*({NUMBER})[ \t\r]*$", segment)
         enthalpy_corrections = re.findall(

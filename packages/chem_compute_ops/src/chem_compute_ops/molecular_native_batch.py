@@ -9,6 +9,47 @@ from chem_compute_core.molecular_analysis import finite, identity
 from chem_compute_core.molecular_irc import _rmsd
 
 
+def _grid_measure(grid, *, orbital=False):
+    """Validate the returned 3-D lattice before using its volume or sample count."""
+    error = "invalid_orbital_grid" if orbital else "invalid_rdg_grid"
+    dims = grid["dimensions"]
+    origin = grid["originBohr" if orbital else "origin"]
+    axes = grid["axesBohr" if orbital else "axes"]
+    if (
+        len(dims) != 3
+        or any(type(n) is not int or n < 2 for n in dims)
+        or len(axes) != 3
+        or any(len(row) != 3 or not all(map(finite, row)) for row in (origin, *axes))
+    ):
+        raise ValueError(error)
+    with np.errstate(over="ignore", invalid="ignore"):
+        volume = abs(float(np.linalg.det(axes)))
+    if not finite(volume) or volume == 0:
+        raise ValueError(error)
+    return math.prod(dims), volume
+
+
+def _orbital_norms(data, requested):
+    norms = {}
+    for entry in data:
+        orbital_id = entry["orbital"]["id"]
+        if orbital_id in norms:
+            raise ValueError("duplicate_orbital_result")
+        grid = entry["grid"]
+        size, volume = _grid_measure(grid, orbital=True)
+        if any(grid[key] != requested[key] for key in ("originBohr", "axesBohr", "dimensions")):
+            raise ValueError("orbital_grid_request_mismatch")
+        v = np.asarray(entry["values"], float).ravel()
+        if v.size != size or not np.isfinite(v).all():
+            raise ValueError("invalid_orbital_grid")
+        with np.errstate(over="ignore", invalid="ignore"):
+            norm = float(v @ v * volume)
+        if not finite(norm):
+            raise ValueError("invalid_orbital_grid")
+        norms[orbital_id] = norm
+    return norms
+
+
 def _charge_comparison(rows, spec, metadata):
     result = {"status": "blocked", "request": spec}
     try:
@@ -69,8 +110,10 @@ def _charge_comparison(rows, spec, metadata):
                 for atoms in (a_atoms, b_atoms)
             ]
             distance = _rmsd(numbers, *coords)
+            if not finite(distance):
+                raise ValueError("mapped_charge_geometry_mismatch")
             result["geometry_rmsd_angstrom"] = distance
-            if not finite(distance) or distance > limit:
+            if distance > limit:
                 raise ValueError("mapped_charge_geometry_mismatch")
         result.update(
             status="compared",
@@ -80,7 +123,7 @@ def _charge_comparison(rows, spec, metadata):
             delta_e=math.fsum(row["delta_e"] for row in lines),
             atoms=lines,
         )
-    except (ValueError, KeyError, TypeError, IndexError) as exc:
+    except (ValueError, KeyError, TypeError, IndexError, np.linalg.LinAlgError) as exc:
         result["reason"] = str(exc)
     return result
 
@@ -122,6 +165,8 @@ def _geometry_dependency(snapshot, inventory, spec):
     if len(geometry) != len(source) or geometry.numbers[order].tolist() != numbers:
         raise ValueError("native_geometry_atom_order_mismatch")
     coords = np.asarray([atom["positionBohr"] for atom in source]) * Bohr
+    if not np.isfinite(coords).all() or not np.isfinite(geometry.positions).all():
+        raise ValueError("native_geometry_mismatch")
     distance = _rmsd(numbers, coords, geometry.positions[order])
     if not finite(distance) or distance > limit:
         raise ValueError("native_geometry_mismatch")
@@ -223,12 +268,18 @@ def batch(service, request):
                     if response.get("status") != "ok":
                         raise ValueError(str(response.get("blockers")))
                     doc = response["result"]
+                    if doc.get("family", family) != family or doc.get("status", "analyzed") != "analyzed":
+                        raise ValueError("native_analysis_mismatch")
                     if doc["source_sha256"] != expected:
                         raise ValueError("source_changed")
                     reused_checks += int(response.get("analysis_reused") is True)
                     check.update(analysis_id=doc["analysis_id"], artifacts=doc.get("artifacts", []))
                     data = doc["result"]
                     if family == "wavefunction":
+                        if data.get("sourceRevision", expected) != expected:
+                            raise ValueError("source_changed")
+                        if data.get("method", method) != method or data.get("kind", "charges") != "charges":
+                            raise ValueError("charge_method_mismatch")
                         atoms = data["atoms"]
                         if any(not finite(atom["value"]) for atom in atoms):
                             raise ValueError("nonfinite_atomic_charge")
@@ -247,21 +298,17 @@ def batch(service, request):
                         ):
                             raise ValueError("charge_sum_mismatch")
                     elif family == "orbitals":
-                        norms = {}
-                        for entry in data:
-                            grid = entry["grid"]
-                            v = np.asarray(entry["values"], float).ravel()
-                            if len(v) != math.prod(grid["dimensions"]) or not np.isfinite(v).all():
-                                raise ValueError("invalid_orbital_grid")
-                            norms[entry["orbital"]["id"]] = float(
-                                v @ v * abs(np.linalg.det(grid["axesBohr"]))
-                            )
+                        norms = _orbital_norms(data, spec["grid"])
                         check["norms"] = norms
                         if set(norms) != set(ids) or any(
                             abs(v - 1) > spec["norm_tolerance"] for v in norms.values()
                         ):
                             raise ValueError("orbital_grid_norm_mismatch")
                     else:
+                        if "stamp" in data and data["stamp"]["sourceRevision"] != expected:
+                            raise ValueError("source_changed")
+                        if data.get("method", "rdg") != "rdg":
+                            raise ValueError("rdg_mapping_mismatch")
                         rdg, mapping = data["fields"]["rdg"], data["mapping"]
                         if rdg["grid"] != mapping["grid"] or rdg["atoms"] != mapping["atoms"]:
                             raise ValueError("rdg_mapping_mismatch")
@@ -273,7 +320,7 @@ def batch(service, request):
                             for a in rdg["atoms"]
                         ] != [(a["sourceIndex"], a["element"]) for a in charges["atoms"]]:
                             raise ValueError("charge_field_atom_mismatch")
-                        n = math.prod(rdg["grid"]["dimensions"])
+                        n, _ = _grid_measure(rdg["grid"])
                         for field in (rdg, mapping):
                             values = np.asarray(field["valuesBinary"], float)
                             if values.size != n or not np.isfinite(values).all():

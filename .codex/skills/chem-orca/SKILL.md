@@ -101,6 +101,20 @@ ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准�
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"sources":[{"engine":"orca","path":"water-nmr.out","kind":"nmr","method":"B3LYP","basis":"def2-SVP","fwhm":0.1,"element":"H","reference_name":"TMS","reference_ppm":31,"reference_method":"B3LYP","reference_basis":"def2-SVP","expected_sha256":"<日志摘要>","wavefunction_path":"water.fchk","wavefunction_sha256":"<波函数摘要>","assignment_evidence":"同源有序原子","native_assignments":[{"result_path":"water-charges.json","result_sha256":"<报告摘要>","index":0,"source_index":2}]}]}}}
 ```
 
+用 Gaussian Skill 的 `water_molden` 接续验证 GFN2-xTB 初始优化结构和波函数。把回包中两个实际摘要填入下例。这份水样本的占据数合计 8，最高占据轨道为 `restricted:4`。其他波函数先读取各自的占据数和轨道编号。若继续用 CREST 搜索，需为筛选后的几何重新生成波函数。
+
+```json mcp=visualization_molecular_analysis case=xtb_native_crosscheck
+{"project_root":"/path/to/project","operation":"multiwfn","family":"crosscheck","resources":{"threads":1,"memoryBudgetBytes":536870912},"parameters":{"detail":"compact","sources":[{"path":"prepare/xtb/molden.input","sha256":"<wavefunction.sha256>","charge":0,"represented_electron_count":8,"charge_tolerance":0.00001,"charge_method":"hirshfeld","orbital_ids":["restricted:4"],"norm_tolerance":0.05,"grid":{"originBohr":[-6,-6,-6],"axesBohr":[[0.4,0,0],[0,0.4,0],[0,0,0.4]],"dimensions":[31,31,31]},"quality":{"mode":"dimensions","dimensions":[20,20,20]},"geometry":{"path":"prepare/xtb/xtbopt.xyz","sha256":"<wavefunction.geometry_sha256>","max_rmsd_angstrom":0.0001}}]}}
+```
+
+逐项核对电荷方案、来源修订、轨道编号及积分网格。分析状态、方法或来源冲突、重复轨道、网格不一致或含非有限数时，回查对应 `checks[].reason`。核实输入和产物版本后重新生成有问题的项目。其余通过的项目保留，`reused_checks` 只计复用，`consistent` 只说明这些检查一致。若涉及构象或方法比较，另核对模型、原子映射与态。
+
+用下例回查水的 HF/STO-3G 热化学，同一来源自参照只检验记账。取优化后热化学段 `Point Group` 行的 `Symmetry Number`，忽略备选 `sn=` 表。可选的正整数 `expected_rotational_symmetry_number` 要与该构象打印值一致。缺失或冲突时先核对几何、同位素和计算设定，按需重算频率。报告保留 `printed_g_hartree` 与 `rotational_symmetry_number`，未知值留空。对称数与构象简并度分别处理。跨引擎 `compare` 要求对应构象的约定一致。
+
+```json mcp=visualization_molecular_analysis case=water_symmetry
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"reaction_free_energies","engine":"orca","parameters":{"method":"HF","basis":"STO-3G","environment":"gas","temperature_k":298.15,"reference":"1atm","target":"1M","include_enthalpy_evidence":true,"species":{"water":{"atomnos":[8,1,1],"charge":0,"multiplicity":1,"role":"minimum","conformers":[{"path":"water.out","degeneracy":1,"expected_rotational_symmetry_number":2}]}},"reactions":[{"label":"self-reference","reactants":{"water":1},"products":{"water":1}}]}}}
+```
+
 ```json mcp=visualization_molecular_analysis case=native_crosscheck
 {"project_root":"/path/to/project","operation":"multiwfn","family":"crosscheck","resources":{"threads":1,"memoryBudgetBytes":536870912},"parameters":{"detail":"compact","sources":[{"path":"water.fchk","charge":0,"represented_electron_count":10,"charge_tolerance":0.00001,"charge_method":"hirshfeld","orbital_ids":["restricted:5"],"norm_tolerance":0.05,"grid":{"originBohr":[-6,-6,-6],"axesBohr":[[0.4,0,0],[0,0.4,0],[0,0,0.4]],"dimensions":[31,31,31]},"quality":{"mode":"dimensions","dimensions":[20,20,20]}}]}}
 ```

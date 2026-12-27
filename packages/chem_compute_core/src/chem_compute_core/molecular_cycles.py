@@ -95,7 +95,8 @@ def _ensemble_models(run):
 
     return [
         (c["species"], c["degeneracy"], c["energy_scope"], c.get("layer_model"),
-         "fragments" in c, c.get("quasi_rrho_printed", False), rotor_signature(c))
+         "fragments" in c, c.get("quasi_rrho_printed", False), rotor_signature(c),
+         c.get("rotational_symmetry_number"))
         for c in run["conformers"]
     ]
 

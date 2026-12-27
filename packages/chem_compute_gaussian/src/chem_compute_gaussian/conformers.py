@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any, cast
@@ -13,7 +14,7 @@ from chem_compute_core.local_installation import read_local_installation
 from chem_compute_core.local_process import local_science_environment, run_local_process
 from chem_compute_core.runtime_support import ToolSpec, object_schema
 
-from chem_compute_gaussian.toolkit import render_gaussian_input
+from chem_compute_gaussian.toolkit import checkpoint_geometry_mode, render_gaussian_input
 
 
 def tools() -> Any:
@@ -29,6 +30,10 @@ def tools() -> Any:
                     "charge": {"type": "integer"},
                     "multiplicity": {"type": "integer", "minimum": 1},
                     "search": {"type": "boolean"},
+                    "threads": {
+                        "type": "integer", "minimum": 1, "maximum": 2, "default": 2,
+                        "description": "Thread budget for each sequential xTB and CREST stage.",
+                    },
                     "export_molden": {
                         "type": "boolean",
                         "description": "Write GFN2-xTB Molden for the initial optimized geometry, before CREST.",
@@ -93,6 +98,17 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
     electrons = int(molecule.numbers.sum()) - charge
     if electrons < multiplicity - 1 or (electrons - multiplicity + 1) % 2:
         raise ValueError("charge_multiplicity_electron_parity_mismatch")
+    route = arguments.get("gaussian_route")
+    if route is not None and (
+        not route.strip().lstrip("#").strip()
+        or "\n" in route or "\r" in route
+        or checkpoint_geometry_mode(route)
+        or re.search(r"\bguess\s*=?\s*(?:\([^()]*\bread\b|read\b)", route, re.I)
+    ):
+        raise ValueError("conformer_single_cartesian_route_required")
+    threads = arguments.get("threads", 2)
+    if type(threads) is not int or threads not in (1, 2):
+        raise ValueError("conformer_budget_out_of_range")
     _config_path, _config, facts = read_local_installation()
     native = {item["name"]: item for item in facts["native_tools"]}
     search = arguments.get("search", True)
@@ -121,7 +137,7 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
         "--uhf",
         str(multiplicity - 1),
         "--parallel",
-        "2",
+        str(threads),
     ]
     if arguments.get("export_molden"):
         xtb_command.append("--molden")
@@ -143,7 +159,7 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
             "--uhf",
             str(multiplicity - 1),
             "-T",
-            "2",
+            str(threads),
             "-xnam",
             native["xtb"]["launcher"],
         ])
@@ -155,7 +171,7 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
         "charge": charge,
         "multiplicity": multiplicity,
         "commands": commands,
-        "resource_limits": {"cpu_threads": 2, "timeout_per_stage_seconds": timeout},
+        "resource_limits": {"cpu_threads": threads, "timeout_per_stage_seconds": timeout},
         "publication_ready": False,
         "stages": [],
         "source_mode": "preview",
@@ -177,7 +193,7 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
     def execute(name: Any, command: Any, directory: Any) -> Any:
         try:
             completed = run_local_process(
-                command, timeout=timeout, cwd=directory, env=local_science_environment()
+                command, timeout=timeout, cwd=directory, env=local_science_environment(threads)
             )
         except subprocess.TimeoutExpired as exc:
             record(name, directory, None, exc.stdout, exc.stderr, timed_out=True)
@@ -223,6 +239,7 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
     if "GEOMETRY OPTIMIZATION CONVERGED" not in xtb_stdout.upper():
         raise ValueError("xtb_optimization_not_converged")
     best = xtb_dir / "xtbopt.xyz"
+    optimized_revision = _revision(best)
     optimized = cast(Atoms, read(best))
     require_ordered_geometry(optimized)
     if arguments.get("export_molden"):
@@ -232,6 +249,7 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
         from ase.units import Bohr
         from chem_compute_core.multiwfn_backend import inspect_wavefunction
 
+        wave_revision = _revision(wave)
         meta = inspect_wavefunction(wave)
         if [a["atomicNumber"] for a in meta["atoms"]] != optimized.numbers.tolist():
             raise ValueError("xtb_molden_atom_order_mismatch")
@@ -242,20 +260,28 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
         if any(not math.isfinite(d) or d > 1e-5 for d in distances):
             raise ValueError("xtb_molden_geometry_mismatch")
         occupations = [o["occupation"] for o in meta["orbitals"]]
+        wave_digest = _digest(wave)
+        geometry_digest = _digest(best)
+        if _revision(wave) != wave_revision:
+            raise ValueError("xtb_molden_changed_during_read")
+        if _revision(best) != optimized_revision:
+            raise ValueError("xtb_geometry_changed_during_read")
         result["wavefunction"] = {
             "max_coordinate_error_angstrom": max(distances),
             "occupation_sum": math.fsum(occupations),
             "fractional_occupations": any(abs(v-round(v)) > 1e-7 for v in occupations),
             "format": "molden",
             "path": str(wave),
-            "sha256": _digest(wave),
-            "geometry_sha256": _digest(best),
+            "sha256": wave_digest,
+            "geometry_sha256": geometry_digest,
             "scope": "xtb_before_crest",
             "method": "GFN2-xTB",
         }
     ensemble = best
     frames = iter([optimized])
     if search:
+        if _revision(best) != optimized_revision:
+            raise ValueError("xtb_geometry_changed_during_read")
         crest_dir = workdir / "crest"
         crest_dir.mkdir()
         write(crest_dir / "input.xyz", optimized, format="xyz")
@@ -264,7 +290,7 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
             raise ValueError("crest_normal_termination_not_found")
         ensemble = crest_dir / "crest_conformers.xyz"
         frames = iread(ensemble, index=":")
-    ensemble_revision = _revision(ensemble)
+    ensemble_revision = _revision(ensemble) if search else optimized_revision
     ensemble_sha256 = _digest(ensemble)
     retained: list[Atoms] = []
     clusters = []
@@ -292,7 +318,7 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
     output = workdir / "candidates.extxyz"
     write(output, retained, format="extxyz")
     gaussian_inputs = []
-    if route := arguments.get("gaussian_route"):
+    if route:
         for index, frame in enumerate(retained):
             coordinates = "\n".join(
                 f"{s} {x:.12f} {y:.12f} {z:.12f}"

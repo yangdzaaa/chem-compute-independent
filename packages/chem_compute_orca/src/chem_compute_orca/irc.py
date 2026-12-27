@@ -18,6 +18,7 @@ from .results import (
     electronic_route,
     final_energy_records,
     negative_rotational_entropy,
+    printed_symmetry_number,
     printed_vibrations,
     thermal_records,
     without_credits,
@@ -317,7 +318,8 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
             printed.setdefault(label, []).append((number, unit))
         fields = {"temperature": "k", "pressure": "atm", "final gibbs free energy": "eh"}
         if role in ("stationary", "frequency") or fields.keys() & printed.keys():
-            if len(re.findall(r"(?im)^[ \t]*THERMOCHEMISTRY\s+AT\b", thermal)) > 1 or any(
+            blocks = re.split(r"(?im)^[ \t]*THERMOCHEMISTRY\s+AT\b", thermal, maxsplit=2)
+            if len(blocks) > 2 or any(
                 len(printed.get(label, [])) != 1 or printed[label][0][1] != unit
                 for label, unit in fields.items()
             ):
@@ -326,6 +328,7 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
                 temperature=printed["temperature"][0][0],
                 pressure=printed["pressure"][0][0],
                 freeenergy=printed["final gibbs free energy"][0][0],
+                rotational_symmetry_number=printed_symmetry_number(blocks[-1]),
             )
         enthalpies = set(printed.get("total enthalpy", []))
         if len(enthalpies) == 1:
