@@ -1041,7 +1041,9 @@ def tools() -> list[ToolSpec]:
             name="pyprocar_band_dos_render",
             description=(
                 "Plan pyprocar rendering or use parse_only observation to read native PROCAR bands "
-                "by one-based atom, exact orbital header, and optional one-based k-point and band indices."
+                "by one-based atom, exact orbital header, and optional one-based k-point and band indices. "
+                "compare_xml reports XML filling converted to the PROCAR convention for comparison only "
+                "(factor two for scalar ISPIN=1, one for collinear spin channels and spinors)."
             ),
             input_schema=object_schema(
                 {

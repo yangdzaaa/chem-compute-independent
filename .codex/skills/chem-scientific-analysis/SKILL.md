@@ -31,6 +31,14 @@ For ELF, Hirshfeld, orbitals, wavefunctions, vibrations, NEB and phonons discove
 
 ### 项目来源与电荷核验
 
+用实际 `PROCAR` 与同一任务的 `vasprun.xml` 复核投影时，替换路径、两个 SHA-256、费米能和所选原子及轨道。静态网格只能报告采样带隙，绘制高对称路径能带还需要路径计算。下例用 `observation` 直接读取文件。默认入口只探测 PyProcar 和输入，不能由此推断已经生成图片。
+
+```json mcp=pyprocar_band_dos_render case=procar_xml_scalar
+{"server":"electronic-post","tool":"pyprocar_band_dos_render","arguments":{"workdir":"/path/to/project/scf","parse_only":true,"observation":{"source":{"id":"scf","path":"PROCAR","source_sha256":"0000000000000000000000000000000000000000000000000000000000000000"},"atom":1,"orbital":"py","fermi_ev":6.20746339,"compare_xml":{"source":{"id":"scf","path":"vasprun.xml","source_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}}}}}
+```
+
+标量 `ISPIN=1` 的 PROCAR 占据包含两个自旋。比较时把 XML 的每自旋占据乘二，分自旋或非共线分量保持原值，查看 `xml_to_procar_factor`。原始占据与 k 点权重分别保留。比较容限计入 XML 四位与 PROCAR 八位小数的舍入。超差时核对来源、k 点顺序和自旋，不能通过拟合倍率消除差异。数值吻合不能独立证明同源。使用 Sumo 读取 DOS 时显式设置 `adjust_fermi=False` 才能按原始费米能对照，标注轨道投影与全胞总量。
+
 读取已有 VASP Bader 分区时，先按原计算目录核查 ACF.dat 的原子顺序、坐标、电子布居和真空电子数。遇到 `invalid_acf_row` 或 `invalid_acf_summary` 时从同一计算恢复完整原件，重读配对数据。不能把距离或原子体积当作缺失布居。`electron_balance_status=unknown` 表示无法独立闭合电子数。净电荷还需要对应原子顺序的价电子参照。
 
 ```json mcp=bader_run_and_parse case=acf_readback
@@ -44,6 +52,14 @@ For ELF, Hirshfeld, orbitals, wavefunctions, vibrations, NEB and phonons discove
 下例用后文的受控 H₂ 检查电荷。换成实际文件时对照原子顺序、坐标、总电荷、轨道占据和 `spinAvailable`。有独立自旋表时核对每行 α−β、两通道总数与导出电荷。仅有自旋求和的数据不能补零。Hirshfeld-I 缺少径向密度或未收敛时，先核对缺项与参考态，不自动启动上游计算。
 
 原生线程和内存统一用顶层 `resources` 声明。Hirshfeld-I 复用还核对本体系参与计算的径向密度文件。若准备中参考发生变化，重新请求，记录新的 `atomicDensityRevision`。普通 Mulliken 电荷不读取激发态伴随文件。
+
+Hirshfeld-I 需要各元素不同荷态的球平均密度。按 Multiwfn 手册 3.9.13 和 4.7.4 核查与可执行文件同目录的 `atmrad` 或 `examples/atmrad`。原生程序明确请求的文件优先。若仅有通用报错，返回的常用参考态缺项用于查找数据，不代表迭代必然会用到全部荷态。不得用分子密度、普通 Hirshfeld 的中性原子参考或任意零密度替代。
+
+Multiwfn 2026.7.15 的 `fdens_rad` 按内置坐标插值。用原生 `atmwfn2atmrad` 从对应原子态波函数生成参考，保留内置 200 点网格的前 4–200 点。完全剥离电子的荷态可用零点记录。半径递增但网格不符的文件仍会被排除。核查参考态与方法后重试。
+
+```json mcp=visualization_molecular_analysis case=iterative_charge
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"multiwfn","source_path":"oh.fchk","family":"wavefunction","native_operation":"run","parameters":{"kind":"charges","method":"hirshfeld-i"},"resources":{"threads":1,"memoryBudgetBytes":1258291200}}}
+```
 
 ```json mcp=visualization_molecular_analysis case=native_charge
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"multiwfn","source_path":"h2.molden","family":"wavefunction","native_operation":"run","parameters":{"kind":"charges","method":"mulliken"},"resources":{"threads":1,"memoryBudgetBytes":536870912}}}

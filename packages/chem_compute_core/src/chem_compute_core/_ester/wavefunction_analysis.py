@@ -54,12 +54,18 @@ def prepare_hirshfeld_densities(executable,metadata,work,required=True):
                 raw=file.read_bytes()
                 lines=raw.decode('ascii').splitlines();count=int(lines[0]);previous=-1.
                 stripped=file.name==f'{match[1]}+{SYMBOLS.index(match[1])}.rad'
-                if (count<2 and not (count==0 and stripped)) or len(lines)!=count+1: raise ValueError('point count')
-                for line in lines[1:]:
+                # Multiwfn population.f90 reads densities into 200 entries,
+                # ignoring the radius column. fdens_rad uses genatmradpos
+                # and lagintpol uses four points. Only tail truncation is valid.
+                if (not 4<=count<=200 and not (count==0 and stripped)) or len(lines)!=count+1: raise ValueError('point count')
+                for index,line in enumerate(lines[1:],1):
                     parts=line.split()
                     if len(parts)!=2: raise ValueError('columns')
                     radius,density=map(_number,parts)
                     if not all(map(math.isfinite,(radius,density))) or radius<=previous or density<0: raise ValueError('radial data')
+                    x=math.cos((201-index)*math.pi/201)
+                    if not math.isclose(radius,(1+x)/(1-x),rel_tol=1e-8,abs_tol=1e-12):
+                        raise ValueError('incompatible native radial grid')
                     previous=radius
             except (ValueError,IndexError,OSError):
                 invalid.add(file.name)
@@ -83,13 +89,18 @@ def prepare_hirshfeld_densities(executable,metadata,work,required=True):
         parameters['unusableAtomicDensityFiles']=', '.join(sorted(invalid))
     return parameters if required else (parameters,missing)
 
-def hirshfeld_missing_reference(output):
-    missing_reference=re.compile(r'upstream-disabled|(?:radial|atomic density).*(?:not found|missing)|(?:invoke|running|calling|launching) Gaussian|(?:not found|cannot open|does not exist).*\.rad|\.rad.*(?:not found|cannot open|does not exist)',re.I)
+def hirshfeld_missing_reference(output, missing=()):
+    missing_reference=re.compile(r'upstream-disabled|(?:radial|atomic density).*(?:not found|missing)|(?:invoke|running|calling|launching) Gaussian|(?:not found|cannot open|does not exist).*\.rad|\.rad.*(?:not found|cannot open|does not exist|needed but was not prepared)',re.I)
     lines=[line for line in output.splitlines() if missing_reference.search(line)]
     if not lines:
         return None
     detail='、'.join(sorted(set(re.findall(r'\b[A-Z][a-z]?(?:_0|[+-]\d+)\.rad\b','\n'.join(lines)))))
-    return 'Hirshfeld-I 本次需要额外原子径向密度参考'+('：'+detail if detail else '')+'。可提供已有 atmrad 数据，或另行确认参考补算。'
+    if detail:
+        return 'Hirshfeld-I 缺少原生程序请求的径向密度文件：'+detail+'。请核对 atmrad 参考态。'
+    # The fallback list is an inventory of unstaged states. An iteration
+    # may need only some of them. Never infer which one triggered Gaussian.
+    inventory='常用参考态中未找到有效文件：'+'、'.join(missing)+'。' if missing else ''
+    return 'Hirshfeld-I 本次需要额外原子径向密度参考。'+inventory+'可提供已有 atmrad 数据，或另行确认参考补算。'
 
 def hirshfeld_convergence(output):
     converged=re.search(r'All atomic charges have converged to criterion of\s*('+NUMBER+r')',output)
@@ -411,7 +422,7 @@ def analyze(request,progress=None,evidence_callback=None):
             answers=menus.get(method,[])
             if method=='resp': dialogue=RespDialogue()
             if method=='hirshfeld-i':
-                density_parameters,_=prepare_hirshfeld_densities(executable,metadata,work,required=False)
+                density_parameters,missing_states=prepare_hirshfeld_densities(executable,metadata,work,required=False)
                 if request.get('referenceIdentity', density_parameters) != density_parameters:
                     raise OrbitalError('analysis-atomic-density-changed', 'Hirshfeld-I atomic references changed during preparation. Retry with the current references.')
                 # Even if a future native version requests an unexpected state,
@@ -441,12 +452,12 @@ def analyze(request,progress=None,evidence_callback=None):
             except OrbitalError:
                 if kind=='charges' and method=='hirshfeld-i' and (work/'native-output.txt').is_file():
                     log=(work/'native-output.txt').read_text(encoding='utf-8',errors='replace')
-                    issue=hirshfeld_missing_reference(log)
+                    issue=hirshfeld_missing_reference(log,missing_states)
                     if issue: raise OrbitalError('analysis-atomic-density',issue)
                 raise
         report_progress(progress,'parse',stageId='analysis-result')
         if kind=='charges' and method=='hirshfeld-i' and 'All atomic charges have converged' not in output:
-            issue=hirshfeld_missing_reference(output)
+            issue=hirshfeld_missing_reference(output,missing_states)
             if issue: raise OrbitalError('analysis-atomic-density',issue)
         version=re.search(r'Version\s+([^\n]+)',output); threads=re.search(r'Number of parallel threads:\s*(\d+)',output)
         if not version or not threads or int(threads[1])!=resources['threads']: raise OrbitalError('analysis-backend','Native version/actual thread count could not be verified.')
