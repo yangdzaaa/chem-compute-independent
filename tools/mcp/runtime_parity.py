@@ -19,6 +19,15 @@ from typing import Any
 
 _verified_digests: dict[tuple[Path, Path], str] = {}
 DISCOVERY_TOOL = "chem_compute_list_tools"
+# The installer uses this exact top-level list for the slim managed layout.
+PACKAGING_SCRIPTS = ("install_portable_mcp.py", "manage_portable_mcp.py")
+MANAGED_RELOCATIONS = {
+    "manage_portable_mcp.py": "manage.py",
+    "portable-requirements.in": "requirements.in",
+    "portable-requirements.lock": "requirements.txt",
+}
+MANAGED_OMISSIONS = (*MANAGED_RELOCATIONS, "install_portable_mcp.py", "portable-extras",
+                     "install_local_codex_mcp.ps1", "README.md")
 
 
 def _hash_inventory(hashes: dict[str, str]) -> str:
@@ -66,19 +75,41 @@ def runtime_content_sha256(runtime_root: Path, packages_root: Path) -> str:
     verified = _verified_digests.get((runtime_root, packages_root))
     if verified is not None:
         return verified
-    hashes = {"tools/mcp/" + name: digest for name, digest in file_hashes(runtime_root, "*.py").items()}
+    hashes = {
+        "tools/mcp/" + name: digest for name, digest in file_hashes(runtime_root, "*.py").items()
+        if name not in PACKAGING_SCRIPTS
+    }
     for source in sorted(packages_root.glob("*/src")):
         prefix = source.relative_to(packages_root).as_posix() + "/"
         hashes.update({prefix + name: digest for name, digest in file_hashes(source, "*.py").items()})
     return _hash_inventory(hashes)
 
 
-def compare_runtime_files(source_root: Path, installed_root: Path) -> dict[str, Any]:
+def compare_runtime_files(source_root: Path, installed_root: Path, *, managed: bool = False) -> dict[str, Any]:
     """Compare source and installed ``tools/mcp`` bytes without side effects."""
     source = file_hashes(source_root)
     installed = file_hashes(installed_root)
+    packaging_only = []
+    duplicates = set()
+    if managed:
+        # Compare the actual manager and dependency files at their deployed locations.
+        for name, location in MANAGED_RELOCATIONS.items():
+            if name in installed:
+                duplicates.add(name)
+                del installed[name]
+            path = installed_root.parents[1] / location
+            if path.is_file() and not path.is_symlink():
+                installed[name] = _sha256(path)
+        for name in sorted(source.keys() - installed.keys()):
+            if name in MANAGED_RELOCATIONS:
+                continue
+            if name in MANAGED_OMISSIONS or (
+                name.startswith("portable-extras/") and name.endswith((".in", ".lock"))
+            ):
+                packaging_only.append(name)
+                del source[name]
     missing = sorted(set(source) - set(installed))
-    unexpected = sorted(set(installed) - set(source))
+    unexpected = sorted((set(installed) - set(source)) | duplicates)
     drifted = sorted(
         name for name in set(source) & set(installed) if source[name] != installed[name]
     )
@@ -89,6 +120,7 @@ def compare_runtime_files(source_root: Path, installed_root: Path) -> dict[str, 
         "missing": missing,
         "unexpected": unexpected,
         "drifted": drifted,
+        "packaging_only": packaging_only,
         "source_sha256": hashlib.sha256(
             json.dumps(source, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest(),
@@ -314,7 +346,10 @@ def main(argv: list[str] | None = None) -> int:
     source_path = source_process.get("runtime_root")
     installed_path = installed_process.get("runtime_root")
     if source_path and installed_path:
-        report = compare_runtime_files(Path(source_path), Path(installed_path))
+        report = compare_runtime_files(
+            Path(source_path), Path(installed_path),
+            managed=installed_process.get("managed_release") is True and installed_process.get("status") == "ok",
+        )
     else:
         report = {"status": "unverified", "error_code": "runtime_probe_origin_unavailable"}
     report["source_process"] = source_process

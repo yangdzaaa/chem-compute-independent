@@ -1433,6 +1433,10 @@ This is execution evidence for the stated MCP or SSH/operator path only. It does
 
 ## Current MCP Capability Checks
 
+For a managed release, `packaging_only` lists deliberately omitted installation files.
+Check the remapped manager and dependency files for drift. A runtime digest match
+does not replace the full installation integrity check or a fresh MCP handshake.
+
 Do not keep a fixed list of supposedly missing tools in this skill. Recheck the live router catalog and operation schema for each task. A registered audit tool may report a gate without being wired into submission; distinguish an explicit audit result from an enforced prepare/submit blocker. If a needed operation is genuinely absent, record the concrete gap and continue through an already authorized direct execution path for ordinary work when possible. Keep `controlled` workflow gates intact.
 
 For an installation check, use the target interpreter with `-I launch.py --verify-install` and read the integrity and import fields. Check `affected_file` for payload errors and reinstall from the trusted source if a file is missing or changed. Use a fresh directory if an overwrite reports an unmanaged resource. For runtime acceptance, start the temporary copy with `-I launch.py`, run SDK `initialize` and discover the tools below. Schema reuse tokens are scoped to the running deployment and project. After moving or switching a release, request complete definitions if the old token no longer matches. A manager switch affects subsequent launches. Verify the server identity in a fresh process before relying on the new release. The installation check and constructed fixture calls establish software behavior. Run-specific numerical convergence and scientific qualification require their own evidence.

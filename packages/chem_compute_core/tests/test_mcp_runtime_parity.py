@@ -86,6 +86,40 @@ def test_runtime_parity_matches_identical_file_trees(tmp_path: Path) -> None:
     assert compare_runtime_files(source, installed)["status"] == "match"
 
 
+def test_managed_parity_keeps_strict_integrity_and_does_not_hide_missing_code(tmp_path):
+    from tools.mcp import install_portable_mcp as installer
+
+    source = Path(__file__).parents[3] / "tools/mcp"
+    release = installer.install(tmp_path / "releases/local", managed=True)
+    installed = release / "tools/mcp"
+    probe = probe_new_process(release, include_origin=True, include_binding=True)
+    assert probe["status"] == "ok"
+    assert probe["managed_release"] is True
+    assert probe["runtime_content_sha256"] == runtime_content_sha256(source, source.parents[1] / "packages")
+    assert probe["runtime_content_sha256"] == runtime_content_sha256(installed, release / "packages")
+    assert compare_runtime_files(source, installed)["status"] == "drift"
+    report = compare_runtime_files(source, installed, managed=True)
+    assert report["status"] == "match"
+    assert "install_portable_mcp.py" in report["packaging_only"]
+    assert report["source_sha256"] == report["installed_sha256"]
+    assert not (installed / "portable-extras").exists()
+
+    # Only a specific top-level packaging path is optional. A handler with
+    # the same basename, or a changed deployed manager, must still fail.
+    (installed / "servers" / "install_portable_mcp.py").write_bytes(b"unexpected")
+    (installed / "mcp_catalog.py").unlink()
+    (release / "manage.py").write_bytes(b"changed")
+    (installed / "manage_portable_mcp.py").write_bytes((source / "manage_portable_mcp.py").read_bytes())
+    (release / "requirements.in").unlink()
+    (release / "requirements.txt").write_bytes(b"changed")
+    changed = compare_runtime_files(source, installed, managed=True)
+    assert changed["status"] == "drift"
+    assert changed["unexpected"] == ["manage_portable_mcp.py", "servers/install_portable_mcp.py"]
+    assert changed["missing"] == ["mcp_catalog.py", "portable-requirements.in"]
+    assert changed["drifted"] == ["manage_portable_mcp.py", "portable-requirements.lock"]
+    assert probe_new_process(release)["status"] == "error"
+
+
 def test_runtime_identity_includes_extracted_handlers_and_engine_sources(tmp_path: Path) -> None:
     runtime = tmp_path / "tools" / "mcp"
     source = tmp_path / "packages" / "engine" / "src"

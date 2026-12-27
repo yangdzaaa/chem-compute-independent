@@ -13,7 +13,7 @@ from runtime_parity import runtime_content_sha256
 import chem_compute_core
 
 
-def main(*, binding: dict[str, str] | None = None) -> int:
+def main(*, binding: dict[str, str] | None = None, managed: bool = False) -> int:
     router = Path(mcp_server.__file__).resolve()
     core = Path(chem_compute_core.__file__).resolve()
     if not router.is_relative_to(RUNTIME_ROOT) or not core.is_relative_to(PROJECT_ROOT / "packages"):
@@ -22,6 +22,8 @@ def main(*, binding: dict[str, str] | None = None) -> int:
         json.dumps(
             {
                 "server_version": mcp_server.runtime_server_version(),
+                **({"managed_release": True} if managed and binding and
+                   os.environ.get("CHEM_COMPUTE_RUNTIME_PROBE_BINDING") == "1" else {}),
                 "runtime_content_sha256": runtime_content_sha256(
                     RUNTIME_ROOT, PROJECT_ROOT / "packages"
                 ),

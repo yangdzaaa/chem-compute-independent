@@ -25,6 +25,11 @@ SOURCE_ROOT = Path(__file__).resolve().parents[2]
 RUNTIME_LOCK_SUFFIX = ".runtime-lock.sqlite3"
 REDIRECT_MARKER = "# chem.compute.portable-manager-entry.v1"
 MANAGED_RELEASE_MARKER = ".chem-compute-managed-release"
+_PARITY = Path(__file__).resolve().with_name("runtime_parity.py")
+if _PARITY.resolve() != _PARITY or not _PARITY.is_file():
+    raise ValueError("portable_source_missing_or_unsafe:tools/mcp/runtime_parity.py")
+_POLICY = runpy.run_path(str(_PARITY))
+_PACKAGING_SCRIPTS = tuple("tools/mcp/" + name for name in _POLICY["PACKAGING_SCRIPTS"])
 WORKBENCH_ASSETS = (
     "analysis.html",
     "analysis.js",
@@ -184,7 +189,7 @@ for relative, expected in files.items():
         fail("installed_file_integrity_failed", manifest_verified=True, relative=relative)
     verified_bytes += size
     if relative.endswith(".py"):
-        if relative.startswith("tools/mcp/"):
+        if relative.startswith("tools/mcp/") and relative not in @PACKAGING_SCRIPTS@:
             runtime_files[relative] = expected["sha256"]
         elif relative.startswith("packages/"):
             parts = relative.split("/", 3)
@@ -345,7 +350,7 @@ elif sys.argv[1:2] == ["--cli"]:
     app()
 elif probe_mode:
     from runtime_probe import main as run_runtime_probe
-    raise SystemExit(run_runtime_probe(binding={
+    raise SystemExit(run_runtime_probe(managed=bool(manifest.get("shared_skills_root")), binding={
         "release": str(root),
         "python": sys.executable,
         "release_id": expected_release_id,
@@ -353,7 +358,7 @@ elif probe_mode:
     }))
 else:
     runpy.run_module("chem_mcp_server", run_name="__main__", alter_sys=True)
-"""
+""".replace("@PACKAGING_SCRIPTS@", repr(_PACKAGING_SCRIPTS))
 
 
 def _workbench_assets(source_root: Path, *, verify_hashes: bool = True) -> list[Path]:
@@ -528,9 +533,7 @@ def _write_snapshot(root: Path, launch_root: Path, *, managed: bool = False) -> 
         def runtime_ignore(directory, names):
             ignored = _copy_ignore(directory, names)
             if Path(directory) == mcp:
-                ignored.update({"portable-extras", "portable-requirements.in", "portable-requirements.lock",
-                                "manage_portable_mcp.py", "install_portable_mcp.py",
-                                "install_local_codex_mcp.ps1", "README.md"})
+                ignored.update(_POLICY["MANAGED_OMISSIONS"])
             return ignored
 
         shutil.copytree(mcp, root / "tools" / "mcp", ignore=runtime_ignore, copy_function=copy)
@@ -583,15 +586,8 @@ def _write_snapshot(root: Path, launch_root: Path, *, managed: bool = False) -> 
         raise ValueError(
             "portable_dependency_lock_stale: regenerate portable-requirements.in and lock"
         )
-    _copy_source(
-        SOURCE_ROOT / "tools" / "mcp" / "portable-requirements.in", root / "requirements.in", copy
-    )
-    _copy_source(
-        SOURCE_ROOT / "tools" / "mcp" / "portable-requirements.lock", root / "requirements.txt", copy
-    )
-    _copy_source(
-        SOURCE_ROOT / "tools" / "mcp" / "manage_portable_mcp.py", root / "manage.py", copy
-    )
+    for name, location in _POLICY["MANAGED_RELOCATIONS"].items():
+        _copy_source(mcp / name, root / location, copy)
     for stem in (() if managed else ("gaussian-analysis", "visualization")):
         _copy_source(
             SOURCE_ROOT / "tools" / "mcp" / "portable-extras" / f"{stem}.lock",

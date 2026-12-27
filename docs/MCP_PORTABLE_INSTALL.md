@@ -303,6 +303,8 @@ python /absolute/path/release/manage.py rollback --manager-root /absolute/path/m
 
 ### 验证运行会话并接续到活动发行
 
+运行摘要涵盖 MCP 处理程序和各包的 Python 实现。顶层安装与版本管理脚本由发行清单单独校验。托管版会按实际位置比对 `manage.py`、`requirements.in` 和 `requirements.txt`，并在 `packaging_only` 列出该布局省略的安装材料。普通副本仍逐项对比完整目录。出现 `missing`、`unexpected` 或 `drifted` 时排查具体路径，不能只看版本号。
+
 1. 在原会话调用 `chem_compute_list_servers`，传入 `{"compact":true}`，记录返回的 `server_version`。若有写请求正在执行，保留请求和任务标识。
 2. 用同一个注册脚本和解释器检查后续进程会加载的发行。迁移后仍使用原注册的 `launch.py`。直接绑定 manager 的客户端使用 `launch_active.py`。
 
