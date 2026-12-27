@@ -525,6 +525,12 @@ class ProjectFileStore:
                 if operation.get("phase") not in {"prepared", "written"}:
                     continue
                 if (
+                    operation.get("id") != path.stem
+                    or len(path.stem) != 32
+                    or any(c not in "0123456789abcdef" for c in path.stem)
+                ):
+                    raise ProjectFileError("revision_intent_identity_invalid", status_code=409)
+                if (
                     operation.get("project_identity") != self.project_identity
                     or not self._matches_root_identity(operation, operation.get("created"))
                 ):
@@ -557,9 +563,18 @@ class ProjectFileStore:
                         }
                     )
                     continue
+                # A durable revision must remain readable even after the
+                # current file changes. Verify recovery bytes before any CAS.
+                if operation.get("node_type") == "directory":
+                    digests = {item["sha256"] for item in operation.get("moves", [])}
+                else:
+                    digests = {operation["base_sha256"], operation["new_sha256"]}
+                for digest in digests:
+                    if digest is not None:
+                        self._read_blob(digest)
                 result = {
                     "operation_id": operation["id"],
-                    **self._finish_intent(operation, written=True),
+                    **self._finish_intent(operation, written=True, replay=True),
                 }
                 if actual != expected:
                     result["external_change_detected"] = True
@@ -826,7 +841,9 @@ class ProjectFileStore:
         self._journal(operation)
         return operation
 
-    def _finish_intent(self, operation: dict[str, Any], *, written: bool) -> dict[str, Any]:
+    def _finish_intent(
+        self, operation: dict[str, Any], *, written: bool, replay: bool = False,
+    ) -> dict[str, Any]:
         if not written:
             raise ValueError("only confirmed file effects may be recorded")
         operation["phase"] = "written"
@@ -857,8 +874,6 @@ class ProjectFileStore:
                 if any(item["id"] == operation["id"] for item in state["revisions"]):
                     continue
                 file_effect = effect.get("node_type", "file") == "file"
-                if not state["revisions"] and effect["base_sha256"] is not None and file_effect:
-                    state["revisions"].append(self._baseline(effect["base_sha256"]))
                 if target == effect.get("destination"):
                     existing_ids = {item["id"] for item in state["revisions"]}
                     state["revisions"] = [
@@ -867,7 +882,34 @@ class ProjectFileStore:
                         if item["id"] not in existing_ids
                     ] + state["revisions"]
                     state["checkpoints"].update(effect.get("inherited_checkpoints", {}))
-                state["revisions"].append(
+                revisions = state["revisions"]
+                index = len(revisions)
+                if replay:
+                    # An outage may end before reconcile runs. Insert old
+                    # intents before subsequent edits, independent of UUID order.
+                    while (
+                        index
+                        and revisions[index - 1]["created"] > operation["created"]
+                        and revisions[index - 1]["action"] != "original"
+                    ):
+                        index -= 1
+                    if (
+                        index
+                        and revisions[index - 1]["action"] == "original"
+                        and revisions[index - 1]["created"] > operation["created"]
+                        and revisions[index - 1]["sha256"] == effect["new_sha256"]
+                        and not any(checkpoint["revision_id"] == revisions[index - 1]["id"]
+                                    for checkpoint in state["checkpoints"].values())
+                    ):
+                        index -= 1
+                        revisions.pop(index)
+                if index == 0 and effect["base_sha256"] is not None and file_effect:
+                    baseline = self._baseline(effect["base_sha256"])
+                    baseline["created"] = operation["created"]
+                    revisions.insert(0, baseline)
+                    index += 1
+                revisions.insert(
+                    index,
                     {
                         "id": operation["id"],
                         "sha256": effect["new_sha256"] if file_effect else None,
@@ -1012,7 +1054,10 @@ class ProjectFileStore:
         path = self.directory / "blobs" / digest
         if path.is_symlink():
             raise ProjectFileError("revision_blob_symlink")
-        data = path.read_bytes()
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError as exc:
+            raise ProjectFileError("revision_blob_integrity_error", status_code=409) from exc
         if _sha(data) != digest:
             raise ProjectFileError("revision_blob_integrity_error")
         return data

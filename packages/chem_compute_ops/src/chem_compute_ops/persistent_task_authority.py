@@ -7,6 +7,7 @@ from typing import Any, Literal, cast
 
 from chem_compute_core.contracts import ScientificDecisionBinding, ScientificDecisionConsumption
 from chem_compute_core.durable_state import (
+    DurableStateBindingConflict,
     DurableStateKey,
     DurableStateRecord,
     DurableStateStorePort,
@@ -726,7 +727,6 @@ class PersistentTaskAuthority:
             raise PersistentTaskAuthorityIntegrityError(
                 "collected artifacts require a durable observed execution attempt"
             )
-        self._reserve_scheduler_job(attempt)
         return self._write(
             scope=EXECUTION_ATTEMPT_SCOPE,
             entity_id=attempt.attempt_ref.ref_id,
@@ -735,6 +735,7 @@ class PersistentTaskAuthority:
             payload=attempt.model_dump(mode="json"),
             expected_revision=expected_revision,
             recorded_at=recorded_at,
+            binding=self._scheduler_job_binding(attempt),
         )
 
     def read_execution_attempt(
@@ -1002,28 +1003,16 @@ class PersistentTaskAuthority:
         ):
             raise PersistentTaskAuthorityIntegrityError("terminal execution attempt cannot advance")
 
-    def _reserve_scheduler_job(self, attempt: ExecutionAttemptRecord) -> None:
+    def _scheduler_job_binding(self, attempt: ExecutionAttemptRecord) -> DurableStateWriteRequest | None:
         if attempt.scheduler_job_ref is None:
-            return
+            return None
         payload = {
             "scheduler_job_ref": attempt.scheduler_job_ref.model_dump(mode="json"),
             "task_node_ref": attempt.task_node_ref.model_dump(mode="json"),
             "attempt_ref": attempt.attempt_ref.model_dump(mode="json"),
             "attempt_number": attempt.attempt_number,
         }
-        existing = self._read(
-            scope=EXECUTION_JOB_BINDING_SCOPE,
-            entity_id=attempt.scheduler_job_ref.ref_id,
-            schema_ref=EXECUTION_JOB_BINDING_SCHEMA,
-            object_type="ExecutionJobBinding",
-        )
-        if existing is not None:
-            if existing.payload.get("object") != payload:
-                raise PersistentTaskAuthorityIntegrityError(
-                    "scheduler job is already bound to another execution attempt"
-                )
-            return
-        receipt = self._write(
+        return self._write_request(
             scope=EXECUTION_JOB_BINDING_SCOPE,
             entity_id=attempt.scheduler_job_ref.ref_id,
             schema_ref=EXECUTION_JOB_BINDING_SCHEMA,
@@ -1032,10 +1021,6 @@ class PersistentTaskAuthority:
             expected_revision=0,
             recorded_at=None,
         )
-        if receipt.status.value == "conflict":
-            raise PersistentTaskAuthorityIntegrityError(
-                "scheduler job binding was concurrently claimed"
-            )
 
     def _write(
         self,
@@ -1047,21 +1032,44 @@ class PersistentTaskAuthority:
         payload: dict[str, Any],
         expected_revision: int,
         recorded_at: datetime | None,
+        binding: DurableStateWriteRequest | None = None,
     ) -> DurableStateWriteReceipt:
+        request = self._write_request(
+            scope=scope, entity_id=entity_id, schema_ref=schema_ref, object_type=object_type,
+            payload=payload, expected_revision=expected_revision, recorded_at=recorded_at,
+        )
+        if binding is None:
+            return self.store.compare_and_set(request)
+        try:
+            return self.store.compare_and_set(request, binding=binding)
+        except DurableStateBindingConflict as exc:
+            raise PersistentTaskAuthorityIntegrityError(
+                "scheduler job is already bound to another execution attempt"
+            ) from exc
+
+    def _write_request(
+        self,
+        *,
+        scope: str,
+        entity_id: str,
+        schema_ref: str,
+        object_type: str,
+        payload: dict[str, Any],
+        expected_revision: int,
+        recorded_at: datetime | None,
+    ) -> DurableStateWriteRequest:
         envelope = {
             "contract_version": "chem_compute_ops.persistent_task_authority.v1",
             "object_type": object_type,
             "object": payload,
             "object_sha256": durable_state_payload_sha256(payload),
         }
-        return self.store.compare_and_set(
-            DurableStateWriteRequest(
-                key=DurableStateKey(scope=scope, entity_id=entity_id),
-                schema_ref=schema_ref,
-                expected_revision=expected_revision,
-                payload=envelope,
-                recorded_at=recorded_at or datetime.now(UTC),
-            )
+        return DurableStateWriteRequest(
+            key=DurableStateKey(scope=scope, entity_id=entity_id),
+            schema_ref=schema_ref,
+            expected_revision=expected_revision,
+            payload=envelope,
+            recorded_at=recorded_at or datetime.now(UTC),
         )
 
     def _read(

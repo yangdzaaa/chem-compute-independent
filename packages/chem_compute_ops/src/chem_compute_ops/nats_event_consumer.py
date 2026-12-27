@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
@@ -377,6 +378,8 @@ class NatsLifecycleEventConsumer:
         self._shutdown_requested = False
         self._created_consumer = False
         self._created_consumer_config_sha256: str | None = None
+        self._created_consumer_at: datetime | None = None
+        self._runtime_lock = threading.Lock()
 
     async def run(
         self,
@@ -406,7 +409,6 @@ class NatsLifecycleEventConsumer:
             consumer_profile,
         )
         config_sha256 = _consumer_config_sha256(expected_config)
-        self._shutdown_requested = False
         connected = False
         created = False
         started = False
@@ -419,7 +421,13 @@ class NatsLifecycleEventConsumer:
         run_blockers: list[str] = []
         failure_class: str | None = None
         status: Literal["conflict", "failed", "completed", "stopped"] = "completed"
+        if not self._runtime_lock.acquire(blocking=False):
+            return _run_receipt(
+                request, authorization_receipt_ref=authorization.receipt.ref(),
+                status="conflict", blockers=("consumer_runtime_busy",),
+            )
         try:
+            self._shutdown_requested = False
             jetstream = await self._ensure_runtime(
                 broker_profile,
                 consumer_profile,
@@ -445,6 +453,7 @@ class NatsLifecycleEventConsumer:
                     created = True
                     self._created_consumer = True
                     self._created_consumer_config_sha256 = config_sha256
+                    self._created_consumer_at = getattr(info, "created", None)
                 except (APIError, NatsError, OSError, TimeoutError, ValueError):
                     info = await jetstream.consumer_info(
                         stream_name,
@@ -510,7 +519,7 @@ class NatsLifecycleEventConsumer:
             failure_class = _failure_class(exc)
             run_blockers.append("consumer_runtime_failed")
         finally:
-            connection_closed = await self._close_runtime()
+            connection_closed = await self._release_runtime()
 
         return _run_receipt(
             request,
@@ -560,6 +569,11 @@ class NatsLifecycleEventConsumer:
         rollback_blockers: list[str] = []
         failure_class: str | None = None
         status: Literal["conflict", "failed", "rolled_back"] = "rolled_back"
+        if not self._runtime_lock.acquire(blocking=False):
+            return _rollback_receipt(
+                request, authorization_receipt_ref=authorization.receipt.ref(),
+                status="conflict", blockers=("consumer_runtime_busy",),
+            )
         try:
             jetstream = await self._ensure_runtime(
                 broker_profile,
@@ -581,7 +595,17 @@ class NatsLifecycleEventConsumer:
                 consumer_profile,
             )
             config_conflicts = _consumer_config_conflicts(info.config, expected)
-            if config_conflicts or (
+            # A durable name and configuration may be reused after deletion.
+            # Never apply this adapter's rollback grant to that replacement.
+            if (
+                not isinstance(self._created_consumer_at, datetime)
+                or getattr(info, "created", None) != self._created_consumer_at
+                or info.stream_name != stream_name
+                or info.name != consumer_profile.durable_name
+            ):
+                status = "conflict"
+                rollback_blockers.append("created_consumer_identity_mismatch")
+            elif config_conflicts or (
                 _consumer_config_sha256(expected) != self._created_consumer_config_sha256
             ):
                 status = "conflict"
@@ -600,6 +624,7 @@ class NatsLifecycleEventConsumer:
                 else:
                     self._created_consumer = False
                     self._created_consumer_config_sha256 = None
+                    self._created_consumer_at = None
         except NotFoundError:
             status = "conflict"
             rollback_blockers.append("created_consumer_not_found")
@@ -608,7 +633,7 @@ class NatsLifecycleEventConsumer:
             rollback_blockers.append("consumer_rollback_failed")
             failure_class = _failure_class(exc)
         finally:
-            connection_closed = await self._close_runtime()
+            connection_closed = await self._release_runtime()
 
         return _rollback_receipt(
             request,
@@ -626,7 +651,14 @@ class NatsLifecycleEventConsumer:
 
     async def close(self) -> None:
         self.request_shutdown()
-        await self._close_runtime()
+        if self._runtime_lock.acquire(blocking=False):
+            await self._release_runtime()
+
+    async def _release_runtime(self) -> bool:
+        try:
+            return await self._close_runtime()
+        finally:
+            self._runtime_lock.release()
 
     async def _process_message(
         self,
@@ -643,7 +675,9 @@ class NatsLifecycleEventConsumer:
         try:
             broker_sequence = int(message.metadata.sequence.stream)
             delivery_attempt = int(message.metadata.num_delivered)
-        except (AttributeError, TypeError, ValueError):
+            if broker_sequence < 1 or delivery_attempt < 1:
+                raise ValueError("nonpositive delivery counter")
+        except (AttributeError, OverflowError, TypeError, ValueError):
             return await _nak_failure(
                 message,
                 blocker="invalid_consumer_message_metadata",
@@ -700,7 +734,7 @@ class NatsLifecycleEventConsumer:
         )
         try:
             existing = await self._effect_receipt_store.get(envelope.idempotency_key)
-        except (KeyError, TypeError, ValidationError, ValueError) as exc:
+        except (KeyError, OSError, TypeError, ValidationError, ValueError) as exc:
             return await _nak_failure(
                 message,
                 blocker="effect_receipt_lookup_failed",
@@ -785,7 +819,7 @@ class NatsLifecycleEventConsumer:
                 or readback_validated != validated_candidate
             ):
                 raise ValueError("effect receipt store readback mismatch")
-        except (KeyError, TypeError, ValidationError, ValueError) as exc:
+        except (KeyError, OSError, TypeError, ValidationError, ValueError) as exc:
             return await _nak_failure(
                 message,
                 blocker="effect_receipt_persistence_failed",

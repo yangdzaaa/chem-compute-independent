@@ -170,6 +170,10 @@ class DurableStateWriteReceipt(_FrozenModel):
         return self
 
 
+class DurableStateBindingConflict(RuntimeError):
+    """A create-only companion binding differs. Neither write was committed."""
+
+
 @runtime_checkable
 class DurableStateStorePort(Protocol):
     def read(self, key: DurableStateKey) -> DurableStateRecord | None: ...
@@ -177,7 +181,11 @@ class DurableStateStorePort(Protocol):
     def compare_and_set(
         self,
         request: DurableStateWriteRequest,
-    ) -> DurableStateWriteReceipt: ...
+        *,
+        binding: DurableStateWriteRequest | None = None,
+    ) -> DurableStateWriteReceipt:
+        """Optionally bind another key atomically on success or replay only."""
+        ...
 
 
 def _payload_bytes(payload: dict[str, Any]) -> bytes:
@@ -198,6 +206,7 @@ def _require_aware(value: datetime, label: str) -> None:
 
 __all__ = [
     "DURABLE_STATE_CONTRACT_VERSION",
+    "DurableStateBindingConflict",
     "DurableStateKey",
     "DurableStateRecord",
     "DurableStateStorePort",

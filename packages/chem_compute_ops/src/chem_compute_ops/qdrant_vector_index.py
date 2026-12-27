@@ -634,17 +634,19 @@ class QdrantVectorIndexAdapter:
 
     def _publication_client(self, resources: ExitStack) -> Any:
         # Atomic alias updates have no compare-and-swap precondition. Serialize
-        # cooperating clients sharing a local root across all RPCs, including
-        # deletion. Other hosts and external writers still need alias checks.
+        # across projects sharing a temporary directory as well as processes
+        # sharing evidence but using private temp dirs. Keep the original
+        # evidence lock for clients running the preceding version.
         alias = self.profile.collection_name[:106]
         key = hashlib.sha256(alias.encode()).hexdigest()
         try:
-            root = Path(os.getenv("CHEM_COMPUTE_EVIDENCE_ROOT") or tempfile.gettempdir())
-            root = root.expanduser().resolve()
-            root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            resources.enter_context(
-                project_file_lock(root / f".qdrant-{key}", blocking=False, transient=True)
-            )
+            temporary = Path(tempfile.gettempdir()).resolve()
+            root = Path(os.getenv("CHEM_COMPUTE_EVIDENCE_ROOT") or temporary).expanduser().resolve()
+            for directory in dict.fromkeys((temporary, root)):
+                directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                resources.enter_context(
+                    project_file_lock(directory / f".qdrant-{key}", blocking=False, transient=True)
+                )
         except BlockingIOError as exc:
             raise _PublicationError("qdrant_publication_busy") from exc
         except (OSError, ValueError) as exc:

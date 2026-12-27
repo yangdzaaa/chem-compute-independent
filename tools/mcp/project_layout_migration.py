@@ -6,12 +6,14 @@ remain visible until resolved; a partial migration is never reported complete.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import re
 import shutil
 import tarfile
+import tempfile
 import time
 import uuid
 from copy import deepcopy
@@ -228,19 +230,35 @@ def _plan(arguments):
     return planned
 
 
-def _archive(source, destination, expected):
+def _archive(source, destination, expected, *, moved=False):
+    if destination.is_symlink():
+        raise ValueError("migration_destination_conflict")
     if not destination.exists():
-        temporary = destination.with_name(destination.name + ".partial")
-        if temporary.exists():
-            # The name belongs to this persisted operation; verify/rebuild its incomplete archive.
-            temporary.unlink()
-        with tarfile.open(temporary, "w:gz", dereference=False) as archive:
-            archive.add(source, arcname=source.name)
-        os.rename(temporary, destination)
+        if moved:
+            raise ValueError("migration_archive_missing")
+        # A predictable .partial may predate this operation. Publish only
+        # complete private bytes and never replace a concurrent writer.
+        with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".chem-archive-") as staging:
+            temporary = Path(staging) / "data"
+            with tarfile.open(temporary, "x:gz", dereference=False) as archive:
+                archive.add(source, arcname=source.name)
+            try:
+                os.link(temporary, destination)
+            except FileExistsError as exc:
+                raise ValueError("migration_destination_conflict") from exc
+            except OSError as exc:
+                if exc.errno not in {errno.ENOTSUP, errno.EPERM, errno.ENOSYS, errno.EXDEV}:
+                    raise
+                # On filesystems without hard links use exclusive creation.
+                # A short copy still cannot pass verification or retire source.
+                with destination.open("xb") as output, temporary.open("rb") as data:
+                    shutil.copyfileobj(data, output)
     observed = {}
     with tarfile.open(destination, "r:gz") as archive:
         for member in archive:
             relative = Path(member.name).relative_to(source.name).as_posix()
+            if relative in observed:
+                raise ValueError("migration_archive_member_invalid")
             if member.isfile():
                 with archive.extractfile(member) as handle:
                     observed[relative] = {"sha256": hashlib.file_digest(handle, "sha256").hexdigest(), "bytes": member.size}
@@ -252,13 +270,41 @@ def _archive(source, destination, expected):
                 raise ValueError("migration_archive_member_invalid")
     if observed != expected:
         raise ValueError("migration_archive_verification_failed")
-    if source.exists() or source.is_symlink():
+    if not moved and (source.exists() or source.is_symlink()):
         if tree_identity(source) != expected:
             raise ValueError("migration_source_changed")
         if source.is_dir() and not source.is_symlink():
             shutil.rmtree(source)
         else:
             source.unlink()
+
+
+def _verify_relocated_tree(move, state):
+    """Allow only checkpointed reference rewrites when resuming a moved tree."""
+    destination = Path(move["destination"])
+    observed = tree_identity(destination)
+    expected = move["identity"]
+    if observed == expected:
+        return
+    if move["state"] == "moved" and observed.keys() == expected.keys():
+        mappings = {m["source"]: m["destination"] for m in state["moves"]
+                    if m["state"] in {"moved", "done"} and not m["archive"]}
+        links = {mapped_path(path, mappings): mapped_path(target, mappings)
+                 for path, target in state["links"]}
+        for name, item in observed.items():
+            if item == expected[name]:
+                continue
+            path = destination / name
+            if ("sha256" in expected[name] and "sha256" in item
+                    and item["sha256"] == state.get("reference_hashes", {}).get(str(path))):
+                continue
+            if ("link" in expected[name] and str(path) in links
+                    and item.get("link") == os.path.relpath(links[str(path)], path.parent)):
+                continue
+            break
+        else:
+            return
+    raise ValueError("migration_destination_verification_failed")
 
 
 def _update_references(root, mappings, links, *, reference_files=(), before_update=None):
@@ -268,8 +314,10 @@ def _update_references(root, mappings, links, *, reference_files=(), before_upda
         if path.is_symlink():
             desired = os.path.relpath(target, path.parent)
             if os.readlink(path) != desired:
-                path.unlink()
-                path.symlink_to(desired)
+                with tempfile.TemporaryDirectory(dir=path.parent, prefix=".chem-link-") as staging:
+                    temporary = Path(staging) / "link"
+                    temporary.symlink_to(desired)
+                    os.replace(temporary, path)
     # Preserve original JSON/JSONL evidence. Current task state is rebound below.
     for parent, dirs, names in os.walk(root, followlinks=False):
         dirs[:] = [d for d in dirs if d not in {"回收站", ".git", ".serena"}]
@@ -585,7 +633,17 @@ def organize_project(arguments, executor=None):
         for move in state["moves"]:
             if move["state"] == "done":
                 continue
-            source, destination = Path(move["source"]), Path(move["destination"])
+            source = _source(root, move["source"])
+            destination = Path(move["destination"])
+            directory_path(root, destination.parent if destination.parent != root else destination)
+            # The checkpoint owns the destination now. A new file at the old
+            # path is independent, even if its bytes happen to be identical.
+            if move["state"] == "moved":
+                if move["archive"]:
+                    _archive(source, destination, move["identity"], moved=True)
+                else:
+                    _verify_relocated_tree(move, state)
+                continue
             recycling = destination.relative_to(root).parts[0] == "回收站"
             if recycling:
                 if _touches_active(source, referenced):
@@ -611,8 +669,8 @@ def organize_project(arguments, executor=None):
                 if destination.exists() or destination.is_symlink():
                     raise ValueError("migration_destination_conflict")
                 os.rename(source, destination)
-            if not move["archive"] and tree_identity(destination) != move["identity"]:
-                raise ValueError("migration_destination_verification_failed")
+            if not move["archive"]:
+                _verify_relocated_tree(move, state)
             move["state"] = "moved"
             checkpoint()
         mappings = {m["source"]: m["destination"] for m in state["moves"] if m["state"] in {"moved", "done"} and not m["archive"]}

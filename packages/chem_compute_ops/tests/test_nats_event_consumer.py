@@ -844,6 +844,7 @@ class _FakeSubscription:
 class _FakeJetStream:
     def __init__(self, *, messages=None, existing_config=None) -> None:
         self.config = existing_config
+        self.created = datetime.now(UTC)
         self.subscription = _FakeSubscription(messages)
         self.connect_options: list[dict[str, object]] = []
         self.connection: _FakeConnection | None = None
@@ -856,6 +857,7 @@ class _FakeJetStream:
         return SimpleNamespace(
             stream_name=stream,
             name=consumer,
+            created=self.created,
             config=self.config,
             num_ack_pending=0,
             num_pending=len(self.subscription._messages),

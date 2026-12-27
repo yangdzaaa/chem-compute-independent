@@ -1074,7 +1074,32 @@ def aimd_task_binding(arguments: JsonDict) -> str | None:
         payload_equals={"record.context.aimd_run_id": arguments["aimd_run_id"]},
         limit=1, include_total=False,
     )
-    return rows[0].payload["task_id"] if rows else None
+    return _checked_task_payload(rows[0].key, rows[0].payload)["task_id"] if rows else None
+
+
+def _checked_task_payload(key: Any, payload: JsonDict) -> JsonDict:
+    """Check the selected key against both the compact and full identities.
+
+    Some legacy rows have no compact event fields. Compare those fields only
+    when supplied, retaining the fallback to archived event bytes.
+    """
+    digest, _, task_id = key.entity_id.partition(":")
+    full = payload.get("record")
+    if (
+        payload.get("task_id", task_id) != task_id
+        or payload.get("project_root_sha256") not in (None, "", digest)
+        or (full is not None and not isinstance(full, dict))
+    ):
+        raise ValueError("task_authority_event_identity_invalid")
+    if isinstance(full, dict) and (
+        full.get("task_id") != task_id
+        or full.get("project_root_sha256") not in (None, "", digest)
+        or ("event_id" in payload and full.get("event_id") != payload["event_id"])
+        or ("event_recorded_at_ns" in payload
+            and full.get("recorded_at_ns") != payload["event_recorded_at_ns"])
+    ):
+        raise ValueError("task_authority_event_identity_invalid")
+    return dict(payload)
 
 
 def _persist_task_authority(
@@ -1087,7 +1112,7 @@ def _persist_task_authority(
 
     key = _task_authority_key(arguments)
     store = _task_authority_store(arguments)
-    payload = _authority_payload(record)
+    payload = _checked_task_payload(key, _authority_payload(record))
     context = configured_authorization_context(arguments)
     payload["project_evidence_root"] = str(context["evidence_root"])
     candidate_event_ns = int(payload.get("event_recorded_at_ns") or 0)
@@ -1157,7 +1182,7 @@ def read_task_authority(arguments: JsonDict) -> JsonDict | None:
         "revision": record.revision,
         "schema_ref": record.schema_ref,
         "recorded_at": record.recorded_at.isoformat(),
-        "payload": dict(record.payload),
+        "payload": _checked_task_payload(record.key, record.payload),
     }
 
 
@@ -1180,7 +1205,7 @@ def read_task_authority_scope(
             "revision": record.revision,
             "schema_ref": record.schema_ref,
             "recorded_at": record.recorded_at.isoformat(),
-            "payload": dict(record.payload),
+            "payload": _checked_task_payload(record.key, record.payload),
         }
         for record in records
     ]
@@ -1223,7 +1248,7 @@ def read_task_authority_page(
             "recorded_at": last.recorded_at.isoformat(), "entity_id": last.key.entity_id,
         }, sort_keys=True).encode()).decode()
     return {
-        "entries": [{"payload": dict(record.payload)} for record in page],
+        "entries": [{"payload": _checked_task_payload(record.key, record.payload)} for record in page],
         "total": total, "has_more": has_more, "next_cursor": next_cursor,
     }
 
@@ -1255,7 +1280,7 @@ def selected_latest_tasks(arguments: JsonDict) -> list[JsonDict | None]:
             limit=len(tasks),
             include_total=False,
         )
-        payloads = {row.key.entity_id: dict(row.payload) for row in rows}
+        payloads = {row.key.entity_id: _checked_task_payload(row.key, row.payload) for row in rows}
     return [
         _latest_from_payload(
             {**arguments, "task_id": task}, directory, project, payloads.get(prefix + task)
@@ -1390,7 +1415,7 @@ def read_task_record(reference: str, arguments: JsonDict) -> JsonDict:
     if legacy is not None:
         return legacy
     reconstructed: JsonDict = {}
-    for event in _task_authority_store(values, read_only=True).read_history(_task_authority_key(values)):
+    for event in _task_authority_store(values, read_only=True).read_history(key):
         payload = event.payload
         if payload.get("version") == EVENT_SCHEMA:
             previous_event_id = payload.get("previous_event_id")
@@ -1400,15 +1425,24 @@ def read_task_record(reference: str, arguments: JsonDict) -> JsonDict:
                 and previous_event_id != payload.get("event_id")
             ):
                 # A migrated task starts native deltas from its archived legacy record.
-                reconstructed = read_task_record(
-                    f"chem-task://{key.entity_id.replace(':', '/')}/{previous_event_id}",
-                    values,
-                )
+                # This is the first retained delta. Recursing through this
+                # same history cannot recover a missing archived predecessor.
+                predecessor = _read_imported_task_event(values, previous_event_id, project)
+                if predecessor is None:
+                    raise ValueError("task_record_missing")
+                reconstructed = predecessor
             reconstructed = apply_record_changes(reconstructed, payload["changes"])
+            if (
+                payload.get("task_id") != task_id
+                or reconstructed.get("task_id") != task_id
+                or reconstructed.get("event_id") != payload.get("event_id")
+                or reconstructed.get("recorded_at_ns") != payload.get("recorded_at_ns")
+            ):
+                raise ValueError("task_authority_event_identity_invalid")
         elif isinstance(payload.get("record"), dict):
-            reconstructed = deepcopy(payload["record"])
+            reconstructed = deepcopy(_checked_task_payload(key, payload)["record"])
         if reconstructed.get("event_id") == event_id:
-            return reconstructed
+            return _task_record_for_project(reconstructed, project)
     raise ValueError("task_record_missing")
 
 
