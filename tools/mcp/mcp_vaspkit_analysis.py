@@ -4,8 +4,10 @@ from __future__ import annotations
 import hashlib
 import re
 import tempfile
+from io import StringIO
 from pathlib import Path
 
+from chem_compute_vasp.calculation_analysis import incar_values
 from chem_compute_vasp.vaspkit_runtime import (
     LOCAL_VASPKIT_ANALYSIS_INPUTS,
     LOCAL_VASPKIT_ANALYSIS_MAX_BYTES,
@@ -23,7 +25,6 @@ from chem_mcp_shared import (
 )
 from mcp_operation_values import normalize_remote_target as normalize_remote_target
 from mcp_operation_values import optional_string as optional_string
-from mcp_operation_values import parse_float_values as parse_float_values
 from mcp_project_context import (
     _project_facade_delegated_blocked as _project_facade_delegated_blocked,
 )
@@ -111,6 +112,14 @@ def _run_small_local_vaspkit_analysis(
                     "blockers": ["vaspkit_analysis_inputs_missing"],
                     "missing_inputs": missing,
                 }
+            dos = None
+            if task_id in LOCAL_VASPKIT_ANALYSIS_INPUTS:
+                from vaspkit_remote import vaspkit_source_tables
+
+                try:
+                    dos = vaspkit_source_tables(snapshot.directory, task_id)
+                except ValueError as exc:
+                    return {**details, "status": "blocked", "blockers": [str(exc)]}
             execution = run_local_vaspkit(
                 args=args,
                 workdir=str(snapshot.directory.resolve()),
@@ -119,17 +128,21 @@ def _run_small_local_vaspkit_analysis(
                 stdin_text=stdin_text,
                 executable=executable,
             )
-            details.update(execution, workdir=str(source), scratch_dir=execution["workdir"])
+            details.update(
+                execution, workdir=str(source), scratch_dir=execution["workdir"],
+                files_written=False, artifacts=[],
+            )
             if execution["status"] != "completed":
                 return details
             if task_id in LOCAL_VASPKIT_SUMMARY_TASKS:
                 from vaspkit_remote import vaspkit_band_gap_summary
 
-                summary = vaspkit_band_gap_summary(str(execution.get("stdout") or ""))
+                summary = vaspkit_band_gap_summary(
+                    str(execution.get("stdout") or ""), dos["fermi_energy"]
+                )
                 if summary is None:
                     return {
                         **details,
-                        **execution,
                         "status": "failed",
                         "blockers": ["vaspkit_band_gap_summary_not_parseable"],
                         "files_written": False,
@@ -142,11 +155,11 @@ def _run_small_local_vaspkit_analysis(
                 input_dir=snapshot.directory,
                 generated=generated,
                 input_identity=snapshot.identity,
+                dos=dos,
             )
             if validation_error:
                 return {
                     **details,
-                    **execution,
                     "status": "failed",
                     "blockers": [validation_error],
                     "files_written": False,
@@ -185,58 +198,32 @@ def local_vaspkit_spin_output_names(task_id: str, workdir: Path) -> tuple[str, .
     spin_contract = LOCAL_VASPKIT_SPIN_OUTPUTS.get(task_id)
     if not spin_contract:
         return ()
-    ispin = "1"
     try:
-        for line in (workdir / "INCAR").read_text(
+        ispin = incar_values((workdir / "INCAR").read_text(
             encoding="utf-8", errors="replace"
-        ).splitlines():
-            assignment = line.split("#", 1)[0].split("!", 1)[0]
-            match = re.match(r"^\s*ISPIN\s*=\s*([12])(?:\s|$)", assignment, re.IGNORECASE)
-            if match:
-                ispin = match.group(1)
+        )).get("ISPIN")
     except OSError:
-        pass
+        ispin = None
     return spin_contract.get(ispin, spin_contract["1"])
 
 
 def validate_local_vaspkit_artifacts(
-    *, task_id: str, input_dir: Path, generated: dict[str, bytes], input_identity: JsonDict
+    *, task_id: str, input_dir: Path, generated: dict[str, bytes], input_identity: JsonDict,
+    dos: JsonDict | None = None,
 ) -> str | None:
     if any(not data or len(data) > LOCAL_VASPKIT_ANALYSIS_MAX_BYTES for data in generated.values()):
         return "vaspkit_local_output_empty_or_oversized"
-    if task_id == "111":
-        for name in ("TDOS.dat", "ITDOS.dat"):
-            rows = [
-                parse_float_values(line.decode("utf-8", errors="replace"))
-                for line in generated.get(name, b"").splitlines()
-            ]
-            if not any(len(row) >= 2 for row in rows):
-                return "vaspkit_dos_output_not_parseable"
-        return None
-    if task_id == "116":
-        for name in local_vaspkit_spin_output_names(task_id, input_dir):
-            rows = [
-                parse_float_values(line.decode("utf-8", errors="replace"))
-                for line in generated.get(name, b"").splitlines()
-            ]
-            if not any(len(row) >= 2 for row in rows):
-                return "vaspkit_pdos_output_not_parseable"
-        return None
-    if task_id in {"211", "252"}:
-        for name in ("BAND.dat", "REFORMATTED_BAND.dat"):
-            rows = [
-                parse_float_values(line.decode("utf-8", errors="replace"))
-                for line in generated.get(name, b"").splitlines()
-            ]
-            if sum(len(row) >= 2 for row in rows) < 2:
-                return "vaspkit_band_output_not_parseable"
-        if b"K-Label" not in generated.get("KLABELS", b""):
-            return "vaspkit_band_labels_not_parseable"
-        if not any(
-            len(parse_float_values(line.decode("utf-8", errors="replace"))) >= 2
-            for line in generated.get("KLINES.dat", b"").splitlines()
-        ):
-            return "vaspkit_band_path_not_parseable"
+    if task_id in LOCAL_VASPKIT_ANALYSIS_OUTPUTS:
+        from vaspkit_remote import vaspkit_table_summary
+
+        names = local_vaspkit_spin_output_names(task_id, input_dir) or LOCAL_VASPKIT_ANALYSIS_OUTPUTS[task_id]
+        for name in names:
+            try:
+                summary = vaspkit_table_summary(name, StringIO(generated.get(name, b"").decode()))
+            except ValueError:
+                return "vaspkit_table_unparseable:" + name
+            if task_id in {"111", "116"} and dos and summary["rows"] != dos["point_count"]:
+                return "vaspkit_dos_output_length_mismatch"
         return None
     if task_id in {"608", "609"}:
         summary = generated.get("SYMMETRY", b"").decode("utf-8", errors="replace")

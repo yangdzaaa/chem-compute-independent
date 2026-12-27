@@ -11,6 +11,7 @@ from pathlib import Path
 from chem_compute_vasp.calculation_analysis import incar_values
 from chem_compute_vasp.input_validation import parse_potcar_metadata as parse_potcar_metadata
 from chem_compute_vasp.input_validation import parse_potcar_metadata_bytes
+from chem_compute_vasp.magnetic_seeds import magmom_blocker
 from chem_compute_vasp.text_output import parse_poscar_summary_text
 from chem_mcp_shared import JsonDict, normalize_remote_target, optional_string
 
@@ -126,7 +127,8 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
             problems.append("empty_potcar")
         warnings.append("POTCAR is licensed material; verify provenance and do not commit it")
     if "INCAR" in raw:
-        incar = incar_values(raw["INCAR"].decode("utf-8", errors="replace"))
+        text = raw["INCAR"].decode("utf-8", errors="replace")
+        incar = incar_values(re.sub(r"\\[ \t]*\r?\n", " ", text))
         if "ENCUT" not in incar:
             warnings.append("INCAR missing explicit ENCUT")
         if "EDIFF" not in incar:
@@ -155,6 +157,8 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
         text = raw["POSCAR"].decode("utf-8", errors="replace")
         poscar = parse_poscar_summary_text(text)
         structure_summary = parse_poscar(files["POSCAR"], text=text)
+        if poscar and incar and (blocker := magmom_blocker(incar, poscar["atom_count"])):
+            problems.append(blocker)
         problems.extend(str(problem) for problem in structure_summary.get("problems") or [])
         selective_policy = arguments.get("selective_dynamics_policy")
         if selective_policy is not None:

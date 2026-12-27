@@ -24,6 +24,7 @@ from chem_compute_vasp.input_validation import normalize_task_family as normaliz
 from chem_compute_vasp.input_validation import (
     parse_potcar_metadata_bytes as parse_potcar_metadata_bytes,
 )
+from chem_compute_vasp.magnetic_seeds import magmom_blocker
 from chem_compute_vasp.text_output import parse_poscar_summary_text
 from chem_compute_vasp.vaspkit_runtime import (
     LOCAL_VASPKIT_FIXED_STRUCTURE,
@@ -734,6 +735,14 @@ def _validate_and_publish_inputs(
             ) from None
         except AuthorizationTicketRootPolicyError as exc:
             raise _InputCompilationBlocked({"status": "BLOCK", "blockers": [exc.code]}) from None
+    if "POSCAR" in planned and "INCAR" in planned:
+        structure = parse_poscar_summary_text(planned["POSCAR"].decode("utf-8", "replace"))
+        tags = incar_values(planned["INCAR"].decode("utf-8", "replace"))
+        if structure and (blocker := magmom_blocker(tags, structure["atom_count"], arguments.get("vasp_version"))):
+            raise _InputCompilationBlocked({
+                "status": "BLOCK", "blockers": [blocker], "files_written": False,
+                "atom_count": structure["atom_count"], "can_promote_to_success": False,
+            })
     if (
         write
         and arguments.get("require_task_reasons") is True

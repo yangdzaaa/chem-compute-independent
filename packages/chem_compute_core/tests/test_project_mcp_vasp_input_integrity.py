@@ -786,8 +786,8 @@ def test_vasp_task_family_check_does_not_claim_scientific_qualification(
             "potential_family": "PBE",
             "potential_mapping": {"Fe": "Fe", "O": "O"},
             "incar_overrides": {
-                "ISPIN": 2,
-                "MAGMOM": "1 0",
+                "ISPIN": 1,
+                "MAGMOM": "0 0 1 0 0 0",
                 "LDAU": ".TRUE.",
                 "LDAUU": "4 0",
                 "LDAUL": "2 -1",
@@ -799,7 +799,7 @@ def test_vasp_task_family_check_does_not_claim_scientific_qualification(
     )
     assert compiled["status"] == "compiled"
     incar = (workdir / "INCAR").read_text(encoding="utf-8")
-    for setting in ("ISPIN = 2", "MAGMOM = 1 0", "LDAUU = 4 0", "LSORBIT = .TRUE."):
+    for setting in ("ISPIN = 1", "MAGMOM = 0 0 1 0 0 0", "LDAUU = 4 0", "LSORBIT = .TRUE."):
         assert setting in incar
 
     checked = vasp.vasp_task_family_check(

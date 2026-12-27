@@ -166,7 +166,13 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
                 seed = {**seed, "status": "collinear_candidate_only"}
             recommendation["element_magmom"] = seed
     if isinstance(magnetic_order := arguments.get("magnetic_order"), dict):
-        recommendation["magnetic_order"] = _recommend_magnetic_order(structure_path, magnetic_order)
+        order = _recommend_magnetic_order(structure_path, magnetic_order)
+        if family == "soc_magnetism" and order.get("candidates"):
+            for candidate in order["candidates"]:
+                candidate.pop("incar_overrides", None)
+            order["status"] = "collinear_candidate_only"
+            warnings.append("soc_requires_explicit_vector_moments_in_spinor_basis")
+        recommendation["magnetic_order"] = order
     if schedule := arguments.get("aimd_temperature_schedule"):
         if family != "aimd":
             raise ValueError("aimd_temperature_schedule_requires_aimd_task_family")
