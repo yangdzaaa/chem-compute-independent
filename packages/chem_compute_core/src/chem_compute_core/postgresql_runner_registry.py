@@ -298,6 +298,8 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
                         now,
                     ),
                 )
+                if cur.rowcount != 1:
+                    raise RunnerResponseBindingError("runner_registration_write_incomplete")
 
                 # The upsert holds the registration lock. A restarted runner's
                 # local cache may omit outstanding or uncertain submissions.
@@ -308,14 +310,19 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
                         SELECT (SELECT count(*) FROM {schema}.runner_dispatch_intents WHERE runner_id = %s)
                              + (SELECT count(*) FROM {schema}.runner_dispatches
                                 WHERE runner_id = %s AND completed_at IS NULL) AS n
+                    ), restored AS (
+                        UPDATE {schema}.runner_registrations
+                        SET current_load = GREATEST(current_load, n),
+                            available_capacity = LEAST(available_capacity, GREATEST(0, max_concurrent_runs - n))
+                        FROM reserved WHERE runner_id = %s AND n > 0
+                        RETURNING runner_id
                     )
-                    UPDATE {schema}.runner_registrations
-                    SET current_load = GREATEST(current_load, n),
-                        available_capacity = LEAST(available_capacity, GREATEST(0, max_concurrent_runs - n))
-                    FROM reserved WHERE runner_id = %s AND n > 0
+                    SELECT n = 0 OR EXISTS (SELECT 1 FROM restored) FROM reserved
                     """,
                     (runner_id, runner_id, runner_id),
                 )
+                if not cur.fetchone()[0]:
+                    raise RunnerResponseBindingError("runner_capacity_write_incomplete")
                 conn.commit()
 
                 # Cache runner in memory
@@ -442,7 +449,7 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
         committed = False
         try:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                if digest:
+                if request.dispatch_claim_id and digest:
                     # Serialize equal claims across sessions before an external call.
                     cur.execute(
                         "SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0)) AS acquired",
@@ -509,20 +516,29 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
                         retryable=True,
                     )
 
+                binding: dict[str, object] = {"runner_id": runner_id}
                 if digest:
                     # Bound claims commit the reservation before crossing the
                     # external submission boundary.
+                    binding.update(
+                        task_id=request.task_id,
+                        dispatch_claim_id=request.dispatch_claim_id,
+                        dispatch_request_sha256=digest,
+                    )
                     try:
                         self._reserve_capacity(cur, runner_id)
                         cur.execute(
                             f"INSERT INTO {self._profile.schema_name}.runner_dispatch_intents "
-                            "(dispatch_claim_id, dispatch_request_sha256, task_id, runner_id) VALUES (%s,%s,%s,%s)",
+                            "(dispatch_claim_id, dispatch_request_sha256, task_id, runner_id) "
+                            "VALUES (%s,%s,%s,%s) "
+                            "RETURNING runner_id, task_id, dispatch_claim_id, dispatch_request_sha256",
                             (request.dispatch_claim_id, digest, request.task_id, runner_id),
                         )
+                        self._require_runner_write(cur, binding)
                     except psycopg2.errors.UniqueViolation:
                         # Another reservation cannot be treated as a rejection.
                         return _submission_uncertain(request)
-                    except psycopg2.Error:
+                    except (psycopg2.Error, RunnerResponseBindingError):
                         # No commit attempted and no runner called. The finally
                         # block rolls back the reservation before the caller retries.
                         return RunnerDispatchFailure(
@@ -591,7 +607,8 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
                             dispatch_claim_id, dispatch_request_sha256, dispatch_receipt
                         ) VALUES (
                             %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
-                        )
+                        ) RETURNING runner_id, task_id, dispatch_claim_id, dispatch_request_sha256,
+                                    run_id, engine_family, runner_profile_ref, dispatch_receipt
                     """,
                         (
                             run_id,
@@ -609,6 +626,16 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
                             receipt.model_dump_json() if digest else None,
                         ),
                     )
+                    # A BEFORE trigger can suppress or alter a write without
+                    # a SQL error. Do not discard the only durable claim.
+                    if digest:
+                        binding.update(
+                            run_id=run_id,
+                            engine_family=request.engine_family,
+                            runner_profile_ref=request.runner_profile_ref,
+                            dispatch_receipt=receipt.model_dump(mode="json"),
+                        )
+                    self._require_runner_write(cur, binding)
 
                     if digest:
                         self._clear_intent(cur, request, digest)
@@ -640,13 +667,20 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
             if reusable:
                 self._return_connection(conn)
 
+    @staticmethod
+    def _require_runner_write(cur: Any, expected: dict[str, object]) -> None:
+        row = cur.fetchone()
+        if row is None or any(row[key] != value for key, value in expected.items()):
+            raise RunnerResponseBindingError("runner_write_incomplete")
+
     def _reserve_capacity(self, cur: Any, runner_id: str) -> None:
         cur.execute(
             f"UPDATE {self._profile.schema_name}.runner_registrations "
             "SET current_load = current_load + 1, available_capacity = available_capacity - 1, "
-            "updated_at = NOW() WHERE runner_id = %s",
+            "updated_at = NOW() WHERE runner_id = %s RETURNING runner_id",
             (runner_id,),
         )
+        self._require_runner_write(cur, {"runner_id": runner_id})
 
     def _clear_intent(self, cur: Any, request: RunnerDispatchRequest, digest: str) -> None:
         cur.execute(
@@ -781,6 +815,8 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
             """,
             (status.state.value, completed_at, now, run_id),
         )
+        if cur.rowcount != 1:
+            raise RunnerResponseBindingError("runner_status_write_incomplete")
         if release_capacity:
             self._release_capacity(cur, runner_id)
 
@@ -796,6 +832,8 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
             """,
             (runner_id,),
         )
+        if cur.rowcount != 1:
+            raise RunnerResponseBindingError("runner_capacity_write_incomplete")
 
     def get_capabilities(
         self,
@@ -894,6 +932,8 @@ class PostgresqlRunnerRegistry(RunnerDispatcherPort):
                 """,
                     (json.dumps(evidence_refs), _collection_digest(run_id, row, evidence_refs), now, run_id),
                 )
+                if cur.rowcount != 1:
+                    raise RunnerResponseBindingError("runner_collection_write_incomplete")
 
                 conn.commit()
                 return evidence_refs

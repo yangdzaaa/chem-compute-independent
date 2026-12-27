@@ -74,6 +74,17 @@ def record_project_operation_result(
             action=action,
             result=result,
         )
+        # The task, project notices and scientific results form one event.
+        # A newer authority hint does not make a delayed event current.
+        task = update.tasks[0]
+        timestamp = result.get("task_event_recorded_at_ns")
+        if type(timestamp) is not int:
+            timestamp = task.current_event_recorded_at_ns
+        if any(
+            prior.task_id == task.task_id and prior.current_event_recorded_at_ns > timestamp
+            for prior in current.tasks
+        ):
+            return path
         merged = merge_workbench_projection(current, update)
         _atomic_write_projection(path, merged)
     return path

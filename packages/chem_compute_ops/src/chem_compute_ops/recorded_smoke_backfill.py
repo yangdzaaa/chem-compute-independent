@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+from collections.abc import Iterable
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal
@@ -174,6 +175,28 @@ class SkippedRecordedSmokeArtifact(BaseModel):
         return _validated_sha256(value)
 
 
+def _ref_identities(refs: Iterable[DomainRef]) -> list[tuple[str, str]]:
+    # Evidence serialization orders references by type and ID.
+    return sorted((ref.ref_type, ref.ref_id) for ref in refs)
+
+
+def _same_artifact_identity(write: ObjectStoreWriteReceipt, read: ObjectStoreReadReceipt) -> bool:
+    return (
+        not write.shared_infrastructure_touched
+        and write.profile_id == read.profile_id
+        and write.namespace_id == read.namespace_id
+        and write.object_key == read.object_key
+        and write.object_uri == read.object_uri
+        and write.manifest_uri == read.manifest_uri
+        and write.object_version_id == read.object_version_id
+        and write.manifest_version_id == read.manifest_version_id
+        and write.manifest_sha256 == read.manifest_sha256
+        and write.content_sha256 == read.content_sha256
+        and write.authorization_receipt_ref == read.authorization_receipt_ref
+        and write.artifact_receipt == read.artifact_receipt
+    )
+
+
 class RecordedSmokeBackfillReceipt(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -226,6 +249,47 @@ class RecordedSmokeBackfillReceipt(BaseModel):
             raise ValueError("backfilled provenance must be stored")
         if self.evidence_write_receipt.status != ObjectStoreWriteStatus.STORED:
             raise ValueError("backfilled evidence must be stored")
+        # A serialized receipt can contain individually valid rows from
+        # different runs. Bind the pairs and lineage again on cold reads.
+        document = self.evidence_read_receipt.document
+        if (
+            self.evidence_write_receipt.storage_ref != self.evidence_read_receipt.storage_ref
+            or self.provenance_write_receipt.storage_ref != document.provenance_graph_ref
+            or projection.evidence_package_id
+            != f"evidence.package.backfill.{self.engine_family.value}.{self.source_task_id.lower()}"
+            or _ref_identities(self.input_refs) != _ref_identities(document.assembly.input_refs)
+            or _ref_identities(self.output_refs) != _ref_identities(projection.artifact_refs)
+            or _ref_identities(self.log_refs) != _ref_identities(projection.log_refs)
+            or (self.authorization_receipt_ref,) != projection.authorization_receipt_refs
+            or _ref_identities(projection.citation_refs) != _ref_identities((
+                DomainRef(ref_id=self.source_task_id, ref_type="task"),
+                DomainRef(ref_id=self.source_run_id, ref_type="compute_run"),
+                DomainRef(ref_id=self.source_authorization_id, ref_type="compute_authorization"),
+                self.source_registry_ref,
+                self.source_authorization_ref,
+                self.source_execution_ref,
+            ))
+            or self.source_manifest_ref not in self.input_refs
+            or not any(
+                item.role == "source_artifact_manifest"
+                and _artifact_ref(item.content_sha256) == self.source_manifest_ref
+                for item in self.artifact_store_read_receipts
+            )
+        ):
+            raise ValueError("backfilled evidence identity mismatch")
+        artifacts = [row.content_sha256 for row in self.artifact_store_receipts]
+        if (
+            len(set(artifacts)) != len(artifacts)
+            or _ref_identities(_artifact_ref(digest) for digest in artifacts)
+            != _ref_identities((*self.input_refs, *self.output_refs, *self.log_refs))
+            or not all(
+                _same_artifact_identity(write, read)
+                for write, read in zip(
+                    self.artifact_store_receipts, self.artifact_store_read_receipts, strict=True
+                )
+            )
+        ):
+            raise ValueError("backfilled artifact identity mismatch")
         return self
 
 
@@ -1338,6 +1402,8 @@ class RecordedSmokeBackfillService:
         for valid, message in readback_checks:
             if not valid:
                 raise RecordedSmokeBackfillIntegrityError(message)
+        if not _same_artifact_identity(receipt, readback):
+            raise RecordedSmokeBackfillIntegrityError("artifact readback storage identity mismatch")
         return receipt, readback
 
 

@@ -162,11 +162,23 @@ class OperationStore:
             scope=OPERATION_SCOPE, entity_id=self.project_id + ":" + operation_id
         )
 
+    def _payload(self, record: DurableStateRecord, operation_id: str) -> dict[str, Any]:
+        if (
+            record.schema_ref != OPERATION_SCHEMA
+            or record.key != self._key(operation_id)
+            or record.payload.get("operation_id") != operation_id
+            or record.payload.get("project_id") != self.project_id
+        ):
+            raise ValueError("operation_record_identity_mismatch")
+        return dict(record.payload)
+
     def get(self, operation_id: str) -> dict[str, Any] | None:
         record = self.store.read(self._key(operation_id))
-        return dict(record.payload) if record else None
+        return self._payload(record, operation_id) if record else None
 
-    def accept(self, action: str, task_id: str, supplied: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    def accept(
+        self, action: str, task_id: str, supplied: dict[str, Any], *, allow_new: bool = True,
+    ) -> tuple[dict[str, Any], bool]:
         """Claim explicit delivery IDs once, even if the client lost the first response."""
         request_id = supplied.get("request_id")
         operation_id = uuid.uuid4().hex
@@ -177,6 +189,21 @@ class OperationStore:
             operation_id = hashlib.sha256(f"{self.project_id}:{request_id}".encode()).hexdigest()[:32]
             body = json.dumps([action, task_id, supplied], sort_keys=True, separators=(",", ":"))
             identity = hashlib.sha256(body.encode()).hexdigest()
+
+        def replay() -> tuple[dict[str, Any], bool]:
+            existing = self.get(operation_id) if identity else None
+            if not existing and not allow_new:
+                raise RuntimeError("operation_queue_full")
+            if (
+                not existing or existing.get("request_digest") != identity
+                or existing.get("task_id") != task_id or existing.get("action") != action
+                or existing.get("request_id") != request_id
+            ):
+                raise ValueError("request_identity_conflict")
+            return existing, False
+
+        if not allow_new:
+            return replay()
         now = datetime.now(UTC)
         payload = {
             "operation_id": operation_id, "project_id": self.project_id, "status": "accepted",
@@ -184,23 +211,52 @@ class OperationStore:
             "created_at": now.isoformat(), "updated_at": now.isoformat(), "request_id": request_id,
             "request_digest": identity,
         }
-        result = self.store.compare_and_set(DurableStateWriteRequest(
+        request = DurableStateWriteRequest(
             key=self._key(operation_id), schema_ref=OPERATION_SCHEMA, expected_revision=0,
             payload=payload, recorded_at=now,
-        ))
+        )
+        try:
+            result = self.store.compare_and_set(request)
+        except Exception:
+            # No executor has been called yet. Only a matching committed
+            # acceptance may advance, and the worker still has to claim it.
+            if self.get(operation_id) != payload:
+                raise
+            return payload, True
         if result.status is DurableStateWriteStatus.CREATED:
             return payload, True
-        existing = self.get(operation_id)
-        if not identity or not existing or existing.get("request_digest") != identity:
-            raise ValueError("request_identity_conflict")
-        return existing, False
+        return replay()
+
+    def transition_accepted(self, operation_id: str, **changes: Any) -> bool:
+        """Only one worker or scheduling failure can consume this acceptance."""
+        key = self._key(operation_id)
+        current = self.store.read(key)
+        if current is None:
+            raise ValueError("operation_record_missing")
+        payload = self._payload(current, operation_id)
+        if payload.get("status") != "accepted":
+            return False
+        now = datetime.now(UTC)
+        receipt = self.store.compare_and_set(DurableStateWriteRequest(
+            key=key,
+            schema_ref=OPERATION_SCHEMA,
+            expected_revision=current.revision,
+            payload={**payload, **changes, "updated_at": now.isoformat()},
+            recorded_at=now,
+        ))
+        return receipt.status is DurableStateWriteStatus.UPDATED
 
     def update(self, operation_id: str, **changes: Any) -> dict[str, Any]:
         key = self._key(operation_id)
         for _ in range(8):
             current = self.store.read(key)
+            previous = self._payload(current, operation_id) if current else {}
+            # A commit can succeed before its acknowledgement is lost.
+            # Exception handling and CAS retries must preserve that receipt.
+            if previous.get("status") in {"completed", "failed", "uncertain"}:
+                return previous
             payload = {
-                **(current.payload if current else {}),
+                **previous,
                 **changes,
                 "operation_id": operation_id,
                 "project_id": self.project_id,
@@ -257,7 +313,12 @@ class OperationStore:
     def recover(self) -> None:
         # A lost HTTP response must never cause an automatic resubmission.
         for record in self._unfinished():
-            payload = record.payload
+            try:
+                payload = self._payload(record, record.key.entity_id.rsplit(":", 1)[-1])
+            except ValueError:
+                # Leave mismatched or newer records untouched. An explicit
+                # get still reports the mismatch without hiding valid peers.
+                continue
             if payload.get("status") not in {"accepted", "running"}:
                 continue
             if process_is_alive(payload.get("owner_pid")) is not False:
@@ -711,15 +772,23 @@ class WorkbenchService:
         if action == "recover":
             supplied.setdefault("new_task_id", "workbench-" + uuid.uuid4().hex[:16])
         arguments = self.arguments(project, {"execute": True, **supplied, "task_id": task_id})
-        if not self._pending.acquire(blocking=False):
-            raise RuntimeError("operation_queue_full")
         store = self.operations[project.id]
+        if not self._pending.acquire(blocking=False):
+            # Looking up an existing request does not consume executor space.
+            return store.accept(action, task_id, supplied, allow_new=False)[0]
         try:
             receipt, accepted = store.accept(action, task_id, supplied)
             if not accepted:
                 self._pending.release()
                 return receipt
-            self._executor.submit(self._operate, project, store, receipt["operation_id"], action, arguments)
+            try:
+                self._executor.submit(self._operate, project, store, receipt["operation_id"], action, arguments)
+            except RuntimeError:
+                store.transition_accepted(
+                    receipt["operation_id"], status="failed", completed_at=utc_now(),
+                    error={"code": "operation_not_scheduled", "reconcile_required": False},
+                )
+                raise
         except Exception:
             self._pending.release()
             raise
@@ -734,7 +803,8 @@ class WorkbenchService:
         arguments: dict[str, Any],
     ) -> None:
         try:
-            store.update(operation_id, status="running", started_at=utc_now())
+            if not store.transition_accepted(operation_id, status="running", started_at=utc_now()):
+                return
             self.emit("operation.updated", {"project_id": project.id, "operation_id": operation_id})
             result = project.application.call(action, arguments)
             uncertain = (

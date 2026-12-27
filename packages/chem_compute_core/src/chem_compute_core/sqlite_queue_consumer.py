@@ -150,28 +150,37 @@ class SqliteQueueConsumer(QueueConsumerPort):
             with closing(self._connect(initialize=True)) as connection, connection:
                 # Keep tables and marker atomic for concurrent local readers.
                 connection.execute("BEGIN IMMEDIATE")
+                existing = connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name IN ('queue_meta', 'queue_tasks')"
+                ).fetchall()
+                if existing:
+                    # A partial restore is not a fresh queue. Recreating one
+                    # missing half would hide outstanding dispatch claims.
+                    if len(existing) != 2:
+                        raise SqliteQueueIntegrityError("sqlite queue schema incomplete")
+                    self._assert_schema(connection)
+                    connection.execute(
+                        "SELECT task_id, schema_version, record_json, record_sha256 "
+                        "FROM queue_tasks LIMIT 0"
+                    )
+                    return
                 connection.execute(
-                    "CREATE TABLE IF NOT EXISTS queue_meta "
+                    "CREATE TABLE queue_meta "
                     "(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
                 )
                 connection.execute(
-                    """CREATE TABLE IF NOT EXISTS queue_tasks (
+                    """CREATE TABLE queue_tasks (
                         task_id TEXT PRIMARY KEY,
                         schema_version TEXT NOT NULL,
                         record_json TEXT NOT NULL,
                         record_sha256 TEXT NOT NULL
                     )"""
                 )
-                row = connection.execute(
-                    "SELECT value FROM queue_meta WHERE key = 'schema_version'"
-                ).fetchone()
-                if row is None:
-                    connection.execute(
-                        "INSERT INTO queue_meta(key, value) VALUES ('schema_version', ?)",
-                        (SQLITE_QUEUE_SCHEMA_VERSION,),
-                    )
-                elif row[0] != SQLITE_QUEUE_SCHEMA_VERSION:
-                    raise SqliteQueueIntegrityError("sqlite queue schema marker drift")
+                connection.execute(
+                    "INSERT INTO queue_meta(key, value) VALUES ('schema_version', ?)",
+                    (SQLITE_QUEUE_SCHEMA_VERSION,),
+                )
         except SqliteQueueIntegrityError:
             raise
         except sqlite3.Error as exc:
@@ -208,6 +217,8 @@ class SqliteQueueConsumer(QueueConsumerPort):
     def _read_connection(self) -> Iterator[sqlite3.Connection]:
         connection = self._connect()
         try:
+            # Validate the marker in the snapshot that supplies the rows.
+            connection.execute("BEGIN")
             self._assert_schema(connection)
             yield connection
         except SqliteQueueIntegrityError:
@@ -282,7 +293,6 @@ class SqliteQueueConsumer(QueueConsumerPort):
             raise ValueError("ready_task_limit_invalid")
         with self._read_connection() as connection:
             if task_id is not None:
-                connection.execute("BEGIN")
                 task = self._load_task(connection, task_id)
                 if (
                     task is None or task.state != QueueTaskState.READY or task.dispatch_claim_id

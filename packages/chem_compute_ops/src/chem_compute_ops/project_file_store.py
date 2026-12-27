@@ -331,6 +331,9 @@ class ProjectFileStore:
                     raise
                 try:
                     os.rename(src_leaf, dst_leaf, src_dir_fd=src_parent, dst_dir_fd=dst_parent)
+                    _sync_directory(dst_parent)
+                    if not os.path.samestat(os.fstat(src_parent), os.fstat(dst_parent)):
+                        _sync_directory(src_parent)
                 except OSError:
                     # A missing source after a lost acknowledgement needs
                     # reconciliation against the destination and saved bytes.
@@ -382,7 +385,13 @@ class ProjectFileStore:
                         if operation is not None:
                             self._abort_intent(operation)
                         raise
-                    os.unlink(leaf, dir_fd=parent)
+                    try:
+                        os.unlink(leaf, dir_fd=parent)
+                    except OSError:
+                        if operation is not None and self._stat_at(parent, leaf) is not None:
+                            self._abort_intent(operation)
+                        raise
+                _sync_directory(parent)
             result = {"path": relative, "deleted": True, "saved": True}
             if operation is not None:
                 result.update(self._finish_intent(operation, written=True))
@@ -450,12 +459,27 @@ class ProjectFileStore:
     def restore_checkpoint(
         self, path: str, checkpoint_id: str, *, base_sha256: str | None
     ) -> dict[str, Any]:
-        for checkpoint in self.list_checkpoints(path):
-            if checkpoint["id"] == checkpoint_id:
-                return self.restore_revision(
-                    path, checkpoint["revision_id"], base_sha256=base_sha256
-                )
-        raise ProjectFileError("checkpoint_not_found", status_code=404)
+        relative = self._relative(path, allow_root=False)
+        self._assert_readable_content(relative)
+        with self._locked():
+            state, _ = self._state(relative)
+            checkpoint = state["checkpoints"].get(checkpoint_id)
+            if checkpoint is None:
+                raise ProjectFileError("checkpoint_not_found", status_code=404)
+            digest = checkpoint.get("sha256")
+            revisions = [
+                row.get("sha256") for row in state["revisions"]
+                if row.get("id") == checkpoint.get("revision_id")
+            ]
+            if (
+                checkpoint.get("id") != checkpoint_id
+                or not isinstance(digest, str)
+                or revisions != [digest]
+            ):
+                raise ProjectFileError("checkpoint_identity_mismatch", status_code=409)
+            result = self._save_locked(relative, self._read_blob(digest), base_sha256, action="restore")
+        self._notify(result, "restore")
+        return result
 
     def delete_checkpoint(self, path: str, checkpoint_id: str) -> None:
         relative = self._relative(path, allow_root=False)
@@ -760,6 +784,7 @@ class ProjectFileStore:
             return result
         operation = self._intent(path, old, data, action, revision_metadata=revision_metadata)
         temporary = ".chem-compute-save-" + uuid.uuid4().hex + ".tmp"
+        staged: os.stat_result | None = None
         try:
             with self._parent(path) as (parent, leaf):
                 try:
@@ -773,6 +798,7 @@ class ProjectFileStore:
                         handle.write(data)
                         handle.flush()
                         os.fsync(handle.fileno())
+                        staged = os.fstat(handle.fileno())
                     current = self._stat_at(parent, leaf)
                     if _stat_identity(current) != _stat_identity(old_stat):
                         raise self._conflict(
@@ -816,15 +842,26 @@ class ProjectFileStore:
                             os.replace(temporary, leaf, src_dir_fd=parent, dst_dir_fd=parent)
                     else:
                         os.replace(temporary, leaf, src_dir_fd=parent, dst_dir_fd=parent)
-                    with suppress(OSError):
-                        os.fsync(parent)
+                    operation["phase"] = "written"
+                    _sync_directory(parent)
+                except OSError:
+                    # A filesystem can publish a link/rename and then lose
+                    # the reply. Matching bytes alone do not identify our write.
+                    if staged is not None:
+                        published = self._stat_at(parent, leaf)
+                        if published is not None and os.path.samestat(staged, published):
+                            operation["phase"] = "written"
+                    raise
                 finally:
                     with suppress(OSError):
                         os.unlink(temporary, dir_fd=parent)
         except Exception:
-            self._abort_intent(operation)
+            if operation["phase"] == "written":
+                with suppress(OSError):
+                    self._journal(operation)
+            else:
+                self._abort_intent(operation)
             raise
-        operation["phase"] = "written"
         try:
             result = self.get(path, content=False)
         except (ProjectFileError, OSError):
@@ -973,6 +1010,8 @@ class ProjectFileStore:
                 "revisions": [],
                 "checkpoints": {},
             }, 0
+        if record.schema_ref != _SCHEMA:
+            raise ProjectFileError("file_revision_schema_mismatch", status_code=409)
         payload = record.payload
         if (
             payload.get("project_identity") != self.project_identity
@@ -1076,6 +1115,7 @@ class ProjectFileStore:
                     os.replace(staged, destination)
         finally:
             staged.unlink(missing_ok=True)
+        _sync_directory(destination.parent)
         return digest
 
     def _read_blob(self, digest: str) -> bytes:
@@ -1101,6 +1141,7 @@ class ProjectFileStore:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(name, destination)
+            _sync_directory(destination.parent)
         finally:
             with suppress(FileNotFoundError):
                 os.unlink(name)
@@ -1528,6 +1569,21 @@ class ProjectFileStore:
             except Exception as exc:
                 result.setdefault("blockers", []).append("file_saved_change_notification_pending")
                 result["notification_error"] = type(exc).__name__
+
+
+def _sync_directory(directory: Path | int) -> None:
+    """Persist the directory entry as well as the file on supporting volumes."""
+    if os.name == "nt":
+        return
+    fd = os.open(directory, _DIRECTORY_FLAGS) if isinstance(directory, Path) else directory
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in {errno.EINVAL, errno.ENOTSUP, errno.ENOSYS}:
+            raise
+    finally:
+        if isinstance(directory, Path):
+            os.close(fd)
 
 
 def _safe_mkdir(path: Path) -> None:

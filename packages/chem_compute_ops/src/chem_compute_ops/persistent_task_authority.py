@@ -641,6 +641,7 @@ class PersistentTaskAuthority:
             identity_field="transition_id",
             identity_value=transition_id,
         )
+        _revalidate_state_transition(restored)
         return restored, record.revision
 
     def write_state_explanation(
@@ -695,14 +696,18 @@ class PersistentTaskAuthority:
         )
         if record is None:
             return None, 0
-        restored = _restore_typed_model(
-            record,
-            model_type=StateExplanationModel,
-            expected_module="chem_compute_core.state_center",
-            expected_name="StateExplanationModel",
-            identity_field="authoritative_ref",
-            identity_value=entity_id.rsplit(":", 1)[0],
+        restored = _restore_payload(
+            record.payload,
+            "object",
+            StateExplanationModel,
+            "chem_compute_core.state_center",
+            "StateExplanationModel",
         )
+        # Both identifiers can contain colons. Reconstruct the full storage
+        # key from the typed fields rather than splitting at a delimiter.
+        if _state_explanation_entity_id(restored) != entity_id:
+            raise PersistentTaskAuthorityIntegrityError("persistent authority identity mismatch")
+        _revalidate_state_explanation(restored)
         return restored, record.revision
 
     def write_execution_attempt(
