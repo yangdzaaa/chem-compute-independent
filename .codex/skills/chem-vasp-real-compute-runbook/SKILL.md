@@ -264,6 +264,8 @@ remain unconfirmed; Slurm COMPLETED never substitutes for scientific qualificati
 
 ## Remote Inspection and Developer Validation
 
+项目提交时复核原申请、准备回执、脚本哈希和实际资源。等价的 `mem=2G` 与 `mem=2048M` 使用同一笔项目执行记录。若遇到 `execution_record_run_id_conflict`，先检查 `submission_attempted`、项目任务记录、原工作目录和调度记录。提交结果不明时先经 `chem_compute_project_reconcile` 对账。确认未发出或未接受、任务和输入仍匹配且授权仍有效后，才可继续提交。不得通过改写历史记录或更换工具别名重复提交。
+
 The monitor batches reads by the encoded command size. If a single request still returns `monitor_command_too_large`, inspect the affected task separately and request only the needed observations. Treat an absent log as unverified until the read succeeds.
 
 For a terminal VASP job, replace the example ID and paths with the submission receipt and use the same target. Inspect `convergence_evidence` and the log source status separately. Scheduler completion alone cannot establish electronic convergence or a force threshold.
@@ -340,7 +342,17 @@ For a finite-size correction, add `finite_size_evidence` with the correction mod
 {"server":"vasp","tool":"vasp_task_family_check","arguments":{"workdir":"/path/to/collected-hse","task_family":"hse","method_readback":{"LHFCALC":"T","HFSCREEN":"0.2","AEXX":"0.25"}}}
 ```
 
-For a convergence series, discover `vasp_task_family_check` and pass the following example through `chem_compute_call_tool`. Replace the workdir and supply a complete `source_structure` snapshot under `modeling_request`. This EOS example uses cell volumes in Å³ and an energy residual tolerance in eV per cell. Choose study-specific volumes and tolerance.
+For a convergence series, discover `vasp_task_family_check` and supply a complete `modeling_request.source_structure` in the same atom order. Replace all paths, values and tolerances for the study.
+
+For a cutoff scan, give `values` in eV and tolerance in eV per atom. VASP can report the executed cutoff as `ENMAX` within the XML parameters. Compare `executed_scan_settings.ENCUT` to the requested point and collected INCAR. This is separate from an individual potential's recommended cutoff. Recover mismatched INCAR and XML before reusing a point. A single point cannot establish a plateau.
+
+For a fixed geometry with partial constraints, pass `selective_dynamics_flags` as one row of three booleans per atom in direct lattice directions. The example fixes the first Si and permits the second to move along a only. In `source_structure.constraints`, include only fully fixed atoms, here `[[0]]`. Omit the flags for an unconstrained structure. This option covers encut, kpoints and encut_kpoints without surface reference generation. Compare the returned flags separately from the snapshot hash. Check both POSCAR and CONTCAR on a mismatch.
+
+```json mcp=vasp_task_family_check case=cutoff_readback
+{"server":"vasp","tool":"vasp_task_family_check","arguments":{"backend":"local","workdir":"/path/to/collected-series","task_family":"convergence","mode":"acceptance","reuse_observations":true,"modeling_request":{"request_id":"si-cutoff","axis":"encut","values":[350,400,450],"selective_dynamics_flags":[[false,false,false],[true,false,false]]},"analysis_parameters":{"policy":"static-specialized-series.v1","tolerance_ev_per_atom":0.001}}}
+```
+
+This EOS preflight uses cell volumes in Å³ and an energy residual tolerance in eV per cell.
 
 ```json mcp=vasp_task_family_check case=convergence
 {"server":"vasp","tool":"vasp_task_family_check","arguments":{"backend":"local","workdir":"/path/to/collected-series","task_family":"convergence","mode":"preflight","modeling_request":{"request_id":"series-test","axis":"volume","values":[140,145,150,160,170,175,180]},"analysis_parameters":{"policy":"static-specialized-series.v1","eos_model":"birchmurnaghan","max_fit_residual_ev":0.00001}}}
@@ -552,6 +564,12 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 
 ## Remote POTCAR Preparation
 
+Verify the original `POTCAR` next to the task's `POSCAR`. The remote snapshot uses a redacted proxy internally. Supplying a proxy, an alternate filename or a different directory returns `remote_potcar_path_not_in_snapshot`. Recheck the intended work directory before comparing the returned digest, dataset count and element order to the input record.
+
+```json mcp=vasp_potcar_verify_order case=remote_pair
+{"server":"vasp","tool":"vasp_potcar_verify_order","arguments":{"backend":"remote","target":"cluster-alias","remote_root":"/authorized/root","poscar_path":"/authorized/root/calculations/si_static_01/POSCAR","potcar_path":"/authorized/root/calculations/si_static_01/POTCAR","require_complete":true,"potential_family":"PBE","potential_mapping":{"Si":"Si"}}}
+```
+
 For remote VASP preparation, a local licensed `POTCAR` is not always required. If the configured remote VASPKIT profile is available, `chem_compute_project_prepare` can stage the other inputs, generate POTCAR on the remote host, and verify safe element order plus redacted hash/size metadata. `execute=false` only previews; `execute=true` performs preparation and still does not submit. POTCAR contents are not returned or copied to the local machine. This route is currently unavailable to `controlled` execution because its remote POTCAR bundle-binding gate is not implemented; do not describe the controlled path as supported.
 
 本地提供 POSCAR、远端生成 POTCAR 时，显式传 `input_bundle_arguments.defer_potcar=true`。预览检查 `prepare_stages.remote_potcar_source`。实际写入先替换路径和主机，按实际参数给出 `parameter_reasons`，确认远端回读哈希及元素顺序。与已有本地 POTCAR 冲突时保留原文件，改用干净的输入目录。以下倾斜晶轴 H₂ 仅验证输入传递。
@@ -623,9 +641,21 @@ For a user-requested relaxation from CONTCAR, call `chem_compute_project_recover
 
 Use local VASPKIT for input preparation and small result sets already on the Mac. Local analysis snapshots and validates its declared inputs, limits their combined size to 32 MiB, and publishes only checked derived outputs. On the patched macOS VASPKIT 1.5.0 binary, task 402 is interactive and runs through the local PTY path with the native `04 -> 402` menu. The local menu writes the independent `POSCAR_FIX.vasp` output. Chem Compute audits its geometry and complete selective-dynamics mask against the source `POSCAR`, while preserving existing fixed directions. When a Mac-prepared input set will be uploaded, task 104 can generate POTCAR from the configured local PBE library; verify element order and POTCAR metadata before staging the bundle.
 
-Use `vaspkit_run_task` with `backend=remote`, `verify_analysis=true`, and the result directory as `workdir` for large cluster outputs. The analysis runs beside those files, retains only validated derived tables there, and returns their summaries and hashes without downloading DOSCAR, PROCAR, or other large inputs. For projected DOS, the local macOS VASPKIT 1.5.0 contract requires `DOSCAR`, `INCAR`, `POSCAR`, and `PROCAR`, and produces `PDOS_ELEMENTS*.dat`. The cluster VASPKIT 1.3.0 route needs `DOSCAR`, `INCAR`, and `POSCAR` and produces `LDOS_ELEMENTS*.dat`; do not apply the local PROCAR requirement to that remote version.
+Use `vaspkit_run_task` with `backend=remote`, `verify_analysis=true`, and the result directory as `workdir` for large cluster outputs. It retains validated derived tables on the cluster and returns their summaries and hashes without downloading source files. For projected DOS, the local macOS VASPKIT 1.5.0 contract requires `DOSCAR`, `INCAR`, `POSCAR`, and `PROCAR` and produces `PDOS_ELEMENTS*.dat`. A cluster VASPKIT 1.3.0 build can produce `LDOS_ELEMENTS*.dat`. Some builds also request `PROCAR` for tasks 111 or 116. When requested, the remote route checks that file and retries once in a fresh scratch directory within the original timeout. Compare `input_identity` to the same static run. If the file is missing or inconsistent, recover the matching projection output before retrying.
+
+Replace the target and all paths with the authorized project and the completed static work directory. Use a dedicated analysis directory. For repeated reads, verify that reused tables match the original hashes.
+
+```json mcp=vaspkit_run_task case=remote_projected_dos
+{"server":"vaspkit-vtst","tool":"vaspkit_run_task","arguments":{"backend":"remote","target":"cluster-alias","remote_root":"/authorized/root","workdir":"/authorized/root/calculations/si_static_01","verify_analysis":true,"task_lines":["116"],"analysis_dir":"/authorized/root/analyses/si_116_01","timeout_seconds":30}}
+```
 
 When a child calculation continues on the same cluster, recover `CONTCAR` in the cluster work directory and use remote VASPKIT there when constraints must be regenerated. Reuse the parent POTCAR only after its hash and element mapping match the child input; generate it remotely when that identity does not match. Local tasks with missing configuration, unsupported versions, or unverified outputs must return their concrete blocker and remain on the remote route until validated.
+
+For a collected local campaign, use explicit local paths and disable scheduler inspection. Both `classify_vasp_campaign_dag` and the following monitor call can then run offline. `not_requested` for nodes and queue leaves live state unknown. To check running jobs, use the authorized target and scheduler inspection.
+
+```json mcp=monitor_vasp_campaign_readonly case=offline_campaign
+{"server":"vasp","tool":"monitor_vasp_campaign_readonly","arguments":{"backend":"local","include_scheduler_state":false,"task_dirs":["/path/to/project/03_计算/si_static_01"]}}
+```
 
 ## Controlled MCP Sequence
 
@@ -674,7 +704,23 @@ Task-family additions:
 | `soc` | `LSORBIT`, `SAXIS`, `MAGMOM`, `GGA_COMPAT` |
 | `hybrid` | `LHFCALC`, `HFSCREEN`, `AEXX`, `ALGO`, `TIME` |
 
+### Three-run adsorption review
+
+Replace every role's directory, task and execution references, and both hashes from the original input and collection records. Set the reference, coverage, k mesh and vacuum evidence for this surface. Only omit the positive finite force threshold if the 0.05 eV/Å default is appropriate. Inspect active force components and the reported threshold. Check the gate before using the electronic energy difference. A hash or composition mismatch invalidates that difference. Recover the corresponding structure and reference outputs, then repeat the review. A passing check does not supply free energy corrections.
+
+The small example uses atom counts 1, 2 and 3 to exercise composition closure. Replace them with the atom counts from your chosen reference cells.
+
+```json mcp=vasp_real_adsorption_qualify case=three_runs
+{"server":"vasp","tool":"vasp_real_adsorption_qualify","arguments":{"task_id":"adsorption_review","reference_state_ref":"reference.co","method_profile_ref":"method.slab","structure_package_ref":"inputs.slab","vacuum_angstrom":15,"vacuum_minimum_angstrom":12,"coverage_known":true,"kpoint_density_ok":true,"force_threshold_ev_per_ang":0.05,"clean_slab":{"task_id":"task.clean_slab","run_label":"clean_slab","output_directory":"/path/to/clean_slab","execution_evidence_ref":"execution.clean_slab","expected_poscar_sha256":"<POSCAR SHA256>","expected_contcar_sha256":"<CONTCAR SHA256>","expected_atom_count":1},"isolated_adsorbate":{"task_id":"task.isolated_adsorbate","run_label":"isolated_adsorbate","output_directory":"/path/to/isolated_adsorbate","execution_evidence_ref":"execution.isolated_adsorbate","expected_poscar_sha256":"<POSCAR SHA256>","expected_contcar_sha256":"<CONTCAR SHA256>","expected_atom_count":2},"slab_adsorbate":{"task_id":"task.slab_adsorbate","run_label":"slab_adsorbate","output_directory":"/path/to/slab_adsorbate","execution_evidence_ref":"execution.slab_adsorbate","expected_poscar_sha256":"<POSCAR SHA256>","expected_contcar_sha256":"<CONTCAR SHA256>","expected_atom_count":3}}}
+```
+
 ## Native vibration readback
+
+For a finite-difference run with IBRION 5 or 6, compare the requested NSW with the input echo in the same OUTCAR. VASP can print a larger internal IOM schedule. The method review retains both values in `details.finite_difference_steps` when the input echo and executed mode agree. The internal count gives neither the number of modes nor evidence of completion. Check the actual modes, electronic convergence, constraints and final timing record independently. On a mismatch recover the matching INCAR and complete OUTCAR before reviewing the frequencies.
+
+```json mcp=vasp_phonon_check case=displacement_schedule
+{"server":"vasp","tool":"vasp_phonon_check","arguments":{"workdir":"/path/to/collected-frequency"}}
+```
 
 对单个或一组频率文件先读 `outcar_frequency_summary` 或 `outcar_frequency_summaries`。`execution_verified` 只核对同一轮电子收敛和终止。请求的文件不可用或明确要求的热校正失败时，总状态为 `partial`，其余观测仍可用。检查态别、自由度与频率单位。遇到残缺的 cm⁻¹ 或 meV 栏、重复模序号或终止标志之后的新电子步时，恢复同一任务完整输出后重读。
 
@@ -1062,6 +1108,8 @@ Supply `workdir` and `observation.source` for PROCAR or PROCAR.gz. The tool retu
 ```
 
 For the native noncollinear layout, `projected_magnetization` contains the signed `mx`, `my`, and `mz` projections in the calculation's frame. Verify `SAXIS` from the matching run before comparing directions across samples. An incomplete component table or phase-resolved layout blocks this read. [VASP PROCAR format](https://vasp.at/wiki/index.php?title=PROCAR&oldid=35404)
+
+标量 `ISPIN=1` 的 PROCAR 占据包含两个自旋。对照时将 XML 占据乘以 2，分自旋和自旋量分量保持原值。检查 `xml_to_procar_factor` 与文本舍入容限，并另行核对文件来源、k 点和费米能。数值吻合不能证明同源。参见科学分析 Skill 的 `procar_xml_scalar` 示例。
 
 ```json mcp=pyprocar_band_dos_render case=procar_xml_spinor_comparison
 {

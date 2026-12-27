@@ -127,6 +127,47 @@ def test_real_output_parser_and_adsorption_analysis_pass(tmp_path: Path) -> None
     assert result.evidence_record is not None
 
 
+def test_adsorption_threshold_and_identity_bound_to_directory_inputs(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(root / "tools" / "mcp"))
+    monkeypatch.syspath_prepend(str(root / "packages" / "chem_compute_core" / "tests"))
+    from _mcp_test_helpers import skill_example
+    from servers.vasp_qualification import vasp_real_adsorption_qualify
+
+    request = _analysis_request(tmp_path)
+    args = skill_example("chem-vasp-real-compute-runbook", "vasp_real_adsorption_qualify", case="three_runs")["arguments"]
+    for label in ("clean_slab", "isolated_adsorbate", "slab_adsorbate"):
+        folder = Path(getattr(request, label).output_directory)
+        args[label].update(
+            output_directory=str(folder),
+            expected_contcar_sha256=sha256((folder / "CONTCAR").read_bytes()).hexdigest(),
+            expected_poscar_sha256=sha256((folder / "POSCAR").read_bytes()).hexdigest(),
+        )
+    assert vasp_real_adsorption_qualify(args)["status"] == "PASS"
+    args.pop("force_threshold_ev_per_ang")
+    assert vasp_real_adsorption_qualify(args)["status"] == "PASS"
+    for threshold in (0, -1, float("inf")):
+        invalid = vasp_real_adsorption_qualify(dict(args, force_threshold_ev_per_ang=threshold))
+        assert invalid["status"] == "BLOCK" and "report" not in invalid
+    tight = vasp_real_adsorption_qualify(dict(args, force_threshold_ev_per_ang=0.01))
+    assert tight["status"] == "BLOCKED"
+    assert tight["report"]["force_threshold_ev_per_ang"] == 0.01
+    assert "slab_adsorbate:max_force_above_threshold" in tight["report"]["blockers"]
+    args["isolated_adsorbate"]["expected_poscar_sha256"] = "0" * 64
+    changed = vasp_real_adsorption_qualify(args)
+    assert "isolated_adsorbate:poscar_hash_mismatch" in changed["report"]["blockers"]
+    assert changed["report"]["adsorption_energy_ev"] is None
+
+
+def test_adsorption_report_never_returns_nonfinite_energy(tmp_path):
+    request = _analysis_request(tmp_path)
+    request.clean_slab.parsed_result.data["energy_summary"]["selected_total_energy_ev"] = float("inf")
+    result = analyze_vasp_real_adsorption_outputs(request)
+    assert "adsorption_energy_inputs_incomplete" in result.qualification_gate.blockers
+    assert result.report["adsorption_energy_ev"] is None
+    assert result.report["energy_terms_ev"]["clean_slab"] is None
+
+
 def test_adsorption_force_threshold_uses_only_active_components(tmp_path: Path) -> None:
     request = _analysis_request(tmp_path)
     run_dir = Path(request.slab_adsorbate.output_directory)

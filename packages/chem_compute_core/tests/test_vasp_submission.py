@@ -287,6 +287,43 @@ def test_project_vasp_reuses_one_scheduler_snapshot_for_conflict_and_resources(s
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("memory", ["2G", "2048M"])
+@pytest.mark.parametrize("same_owner", [True, False])
+def test_project_receipt_precedes_memory_normalization(submission_case, monkeypatch, memory, same_owner):
+    module, arguments, _, _ = submission_case
+    arguments.update(dry_run=False, engine="vasp", project_lease_path="/tmp/lease.json", run_id="job.one")
+    arguments["resources"]["mem"] = memory
+    owner = {key: arguments[key] for key in (
+        "run_id", "project_lease_path", "target", "engine", "workdir", "resources",
+    )}
+    if not same_owner:
+        owner["resources"] = {**owner["resources"], "ntasks": 1}
+    arguments["_submission_receipt_owner"] = owner
+    attempts, grants, records = [], [], []
+
+    def grant(*args, **kwargs):
+        grants.append(kwargs["resources"]["mem"])
+        return {"status": "authorized"}
+
+    def record(values):
+        records.append(values["event"])
+        return {"status": "denied", "blockers": ["execution_record_run_id_conflict"]}
+
+    monkeypatch.setattr(module, "validate_project_lease_scope", grant)
+    monkeypatch.setattr(module, "record_project_execution", record)
+    monkeypatch.setattr(module, "submit_job_script", lambda **kw: attempts.append(kw) or {
+        "status": "submitted", "submission_performed": True, "job_id": "12345",
+    })
+    result = module.submit_vasp_job(arguments)
+    assert grants == ["2048M", "2048M"]
+    if same_owner:
+        assert result["status"] == "submitted" and len(attempts) == 1 and not records
+        assert result["resources"]["mem"] == "2048M"
+    else:
+        assert result["blockers"] == ["execution_record_run_id_conflict"]
+        assert records == ["started"] and not attempts
+
+
 def test_submit_vasp_jobted_job_records_completed_execution(submission_case, monkeypatch):
     module, arguments, _, _ = submission_case
     recorded = []

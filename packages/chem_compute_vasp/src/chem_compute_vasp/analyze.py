@@ -32,11 +32,11 @@ class VaspRealAdsorptionAnalysisRequest(BaseModel):
     reference_state_ref: str | None = Field(default=None, min_length=1)
     method_profile_ref: str | None = Field(default=None, min_length=1)
     structure_package_ref: str | None = Field(default=None, min_length=1)
-    vacuum_angstrom: float | None = Field(default=None, ge=0)
-    vacuum_minimum_angstrom: float | None = Field(default=None, ge=0)
+    vacuum_angstrom: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    vacuum_minimum_angstrom: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     coverage_known: bool = False
     kpoint_density_ok: bool = False
-    force_threshold_ev_per_ang: float = Field(default=0.05, gt=0)
+    force_threshold_ev_per_ang: float = Field(default=0.05, gt=0, allow_inf_nan=False)
 
 
 class VaspRealAdsorptionAnalysisPackage(BaseModel):
@@ -193,13 +193,17 @@ def analyze_vasp_real_adsorption_outputs(
     force_values: dict[str, float | None] = {}
     structure_hashes: dict[str, str | None] = {}
     compositions: dict[str, Counter[str]] = {}
+    inputs_verified = True
 
     for name, package in runs.items():
         parser_gate_refs.append(package.parser_quality_gate.gate_id)
         artifact_refs.extend(item.artifact_id for item in package.artifact_receipts)
         if package.parser_quality_gate.status != GateStatus.PASS:
-            blockers.extend(f"{name}:{blocker}" for blocker in package.parser_quality_gate.blockers)
+            inputs_verified = False
+            for blocker in package.parser_quality_gate.blockers or ["parser_gate_not_passed"]:
+                blockers.append(f"{name}:{blocker}")
         if package.run_label != expected_labels[name]:
+            inputs_verified = False
             blockers.append(f"{name}:run_label_mismatch")
         if package.parser_receipt is None:
             blockers.append(f"{name}:parser_receipt_missing")
@@ -223,7 +227,7 @@ def analyze_vasp_real_adsorption_outputs(
         force = force_summary.get("outcar_active_max_force_ev_per_ang")
         if force is None:
             force = force_summary.get("selected_max_force_ev_per_ang")
-        energies[name] = float(energy) if isinstance(energy, (int, float)) else None
+        energies[name] = float(energy) if isinstance(energy, (int, float)) and math.isfinite(energy) else None
         force_values[name] = float(force) if isinstance(force, (int, float)) else None
         convergence = data.get("convergence_summary", {})
         if convergence.get("ionic_converged") is not True:
@@ -232,6 +236,7 @@ def analyze_vasp_real_adsorption_outputs(
         if force_value is None:
             blockers.append(f"{name}:max_force_missing")
         elif not math.isfinite(force_value):
+            force_values[name] = None
             blockers.append(f"{name}:max_force_non_finite")
         elif force_value > request.force_threshold_ev_per_ang:
             blockers.append(f"{name}:max_force_above_threshold")
@@ -241,8 +246,10 @@ def analyze_vasp_real_adsorption_outputs(
         expected_hash = data.get("expected_contcar_sha256")
         structure_hashes[name] = actual_hash if isinstance(actual_hash, str) else None
         if not isinstance(expected_hash, str) or not expected_hash:
+            inputs_verified = False
             blockers.append(f"{name}:structure_hash_unbound")
         elif actual_hash != expected_hash.lower():
+            inputs_verified = False
             blockers.append(f"{name}:structure_hash_mismatch")
 
     if request.reference_state_ref is None:
@@ -259,22 +266,28 @@ def analyze_vasp_real_adsorption_outputs(
         blockers.append("surface_coverage_unknown")
     if not request.kpoint_density_ok:
         blockers.append("kpoint_density_not_proven")
-    composition_mismatch = len(compositions) == len(runs) and (
+    if len(compositions) != len(runs):
+        inputs_verified = False
+        blockers.append("adsorption_reference_composition_missing")
+    elif (
         compositions["clean_slab"] + compositions["isolated_adsorbate"]
         != compositions["slab_adsorbate"]
-    )
-    if composition_mismatch:
+    ):
+        inputs_verified = False
         blockers.append("adsorption_reference_composition_mismatch")
-    if any(energy is None or not math.isfinite(energy) for energy in energies.values()):
-        blockers.append("adsorption_energy_inputs_incomplete")
 
     adsorption_energy = None
-    if not composition_mismatch and not any(energy is None for energy in energies.values()):
+    if any(energy is None for energy in energies.values()):
+        blockers.append("adsorption_energy_inputs_incomplete")
+    elif inputs_verified:
         adsorption_energy = (
             _require_energy(energies["slab_adsorbate"])
             - _require_energy(energies["clean_slab"])
             - _require_energy(energies["isolated_adsorbate"])
         )
+        if not math.isfinite(adsorption_energy):
+            adsorption_energy = None
+            blockers.append("adsorption_energy_non_finite")
 
     blockers = list(dict.fromkeys(blockers))
     status = GateStatus.PASS if not blockers else GateStatus.BLOCKED
@@ -309,6 +322,7 @@ def analyze_vasp_real_adsorption_outputs(
         "energy_terms_ev": energies,
         "adsorption_energy_ev": adsorption_energy,
         "force_values_ev_per_ang": force_values,
+        "force_threshold_ev_per_ang": request.force_threshold_ev_per_ang,
         "structure_hashes": structure_hashes,
         "compositions": {role: dict(composition) for role, composition in compositions.items()},
         "reference_state_ref": request.reference_state_ref,

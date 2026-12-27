@@ -577,8 +577,7 @@ def _normalize_submission_request(arguments, result, *, render_only, plan_only):
         "target": target,
         "workdir": workdir,
         "remote_root": root,
-        # Adding an absent memory key breaks the caller's exact receipt
-        # binding and causes an attempt to record the same submission twice.
+        # Keep undeclared resources absent from the normalized plan.
         "resources": dict(resources),
     }
     has_lease = bool(checked.get("project_lease_path") or checked.get("lease_id"))
@@ -1185,7 +1184,10 @@ def _execute_job_submission(request, result, arguments, script, hashes, protecte
             result.update({"status": "blocked", "can_submit": False})
             return result
     execution_record_args = None
-    if checked.get("project_lease_path") and not submission_receipt_owned_by_caller(checked):
+    # The project caller owns the exact request it recorded before rendering.
+    # Compare that handoff before resource normalization (e.g. 2G -> 2048M).
+    # The effective resources still require the separate lease check above.
+    if checked.get("project_lease_path") and not submission_receipt_owned_by_caller(arguments):
         execution_record_args = {
             "project_lease_path": authorization.get("lease_path"),
             "lease_id": authorization.get("lease_id"),

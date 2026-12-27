@@ -298,6 +298,34 @@ def test_diagnose_vasp_stage_failure_running_without_fatal_marker_monitors(
         process.kill()
 
 
+@pytest.mark.parametrize("name", ["classify_vasp_campaign_dag", "monitor_vasp_campaign_readonly"])
+def test_local_archive_needs_no_cluster_target(tmp_path, monkeypatch, name):
+    from _mcp_router_helpers import load_mcp_module
+
+    folder = tmp_path / "ads_a_relax"
+    write_completed_vasp_task(folder, task_family="relax", logical_task_id="ads_a_relax")
+    classify = load_mcp_module("servers.vasp_campaign_classification")
+    monitor = load_mcp_module("servers.vasp_campaign_monitor")
+    for module in (classify, monitor):
+        monkeypatch.setattr(module, "normalize_remote_target", lambda _: pytest.fail("remote probe"))
+    args = {
+        "backend": "local", "include_scheduler_state": False, "task_dirs": [str(folder)],
+        "stage_rules": [{"stage": "static", "path": "static", "task_family": "static"}],
+    }
+    if name == "monitor_vasp_campaign_readonly":
+        result = monitor.monitor_vasp_campaign_readonly(args)
+        assert result["side_effect_level"] == "P0_readonly"
+        assert result["queue"] == {"status": "not_requested", "jobs": []}
+        assert result["nodes"] == {"status": "not_requested", "nodes": []}
+        assert result["mcp_warnings"] == []
+        dag = result["stage_dag"]
+    else:
+        dag = classify.classify_vasp_campaign_dag(args)
+    assert dag["target"] is None
+    assert len(dag["tasks"][0]["stages"]) == 2
+    assert not dag["can_promote_to_success"]
+
+
 def test_monitor_vasp_campaign_readonly_merges_queue_nodes_dag_and_failures(
     tmp_path: Path,
 ) -> None:
@@ -1421,6 +1449,24 @@ def test_vasp_cost_queue_strategy_supports_remote_snapshot(tmp_path: Path) -> No
         assert payload["missing_inputs"] == []
     finally:
         process.kill()
+
+
+@pytest.mark.parametrize("potcar", ["other/POTCAR", "run/POTCAR.alt", "run/POTCAR.symbols", "run/POTCAR/"])
+def test_remote_potential_is_not_substituted_by_snapshot_basename(tmp_path, potcar):
+    from _mcp_router_helpers import load_mcp_module
+
+    checks = load_mcp_module("servers.vasp_input_checks")
+    workdir = tmp_path / "run"
+    write_minimal_vasp_input_set(workdir)
+    result = checks.vasp_potcar_verify_order({
+        "backend": "remote", "target": "fixture", "remote_fixture_mode": "local_snapshot",
+        "poscar_path": str(workdir / "POSCAR"), "potcar_path": f"{tmp_path}/{potcar}",
+        "require_complete": True,
+    })
+    assert result["status"] == "invalid"
+    assert result["problems"] == ["remote_potcar_path_not_in_snapshot"]
+    assert not result.get("potcar_sha256")
+    assert "remote" not in result
 
 
 def test_vasp_potcar_verify_order_supports_remote_snapshot(tmp_path: Path) -> None:

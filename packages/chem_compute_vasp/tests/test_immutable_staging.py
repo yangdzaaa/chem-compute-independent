@@ -100,6 +100,42 @@ def test_immutable_staging_creates_fresh_content_addressed_namespace(
     assert {path.name for path in receipt.staged_locator.iterdir()} == set(_FILES)
 
 
+def test_large_restart_streamed_and_checked_again_while_staging(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    restart = "WAVECAR"
+    monkeypatch.setitem(_FILES, restart, b"wave" * 300_001)
+    _write_source(source)
+    stage = tmp_path / "staging"
+    service = _service(stage)
+    read_bytes = Path.read_bytes
+
+    def bounded_read(path):
+        assert path.name != restart, "must stream restart data"
+        return read_bytes(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", bounded_read)
+        receipt = service.stage(source_locator=source, source_ref=_source_ref())
+        assert receipt.readback.manifest == receipt.manifest
+    assert (receipt.staged_locator / restart).read_bytes() == _FILES[restart]
+
+    # A change after source verification must prevent publication, including
+    # when the changed byte is in the last, short block.
+    other = tmp_path / "other"
+    prepare = materialization._prepare_safe_directory
+
+    def mutate(path):
+        prepare(path)
+        with (source / restart).open("r+b") as stream:
+            stream.seek(-1, 2)
+            stream.write(b"x")
+
+    monkeypatch.setattr(materialization, "_prepare_safe_directory", mutate)
+    with pytest.raises(QualificationBoundaryError, match="source_file_hash_mismatch:WAVECAR"):
+        _service(other).stage(source_locator=source, source_ref=_source_ref())
+    assert not list(other.iterdir())
+
+
 def test_immutable_staging_exposes_expected_manifest_and_local_readback(
     tmp_path: Path,
 ) -> None:

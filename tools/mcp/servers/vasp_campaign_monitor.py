@@ -7,8 +7,21 @@ from chem_mcp_shared import JsonDict, normalize_remote_target, optional_string
 
 def monitor_vasp_campaign_readonly(arguments: JsonDict) -> JsonDict:
     from servers.vasp_campaign_classification import classify_vasp_campaign_dag
+    from servers.vasp_values import resolve_vasp_backend
 
-    target = normalize_remote_target(optional_string(arguments.get("target")))
+    local_only = arguments.get("include_scheduler_state") is False and resolve_vasp_backend(arguments) == "local"
+    if local_only:
+        target = None
+        queue = {"status": "not_requested", "jobs": []}
+        nodes = {"status": "not_requested", "nodes": []}
+    else:
+        target = normalize_remote_target(optional_string(arguments.get("target")))
+        queue, nodes = _scheduler_snapshot(arguments, target)
+    dag = classify_vasp_campaign_dag({**arguments, "include_scheduler_state": not local_only})
+    return _monitor_result(dag, target, queue, nodes)
+
+
+def _scheduler_snapshot(arguments: JsonDict, target: str) -> tuple[JsonDict, JsonDict]:
     from servers import remote_cluster
 
     queue = remote_cluster.remote_slurm_queue(
@@ -26,7 +39,10 @@ def monitor_vasp_campaign_readonly(arguments: JsonDict) -> JsonDict:
             "full_node_only": False,
         }
     )
-    dag = classify_vasp_campaign_dag({**arguments, "include_scheduler_state": True})
+    return queue, nodes
+
+
+def _monitor_result(dag: JsonDict, target: str | None, queue: JsonDict, nodes: JsonDict) -> JsonDict:
     failures = collect_vasp_campaign_failures(dag)
     idle_nodes = [
         str(node.get("node"))
@@ -40,9 +56,9 @@ def monitor_vasp_campaign_readonly(arguments: JsonDict) -> JsonDict:
     dag["summary"] = dag_summary
     return {
         "status": "ok",
-        "backend": arguments.get("backend") or "remote",
+        "backend": dag["backend"],
         "target": target,
-        "side_effect_level": "P3_remote_read",
+        "side_effect_level": "P3_remote_read" if target is not None else "P0_readonly",
         "queue": {"status": queue.get("status"), "jobs": queue.get("jobs", [])},
         "nodes": {"status": nodes.get("status"), "nodes": nodes.get("nodes", [])},
         "idle_nodes": idle_nodes,
@@ -105,7 +121,7 @@ def monitor_vasp_warnings(queue: JsonDict, nodes: JsonDict, dag: JsonDict) -> li
         "failed",
     }:
         warnings.append("queue_probe_failed")
-    if nodes.get("status") not in {"ok", None}:
+    if nodes.get("status") not in {"ok", "not_requested", None}:
         warnings.append("node_probe_failed")
     if not dag.get("tasks"):
         warnings.append("campaign_has_no_tasks")

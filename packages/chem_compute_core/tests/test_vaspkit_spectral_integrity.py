@@ -1,5 +1,6 @@
 """VASPKIT may exit successfully on a truncated band table."""
 
+import ast
 import json
 import os
 import subprocess
@@ -167,11 +168,59 @@ def test_paired_dos_grid_checked_before_cluster_publication(source, monkeypatch)
     assert not dest.exists()
 
 
+@pytest.mark.parametrize("kind", ["missing", "linked", "present", "not_needed", "changed"])
+def test_procar_probe_is_bound_only_on_demand(source, monkeypatch, kind):
+    procar = source / "PROCAR"
+    if kind == "linked":
+        procar.symlink_to(source / "INCAR")
+    elif kind != "missing":
+        procar.write_text("orbital fixture")
+    seen = []
+
+    def run(folder, *args, **kwargs):
+        seen.append((folder / "PROCAR").is_file())
+        if kind != "not_needed" and not seen[-1]:
+            (folder / "ITDOS.dat").write_text("partial\n")
+            raise ValueError("vaspkit_procar_required")
+        assert not (folder / "ITDOS.dat").exists()
+        if kind == "changed":
+            procar.write_text("changed provenance")
+        for name in ("TDOS.dat", "ITDOS.dat"):
+            (folder / name).write_text("0 1\n1 2\n")
+        return "VASPKIT Version: 1.3.0"
+
+    monkeypatch.setattr(cluster, "_run_vaspkit", run)
+    dest = source.parent / "analyses" / "dos_01"
+    result = cluster.analyze_on_cluster(dict(
+        root=str(source.parent.resolve()), workdir=str(source.resolve()), task="111",
+        inputs=["DOSCAR", "INCAR"], outputs=["TDOS.dat", "ITDOS.dat"], timeout=5,
+        analysis_dir=str(dest.resolve()),
+    ))
+    if kind in {"missing", "linked", "changed"}:
+        assert result["status"] == "failed" and not dest.exists()
+        assert "PROCAR" in result["blockers"][0].upper()
+    else:
+        assert result["status"] == "completed"
+        assert ("PROCAR" in result["input_identity"]) == (kind == "present")
+    assert seen == ([False, True] if kind in {"present", "changed"} else [False])
+
+
 def test_pdos_spin_contract_obeys_last_assignment_on_a_line(source):
     (source / "INCAR").write_text("ISPIN=1; ISPIN = 2; MAGMOM=3 ! ISPIN=1\n")
     assert local.local_vaspkit_spin_output_names("116", source) == (
         "PDOS_ELEMENTS_UP.dat", "PDOS_ELEMENTS_DW.dat",
     )
+
+
+@pytest.mark.parametrize("task", ["111", "116", "211", "252", "911"])
+def test_cluster_uses_python36_compatible_source_readers(task):
+    script = cluster.analysis_script(
+        root="/tmp/job", workdir="/tmp/job/static", task=task, timeout=5,
+        inputs=list(local.LOCAL_VASPKIT_ANALYSIS_INPUTS[task]), outputs=[],
+        analysis_dir="/tmp/job/analyses/test_01",
+    )
+    source = script.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    ast.parse(source, feature_version=(3, 6))
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX cluster wrapper on a local fixture")

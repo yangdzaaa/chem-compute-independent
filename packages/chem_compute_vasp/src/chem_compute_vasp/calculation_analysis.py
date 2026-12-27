@@ -21,6 +21,7 @@ from chem_compute_vasp.force_metrics import poscar_free_mask, poscar_mask_text
 from chem_compute_vasp.text_output import (
     ElectronicCycleTracker,
     _finite_outcar_energy_number,
+    collect_ionic_mode,
     ionic_stop_check,
     outcar_collector,
     stream_outcar_summary,
@@ -73,21 +74,45 @@ def outcar_method_setting_matches(key: str, requested: str, actual: str) -> bool
     )
 
 
-def collect_outcar_method(handle: Iterable[str], observed: dict[str, str]) -> None:
+def collect_outcar_method(
+    handle: Iterable[str], observed: dict[str, str], *, ionic_settings: JsonDict | None = None
+) -> None:
     keys, arrays = OUTCAR_METHOD_SCALARS, OUTCAR_METHOD_ARRAYS
     for line in handle:
         if re.match(r"\s*vasp\.\d", line):
             observed.clear()
+            if ionic_settings is not None:
+                ionic_settings.clear()
         if "=" in line:
+            if ionic_settings is not None:
+                collect_ionic_mode(line, ionic_settings)
             if (m := re.match(r"\s*([A-Z][A-Z0-9_]*)\s*=\s*([^;!#]+)", line)) and m[1] in arrays:
                 observed[m[1]] = m[2].strip()
             for key, raw in re.findall(r"\b([A-Z][A-Z0-9_]*)\s*=\s*([^\s;]+)", line):
                 if key in keys:
                     observed[key] = raw
 
-def review_outcar_method(observed: dict[str, str], incar: dict[str, str], result: JsonDict) -> None:
+def review_outcar_method(
+    observed: dict[str, str], incar: dict[str, str], result: JsonDict,
+    *, ionic_settings: JsonDict | None = None,
+) -> None:
     keys = OUTCAR_METHOD_SCALARS | OUTCAR_METHOD_ARRAYS
     result["details"]["effective_settings"] = observed
+    settings = ionic_settings or {}
+    requested = settings.get("requested_nsw")
+    internal = settings.get("NSW")
+    # The OUTCAR IOM schedule may expand a finite-difference calculation.
+    # Keep both counts and require the original input echo from this run.
+    if (
+        settings.get("IBRION") in (5, 6)
+        and str(settings["IBRION"]) == incar.get("IBRION") == observed.get("IBRION")
+        and isinstance(requested, int) and isinstance(internal, int) and 0 < requested < internal
+        and str(requested) == incar.get("NSW") and str(internal) == observed.get("NSW")
+    ):
+        result["details"]["finite_difference_steps"] = {
+            "requested_nsw": requested, "internal_nsw": internal,
+        }
+        incar = {**incar, "NSW": str(internal)}
     for key in sorted(keys.intersection(incar, observed)):
         if not outcar_method_setting_matches(key, incar[key], observed[key]):
             result["blockers"].append("effective_setting_mismatch:" + key)
@@ -98,8 +123,9 @@ def review_outcar_method(observed: dict[str, str], incar: dict[str, str], result
 
 def compare_outcar_method(handle: Iterable[str], incar: dict[str, str], result: JsonDict) -> None:
     observed: dict[str, str] = {}
-    collect_outcar_method(handle, observed)
-    review_outcar_method(observed, incar, result)
+    ionic_settings = {} if incar.get("IBRION") in ("5", "6") else None
+    collect_outcar_method(handle, observed, ionic_settings=ionic_settings)
+    review_outcar_method(observed, incar, result, ionic_settings=ionic_settings)
 
 
 def parse_slow_growth_report(

@@ -132,7 +132,7 @@ def _run_verified_remote_vaspkit_analysis(task_id: str, arguments: JsonDict) -> 
     timeout = int(arguments.get("timeout_seconds") or 600)
     inputs = list(LOCAL_VASPKIT_ANALYSIS_INPUTS[task_id])
     if task_id == "116":
-        # 1.3.0 reads DOSCAR by element. Later releases also check PROCAR.
+        # The remote reader binds PROCAR on explicit demand from the binary.
         inputs.remove("PROCAR")
     script = analysis_script(
         root=posixpath.normpath(root), workdir=posixpath.normpath(workdir), task=task_id,
@@ -160,6 +160,9 @@ def _run_verified_remote_vaspkit_analysis(task_id: str, arguments: JsonDict) -> 
             "blockers": [transport.get("failure_class") or "remote_vaspkit_analysis_receipt_invalid"],
             "artifacts": [],
         }
+    if ("PROCAR" in result.get("input_identity", {})
+            or "vaspkit_procar_required" in result.get("blockers", [])) and "PROCAR" not in inputs:
+        inputs.append("PROCAR")
     return {
         **transport_info,
         **result,
