@@ -11,6 +11,7 @@ import unicodedata
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -158,7 +159,22 @@ def packed(value: Any) -> str:
     )
 
 
+_reader_root: ContextVar[Path | None] = ContextVar("reader_root", default=None)
+
+
+@contextmanager
+def reader_root(root: Path) -> Iterator[None]:
+    """Pin nested reader calls without redirecting other users of this process."""
+    token = _reader_root.set(root.resolve())
+    try:
+        yield
+    finally:
+        _reader_root.reset(token)
+
+
 def library_root() -> Path:
+    if root := _reader_root.get():
+        return root
     configured = os.environ.get("CHEM_COMPUTE_KNOWLEDGE_ROOT")
     if configured:
         return Path(configured).expanduser().resolve()
@@ -336,6 +352,28 @@ def embedding_matrix(rows, width: int):
     if not np.isfinite(matrix).all():
         raise ValueError("non-finite embedding")
     return matrix
+
+
+def rank_embeddings(
+    cursor: sqlite3.Cursor, query: Any, cap: int, *, minimum: float | None = None
+) -> dict[int, float]:
+    """Retain IDs and scores, validating the full candidate set in bounded batches."""
+    import numpy as np
+
+    ids = []
+    blocks = []
+    while rows := cursor.fetchmany(1024):
+        matrix = embedding_matrix(rows, len(query))
+        scores = np.einsum("ij,j->i", matrix, query)
+        if not np.isfinite(scores).all():
+            raise ValueError("non-finite embedding similarity")
+        ids.extend(row[0] for row in rows)
+        blocks.append(scores)
+    if not ids:
+        return {}
+    values = np.concatenate(blocks)
+    top = np.argsort(-values, kind="stable")[:cap]
+    return {ids[i]: float(values[i]) for i in top if minimum is None or values[i] >= minimum}
 
 
 def embed(db: sqlite3.Connection, text: str) -> Any:

@@ -37,6 +37,8 @@ description: Use for Chem Compute method and workflow research, local literature
 
 用 `chem-compute claim review --binding` 核对历史结果与当前主张。只有主张明确引用、未标为反证且来源未被拒绝的记录可以计入 `positive_evidence_record_refs`。仅有反证时该列表为空，仍保留全部原始记录供追溯。核对 `max_claim_eligibility` 和 `release_blockers` 后再判断支持范围。批次中最强证据的等级不能代表每条主张的支持等级，草稿也不会因存在强证据自动升级。
 
+证据与来源标识去掉首尾空白后再绑定。空标识或去空白后重复的记录 ID 需要回查原记录。重读已保存的绑定时，若正向证据、资格上限或阻断原因与明细不符，应保留旧文件，用原始条目重新审查。
+
 ## 检查开发文档索引
 
 只在本人可写的隔离文档树上测试刷新。将示例中的 `/project` 换成测试目录，准备含 `documents` 列表的 `DOC_INDEX.yaml` 和待索引原文。指定 `docs_root` 后，省略 `db` 会在该树的 `.kb/design_kb.sqlite` 建库。可选路径和模型参数无需填写时直接省略，不传空字符串。离线哈希模型用于核对构建、读回和筛选流程，不能据此推断语义相关性。
@@ -61,11 +63,13 @@ description: Use for Chem Compute method and workflow research, local literature
 
 ## 项目内只读检索
 
-分页时保留查询条件与快照，按 `next_offset` 继续。查看 `history`、`related`、`explore`、`assertions` 等列表时，最后一页的 `next_offset` 为 `null`。检索向量维度不符或含非有限值时，先用 `--mode lexical` 回查原文。表格行或列头与锚点不符时，停止引用该行，在可信快照上核对原表与更正记录。证据被暂缓或版本变化后，用 `--action quality` 核对重新出现的问题。
+分页时保留查询条件与快照，按 `next_offset` 继续。查看 `history`、`related`、`explore`、`assertions`、`quality` 等列表时，最后一页的 `next_offset` 为 `null`。检索向量维度不符、投影方向无效或含非有限值时，先用 `--mode lexical` 回查原文。表格行或列头与锚点不符时，停止引用该行，在可信快照上核对原表与更正记录。证据被暂缓或版本变化后，用 `--action quality` 核对重新出现的问题。订阅回执、来源版本或许可字段缺失时，保持待核查状态。
 
 用 `citations` 逐条查看原文的参考文献，或用 `--action fields --other citations --part 2` 指定第 2 条。一个 DOI 对应多份可用本地记录时，`local_id` 为空，`local_ids` 列出候选。核对版本与更正记录后再选用。如果引文编号错位，停止引用并检查索引与原文。
 
 用 `corrections` 对照同一来源的原表和更正表时，按完整表头与行名匹配。任一版本缺行或行指纹不符时，重新核对原表和更正通知。用 `trace` 核算差值时检查被引用的两个单元格、方向和单位。算术一致不能证明单位兼容。
+
+读 `guide.py --source` 时检查 `review_flags`，按 `trace_query` 回查审阅意见。遇到 `passage_mismatch` 或 `table_mismatch`，弃用对应位置，其他位置仍须各自核对。公式定位或方法来源摘要不匹配时，回到同版快照核对原件。更正通知与原文不能重复计作两份独立依据。
 
 指南按技能筛选时也遵守 `--limit`，需要完整目录时用 `--list`。按图像序列复算时，反应能须与末帧减首帧一致。离散最高点用于描述采样路径，不能填补缺失的活化能。
 
@@ -87,9 +91,13 @@ python3 -B search.py --mode lexical --action workflow chem-orca --kind diagnosti
 python3 -B search.py --mode lexical --action get method:VASP.EDIFFG --part 0 --json
 python3 -B search.py --mode hybrid 'CP2K FORCE_EVAL.DFT.SCF.EPS_SCF' --kind method --json
 python3 -B search.py paper:PMC6018516 --action corrections --part 11 --json
+python3 -B search.py paper:PMC10036589 --action fields --part 6 --requirements '[{"text_before":"an accuracy of","unit_after":"eV"}]' --json
+python3 -B search.py review:R71 --action trace --limit 2 --json
 ```
 
 用 `--settings` 查方法段，`--reaction` 按原始 ID 复算。手册 `handbook.html` 可在本地打开。摘录和同来源手册只计一份证据。区分默认值、示例与本次实际值。
+
+上面的字段示例在快照 73 中应选中完整的 `1 × 10−5`。用 `selection` 的字符区间核对 `excerpt`，再用 `--action evidence` 定位引文。`partial_numeric_span` 或 `partial_unit` 表示截断了数字或单位，应扩大引文范围。`science.rechecked_quantity_parts` 表明读取时按索引段落重新解析了候选数值。指数或复合单位缺失、上标已展平且有歧义时，回查原文。段落中的容差不能替代本次实际使用的输入值。
 
 本机个人资料与代码分开分发。新克隆若缺索引，仍可读各技能的 decisions、expert 和 cases。按原授权包校验 SHA256SUMS 后，只将 evidence.json、extracts.json、replay.json、reactions.json、handbook.html 和 integration 下的两个 SQLite 文件按原相对位置放入上述目录。无需另装技能。详见[来源声明](assets/chemexpert-73/THIRD_PARTY_NOTICES.md)。语义检索另需可用模型，向量缓存本身不能产生新查询向量。
 

@@ -8,6 +8,8 @@ from chem_compute_core.contracts import (
 )
 from pydantic import BaseModel, Field, field_validator
 
+from chem_compute_knowledge.evidence_service import EvidenceRef
+
 
 class ClaimState(StrEnum):
     DRAFT = "draft"
@@ -16,12 +18,12 @@ class ClaimState(StrEnum):
 
 
 class ClaimDraftRequest(BaseModel):
-    claim_id: str = Field(min_length=1)
+    claim_id: EvidenceRef
     claim_text: str = Field(min_length=1)
     claim_state: ClaimState = ClaimState.DRAFT
-    evidence_record_refs: list[str] = Field(min_length=1)
+    evidence_record_refs: list[EvidenceRef] = Field(min_length=1)
     qualification_ceiling: ClaimEligibility = ClaimEligibility.ENGINEERING_VALIDATION
-    review_decision_refs: list[str] = Field(default_factory=list)
+    review_decision_refs: list[EvidenceRef] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
 
     @field_validator("claim_state")

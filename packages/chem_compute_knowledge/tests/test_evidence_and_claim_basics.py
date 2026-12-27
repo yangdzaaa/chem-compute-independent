@@ -124,6 +124,10 @@ def test_research_decision_evidence_binding_preserves_draft_boundary() -> None:
     assert binding.no_claim_release is True
     assert binding.qualification_ceiling == "engineering_validation"
     assert "accepted_claim" in binding.forbidden_outputs
+    with pytest.raises(ValidationError, match="incomplete forbidden outputs"):
+        ResearchDecisionEvidenceBindingCreate.model_validate(
+            binding.model_dump() | {"forbidden_outputs": []}
+        )
 
 
 def test_claim_evidence_binding_persists_negative_evidence_and_blocks_release() -> None:
@@ -217,3 +221,61 @@ def test_claim_evidence_binding_blocks_background_only_evidence_from_publishable
     assert binding.release_eligible is False
     assert binding.max_claim_eligibility == "background_only"
     assert binding.release_blockers == ["claim_state_exceeds_evidence_eligibility"]
+
+
+def test_rejected_reference_whitespace_cannot_restore_positive_support() -> None:
+    payload = _fixture()
+    record = payload["evidence_record"]
+    binding = build_claim_evidence_binding(ClaimEvidenceBindingCreate.model_validate({
+        "binding_id": "review.cutoff",
+        "claim": payload["draft_claim"],
+        "evidence_records": [record],
+        "knowledge_binding_package_refs": ["local"],
+        "rejected_source_refs": ["\t" + record["source_ref"] + " "],
+    }))
+    assert binding.positive_evidence_record_refs == []
+    assert binding.max_claim_eligibility == "background_only"
+    assert not binding.release_eligible
+    assert binding.rejected_source_refs == [record["source_ref"]]
+
+
+def test_claim_binding_revalidates_its_summary_after_loading() -> None:
+    payload = _fixture()
+    record = payload["evidence_record"]
+    result = build_claim_evidence_binding(ClaimEvidenceBindingCreate.model_validate({
+        "binding_id": "review.cutoff",
+        "claim": payload["draft_claim"],
+        "evidence_records": [record],
+        "knowledge_binding_package_refs": ["local"],
+        "negative_evidence_record_refs": [record["evidence_record_id"]],
+    }))
+    model = type(result)
+    assert model.model_validate_json(result.model_dump_json()) == result
+    for change in (
+        {"positive_evidence_record_refs": [record["evidence_record_id"]]},
+        {"release_eligible": True},
+        {"release_blockers": []},
+        {"max_claim_eligibility": "accepted_claim"},
+        {"forbidden_outputs": []},
+    ):
+        with pytest.raises(ValidationError):
+            model.model_validate(result.model_dump() | change)
+
+
+@pytest.mark.parametrize("blank", [" ", "\n\t"])
+def test_no_binding_from_matching_blank_identifiers(blank: str) -> None:
+    payload = _fixture()
+    with pytest.raises(ValidationError):
+        ClaimEvidenceBindingCreate.model_validate({
+            "binding_id": "review.cutoff",
+            "claim": payload["draft_claim"] | {"evidence_record_refs": [blank]},
+            "evidence_records": [payload["evidence_record"] | {"evidence_record_id": blank}],
+            "knowledge_binding_package_refs": ["local"],
+        })
+    with pytest.raises(ValidationError):
+        ResearchDecisionEvidenceBindingCreate(
+            binding_id="binding.001", research_decision_package_ref="decision.001",
+            source_route_refs=["route.001"], captured_source_refs=[blank], decision_source_refs=[blank],
+            evidence_package_refs=["package.001"], evidence_record_refs=["record.001"],
+            claim_qualification_ref="qualification.001",
+        )

@@ -13,7 +13,7 @@ from . import library_documents as documents
 from . import library_science as scientific
 from . import library_terms as terminology
 from .library_neural import lead, model_root, nearest, rerank, text_for
-from .library_quality import formula_notices, notice_alerts, quality_alerts
+from .library_quality import formula_notices, notice_alerts, open_issues, quality_alerts
 from .library_reactions import parse_reaction_query, role_matches
 from .library_store import (
     ALIASES,
@@ -24,12 +24,12 @@ from .library_store import (
     VERSION,
     connect,
     embed,
-    embedding_matrix,
     first_passage,
     index_only,
     library_root,
     local,
     normalized,
+    rank_embeddings,
     snapshot,
     tokenize,
 )
@@ -162,21 +162,11 @@ def _lexical(
 
 
 def _semantic(db: sqlite3.Connection, query: str, where: str, args: list, cap: int) -> dict:
-    import numpy as np
-
     q = embed(db, query)
     if q is None:
         return {}
     sql = f"SELECT v.rid,v.embedding FROM vectors v JOIN current r ON r.rid=v.rid WHERE {where}"
-    rows = db.execute(sql, args).fetchall()
-    if not rows:
-        return {}
-    matrix = embedding_matrix(rows, len(q))
-    scores = np.einsum("ij,j->i", matrix, q)
-    if not np.isfinite(scores).all():
-        raise ValueError("non-finite embedding similarity")
-    best = np.argsort(-scores, kind="stable")[:cap]
-    return {rows[i][0]: float(scores[i]) for i in best if scores[i] >= 0.35}
+    return rank_embeddings(db.execute(sql, args), q, cap, minimum=0.35)
 
 
 def _hit(
@@ -187,6 +177,7 @@ def _hit(
     part: int = 0,
     detail: bool = False,
     match: tuple[str, int] | None = None,
+    issues: dict | None = None,
 ) -> dict:
     meta = json.loads(row["meta"])
     path = None if index_only(root) else local(root, meta["file"])
@@ -249,7 +240,10 @@ def _hit(
         result["last_step_energy"] = result.pop("energy_source", None)
         result["eligible_for_ranking"] = False
     if (
-        row["kind"] in ("paper", "review", "reference", "structure", "reaction")
+        (
+            row["kind"] in ("paper", "review", "reference", "structure", "reaction")
+            or meta.get("conditions")
+        )
         and row["visibility"] == "available"
     ):
         alerts = scientific.context_alerts(db, row["id"])
@@ -259,17 +253,13 @@ def _hit(
         embedded = documents.source_notices(db, row["fp"])
         if embedded:
             result["jats_notices"] = embedded
-        if row["kind"] == "reference" and (targets := documents.corrected_sources(db, row["id"])):
+        if meta.get("corrected_fingerprint") and (targets := documents.corrected_sources(db, row["id"])):
             result["corrected_sources"] = targets
         refs = documents.notices(db, row["id"])
         if refs:
             result["publication_notices"] = refs
-    if (
-        row["kind"]
-        in ("paper", "review", "reference", "diagnostic", "case", "reaction", "structure")
-        and row["visibility"] == "available"
-    ):
-        warnings = quality_alerts(db, row["id"], row["fp"])
+    if row["visibility"] == "available":
+        warnings = quality_alerts(db, row["id"], row["fp"], issues=issues)
         if warnings:
             result["quality_alerts"] = warnings
     if notices := notice_alerts(root, row["doi"], row["fp"]):
@@ -696,8 +686,11 @@ def _rank(
         from .library_pairs import group_manuals
 
         order, groups = group_manuals(rows, order)
-    for rid in order[offset : offset + limit]:
-        hit = _hit(db, root, rows[rid], match=(expr, lex[rid]) if rid in lex else None)
+    page = order[offset : offset + limit]
+    issues = open_issues(db) if len(page) > 1 else None
+    for rid in page:
+        match = (expr, lex[rid]) if rid in lex else None
+        hit = _hit(db, root, rows[rid], match=match, issues=issues)
         if rid in groups:
             hit["content_group"] = groups[rid]
         hit["match"] = "lexical" if rid in lex else "semantic"
@@ -1292,7 +1285,8 @@ def search_library(
             ).fetchall()
             result["next_offset"] = offset + limit if len(rows) > limit else None
             rows = rows[:limit]
-            hits = [_hit(db, root, row) for row in rows]
+            issues = open_issues(db) if len(rows) > 1 else None
+            hits = [_hit(db, root, row, issues=issues) for row in rows]
         response = {**result, "returned": len(hits), "offset": offset, "hits": hits}
         if with_evidence:
             from .library_evidence import evidence_view

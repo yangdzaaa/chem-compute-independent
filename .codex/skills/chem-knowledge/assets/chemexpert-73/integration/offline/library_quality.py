@@ -261,9 +261,16 @@ def _open(db, log):
     return active
 
 
-def quality_alerts(db, uid, fp):
+def open_issues(db):
+    """Call once per result page, inside the reader's snapshot transaction."""
+    return _open(db, events(db))
+
+
+def quality_alerts(db, uid, fp, *, issues=None):
     result = []
-    for issue in _open(db, events(db)).values():
+    if issues is None:
+        issues = open_issues(db)
+    for issue in issues.values():
         source_match = issue.get("id") == uid and issue.get("fingerprint") == fp
         proof = issue.get("followup", issue)
         bound = proof.get("evidence_id") == uid and proof.get("evidence_fp") == fp
@@ -396,7 +403,8 @@ def _feed_review(db, event):
         event["status"] == "rights_or_identifier_review"
         and event.get("reason") == "missing_license"
         and doi
-        and event.get("observation")
+        and isinstance(event.get("observation"), str)
+        and re.fullmatch(r"[0-9a-f]{64}:\d+", event["observation"])
         and event.get("isOpenAccess") == "Y"
     ):
         row = db.execute(
@@ -408,6 +416,10 @@ def _feed_review(db, event):
             proof = metadata.get("feed_license")
             if (
                 isinstance(proof, dict)
+                and isinstance(metadata.get("license"), str)
+                and metadata["license"].strip()
+                and isinstance(metadata.get("version"), str)
+                and metadata["version"].strip()
                 and proof.get("observation") == event["observation"]
                 and proof.get("doi") == doi.lower()
                 and proof.get("version") == metadata.get("version")
@@ -614,13 +626,17 @@ def report(db: sqlite3.Connection, root: Path, query: str, limit: int, offset: i
         for check in (screen, updates):
             if check:
                 check["scope_changed"] = check["scope_sha256"] != stamp
+    page = hits[offset : offset + limit]
     return {
         "notice_screen": screen,
         "publisher_updates": updates,
         "publication_checks": publication,
         "open_issues": len(active),
         "outcomes": dict(Counter(e["outcome"] for e in log.values())),
-        "hits": hits[offset : offset + limit],
+        "hits": page,
+        "offset": offset,
+        "returned": len(page),
+        "next_offset": offset + limit if offset + limit < len(hits) else None,
         "matched": len(hits),
         "feeds": feeds,
         "archived_feed_reviews": archived,

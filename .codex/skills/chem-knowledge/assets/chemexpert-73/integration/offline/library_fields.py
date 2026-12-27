@@ -6,13 +6,24 @@ import re
 
 from .library_store import digest, normalized, packed
 
+# Keep the literal coefficient and exponent together after JATS superscript flattening.
+POWER = r"\s*[\u00d7xX]\s*10(?:\s*\^\s*(?=[+\u2212-]?\d)|(?=[+\u2212-]\d))"
+NUMBER = rf"(?:\d+(?:\.\d+)?|\.\d+)(?:(?:[eE]|{POWER})[+\u2212-]?\d+)?"
 # Text matches are literal spans. A number in prose need not describe a measurement.
 SPAN = re.compile(
     # Some JATS texts print the exponent in mol^-1 with an en dash or nonbreaking hyphen.
     r"(?<![^\W\d_][\u2010\u2011\u2013])"
-    r"(?<![\w.+\u2212-])[+\u2212-]?\d+(?:\.\d+)?(?:[eE][+\u2212-]?\d+)?(?!\w)"
+    rf"(?<![\w.+\u2212-])[+\u2212-]?{NUMBER}(?!\w)"
 )
 MAX_FIELDS = 160
+
+
+def detached_power(text: str, start: int) -> bool:
+    # With an unsigned superscript, NFKC can collapse 10 and its power to e.g. 102.
+    if not text.startswith("10", start):
+        return False
+    prefix = text[:start].rstrip()
+    return prefix.endswith("\u00d7") or bool(re.search(r"\d\s*[xX]$", prefix))
 
 
 def _table(result):
@@ -99,6 +110,8 @@ def _record(item):
     text = item["excerpt"]
     for m in SPAN.finditer(text):
         start, end = m.span()
+        if detached_power(text, start):
+            continue
         yield (
             f"part/{item['part']}/chars/{start}:{end}",
             m.group(),
@@ -199,7 +212,7 @@ MAX_REQUIREMENTS = 32
 # Avoid treating a prefix of a product, quotient or power as a complete unit.
 UNIT_EXTENSION = re.compile(
     r"[\w/^\u00b7\u22c5\u00d7*\u2212\u2010\u2011\u2013-]|\s*(?:[/^\u00b7\u22c5\u00d7*]"
-    r"|\w+[\u2212\u2010\u2011\u2013-]\d|\w+[\u207b\u207a\u00b2\u00b3\u2070-\u2079])"
+    r"|\w+\^?[\u2212\u2010\u2011\u2013-]\d|\w+[\u207b\u207a\u00b2\u00b3\u2070-\u2079])"
 )
 
 

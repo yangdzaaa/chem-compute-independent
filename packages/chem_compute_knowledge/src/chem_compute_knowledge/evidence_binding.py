@@ -5,6 +5,8 @@ from typing import Final
 from chem_compute_core.contracts import ELIGIBILITY_RANK, ClaimEligibility
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from chem_compute_knowledge.evidence_service import EvidenceRef
+
 _FORBIDDEN_EVIDENCE_BINDING_OUTPUTS: Final = [
     "RunHandle",
     "remote_submit_receipt",
@@ -19,14 +21,14 @@ _FORBIDDEN_EVIDENCE_BINDING_OUTPUTS: Final = [
 class ResearchDecisionEvidenceBindingCreate(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    binding_id: str = Field(min_length=1)
-    research_decision_package_ref: str = Field(min_length=1)
-    source_route_refs: list[str] = Field(min_length=1)
-    captured_source_refs: list[str] = Field(min_length=1)
-    decision_source_refs: list[str] = Field(min_length=1)
-    evidence_package_refs: list[str] = Field(min_length=1)
-    evidence_record_refs: list[str] = Field(min_length=1)
-    claim_qualification_ref: str = Field(min_length=1)
+    binding_id: EvidenceRef
+    research_decision_package_ref: EvidenceRef
+    source_route_refs: list[EvidenceRef] = Field(min_length=1)
+    captured_source_refs: list[EvidenceRef] = Field(min_length=1)
+    decision_source_refs: list[EvidenceRef] = Field(min_length=1)
+    evidence_package_refs: list[EvidenceRef] = Field(min_length=1)
+    evidence_record_refs: list[EvidenceRef] = Field(min_length=1)
+    claim_qualification_ref: EvidenceRef
     qualification_ceiling: ClaimEligibility = ClaimEligibility.ENGINEERING_VALIDATION
     no_claim_release: bool = True
     forbidden_outputs: list[str] = Field(
@@ -49,6 +51,8 @@ class ResearchDecisionEvidenceBindingCreate(BaseModel):
             raise ValueError("qualification_ceiling cannot exceed internal review")
         if not self.no_claim_release:
             raise ValueError("research decision evidence binding cannot release claims")
+        if not set(_FORBIDDEN_EVIDENCE_BINDING_OUTPUTS).issubset(self.forbidden_outputs):
+            raise ValueError("incomplete forbidden outputs for research decision evidence binding")
         return self
 
 
