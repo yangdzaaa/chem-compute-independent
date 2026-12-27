@@ -76,5 +76,18 @@ def test_services_round_trip_after_restart(tmp_path):
         hit, = hits["results"]
         assert hit["source_ref"] == "reports/adsorption.md"
         assert hit["metadata"]["source_sha256"] == sha
+        assert call("search_query", mode="lexical", query="unmatchedzzz")["results"] == []
+        vectors = root / "reports.jsonl"
+        vectors.write_text(json.dumps({
+            "vector_id": "report", "source_ref": hit["source_ref"], "embedding": [2, 0, 0],
+            "metadata": {"source_sha256": sha},
+        }))
+        vector_index = call("search_import", source=vectors.name, format="jsonl", activate=True,
+                            embedding={"provider": "existing", "model": "fixture", "dimension": 3})
+        matches = call("search_query", case="imported_vector_lookup")
+        assert matches["index_id"] == vector_index["index_id"] != hits["index_id"]
+        match, = matches["results"]
+        assert match["score"] == 1 and match["source_ref"] == hit["source_ref"]
+        assert match["metadata"]["source_sha256"] == sha
     assert set(timings) == set(schemas)
     print("SERVICE_TIMINGS_MS", json.dumps({"sha256": sha, "timings": timings}))

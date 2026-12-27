@@ -280,7 +280,6 @@ class ProjectFileStore:
                 if self._stat_at(dst_parent, dst_leaf) is not None:
                     raise ProjectFileError("destination_exists", status_code=409)
                 if source_model["type"] == "file":
-                    self._expect(source, self._read(source)[0], base_sha256)
                     source_state = self._state(source)[0]
                     operation = self._intent(
                         source,
@@ -311,19 +310,31 @@ class ProjectFileStore:
                         "phase": "prepared",
                     }
                     self._journal(operation)
-                    refreshed = self._directory_manifest(source, reject_symlinks=True)
-                    if self._manifest_hash(refreshed) != self._manifest_hash(manifest):
-                        self._abort_intent(operation)
-                        raise self._conflict(
-                            source,
-                            base_sha256,
-                            self._manifest_hash(refreshed),
-                            "external_directory_modified_before_rename",
-                        )
+                # The journal and history reads can take long enough for an
+                # external editor to replace either path. Recheck both now.
+                try:
+                    if source_model["type"] == "file":
+                        self._expect(source, self._read(source)[0], base_sha256)
+                    else:
+                        refreshed = self._directory_manifest(source, reject_symlinks=True)
+                        if self._manifest_hash(refreshed) != source_digest:
+                            raise self._conflict(
+                                source,
+                                base_sha256,
+                                self._manifest_hash(refreshed),
+                                "external_directory_modified_before_rename",
+                            )
+                    if self._stat_at(dst_parent, dst_leaf) is not None:
+                        raise ProjectFileError("destination_exists", status_code=409)
+                except (OSError, ProjectFileError):
+                    self._abort_intent(operation)
+                    raise
                 try:
                     os.rename(src_leaf, dst_leaf, src_dir_fd=src_parent, dst_dir_fd=dst_parent)
                 except OSError:
-                    if operation is not None:
+                    # A missing source after a lost acknowledgement needs
+                    # reconciliation against the destination and saved bytes.
+                    if self._stat_at(src_parent, src_leaf) is not None:
                         self._abort_intent(operation)
                     raise
             try:
@@ -365,7 +376,12 @@ class ProjectFileStore:
                             raise ProjectFileError("directory_not_empty", status_code=409) from exc
                         raise
                 else:
-                    self._expect(relative, self._read(relative)[0], base_sha256)
+                    try:
+                        self._expect(relative, self._read(relative)[0], base_sha256)
+                    except (OSError, ProjectFileError):
+                        if operation is not None:
+                            self._abort_intent(operation)
+                        raise
                     os.unlink(leaf, dir_fd=parent)
             result = {"path": relative, "deleted": True, "saved": True}
             if operation is not None:
@@ -732,7 +748,12 @@ class ProjectFileStore:
             raise
         if old == data:
             operation = self._intent(path, old, data, "no_op", revision_metadata=revision_metadata)
-            result = self.get(path, content=False)
+            try:
+                result = self.get(path, content=False)
+                self._expect_hash(path, result["hash"], base)
+            except (OSError, ProjectFileError):
+                self._abort_intent(operation)
+                raise
             result.update(
                 {"saved": True, "unchanged": True, **self._finish_intent(operation, written=True)}
             )

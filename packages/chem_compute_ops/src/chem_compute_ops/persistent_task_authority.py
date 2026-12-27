@@ -859,7 +859,8 @@ class PersistentTaskAuthority:
             raise PersistentTaskAuthorityIntegrityError(
                 "execution attempt admission graph reference mismatch"
             )
-        if attempt.task_node_ref.ref_id not in admission.get("task_node_refs", []):
+        node_refs = admission.get("task_node_refs")
+        if not isinstance(node_refs, list) or attempt.task_node_ref.ref_id not in node_refs:
             raise PersistentTaskAuthorityIntegrityError(
                 "execution attempt node is not admitted by TaskCenter"
             )
@@ -882,7 +883,8 @@ class PersistentTaskAuthority:
             raise PersistentTaskAuthorityIntegrityError(
                 "execution attempt TaskGraph node is not executable"
             )
-        if node.get("task_ref_id") != attempt.task_ref.ref_id:
+        if (node.get("task_ref_id") != attempt.task_ref.ref_id
+                or node.get("task_ref_type") != attempt.task_ref.ref_type):
             raise PersistentTaskAuthorityIntegrityError(
                 "execution attempt task reference does not match TaskGraph node"
             )
@@ -894,11 +896,18 @@ class PersistentTaskAuthority:
             raise PersistentTaskAuthorityIntegrityError(
                 "execution attempt decision package is not the persisted package"
             )
-        authorization_refs = admission.get("authorization_ticket_refs", [])
-        if authorization_refs and attempt.authorization_ref.ref_id not in authorization_refs:
+        authorization_refs = admission.get("authorization_ticket_refs")
+        if not isinstance(authorization_refs, list) or attempt.authorization_ref.ref_id not in authorization_refs:
             raise PersistentTaskAuthorityIntegrityError(
                 "execution attempt authorization is not admitted by TaskCenter"
             )
+        # A restored snapshot must refer to the same independent admission.
+        # Never substitute the latest admission if the pinned revision is lost.
+        components = payload.get("component_revisions")
+        pinned = components.get("admission") if isinstance(components, dict) else None
+        persisted = self.read_task_center_admission(admission_id, revision=pinned) if _valid_revision(pinned) else None
+        if persisted is None or persisted.model_dump(mode="json") != admission:
+            raise PersistentTaskAuthorityIntegrityError("execution attempt admission revision mismatch")
 
     def _validate_execution_attempt_update(
         self,

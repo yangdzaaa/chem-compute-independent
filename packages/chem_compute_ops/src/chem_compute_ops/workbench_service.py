@@ -23,6 +23,7 @@ from typing import Any, Protocol, cast
 
 from chem_compute_core.durable_state import (
     DurableStateKey,
+    DurableStateRecord,
     DurableStateStorePort,
     DurableStateWriteRequest,
     DurableStateWriteStatus,
@@ -54,20 +55,23 @@ TASK_ACTIONS = frozenset(
 
 def monitor_run(task: dict[str, Any]) -> dict[str, Any]:
     """Bind observations to a solver run, independent of display names and list order."""
-    if task.get("backend") == "local":
+    context = task.get("context") or {}
+    if (task.get("backend") or context.get("backend")) == "local":
         return {"local_run_id": task.get("local_run_id")}
     jobs = task.get("job_ids") or ([task["job_id"]] if task.get("job_id") else [])
-    return {"job_ids": sorted(map(str, jobs)), "target": task.get("target")}
+    return {"job_ids": sorted(map(str, jobs)), "target": task.get("target") or context.get("target")}
 
 
-def list_project_tasks(service: WorkbenchService, project: WorkbenchProject) -> dict[str, Any]:
+def list_project_tasks(service: WorkbenchService, project: WorkbenchProject, *,
+                       for_monitor: bool = False) -> dict[str, Any]:
     """Read the durable index once per page, keeping the first (newest) copy of each task."""
     args = {"view": "full", "limit": 100}
-    first = service.call(project, "tasks", args)
+    call = service._application_call if for_monitor else service.call
+    first = call(project, "tasks", args)
     if not first.get("has_more"):
         return first
-    tasks = {}
-    cursors = set()
+    tasks: dict[str, dict[str, object]] = {}
+    cursors: set[str] = set()
     page = first
     reason = None
     while True:
@@ -88,7 +92,7 @@ def list_project_tasks(service: WorkbenchService, project: WorkbenchProject) -> 
             reason = "task_cursor_unavailable"
             break
         cursors.add(cursor)
-        page = service.call(project, "tasks", {**args, "cursor": cursor})
+        page = call(project, "tasks", {**args, "cursor": cursor})
     result = dict(first, tasks=list(tasks.values()), has_more=bool(reason), next_cursor=None)
     if reason:
         result.update(status="partial", pagination_status=reason)
@@ -162,6 +166,35 @@ class OperationStore:
         record = self.store.read(self._key(operation_id))
         return dict(record.payload) if record else None
 
+    def accept(self, action: str, task_id: str, supplied: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        """Claim explicit delivery IDs once, even if the client lost the first response."""
+        request_id = supplied.get("request_id")
+        operation_id = uuid.uuid4().hex
+        identity = None
+        if action in {"submit", "cancel"} and request_id is not None:
+            if not isinstance(request_id, str) or not request_id.strip():
+                raise ValueError("invalid_request_id")
+            operation_id = hashlib.sha256(f"{self.project_id}:{request_id}".encode()).hexdigest()[:32]
+            body = json.dumps([action, task_id, supplied], sort_keys=True, separators=(",", ":"))
+            identity = hashlib.sha256(body.encode()).hexdigest()
+        now = datetime.now(UTC)
+        payload = {
+            "operation_id": operation_id, "project_id": self.project_id, "status": "accepted",
+            "owner_pid": os.getpid(), "action": action, "task_id": task_id,
+            "created_at": now.isoformat(), "updated_at": now.isoformat(), "request_id": request_id,
+            "request_digest": identity,
+        }
+        result = self.store.compare_and_set(DurableStateWriteRequest(
+            key=self._key(operation_id), schema_ref=OPERATION_SCHEMA, expected_revision=0,
+            payload=payload, recorded_at=now,
+        ))
+        if result.status is DurableStateWriteStatus.CREATED:
+            return payload, True
+        existing = self.get(operation_id)
+        if not identity or not existing or existing.get("request_digest") != identity:
+            raise ValueError("request_identity_conflict")
+        return existing, False
+
     def update(self, operation_id: str, **changes: Any) -> dict[str, Any]:
         key = self._key(operation_id)
         for _ in range(8):
@@ -186,7 +219,7 @@ class OperationStore:
                 return payload
         raise RuntimeError("operation_record_conflict")
 
-    def monitor_records(self, task_ids: list[str]) -> dict[str, Any]:
+    def monitor_records(self, task_ids: list[str]) -> dict[str, DurableStateRecord]:
         """Read selected task observations without fetching unrelated project data."""
         prefix = self.project_id + ":"
         keys = list(dict.fromkeys(prefix + task_id for task_id in task_ids))
@@ -195,7 +228,7 @@ class OperationStore:
             return {key[len(prefix):]: row for key in keys if (
                 row := self.store.read(DurableStateKey(scope="workbench_monitor", entity_id=key))
             )}
-        records = {}
+        records: dict[str, DurableStateRecord] = {}
         for start in range(0, len(keys), 100):
             batch = keys[start:start + 100]
             rows, _ = reader("workbench_monitor", entity_prefix=prefix, entity_ids=batch,
@@ -252,7 +285,7 @@ class WorkbenchService:
         instance_id: str | None = None,
         poll_seconds: float = 2.0,
         monitor_seconds: float = 30.0,
-        monitor_deadline_seconds: float = 86400.0,
+        monitor_deadline_seconds: float | None = None,
         runtime_identity: str = "unversioned",
         project_factory: Callable[[dict[str, Any]], WorkbenchProject] | None = None,
         project_discovery: Callable[[], list[dict[str, Any]]] | None = None,
@@ -280,7 +313,9 @@ class WorkbenchService:
         self.runtime_identity = runtime_identity
         self.poll_seconds = max(0.2, poll_seconds)
         self.monitor_seconds = max(1.0, monitor_seconds)
-        self.monitor_deadline_seconds = max(1.0, monitor_deadline_seconds)
+        self.monitor_deadline_seconds = (
+            None if monitor_deadline_seconds is None else max(1.0, monitor_deadline_seconds)
+        )
         self._monitor_offset = 0
         self.events: deque[dict[str, Any]] = deque(maxlen=512)
         self._event_lock = threading.Lock()
@@ -470,6 +505,9 @@ class WorkbenchService:
 
     def task_overview(self, *, limit_per_project: int = 10000) -> dict[str, Any]:
         """Project stored authority fields without source hashing or remote reads."""
+        from .project_task_store import _checked_task_payload
+        from .workbench_monitor import with_scientific_progress
+
         rows: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = list(self.catalog_errors)
         for item in self.project_summaries():
@@ -484,8 +522,17 @@ class WorkbenchService:
                 prefix = hashlib.sha256(str(project.root).encode()).hexdigest() + ":"
                 entries = _authority_task_entries(operations.store, prefix, limit_per_project)
                 for entry in entries:
+                    try:
+                        payload = _checked_task_payload(entry.key, entry.payload)
+                        raw = payload.get("record") or payload
+                        if raw.get("project_root", str(project.root)) != str(project.root):
+                            raise ValueError("task_record_project_mismatch")
+                    except ValueError as exc:
+                        errors.append({"project_id": project_id, "project_root": item["root"], "error": str(exc)})
+                        continue
                     row = _task_overview_row(entry.payload, entry.recorded_at.isoformat(), self.monitor_seconds)
                     if row is not None:
+                        row = with_scientific_progress(project, operations.store, raw, row)
                         project_rows.append({**row, "project_id": project_id, "project_name": item["name"],
                                              "project_root": str(project.root)})
             except Exception as exc:
@@ -632,12 +679,28 @@ class WorkbenchService:
             raise ValueError("project_path_escape")
         return resolved
 
-    def call(
+    def _application_call(
         self, project: WorkbenchProject, action: str, supplied: dict[str, Any]
     ) -> dict[str, Any]:
         project.assert_identity()
         arguments = self.arguments(project, supplied)
         return project.application.call(action, arguments)
+
+    def call(
+        self, project: WorkbenchProject, action: str, supplied: dict[str, Any]
+    ) -> dict[str, Any]:
+        result = self._application_call(project, action, supplied)
+        if action == "tasks" and supplied.get("view") == "full":
+            from .workbench_monitor import with_scientific_progress
+
+            store = self.operations[project.id].store
+            result = dict(result)
+            if isinstance(result.get("tasks"), list):
+                result["tasks"] = [with_scientific_progress(project, store, task, task)
+                                   for task in result["tasks"]]
+            if isinstance(task := result.get("task"), dict):
+                result["task"] = with_scientific_progress(project, store, task, task)
+        return result
 
     def enqueue(
         self, project: WorkbenchProject, task_id: str, action: str, supplied: dict[str, Any]
@@ -650,19 +713,13 @@ class WorkbenchService:
         arguments = self.arguments(project, {"execute": True, **supplied, "task_id": task_id})
         if not self._pending.acquire(blocking=False):
             raise RuntimeError("operation_queue_full")
-        operation_id = uuid.uuid4().hex
         store = self.operations[project.id]
         try:
-            receipt = store.update(
-                operation_id,
-                status="accepted",
-                owner_pid=os.getpid(),
-                action=action,
-                task_id=task_id,
-                created_at=utc_now(),
-                request_id=arguments.get("request_id"),
-            )
-            self._executor.submit(self._operate, project, store, operation_id, action, arguments)
+            receipt, accepted = store.accept(action, task_id, supplied)
+            if not accepted:
+                self._pending.release()
+                return receipt
+            self._executor.submit(self._operate, project, store, receipt["operation_id"], action, arguments)
         except Exception:
             self._pending.release()
             raise

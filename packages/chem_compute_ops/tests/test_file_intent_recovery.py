@@ -14,6 +14,127 @@ from chem_compute_ops.project_file_store import ProjectFileError
 from .test_project_file_store import _store
 
 
+def test_reopened_revision_keeps_valid_bytes_when_notification_and_decoding_fail(tmp_path):
+    def offline(change):
+        assert change["action"] == "save"
+        raise OSError("offline")
+
+    files = _store(tmp_path / "project", tmp_path / "evidence", on_change=offline, max_file_bytes=128)
+    with files.lock():
+        assert files.list() == []
+    payload = {"value": -12.3456, "unit": "eV"}
+    result = files.save("result.json", {"content": payload, "format": "json"})
+    assert result["saved"] and "file_saved_change_notification_pending" in result["blockers"]
+    assert files.get("result.json", format="json")["content"] == payload
+    for model, code in [
+        ({"format": "json", "content": {"value": float("nan")}}, "contents_json_invalid"),
+        ({"format": "base64", "content": "bad@@"}, "contents_base64_invalid"),
+        ({"format": "unsupported"}, "contents_model_invalid"),
+        ({"type": "notebook"}, "contents_type_not_supported"),
+        ({"content": "a" * 129}, "file_size_limit_exceeded"),
+    ]:
+        with pytest.raises(ProjectFileError, match=code):
+            files.save("result.json", {**model, "base_sha256": result["hash"]})
+    reopened = _store(files.root, files.evidence_root)
+    assert reopened.reconcile() == []
+    assert json.loads(reopened.read_revision("result.json", result["revision_id"])) == payload
+    assert len(reopened.list_revisions("result.json")) == 1
+    with pytest.raises(ProjectFileError, match="revision_not_found"):
+        reopened.read_revision("result.json", "missing")
+    with pytest.raises(ProjectFileError, match="checkpoint_not_found"):
+        reopened.restore_checkpoint("result.json", "missing", base_sha256=result["hash"])
+    with pytest.raises(ProjectFileError, match="checkpoint_not_found"):
+        reopened.delete_checkpoint("result.json", "missing")
+    (files.root / "raw.bin").write_bytes(b"\xff")
+    assert reopened.get("raw.bin")["content"] == reopened.get("raw.bin", format="base64")["content"] == "/w=="
+    with pytest.raises(ProjectFileError, match="file_not_utf8"):
+        reopened.get("raw.bin", format="text")
+    with pytest.raises(ProjectFileError, match="contents_format_not_supported"):
+        reopened.get("raw.bin", format="raw")
+    (files.root / "raw.bin").write_bytes(b"partial")
+    with pytest.raises(ProjectFileError, match="file_not_json"):
+        reopened.get("raw.bin", format="json")
+
+
+def test_conflicting_directory_edits_and_missing_streams_leave_bytes_unchanged(tmp_path):
+    files = _store(tmp_path / "project", tmp_path / "evidence")
+    assert files.save("bundle", {"type": "directory"})["type"] == "directory"
+    with pytest.raises(ProjectFileError, match="destination_exists"):
+        files.save("bundle", {"type": "directory"})
+    with pytest.raises(ProjectFileError, match="new_untitled_options_invalid"):
+        files.new_untitled(ext="/tmp")
+    child = files.new_untitled("bundle", ext="json")
+    assert child["path"].endswith(".json")
+    assert files.rename("bundle", "bundle")["type"] == "directory"
+    for operation, code in [
+        (lambda: files.list(child["path"]), "contents_type_mismatch"),
+        (lambda: files.rename("bundle", "bundle/next"), "directory_rename_into_itself"),
+        (lambda: files.copy("bundle"), "directory_copy_not_supported"),
+        (lambda: files.delete("bundle"), "directory_not_empty"),
+    ]:
+        with pytest.raises(ProjectFileError, match=code):
+            operation()
+    with (pytest.raises(ProjectFileError, match="external_file_changed_during_read"),
+          files.open_binary(child["path"])):
+        (files.root / child["path"]).unlink()
+    with pytest.raises(ProjectFileError, match="file_not_found"), files.open_binary(child["path"]):
+        pytest.fail("opened a missing file")
+    assert files.delete("bundle")["deleted"]
+    assert files.reconcile() == []
+
+
+@pytest.mark.parametrize("action", ["rename", "replace_destination", "delete", "no_op"])
+def test_editor_racing_prepared_intent_cannot_lose_bytes_or_claim_a_revision(tmp_path, monkeypatch, action):
+    files = _store(tmp_path / "project", tmp_path / "evidence")
+    base = files.save("report", {"content": "old"})["hash"]
+    target = "next" if action == "replace_destination" else "report"
+    journal = files._journal
+
+    def edit_after_journal(operation):
+        journal(operation)
+        if operation["phase"] == "prepared":
+            (files.root / target).write_bytes(b"new")
+
+    monkeypatch.setattr(files, "_journal", edit_after_journal)
+    with pytest.raises(ProjectFileError) as error:
+        if action == "delete":
+            files.delete("report", base_sha256=base)
+        elif action == "no_op":
+            files.save("report", {"content": "old", "base_sha256": base})
+        else:
+            files.rename("report", "next", base_sha256=base)
+    assert error.value.status_code == 409
+    assert (files.root / target).read_bytes() == b"new"
+    if action == "delete":
+        # A later unrelated deletion must not confirm this rejected operation.
+        (files.root / target).unlink()
+    reopened = _store(files.root, files.evidence_root)
+    assert reopened.reconcile() == []
+    assert len(reopened.list_revisions("report")) == 1
+    assert not reopened.list_revisions("next")
+
+
+def test_rename_timeout_after_move_reconciles_once(tmp_path, monkeypatch):
+    files = _store(tmp_path / "project", tmp_path / "evidence")
+    base = files.save("report", {"content": "energy"})["hash"]
+    rename = os.rename
+
+    def accepted(*args, **kwargs):
+        rename(*args, **kwargs)
+        raise TimeoutError(errno.ETIMEDOUT, "lost acknowledgement")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "rename", accepted)
+        with pytest.raises(TimeoutError):
+            files.rename("report", "next", base_sha256=base)
+    reopened = _store(files.root, files.evidence_root)
+    receipt, = reopened.reconcile()
+    assert receipt["recording_status"] == "recorded"
+    assert reopened.read_revision("next", receipt["revision_id"]) == b"energy"
+    assert reopened.reconcile() == []
+    assert not (files.root / "report").exists()
+
+
 def test_terminated_writer_cannot_poison_future_revision_bytes(tmp_path):
     files = _store(tmp_path / "project", tmp_path / "evidence")
     program = """

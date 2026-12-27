@@ -1297,7 +1297,8 @@ def task_directory(arguments: JsonDict, *, task_id: str | None = None) -> tuple[
 def selected_latest_tasks(arguments: JsonDict) -> list[JsonDict | None]:
     """Read only the requested current records and preserve the caller's order."""
     tasks = arguments["task_ids"]
-    if not isinstance(tasks, list) or not 1 <= len(tasks) <= 100:
+    if (not isinstance(tasks, list) or not 1 <= len(tasks) <= 100
+            or any(not isinstance(task, str) or not task for task in tasks)):
         raise ValueError("task_ids_invalid")
     locations = [task_directory(arguments, task_id=task) for task in tasks]
     prefix = _task_authority_key({**arguments, "task_id": "page"}).entity_id.rsplit(":", 1)[0] + ":"
@@ -1383,6 +1384,15 @@ def _latest_from_payload(
     record = _read_task_record(path, project)
     if record.get("authority_schema"):
         raise ValueError("task_authority_write_incomplete")
+    # A legacy directory can outlive a project import. A matching parent
+    # alone does not bind an arbitrary event file to the selected task.
+    stamp = re.fullmatch(r"([0-9]{20})-([a-f0-9]{32})\.json", path.name)
+    if (record.get("task_id") != directory.name
+            or record.get("project_root_sha256") not in (None, "", hashlib.sha256(str(project).encode()).hexdigest())
+            or (stamp and (record.get("event_id") != stamp[2]
+                           or type(record.get("recorded_at_ns")) is not int
+                           or record["recorded_at_ns"] != int(stamp[1])))):
+        raise ValueError("task_authority_event_identity_invalid")
     return {**record, **research_references(record)}
 
 

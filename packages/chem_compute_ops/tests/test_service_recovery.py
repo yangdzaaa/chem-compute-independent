@@ -513,6 +513,51 @@ def test_query_mode_and_index_identity_errors(runtime):
         search_action(runtime, "import", {"source": "."})
 
 
+def test_missing_query_vector_and_unusable_destination_never_open_a_client(runtime, monkeypatch):
+    source, identity = write_vectors(runtime)
+    index = search_action(runtime, "import", {
+        "format": "jsonl", "source": source.name, "embedding": identity, "activate": True,
+    })
+    connect(runtime, "qdrant")
+    runtime.configure({"retrieval": "qdrant"})
+    monkeypatch.setattr(runtime, "qdrant", lambda *_: pytest.fail("opened an unbound collection"))
+    result = search_action(runtime, "query", {"mode": "lexical", "query": "unmatchedzzz"})
+    assert result["backend"] == "local" and result["results"] == []
+    with pytest.raises(ValueError, match="index_not_selected"):
+        search_action(runtime, "query", {"index_id": "index." + "0" * 64, "query": "adsorption"})
+    with pytest.raises(ValueError, match="explicit_query_vector"):
+        search_action(runtime, "query", {"mode": "semantic", "query": "energy"})
+    with pytest.raises(ValueError, match="dimension_mismatch"):
+        search_action(runtime, "query", {"vector": []})
+    state = runtime.read("service_index", index["index_id"]).payload
+    candidate = {"profile": "default", "endpoint": runtime.connection("qdrant").endpoint}
+    for selected, copies in ((candidate, []), ({**candidate, "collection": ""}, []),
+                             ("malformed", []), (candidate, None), (dict(candidate, profile="other"), [None])):
+        runtime.save("service_index", index["index_id"],
+                     {**state, "qdrant": selected, "qdrant_copies": copies})
+        with pytest.raises(ValueError, match="qdrant_copy_invalid"):
+            search_action(runtime, "query", {"vector": [1, 0, 0]})
+
+
+def test_vector_rollback_selects_bound_source_without_copying_credentials(runtime, monkeypatch):
+    connect(runtime, "qdrant")
+    source, identity = write_vectors(runtime)
+    runtime.configure({"retrieval": "qdrant", "embedding": identity})
+    marker = secrets.token_hex(24)
+    monkeypatch.setattr(runtime, "credentials", lambda *_: {"qdrant_api_key": marker})
+    with closing(QdrantClient(":memory:")) as client:
+        monkeypatch.setattr(runtime, "qdrant", lambda *_: nullcontext(client))
+        index = search_action(runtime, "import", {"format": "jsonl", "source": source.name, "activate": True})
+        state = runtime.read("service_index", index["index_id"]).payload
+        state["qdrant_copies"] = [state["qdrant"]]
+        state["qdrant"] = {**state["qdrant"], "profile": "staged", "collection": "other"}
+        runtime.save("service_index", index["index_id"], state)
+        result = search_action(runtime, "query", {"vector": [1, 0, 0], "top_k": 1})
+        assert result["results"][0]["source_ref"] == "report-a.md"
+        if marker in json.dumps([state, index, result]):
+            pytest.fail("credential leaked to a durable receipt")
+
+
 def test_vector_import_preserves_artifact_refs_and_demands_complete_remote_index(runtime):
     source, identity = write_vectors(runtime)
     item = json.loads(source.read_text().splitlines()[0])
