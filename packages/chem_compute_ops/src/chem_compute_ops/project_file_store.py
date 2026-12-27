@@ -887,21 +887,18 @@ class ProjectFileStore:
                 if replay:
                     # An outage may end before reconcile runs. Insert old
                     # intents before subsequent edits, independent of UUID order.
-                    while (
-                        index
-                        and revisions[index - 1]["created"] > operation["created"]
-                        and revisions[index - 1]["action"] != "original"
-                    ):
+                    while index and revisions[index - 1]["created"] > operation["created"]:
                         index -= 1
+                    # A later successful save may have captured the last
+                    # pending edit as an apparent original. Leave it in place
+                    # until the matching journal entry is restored.
                     if (
-                        index
-                        and revisions[index - 1]["action"] == "original"
-                        and revisions[index - 1]["created"] > operation["created"]
-                        and revisions[index - 1]["sha256"] == effect["new_sha256"]
-                        and not any(checkpoint["revision_id"] == revisions[index - 1]["id"]
+                        index < len(revisions)
+                        and revisions[index]["action"] == "original"
+                        and revisions[index]["sha256"] == effect["new_sha256"]
+                        and not any(checkpoint["revision_id"] == revisions[index]["id"]
                                     for checkpoint in state["checkpoints"].values())
                     ):
-                        index -= 1
                         revisions.pop(index)
                 if index == 0 and effect["base_sha256"] is not None and file_effect:
                     baseline = self._baseline(effect["base_sha256"])

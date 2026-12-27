@@ -785,6 +785,7 @@ class NatsLifecycleEventConsumer:
             context=context,
             handler_id=consumer_profile.effect_handler_ref,
             effect_receipt_store_ref=consumer_profile.effect_receipt_store_ref,
+            new_effect=True,
         )
         if validated_candidate is None or receipt_blockers:
             return await _nak_failure(
@@ -1193,6 +1194,7 @@ def _validated_effect_receipt(
     context: LifecycleConsumerDeliveryContext,
     handler_id: str,
     effect_receipt_store_ref: str,
+    new_effect: bool = False,
 ) -> tuple[LifecycleConsumerEffectReceipt | None, tuple[str, ...]]:
     try:
         raw = cast(Any, candidate)
@@ -1211,6 +1213,14 @@ def _validated_effect_receipt(
         "broker_sequence": context.broker_sequence,
         "publication_authorization_receipt_ref": (context.publication_authorization_receipt_ref),
     }
+    # A stored effect can outlive its delivery and consuming process. Only
+    # newly issued receipts must match the current delivery and its grant.
+    if new_effect:
+        stable_expected.update(
+            consumer_run_id=context.consumer_run_id,
+            delivery_attempt=context.delivery_attempt,
+            consumer_authorization_receipt_ref=context.consumer_authorization_receipt_ref,
+        )
     for field, expected in stable_expected.items():
         if getattr(receipt, field) != expected:
             blockers.append(f"effect_receipt_mismatch:{field}")

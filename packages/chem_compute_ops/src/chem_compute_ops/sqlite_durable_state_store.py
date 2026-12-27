@@ -7,10 +7,12 @@ from collections.abc import Callable
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+from time import sleep
 from typing import Any
 
 from chem_compute_core.durable_state import (
     DurableStateBindingConflict,
+    DurableStateHistoryLimitExceeded,
     DurableStateKey,
     DurableStateRecord,
     DurableStateWriteReceipt,
@@ -50,6 +52,26 @@ class DurableStateIntegrityError(ValueError):
     pass
 
 
+def _check_existing_tables(connection: sqlite3.Connection) -> None:
+    # SQLite publishes the file before the first DDL transaction commits.
+    # A fresh database has schema cookie zero. Finish each autocommit probe
+    # before sleeping so the writer can take its commit lock. A nonzero
+    # cookie with missing tables is damage, not a cold start.
+    for attempt in range(12):
+        if connection.execute("pragma schema_version").fetchone() != (0,):
+            break
+        sleep(min(0.001 * 2**attempt, 0.125))
+    connection.execute(
+        """
+        select scope, entity_id, schema_ref, revision, payload_json, payload_sha256, recorded_at
+        from durable_state_records
+        union all
+        select scope, entity_id, schema_ref, revision, payload_json, payload_sha256, recorded_at
+        from durable_state_record_history limit 0
+        """
+    )
+
+
 def _apply_with_binding(
     apply: Callable[[DurableStateWriteRequest, bool, dict[str, object] | None], DurableStateWriteReceipt],
     request: DurableStateWriteRequest,
@@ -81,8 +103,7 @@ class SqliteDurableStateStore:
         if read_only or not initialize:
             try:
                 with closing(self._connect()) as connection:
-                    connection.execute("select 1 from durable_state_records limit 0")
-                    connection.execute("select 1 from durable_state_record_history limit 0")
+                    _check_existing_tables(connection)
             except sqlite3.Error as exc:
                 mode = "read-only" if read_only else "existing"
                 raise DurableStateIntegrityError(f"durable state {mode} open failed") from exc
@@ -99,15 +120,20 @@ class SqliteDurableStateStore:
                 # Python's sqlite3 does not implicitly start a transaction for
                 # DDL. The table and its one-time backfill must commit together.
                 connection.execute("begin immediate")
+                # Recheck under the write lock. A peer may have finished
+                # initialization since the unlocked probe.
+                tables = {row[0] for row in connection.execute(
+                    "select name from sqlite_master where type='table' "
+                    "and name in ('durable_state_records', 'durable_state_record_history')"
+                )}
+                if "durable_state_record_history" in tables:
+                    if "durable_state_records" not in tables:
+                        raise DurableStateIntegrityError("durable state tables incomplete")
+                    return
                 connection.execute(_CREATE_TABLE_SQL)
-                history_exists = connection.execute(
-                    "select 1 from sqlite_master where type = 'table' "
-                    "and name = 'durable_state_record_history'"
-                ).fetchone()
                 connection.execute(_CREATE_HISTORY_TABLE_SQL)
-                if not history_exists:
-                    connection.execute(
-                        """
+                connection.execute(
+                    """
                     insert or ignore into durable_state_record_history
                     (scope, entity_id, schema_ref, revision,
                      payload_json, payload_sha256, recorded_at)
@@ -115,7 +141,7 @@ class SqliteDurableStateStore:
                            payload_json, payload_sha256, recorded_at
                     from durable_state_records
                     """
-                    )
+                )
         except sqlite3.Error as exc:
             raise DurableStateIntegrityError(
                 "durable state database initialization failed"
@@ -445,7 +471,7 @@ class SqliteDurableStateStore:
         except sqlite3.Error as exc:
             raise DurableStateIntegrityError("durable state history read failed") from exc
         if len(rows) > limit:
-            raise ValueError("durable state history limit exceeded")
+            raise DurableStateHistoryLimitExceeded("durable state history limit exceeded")
         return [_record_from_row(row, expected_key=key) for row in rows]
 
     def _connect(self, *, initialize: bool = False) -> sqlite3.Connection:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
@@ -8,6 +9,7 @@ from typing import Any, Literal, cast
 from chem_compute_core.contracts import ScientificDecisionBinding, ScientificDecisionConsumption
 from chem_compute_core.durable_state import (
     DurableStateBindingConflict,
+    DurableStateHistoryLimitExceeded,
     DurableStateKey,
     DurableStateRecord,
     DurableStateStorePort,
@@ -774,21 +776,37 @@ class PersistentTaskAuthority:
             raise PersistentTaskAuthorityIntegrityError(
                 "persistent authority store cannot read execution attempt history"
             )
+        # Both SQL backends can read the ordered history in one transaction.
+        # A concurrent append beyond the observed tip belongs to a later read.
+        read_history = getattr(self.store, "read_history", None)
+        records = None
+        if callable(read_history):
+            # Repeated observations can outgrow the store's batch limit.
+            with suppress(DurableStateHistoryLimitExceeded):
+                records = iter(read_history(latest.key))
+        if records is None:
+            records = (read_revision(latest.key, n) for n in range(1, latest.revision + 1))
         history: list[ExecutionAttemptRecord] = []
         for revision in range(1, latest.revision + 1):
-            record = self._read(
-                scope=EXECUTION_ATTEMPT_SCOPE,
-                entity_id=attempt_id,
-                schema_ref=_EXECUTION_ATTEMPT_SCHEMAS,
-                object_type="ExecutionAttemptRecord",
-                revision=revision,
-            )
-            if record is None:
+            record = next(records, None)
+            if record is None or record.revision != revision:
                 raise PersistentTaskAuthorityIntegrityError(
                     "execution attempt history has a missing revision"
                 )
+            self._validate_record(
+                record, latest.key, _EXECUTION_ATTEMPT_SCHEMAS, "ExecutionAttemptRecord", revision,
+            )
             attempt = _execution_attempt_from_record(record)
-            self._validate_execution_attempt_authority(attempt)
+            if history:
+                # This enforces every authority input, including the pinned
+                # snapshot revision and hash, as well as the previous stage.
+                self._validate_execution_attempt_update(history[-1], attempt)
+            else:
+                self._validate_execution_attempt_authority(attempt)
+            if revision == latest.revision and record != latest:
+                raise PersistentTaskAuthorityIntegrityError(
+                    "execution attempt history differs from current record"
+                )
             history.append(attempt)
         return tuple(history)
 
@@ -1093,6 +1111,17 @@ class PersistentTaskAuthority:
             record = read_revision(key, revision)
         if record is None:
             return None
+        self._validate_record(record, key, schema_ref, object_type, revision)
+        return record
+
+    @staticmethod
+    def _validate_record(
+        record: DurableStateRecord,
+        key: DurableStateKey,
+        schema_ref: str | tuple[str, ...],
+        object_type: str,
+        revision: int | None,
+    ) -> None:
         if record.key != key:
             raise PersistentTaskAuthorityIntegrityError("persistent authority key mismatch")
         if revision is not None and record.revision != revision:
@@ -1112,7 +1141,6 @@ class PersistentTaskAuthority:
             )
         if envelope.get("object_sha256") != durable_state_payload_sha256(payload):
             raise PersistentTaskAuthorityIntegrityError("persistent authority object hash mismatch")
-        return record
 
 
 class PersistentExecutionAuthorityResolver:

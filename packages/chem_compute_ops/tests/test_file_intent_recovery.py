@@ -47,6 +47,38 @@ def test_pending_saves_replay_in_order_after_an_untracked_original(tmp_path, mon
     assert (a["id"], b["id"]) == (first["revision_id"], second["revision_id"])
 
 
+@pytest.mark.parametrize("order", [(1, 2, 3), (2, 1, 3), (3, 2, 1)])
+def test_outage_then_successful_save_never_manufactures_an_original(
+    tmp_path, monkeypatch, order,
+):
+    files = _store(tmp_path / "project", tmp_path / "evidence")
+    journal = files._journal
+    numbers = iter(order)
+
+    def ordered_ids(operation):
+        if operation["phase"] == "prepared":
+            operation["id"] = f"{next(numbers):032x}"
+        journal(operation)
+
+    rows = []
+    digest = None
+    with monkeypatch.context() as patch:
+        patch.setattr(files, "_journal", ordered_ids)
+        for value in ("one", "two", "three"):
+            row = _pending(files, monkeypatch, value, digest)
+            rows.append(row)
+            digest = row["hash"]
+    rows.append(files.save("note", {"content": "four", "base_sha256": digest}))
+    reopened = _store(files.root, files.evidence_root)
+    assert len(reopened.reconcile()) == 3
+    revisions = reopened.list_revisions("note")
+    assert [item["id"] for item in revisions] == [row["revision_id"] for row in rows]
+    assert [reopened.read_revision("note", item["id"]) for item in revisions] == [
+        b"one", b"two", b"three", b"four",
+    ]
+    assert reopened.reconcile() == []
+
+
 def test_reconciliation_requires_valid_blob_and_journal_identity(tmp_path, monkeypatch):
     files = _store(tmp_path / "project", tmp_path / "evidence")
     first = _pending(files, monkeypatch)
@@ -59,6 +91,10 @@ def test_reconciliation_requires_valid_blob_and_journal_identity(tmp_path, monke
     assert files.list_revisions("note") == []
     path.write_bytes(original)
     blob = directory / "blobs" / first["hash"]
+    blob.unlink()
+    with pytest.raises(ProjectFileError, match="revision_blob_integrity_error"):
+        files.reconcile()
+    assert path.read_bytes() == original and files.list_revisions("note") == []
     blob.write_bytes(b"bad")
     with pytest.raises(ProjectFileError, match="revision_blob_integrity_error"):
         files.reconcile()

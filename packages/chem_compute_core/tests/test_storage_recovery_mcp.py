@@ -62,6 +62,40 @@ def _example(process, project, name, case):
     return query
 
 
+def test_replay_completed_move_through_fresh_router(tmp_path, authority):
+    project = tmp_path / "project"
+    source = project / "legacy"
+    source.mkdir(parents=True)
+    (source / "energy.txt").write_bytes(b"-12.3456 eV\n")
+    (source / "report.md").write_text(f"See {source}/energy.txt\n")
+    destination = project / "04_分析/recovered"
+    name = "chem_compute_project_tasks"
+    with _router(project, authority) as process:
+        preview = _example(process, project, name, "preview_analysis_move")
+        apply = _example(process, project, name, "resume_analysis_move")
+        assert apply == {**preview, "execute": True}
+        plan = call_mcp_tool(process, name, preview, 4)
+        assert plan["status"] == "planned" and source.exists() and not destination.exists()
+        assert plan["moves"][0]["destination"] == str(destination)
+        result = call_mcp_tool(process, name, apply, 5)
+        assert result["status"] == "organized" and result["takeover_complete"]
+        assert result["moves"][0]["state"] == "done" and not source.exists()
+        assert (destination / "report.md").read_text() == f"See {destination}/energy.txt\n"
+    source.mkdir()
+    (source / "energy.txt").write_bytes(b"new input")
+    report = destination.parent / "new.md"
+    report.write_text(f"See {source}/energy.txt\n")
+    with _router(project, authority) as process:
+        resumed = call_mcp_tool(process, name, apply, 6)
+        assert resumed["migration_ref"] == result["migration_ref"]
+        assert resumed["moves"] == result["moves"]
+        assert resumed["status"] == "migration_pending" and not resumed["takeover_complete"]
+        assert "legacy" in resumed["inventory"]["unassigned"]
+        assert (destination / "energy.txt").read_bytes() == b"-12.3456 eV\n"
+        assert report.read_text() == f"See {source}/energy.txt\n"
+        assert (source / "energy.txt").read_bytes() == b"new input"
+
+
 def test_reopen_stored_result_after_router_restart(tmp_path, authority):
     project = tmp_path / "project"
     output = project / "relax-1" / "OUTCAR"
