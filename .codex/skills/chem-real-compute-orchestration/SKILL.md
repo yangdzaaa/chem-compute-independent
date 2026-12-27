@@ -5,6 +5,8 @@ description: Use when coordinating Chem Compute real execution across MCP tools,
 
 # Chem Real Compute Orchestration
 
+`remote_cluster_profile` 返回所选站点的连接配置。`evidence=historical_audit` 表示命令提示来自该站的旧记录，`unverified` 表示未找到匹配记录。空列表不能证明软件缺失。没有默认目标时，先查 `remote_targets`，在后续工具中显式选择已核实的目标与目录。
+
 ## 科学判断与证据
 
 选择新方法、解释异常或优化流程时，先查当前工具和已有证据。依据不足用[知识检索](../chem-knowledge/SKILL.md)定位原始手册、论文或实操案例，按[科学审阅](../chem-scientific-review/SKILL.md)核对适用条件。确认省略某一步仍能核实输入身份、作业回执和结果完整性后，优先合并查询和复用已验证结果。常规查询沿用已核实流程，无需重复调研。

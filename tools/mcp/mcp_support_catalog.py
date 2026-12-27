@@ -316,7 +316,7 @@ def vaspkit_vtst_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
     return [
         ToolSpec(
             name="vaspkit_vtst_profile",
-            description="Discover the installed local VASPKIT version, configured PBE library and actual menu catalog. The catalog separates output-verified local tasks, terminal-only tasks, tasks with observed invalid output and tasks routed to remote processing.",
+            description="Discover the installed local VASPKIT version, configured PBE library and actual menu catalog. The catalog separates output-verified local tasks, terminal-only tasks, tasks with observed invalid output and tasks routed to remote processing. Historical hints are target-specific. Set probe_remote for a live check.",
             input_schema=object_schema(
                 {
                     "probe_local": {"type": "boolean"},

@@ -89,7 +89,7 @@ def test_compute_text_input_hygiene_covers_generic_engine_text_roles(
 
 
 def test_compute_text_input_hygiene_remote_dry_run_is_current_workdir_scoped() -> None:
-    process = start_mcp_server("compute")
+    process = start_mcp_server("compute", env_overrides={"CHEM_REMOTE_SSH_TARGET": "fixture-site"})
     try:
         initialize_mcp(process)
         payload = call_mcp_tool(
@@ -108,7 +108,7 @@ def test_compute_text_input_hygiene_remote_dry_run_is_current_workdir_scoped() -
         process.kill()
 
     assert payload["status"] == "dry_run"
-    assert payload["target"] == "yzw-cluster"
+    assert payload["target"] == "fixture-site"
     assert payload["side_effect_level"] == "P4_remote_file_write"
     assert payload["command_preview"][2].count("/home/example/current-task") == 1
     assert "os.listdir(workdir)" in payload["command_preview"][2]

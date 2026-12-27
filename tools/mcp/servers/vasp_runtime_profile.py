@@ -6,23 +6,26 @@ import json
 
 from chem_mcp_shared import (
     DEFAULT_AUDIT_ROOT,
+    REMOTE_DEFAULT_TARGET,
     JsonDict,
     normalize_remote_target,
     optional_string,
     quote_linux,
-    read_audit_text,
     run_remote_process,
 )
+from mcp_runtime_inventory import read_cluster_audit
 
 
 def vasp_profile(_arguments: JsonDict) -> JsonDict:
-    audit_text = read_audit_text("cluster-yzw-audit.txt")
+    audit_text = read_cluster_audit(REMOTE_DEFAULT_TARGET)
     packages = load_main_python_packages()
     return {
         "status": "ok",
         "audit_root": str(DEFAULT_AUDIT_ROOT),
         "remote": {
-            "target": "yzw-cluster",
+            "target": REMOTE_DEFAULT_TARGET or None,
+            "evidence": "historical_audit" if audit_text else "unverified",
+            "live_probe_performed": False,
             "module_hints": [
                 module
                 for module in ["VASP/6.2.1", "VASP/5.4.4-jcpack", "VASPKIT/1.4.0"]

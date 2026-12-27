@@ -87,6 +87,20 @@ def python_env_registry() -> dict[str, JsonDict]:
     }
 
 
+# Identity of the archived snapshot only. Never use it to select a connection.
+LEGACY_AUDIT_TARGET = "yzw-cluster"
+
+
+def read_cluster_audit(target: str | None, *, include_delta: bool = False) -> str:
+    if target != LEGACY_AUDIT_TARGET:
+        return ""
+    text = read_audit_text("cluster-yzw-audit.txt", max_chars=30_000)
+    if include_delta:
+        delta = read_audit_text("MCP_DEPENDENCY_DELTA_2026-06-27.md", max_chars=120_000)
+        text = "\n".join(filter(None, (text, delta)))
+    return text
+
+
 def read_audit_text(filename: str, *, max_chars: int) -> str:
     path = DEFAULT_AUDIT_ROOT / filename
     if not path.exists():

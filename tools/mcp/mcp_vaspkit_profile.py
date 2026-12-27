@@ -32,7 +32,7 @@ from mcp_execution_ports import run_remote_process
 from mcp_operation_values import local_command_path as local_command_path
 from mcp_operation_values import optional_string as optional_string
 from mcp_operation_values import quote_linux as quote_linux
-from mcp_runtime_inventory import read_audit_text as read_audit_text
+from mcp_runtime_inventory import read_cluster_audit
 from mcp_vaspkit_analysis import local_vaspkit_spin_output_names as local_vaspkit_spin_output_names
 from mcp_wsl_runtime import wsl_command_registry as wsl_command_registry
 
@@ -190,7 +190,7 @@ def vaspkit_vtst_profile(arguments: JsonDict | None = None) -> JsonDict:
         else REMOTE_DEFAULT_TARGET or None
     )
     wsl_registry = wsl_command_registry()
-    audit_text = read_audit_text("cluster-yzw-audit.txt", max_chars=30000)
+    audit_text = read_cluster_audit(effective_target)
     vtst_tools = [
         "nebmake.pl",
         "nebef.pl",
@@ -275,7 +275,7 @@ def vaspkit_vtst_profile(arguments: JsonDict | None = None) -> JsonDict:
             else "static_audit_or_unverified",
             "vaspkit_probe": probe,
             "vtst_tools_seen": [tool for tool in vtst_tools if tool in audit_text],
-            "module_hints": ["vtstscripts/1029"],
+            "module_hints": ["vtstscripts/1029"] if "vtstscripts/1029" in audit_text else [],
         },
         "legacy_refs": [
             r"vasp_calculDFT\automation\services\remote_vaspkit_smoke_service.py",

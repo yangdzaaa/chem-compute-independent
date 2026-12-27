@@ -9,37 +9,37 @@ from importlib.util import find_spec
 
 from chem_compute_core.slurm_queue import CLEAR_SLURM_DEPENDENCY_ENV
 from chem_mcp_shared import (
+    REMOTE_DEFAULT_TARGET,
     JsonDict,
     gaussian_module_probe_command,
     normalize_remote_target,
     optional_string,
     parse_gaussian_module_probe,
     quote_linux,
-    read_audit_text,
     run_remote_process,
 )
+from mcp_runtime_inventory import read_cluster_audit
 
 from servers.authorization import validate_authorization_ticket_scope
 from servers.gaussian_toolkit_runtime import _gaussian_remote_path_blocker, toolkit
 
 
 def gaussian_profile(_arguments: JsonDict) -> JsonDict:
-    audit_text = read_audit_text("cluster-yzw-audit.txt")
-    delta_text = read_audit_text("MCP_DEPENDENCY_DELTA_2026-06-27.md", max_chars=120000)
+    audit_text = read_cluster_audit(REMOTE_DEFAULT_TARGET, include_delta=True)
     utilities = ("g16", "formchk", "unfchk", "cubegen", "chkchk", "newzmat")
     return toolkit.boundary_payload(
         {
             "remote": {
-                "target": "yzw-cluster",
-                "evidence": "historical_audit",
+                "target": REMOTE_DEFAULT_TARGET or None,
+                "evidence": "historical_audit" if audit_text else "unverified",
                 "live_probe_performed": False,
                 "module_hints": [
-                    item for item in ["Gaussian/16.A03"] if item in audit_text + delta_text
+                    item for item in ["Gaussian/16.A03"] if item in audit_text
                 ],
                 "executables_seen": [
                     item
                     for item in utilities
-                    if re.search(rf"\b{item}\b", audit_text + delta_text)
+                    if re.search(rf"\b{item}\b", audit_text)
                 ],
             },
             "local": {

@@ -133,7 +133,7 @@ def basic_tools() -> list[ToolSpec]:
     return [
         ToolSpec(
             name="gaussian_profile",
-            description="Return audited Gaussian, parser, checkpoint, and cube utility availability.",
+            description="List local Gaussian utilities and matching historical hints for the configured default target. No live remote probe.",
             input_schema=object_schema({}),
             handler=gaussian_profile,
         ),

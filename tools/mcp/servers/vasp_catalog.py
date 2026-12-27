@@ -181,7 +181,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
     return [
         ToolSpec(
             name="vasp_profile",
-            description="Return audited VASP, parser, and helper-tool availability.",
+            description="Return the configured default target and matching historical VASP hints. No live probe.",
             input_schema=object_schema({}),
             handler=_handlers["vasp_profile"],
         ),

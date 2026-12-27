@@ -146,8 +146,13 @@ def test_electronic_post_required_tools_parse_fixture_outputs(tmp_path: Path) ->
         process.kill()
 
 
-def test_vaspkit_vtst_mcp_returns_profile_without_running_tools() -> None:
-    process = start_mcp_server("vaspkit-vtst")
+def test_vaspkit_vtst_mcp_returns_profile_without_running_tools(tmp_path: Path) -> None:
+    audit = tmp_path / "07_附录" / "08_本机_远端_Codex工具能力审计_2026-06-22"
+    audit.mkdir(parents=True)
+    (audit / "cluster-yzw-audit.txt").write_text("vtstscripts/1029", encoding="utf-8")
+    process = start_mcp_server(
+        "vaspkit-vtst", env_overrides={"CHEM_COMPUTE_DESIGN_ROOT": str(tmp_path)}
+    )
     try:
         initialize_mcp(process)
         response = mcp_request(

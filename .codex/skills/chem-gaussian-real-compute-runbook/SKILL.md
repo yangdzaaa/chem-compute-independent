@@ -5,6 +5,12 @@ description: Use for Gaussian molecular inputs, job execution, monitoring, scans
 
 # Chem Gaussian Real Compute Runbook
 
+先用 `gaussian_profile` 区分本机可执行文件和默认站点的历史信息。`remote.target=null` 表示没有默认目标，`remote.evidence=unverified` 表示缺少匹配的记录。换站后核实目标环境，不能把历史模块名当成当前已加载的程序。
+
+```json mcp=gaussian_profile case=default_site
+{"server":"gaussian","tool":"gaussian_profile","arguments":{}}
+```
+
 ## 读取已有日志或只检查输入
 
 用户已提供日志并要求提取自由能时，直接读取原文件。只读解析无需准备新计算。用 `path` 指向完整日志，保留 `parsed.log_scope` 的段号和 `source_sha256`。自由能取 `parsed.thermochemistry.sum_electronic_thermal_gibbs_hartree`，不要误用热修正项。对照 `conditions`、`rotational_symmetry_number`、振动模式和 `parsed.checks.thermochemistry`。没有频率或温度时保留 `last_scf_energy_hartree`，若仍有打印的 G，只列作未核实的观察值。单点能不能代填 G。

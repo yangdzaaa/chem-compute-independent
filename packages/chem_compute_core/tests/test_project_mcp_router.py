@@ -105,7 +105,7 @@ def test_router_preserves_monitor_business_status(raw_status: str, expected: str
 
 
 def test_compute_router_mcp_lists_and_calls_all_domain_servers() -> None:
-    process = start_mcp_server("compute")
+    process = start_mcp_server("compute", env_overrides={"CHEM_REMOTE_SSH_TARGET": "fixture-site"})
     try:
         initialize_mcp(process)
         listed = mcp_request(
@@ -187,7 +187,7 @@ def test_compute_router_mcp_lists_and_calls_all_domain_servers() -> None:
         assert remote_targets["compatibility_alias_used"] is False
         assert remote_targets["handler_executed"] is True
         assert remote_targets["error"] is None
-        assert remote_targets["result"]["default_target"] == "yzw-cluster"
+        assert remote_targets["result"]["default_target"] == "fixture-site"
 
         vasp_profile = call_mcp_tool(
             process,
@@ -197,7 +197,63 @@ def test_compute_router_mcp_lists_and_calls_all_domain_servers() -> None:
         )
         assert vasp_profile["status"] == "ok"
         assert vasp_profile["result"]["status"] == "ok"
-        assert vasp_profile["result"]["remote"]["target"] == "yzw-cluster"
+        assert vasp_profile["result"]["remote"]["target"] == "fixture-site"
+    finally:
+        process.kill()
+
+
+@pytest.mark.parametrize("target", ["", "fixture-site", "yzw-cluster"])
+def test_compute_profiles_scope_historical_hints_to_the_audited_target(
+    tmp_path: Path, target: str
+) -> None:
+    audit = tmp_path / "07_附录" / "08_本机_远端_Codex工具能力审计_2026-06-22"
+    audit.mkdir(parents=True)
+    (audit / "cluster-yzw-audit.txt").write_text(
+        "VASP/6.2.1 vasp_std vaspkit nebmake.pl sbatch", encoding="utf-8"
+    )
+    (audit / "MCP_DEPENDENCY_DELTA_2026-06-27.md").write_text("Gaussian/16.A03 g16")
+    process = start_mcp_server(
+        "compute",
+        env_overrides={
+            "CHEM_REMOTE_SSH_TARGET": target,
+            "CHEM_REMOTE_YZW_SSH_TARGET": "",
+            "CHEM_COMPUTE_DESIGN_ROOT": str(tmp_path),
+        },
+    )
+    try:
+        initialize_mcp(process)
+        expected = {"vasp": ["vasp_std", "vaspkit"], "gaussian": ["g16"]}
+        for request_id, (server, executables) in enumerate(expected.items(), 1):
+            profile = call_mcp_tool(
+                process,
+                "chem_compute_call_tool",
+                {"server": server, "tool": f"{server}_profile", "arguments": {}},
+                request_id,
+            )["result"]["remote"]
+            assert profile["target"] == (target or None)
+            assert profile["live_probe_performed"] is False
+            assert profile["executables_seen"] == (executables if target == "yzw-cluster" else [])
+            assert bool(profile["module_hints"]) == (target == "yzw-cluster")
+            assert profile["evidence"] == ("historical_audit" if target == "yzw-cluster" else "unverified")
+
+        # Even with a matching default, explicitly selecting another site must isolate its hints.
+        other = {"target": "other-fixture"}
+        cluster = call_mcp_tool(
+            process, "chem_compute_call_tool",
+            {"server": "remote-cluster", "tool": "remote_cluster_profile",
+             "arguments": {**other, "remote_root": "/work/example"}}, 3,
+        )["result"]
+        assert cluster["default_target"] == "other-fixture"
+        assert cluster["audit_path"] is None
+        assert cluster["evidence"] == "unverified"
+        assert cluster["scheduler_commands"] == cluster["science_commands"] == cluster["module_hints"] == []
+        post = call_mcp_tool(
+            process, "chem_compute_call_tool",
+            {"server": "vaspkit-vtst", "tool": "vaspkit_vtst_profile", "arguments": other}, 4,
+        )["result"]["remote"]
+        assert post["target"] == "other-fixture"
+        assert post["vaspkit_seen"] is None
+        assert post["module_hints"] == post["vtst_tools_seen"] == []
     finally:
         process.kill()
 

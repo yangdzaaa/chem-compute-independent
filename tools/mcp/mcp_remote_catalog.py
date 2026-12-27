@@ -100,7 +100,7 @@ def cluster_and_command_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_cluster_profile",
-            description="Return the audited remote cluster profile, scheduler, modules, and science command hints.",
+            description="Return the selected transport profile with scheduler, module, and command hints from a matching historical audit only. No live probe.",
             input_schema=object_schema(
                 {
                     "target": {"type": "string"},

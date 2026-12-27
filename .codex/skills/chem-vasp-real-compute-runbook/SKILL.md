@@ -5,6 +5,12 @@ description: Use for periodic DFT preparation, VASP job execution, monitoring, r
 
 # Chem VASP Real Compute Runbook
 
+查看默认站点时，`vasp_profile.remote.target` 为空表示未配置默认目标。只有与已存记录同站时才返回历史模块和命令提示。`evidence=unverified` 时先确认目标，按需用 `vasp_remote_version_smoke` 核实可执行文件。查看后处理环境时，`vaspkit_vtst_profile` 的历史提示也只属于所选站点，实时结果看 `probe_remote=true` 的 `remote.vaspkit_probe`。
+
+```json mcp=vasp_profile case=default_site
+{"server":"vasp","tool":"vasp_profile","arguments":{}}
+```
+
 `chem_compute_project_advance` 在上游通过检查后才创建下游输入。若返回 `stage_preparation_unverified`，保留 `next_task.task_id`，按 `next_action` 复查该子任务的预检或对账。仅有 planned 回执不能证明远端已准备好。勿另建同一阶段或重复提交。
 
 ## 科学判断与证据

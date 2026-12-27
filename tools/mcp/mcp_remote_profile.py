@@ -12,7 +12,7 @@ from chem_mcp_shared import (
 )
 from mcp_operation_values import local_command_path as local_command_path
 from mcp_operation_values import optional_string as optional_string
-from mcp_runtime_inventory import DEFAULT_AUDIT_ROOT, local_tool_registry, read_audit_text
+from mcp_runtime_inventory import DEFAULT_AUDIT_ROOT, local_tool_registry, read_cluster_audit
 
 
 def remote_cluster_profile(arguments: JsonDict | None = None) -> JsonDict:
@@ -46,7 +46,7 @@ def remote_cluster_profile(arguments: JsonDict | None = None) -> JsonDict:
     target_aliases["default"] = effective_target
     target_aliases[REMOTE_PROFILE_ID] = effective_target
     targets = list(dict.fromkeys([REMOTE_PROFILE_ID, effective_target]))
-    audit_text = read_audit_text("cluster-yzw-audit.txt", max_chars=30000)
+    audit_text = read_cluster_audit(effective_target)
     scheduler = [
         cmd
         for cmd in [
@@ -120,7 +120,9 @@ def remote_cluster_profile(arguments: JsonDict | None = None) -> JsonDict:
         "remote_root": effective_root,
         "targets": targets,
         "target_aliases": target_aliases,
-        "audit_path": str(DEFAULT_AUDIT_ROOT / "cluster-yzw-audit.txt"),
+        "audit_path": str(DEFAULT_AUDIT_ROOT / "cluster-yzw-audit.txt") if audit_text else None,
+        "evidence": "historical_audit" if audit_text else "unverified",
+        "live_probe_performed": False,
         "scheduler_commands": scheduler,
         "module_hints": modules,
         "science_commands": science_commands,
