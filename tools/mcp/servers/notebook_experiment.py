@@ -28,11 +28,13 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="notebook_execute",
-            description="Execute a notebook with nbclient.",
+            description="Execute a trusted notebook with nbclient. Set use_notebook_directory "
+            "to resolve relative reads and writes beside the input notebook.",
             input_schema=object_schema(
                 {
                     "input_path": {"type": "string"},
                     "output_path": {"type": "string"},
+                    "use_notebook_directory": {"type": "boolean", "default": False},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600},
                 },
                 required=["input_path", "output_path"],
@@ -50,7 +52,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="notebook_clean_outputs",
-            description="Remove cell outputs and execution counts from a notebook.",
+            description="Clear code outputs and execution counts, preserving Markdown and raw cells.",
             input_schema=object_schema(
                 {"input_path": {"type": "string"}, "output_path": {"type": "string"}},
                 required=["input_path", "output_path"],
@@ -82,7 +84,8 @@ import nbformat as nbf
 output_path, code = sys.argv[1:3]
 nb = nbf.v4.new_notebook()
 nb.cells.append(nbf.v4.new_code_cell(code))
-nbf.write(nb, output_path)
+with open(output_path, "x", encoding="utf-8") as handle:
+    nbf.write(nb, handle)
 print(output_path)
 """
     return run_process(
@@ -107,15 +110,17 @@ import nbformat
 from nbclient import NotebookClient
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
-input_path, output_path = sys.argv[1:3]
+input_path, output_path, kernel_directory = sys.argv[1:4]
 nb = nbformat.read(input_path, as_version=4)
 client = NotebookClient(nb, timeout=60, kernel_name="python3")
-client.execute()
-nbformat.write(nb, output_path)
+client.execute(cwd=kernel_directory)
+with open(output_path, "x", encoding="utf-8") as handle:
+    nbformat.write(nb, handle)
 print(output_path)
 """
+    directory = input_path.parent if arguments.get("use_notebook_directory") else output_path.parent
     return run_process(
-        command=[MAIN_PYTHON, "-c", script, str(input_path), str(output_path)],
+        command=[MAIN_PYTHON, "-c", script, str(input_path), str(output_path), str(directory)],
         workdir=str(output_path.parent),
         timeout_seconds=int(arguments.get("timeout_seconds") or 120),
         expected_outputs=[str(output_path)],
@@ -156,8 +161,9 @@ def notebook_clean_outputs(arguments: JsonDict) -> JsonDict:
     output_path = Path(str(arguments["output_path"])).absolute()
     nb = json.loads(input_path.read_text(encoding="utf-8"))
     for cell in nb.get("cells", []):
-        cell["outputs"] = []
-        cell["execution_count"] = None
+        if cell.get("cell_type") == "code":
+            cell["outputs"] = []
+            cell["execution_count"] = None
     output_path.parent.mkdir(parents=True, exist_ok=True)
     write_new_text(output_path, json.dumps(nb, indent=2, ensure_ascii=False), encoding="utf-8")
     return {"status": "ok", "output_path": str(output_path), "cell_count": len(nb.get("cells", []))}

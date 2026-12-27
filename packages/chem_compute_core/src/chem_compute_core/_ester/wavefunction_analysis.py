@@ -143,13 +143,19 @@ def trusted_source_expectation(value,metadata):
 
 def verify_trusted_native_electrons(output,trusted):
     if trusted is None:return
-    counts=re.search(r'Total/Alpha/Beta electrons:\s*('+NUMBER+r')',output)
+    counts=re.search(r'(?m)^[ \t]*Total/Alpha/Beta electrons:[ \t]*('+NUMBER+r')(?=\s|$)',output)
     if not counts or abs(_number(counts[1])-trusted['representedElectronCount'])>1e-3:
         raise OrbitalError('analysis-trusted-electrons','Native total electron readback differs from authenticated MO occupations; no spin-channel or core reconstruction was inferred.')
     if trusted['kind']=='generated-gxtb-sp':
-        net_charge=re.search(r'Net charge:\s*('+NUMBER+r')',output)
-        channels=re.search(r'Total/Alpha/Beta electrons:\s*('+NUMBER+r')\s*('+NUMBER+r')\s*('+NUMBER+r')',output)
-        if not net_charge or abs(_number(net_charge[1])-trusted['charge'])>1e-3 or not channels or abs(_number(channels[2])-_number(channels[3])-trusted['requestedUhf'])>1e-3:
+        # Only the load header is molecular evidence. Atomic population
+        # rows can also contain the words "Net charge:".
+        net_charge=re.search(r'(?m)^[ \t]*Net charge:[ \t]*('+NUMBER+r')(?=\s|$)',output)
+        channels=re.match(r'[ \t]+('+NUMBER+r')[ \t]+('+NUMBER+r')[ \t]*\r?(?:\n|$)',output[counts.end():])
+        if not net_charge or abs(_number(net_charge[1])-trusted['charge'])>1e-3 or not channels:
+            raise OrbitalError('analysis-trusted-electrons','Native g-xTB valence charge or spin differs from the authenticated source.')
+        alpha,beta=map(_number,channels.groups())
+        if (min(alpha,beta)<0 or abs(alpha+beta-_number(counts[1]))>1e-3
+                or abs(alpha-beta-trusted['requestedUhf'])>1e-3):
             raise OrbitalError('analysis-trusted-electrons','Native g-xTB valence charge or spin differs from the authenticated source.')
 
 def native_spin_electrons(header, metadata, code, tolerance):

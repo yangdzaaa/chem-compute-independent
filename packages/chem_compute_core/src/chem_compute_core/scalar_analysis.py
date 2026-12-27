@@ -187,6 +187,17 @@ def integrate(grid: dict[str, Any], *, axis: int | None = None, bounds: list[lis
         "voxel_volume_angstrom3": voxel, "method": "rectangular_grid_node_sum.v1",
         "selected_points": count, "bounds_angstrom": bounds.tolist() if bounds is not None else None,
         **_source(grid)}
+    # The CUBE reader converts coordinates with ASE, leaving scalar values
+    # unchanged. Preserve the original integral and its compound unit.
+    if grid["unit"] in {"e/bohr^3", "bohr^-3/2"}:
+        from ase.units import Bohr
+
+        if grid["unit"] == "e/bohr^3":
+            result["integral_e"] = result["integral"] / Bohr**3
+        else:
+            result["squared_norm"] = float(np.square(values).sum(where=mask) * voxel / Bohr**3)
+    elif grid["unit"] == "e/angstrom^3":
+        result["integral_e"] = result["integral"]
     if roundoff is not None:
         result["bounds_roundoff_angstrom"] = roundoff.tolist()
     if axis is not None:

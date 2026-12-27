@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import math
+import shutil
+import sys
 import tempfile
 from pathlib import Path
 
@@ -41,6 +43,8 @@ def tools() -> list[ToolSpec]:
                 "sample CUBE profiles/slices/contours, integrate/combine full grids, generate mapped isosurfaces. "
                 "Save/load/revise the same project documents; export PNG/PDF/SVG/GIF/XYZ/XLSX. "
                 "Multiwfn operations use CHEM_COMPUTE_MULTIWFN_EXECUTABLE on the destination computer. "
+                "Request distinct orbital_ids in source spin notation. Integration also returns "
+                "integral_e for e/bohr^3 or e/angstrom^3 and squared_norm for bohr^-3/2. "
                 "Use capabilities first for supported operations and explicit parameters."),
             input_schema=object_schema({
                 "operation": {"type": "string", "enum": OPERATIONS},
@@ -108,7 +112,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="visualization_vesta_entrypoint",
-            description="Return or optionally launch the audited VESTA GUI wrapper.",
+            description="Check the local VESTA executable without opening it. Launch only on request.",
             input_schema=object_schema(
                 {
                     "launch": {"type": "boolean"},
@@ -204,12 +208,22 @@ def visualization_scientific_plot(arguments: JsonDict) -> JsonDict:
         return {"status": "blocked", "blockers": [str(exc)]}
 
 
+def _vesta_command() -> str:
+    command = local_command_path("vesta")
+    if command == "vesta" and sys.platform == "darwin":
+        for directory in (Path("/Applications"), Path.home() / "Applications"):
+            executable = shutil.which(str(directory / "VESTA.app/Contents/MacOS/VESTA"))
+            if executable:
+                return executable
+    return command
+
+
 def visualization_profile(_arguments: JsonDict) -> JsonDict:
     return {
         "status": "ok",
         "python": MAIN_PYTHON,
         "tools": {
-            "vesta": local_command_path("vesta"),
+            "vesta": _vesta_command(),
             "matplotlib": "main-python",
             "ase": "main-python",
         },
@@ -314,11 +328,12 @@ print(f"rendered points={len(x)}")
 
 
 def visualization_vesta_entrypoint(arguments: JsonDict) -> JsonDict:
-    command = local_command_path("vesta")
+    command = _vesta_command()
     if not arguments.get("launch", False):
         return {
             "status": "ok",
             "command": command,
+            "available": shutil.which(command) is not None,
             "launch": False,
             "note": "VESTA is a GUI wrapper; launch only on request.",
         }
@@ -327,7 +342,7 @@ def visualization_vesta_entrypoint(arguments: JsonDict) -> JsonDict:
         workdir=str(arguments.get("workdir") or tempfile.gettempdir()),
         timeout_seconds=int(arguments.get("timeout_seconds") or 10),
         tool_id="vesta",
-        env_id="windows-gui",
+        env_id={"win32": "windows-gui", "darwin": "macos-gui"}.get(sys.platform, "local-gui"),
         side_effect_level="P2_local_gui_launch",
         qualification_boundary="VESTA GUI launch result only",
     )

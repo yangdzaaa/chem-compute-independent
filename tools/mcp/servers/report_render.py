@@ -55,7 +55,8 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="report_render_bundle_manifest",
-            description="Create a report bundle manifest for generated files.",
+            description="Create a report inventory. Check complete and missing_files separately "
+            "from manifest creation status. Directories do not count as files.",
             input_schema=object_schema(
                 {
                     "output_path": {"type": "string"},
@@ -168,15 +169,19 @@ def report_render_bundle_manifest(arguments: JsonDict) -> JsonDict:
     files = []
     for raw in arguments["files"]:
         path = Path(str(raw)).resolve()
+        available = path.is_file()
         files.append(
             {
                 "path": str(path),
-                "exists": path.exists(),
-                "size": path.stat().st_size if path.exists() else None,
+                "exists": available,
+                "size": path.stat().st_size if available else None,
             }
         )
+    missing = [item["path"] for item in files if not item["exists"]]
+    summary = {"complete": bool(files) and not missing, "missing_files": missing}
     manifest = {
         "status": "ok",
+        **summary,
         "files": files,
         "html_escaped_title": html.escape("Chem Compute report bundle"),
     }
@@ -184,4 +189,4 @@ def report_render_bundle_manifest(arguments: JsonDict) -> JsonDict:
     write_new_text(
         output_path, json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
     )
-    return {"status": "ok", "manifest_path": str(output_path), "file_count": len(files)}
+    return {"status": "ok", "manifest_path": str(output_path), "file_count": len(files), **summary}

@@ -56,7 +56,7 @@
       "module": "interaction_analysis",
       "upstream_path": "desktop/chemistry/interaction_analysis.py",
       "upstream_sha256": "54240c562c97525cc1f4b24373710bcbd22e0a58d447d7c3bee80d4b5e21c6a6",
-      "integrated_sha256": "90fa10e1d39f856a772ef88265009f14e8c8359311bc5b7ded4a478af13362b7"
+      "integrated_sha256": "092bff376fe3e9b3fca32cd8830f87f792a3e711bd40cab66d18109de5d168e5"
     },
     {
       "module": "multiwfn_progress",
@@ -98,7 +98,7 @@
       "module": "wavefunction_analysis",
       "upstream_path": "desktop/chemistry/wavefunction_analysis.py",
       "upstream_sha256": "b5287ba4b1606136a7992192782cb73c3e02d52478a95f352e2bea6c510921eb",
-      "integrated_sha256": "b2f4e8c236ecbcb943782d1bef9fac67b588e9f4265c3c48449e88a39cf873e6"
+      "integrated_sha256": "72e6c6e2a39ad4c5e56b3e5778433db398bbd1ccd8e1b2d391823db4633bfae9"
     },
     {
       "module": "wavefunction_prerequisites",

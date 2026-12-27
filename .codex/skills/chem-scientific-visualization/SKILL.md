@@ -35,15 +35,39 @@ Structure and scalar-field visualization use shared atoms/fields and selection I
 
 The charge-analysis dialog can publish CHGDIFF and open the common field panel. Native VTK surfaces accept explicit display sampling, adjustable signed level/colors/opacity, geometry association and PNG capture. The panel identifies display sampling and requests independent full-resolution VASP density analysis for slices, plane means and integration. Slice PNG/PDF export uses the shared page preset and 600 DPI; viewport PNG capture uses pixel scaling, not an invented physical DPI. See `repo:docs/charge-difference-fields.md`. Sampled meshes and their areas remain display results; never use them as full-grid charge evidence.
 
+### Notebook 复现与报告附件
+
+仅运行已审阅的可信 Notebook。若 `ir.ipynb` 需要读取同目录的 `ir.csv`，显式启用 `use_notebook_directory`。它也会将相对写入定位到原目录，先检查代码不会覆盖数据。默认仍使用输出暂存目录。把下面示例的文件名换成项目内绝对路径。
+
+```json mcp=notebook_execute case=ir_execute
+{"server":"notebook-experiment","tool":"notebook_execute","arguments":{"input_path":"ir.ipynb","output_path":"ir-executed.ipynb","use_notebook_directory":true}}
+```
+
+用 `report_render_bundle_manifest` 核对 `complete` 和 `missing_files`。清单写入成功不保证附件齐全。遗漏或误传文件夹时先补齐文件，再写入新清单。仍要检查图稿内容和来源。
+
+如果图稿来自 Notebook，先保存已执行版本及导出图稿，再用 `notebook_clean_outputs` 写入新的分享副本。只清空代码单元输出和执行计数，保留 Markdown、原始单元和附件。复核图稿时仍须查已执行版本、数据来源、单位与处理条件。路径冲突时换用新文件名。
+
+```json mcp=notebook_clean_outputs case=ir_share
+{"server":"notebook-experiment","tool":"notebook_clean_outputs","arguments":{"input_path":"ir-executed.ipynb","output_path":"ir-share.ipynb"}}
+```
+
 ### 轨道和静电势表面的导出
 
-沿用[分析示例](../chem-scientific-analysis/SKILL.md)的 H₂ 受控输入。通过 `visualization_molecular_analysis` 的 `wavefunction` 按占据和自旋确定真实轨道 ID，再逐个导出。示例网格的原点和步矢使用 Bohr，数值为有符号轨道振幅（`bohr^(-3/2)`），z 变化最快。画正负等值面使用对称阈值，跨计算比较图形时注意轨道整体相位任意。检查 Cube 注释中的轨道 ID 和源文件摘要，并用项目 `artifacts` 的路径及哈希重新读取。
+用 VESTA 查看前先检查 `available` 和 `command`。macOS 优先使用显式配置或 PATH，随后查找应用程序目录中的 VESTA。若找不到，核对当前进程的 `CHEM_COMPUTE_COMMAND_VESTA`。预览不打开窗口，也不能证明特定文件已成功加载。
+
+```json mcp=visualization_vesta_entrypoint case=local_preview
+{"server":"visualization","tool":"visualization_vesta_entrypoint","arguments":{"launch":false}}
+```
+
+沿用[分析示例](../chem-scientific-analysis/SKILL.md)的 H₂ 受控输入。示例网格的原点和步矢使用 Bohr，数值为有符号轨道振幅（`bohr^(-3/2)`），z 变化最快。画正负等值面使用对称阈值，跨计算比较图形时注意轨道整体相位任意。检查 Cube 注释中的轨道 ID 和源文件摘要，并用项目 `artifacts` 的路径及哈希重新读取。
 
 Cube 采用 Gaussian 文件格式，解析器名称不能证明生成它的计算引擎。导出剖面前用 `visualization_scientific_plot` 的 `load` 核对原文件、`source_sha256` 与 `parser_contract`。根据上游证据填写图例、源引擎和 `input_identity`，保留网格摘要与解析器信息，使用当前 `base_sha256` 保存后复查图稿。
 
 ```json mcp=visualization_molecular_analysis case=native_orbital
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"multiwfn","source_path":"h2.molden","family":"orbitals","native_operation":"export_cube","parameters":{"orbital_ids":["restricted:1"],"grid":{"originBohr":[-4,-4,-4],"axesBohr":[[0.5,0,0],[0,0.5,0],[0,0,0.5]],"dimensions":[17,17,17]}},"resources":{"threads":1,"memoryBudgetBytes":536870912}}}
 ```
+
+先由 `wavefunction` 核对占据数和实际 ID。`orbital_ids` 可按顺序指定多个不同轨道，例如同一开壳层来源的 `["alpha:5","beta:4"]`。每个轨道单独导出 Cube，按首行 ID、来源摘要和文件摘要配对。若超出内存预算，减少一次选择的轨道数。实轨道用 `scalar_unit="bohr^-3/2"` 积分，检查 `squared_norm` 和网格收敛。振幅的代数积分不能用来检验归一化。
 
 沿用受控 H₂ 的 `synthetic.out`。生成自然跃迁轨道（NTO）网格时，单次请求在同一会话中先执行 `nto`，再对指定的配对与电子侧或空穴侧执行 `nto-field`。两处 `state` 必须一致，不能借用上次会话的 `generationId`。按上游输出确认态号、行号、帧、能量和多重度。不同输出段、缺系数或来源摘要不符时先取回同源伴随文件。只在 `companions` 中传 `output` 及需要的 `orcaCis`、`orcaJson` 项目文件。
 
