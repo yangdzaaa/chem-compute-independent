@@ -339,12 +339,70 @@ def _shell_radii(cells):
     )
 
 
+def umbrella_atom_order(path, expected_sha256=None):
+    """Bind GRO atom identifiers without requiring identical starting positions."""
+    with path.open("rb") as stream:
+        if path.suffix.lower() != ".gro":
+            # AMBER uses the parameter file itself as the analysis topology.
+            return expected_sha256 or hashlib.file_digest(stream, "sha256").hexdigest()
+        header = stream.readline()
+        count = stream.readline()
+        contents = hashlib.sha256(header + count)
+        order = hashlib.sha256()
+        for _ in range(int(count)):
+            line = stream.readline()
+            if len(line) < 20:
+                raise ValueError("incomplete GRO atom identifiers")
+            # GRO has four five-column fields before coordinates, as in
+            # workbench_adapter. Include residue and atom serials.
+            order.update(line[:20])
+            contents.update(line)
+        for chunk in iter(lambda: stream.read(1024**2), b""):
+            contents.update(chunk)
+        if expected_sha256 and contents.hexdigest() != expected_sha256:
+            raise ValueError("GRO topology changed during umbrella preparation")
+        return order.hexdigest()
+
+
+def umbrella_window_digest(spec, hashes, order, ensemble):
+    """Keep the restraint attached to its ordered files even after relocation."""
+    if "distance_pair" not in spec or "temperature_k" not in spec:
+        raise ValueError("OpenMM window requires its restrained pair and temperature")
+    clock = spec.get("step_clock")
+    if (
+        not clock
+        or "first_step" not in clock
+        or "step_interval" not in spec
+        or "expected_last_step" not in spec
+    ):
+        raise ValueError("OpenMM window requires its complete sampling clock and final step")
+    # Dropping the clock falls back to float32 XDR times, which can select
+    # extra boundary frames even with unchanged trajectory files.
+    return _cache_digest(
+        [
+            order,
+            ensemble,
+            sorted(spec["distance_pair"]),
+            float(spec["temperature_k"]),
+            float(spec["center"]),
+            float(spec["k"]),
+            hashes,
+            spec["step_interval"],
+            spec["expected_last_step"],
+            clock["first_step"],
+            clock["max_step_gap"],
+            float(clock["dt_ps"]),
+            float(clock["origin_ps"]),
+        ]
+    )
+
+
 def distance_windows(specs, topology, pair, time_range):
     import mdtraj as md
 
     from chem_compute_md.interface import _vectors
     from chem_compute_md.sampling_diagnostics import sampling_diagnostics
-    from chem_compute_md.trajectory_stream import blocks
+    from chem_compute_md.trajectory_stream import blocks, update_xdr_digest
 
     if (
         not topology
@@ -363,6 +421,16 @@ def distance_windows(specs, topology, pair, time_range):
     identities = [_segment_identity(path) for path in inputs]
     with inputs[0].open("rb") as stream:
         topology_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+    pinned = [spec["openmm_source"] for spec in specs if "openmm_source" in spec]
+    if pinned:
+        order = umbrella_atom_order(inputs[0], topology_sha256)
+        if any(pin["atom_order_sha256"] != order for pin in pinned):
+            raise ValueError("analysis topology atom order differs from OpenMM window")
+        ensemble = pinned[0]["ensemble_sha256"]
+        if any(pin["ensemble_sha256"] != ensemble for pin in pinned):
+            raise ValueError(
+                "OpenMM ensemble mismatch: check topology sources, cutoff and pressure"
+            )
     natoms = md.load_topology(topology).n_atoms
     if min(pair) < 0 or max(pair) >= natoms:
         raise ValueError("invalid distance pair")
@@ -431,8 +499,8 @@ def distance_windows(specs, topology, pair, time_range):
             # The validated clock makes a time interval a contiguous slice.
             indices = np.flatnonzero(keep)
             section = slice(indices[0], indices[-1] + 1)
-            positions_digest.update(np.ascontiguousarray(xyz[section], dtype="<f4"))
-            cells_digest.update(np.ascontiguousarray(box[section], dtype="<f4"))
+            update_xdr_digest(positions_digest, xyz[section])
+            update_xdr_digest(cells_digest, box[section])
             selected = steps[keep]
             if first_step is None:
                 first_step = int(selected[0])
@@ -449,6 +517,12 @@ def distance_windows(specs, topology, pair, time_range):
             # frame, avoid differencing rounded times for the uniform-grid test.
             times = t[keep] if clock is None else clock["origin_ps"] + selected * clock["dt_ps"]
             batches.append(np.column_stack([times, distance]))
+        if "openmm_source" in spec:
+            expected = umbrella_window_digest(spec, hashes, order, ensemble)
+            if spec["openmm_source"]["window_sha256"] != expected:
+                raise ValueError(
+                    "OpenMM restraint or segment identity mismatch (includes sampling clock)"
+                )
         if clock is None:
             _time_limits(time_range, history[0][-2], history[-1][-1], paths[0].name, np.float32)
         else:
@@ -483,6 +557,7 @@ def distance_windows(specs, topology, pair, time_range):
                 spec,
                 sha256=digest,
                 topology_sha256=topology_sha256,
+                openmm_source_checked="openmm_source" in spec,
                 segment_sha256=hashes,
                 sampling_time_basis="validated_step_clock" if clock is not None else "stored_time",
                 duplicates_removed=sum(row[1] for row in history),

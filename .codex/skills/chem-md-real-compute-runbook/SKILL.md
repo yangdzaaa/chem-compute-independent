@@ -61,6 +61,15 @@ Use default `assist` mode for project work. Neither `assist` nor `reproducible` 
 
 检查 `log.lammps`、`stdout`、`stderr`。按 [LAMMPS Error::one](https://github.com/lammps/lammps/blob/stable_22Jul2025/src/error.cpp)，`ERROR on proc 1:` 也表示引擎报错。项目进度的 `error_logs` 指明来源。回收后即使热力学表达到末步，标准输出或错误流报错也会阻止解析。先核对失败进程、丢失原子及最后完整重启点。单独分析热力学文件只能检查该文件。
 
+对已收回的 `units real` 日志，如果两段为 0–10 和 10–20 步并共享第 10 步，可先查下例。核对每段的初末步和共享步温度。每段的 Step 应为严格递增的整数。若出现小数，检查日志列和原始输出，不要将时间列取整当作步号。保留启动器标签。若发现 `ERROR on proc`、缺失原子或共享步数据不一致，检查三个日志和原子身份，在错误解决前勿合并两段。日志中回显的注释不算引擎错误。
+
+```json mcp=md_analysis_energy_table case=lammps_restart
+{
+  "path": "log.lammps", "column": "Temp", "lammps_final_step": 20,
+  "lammps_units": "real", "continuous_restart": true
+}
+```
+
 ```json mcp=md_engine_lammps_protocol_preview case=charged_data
 {
   "input_names": ["input.data"],
@@ -132,6 +141,8 @@ OpenMM DCD 需要原始拓扑和来自运行日志的真实首步、输出步距
 ```
 
 OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappers/python/openmm/app/dcdreporter.py) 用输出步距初始化文件首步，从检查点接续时须按实际日志声明 `first_step`。`check_header` 核对相邻帧的时间间隔。对带 `Created by OpenMM` 标记的原生周期 DCD，读取前按 [DCDFile](https://github.com/openmm/openmm/blob/master/wrappers/python/openmm/app/dcdfile.py) 的头部帧数核对文件长度。发现不完整帧、额外尾部或读取时文件仍在变化，待写入关闭后重新回收并核验。头部和内容同步少写整帧时，仍需用独立的 `expected_last_step` 发现短缺。DCD 不逐帧存积分步号，无法仅凭总帧数排除中途跳步。
+
+闭合 TRR 每个记录都要含原子坐标和周期盒。仅含速度或力的记录可以与坐标帧等长。遇到 `invalid TRR coordinate record`，从原始输出另取完整的坐标轨迹，按真实保存步距重新核验。不要把速度重命名为坐标，或把跳过的记录计为有效帧。旧闭合 TRR 密度回执首次复用时会以 `trr_coordinates_unverified` 为原因重读一次。保留更新的 `resume_state` 以便后续增量读取。
 
 ```json mcp=md_analysis_interface case=joined
 {
@@ -782,6 +793,8 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 在本机 OpenMM 8.6.1 Reference 实测中，分箱宽度从 0.02 降至 0.01 和 0.005 nm 时，邻窗重叠从 7.81% 降至 1.17% 和 0。每窗有效样本估计约 2.8 和 4.5，无法判断 PMF 收敛。用 `min_overlap=0.1` 复核时，首组分箱返回 `weak_neighbor_support`，两种估计器均拒绝计算。这里的 0.1 仅供演示，实际阈值应依据研究目标和采样误差确定。
 
+OpenMM 新版 `bias_window.openmm_source` 将有序轨迹摘要、温度、原子对、约束中心、力常数及采样时钟绑定。保留 `step_clock`、`step_interval` 和 `expected_last_step`，避免在选帧边界退回单精度时间。GRO 核对每行前 20 列的残基和原子标识，允许各窗初始坐标不同。AMBER 核对原始 PRMTOP 或 PARM7。已绑定的窗口之间还核对拓扑源文件摘要、截断半径和目标压力。若不符，找回原始拓扑和完整回执，按实际力场和条件分组。旧回执或外部轨迹的 `sources[].openmm_source_checked=false` 需要手工对照条件。即使全部为 true，也须独立核实平衡和副本独立性。
+
 #### 可解析的距离分布对照
 
 沿用上面的两个中性粒子，将 ε 设为 0，立方盒边长改为 4 nm，第二个粒子的 x 改为 3.7 nm，另存为 `ideal.gro` 和 `ideal.top`。先预览。下例运行一窗的首两段，原参数再调用一次完成剩余两段。依次用中心 0.35、0.45、0.55、0.65 nm 和对应目录 `r35`、`r45`、`r55`、`r65`，每窗的三个种子在示例基础上分别加 0、1、2、3。
@@ -819,6 +832,10 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 延长对照使用独立目录，种子改为 411、511、611，每个相邻窗仍递增 1。设 `production_steps=160000`，首轮 `max_segments=2`、第二轮设 6。分析 [50.08, 690] ps 共 96,000 帧。16 个中心箱的 WHAM 和 MBAR 均方根误差分别为 0.066 和 0.064 kJ/mol，前后半程 MBAR 误差分别为 0.110 和 0.124 kJ/mol。0.02 nm 网格仍有 7 个空箱、6 个箱缺副本支持、4 个箱缺分块支持、7 个箱跨度超差，后几类可重叠。尾部需单独补充采样。
 
 同一组选中坐标和晶胞即使重新分段也会被拒绝，遇到 `reused umbrella trajectory` 应换回独立轨迹。核对 `sources[].statistical_inefficiency` 和 `effective_samples`。以原四窗为基础，在每套网格补中心 0.005、0.01、0.22、0.78、0.90 nm，弹簧常数依次为 1600、330、500、500、650 kJ/mol/nm²。按中心排序用 408–416、508–516、608–616，另用 808–816 独立复核。网格上界扩大至 1.30 nm 以包含全部样本。在 0.02 nm 箱宽下，四套九窗全程 WHAM 在 0–1 nm 满足原跨度容差，前半段的连续区间仅到 0.80 nm。改用 [250.08,690] ps、0.01 nm 箱宽和参考箱 50 后，MBAR 在第 17、48 箱也超差。保留时间及箱宽敏感性，不能据此认定尾部收敛。
+
+对照时固定参考区间。上述四套九窗的 198,000 帧，粗箱参考范围为 0.50–0.52 nm，细箱第 50 箱只到 0.51 nm。保留 0.01 nm 网格，单独去掉 0.51 nm 这条边界，再对齐第 50 箱。原细箱 17 和 48 的 MBAR 副本跨度从 0.772、0.751 变为 0.730、0.593 kJ/mol。结果对参考区间敏感，0–0.01 和 0.96–0.98 nm 仍然超差。合并相邻箱时先加概率质量再按宽度计算密度，不直接平均 PMF。保留所有对照结果，不能事后挑选参考箱宣布收敛。
+
+再用原细箱和原参考箱，分别检查全程的前半段 [50.08,370] ps 和后半段 [370.08,690] ps。每半段每窗 4,000 帧，分为 4 个 80 ps 块。与 [250.08,690] ps 的结果取交集，MBAR、WHAM 在三个时间范围均满足 0.75 kJ/mol 副本跨度且与参考箱连通的范围为 0.50–0.68 nm。此范围仅用于该算例的相对 PMF 对照。同一轨迹的时间切片不能当作独立副本。
 
 按相同参数在新目录用 `max_segments=8` 连续运行全部 12 条轨迹。本机实测每对轨迹的体积在第 112500 步首次出现差异。按第 25 箱对齐后，两组 MBAR 在中心 16 箱的最大差约为 0.0011 kJ/mol，超差箱相同。续算与连续对照共用初始条件，不能作为两个独立副本。
 

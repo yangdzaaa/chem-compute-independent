@@ -162,7 +162,8 @@ def tools() -> list[ToolSpec]:
                 "INPCRD/RST7 with PRMTOP/PARM7. Preview checks topology and protocol. "
                 "Execute commits seed-specific TRR, thermo and checkpoint segments below "
                 "CHEM_COMPUTE_EVIDENCE_ROOT. Optional orthorhombic distance umbrella windows "
-                "feed md_analysis_bias. Export final structures with export_final_frame."
+                "feed md_analysis_bias. Keep bias_window.openmm_source with the ordered "
+                "segments and restraint. Export final structures with export_final_frame."
             ),
             input_schema=object_schema(
                 {

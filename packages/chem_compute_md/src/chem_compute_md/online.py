@@ -70,6 +70,43 @@ def xdr_record_end(raw, pos, suffix, remaining, atoms):
     return pos + size if size <= remaining else None
 
 
+def check_trr_records(path, atoms, *, first_only=False, allow_partial=False):
+    """Check coordinate presence before handing a TRR to a coordinate-only reader.
+
+    A velocity-only frame can be exactly as long as a position-only frame.
+    MDTraj does not expose hasx, and its coordinate buffer can be undefined
+    for these records. Use the same layout contract as the growing reader.
+    """
+    source = Path(path)
+    limit = source.stat().st_size
+    pos = count = 0
+    layout = None
+    # Through natoms, the header contains all layout fields, but not the
+    # variable step/time. Reuse the decoded length only for identical headers.
+    header_size = 24 + TRR_LAYOUT.size
+    with source.open("rb") as raw:
+        while pos < limit:
+            raw.seek(pos)
+            header = raw.read(header_size)
+            if header != layout:
+                end = xdr_record_end(raw, pos, ".trr", limit - pos, atoms)
+                if end is None:
+                    if allow_partial:
+                        break
+                    raise ValueError(f"incomplete final frame in {source.name}")
+                layout = header
+                length = end - pos
+            if length > limit - pos:
+                if allow_partial:
+                    break
+                raise ValueError(f"incomplete final frame in {source.name}")
+            pos += length
+            count += 1
+            if first_only:
+                break
+    return count
+
+
 def _validate_time_batch(times, steps, previous, last, dt, max_interval, step_interval):
     observed_times = times if previous is None else np.r_[previous, times]
     delta = np.diff(observed_times)
@@ -160,6 +197,8 @@ def growing_blocks(
     def checked_batch(frames):
         nonlocal previous, last, dt
         batch = tuple(map(np.asarray, zip(*frames, strict=True)))
+        if not np.isfinite(batch[0]).all() or not np.isfinite(batch[3]).all():
+            raise ValueError("nonfinite XDR coordinates or periodic cell")
         if step_clock is not None:
             check_step_clock(batch[1], batch[2], last, step_clock)
         previous, last, dt = _validate_time_batch(

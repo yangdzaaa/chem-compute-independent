@@ -555,9 +555,13 @@ async def _check_ideal_distance(args, call):
     first, second = grids[0][:2]
     # The 0.08 ps intervals at 370 ps cannot pass the scalar diagnostic's
     # uniformity test from TRR float32 times alone. Never assume a clock.
-    raw = [{k: v for k, v in w.items() if k != "step_clock"} for w in (first, second)]
+    incomplete = [{k: v for k, v in w.items() if k != "step_clock"} for w in (first, second)]
+    await call(request | dict(trajectory_windows=incomplete), bias, error="sampling clock")
+    # Older unbound trajectories had neither the clock nor an OpenMM identity.
+    raw = [{k: v for k, v in w.items() if k != "openmm_source"} for w in incomplete]
     legacy = await call(request | dict(trajectory_windows=raw), bias)
     for source in legacy["sources"]:
+        assert not source["openmm_source_checked"]
         assert source["effective_samples"] is None
         assert source["sampling_status"] == "time_grid_not_uniform_increasing"
 
@@ -581,6 +585,7 @@ async def _check_ideal_distance(args, call):
     for report in support["overlap_diagnostics"]:
         assert report["status"] == "connected" and min(report["neighbor_overlap"]) >= 0.25
     for source in support["sources"]:
+        assert source["openmm_source_checked"]
         assert source["sampling_time_basis"] == "validated_step_clock"
         assert source["selected_step_range"] == [12520, 92500]
         assert source["time_range_ps"] == pytest.approx([50.08, 370])
