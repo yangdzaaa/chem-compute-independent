@@ -167,6 +167,16 @@ _ALLOWED_PROJECT_TOOLS = PROJECT_TOOL_ALLOWLIST
 
 
 def _step_status(step: AutonomousToolStep, result: Mapping[str, Any]) -> str:
+    if (
+        step.tool_name == "chem_compute_project_workflow" and step.stage_kind == "monitor"
+        and step.arguments.get("action") == "status" and result.get("status") == "ok"
+    ):
+        if result.get("stop_requested"):
+            return "blocked"
+        progress = result.get("progression_status")
+        if progress in {"ready", "running"}:
+            return "waiting"
+        return "completed" if progress == "completed" else "blocked"
     stage_receipt = _workflow_stage_receipt(result)
     if stage_receipt is not None:
         return str(stage_receipt.get("state") or "unknown").lower()
@@ -177,6 +187,8 @@ def _step_status(step: AutonomousToolStep, result: Mapping[str, Any]) -> str:
 
 
 def _step_waiting(step: AutonomousToolStep, recorded: AutonomousStepResult) -> bool:
+    if step.tool_name == "chem_compute_project_workflow" and step.stage_kind == "monitor":
+        return recorded.status == "waiting"
     stage_receipt = _workflow_stage_receipt(recorded.result)
     if stage_receipt is not None:
         return str(stage_receipt.get("state") or "").lower() == "waiting"
@@ -186,6 +198,13 @@ def _step_waiting(step: AutonomousToolStep, recorded: AutonomousStepResult) -> b
 
 
 def _step_succeeded(step: AutonomousToolStep, recorded: AutonomousStepResult) -> bool:
+    if step.tool_name == "chem_compute_project_workflow" and step.stage_kind == "workflow_create":
+        expected = {"started", "already_running", "completed"} if step.arguments.get("start_on_create") else {"created"}
+        return (
+            step.arguments.get("action") == "create"
+            and recorded.status in expected and bool(recorded.result.get("workflow_dir"))
+            and not recorded.result.get("blockers")
+        )
     stage_receipt = _workflow_stage_receipt(recorded.result)
     if stage_receipt is not None:
         return str(stage_receipt.get("state") or "").lower() == "completed"
@@ -784,7 +803,11 @@ def orchestrate_autonomous_research(
         **common,
         **workflow_fields,
         status=status,
-        next_action="Review the collected calculation results and scientific limitations.",
+        next_action=(
+            "已保存待启动的工作流。核对各阶段参数后用 chem_compute_project_workflow 的 start 操作启动。"
+            if ordered and ordered[-1].stage_kind == "workflow_create" and status == "completed"
+            else "Review the collected calculation results and scientific limitations."
+        ),
         current_stage=ordered[-1].step_id if ordered else None,
     )
 

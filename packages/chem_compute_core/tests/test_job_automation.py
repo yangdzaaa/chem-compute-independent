@@ -440,6 +440,61 @@ def test_worker_stop_and_deadline_perform_no_operations(tmp_path):
     assert tick(tmp_path, state, {}, {})["status"] == "stopped"
 
 
+@pytest.mark.parametrize(("engine", "backend", "change", "reason"), [
+    ("orca", "remote", {}, "workflow_requires_remote_vasp_job"),
+    ("vasp", "local", {}, "workflow_requires_remote_vasp_job"),
+    ("vasp", "remote", {"remote_root": "/scratch"}, "workflow_initial_root_mismatch"),
+])
+def test_workflow_rejects_unrelated_initial_job(project, engine, backend, change, reason):
+    from project_worker import workflow_control
+
+    _, args, _ = project
+    args = initial_task({**args, "engine": engine, "backend": backend})
+    with pytest.raises(ValueError, match=reason):
+        workflow_control({
+            "project_root": args["project_root"], "workflow_id": "follow-up", "action": "create",
+            "max_seconds": 60, "execute": False, **change,
+            "branches": [{"stages": [{"stage": "relax", "task_id": args["task_id"],
+                                      "remote_workdir": args["remote_workdir"]}]}],
+        })
+
+
+def test_research_chain_preserves_initial_job_and_does_not_start_on_save(project):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    _, args, evidence = project
+    tool = "chem_compute_research_orchestrate"
+    request = skill_example("chem-real-compute-orchestration", tool, case="continue_vasp_chain")
+    scope = request["available_resources"]
+    for row in scope["stages"]:
+        row["remote_workdir"] = row["remote_workdir"].replace("/project/", args["remote_root"] + "/")
+    first = scope["stages"][0]
+    initial_task({**args, "task_id": first["task_id"], "remote_workdir": first["remote_workdir"],
+                  "task_family": "relax"})
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": args["project_root"], "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+           "CHEM_COMPUTE_COMMAND_SSH": str(evidence / "no-client")}
+    identity = {"project_root": args["project_root"], "workflow_id": scope["workflow_id"]}
+    times = []
+    for first_execution in (True, False):
+        with start_mcp_server("compute", env_overrides=env) as proc:
+            initialize_mcp(proc)
+            if first_execution:
+                planned = call_mcp_tool(proc, tool, request, 2)
+                assert planned["status"] == "planned"
+                assert not planned["side_effects_executed"]
+            saved = call_mcp_tool(proc, tool, {**request, "execute": True}, 3)
+            assert saved["status"] == "completed", saved.get("blockers")
+            assert saved["side_effects_executed"] is first_execution
+            assert saved["completed_steps"][0]["status"] == "created"
+            state = call_mcp_tool(proc, "chem_compute_project_workflow", {**identity, "action": "status"}, 4)
+            assert state["progression_status"] == "ready" and not state["worker_running"]
+            branch, = state["workflow"]["branches"]
+            assert branch["context"]["job_ids"] == ["123"]
+            assert branch["stages"] == scope["stages"]
+            times.append(state["workflow"]["created_at"])
+    assert times[0] == times[1]
+
+
 def test_workflow_control_and_detached_process_exit_after_parent_session(project):
     from project_worker import workflow_control, workflow_directory
 

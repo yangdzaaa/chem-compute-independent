@@ -157,6 +157,11 @@ def workflow_control(arguments):
             values, record = hydrate_task({**arguments, **branch, "task_id": stages[0]["task_id"]})
             if not record or not record.get("job_ids") or record.get("submission_uncertain"):
                 raise ValueError("workflow_requires_confirmed_initial_job")
+            saved = record.get("context") or {}
+            if values.get("engine") not in (None, "vasp") or saved.get("backend") not in (None, "remote"):
+                raise ValueError("workflow_requires_remote_vasp_job")
+            if saved.get("remote_root") and saved["remote_root"] != values.get("remote_root"):
+                raise ValueError("workflow_initial_root_mismatch")
             context = {
                 key: value
                 for key, value in values.items()
@@ -215,7 +220,7 @@ def workflow_control(arguments):
         if not start_on_create:
             directory.mkdir(parents=True, exist_ok=False)
             atomic_json(directory / "state.json", plan)
-            return {"status": "created", "workflow_dir": str(directory)}
+            return {"status": "created", "workflow_dir": str(directory), "side_effects_executed": True}
         # Save the request identity before starting, so a lost reply can be
         # retried without replacing the checkpoint or extending its deadline.
         request = {key: value for key, value in arguments.items() if key != "project_root"}
@@ -356,7 +361,8 @@ def _start_workflow(directory, *, repeat_create=False):
         if child.poll() is not None:
             return {**response, "status": "blocked", "blockers": ["workflow_worker_launch_failed"]}
         time.sleep(0.02)
-    return {**response, "status": "started", "pid": child.pid, "host_must_remain_running": True}
+    return {**response, "status": "started", "pid": child.pid, "host_must_remain_running": True,
+            "side_effects_executed": True}
 
 
 def workflow_completion(directory, state):

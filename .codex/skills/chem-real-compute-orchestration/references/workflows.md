@@ -73,6 +73,41 @@ reported SCF energy. A single point supplies no optimization or frequency check.
 {"research_question":"从已有 Gaussian 日志提取自由能","available_resources":{"engine":"gaussian","log_path":"water.log"},"execute":true}
 ```
 
+For relaxation → static → frequency, first confirm the initial VASP job and
+its registered task ID and remote directory. Supply explicit stage parameters
+appropriate to the structure and its movable atoms. The example previews the
+chain. Replace the example paths with three distinct paths under the same
+project. No second relaxation is submitted.
+
+```json mcp=chem_compute_research_orchestrate case=continue_vasp_chain
+{
+  "research_question": "用 VASP 优化这个结构，完成后接静态单点，再算频率",
+  "available_resources": {
+    "workflow_id": "surface-chain",
+    "max_seconds": 172800,
+    "start_on_create": false,
+    "stages": [
+      {"stage":"relax","task_id":"relax","remote_workdir":"/project/calculations/relax_01"},
+      {"stage":"static","task_id":"static","remote_workdir":"/project/calculations/static_01",
+       "stage_incar_overrides":{"IBRION":-1,"NSW":0,"ISTART":0,"ICHARG":2},
+       "parameter_reasons":{"IBRION":"Hold relaxed coordinates.","NSW":"No ionic updates.","ISTART":"No verified wave function.","ICHARG":"Start from atomic densities."}},
+      {"stage":"frequency","task_id":"freq","remote_workdir":"/project/calculations/frequency_01",
+       "stage_incar_overrides":{"IBRION":5,"NSW":1},
+       "parameter_reasons":{"IBRION":"Displace selected ionic coordinates.","NSW":"One finite displacement calculation."}}
+    ]
+  },
+  "execute": false
+}
+```
+
+With `execute=true` the default saves a workflow. A `created` receipt only
+confirms registration. Use `chem_compute_project_workflow` with the same
+`workflow_id`, `action=start` and `execute=true` to start it. Alternatively,
+enable `start_on_create` on the original execution to launch and observe.
+Continue a waiting plan with its resume token. Inspect `progression_status`
+and each branch result. An expired or interrupted worker needs reconciliation.
+Check the final frequency modes before applying a thermal correction.
+
 At the first project call, read `chem_compute_research_list_plans(project_root)`.
 If no applicable objective exists, call `chem_compute_research_orchestrate` with the user's
 complete original words in `research_question`, `execute=false`, and the explicit project root.

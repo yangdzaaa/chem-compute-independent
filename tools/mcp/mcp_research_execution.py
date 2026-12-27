@@ -21,6 +21,7 @@ _NEW_COMPUTE_TOOLS = {
     "chem_compute_project_prepare",
     "chem_compute_project_submit",
     "chem_compute_project_structure_screen",
+    "chem_compute_project_workflow",
 }
 
 

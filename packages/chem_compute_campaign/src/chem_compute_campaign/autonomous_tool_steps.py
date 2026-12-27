@@ -22,7 +22,67 @@ from chem_compute_campaign.autonomous_models import AutonomousResearchRequest, A
 from chem_compute_campaign.autonomous_values import _scope_string, _unique_strings
 from chem_compute_campaign.research_goal_classification import _positive_goal
 
-_PROJECT_OPERATIONS = {"scheduler_status", "project_status", "project_recovery", "input_check"}
+_PROJECT_OPERATIONS = {
+    "scheduler_status", "project_status", "project_recovery", "input_check",
+    "vasp_relax_static_frequency",
+}
+
+
+def _vasp_chain(
+    request: AutonomousResearchRequest, root: str, task: str | None, engine: str | None,
+) -> tuple[list[AutonomousToolStep], list[str]]:
+    """Bind a confirmed relaxation to the existing project worker, never resubmit it."""
+    scope = request.available_resources
+    if engine not in {None, "vasp"} or scope.get("backend", "remote") != "remote":
+        return [], ["vasp_remote_workflow_required"]
+    if _resolve_materials(request):
+        return [], ["workflow_requires_confirmed_initial_job"]
+    workflow = _scope_string(scope, "workflow_id")
+    seconds = scope.get("max_seconds")
+    poll = scope.get("poll_seconds", 60)
+    start = scope.get("start_on_create", False)
+    stages = scope.get("stages")
+    missing = []
+    if not workflow:
+        missing.append("workflow_id_required")
+    if type(seconds) is not int or not 1 <= seconds <= 604800 or type(poll) is not int or not 1 <= poll <= 3600:
+        missing.append("bounded_workflow_limits_required")
+    if type(start) is not bool:
+        missing.append("workflow_start_flag_invalid")
+    if not isinstance(stages, list) or len(stages) != 3 or not all(isinstance(s, dict) for s in stages):
+        return [], [*missing, "vasp_workflow_stages_required"]
+    if [s.get("stage") for s in stages] != ["relax", "static", "frequency"]:
+        missing.append("workflow_stage_order_invalid")
+    ids = [_scope_string(s, "task_id") for s in stages]
+    paths = [_scope_string(s, "remote_workdir") for s in stages]
+    if None in ids or len(set(ids)) != 3 or None in paths or len(set(paths)) != 3:
+        missing.append("distinct_workflow_tasks_and_paths_required")
+    if (task and task != ids[0]) or scope.get("remote_workdir", paths[0]) != paths[0]:
+        missing.append("workflow_initial_task_conflict")
+    if not all(isinstance(s.get("stage_incar_overrides"), dict) and s["stage_incar_overrides"] for s in stages[1:]):
+        missing.append("explicit_stage_incar_parameters_required")
+    if missing:
+        return [], missing
+    context = {"project_root": root, "workflow_id": workflow}
+    branch = {"engine": "vasp", "stages": deepcopy(stages)}
+    if target := _scope_string(scope, "target", "cluster"):
+        branch["target"] = target
+    if remote_root := _scope_string(scope, "remote_root"):
+        branch["remote_root"] = remote_root
+    create = AutonomousToolStep(
+        step_id="continue_vasp_chain", stage_kind="workflow_create",
+        tool_name="chem_compute_project_workflow",
+        arguments={**context, "action": "create", "branches": [branch],
+                   "max_seconds": seconds, "poll_seconds": poll,
+                   "start_on_create": start, "execute": request.execute_requested},
+    )
+    if not start:
+        return [create], []
+    return [create, AutonomousToolStep(
+        step_id="observe_vasp_chain", stage_kind="monitor", depends_on=[create.step_id],
+        tool_name="chem_compute_project_workflow", arguments={**context, "action": "status"},
+        poll_after_seconds=poll,
+    )], []
 
 
 def _project_operation(
@@ -34,6 +94,8 @@ def _project_operation(
     if not root:
         return [], ["project_root_required"]
     task = _scope_string(scope, "task_id", "logical_task_id")
+    if task_kind == "vasp_relax_static_frequency":
+        return _vasp_chain(request, root, task, engine)
     args: dict[str, Any] = {"project_root": root, "execute": False}
     if task:
         args["task_id"] = task

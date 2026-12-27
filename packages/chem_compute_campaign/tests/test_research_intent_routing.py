@@ -44,6 +44,77 @@ def test_chinese_request_route(question, kind):
     assert result.steps or result.needs_information
 
 
+CHAIN = "用 VASP 优化 Ag(111) 上的 NO3\uff0c完成后接静态单点\uff0c再算频率"
+
+
+def _chain_scope():
+    return {
+        "project_root": "/project", "workflow_id": "adsorption", "max_seconds": 3600,
+        "stages": [
+            {"task_id": "opt", "stage": "relax", "remote_workdir": "/scope/calculations/ag_relax_01"},
+            {"task_id": "sp", "stage": "static", "remote_workdir": "/scope/calculations/ag_static_01",
+             "stage_incar_overrides": {"NSW": 0, "IBRION": -1}},
+            {"task_id": "freq", "stage": "frequency", "remote_workdir": "/scope/calculations/ag_frequency_01",
+             "stage_incar_overrides": {"IBRION": 5, "NSW": 1}},
+        ],
+    }
+
+
+def test_vasp_chain_requests_only_missing_bindings_and_saves_without_launching():
+    missing = plan(CHAIN)
+    assert "vasp_workflow_stages_required" in missing.needs_information
+    assert "materials_or_structure_source" not in missing.needs_information
+    scope = _chain_scope()
+    result = plan(CHAIN, **scope)
+    assert not result.needs_information
+    create, = result.steps
+    assert create.tool_name == "chem_compute_project_workflow"
+    assert create.arguments["branches"] == [{"engine": "vasp", "stages": scope["stages"]}]
+    assert create.arguments["start_on_create"] is False
+    assert not plan(CHAIN, **scope, task_id="other").steps
+    assert not plan(CHAIN, **scope, engine="orca").steps
+    assert not plan(CHAIN, **scope, start_on_create="true").steps
+    assert not plan(CHAIN, **scope, backend="local").steps
+    scope["stages"][1]["task_id"] = "opt"
+    assert not plan(CHAIN, **scope).steps
+
+
+@pytest.mark.parametrize(("terminal", "expected"), [
+    ("completed", "completed"), ("finished_with_blocks", "blocked"), ("expired", "blocked"),
+])
+def test_vasp_chain_resumes_only_observation(terminal, expected):
+    from chem_compute_campaign.autonomous_orchestration import (
+        continue_autonomous_research,
+        orchestrate_autonomous_research,
+    )
+
+    request = AutonomousResearchRequest(
+        research_question=CHAIN, execute_requested=True,
+        available_resources={**_chain_scope(), "start_on_create": True},
+    )
+    calls = []
+
+    def invoke(tool, arguments):
+        assert tool == "chem_compute_project_workflow"
+        calls.append(arguments["action"])
+        if arguments["action"] == "create":
+            return {"status": "started", "workflow_dir": "/workflows/adsorption"}
+        return {"status": "ok", "progression_status": "running" if len(calls) == 2 else terminal}
+
+    planned = build_autonomous_research_plan(request)
+    assert not planned.needs_information
+    request = request.model_copy(update={"steps": planned.steps})
+    first = orchestrate_autonomous_research(request, invoke)
+    assert first.status == "waiting"
+    end = continue_autonomous_research(request, first, invoke)
+    assert end.status == expected
+    if expected == "blocked":
+        assert end.failed_steps == ["observe_vasp_chain"]
+        assert end.completed_steps[-1].result["progression_status"] == terminal
+    assert calls == ["create", "status", "status"]
+    assert end.qualification_ceiling == "engineering_check"
+
+
 @pytest.mark.parametrize("question", [
     "用 ORCA 做一个单点能", "Calculate single-point energy with ORCA", "计算单点能",
 ])
