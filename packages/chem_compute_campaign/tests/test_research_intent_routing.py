@@ -70,6 +70,26 @@ def test_conflicts_never_dispatch(q, engine, path):
     assert not result.steps and result.needs_information
 
 
+@pytest.mark.parametrize(("question", "engine", "action"), [
+    ("用 ORCA 计算水分子的单点能", "gaussian", "prepare"),
+    ("从已有 Gaussian 日志提取自由能", "gaussian", "submit"),
+    ("计算已有 MD 轨迹的扩散系数", "vasp", "submit"),
+    ("检查 VASP 作业状态", "vasp", "submit"),
+    ("查看 Slurm 队列", "gaussian", "submit"),
+    ("检查 VASP 静态单点输入", "vasp", "prepare"),
+    ("用 ORCA 计算单点能", "vasp", "submit"),
+])
+def test_caller_steps_cannot_change_explicit_operation_or_engine(question, engine, action):
+    result = build_autonomous_research_plan(AutonomousResearchRequest(
+        research_question=question, materials=["input.inp"],
+        available_resources={"project_root": "/project"}, execute_requested=True,
+        steps=[{"step_id": "user-supplied", "tool_name": "chem_compute_project_" + action,
+                "arguments": {"engine": engine, "execute": True}}],
+    ))
+    assert not result.steps
+    assert set(result.needs_information) & {"requested_engine_conflict", "requested_operation_conflict"}
+
+
 @pytest.mark.parametrize("q", [
     "不要提交\uff0c只检查 VASP 静态单点能输入",
     "只检查 VASP 静态单点输入",

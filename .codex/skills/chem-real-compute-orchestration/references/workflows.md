@@ -40,7 +40,10 @@ prepare an explicit revision. Do not substitute a sibling POSCAR.
 ## Preserve Research Intent Before Project Tasks
 
 Match the operation before selecting an engine. Keep explicit exclusions in the
-question. For a native ORCA single point, supply the project-relative .inp as
+question. If caller-supplied `steps` conflict with a status read, output analysis,
+input preview or selected engine, inspect `requested_operation_conflict` or
+`requested_engine_conflict` and correct the steps before proceeding.
+For a native ORCA single point, supply the project-relative .inp as
 `available_resources.input_path` and specify `engine=orca`. Check that every
 stage uses ORCA. A VASP input-only check uses a single preparation preview with
 `execute=false`. A queue-only request reads recorded project jobs without

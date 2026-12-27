@@ -110,6 +110,30 @@ def _requested_engine(request: AutonomousResearchRequest) -> tuple[str | None, l
     return next(iter(named), None), []
 
 
+def _explicit_step_conflict(
+    request: AutonomousResearchRequest, task_kind: str, engine: str | None
+) -> str | None:
+    """Check the concrete tool and arguments, independently of the caller's stage labels."""
+    read_tools = {"chem_compute_project_status", "chem_compute_project_tasks"}
+    analysis_tools = read_tools | {
+        "chem_compute_project_collect", "chem_compute_project_analyze", "chem_compute_project_vasp_assess",
+    }
+    for step in request.steps:
+        name = step.tool_name
+        if task_kind in {"scheduler_status", "project_status"} and name not in read_tools:
+            return "requested_operation_conflict"
+        if task_kind in {"quantum_output_analysis", "md_trajectory_analysis"} and name not in analysis_tools:
+            return "requested_operation_conflict"
+        if task_kind == "input_check" and name not in read_tools and (
+            name != "chem_compute_project_prepare" or step.arguments.get("execute") is not False
+        ):
+            return "requested_operation_conflict"
+        selected = _scope_string(step.arguments, "engine")
+        if engine in {"orca", "vasp", "gaussian"} and selected and selected.casefold() != engine:
+            return "requested_engine_conflict"
+    return None
+
+
 def _forbids_submission(question: str) -> bool:
     return bool(re.search(
         r"(?:不要|无需|禁止|不得|不再|不用|不必|不需要|别|不)\s*(?:重新|再次|自动|再)?\s*(?:提交|投递|重投|运行计算)|"

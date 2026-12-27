@@ -28,6 +28,7 @@ from chem_compute_campaign.autonomous_tool_steps import (
     _EXECUTABLE_TASK_FAMILIES,
     _PROJECT_OPERATIONS,
     _default_tool_steps,
+    _explicit_step_conflict,
     _forbids_submission,
     _project_operation,
     _requested_engine,
@@ -90,6 +91,12 @@ def build_autonomous_research_plan(
     operation = automatic and research_task_kind in _PROJECT_OPERATIONS
     engine: str | None = None
     preconditions: list[str] = []
+    if request.steps:
+        conflict = _explicit_step_conflict(request, research_task_kind, explicit_engine)
+        if conflict:
+            preconditions.append(conflict)
+        if research_task_kind in {"single_point_energy", "thermochemistry", "input_check"}:
+            preconditions.extend(engine_errors)
     if operation:
         preconditions.extend(engine_errors)
     if automatic and research_task_kind in {
@@ -273,6 +280,8 @@ def build_autonomous_research_plan(
                 needs_information.append(f"execution_route_unavailable:{task_kind}")
         if len(task_kinds) > 1:
             needs_information.append("composite_execution_route_unavailable")
+    if request.steps and preconditions:
+        steps = []
     if _forbids_submission(request.research_question) and any(
         step.tool_name not in {"chem_compute_project_analyze", "chem_compute_project_status"}
         and not (step.tool_name in {"chem_compute_project_prepare", "chem_compute_project_recover"}
