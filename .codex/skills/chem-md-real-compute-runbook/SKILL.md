@@ -129,7 +129,7 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 
 [LAMMPS dump 文档](https://docs.lammps.org/dump.html)说明，坐标可能到重建邻居表时才回到周期盒内。例如 20 Å 盒中一段末帧的 x 为 20.015 Å，重启首帧可为 0.0150006 Å。只对两段都是 `x y z` 且没有展开坐标或映像列的转储核对周期平移。晶胞必须相同。平移分量按默认六位有效数字重现较大绝对值，舍入残差每分量最多 0.00005 Å。查 `lammps_type_evidence.periodic_restart_frames` 和 `duplicates_removed`，重复帧只保留一次。若报告冲突，核对原始步号、ID、类型、晶胞及写出精度。不得放宽位移容差拼接不同状态。
 
-交给 `chem_compute_campaign_plan_followups` 时，LAMMPS 的 `particle_ids` 原样取自 `result.lammps_ids`，保留 `declared_time_grid` 和每帧的 `joined_frame`。XTC/TRR 若提供了 `step_clock`，保留返回的 `validated_step_clock`。交接会按步号复核时间和保存间隔，跳帧或标识不符时从源帧重新提取。弃去初期帧后，`first_step` 仍指原始首帧。
+交给 `chem_compute_campaign_plan_followups` 时，LAMMPS 的 `particle_ids` 原样取自 `result.lammps_ids`，保留 `declared_time_grid` 和每帧的 `joined_frame`。原子 ID 和 LAMMPS 时间网格必须成对提供。若缺失或引擎不符，从原始 dump 和运行输入重新提取，核对 `dt` 在 `lammps_real` 下为 fs，在 `lammps_metal` 下为 ps。XTC/TRR 若提供了 `step_clock`，保留返回的 `validated_step_clock`。交接会按步号复核时间和保存间隔，跳帧或标识不符时从源帧重新提取。弃去初期帧后，`first_step` 仍指原始首帧。
 
 ```json mcp=md_analysis_interface case=lammps_atom_types
 {

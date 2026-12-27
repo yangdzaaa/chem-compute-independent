@@ -79,6 +79,22 @@ def test_campaign_keeps_native_ids_and_step_grid(join):
     Analysis.model_validate(source).checked()
     with pytest.raises(ValueError, match="LAMMPS_particle_id_mismatch"):
         Analysis.model_validate(source | dict(particle_ids=[1, 3, 2])).checked()
+    grid = result["declared_time_grid"]
+    for incomplete in (
+        dict(lammps_ids=None),
+        dict(declared_time_grid=None),
+        dict(declared_time_grid=dict(grid, engine="openmm")),
+        dict(declared_time_grid=dict(grid, engine="other")),
+        dict(declared_time_grid={key: val for key, val in grid.items() if key != "dt"}),
+        dict(declared_time_grid=dict(grid, dt=True)),
+        dict(declared_time_grid=dict(grid, first_step=False)),
+    ):
+        with pytest.raises(ValueError, match="native_step_grid"):
+            Analysis.model_validate(source | dict(result=source["result"] | incomplete)).checked()
+    metal = dict(grid, engine="lammps_metal", dt=0.001)
+    Analysis.model_validate(
+        source | dict(result=source["result"] | dict(declared_time_grid=metal))
+    ).checked()
     result["snapshots"][2]["step"] += 1
     with pytest.raises(ValueError, match="native_step_grid_mismatch"):
         Analysis.model_validate(source).checked()
