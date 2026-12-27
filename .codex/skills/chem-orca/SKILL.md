@@ -125,7 +125,7 @@ ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准�
 
 用下例回查水的 HF/STO-3G 热化学，同一来源自参照只检验记账。取优化后热化学段 `Point Group` 行的 `Symmetry Number`，忽略备选 `sn=` 表。可选的正整数 `expected_rotational_symmetry_number` 要与该构象打印值一致。缺失或冲突时先核对几何、同位素和计算设定，按需重算频率。报告保留 `printed_g_hartree` 与 `rotational_symmetry_number`，未知值留空。对称数与构象简并度分别处理。跨引擎 `compare` 要求对应构象的约定一致。
 
-`output_summaries` 中电子能可用时，另查 `evidence.thermochemistry.status`。温度与压力各须唯一且为正，温度要与热化学段标题在打印精度内相符。ORCA 可能在 Gibbs 汇总中再次打印总焓，两处须相同。出现 `orca_thermal_temperature_mismatch`、`orca_invalid_thermal_record` 或 `ambiguous_printed_thermochemistry` 时，回查优化完成后的原始热化学段、单位和条件，勿拼接不同温度的记录。
+`output_summaries` 中电子能可用时，另查 `evidence.thermochemistry.status`。温度与压力各须唯一且为正，温度要与热化学段标题在打印精度内相符。若 `THERMOCHEMISTRY AT` 标题温度为 `NaN`、星号或缺少 K 单位，即使正文温度正常，也只保留独立核实的电子能，暂停自由能比较。ORCA 可能在 Gibbs 汇总中再次打印总焓，两处须相同。出现 `orca_thermal_temperature_mismatch`、`orca_invalid_thermal_record` 或 `ambiguous_printed_thermochemistry` 时，回查优化完成后的原始热化学段、单位和条件，勿拼接不同温度的记录。
 
 ```json mcp=visualization_molecular_analysis case=thermal_source
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"sources":[{"engine":"orca","path":"water.out","level":"FINAL","include_evidence":true}]}}}

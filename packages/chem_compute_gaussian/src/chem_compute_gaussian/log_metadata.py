@@ -168,11 +168,10 @@ class GaussianMetadataScanner:
                 self.conditions = dict.fromkeys(self.conditions)
                 if conditions := _CONDITIONS.fullmatch(stripped):
                     try:
-                        self.conditions = {
-                            "temperature_kelvin": finite_number(conditions[1]),
-                            "pressure_atm": finite_number(conditions[2]),
-                        }
-                        if min(self.conditions.values()) <= 0:
+                        temperature = finite_number(conditions[1])
+                        pressure = finite_number(conditions[2])
+                        self.conditions = {"temperature_kelvin": temperature, "pressure_atm": pressure}
+                        if temperature <= 0 or pressure <= 0:
                             self.invalid_thermal_fields.add("conditions")
                     except ValueError:
                         self.invalid_thermal_fields.add("conditions")

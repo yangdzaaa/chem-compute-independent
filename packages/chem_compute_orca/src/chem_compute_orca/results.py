@@ -13,6 +13,7 @@ import io
 import logging
 import math
 import re
+from collections.abc import Iterator
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -42,7 +43,8 @@ _THERMAL_LABEL = re.compile(
 )
 _THERMAL_VALUE = re.compile(rf"({NUMBER})[ \t]+(\S+)[ \t]*")
 _GIBBS_CORRECTION = re.compile(rf"({NUMBER})[ \t]+(Eh)(?:[ \t]+{NUMBER}[ \t]+kcal/mol)?[ \t]*", re.I)
-_THERMAL_HEADING = re.compile(rf"(?im)^[ \t]*THERMOCHEMISTRY[ \t]+AT[ \t]+({NUMBER})[ \t]*K\b")
+_THERMAL_HEADING = re.compile(r"(?im)^[ \t]*THERMOCHEMISTRY[ \t]+AT\b([^\r\n]*)")
+_HEADING_TEMPERATURE = re.compile(rf"[ \t]+({NUMBER})[ \t]*K\b", re.I)
 
 
 def printed_symmetry_number(block: str) -> int | None:
@@ -59,9 +61,15 @@ def printed_symmetry_number(block: str) -> int | None:
     return int(number)
 
 
-def thermal_records(segment: str):
+def thermal_records(segment: str) -> Iterator[tuple[str, float | None, str | None]]:
     """Count broken printed rows too, so an older valid field cannot mask them."""
     heading = _THERMAL_HEADING.search(segment)
+    if heading:
+        # A malformed title must not look like a missing optional header.
+        temperature = _HEADING_TEMPERATURE.match(heading[1])
+        if not temperature or not 0 < printed_number(temperature[1]) < math.inf:
+            raise ValueError("orca_invalid_thermal_record")
+        header = Decimal(re.sub("[Dd]", "E", temperature[1]))
     for label, raw in _THERMAL_LABEL.findall(segment):
         # cclib's ORCA reader recognises both names for G across versions.
         key = label.casefold().replace("free enthalpy", "free energy")
@@ -72,10 +80,12 @@ def thermal_records(segment: str):
                 raise ValueError("orca_invalid_thermal_record")
             if key == "temperature" and heading:
                 # Allow rounding to the less precise of the two printed fields.
-                if not 0 < printed_number(heading[1]) < math.inf:
+                field = Decimal(re.sub("[Dd]", "E", match[1]))
+                header_exp = header.as_tuple().exponent
+                field_exp = field.as_tuple().exponent
+                if not isinstance(header_exp, int) or not isinstance(field_exp, int):
                     raise ValueError("orca_invalid_thermal_record")
-                header, field = (Decimal(re.sub("[Dd]", "E", x)) for x in (heading[1], match[1]))
-                precision = max(header.as_tuple().exponent, field.as_tuple().exponent)
+                precision = max(header_exp, field_exp)
                 if abs(header - field) > Decimal("0.5").scaleb(precision):
                     raise ValueError("orca_thermal_temperature_mismatch")
             yield key, number, match[2].casefold()
