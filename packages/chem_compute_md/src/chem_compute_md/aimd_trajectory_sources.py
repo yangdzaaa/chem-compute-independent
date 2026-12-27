@@ -142,24 +142,6 @@ def _vasp_xml_children(path, offset, encoding):
         yield from complete
 
 
-def _closed_xml_children(path):
-    with path.open("rb") as handle:
-        events = iter(ET.iterparse(handle, events=("start", "end")))
-        _, root = next(events)
-        if root.tag != "modeling":
-            raise ValueError("expected a VASP modeling document")
-        depth = 1
-        for event, node in events:
-            if event == "start":
-                depth += 1
-                continue
-            depth -= 1
-            if depth == 1:
-                if node.tag in {"atominfo", "incar", "parameters", "calculation"}:
-                    yield node, None, None
-                root.remove(node)
-
-
 def _vasp_xml(segment: Segment, cursor=None) -> Iterator[SourceFrame]:
     state = cursor or {}
     symbols = tuple(state.get("symbols", ()))
@@ -167,10 +149,9 @@ def _vasp_xml(segment: Segment, cursor=None) -> Iterator[SourceFrame]:
     parameters = state.get("parameters", {}).copy()
     first = segment.first_native_step if segment.first_native_step is not None else 1
     try:
-        children = (
-            _closed_xml_children(segment.path)
-            if cursor is None
-            else _vasp_xml_children(segment.path, state.get("offset", 0), state.get("encoding"))
+        # Sealing a trajectory must not change which documents are accepted.
+        children = _vasp_xml_children(
+            segment.path, state.get("offset", 0), state.get("encoding")
         )
         for node, offset, encoding in children:
             if node.tag == "atominfo":
@@ -218,7 +199,7 @@ def _vasp_xml(segment: Segment, cursor=None) -> Iterator[SourceFrame]:
                         encoding=encoding,
                     )
                 yield frame
-    except (ET.ParseError, expat.ExpatError) as exc:
+    except expat.ExpatError as exc:
         truncated = exc.code in {
             expat.errors.codes[name]
             for name in (
@@ -570,10 +551,10 @@ def _cp2k_xyz(path: Path, *, growing: bool = False, cursor=None):
             count = int(line)
             if count <= 0:
                 raise ValueError("atom count must be positive")
-            metadata = {
-                key.lower(): value
-                for key, value in _CP2K_TITLE.findall(_required_line(handle, growing=growing))
-            }
+            fields = _CP2K_TITLE.findall(_required_line(handle, growing=growing))
+            metadata = {key.lower(): value for key, value in fields}
+            if len(metadata) != len(fields):
+                raise ValueError("duplicate CP2K XYZ step, time or energy in frame title")
             if "i" not in metadata:
                 raise ValueError("missing CP2K XYZ step i= in frame title")
             rows = [_required_line(handle, growing=growing).split() for _ in range(count)]

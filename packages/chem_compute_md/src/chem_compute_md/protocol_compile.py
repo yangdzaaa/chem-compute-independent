@@ -125,12 +125,12 @@ class MdProtocolPreviewRequest(BaseModel):
     backend_preview: MdBackendPreview
     force_field_ref: str
     ensemble: str
-    temperature_k: float
-    timestep_fs: float
-    duration_ps: float
+    temperature_k: float = Field(allow_inf_nan=False)
+    timestep_fs: float = Field(allow_inf_nan=False)
+    duration_ps: float = Field(allow_inf_nan=False)
     thermostat_profile_ref: str | None = None
     barostat_profile_ref: str | None = None
-    equilibration_duration_ps: float | None = None
+    equilibration_duration_ps: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     trajectory_stride_steps: int | None = Field(default=None, ge=1, strict=True)
     resource_envelope: MdResourceEnvelope
     trajectory_expectations: list[MdTrajectoryExpectation] = Field(min_length=1)
@@ -254,14 +254,14 @@ class MdProtocolPreviewPackage(BaseModel):
     backend_profile_ref: str | None
     force_field_ref: str
     ensemble: str
-    temperature_k: float
-    pressure_bar: float | None = None
-    timestep_fs: float
-    duration_ps: float
+    temperature_k: float = Field(gt=0, allow_inf_nan=False)
+    pressure_bar: float | None = Field(default=None, allow_inf_nan=False)
+    timestep_fs: float = Field(gt=0, allow_inf_nan=False)
+    duration_ps: float = Field(gt=0, allow_inf_nan=False)
     thermostat_profile_ref: str | None = None
     barostat_profile_ref: str | None = None
-    equilibration_duration_ps: float | None = None
-    trajectory_stride_steps: int | None = None
+    equilibration_duration_ps: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    trajectory_stride_steps: int | None = Field(default=None, ge=1, strict=True)
     analysis_targets: list[str] = Field(default_factory=list)
     command_manifest: list[str] = Field(default_factory=list)
     input_manifest: list[str] = Field(default_factory=list)

@@ -380,6 +380,13 @@ def _replica_profiles(
     starts, replicas = _replicate_grids(windows, edges)
     from scipy.stats import t
 
+    prior_seeds: set[int] = set()
+    for group in replicas:
+        seeds = {row["openmm_seed"] for row in group if "openmm_seed" in row}
+        if prior_seeds.intersection(seeds):
+            raise ValueError("reused OpenMM seed across independent replica grids")
+        prior_seeds.update(seeds)
+
     if blocks is not None and (type(blocks) is not int or not 2 <= blocks <= 32):
         raise ValueError("provide 2-32 time blocks per replica")
     if estimator == "mbar":

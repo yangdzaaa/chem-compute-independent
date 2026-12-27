@@ -23,7 +23,9 @@ def tools() -> list[ToolSpec]:
                 "Prepare, start once, observe or resume bounded local CP2K Quickstep or Quantum ESPRESSO "
                 "PWscf single-point, NVE/NVT MD or fixed-cell optimization. Execute with a prepared "
                 "input hash and immutable attempt ID. Supports controlled PWscf MD stop. "
-                "Results hand off to md_analysis_aimd."
+                "For md_analysis_aimd use trajectory_ingest.project_root and ordered "
+                "trajectory_ingest.segment entries to join verified attempts. Finished "
+                "segments include the final native step for sealed replay."
             ),
             input_schema={"type": "object", **REQUEST.json_schema()},
             handler=md_engine_aimd_run,
@@ -54,7 +56,26 @@ def md_engine_aimd_run(arguments):
         except AuthorizationTicketRootPolicyError as exc:
             raise ValueError(str(exc)) from exc
 
-    return local_aimd_run(arguments | {"project_root": str(root)}, check_path=scoped)
+    result = local_aimd_run(arguments | {"project_root": str(root)}, check_path=scoped)
+    # Keep the stored receipt and attempt-relative segment unchanged. Rebuild
+    # the cross-attempt view only from the current, verified artifact list.
+    result.pop("trajectory_ingest", None)
+    if result.get("state") in {"finished", "stopped"} and result.get("ingest_segment"):
+        attempt = Path(result["attempt_path"])
+        namespace = attempt.parent.parent
+        prefix = attempt.relative_to(namespace)
+        result["trajectory_ingest"] = {
+            "project_root": str(namespace),
+            "segment": {
+                key: str(prefix / value) if key == "path" or key.endswith("_path") else value
+                for key, value in result["ingest_segment"].items()
+            },
+        }
+        if result["state"] == "finished":
+            result["trajectory_ingest"]["segment"].setdefault(
+                "expected_last_step", result["parsed_trajectory"]["last_native_step"]
+            )
+    return result
 
 
 # The MD adapter is also loaded under a separate name by source checks. Keep the

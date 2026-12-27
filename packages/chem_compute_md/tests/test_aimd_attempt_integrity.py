@@ -69,6 +69,7 @@ def test_attempt_rejects_incomplete_or_crossed_records_and_keeps_real_input(tmp_
                 response = (await _engine(client, status))["result"]
                 assert response["status"] in {"partial", "blocked"}
                 assert "ingest_segment" not in response and "inspect_request" not in response
+                assert "trajectory_ingest" not in response
                 assert not response.get("checkpoint")
             receipt.write_bytes(raw)
             trajectory = root / observed["ingest_segment"]["path"]
@@ -76,6 +77,7 @@ def test_attempt_rejects_incomplete_or_crossed_records_and_keeps_real_input(tmp_
             trajectory.rename(held)
             missing = (await _engine(client, status))["result"]
             assert missing["state"] == "evidence_changed" and not missing.get("ingest_segment")
+            assert "trajectory_ingest" not in missing
             held.rename(trajectory)
             source = started.read_bytes()
             started.write_text(json.dumps(json.loads(source) | {"engine": []}))

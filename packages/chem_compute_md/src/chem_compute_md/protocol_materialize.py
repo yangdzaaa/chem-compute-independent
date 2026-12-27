@@ -7,6 +7,7 @@ final input approval gates pass.
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -56,6 +57,13 @@ _MINIMUM_SIDE_EFFECT_LEVEL = SideEffectLevel.P1
 _PINNED_IO_BLOCKER = "pinned_output_directory_unavailable"
 
 
+def _check_duration(steps: int, timestep_fs: float, duration_ps: float, field: str) -> None:
+    # Allow floating-point conversion noise, never a rounded-off integration step.
+    expected = duration_ps * 1000 / timestep_fs
+    if not math.isfinite(expected) or abs(steps - expected) > min(0.25, 4 * math.ulp(expected)):
+        raise ValueError(f"{field} does not match approved duration and timestep")
+
+
 class MaterializedMdProtocolPackage(BaseModel):
     """Materialized MD protocol package ready for authorized execution.
 
@@ -80,10 +88,10 @@ class MaterializedMdProtocolPackage(BaseModel):
 
     # Approved protocol settings
     ensemble: str
-    temperature_k: float
-    pressure_bar: float | None = None
-    timestep_fs: float
-    duration_ps: float
+    temperature_k: float = Field(gt=0, allow_inf_nan=False)
+    pressure_bar: float | None = Field(default=None, allow_inf_nan=False)
+    timestep_fs: float = Field(gt=0, allow_inf_nan=False)
+    duration_ps: float = Field(gt=0, allow_inf_nan=False)
 
     # Approved sampling defaults (must be explicitly approved)
     sampling_strategy_ref: str
@@ -161,13 +169,9 @@ class MaterializedMdProtocolPackage(BaseModel):
         if self.output_interval_steps > self.production_steps:
             raise ValueError("output_interval_steps cannot exceed production_steps")
 
-        # Validate temperature and timestep
-        if self.temperature_k <= 0:
-            raise ValueError("temperature_k must be positive")
-        if self.timestep_fs <= 0:
-            raise ValueError("timestep_fs must be positive")
-        if self.duration_ps <= 0:
-            raise ValueError("duration_ps must be positive")
+        _check_duration(
+            self.production_steps, self.timestep_fs, self.duration_ps, "production_steps"
+        )
 
         # Validate approval gate refs
         require_non_empty_list(list(self.approval_gate_refs), "approval_gate_refs")
@@ -229,6 +233,26 @@ class MaterializeMdProtocolRequest(BaseModel):
             )
         if self.protocol_preview.task_graph_ref != self.system_preview.task_graph_ref:
             raise MdQualificationBoundaryError("Protocol and system must share task_graph_ref")
+        preview = self.protocol_preview
+        if preview.system_preview_ref != self.system_preview.preview_id:
+            raise MdQualificationBoundaryError("Protocol system_preview_ref does not match system")
+        if preview.force_field_ref != self.system_preview.force_field_ref:
+            raise MdQualificationBoundaryError("Protocol and system must share force_field_ref")
+        _check_duration(
+            self.production_steps, preview.timestep_fs, preview.duration_ps, "production_steps"
+        )
+        if preview.equilibration_duration_ps is not None:
+            _check_duration(
+                self.equilibration_steps,
+                preview.timestep_fs,
+                preview.equilibration_duration_ps,
+                "equilibration_steps",
+            )
+        if (
+            preview.trajectory_stride_steps is not None
+            and self.output_interval_steps != preview.trajectory_stride_steps
+        ):
+            raise ValueError("output_interval_steps differs from approved trajectory_stride_steps")
 
         # Validate sampling parameters
         if self.production_steps <= 0:
@@ -816,6 +840,7 @@ def materialize_md_protocol(
         MdForbiddenSideEffectError: If execution control boundaries are violated.
         ValueError: If sampling parameters are invalid.
     """
+    request = MaterializeMdProtocolRequest.model_validate(request.model_dump())
     protocol_preview = request.protocol_preview
     system_preview = request.system_preview
     approval_decision = request.final_input_approval_decision

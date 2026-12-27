@@ -128,6 +128,10 @@ Blue Moon 的 `gradient_uncertainty` 来自约束乘子和几何度量修正后�
 
 按 [ML 静态标签示例](../../chem-ml-real-compute-runbook/references/methods.md) 的 `native_static_label`，将 `bind` 输出的 `manifest.json` 路径和摘要传入 `ml_train_mlp` 的 `import_aimd`。每种方法分别导入，保留原有 `trajectory_id`、`split` 和对应的 `energy_reference`。再用 `mlp_read_receipt` 的 `inspect`、`section="frames"` 对照静态帧的 `energy`、`forces`、`stress`、单位和 `source.source_sha256`。本机测试每种引擎各导入 1 帧，只验证数据交接。
 
+跨尝试合并时，先用 `md_engine_aimd_run` 的 `status` 重查每次运行。父段、续段、静态标签的 `trajectory_ingest.project_root` 必须一致。用这个目录作 `md_analysis_aimd` 的 `project_root`，将同一条轨迹的 `trajectory_ingest.segment` 按时间顺序传入 `ingest.segments`。它已带运行 ID 和尝试目录。每次单点标签另建缓存，不能拼入 MD 时间序列。单个尝试的 `ingest_segment` 仍相对于 `attempt_path`。若没有跨段回执，先查 `state` 和缺失产物，避免在共用目录中猜测同名输出。
+
+对 `finished` 的尝试，`trajectory_ingest.segment.expected_last_step` 保留原定末步，未预设末步的单点等使用已解析的末个原生步号。旧缓存提示解析器更新时，重新查询 `status`，再按完整分段和 `replace_changed_suffix=true` 重放。该末步只界定文件范围，仍需检查 SCF、优化收敛及采样资格。不能按目标步数为提前停止的轨迹补齐末帧。
+
 ```json mcp=md_analysis_aimd case=local-aimd-static-step
 {
   "project_root": "/absolute/attempt", "execute": true,

@@ -189,8 +189,10 @@ class MdWorkbenchAdapter:
             matches = [
                 (
                     index,
-                    re.match(
-                        r"(\s*" + re.escape(key) + r"\s*=\s*)([^;\r\n]*)(.*)", line, re.IGNORECASE
+                    re.fullmatch(
+                        r"([ \t]*" + re.escape(key) + r"[ \t]*=[ \t]*)([^;\r\n]*)(.*)",
+                        line,
+                        re.IGNORECASE | re.DOTALL,
                     ),
                 )
                 for index, line in enumerate(lines)
@@ -206,8 +208,7 @@ class MdWorkbenchAdapter:
                     match.group(1)
                     + str(value)
                     + body[len(body.rstrip()) :]
-                    + match.group(3)
-                    + (newline if lines[index].endswith("\n") else "")
+                    + match.group(3)  # Preserve this line's comment and terminator verbatim.
                 )
             else:
                 if lines and not lines[-1].endswith("\n"):

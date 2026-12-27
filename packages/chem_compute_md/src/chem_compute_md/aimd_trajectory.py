@@ -49,11 +49,16 @@ UNITS = dict(
 
 
 def _parser_version(source: dict) -> str:
+    # The CP2K-style XYZ reader also supplies indexed force/velocity companions.
+    # Earlier versions silently kept the last duplicate step, time or energy.
+    # Sealed vasprun.xml now uses the same document checks as a growing tail.
     if (
-        source.get("format") == "qe_pw_output"
-        or source.get("log_path")
-        or (source.get("format") == "cp2k_xyz" and source.get("thermo_path"))
+        source.get("format") in {"cp2k_xyz", "vasprun_xml"}
+        or source.get("force_path")
+        or source.get("velocity_path")
     ):
+        return "chem.compute.md.native-evidence.v3"
+    if source.get("format") == "qe_pw_output" or source.get("log_path"):
         return NATIVE_PARSER
     return SCHEMA
 

@@ -63,6 +63,55 @@ def test_mdp_updates_preserve_unknown_settings_comments_and_recompile_notice():
     assert adapter.write_parameters("run.mdp", content, {"updates": {}}) == content
 
 
+def test_mdp_updates_keep_each_line_ending_and_inline_comment():
+    adapter = MdWorkbenchAdapter()
+    assert adapter.supports_parameters("nvt.MDP", b"")
+    before = b"dt = 0.002 ; ps\r\nnsteps = 500\nref-t = 300"
+    request = {"updates": {"dt": 0.001, "nsteps": 1000, "ref-t": "301"}}
+    expected = b"dt = 0.001 ; ps\r\nnsteps = 1000\nref-t = 301"
+    assert adapter.write_parameters("nvt.mdp", before, request) == expected
+    assert adapter.write_parameters("nvt.mdp", expected, request) == expected
+    assert adapter.write_parameters("nvt.mdp", expected, {"updates": {"nstxout": 50}}) == (
+        expected + b"\r\nnstxout = 50\r\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "request_body, error",
+    [
+        ({"raw_text": "dt = 1", "updates": {}}, "choose_raw_text"),
+        ({"raw_text": 5}, "parameter_raw_text_invalid"),
+        ({"raw_text": "dt 0.002"}, "mdp_parameters_parse_failed"),
+        ({"updates": []}, "parameter_updates_required"),
+        ({"updates": {"dt": "0.01\nnsteps = 1"}}, "mdp_parameter_invalid"),
+        ({"updates": {"dt": 1}}, "duplicate_mdp_parameter"),
+        ({"updates": {"nsteps": " 5 "}}, "mdp_parameter_round_trip_mismatch"),
+    ],
+)
+def test_mdp_recovery_requires_unambiguous_updates(request_body, error):
+    adapter = MdWorkbenchAdapter()
+    source = b"dt = 0.02\nDT = 0.03\n"
+    with pytest.raises(ScientificEditError, match=error):
+        adapter.write_parameters("run.mdp", source, request_body)
+    recovered = adapter.write_parameters("run.mdp", source, {"raw_text": "dt = 0.02\n"})
+    assert recovered == b"dt = 0.02\n"
+
+
+def test_gro_invalid_or_multiframe_input_and_unsafe_cell_edits():
+    adapter = MdWorkbenchAdapter()
+    for source in (GRO + GRO, GRO.replace(b"0.100", b"  nan", 1)):
+        with pytest.raises(ScientificEditError, match="gro_structure_parse_failed"):
+            adapter.read_structure("conf.gro", source)
+    with pytest.raises(ScientificEditError, match="not_utf8"):
+        adapter.read_structure("conf.gro", b"\xff")
+    geometry = _geometry(adapter.read_structure("conf.gro", GRO))
+    with pytest.raises(ScientificEditError, match="periodicity"):
+        adapter.write_structure("conf.gro", GRO, dict(geometry, pbc=[True, False, True]))
+    geometry["cell"][1] = geometry["cell"][0]
+    with pytest.raises(ScientificEditError, match="singular"):
+        adapter.write_structure("conf.gro", GRO, geometry)
+
+
 def test_gro_candidate_conversion_preserves_no_false_topology_or_constraint_claim():
     from chem_compute_core.project_structure_candidates import (
         geometry_from_source,

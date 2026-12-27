@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
+import os
 from itertools import pairwise
 
 import numpy as np
@@ -246,6 +248,7 @@ def _read_gromacs_dhdl_windows(windows):
     if not 2 <= len(windows) <= 128:
         raise ValueError("gromacs_dhdl_windows requires 2-128 lambda windows")
     parsed = []
+    used_columns = set()
     for window in windows:
         if "lambda" not in window or {
             "replica_id", "expected_sha256", "expected_last_time_ps"
@@ -262,6 +265,11 @@ def _read_gromacs_dhdl_windows(windows):
         times, derivatives = [], []
         try:
             with open(path, encoding="utf-8") as stream:
+                before = os.fstat(stream.fileno())
+                source_column = (before.st_dev, before.st_ino, column)
+                if source_column in used_columns:
+                    raise ValueError("different lambda windows cannot use the same derivative column")
+                used_columns.add(source_column)
                 for line in stream:
                     line = line.strip()
                     if line.startswith("@") and line[1:].lstrip().startswith("subtitle") and (
@@ -277,6 +285,9 @@ def _read_gromacs_dhdl_windows(windows):
                         raise ValueError("GROMACS dhdl exceeds the local 250000 row limit")
                     times.append(float(fields[time_column]) * (0.001 if time_unit == "fs" else 1))
                     derivatives.append(float(fields[column]))
+                after = os.fstat(stream.fileno())
+                if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                    raise ValueError("DHDL source changed during reading")
         except (OSError, UnicodeError, ValueError) as exc:
             raise ValueError(f"GROMACS dhdl {path}: {exc}") from exc
         parsed.append(
@@ -314,7 +325,7 @@ def _decorrelated_indices(observable, start):
     )
 
 
-def _native_dhdl_sampling(window, required, *, decorrelate):
+def _native_dhdl_sampling(window, required, *, decorrelate, replica_samples=None):
     start, stop = window.source["time_range_ps"]
     indices = np.flatnonzero((window.time_ps >= start) & (window.time_ps <= stop))
     selected_time = window.time_ps[indices]
@@ -329,6 +340,26 @@ def _native_dhdl_sampling(window, required, *, decorrelate):
                 suggestion="Export the missing foreign-state energies or widen calc-lambda-neighbors.",
             ),
         )
+    if replica_samples is not None:
+        # Compare the data entering MBAR before thinning. Changing an XVG
+        # title, shifting the clock or permuting legend columns must not
+        # turn an existing series into another independent simulation.
+        digest = hashlib.sha256()
+        varying = False
+        for target in required:
+            if target == window.state:
+                continue
+            values = window.differences_kj_mol[target][indices].astype("<f8", copy=False)
+            values[values == 0] = 0.0
+            digest.update(values)
+            varying |= bool(np.any(values != values[0]))
+        identity = (window.state, digest.hexdigest())
+        window.source["selected_delta_h_sha256"] = identity[1]
+        # Identical constant contrasts alone do not identify a simulation.
+        if varying:
+            if identity in replica_samples:
+                raise ValueError("reused nonconstant MBAR sample sequence within a lambda state")
+            replica_samples.add(identity)
     if not decorrelate:
         return indices, dict(status="not_decorrelated", retained_sample_count=len(indices))
     steps = np.diff(selected_time)
@@ -485,12 +516,13 @@ def estimate_gromacs_dhdl(spec):
     else:
         row_order = sampled + sorted(target_states)
         indices = {}
+        replica_samples = set() if method == "mbar" else None
         for window in windows:
             required = row_order
             if method == "bar":
                 required = range(max(0, window.state - 1), min(len(states), window.state + 2))
             indices[id(window)], diagnostics = _native_dhdl_sampling(
-                window, required, decorrelate=decorrelate
+                window, required, decorrelate=decorrelate, replica_samples=replica_samples
             )
             window.source["sampling"] = diagnostics
             if spec.get("include_sample_indices", False):
@@ -566,7 +598,7 @@ def estimate(spec):
         ):
             raise ValueError("Work samples and work decorrelation apply to FEP or BAR")
         if "gromacs_dhdl_windows" in spec:
-            if "ti_windows" in spec or "lambda" in spec:
+            if {"ti_windows", "lambda", "dudlambda_kj_mol"}.intersection(spec):
                 raise ValueError("Use one TI input form")
             delta, details = _timed_ti(
                 _read_gromacs_dhdl_windows(spec["gromacs_dhdl_windows"]),
