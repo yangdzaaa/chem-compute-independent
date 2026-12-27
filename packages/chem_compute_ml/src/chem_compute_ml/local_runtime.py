@@ -19,7 +19,7 @@ from chem_compute_core.file_output import publish_new_bytes
 from chem_compute_core.local_process import local_science_environment, run_local_process
 
 from chem_compute_ml.local_catalog import read_catalog, select_local_model, verify_recipe
-from chem_compute_ml.local_worker import artifact_stats, read_ase_frames
+from chem_compute_ml.local_worker import artifact_stats, optimizer_constraints, read_ase_frames
 
 LOCAL_FIELDS = {
     "execution_site": {"type": "string", "enum": ["local", "remote"]},
@@ -821,8 +821,14 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         active_forces = np.array(forces, dtype=float)
         row["force_basis"] = "raw"
         mask = np.ones((len(atoms), 3), dtype=bool)
-        for constraint in atoms.constraints:
+        for constraint in optimizer_constraints(atoms):
             constraint.adjust_forces(atoms, active_forces)
+        if any(isinstance(c, FixScaled) for c in atoms.constraints):
+            row["active_projection"] = "orthogonal_cartesian_displacement_subspace"
+            row["optimizer_active_force_max_ev_per_angstrom"] = float(
+                np.linalg.norm(active_forces, axis=1).max()
+            )
+        for constraint in atoms.constraints:
             if isinstance(constraint, FixAtoms):
                 mask[constraint.get_indices()] = False
             elif isinstance(constraint, FixScaled):
@@ -831,14 +837,6 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         if all(isinstance(c, (FixAtoms, FixScaled)) for c in atoms.constraints):
             from chem_compute_ml.aligned_validation import digest
 
-            if np.any(mask != mask[:, :1]):
-                from chem_compute_ml.dft_validation import _project_direct
-
-                row["optimizer_active_force_max_ev_per_angstrom"] = float(
-                    np.linalg.norm(active_forces, axis=1).max()
-                )
-                active_forces, = _project_direct(mask, atoms.cell.array, np.asarray(forces, float))
-                row["active_projection"] = "orthogonal_cartesian_displacement_subspace"
             row["active_mask"] = mask.tolist()
             row["mask_basis"] = "direct"
             row["initial_hash"] = digest(

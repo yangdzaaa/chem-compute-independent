@@ -356,7 +356,9 @@ For selective dynamics read the original POSCAR. ASE 3.29 ExtXYZ writes FixAtoms
 }
 ```
 
-Pass `output` and `output_sha256` to the next local score as `structure` and `expected_input_sha256`. Pin `expected_weight_sha256` from the verified recipe. Check the ordered `active_mask` in `mask_basis=direct` against the input. On a skew cell, distinguish the orthogonally projected active force from ASE's optimizer force. Read `optimizer_converged` separately from process completion. A short endpoint may still need relaxation.
+Pass `output` and `output_sha256` to the next local score as `structure` and `expected_input_sha256`. Pin `expected_weight_sha256` from the verified recipe. Check the ordered `active_mask` in `mask_basis=direct` against the input. A fixed Direct component constrains motion normal to the corresponding reciprocal-lattice vector's plane, even when the input positions are Cartesian. Local optimization projects steps and forces orthogonally onto the allowed Cartesian subspace. When Direct and Cartesian axes are both fixed, use their intersection. The ASE trajectory keeps the original constraints.
+
+Compare `active_force_max_ev_per_angstrom` with the requested `fmax` in eV/Å. `force_max_ev_per_angstrom` includes fixed-atom reactions. Read `optimizer_converged` separately from process completion. For earlier skew-cell runs with inconsistent optimizer and projected forces, re-score the saved starting geometry, verify frozen fractional coordinates and repeat relaxation to a fresh trajectory. Keep any previous endpoint separate for comparison.
 
 For transfer to a new VASP directory, use `structure_convert_with_ase` with `input_format="traj"`, the selected frame, `output_format="vasp"` and a fresh POSCAR. Check the ordered atoms and flags with `vasp_validate_input_set(compact=false)`. Selective flags are Direct even if coordinates are Cartesian. Compare cell, coordinates and active forces on re-scoring. A parseable POSCAR alone cannot establish readiness for a VASP job.
 
@@ -544,6 +546,13 @@ When `record_stress=true`, score records include `stress_tensile_ev_per_angstrom
 - Read `dataset_labels` with an optional `dataset_split` to locate active frame IDs and label checksums. Use `dataset_diff` with both receipt hashes to find added, changed or withdrawn labels. Identical shards are skipped. For external evaluation, `dataset_export` returns up to sixteen complete labels per page as JSON with their original units, atom order and source. Continue with `next_offset` on the same receipt and filter. Keep exported test labels separate from training.
 - The fitted CHGNet workflow runs on CPU in one process. For `score`, pass a batch of geometries to share one load. Exact repeats with the same atom order reuse the result. `evaluated_frames`, `reused_frames` and `torch_threads` report the observed work. The separate `mlip_score_structure` route uses registered pretrained weights and supports bounded CPU model-worker concurrency. Select GPU-capable adapters only where their own execution schema and runtime evidence support the device. Distributed and multi-GPU training have no execution route in this workflow.
 - Use `relax` for fixed-cell ASE FIRE with fitted CHGNet weights. Supply a force tolerance, a maximum step length and the fixed atom indices. Read `converged`, `stop` and the active force norm. Use `mlp_read_receipt` with `section="frames"` to recover the last accepted geometry and raw forces. That geometry can initialize a new `dynamics` run or seed a separate DFT structure check. Retain the cell, atom order, electronic state and constraints. An ML force tolerance is a model result with DFT qualification pending. [ASE FIRE](https://ase-lib.org/ase/optimize.html#fire)
+
+Use `steps=0` to evaluate the starting endpoint alone. A result with
+`completed_steps=0` is converged when the maximum active force is strictly
+below `fmax_ev_per_angstrom` and, for a variable cell, the maximum absolute
+stress component is also below `stress_fmax_ev_per_angstrom3`. An already
+converged endpoint stays fixed even with a positive step budget. Re-evaluate
+older fitted endpoints whose status disagrees with the saved force or stress.
 
 ```json mcp=ml_train_mlp case=relax_fitted
 {
