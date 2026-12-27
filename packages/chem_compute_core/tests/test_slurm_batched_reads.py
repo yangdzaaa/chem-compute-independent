@@ -49,7 +49,9 @@ def local_commands(tmp_path, monkeypatch):
     from chem_compute_ops import remote_observation
 
     mod = load_mcp_module("project_status_overview")
-    from servers import remote_cluster
+    # Isolated imports can leave a stale attribute on the servers package.
+    # Patch the same module the background provider imports by full name.
+    remote_cluster = load_mcp_module("servers.remote_cluster")
 
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
     stubs = tmp_path / "bin"
