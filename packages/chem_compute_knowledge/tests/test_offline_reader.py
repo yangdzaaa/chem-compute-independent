@@ -239,6 +239,79 @@ def test_related_and_annotation_views_have_exact_continuations(library, action):
         assert page["next_offset"] == (index + 1 if index + 1 < len(complete) else None)
 
 
+def test_correction_checks_every_row_in_both_versions(library, tmp_path):
+    from integration.offline import library_documents as documents
+    from integration.offline import library_store as store
+
+    search, path = library
+    uid = "paper:first"
+    fp = search(uid, action="get")["hits"][0]["fingerprint"]
+    assert search(uid, action="corrections", part=1)["comparison_status"] == "no_current_mapping"
+    notice = tmp_path / "notice.xml"
+    notice.write_text((tmp_path / "paper.xml").read_text(encoding="utf-8").replace("500", "525")
+                      .replace("</tbody>", "<tr><td>C</td><td>550</td></tr></tbody>"), encoding="utf-8")
+    with store.connect(tmp_path, write=True) as db:
+        store.materialize(db, {
+            "id": "paper:correction", "subject": "周期 DFT", "title": "Corrected energy",
+            "meta": {"file": notice.name, "sha256": store.sha(notice), "doi": "10.1234/notice",
+                     "corrected_fingerprint": fp, "corrected_tables": [{"original": 1, "replacement": 1}]},
+            "parts": [("Methods", "Synthetic palladium adsorption method uses a plane wave cutoff of 450 eV.")],
+            "links": [(uid, "corrects")],
+        })
+        documents.sync(db, tmp_path)
+    page = search(uid, action="corrections", part=1, limit=1)
+    assert page["all_counts"] == {"same_printed_value": 1, "changed": 1, "only_replacement": 1}
+    assert page["comparison_status"] == "mapped" and page["next_offset"] == 1
+    assert not page["authorizes_execution"] and not page["answer_verified"]
+    row = search(uid, action="corrections", part=1, offset=1)["hits"][0]
+    assert row["original"]["value"] == "500" and row["replacement"]["value"] == "525"
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE table_rows SET cells=? WHERE fp=? AND line=3",
+                   ('["C","650"]', page["replacement"]["fingerprint"]))
+        assert db.total_changes == 1
+    with pytest.raises(ValueError, match="changed table row"):
+        search(uid, action="corrections", part=1, requirements=[{"row_key": "C", "header": ["Energy"]}])
+    with sqlite3.connect(path) as db:
+        db.execute("DELETE FROM table_rows WHERE fp=? AND line=3", (page["replacement"]["fingerprint"],))
+    with pytest.raises(ValueError, match="missing table rows"):
+        search(uid, action="corrections", part=1)
+
+
+def test_review_trace_recomputes_difference_from_verified_cells(library, tmp_path):
+    from integration.offline import library_store as store
+
+    search, _ = library
+    uid = "paper:first"
+    table = search(uid, action="tables", part=1)
+    anchors = [{k: row[k] for k in ("line", "anchor", "ordinal")} for row in table["hits"]]
+    with store.connect(tmp_path, write=True) as db:
+        store.materialize(db, {
+            "id": "review:cutoff", "subject": "周期 DFT", "title": "Check cutoffs",
+            "meta": {"file": "paper.xml", "sha256": store.sha(tmp_path / "paper.xml"),
+                     "source_fp": table["fingerprint"], "table_anchors": anchors},
+            "links": [(uid, "reviews")], "parts": [("Review", "Check A and B")],
+        })
+    args = {"query": "review:cutoff", "action": "trace", "limit": 1}
+    view = search(**args)
+    assert view["location_counts"]["primary_rows"] == 2 and view["next_offset"] == 1
+    rows = [page["hits"][0] for page in (view, search(**args, offset=1))]
+    request = {
+        "question": "What is B minus A?", "answer": "50",
+        "location_ids": [row["location_id"] for row in rows],
+        "readings": [dict(location_id=row["location_id"], row_key=row["cells"][0],
+                          header=["Energy"], component="whole", reported=row["cells"][1]) for row in rows],
+        "calculation": dict(operation="difference", left=2, right=1, places=0, reported="50"),
+    }
+    good = search(**args, requirements=[request])["selection"][0]
+    assert not good["answer_verified"] and good["calculation"]["status"] == "matches"
+    assert not good["calculation"]["unit_compatibility_verified"]
+    request["readings"][1]["reported"] = "600"
+    request["calculation"]["reported"] = "150"
+    bad = search(**args, requirements=[request])["selection"][0]
+    assert bad["status"] == "needs_review" and bad["readings"][1]["status"] == "different"
+    assert bad["calculation"]["derived_value"] == "50" and bad["calculation"]["status"] == "different"
+
+
 def test_evidence_exposes_raw_passage_and_rejects_excluded_source(library, tmp_path):
     from integration.offline import library_store as store
 

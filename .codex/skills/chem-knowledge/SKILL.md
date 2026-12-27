@@ -61,6 +61,8 @@ description: Use for Chem Compute method and workflow research, local literature
 
 分页时保留查询条件与快照，按 `next_offset` 继续。查看 `history`、`related`、`explore`、`assertions` 等列表时，最后一页的 `next_offset` 为 `null`。检索向量维度不符或含非有限值时，先用 `--mode lexical` 回查原文。表格行或列头与锚点不符时，停止引用该行，在可信快照上核对原表与更正记录。证据被暂缓或版本变化后，用 `--action quality` 核对重新出现的问题。
 
+用 `corrections` 对照同一来源的原表和更正表时，按完整表头与行名匹配。任一版本缺行或行指纹不符时，重新核对原表和更正通知。用 `trace` 核算差值时检查被引用的两个单元格、方向和单位。算术一致不能证明单位兼容。
+
 指南按技能筛选时也遵守 `--limit`，需要完整目录时用 `--list`。按图像序列复算时，反应能须与末帧减首帧一致。离散最高点用于描述采样路径，不能填补缺失的活化能。
 
 本机托管安装的各个版本共用一份资料。需要定位时，用 `chem_compute_call_tool` 调用 `codex-ops` 的 `codex_ops_list_skills`，参数为 `{"filter":"chem-knowledge","limit":1}`。从返回的 `skills[0].path` 所在目录进入 `assets/chemexpert-73`，用共享 Python 运行下方查询。若未命中，核对当前发行清单的 `shared_skills_root` 和项目技能路径。安装目录本身不存放个人索引，无需向各版本复制资料。
