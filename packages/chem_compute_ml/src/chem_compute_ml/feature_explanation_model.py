@@ -175,11 +175,11 @@ def read_batch(raw, reference):
         raise ValueError("duplicate_or_missing_label_task")
     _check_groups(rows, batch.leave_out_by)
     labels = label_provenance(batch)
-    groups = components(rows)
+    component_ids = components(rows)
     ids = {}
-    for group, row in zip(groups, rows, strict=True):
+    for group, row in zip(component_ids, rows, strict=True):
         ids[group] = min(ids.get(group, row.sample_id), row.sample_id)
-    groups = np.array([ids[group] for group in groups])
+    groups = np.array([ids[group] for group in component_ids])
     values = np.asarray([row.values for row in rows], dtype=np.float64)
     targets = np.asarray([row.label for row in rows], dtype=np.float64)
     if np.max(np.abs(values)) > np.finfo(np.float32).max or np.max(np.abs(targets)) > 1e140:
@@ -621,6 +621,9 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit, bat
             for source in matrix.provenance:
                 sample_id = source["id"]
                 metadata = metadata_by_id.get(sample_id, {})
+                rotation = metadata.get("rotation_group")
+                if rotation is not None and (not isinstance(rotation, str) or not rotation.strip()):
+                    raise ValueError(f"candidate_context_source_mismatch: {sample_id}:rotation_group")
                 sources[sample_id] = dict(
                     source_sha256=source["source_sha256"].lower(),
                     task_id=source.get("task_id"),
@@ -642,6 +645,8 @@ def _explain_candidates(request, artifact, names, replay_query, ranking_fit, bat
                         }
                     ),
                 )
+                if rotation is not None:
+                    sources[sample_id]["rotation_group"] = rotation.strip()
     seen = artifact["seen"]
     seen_ids = set(seen["sample_id"])
     seen_links = {

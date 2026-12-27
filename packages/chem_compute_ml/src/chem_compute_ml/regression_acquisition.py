@@ -179,8 +179,8 @@ def bayesian_reference(batch, dataset_version):
 
     train = [row for row in batch.rows if row.split in (None, "train")]
     groups = defaultdict(list)
-    for group, row in zip(components(train), train, strict=True):
-        groups[group].append(row)
+    for group_id, row in zip(components(train), train, strict=True):
+        groups[group_id].append(row)
     if not 4 <= len(groups) <= 256:
         raise ValueError("bayesian_reference_requires_4_to_256_training_groups")
     values = np.asarray([row.values for row in train])
@@ -419,7 +419,8 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
     domains = {row["sample_id"]: row for row in domain}
     if len(plan.rows) != len(by_id) or {row.sample_id for row in plan.rows} != by_id.keys():
         raise ValueError("acquisition_candidate_set_mismatch")
-    groups = components(plan.rows)
+    missing_ids = frozenset({"", "?", "unknown", "none", "n/a"})
+    groups = components(plan.rows, missing_group_ids=missing_ids)
     seen = {field: set(values) for field, values in artifact["seen"].items()}
     held_out = set(artifact.get("held_out_categories", []))
     category = artifact.get("leave_out_by")
@@ -434,24 +435,27 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
         metadata = context.get(key, {})
         if not candidate_metadata_matches(identity, metadata):
             raise ValueError("acquisition_candidate_metadata_mismatch:" + key)
-        if not identity["task_id"] or any(
-            str(identity[field]).strip().lower() in {"", "?", "unknown", "none", "n/a"}
-            for field in ("material_id", "parent_id", "rotation_group")
-        ):
-            unavailable["missing_identity"] += 1
-        elif any(
+        # An incomplete row can still link a known parent or holdout to other rotations.
+        replayed = any(
             (identity[field].lower() if field == "source_sha256" else identity[field]) in prior
             for field, prior in seen.items()
-        ):
-            unavailable["seen_identity"] += 1
-            protected_groups.add(group)
-        elif held_out and (
+        )
+        protected = bool(held_out) and (
             not identity.get(category)
-            or identity[category].lower() in {"unknown", "?", "n/a", "none"}
+            or identity[category].lower() in missing_ids
             or identity[category] in held_out
-        ):
-            unavailable["holdout_category_or_missing"] += 1
+        )
+        if replayed or protected:
             protected_groups.add(group)
+        if any(
+            str(identity[field]).strip().lower() in missing_ids
+            for field in ("task_id", "material_id", "parent_id", "rotation_group")
+        ):
+            unavailable["missing_identity"] += 1
+        elif replayed:
+            unavailable["seen_identity"] += 1
+        elif protected:
+            unavailable["holdout_category_or_missing"] += 1
         elif plan.outside == "exclude" and domains[key]["status"] != "inside":
             unavailable["outside_or_unverified"] += 1
         elif constraints and constraints.max_cost is not None and row.cost > constraints.max_cost:

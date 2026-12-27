@@ -13,7 +13,10 @@ import tempfile
 import time
 import traceback
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from ase import Atoms
 
 MODEL_DISTRIBUTIONS = {
     "sevennet": "sevenn",
@@ -635,7 +638,16 @@ def finite_json_number(value: object) -> bool:
         return False
 
 
-def _read_checkpoint(checkpoint, key, *, record_stress=False):
+def ordered_geometry(atoms: Atoms) -> dict[str, object]:
+    return {
+        "species": list(atoms.symbols),
+        "positions_angstrom": atoms.positions.tolist(),
+        "cell_angstrom": atoms.cell.tolist(),
+        "pbc": atoms.pbc.tolist(),
+    }
+
+
+def _read_checkpoint(checkpoint, key, *, record_stress=False, geometry_sha256=None):
     envelope = json.loads(checkpoint.read_text())
     data = envelope["record"]
     if (
@@ -651,6 +663,8 @@ def _read_checkpoint(checkpoint, key, *, record_stress=False):
     # A valid envelope can still contain an incomplete native result. Check
     # before counting a hit so that a bounded retry can repair just that frame.
     geometry = previous["geometry"]
+    if geometry_sha256 is not None and _checkpoint_key(geometry) != geometry_sha256:
+        raise ValueError("checkpoint_geometry_mismatch")
     n = len(geometry["species"])
     if (
         not n or not finite_json_number(previous["energy_ev"])
@@ -676,7 +690,7 @@ def _read_checkpoint(checkpoint, key, *, record_stress=False):
     return previous
 
 
-def _checkpoint_key(identity):
+def _checkpoint_key(identity: list[object] | dict[str, object]) -> str:
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
@@ -833,7 +847,17 @@ def _evaluate(payload: Any) -> Any:
             checkpoint = Path(payload["checkpoint_dir"]) / key
             if checkpoint.exists():
                 try:
-                    previous = _read_checkpoint(checkpoint, key, record_stress=payload.get("record_stress"))
+                    expected = None
+                    if optimizer_id == "none":
+                        # Adaptive scans can generate new positions after decoding the frame.
+                        expected = (
+                            _checkpoint_key(ordered_geometry(atoms)) if atoms is not None
+                            else candidate.get("geometry_sha256")
+                        )
+                    previous = _read_checkpoint(
+                        checkpoint, key, record_stress=payload.get("record_stress"),
+                        geometry_sha256=expected,
+                    )
                 except (ValueError, TypeError, KeyError, OverflowError):
                     rejected_checkpoints.append(candidate["candidate_id"])
                 else:
@@ -934,7 +958,10 @@ def _evaluate(payload: Any) -> Any:
         initial_values = {}
         if optimizer_id != "none" and score_checkpoint is not None and score_checkpoint.is_file():
             try:
-                previous = _read_checkpoint(score_checkpoint, score_key, record_stress=payload.get("record_stress"))
+                previous = _read_checkpoint(
+                    score_checkpoint, score_key, record_stress=payload.get("record_stress"),
+                    geometry_sha256=_checkpoint_key(ordered_geometry(atoms)),
+                )
                 energy = float(previous["energy_ev"])
                 dtype = previous["force_dtype"]
                 if dtype not in ("float32", "float64"):
@@ -1049,12 +1076,7 @@ def _evaluate(payload: Any) -> Any:
             "energy_ev": energy,
             "forces_ev_per_angstrom": forces.tolist(),
             "force_dtype": str(forces.dtype),
-            "geometry": {
-                "species": cast(Any, atoms.get_chemical_symbols)(),
-                "positions_angstrom": atoms.positions.tolist(),
-                "cell_angstrom": atoms.cell.tolist(),
-                "pbc": atoms.pbc.tolist(),
-            },
+            "geometry": ordered_geometry(atoms),
         }
         if requested_device == "mps":
             record["evaluated_device"] = getattr(
