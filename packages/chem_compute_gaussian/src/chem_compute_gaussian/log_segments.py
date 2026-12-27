@@ -10,8 +10,17 @@ _BOUNDARY = re.compile(
     re.I,
 )
 _TERMINATION = re.compile(r"^\s*(?:Normal termination of Gaussian|Error termination\b)", re.I)
+_LINK_ENTRY = (
+    r"(?:\(Enter[ \t]+|Entering Link[ \t]+\d+[ \t]*=[ \t]*)"
+    r"(?:[^\r\n]*[/\\])?(l\d+\.exe)(?=[) \t\r\n]|$)"
+)
+ENTER_LINK = re.compile(r"^[ \t]*" + _LINK_ENTRY, re.I | re.M)
+# A concatenated restart can be missing the banner and end before its first
+# energy. Its Link entry or molecular specification still invalidates the total.
 RESULT_LINE = re.compile(
     r"(?i)^[ \t]*(?:SCF Done:|Frequencies[ \t]+--|Excited State[ \t]+\d+|"
+    r"Symbolic Z-matrix:|Charge[ \t]*=[ \t]*[+-]?\d+[ \t]+Multiplicity[ \t]*=|"
+    + _LINK_ENTRY + r"|"
     r"(?:Standard|Input|Z-Matrix)[ \t]+orientation:|Optimization (?:completed|stopped)\b|"
     r"Center[ \t]+Atomic[ \t]+Forces[ \t]+\(Hartrees/Bohr\)|"
     r"\d+[ \t]+[A-Z][a-z]?[ \t]+Isotropic[ \t]*=|g_iso[ \t]*=|"

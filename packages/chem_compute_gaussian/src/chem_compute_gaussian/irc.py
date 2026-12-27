@@ -27,6 +27,9 @@ from .log_metadata import (
 from .log_segments import RESULT_LINE
 
 _RESULT_AFTER_END = re.compile(RESULT_LINE.pattern, re.M)
+_CONSTRAINT_OPTIONS = re.compile(
+    r"\b(?:ModRedundant|ReadFreeze|ReadOpt(?:imize)?|ReadActive|(?:Add|Read)?GIC)\b", re.I,
+)
 _LINE = re.compile(r"[^\r\n]*(?:\r?\n|\r|$)")
 
 
@@ -266,6 +269,8 @@ def endpoint_record(segment, role, *, family_evidence=None, previous=None, therm
         if role == "optimization":
             if not converged or not re.search(r"\bopt(?:[\s=(]|$)", route, re.I):
                 raise ValueError("gaussian_optimized_reference_unavailable")
+            if _CONSTRAINT_OPTIONS.search(route):
+                record["geometry_constraints"] = True
             return {**record, "route": route}
         # G16 may repeat the stationarity message after its frequency table
         # even for an explicit Freq Geom=AllCheck step with no optimization.
@@ -423,6 +428,10 @@ def render_continuation(record, role, settings):
     model = settings["electronic_model"]
     method_basis = f"{model['method']}/{model['basis']}"
     source_route = re.sub(r"(?i)^\s*#(?:[pnt](?=\s))?\s*", "", record["route"]).strip()
+    # Dropping Opt below also drops its option list. A constrained saddle
+    # cannot be handed off as a free Cartesian IRC without a model review.
+    if _CONSTRAINT_OPTIONS.search(source_route):
+        raise ValueError("gaussian_irc_seed_constraints_require_review")
     source_route = re.sub(
         r"(?i)(?<!\S)(?:opt|freq|irc)(?:\s*=\s*(?:\([^()]*\)|[\w-]+))?(?!\S)",
         "", source_route,

@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import math
 import os
-import re
 import subprocess
 from pathlib import Path
 from typing import Any, cast
@@ -14,7 +13,7 @@ from chem_compute_core.local_installation import read_local_installation
 from chem_compute_core.local_process import local_science_environment, run_local_process
 from chem_compute_core.runtime_support import ToolSpec, object_schema
 
-from chem_compute_gaussian.toolkit import checkpoint_geometry_mode, render_gaussian_input
+from chem_compute_gaussian.toolkit import candidate_length_factor, render_gaussian_input
 
 
 def tools() -> Any:
@@ -43,7 +42,10 @@ def tools() -> Any:
                     "top_k": {"type": "integer", "minimum": 1, "maximum": 32},
                     "rmsd_angstrom": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
                     "md_length_ps": {"type": "number", "exclusiveMinimum": 0, "maximum": 5},
-                    "gaussian_route": {"type": "string"},
+                    "gaussian_route": {
+                        "type": "string",
+                        "description": "Single Cartesian route. XYZ is in angstrom. Units=Bohr converts the generated GJF coordinates.",
+                    },
                 },
                 required=["structure", "project_root", "workdir", "charge", "multiplicity"],
             ),
@@ -99,13 +101,7 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
     if electrons < multiplicity - 1 or (electrons - multiplicity + 1) % 2:
         raise ValueError("charge_multiplicity_electron_parity_mismatch")
     route = arguments.get("gaussian_route")
-    if route is not None and (
-        not route.strip().lstrip("#").strip()
-        or "\n" in route or "\r" in route
-        or checkpoint_geometry_mode(route)
-        or re.search(r"\bguess\s*=?\s*(?:\([^()]*\bread\b|read\b)", route, re.I)
-    ):
-        raise ValueError("conformer_single_cartesian_route_required")
+    factor = candidate_length_factor(route) if route is not None else 1.0
     threads = arguments.get("threads", 2)
     if type(threads) is not int or threads not in (1, 2):
         raise ValueError("conformer_budget_out_of_range")
@@ -322,7 +318,7 @@ def _prepare_conformers(arguments: Any, result: dict) -> Any:
         for index, frame in enumerate(retained):
             coordinates = "\n".join(
                 f"{s} {x:.12f} {y:.12f} {z:.12f}"
-                for s, (x, y, z) in zip(frame.symbols, frame.positions, strict=True)
+                for s, (x, y, z) in zip(frame.symbols, frame.positions / factor, strict=True)
             )
             rendered = render_gaussian_input(
                 "opt",

@@ -101,6 +101,12 @@ ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准�
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"sources":[{"engine":"orca","path":"water-nmr.out","kind":"nmr","method":"B3LYP","basis":"def2-SVP","fwhm":0.1,"element":"H","reference_name":"TMS","reference_ppm":31,"reference_method":"B3LYP","reference_basis":"def2-SVP","expected_sha256":"<日志摘要>","wavefunction_path":"water.fchk","wavefunction_sha256":"<波函数摘要>","assignment_evidence":"同源有序原子","native_assignments":[{"result_path":"water-charges.json","result_sha256":"<报告摘要>","index":0,"source_index":2}]}]}}}
 ```
 
+下例与 Gaussian 的 `candidate_bohr` 使用同一份水分子 XYZ（Å）。ORCA 输入声明 `Bohrs` 时坐标会换算为 Bohr。核对两边的候选编号、原子顺序和换回 Å 的几何。若同时声明 `Angs` 和 `Bohrs`，先修正关键词。候选编号相同只描述同一组输入几何与电子态，不能用来证明两个引擎共享同一波函数。
+
+```json mcp=visualization_molecular_analysis case=candidate_bohr
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"conformer_inputs","engine":"orca","source_path":"prepare/candidates.extxyz","output_stem":"water-orca","parameters":{"smiles":"O","charge":0,"multiplicity":1,"rmsd_angstrom":0.01,"keywords":"HF STO-3G Opt Bohrs","nprocs":1,"maxcore_mb":512}}}
+```
+
 用 Gaussian Skill 的 `water_molden` 接续验证 GFN2-xTB 初始优化结构和波函数。把回包中两个实际摘要填入下例。这份水样本的占据数合计 8，最高占据轨道为 `restricted:4`。其他波函数先读取各自的占据数和轨道编号。若继续用 CREST 搜索，需为筛选后的几何重新生成波函数。
 
 ```json mcp=visualization_molecular_analysis case=xtb_native_crosscheck
@@ -137,6 +143,8 @@ ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准�
 
 以下示例读取 `path-forward.out` 和 `path-forward_IRC_F_trj.xyz`，从已收敛方向的末帧生成 Opt/Freq。检查 `source.trajectory` 的摘要及帧数。路径复核时在该方向的来源中用 `expected_trajectory_sha256` 锁定轨迹版本。单方向可先准备端点，判定反应连接关系需要双向和独立极小值。
 
+单向端点准备可在 `prepare` 内同时给出 `expected_sha256`（日志）和 `expected_trajectory_sha256`（该方向 XYZ）。从 `source.trajectory.sha256` 取回轨迹摘要。用 `phase="next"` 时将摘要放在相应的 `paths.forward` 或 `paths.reverse` 内。轨迹缺失、版本不符或迭代能量、能量差、最大绝对梯度及 RMS 梯度数值损坏时，重新回收同一作业的配套文件后再准备。生成输入仍须实际优化和核对端点。
+
 ```json mcp=visualization_molecular_analysis case=irc_trajectory
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","engine":"orca","source_path":"path-forward.out","output_stem":"minimum","parameters":{"prepare":{"phase":"endpoint","electronic_model":{"method":"HF","basis":"STO-3G","environment":"gas"},"min_imaginary_cm1":50,"max_steps":30,"nprocs":1,"maxcore_mb":600,"direction":"forward"}}}}
 ```
@@ -146,6 +154,8 @@ ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准�
 ```
 
 从已收敛的 OptTS/Freq 几何生成两份独立 IRC 输入时，用 `irc_endpoints` 的 `parameters.prepare`。填写方法、命名基组、负频阈值（cm⁻¹）、最大迭代数和每核内存（MB）。ORCA 在两向各自计算数值 Hessian。给出 `task_id` 时，将输出路径和 SHA-256 与已收集的父任务核对。返回 `jobs` 后用已有项目 `prepare` 和 `submit` 按任务 ID 操作。单向失败时给 `directions` 只选该向并换新输入前缀。收敛后用 `phase="endpoint"`、`direction="forward"` 或 `"reverse"`，以该方向输出作 `source_path`，生成独立 Opt/Freq。完成极小值频率验证后再做端点匹配及自由能计算。 [ORCA 6.1 IRC 手册](https://www.faccts.de/docs/orca/6.1/manual/contents/structurereactivity/irc.html)
+
+分步提供优化和独立频率时，在 `prepare.optimization` 指定优化输出路径与 `max_rmsd_angstrom`。核对原始 `%geom Constraints`、活动约束数和原子映射。若返回 `orca_irc_seed_constraints_require_review`，不要从频率几何直接续接无约束 IRC。先核实原计算的约束和方法，再选择与目标路径相符的驻点。
 
 ```json mcp=visualization_molecular_analysis case=irc_prepare
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","engine":"orca","source_path":"ts.out","segment_index":0,"output_stem":"path","parameters":{"prepare":{"phase":"paths","electronic_model":{"method":"HF","basis":"def2-SVP","environment":"gas"},"min_imaginary_cm1":50,"max_steps":30,"nprocs":1,"maxcore_mb":250}}}}
@@ -198,6 +208,8 @@ ORCA 4.2 的 Raman 表可按打印模式号回读 `Activity`（Å⁴/Da）和 `D
 ```
 
 确定振动或磁谱的线数时，可用 `expected_stick_count` 复核实际返回的线数。需要同时复核 IRC 和极小值的方法时，在 `irc_endpoints` 加 `parameters.electronic_model`，显式给出 `method`、`basis` 和 `environment`。逐点核对 `IRC STEP n` 或 `IRC POINT n` 到下一点或收敛标志之间的坐标，并确认首个点之前有起始几何。缺向或缺帧时按 `recovery` 定位角色，使用该角色的输入或输出恢复。两向都满足方可比较端点。
+
+终止行后如出现另一组 `Total Charge` 或 `Multiplicity` 状态行，但未见可识别的作业边界，先核实是否追加了残缺输出。阻断时不要沿用上一轮显示的能量，回收完整输出后再查。
 
 ```json mcp=visualization_molecular_analysis case=poll
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"detail":"compact","sources":[{"engine":"orca","path":"poll.out","level":"FINAL","include_evidence":true}]}}}

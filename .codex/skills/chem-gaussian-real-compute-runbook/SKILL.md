@@ -227,6 +227,10 @@ Use scheduler state for ordinary status requests. Diagnose Gaussian progress or 
 
 执行前检查预览，已有授权时可将 `dry_run` 设为 false。分项读取 `job_id` 和 `submit_execution`。若 `submission_uncertain=true`，先按原目录核对提交锁和调度记录，禁止重复提交。其他目录已取得的作业号仍然有效。
 
+先用下例做本地预览。`max_submissions` 限定本次从清单开头选取的项数，选中项的远端目录若重复，所有同目录项均被阻断。每项从 `input_identity[文件名].sha256` 取得本次实际读入的字节摘要，复核后把它填入同一清单项的 `input_sha256`，内容改变会返回 `input_validation="blocked"`。删除旧值重新预览前先核对输入版本。`checked` 表示完成输入检查，仍需看该项的 `blockers`。`preview_only` 表示缺少 Link 0 资源行，只能预览脚本。补齐每段的 `%nprocshared`、`%mem`，确认续接段读取的检查点由前段产生后再验证。
+
+`dry_run=true` 不提交。仅在有权查询集群时启用 `only_idle_nodes` 或 `avoid_nodes_with_running_jobs`，预览时这些选项也会读取现场快照。两种筛选都须逐项指定 `node`。后者可用 `avoid_job_name_regex` 限定作业名。快照缺失、解析不完整或筛选条件无效时先修正再查。`resource_contract.schedulable_idle_cpus` 为零时不能安排该项，未知时 `cpu_availability="unverified"`，不能据此宣称立即可用。
+
 ```json mcp=remote_submit_gaussian_batch_from_manifest case=manifest_preview
 {"server":"gaussian","tool":"remote_submit_gaussian_batch_from_manifest","arguments":{"target":"cluster","manifest_path":"/path/to/project/manifest.json","authorization_ticket_path":"/path/to/authorization.yaml","dry_run":true,"max_submissions":1,"canonical_molecule_ref":"molecule:oh","charge_spin_readiness_ref":"state:neutral-doublet","charge_spin_readiness_status":"PASS"}}
 ```
@@ -390,6 +394,10 @@ QST3 依次提供反应物、产物和 TS 猜测。后两个结构各给一个�
 
 同段 Opt/Freq 已收敛且仅有一个达到指定阈值的虚频时，可从该段几何准备两份 Gaussian IRC 输入。例中为气相命名基组，分别用 `CalcFC` 和独立检查点。给出 `task_id` 时核对已收集父任务的输出身份。将 `jobs` 中各自的 `task_id`、输入路径和任务族交给项目准备与提交入口。若单向失败，指定 `directions=["reverse"]` 或 `["forward"]`，使用新前缀准备该向。可对已完成的一向使用 `phase="endpoint"` 及 `direction` 从末点生成 Opt/Freq；验证正频极小值后再比较端点并计算速率。 [Gaussian IRC 手册](https://gaussian.com/irc/)
 
+转移 TS 或端点前核对源路由。`ModRedundant`、`ReadFreeze`、`ReadOptimize` 或 GIC 等设置可能限定优化空间。自动生成的笛卡尔输入不携带这些约束，遇到 `gaussian_irc_seed_constraints_require_review` 时先核对原约束和辅助输入，确认研究目标后选用适合的驻点与频率证据。不要直接删去原路由的约束重试。
+
+分步提供优化和独立频率时，在 `prepare.optimization` 指定优化输出路径与 `max_rmsd_angstrom`。频率段与优化几何一致仍须复核原优化约束。
+
 ```json mcp=visualization_molecular_analysis case=irc_prepare
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"irc_endpoints","engine":"gaussian","source_path":"ts.out","segment_index":0,"output_stem":"path","parameters":{"prepare":{"phase":"paths","electronic_model":{"method":"HF","basis":"def2-SVP","environment":"gas"},"min_imaginary_cm1":50,"max_steps":30,"nprocshared":1,"memory":"1GB"}}}}
 ```
@@ -434,7 +442,7 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 对格式化检查点，先用下面的本地读取核对 `parsed.geometry.coordinate_count_matches_atoms`、元素顺序和 `parsed.cclib.last_atomcoords`（Å）。`parsed.frontier.channels` 给出 eV 单位的各自旋通道轨道能和能隙。检查点单独不能说明作业终止状态，另用同一任务的输出核对。使用 `gaussian_check_chk` 时，本地二进制文件存在只证明文件可见，格式与轨道身份仍需核实。
 
-几何和轨道检查分别返回。`parsed.geometry.orbital_error` 有值时，核对总电子数、α 和 β 电子数、多重度与各通道轨道能的长度。非限制性波函数缺 β 能量时应从原检查点重新转换并核对摘要。ROHF 的共用能量轴保留两个占据上限。
+几何和轨道检查分别返回。`parsed.geometry.orbital_error` 有值时，核对总电子数、α 和 β 电子数、多重度与各通道轨道能的长度。坐标或轨道能含下划线、非有限值或截断的指数时，分别检查 `fchk_geometry_missing_or_incomplete` 和 `fchk_orbital_data_invalid`。即使几何完整，也不能用损坏的轨道能推算能隙。遇到这些错误或非限制性波函数缺 β 能量时，从原检查点重新转换并核对摘要。ROHF 的共用能量轴保留两个占据上限。
 
 ```json mcp=gaussian_parse_fchk_with_cclib case=frontier_fchk
 {"server":"gaussian","tool":"gaussian_parse_fchk_with_cclib","arguments":{"path":"/path/to/project/h2.fchk"}}
@@ -471,6 +479,8 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 ```json mcp=visualization_molecular_analysis case=ir
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","parameters":{"sources":[{"engine":"gaussian","path":"run.log","segment_index":0,"method":"HF","basis":"STO-3G","kind":"ir","fwhm":10,"expected_stick_count":1}]}}}
 ```
+
+若终止标记后又出现 Link 入口、`Symbolic Z-matrix` 或电荷与多重度记录，且没有清楚的新段边界，末段能量会被阻断。先检查追加文件的完整性，重新回收后再用同一请求读取。要查看此前完整段时，明确指定段号并核实来源。
 
 ```json mcp=visualization_molecular_analysis case=poll
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"output_summaries","parameters":{"detail":"compact","sources":[{"engine":"gaussian","path":"poll.log","level":"SCF","include_evidence":true}]}}}
@@ -552,6 +562,12 @@ NMR 的 `experimental` 数组每项给来源、数值、ppm 单位、零基原�
 
 ```json mcp=gaussian_prepare_conformers case=xtb_only_preview
 {"structure":"/path/to/project/methanol.xyz","project_root":"/path/to/project","workdir":"/path/to/project/xtb-prepared","charge":0,"multiplicity":1,"search":false,"dry_run":true,"timeout_seconds":30,"export_molden":true}
+```
+
+完成 `water_molden` 的实际准备后可把 XYZ 候选送入下例。候选与 xTB 末帧用 Å，`Units=Bohr` 会在写入时换算一次。直接编写原始 GJF 时自行使用路由声明的单位。与 ORCA 的 `candidate_bohr` 对照 `source_sha256`、`candidate_id`、原子顺序和换回 Å 的坐标。若单位冲突或引用外部检查点，先修正路由。新几何需重新计算波函数。
+
+```json mcp=visualization_molecular_analysis case=candidate_bohr
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"conformer_inputs","engine":"gaussian","source_path":"prepare/candidates.extxyz","output_stem":"water-gaussian","parameters":{"smiles":"O","charge":0,"multiplicity":1,"rmsd_angstrom":0.01,"route":"# HF/STO-3G Opt Units=Bohr","nprocshared":1,"memory":"512MB"}}}
 ```
 
 从水分子优化结果 `import` 后用 `export_data` 导出末帧 XYZ，核对元素顺序和电荷、自旋。以下预览只用一个线程，`threads` 可设 1 或 2，默认 2，xTB 和可选的 CREST 顺序执行。候选输入需要单行笛卡尔路由，不能从已有检查点读几何或初猜。

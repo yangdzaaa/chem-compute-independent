@@ -24,11 +24,19 @@ from .results import (
     without_credits,
 )
 
+_CONSTRAINTS = re.compile(
+    r"^[ \t]*(?:\|[ \t]*\d+>[ \t]*)?(?:%geom[ \t]+)?Constraints\s*(?:$|\{)|"
+    r"^[ \t]*Number of (?:active )?constraints\s*(?:[:=]|\.+)\s*[1-9]",
+    re.I | re.M,
+)
+
 
 def render_continuation(record, role, settings, segment):
     from .inputs import conformer_input
 
     seed = continuation_seed(record, role, settings)
+    if _CONSTRAINTS.search(segment):
+        raise ValueError("orca_irc_seed_constraints_require_review")
     model = settings["electronic_model"]
     method_basis = f"{model['method']} {model['basis']}"
     if model["environment"] != "gas":
@@ -143,14 +151,21 @@ def _table_frames(role, table, origin, trajectory):
         fields = line.split()
         if not fields or not fields[0].isdecimal():
             continue
-        if len(fields) != 5 or int(fields[0]) != len(energies):
+        if (
+            len(fields) != 5 or int(fields[0]) != len(energies)
+            or not all(re.fullmatch(NUMBER, token) for token in fields[1:])
+        ):
             raise ValueError(role + "_irc_iteration_table_invalid")
-        energy = printed_number(fields[1])
+        energy, delta, max_abs, rms = map(printed_number, fields[1:])
+        if not all(map(math.isfinite, (energy, delta, max_abs, rms))) or min(max_abs, rms) < 0:
+            raise ValueError(role + "_irc_iteration_table_invalid")
         if next(lines, "").strip() != str(len(numbers)):
             raise ValueError(role + "_trajectory_frame_count_or_size_mismatch")
         title = next(lines, "").split()
         if len(title) != 6 or title[:5] != ["Coordinates", "from", "ORCA-job", stem, "E"]:
             raise ValueError(role + "_trajectory_source_mismatch")
+        if not re.fullmatch(NUMBER, title[-1]):
+            raise ValueError(role + "_trajectory_energy_mismatch")
         value = printed_number(title[-1])
         if not math.isfinite(value) or not math.isclose(value, energy, rel_tol=0, abs_tol=5.1e-7):
             raise ValueError(role + "_trajectory_energy_mismatch")
@@ -159,6 +174,8 @@ def _table_frames(role, table, origin, trajectory):
             row = next(lines, "").split()
             if len(row) != 4 or atomic_numbers.get(row[0].capitalize()) != number:
                 raise ValueError(role + "_trajectory_atom_order_mismatch")
+            if not all(re.fullmatch(NUMBER, token) for token in row[1:]):
+                raise ValueError(role + "_invalid_frame")
             xyz = list(map(printed_number, row[1:]))
             if not all(map(math.isfinite, xyz)):
                 raise ValueError(role + "_invalid_frame")
@@ -227,11 +244,7 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
     frames = []
     headers = list(re.finditer(r"(?im)^[ \t]*CARTESIAN COORDINATES \(ANGSTROEM\)[ \t\r]*$", segment))
     if role in ("forward", "reverse"):
-        if re.search(
-            r"(?im)^[ \t]*(?:\|[ \t]*\d+>[ \t]*)?Constraints\s*(?:$|\{)|"
-            r"(?im:^[ \t]*Number of (?:active )?constraints\s*[:.]\s*[1-9])",
-            segment,
-        ):
+        if _CONSTRAINTS.search(segment):
             raise ValueError(role + "_unconstrained_irc_required")
         trajectory = None
         if _ITERATION_TABLE.search(segment) and not IRC_POINT.search(segment):
@@ -279,6 +292,8 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
         if role == "optimization":
             if not opt:
                 raise ValueError("orca_optimized_reference_unavailable")
+            if _CONSTRAINTS.search(segment):
+                record["geometry_constraints"] = True
             return {**record, "route": route}
         if opt or not re.search(r"\b(?:freq|anfreq|numfreq)\b", route, re.I):
             raise ValueError("independent_orca_frequency_required")

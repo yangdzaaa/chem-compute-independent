@@ -71,6 +71,8 @@ def _parent_spec(request, settings):
     return {
         "path": request["source_path"], "task_id": request.get("task_id"),
         "segment_index": request.get("segment_index"), "expected_sha256": settings.get("expected_sha256"),
+        **({"expected_trajectory_sha256": settings["expected_trajectory_sha256"]}
+           if "expected_trajectory_sha256" in settings else {}),
     }
 
 
@@ -98,11 +100,13 @@ def _read_output(service, engine, version, reader, snapshot, spec, role, setting
         **options,
     )
     source["segment"] = record["segment"]
+    if "expected_trajectory_sha256" in spec and (
+        not record.get("trajectory") or record["trajectory"]["sha256"] != spec["expected_trajectory_sha256"]
+    ):
+        raise ValueError(role + "_trajectory_revision_mismatch")
     if trajectory := record.get("trajectory"):
         if task_id:
             _task_source(service, engine, task_id, trajectory["path"], trajectory["sha256"], trajectory["bytes"])
-        if spec.get("expected_trajectory_sha256", trajectory["sha256"]) != trajectory["sha256"]:
-            raise ValueError(role + "_trajectory_revision_mismatch")
         source["trajectory"] = trajectory
     return record, source, title
 
@@ -119,6 +123,8 @@ def _frequency_pair(service, engine, version, reader, snapshot, spec, settings, 
                                               "optimization", settings)
     if refined.get("energy_scope", "molecular") != "molecular":
         raise ValueError("molecular_irc_seed_required")
+    if refined.get("geometry_constraints"):
+        raise ValueError(engine + "_irc_seed_constraints_require_review")
     check_model(refined["route"], settings["electronic_model"])
     check_spin(refined, settings.get("spin_tolerance"))
     link = [refined_source.get("task_id"), refined_source.get("calculation_id"),

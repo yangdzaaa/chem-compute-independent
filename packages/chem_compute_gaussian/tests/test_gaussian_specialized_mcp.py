@@ -116,6 +116,9 @@ def test_fchk_broken_orbital_layout_fails_before_orbital_handoff(gaussian, tmp_p
         (FCHK.split("Alpha Orbital Energies")[0], "fchk_orbital_occupations_unavailable"),
         (FCHK.replace("RHF", "UHF"), "fchk_unrestricted_beta_energies_missing"),
         (FCHK.replace("-0.5 0.25", "-0.5 0.25 1.9"), "fchk_orbital_data_invalid"),
+        (FCHK.replace("-0.5 0.25", "-0.5 0.2_5"), "fchk_orbital_data_invalid"),
+        (FCHK.replace("-0.5 0.25", "-0.5 1E999"), "fchk_orbital_data_invalid"),
+        (FCHK.replace("-0.5 0.25", "-0.5 0.25xxx"), "fchk_orbital_data_invalid"),
         (FCHK.replace("Multiplicity                               I                1",
                       "Multiplicity                               I                3"),
          "fchk_spin_counts_inconsistent"),
@@ -127,6 +130,15 @@ def test_fchk_broken_orbital_layout_fails_before_orbital_handoff(gaussian, tmp_p
         assert "frontier" not in result["parsed"]
         with pytest.raises(ValueError, match=reason):
             read_scientific(path.name, text.encode())
+
+
+def test_fchk_invalid_coordinate_does_not_invalidate_energy_tokens(gaussian, tmp_path):
+    path = tmp_path / "broken.fchk"
+    path.write_text(FCHK.replace("1.4", "1.4_0"))
+    result = gaussian("parse_fchk_with_cclib", path=str(path))
+    assert result["blockers"] == ["fchk_geometry_missing_or_incomplete"]
+    assert result["parsed"]["geometry"]["orbital_error"] is None
+    assert "frontier" not in result["parsed"]
 
 
 def test_fchk_two_spin_sets_preserve_both_energy_axes(gaussian, tmp_path):
