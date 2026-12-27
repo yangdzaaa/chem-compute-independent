@@ -87,6 +87,10 @@ def _geometry(raw):
     )
 
 
+def _finite_quantity(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
 def _verify_label(frame, label, mapped):
     import numpy as np
     from ase.geometry import find_mic
@@ -109,6 +113,14 @@ def _verify_label(frame, label, mapped):
     _, distances = find_mic(labeled_atoms.positions[order] - atoms.positions, atoms.cell, atoms.pbc)
     if np.max(distances) > 2e-5:
         raise MlpError("aimd_label_geometry_changed")
+    # A boolean survives both float conversion and equality against 0 or 1.
+    for vectors in (label["forces_ev_per_angstrom"], mapped):
+        if not isinstance(vectors, (list, tuple)) or any(
+            not isinstance(vector, (list, tuple))
+            or not all(_finite_quantity(value) for value in vector)
+            for vector in vectors
+        ):
+            raise MlpError("aimd_label_invalid_force_component", label["frame_id"])
     forces = np.asarray(label["forces_ev_per_angstrom"], dtype=float)
     if forces.shape != (n, 3) or not np.array_equal(forces[order], np.asarray(mapped)):
         raise MlpError("aimd_label_mapped_forces_mismatch")
@@ -208,10 +220,13 @@ def import_aimd_labels(
             raise MlpError("aimd_frame_identity_mismatch", frame_id)
         if (
             label["scf_status"] != "converged"
+            or label.get("electronic_converged", True) is not True
             or label["method_ref"] != report["method_ref"]
             or label["energy_kind"] != report["energy_kind"]
         ):
             raise MlpError("aimd_label_method_or_scf_mismatch", frame_id)
+        if not _finite_quantity(label["energy_ev"]):
+            raise MlpError("aimd_label_invalid_energy", frame_id)
         origin = source.get("trajectory_id") or source["task_ref"]
         if planned is not None:
             proposal = planned[frame_id]

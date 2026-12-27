@@ -558,6 +558,24 @@ When `record_stress=true`, score records include `stress_tensile_ev_per_angstrom
 - For AIMD feedback, call `ml-train/ml_train_mlp` through `chem_compute_call_tool`. Use `import_aimd` with the label report path and SHA-256, the matching frame bindings and an explicit energy reference. Keep the original parent and trajectory split. Pass `feedback_plan` and `previous_import` for cumulative results, and check the missing and rejected frame IDs before fitting. Use `fit` on the desired splits and `validate` on unseen trajectories. Keep each fit receipt and model SHA-256 together. Pass independent validation receipts in `independent_holdouts` during fine-tuning. For `fine_tune_overlaps_prior_holdout`, remove overlapping training sources and rebuild the split.
 - For local CPU CHGNet, set `checkpoint_every_epochs` on `fit` to publish model weights, Adam moments, the completed epoch and both RNG states. Optional `settings.learning_rate_decay` uses PyTorch StepLR with an explicit epoch interval and gamma. The completed-epoch checkpoint retains its scheduler state and effective rate. Retrying the same request in its original evidence directory restores the latest complete epoch with the same ordered labels, seed, learning-rate policy, runtime and thread environment. The unfinished interval repeats. For damage, restore the affected file from a verified copy or repeat in a fresh evidence directory. Check `training_recovery.resumed_epochs` and retain `optimizer_checkpoint`. Without epoch checkpoints, recovery starts from `training_receipt` if the completed training stage exists. The optional `training_checkpoint_sha256` pins that completed stage. [PyTorch 2.5 StepLR](https://docs.pytorch.org/docs/2.5/generated/torch.optim.lr_scheduler.StepLR.html)
 
+### Partial DFT returns
+
+Use the same ordered geometry, method, charge and spin to identify a label.
+Record exact structure aliases with `duplicate_of` in the screening pool. Keep
+the geometry and identity of a dissociated candidate for separate analysis.
+Exclude it from the intact species' energy balance. In an AIMD bind report,
+keep failed SCF labels in `rejected` and absent outputs in `missing_frame_ids`.
+Supply bindings for `accepted` only. A partial import can feed the next step
+for the returned frames. Reconcile outstanding IDs before requesting more DFT.
+
+When `scf_status` is `converged`, any explicit `electronic_converged` must be
+true. Supply finite JSON numbers for total energy in eV and every raw and
+mapped force component in eV/angstrom. For a conflicting SCF flag or an
+invalid quantity, check the native log, regenerate the bind report and pin
+its new digest before retrying. Do not coerce booleans or numeric strings.
+Re-import old reports to apply these checks. Keep the native log hash as
+well as the frame artifact hash when they identify different files.
+
 ```json mcp=ml_train_mlp case=epoch_checkpoint
 {
   "project_root": "<project root>",

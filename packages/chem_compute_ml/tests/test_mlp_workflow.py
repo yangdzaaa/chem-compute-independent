@@ -3296,11 +3296,43 @@ def test_fitting_replay_after_lost_publication_acknowledgement(tmp_path, monkeyp
         assert environment_changed["training_environment"]["threads"]["OPENBLAS_NUM_THREADS"] == "2"
 
 
+def test_partial_aimd_import_keeps_raw_forces_and_distinct_failures(tmp_path, monkeypatch):
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    manifest = _manifest([2.48, 2.54, 2.65])
+    good, failed, missing = manifest["frames"]
+    label = _label(good, 0)
+    report = _md_bind(manifest, [label, dict(_label(failed, 1), scf_status="failed")])
+    assert report["status"] == "partial"
+    request = dict(
+        operation="import_aimd",
+        report=_source(tmp_path / "partial.json", report),
+        bindings=[dict(frame_id=good["frame_id"], parent_id="parent", trajectory_id="segment",
+                       split="train", electronic_state=STATE)],
+        energy_reference="fixture-zero",
+    )
+    arguments = dict(project_root=str(tmp_path), output_dir=str(tmp_path), request=request)
+    imported = mlp_workflow.run_mlp_workflow(arguments, project=tmp_path)
+    assert imported["status"] == "partial"
+    result = json.loads(Path(imported["receipt"]["path"]).read_bytes())["result"]
+    assert result["missing_frame_ids"] == [missing["frame_id"]]
+    assert [row["frame_id"] for row in result["rejected"]] == [failed["frame_id"]]
+    frame, = result["frames"]
+    assert frame["frame_id"] == good["frame_id"]
+    assert frame["forces"] == label["forces_ev_per_angstrom"][::-1]
+    assert (frame["force_basis"], frame["force_unit"]) == ("raw", "eV/angstrom")
+    replay = mlp_workflow.run_mlp_workflow(arguments, project=tmp_path)
+    assert replay["reused"] and replay["receipt"] == imported["receipt"]
+
+
 @pytest.mark.parametrize(
     "fault,code",
     [
         ("wrong_mapping", "aimd_label_atom_mapping_invalid"),
         ("wrong_force", "aimd_label_mapped_forces_mismatch"),
+        ("boolean_force", "aimd_label_invalid_force_component"),
+        ("string_mapped_force", "aimd_label_invalid_force_component"),
+        ("boolean_energy", "aimd_label_invalid_energy"),
+        ("contradictory_scf", "aimd_label_method_or_scf_mismatch"),
         ("wrong_geometry", "aimd_label_geometry_changed"),
         ("wrong_stress_hash", "aimd_stress_source_digest_mismatch"),
         ("wrong_stress_step", "aimd_stress_source_frame_mismatch"),
@@ -3344,6 +3376,16 @@ def test_label_contract_failures(tmp_path, monkeypatch, fault, code):
         "electronic_state": STATE,
     }
     match fault:
+        case "boolean_force":
+            label["forces_ev_per_angstrom"][0][0] = True
+            accepted["mapped_forces_ev_per_angstrom"][1][0] = 1.0
+        case "string_mapped_force":
+            vector = accepted["mapped_forces_ev_per_angstrom"][0]
+            vector[0] = str(vector[0])
+        case "boolean_energy":
+            label["energy_ev"] = False
+        case "contradictory_scf":
+            label["electronic_converged"] = False
         case "wrong_mapping":
             label["source_to_label_atom_index"] = [0, 1]
         case "wrong_force":
