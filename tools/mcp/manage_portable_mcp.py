@@ -499,6 +499,18 @@ def serialized_activation(handler):
     return call
 
 
+def _check_retirement_queue(retiring: Any) -> None:
+    if not isinstance(retiring, list) or any(
+        not isinstance(binding, dict)
+        or any(not isinstance(binding.get(key), str) or not Path(binding[key]).is_absolute()
+               for key in ("release", "python"))
+        for binding in retiring
+    ):
+        raise _manager_failure(
+            "active_state_invalid_shape", "保留 active-release.json 并核对待清理版本的发行目录和解释器。",
+        )
+
+
 def _read_state(path: Path, *, missing_ok: bool = False) -> dict[str, Any]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -529,6 +541,7 @@ def _read_state(path: Path, *, missing_ok: bool = False) -> dict[str, Any]:
             "active_state_invalid_shape",
             "先将损坏的 active-release.json 移到保留位置。然后使用 activate 重建。",
         )
+    _check_retirement_queue(payload.get("retiring", []))
     return payload
 
 
@@ -652,15 +665,28 @@ def _activate(root: Path, release: Path, python: Path, *, expected_binding: dict
             raise ValueError("invalid_managed_layout")
         if previous.get("shared_skills_root", shared) != shared:
             raise ValueError("managed_shared_skills_root_changed")
-        candidates = [*previous.get("retiring", []), previous.get("previous"), current_before]
+        candidates = [*previous.get("retiring", [])]
+        for key in ("previous", "current"):
+            if previous.get(key) is not None:
+                candidates.append(previous[key])
+        _check_retirement_queue(candidates)
         pending = {item["release"]: item for item in candidates
-                   if item and item["release"] != current["release"]}
+                   if item["release"] != current["release"]}
         state = {"version": "chem.compute.active-release.v1", "current": current,
                  "shared_skills_root": shared, "retiring": list(pending.values())}
         if state != previous:
             _replace_text(path, json.dumps(state, indent=2), prefix=".activate-")
         if pending:
-            _start_retirement(path, current)
+            try:
+                _start_retirement(path, current)
+            except OSError:
+                # The pointer and pending queue are already durable. A later
+                # activation or launch can resume cleanup without reinstalling.
+                return {
+                    **_success_state(state),
+                    "retirement_status": "deferred",
+                    "repair_hint": "新版已生效。下次启动或重新激活同一版本时再尝试清理闲置旧版。",
+                }
         return _success_state(state)
     if previous.get("shared_skills_root"):
         raise ValueError("managed_install_requires_shared_skills")

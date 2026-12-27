@@ -501,6 +501,73 @@ def test_manager_classifies_missing_and_unsupported_manifest_schema(tmp_path):
     assert json.loads(unsupported.stdout)["error_code"] == "manifest_schema_version_unsupported"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="local managed release")
+def test_managed_activation_survives_retirement_launch_failure(tmp_path, monkeypatch, capsys):
+    from tools.mcp import install_portable_mcp as installer
+    from tools.mcp import manage_portable_mcp as manager
+
+    home = tmp_path.resolve()
+    root = home / "manager"
+    first = installer.install(home / "releases/first", managed=True)
+    previous = manager.activate(root, first, Path(sys.executable))["current"]
+    second = installer.install(home / "releases/second", managed=True)
+    pointer = root / "active-release.json"
+
+    def unavailable(*_):
+        raise OSError(errno.EAGAIN, "cannot start cleanup")
+
+    monkeypatch.setattr(manager, "_start_retirement", unavailable)
+    capsys.readouterr()
+    code = manager.main(["activate", "--manager-root", str(root), "--release", str(second)])
+    result = json.loads(capsys.readouterr().out)
+    state = json.loads(pointer.read_text())
+    assert state["current"]["release"] == str(second) and state["retiring"] == [previous]
+    assert code == 0 and result["status"] == "ok" and result["current"] == state["current"]
+    assert result["retirement_status"] == "deferred" and result["repair_hint"]
+    assert first.exists() and "retirement_status" not in state
+    wait = []
+    owners = iter([{first: {1234}}, {first: set()}, {first: set()}])
+    monkeypatch.setattr(manager, "_holders", lambda _: next(owners))
+    monkeypatch.setattr(manager, "_wait_for_exit", lambda pids: wait.append((pids, first.exists())))
+    manager._retire_pending(root)
+    assert wait == [({1234}, True)] and not first.exists() and second.exists()
+    assert json.loads(pointer.read_text()) == {**state, "retiring": []}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="local managed release")
+@pytest.mark.parametrize("key", ["current", "previous"])
+def test_incomplete_binding_cannot_be_queued_for_retirement(tmp_path, monkeypatch, key):
+    from tools.mcp import install_portable_mcp as installer
+    from tools.mcp import manage_portable_mcp as manager
+
+    home = tmp_path.resolve()
+    root = home / "manager"
+    root.mkdir()
+    release = installer.install(home / "releases/second", managed=True)
+    pointer = root / "active-release.json"
+    before = json.dumps({key: {"release": str(home / "releases/first")}})
+    pointer.write_text(before)
+    monkeypatch.setattr(manager, "_start_retirement", lambda *_: pytest.fail("invalid queue"))
+    with pytest.raises(manager.ManagerFailure, match="active_state_invalid_shape"):
+        manager.activate(root, release, Path(sys.executable))
+    assert pointer.read_text() == before
+
+
+@pytest.mark.parametrize("broken", [None, {}, [None], ["path"], [{}], [{"release": []}]])
+def test_damaged_retirement_queue_keeps_pointer_and_returns_json(tmp_path, broken, capsys):
+    from tools.mcp import manage_portable_mcp as manager
+
+    root = tmp_path.resolve() / "manager"
+    root.mkdir()
+    pointer = root / "active-release.json"
+    before = json.dumps({"current": {"release": "/a", "python": "/b"}, "retiring": broken})
+    pointer.write_text(before)
+    assert manager.main(["rollback", "--manager-root", str(root)]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["error_code"] == "active_state_invalid_shape"
+    assert pointer.read_text() == before
+
+
 def test_manager_cli_classifies_rollback_missing_previous_and_bad_state(tmp_path):
     root = tmp_path / "manager"
     root.mkdir()
