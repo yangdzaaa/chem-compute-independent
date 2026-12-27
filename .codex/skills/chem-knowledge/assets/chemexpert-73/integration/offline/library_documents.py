@@ -527,12 +527,12 @@ def stats(db):
     counts["check_xml"] = db.execute(
         "SELECT count(*) FROM documents JOIN current USING(fp) WHERE status!='indexed' AND visibility='available'"
     ).fetchone()[0]
-    counts["local_citations"] = (
-        db.execute("""SELECT count(*) FROM citations c JOIN current r ON c.fp=r.fp
-       JOIN current b ON c.doi=b.doi WHERE r.visibility='available' AND b.kind='paper' AND b.visibility='available' AND c.doi<>''""").fetchone()[
-            0
-        ]
-    )
+    counts["local_citations"] = db.execute(
+        """SELECT count(*) FROM citations c JOIN current r ON c.fp=r.fp
+           WHERE r.visibility='available' AND c.doi<>'' AND EXISTS (
+             SELECT 1 FROM current b WHERE b.kind='paper' AND b.visibility='available' AND b.doi=c.doi
+           )"""
+    ).fetchone()[0]
     if _formula_tables(db):
         counts["mathml"] = db.execute(
             "SELECT coalesce(sum(total),0) FROM math_sources JOIN current USING(fp) WHERE visibility='available'"
@@ -818,9 +818,8 @@ def read(db, record, action, part, other, limit, offset):
             raise ValueError("use other=in or out")
         outgoing = other != "in"
         if outgoing:
-            query = """SELECT c.n,c.ref,c.doi,c.title,r.id AS local_id FROM citations c LEFT JOIN current r
-                 ON r.kind='paper' AND c.doi<>'' AND r.doi=c.doi AND r.visibility='available'
-                 WHERE c.fp=? ORDER BY c.n,r.id"""
+            # Page numbered references before resolving local copies of the same DOI.
+            query = "SELECT n,ref,doi,title FROM citations WHERE fp=? ORDER BY n"
         else:
             query = """SELECT c.n,c.ref,c.doi,r.title,r.id AS local_id FROM citations c JOIN current r
                  ON r.fp=c.fp AND r.visibility='available' WHERE c.doi=? AND c.doi<>'' ORDER BY r.id,c.n"""
@@ -839,6 +838,20 @@ def read(db, record, action, part, other, limit, offset):
                 if linked:
                     item["jats_notices"] = linked
             page.append(item)
+        if outgoing:
+            matches = {item["doi"]: [] for item in page[:limit] if item["doi"]}
+            if matches:
+                placeholders = ",".join("?" for _ in matches)
+                for doi, uid in db.execute(
+                    f"""SELECT doi,id FROM current WHERE kind='paper' AND visibility='available'
+                        AND doi IN ({placeholders}) ORDER BY id""", tuple(matches),
+                ):
+                    matches[doi].append(uid)
+            for item in page[:limit]:
+                ids = matches.get(item["doi"], [])
+                item["local_id"] = ids[0] if len(ids) == 1 else None
+                if len(ids) > 1:
+                    item["local_ids"] = ids
         return finish(page)
     if not part:
         return finish(
