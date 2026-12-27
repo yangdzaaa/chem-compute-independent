@@ -123,6 +123,44 @@ def test_chain_does_not_add_excluded_stages_or_reorder_them(question):
 
 
 @pytest.mark.parametrize("question", [
+    "VASP 弛豫结束后\uff0c不需要静态单点\uff0c直接算频率",
+    "After VASP relaxation, skip the static calculation and compute frequencies",
+    "After VASP relaxation run a single point but skip vibrational frequencies",
+    "Do not optimize. VASP static and frequency only.",
+    "VASP 优化后先算频率再做静态单点",
+])
+def test_excluded_or_reordered_stage_does_not_use_stale_chain(question):
+    from chem_compute_campaign.autonomous_orchestration import orchestrate_autonomous_research
+
+    scope = dict(_chain_scope(), start_on_create=True)
+    old = plan(CHAIN, **scope)
+    result = plan(question, **scope)
+    assert not result.steps
+    assert result.needs_information == ["vasp_workflow_stage_conflict"]
+    stale = AutonomousResearchRequest(research_question=question, steps=old.steps,
+                                      available_resources=scope, execute_requested=True)
+    assert not build_autonomous_research_plan(stale).steps
+    receipt = orchestrate_autonomous_research(stale, lambda *_: pytest.fail("stale workflow launched"))
+    assert receipt.status == "blocked"
+
+
+@pytest.mark.parametrize("suffix", ["只做预览", "仅列出计划", "preview only", "just show the plan"])
+def test_preview_overrides_stale_workflow_start_flag(suffix):
+    from chem_compute_campaign.autonomous_orchestration import orchestrate_autonomous_research
+
+    scope = dict(_chain_scope(), start_on_create=True)
+    question = CHAIN + ", " + suffix
+    result = plan(question, **scope)
+    step, = result.steps
+    assert step.arguments["execute"] is step.arguments["start_on_create"] is False
+    assert scope["start_on_create"] is True
+    stale = AutonomousResearchRequest(research_question=question, steps=plan(CHAIN, **scope).steps,
+                                      available_resources=scope, execute_requested=True)
+    receipt = orchestrate_autonomous_research(stale, lambda *_: pytest.fail("preview launched"))
+    assert receipt.status == "blocked"
+
+
+@pytest.mark.parametrize("question", [
     "同一载体为何一种金属保持分散、另一种聚集\uff0c给比较锚定和聚集的方案",
     "Compare isolated metal anchoring versus aggregation on the same support",
 ])

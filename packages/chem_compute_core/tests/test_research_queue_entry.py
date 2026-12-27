@@ -108,8 +108,9 @@ def _observe_tool_calls(server, monkeypatch, calls):
     monkeypatch.setattr(load_mcp_module('mcp_research_execution'), "invoke_mcp_tool", observed)
 
 
+@pytest.mark.parametrize("explicit_preview", [False, True])
 def test_queue_recipe_preview_does_not_create_queue_or_dispatch_adapters(
-    project, screening_arguments, monkeypatch
+    project, screening_arguments, monkeypatch, explicit_preview
 ):
     server = _fresh_server(monkeypatch)
     adapters = []
@@ -123,9 +124,10 @@ def test_queue_recipe_preview_does_not_create_queue_or_dispatch_adapters(
     calls = []
     _observe_tool_calls(server, monkeypatch, calls)
 
-    result = server.chem_compute_research_orchestrate(
-        {**screening_arguments, "execute": False}
-    )
+    params = {**screening_arguments, "execute": explicit_preview}
+    if explicit_preview:
+        params["research_question"] += " preview only"
+    result = server.chem_compute_research_orchestrate(params)
 
     assert result["status"] == "planned"
     assert result["plan"]["execution_backend"] == "queue"
@@ -136,6 +138,29 @@ def test_queue_recipe_preview_does_not_create_queue_or_dispatch_adapters(
     assert all(item["preview"] for item in result["stage_receipts"])
     assert adapters == calls == []
     assert not list((project / ".chem-compute").rglob("*.sqlite3"))
+
+
+def test_legacy_preview_queue_cannot_be_resumed_for_dispatch(project, screening_arguments, monkeypatch):
+    from chem_compute_campaign import research_goal_classification
+
+    server = _fresh_server(monkeypatch)
+    calls = []
+    _observe_tool_calls(server, monkeypatch, calls)
+    # Recreate a waiting record from a client that ignored the explicit preview.
+    with monkeypatch.context() as legacy:
+        legacy.setattr(research_goal_classification, "preview_only", lambda _: False)
+        queued = server.chem_compute_research_orchestrate({
+            **screening_arguments, "execute": True, "dispatch_limit": 0,
+            "research_question": screening_arguments["research_question"] + " preview only",
+        })
+    assert queued["status"] == "waiting" and queued["resume_token"]
+    store = ResearchPlanStore(project)
+    saved = store.read(queued["plan_id"])
+    blocked = _continue(server, project, queued, execute=True)
+    assert blocked["status"] == "blocked"
+    assert "read_only_request_excludes_execution" in blocked["blockers"]
+    assert calls == []
+    assert store.read(queued["plan_id"]) == saved
 
 
 def test_enqueued_plan_resumes_in_worker_and_pause_retains_completed_screening_stage(

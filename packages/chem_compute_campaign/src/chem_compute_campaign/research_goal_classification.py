@@ -38,17 +38,46 @@ _EXCLUDED_RUN = re.compile(
 )
 
 
-def _vasp_stage_order(goal: str) -> list[str]:
-    """Identify the supported continuation in order, coalescing 'static single point'."""
+def preview_only(question: str) -> bool:
+    """An explicit preview limits execution even when reusing a saved resource scope."""
+    return bool(re.search(
+        r"(?:只|仅)(?:做|需|要|列出|给出|生成|看)?(?:预览|计划|方案)|"
+        r"\b(?:(?:preview|plan)\s+only|(?:just|only)\s+(?:show\s+(?:the\s+)?plan|preview)|dry[- ]run)\b",
+        question, re.I,
+    ))
+
+
+_STAGE_EXCLUSION = re.compile(
+    r"(?:不(?:要|用|需要|再|必)?|无需|跳过|略过|取消|省略|别|禁止)\s*"
+    r"(?:(?:再|重新)?(?:做|算|跑|计算|进行|运行))?\s*(?:结构|几何|振动)?\s*$|"
+    r"\b(?:skip|omit|without|exclude|no|do not|don['\u2019]t|never)\s+"
+    r"(?:(?:the|a|an|performing|running|calculating|compute|calculate|geometry|vibrational)\s+)*$"
+)
+
+
+def _vasp_stages(goal: str) -> tuple[list[str], bool]:
+    """Read stage order and exclusions together before removing negated method names."""
     stages = []
+    excluded = False
     for match in re.finditer(
         r"(?P<relax>优化|弛豫|\b(?:relax(?:ed|ation)?|optimi[sz](?:ation|ed|e))\b)|"
         r"(?P<static>静态|单点|\b(?:static|single[- ]point)\b)|"
         r"(?P<frequency>频率|\bfrequenc(?:y|ies)\b)", goal,
     ):
+        if _STAGE_EXCLUSION.search(goal[max(0, match.start() - 64):match.start()]):
+            excluded = True
         if match.lastgroup and (not stages or stages[-1] != match.lastgroup):
             stages.append(match.lastgroup)
-    return stages
+    return stages, excluded
+
+
+def research_execution_conflict(question: str) -> str | None:
+    """Recheck explicit restrictions on previously persisted plans before dispatch."""
+    if preview_only(question):
+        return "read_only_request_excludes_execution"
+    if "vasp" in question.casefold() and "requested_stages" in _classify_goal(question).target_system:
+        return "vasp_workflow_stage_conflict"
+    return None
 
 
 def _operation_kind(goal: str) -> str | None:
@@ -88,8 +117,8 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
     ):
         goal += " thermochemistry"
     if _goal_has_term(goal, "vasp"):
-        stages = _vasp_stage_order(goal)
-        if stages == ["relax", "static", "frequency"]:
+        stages, excluded = _vasp_stages(user_goal_text.casefold())
+        if not excluded and stages == ["relax", "static", "frequency"]:
             return _GoalClassification("vasp_relax_static_frequency", "relax → static → frequency",
                                        {"system_class": "periodic_solid"}, ["structure", "energy", "frequencies"])
         if len(set(stages)) == 3:
@@ -550,6 +579,8 @@ def _goal_has_term(goal: str, term: str) -> bool:
 def _ambiguity_flags(classification: _GoalClassification) -> list[str]:
     if classification.research_task_kind != "ambiguous":
         return []
+    if "requested_stages" in classification.target_system:
+        return ["vasp_workflow_stage_conflict"]
     return [
         "target_system_missing",
         "target_property_missing",

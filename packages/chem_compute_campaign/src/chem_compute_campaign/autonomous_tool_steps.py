@@ -20,7 +20,11 @@ from chem_compute_campaign.autonomous_analysis_scope import (
 )
 from chem_compute_campaign.autonomous_models import AutonomousResearchRequest, AutonomousToolStep
 from chem_compute_campaign.autonomous_values import _scope_string, _unique_strings
-from chem_compute_campaign.research_goal_classification import _EXCLUDED_RUN, _positive_goal
+from chem_compute_campaign.research_goal_classification import (
+    _EXCLUDED_RUN,
+    _positive_goal,
+    preview_only,
+)
 
 _PROJECT_OPERATIONS = {
     "scheduler_status", "project_status", "project_recovery", "input_check",
@@ -63,6 +67,8 @@ def _vasp_chain(
         missing.append("explicit_stage_incar_parameters_required")
     if missing:
         return [], missing
+    if preview_only(request.research_question):
+        start = False
     context = {"project_root": root, "workflow_id": workflow}
     branch = {"engine": "vasp", "stages": deepcopy(stages)}
     if target := _scope_string(scope, "target", "cluster"):

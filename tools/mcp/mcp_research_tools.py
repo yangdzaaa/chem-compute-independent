@@ -74,6 +74,7 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
         build_autonomous_research_plan,
         orchestrate_autonomous_research,
     )
+    from chem_compute_campaign.research_goal_classification import preview_only
     from chem_compute_campaign.workflow_recipe_registry import get_default_workflow_recipe_registry
     from chem_compute_ops.research_plan_store import ResearchPlanStore
 
@@ -109,12 +110,13 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
         if not resources:
             raise ValueError("available_resources must describe the allowed resource scope")
         resources.setdefault("project_root", project_root)
+        question = str(arguments.get("research_question") or "")
         request = AutonomousResearchRequest(
-            research_question=str(arguments.get("research_question") or ""),
+            research_question=question,
             characterization=arguments.get("characterization") or "",
             materials=[str(item) for item in arguments.get("materials") or []],
             available_resources=resources,
-            execute_requested=arguments.get("execute") is True,
+            execute_requested=arguments.get("execute") is True and not preview_only(question),
             recipe_id=recipe_id,
             recipe_inputs=recipe_inputs,
             planning_context={
@@ -485,6 +487,7 @@ def chem_compute_research_continue(arguments: JsonDict, *, observe_only: bool = 
         AutonomousToolStep,
         continue_autonomous_research,
     )
+    from chem_compute_campaign.research_goal_classification import research_execution_conflict
     from chem_compute_campaign.workflow_recipe_registry import (
         get_default_workflow_recipe_registry,
         validate_recipe_inputs,
@@ -522,6 +525,8 @@ def chem_compute_research_continue(arguments: JsonDict, *, observe_only: bool = 
                         "plan": _research_plan_view(plan),
                         "side_effects_executed": False,
                     }
+                if not observe_only and (conflict := research_execution_conflict(str(plan.get("research_question") or ""))):
+                    return _research_blocked(conflict, plan=_research_plan_view(plan))
                 return _run_queued_research(
                     store,
                     plan,

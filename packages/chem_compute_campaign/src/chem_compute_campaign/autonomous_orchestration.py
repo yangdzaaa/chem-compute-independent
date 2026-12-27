@@ -146,6 +146,10 @@ from chem_compute_campaign.autonomous_values import (
 from chem_compute_campaign.autonomous_values import (
     _validate_json_value as _validate_json_value,
 )
+from chem_compute_campaign.research_goal_classification import (
+    _classify_goal,
+    research_execution_conflict,
+)
 from chem_compute_campaign.workflow_recipe_registry import (
     PROJECT_TOOL_ALLOWLIST,
     RecipeParameterSource,
@@ -208,7 +212,6 @@ def _candidate_selection(step: AutonomousToolStep, result: dict[str, Any]) -> di
 
 def _is_bound_sweep(request: AutonomousResearchRequest, step: AutonomousToolStep) -> bool:
     from chem_compute_campaign.autonomous_tool_steps import _selectivity_step, _wants_selectivity
-    from chem_compute_campaign.research_goal_classification import _classify_goal
 
     return (
         step.tool_name == "chem_compute_campaign_plan_followups"
@@ -691,6 +694,15 @@ def orchestrate_autonomous_research(
     """Advance independent branches while isolating failed data and uncertain jobs."""
     completed = {step.step_id: step for step in initial_completed_steps}
     plan_id = plan_id or _plan_id_for_request(request)
+    # A saved plan may predate the intent checks. Validate before dispatching any branch.
+    if (request.execute_requested or request.steps) and (
+        conflict := research_execution_conflict(request.research_question)
+    ):
+        return AutonomousRunReceipt(
+            status="blocked", plan_id=plan_id, completed_steps=list(completed.values()),
+            blockers=[conflict],
+            next_action="Review the requested stages and execution intent before creating a new plan.",
+        )
     registry: WorkflowRecipeRegistry | None = None
     recipe: WorkflowRecipe | None = None
     workflow_plan: WorkflowPlan | None = None

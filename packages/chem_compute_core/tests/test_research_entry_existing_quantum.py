@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,30 @@ from chem_compute_campaign.autonomous_orchestration import (
 from chem_compute_ops.research_plan_store import ResearchPlanStore
 
 pytest_plugins = ["test_project_execution_flow"]
+
+
+@pytest.mark.parametrize("suffix", ["只做预览", "just show the plan", "dry-run"])
+def test_preview_words_override_stored_workflow_launch_flags(project, monkeypatch, suffix):
+    server, args, _ = project
+    params = skill_example("chem-real-compute-orchestration", "chem_compute_research_orchestrate",
+                           case="continue_vasp_chain", reference="workflows.md")
+    params.update(project_root=args["project_root"], execute=True)
+    params["research_question"] += " " + suffix
+    params["available_resources"]["start_on_create"] = True
+    monkeypatch.setattr(load_mcp_module("mcp_research_execution"), "invoke_mcp_tool",
+                        lambda *a, **kw: pytest.fail("preview invoked a tool"))
+    result = server.chem_compute_research_orchestrate(params)
+    assert result["status"] == "planned" and result["execution_skipped_reason"] == "preview_only"
+    assert result["resume_token"] is None and result["side_effects_executed"] is False
+    assert "execute=true" not in result["next_action"]
+    step, = result["plan"]["steps"]
+    assert step["arguments"]["start_on_create"] is step["arguments"]["execute"] is False
+    saved = ResearchPlanStore(Path(args["project_root"])).read(result["plan_id"])
+    expected = deepcopy(step)
+    for stage in expected["arguments"]["branches"][0]["stages"]:
+        stage["remote_workdir"] = "[redacted]"
+    assert saved["steps"] == [expected]
+    assert saved["redacted_step_ids"] == [step["step_id"]]
 
 
 def test_doscar_skill_reads_only_requested_source_and_refreshes_changed_curve(project):

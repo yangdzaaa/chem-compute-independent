@@ -47,6 +47,7 @@ from chem_compute_campaign.research_decision import (
     build_research_question_from_mission,
     route_specs_for_question,
 )
+from chem_compute_campaign.research_goal_classification import preview_only
 from chem_compute_campaign.workflow_recipe_registry import (
     WorkflowRecipeRegistry,
     get_default_workflow_recipe_registry,
@@ -60,6 +61,9 @@ def build_autonomous_research_plan(
     recipe_registry: WorkflowRecipeRegistry | None = None,
 ) -> AutonomousResearchPlan:
     """Translate a user request into an internal, deterministic project-tool chain."""
+    preview = preview_only(request.research_question)
+    if preview and request.execute_requested:
+        request = request.model_copy(update={"execute_requested": False})
     registry = recipe_registry or get_default_workflow_recipe_registry()
     recipe = (
         registry.recipe(request.recipe_id, mode="preview", inputs=request.recipe_inputs)
@@ -289,8 +293,19 @@ def build_autonomous_research_plan(
             needs_information.append("composite_execution_route_unavailable")
     if request.steps and preconditions:
         steps = []
+    if "vasp_workflow_stage_conflict" in question.ambiguity_flags:
+        steps = []
+        needs_information = ["vasp_workflow_stage_conflict"]
+    if preview and request.steps and any(
+        step.arguments.get("execute") is True or step.arguments.get("start_on_create") is True
+        for step in steps
+    ):
+        steps = []
+        needs_information.append("read_only_request_excludes_execution")
     if _forbids_submission(request.research_question) and any(
         step.tool_name not in {"chem_compute_project_analyze", "chem_compute_project_status", "chem_compute_project_free_energy"}
+        and not (preview and automatic and step.tool_name == "chem_compute_project_workflow"
+                 and step.arguments.get("execute") is False and step.arguments.get("start_on_create") is False)
         and not (automatic and sweep and step.tool_name == "chem_compute_campaign_plan_followups")
         and not (step.tool_name in {"chem_compute_project_prepare", "chem_compute_project_recover"}
                  and step.arguments.get("execute") is False)
@@ -298,7 +313,9 @@ def build_autonomous_research_plan(
     ):
         steps = []
         needs_information.append("read_only_request_excludes_execution")
-    if preconditions or "read_only_request_excludes_execution" in needs_information:
+    if preconditions or preview or {"vasp_workflow_stage_conflict", "read_only_request_excludes_execution"}.intersection(
+        needs_information
+    ):
         route_candidates = [route.model_copy(update={"execution_available": False}) for route in route_candidates]
     planning_steps = _build_planning_steps(
         request,
@@ -669,6 +686,13 @@ def _clarification_requests_for_information(
             )
             answer_type = "selection"
             required_for = ["identify-question", "route-selection"]
+        elif reason_code == "vasp_workflow_stage_conflict":
+            question = (
+                "当前工作流按弛豫、静态单点、频率的顺序接续。请求已排除阶段或改变顺序。"
+                "请按实际需要单独选择下一步和相应输入结构。"
+            )
+            answer_type = "selection"
+            required_for = ["route-selection"]
         elif reason_code == "site_comparison_required":
             question = (
                 "请提供同一载体、方法和能量定义的 free_energy 数据。用 site_comparison 指明载体及各元素"
