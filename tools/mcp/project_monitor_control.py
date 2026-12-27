@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -36,6 +37,7 @@ from project_monitor_store import (
     _worker_receipt,
 )
 from project_monitor_values import (
+    MAX_RUNTIME_SECONDS,
     _json_bytes,
     _parse_utc_timestamp,
     _recoverable_monitor,
@@ -120,6 +122,24 @@ def _update_monitor(directory: Path, arguments: JsonDict) -> JsonDict:
         }
 
 
+def _explicit_renewal(state: JsonDict, arguments: JsonDict) -> bool:
+    """Only an explicit, bounded recover can reopen an expired observation."""
+    if state.get("status") != "expired" or "max_seconds" not in arguments:
+        return False
+    if state.get("completion_reason") != "deadline_reached" or state.get("task_complete") is not False:
+        return False
+    if set(arguments) - {"action", "monitor_id", "project_root", "evidence_root", "max_seconds"}:
+        raise ValueError("monitor_renewal_only_accepts_max_seconds")
+    if (state.get("monitor_id") != arguments.get("monitor_id")
+            or state.get("project_root") != str(Path(arguments["project_root"]).resolve())):
+        raise ValueError("monitor_renewal_binding_mismatch")
+    duration = arguments["max_seconds"]
+    minimum = max(60, state["settings"]["poll_seconds"])
+    if type(duration) is not int or not minimum <= duration <= MAX_RUNTIME_SECONDS:
+        raise ValueError("monitor_max_seconds_out_of_range")
+    return True
+
+
 def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) -> JsonDict:
     action = str(arguments.get("action") or "").strip().lower()
     if read_only and action not in {"status", "snapshot"}:
@@ -138,7 +158,7 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
     if action not in {"recover", "stop", "acknowledge"} and not read_only:
         state = _refresh_worker_state(directory, state)
     if action == "recover":
-        if not _recoverable_monitor(state):
+        if not _recoverable_monitor(state) and not _explicit_renewal(state, arguments):
             return {
                 "status": "not_recoverable",
                 "monitor_id": monitor_id,
@@ -148,7 +168,8 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
         with _file_lock(directory / "recovery.lock"):
             alive = _worker_is_alive(directory)
             state = _read_state(directory)
-            if not _recoverable_monitor(state):
+            renew = _explicit_renewal(state, arguments)
+            if not _recoverable_monitor(state) and not renew:
                 return {
                     "status": "not_recoverable",
                     "monitor_id": monitor_id,
@@ -167,6 +188,15 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
             if reason := _recovery_binding_error(state):
                 return {"status": "blocked", "monitor_id": monitor_id, "reason": reason,
                         "can_promote_to_success": False}
+            renewal = {}
+            if renew:
+                previous = state["deadline"]
+                state["settings"]["max_seconds"] = arguments["max_seconds"]
+                state["deadline"] = time.time() + arguments["max_seconds"]
+                for key in ("completion_reason", "delivery_deadline", "delivery_finished_at", "task_complete"):
+                    state.pop(key, None)
+                renewal = {"previous_deadline": previous, "deadline": state["deadline"],
+                           "remote_job_changed": False}
             try:
                 state.update(
                     status=_recovering_status(state),
@@ -181,7 +211,8 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
                 _atomic_json(directory / "state.json", state)
                 return {"status": "failed", "monitor_id": monitor_id, "error": state["error"]}
             _append_registry_event(directory, action="recovered", pid=pid)
-            return {"status": "recovered", "monitor_id": monitor_id, "pid": pid, "can_promote_to_success": False}
+            return {"status": "recovered", "monitor_id": monitor_id, "pid": pid,
+                    "can_promote_to_success": False, **renewal}
     if action == "status":
         if not read_only:
             _refresh_notification_delivery(directory, state)

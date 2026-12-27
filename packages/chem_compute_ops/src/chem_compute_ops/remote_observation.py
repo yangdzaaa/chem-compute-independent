@@ -143,6 +143,8 @@ def compact_process_result(result: JsonDict) -> JsonDict:
             receipt.update(status="failed", failure_class="scheduler_command_timeout")
         elif receipt["exit_code"] is not None and (type(receipt["exit_code"]) is not int or receipt["exit_code"] != 0):
             receipt.update(status="failed", failure_class="scheduler_command_exit_nonzero")
+        elif result.get("blockers"):
+            receipt.update(status="failed", failure_class=receipt["failure_class"] or "scheduler_command_blocked")
     return receipt
 
 def parse_scontrol_jobs(stdout: str) -> list[JsonDict]:
