@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import tomllib
 from pathlib import Path
 
@@ -32,7 +33,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="codex_ops_list_mcp_config",
-            description="List Codex MCP server blocks from config.toml.",
+            description="List top-level Codex MCP server names from valid TOML, omitting settings and subtables.",
             input_schema=object_schema({}),
             handler=codex_ops_list_mcp_config,
         ),
@@ -49,8 +50,8 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="codex_ops_check_wrapper",
-            description="Check whether a Codex MCP wrapper exists in the local MCP root.",
-            input_schema=object_schema({"script": {"type": "string"}}, required=["script"]),
+            description="Check a regular wrapper file inside the local MCP root.",
+            input_schema=object_schema({"script": {"type": "string", "pattern": r"\S"}}, required=["script"]),
             handler=codex_ops_check_wrapper,
         ),
         ToolSpec(
@@ -82,18 +83,17 @@ def codex_ops_profile(_arguments: JsonDict) -> JsonDict:
 
 
 def codex_ops_list_mcp_config(_arguments: JsonDict) -> JsonDict:
-    text = (
-        CODEX_CONFIG.read_text(encoding="utf-8", errors="replace") if CODEX_CONFIG.exists() else ""
-    )
-    servers = []
-    for line in text.splitlines():
-        stripped = line.strip()
-        if (
-            stripped.startswith("[mcp_servers.")
-            and stripped.endswith("]")
-            and not stripped.endswith(".env]")
-        ):
-            servers.append(stripped.removeprefix("[mcp_servers.").removesuffix("]"))
+    # Header-like text can occur inside private multiline values. Only expose
+    # actual server table names, never lines of unparsed configuration.
+    try:
+        tables = tomllib.loads(CODEX_CONFIG.read_text(encoding="utf-8")).get("mcp_servers", {})
+    except FileNotFoundError:
+        tables = {}
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError):
+        tables = None
+    if not isinstance(tables, dict) or not all(isinstance(value, dict) for value in tables.values()):
+        return {"status": "format_error", "config_path": str(CODEX_CONFIG), "server_count": 0, "servers": []}
+    servers = list(tables)
     return {
         "status": "ok",
         "config_path": str(CODEX_CONFIG),
@@ -134,12 +134,24 @@ def codex_ops_list_skills(arguments: JsonDict) -> JsonDict:
 def codex_ops_check_wrapper(arguments: JsonDict) -> JsonDict:
     script = str(arguments["script"])
     path = CODEX_MCP_ROOT / script
+    try:
+        if not path.is_relative_to(CODEX_MCP_ROOT) or ".." in path.parts:
+            raise ValueError("outside wrapper directory")
+        resolved = path.resolve()
+        if not resolved.is_relative_to(CODEX_MCP_ROOT.resolve()):
+            raise ValueError("outside wrapper directory")
+        info = resolved.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        info = None
+    except (ValueError, RuntimeError):
+        return {"status": "invalid", "script": script, "exists": None, "size": None}
+    exists = info is not None and stat.S_ISREG(info.st_mode)
     return {
-        "status": "ok" if path.exists() else "missing",
+        "status": "ok" if exists else "missing",
         "script": script,
         "path": str(path),
-        "exists": path.exists(),
-        "size": path.stat().st_size if path.exists() else None,
+        "exists": exists,
+        "size": info.st_size if exists else None,
     }
 
 
