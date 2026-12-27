@@ -1,6 +1,5 @@
 """Local collection preserves existing outputs and rejects conflicts before copying."""
 
-import builtins
 import json
 import os
 from hashlib import sha256
@@ -334,7 +333,7 @@ def test_local_collection_exclusive_leaf_creation_preserves_a_concurrent_user_fi
     name = "OUTCAR" if engine == "vasp" else "job.log"
     _write(case.source / name, b"new collected bytes\n")
     target = case.destination / name
-    open_file = builtins.open
+    open_file = Path.open
     appeared = []
 
     def racing_open(path, mode="r", *args, **kwargs):
@@ -349,7 +348,7 @@ def test_local_collection_exclusive_leaf_creation_preserves_a_concurrent_user_fi
             appeared.append((target.read_bytes(), target.stat().st_mtime_ns))
         return open_file(path, mode, *args, **kwargs)
 
-    monkeypatch.setattr(builtins, "open", racing_open)
+    monkeypatch.setattr(Path, "open", racing_open)
     handler = (
         case.server.remote_collect_vasp_artifacts
         if engine == "vasp"

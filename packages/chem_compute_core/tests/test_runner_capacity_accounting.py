@@ -20,7 +20,7 @@ from chem_compute_core import (
     RunnerQueueStatus,
 )
 
-from .test_postgresql_runner_registry_authority import _registry, _request, _ticket
+from .test_postgresql_runner_registry_authority import _inserted_row, _registry, _request, _ticket
 
 TERMINAL = [RunnerQueueState.COMPLETED, RunnerQueueState.FAILED, RunnerQueueState.CANCELLED]
 ACTIVE = [s for s in RunnerQueueState if s not in TERMINAL]
@@ -107,6 +107,8 @@ class TransactionConnection:
             # The preceding capacity reservation committed before submission.
             self.working = list(self.database.snapshot())
         assert self.working is not None, "write without a run lookup"
+        if statement.startswith("INSERT"):
+            self.row = _inserted_row(statement, params)
         if ".runner_dispatch_intents" in statement:
             if statement.startswith("INSERT"):
                 assert params[0] not in self.working[3]
@@ -131,6 +133,7 @@ class TransactionConnection:
                 self.working[0][params[-1]][field] = value
             stage = "dispatch-write"
         elif ".runner_registrations" in statement:
+            self.row = {"runner_id": params[-1]}
             if "current_load = current_load + 1" in statement:
                 self.working[1] += 1
                 self.working[2] -= 1
@@ -142,6 +145,7 @@ class TransactionConnection:
             pytest.fail(f"unexpected SQL: {statement}")
         if self.fail_at == stage:
             raise OSError(f"synthetic {stage} failure")
+        self.rowcount = 1
 
     def fetchone(self):
         return self.row

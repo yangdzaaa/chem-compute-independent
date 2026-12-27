@@ -16,6 +16,7 @@ from chem_compute_core import (
 
 from .test_postgresql_runner_registry_authority import (
     _Connection,
+    _inserted_row,
     _RecordingEngineRunner,
     _registry,
     _request,
@@ -67,19 +68,27 @@ class FakeConnection(_Connection):
         self.cursor_instance.execute = self.execute
         self.runner_row = self.cursor_instance.row
         self.receipt_inserted = False
+        self.run_id = None
 
     def execute(self, sql, params):
         self.commands.append((sql, params))
         command = sql.lstrip()
-        if "pg_try_advisory_xact_lock" in command:
+        if command.startswith("INSERT"):
+            self.cursor_instance.row = _inserted_row(sql, params)
+        elif "pg_try_advisory_xact_lock" in command:
             self.cursor_instance.row = {"acquired": True}
         elif "WHERE dispatch_claim_id =" in command:
             self.cursor_instance.row = None
+        elif "WHERE run_id =" in command and command.startswith("SELECT"):
+            self.cursor_instance.row = self.runner_row if params == (self.run_id,) else None
         elif ".runner_registrations" in command:
             self.cursor_instance.row = self.runner_row
+        if command.startswith("UPDATE"):
+            self.cursor_instance.rowcount = 1
         # A bound claim reserves capacity in a separate transaction before
         # submit. Inject these failures only in the receipt transaction.
         if command.startswith("INSERT") and ".runner_dispatches " in command:
+            self.run_id = self.cursor_instance.row["run_id"]
             self.receipt_inserted = True
             stage = "insert"
         elif command.startswith("DELETE") and ".runner_dispatch_intents " in command:

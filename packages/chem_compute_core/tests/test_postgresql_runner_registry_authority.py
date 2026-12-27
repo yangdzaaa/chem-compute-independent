@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -27,6 +28,16 @@ from chem_compute_core.runner_dispatcher import (
 )
 
 from chem_compute_core import postgresql_runner_registry as registry_module
+
+
+def _inserted_row(sql: str, params: tuple[Any, ...]) -> dict[str, Any]:
+    """Project actual INSERT bindings as a RealDictCursor would for RETURNING."""
+    columns = sql.split("(", 1)[1].split(")", 1)[0].split(",")
+    values = dict(zip((key.strip() for key in columns), params, strict=True))
+    if values.get("dispatch_receipt") is not None:
+        values["dispatch_receipt"] = json.loads(values["dispatch_receipt"])
+    returning = sql.split("RETURNING", 1)[1]
+    return {key.strip(): values[key.strip()] for key in returning.split(",")}
 
 
 class _Cursor:

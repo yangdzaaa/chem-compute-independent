@@ -131,9 +131,7 @@ def test_later_correct_response_can_recover_after_invalid_observation(
 
 @pytest.mark.parametrize("operation", ["observe", "cancel"])
 def test_unknown_run_never_reaches_engine(lifecycle_case, monkeypatch, operation):
-    dispatcher, runner, connection, _ = lifecycle_case
-    if connection:
-        connection.cursor_instance.row = None
+    dispatcher, runner, _, _ = lifecycle_case
     monkeypatch.setattr(runner, "get_status", lambda _run: pytest.fail("unexpected engine poll"))
     monkeypatch.setattr(runner, "cancel", lambda _run: pytest.fail("unexpected engine cancel"))
     with pytest.raises(ValueError, match="not found"):
