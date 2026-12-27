@@ -35,6 +35,23 @@ Use `chem_compute_project_*` or the applicable domain tool first for every MD op
 
 For multiple saved MD analyses use `chem_compute_project_tasks` with `view=results` and `task_ids`. Review available sampling and MSD fit diagnostics, units and limitations. A stored candidate diffusion coefficient requires separate scientific review. Reanalyze changed trajectories before comparing them.
 
+已有 GROMACS 轨迹和匹配 TPR 时，可先预览以下 MSD 分析。换成项目实际目录、目标、静态原子组和采样范围。工作台改动 MDP 后要重新编译将要运行的 TPR，保留已有轨迹对应的原始 TPR。项目入口的 `deffnm` 放在 `analyze_arguments`。使用受支持的 GROMACS 2025 或更新稳定版，核对输出步距、轨迹连续性、跨周期位移和漂移。以下短窗口只演示参数传递。拟合区间相对各时间原点，不能超过最大滞后。比较多个窗口的斜率和独立块误差，弹道段不能用来报告扩散系数。已有带单位的 MSD 序列可直接使用 `md_analysis_diffusion_from_msd`。
+
+```json mcp=chem_compute_project_analyze case=trajectory_msd_preview
+{
+  "project_root": "/absolute/project", "task_id": "md-msd-demo",
+  "engine": "md", "backend": "remote", "target": "cluster",
+  "remote_root": "/scratch/project", "remote_workdir": "/scratch/project/calculations/md_01",
+  "tpr_path": "md.tpr", "analyze_arguments": {"deffnm": "nvt"},
+  "analysis_kind": "msd", "analysis_source_path": "short.xtc",
+  "analysis_output_name": "msd.xvg", "analysis_selection": "System",
+  "analysis_start_ps": 0.0, "analysis_end_ps": 0.1,
+  "msd_restart_ps": 0.01, "msd_max_lag_ps": 0.06,
+  "msd_fit_start_ps": 0.01, "msd_fit_end_ps": 0.05,
+  "execution_mode": "assist", "execute": false
+}
+```
+
 Chem Compute MCP is actively improving. Confirm an apparent missing or incomplete capability against live discovery, then use the authorized direct route for ordinary work if it can complete the same operation. Record the exact MCP gap and direct-route outcome as described in `chem-real-compute-orchestration`; keep it separate from MD statistical qualification. `controlled` gates still apply.
 
 For MCP-managed project files, follow the shared layout: local run files in `03_计算/<readable_name>_NN`, remote run files in `calculations/<english_name>_NN`, and analysis outputs in the matching analysis area, all within three directory levels. Retries reuse the bound path; a new continuation is a sibling run. Do not add engine/task-ID/collected/date/UUID wrapper folders or overwrite collected outputs.

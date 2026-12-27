@@ -4,10 +4,12 @@ import json
 
 import pytest
 from chem_compute_core.contracts import (
+    AnalysisResult,
     ArtifactReceipt,
     ArtifactRole,
     ClaimEligibility,
     EvidenceLevel,
+    GateResult,
     GateStatus,
     ParsedResult,
 )
@@ -85,7 +87,10 @@ def test_missing_artifact_identity_does_not_produce_valid_summary():
 
 
 def package(
-    level=EvidenceLevel.AUTHORIZED_REAL_COMPUTE, ceiling=ClaimEligibility.INTERNAL_REVIEW, **data
+    level=EvidenceLevel.AUTHORIZED_REAL_COMPUTE,
+    ceiling=ClaimEligibility.INTERNAL_REVIEW,
+    analysis=None,
+    **data,
 ):
     artifact = ArtifactReceipt(
         artifact_id="artifact",
@@ -111,6 +116,7 @@ def package(
             },
         ),
         evidence_level=level,
+        analysis_result=analysis,
         claim_eligibility_ceiling=ceiling,
     )
 
@@ -154,6 +160,47 @@ def test_mismatching_record_cannot_hide_a_blocked_sampling_gate():
     data = package().model_dump(mode="json")
     data["evidence_record"]["gate_statuses"][0] = "pass"
     with pytest.raises(ValidationError, match="sampling qualification gate status"):
+        TrajectoryEvidencePackage.model_validate(data)
+
+
+def test_overflowed_time_and_passing_analysis_cannot_upgrade_sampling():
+    result = package(
+        time_window_ps=[0, 10**400],
+        analysis=AnalysisResult(
+            task_id="fit",
+            analyzer_id="msd",
+            summary={},
+            gate_results=[
+                GateResult(gate_id="fit.valid", status=GateStatus.PASS, message="linear")
+            ],
+        ),
+    )
+    assert result.evidence_record.gate_statuses == [GateStatus.BLOCKED, GateStatus.PASS]
+    assert result.evidence_record.gate_refs[1].ref_id == "fit.valid"
+    assert "time_window_invalid_or_missing" in result.sampling_qualification_gate.blockers
+    assert result.evidence_record.metadata["time_window_ps"] is None
+    assert result.analysis_result_refs == ["fit"]
+
+
+@pytest.mark.parametrize(
+    "field,value,error",
+    [
+        ("trajectory_artifact_refs", ["wrong"], "trajectory artifacts"),
+        ("evidence_level", "fixture", "level must match"),
+        ("claim_eligibility_ceiling", "background_only", "ceiling must match"),
+    ],
+)
+def test_readback_rejects_relabelled_evidence(field, value, error):
+    data = package().model_dump(mode="json")
+    data[field] = value
+    with pytest.raises(ValidationError, match=error):
+        TrajectoryEvidencePackage.model_validate(data)
+
+
+def test_sampling_gate_identifier_cannot_be_replaced_on_readback():
+    data = package().model_dump(mode="json")
+    data["sampling_qualification_gate"]["gate_id"] = "different-gate"
+    with pytest.raises(ValidationError, match="reference sampling qualification gate"):
         TrajectoryEvidencePackage.model_validate(data)
 
 
