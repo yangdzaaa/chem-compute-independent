@@ -455,9 +455,11 @@ def renderer_and_parser_tools() -> list[ToolSpec]:
             name=name,
             description=f"Apply Gaussian scientific gate for {kind}." + (
                 " Supply raw Opt/Freq output via path or log_text to verify the stationary point and its route."
-                if kind in {"transition_state", "qst"} else ""
+                if kind in {"transition_state", "qst"} else
+                " Supply path to linked saddle Opt/Freq and both IRC directions plus irc with two minima."
+                if kind == "irc" else ""
             ),
-            input_schema=parse_schema(),
+            input_schema=parse_schema(linked_irc=kind == "irc"),
             handler=gate_handler(kind),
         )
         for name, kind in GATE_TOOLS.items()
@@ -691,7 +693,37 @@ def audit_schema(extra: JsonDict | None = None) -> JsonDict:
     return object_schema(properties)
 
 
-def parse_schema(*, with_checks: bool = False) -> JsonDict:
+def _irc_evidence_schema() -> JsonDict:
+    digest = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+    atom = {"type": "integer", "minimum": 0}
+    edge = {"type": "array", "items": atom, "minItems": 2, "maxItems": 2}
+    endpoint = object_schema({
+        "path": {"type": "string", "description": "Separate final Gaussian Opt/Freq log."},
+        "atom_map": {"type": "array", "items": atom, "minItems": 2, "uniqueItems": True},
+        "expected_sha256": digest,
+    }, required=["path", "atom_map"])
+    positive = {"type": "number", "exclusiveMinimum": 0}
+    roles = ["reactant", "product"]
+    fields = {
+        "electronic_model": object_schema({
+            key: {"type": "string"} for key in ("method", "basis", "environment", "solvation_model")
+        }, required=["method", "basis", "environment"]),
+        "minima": object_schema(dict.fromkeys(roles, endpoint), required=roles),
+        "expected_bonds": object_schema(
+            {key: {"type": "array", "items": edge} for key in roles}, required=roles,
+        ),
+        "expected_assignment": object_schema(
+            {key: {"enum": roles} for key in ("forward", "reverse")}, required=["forward", "reverse"],
+        ),
+        "min_imaginary_cm1": positive,
+        "irc_min_abs_mode_overlap": {**positive, "maximum": 1},
+        "max_rmsd_angstrom": positive,
+        "bond_scale": positive,
+    }
+    return object_schema({**fields, "expected_sha256": digest}, required=list(fields))
+
+
+def parse_schema(*, with_checks: bool = False, linked_irc: bool = False) -> JsonDict:
     extra = {"checks": {
         "type": "array", "minItems": 1, "uniqueItems": True,
         "items": {"enum": list(GATE_TOOLS.values())},
@@ -700,6 +732,7 @@ def parse_schema(*, with_checks: bool = False) -> JsonDict:
     return object_schema(
         {
             **extra,
+            **({"irc": _irc_evidence_schema()} if linked_irc else {}),
             "path": {"type": "string"},
             "log_text": {"type": "string"},
             "parsed": {"type": "object"},

@@ -1114,6 +1114,7 @@ def _saddle_evidence(kind: str, arguments: JsonDict, parsed: JsonDict) -> list[s
 
 
 def gate_gaussian_result(gate_kind: str, arguments: JsonDict) -> JsonDict:
+    linked_irc = gate_kind == "irc" and "irc" in arguments
     if arguments.get("parsed"):
         parsed = dict(arguments["parsed"])
         source = _optional_string(arguments.get("path"))
@@ -1132,7 +1133,7 @@ def gate_gaussian_result(gate_kind: str, arguments: JsonDict) -> JsonDict:
     if gate_kind not in GATE_EXPECTATIONS:
         blockers.append("unknown_gate_kind")
     blockers.extend(family_blockers(gate_kind, parsed, arguments))
-    if gate_kind == "irc" and not blockers:
+    if gate_kind == "irc" and not linked_irc and not blockers:
         blockers.append("irc_endpoint_identity_requires_irc_endpoints")
     if parsed.get("error_termination"):
         blockers.append("gaussian_error_termination")
@@ -1196,17 +1197,33 @@ def gate_gaussian_result(gate_kind: str, arguments: JsonDict) -> JsonDict:
         blockers.append("scan_input_parse_error")
     if gate_kind in {"transition_state", "qst"} and not blockers:
         blockers.extend(_saddle_evidence(gate_kind, arguments, parsed))
+    extra: JsonDict = {}
+    if linked_irc and not blockers:
+        from .irc_gate import verify_linked_irc
+
+        if not source or arguments.get("parsed") or arguments.get("log_text"):
+            blockers.append("gaussian_irc_original_log_required")
+        elif set(arguments.get("irc_directions", ["forward", "reverse"])) != {"forward", "reverse"}:
+            blockers.append("gaussian_irc_both_directions_required")
+        else:
+            try:
+                settings = dict(arguments["irc"], spin_tolerance=arguments.get("spin_tolerance"))
+                extra["irc"] = verify_linked_irc(Path(source).resolve(), parsed, settings)
+            except (ValueError, OSError, KeyError, TypeError, IndexError, OverflowError) as exc:
+                blockers.append(str(exc) if isinstance(exc, ValueError) else "gaussian_irc_invalid_source_or_settings")
     if gate_kind == "minimum" and parsed.get("rotational_temperature_overflow"):
         warnings.append("gaussian_rotational_temperature_overflow")
     status = "PASS" if not blockers else "BLOCK"
     return boundary_payload(
         {
             "gate_kind": gate_kind,
-            "validation_scope": "required_family_output_evidence_only",
+            "validation_scope": "linked_saddle_mode_and_endpoint_identity" if extra else "required_family_output_evidence_only",
+            **extra,
             "parsed": parsed,
             "warnings": warnings,
             "blockers": blockers,
-            "input_refs": [source] if source else [],
+            "input_refs": list(dict.fromkeys(row["path"] for row in extra["irc"]["records"].values()))
+            if extra else [source] if source else [],
         },
         status=status,
         gaussian_normal_termination=_clean_termination(parsed),

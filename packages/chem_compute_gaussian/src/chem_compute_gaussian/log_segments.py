@@ -45,7 +45,11 @@ class GaussianLogBoundary:
 
     def consume_line(self, line: str) -> bool:
         self.line_number += 1
-        explicit = bool(_BOUNDARY.match(line))
+        # An external G16 Link1 can restart at Initial command without a
+        # second Gaussian System banner. Its L1 entry belongs to the new job.
+        explicit = bool(_BOUNDARY.match(line)) or (
+            self.terminated and line.strip().casefold() == "initial command:"
+        )
         new_route = line.lstrip().startswith("#") and self.terminated
         boundary = self.has_content and (explicit or new_route)
         if boundary:

@@ -408,7 +408,15 @@ Report the requested operation and useful result, applicable technical checks, a
 
 已核对的分片若在短重启段中间断行，补齐新片后可复用缓存里的旧段起始字节。`io.read_bytes` 只计实际读取的源字节，`parsed_bytes` 也计入为补齐跨片断行而重新解析的缓存字节。
 
-同文件两向 IRC 在 `irc_endpoints` 的 `parameters.sources.forward` 和 `reverse` 填同一路径及各自零基 `segment_index`、`atom_map`。另给反应物和产物极小值、预期键、电荷、自旋、键长倍率和 RMSD 容差。把同一参数对象传给 `reaction_free_energies` 的 TS 构象 `irc`，复核一个虚频及路径起点。
+若同一 Gaussian 原始日志以双向 IRC 结束，紧前是过渡态 Opt/Freq，可用 `gaussian_gate_irc` 联查两份独立极小值日志。使用无约束计算的 `.log` 或 `.out`，用绝对路径指定三个原档。G16 在正常终止后打印的 `Initial command:` 属于新任务。以下 HCN → HNC 示例按 C、N、H 排列，`atom_map` 按该顺序列出各极小值的零基索引。电荷和多重度从过渡态读取。可在 `irc` 和两个极小值对象分别加 `expected_sha256` 固定原档。
+
+```json mcp=gaussian_gate_irc case=linked_path
+{"server":"gaussian","tool":"gaussian_gate_irc","arguments":{"path":"/path/to/project/isomer.log","irc":{"electronic_model":{"method":"HF","basis":"STO-3G","environment":"gas"},"minima":{"reactant":{"path":"/path/to/project/reactant.log","atom_map":[0,1,2]},"product":{"path":"/path/to/project/product.log","atom_map":[0,1,2]}},"expected_bonds":{"reactant":[[0,1],[0,2]],"product":[[0,1],[1,2]]},"expected_assignment":{"forward":"reactant","reverse":"product"},"min_imaginary_cm1":50,"irc_min_abs_mode_overlap":0.9,"bond_scale":1.2,"max_rmsd_angstrom":0.1}}}
+```
+
+这里的 50 cm⁻¹、0.9、1.2 和 0.1 Å 分别是示例的虚频绝对值下限、初始方向重合度下限、成键半径倍率和 RMSD 容差。按体系设定并核对预期键及分支归属。检查 `irc.mode_alignment.signed_overlap` 两向异号、`irc.transition_state.origin_rmsd_angstrom` 和 `irc.assignment`。仅有计数、单向或旧摘要时不能通过。缺少振动位移时找回完整频率输出，方向或端点不符先复核原子映射、模型和虚频振型。PASS 仅确认这些路径证据，温度、转动和自由能另查。
+
+分开计算时用 `irc_endpoints`。同文件两向 IRC 在 `parameters.sources.forward` 和 `reverse` 填同一路径及各自零基 `segment_index`、`atom_map`。另给反应物和产物极小值、预期键、电荷、自旋、键长倍率和 RMSD 容差。把同一参数对象传给 `reaction_free_energies` 的 TS 构象 `irc`，复核一个虚频及路径起点。
 
 同一 Gaussian 段若依次打印两组相反方向的点号、各自起点与完成标志，可给两方向填写相同段号。返回的 `path_direction` 标明所用方向。缺完成标志或第二方向缺起点时，回查原输出，必要时准备独立方向的运行。
 
