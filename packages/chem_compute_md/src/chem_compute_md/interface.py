@@ -689,7 +689,12 @@ def analyze_frames(
 
 
 def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=None, **options):
-    from chem_compute_md.trajectory_stream import _identity, blocks, xdr_discard_time
+    from chem_compute_md.trajectory_stream import (
+        _identity,
+        blocks,
+        xdr_discard_step,
+        xdr_discard_time,
+    )
 
     if "native" in options and "aimd" in options:
         raise ValueError("choose either native or aimd trajectory input")
@@ -1052,8 +1057,12 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     parts = []
     start = total = 0
     threshold = xdr_discard_time(discard_ps)
+    first_step = xdr_discard_step(discard_ps, step_clock)
     for batch in reader:
-        skip = int(np.searchsorted(batch[1], threshold))
+        skip = int(
+            np.searchsorted(batch[1], threshold) if first_step is None
+            else np.searchsorted(batch[2], first_step)
+        )
         start += skip
         if skip == len(batch[1]):
             continue

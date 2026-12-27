@@ -105,7 +105,9 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 先用 `chem_compute_list_tools` 查看 `md-engine` 和 `md-analysis` 的完整输入。确认安装版是否有下列字段。开发分支验收通过本工作树的 stdio MCP 入口。
 
-`md_analysis_interface` 的 `discard_ps` 保留起点帧。XTC/TRR 按解码时间戳的单精度比较，例如每 0.01 ps 保存一次，指定 0.03 ps 时从第三个间隔末开始，再应用 `stride`。旧增量状态若可能漏帧会重读一次，返回 `discard_precision_changed`。请检查起始步、保留帧数和完整分块数。
+`md_analysis_interface` 的 `discard_ps` 保留起点帧。XTC/TRR 提供 `step_clock` 时按积分步选帧。例如 `origin_ps=0`、`dt_ps=0.0005`、从步 0 起每 20 步保存，指定 0.03 ps 时从步 60 开始，指定 0.0300000001 ps 时从步 80 开始，再应用 `stride`。未提供时钟时按单精度时间比较，可能无法区分这两个起点。
+
+续段重叠区必须逐帧匹配时间、步号、坐标和晶胞。即使不声明步距，也不能把相同时间和坐标、步号不同的记录当作重复帧删除。遇到 `conflicting overlap` 时回查副本、检查点和源文件顺序。旧增量状态可能重读一次，查看 `discard_precision_changed` 或 `overlap_steps_unverified`，复核起始步、保留帧数和完整分块数。
 
 距离直方图按输入的十进制分箱，含左端、不含右端。下例的 0.3 落入 [0.3, 0.4)，0.4 不计入。输入距离须已应用所需的周期边界处理，所有长度取同一单位。原始计数尚未按球壳体积和粒子密度归一化。
 
@@ -160,6 +162,8 @@ OpenMM DCD 需要原始拓扑和来自运行日志的真实首步、输出步距
              "dt": 0.001, "check_header": true}
 }
 ```
+
+若报告 `inconsistent OpenMM DCD header steps`，说明头内首步、输出步距、帧数和末步不自洽。检查追加时是否改过步距或起点，按原始日志把各段独立回收分析。单改请求中的 `first_step` 不能修复混合时钟。
 
 OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappers/python/openmm/app/dcdreporter.py) 用输出步距初始化文件首步，从检查点接续时须按实际日志声明 `first_step`。`check_header` 核对相邻帧的时间间隔。对带 `Created by OpenMM` 标记的原生周期 DCD，读取前按 [DCDFile](https://github.com/openmm/openmm/blob/master/wrappers/python/openmm/app/dcdfile.py) 的头部帧数核对文件长度。发现不完整帧、额外尾部或读取时文件仍在变化，待写入关闭后重新回收并核验。头部和内容同步少写整帧时，仍需用独立的 `expected_last_step` 发现短缺。DCD 不逐帧存积分步号，无法仅凭总帧数排除中途跳步。
 
@@ -464,6 +468,8 @@ GROMACS `dhdl.xvg` 可用 `gromacs_dhdl_windows` 直接接入。对只有数值�
 
 按列读取时，不同 λ 窗口不能重复使用同一文件的同一导数列。宽表可分别指定不同列。不要同时传导数数组和文件。原生 MBAR 在抽稀前按热力学状态顺序核对所选外态能量差序列（`selected_delta_h_sha256`）。同一状态下完全相同的非恒定序列即使改了文件头、列顺序、时间原点或副本名也会被拒绝。保留原始输出并核对随机种子、重启父段和采样区间。部分重叠和恒定序列需要另查来源，摘要不同不能证明独立。
 
+原生 XVG 核对时间轴上的单一单位和能量轴的 `(kJ/mol)`，不要使用力或能量密度列。用 fs 记录时，9 fs 对应 0.009 ps，恰好落在时间窗端点的样本计入。若边界或单位不符，先回查原始轴标和导出选项，再检查各窗 `sample_count` 和分块是否足够。
+
 ```json mcp=md_analysis_free_energy case=gromacs_dhdl_ti
 {
   "method": "ti",
@@ -645,6 +651,8 @@ Einstein–Helfand 对不等间隔序列可指定从 0 开始的 `lags_ps` 和�
 
 独立种子可用 `replicas` 分别提交时间轴、通量和可选的实测定容体积。汇总对相同滞后支持、分量和单位的副本等权计算均值及描述性 t 区间。一个副本出错时，其他副本结果仍可读取。修正失败输入后复算整组。使用相同物理窗口与滞后网格复核 `different_lag_support_or_components`。下例的两个信号仅用于核对端点积分和分页摘要。
 
+用下例核对重复输入时，可把第二个副本的 `observable` 换成第一个副本的完整序列。即使时间原点不同，`replica_summary_status=reused_signal` 仍会列出 `repeated_replica_ids`，保留单副本结果并省略组间区间。Einstein–Helfand 对 `flux` 同样检查。恢复独立轨迹后复算。序列不同也需另查共同母段、松弛和相关时间。
+
 ```json mcp=md_analysis_transport_properties case=gk_replicas
 {
   "method": "green_kubo",
@@ -705,6 +713,8 @@ Einstein–Helfand 对不等间隔序列可指定从 0 开始的 `lags_ps` 和�
 单套谐和窗也可用 `contrast_bootstrap={"draws":64,"seed":17}` 对 PMF 差和势垒做分块重采样。提供 `contrast_path_bins`、`reference_bin` 和至少 4 个完整连续块。各窗独立重抽整块，留住块内时间相关。检查有效样本量和块长敏感性，块间及窗口间独立性需由采样设计支持。少于 90% 的重采样结果支持某项差值时，该项区间留空。
 
 在文件伞窗的首轮请求传 `colvar_segment_state={}` 开启分段复用。闭合文件的新增续段放入各窗的 `continuations`。添加窗口时提交更新后的完整有序中心列表，并沿用前次状态。多副本须为每个副本同时补齐相同窗格。查看每窗的 `reused_segments`、`duplicates_removed` 和 `effective_samples`。延长共同时间区间前核查每窗覆盖。更新后重新评估自相关、窗口重叠并求解 WHAM。状态损坏或超过样本预算时可从源文件重读。
+
+同一中心和力常数的 COLVAR 窗若选中完全相同的有序 CV，重新分段、切换时间单位或按周期绕回也不能形成独立副本。出现 `reused COLVAR sample sequence` 时检查各段来源和分辨率。低分辨率下若序列碰巧相同，需补充原始精度或延长采样。直接给出的 `windows[].samples` 可用于计数算例，无法据此核实轨迹来源。
 
 ```json mcp=md_analysis_bias case=periodic_colvar_cache
 {
@@ -817,6 +827,10 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 在本机 OpenMM 8.6.1 Reference 实测中，分箱宽度从 0.02 降至 0.01 和 0.005 nm 时，邻窗重叠从 7.81% 降至 1.17% 和 0。每窗有效样本估计约 2.8 和 4.5，无法判断 PMF 收敛。用 `min_overlap=0.1` 复核时，首组分箱返回 `weak_neighbor_support`，两种估计器均拒绝计算。这里的 0.1 仅供演示，实际阈值应依据研究目标和采样误差确定。
 
 OpenMM 新版 `bias_window.openmm_source` 将有序轨迹摘要、温度、原子对、约束中心、力常数、随机种子及采样时钟绑定。保留 `step_clock`、`step_interval` 和 `expected_last_step`，避免在选帧边界退回单精度时间。GRO 核对每行前 20 列的残基和原子标识，允许各窗初始坐标不同。AMBER 核对原始 PRMTOP 或 PARM7。已绑定的窗口之间还核对拓扑源文件摘要、截断半径和目标压力。若不符，找回原始拓扑和完整回执，按实际力场和条件分组。旧回执或外部轨迹的 `sources[].openmm_source_checked=false` 需要手工对照条件。即使全部为 true，也须独立核实平衡和副本独立性。
+
+同一组 `trajectory_windows` 中若有 OpenMM 来源绑定，每个窗都需要完整绑定。出现 `OpenMM source required for every window` 时从各自生产回执重新取得 `bias_window`。外部未绑定轨迹单独分析，不要删除已知来源来混合窗口。
+
+旧 OpenMM 轨迹若保留了完整生产目录和检查点，可在隔离副本中用原输入、种子和协议复核。先确认每一段均在、达到原末步且版本相符，再用 `md_engine_openmm_run` 重放，核对 `execution_performed=false`、`new_segments=0`、`checkpoint_chain.status=verified_parents` 和有序 `segment_sha256`。重放可能补跑缺段，缺段时先找回原档，未经执行授权只做预览。路径移回原档时重新核对每段摘要。
 
 不同重复组必须使用互不重叠的种子。续算分叉、重新分段或改变输出频率会得到不同文件，仍不能把同一种子的两条轨迹算作独立重复。新版回执若跨组复用 `openmm_source.seed`，可先用 `overlap_only=true` 检查窗口重叠，估计副本误差前须改用独立重跑的完整组。早期回执可能只有来源摘要而没有种子，需按原始 `record.json` 核对。种子不同也不能保证已平衡或样本无相关。
 
@@ -936,6 +950,8 @@ AIMD 分析按实际路径读取带 `@` 的 ExtXYZ 或 XDATCAR，使用内嵌拓
 流水线的 `production_artifacts` 列出每个种子的轨迹、可选偏置和自由能输出、最终 GRO。`resume={"17":"complete"}` 会逐项核对生产结束时的 `r17_production.trajectory.sha256`，回收时也核对本次请求的这些文件。遇到 `PRODUCTION_ARTIFACT_MISMATCH` 或 `gromacs_production_artifact_mismatch`，核对种子、原始目录与末步，从可信备份恢复匹配的清单和文件。旧清单可能没有 GRO，可用 `artifact_names` 单独回收仍能核实的轨迹。不要用当前文件重制清单来证明其历史身份。末步未按轨迹步距写出时，单独核验 GRO 与检查点。
 
 OpenMM 原生生产回执的 `interface_inputs.step_clock.first_step` 是首个应保存的步号，在 `discard_ps` 前核对。从生产起点分析时随同有序 `paths` 传给分析入口，首段缺失时按原段清单恢复。明确只读生产的后半段时，用已核验的实际首步调整该字段，保留原始时间轴。
+
+GROMACS 恢复时按当前种子和阶段核对输入与检查点清单。遇到 `INPUT_MISMATCH` 或 `RESTART_MISMATCH`，恢复同一副本对应的完整文件。平衡末段还需时间严格递增且观测值有效，退出码 70 时先排查重复拼接、时间回退和单位。分析输出为空或摘要不唯一时不要继续交接，核对分析命令、组选择和源轨迹后重新导出。
 
 ```json mcp=md_system_preflight case=gromacs_contiguous_trr
 {

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import posixpath
 import re
 import shutil
@@ -1423,7 +1424,9 @@ def _gromacs_analyze(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
         execution.get("status") == "completed"
         and msd_version_ok
         and not missing
-        and any(item.get("name") == output_name for item in present)
+        and len(present) == 1
+        and present[0]["name"] == output_name
+        and present[0]["remote_sha256"] != hashlib.sha256(b"").hexdigest()
     )
     input_identity = _gromacs_analysis_input_identity(str(execution.get("stdout") or ""), plan=plan)
     blockers = [] if completed else ["gromacs_analysis_output_missing"]

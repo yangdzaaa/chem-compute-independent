@@ -245,6 +245,8 @@ def _ti_result(temperature, delta, details):
 
 
 def _read_gromacs_dhdl_windows(windows):
+    from .gromacs_dhdl import femtoseconds_to_ps
+
     if not 2 <= len(windows) <= 128:
         raise ValueError("gromacs_dhdl_windows requires 2-128 lambda windows")
     parsed = []
@@ -262,7 +264,9 @@ def _read_gromacs_dhdl_windows(windows):
             raise ValueError("GROMACS dhdl columns must be integers and time_unit must be ps or fs")
         if min(column, time_column) < 0 or column == time_column:
             raise ValueError("GROMACS dhdl time and derivative require distinct nonnegative columns")
-        times, derivatives = [], []
+        parse_time = femtoseconds_to_ps if time_unit == "fs" else float
+        times: list[float] = []
+        derivatives: list[float] = []
         try:
             with open(path, encoding="utf-8") as stream:
                 before = os.fstat(stream.fileno())
@@ -283,7 +287,7 @@ def _read_gromacs_dhdl_windows(windows):
                         raise ValueError(f"GROMACS dhdl row has no requested column: {path}")
                     if len(times) >= 250_000:
                         raise ValueError("GROMACS dhdl exceeds the local 250000 row limit")
-                    times.append(float(fields[time_column]) * (0.001 if time_unit == "fs" else 1))
+                    times.append(parse_time(fields[time_column]))
                     derivatives.append(float(fields[column]))
                 after = os.fstat(stream.fileno())
                 if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):

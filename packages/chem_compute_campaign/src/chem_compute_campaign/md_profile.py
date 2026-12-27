@@ -1222,12 +1222,13 @@ def _checked_runs(data, **checks):
         if not r.seed or r.seed < 1 or r.seed in seeds:
             raise ValueError("distinct_positive_replica_seeds_required")
         seeds.add(r.seed)
-        if any(not isinstance(f, SegmentSnapshot) for f in r.snapshots):
+        snapshots = [f for f in r.snapshots if isinstance(f, SegmentSnapshot)]
+        if len(snapshots) != len(r.snapshots):
             raise ValueError("replica_snapshot_source_required")
         files = (
             groups[i]
             if groups is not None
-            else list(dict.fromkeys(f.source_path for f in r.snapshots))
+            else list(dict.fromkeys(f.source_path for f in snapshots))
         )
         context = common
         if r.embedded_topology:
@@ -1243,12 +1244,17 @@ def _checked_runs(data, **checks):
             if canonical in seen:
                 raise ValueError("reused_replica_trajectory")
             seen.add(canonical)
-        if r.snapshots:
-            first = r.snapshots[0]
+        if snapshots:
+            first = snapshots[0]
             identities.add((tuple(first.atom_names), tuple(first.atom_serials)))
-            digest = hashlib.sha256(
-                json.dumps([(f.xyz_nm, f.cell_nm) for f in r.snapshots]).encode()
-            ).digest()
+            # Keep binary64 precision without letting the sign of a zero
+            # turn a copied trajectory into a second independent observation.
+            trace = hashlib.sha256()
+            for frame in snapshots:
+                geometry = np.asarray([*frame.xyz_nm, *frame.cell_nm], dtype="<f8")
+                geometry[geometry == 0] = 0.0
+                trace.update(geometry)
+            digest = trace.digest()
             if digest in traces:
                 raise ValueError("duplicate_replica_coordinates")
             traces.add(digest)

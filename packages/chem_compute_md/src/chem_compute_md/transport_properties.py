@@ -7,13 +7,14 @@ import json
 import math
 
 import numpy as np
+from numpy.typing import ArrayLike, NDArray
 from scipy.constants import Boltzmann, elementary_charge
 
 from chem_compute_md.trajectory_state import json_state_numbers
 
 
-def _series(values, name, minimum=16):
-    data = np.asarray(values, dtype=float)
+def _series(values: ArrayLike, name: str, minimum: int = 16) -> NDArray[np.float64]:
+    data = np.asarray(values, dtype=np.float64)
     if data.ndim == 1:
         data = data[:, None]
     if (
@@ -579,6 +580,8 @@ def analyze_transport(method, spec):
     shared = {name: value for name, value in spec.items() if name != "replicas"}
     rows = []
     comparable = []
+    signal_sources: dict[tuple[tuple[int, ...], bytes], str] = {}
+    repeated = []
     for replica in replicas:
         identity = replica["id"]
         if other_signal in replica:
@@ -586,12 +589,21 @@ def analyze_transport(method, spec):
             continue
         try:
             series = {name: value for name, value in replica.items() if name != "id"}
+            series[signal] = _series(series[signal], signal)
             replica_spec = shared | series
             row = evaluate(replica_spec)
         except (ValueError, KeyError) as exc:
             rows.append(dict(id=identity, status="invalid", diagnostic=str(exc)))
             continue
         rows.append(dict(id=identity, status="ok", result=row))
+        # Different IDs or shifted time origins cannot turn the same recorded
+        # trace into independent evidence. Scalar and one-column forms agree.
+        trace = series[signal][:, -len(row["components"]) :].copy(order="C")
+        trace[trace == 0] = 0.0
+        signature = (trace.shape, hashlib.sha256(trace).digest())
+        original = signal_sources.setdefault(signature, identity)
+        if original != identity:
+            repeated.append([original, identity])
         key, values, lags = _replica_observation(method, replica_spec, row)
         comparable.append((key, values, lags))
     result = dict(
@@ -612,6 +624,9 @@ def analyze_transport(method, spec):
         for lags in supports[1:]
     ):
         result["replica_summary_status"] = "different_lag_support_or_components"
+        return result
+    if repeated:
+        result.update(replica_summary_status="reused_signal", repeated_replica_ids=repeated)
         return result
     uncertainty = _block_uncertainty(estimates)
     result["replica_summary_status"] = "descriptive_independent_replicas"
