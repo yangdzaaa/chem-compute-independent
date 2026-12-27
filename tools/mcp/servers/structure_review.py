@@ -235,6 +235,7 @@ def structure_review_finalize_vasp(arguments: JsonDict) -> JsonDict:
     from chem_compute_ops.codex_host_structure_reviewer import (
         CodexHostStructureReviewOutput,
     )
+    from pydantic import ValidationError
 
     from chem_compute_core import DomainRef
 
@@ -256,10 +257,13 @@ def structure_review_finalize_vasp(arguments: JsonDict) -> JsonDict:
         )
     raw_outputs = arguments.get("reviewer_outputs")
     if not isinstance(raw_outputs, list) or len(raw_outputs) != 3:
-        raise ValueError("reviewer_outputs must contain exactly three objects")
-    reviewer_outputs = tuple(
-        CodexHostStructureReviewOutput.model_validate(output) for output in raw_outputs
-    )
+        return _blocked_structure_review_finalize_payload(preparation_ref, "invalid_structure_review_outputs")
+    try:
+        reviewer_outputs = tuple(
+            CodexHostStructureReviewOutput.model_validate(output) for output in raw_outputs
+        )
+    except ValidationError:
+        return _blocked_structure_review_finalize_payload(preparation_ref, "invalid_structure_review_outputs")
     try:
         factory = _structure_review_service_factory or _structure_review_factory_from_environment()
         service = factory(project_root)

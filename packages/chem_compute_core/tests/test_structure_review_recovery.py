@@ -196,6 +196,53 @@ def test_corrupted_prepare_cannot_be_used_for_acceptance(damage):
         deployment._validate_installed_mcp_prepare_response(response)
 
 
+def test_finalize_requires_complete_reviewers_before_loading_service(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    args = {
+        "project_root": str(tmp_path),
+        "preparation_ref": {"ref_id": "missing", "ref_type": "vasp_structure_review_preparation"},
+        "reviewer_outputs": [{}, {}, {}],
+    }
+    tool = "structure_review_finalize_vasp"
+    with start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_STRUCTURE_REVIEW_SERVICE_FACTORY": "",
+        "CHEM_COMPUTE_STRUCTURE_REVIEW_CONFIG": str(tmp_path / "absent.json"),
+    }) as proc:
+        initialize_mcp(proc)
+
+        def submit(index):
+            return call_mcp_tool(proc, "chem_compute_call_tool", {
+                "server": "structure", "tool": tool, "arguments": args,
+            }, index)
+
+        error = submit(2)
+        assert not error["handler_executed"]
+        assert error["error"]["code"] == "schema_validation_failed"
+        assert "arguments.reviewer_outputs[2].findings is required" in error["error"]["details"]["schema_errors"]
+        roles = ("visual_geometry_reviewer", "vasp_task_family_reviewer", "adversarial_consistency_reviewer")
+        args["reviewer_outputs"] = [
+            {"reviewer_role": role, "outcome": "block", "findings": []} for role in roles
+        ]
+        args["reviewer_outputs"][1]["findings"].append({"message": "unbound finding"})
+        invalid = submit(3)
+        assert not invalid["handler_executed"]
+        assert "arguments.reviewer_outputs[1].findings[0].evidence_refs is required" in (
+            invalid["error"]["details"]["schema_errors"]
+        )
+        rejected = import_structure_server().structure_review_finalize_vasp(args)
+        assert rejected["blockers"] == ["invalid_structure_review_outputs"]
+        assert not rejected["execution_authorized"] and not rejected["review_receipt_ref"]
+        args["reviewer_outputs"][1]["findings"].clear()
+        valid = submit(4)
+        assert valid["handler_executed"] and valid["call_status"] == "ok"
+        assert valid["result"]["status"] == "blocked"
+        assert not valid["result"]["review_receipt_ref"]
+        assert not valid["result"]["execution_authorized"]
+
+
 def test_preview_cannot_invoke_review_or_finalize_even_without_router_validation(tmp_path):
     structure = import_structure_server()
     source = _sample(tmp_path)

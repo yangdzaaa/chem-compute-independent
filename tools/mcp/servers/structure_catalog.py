@@ -70,6 +70,37 @@ def _structure_review_request_input_schema(
     return schema
 
 
+def _structure_review_finalize_input_schema() -> JsonDict:
+    from chem_compute_ops.codex_host_structure_reviewer import CodexHostStructureReviewOutput
+
+    # The packet and its consumer must agree, including nested finding evidence.
+    output = CodexHostStructureReviewOutput.model_json_schema()
+    definitions = output.pop("$defs")
+    schema = object_schema(
+        {
+            "project_root": {"type": "string"},
+            "preparation_ref": {
+                "type": "object",
+                "properties": {
+                    "ref_id": {"type": "string", "minLength": 1},
+                    "ref_type": {"type": "string", "const": "vasp_structure_review_preparation"},
+                },
+                "required": ["ref_id", "ref_type"],
+                "additionalProperties": False,
+            },
+            "reviewer_outputs": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": output,
+            },
+        },
+        required=["project_root", "preparation_ref", "reviewer_outputs"],
+    )
+    schema["$defs"] = definitions
+    return schema
+
+
 def tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
     return [
         *source_tools(_handlers),
@@ -227,27 +258,7 @@ def source_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="structure_review_finalize_vasp",
             description="Validate three Codex reviewer outputs against a project-bound prepared VASP review packet, persist signed authority evidence, and return the final fail-closed review receipt. This never authorizes execution or submission.",
-            input_schema=object_schema(
-                {
-                    "project_root": {"type": "string"},
-                    "preparation_ref": {
-                        "type": "object",
-                        "properties": {
-                            "ref_id": {"type": "string", "minLength": 1},
-                            "ref_type": {"type": "string", "const": "vasp_structure_review_preparation"},
-                        },
-                        "required": ["ref_id", "ref_type"],
-                        "additionalProperties": False,
-                    },
-                    "reviewer_outputs": {
-                        "type": "array",
-                        "minItems": 3,
-                        "maxItems": 3,
-                        "items": {"type": "object"},
-                    },
-                },
-                required=["project_root", "preparation_ref", "reviewer_outputs"],
-            ),
+            input_schema=_structure_review_finalize_input_schema(),
             handler=_handlers["structure_review_finalize_vasp"],
         ),
     ]
