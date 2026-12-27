@@ -1,4 +1,7 @@
 """Check real source stdio against synthetic home directories and offline scheduler frames."""
+import json
+from pathlib import Path
+
 import pytest
 from _mcp_router_helpers import load_mcp_module, router_monitor_frame
 from _mcp_test_helpers import initialize_mcp, mcp_request, skill_example, start_mcp_server
@@ -10,12 +13,12 @@ CALL = "chem_compute_call_tool"
 
 
 @pytest.fixture
-def client(tmp_path):
+def client(tmp_path, request):
     home = tmp_path / "home"
     home.mkdir()
     env = {
         "HOME": str(home), "USERPROFILE": str(home), "CODEX_HOME": str(home / ".codex"),
-        "PATH": str(home), "CHEM_COMPUTE_SHARED_SKILLS_ROOT": str(home / "shared"),
+        "PATH": str(home), "CHEM_COMPUTE_SHARED_SKILLS_ROOT": getattr(request, "param", str(home / "shared")),
         "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
         "CHEM_COMPUTE_AUTHORITY_DB": "", "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
     }
@@ -26,7 +29,7 @@ def client(tmp_path):
             specs = {t["name"]: t for t in tools["result"]["tools"]}
             sequence = 2
 
-            def call(name, arguments, *, invalid=False):
+            def call(name, arguments, *, invalid=False, with_text=False):
                 nonlocal sequence
                 sequence += 1
                 if not invalid:
@@ -39,6 +42,8 @@ def client(tmp_path):
                 payload = raw["structuredContent"]
                 if not invalid and specs[name].get("outputSchema"):
                     Draft202012Validator(specs[name]["outputSchema"]).validate(payload)
+                if with_text:
+                    return payload, json.loads(raw["content"][0]["text"])
                 return payload
 
             assert "codex-ops" in call("chem_compute_list_servers", {"compact": True})["servers"]
@@ -82,6 +87,15 @@ def test_toml_server_list_treats_comments_and_multiline_text_as_data(client, tmp
     assert bad["result"]["servers"] == []
     config.write_text("[mcp_servers.valid]\n", encoding="utf-8")
     assert query({})["result"]["servers"] == ["valid"]
+
+
+@pytest.mark.parametrize("client", [""], indirect=True)
+def test_default_skill_search_finds_the_documented_orchestration_entry(client):
+    listing = _domain(client, "codex-ops", "codex_ops_list_skills")
+    result = listing({"filter": SKILL, "limit": 1})["result"]
+    entry, = result["skills"]
+    assert entry["name"] == SKILL
+    assert Path(entry["path"]).parts[-2:] == (SKILL, "SKILL.md")
 
 
 def test_skill_filter_skips_broken_aliases_and_counts_only_unique_files(client, tmp_path):
@@ -202,3 +216,161 @@ def test_invalid_modes_and_absent_results_do_not_dispatch():
     assert "selection" not in empty
     batch = router.chem_compute_call_tool(dict(lookup, batch=[{"id": "mesh", "arguments": {}}]))
     assert batch["error"] == single["error"] and not batch["handler_executed"]
+
+
+@pytest.mark.parametrize("engine", ["vasp", "gaussian"])
+def test_parameter_gate_reports_missing_evidence_and_recovers_without_qualification(client, engine):
+    tool = engine + "_parameter_reason_coverage"
+    query = _domain(client, engine, tool)
+    if engine == "gaussian":
+        example = skill_example("chem-gaussian-real-compute-runbook", tool, case="irc_options")
+        args = example["arguments"]
+    else:
+        args = {"incar": {"ENCUT": 450}, "task_family": "static"}
+    denied = query(args, fields=["covered_parameters"])
+    missing = denied["result"]["missing_parameters"]
+    assert missing and denied["result"]["gate_status"] == "BLOCK"
+    assert denied["call_status"] == "ok" and denied["result_status"] == "blocked"
+    assert denied["result"]["blockers"] and "selection" not in denied
+    refs = {name: "fixture/" + name for name in denied["result"]["decision_source_gate"]["missing_refs"]}
+    corrected = dict(args, decision_refs=refs, parameter_reasons={key: "fixture rationale" for key in missing})
+    reply = query(corrected, fields=["covered_parameters.name"])
+    assert reply["result_status"] == "ok" and reply["result"]["gate_status"] == "PASS"
+    assert {row["name"] for row in reply["result"]["covered_parameters"]} == set(missing)
+    assert reply["result"]["missing_parameters"] == []
+    assert reply["result"]["publication_ready"] is False
+    assert not reply["can_promote_to_success"] and not reply["result"]["can_promote_to_success"]
+    assert "decision_source_gate" not in reply["result"]
+
+
+def test_config_probe_missing_file_and_blank_marker_are_distinct(client, tmp_path):
+    tool = "codex_ops_read_config_snippet"
+    query = _domain(client, "codex-ops", tool)
+    example = skill_example(SKILL, tool, case="config-marker", reference="methods.md")
+    assert example["server"] == "codex-ops" and example["tool"] == tool
+    missing = query(example["arguments"])
+    assert missing["result_status"] == "failed" and missing["result"]["status"] == "missing"
+    assert missing["result"]["match_count"] == 0 and missing["result"]["snippets"] == []
+    for marker in ("", "  "):
+        rejected = client(CALL, dict(server="codex-ops", tool=tool, arguments={"marker": marker}))
+        assert rejected["error"]["code"] == "schema_validation_failed"
+        assert not rejected["handler_executed"]
+    servers = _domain(client, "codex-ops", "codex_ops_list_mcp_config")
+    absent = servers({})
+    assert absent["result_status"] == "failed" and absent["result"]["status"] == "missing"
+    config = tmp_path / "home/.codex/config.toml"
+    config.mkdir(parents=True)
+    for reply in (servers({}), query(example["arguments"])):
+        assert reply["result_status"] == "failed" and reply["result"]["status"] == "invalid_configuration"
+    config.rmdir()
+    config.write_text("# no registered servers", encoding="utf-8")
+    assert servers({})["result_status"] == "ok" and query(example["arguments"])["result"]["match_count"] == 0
+    config.write_text('[mcp_servers.local]\ncommand = "hidden"\n', encoding="utf-8")
+    assert query(example["arguments"])["result"]["snippets"] == [{"line": 1, "text": "[mcp_servers.local]"}]
+    config.write_text('mcp_servers = ["not-a-server-table"]', encoding="utf-8")
+    malformed = servers({})["result"]
+    assert malformed["status"] == "format_error" and malformed["servers"] == []
+    config.unlink()
+    config.symlink_to(config.name)
+    assert servers({})["result"]["status"] == "invalid_configuration"
+
+
+def test_config_probe_ignores_matching_names_inside_valid_multiline_values(client, tmp_path):
+    config = tmp_path / "home/.codex/config.toml"
+    config.parent.mkdir()
+    config.write_text(
+        'notes = """fixture\n[mcp_servers.fixture]\ncommand="private"\n"""\n'
+        "literal = '''\n[mcp_servers.fixture]\ncommand = 'hidden'\n'''\n"
+        '[mcp_servers.fixture] # selected\ncommand = "actual"\n'
+        'groups = [\n[91418]\n]\n',
+        encoding="utf-8",
+    )
+    probe = _domain(client, "codex-ops", "codex_ops_read_config_snippet")
+    for marker, number in (("mcp_servers.fixture", 9), ("command", 10)):
+        found = probe({"marker": marker, "context_lines": 20})["result"]
+        assert found["match_count"] == 1
+        row, = found["snippets"]
+        assert row["line"] == number and row["text"].count("command") == 1
+        assert not any(hidden in row["text"] for hidden in ("private", "hidden", "actual", "selected", "91418"))
+    assert probe({"marker": "91418"})["result"]["match_count"] == 0
+
+
+def test_materials_project_compatibility_schemas_match_public_discovery(client):
+    router = load_mcp_module("mcp_router_catalog")
+    by_name = {spec.name: spec for spec in router.compute_router_tools()}
+    legacy = router.materials_project_router_tools()
+    assert {"chem_compute_mp_status", "chem_compute_mp_search"} <= {spec.name for spec in legacy}
+    for spec in legacy:
+        live, = client(LIST, dict(server="compute", tool=spec.name, detail="input"))["tools"]
+        assert live["name"] == spec.name
+        assert live["inputSchema"] == by_name[spec.name].input_schema == spec.input_schema
+
+
+def test_unknown_result_keeps_all_evidence_even_with_requested_fields():
+    router = load_mcp_module("mcp_router_call")
+    evidence = {"status": "unknown", "diagnostic": "waiting for readback"}
+    response = {"status": "ok", "result_status": "unknown", "result": evidence}
+    router._select_fields(response, ["status"])
+    assert response["result"] == evidence and "selection" not in response
+
+
+def test_batch_distinguishes_forbidden_reuse_from_a_handler_failure(client, tmp_path):
+    parse = {"server": "vasp", "tool": "vasp_parse_oszicar"}
+    path = tmp_path / "OSZICAR"
+    path.write_text(" 1 F= -1.0 E0= -1.0 d E = 0.0\n", encoding="utf-8")
+    item = {"id": "energy", "arguments": {"path": str(path)}}
+    request = dict(parse, batch=[item], reuse_execution=True)
+    spec, = client(LIST, dict(parse, detail="full"))["tools"]
+    assert spec["local_batch"] and not spec.get("execution_reuse_available")
+    Draft202012Validator(spec["inputSchema"]).validate(item["arguments"])
+    error = client(CALL, request)
+    assert error["error"]["code"] == "execution_reuse_unavailable" and not error["handler_executed"]
+    fixed = client(CALL, request | error["error"]["details"]["retry_with"])
+    row, = fixed["result"]["items"]
+    assert row["id"] == "energy" and row["result"]["last_free_energy"] == -1
+    assert row["handler_executed"] and not row.get("execution_reused")
+    mesh, _ = skill_example(SKILL, CALL, case="mixed-local-reads")["batch"]
+    config = dict(id="config", server="codex-ops", tool="codex_ops_list_mcp_config", arguments={})
+    mixed = client(CALL, dict(batch=[mesh, parse | item, config], reuse_execution=True))
+    usable, no_reuse, unsupported = mixed["result"]["items"]
+    assert mixed["result_status"] == "partial" and mixed["result"]["unsuccessful_ids"] == ["energy", "config"]
+    assert usable["result"]["mesh"] == [2, 2, 1]
+    assert no_reuse["error"]["code"] == "execution_reuse_unavailable"
+    assert unsupported["error"]["code"] == "invalid_local_batch_item"
+    assert not no_reuse["handler_executed"] and not unsupported["handler_executed"]
+
+
+def test_retry_after_pre_dispatch_failure_preserves_per_row_execution_identity(client):
+    mesh, _ = skill_example(SKILL, CALL, case="mixed-local-reads")["batch"]
+    request = {
+        "server": mesh["server"], "tool": mesh["tool"], "arguments": mesh["arguments"],
+        "batch": [{"id": mesh["id"], "arguments": {}}], "reuse_execution": True, "text_mode": "summary",
+    }
+    rejected = client(CALL, dict(request, max_workers=0), invalid=True)
+    assert not rejected["handler_executed"] and rejected["error"]["code"] == "schema_validation_failed"
+    assert "max_workers" in str(rejected["error"]["details"]["schema_errors"])
+    first, text = client(CALL, request, with_text=True)
+    assert first["result"]["execution_cache_available"] == text["execution_cache_available"]
+    original, = first["result"]["items"]
+    assert original["handler_executed"] and original["result"]["mesh"] == [2, 2, 1]
+    second, summary = client(CALL, request, with_text=True)
+    repeated, = second["result"]["items"]
+    assert repeated["run_id"] != original["run_id"] and repeated["result"] == original["result"]
+    if text["execution_cache_available"]:
+        assert summary["execution_reused_count"] == 1 and not repeated["handler_executed"]
+    else:
+        assert repeated["handler_executed"] and not repeated.get("execution_reused")
+
+
+def test_node_selection_after_controlled_authority_refusal_keeps_parse_status(client):
+    tool = "vasp_input_bundle_compile"
+    spec, = client(LIST, dict(server="vasp", tool=tool, detail="input", execution_mode="controlled"))["tools"]
+    assert "decision_context" in spec["inputSchema"]["required"]
+    denied = client(CALL, dict(server="vasp", tool=tool, execution_mode="controlled", arguments={}))
+    assert denied["error"]["code"] == "decision_authority_required" and not denied["handler_executed"]
+    snapshot = _domain(client, "remote-cluster", "remote_node_status")
+    selected = snapshot({"fixture_stdout": "cn1|idle|52|0/52/0/52|none\n"}, fields=["nodes.cpu_state"])
+    assert selected["result_status"] == "ok" and selected["result"]["parse_status"] == "valid"
+    row, = selected["result"]["nodes"]
+    assert row["node"] == "cn1" and row["cpu_state"] == "0/52/0/52"
+    assert "gres" not in row and not selected["can_promote_to_success"]

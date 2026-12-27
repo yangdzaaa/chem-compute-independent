@@ -50,7 +50,7 @@ def _select_fields(response: JsonDict, fields: list[str]) -> None:
         return
     # Preserve complete failure receipts and the identity of any external operation.
     if any(result.get(k) for k in (
-        "job_id", "submission_attempted", "submission_performed", "execution_performed",
+        "job_id", "scheduler_job_id", "submission_attempted", "submission_performed", "execution_performed",
         "mutating_side_effects_executed", "scheduler_request_sent", "files_written", "process_started",
         "recording_error", "__mcp_content__", "scheduler_accepted", "retry_permitted", "lease_id",
     )):
@@ -68,6 +68,8 @@ def _select_fields(response: JsonDict, fields: list[str]) -> None:
         "newer_force_block_incomplete", "path_status", "resolved_workdir",
         "deadline_exceeded", "timed_out", "terminal_state", "freshness_status",
         "scheduler_terminal_confirmed", "can_unlock_dependencies",
+        "gate_status", "missing_parameters", "qualification_ceiling", "publication_ready",
+        "resubmission_permitted", "scheduler_submit_outcome_known", "submission_uncertain",
     }
     if response["status"] == "partial":
         keep.update({"failed_by_job", "execution"})
