@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
+from chem_compute_vasp.input_compile import slab_vacuum_gap_angstrom
 from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
 from chem_compute_vasp.magnetic_seeds import (
     element_table_magmom,
@@ -36,13 +38,27 @@ def vasp_task_family_matrix(arguments: JsonDict) -> JsonDict:
 
 def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
     from servers.vasp_campaign_paths import snapshot_remote_single_vasp_workdir
-    from servers.vasp_compute_audit import parse_vasp_audit_poscar
+    from servers.vasp_compute_audit import load_vasp_audit_utils_module
     from servers.vasp_incar_profiles import normalize_profile
     from servers.vasp_values import is_remote_backend, resolve_vasp_backend
 
     backend = resolve_vasp_backend(arguments)
     source_workdir = str(arguments["workdir"])
+    selected = str(arguments.get("structure_path", "POSCAR"))
+    if not selected.strip() or ".." in PurePosixPath(selected).parts:
+        return _invalid_structure(backend, source_workdir, selected)
     if is_remote_backend(backend):
+        from chem_mcp_shared import (
+            is_remote_sensitive_content_name,
+            is_safe_remote_snapshot_basename,
+        )
+
+        base = PurePosixPath(source_workdir)
+        path = base / selected
+        if (path.parent != base or not is_safe_remote_snapshot_basename(path.name)
+                or is_remote_sensitive_content_name(path.name)
+                or (path.name not in {"POSCAR", "CONTCAR"} and path.suffix.lower() not in {".vasp", ".poscar"})):
+            return _invalid_structure(backend, source_workdir, selected)
         target = normalize_remote_target(optional_string(arguments.get("target")))
         snapshot = snapshot_remote_single_vasp_workdir(
             source_workdir=source_workdir,
@@ -50,6 +66,7 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
             fixture_mode=optional_string(arguments.get("remote_fixture_mode")),
             max_file_bytes=int(arguments.get("remote_max_file_bytes") or 2_000_000),
             prefix="chem_compute_vasp_recommend_",
+            structure_name=path.name,
         )
         if snapshot.get("status") != "ok" or not snapshot.get("local_workdir"):
             return {
@@ -73,7 +90,7 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         local_arguments = dict(arguments)
         local_arguments["backend"] = "local"
         local_arguments["workdir"] = str(snapshot["local_workdir"])
-        local_arguments.pop("structure_path", None)
+        local_arguments["structure_path"] = path.name
         bare_snapshot = None
         if normalize_task_family(str(arguments.get("task_family") or "relax")) == "phonon" and (
             bare_workdir := optional_string(arguments.get("bare_slab_workdir"))
@@ -84,6 +101,7 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
                 fixture_mode=optional_string(arguments.get("remote_fixture_mode")),
                 max_file_bytes=int(arguments.get("remote_max_file_bytes") or 2_000_000),
                 prefix="chem_compute_vasp_bare_slab_",
+                structure_name="POSCAR",
             )
             local_arguments["bare_slab_workdir"] = (
                 bare_snapshot.get("local_workdir") if bare_snapshot.get("status") == "ok" else None
@@ -99,6 +117,7 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         result["workdir"] = source_workdir
         result["source_workdir"] = source_workdir
         result["snapshot_workdir"] = str(snapshot["local_workdir"])
+        result["structure_path"] = str(path)
         result["remote"] = {
             "status": snapshot.get("status"),
             "files": snapshot.get("files", []),
@@ -120,8 +139,16 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
             "can_apply_automatically": False,
             "can_promote_to_success": False,
         }
-    structure_path = Path(str(arguments.get("structure_path") or workdir / "POSCAR")).resolve()
-    poscar = parse_vasp_audit_poscar(structure_path)
+    structure_path = (workdir / selected).resolve()
+    try:
+        content = structure_path.read_bytes()
+    except OSError:
+        content = None
+    poscar = {"parseable": False}
+    if content is not None:
+        poscar = load_vasp_audit_utils_module().parse_poscar(
+            structure_path, text=content.decode("utf-8", errors="replace")
+        )
     blockers: list[str] = []
     warnings: list[str] = []
     assumptions = ["recommendation_is_review_only_not_input_generation"]
@@ -157,6 +184,8 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         "incar": vasp_recommend_incar_settings(family, method_profile, system_type),
         "kpoints": vasp_recommend_kpoints_settings(family, system_type),
     }
+    if recommendation["kpoints"]["strategy"] == "slab-2d":
+        _align_surface_settings(poscar, structure_summary, recommendation, warnings)
     if arguments.get("include_element_magmom") is True and poscar.get("parseable"):
         seed = element_table_magmom(structure_summary["symbols"], structure_summary["counts"])
         if seed["status"] == "candidate" and family != "soc_magnetism":
@@ -193,6 +222,7 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         "system_type": system_type,
         "method_profile": method_profile,
         "structure_path": str(structure_path),
+        "structure_sha256": hashlib.sha256(content).hexdigest() if content is not None else None,
         "structure_summary": structure_summary,
         "recommendation": recommendation,
         "evidence_mode": optional_string(arguments.get("evidence_mode"))
@@ -203,13 +233,22 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         "blockers": blockers,
         "application_plan": {
             "writes_files": False,
-            "apply_tool": "future_vasp_apply_recommended_settings",
+            "preview_tool": "vasp_input_bundle_compile" if not blockers else None,
             "requires_explicit_user_confirmation": True,
             "provenance_required": True,
         },
         "side_effect_level": "P0_readonly",
         "requires_user_review": True,
         "can_apply_automatically": False,
+        "can_promote_to_success": False,
+    }
+
+
+def _invalid_structure(backend: str, workdir: str, selection: str) -> JsonDict:
+    return {
+        "status": "BLOCK", "tool": "vasp_recommend_task_settings", "backend": backend,
+        "workdir": workdir, "structure_path": selection, "blockers": ["invalid_structure_path"],
+        "warnings": [], "side_effect_level": "P0_readonly", "can_apply_automatically": False,
         "can_promote_to_success": False,
     }
 
@@ -320,6 +359,37 @@ def vasp_recommend_structure_summary(poscar: JsonDict, surface_axis: str) -> Jso
         "axis_span": (max(axis_values) - min(axis_values)) if axis_values else None,
         "vacuum_thickness": poscar.get("vacuum_thickness"),
     }
+
+
+def _align_surface_settings(
+    poscar: JsonDict, summary: JsonDict, recommendation: JsonDict, warnings: list[str],
+) -> None:
+    """surface_axis is Cartesian. VASP indexes the lattice, including permuted cells."""
+    axis = "xyz".index(summary["surface_axis"])
+    lattice = poscar.get("lattice") if poscar.get("parseable") else None
+    incar, kpoints = recommendation["incar"], recommendation["kpoints"]
+    # Two in-plane vectors have vanishing projection on the indicated normal.
+    normal = [i for i, row in enumerate(lattice or []) if abs(row[axis]) > 1e-10 * math.hypot(*row)]
+    if len(normal) != 1:
+        warnings.append("surface_normal_requires_lattice_review")
+        summary["vacuum_thickness"] = None
+        kpoints.update(mesh=None, reason="Identify the two surface lattice vectors before choosing the mesh.")
+    else:
+        index = normal[0]
+        summary["surface_lattice_index_1based"] = index + 1
+        basis = [row for i, row in enumerate(lattice) if i != index]
+        summary["vacuum_thickness"] = slab_vacuum_gap_angstrom(
+            [*basis, lattice[index]], poscar["cartesian"], direct=False,
+        )
+        mesh = kpoints["mesh"]
+        mesh.insert(index, mesh.pop(2))
+        row = lattice[index]
+        if all(i == axis or abs(x) <= 1e-10 * math.hypot(*row) for i, x in enumerate(row)):
+            incar["IDIPOL"].update(recommended=str(index + 1), source="surface_lattice_direction")
+            return
+        warnings.append("tilted_vacuum_vector_requires_dipole_review")
+    incar.pop("IDIPOL", None)
+    incar.pop("LDIPOL", None)
 
 
 def vasp_recommend_selective_dynamics(
@@ -493,14 +563,16 @@ def vasp_recommend_kpoints_settings(family: str, system_type: str) -> JsonDict:
     matrix = VASP_TASK_FAMILY_MATRIX.get(family, {})
     mesh = list(matrix.get("default_kpoints") or [1, 1, 1])
     strategy = str(matrix.get("kpoints_strategy") or "gamma")
+    reason = "Starting mesh from the task profile. Check convergence for this cell."
     if family in {"slab", "adsorption"} or system_type.startswith("slab"):
         strategy = "slab-2d"
+        reason = "Use one k-point along the slab/vacuum direction for 2D slab models."
         if len(mesh) >= 3:
             mesh[2] = 1
     return {
         "strategy": strategy,
         "mesh": mesh,
-        "reason": "Use one k-point along the slab/vacuum direction for 2D slab models.",
+        "reason": reason,
         "requires_review": True,
     }
 

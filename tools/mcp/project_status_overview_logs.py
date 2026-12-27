@@ -30,6 +30,7 @@ _SOURCE_FIELDS = (
     "name",
     "status",
     "tail_sha256",
+    "size_bytes",
     "mtime_ns",
     "file_version",
     "truncated",

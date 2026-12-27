@@ -57,11 +57,17 @@ def snapshot_remote_single_vasp_workdir(
     remote_root: str | None = None,
     inputs_only: bool = False,
     bound_input_names: tuple[str, ...] = (),
+    structure_name: str | None = None,
 ) -> JsonDict:
     import tempfile
 
     from servers.vasp_compute_audit import collect_task_dependencies, read_vasp_metadata
 
+    options: JsonDict = {}
+    if structure_name is not None:
+        options["selected_structure"] = structure_name
+    elif bound_input_names:
+        options["bound_input_names"] = bound_input_names
     # Resolve so macOS /var -> /private/var matches paths resolved elsewhere.
     snapshot_parent = Path(tempfile.mkdtemp(prefix=prefix)).resolve()
     return vasp_remote_audit.snapshot_remote_vasp_workdir(
@@ -72,9 +78,9 @@ def snapshot_remote_single_vasp_workdir(
         max_file_bytes=max_file_bytes,
         read_metadata=read_vasp_metadata,
         collect_dependencies=collect_task_dependencies,
-        arguments={"bound_input_names": bound_input_names} if bound_input_names else {},
+        arguments=options,
         remote_root=remote_root,
-        inputs_only=inputs_only,
+        inputs_only=inputs_only or structure_name is not None,
     )
 
 

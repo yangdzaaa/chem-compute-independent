@@ -1750,9 +1750,12 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     "target": {"type": "string"},
                     "task_family": {"type": "string"},
                     "system_type": {"type": "string"},
-                    "structure_path": {"type": "string"},
+                    "structure_path": {
+                        "type": "string",
+                        "description": "Relative to workdir. Remote selection must be POSCAR, CONTCAR, *.vasp or *.poscar in workdir. Omit for POSCAR.",
+                    },
                     "method_profile": {"type": "string"},
-                    "surface_axis": {"type": "string"},
+                    "surface_axis": {"type": "string", "description": "Cartesian surface normal x, y or z. Review lattice alignment before use."},
                     "adsorbate_indices": {"type": "array", "items": {"type": "integer"}},
                     "slab_indices": {"type": "array", "items": {"type": "integer"}},
                     "atom_indices_index_base": {"type": "integer", "enum": [0, 1]},
@@ -1854,10 +1857,11 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
             name="vasp_input_bundle_compile",
             description=(
                 "Compile or preview a VASP input bundle for a task family: INCAR, KPOINTS, "
-                "POSCAR, POTCAR, runbook, and checks. Writes publish complete new files "
+                "POSCAR, POTCAR, runbook, and checks. Preview reports source and planned "
+                "structure hashes, never a submission handoff. "
                 "An explicit role-grouped selective_dynamics_policy maps VASPKIT task 402 "
                 "modes for selected atoms, layers, or heights, then verifies POSCAR flags. "
-                "exclusively, reuse identical bytes on retry, and reject conflicting files. "
+                "Writes publish complete new files exclusively, reuse identical bytes on retry, and reject conflicts. "
                 "An interrupted write may leave complete files; retry the same request. "
                 "defer_potcar creates an explicitly partial local bundle for a remote-only "
                 "licensed POTCAR workflow; it does not return a submit handoff. This is not "
@@ -1869,6 +1873,10 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     "task_family": {"type": "string"},
                     "poscar_path": {"type": "string"},
                     "poscar_content": {"type": "string"},
+                    "expected_structure_sha256": {
+                        "type": "string", "pattern": "^[0-9a-f]{64}$",
+                        "description": "Require the reviewed source structure digest before transforming the POSCAR.",
+                    },
                     "potcar_path": {
                         "type": "string",
                         "description": "Existing local POTCAR. Inline POSCAR previews verify species order, dataset endings and requested family or mapping without writing files or creating a submit handoff.",
@@ -2168,6 +2176,7 @@ def execution_tools(_handlers) -> list[ToolSpec]:
                     "workdir": {"type": "string"},
                     "backend": {"type": "string"},
                     "campaign_root": {"type": "string"},
+                    "task_family": {"type": "string", "description": "A static child may be laid out as <parent>/static."},
                     "logical_task_id": {"type": "string"},
                     "metadata_path": {"type": "string"},
                     "naming_policy": {"type": "string"},

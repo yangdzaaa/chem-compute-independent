@@ -30,6 +30,7 @@ from chem_mcp_shared import (
     extract_remote_path_probe_marker,
     fetch_remote_file_snapshot,
     is_remote_sensitive_content_name,
+    is_safe_remote_snapshot_basename,
     normalize_remote_target,
     optional_string,
     project_remote_snapshot_transport,
@@ -188,6 +189,10 @@ def safe_snapshot_dir_name(name: str) -> str:
 def _snapshot_names(inputs_only: bool, arguments: JsonDict | None) -> list[str]:
     if not inputs_only:
         return REMOTE_VASP_AUDIT_FILES
+    if (name := (arguments or {}).get("selected_structure")) is not None:
+        if not is_safe_remote_snapshot_basename(name) or is_remote_sensitive_content_name(name):
+            raise ValueError("invalid_structure_filename")
+        return [name]
     # Electronic restart metadata is an input. Keep the input-only snapshot
     # bounded and never export the contents of a checkpoint.
     bound = (arguments or {}).get("bound_input_names") or ()
@@ -355,6 +360,8 @@ def copy_vasp_snapshot_tree(
         file_metadata: JsonDict = {}
         for name in _snapshot_names(inputs_only, arguments):
             src = task_dir / name
+            if inputs_only and arguments.get("selected_structure") and src.is_symlink():
+                continue
             if src.exists() and src.is_file():
                 size = src.stat().st_size
                 with src.open("rb") as stream:

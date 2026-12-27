@@ -542,6 +542,11 @@ as `record_ref` to `chem_compute_project_tasks` with `view="full"`.
 Verify `operation_results.submit.slurm_script` against the child's
 `slurm_script_sha256`. Each child retains its own job ID and input identity.
 
+For VASP, `chem_compute_recommend_engine_settings` passes the selected
+`structure_path` and `atom_indices_index_base` to the engine. Verify the
+path and hash under `recommendation_result` before previewing a new input
+set. See the [structure selection example](../../chem-vasp-real-compute-runbook/SKILL.md#select-the-structure-before-reviewing-settings).
+
 For independent submissions, reconcile each ID in `progress.reconcile_task_ids`
 before retrying. An unknown scheduler outcome or an unconfirmed receipt
 requires reconciliation even if the reply contains a job ID. With
@@ -1318,6 +1323,11 @@ For a recorded project spanning engines or sites, use `engine="all"` with `statu
 Check `skipped_tasks` before interpreting counts. With `engine="all"`, a malformed job ID or a directory outside the allowed root leaves other valid tasks visible. Conflicting job IDs or normalized work directories on one target are skipped across engines. Reconcile those task records against the original submission receipts and repeat the query. A skipped task has no verified live result and does not justify resubmission.
 
 For a partial multi-site observation, `site_observations[].pending_batches` gives the unfinished probe counts by site and kind. Use the `resume_token` to continue. A live engine-log probe can reuse parsed evidence from the same allocation when the files retain their verified signatures. `engine_log_bytes_read` measures new file content read. Scheduler and file metadata probes can still be present.
+
+Each observed file retains `size_bytes`, `mtime_ns` and `file_version`.
+Reuse requires a matching allocation, parser and file identity. In a
+changes-only query `engine_log_bytes_read=0` can mean all versions matched.
+A rotated log must be read again even if its size and modification time match.
 
 Use `include_intermediate=true` with an explicit timeout to read bounded live Gaussian, ORCA and GROMACS output after matching its job and directory. `engine_evidence.files` identifies the excerpt and records its timestamp, checksum and truncation. Gaussian and ORCA report progress in the last visible segment. GROMACS reports the last complete step/time pair in ps and whether the expected checkpoint file was observed. Checkpoint observations describe file presence. For terminal failures, `startup_symptoms` reports recognized stderr markers with their source. Treat those markers as clues to the failure. A missing, older or incomplete output leaves progress unresolved. For retryable read gaps, resume with the returned `resume_token`. Inspect the resulting observation times before comparing progress across jobs.
 

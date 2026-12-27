@@ -2387,6 +2387,10 @@ def test_source_mcp_overview_large_cohort_resume_and_two_readers(tmp_path, size)
             assert by_engine["md"]["progress"]["time_ps"] == 1.2
             assert by_engine["md"]["progress"]["checkpoint_present"] is True
             assert current["engine_log_bytes_read"] > 0
+            for item in by_engine.values():
+                for source in item["engine_evidence"]["files"]:
+                    if source["status"] == "observed":
+                        assert source["file_version"][2:4] == [source["size_bytes"], source["mtime_ns"]]
             unchanged_logs = call_mcp_tool(
                 second,
                 tool,

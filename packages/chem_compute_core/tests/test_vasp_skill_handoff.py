@@ -51,6 +51,42 @@ def public(tmp_path_factory):
         process.wait(timeout=15)
 
 
+def test_reviewed_structure_handoff_is_bound_before_velocity_removal(public):
+    import hashlib
+
+    root, run, call = public
+    source = root / "relax"
+    source.mkdir()
+    selected = source / "CONTCAR"
+    geometry = b"Si\n1\n3 0 0\n0 3 0\n0 0 12\nSi\n1\nDirect\n0 0 0.3\n"
+    selected.write_bytes(geometry + b"\n0.0 0.0 0.0\n")
+    original = geometry.replace(b"0.3", b"0.0")
+    (source / "POSCAR").write_bytes(original)
+    rec = run("vasp_recommend_task_settings", "selected_static", workdir=str(source))
+    identity = rec["structure_sha256"]
+    assert identity == hashlib.sha256(selected.read_bytes()).hexdigest()
+    target = source / "static"
+    args = dict(workdir=str(target), poscar_path=str(selected), task_family="static",
+                write=False, expected_structure_sha256=identity, defer_potcar=True, prefer_vaspkit=False)
+    action = {"server": "vasp", "tool": rec["application_plan"]["preview_tool"], "arguments": args}
+    preview = call("chem_compute_call_tool", action)["result"]
+    assert preview["status"] == "preview" and preview["submit_handoff"] is None
+    assert preview["structure_identity"] == {
+        "source_sha256": identity, "planned_sha256": hashlib.sha256(geometry).hexdigest(),
+    }
+    selected.write_bytes(original)
+    args["write"] = True
+    blocked = call("chem_compute_call_tool", action)["result"]
+    assert blocked["blockers"] == ["structure_identity_changed"]
+    assert not target.exists()
+    target.mkdir()
+    check = call("chem_compute_call_tool", {
+        "server": "vasp", "tool": "vasp_canonical_directory_check",
+        "arguments": {"task_family": "static", "logical_task_id": "si-static", "workdir": str(target)},
+    })["result"]
+    assert check["is_canonical"] and check["canonical_layout"] == "derived_static_subdir"
+
+
 def test_wyckoff_candidate_to_input_preview(public):
     root, run, _ = public
     poscar = root / "POSCAR"

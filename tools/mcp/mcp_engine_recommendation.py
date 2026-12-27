@@ -233,6 +233,7 @@ def vasp_recommendation_delegate_arguments(arguments: JsonDict) -> JsonDict:
         "surface_axis",
         "adsorbate_indices",
         "slab_indices",
+        "atom_indices_index_base",
         "fixed_layer_count",
         "evidence_mode",
         "include_element_magmom",

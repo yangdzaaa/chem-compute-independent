@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -200,6 +201,32 @@ def test_unsafe_target_blocks_without_touching_existing_content(inputs, target, 
     assert "submit_handoff" not in result
     assert {p.name for p in workdir.iterdir()} == {target}
     assert sentinel.read_bytes() == b"untouched sentinel\n"
+
+
+def test_preview_does_not_qualify_new_contcar_against_old_destination(inputs):
+    workdir = Path(inputs["workdir"])
+    old = compiler.vasp_input_bundle_compile(inputs)
+    assert old["submit_handoff"]["input_bundle_gate_status"] == "PASS"
+    before = _files(workdir)
+    selected = Path(inputs["poscar_path"]).with_name("CONTCAR")
+    selected.write_bytes(before["POSCAR"].replace(b"2.4", b"2.6"))
+    assert selected.read_bytes() != before["POSCAR"]
+    preview = compiler.vasp_input_bundle_compile({**inputs, "write": False, "poscar_path": str(selected)})
+    assert preview["status"] == "preview"
+    assert preview["input_summary"] is None
+    assert preview["submit_handoff"] is None
+    assert _files(workdir) == before
+    assert preview["structure_identity"]["source_sha256"] == hashlib.sha256(selected.read_bytes()).hexdigest()
+    assert preview["structure_identity"]["planned_sha256"] != hashlib.sha256(before["POSCAR"]).hexdigest()
+    review = preview["structure_identity"]["source_sha256"]
+    selected.write_bytes(before["POSCAR"])
+    destination = workdir.parent / "static"
+    blocked = compiler.vasp_input_bundle_compile({
+        **inputs, "poscar_path": str(selected), "workdir": str(destination), "expected_structure_sha256": review,
+    })
+    assert blocked["blockers"] == ["structure_identity_changed"]
+    assert not blocked["files_written"] and not destination.exists()
+    assert _files(workdir) == before
 
 
 def test_preview_remains_read_only_even_with_conflicting_files(inputs):

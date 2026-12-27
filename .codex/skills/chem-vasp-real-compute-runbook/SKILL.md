@@ -31,6 +31,20 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 
 ## Core Rule
 
+### Select the structure before reviewing settings
+
+相对路径从 `workdir` 解析。省略结构时使用 POSCAR。远端只读该目录的指定结构，支持 POSCAR、CONTCAR、*.vasp 和 *.poscar。先核对 `structure_path`、`structure_sha256` 和原子顺序。找不到指定文件时核对路径，不自动改用其他结构。需要从零编号时传 `atom_indices_index_base=0`，返回的固定和可动原子仍从 1 编号。
+
+```json mcp=vasp_recommend_task_settings case=selected_static
+{"server":"vasp","tool":"vasp_recommend_task_settings","arguments":{"workdir":"/path/to/relax","backend":"local","task_family":"static","structure_path":"CONTCAR"}}
+```
+
+`REVIEW` 表示参数待核对。确认后在 `vasp_input_bundle_compile` 中指定同一 `poscar_path`、选定的参数和 `write=false` 做预览。远端文件需先回收并核对摘要。检查已有的 `<parent>/static` 目录时可给 `vasp_canonical_directory_check` 传 `task_family="static"` 和以 `-static` 结尾的逻辑任务名。
+
+表面法向 `surface_axis` 使用笛卡尔 x、y 或 z。按面内晶格矢量确定真空层和 [k 点网格](https://vasp.at/wiki/KPOINTS)，按晶格编号核对 [IDIPOL](https://vasp.at/wiki/IDIPOL)。真空方向晶格矢量倾斜时不自动推荐偶极修正。若无法按指定法向确定两个面内矢量，先核对模型取向。净带电模型还要检查 [LDIPOL 的适用条件](https://vasp.at/wiki/LDIPOL)。
+
+将已核对的 `structure_sha256` 作为 `expected_structure_sha256` 传给预览和写入。核对 `structure_identity.source_sha256` 与 `planned_sha256`。后者对应实际拟写的 POSCAR，去掉静态计算不需要的速度行或应用约束时两者可不同。遇到 `structure_identity_changed` 时先检查来源并重新预览。预览不沿用目标目录的旧验证或提交凭据。写入后检查本次生成的文件及交接结果。
+
 ### Magnetic seed preview
 
 下例把[双原子 Fe 共线候选](../vasp-calculation-brain/SKILL.md#adsorption-and-magnetic-controls)中的反平行初值交给输入预览。核对 `files.INCAR.content` 的位点顺序，`defer_potcar` 下缺少 PAW 文件，不能提交。这组网格只用于演示参数传递。

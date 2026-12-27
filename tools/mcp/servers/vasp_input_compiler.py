@@ -371,6 +371,7 @@ def _read_input_sources(
     native_tasks,
 ):
     copied_files = []
+    source_sha256 = None
     if inline_poscar is not None:
         if not isinstance(inline_poscar, str) or len(inline_poscar.encode("utf-8")) > 8_000_000:
             raise _InputCompilationBlocked(
@@ -396,6 +397,7 @@ def _read_input_sources(
                     "can_promote_to_success": False,
                 }
             ) from None
+        source_sha256 = hashlib.sha256(inline_poscar.encode("utf-8")).hexdigest()
         poscar_text = inline_poscar.replace("\r\n", "\n").replace("\r", "\n")
         if not poscar_text.endswith("\n"):
             poscar_text += "\n"
@@ -463,6 +465,8 @@ def _read_input_sources(
                     }
                 ) from None
             content = source_path.read_bytes()
+            if name == "POSCAR":
+                source_sha256 = hashlib.sha256(content).hexdigest()
             if (
                 name == "POSCAR"
                 and family not in {"aimd", "restart"}
@@ -471,7 +475,7 @@ def _read_input_sources(
                 content = strip_poscar_velocity_block(content)
             planned[name] = content
             copied_files.append(name)
-    return copied_files
+    return copied_files, source_sha256
 
 
 def _apply_compilation_constraints(arguments, planned, poscar_path, write):
@@ -639,7 +643,6 @@ def _readback_compiled_inputs(
     potcar_assembly,
     copied_files,
     planned,
-    native_tasks,
     family,
 ):
     from servers.vasp_input_checks import (
@@ -649,10 +652,17 @@ def _readback_compiled_inputs(
     )
     from servers.vasp_input_contracts import build_vasp_input_bundle_submit_handoff
 
-    if not write and arguments.get("poscar_content") is not None and "POTCAR" in copied_files:
-        # A previous POSCAR at the destination cannot qualify an unpublished path.
+    if not write:
+        # Only inspect the bytes selected for this plan. The destination may
+        # contain a different, perfectly valid calculation.
+        if "POSCAR" not in planned or "POTCAR" not in planned:
+            return None, None, None
         order = verify_potcar_order_bytes(
-            {**arguments, "require_complete": True}, planned["POSCAR"], planned["POTCAR"],
+            {**arguments, "require_complete": (
+                arguments.get("poscar_content") is not None or native_potcar or potcar_assembly is not None
+            )},
+            planned["POSCAR"], planned["POTCAR"],
+            poscar_path=poscar_path if "POSCAR" in copied_files else None,
             potcar_path=potcar_path,
         )
         if order["status"] != "ok":
@@ -668,8 +678,8 @@ def _readback_compiled_inputs(
         else None
     )
     # Once written, the destination bytes are the input authority for this check.
-    checked_poscar = workdir / "POSCAR" if write else poscar_path
-    checked_potcar = workdir / "POTCAR" if write else potcar_path
+    checked_poscar = workdir / "POSCAR"
+    checked_potcar = workdir / "POTCAR"
     potcar_summary = (
         vasp_potcar_verify_order(
             {
@@ -683,12 +693,11 @@ def _readback_compiled_inputs(
         if checked_poscar.exists()
         and checked_potcar.exists()
         and not defer_potcar
-        and (write or ("POSCAR" in copied_files and "POTCAR" in copied_files))
         else None
     )
     planned_input_bytes = {name: raw for name, raw in planned.items() if name != "runbook.md"}
     submit_handoff = None
-    if not defer_potcar and (write or (not native_tasks and potcar_assembly is None)):
+    if not defer_potcar:
         submit_handoff = build_vasp_input_bundle_submit_handoff(
             workdir=workdir,
             family=family,
@@ -889,7 +898,7 @@ def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
         if not normalized.endswith("\n"):
             normalized += "\n"
         planned[name] = normalized.encode("utf-8")
-    copied_files = _read_input_sources(
+    copied_files, source_sha256 = _read_input_sources(
         arguments,
         workdir,
         family,
@@ -900,6 +909,11 @@ def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
         native_potcar,
         native_tasks,
     )
+    if "expected_structure_sha256" in arguments and arguments["expected_structure_sha256"] != source_sha256:
+        raise _InputCompilationBlocked({
+            "status": "BLOCK", "blockers": ["structure_identity_changed"],
+            "files_written": False, "can_promote_to_success": False,
+        })
     potcar_assembly = None
     if potcar_root_value:
         structure = parse_poscar_summary_text(planned.get("POSCAR", b"").decode("utf-8", "replace"))
@@ -978,7 +992,6 @@ def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
         potcar_assembly,
         copied_files,
         planned,
-        native_tasks,
         family,
     )
     return {
@@ -1001,6 +1014,10 @@ def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
             for name, content in files.items()
         },
         "copied_files": copied_files,
+        "structure_identity": {
+            "source_sha256": source_sha256,
+            "planned_sha256": hashlib.sha256(planned["POSCAR"]).hexdigest() if "POSCAR" in planned else None,
+        },
         "source_files": {
             "POSCAR": None if inline_poscar is not None else str(poscar_path),
             "POTCAR": None

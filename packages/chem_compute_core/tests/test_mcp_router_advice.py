@@ -145,6 +145,77 @@ def test_compute_router_exposes_vasp_recommend_task_settings(tmp_path: Path) -> 
         process.kill()
 
 
+def test_structure_advice_preserves_selected_geometry_in_both_routes(tmp_path: Path) -> None:
+    from hashlib import sha256
+
+    for name, z in [("POSCAR", 0.0), ("CONTCAR", 0.3), ("other.vasp", 0.7)]:
+        (tmp_path / name).write_text(f"Si\n1\n3 0 0\n0 3 0\n0 0 12\nSi\n1\nDirect\n0 0 {z}\n")
+    with start_mcp_server("compute") as process:
+        initialize_mcp(process)
+        for backend in ("remote", "local"):
+            args = {"backend": backend, "workdir": str(tmp_path), "task_family": "static"}
+            if backend == "remote":
+                args.update(target="offline", remote_fixture_mode="local_snapshot")
+            for name, z in [("CONTCAR", 0.3), ("other.vasp", 0.7), ("POSCAR", 0.0)]:
+                selected = tmp_path / name
+                for path in (name, str(selected)):
+                    values = {**args, "structure_path": path}
+                    direct = call_mcp_tool(process, "chem_compute_call_tool", {
+                        "server": "vasp", "tool": "vasp_recommend_task_settings", "arguments": values,
+                    })["result"]
+                    delegated = call_mcp_tool(process, "chem_compute_recommend_engine_settings", {
+                        **values, "engine": "vasp",
+                    })["recommendation_result"]
+                    for result in (direct, delegated):
+                        assert result["structure_summary"]["axis_max"] == z * 12  # Cartesian Å
+                        assert result["structure_path"] == str(selected)
+                        assert result["structure_sha256"] == sha256(selected.read_bytes()).hexdigest()
+                        assert result["status"] == "REVIEW"
+                        assert result["application_plan"]["preview_tool"] == "vasp_input_bundle_compile"
+                        assert not result["application_plan"].get("apply_tool")
+                        if backend == "remote":
+                            assert len(result["remote"]["files"]) == 1
+            for name in ("absent.vasp", "../other.vasp", " "):
+                reply = call_mcp_tool(process, "chem_compute_recommend_engine_settings", {
+                    **args, "structure_path": name, "engine": "vasp",
+                })
+                assert reply["status"] == "BLOCK" and reply["blockers"]
+
+
+def test_recommendation_uses_slab_lattice_index_for_dipole_mesh_and_vacuum(tmp_path: Path) -> None:
+    write_adsorption_vasp_input_set(tmp_path)
+    selected = tmp_path / "CONTCAR"
+    with start_mcp_server("compute") as process:
+        initialize_mcp(process)
+        for cell, expected, mesh in [
+            ("20 0 0\n0 10 0\n0 0 10", "1", [1, 3, 3]),
+            ("0 0 10\n20 0 0\n0 10 0", "2", [3, 1, 3]),
+            ("0 10 0\n0 0 10\n20 0 0", "3", [3, 3, 1]),
+        ]:
+            selected.write_text(f"Pt H\n1\n{cell}\nPt H\n2 1\nCartesian\n0 0 0\n0 2 0\n2 1 1\n")
+            values = {"workdir": str(tmp_path), "structure_path": selected.name, "task_family": "adsorption",
+                      "surface_axis": "x", "adsorbate_indices": [2], "atom_indices_index_base": 0}
+            direct = call_mcp_tool(process, "chem_compute_call_tool", {
+                "server": "vasp", "tool": "vasp_recommend_task_settings", "arguments": values,
+            })["result"]
+            rec = direct["recommendation"]
+            assert rec["incar"]["IDIPOL"]["recommended"] == expected
+            assert rec["kpoints"]["mesh"] == mesh
+            assert direct["structure_summary"]["vacuum_thickness"] == 18
+            assert rec["selective_dynamics"]["mobile_atom_indices"] == [3]
+            delegated = call_mcp_tool(process, "chem_compute_recommend_engine_settings", {
+                **values, "engine": "vasp",
+            })
+            assert delegated["recommendation_result"]["recommendation"] == rec
+        selected.write_text(selected.read_text().replace("20 0 0", "20 2 0"))
+        tilted = call_mcp_tool(process, "chem_compute_recommend_engine_settings", {
+            **values, "engine": "vasp",
+        })["recommendation_result"]
+        assert "IDIPOL" not in tilted["recommendation"]["incar"]
+        assert "LDIPOL" not in tilted["recommendation"]["incar"]
+        assert tilted["structure_summary"]["vacuum_thickness"] == 18
+
+
 def test_compute_router_recommends_engine_settings_with_search_plan(
     tmp_path: Path,
 ) -> None:
