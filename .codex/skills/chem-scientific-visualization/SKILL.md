@@ -45,11 +45,23 @@ Cube 采用 Gaussian 文件格式，解析器名称不能证明生成它的计�
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"multiwfn","source_path":"h2.molden","family":"orbitals","native_operation":"export_cube","parameters":{"orbital_ids":["restricted:1"],"grid":{"originBohr":[-4,-4,-4],"axesBohr":[[0.5,0,0],[0,0.5,0],[0,0,0.5]],"dimensions":[17,17,17]}},"resources":{"threads":1,"memoryBudgetBytes":536870912}}}
 ```
 
+沿用受控 H₂ 的 `synthetic.out`。生成自然跃迁轨道（NTO）网格时，单次请求在同一会话中先执行 `nto`，再对指定的配对与电子侧或空穴侧执行 `nto-field`。两处 `state` 必须一致，不能借用上次会话的 `generationId`。按上游输出确认态号、行号、帧、能量和多重度。不同输出段、缺系数或来源摘要不符时先取回同源伴随文件。只在 `companions` 中传 `output` 及需要的 `orcaCis`、`orcaJson` 项目文件。
+
+```json mcp=visualization_molecular_analysis case=native_nto_field
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"multiwfn","source_path":"h2.molden","family":"excitation","native_operation":"run","companions":{"output":{"project_path":"synthetic.out"}},"analysis_parameters":{"operation":"nto","state":{"index":1,"sourceLine":18,"frameIndex":0,"energyEv":2.72114,"multiplicity":1}},"parameters":{"operation":"nto-field","state":{"index":1,"sourceLine":18,"frameIndex":0,"energyEv":2.72114,"multiplicity":1},"pairIndex":1,"side":"electron","quality":{"mode":"dimensions","dimensions":[23,23,23]}},"resources":{"threads":1,"memoryBudgetBytes":536870912}}}
+```
+
+用 `field.source.revision` 匹配 `artifacts[].sha256`，取返回的项目路径做 `profile` 的 `field_path`。本例用 `scalar_unit="bohr^(-3/2)"`、`parameters={"start":[0,0,-3.8],"end":[0,0,3.8],"samples":101}` 和 `plot_path="nto.plot.json"`。起止坐标与横轴距离以 Å 计，网格外留空。纵轴是带符号振幅，积分检查归一性时对振幅平方并使用 Bohr³ 体元。用 `load` 核对图稿源摘要，图例标注态号、配对、电子侧或空穴侧，以 `export` 同时导出 PNG 与 PDF。
+
+带 `restricted-domain` 的 ESP Cube 不能单独用于通用积分或剖面。新导出的 `domain-sha256` 注释绑定直接求值节点、密度摘要和等值面值，缺失或不一致时重新生成配对。重读时选 `family="surface"`、`native_operation="analyze"`，以 `source_descriptor.kind="cube-pair"` 代替 `source_path`。分别传 `shape` 和 `mapping` 的 `project_path` 与原始 `fieldMetadata`（保留 `id`、`source`、`grid`、`function`、`valueUnit`、`validDomain`），并使用原等值面值和 `quantitativeGrid.mode="native-default"`。旧文件没有绑定摘要时，仍需独立核对掩码来源。
+
 ```json mcp=visualization_molecular_analysis case=native_esp
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"multiwfn","source_path":"h2.molden","family":"surface","native_operation":"generate","analysis_parameters":{"function":"esp","isovalue":0.001,"quantitativeGrid":{"mode":"spacing","spacingBohr":0.5}},"parameters":{"function":"esp","isovalue":0.001,"quality":{"mode":"dimensions","dimensions":[25,25,25]}},"resources":{"threads":1,"memoryBudgetBytes":536870912}}}
 ```
 
 静电势示例在 0.001 e/bohr³ 的等密度面上取值。区分定量分析步长和显示网格，核对 `pair.shape`、`pair.mapping` 的源修订、完整坐标和维数。ESP 仅在指定密度面邻域求值，保留映射 Cube 与配套 `.domain.json`。仅在八个邻点都有效的单元插值，保留真实零点，缺测处留空。等值面或来源改变时重新生成配对。分区和直方图使用原生单位及分母，局部面积百分比仍相对于全分子表面。预算不足时调粗网格做诊断，再按问题精度复查。
+
+RDG 和 IRI 的原生 Cube 注释可能没有限制标记。保留同一回执内的 `*.domain.json` 与 Cube，在配套文件中核对 `sourceRevision`、有效节点和密度阈值。若通用场分析拒绝受限数据，使用带 `validDomain` 的原生结果。不得通过删除、改名或拆开配套文件来解除限制。只有裸 Cube 时无法单凭数值识别哪些零来自填充。
 
 ## Local scientific references
 

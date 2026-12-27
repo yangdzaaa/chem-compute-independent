@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -115,6 +116,42 @@ class ProjectAnalysisService:
                    "task_analysis_id": record.get("analysis_id"), "calculation_id": record.get("calculation_id")}
         return binding, record, result, parsed
 
+    @staticmethod
+    def _check_cube_header(stream):
+        # A masked surface is meaningful only together with its valid nodes.
+        if any(b"restricted-domain" in stream.readline(4096).lower() for _ in range(2)):
+            raise ValueError("restricted_cube_requires_surface_pair_and_domain")
+
+    def _check_cube_domain(self, path, digest):
+        """Native RDG/IRI files retain the original two Multiwfn comments.
+
+        Their domain is stored separately. The native publisher prefixes each
+        artifact independently, so match the sibling by name AND Cube digest.
+        """
+        cube = Path(path)
+        suffixes = (".domain.json", ".sciyue-domain.json")
+        names = {cube.name + suffix for suffix in suffixes}
+        prefix = re.compile(r"^(?:[a-f0-9]{64}-)?[a-f0-9]{12}_")
+        if prefix.match(cube.name):
+            base = prefix.sub("", cube.name)
+            aliases = {base + suffix for suffix in suffixes}
+            directory = str(cube.parent) if cube.parent != Path(".") else ""
+            names.update(row["name"] for row in self.files.list(directory) if prefix.sub("", row["name"]) in aliases)
+        for name in sorted(names):
+            try:
+                record = self.files.get(str(cube.with_name(name)), type="file", format="text")
+            except ProjectFileError as exc:
+                if exc.status_code == 404:
+                    continue
+                raise
+            sidecar = json.loads(record["content"])
+            if (not isinstance(sidecar, dict) or sidecar.get("schema") != "sciyue-surface-domain/v1"
+                    or sidecar.get("sourceRevision") != digest):
+                raise ValueError("cube_domain_identity_mismatch")
+            domain = sidecar.get("validDomain")
+            if not isinstance(domain, dict) or domain.get("kind") != "full-grid" or domain.keys() & {"mask", "maskBinary", "maskBase64"}:
+                raise ValueError("restricted_cube_requires_bound_domain")
+
     def _grid(self, request):
         if request.get("grid") is not None:
             if request.get("field_path") or "task_id" in request:
@@ -122,11 +159,19 @@ class ProjectAnalysisService:
             grid = dict(request["grid"])
         else:
             path = request["field_path"]
+            cube = Path(path).suffix.lower() in {".cub", ".cube"}
             with self.files.open_binary(path) as stream:
+                if cube:
+                    self._check_cube_header(stream)
+                    stream.seek(0)
                 grid = self.field_registry.read_field(path, stream,
                     component=request.get("component"), max_points=request.get("max_points", 2_000_000))
+            if cube:
+                self._check_cube_domain(path, grid["source_sha256"])
             if "task_id" in request:
                 grid["project_task"] = self._task_source(request, digest=grid["source_sha256"])[0]
+        if "validDomain" in grid and (grid["validDomain"] or {}).get("kind") != "full-grid":
+            raise ValueError("restricted_cube_requires_surface_pair_and_domain")
         if "scalar_unit" in request:
             unit = request["scalar_unit"].strip()
             if unit.lower() in {"", "unknown", "not provided"}:
@@ -327,6 +372,9 @@ class ProjectAnalysisService:
             return self._convert_wavefunction(request)
         if operation=="multiwfn" and request.get("family")=="crosscheck":
             from chem_compute_ops.molecular_native_batch import batch
+
+            if "task_id" in request:
+                raise ValueError("crosscheck_requires_individual_sources_without_shared_task_id")
             return self._finish(request,batch(self,request))
         if operation in {"wavefunction", "multiwfn"}:
             return self._wavefunction(request)
@@ -448,6 +496,7 @@ class ProjectAnalysisService:
         if not executable or not Path(executable).is_file():
             return {"status": "blocked", "blockers": ["wavefunction_converter_not_configured"], "configuration_variable": variable}
         raw, digest = self._source(request["source_path"])
+        task = self._task_source(request, digest=digest)[0] if "task_id" in request else None
         expected_suffix = ".gbw" if engine == "orca" else ".chk"
         if Path(request["source_path"]).suffix.lower() != expected_suffix:
             raise ValueError("wavefunction_converter_requires_" + expected_suffix)
@@ -463,12 +512,16 @@ class ProjectAnalysisService:
                 timeout_seconds=int((request.get("parameters") or {}).get("timeout_seconds", 120)),
                 tool_id="orca_2mkl" if engine == "orca" else "formchk", env_id="configured_local",
                 side_effect_level="P2_local_file_write")
-            if execution.get("exit_code") != 0 or not expected.is_file():
+            if execution.get("exit_code") != 0 or expected.is_symlink() or not expected.is_file():
                 return {"status": "blocked", "blockers": ["wavefunction_conversion_failed"], "execution": execution}
             inspected = multiwfn_backend.inspect_wavefunction(expected)
+            payload = expected.read_bytes()
+            if hashlib.sha256(payload).hexdigest() != inspected["sourceSha256"]:
+                raise ValueError("wavefunction_conversion_output_changed")
             return {"status": "converted", "source_sha256": digest, "execution": execution,
-                "wavefunction": {key: value for key, value in inspected.items() if key != "sourcePath"},
-                "artifact": self._binary(output_path, expected.read_bytes())}
+                **({"project_task": task} if task else {}),
+                "wavefunction": {**inspected, "sourcePath": output_path, "sourceName": Path(output_path).name},
+                "artifact": self._binary(output_path, payload)}
 
     def _wavefunction(self, request, *, source_snapshot=None):
         # Keep all native inputs in a private snapshot. Native code never reads a mutable project path.
@@ -482,6 +535,9 @@ class ProjectAnalysisService:
         task = self._task_source(request, digest=digest)[0] if "task_id" in request else None
         if "projectTask" in source_descriptor:
             raise ValueError("task_binding_requires_project_record")
+        if raw is not None and source_descriptor["kind"] == "grid-basin-cube":
+            self._check_cube_header(io.BytesIO(raw))
+            self._check_cube_domain(request["source_path"], digest)
         if task:
             source_descriptor["projectTask"] = task
         if not isinstance(source_descriptor.get("context", {}), dict):
@@ -577,13 +633,12 @@ class ProjectAnalysisService:
             for key, specification in list(companions.items()):
                 if not isinstance(specification, dict) or "project_path" not in specification:
                     raise ValueError("native_companion_requires_project_path")
-                if isinstance(specification, dict) and "project_path" in specification:
-                    if "path" in specification or "sourcePath" in specification:
-                        raise ValueError("native_material_conflicting_paths")
-                    target, revision = snapshot(specification["project_path"])
-                    if any(specification[field] != revision for field in ("sourceRevision", "revision") if field in specification):
-                        raise ValueError("native_material_revision_mismatch")
-                    companions[key] = {"path": target, "revision": revision}
+                if "path" in specification or "sourcePath" in specification:
+                    raise ValueError("native_material_conflicting_paths")
+                target, revision = snapshot(specification["project_path"])
+                if any(specification[field] != revision for field in ("sourceRevision", "revision") if field in specification):
+                    raise ValueError("native_material_revision_mismatch")
+                companions[key] = {"path": target, "revision": revision}
             companions = snapshot_descriptors(companions)
             parameters = dict(request.get("parameters") or {})
             if request.get("family") == "grid" and parameters.get("attachments"):
@@ -597,6 +652,10 @@ class ProjectAnalysisService:
             analysis_parameters = snapshot_descriptors(request.get("analysis_parameters") or {})
             stable = multiwfn_backend.material_identity
             backend = multiwfn_backend.backend_identity()
+            if (request.get("family") == "wavefunction" and parameters.get("method") == "hirshfeld-i"
+                    and backend.get("configured") and source is not None):
+                source.write_bytes(staged.pop(source))
+                backend = multiwfn_backend.with_hirshfeld_references(backend, source)
             cache_root = self.files.evidence_root / "molecular-native-results" / self.files.project_identity
             cache_root.mkdir(parents=True, exist_ok=True)
             cache_key = molecular.identity([

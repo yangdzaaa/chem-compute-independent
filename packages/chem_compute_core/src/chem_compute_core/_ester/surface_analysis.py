@@ -323,9 +323,17 @@ def read_scalar_cube(path, memory_budget=None, coordinate_unit=None, *, allow_at
 
 
 def verify_project_material_cube(slot, cube):
-    if not slot.get('materialId'):
-        return
     metadata = slot['fieldMetadata']
+    if not slot.get('materialId'):
+        # File-backed MCP descriptors may omit geometry, but supplied grid
+        # or atom evidence still has to describe the bytes just parsed.
+        grid = metadata.get('grid', {})
+        if (any(grid[key] != cube['grid'].get(key) for key in ('coordinateUnit', 'dimensions', 'origin', 'axes') if key in grid)
+                or ('atoms' in metadata and metadata['atoms'] != cube['atoms'])):
+            raise SurfaceError('surface-cube-project-geometry', 'The registered Cube grid or atoms differ from the selected file.')
+        if metadata.get('source', {}).get('revision', cube['revision']) != cube['revision']:
+            raise SurfaceError('surface-cube-changed', 'The declared field revision differs from the selected Cube.')
+        return
     if any(metadata['grid'].get(key) != cube['grid'].get(key) for key in ('coordinateUnit', 'dimensions', 'origin', 'axes')) or metadata['atoms'] != cube['atoms']:
         raise SurfaceError('surface-cube-project-geometry', 'The checked working Cube does not match the project material grid and atoms.')
     # The scientific precision belongs to the original sampled field. A working
@@ -681,6 +689,28 @@ class NativeSurfaceProcess:
         self.record_status('stopped')
 
 
+def _esp_domain_comment(mask, shape_revision, isovalue):
+    """Bind the direct-node evidence to the Cube without serializing a second mask."""
+    digest = hashlib.sha256(f'{shape_revision}:{float(isovalue).hex()}:'.encode('ascii'))
+    digest.update(np.ascontiguousarray(mask, dtype=np.uint8))
+    return 'domain-sha256=' + digest.hexdigest()
+
+
+def _check_restriction(domain, shape, mapping, isovalue, count):
+    bound = domain.get('restrictedTo') or {}
+    revision = shape['source']['revision']
+    if (bound.get('isovalue') != isovalue
+            or not (bound.get('shapeSourceRevision') or bound.get('shapeFieldId'))
+            or bound.get('shapeSourceRevision', revision) != revision
+            or bound.get('shapeFieldId', shape.get('id')) != shape.get('id')):
+        raise SurfaceError('surface-domain', 'The restricted mapping field is bound to another density source or isovalue.')
+    mask = domain_node_mask(domain, count)
+    for comment in mapping['comments']:
+        if comment.startswith('domain-sha256=') and comment != _esp_domain_comment(mask, revision, isovalue):
+            raise SurfaceError('surface-domain', 'The ESP Cube and its direct-node domain disagree.')
+    return mask
+
+
 def _stamp_context(stamp):
     return {key: value for key, value in stamp.items() if key not in ('requestId', 'analysisId')}
 
@@ -721,6 +751,9 @@ class SurfaceAnalysisSession:
             metadata = self.source['shape']['fieldMetadata']
             self.shape = read_scalar_cube(self.source['shape']['path'], self.resources['memoryBudgetBytes'], metadata.get('grid', {}).get('coordinateUnit'))
             verify_project_material_cube(self.source['shape'], self.shape)
+            if (any('restricted-domain' in comment.lower() for comment in self.shape['comments'])
+                    or metadata.get('validDomain', {}).get('kind', 'full-grid') != 'full-grid'):
+                raise SurfaceError('surface-domain', 'An isodensity surface requires a complete density field.')
             if metadata.get('function') != 'electron-density' or metadata.get('valueUnit') not in ('e/bohr^3', 'e/bohr³', 'bohr^-3', 'a.u.'):
                 raise SurfaceError('surface-density-unit', 'The shape slot requires a declared atomic-unit electron density; scalar values and isovalue were not converted.')
             self.mapping = None
@@ -847,14 +880,9 @@ class SurfaceAnalysisSession:
             if any('restricted-domain' in comment.lower() for comment in self.mapping['comments']) and domain['kind'] == 'full-grid':
                 raise SurfaceError('surface-domain', 'A known restricted Cube cannot be relabelled as a complete field.')
             if domain['kind'] == 'node-mask':
-                bound = domain.get('restrictedTo') or {}
                 shape_metadata = self.source['shape']['fieldMetadata']
-                shape_revision = shape_metadata.get('source', {}).get('revision', self.shape['revision'])
-                if bound.get('isovalue') != isovalue or (bound.get('shapeSourceRevision') != shape_revision
-                        if bound.get('shapeSourceRevision') is not None else
-                        not bound.get('shapeFieldId') or bound['shapeFieldId'] != shape_metadata.get('id')):
-                    raise SurfaceError('surface-domain', 'The restricted mapping field is bound to another density source or isovalue.')
-                mask = domain_node_mask(domain, self.mapping['values'].size)
+                shape = dict(id=shape_metadata.get('id'), source={'revision': shape_metadata.get('source', {}).get('revision', self.shape['revision'])})
+                mask = _check_restriction(domain, shape, self.mapping, isovalue, self.mapping['values'].size)
                 coverage = crossing_domain_coverage(self.shape['values'], self.shape['grid']['dimensions'], isovalue, mask)
                 if coverage['invalidCrossingCells']:
                     raise SurfaceError('surface-domain', 'The requested surface has interpolation cells without all eight valid mapping neighbours; no zero-filled values were used.')
@@ -1230,7 +1258,9 @@ class SurfaceAnalysisSession:
                 domain_parameters = dict(ESPrhoiso=request['isovalue'], ESPrhonlay=layers, directlyEvaluatedNodes=native_count, validatedMaskNodes=int(mask.sum()), copiedNeighboursAreNotDirect=True, **coverage)
             mapping_final = native.work / (request['function'] + '-surface.cub')
             title = f"Ester Studio {request['function'].upper()} [a.u.]; " + ('restricted-domain; requires bound domain metadata' if request['function'] == 'esp' else 'full-grid')
-            mapping = write_canonical_surface_cube(mapping, mapping_final, [title, 'Multiwfn native scalar field; grid locked to density; no fitted charges or FPA.'],
+            comment = (_esp_domain_comment(mask, shape['revision'], request['isovalue']) if request['function'] == 'esp'
+                       else 'Multiwfn native scalar field; grid locked to density; no fitted charges or FPA.')
+            mapping = write_canonical_surface_cube(mapping, mapping_final, [title, comment],
                                                    self.resources['memoryBudgetBytes'])
             shape_field = _cube_field(shape, shape_id, context, 'electron-density', 'e/bohr^3', shape_final.name, dict(kind='full-grid', evidence='Every density node was evaluated by native main-5.'))
             mapping_field = _cube_field(mapping, mapping_id, context, request['function'], 'a.u.', mapping_final.name, domain)
@@ -1281,15 +1311,16 @@ class SurfaceAnalysisSession:
             if item['restricted']:
                 try: sidecar = read_domain_record(item['path'] + '.domain.json', item['domainRevision'], cube['values'].size)
                 except (ValueError, OSError) as exc: raise SurfaceError('surface-domain', 'Cached bound domain metadata changed or is invalid; fields were not restored.') from exc
-                if sidecar.get('sourceRevision') != cube['revision']:
+                if (sidecar.get('sourceRevision') != cube['revision'] or sidecar.get('context') != self.context
+                        or sidecar.get('schema') != 'sciyue-surface-domain/v1' or sidecar['validDomain'].get('kind') != 'node-mask'):
                     raise SurfaceError('surface-domain', 'Cached Cube domain identity no longer matches its scalar field.')
                 field['validDomain'] = packed_cube_domain(sidecar['validDomain'], cube['values'].size)
             field['valuesBinary'] = packed_values(cube['values'])
             pair[slot] = field
         require_cube_pair(cubes['shape'], cubes['mapping'])
         domain = pair['mapping']['validDomain']
-        if domain['kind'] == 'node-mask' and domain.get('restrictedTo', {}).get('shapeSourceRevision') != pair['shape']['source']['revision']:
-            raise SurfaceError('surface-domain', 'Cached restricted field is bound to another shape Cube.')
+        if domain['kind'] == 'node-mask':
+            _check_restriction(domain, pair['shape'], cubes['mapping'], saved['isovalue'], cubes['mapping']['values'].size)
         self._current()
         return dict(stamp=request['stamp'], quality=saved['quality'], pair=pair, provenance=saved['provenance'])
 
@@ -1314,7 +1345,11 @@ class SurfaceAnalysisSession:
             for slot in ('shape', 'mapping'):
                 if self.source.get(slot) and self.source[slot]['fieldMetadata'].get('id') == field_id:
                     entry = self.source[slot]; path = Path(entry['path']); metadata = entry['fieldMetadata']
-                    text = path.read_bytes().decode('utf-8'); domain = metadata.get('validDomain', dict(kind='unknown', reason='No coverage evidence.'))
+                    raw = path.read_bytes()
+                    cube = self.shape if slot == 'shape' else self.mapping
+                    if hashlib.sha256(raw).hexdigest() != cube['revision']:
+                        raise SurfaceError('surface-field-changed', 'The imported Cube changed before export.')
+                    text = raw.decode('utf-8'); domain = metadata.get('validDomain', dict(kind='unknown', reason='No coverage evidence.'))
                     if domain['kind'] == 'node-mask' and 'restricted-domain' not in text.splitlines()[0].lower():
                         rows = text.splitlines(keepends=True)
                         rows[0] = 'Ester Studio restricted-domain scalar field; requires bound domain metadata\n'

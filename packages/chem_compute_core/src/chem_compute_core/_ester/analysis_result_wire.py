@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Zixuan Zhang. Ester Studio 2.2.3.
-# Unofficial Chem Compute integration: package-relative imports only.
+# Unofficial Chem Compute integration: see local validation changes in SOURCE.json.
 # See ../ester_studio_LICENSE.txt and SOURCE.json.
 """Owned result transport. Only ES serialization is segmented, never science.
 
@@ -8,6 +8,7 @@ the exact source/frame/unit contract; the host consumes and removes attachments
 before accepting a result. A failed/closed session retains its usual root owner.
 """
 from pathlib import Path
+from contextlib import ExitStack
 import base64
 import hashlib
 import json
@@ -18,6 +19,11 @@ import uuid
 class PackedArray:
     """Exact finite native values or domain memberships, with no text copy."""
     def __init__(self, array, encoding):
+        if encoding == 'uint8':
+            if array.dtype.kind not in 'biu' or (array.size and (array.min() < 0 or array.max() > 1)):
+                raise ValueError('Invalid mask membership before byte conversion.')
+        elif encoding != 'float64-le':
+            raise ValueError('Unknown packed scalar encoding.')
         self.encoding = encoding
         self.array = array.astype('<f8' if encoding == 'float64-le' else 'u1', order='C', copy=False)
 
@@ -113,7 +119,21 @@ def read_domain_record(path, revision, points):
     if digest.hexdigest() != revision or state == 'mask' or mask is not None and offset != points:
         raise ValueError('Bound domain file changed or mask is incomplete.')
     metadata.extend(pending)
-    result = json.loads(metadata)
+    def unique_object(items):
+        result = dict(items)
+        if len(result) != len(items):
+            raise ValueError('Duplicate bound domain metadata.')
+        return result
+
+    def invalid_number(value):
+        raise ValueError('Non-finite bound domain metadata.')
+
+    result = json.loads(metadata, object_pairs_hook=unique_object, parse_constant=invalid_number)
+    if not isinstance(result, dict) or not isinstance(result.get('validDomain'), dict):
+        raise ValueError('Bound domain metadata is missing.')
+    domain = result['validDomain']
+    if 'maskBinary' in domain or ('mask' in domain and 'maskBase64' in domain):
+        raise ValueError('Conflicting or non-serialized mask data.')
     if mask is not None:
         if result.get('validDomain', {}).pop('maskBase64', None) != '':
             raise ValueError('Bound mask is outside its valid-domain metadata.')
@@ -180,12 +200,14 @@ def managed_result(value, workspace, key=None):
         if isinstance(item, (ExportFile, ExportRows)):
             target = attachment('bin')
             revision = item.copy_verified(target)
+            rollback.callback(target.unlink, missing_ok=True)
             return dict(esResultAttachment=target.name, encoding='verified-export', bytes=target.stat().st_size, sha256=revision)
         if isinstance(item, PackedArray):
             target = attachment('bin')
             # tofile streams contiguous native buffers directly. Its C-order
             # contract also handles a non-contiguous view without a .tobytes copy.
             with target.open('xb') as stream:
+                rollback.callback(target.unlink, missing_ok=True)
                 item.array.tofile(stream)
             return dict(esResultAttachment=target.name, encoding=item.encoding, bytes=target.stat().st_size)
         if isinstance(item, dict):
@@ -194,12 +216,17 @@ def managed_result(value, workspace, key=None):
             target = attachment('bin')
             # Decode bounded base64 blocks, avoiding a second complete byte copy.
             with target.open('xb') as stream:
+                rollback.callback(target.unlink, missing_ok=True)
                 for offset in range(0, len(item), 262144):
-                    stream.write(base64.b64decode(item[offset:offset+262144], validate=True))
+                    page = item[offset:offset+262144]
+                    if offset + len(page) < len(item) and '=' in page:
+                        raise ValueError('Invalid data after attachment padding.')
+                    stream.write(base64.b64decode(page, validate=True))
             return dict(esResultAttachment=target.name, encoding='bytes', bytes=target.stat().st_size)
         if isinstance(item, str) and len(item) > 65536:
             target = attachment('txt')
             with target.open('x', encoding='utf-8', newline='') as stream:
+                rollback.callback(target.unlink, missing_ok=True)
                 for offset in range(0, len(item), 65536):
                     stream.write(item[offset:offset+65536])
             return dict(esResultAttachment=target.name, encoding='utf8', bytes=target.stat().st_size)
@@ -208,10 +235,14 @@ def managed_result(value, workspace, key=None):
                 return [encode(entry) for entry in item]
             target = attachment('jsonl')
             with target.open('x', encoding='utf-8', newline='\n') as stream:
+                rollback.callback(target.unlink, missing_ok=True)
                 for entry in item:
                     json.dump(encode(entry), stream, allow_nan=False, separators=(',', ':'))
                     stream.write('\n')
             return dict(esResultAttachment=target.name, encoding='jsonl', bytes=target.stat().st_size, count=len(item))
         return item
 
-    return encode(value,key)
+    with ExitStack() as rollback:
+        result = encode(value, key)
+        rollback.pop_all()
+        return result
