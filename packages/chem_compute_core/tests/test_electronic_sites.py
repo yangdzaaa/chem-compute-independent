@@ -133,6 +133,27 @@ def joined_inputs(root):
     return args
 
 
+def test_bader_does_not_reuse_legacy_charge_rows(tmp_path, monkeypatch):
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    args = joined_inputs(tmp_path)
+    args["dos_batch"]["persistent_cache"] = True
+    render = load_mcp_module("servers.electronic_post").sumo_band_dos_render
+    cache = load_mcp_module("servers.electronic_cache").ElectronicCache
+    get = cache.get
+    seen = []
+
+    def track(self, key, compute, **kwargs):
+        if isinstance(key, list) and key[1:2] == ["bader"]:
+            seen.append(key[0])
+            # An old reader accepted incomplete charge rows. Seed only its namespace.
+            get(self, ["companion.v17", *key[1:]], lambda: "[{}, {}]")
+        return get(self, key, compute, **kwargs)
+
+    monkeypatch.setattr(cache, "get", track)
+    assert render(args)["dataset"]["rows"][0]["metal.bader_net"] == 0.5
+    assert seen
+
+
 def test_joined_inputs(tmp_path):
     args = joined_inputs(tmp_path)
     render = load_mcp_module("servers.electronic_post").sumo_band_dos_render

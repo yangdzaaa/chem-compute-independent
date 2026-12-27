@@ -40,7 +40,7 @@ def capabilities(executable: str | None = None) -> dict[str, Any]:
         "multiwfn_executable_missing" if not path or not path.is_file() else
         "multiwfn_executable_not_executable")
     return {"backend": "Multiwfn", "adapter_version": "ester-studio.multiwfn.v2.2.3", "result_schema": "molecular.native.v1",
-        "artifact_policy": "native-evidence.v5",
+        "artifact_policy": "native-evidence.v6",
         "configured": available, "executable": str(path.absolute()) if path else None,
         "path_candidate": candidate, "configuration_error": reason,
         "configuration_variable": "CHEM_COMPUTE_MULTIWFN_EXECUTABLE", "families": FAMILIES,

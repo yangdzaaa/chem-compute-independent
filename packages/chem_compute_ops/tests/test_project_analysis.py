@@ -94,7 +94,8 @@ def test_native_analysis_reuses_content_and_backend_identity(application, monkey
     app, _, root, evidence = application
     service = ProjectAnalysisService(ProjectFileStore(root, evidence, durable_store=app.durable_store))
     (root / "source.fchk").write_text("immutable source")
-    backend = {"configured": True, "binary_sha256": "a", "settings_sha256": "b"}
+    backend = {"configured": True, "binary_sha256": "a", "settings_sha256": "b",
+               "artifact_policy": "native-evidence.v5"}
     monkeypatch.setattr(multiwfn_backend, "backend_identity", lambda: backend)
     calls = []
     def run(request, **kwargs):
@@ -112,6 +113,11 @@ def test_native_analysis_reuses_content_and_backend_identity(application, monkey
     backend["binary_sha256"] = "changed"
     service.execute(request)
     assert len(calls) == 2
+    backend["artifact_policy"] = multiwfn_backend.capabilities()["artifact_policy"]
+    service.execute(request)
+    assert len(calls) == 3
+    assert service.execute(request)["analysis_reused"]
+    assert len(calls) == 3
 
 
 def test_native_companion_cache_binds_format_as_well_as_bytes(application, monkeypatch):
