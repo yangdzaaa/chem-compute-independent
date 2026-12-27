@@ -469,6 +469,7 @@ def mcp_success_call_result(
                     "remote_workdir",
                     "readback_verified",
                     "candidate_source",
+                    "selected_structure",
                     "local_potcar_source",
                     "remote_potcar_source",
                     "local_potcar_identity",

@@ -16,6 +16,7 @@ from chem_compute_ops.project_task_actions import (
     scheduler_accounting_format,
     scheduler_accounting_metadata,
 )
+from chem_compute_ops.project_task_store import bundle_input_path
 from chem_compute_vasp.incar_annotations import (
     missing_task_parameter_reasons,
     render_annotated_incar,
@@ -50,6 +51,9 @@ def stage_remote_inputs(arguments, executor):
     generate_potcar = arguments.get("generate_remote_potcar") is True
     if generate_potcar and "POTCAR" in sources:
         raise ValueError("remote_potcar_source_conflicts_with_generation")
+    selected = arguments.get("_vasp_selected_structure")
+    if selected is not None and "POSCAR" in sources:
+        raise ValueError("vasp_poscar_source_conflict")
     input_names = tuple(name for name in INPUTS if not (generate_potcar and name == "POTCAR"))
     neb_count = arguments.get("neb_image_count")
     if neb_count is not None and (
@@ -82,7 +86,11 @@ def stage_remote_inputs(arguments, executor):
         arguments.get("local_bundle_dir")
         or arguments.get("workdir")
         or project / arguments["task_id"]
-    ).resolve()
+    )
+    if not local.is_absolute():
+        local = project / local
+    assert_no_reparse_path(project, local)
+    local = local.resolve()
     if not local.is_relative_to(project):
         raise ValueError("local_input_outside_project")
     checks, writes = [], []
@@ -126,8 +134,7 @@ def stage_remote_inputs(arguments, executor):
                 ]
             )
         else:
-            path = local / name
-            assert path is not None
+            path = bundle_input_path(local, name, selected)
             if (
                 path.is_symlink()
                 or any(parent.is_symlink() for parent in path.parents if parent != local.parent)
@@ -138,6 +145,10 @@ def stage_remote_inputs(arguments, executor):
                 raise ValueError("local_input_missing_or_unsafe:" + name)
             data = path.read_bytes()
             digest = hashlib.sha256(data).hexdigest()
+            if name == "POSCAR" and selected is not None and (
+                selected["sha256"] != digest or selected["bytes"] != len(data)
+            ):
+                raise ValueError("vasp_selected_structure_changed")
             expected_hashes[name] = digest
             expected_sizes[name] = len(data)
             expected_hash_commands.append(

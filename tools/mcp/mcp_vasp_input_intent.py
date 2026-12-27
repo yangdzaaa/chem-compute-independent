@@ -14,6 +14,7 @@ from chem_compute_core.execution_mode import (
     configured_execution_mode,
     normalize_execution_mode,
 )
+from chem_compute_ops.project_task_store import bundle_input_path
 from chem_mcp_shared import JsonDict
 from mcp_operation_values import optional_string as optional_string
 from mcp_project_context import (
@@ -142,9 +143,15 @@ def _read_preparation_intent(arguments, *, project_root, workdir, backend):
         input_bundle_arguments.get("poscar_path")
     ) or optional_string(nested_preflight.get("poscar_path"))
     inline_poscar = input_bundle_arguments.get("poscar_content")
-    local_poscar_exists = (local_bundle_path / "POSCAR").is_file() and not (
-        local_bundle_path / "POSCAR"
-    ).is_symlink()
+    selected = arguments.get("_vasp_selected_structure")
+    structure = bundle_input_path(local_bundle_path, "POSCAR", selected)
+    if selected and (input_bundle_arguments or arguments.get("materialize_arguments")
+                     or arguments.get("neb_path") or "POSCAR" in remote_input_sources):
+        return None, (
+            {"status": "blocked", "blockers": ["vasp_poscar_source_conflict"]},
+            {"execution_order": []}, None,
+        )
+    local_poscar_exists = structure.is_file() and not structure.is_symlink()
     if "POSCAR" in remote_input_sources and (
         explicit_local_poscar or local_poscar_exists or inline_poscar is not None
     ):
@@ -181,9 +188,9 @@ def _read_preparation_intent(arguments, *, project_root, workdir, backend):
                 candidate_poscar = inline_poscar
             else:
                 if not explicit_local_poscar:
-                    assert_no_reparse_path(project_root, local_bundle_path / "POSCAR")
+                    assert_no_reparse_path(project_root, structure)
                 candidate_poscar_path, candidate_poscar_error = _project_facade_resolve_local_path(
-                    explicit_local_poscar or str(local_bundle_path / "POSCAR"),
+                    explicit_local_poscar or str(structure),
                     project_root=project_root,
                     field="poscar_path",
                     allow_external_source=True,

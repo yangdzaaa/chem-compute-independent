@@ -1683,6 +1683,17 @@ def _completed_local_mlip(result: JsonDict, context: JsonDict) -> bool:
     )
 
 
+def bundle_input_path(bundle: Path, name: str, selection: JsonDict | None) -> Path:
+    """Map the staged POSCAR back to its original file within the frozen bundle."""
+    if name == "POSCAR" and selection is not None:
+        original = selection.get("name") if isinstance(selection, dict) else None
+        if (not isinstance(original, str) or not original or Path(original).name != original
+                or (original not in {"POSCAR", "CONTCAR"} and Path(original).suffix.lower() not in {".vasp", ".poscar"})):
+            raise ValueError("vasp_selected_native_structure_required")
+        return bundle / original
+    return bundle / name
+
+
 def _submission_prepare_request_identity(arguments: JsonDict, record: JsonDict) -> str | None:
     requested = _submission_request_arguments(arguments)
     source = {
@@ -1702,7 +1713,8 @@ def _submission_prepare_request_identity(arguments: JsonDict, record: JsonDict) 
         record.get("preparation_plan") or {}
     ).get("local_bundle_dir") or record.get("prepared_local_bundle_dir")
     if bundle:
-        paths.extend(Path(bundle) / name for name in _input_hashes(record))
+        selected = (record.get("preparation_plan") or {}).get("selected_structure")
+        paths.extend(bundle_input_path(Path(bundle), name, selected) for name in _input_hashes(record))
     if source.get("structure_path"):
         paths.append(Path(source["structure_path"]))
     for options in (bundle_arguments, source.get("preflight_arguments") or {}):
@@ -1757,8 +1769,9 @@ def _same_submission_request(arguments: JsonDict, record: JsonDict) -> bool:
         record.get("prepared_local_bundle_dir")
         or context.get("workdir") or Path(record["project_root"]) / record["task_id"]
     )
+    selected = (record.get("preparation_plan") or {}).get("selected_structure")
     for name, digest in _input_hashes(record).items():
-        path = workdir / name
+        path = bundle_input_path(workdir, name, selected)
         if path.is_symlink() or (record.get("local_run_id") and not path.is_file()):
             return False
         if path.exists():

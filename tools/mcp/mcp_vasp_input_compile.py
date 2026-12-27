@@ -75,8 +75,9 @@ def _plan_potential_inputs(intent, *, backend):
         and not input_bundle_arguments
         and not explicit_local_poscar
         and inline_poscar is None
+        and local_poscar_exists
         and all((local_bundle_path / name).is_file() and not (local_bundle_path / name).is_symlink()
-                for name in ("INCAR", "POSCAR", "KPOINTS"))
+                for name in ("INCAR", "KPOINTS"))
     )
     defer_remote = backend != "local" and input_bundle_arguments.get("defer_potcar") is True
     if defer_remote and not potcar_needed and "POTCAR" not in remote_input_sources:

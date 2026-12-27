@@ -495,8 +495,9 @@ def project_prepare_tools(_handlers, StructureScreeningWorkflowRequest) -> list[
                 "remote VASP, local_bundle_dir/input_bundle_arguments use the project staging adapter; "
                 "when POSCAR, INCAR and KPOINTS are project-local but POTCAR is absent, that adapter "
                 "can generate and verify POTCAR remotely with the configured VASPKIT profile. "
-                "source_directory selects the native workbench path, which requires a complete local "
-                "POSCAR/INCAR/KPOINTS/POTCAR bundle. Only redacted POTCAR integrity metadata is returned. "
+                "For a frozen bundle, input_path selects the exact POSCAR, CONTCAR or .vasp/.poscar "
+                "file staged as POSCAR. Check prepare_stages.selected_structure when POTCAR is deferred. "
+                "Only redacted POTCAR integrity metadata is returned. "
                 "Controlled execution remains blocked until its bundle gate can bind that remote POTCAR."
             ),
             input_schema=object_schema(

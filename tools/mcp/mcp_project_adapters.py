@@ -1,6 +1,7 @@
 """Native and specialized engine strategy adaptation for existing project actions."""
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 from chem_mcp_shared import JsonDict
@@ -30,7 +31,6 @@ def _remote_vasp_bundle_using_legacy_potcar(arguments: JsonDict) -> JsonDict:
     if (
         str(arguments.get("engine") or "").lower() != "vasp"
         or str(arguments.get("backend") or "remote").lower() == "local"
-        or arguments.get("local_bundle_dir")
         or arguments.get("input_bundle_arguments")
         or str((arguments.get("_project_preparation_plan") or {}).get("engine_adapter_version") or "").startswith("chem.compute.")
     ):
@@ -47,18 +47,11 @@ def _remote_vasp_bundle_using_legacy_potcar(arguments: JsonDict) -> JsonDict:
     except (OSError, TypeError, ValueError):
         return arguments
     if selected and not source:
-        if path.name not in {"POSCAR", "CONTCAR"} and path.suffix.lower() not in {".vasp", ".poscar"}:
-            return arguments
         path = path.parent
     if not path.is_dir() or path.is_symlink():
         return arguments
     potential_path = path / "POTCAR"
     if potential_path.exists() or potential_path.is_symlink():
-        return arguments
-    if any(
-        not (path / name).is_file() or (path / name).is_symlink()
-        for name in ("POSCAR", "INCAR", "KPOINTS")
-    ):
         return arguments
     root = Path(arguments["project_root"]).expanduser().resolve()
     try:
@@ -66,17 +59,56 @@ def _remote_vasp_bundle_using_legacy_potcar(arguments: JsonDict) -> JsonDict:
 
         checked_path = directory_path(root, path, role="03_计算", existing_bundle=True)
         local_bundle = checked_path.relative_to(root).as_posix()
+        if arguments.get("local_bundle_dir") and project_source(
+            arguments, str(arguments["local_bundle_dir"])
+        ) != checked_path:
+            return arguments
+        structure = project_source(arguments, str(selected)) if selected else checked_path / "POSCAR"
+        if (
+            structure.parent != checked_path
+            or (structure.name not in {"POSCAR", "CONTCAR"} and structure.suffix.lower() not in {".vasp", ".poscar"})
+            or any(item.is_symlink() or not item.is_file() for item in (
+                structure, checked_path / "INCAR", checked_path / "KPOINTS",
+            ))
+            or not 0 < structure.stat().st_size <= 8_000_000
+            or arguments.get("input_paths")
+        ):
+            return arguments
+        selection = {}
+        if selected:
+            data = structure.read_bytes()
+            selection["_vasp_selected_structure"] = {
+                "name": structure.name, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data),
+            }
     except (ValueError, OSError):
         return arguments
     return {
         **{key: item for key, item in arguments.items() if key not in {"source_directory", "input_path"}},
         "local_bundle_dir": local_bundle,
+        **selection,
     }
 
 
 def _shared_project_application_result(action: str, arguments: JsonDict) -> JsonDict | None:
     from project_host import native_application_result
 
+    plan = arguments.get("_project_preparation_plan") or {}
+    if (action in {"prepare", "submit"} and arguments.get("engine") == "vasp"
+            and not str(plan.get("engine_adapter_version") or "").startswith("chem.compute.")):
+        selected = arguments.get("_vasp_selected_structure")
+        saved = plan.get("selected_structure")
+        if (arguments.get("input_path") and (plan or arguments.get("local_bundle_dir")
+                                             or arguments.get("input_bundle_arguments"))):
+            return {"status": "blocked", "blockers": ["vasp_poscar_source_conflict"],
+                    "execution_performed": False}
+        if action == "submit" and selected and plan and (
+            (saved and saved != selected) or (plan.get("local_hashes") or {}).get("POSCAR") != selected["sha256"]
+        ):
+            return {"status": "blocked", "blockers": ["vasp_selected_structure_changed"],
+                    "execution_performed": False}
+        if saved and not selected and action == "prepare":
+            return {"status": "blocked", "blockers": ["vasp_selected_structure_required"],
+                    "execution_performed": False}
     return native_application_result(action, arguments, executor=run_remote_process, transfer=run_process)
 
 

@@ -1599,7 +1599,7 @@ class _ProjectTaskActions:
         for name in names:
             if Path(name).name != name:
                 continue
-            path = original / name
+            path = _store.bundle_input_path(original, name, plan.get("selected_structure"))
             if path.is_symlink():
                 return self.blocked("recovery_input_symlink_forbidden")
             snapshot = record["input_identity"][name].get("snapshot_path")

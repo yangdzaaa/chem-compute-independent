@@ -91,9 +91,11 @@ def _reuse_prepared_inputs(intent, resource_plan, *, recompiled=False):
     previous_plan = intent.previous_plan
     local_bundle_path = intent.local_bundle_path
     selection = _potential_selection(intent)
+    selected = arguments.get("_vasp_selected_structure")
     if (
         execute
         and remote_project_execution
+        and previous_plan.get("selected_structure") == selected
         and previous_plan.get("input_sha256")
         and previous_plan.get("local_bundle_dir") == str(local_bundle_path)
         and previous_plan.get("local_hashes")
@@ -125,8 +127,10 @@ def _reuse_prepared_inputs(intent, resource_plan, *, recompiled=False):
                 # The expected plan below still revalidates all four remote hashes.
                 local_names = ("INCAR", "KPOINTS", "POSCAR")
                 expected_local_hashes.pop("POTCAR")
+            from chem_compute_ops.project_task_store import bundle_input_path
+
             for name in local_names:
-                path = local_bundle_path / name
+                path = bundle_input_path(local_bundle_path, name, selected)
                 if path.is_file() and not path.is_symlink():
                     with path.open("rb") as source:
                         local_hashes[name] = hashlib.file_digest(source, "sha256").hexdigest()
@@ -383,6 +387,9 @@ def prepare_vasp_project(arguments, *, project_root, task_id, workdir, backend, 
     )
     if prepare_error is not None:
         delegated = prepare_error
+    selected = arguments.get("_vasp_selected_structure")
+    if selected:
+        prepare_stages["selected_structure"] = selected
     local_generation = prepare_stages.get("local_generation")
     local_generation = local_generation if isinstance(local_generation, dict) else {}
     local_publication = local_generation.get("publication")
@@ -452,6 +459,16 @@ def prepare_vasp_project(arguments, *, project_root, task_id, workdir, backend, 
             for name in ("INCAR", "KPOINTS", "POSCAR", "POTCAR")
             if name in input_identity
         }
+        if selected:
+            poscar = input_identity.get("POSCAR", {})
+            if (poscar.get("sha256") != selected["sha256"]
+                    or poscar.get("bytes", selected["bytes"]) != selected["bytes"]):
+                preparation_plan = {}
+                prepare_stages["readback_verified"] = False
+                delegated = {"status": "blocked", "blockers": ["vasp_selected_structure_readback_mismatch"]}
+            else:
+                preparation_plan["selected_structure"] = selected
+                poscar["snapshot_path"] = str(Path(prepare_stages["local_bundle_dir"]) / selected["name"])
     model_identity = None
     if (
         declared_model and arguments.get("execute") is True

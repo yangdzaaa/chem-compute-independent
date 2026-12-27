@@ -1,5 +1,19 @@
 # Chem Compute operations and executable examples
 
+## Use the selected VASP structure
+
+Use `input_path` for the exact structure, including a relaxation's CONTCAR.
+Keep it with the intended INCAR and KPOINTS in the project calculation folder.
+When generating POTCAR remotely, compare `prepare_stages.selected_structure`
+(name, SHA-256 and byte count) with that file. The remote name is POSCAR.
+Preview does not upload files. On execution verify POSCAR readback against the
+selection before submitting. If the selection changed, inspect the source and
+prepare an explicit revision. Do not substitute a sibling POSCAR.
+
+```json mcp=chem_compute_project_prepare case=selected_contcar
+{"engine":"vasp","task_id":"slab-static","backend":"remote","target":"test-cluster","remote_root":"/scratch/project","remote_workdir":"/scratch/project/calculations/slab_static_01","task_family":"static","input_path":"03_计算/slab/CONTCAR","execute":false}
+```
+
 ## Preserve Research Intent Before Project Tasks
 
 At the first project call, read `chem_compute_research_list_plans(project_root)`.
