@@ -1,0 +1,208 @@
+"""Preserve endpoints and restrict the original label to evidence for the same state."""
+
+import json
+from hashlib import sha256
+from pathlib import Path
+
+import pytest
+from _mcp_test_helpers import import_structure_server
+from ase.io import read, write
+from test_modeling_offline_handoffs import _example, _router
+
+
+def _inputs(root, *, free=False):
+    slab = root / "POSCAR.slab"
+    slab.write_text(
+        "O-containing support\n1\n12 0 0\n0 12 0\n2 0 24\nCu O\n2 1\n"
+        + (
+            "Cartesian\n3 3 4\n6 3 4\n2 2 2\n"
+            if free
+            else "Selective dynamics\nCartesian\n3 3 4 T F F\n6 3 4 T T T\n2 2 2 F F F\n"
+        )
+    )
+    oh = root / "OH.xyz"
+    oh.write_text("2\nOH\nO 0 0 0\nH 0 0 1\n")
+    return dict(
+        slab_path=str(slab),
+        adsorbate_path=str(oh),
+        output_dir=str(root / "poses"),
+        height=1.8,
+        placement=dict(
+            site_indices=[0], molecule_index=0, molecule_axis=[0, 0, 1], direction="surface_normal"
+        ),
+    )
+
+
+def _endpoints(root, source):
+    atoms = read(source, format="vasp")
+    assert atoms.get_chemical_symbols() == ["Cu", "Cu", "O", "O", "H"]
+    assert atoms.get_distance(3, 4) == pytest.approx(1)
+    endpoints = {}
+    for name, rows, shift in (
+        ("intact", [4], [0, 0, 0]),
+        ("broken", [4], [0, 0, 1.2]),
+        ("moved", [3, 4], [3, 0, 0]),
+        ("lifted", [3, 4], [0, 0, 4]),
+        ("fixed_drift", [2], [0, 0, 0.4]),
+        ("allowed_direct", [0], [0.1, 0, 0]),
+        ("locked_direct", [0], [0, 0.1, 0]),
+    ):
+        target = atoms.copy()
+        target.positions[rows] += shift
+        path = root / ("CONTCAR." + name)
+        write(path, target, format="vasp", direct=True)
+        endpoints[name] = path
+    return endpoints
+
+
+def test_mixed_oh_endpoints_advance_independently(tmp_path):
+    with _router(tmp_path) as run:
+        model = run("structure_build_adsorption_sites", _inputs(tmp_path))
+        source = Path(model["candidates"][0]["path"])
+        paths = _endpoints(tmp_path, source)
+        inputs = {path: path.read_bytes() for path in paths.values()}
+        paths["missing"] = tmp_path / "missing"
+        key = "structure_adsorption_batch_preflight"
+        args = _example(key, "oh_endpoints", tmp_path)
+        args["reference"]["path"] = args["reference"]["path"].replace(
+            "/project/", str(tmp_path) + "/"
+        )
+        response = run(key, {**args, "structure_paths": [str(p) for p in paths.values()]})
+        result = dict(zip(paths, response["results"], strict=True))
+        assert result["missing"]["status"] == "invalid"
+        assert response["geometry_ready_paths"] == [
+            str(paths[k]) for k in ("intact", "allowed_direct")
+        ]
+        assert response["status"] == "invalid"
+        assert all(path.read_bytes() == content for path, content in inputs.items())
+        for name, expected in [
+            ("broken", "dissociation"),
+            ("moved", "site_migration"),
+            ("lifted", "contact_loss_check_desorption"),
+        ]:
+            row = result[name]
+            assert row["status"] == "review"
+            endpoint = row["endpoint_identity"]
+            assert expected in endpoint["events"]
+            assert endpoint["retain_original_label"] is False
+            assert endpoint["source_poscar_sha256"] == sha256(inputs[paths[name]]).hexdigest()
+            assert endpoint["reference_sha256"] == sha256(source.read_bytes()).hexdigest()
+        intact = result["intact"]
+        assert intact["adsorbate_indices"] == [3, 4] and intact["slab_indices"] == [0, 1, 2]
+        assert intact["selective_dynamics"]["fixed_layer_indices"] == [2]
+        assert intact["selective_dynamics"]["frozen_direct_axes"] == {"0": [1, 2], "2": [0, 1, 2]}
+        assert intact["endpoint_identity"]["retain_original_label"] is True
+        assert result["broken"]["key_bond_lengths"][0]["distance_angstrom"] == pytest.approx(2.2)
+        changed = result["broken"]["endpoint_identity"]
+        assert changed["original_species_status"] == "changed"
+        assert "chemical_bond_changed:4:5" in changed["events"]
+        assert "hydrogen_owner_changed:5" in changed["events"]
+        assert (
+            result["moved"]["endpoint_identity"]["original_species_status"]
+            == "declared_checks_passed"
+        )
+        mapped = {k: v for k, v in args.items() if k != "structure_paths"}
+        for key in (
+            "structure_adsorption_preflight",
+            "structure_scientific_preflight_by_task_family",
+        ):
+            single = dict(mapped, structure_path=str(paths["broken"]))
+            if "task_family" in key:
+                single["task_family"] = "adsorption"
+            row = run(key, single)
+            if "task_family" in key:
+                row = row["preflight"]
+            assert row["endpoint_identity"] == changed
+        for name in ("fixed_drift", "locked_direct"):
+            assert "frozen_parent_coordinates_changed" in result[name]["problems"]
+            assert result[name]["endpoint_identity"]["retain_original_label"] is False
+
+
+def test_manifests_are_digest_bound_and_must_not_infer_groups_from_elements(tmp_path):
+    server = import_structure_server()
+    model = server.structure_build_adsorption_sites(_inputs(tmp_path, free=True))
+    source = Path(model["candidates"][0]["path"])
+    args = dict(structure_path=str(source), candidate_manifest_path=model["manifest_path"])
+    derived = server.structure_adsorption_preflight(args)
+    assert derived["adsorbate_indices"] == [3, 4] and derived["slab_indices"] == [0, 1, 2]
+    assert derived["selective_dynamics"]["frozen_direct_axes"] == {}
+    assert derived["selective_dynamics"]["fixed_layer_indices"] == []
+    for change in (dict(adsorbate_indices=[2, 4]), dict(fixed_layer_indices=[0])):
+        assert server.structure_adsorption_preflight({**args, **change})["status"] == "invalid"
+    manifest = Path(model["manifest_path"])
+    payload = json.loads(manifest.read_text())
+    payload["candidates"][0]["atom_identity_map"][2]["role"] = "adsorbate"
+    manifest.write_text(json.dumps(payload))
+    assert server.structure_adsorption_preflight(args)["status"] == "invalid"
+    assert (
+        server.structure_adsorption_preflight(dict(structure_path=str(source)))["status"]
+        == "review"
+    )
+
+
+def test_reordered_surface_oxygen_and_missing_hydrogen_rule(tmp_path):
+    server = import_structure_server()
+    model = server.structure_build_adsorption_sites(_inputs(tmp_path))
+    src = model["candidates"][0]["path"]
+    atoms = read(src, format="vasp")[[0, 1, 3, 2, 4]]
+    current = tmp_path / "CONTCAR"
+    write(current, atoms, format="vasp")
+    reference = {"path": src, "target_indices": [0, 1, 3, 2, 4]}
+    policy = _example("structure_adsorption_batch_preflight", "oh_endpoints", tmp_path)[
+        "adsorption"
+    ]
+    args = dict(
+        structure_path=str(current),
+        candidate_manifest_path=model["manifest_path"],
+        reference=reference,
+        adsorption=policy,
+    )
+    checked = server.structure_adsorption_preflight(args)
+    assert checked["status"] == "ok", checked["problems"]
+    assert checked["adsorbate_indices"] == [2, 4] and checked["selective_dynamics"][
+        "fixed_layer_indices"
+    ] == [3]
+    assert checked["endpoint_identity"]["retain_original_label"] is True
+    drift = server.structure_adsorption_preflight(
+        {**args, "reference": dict(reference, target_indices=[0, 1, 2, 3, 4])}
+    )
+    assert drift["status"] == "invalid"
+    assert "selective_dynamics_mask_changed" in drift["problems"]
+    policy["ranges"].pop("H-O")
+    unknown = server.structure_adsorption_preflight(args)
+    assert unknown["status"] == "review"
+    assert unknown["endpoint_identity"]["retain_original_label"] is None
+    assert unknown["endpoint_identity"]["original_species_status"] == "not_evaluated"
+
+
+def test_proton_transfer_is_not_an_intact_oh_or_proof_of_a_reaction(tmp_path):
+    reference = tmp_path / "POSCAR"
+    reference.write_text(
+        "two sites\n1\n12 0 0\n0 12 0\n0 0 24\nCu O H\n2 2 1\nCartesian\n"
+        "3 3 4\n6.2 3 4\n3 3 5.8\n6.2 3 5.8\n4 3 5.8\n"
+    )
+    final = tmp_path / "CONTCAR"
+    final.write_text(reference.read_text().replace("\n4 3 5.8", "\n5.2 3 5.8"))
+    policy = _example("structure_adsorption_batch_preflight", "oh_endpoints", tmp_path)[
+        "adsorption"
+    ]
+    result = import_structure_server().structure_adsorption_preflight(
+        dict(
+            structure_path=str(final),
+            adsorbate_indices=[2, 3, 4],
+            slab_indices=[0, 1],
+            reference={"path": str(reference), "target_indices": list(range(5))},
+            adsorption=policy,
+        )
+    )
+    assert result["status"] == "review"
+    [event] = result["reference_comparison"]["events"]
+    assert event["broken"] == [[2, 4]] and event["formed"] == [[3, 4]]
+    assert "possible_proton_transfer" in result["endpoint_identity"]["events"]
+    assert result["endpoint_identity"]["retain_original_label"] is False
+    assert result["key_bond_lengths"][0]["distance_angstrom"] == pytest.approx(2.2)
+
+
+def test_empty_batch_without_parent_evidence_cannot_pass():
+    result = import_structure_server().structure_adsorption_batch_preflight({"structure_paths": []})
+    assert result["status"] == "invalid" and not result["geometry_ready_paths"]

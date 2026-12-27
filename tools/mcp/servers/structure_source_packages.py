@@ -193,20 +193,18 @@ def structure_prepare_canonical_package(arguments: JsonDict) -> JsonDict:
     source_record = dict(arguments.get("source_record") or {})
     structure_path = source_structure_path(arguments, source_record)
     snapshot = _optional_string(source_record.get("source_artifact_snapshot_path"))
-    if snapshot:
-        digest = file_sha256_ref(Path(snapshot))
-        if source_record.get("raw_hash") not in (None, digest):
-            raise ValueError("source_artifact_snapshot_hash_mismatch")
-        source_record["raw_hash"] = digest
+    digest = file_sha256_ref(Path(snapshot) if snapshot else structure_path)
+    if source_record.get("raw_hash") not in (None, digest):
+        raise ValueError("source_artifact_snapshot_hash_mismatch")
+    source_record["raw_hash"] = digest
     family = str(arguments.get("task_family") or "unknown").lower().replace("-", "_")
     prepared = prepare_structure_for_canonical_package(structure_path, source_record)
     # An explicitly supplied local file is already the immutable input snapshot
     # for this handoff.  Keep the same source-artifact/readiness contract used
     # by provider downloads, while allowing users to continue from a POSCAR or
     # CIF they already saved without first fabricating a provider record.
-    if not _optional_string(source_record.get("source_artifact_snapshot_path")):
+    if not snapshot:
         source_record["source_artifact_snapshot_path"] = str(structure_path)
-        source_record["raw_hash"] = file_sha256_ref(structure_path)
         source_record["content_format"] = prepared["source_content_format"]
     canonical_structure_path = Path(str(prepared["canonical_structure_path"])).resolve()
     structure = parse_poscar(canonical_structure_path)

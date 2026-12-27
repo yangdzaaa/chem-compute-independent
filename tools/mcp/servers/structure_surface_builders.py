@@ -19,6 +19,7 @@ from servers.structure_candidate_identity import (
     structure_builder_candidate_payload,
     structure_candidate_selection_policy,
 )
+from servers.structure_geometry import adsorption_measurement_frame
 from servers.structure_io import MAIN_PYTHON, ase_with_core
 from servers.structure_poscar import (
     add_cartesian_atom,
@@ -211,6 +212,8 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
     slab_source_ref = file_sha256_ref(slab_path)
     adsorbate_source_ref = file_sha256_ref(adsorbate_path)
     site_types = [str(site) for site in arguments.get("site_types") or ["top", "bridge", "hollow"]]
+    if any(site.lower() not in {"top", "bridge", "hollow"} for site in site_types):
+        raise ValueError("automatic_site_requires_top_bridge_or_hollow")
     height = float(arguments.get("height", 1.8))
     if not math.isfinite(height) or height <= 0:
         raise ValueError("height must be a positive finite number in angstrom")
@@ -257,6 +260,8 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
         if target.exists() or target.is_symlink():
             raise FileExistsError(f"adsorption output already exists: {target}")
     candidates = []
+    if surface is None:
+        horizontal, _ = adsorption_measurement_frame(slab)
     for index, site in enumerate(site_types):
         candidate = clone_structure(slab)
         candidate["atom_identity"] = [
@@ -280,8 +285,8 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
         if pose is not None:
             shifted_adsorbates = directed_positions
         elif surface is None:
-            anchor = adsorption_site_anchor(candidate, site)
-            z = max(coord[2] for coord in candidate["cartesian"]) + height
+            anchor = adsorption_site_anchor(horizontal, site)
+            z = max(coord[2] for coord in horizontal["cartesian"]) + height
             shifted_adsorbates = [
                 [anchor[0] + coord[0], anchor[1] + coord[1], z + coord[2]]
                 for _symbol, coord in adsorbates
@@ -382,7 +387,12 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
         )
         pose_details = {
             "automatic_placement": {
-                "version": "chem.structure.automatic_placement.v2",
+                "version": "chem.structure.automatic_placement.v3",
+                "anchor_method": {
+                    "top": "highest_atom",
+                    "bridge": "periodic_nearest_midpoint",
+                    "hollow": "periodic_voronoi_vertex",
+                }[site.lower()],
                 "height_reference": (
                     "lowest_atom_above_surface_normal" if surface else "xyz_origin_above_max_z"
                 ),
@@ -408,6 +418,7 @@ def structure_build_adsorption_sites(arguments: JsonDict) -> JsonDict:
                     "height": height,
                     "freeze_policy": freeze_policy,
                     "placement": placement,
+                    "automatic_placement": pose_details.get("automatic_placement"),
                 },
                 selection_policy=selection_policy,
                 extra={
@@ -497,38 +508,51 @@ def adsorption_site_anchor(
     surface_normal: list[float] | None = None,
     surface: JsonDict | None = None,
 ) -> list[float]:
-    cartesian = structure["cartesian"]
-    site = site.lower()
-    if not cartesian:
-        return [0.0, 0.0, 0.0]
+    """Find one local geometric seed per requested kind, including periodic images."""
+    import numpy as np
+    from ase.geometry import minkowski_reduce
+    from scipy.spatial import Voronoi
+
+    lattice = np.asarray(structure["lattice"])
+    normal = np.asarray(surface_normal or [0.0, 0.0, 1.0])
+    xyz = np.asarray(structure["cartesian"])
     if top_indices:
-        normal = surface_normal or [0.0, 0.0, 1.0]
-        ordered = sorted(
-            top_indices,
-            key=lambda i: (
-                surface["projection_by_source_index"][i]
-                if surface
-                else math.sumprod(cartesian[i], normal)
-            ),
-            reverse=True,
-        )
-        top_atoms = [cartesian[i] for i in ordered]
-        if site == "top" or (site == "bridge" and len(top_atoms) >= 2):
-            return site_centroid(
-                cartesian,
-                structure["lattice"],
-                ordered[: 1 if site == "top" else 2],
-                unwrap_c=surface is not None,
-                origin=surface["slab_projection_origin_angstrom"] if surface else None,
-            )
-        return [sum(coord[axis] for coord in top_atoms) / len(top_atoms) for axis in range(3)]
-    top_atom = max(cartesian, key=lambda coord: coord[2])
-    if site == "top":
-        return [top_atom[0], top_atom[1], 0.0]
-    if site == "bridge" and len(cartesian) >= 2:
-        ordered = sorted(range(len(cartesian)), key=lambda i: cartesian[i][2], reverse=True)
-        center = site_centroid(cartesian, structure["lattice"], ordered[:2], unwrap_c=False)
-        return [center[0], center[1], 0.0]
-    x_center = sum(coord[0] for coord in cartesian) / len(cartesian)
-    y_center = sum(coord[1] for coord in cartesian) / len(cartesian)
-    return [x_center, y_center, 0.0]
+        xyz = xyz[top_indices]
+        if surface:
+            # Unfold the entire c translation, including the lateral component.
+            heights = np.array([surface["projection_by_source_index"][i] for i in top_indices])
+            unfolded = heights + surface["slab_projection_origin_angstrom"]
+            shifts = np.rint((unfolded - xyz @ normal) / (lattice[2] @ normal))
+            xyz = xyz + shifts[:, None] * lattice[2]
+    else:
+        heights = xyz @ normal
+        xyz = xyz[heights >= heights.max() - DEFAULT_LAYER_TOLERANCE_ANGSTROM]
+    origin = xyz[np.argmax(xyz @ normal)].copy()
+    if site.lower() != "top":
+        # Project to the surface mesh as in pymatgen's AdsorbateSiteFinder.
+        # The dual Voronoi vertex also handles fourfold square hollows without
+        # choosing an arbitrary diagonal of a Delaunay face.
+        reduced, _ = minkowski_reduce(lattice, pbc=[True, True, False])
+        u = reduced[0] / np.linalg.norm(reduced[0])
+        basis = np.array([u, np.cross(normal, u)])
+        plane = reduced[:2] @ basis.T
+        frac = ((xyz - origin) @ basis.T) @ np.linalg.inv(plane)
+        frac -= np.rint(frac)
+        shifts = np.indices((3, 3)).reshape(2, -1).T - 1
+        images = (frac[:, None, :] + shifts).reshape(-1, 2) @ plane
+        offsets = images[np.linalg.norm(images, axis=1) > 1e-9]
+        if site.lower() == "bridge":
+            choices = offsets / 2
+        else:
+            diagram = Voronoi(np.vstack(([0.0, 0.0], offsets)))
+            region = diagram.regions[diagram.point_region[0]]
+            if not region or -1 in region:
+                raise ValueError("automatic_hollow_requires_bounded_surface_region")
+            choices = diagram.vertices[region]
+        # Resolve equal distances deterministically in the surface basis.
+        xy = np.round(choices, 9)
+        best = np.lexsort((xy[:, 1], xy[:, 0], np.round(np.linalg.norm(choices, axis=1), 9)))[0]
+        origin += choices[best] @ basis
+    if not top_indices:
+        origin[2] = 0.0
+    return origin.tolist()

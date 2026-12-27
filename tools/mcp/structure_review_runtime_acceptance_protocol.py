@@ -84,6 +84,7 @@ async def _run_installed_mcp_acceptance_session(
     request_id: str,
 ) -> dict[str, object]:
     stage = "transport_open"
+    subject_sha256 = sha256(poscar.read_bytes()).hexdigest()
     with _installed_mcp_stderr_capture() as stderr:
         try:
             with anyio.fail_after(INSTALLED_MCP_SESSION_TIMEOUT):
@@ -122,6 +123,8 @@ async def _run_installed_mcp_acceptance_session(
                         prepare_acceptance = _validate_installed_mcp_prepare_response(
                             prepare_response
                         )
+                        if prepare_acceptance.get("request_id") != request_id:
+                            raise StructureReviewDeploymentError("installed MCP request mismatch")
                         stage = "finalize_call"
                         finalize_result = await session.call_tool(
                             "chem_compute_call_tool",
@@ -158,8 +161,13 @@ async def _run_installed_mcp_acceptance_session(
                         }
                         stage = "finalize_validate"
                         finalize_acceptance = _validate_installed_mcp_finalize_response(
-                            finalize_response
+                            finalize_response,
+                            prepared=prepare_acceptance,
+                            request_id=request_id,
+                            subject_sha256=subject_sha256,
                         )
+                        if sha256(poscar.read_bytes()).hexdigest() != subject_sha256:
+                            raise StructureReviewDeploymentError("acceptance subject changed")
         except StructureReviewDeploymentError:
             raise
         except Exception as exc:
@@ -348,6 +356,14 @@ def _require_non_authorizing_result(domain_result: Mapping[str, object]) -> None
         )
 
 
+def _evidence_id(ref: object, expected: str) -> str:
+    if isinstance(ref, dict) and ref.get("ref_type") == expected:
+        identifier = ref.get("ref_id")
+        if isinstance(identifier, str) and identifier.strip():
+            return identifier
+    raise StructureReviewDeploymentError(f"installed MCP {expected} ref is invalid")
+
+
 def _validate_installed_mcp_prepare_response(
     response: Mapping[str, object],
 ) -> dict[str, object]:
@@ -361,13 +377,7 @@ def _validate_installed_mcp_prepare_response(
     if not re.fullmatch("[a-f0-9]{64}", str(domain_result.get("review_packet_sha256"))):
         raise StructureReviewDeploymentError("installed MCP packet digest is invalid")
     preparation_ref = domain_result.get("preparation_ref")
-    if (
-        not isinstance(preparation_ref, dict)
-        or preparation_ref.get("ref_type") != "vasp_structure_review_preparation"
-        or not isinstance(preparation_ref.get("ref_id"), str)
-        or not preparation_ref["ref_id"].strip()
-    ):
-        raise StructureReviewDeploymentError("installed MCP preparation ref is invalid")
+    _evidence_id(preparation_ref, "vasp_structure_review_preparation")
     reviewer_prompts = domain_result.get("reviewer_prompts")
     if not isinstance(reviewer_prompts, list):
         raise StructureReviewDeploymentError("installed MCP reviewer prompts are invalid")
@@ -387,6 +397,7 @@ def _validate_installed_mcp_prepare_response(
     if not isinstance(image_rows, list) or not image_rows:
         raise StructureReviewDeploymentError("installed MCP image bindings are missing")
     expected_bindings: dict[tuple[str, str], Mapping[str, object]] = {}
+    artifact_ids: set[str] = set()
     for row in image_rows:
         if not isinstance(row, dict):
             raise StructureReviewDeploymentError("installed MCP image binding is invalid")
@@ -397,6 +408,10 @@ def _validate_installed_mcp_prepare_response(
         key = (backend_id, view_id)
         if key in expected_bindings:
             raise StructureReviewDeploymentError("installed MCP image binding is duplicated")
+        ref_id = _evidence_id(row.get("artifact_ref"), "rendered_view_manifest")
+        if ref_id in artifact_ids:
+            raise StructureReviewDeploymentError("installed MCP image ref is duplicated")
+        artifact_ids.add(ref_id)
         expected_bindings[key] = row
     required_bindings = {
         (backend_id, view_id)
@@ -456,6 +471,11 @@ def _validate_installed_mcp_prepare_response(
         "status": "pass",
         "router_call_status": router_payload.get("call_status"),
         "router_result_status": router_payload.get("result_status"),
+        "request_id": domain_result.get("request_id"),
+        "image_bindings": sorted(
+            (backend, view, row["artifact_ref"]["ref_id"], row["artifact_sha256"])
+            for (backend, view), row in expected_bindings.items()
+        ),
         "preparation_ref": preparation_ref,
         "review_packet_sha256": domain_result.get("review_packet_sha256"),
         "reviewer_roles": reviewer_roles,
@@ -467,6 +487,10 @@ def _validate_installed_mcp_prepare_response(
 
 def _validate_installed_mcp_finalize_response(
     response: Mapping[str, object],
+    *,
+    prepared: Mapping[str, object] | None = None,
+    request_id: str | None = None,
+    subject_sha256: str | None = None,
 ) -> dict[str, object]:
     _router_payload, domain_result, _content = _installed_mcp_domain_result(
         response,
@@ -478,11 +502,49 @@ def _validate_installed_mcp_finalize_response(
             "installed MCP block reviews must reduce to a non-authorizing fail receipt"
         )
     receipt_ref = domain_result.get("review_receipt_ref")
-    if not isinstance(receipt_ref, dict) or receipt_ref.get("ref_type") != (
-        "structure_review_receipt"
-    ):
-        raise StructureReviewDeploymentError("installed MCP final receipt ref is invalid")
+    receipt_id = _evidence_id(receipt_ref, "structure_review_receipt")
     _require_non_authorizing_result(domain_result)
+    if prepared is not None or "review_receipt" in domain_result:
+        from chem_compute_core import StructureReviewReceipt, canonical_model_sha256
+
+        try:
+            receipt = StructureReviewReceipt.model_validate(domain_result.get("review_receipt"))
+        except ValueError as exc:
+            raise StructureReviewDeploymentError("installed MCP invalid receipt content") from exc
+        resolved = receipt.resolved_request
+        if (
+            receipt.outcome.value != domain_result["outcome"]
+            or resolved.request_id != domain_result.get("request_id")
+            or list(receipt.blockers) != domain_result.get("blockers")
+            or receipt_id
+            != f"structure-review-evidence.structure_review_receipt.{canonical_model_sha256(receipt)}"
+        ):
+            raise StructureReviewDeploymentError("installed MCP receipt binding mismatch")
+        if prepared is not None:
+            reviews = [item.content for item in receipt.agent_review_evidence]
+            bindings = sorted(
+                (
+                    item.content.backend_id,
+                    view.view_id,
+                    view.artifact_ref.ref_id,
+                    view.artifact_sha256,
+                )
+                for item in receipt.render_backend_evidence
+                for view in item.content.produced_views
+            )
+            if (
+                resolved.request_id != request_id
+                or resolved.review_subject_sha256 != subject_sha256
+                or bindings != prepared["image_bindings"]
+                or sorted(review.reviewer_role for review in reviews)
+                != sorted(prepared["reviewer_roles"])
+                or any(
+                    review.review_packet_sha256 != prepared["review_packet_sha256"]
+                    or review.outcome != "block"
+                    for review in reviews
+                )
+            ):
+                raise StructureReviewDeploymentError("installed MCP review packet mismatch")
     return {
         "status": "pass",
         "outcome": "fail",
@@ -627,11 +689,19 @@ def _installed_mcp_domain_result(
     allow_blockers: bool = False,
 ) -> tuple[dict[str, object], dict[str, object], list[dict[str, object]]]:
     router_payload, content = _installed_mcp_payload(response, operation=operation)
+    if operation in {"prepare", "finalize"} and (
+        any(router_payload.get(key) != "ok" for key in ("status", "call_status", "result_status"))
+        or router_payload.get("error") is not None
+        or router_payload.get("handler_executed", True) is not True
+    ):
+        raise StructureReviewDeploymentError(f"installed MCP {operation} router status mismatch")
     domain_result = router_payload.get("result")
     if not isinstance(domain_result, dict):
         raise StructureReviewDeploymentError(f"installed MCP {operation} domain result is missing")
-    blockers = domain_result.get("blockers")
-    if not allow_blockers and isinstance(blockers, list) and blockers:
+    blockers = domain_result.get("blockers", [])
+    if not isinstance(blockers, list):
+        raise StructureReviewDeploymentError(f"installed MCP {operation} blockers are invalid")
+    if not allow_blockers and blockers:
         raise StructureReviewDeploymentError(f"installed MCP {operation} blocked: {blockers}")
     return router_payload, domain_result, content
 

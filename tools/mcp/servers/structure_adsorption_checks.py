@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import tempfile
 from io import StringIO
@@ -17,6 +18,7 @@ from chem_mcp_shared import (
     normalize_remote_target,
 )
 
+from servers.structure_adsorption_endpoints import bind_candidate, classify_endpoint
 from servers.structure_geometry import (
     adsorption_height_summary,
     adsorption_key_bond_lengths,
@@ -64,6 +66,21 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
         for field in ("adsorbate_indices", "slab_indices", "fixed_layer_indices"):
             arguments.setdefault(field, scientific_policy.get(field))
         arguments.setdefault("adsorbate_bond_pairs", scientific_policy.get("bond_pairs"))
+    reference_bytes = None
+    try:
+        if "reference" in arguments:
+            reference_bytes = Path(arguments["reference"]["path"]).read_bytes()
+        if "candidate_manifest_path" in arguments:
+            arguments = bind_candidate(arguments, structure, reference_bytes)
+    except (OSError, KeyError, IndexError, TypeError, AttributeError, ValueError) as exc:
+        return {
+            "status": "invalid",
+            "structure_path": str(structure_path),
+            "source_poscar_sha256": structure["source_poscar_sha256"],
+            "problems": ["adsorption_mapping_invalid:" + str(exc)],
+            "warnings": [],
+            "can_promote_to_success": False,
+        }
     selective_policy = arguments.get("selective_dynamics_policy")
     normalized_policy = None
     if selective_policy is not None:
@@ -87,13 +104,24 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
         int(index) for index in (arguments.get("adsorbate_indices") or policy_adsorbate_indices)
     ]
     slab_indices = [int(index) for index in (arguments.get("slab_indices") or policy_slab_indices)]
-    min_height = float(arguments.get("min_adsorbate_height") or 0.8)
-    min_adsorbate_slab = float(arguments.get("min_adsorbate_slab_distance") or 0.8)
-    min_lateral = float(arguments.get("min_lateral_image_distance") or 6.0)
-    min_vacuum = float(arguments.get("min_vacuum_thickness") or 12.0)
+    # VASP audit forwards None for missing options. An explicit zero is a real threshold.
+    defaults = {
+        "min_adsorbate_height": 0.8,
+        "min_adsorbate_slab_distance": 0.8,
+        "min_lateral_image_distance": 6.0,
+        "min_vacuum_thickness": 12.0,
+    }
+    thresholds = {
+        key: default if arguments.get(key) is None else float(arguments[key])
+        for key, default in defaults.items()
+    }
     require_selective = bool(arguments.get("require_selective_dynamics") or False)
     fixed_layer_indices = [int(index) for index in arguments.get("fixed_layer_indices") or []]
-    problems: list[str] = []
+    problems = [
+        f"invalid_{key}"
+        for key, value in thresholds.items()
+        if not math.isfinite(value) or (key != "min_adsorbate_height" and value < 0)
+    ]
     warnings: list[str] = []
     review_reasons: list[str] = []
     if geometry != source:
@@ -147,7 +175,7 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
     )
     if (
         height_summary["min_height_above_slab"] is not None
-        and height_summary["min_height_above_slab"] < min_height
+        and height_summary["min_height_above_slab"] < thresholds["min_adsorbate_height"]
     ):
         problems.append("adsorbate_too_close_to_slab")
     nearest_distance = (
@@ -155,16 +183,20 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
         if groups_available
         else None
     )
-    if nearest_distance is not None and nearest_distance < min_adsorbate_slab:
+    if nearest_distance is not None and nearest_distance < thresholds["min_adsorbate_slab_distance"]:
         problems.append("adsorbate_slab_distance_too_short")
     lateral_distance = (
         min_lateral_image_distance(structure, adsorbate_indices) if adsorbate_indices else None
     )
-    if lateral_distance is not None and lateral_distance < min_lateral:
+    if lateral_distance is not None and lateral_distance < thresholds["min_lateral_image_distance"]:
         problems.append("adsorbate_periodic_image_too_close")
-    if vacuum is not None and vacuum < min_vacuum:
+    if vacuum is not None and vacuum < thresholds["min_vacuum_thickness"]:
         problems.append("slab_vacuum_too_thin")
     selective_summary = selective_dynamics_summary(structure, fixed_layer_indices)
+    selective_summary["frozen_direct_axes"] = {
+        str(i): [axis for axis, free in enumerate(mask) if not free]
+        for i, mask in enumerate(structure["selective_flags"]) if not all(mask)
+    }
     constraint_policy = arguments.get("selective_dynamics_policy")
     constraint_audit = None
     if constraint_policy is not None:
@@ -180,6 +212,7 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
         fixed_layer_indices
         and not selective_summary["exact_fixed_mask"]
         and constraint_audit is None
+        and "candidate_manifest_path" not in arguments
     ):
         problems.append("fixed_layer_mask_mismatch")
     periodic_representation = (
@@ -221,6 +254,7 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
         "slab_indices": slab_indices,
         "unassigned_indices": unassigned_indices,
         "height_summary": height_summary,
+        "thresholds_angstrom": thresholds,
         "nearest_adsorbate_slab_distance": nearest_distance,
         "min_lateral_image_distance": lateral_distance,
         "vacuum_thickness": vacuum,
@@ -241,23 +275,44 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
         try:
             atoms = read(StringIO(geometry.decode()), format="vasp")
             policy = {**arguments["adsorption"], "adsorbate_indices": adsorbate_indices}
-            if "reference" in arguments:
+            if reference_bytes is not None:
                 from chem_compute_ml.adsorption import compare_reference
 
                 reference = arguments["reference"]
                 comparison = compare_reference(
-                    read(reference["path"], format="vasp"), atoms, policy, reference
+                    read(StringIO(reference_bytes.decode()), format="vasp"), atoms, policy, reference
                 )
                 result["reference_comparison"] = comparison
-                policy = comparison["final"]["policy"]
+                detail = comparison["final"]
+                if comparison["reference_kind"] == "full":
+                    endpoint = classify_endpoint(comparison, reference_bytes, geometry, structure)
+                    result["endpoint_identity"] = endpoint
+                    problems.extend(endpoint["geometry_blockers"])
+                    if endpoint["retain_original_label"] is not True:
+                        result["review_reasons"].append("adsorption_state_not_confirmed")
+                    initial = comparison["initial"]
+                    if arguments.get("adsorbate_bond_pairs") is None and "bonds" not in initial["incomplete"]:
+                        result["key_bond_lengths"], bond_errors = adsorption_key_bond_lengths(
+                            measured, adsorbate_indices, initial["bonds"]
+                        )
+                        problems.extend(bond_errors)
+                        result["review_reasons"].remove("adsorbate_bond_pairs_not_provided")
+                    if problems:
+                        result["status"] = "invalid"
+                    elif not result["review_reasons"]:
+                        result["status"] = "ok"
                 if comparison["events"] or comparison["retain_original_label"] is False:
                     result["review_reasons"].append("reference_identity_review")
-            detail = describe(atoms, policy)
+            else:
+                detail = describe(atoms, policy)
             result["adsorption"] = detail
             result["same_atom_lateral_repeat_A"] = lateral_distance
             result["min_lateral_image_distance"] = detail["image_min_A"]
-            if detail["image_min_A"] < min_lateral and "adsorbate_periodic_image_too_close" not in problems:
-                if "min_lateral_image_distance" in arguments:
+            if (
+                detail["image_min_A"] < thresholds["min_lateral_image_distance"]
+                and "adsorbate_periodic_image_too_close" not in problems
+            ):
+                if arguments.get("min_lateral_image_distance") is not None:
                     problems.append("adsorbate_periodic_image_too_close")
                     result["status"]="invalid"
                 else:
@@ -267,7 +322,7 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
                     result["review_reasons"].append("adsorption_" + key)
             if result["review_reasons"] and result["status"] == "ok":
                 result["status"] = "review"
-        except (ValueError, IndexError, KeyError, TypeError, ZeroDivisionError, OSError) as exc:
+        except (ValueError, IndexError, KeyError, TypeError, ZeroDivisionError, OSError, RuntimeError, AttributeError) as exc:
             result["problems"].append("adsorption_metrics_invalid:" + str(exc))
             result["status"] = "invalid"
     elif "reference" in arguments:
@@ -278,8 +333,15 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
         result["problems"].append("xy_centering_policy_invalid")
         result["status"] = "invalid"
         return result
+    if centering_policy == "always" and (
+        reference_bytes is not None or "candidate_manifest_path" in arguments
+    ):
+        result["review_reasons"].append("centering_requires_new_reference_binding")
+        if result["status"] == "ok":
+            result["status"] = "review"
     if (
-        not problems and arguments.get("_adsorption_centering") is not False
+        not problems and reference_bytes is None and "candidate_manifest_path" not in arguments
+        and arguments.get("_adsorption_centering") is not False
         and centering_policy != "off"
         and (centering_policy == "always" or "adsorbate_xy_coordinates_cross_periodic_boundary" in review_reasons)
     ):
@@ -308,6 +370,8 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
     elif arguments.get("adsorption_scientific_review") is not None:
         result["problems"].append("adsorption_scientific_policy_required")
         result["status"] = "invalid"
+    if "candidate_manifest_path" in arguments:
+        result["atom_identity_map_sha256"] = arguments["_candidate_map_sha256"]
     return result
 
 
@@ -347,6 +411,14 @@ def structure_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict:
             return {"status":"invalid","problems":[str(exc)]}
         if not arguments["structure_paths"]:
             return {"status":"review" if extra["parent_review"]["review_children"] else "ok", **extra}
+    if not arguments["structure_paths"]:
+        return {
+            "status": "invalid",
+            "problems": ["structure_paths_or_parent_review_required"],
+            "geometry_ready_paths": [],
+            "count": 0,
+            "results": [],
+        }
     for raw_path in arguments["structure_paths"]:
         item_args = dict(arguments)
         item_args["structure_path"] = str(raw_path)
@@ -382,6 +454,9 @@ def structure_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict:
             else "ok"
         ),
         "count": len(results),
+        "geometry_ready_paths": [
+            result["structure_path"] for result in results if result["status"] == "ok"
+        ],
         "invalid_paths": [
             result["structure_path"] for result in results if result["status"] == "invalid"
         ],
@@ -394,8 +469,22 @@ def structure_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict:
 
 
 def structure_remote_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict:
-    target = normalize_remote_target(str(arguments.get("target") or "default"))
+    mode = str(arguments.get("remote_fixture_mode") or "")
+    if mode not in {"", "local_snapshot"}:
+        raise ValueError("invalid_remote_fixture_mode")
     structure_filename = str(arguments.get("structure_filename") or "CONTCAR")
+    if not is_safe_remote_snapshot_basename(structure_filename):
+        raise ValueError("invalid_structure_filename")
+    # Sensitive files are metadata only. Preserve the existing diagnostic
+    # fallback, but never promote analysis of a substitute file to success.
+    metadata_only = is_remote_sensitive_content_name(structure_filename)
+    if metadata_only:
+        structure_filename = "CONTCAR"
+    target = (
+        "local_snapshot"
+        if mode
+        else normalize_remote_target(str(arguments.get("target") or "default"))
+    )
     workdirs = [str(workdir) for workdir in arguments.get("workdirs") or []]
     if not workdirs:
         raise ValueError("workdirs cannot be empty")
@@ -410,21 +499,22 @@ def structure_remote_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict
             destination=snapshot_dir,
             filenames=[structure_filename, "POSCAR", "CONTCAR", "POTCAR"],
             max_file_bytes=max_file_bytes,
-            fixture_mode=str(arguments.get("remote_fixture_mode") or ""),
+            fixture_mode=mode,
         )
         structure_path = snapshot_dir / structure_filename
-        if not structure_path.exists():
-            structure_path = snapshot_dir / "CONTCAR"
-        if not structure_path.exists():
+        if not structure_path.exists() and ("structure_filename" not in arguments or metadata_only):
             structure_path = snapshot_dir / "POSCAR"
-        if not structure_path.exists():
+        snapshot_failed = execution.get("status") not in {"fixture", "completed"}
+        if snapshot_failed or not structure_path.is_file():
             results.append(
                 {
                     "status": "invalid",
                     "remote_workdir": remote_workdir,
                     "snapshot_workdir": str(snapshot_dir),
                     "execution": execution,
-                    "problems": ["structure_file_missing"],
+                    "problems": [
+                        "structure_snapshot_failed" if snapshot_failed else "structure_file_missing"
+                    ],
                     "evidence_paths": {
                         "remote_structure_path": join_remote_path(
                             remote_workdir, structure_filename
@@ -436,7 +526,19 @@ def structure_remote_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict
             continue
         model_type = normalize_structure_model_type(arguments, structure_path)
         if model_type in {"parent", "interface", "bulk"}:
-            structure = parse_poscar(structure_path)
+            try:
+                structure = parse_poscar(structure_path)
+            except (ValueError, OSError) as exc:
+                results.append(
+                    {
+                        "status": "invalid",
+                        "remote_workdir": remote_workdir,
+                        "snapshot_workdir": str(snapshot_dir),
+                        "execution": execution,
+                        "problems": [str(exc)],
+                    }
+                )
+                continue
             potcar_path = snapshot_dir / "POTCAR"
             results.append(
                 {
@@ -484,6 +586,10 @@ def structure_remote_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict
         if potcar_path.exists():
             item_args["potcar_path"] = str(potcar_path)
         preflight = structure_adsorption_preflight(item_args)
+        if metadata_only:
+            preflight.setdefault("review_reasons", []).append("metadata_only_structure_fallback")
+            if preflight["status"] == "ok":
+                preflight["status"] = "review"
         preflight["backend"] = "remote"
         preflight["target"] = target
         preflight["model_type"] = model_type
@@ -491,8 +597,8 @@ def structure_remote_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict
         preflight["remote_workdir"] = remote_workdir
         preflight["snapshot_workdir"] = str(snapshot_dir)
         preflight["execution"] = execution
-        preflight["adsorbate_indices"] = atom_sets["adsorbate_indices"]
-        preflight["slab_indices"] = atom_sets["slab_indices"]
+        preflight.setdefault("adsorbate_indices", atom_sets["adsorbate_indices"])
+        preflight.setdefault("slab_indices", atom_sets["slab_indices"])
         preflight["evidence_paths"] = {
             "remote_structure_path": join_remote_path(remote_workdir, structure_path.name),
             "snapshot_structure_path": str(structure_path),
@@ -537,8 +643,12 @@ def snapshot_structure_remote_workdir(
             src = source / name
             if not is_safe_remote_snapshot_basename(name) or is_remote_sensitive_content_name(name):
                 continue
-            if src.exists() and src.is_file():
-                write_new_bytes(destination / name, src.read_bytes())
+            if not src.is_symlink() and src.is_file() and src.stat().st_size <= max_file_bytes:
+                with src.open("rb") as stream:
+                    data = stream.read(max_file_bytes + 1)
+                if len(data) > max_file_bytes:
+                    continue
+                write_new_bytes(destination / name, data)
                 copied.append(name)
         return {"status": "fixture", "mode": fixture_mode, "copied_files": copied}
     return fetch_remote_file_snapshot(
@@ -593,13 +703,15 @@ def adsorption_batch_consistency_summary(results: list[JsonDict]) -> JsonDict:
     valid = [result for result in results if result["status"] == "ok"]
     review = [result for result in results if result["status"] == "review"]
     invalid = [result for result in results if result["status"] == "invalid"]
-    element_orders = unique_lists(result["symbols"] for result in results)
+    parsed = [r for r in results if "symbols" in r and "atom_count" in r]
+    complete = bool(parsed) and len(parsed) == len(results)
+    element_orders = unique_lists(result["symbols"] for result in parsed)
     potcar_orders = unique_lists(
         result["potcar_summary"]["symbols"] for result in results if result.get("potcar_summary")
     )
-    atom_counts = sorted({int(result["atom_count"]) for result in results})
-    adsorbate_index_sets = unique_lists(result["adsorbate_indices"] for result in results)
-    slab_index_sets = unique_lists(result["slab_indices"] for result in results)
+    atom_counts = sorted({int(result["atom_count"]) for result in parsed})
+    adsorbate_index_sets = unique_lists(result["adsorbate_indices"] for result in parsed)
+    slab_index_sets = unique_lists(result["slab_indices"] for result in parsed)
     problem_counts: dict[str, int] = {}
     for result in results:
         for problem in result["problems"]:
@@ -614,9 +726,9 @@ def adsorption_batch_consistency_summary(results: list[JsonDict]) -> JsonDict:
         "adsorbate_index_sets": adsorbate_index_sets,
         "slab_index_sets": slab_index_sets,
         "problem_counts": dict(sorted(problem_counts.items())),
-        "consistent_element_order": len(element_orders) <= 1,
-        "consistent_potcar_order": len(potcar_orders) <= 1,
-        "consistent_atom_count": len(atom_counts) <= 1,
+        "consistent_element_order": complete and len(element_orders) == 1,
+        "consistent_potcar_order": complete and len(potcar_orders) <= 1,
+        "consistent_atom_count": complete and len(atom_counts) == 1,
     }
 
 

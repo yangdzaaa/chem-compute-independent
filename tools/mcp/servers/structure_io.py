@@ -257,7 +257,7 @@ print(f"built {symbol} {crystalstructure or 'fcc'} atoms={len(atoms)}")
     return result
 
 
-def _atomsk_output_ready(requested: Path, target: Path) -> bool:
+def _new_output_ready(requested: Path, target: Path) -> bool:
     try:
         if requested.resolve(strict=True) != target:
             return False
@@ -267,26 +267,31 @@ def _atomsk_output_ready(requested: Path, target: Path) -> bool:
     return stat.S_ISREG(info.st_mode) and info.st_size > 0 and info.st_nlink == 1
 
 
-def structure_run_atomsk(arguments: JsonDict, *, process_executor) -> JsonDict:
-    args = [str(arg) for arg in arguments.get("args") or ["--help"]]
-    workdir = Path(arguments.get("workdir") or "")
+def _new_outputs(tool: str, workdir: Path, outputs: list[str]) -> dict[Path, Path]:
     if not workdir.is_absolute() or not workdir.is_dir():
-        raise ValueError("atomsk_existing_absolute_workdir_required")
+        raise ValueError(f"{tool}_existing_absolute_workdir_required")
     root = workdir.resolve(strict=True)
-    outputs = [str(path) for path in arguments.get("expected_outputs") or []]
-    if "--create" in args and not outputs:
-        raise ValueError("atomsk_create_expected_outputs_required")
-    if any(arg.lower() in {"-ow", "--overwrite", "-overwrite"} for arg in args):
-        raise ValueError("atomsk_overwrite_not_supported")
     paths: dict[Path, Path] = {}
     for output in outputs:
         path = workdir / output
         target = path.parent.resolve() / path.name
         if not target.is_relative_to(root) or target in paths:
-            raise ValueError("atomsk_distinct_workdir_outputs_required")
+            raise ValueError(f"{tool}_distinct_workdir_outputs_required")
         if path.is_symlink() or path.exists():
-            raise FileExistsError("atomsk_output_exists")
+            raise FileExistsError(f"{tool}_output_exists")
         paths[target] = path
+    return paths
+
+
+def structure_run_atomsk(arguments: JsonDict, *, process_executor) -> JsonDict:
+    args = [str(arg) for arg in arguments.get("args") or ["--help"]]
+    workdir = Path(arguments.get("workdir") or "")
+    outputs = [str(path) for path in arguments.get("expected_outputs") or []]
+    if "--create" in args and not outputs:
+        raise ValueError("atomsk_create_expected_outputs_required")
+    if any(arg.lower() in {"-ow", "--overwrite", "-overwrite"} for arg in args):
+        raise ValueError("atomsk_overwrite_not_supported")
+    paths = _new_outputs("atomsk", workdir, outputs)
     result = process_executor(
         command=[local_command_path("atomsk"), *args],
         workdir=str(workdir),
@@ -305,7 +310,7 @@ def structure_run_atomsk(arguments: JsonDict, *, process_executor) -> JsonDict:
     diagnostics = "\n".join(result.get(key) or "" for key in ("stdout", "stderr"))
     if re.search(r"(?mi)^\s*\|?\s*X!X\s+ERROR(?:\s*:|S\s*:\s*[1-9])", diagnostics):
         failure = "atomsk_reported_error"
-    elif not all(_atomsk_output_ready(path, target) for target, path in paths.items()):
+    elif not all(_new_output_ready(path, target) for target, path in paths.items()):
         failure = "atomsk_expected_output_missing_or_empty"
     if failure:
         result.update(
@@ -326,18 +331,40 @@ def structure_run_packmol(arguments: JsonDict, *, process_executor) -> JsonDict:
     if len(args) == 2 and args[0] in {"-i", "--input"}:
         stdin_path = args[1]
         args = []
-    return process_executor(
+    stdin_text = arguments.get("stdin_text")
+    if stdin_text is not None and stdin_path is not None:
+        raise ValueError("stdin_text and stdin_path are mutually exclusive")
+    # Packmol 21 rewinds unit 5 while sizing the system. Pipes cannot seek.
+    if stdin_text is not None:
+        with tempfile.TemporaryDirectory(prefix="packmol-") as scratch:
+            source = Path(scratch) / "packmol.inp"
+            source.write_text(stdin_text, encoding="utf-8")
+            return _run_packmol(arguments, args, str(source), process_executor)
+    return _run_packmol(arguments, args, stdin_path, process_executor)
+
+
+def _run_packmol(
+    arguments: JsonDict, args: list[str], stdin_path: str | None, process_executor
+) -> JsonDict:
+    outputs = [str(path) for path in arguments.get("expected_outputs") or []]
+    paths = _new_outputs("packmol", Path(arguments.get("workdir") or ""), outputs)
+    result = process_executor(
         command=[packmol_binary_path(), *args],
         workdir=arguments.get("workdir"),
         timeout_seconds=int(arguments.get("timeout_seconds") or 120),
-        expected_outputs=[str(path) for path in arguments.get("expected_outputs") or []],
+        expected_outputs=outputs,
         tool_id="packmol",
-        env_id="windows-wrapper",
+        env_id="windows-wrapper" if os.name == "nt" else "local-command",
         side_effect_level="P2_local_science_tool",
-        stdin_text=arguments.get("stdin_text"),
         stdin_path=stdin_path,
         qualification_boundary="packmol command result only",
     )
+    if result["status"] == "completed" and not all(
+        _new_output_ready(path, target) for target, path in paths.items()
+    ):
+        failure = "packmol_expected_output_missing_or_empty"
+        result.update(status="failed", failure_class=failure, blockers=[failure])
+    return result
 
 
 def packmol_binary_path() -> str:

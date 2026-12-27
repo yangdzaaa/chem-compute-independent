@@ -36,7 +36,9 @@ def inspect_independent_installation(root: Path) -> dict[str, str] | None:
     ):
         return None
     try:
-        if any(path.resolve(strict=True) != path for path in required_files):
+        if any(
+            path.resolve(strict=True) != path for path in (*required_directories, *required_files)
+        ):
             return None
         manifest_bytes = manifest_path.read_bytes()
         config_bytes = runtime_config_path.read_bytes()

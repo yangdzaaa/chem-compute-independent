@@ -370,15 +370,7 @@ def _resolve_materials_project_live(
                 material_ids=[record_id or "mp-149"],
                 fields=["material_id", "formula_pretty", "structure"],
             )
-        payload = [
-            {
-                "material_id": str(doc.material_id),
-                "formula_pretty": getattr(doc, "formula_pretty", None),
-                "structure": doc.structure.as_dict() if getattr(doc, "structure", None) else None,
-            }
-            for doc in docs
-        ]
-        if not payload:
+        if not docs:
             return {
                 "status": "review",
                 "retrieval_status": "live_empty",
@@ -398,17 +390,15 @@ def _resolve_materials_project_live(
                 },
             }
         requested_id = record_id or "mp-149"
-        matching_docs = [doc for doc in docs if str(doc.material_id) == requested_id]
+        matching_docs = [doc for doc in docs if _same_mp_id(str(doc.material_id), requested_id)]
         if not matching_docs:
             raise ValueError(
                 f"Materials Project response did not match requested record {requested_id}"
             )
-        structure = next(
-            (doc.structure for doc in matching_docs if getattr(doc, "structure", None)), None
-        )
-        if structure is None:
+        matched = next((doc for doc in matching_docs if getattr(doc, "structure", None)), None)
+        if matched is None:
             raise ValueError("Materials Project response did not include a structure")
-        raw_content = structure_to_cif(structure)
+        raw_content = structure_to_cif(matched.structure)
         raw = raw_content.encode("utf-8")
         return {
             "status": "ok",
@@ -425,6 +415,7 @@ def _resolve_materials_project_live(
                 "content_length": len(raw),
                 "bytes_hashed": len(raw),
                 "adapter": "materials_project_mp_api",
+                "returned_material_id": str(matched.material_id),
                 "error_type": None,
                 "error_message": None,
                 "secret_values_exposed": False,
@@ -568,6 +559,20 @@ def _live_structure_content(
     return raw_content, infer_source_content_format(provider or {}, fetch)
 
 
+def _same_mp_id(observed: str, requested: str) -> bool:
+    """mp-api may return padded AlphaID strings or typed legacy MPIDs."""
+    if observed == requested:
+        return True
+    if not all(re.fullmatch(r"mp-(?:[0-9]+|[a-z]+)", value) for value in (observed, requested)):
+        return False
+    try:
+        from emmet.core.mpid import AlphaID
+
+        return int(AlphaID(observed)) == int(AlphaID(requested))
+    except (ImportError, ValueError):
+        return False
+
+
 def _materials_project_structure_data(
     payload: object, *, expected_record_id: str | None = None
 ) -> dict[str, object] | None:
@@ -580,7 +585,9 @@ def _materials_project_structure_data(
         candidates.extend(payload)
     for item in candidates:
         if isinstance(item, dict):
-            if expected_record_id and str(item.get("material_id") or "") != expected_record_id:
+            if expected_record_id and not _same_mp_id(
+                str(item.get("material_id") or ""), expected_record_id
+            ):
                 continue
             structure = item.get("structure")
             if isinstance(structure, dict):
