@@ -14,9 +14,6 @@ Knowledge, memory, claims, hypotheses.
 
 ## Validation
 
-Run package-level tests plus root verification:
-
-```bash
-uv run pytest packages/chem_compute_knowledge
-uv run python tools/verify_repo_contracts.py
-```
+Follow the [shared validation scope](../../CONTRIBUTING.md#验证范围与覆盖率).
+Reproduce locally and run the affected tests, callers and boundary cases first.
+Coordinate broader checks and root contracts once on the integrated candidate.

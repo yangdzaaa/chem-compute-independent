@@ -34,7 +34,17 @@ security_gate
 
 ## Blocking rules
 
-A gate blocks release when:
+Apply each check to the operation or claim that needs it. A missing vibration
+calculation limits a vibrational free-energy correction. An independently
+verified electronic energy and geometry remain readable. Preserve observed
+dissociation or migration and reclassify the final species before using a
+species-specific reference. Check identity, integrity and authorization for
+each action independently. Reading a result never authorizes execution.
+
+Apply one scientific standard across execution modes. State which observable,
+assumptions and uncertainty support each inference. Publication checks apply
+to the release of a claim. A gate blocks that release when the claim depends
+on any of the following:
 
 - required source is missing
 - real compute was not authorized

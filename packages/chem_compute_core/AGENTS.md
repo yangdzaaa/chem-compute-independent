@@ -14,16 +14,10 @@ Core contracts, models, and registries.
 
 ## Validation
 
-Run package-level tests plus root verification:
+Follow the [shared validation scope](../../CONTRIBUTING.md#验证范围与覆盖率).
+Reproduce locally and run the affected tests, callers and boundary cases first.
+Coordinate broader checks and root contracts once on the integrated candidate.
 
-```bash
-uv run pytest packages/chem_compute_core
-uv run python tools/verify_repo_contracts.py
-```
-
-For a dependency-adoption-only task that changes package metadata, the lockfile,
-and dependency smoke tests without changing production source, a public
-contract, or scientific behavior, use the focused dependency test, `uv lock
---check`, touched-file Ruff, and root contract verification. Do not run the full
-core package suite for that narrow case; the full suite remains required when an
-adapter or other production source changes.
+For metadata-only dependency adoption, include the dependency smoke test,
+`uv lock --check`, touched-file Ruff and root contracts. For production changes
+to shared runtime contracts, include all affected packages in integration.
