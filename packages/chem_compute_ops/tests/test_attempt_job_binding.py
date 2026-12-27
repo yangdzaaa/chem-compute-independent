@@ -57,6 +57,21 @@ def _key(job_id):
     return DurableStateKey(scope=EXECUTION_JOB_BINDING_SCOPE, entity_id=job_id)
 
 
+@pytest.mark.parametrize("same_key", [False, True])
+def test_malformed_companion_rolls_back_primary_and_history(reopen, same_key):
+    from chem_compute_ops.sqlite_durable_state_store import DurableStateIntegrityError
+
+    from .test_postgresql_durable_state_store import _request
+
+    key = DurableStateKey(scope=EXECUTION_ATTEMPT_SCOPE, entity_id="attempt.primary")
+    binding = _request(key if same_key else _key("job.new"), 0 if same_key else 1, {"job": 1})
+    with pytest.raises(DurableStateIntegrityError, match="must create a separate key"):
+        reopen().store.compare_and_set(_request(key, 0, {"primary": 1}), binding=binding)
+    store = reopen().store
+    for target in (key, binding.key):
+        assert store.read(target) is None and store.read_history(target) == []
+
+
 def test_rejected_revision_cannot_reserve_scheduler_job(reopen, attempts):
     stale = attempts("attempt.a", "job.one")
     result = reopen().write_execution_attempt(stale, expected_revision=0)
@@ -111,3 +126,88 @@ def test_claimed_job_rolls_back_losing_attempt_revision(reopen, attempts):
     assert reopen().store.read(key).revision == 1
     assert len(reopen().store.read_history(key)) == 1
     assert reopen().read_execution_attempt("attempt.a") == accepted
+
+
+@pytest.mark.parametrize("append_observation", [False, True])
+def test_consistent_checksums_cannot_join_unrelated_attempt_histories(
+    reopen, attempts, append_observation,
+):
+    attempt_id = "attempt.fork"
+    accepted = attempts(attempt_id, "job.confirmed")
+    different = attempts(attempt_id, "job.other", prepare=False)
+    authority = reopen()
+
+    def request_for(attempt):
+        return authority._write_request(
+            scope=EXECUTION_ATTEMPT_SCOPE, entity_id=attempt_id,
+            schema_ref=attempt.contract_version, object_type="ExecutionAttemptRecord",
+            payload=attempt.model_dump(mode="json"), expected_revision=1, recorded_at=None,
+        )
+
+    # The database API supports alternate history payloads for task deltas.
+    # An execution attempt must instead describe the same run across revisions.
+    authority.store.compare_and_set(
+        request_for(accepted), history_payload=request_for(different).payload
+    )
+    if append_observation:
+        from .test_persistent_task_authority import _advance_execution
+
+        observed = _advance_execution(
+            accepted, action=ExecutionActionKind.OBSERVE, stage=ExecutionLifecycleStage.OBSERVED,
+        )
+        authority.write_execution_attempt(observed, expected_revision=2)
+    with pytest.raises(PersistentTaskAuthorityIntegrityError, match=r"cannot drift|history.*current"):
+        reopen().read_execution_attempt_history(attempt_id)
+
+
+@pytest.mark.parametrize("mode", ["single", "limited", "invalid"])
+def test_attempt_history_falls_back_only_for_batch_limits(reopen, attempts, monkeypatch, mode):
+    attempt_id = "attempt.long"
+    submitted = attempts(attempt_id, "job.long")
+    authority = reopen()
+    authority.write_execution_attempt(submitted, expected_revision=1)
+    store_type = type(authority.store)
+    batch = store_type.read_history
+
+    def limited(store, key):
+        # Use the native limit check with two rows instead of writing 10,001.
+        return batch(store, key, limit=0 if mode == "invalid" else 1)
+
+    monkeypatch.setattr(store_type, "read_history", None if mode == "single" else limited)
+    if mode == "invalid":
+        with pytest.raises(ValueError, match="limit invalid"):
+            authority.read_execution_attempt_history(attempt_id)
+        return
+    history = authority.read_execution_attempt_history(attempt_id)
+    assert len(history) == 2 and history[-1] == submitted
+
+
+def test_history_excludes_append_after_observing_tip(reopen, attempts, monkeypatch):
+    attempt_id = "attempt.racing"
+    submitted = attempts(attempt_id, "job.racing")
+    authority = reopen()
+    store_type = type(authority.store)
+    batch = store_type.read_history
+
+    def append_then_read(store, key):
+        assert reopen().write_execution_attempt(submitted, expected_revision=1).current_revision == 2
+        return batch(store, key)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store_type, "read_history", append_then_read)
+        first = authority.read_execution_attempt_history(attempt_id)
+    assert len(first) == 1 and first[0].stage == ExecutionLifecycleStage.PREPARED
+    assert reopen().read_execution_attempt_history(attempt_id) == (*first, submitted)
+
+
+def test_missing_attempt_revision_stops_history(reopen, attempts):
+    proposed = attempts("attempt.gap", "job.gap")
+    authority = reopen()
+    update = authority._write_request(
+        scope=EXECUTION_ATTEMPT_SCOPE, entity_id="attempt.gap",
+        schema_ref=proposed.contract_version, object_type="ExecutionAttemptRecord",
+        payload=proposed.model_dump(mode="json"), expected_revision=1, recorded_at=None,
+    )
+    authority.store.compare_and_set(update, retain_history=False)
+    with pytest.raises(PersistentTaskAuthorityIntegrityError, match="missing revision"):
+        reopen().read_execution_attempt_history("attempt.gap")

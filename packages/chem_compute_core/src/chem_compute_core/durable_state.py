@@ -174,6 +174,10 @@ class DurableStateBindingConflict(RuntimeError):
     """A create-only companion binding differs. Neither write was committed."""
 
 
+class DurableStateHistoryLimitExceeded(ValueError):
+    """Retained history exceeds the requested batch size."""
+
+
 @runtime_checkable
 class DurableStateStorePort(Protocol):
     def read(self, key: DurableStateKey) -> DurableStateRecord | None: ...
@@ -207,6 +211,7 @@ def _require_aware(value: datetime, label: str) -> None:
 __all__ = [
     "DURABLE_STATE_CONTRACT_VERSION",
     "DurableStateBindingConflict",
+    "DurableStateHistoryLimitExceeded",
     "DurableStateKey",
     "DurableStateRecord",
     "DurableStateStorePort",

@@ -230,7 +230,14 @@ def _plan(arguments):
     return planned
 
 
-def _archive(source, destination, expected, *, moved=False):
+def _archive_source_identity(path):
+    # A byte-identical replacement is still a different deletion target.
+    # lstat also binds a leaf symlink without following its target.
+    info = path.lstat()
+    return [info.st_dev, info.st_ino, getattr(info, "st_birthtime_ns", info.st_ctime_ns)]
+
+
+def _archive(source, destination, expected, *, moved=False, source_identity=None):
     if destination.is_symlink():
         raise ValueError("migration_destination_conflict")
     if not destination.exists():
@@ -271,7 +278,7 @@ def _archive(source, destination, expected, *, moved=False):
     if observed != expected:
         raise ValueError("migration_archive_verification_failed")
     if not moved and (source.exists() or source.is_symlink()):
-        if tree_identity(source) != expected:
+        if tree_identity(source) != expected or _archive_source_identity(source) != source_identity:
             raise ValueError("migration_source_changed")
         if source.is_dir() and not source.is_symlink():
             shutil.rmtree(source)
@@ -310,7 +317,10 @@ def _verify_relocated_tree(move, state):
 def _update_references(root, mappings, links, *, reference_files=(), before_update=None):
     for original, target in links:
         path = Path(mapped_path(original, mappings))
-        target = mapped_path(target, mappings)
+        updated_target = mapped_path(target, mappings)
+        if str(path) == original and updated_target == target:
+            continue
+        target = updated_target
         if path.is_symlink():
             desired = os.path.relpath(target, path.parent)
             if os.readlink(path) != desired:
@@ -659,10 +669,13 @@ def organize_project(arguments, executor=None):
                 continue
             destination.parent.mkdir(parents=True, exist_ok=True)
             if "identity" not in move:
+                if move["archive"]:
+                    state.setdefault("archive_sources", {})[str(source)] = _archive_source_identity(source)
                 move["identity"] = tree_identity(source)
                 checkpoint()
             if move["archive"]:
-                _archive(source, destination, move["identity"])
+                _archive(source, destination, move["identity"],
+                         source_identity=state.get("archive_sources", {}).get(str(source)))
             elif source.exists() or source.is_symlink():
                 if tree_identity(source) != move["identity"]:
                     raise ValueError("migration_source_changed")
@@ -673,16 +686,27 @@ def organize_project(arguments, executor=None):
                 _verify_relocated_tree(move, state)
             move["state"] = "moved"
             checkpoint()
-        mappings = {m["source"]: m["destination"] for m in state["moves"] if m["state"] in {"moved", "done"} and not m["archive"]}
-        reference_files = [mapped_path(str(_source(root, p)), mappings) for p in arguments.get("reference_files") or []]
+        # A completed move no longer owns its source path. It may be in use
+        # again when a different, previously active move becomes eligible.
+        completed = {m["source"]: m["destination"] for m in state["moves"]
+                     if m["state"] == "done" and not m["archive"]}
+        mappings = {m["source"]: m["destination"] for m in state["moves"]
+                    if m["state"] == "moved" and not m["archive"]}
 
         def retain_reference(path, original, changed):
             state.setdefault("reference_originals", {}).setdefault(str(path), original)
             state.setdefault("reference_hashes", {})[str(path)] = hashlib.sha256(changed.encode()).hexdigest()
             checkpoint()
 
-        _update_references(root, mappings, state["links"], reference_files=reference_files, before_update=retain_reference)
-        rebind_records(arguments, mappings)
+        if mappings:
+            reference_files = [mapped_path(str(_source(root, p)), {**completed, **mappings})
+                               for p in arguments.get("reference_files") or []]
+            links = [(mapped_path(path, completed), mapped_path(target, completed))
+                     for path, target in state["links"]]
+            _update_references(root, mappings, links, reference_files=reference_files,
+                               before_update=retain_reference)
+        if any(move["state"] == "moved" for move in state["moves"]):
+            rebind_records(arguments, mappings)
         for move in state["moves"]:
             if move["state"] == "moved":
                 move["state"] = "done"

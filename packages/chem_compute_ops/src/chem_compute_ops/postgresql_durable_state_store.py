@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 
 from chem_compute_core._postgresql_connections import lock_schema_initialization
 from chem_compute_core.durable_state import (
+    DurableStateHistoryLimitExceeded,
     DurableStateKey,
     DurableStateRecord,
     DurableStateWriteReceipt,
@@ -376,7 +377,7 @@ class PostgresqlDurableStateStore:
             (key.scope, key.entity_id, limit + 1),
         )
         if len(rows) > limit:
-            raise ValueError("durable state history limit exceeded")
+            raise DurableStateHistoryLimitExceeded("durable state history limit exceeded")
         return [_record_from_row(row, expected_key=key) for row in rows]
 
     # -- internals -------------------------------------------------------------
