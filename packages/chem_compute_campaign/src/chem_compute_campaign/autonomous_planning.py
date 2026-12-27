@@ -33,6 +33,7 @@ from chem_compute_campaign.autonomous_tool_steps import (
     _project_operation,
     _requested_engine,
     _resolve_materials,
+    _wants_selectivity,
 )
 from chem_compute_campaign.autonomous_values import (
     _optional_unit,
@@ -88,7 +89,8 @@ def build_autonomous_research_plan(
     task_kinds = list(requested_task_kinds or [research_task_kind])
     automatic = not request.steps and recipe is None
     explicit_engine, engine_errors = _requested_engine(request)
-    operation = automatic and research_task_kind in _PROJECT_OPERATIONS
+    sweep = _wants_selectivity(request, research_task_kind)
+    operation = automatic and (research_task_kind in _PROJECT_OPERATIONS or sweep)
     engine: str | None = None
     preconditions: list[str] = []
     if request.steps:
@@ -99,6 +101,8 @@ def build_autonomous_research_plan(
             preconditions.extend(engine_errors)
     if operation:
         preconditions.extend(engine_errors)
+        if sweep and (explicit_engine or len(task_kinds) != 1):
+            preconditions.append("requested_operation_conflict")
     if automatic and research_task_kind in {
         "single_point_energy", "thermochemistry", "diffusion", "surface_adsorption", "defect_stability",
     }:
@@ -184,7 +188,7 @@ def build_autonomous_research_plan(
         if quantum_output_analysis
         else _resolve_materials(request)
     )
-    if not resolved_materials and not quantum_output_analysis and not operation and not trajectory_analysis and (
+    if not resolved_materials and not quantum_output_analysis and not operation and not sweep and not trajectory_analysis and (
         engine != "orca" or "orca_input_path_required" not in preconditions
     ):
         needs_information.append("materials_or_structure_source")
@@ -284,6 +288,7 @@ def build_autonomous_research_plan(
         steps = []
     if _forbids_submission(request.research_question) and any(
         step.tool_name not in {"chem_compute_project_analyze", "chem_compute_project_status", "chem_compute_project_free_energy"}
+        and not (automatic and sweep and step.tool_name == "chem_compute_campaign_plan_followups")
         and not (step.tool_name in {"chem_compute_project_prepare", "chem_compute_project_recover"}
                  and step.arguments.get("execute") is False)
         for step in steps
@@ -400,6 +405,8 @@ def replan_autonomous_research(
             materials.extend(str(value).strip() for value in values)
         elif request.reason_code in {"che_profile_required", "che_energy_inputs_required"}:
             resources["free_energy"] = deepcopy(answer.value)
+        elif request.reason_code == "kinetic_task_required":
+            resources["kinetic_task"] = deepcopy(answer.value)
         else:
             context.append({"request_id": answer.request_id, "value": answer.value})
     materials = _unique_strings(materials)
@@ -664,6 +671,13 @@ def _clarification_requests_for_information(
             )
             answer_type = "mapping"
             required_for = ["che_profile"]
+        elif reason_code == "kinetic_task_required":
+            question = (
+                "请提供已通过检查的微观动力学源任务 kinetic_task\uff0c包括开放网络、CHE 标尺、"
+                "电位和 pH 网格及至少两种待比较产物。"
+            )
+            answer_type = "mapping"
+            required_for = ["coverage_selectivity"]
         elif reason_code.startswith("execution_route_unavailable:"):
             task_kind = reason_code.split(":", 1)[1]
             question = (

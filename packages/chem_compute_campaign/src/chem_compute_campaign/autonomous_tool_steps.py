@@ -85,6 +85,46 @@ def _vasp_chain(
     )], []
 
 
+def _wants_selectivity(request: AutonomousResearchRequest, task_kind: str) -> bool:
+    return task_kind == "surface_coverage" and bool(
+        re.search(r"选择性|\bselectivity\b", _positive_goal(request.research_question))
+    )
+
+
+def _selectivity_step(request: AutonomousResearchRequest) -> AutonomousToolStep | None:
+    """Use only a supplied, reviewed open network. Never manufacture a passing task."""
+    from chem_compute_campaign.kinetic_sweep import SweepNetwork
+
+    scope = request.available_resources
+    task = scope.get("kinetic_task")
+    if not isinstance(task, dict) or task.get("task_family") != "microkinetics":
+        return None
+    task_id = _scope_string(task, "task_id")
+    if not task_id or any(scope.get(k, task_id) != task_id for k in ("task_id", "logical_task_id")):
+        return None
+    gate = task.get("gate", {})
+    if not isinstance(gate, dict) or gate.get("warnings"):
+        return None
+    if gate.get("status", task.get("gate_status")) != "PASS" or task.get("gate_status", "PASS") != "PASS":
+        return None
+    data = task.get("handoff")
+    if not isinstance(data, dict) or data.get("model") != "open" or "periodic_state" in data:
+        return None
+    try:
+        network = SweepNetwork.model_validate(data)
+    except (ValueError, TypeError):
+        return None
+    grid = network.condition_sweep
+    review = network.steady_review
+    if (not grid.potentials_v or not grid.ph_values or network.che is None
+            or review is None or len(set(review.products)) < 2):
+        return None
+    return AutonomousToolStep(
+        step_id="coverage_selectivity", stage_kind="analyze",
+        tool_name="chem_compute_campaign_plan_followups", arguments={"task": deepcopy(task)},
+    )
+
+
 def _project_operation(
     request: AutonomousResearchRequest, task_kind: str, *, engine: str | None, plan_id: str
 ) -> tuple[list[AutonomousToolStep], list[str]]:
@@ -94,6 +134,9 @@ def _project_operation(
     if not root:
         return [], ["project_root_required"]
     task = _scope_string(scope, "task_id", "logical_task_id")
+    if _wants_selectivity(request, task_kind):
+        step = _selectivity_step(request)
+        return ([step], []) if step else ([], ["kinetic_task_required"])
     if task_kind == "vasp_relax_static_frequency":
         return _vasp_chain(request, root, task, engine)
     if task_kind == "che_free_energy":
@@ -193,6 +236,8 @@ def _explicit_step_conflict(
     }
     for step in request.steps:
         name = step.tool_name
+        if _wants_selectivity(request, task_kind):
+            return "requested_operation_conflict"
         if task_kind == "che_free_energy" and (
             name != "chem_compute_project_free_energy" or not step.arguments.get("che_profile")
         ):

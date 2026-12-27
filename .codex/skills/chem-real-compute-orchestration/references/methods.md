@@ -2,6 +2,20 @@
 
 跨版本复用 Multiwfn 表面分区或 VASP Bader 数据时，用原始波函数或匹配的 ACF.dat 和结构重新读取。程序会跳过旧版分区和电荷缓存，并保留其他分析缓存。原件不完整时只恢复所缺原件，勿把先前导出的电荷表当作独立验证。
 
+### 在不同电位和 pH 下比较覆盖度与选择性
+
+```json mcp=chem_compute_research_orchestrate case=coverage-selectivity
+{
+  "project_root": "/path/to/project",
+  "research_question": "计算不同电位和 pH 下的覆盖度与选择性，不要提交",
+  "execute": false
+}
+```
+
+首问缺网络时返回 `kinetic_task_required`，可在重新规划时补全，或传 `available_resources.kinetic_task`。沿用反应动力学 Skill 的 `electrochemical-control-sweep` 中的 `task` 结构，补齐同一来源的开放网络、基元反应、自由能、势垒、初态与 CHE 标尺。只接受原任务明确通过的检查。提供电位和 pH 两个轴及至少两个要比较的产物，不从结构猜测速率。
+
+确认网络后用 `execute=true` 在本地求解。逐点读 `required_followups[0].conditions` 中的覆盖度、残差与 `steady_review.selectivity`。条件超界时保留成功点，核查失败点的适用范围。若有 `next_cursor`，保持原网格，传入 `handoff.page.cursor` 继续。单页只代表该页条件，同一组初态得到相合末态也不能证明稳态唯一。
+
 ### CHE 自由能图
 
 只使用同一参考、方法和温度下已有的能量分项。下列教学数据按反应进行顺序给出每个状态相对共同起点的累计能量和累计消耗数。不要输入逐步差值、已校正到目标条件的能量或混合标尺的电位。分别给出基准和各目标的电位标尺。等数质子、电子在固定 RHE 下的 pH 项抵消。不同 pH 下的显式溶剂或带电界面响应不包含在此[固定电荷近似](https://doi.org/10.1021/jp047349j)中。

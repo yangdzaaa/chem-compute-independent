@@ -21,7 +21,7 @@ def _positive_goal(text: str) -> str:
         r"(?:不要|不用|无需|不需要|禁止|不做|不跑|不算|不使用|排除|"
         r"\b(?:without|no|exclude|do not|don't)\b)\s*"
         r"(?:(?:再|重新)?(?:跑|算|做|计算|进行|运行|使用|提交)|(?:running|using|run|use)\s+)?\s*"
-        r"(?:ci[- ]?neb|neb|gaussian|orca|vasp|gromacs|扩散(?:势垒)?|单点(?:能)?|频率|吸附能)"
+        r"(?:ci[- ]?neb|neb|gaussian|orca|vasp|gromacs|扩散(?:势垒)?|单点(?:能)?|频率|吸附能|选择性|selectivity)"
         r"(?![a-z0-9_])", " ", text.casefold(),
     )
 
@@ -169,7 +169,8 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
         (
             "surface_coverage",
             "surface",
-            ("surface coverage", "adsorbate coverage", "coverage-dependent", "覆盖度", "表面覆盖"),
+            ("surface coverage", "adsorbate coverage", "coverage-dependent", "coverage and selectivity",
+             "覆盖度", "表面覆盖"),
             ("coverage_dependent_energy", "site_occupancy"),
         ),
         (

@@ -166,6 +166,57 @@ _WAITING_LIFECYCLES = frozenset(
 _ALLOWED_PROJECT_TOOLS = PROJECT_TOOL_ALLOWLIST
 
 
+def _is_bound_sweep(request: AutonomousResearchRequest, step: AutonomousToolStep) -> bool:
+    from chem_compute_campaign.autonomous_tool_steps import _selectivity_step, _wants_selectivity
+    from chem_compute_campaign.research_goal_classification import _classify_goal
+
+    return (
+        step.tool_name == "chem_compute_campaign_plan_followups"
+        and len(request.steps) == 1
+        and request.recipe_id is None
+        and _wants_selectivity(request, _classify_goal(request.research_question).research_task_kind)
+        and step == _selectivity_step(request)
+    )
+
+
+def _sweep_outcome(step: AutonomousToolStep, result: dict[str, Any]) -> dict[str, Any]:
+    """A successful campaign call can contain failed points or an incomplete grid."""
+    followups = result.get("required_followups")
+    task = step.arguments["task"]
+    if (result.get("status") != "ok" or result.get("gate_status") != "PASS"
+            or result.get("task_id") != task["task_id"] or not isinstance(followups, list)
+            or len(followups) != 1 or not isinstance(followups[0], dict)
+            or followups[0].get("type") != "open_condition_sweep"):
+        return {**result, "status": "blocked", "blockers": result.get("blockers") or ["kinetic_sweep_unavailable"]}
+    sweep = followups[0]
+    rows = sweep.get("conditions")
+    if not isinstance(rows, list) or not rows:
+        return {**result, "status": "blocked", "blockers": ["kinetic_conditions_missing"]}
+    products = set(task["handoff"]["steady_review"]["products"])
+    usable = 0
+    for row in rows:
+        prediction = row.get("prediction") if isinstance(row, dict) else None
+        if not isinstance(prediction, dict) or not prediction.get("coverage") or row.get("status") != "evaluated":
+            continue
+        review = prediction.get("steady_review")
+        if not isinstance(review, dict) or review.get("status") != "consistent_sampled_endpoints":
+            continue
+        shares = review.get("selectivity")
+        if (prediction.get("residual_within_tolerance") is True
+                and isinstance(shares, dict) and products == shares.keys()
+                and all(type(value) in (float, int) and 0 <= value <= 1 for value in shares.values())
+                and abs(sum(shares.values()) - 1) < 1e-10):
+            usable += 1
+    blockers = []
+    if usable != len(rows) or sweep.get("failed_conditions") != 0 or sweep.get("evaluated_conditions") != usable:
+        blockers.append("kinetic_conditions_incomplete")
+    if sweep.get("next_cursor") or sweep.get("offset") != 0 or len(rows) != sweep.get("total_conditions"):
+        blockers.append("kinetic_grid_partial_page")
+    if not blockers:
+        return result
+    return {**result, "status": "partial" if usable else "blocked", "blockers": blockers}
+
+
 def _step_status(step: AutonomousToolStep, result: Mapping[str, Any]) -> str:
     if (
         step.tool_name == "chem_compute_project_workflow" and step.stage_kind == "monitor"
@@ -662,7 +713,7 @@ def orchestrate_autonomous_research(
     by_id = {step.step_id: step for step in ordered}
     # Reject an invalid tool plan before any independent side effect.
     for step in ordered:
-        if not _is_allowed_project_tool(step.tool_name) and not (
+        if not _is_allowed_project_tool(step.tool_name) and not _is_bound_sweep(request, step) and not (
             recipe is not None and step.tool_name == "chem_compute_call_tool"
         ):
             return AutonomousRunReceipt(
@@ -700,6 +751,8 @@ def orchestrate_autonomous_research(
             )
         except Exception as exc:
             result = {"status": "error", "blockers": [type(exc).__name__]}
+        if step.tool_name == "chem_compute_campaign_plan_followups":
+            result = _sweep_outcome(step, result)
         recorded = AutonomousStepResult(
             step_id=step.step_id,
             tool_name=step.tool_name,
@@ -777,6 +830,11 @@ def orchestrate_autonomous_research(
             resume_token=_resume_token(request, current, completed[current.step_id].result),
         )
     if failed or skipped:
+        if failed == ["coverage_selectivity"] and by_id[failed[0]].tool_name == "chem_compute_campaign_plan_followups":
+            return AutonomousRunReceipt(
+                **common, status="partial_failed" if completed[failed[0]].status == "partial" else "blocked",
+                next_action="按条件核查失败原因、末态残差和产物选择性。分页时沿用同一网格及 next_cursor\uff0c保留成功点。",
+            )
         parents = {parent for step in ordered for parent in step.depends_on + step.after_terminal}
         independent_success = any(
             step.step_id not in parents
