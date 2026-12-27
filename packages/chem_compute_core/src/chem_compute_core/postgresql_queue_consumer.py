@@ -984,6 +984,10 @@ class PostgresqlQueueConsumer(QueueConsumerPort):
                 "WHERE state = 'pending' AND task_id = ANY(%s)",
                 (now, now, ready),
             )
+            # A trigger can skip a child without raising an SQL error. The
+            # parent receipt and all sibling releases must commit together.
+            if cur.rowcount != len(ready):
+                raise ValueError("queue_dependency_release_incomplete")
 
     def _row_to_record(self, row: dict[str, Any]) -> QueueTaskRecord:
         """Convert a database row to a QueueTaskRecord."""

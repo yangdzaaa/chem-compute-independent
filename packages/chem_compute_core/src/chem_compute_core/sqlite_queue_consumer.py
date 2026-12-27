@@ -236,11 +236,13 @@ class SqliteQueueConsumer(QueueConsumerPort):
     @staticmethod
     def _store_record(connection: sqlite3.Connection, record: QueueTaskRecord) -> None:
         serialized, digest = _record_json(record)
-        connection.execute(
+        cursor = connection.execute(
             "UPDATE queue_tasks SET schema_version = ?, record_json = ?, record_sha256 = ? "
             "WHERE task_id = ?",
             (SQLITE_QUEUE_SCHEMA_VERSION, serialized, digest, record.spec.task_id),
         )
+        if cursor.rowcount != 1:
+            raise SqliteQueueIntegrityError("queue_write_incomplete")
 
     def enqueue_task(self, spec: QueueTaskSpec) -> QueueTaskRecord:
         checked_spec = QueueTaskSpec.model_validate(spec.model_dump(mode="python"))
@@ -257,11 +259,13 @@ class SqliteQueueConsumer(QueueConsumerPort):
                     state_updated_at=datetime.now(UTC),
                 )
                 serialized, digest = _record_json(record)
-                connection.execute(
+                cursor = connection.execute(
                     "INSERT INTO queue_tasks(task_id, schema_version, record_json, record_sha256) "
                     "VALUES (?, ?, ?, ?)",
                     (checked_spec.task_id, SQLITE_QUEUE_SCHEMA_VERSION, serialized, digest),
                 )
+                if cursor.rowcount != 1:
+                    raise SqliteQueueIntegrityError("queue_write_incomplete")
         except SqliteQueueIntegrityError as exc:
             with self._read_connection() as connection:
                 if self._load_task(connection, checked_spec.task_id) is not None:

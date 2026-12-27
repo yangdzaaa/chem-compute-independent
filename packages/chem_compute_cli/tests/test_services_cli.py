@@ -35,6 +35,12 @@ def test_services_cli_works_with_no_config_and_local_file_workflow(tmp_path, mon
 
 
 def test_service_cli_failures_are_json_and_nonzero(tmp_path):
+    for invalid in ("[]", "{"):
+        bad = CliRunner().invoke(
+            app, ["services", "configure", "--project", str(tmp_path), "--request", invalid],
+        )
+        assert bad.exit_code == 2
+        assert json.loads(bad.stdout) == {"status": "error", "error": "invalid_request_json"}
     result = CliRunner().invoke(
         app,
         [

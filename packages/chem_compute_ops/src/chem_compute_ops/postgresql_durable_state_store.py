@@ -192,7 +192,7 @@ class PostgresqlDurableStateStore:
         filters = " and ".join(conditions)
         boundary = ""
         if before:
-            boundary = "(recorded_at, entity_id) < (%s, %s)"
+            boundary = "(recorded_at::timestamptz, entity_id) < (%s::timestamptz, %s)"
             parameters.extend(before)
         table = f"{self.schema}.durable_state_records"
         if include_total:
@@ -202,7 +202,7 @@ class PostgresqlDurableStateStore:
             rows = self._fetchall(
                 f"""
                 WITH matched AS (
-                    SELECT entity_id, recorded_at FROM {table} WHERE {filters}
+                    SELECT entity_id, recorded_at::timestamptz AS recorded_at FROM {table} WHERE {filters}
                 ), page AS (
                     SELECT entity_id, recorded_at FROM matched
                     {"WHERE " + boundary if boundary else ""}
@@ -226,7 +226,7 @@ class PostgresqlDurableStateStore:
             rows = self._fetchall(
                 "select scope, entity_id, schema_ref, revision, payload_json, payload_sha256, "
                 f"recorded_at from {table} where {filters} "
-                "order by recorded_at desc, entity_id desc limit %s",
+                "order by recorded_at::timestamptz desc, entity_id desc limit %s",
                 (*parameters, limit),
             )
             total = len(rows)
@@ -346,6 +346,8 @@ class PostgresqlDurableStateStore:
                     "payload_sha256, recorded_at) values (%s,%s,%s,%s,%s,%s,%s)",
                     (*values[:4], history_json, history_sha256, values[6]),
                 )
+                if cursor.rowcount != 1:
+                    raise DurableStateIntegrityError("durable state history was not recorded")
             return DurableStateWriteReceipt(
                 status=status, current_revision=record.revision, record=record
             )

@@ -67,6 +67,72 @@ exists, verify its origin separately before deciding which copy to retain.
 
 ## Service recovery
 
+Discover the `services` tools with `chem_compute_list_tools` and call them
+through `chem_compute_call_tool` with `server="services"`. Substitute the
+original project root, the authorized configuration file and your actual
+relative paths. Keep the same external evidence root after reconnecting.
+Check the selected backends with `services_status` first. A file put uses
+the project's selected stores and can upload bytes to MinIO.
+
+```json mcp=services_file_put case=record_analysis_file
+{"project_root":"<project_root>","config_path":"<config_path>","source":"reports/adsorption.md"}
+```
+
+After a lost reply use `services_file_list` and `services_file_inspect` to
+match the source and SHA-256. A partial mirror receipt does not confirm
+both copies. Repair the unavailable backend before repeating the same put.
+Recover to a new path, then compare the returned SHA-256 and the recovered
+bytes with the original digest.
+
+On filesystems without hard links, an interrupted exclusive copy can
+leave a partial file. Preserve it for inspection and use a different
+destination for recovery. A failed hash check on a revision blob requires
+the original verified recovery bytes. Retrying a save will not overwrite it.
+
+```json mcp=services_file_get case=recover_analysis_file
+{"project_root":"<project_root>","config_path":"<config_path>","artifact_id":"<artifact_id>","destination":"recovered/adsorption.md"}
+```
+
+Keep the migration ID. After a disconnect check `services_migration_status`
+and compare the inventory with the original inputs. Resume the same apply,
+activation or rollback only when its phase and project settings agree.
+An identical configuration can belong to a different migration. On a revision
+conflict, recheck the selected index and the original transition before
+replanning. Legacy interrupted switches without ownership evidence may
+require reconciliation. Rollback retains copies.
+
+Check profile names, endpoints, buckets and credential references before
+planning. If a destination changed, was absent at preview, or was never
+recorded by an older remote plan, review the destination and make a fresh
+plan before copying. For rollback restore the original profile first.
+If the old plan lacks a binding, reconcile the retained receipts and
+previous settings before explicitly reselecting a verified configuration.
+Staging the same search index on another profile keeps the original copy
+available until the switch and again after rollback.
+
+For search, match the immutable index ID, source records and embedding
+model. A changed SQLite write-ahead log can change the vectors even when
+the main database digest matches. If the logical snapshot changed, replan
+from the intact database. A missing or damaged cache entry can be recomputed. On a source
+or vector mismatch, preserve the original index and verify the migration.
+Cosine imports require finite nonzero vectors. Publication normalizes
+them before float32 storage and checks each point once by ID on readback.
+Qdrant-only queries check each returned cosine against the original vector
+with an absolute tolerance of 0.00001 for numerical rounding. Use compare
+mode to check overlap with a full local ranking. Similarity scores rank
+documents and do not validate scientific claims.
+After changing a bucket, namespace or credential reference, recheck the
+selected profile and perform a new authorized round trip. A successful
+connection probe does not verify an earlier file or retrieval operation.
+
+During task history recovery, each delta must follow its actual predecessor
+and agree with the event time, action, status and project identity. If
+reconstruction fails, keep the original event archive and current snapshot
+separate until their relationship has been checked.
+Recent task pages sort by the instant across time zones. Use the returned
+cursor unchanged. A count and its page share a snapshot, but later pages
+can reflect intervening commits.
+
 Qdrant publication and cleanup use local locks for cooperating clients
 sharing an evidence root or a temporary directory. On a busy response, check
 the active alias and generation before retrying. Clients sharing neither
@@ -97,7 +163,12 @@ would lose the link to earlier revisions.
 
 On SQLite and PostgreSQL, a scheduler job binding and its execution attempt
 are committed together. A revision conflict leaves the attempted write
-uncommitted. Reconcile against the winning revision and scheduler receipt
+uncommitted. If a required current row or retained history entry is skipped,
+the entire local transaction rolls back, including any new binding.
+Queue completion and release of eligible dependent tasks also commit
+together. If a release was skipped, resolve the storage failure and retry
+collection with the same run, attempt and output references.
+Reconcile against the winning revision and scheduler receipt
 before deciding whether another action is needed.
 
 For PostgreSQL campaign workers, a bound dispatch claim reserves capacity

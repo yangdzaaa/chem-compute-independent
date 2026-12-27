@@ -1027,22 +1027,34 @@ class ProjectFileStore:
     def _put_blob(self, data: bytes) -> str:
         digest = _sha(data)
         destination = self.directory / "blobs" / digest
-        if destination.is_symlink():
-            raise ProjectFileError("revision_blob_symlink")
+        if destination.exists() or destination.is_symlink():
+            self._read_blob(digest)
+            return digest
+        # A process killed during the write must never leave a partial
+        # recovery blob at the content-addressed name.
+        fd, name = tempfile.mkstemp(dir=destination.parent, prefix=".revision-")
+        staged = Path(name)
         try:
-            fd = os.open(
-                destination,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
-            )
-        except FileExistsError:
-            if _sha(destination.read_bytes()) != digest:
-                raise ProjectFileError("revision_blob_integrity_error") from None
-        else:
             with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
+                if handle.write(data) != len(data):
+                    raise ProjectFileError("revision_blob_integrity_error")
                 handle.flush()
                 os.fsync(handle.fileno())
+            try:
+                os.link(staged, destination)
+            except FileExistsError:
+                self._read_blob(digest)
+            except OSError as exc:
+                if exc.errno not in {errno.EPERM, errno.ENOTSUP, errno.EXDEV, errno.ENOSYS}:
+                    raise
+                # All revision writers hold the project lock. Preserve exFAT
+                # support with the same guarded rename used for project saves.
+                if destination.exists() or destination.is_symlink():
+                    self._read_blob(digest)
+                else:
+                    os.replace(staged, destination)
+        finally:
+            staged.unlink(missing_ok=True)
         return digest
 
     def _read_blob(self, digest: str) -> bytes:

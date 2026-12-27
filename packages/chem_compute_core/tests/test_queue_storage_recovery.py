@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from threading import Barrier
 
 import pytest
@@ -9,6 +11,92 @@ from chem_compute_core.in_memory_queue_consumer import InMemoryQueueConsumer
 from chem_compute_core.sqlite_queue_consumer import SqliteQueueConsumer, SqliteQueueIntegrityError
 
 from .test_queue_completion_receipts import _spec
+
+
+def _check_replay_after_rejected_actions(queue, spec):
+    key = spec.task_id
+    original = queue.enqueue_task(spec)
+    for select in (queue.get_ready_tasks, queue.get_active_tasks, queue.get_dispatch_claims):
+        with pytest.raises(ValueError, match="limit_invalid"):
+            select(limit=0)
+    with pytest.raises(ValueError, match="identity_required"):
+        queue.claim_ready_task(task_id=key, claim_id=" ")
+    with pytest.raises(ValueError, match="non-empty"):
+        queue.mark_dispatched(task_id=key, run_id=" ", runner_profile_ref=spec.runner_profile_ref)
+    with pytest.raises(ValueError):
+        queue.mark_completed(task_id=key, evidence_refs=("unconfirmed",))
+    missing = "missing"
+    for method, fields in (
+        (queue.mark_dispatched, {"run_id": "run", "runner_profile_ref": spec.runner_profile_ref}),
+        (queue.claim_ready_task, {"claim_id": "missing"}),
+        (queue.release_dispatch_claim, {"claim_id": "missing"}),
+        (queue.update_runner_state, {"runner_state": RunnerQueueState.RUNNING}),
+        (queue.mark_completed, {"evidence_refs": ("unconfirmed",)}),
+        (queue.mark_failed, {"failure_message": "stale"}),
+        (queue.cancel_task, {}),
+    ):
+        with pytest.raises(ValueError):
+            method(task_id=missing, **fields)
+        assert queue.get_task(missing) is None and queue.get_task(key) == original
+    claim = queue.claim_ready_task(task_id=key, claim_id="current")
+    with pytest.raises(ValueError, match="claim_conflict"):
+        queue.release_dispatch_claim(task_id=key, claim_id="stale")
+    with pytest.raises(ValueError):
+        queue.mark_dispatched(
+            task_id=key, run_id="run", runner_profile_ref=spec.runner_profile_ref, claim_id="stale",
+        )
+    assert queue.get_task(key) == claim
+    queue.release_dispatch_claim(task_id=key, claim_id="current")
+    with pytest.raises(ValueError):
+        queue.mark_dispatched(
+            task_id=key, run_id="run", runner_profile_ref=spec.runner_profile_ref, claim_id="current",
+        )
+    assert not queue.get_dispatch_claims()
+    assert [task.spec.task_id for task in queue.get_ready_tasks()] == [key]
+
+
+def test_rejected_actions_do_not_change_sqlite_ownership(tmp_path):
+    _check_replay_after_rejected_actions(SqliteQueueConsumer(database_path=tmp_path / "q"), _spec("job"))
+
+
+@pytest.mark.parametrize("step", ["enqueue", "claim", "parent", "child"])
+def test_suppressed_queue_mutation_cannot_acknowledge_or_release_dependents(tmp_path, step):
+    path = tmp_path / "tasks.sqlite3"
+    queue = SqliteQueueConsumer(database_path=path)
+    spec = _spec("parent")
+    with closing(sqlite3.connect(path)) as conn:
+        if step == "enqueue":
+            conn.execute("create trigger ignore_write before insert on queue_tasks begin select raise(ignore); end")
+            with pytest.raises(SqliteQueueIntegrityError, match="write_incomplete"):
+                queue.enqueue_task(spec)
+            assert queue.get_task("parent") is None
+            conn.execute("drop trigger ignore_write")
+        ready = queue.enqueue_task(spec)
+        if step == "claim":
+            conn.execute("create trigger ignore_write before update on queue_tasks begin select raise(ignore); end")
+            with pytest.raises(SqliteQueueIntegrityError, match="write_incomplete"):
+                queue.claim_ready_task(task_id="parent", claim_id="dispatch")
+            assert queue.get_ready_tasks() == (ready,) and not queue.get_dispatch_claims()
+            conn.execute("drop trigger ignore_write")
+        pending = [queue.enqueue_task(_spec(name, depends_on=("parent",))) for name in ("a", "b")]
+        run = queue.mark_dispatched(task_id="parent", run_id="run", runner_profile_ref="local.fixture")
+        args = dict(task_id="parent", expected_run_id="run", expected_attempt_id=run.attempt_id,
+                    evidence_refs=("result",))
+        if step in {"parent", "child"}:
+            target = "parent" if step == "parent" else "b"
+            conn.execute(
+                f"create trigger ignore_write before update on queue_tasks when new.task_id='{target}' "
+                "begin select raise(ignore); end"
+            )
+            with pytest.raises(SqliteQueueIntegrityError, match="write_incomplete"):
+                queue.mark_completed(**args)
+            reopened = SqliteQueueConsumer(database_path=path)
+            assert reopened.get_task("parent") == run
+            assert [reopened.get_task(name) for name in ("a", "b")] == pending
+            conn.execute("drop trigger ignore_write")
+    result = queue.mark_completed(**args)
+    assert result.completion_receipt and queue.mark_completed(**args) == result
+    assert {row.spec.task_id for row in queue.get_ready_tasks()} == {"a", "b"}
 
 
 @pytest.fixture(params=["memory", "sqlite"])

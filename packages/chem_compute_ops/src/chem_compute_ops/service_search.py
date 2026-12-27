@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import re
 import sqlite3
+from collections import deque
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from chem_compute_core.authorization import SideEffectLevel
@@ -27,20 +31,27 @@ from chem_compute_core import (
     VectorIndexRecord,
     build_qdrant_vector_index_profile,
 )
-from chem_compute_ops.service_backends import ServiceRuntime, digest, file_digest
+from chem_compute_ops._vector_math import unit_vector as _unit_vector
+from chem_compute_ops.service_backends import ServiceRuntime, digest
 from chem_compute_ops.service_files import project_path
 
 TEXT_SUFFIXES = {".txt", ".md", ".json", ".jsonl", ".yaml", ".yml", ".log"}
+
+# DurableStateRecord rechecks the complete payload digest on every read.
+# Remember only its verified association with the embedded snapshot hash,
+# never records, queries or credentials. Rewritten rows must be checked again.
+_VERIFIED_SNAPSHOTS: deque[tuple[str, str]] = deque(maxlen=128)
+_SNAPSHOT_LOCK = Lock()
 
 
 def embed(texts: list[str], settings: EmbeddingSettings) -> list[list[float]]:
     if settings.provider != "openai":
         raise ValueError("imported_embedding_provider_requires_explicit_query_vector")
-    from openai import OpenAI
-
     key = os.environ.get(settings.api_key_env)
     if not key:
         raise ValueError("embedding_api_key_environment_not_set")
+    from openai import OpenAI
+
     with OpenAI(base_url=settings.base_url, api_key=key, timeout=60, max_retries=1) as client:
         result = client.embeddings.create(model=settings.model, input=texts)
     rows = sorted(result.data, key=lambda row: row.index)
@@ -58,7 +69,8 @@ def source_snapshot(
     settings = EmbeddingSettings.model_validate(embedding) if embedding else None
     records = []
     if kind == "sqlite":
-        with sqlite3.connect(source.as_uri() + "?mode=ro", uri=True) as connection:
+        with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as connection:
+            connection.execute("begin")
             connection.row_factory = sqlite3.Row
             metadata = dict(connection.execute("select key, value from metadata").fetchall())
             if settings is None:
@@ -111,9 +123,10 @@ def source_snapshot(
                 continue
             if candidate.stat().st_size > 10 * 1024 * 1024:
                 raise ValueError("document_exceeds_text_import_limit")
-            content = candidate.read_text(encoding="utf-8")
+            raw = candidate.read_bytes()
+            content = raw.decode("utf-8")
             source_ref = candidate.relative_to(runtime.project).as_posix()
-            sha = file_digest(candidate)
+            sha = hashlib.sha256(raw).hexdigest()
             # Explicit, versioned character chunking; no inference about scientific content.
             for start in range(0, len(content), 3000):
                 text = content[start : start + 3000]
@@ -134,12 +147,31 @@ def source_snapshot(
                 batch = records[start : start + 32]
                 vectors = embed([record.text for record in batch], settings)
                 records[start : start + 32] = [
-                    record.model_copy(update={"embedding": vector})
+                    SearchRecord.model_validate({**record.model_dump(), "embedding": vector})
                     for record, vector in zip(batch, vectors, strict=True)
                 ]
     else:
         raise ValueError("unsupported_search_source_format")
     return SearchSnapshot(records=records, embedding=settings)
+
+
+def _record_json(row: SearchRecord) -> str:
+    # Preserve the established record field order, but match SQLite's sorted
+    # nested metadata so direct imports and resumable plans publish the same bytes.
+    metadata = json.loads(json.dumps(row.metadata, sort_keys=True, allow_nan=False))
+    return row.model_copy(update={"metadata": metadata}).model_dump_json()
+
+
+def _matches_record(payload: dict[str, Any], row: SearchRecord) -> bool:
+    metadata = payload.get("metadata")
+    encoded = metadata.get("record") if isinstance(metadata, dict) else None
+    if not isinstance(encoded, str):
+        return False
+    # Older indexes may preserve a different input dictionary order.
+    try:
+        return digest(json.loads(encoded)) == digest(row.model_dump(mode="json"))
+    except ValueError:
+        return False
 
 
 def install_snapshot(runtime: ServiceRuntime, snapshot: SearchSnapshot, settings: ProjectServices) -> dict[str, Any]:
@@ -154,7 +186,10 @@ def install_snapshot(runtime: ServiceRuntime, snapshot: SearchSnapshot, settings
         record.payload if record else {"index_id": index_id, "snapshot": payload, "qdrant": None}
     )
     # The local projection is retained for comparison, reconstruction and rollback.
-    runtime.save("service_index", index_id, state)
+    if record is None:
+        runtime.save("service_index", index_id, state, expected_revision=0)
+    elif state.get("index_id") != index_id or state.get("snapshot") != payload:
+        raise ValueError("search_index_hash_mismatch")
     if use_qdrant:
         if snapshot.embedding is None or any(not row.embedding for row in snapshot.records):
             raise ValueError("qdrant_requires_complete_embeddings")
@@ -196,7 +231,7 @@ def install_snapshot(runtime: ServiceRuntime, snapshot: SearchSnapshot, settings
                     vector_id=row.vector_id,
                     source_ref=row.source_ref,
                     embedding=tuple(row.embedding),
-                    metadata={"record": row.model_dump_json()},
+                    metadata={"record": _record_json(row)},
                     artifact_receipt_refs=(index_id,),
                 )
                 for row in snapshot.records
@@ -219,13 +254,22 @@ def install_snapshot(runtime: ServiceRuntime, snapshot: SearchSnapshot, settings
             receipt = adapter.rebuild(request)
         if receipt.status.value not in {"rebuilt", "unchanged"}:
             raise ValueError("qdrant_index_verification_failed")
+        # One immutable snapshot can be staged on several destinations. Keep
+        # the old binding usable before activation and again after rollback.
+        copies = state.setdefault("qdrant_copies", [])
+        if state["qdrant"]:
+            copies.append(state["qdrant"])
+        state["qdrant_copies"] = [
+            copy for copy in copies
+            if (copy["profile"], copy["endpoint"]) != (settings.qdrant_profile, connection.endpoint)
+        ]
         state["qdrant"] = {
             "profile": settings.qdrant_profile,
             "endpoint": connection.endpoint,
             "collection": receipt.active_collection_name,
             "receipt": receipt.model_dump(mode="json"),
         }
-        runtime.save("service_index", index_id, state)
+        runtime.save("service_index", index_id, state, expected_revision=record.revision if record else 1)
         runtime.verified_use(
             "qdrant", settings.qdrant_profile, "index_rebuild_vector_readback", index_id
         )
@@ -234,7 +278,7 @@ def install_snapshot(runtime: ServiceRuntime, snapshot: SearchSnapshot, settings
         "index_id": index_id,
         "records": len(snapshot.records),
         "local_verified": True,
-        "qdrant_verified": state["qdrant"] is not None,
+        "qdrant_verified": use_qdrant,
         "sources_preserved": True,
         "activated": False,
     }
@@ -246,12 +290,21 @@ def url_is_loopback(url: str) -> bool:
     return urlsplit(url).hostname in {"127.0.0.1", "localhost", "::1"}
 
 
-def verify_qdrant_snapshot(runtime: ServiceRuntime, state: dict[str, Any]) -> None:
+def _qdrant_copy(runtime: ServiceRuntime, state: dict[str, Any], profile: str) -> dict[str, Any]:
     selected = state.get("qdrant")
     if not selected:
         raise ValueError("selected_index_not_migrated_to_qdrant")
-    if runtime.connection("qdrant", selected["profile"]).endpoint != selected["endpoint"]:
-        raise ValueError("stored_service_endpoint_changed")
+    endpoint = runtime.connection("qdrant", profile).endpoint
+    for copy in [selected, *state.get("qdrant_copies", [])]:
+        if copy["profile"] == profile and copy["endpoint"] == endpoint:
+            return copy
+    raise ValueError("stored_service_endpoint_changed")
+
+
+def verify_qdrant_snapshot(
+    runtime: ServiceRuntime, state: dict[str, Any], *, profile: str = "default",
+) -> None:
+    selected = _qdrant_copy(runtime, state, profile)
     snapshot = SearchSnapshot.model_validate(state["snapshot"])
     expected = {record.vector_id: record for record in snapshot.records}
     observed = set()
@@ -269,18 +322,18 @@ def verify_qdrant_snapshot(runtime: ServiceRuntime, state: dict[str, Any]) -> No
                 payload = point.payload or {}
                 vector_id = payload.get("vector_id")
                 row = expected.get(vector_id) if isinstance(vector_id, str) else None
-                if row is None or payload.get("authoritative_source_ref") != state["index_id"]:
+                if row is None or vector_id in observed or payload.get("authoritative_source_ref") != state["index_id"]:
                     raise ValueError("qdrant_source_reference_mismatch")
-                if payload.get("metadata", {}).get("record") != row.model_dump_json():
+                if not _matches_record(payload, row):
                     raise ValueError("qdrant_record_readback_mismatch")
-                norm = math.sqrt(sum(value * value for value in row.embedding))
+                normalized = _unit_vector(row.embedding)
                 vector = point.vector
                 if (
                     not isinstance(vector, list)
                     or len(vector) != len(row.embedding)
                     or any(
-                        not math.isclose(actual, value / norm, rel_tol=1e-6, abs_tol=1e-7)
-                        for actual, value in zip(vector, row.embedding, strict=True)
+                        not math.isclose(actual, value, rel_tol=1e-6, abs_tol=1e-7)
+                        for actual, value in zip(vector, normalized, strict=True)
                     )
                 ):
                     raise ValueError("qdrant_vector_readback_mismatch")
@@ -301,12 +354,26 @@ def _api_key_ref() -> SecretRef:
     )
 
 
+def _cosine(unit: list[float], row: SearchRecord) -> float:
+    return math.fsum(x * y for x, y in zip(unit, _unit_vector(row.embedding), strict=True))
+
+
 def query_snapshot(runtime: ServiceRuntime, arguments: dict[str, Any]) -> dict[str, Any]:
     settings = runtime.settings()
     index_id = arguments.get("index_id") or settings.index_id
     index = runtime.read("service_index", index_id) if index_id else None
     if index is None:
         raise ValueError("search_index_not_selected")
+    if index.payload.get("index_id") != index_id:
+        raise ValueError("search_index_hash_mismatch")
+    binding = (index.payload_sha256, index_id)
+    with _SNAPSHOT_LOCK:
+        verified = binding in _VERIFIED_SNAPSHOTS
+    if not verified:
+        if "index." + digest(index.payload["snapshot"]) != index_id:
+            raise ValueError("search_index_hash_mismatch")
+        with _SNAPSHOT_LOCK:
+            _VERIFIED_SNAPSHOTS.append(binding)
     snapshot = SearchSnapshot.model_validate(index.payload["snapshot"])
     query = str(arguments.get("query", ""))
     vector = arguments.get("vector")
@@ -324,20 +391,26 @@ def query_snapshot(runtime: ServiceRuntime, arguments: dict[str, Any]) -> dict[s
         vector = SearchRecord(vector_id="query", source_ref="query", embedding=vector).embedding
         if not vector or snapshot.embedding is None or len(vector) != snapshot.embedding.dimension:
             raise ValueError("query_embedding_dimension_mismatch")
-    key = digest([settings.model_dump(mode="json"), index_id, query, vector, mode, top_k])
+    selected = None
+    if settings.retrieval != "local" and mode == "semantic":
+        selected = _qdrant_copy(runtime, index.payload, settings.qdrant_profile)
+    key = digest(["verified-search-v2", runtime.project_id, settings.model_dump(mode="json"), index_id,
+                  index.revision, query, vector, mode, top_k])
     cached, cache_status = _cache(runtime, settings, key)
     if cached is not None:
         return {**cached, "cache_status": "hit"}
     local: list[dict[str, Any]] = []
-    for row in snapshot.records:
+    terms = re.findall(r"\w+", query.casefold())
+    unit = _unit_vector(vector) if mode == "semantic" else []
+    # In remote-only mode, check only the hits. A full second ranking is
+    # useful for comparison and unnecessary for a Qdrant-only query.
+    local_records = () if selected and settings.retrieval == "qdrant" else snapshot.records
+    for row in local_records:
         if mode == "semantic":
             if not row.embedding:
                 continue
-            assert vector is not None
-            denominator = math.sqrt(sum(x * x for x in vector) * sum(x * x for x in row.embedding))
-            score = sum(x * y for x, y in zip(vector, row.embedding, strict=True)) / denominator
+            score = _cosine(unit, row)
         else:
-            terms = re.findall(r"\w+", query.casefold())
             content = (row.text + " " + row.source_ref).casefold()
             score = float(sum(content.count(term) for term in terms))
             if not score:
@@ -352,17 +425,12 @@ def query_snapshot(runtime: ServiceRuntime, arguments: dict[str, Any]) -> dict[s
         "results": local[:top_k],
         "cache_status": cache_status,
     }
-    if settings.retrieval != "local" and mode == "semantic":
-        selected = index.payload.get("qdrant")
-        if not selected:
-            raise ValueError("selected_index_not_migrated_to_qdrant")
-        if runtime.connection("qdrant", selected["profile"]).endpoint != selected["endpoint"]:
-            raise ValueError("stored_service_endpoint_changed")
+    if selected:
         try:
             with runtime.qdrant(selected["profile"]) as client:
                 response = client.query_points(
                     collection_name=selected["collection"],
-                    query=vector,
+                    query=unit,
                     limit=top_k,
                     with_payload=True,
                 )
@@ -376,15 +444,28 @@ def query_snapshot(runtime: ServiceRuntime, arguments: dict[str, Any]) -> dict[s
                 "comparison_error_type": type(exc).__name__,
                 "fallback": "preserved_local_index",
             }
-        rows = [
-            {
-                "score": point.score,
-                **SearchRecord.model_validate_json(point.payload["metadata"]["record"]).model_dump(
-                    exclude={"embedding"}, mode="json"
-                ),
-            }
-            for point in response.points
-        ]
+        rows = []
+        expected = {record.vector_id: record for record in snapshot.records}
+        observed = set()
+        for point in response.points:
+            payload = point.payload or {}
+            identifier = payload.get("vector_id")
+            record = expected.get(identifier) if isinstance(identifier, str) else None
+            if (
+                record is None or identifier in observed
+                or payload.get("authoritative_source_ref") != index_id
+                or not _matches_record(payload, record)
+                or not math.isfinite(point.score)
+            ):
+                raise ValueError("qdrant_record_readback_mismatch")
+            # Qdrant uses float32 for the cosine collection. Allow rounding
+            # differences while rejecting a score for a different vector.
+            if not record.embedding or not math.isclose(point.score, _cosine(unit, record), abs_tol=1e-5):
+                raise ValueError("qdrant_score_mismatch")
+            observed.add(identifier)
+            rows.append({"score": point.score, **record.model_dump(exclude={"embedding"}, mode="json")})
+        if len(rows) != min(top_k, len(expected)):
+            raise ValueError("qdrant_record_count_mismatch")
         result.update(backend="qdrant", results=rows)
         if settings.retrieval == "compare":
             result.update(
@@ -409,8 +490,14 @@ def _cache(runtime: ServiceRuntime, settings: ProjectServices, key: str, value: 
         with runtime.redis(settings.redis_profile) as client:
             if value is None:
                 raw = client.get(name)
-                return json.loads(raw) if raw else None, "miss"
-            client.set(name, json.dumps(value, allow_nan=False), ex=settings.cache_ttl_seconds)
+                if raw:
+                    entry = json.loads(raw)
+                    result = entry.get("result")
+                    if isinstance(result, dict) and entry.get("digest") == digest([key, result]):
+                        return result, "hit"
+                return None, "miss"
+            entry = {"result": value, "digest": digest([key, value])}
+            client.set(name, json.dumps(entry, allow_nan=False), ex=settings.cache_ttl_seconds)
             runtime.verified_use("redis", settings.redis_profile, "search_cache_set", key)
         return None, "stored"
     except Exception:
@@ -422,15 +509,19 @@ def search_action(runtime: ServiceRuntime, action: str, arguments: dict[str, Any
         return query_snapshot(runtime, arguments)
     if action == "import":
         source = project_path(runtime, arguments["source"])
+        current = runtime.read("service_settings", "current")
+        settings = ProjectServices.model_validate(current.payload) if current else ProjectServices()
         snapshot = source_snapshot(
             runtime,
             source,
             arguments.get("format", "documents"),
-            arguments.get("embedding") or runtime.settings().model_dump()["embedding"],
+            arguments.get("embedding") or settings.model_dump()["embedding"],
         )
-        result = install_snapshot(runtime, snapshot, runtime.settings())
+        result = install_snapshot(runtime, snapshot, settings)
         if arguments.get("activate", False):
-            runtime.configure({"index_id": result["index_id"]})
+            runtime.configure(
+                {"index_id": result["index_id"]}, expected_revision=current.revision if current else 0,
+            )
             result["activated"] = True
         return result
     raise ValueError("unknown_search_action")

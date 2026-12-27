@@ -9,7 +9,7 @@ from typing import Any
 from chem_compute_core.service_backends import ProjectServices, SearchSnapshot
 
 from chem_compute_ops.service_backends import ServiceRuntime, digest, file_digest
-from chem_compute_ops.service_files import project_path, put_file, verify_location
+from chem_compute_ops.service_files import checked_receipt, project_path, put_file, verify_location
 from chem_compute_ops.service_search import (
     install_snapshot,
     source_snapshot,
@@ -36,7 +36,7 @@ def public_migration(state: dict[str, Any]) -> dict[str, Any]:
         **{
             key: value
             for key, value in state.items()
-            if key not in {"snapshot", "inventory", "completed"}
+            if key not in {"snapshot", "inventory", "completed", "target_profiles", "previous_profiles"}
         },
         "inventory": state["inventory"][:100],
         "inventory_count": len(state["inventory"]),
@@ -52,7 +52,7 @@ def migration_action(runtime: ServiceRuntime, action: str, arguments: dict[str, 
         if kind not in {"files", "search"}:
             raise ValueError("unsupported_migration_kind")
         current = runtime.read("service_settings", "current")
-        previous = runtime.settings()
+        previous = ProjectServices.model_validate(current.payload) if current else ProjectServices()
         target = ProjectServices.model_validate({**previous.model_dump(), **arguments["settings"]})
         items = inventory(source, runtime)
         if not items:
@@ -67,6 +67,8 @@ def migration_action(runtime: ServiceRuntime, action: str, arguments: dict[str, 
             "source_fingerprint": digest(items),
             "previous_settings": previous.model_dump(mode="json"),
             "previous_revision": current.revision if current else 0,
+            "previous_profiles": runtime.profile_fingerprints(previous, preview=True),
+            "target_profiles": runtime.profile_fingerprints(target, preview=True),
             "target_settings": target.model_dump(mode="json"),
             "completed": [],
             "source_preserved": True,
@@ -78,36 +80,57 @@ def migration_action(runtime: ServiceRuntime, action: str, arguments: dict[str, 
                 runtime, source, state["format"], target.model_dump()["embedding"]
             )
             state["snapshot"] = snapshot.model_dump(mode="json")
-        runtime.save("service_migration", state["migration_id"], state)
+        runtime.save("service_migration", state["migration_id"], state, expected_revision=0)
         return {"status": "ok", **public_migration(state), "target_writes_performed": False}
     record = runtime.read("service_migration", arguments["migration_id"])
     if not record:
         raise ValueError("migration_not_found")
     state = record.payload
+    if state["migration_id"] != arguments["migration_id"] or digest(state["inventory"]) != state["source_fingerprint"]:
+        raise ValueError("migration_identity_mismatch")
+    revision = record.revision
+
+    def checkpoint() -> None:
+        nonlocal revision
+        revision = runtime.save(
+            "service_migration", state["migration_id"], state, expected_revision=revision,
+        )
+
     target = ProjectServices.model_validate(state["target_settings"])
     if action == "status":
         return {"status": "ok", **public_migration(state)}
+    if (
+        action in {"apply", "verify", "activate"}
+        and runtime.profile_fingerprints(target) != state.get("target_profiles", {})
+    ):
+        raise ValueError("migration_connection_changed_replan_required")
     if action == "apply":
         if state["phase"] in {"active", "activating", "rolling_back", "rolled_back"}:
             raise ValueError("migration_already_activated_or_rolled_back")
-        if digest(inventory(Path(state["source"]), runtime)) != state["source_fingerprint"]:
+        source = project_path(runtime, state["source"])
+        if digest(inventory(source, runtime)) != state["source_fingerprint"]:
             raise ValueError("migration_source_changed_replan_required")
+        if state["kind"] == "search" and state["format"] == "sqlite":
+            # A WAL commit may leave the main database file byte-identical.
+            # Compare the logical rows in one read transaction before staging.
+            current_snapshot = source_snapshot(runtime, source, "sqlite", target.model_dump()["embedding"])
+            if current_snapshot.model_dump(mode="json") != state["snapshot"]:
+                raise ValueError("migration_source_changed_replan_required")
         state["phase"] = "copying"
-        runtime.save("service_migration", state["migration_id"], state)
+        state.pop("failures", None)
+        checkpoint()
         if state["kind"] == "files":
             for item in state["inventory"]:
                 source = project_path(runtime, item["source"])
-                if file_digest(source) != item["sha256"]:
-                    raise ValueError("migration_source_changed_replan_required")
                 # Repeating a completed item verifies/repairs the copy after interruption.
-                result = put_file(runtime, source, target)
+                result = put_file(runtime, source, target, expected_sha256=item["sha256"])
                 if result["status"] != "ok":
                     state.update(phase="partial", failures=result["failures"])
-                    runtime.save("service_migration", state["migration_id"], state)
+                    checkpoint()
                     return {"status": "partial", **public_migration(state)}
                 if item["source"] not in state["completed"]:
                     state["completed"].append(item["source"])
-                runtime.save("service_migration", state["migration_id"], state)
+                    checkpoint()
         else:
             snapshot = (
                 SearchSnapshot.model_validate(state["snapshot"])
@@ -125,7 +148,7 @@ def migration_action(runtime: ServiceRuntime, action: str, arguments: dict[str, 
             state["target_settings"] = target.model_dump(mode="json")
             state["completed"] = [row.vector_id for row in snapshot.records]
         state["phase"] = "copied"
-        runtime.save("service_migration", state["migration_id"], state)
+        checkpoint()
         return {"status": "ok", **public_migration(state), "activated": False}
     if action in {"verify", "activate"}:
         if state["phase"] not in {"copied", "verified", "activating", "active"}:
@@ -133,49 +156,38 @@ def migration_action(runtime: ServiceRuntime, action: str, arguments: dict[str, 
         verify_migration(runtime, state, target)
         if action == "activate":
             if state["phase"] == "active":
+                current = runtime.read("service_settings", "current")
+                if not current or current.revision != state["active_revision"] or current.payload != state["target_settings"]:
+                    raise ValueError("service_state_changed_concurrently")
                 return {"status": "ok", **public_migration(state)}
-            current = runtime.read("service_settings", "current")
-            already_switched = (
-                state["phase"] == "activating"
-                and current is not None
-                and current.revision == state["previous_revision"] + 1
-                and current.payload == target.model_dump(mode="json")
-            )
             state["phase"] = "activating"
-            runtime.save("service_migration", state["migration_id"], state)
-            result = (
-                {"revision": current.revision}
-                if already_switched and current is not None
-                else runtime.configure(
-                    target.model_dump(mode="json"), expected_revision=state["previous_revision"]
-                )
+            checkpoint()
+            result = runtime.configure(
+                target.model_dump(mode="json"), expected_revision=state["previous_revision"],
+                switch_id=state["migration_id"] + ".activate",
             )
             state["active_revision"] = result["revision"]
             state["phase"] = "active"
         elif state["phase"] not in {"active", "activating"}:
             state["phase"] = "verified"
-        runtime.save("service_migration", state["migration_id"], state)
+        checkpoint()
         return {"status": "ok", **public_migration(state)}
     if action == "rollback":
         if state["phase"] == "rolled_back":
             return {"status": "ok", **public_migration(state)}
         if state["phase"] not in {"active", "rolling_back"}:
             raise ValueError("only_active_migration_can_rollback")
-        current = runtime.read("service_settings", "current")
-        already_switched = (
-            state["phase"] == "rolling_back"
-            and current is not None
-            and current.revision == state["active_revision"] + 1
-            and current.payload == state["previous_settings"]
-        )
+        previous = ProjectServices.model_validate(state["previous_settings"])
+        if runtime.profile_fingerprints(previous) != state.get("previous_profiles", {}):
+            raise ValueError("migration_connection_changed_restore_previous_profile")
         state["phase"] = "rolling_back"
-        runtime.save("service_migration", state["migration_id"], state)
-        if not already_switched:
-            runtime.configure(
-                state["previous_settings"], expected_revision=state["active_revision"]
-            )
+        checkpoint()
+        runtime.configure(
+            state["previous_settings"], expected_revision=state["active_revision"],
+            switch_id=state["migration_id"] + ".rollback",
+        )
         state["phase"] = "rolled_back"
-        runtime.save("service_migration", state["migration_id"], state)
+        checkpoint()
         return {"status": "ok", **public_migration(state), "target_copies_retained": True}
     raise ValueError("unknown_migration_action")
 
@@ -183,15 +195,22 @@ def migration_action(runtime: ServiceRuntime, action: str, arguments: dict[str, 
 def verify_migration(runtime: ServiceRuntime, state: dict[str, Any], target: ProjectServices) -> None:
     if state["kind"] == "files":
         expected = {"local", "minio"} if target.artifacts == "mirror" else {target.artifacts}
+        minio = runtime.connection("minio", target.minio_profile) if "minio" in expected else None
         for item in state["inventory"]:
             record = runtime.read("service_file", "file." + item["sha256"])
             if record is None:
+                raise ValueError("migration_file_receipt_missing")
+            checked_receipt("file." + item["sha256"], record.payload)
+            if item["source"] not in record.payload["sources"]:
                 raise ValueError("migration_file_receipt_missing")
             locations = [
                 location
                 for location in record.payload["locations"]
                 if location["backend"] in expected
-                and (location["backend"] == "local" or location["profile"] == target.minio_profile)
+                and (location["backend"] == "local" or (
+                    minio is not None and location["profile"] == target.minio_profile
+                    and location["endpoint"] == minio.endpoint and location["bucket"] == minio.bucket
+                ))
             ]
             if {location["backend"] for location in locations} != expected:
                 raise ValueError("migration_target_copy_missing")
@@ -199,9 +218,13 @@ def verify_migration(runtime: ServiceRuntime, state: dict[str, Any], target: Pro
                 verify_location(runtime, location, item["sha256"])
     else:
         record = runtime.read("service_index", target.index_id) if target.index_id else None
-        if record is None or "index." + digest(record.payload["snapshot"]) != target.index_id:
+        if (
+            record is None or record.payload.get("index_id") != target.index_id
+            or "index." + digest(record.payload["snapshot"]) != target.index_id
+            or record.payload["snapshot"] != state["snapshot"]
+        ):
             raise ValueError("migration_index_hash_mismatch")
         if target.retrieval != "local":
             from chem_compute_ops.service_search import verify_qdrant_snapshot
 
-            verify_qdrant_snapshot(runtime, record.payload)
+            verify_qdrant_snapshot(runtime, record.payload, profile=target.qdrant_profile)

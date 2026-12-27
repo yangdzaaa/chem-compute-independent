@@ -44,6 +44,7 @@ from chem_compute_core import (
     VectorIndexSnapshotMetadata,
     vector_index_rebuild_sha256,
 )
+from chem_compute_ops._vector_math import unit_vector
 
 _ClientFactory = Callable[[VectorIndexProfile, str | None], Any]
 
@@ -105,6 +106,11 @@ class QdrantVectorIndexAdapter:
         blockers: list[str] = []
         if request.profile != self.profile:
             blockers.append("adapter_profile_mismatch")
+        if request.profile.distance == VectorIndexDistance.COSINE and any(
+            not any(record.embedding) or not all(map(math.isfinite, record.embedding))
+            for record in request.records
+        ):
+            blockers.append("invalid_cosine_embedding")
         authorized, authorization_ref = self._authorize(
             action="vector_index.rebuild",
             command=command,
@@ -817,7 +823,7 @@ def _qdrant_points(
     return [
         models.PointStruct(
             id=_point_id(request.profile.profile_id, record.vector_id),
-            vector=list(record.embedding),
+            vector=list(_expected_stored_vector(request.profile.distance, record.embedding)),
             payload=_point_payload(request, record, record_set_sha256),
         )
         for record in request.records
@@ -905,7 +911,7 @@ def _collection_blockers(
     blockers: list[str] = []
     for point in points:
         point_id = str(point.id)
-        record = expected.get(point_id)
+        record = expected.pop(point_id, None)
         if record is None:
             blockers.append(f"qdrant_unexpected_point:{point_id}")
             continue
@@ -933,10 +939,7 @@ def _expected_stored_vector(
 ) -> tuple[float, ...]:
     if distance != VectorIndexDistance.COSINE:
         return embedding
-    norm = math.sqrt(sum(value * value for value in embedding))
-    if norm == 0:
-        return embedding
-    return tuple(value / norm for value in embedding)
+    return tuple(unit_vector(embedding))
 
 
 def _alias_targets(client: Any) -> dict[str, str]:
