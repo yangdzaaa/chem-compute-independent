@@ -20,13 +20,21 @@
 
 查询项不能为空。`mp_fetch` 只接受单项，多项改用 `mp_fetch_many`。相图查询报告 `materials_project_phase_diagram_unavailable` 时，核对元素体系和所选热力学方案。不得将缺图解释为无稳定相，也不要把普通请求错误当成认证失败。
 
+离线练习可用下面的本地 Si 样例。它只验证快照写入与读回，不能作为数据库检索证据。
+
+```json mcp=structure_resolve_source_record case=offline_silicon
+{"server":"structure","tool":"structure_resolve_source_record","arguments":{"provider_id":"provider.cod","record_id":"local-Si","fixture":{"record_id":"local-Si","content_format":"poscar","content":"Si2\n1\n0 2.7 2.7\n2.7 0 2.7\n2.7 2.7 0\nSi\n2\nDirect\n0 0 0\n0.25 0.25 0.25\n"},"write_source_artifact":true,"source_artifact_dir":"/project/records"}}
+```
+
+将返回的完整 `source_record` 和 `task_family="bulk"` 交给 `structure_prepare_canonical_package`。如另给 `structure_path`，其字节须与已绑定结构快照一致。核对记录标识、出处文件和摘要，摘要只能检查一致性。遇到 `source_artifact_provenance_required`，找回配套的 `.source.json` 和来源记录，或用 `source_record={}` 作为独立本地文件读入。遇到 `unbound_metadata_local_input`，按独立本地结构处理，不能沿用无结构内容的附件出处。`coordinate_basis` 只核对 POSCAR 中的实际坐标制，转换需另存后再读回。
+
 将已核实的有序单结构 CIF 交给下游时保留原件。若已有来源记录，直接传该记录及其快照。下例从本机独立文件生成 POSCAR。
 
 ```json mcp=structure_prepare_canonical_package case=single_cif
 {"server":"structure","tool":"structure_prepare_canonical_package","arguments":{"source_record":{},"structure_path":"/project/bulk.cif","task_family":"bulk"}}
 ```
 
-核对 `structure_package.canonical_object` 的路径、组成和晶胞。程序只复用内容完全相同的常规文件。若目标存在冲突，保留两个来源，在新目录重新转换。若来源记录已有 `raw_hash`，须提供对应原始快照，不能用派生文件替换。多结构或部分占位请先选择明确的有序模型，并记录筛选依据。
+核对 `structure_package.canonical_object` 的路径、组成和晶胞。CIF 转换在原件旁生成 Direct 坐标的 POSCAR。若报 `coordinate_basis_mismatch`，核实目标坐标制后重试。程序只复用内容完全相同的常规文件。若目标存在冲突，保留两个来源，在新目录重新转换。若来源记录已有 `raw_hash`，须提供对应原始快照，不能用派生文件替换。多结构或部分占位请先选择明确的有序模型，并记录筛选依据。
 
 ## 界面与快照
 
@@ -76,6 +84,8 @@
 
 单个末态用 `structure_adsorption_preflight` 或 `structure_scientific_preflight_by_task_family` 的 `adsorption` 族，将 `structure_paths` 换为 `structure_path`。已有清单或参考映射时按原始坐标核对固定轴，不进行平移居中。若确需居中请保留原件，在新文件同步转换参考和目标，重新绑定清单。没有原始结构也没有父任务记录的空批次不能通过。
 
+省略 `fixed_layer_indices` 时从已核对的清单读取，缺清单时不推断预期固定层。显式 `[]` 表示要求无固定行。部分固定另核对 `frozen_direct_axes`，斜胞中 Direct 轴沿晶格方向。约束分组须与载体和吸附物行号一致。映射失败时回查父结构、元素顺序、零基源行号和约束，重新生成匹配的清单，不能只更新校验和。
+
 ## 缺陷行号和输出顺序
 
 下例把两层 Ni 膜的第一行替换为 Cu。输入行号从零开始，最终按元素分组。按 `output_to_parent_indices` 逐行核对导出原子的母体编号、`symbols`、`counts` 和冻结标记。新增的间隙原子没有母体编号，记作 `null`。
@@ -120,7 +130,7 @@
 
 预览的 `qualification_ceiling=unsigned_geometry_only`。它不创建审查准备记录或签名凭据，无法证明收敛、放行结构或授权执行。需要正式审查时另用默认 `authority_review` 流程，去掉预览参数。配置缺失时保留阻断，恢复受信配置后重新准备并按审查流程独立复核。
 
-单结构正式准备成功会返回 `prepared_for_codex_review`，应包含同一审查包的 `preparation_ref`、三份独立审阅提示和两个后端各四张 PNG。预览的联系图和哈希不能充当这一引用。若后端版本、视角、图像摘要或源文件变化，保留已有证据，核对原子顺序和当前文件后重新准备。不要提交预览引用或代填审核结果。
+单结构正式准备成功会返回 `prepared_for_codex_review`，应包含同一审查包的 `preparation_ref`、三份独立审阅提示和两个后端各四张 PNG。逐图核对紧邻图注的后端、视角和图像元数据，图注错位时停止分发并复核原始返回。预览的联系图和哈希不能充当这一引用。若后端版本、视角、图像摘要或源文件变化，保留已有证据，核对原子顺序和当前文件后重新准备。不要提交预览引用或代填审核结果。
 
 例如核对硅结构和拟采用的候选文件。先确认项目中的 `POSCAR` 与 `CONTCAR` 对应同一待审构型。使用 Codex 主机审查时，准备后分发同一审查包给三个独立角色。
 
@@ -138,7 +148,11 @@
 
 调用 `structure_review_finalize_vasp` 时使用原项目和正式准备引用。`reviewer_outputs` 必须包含三个角色各自返回的 `reviewer_role`、`outcome` 和 `findings`。逐条核对发现中的 `evidence_refs` 能回到本次审查包。遇到 `schema_validation_failed` 时按返回的数组下标和字段路径复核原意见。缺字段、缺证据或收到 `invalid_structure_review_outputs` 时，交回对应审阅者补全。没有审查回执时不得放行，审查通过也不授予任务提交权限。
 
-部署检查受阻时，先核对安装清单、受保护身份和设置文件的完整性。初次配置失败只回退本次尚未发布的身份和新建空目录。发现已存在的身份或设置时，不删除、不覆盖，按既有部署流程核对原绑定后再更新。运行时恢复后仍需从受信存储重新核验准备记录，缺少评审意见不能放行。
+遇到 `structure_review_candidate_mismatch`，核对晶胞、原子顺序、坐标和每行固定方向。弛豫后的新构型应作为新的审查对象。遇到 `structure_review_runtime_changed`，在当前项目、当前配置下重新准备并独立审查，不能把旧意见套到新任务类型。
+
+部署检查受阻时，先核对安装清单、受保护身份和设置文件的完整性。初次配置失败只回退本次尚未发布的身份和新建空目录。发现已存在的身份或设置时，不删除、不覆盖，按既有部署流程核对原绑定后再更新。存储写入中断先核对签名索引，缺索引时从受信备份恢复，不把孤立文件当成回执。确保项目内的索引、对象库与渲染目录彼此独立，没有链接重定向。运行时恢复后仍需从受信存储重新核验准备记录，缺少评审意见不能放行。
+
+有序 NEB 部署验收只在独立验收目录的内置样例副本进行。查 `vasp_neb_qualify_project` 时用 `detail="input"` 获取当前参数定义。样例文件发生同长度变化时应报 `neb_file_hash_mismatch`。核对 `drift_restored` 和 `candidate_replay_identical`，确认恢复后回到同一候选。恢复异常先检查文件归属与摘要，勿覆盖其他写入者的结果。此处的 `internal_review_candidate` 只说明验证链路可用，不能以样例代替真实路径收敛或独立审查。
 
 验收时核对路由和业务状态、双后端八个独立图像引用及哈希、准备引用和回执编号。回执须与本次请求、输入摘要和审查包一致。安装清单、程序目录或身份配置发生重定向时，停止部署，核实真实路径和旧绑定后重试。隔离服务的三角色阻断回放预期返回 `outcome=fail`，仅验证传输、持久化和拒绝路径，不等同独立审查。
 

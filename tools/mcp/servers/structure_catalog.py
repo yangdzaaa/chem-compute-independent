@@ -18,6 +18,17 @@ def _clearance_properties() -> JsonDict:
     }
 
 
+def _fixed_layer_indices() -> JsonDict:
+    return {
+        "type": "array",
+        "items": {"type": "integer"},
+        "description": (
+            "Zero-based fixed rows. An empty list explicitly requests no fixed rows. "
+            "Omit to use the candidate manifest or leave this check unspecified."
+        ),
+    }
+
+
 def _candidate_manifest() -> JsonDict:
     return {
         "type": "string",
@@ -43,7 +54,10 @@ def _structure_review_request_input_schema(
                 "required": ["ref_id", "ref_type"],
                 "additionalProperties": False,
             },
-            "input_candidate_locator": {"type": "string"},
+            "input_candidate_locator": {
+                "type": "string",
+                "description": "Candidate must match the reviewed cell, ordered atoms, coordinates and Direct masks.",
+            },
             "input_candidate_ref": {
                 "type": "object",
                 "properties": {
@@ -245,9 +259,15 @@ def source_tools(_handlers) -> list[ToolSpec]:
             input_schema=object_schema(
                 {
                     "structure_path": {"type": "string"},
-                    "source_record": {"type": "object"},
+                    "source_record": {
+                        "type": "object",
+                        "description": "Use the original snapshot and matching source record, or {} for independent local input.",
+                    },
                     "task_family": {"type": "string"},
-                    "coordinate_basis": {"type": "string"},
+                    "coordinate_basis": {
+                        "type": "string",
+                        "description": "Optional consistency check against POSCAR coordinates. Does not convert the basis.",
+                    },
                     "charge": {"type": "integer"},
                     "spin_multiplicity": {"type": "integer"},
                 },
@@ -392,7 +412,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                     "potcar_path": {"type": "string"},
                     "adsorbate_indices": {"type": "array", "items": {"type": "integer"}},
                     "slab_indices": {"type": "array", "items": {"type": "integer"}},
-                    "fixed_layer_indices": {"type": "array", "items": {"type": "integer"}},
+                    "fixed_layer_indices": _fixed_layer_indices(),
                     "selective_dynamics_policy": {"type": "object"},
                     "require_selective_dynamics": {"type": "boolean"},
                     "adsorbate_bond_pairs": {
@@ -427,7 +447,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                     "slab_indices": {"type": "array", "items": {"type": "integer"}},
                     **_clearance_properties(),
                     "require_selective_dynamics": {"type": "boolean"},
-                    "fixed_layer_indices": {"type": "array", "items": {"type": "integer"}},
+                    "fixed_layer_indices": _fixed_layer_indices(),
                     "selective_dynamics_policy": {"type": "object"},
                     "adsorbate_bond_pairs": {
                         "type": "array",

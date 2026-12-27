@@ -89,7 +89,7 @@ class StructureReviewReplayDocument(_ReplayModel):
     finding: StructureReviewFinding | None = None
     majority_pass_count: int | None = None
     changed_field: str | None = None
-    replacement_sha256: str | None = None
+    replacement_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     expected_outcome: StructureReviewOutcome | None = None
     expected_consumption_status: StructureReviewConsumptionStatus | None = None
 
@@ -189,10 +189,16 @@ class StructureReviewReplayDocument(_ReplayModel):
         if (self.changed_field is None) != (self.replacement_sha256 is None):
             raise ValueError("replay changed field metadata is incomplete")
         if self.changed_field is not None:
-            if not hasattr(current.content, self.changed_field):
+            if (
+                not self.changed_field.endswith("_sha256")
+                or self.changed_field not in StructureReviewCurrentEvidence.model_fields
+                or self.changed_field not in ResolvedStructureReviewRequest.model_fields
+            ):
                 raise ValueError("replay changed field metadata is unknown")
             if getattr(current.content, self.changed_field) != self.replacement_sha256:
                 raise ValueError("replay changed field metadata mismatch")
+            if getattr(self.resolved_request, self.changed_field) == self.replacement_sha256:
+                raise ValueError("replay changed field is unchanged")
 
         receipt = reduce_structure_review(self.reduction_request())
         if receipt.outcome != self.expected.outcome:

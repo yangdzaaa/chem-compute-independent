@@ -8,10 +8,11 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from typing import TYPE_CHECKING, Literal
 
 import yaml
 from pydantic import (
@@ -22,7 +23,7 @@ from pydantic import (
     field_validator,
 )
 
-if __package__:
+if TYPE_CHECKING or __package__:
     from . import structure_review_runtime_acceptance_protocol as _acceptance_protocol
     from .structure_review_runtime_deployment_contracts import (
         _EMPTY_SHA256,
@@ -44,6 +45,7 @@ if __package__:
     )
     from .structure_review_runtime_installation_state import (
         InstallationStateError,
+        write_update_archive,
     )
     from .structure_review_runtime_installation_state import (
         inspect_independent_installation as _inspect_independent_installation,
@@ -54,6 +56,7 @@ if __package__:
     from .structure_review_runtime_installation_state import (
         verify_independent_installation_bindings as _validate_independent_installation_bindings,
     )
+    from .structure_review_runtime_installation_state import write_new_file as _write_new_file
 else:
     import structure_review_runtime_acceptance_protocol as _acceptance_protocol
     from structure_review_runtime_deployment_contracts import (
@@ -76,6 +79,7 @@ else:
     )
     from structure_review_runtime_installation_state import (
         InstallationStateError,
+        write_update_archive,
     )
     from structure_review_runtime_installation_state import (
         inspect_independent_installation as _inspect_independent_installation,
@@ -86,6 +90,7 @@ else:
     from structure_review_runtime_installation_state import (
         verify_independent_installation_bindings as _validate_independent_installation_bindings,
     )
+    from structure_review_runtime_installation_state import write_new_file as _write_new_file
 
 INSTALLED_MCP_SESSION_TIMEOUT = _acceptance_protocol.INSTALLED_MCP_SESSION_TIMEOUT
 INSTALLED_MCP_TOOL_TIMEOUT = _acceptance_protocol.INSTALLED_MCP_TOOL_TIMEOUT
@@ -393,6 +398,7 @@ def materialize_runtime(
     from chem_compute_core import AuthorizationTicketModel, SideEffectLevel
     from chem_compute_ops import Ed25519SigningIdentity
 
+    identity_context: AbstractContextManager[Ed25519SigningIdentity]
     if identity_reused:
         identity = Ed25519SigningIdentity.load(identity_path, protector=protector)
         prior_document = load_signed_runtime_config(runtime_config_path, identity)
@@ -474,6 +480,7 @@ def materialize_runtime(
             runtime_config_path,
             issue_signed_runtime_config(settings, identity),
             replace=identity_reused,
+            expected_previous_sha256=previous_runtime_config_sha256,
         )
     return StructureReviewMaterializationResult(
         installation_root=installation_root,
@@ -722,15 +729,19 @@ def _archive_existing_installation(
     observation = _verify_existing_installation_bindings(plan)
     record_root = plan.installation_root / "installation-records" / authorization_id
     resolved_record_root = record_root.resolve(strict=False)
+    if resolved_record_root != record_root:
+        raise StructureReviewDeploymentError("installation record path redirected")
     try:
         resolved_record_root.relative_to(plan.installation_root.resolve(strict=True))
     except ValueError as exc:
         raise StructureReviewDeploymentError("installation record path escapes root") from exc
-    record_root.mkdir(parents=True, exist_ok=False)
-    manifest_path = plan.install_manifest_path
-    runtime_config_path = plan.installation_root / "config" / "structure-review-runtime.json"
-    _write_new_file(record_root / "prior-install-manifest.json", manifest_path.read_bytes())
-    _write_new_file(record_root / "prior-runtime-config.json", runtime_config_path.read_bytes())
+    manifest = plan.install_manifest_path.read_bytes()
+    config = (plan.installation_root / "config" / "structure-review-runtime.json").read_bytes()
+    if (
+        sha256(manifest).hexdigest() != observation["install_manifest_sha256"]
+        or sha256(config).hexdigest() != observation["runtime_config_sha256"]
+    ):
+        raise StructureReviewDeploymentError("installation changed during archive")
     record = {
         "schema_version": "chem_compute_mcp.structure_review_update_input.v1",
         "authorization_id": authorization_id,
@@ -738,7 +749,12 @@ def _archive_existing_installation(
         "codex_config_sha256": plan.codex_config_preinstall_sha256,
     }
     record_path = record_root / "update-input.json"
-    _write_new_file(record_path, canonical_json_bytes(record) + b"\n")
+    files = {
+        "prior-install-manifest.json": manifest,
+        "prior-runtime-config.json": config,
+        "update-input.json": canonical_json_bytes(record) + b"\n",
+    }
+    write_update_archive(record_root, files, _write_new_file)
     return {
         **record,
         "record_path": str(record_path),
@@ -946,6 +962,12 @@ def _install_codex_mcp(
     }
 
 
+def _read_snapshot_file(path: Path) -> bytes:
+    if path.resolve(strict=True) != path or not path.is_file():
+        raise StructureReviewDeploymentError("snapshot file redirected or not a regular file")
+    return path.read_bytes()
+
+
 def _verify_installed_mcp_hashes(
     plan: StructureReviewDeploymentPlan,
     report: StructureReviewPreflightReport,
@@ -961,7 +983,7 @@ def _verify_installed_mcp_hashes(
         ):
             continue
         installed_path = runtime_root / Path(installed_relative)
-        content = installed_path.read_bytes()
+        content = _read_snapshot_file(installed_path)
         digest = sha256(content).hexdigest()
         if len(content) != item.byte_size or digest != item.sha256:
             raise StructureReviewDeploymentError(
@@ -1276,7 +1298,7 @@ def _collect_source_file_digests(
 
     digests = []
     for path in sorted(candidates, key=lambda item: item.relative_to(source_root).as_posix()):
-        content = path.read_bytes()
+        content = _read_snapshot_file(path)
         digests.append(
             DeploymentFileDigest(
                 relative_path=path.relative_to(source_root).as_posix(),
@@ -1351,7 +1373,7 @@ def _resolve_git_executable() -> Path:
 
 
 def _probe_python_runtime(
-    runtime_id: str,
+    runtime_id: Literal["main", "ovito"],
     executable: Path,
     requirements: tuple[tuple[str, str], ...],
 ) -> PythonRuntimeObservation:
@@ -1380,16 +1402,14 @@ def _probe_python_runtime(
     try:
         payload = json.loads(completed.stdout)
         observed = payload["versions"]
+        if not isinstance(observed, dict):
+            raise TypeError("expected runtime version mapping")
         versions = tuple((name, observed.get(name)) for name, _ in requirements)
-    except (KeyError, TypeError, json.JSONDecodeError) as exc:
+        return PythonRuntimeObservation(runtime_id=runtime_id, executable=executable, versions=versions)
+    except (KeyError, TypeError, ValueError) as exc:
         raise StructureReviewDeploymentError(
             f"runtime probe returned invalid output: {runtime_id}"
         ) from exc
-    return PythonRuntimeObservation(
-        runtime_id=runtime_id,
-        executable=executable,
-        versions=versions,
-    )
 
 
 def _verify_source_snapshot(
@@ -1399,14 +1419,7 @@ def _verify_source_snapshot(
     source_root = plan.source_root.resolve(strict=True)
     package_file_count = 0
     for item in source_files:
-        source_path = (source_root / Path(item.relative_path)).resolve(strict=True)
-        try:
-            source_path.relative_to(source_root)
-        except ValueError as exc:
-            raise StructureReviewDeploymentError(
-                "source snapshot path escapes source root"
-            ) from exc
-        content = source_path.read_bytes()
+        content = _read_snapshot_file(source_root / item.relative_path)
         if len(content) != item.byte_size or sha256(content).hexdigest() != item.sha256:
             raise StructureReviewDeploymentError(f"source snapshot drift: {item.relative_path}")
         if _is_package_snapshot_path(item.relative_path, plan.package_names):
@@ -1423,18 +1436,6 @@ def _is_package_snapshot_path(relative_path: str, package_names: tuple[str, ...]
         and parts[1] in package_names
         and parts[2] == "src"
     )
-
-
-def _write_new_file(path: Path, content: bytes) -> None:
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-    except Exception:
-        path.unlink(missing_ok=True)
-        raise
 
 
 def _evaluate_runtime(

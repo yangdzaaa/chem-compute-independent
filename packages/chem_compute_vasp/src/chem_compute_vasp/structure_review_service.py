@@ -366,6 +366,8 @@ class StructureReviewService:
                 ResolvedStructureReviewRequest,
                 "resolved structure review request",
             )
+        except StructureReviewServiceError:
+            raise
         except Exception as exc:
             raise StructureReviewServiceError("structure review request resolution failed") from exc
         if resolved.request_sha256 != canonical_model_sha256(request):

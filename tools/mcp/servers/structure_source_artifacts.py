@@ -9,7 +9,7 @@ import re
 import tempfile
 from pathlib import Path
 
-from chem_compute_core.file_output import write_new_bytes, write_new_text
+from chem_compute_core.file_output import publish_new_bytes, write_new_text
 from chem_compute_core.project_cif_io import CIF_ORDER_BLOCKER
 from chem_mcp_shared import JsonDict
 
@@ -149,7 +149,7 @@ def write_new_text_or_reuse(path: Path, text: str, *, encoding: str = "utf-8") -
         if not path.is_file() or path.read_bytes() != data:
             raise FileExistsError(f"existing structure artifact conflicts: {path}")
         return True
-    write_new_bytes(path, data)
+    publish_new_bytes(path, data)
     return False
 
 
@@ -163,8 +163,55 @@ def source_structure_path(arguments: JsonDict, source_record: JsonDict) -> Path:
     raise ValueError("structure_path or source_record.source_artifact_snapshot_path is required")
 
 
+def bind_source_record(structure_path: Path, source_record: JsonDict) -> tuple[JsonDict, list[str]]:
+    """Bind a local handoff to the captured file, never just a provider label."""
+    snapshot = _optional_string(source_record.get("source_artifact_snapshot_path"))
+    path = Path(snapshot).resolve() if snapshot else structure_path
+    digest = file_sha256_ref(path)
+    if source_record.get("raw_hash") not in (None, digest):
+        raise ValueError("source_artifact_snapshot_hash_mismatch")
+    record = {**source_record, "raw_hash": digest}
+    if record.get("source_artifact_ref") not in (None, build_source_artifact_ref(record)):
+        raise ValueError("source_artifact_ref_mismatch")
+    provenance = _optional_string(record.get("source_provenance_path"))
+    if not provenance and any(record.get(key) for key in ("provider_id", "record_id", "source_url")):
+        raise ValueError("source_artifact_provenance_required")
+    if provenance:
+        sidecar = path.with_name(path.name + ".source.json")
+        if Path(provenance) != sidecar or sidecar.is_symlink() or not sidecar.is_file():
+            raise ValueError("source_artifact_provenance_path_mismatch")
+        try:
+            saved = json.loads(sidecar.read_bytes())
+        except (OSError, ValueError) as exc:
+            raise ValueError("source_artifact_provenance_invalid") from exc
+        expected = {
+            key: record.get(key)
+            for key in ("provider_id", "record_id", "source_url", "retrieval_status", "content_format")
+        }
+        expected.update(content_hash=digest, snapshot_path=str(path), secret_values_exposed=False)
+        if saved != expected:
+            raise ValueError("source_artifact_provenance_mismatch")
+    if structure_path != path:
+        local_digest = file_sha256_ref(structure_path)
+        if local_digest != digest:
+            # An untyped metadata attachment can accompany a separate local
+            # model. It cannot supply the model's input hash or parent ID.
+            if not record.get("content_format") and path.suffix == ".source":
+                return {"raw_hash": local_digest}, ["unbound_metadata_local_input"]
+            raise ValueError("source_artifact_snapshot_hash_mismatch")
+    return record, []
+
+
+def check_coordinate_basis(mode: str, declared: str | None) -> str:
+    direct = mode in {"direct", "d"}
+    aliases = {"direct", "d", "fractional"} if direct else {"cartesian", "c", "k"}
+    if declared and declared.lower() not in aliases:
+        raise ValueError("coordinate_basis_mismatch")
+    return "direct" if direct else "cartesian"
+
+
 def prepare_structure_for_canonical_package(
-    structure_path: Path, source_record: JsonDict
+    structure_path: Path, source_record: JsonDict, *, declared_basis: str | None = None
 ) -> JsonDict:
     source_format = normalize_source_structure_format(
         _optional_string(source_record.get("content_format")), structure_path
@@ -183,6 +230,7 @@ def prepare_structure_for_canonical_package(
             "blockers": [],
         }
     if source_format == "cif":
+        check_coordinate_basis("direct", declared_basis)
         return canonicalize_cif_source_artifact(structure_path)
     raise ValueError(
         "unsupported structure source format for canonical package: "
@@ -208,7 +256,7 @@ def canonicalize_cif_source_artifact(cif_path: Path) -> JsonDict:
     output_path = cif_path.with_name(f"{cif_path.stem}.canonical.vasp")
     try:
         from pymatgen.io.cif import CifParser
-        from pymatgen.io.vasp import Poscar
+        from pymatgen.io.vasp.inputs import Poscar
     except Exception as exc:  # pragma: no cover - depends on optional runtime.
         raise ValueError("pymatgen is required to canonicalize CIF source artifacts") from exc
     try:
@@ -222,7 +270,7 @@ def canonicalize_cif_source_artifact(cif_path: Path) -> JsonDict:
     if not structures[0].is_ordered:
         raise ValueError(CIF_ORDER_BLOCKER)
     # A newer timestamp cannot tie an existing candidate to this CIF.
-    poscar = Poscar(structures[0], sort_structure=False).get_str()
+    poscar = Poscar(structures[0], sort_structure=False).get_str(direct=True)
     reused = write_text_lf_or_reuse(output_path, poscar)
     return {
         "canonical_structure_path": str(output_path.resolve()),

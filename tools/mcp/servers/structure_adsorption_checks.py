@@ -203,15 +203,18 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
         constraint_audit = audit_selective_dynamics_policy(structure, constraint_policy)
         if constraint_audit["status"] != "PASS":
             problems.extend(constraint_audit["blockers"])
+        if normalized_policy and (
+            set(policy_adsorbate_indices) != adsorbate_set or set(policy_slab_indices) != slab_set
+        ):
+            problems.append("selective_dynamics_policy_role_mismatch")
         selective_summary["constraint_policy"] = constraint_audit
     if require_selective and not selective_summary["selective_dynamics"]:
         problems.append("selective_dynamics_missing")
     if fixed_layer_indices and selective_summary["unfixed_requested_indices"]:
         problems.append("fixed_layer_indices_not_fixed")
     if (
-        fixed_layer_indices
+        arguments.get("fixed_layer_indices") is not None
         and not selective_summary["exact_fixed_mask"]
-        and constraint_audit is None
         and "candidate_manifest_path" not in arguments
     ):
         problems.append("fixed_layer_mask_mismatch")
