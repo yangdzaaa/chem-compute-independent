@@ -700,13 +700,15 @@ def optimizer_constraints(atoms):
     reciprocal vectors. On a skew cell ASE's FixScaled.adjust_forces is not
     an orthogonal projector. Keep the original flags on the published frame.
     """
-    from ase.constraints import FixScaled
+    from ase.constraints import FixAtoms, FixCartesian, FixedLine, FixedPlane, FixScaled
 
-    if not any(isinstance(c, FixScaled) for c in atoms.constraints):
+    if not any(isinstance(c, FixScaled) for c in atoms.constraints) and (
+        len(atoms.constraints) <= 1
+        or not all(isinstance(c, (FixAtoms, FixCartesian)) for c in atoms.constraints)
+    ):
         return atoms.constraints
 
     import numpy as np
-    from ase.constraints import FixAtoms, FixCartesian, FixedLine, FixedPlane
 
     # Each row describes the intersection of Direct and Cartesian constraints.
     # Factor each distinct set of frozen axes once, not once per atom or step.
@@ -726,6 +728,11 @@ def optimizer_constraints(atoms):
         if not flags.any():
             continue
         indices = np.flatnonzero(np.all(frozen == flags, axis=1))
+        if not flags[:3].any():
+            constraints.append(
+                FixAtoms(indices=indices) if flags[3:].all() else FixCartesian(indices, mask=flags[3:])
+            )
+            continue
         normals = axes[flags]
         normals /= np.linalg.norm(normals, axis=1, keepdims=True)
         _, values, basis = np.linalg.svd(normals, full_matrices=True)

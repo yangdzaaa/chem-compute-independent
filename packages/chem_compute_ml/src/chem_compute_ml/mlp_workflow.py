@@ -1434,6 +1434,13 @@ def run_mlp_workflow(arguments, *, project: Path):
             registered[1]["runtime_versions"] if registered else _runtime(operation, sources, decoded)
         )
         model = getattr(operation, "model", None)
+        if (
+            isinstance(operation, FitOperation) or isinstance(model, ModelRef)
+            or (isinstance(operation, PlanOperation) and operation.comparison_models)
+        ):
+            # Older receipts could accept a broadcastable, incomplete force
+            # matrix during fitting or treat it as a converged endpoint.
+            request_data["fitted_prediction_shape_revision"] = 1
         force_handoff = None
         if isinstance(model, InferenceModelRef) and model.force_comparison is not None:
             # Validate once before either a cached response or a fresh run.

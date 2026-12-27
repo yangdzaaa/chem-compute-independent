@@ -367,8 +367,14 @@ def load_mlp_calculator(artifact, expected_sha256):
                 with torch.enable_grad():
                     if native is None:
                         prediction = model.predict_graph(_graph(model, clean), task="efs")
+                        if (
+                            prediction.get("e") is None or np.size(prediction["e"]) != 1
+                            or np.shape(prediction.get("f")) != (len(clean), 3)
+                            or np.shape(prediction.get("s")) != (3, 3)
+                        ):
+                            raise MlpError("invalid_prediction_shape")
                         results = {
-                            "energy": float(prediction["e"]) * len(clean),
+                            "energy": float(np.asarray(prediction["e"]).item()) * len(clean),
                             "forces": np.asarray(prediction["f"], dtype=float),
                             "stress": full_3x3_to_voigt_6_stress(np.asarray(prediction["s"], dtype=float))
                             / STRESS_GPA_PER_EV_ANGSTROM3,
@@ -378,15 +384,24 @@ def load_mlp_calculator(artifact, expected_sha256):
                         results = {
                             "energy": float(clean.get_potential_energy()),
                             "forces": np.asarray(clean.get_forces(), dtype=float),
-                            "stress": np.asarray(clean.get_stress(), dtype=float),
+                            # Check the native shape before Atoms.get_stress
+                            # would assert on a truncated Voigt vector.
+                            "stress": np.asarray(native.get_stress(clean), dtype=float),
                         }
+                        if results["stress"].shape == (3, 3):
+                            results["stress"] = full_3x3_to_voigt_6_stress(results["stress"])
+                if results["forces"].shape != (len(clean), 3) or results["stress"].shape != (6,):
+                    raise MlpError("invalid_prediction_shape")
                 results["energy"] += _reference_energy(clean, payload.atomic_reference_ev)
                 if not all(np.isfinite(value).all() for value in results.values()):
                     raise MlpError("nonfinite_prediction")
                 self.results = results
             except Exception:
-                # ASE must never reuse the previous geometry's results after a failure.
+                # The inner SevenNet calculator also caches results by geometry.
+                # A repeated frame must be able to retry a transient failure.
                 self.reset()
+                if native is not None:
+                    native.reset()
                 raise
 
     return FittedPotentialCalculator()
@@ -524,10 +539,23 @@ def _train(request, model, prepared, torch, *, snapshot=None, on_epoch=None, on_
                 predicted_e, predicted_f, predicted_stress = mlp_sevennet.predict(model, graph)
             else:
                 predicted = model([graph], task="efs" if request.stress_weight else "ef")
+                if any(
+                    predicted.get(key) is None or len(predicted[key]) != 1 or predicted[key][0] is None
+                    for key in (("e", "f", "s") if request.stress_weight else ("e", "f"))
+                ):
+                    raise MlpError("invalid_training_prediction_shape")
                 predicted_e, predicted_f = predicted["e"][0], predicted["f"][0]
                 predicted_stress = (
                     predicted["s"][0] / STRESS_GPA_PER_EV_ANGSTROM3 if request.stress_weight else None
                 )
+            # Broadcasting a single force row against N labels produces a
+            # finite loss and an invalid update. Check before subtraction.
+            if (
+                predicted_e.numel() != 1
+                or predicted_f.shape != forces.shape
+                or (request.stress_weight and predicted_stress.shape != stress.shape)
+            ):
+                raise MlpError("invalid_training_prediction_shape")
             loss = (predicted_e - target_e).square()
             loss = loss + request.force_weight * (predicted_f - forces).square().mean()
             if request.stress_weight:

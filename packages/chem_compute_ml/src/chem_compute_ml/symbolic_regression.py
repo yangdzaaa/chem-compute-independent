@@ -132,7 +132,7 @@ def _formula(expression, names):
 
     try:
         return node(ast.parse(expression, mode="eval").body)
-    except SyntaxError as exc:
+    except (SyntaxError, OverflowError) as exc:
         raise ValueError("unsupported_symbolic_expression") from exc
 
 
@@ -154,7 +154,9 @@ def evaluate_formula(formula, values, features, target):
         if tag == "column" and len(args) == 1 and type(args[0]) is int and 0 <= args[0] < len(units):
             return values[:, args[0]], units[args[0]]
         if tag == "constant" and len(args) == 1 and type(args[0]) in (int, float) and isfinite(args[0]):
-            return float(args[0]), DIMENSIONLESS
+            # Keep scalar-only subexpressions under the same floating-point
+            # error policy as array operations.
+            return np.float64(args[0]), DIMENSIONLESS
         if tag == "power" and len(args) == 2 and type(args[1]) is int and -15 <= args[1] <= 15:
             base, unit = visit(args[0], depth + 1)
             return np.power(base, args[1]), tuple(d * args[1] for d in unit)
@@ -172,8 +174,16 @@ def evaluate_formula(formula, values, features, target):
             return result, unit
         raise ValueError("invalid_symbolic_formula")
 
-    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        response, dimension = visit(formula)
+    # A subsequent reciprocal can turn an intermediate infinity back into
+    # zero, e.g. 1 / (1 / x) at x = 0. Preserve the stored formula's domain.
+    try:
+        with np.errstate(divide="raise", invalid="raise", over="raise"):
+            values = np.asarray(values, dtype=float)
+            if not np.isfinite(values).all():
+                raise ValueError("nonfinite_symbolic_prediction")
+            response, dimension = visit(formula)
+    except (FloatingPointError, OverflowError) as exc:
+        raise ValueError("nonfinite_symbolic_prediction") from exc
     if dimension != _units([target])[0]:
         raise ValueError("symbolic_target_dimension_mismatch")
     predictions = np.broadcast_to(np.asarray(response, dtype=float), (len(values),))
