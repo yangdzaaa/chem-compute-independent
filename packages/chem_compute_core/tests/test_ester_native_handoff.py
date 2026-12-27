@@ -16,7 +16,7 @@ from test_plot_analysis_protocol import router as router
 
 
 def _example(case):
-    skill = "visualization" if case in {"native_orbital", "native_esp"} else "analysis"
+    skill = "visualization" if case in {"native_orbital", "native_esp", "native_nto_field"} else "analysis"
     sample = skill_example("chem-scientific-" + skill, ANALYSIS, case=case)
     assert (sample["server"], sample["tool"]) == ("visualization", ANALYSIS)
     arguments = sample["arguments"]
@@ -32,7 +32,7 @@ def test_native_sources_are_checked_before_generation(router):
     assert result["result"]["coordinateUnit"] == "bohr"
     assert result["result"]["sourceName"] == "h2.molden"
     assert [mo["occupation"] for mo in result["result"]["orbitals"]] == [2.0, 0.0]
-    for case in ("native_density", "native_orbital", "native_esp", "native_excitation"):
+    for case in ("native_density", "native_charge", "native_orbital", "native_esp", "native_excitation", "native_nto_field"):
         args = _example(case)
         args["source_descriptor"] = {"sourceRevision": "0" * 64}
         rejected = invoke(ANALYSIS, **args)
@@ -132,6 +132,23 @@ def test_real_multiwfn_density_orbital_and_masked_esp(router):
     args["parameters"]["quantitativeGrid"] = {"mode": "native-default"}
     replay = invoke(ANALYSIS, **args, source_descriptor=descriptor)
     assert replay["result"]["result"]["route"] == "cube-interpolation"
+    restricted = descriptor["mapping"]["project_path"]
+    rejected = invoke(ANALYSIS, operation="integrate", field_path=restricted, scalar_unit="a.u.")
+    assert rejected["status"] == "blocked" and "restricted_cube" in str(rejected)
+    for wrong in ("mask", "shape", "origin"):
+        changed = copy.deepcopy(descriptor)
+        meta = changed["mapping"]["fieldMetadata"]
+        if wrong == "shape":
+            meta["validDomain"]["restrictedTo"]["shapeFieldId"] = "different"
+        elif wrong == "mask":
+            # A spurious outer node would not affect crossing-cell coverage.
+            meta["validDomain"]["maskBinary"][0] = 1
+        else:
+            meta["grid"]["origin"][0] += 1
+        rejected = invoke(ANALYSIS, **args, source_descriptor=changed)
+        assert rejected["status"] == "blocked"
+        assert rejected["error_code"] == ("surface-cube-project-geometry" if wrong == "origin" else "surface-domain")
+    assert invoke(ANALYSIS, **args, source_descriptor=descriptor)["result"]["analysis_reused"]
     args["parameters"]["isovalue"] = 0.002
     blocked = invoke(ANALYSIS, **args, source_descriptor=descriptor)
     assert blocked["status"] == "blocked" and blocked["error_code"] == "surface-domain"
@@ -152,6 +169,88 @@ def test_real_multiwfn_density_orbital_and_masked_esp(router):
     assert contributions["result"]["pair"] == ["H2", "H1"]
     assert contributions["result"]["atoms"][0]["sourceIndex"] == 2
     assert not any(a["path"].endswith(".cub") for a in contributions["artifacts"])
+
+
+@pytest.mark.skipif(not os.getenv("CHEM_COMPUTE_MULTIWFN_EXECUTABLE"), reason="needs configured local Multiwfn")
+def test_native_nto_skill_retains_signed_amplitudes_and_restores_changed_file(router):
+    from test_plot_analysis_protocol import PLOT
+
+    project, invoke = router
+    (project / "h2.molden").write_text(MOLDEN)
+    (project / "synthetic.out").write_text(ORCA)
+    args = _example("native_nto_field")
+    for wrong in ("state", "generation", "side", "companion", "revision"):
+        changed = copy.deepcopy(args)
+        if wrong == "state":
+            changed["analysis_parameters"]["state"]["index"] = 2
+        elif wrong == "generation":
+            changed["parameters"]["generationId"] = "another-session"
+        elif wrong == "side":
+            changed["parameters"]["side"] = "both"
+        elif wrong == "companion":
+            changed["companions"]["sessionId"] = {"project_path": "synthetic.out"}
+        else:
+            changed["companions"]["output"]["revision"] = "a" * 64
+        response = invoke(ANALYSIS, **changed)
+        assert response["status"] == "blocked"
+        reason = {"side": "pair_and_side", "companion": "unsupported_native_companion",
+                  "revision": "native_material_revision_mismatch"}.get(wrong, "same_state")
+        assert reason in str(response)
+    result = invoke(ANALYSIS, **args)["result"]
+    assert not result["analysis_reused"] and result["scientific_qualification_passed"] is False
+    field = result["result"]["field"]
+    assert field["state"] == args["parameters"]["state"] and field["side"] == "electron"
+    assert field["valueUnit"] == "bohr^-3/2" and field["function"] == "nto-amplitude"
+    digest = field["source"]["revision"]
+    item, = (a for a in result["artifacts"] if a["sha256"] == digest)
+    path = project / item["path"]
+    cube = read_scalar_cube(path)
+    array = cube["values"]
+    np.testing.assert_array_equal(field["valuesBinary"], array)
+    assert cube["revision"] == digest and array.min() < 0 < array.max()
+    voxel = abs(np.linalg.det(cube["grid"]["axes"]))
+    assert np.dot(array, array) * voxel == pytest.approx(1, abs=1e-3)
+    assert invoke(ANALYSIS, **args)["result"]["analysis_reused"]
+    profile = invoke(ANALYSIS, operation="profile", field_path=item["path"], scalar_unit="bohr^(-3/2)",
+                     parameters=dict(start=[0, 0, -3.8], end=[0, 0, 3.8], samples=101),
+                     plot_path="nto.plot.json")["result"]
+    assert profile["points"][0]["y"] is None and profile["points"][-1]["y"] is None
+    loaded = invoke(PLOT, operation="load", path="nto.plot.json")["document"]["datasets"][0]
+    assert loaded["source"]["engine"] is None and loaded["source"]["source_sha256"] == digest
+    assert loaded["y_unit"] == "bohr^(-3/2)" and loaded["points"][0]["y"] is None
+    path.write_bytes(b"unrelated artifact")
+    repaired = invoke(ANALYSIS, **args)["result"]
+    assert not repaired["analysis_reused"] and repaired["analysis_id"] == result["analysis_id"]
+    assert path.read_bytes() == b"unrelated artifact"
+    new, = (a for a in repaired["artifacts"] if a["sha256"] == digest)
+    assert new["path"] != item["path"] and read_scalar_cube(project / new["path"])["revision"] == digest
+    assert invoke(ANALYSIS, **args)["result"]["analysis_reused"]
+
+
+@pytest.mark.skipif(not os.getenv("CHEM_COMPUTE_MULTIWFN_EXECUTABLE"), reason="needs configured local Multiwfn")
+def test_native_charge_skill_and_bader_reference_guard(router):
+    from test_ester_fchk_reference import FCHK
+
+    project, invoke = router
+    (project / "h2.molden").write_text(MOLDEN)
+    charge = invoke(ANALYSIS, **_example("native_charge"))["result"]
+    assert charge["result"]["unit"] == "e" and charge["result"]["sum"] == pytest.approx(0)
+    request = _example("native_charge")
+    rejected = invoke(ANALYSIS, **request, companions={"output": {"project_path": "h2.molden"}})
+    assert rejected["status"] == "blocked" and "unsupported_native_companion" in str(rejected)
+    request["parameters"]["resources"] = {"threads": 2}
+    rejected = invoke(ANALYSIS, **request)
+    assert rejected["status"] == "blocked" and "top_level_grant" in str(rejected)
+    assert [a["sourceIndex"] for a in charge["result"]["atoms"]] == [1, 2]
+    args = _example("native_bader")
+    path = project / args["source_path"]
+    path.write_text(FCHK + "Nuclear charges                    R N= 2\n 1.0 1.0\n")
+    rejected = invoke(ANALYSIS, **args)
+    assert rejected["status"] == "blocked" and rejected["error_code"] == "bader-periodic"
+    path.write_text(path.read_text() + "Number of translation vectors              I 0\n")
+    args["resources"]["memoryBudgetBytes"] = 536870912
+    blocked = invoke(ANALYSIS, **args)
+    assert blocked["status"] == "blocked" and blocked["error_code"] == "bader-memory"
 
 
 @pytest.mark.skipif(not os.getenv("CHEM_COMPUTE_MULTIWFN_EXECUTABLE"), reason="needs configured local Multiwfn")

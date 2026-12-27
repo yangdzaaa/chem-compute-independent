@@ -2,13 +2,13 @@
   "version": "2.2.3",
   "upstream": "https://github.com/Ahey1/Ester-Studio/releases/tag/v2.2.3",
   "license": "../ester_studio_LICENSE.txt",
-  "changes": "Package-relative imports, attribution and source normalization. Portable native workspaces and runtime settings, source and unit checks, resource limits, streamed Cube reads and signed excitation adapters. No bundled executable.",
+  "changes": "Package-relative imports, attribution and source normalization. Portable native workspaces, resource limits, unit and charge checks, reference-aware analysis, streamed Cube reads, bound ESP domains, result transport and signed excitation adapters. No bundled executable.",
   "modules": [
     {
       "module": "analysis_result_wire",
       "upstream_path": "desktop/chemistry/analysis_result_wire.py",
       "upstream_sha256": "eaa86c51531002304210bda04ea132575f5d4ed6e7128e20984756bedd0e0d9c",
-      "integrated_sha256": "38f97b1d0f091bb9985bc3335c14c364c6c4fc651c6bfa6199cad0b4aca76b95"
+      "integrated_sha256": "6b934dbec284c027f6eb20bd840951eff4a8c48300aced7ee23d849076b9848f"
     },
     {
       "module": "bader_analysis",
@@ -86,19 +86,19 @@
       "module": "reactivity_analysis",
       "upstream_path": "desktop/chemistry/reactivity_analysis.py",
       "upstream_sha256": "b425e27d128682a4507c33cbb86031b33e016c303a36dc76fe665f940e3ab49e",
-      "integrated_sha256": "d7aafd3756f0584d7432cf5eeebebfdf6cec51e80835681312c10e1e4f51818a"
+      "integrated_sha256": "bb4a546a7fe9cfb0c3c04cbfd0a673a193532a1ae202434899baf13c3de12d74"
     },
     {
       "module": "surface_analysis",
       "upstream_path": "desktop/chemistry/surface_analysis.py",
       "upstream_sha256": "bb3bd1f2d48ba3548861584714f3f84fdfbd0a891613e7f223165310abd91558",
-      "integrated_sha256": "4ddcf5fed9420d8382f0c4d62a137cf7b4e37a1eeebccb3609e0a4921a9894aa"
+      "integrated_sha256": "0499dd2f96c3b08f8ec789be3fa7d70c15986064a1d60787390121376fa45860"
     },
     {
       "module": "wavefunction_analysis",
       "upstream_path": "desktop/chemistry/wavefunction_analysis.py",
       "upstream_sha256": "b5287ba4b1606136a7992192782cb73c3e02d52478a95f352e2bea6c510921eb",
-      "integrated_sha256": "6281cb3077d04e8698b07dc1429c27b3bb628f5865f625984f7325d16875a389"
+      "integrated_sha256": "b2f4e8c236ecbcb943782d1bef9fac67b588e9f4265c3c48449e88a39cf873e6"
     },
     {
       "module": "wavefunction_prerequisites",

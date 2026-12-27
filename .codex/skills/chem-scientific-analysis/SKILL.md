@@ -29,6 +29,26 @@ For DOS/bands retain Fermi/reference alignment, projections, spin channels, occu
 
 For ELF, Hirshfeld, orbitals, wavefunctions, vibrations, NEB and phonons discover the actual parser/backend. Keep technical parsing separate from physical interpretation. Scientific field quantitative analysis uses the complete grid; render-only downsampling cannot become an integral. Reuse the same scientific objects for tables, plots, 3D views and exports.
 
+### 项目来源与电荷核验
+
+回收前核对文件清单。快照中的空文件、缺件、无读权限和超限是不同状态。超限日志的 `.tail` 只能用于检查末段，不能证明此前所有计算段均完整。收到 `remote_snapshot_unrequested_file`、帧截断或目标文件冲突时，核对任务与文件名，在新的隔离位置重新回收，保留已有文件。
+
+按任务读取时使用 `from_task`，核对返回的任务、计算、引擎、输出文件摘要和计算段。对已登记的波函数、场文件或转换输入传 `task_id` 时，所选文件的 SHA-256 必须在该任务输出清单中。遇到错源先对照任务和原始文件，不能删除任务号来绕过核对。跨多个来源的 `family="crosscheck"` 逐项指定 `parameters.sources`，不能共用一个顶层任务号。转换成功后使用 `artifact.path` 和 `wavefunction.sourceSha256` 复读项目文件。原生分析复用会核对产物哈希，发现缺件或错版时保留旧文件，在默认目录重新请求并核对新回执。
+
+下例用后文的受控 H₂ 检查电荷。换成实际文件时对照原子顺序、坐标、总电荷、轨道占据和 `spinAvailable`。有独立自旋表时核对每行 α−β、两通道总数与导出电荷。仅有自旋求和的数据不能补零。Hirshfeld-I 缺少径向密度或未收敛时，先核对缺项与参考态，不自动启动上游计算。
+
+原生线程和内存统一用顶层 `resources` 声明。Hirshfeld-I 复用还核对本体系参与计算的径向密度文件。若准备中参考发生变化，重新请求，记录新的 `atomicDensityRevision`。普通 Mulliken 电荷不读取激发态伴随文件。
+
+```json mcp=visualization_molecular_analysis case=native_charge
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"multiwfn","source_path":"h2.molden","family":"wavefunction","native_operation":"run","parameters":{"kind":"charges","method":"mulliken"},"resources":{"threads":1,"memoryBudgetBytes":536870912}}}
+```
+
+下例仅演示小分子的 Bader 接口。换成明确记录零平移矢量、核电荷和电子数的非周期全电子 FCHK。缺少声明时回收有明确周期性依据的源文件，不向未知文件补写零。示例步长、边距和内存仅供复现。无 `nativeJobAttached` 时内存预算只用于预检。记录实际网格、`nativeExitCode`、原始积分、未分配与边界电子数，并按 `sourceIndex` 对照 `basinIds`。吸引子超出一个网格对角线、原子映射不唯一或证据矛盾时保留原始输出，检查密度和分辨率，不能硬配最近核。原子净电荷取核电荷减未归一化积分，原生归一化值仅供交叉核对。比较多个边距和步长后再判断残差及各原子电荷的稳定性。`pending-native-calibration` 表示尚未通过科学校准。
+
+```json mcp=visualization_molecular_analysis case=native_bader
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"multiwfn","source_path":"nonperiodic.fchk","family":"wavefunction","native_operation":"run","parameters":{"kind":"charges","method":"bader","bader":{"integration":"mixed-exact","spacingBohr":0.18,"paddingBohr":3}},"resources":{"threads":1,"memoryBudgetBytes":1258291200}}}
+```
+
 ### 从原始轨道核对电子数和激发态
 
 先用 `visualization_molecular_analysis` 的 `capabilities` 确认 Multiwfn 已配置，再用 `wavefunction` 检查 `source_path` 的 SHA-256、元素顺序、占据数、自旋与坐标。以下 H₂ 示例取自 `repo:packages/chem_compute_core/tests/test_ester_excitation_identity.py` 的 `MOLDEN` 和 `ORCA` 受控输入，分别保存为项目中的 `h2.molden` 和 `synthetic.out`。应用到研究数据时替换原文件和态标识。

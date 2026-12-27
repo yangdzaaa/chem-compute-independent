@@ -356,7 +356,7 @@ class ReactivityAnalysisService:
         self._check_stamp(request['stamp'])
         result = dict(stamp=copy.deepcopy(request['stamp']), approximation='frozen-orbital', partition='hirshfeld', globalMetrics=copy.deepcopy(self.metrics),
             frontier=copy.deepcopy(self.frontier), atoms=atoms, capabilities=copy.deepcopy(self.capabilities), notices=self.notices[:], integrals=integrals,
-            provenance=dict(sourceId=self.source['sourceId'], sourceRevision=self.source_revision, sourceName=self.source.get('name', self.source_path.name),
+            provenance=dict(sourceId=self.source['sourceId'], sourceRevision=self.source_revision, sourceName=self.source.get('sourceName') or self.source.get('name', self.source_path.name),
                 backend=backend, parameters=parameters, resources=copy.deepcopy(self.resources), rawArtifacts=artifacts, settlement=settlement))
         self.last_result = result
         return copy.deepcopy(result)

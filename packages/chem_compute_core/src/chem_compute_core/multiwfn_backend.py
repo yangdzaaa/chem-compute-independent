@@ -40,7 +40,7 @@ def capabilities(executable: str | None = None) -> dict[str, Any]:
         "multiwfn_executable_missing" if not path or not path.is_file() else
         "multiwfn_executable_not_executable")
     return {"backend": "Multiwfn", "adapter_version": "ester-studio.multiwfn.v2.2.3", "result_schema": "molecular.native.v1",
-        "artifact_policy": "native-evidence.v4",
+        "artifact_policy": "native-evidence.v5",
         "configured": available, "executable": str(path.absolute()) if path else None,
         "path_candidate": candidate, "configuration_error": reason,
         "configuration_variable": "CHEM_COMPUTE_MULTIWFN_EXECUTABLE", "families": FAMILIES,
@@ -67,6 +67,15 @@ def backend_identity(executable: str | None = None) -> dict[str, Any]:
         settings = Path(directory) / "settings.ini"
     configured["settings_sha256"] = hashlib.sha256(settings.read_bytes()).hexdigest() if settings.is_file() else None
     return configured
+
+
+def with_hirshfeld_references(configured, source):
+    """Track only the atomic states actually eligible for this wavefunction."""
+    from chem_compute_core._ester.wavefunction_analysis import prepare_hirshfeld_densities
+
+    selected, _ = prepare_hirshfeld_densities(
+        Path(configured["executable"]).resolve(), inspect_wavefunction(source), None, required=False)
+    return {**configured, "atomic_references": selected}
 
 
 def _jsonable(value, retain_export):
@@ -113,6 +122,14 @@ def run(request: dict[str, Any], *, workspace: Path, executable: str | None = No
         raise ValueError("unsupported_multiwfn_native_operation")
     source = request["source"]
     parameters = dict(request.get("parameters") or {})
+    companions = request.get("companions") or {}
+    allowed = {"output", "orcaJson", "orcaCis"} if family == "excitation" else set()
+    if set(companions) - allowed or any(not isinstance(item, dict) for item in companions.values()):
+        raise ValueError("unsupported_native_companion")
+    if "resources" in parameters or "resources" in (request.get("analysis_parameters") or {}):
+        raise ValueError("native_resources_require_top_level_grant")
+    if family == "wavefunction" and parameters.get("method") == "hirshfeld-i" and "atomic_references" not in configured:
+        configured = with_hirshfeld_references(configured, source["sourcePath"])
     resources = request.get("resources")
     if (not resources or type(resources.get("threads")) is not int or resources["threads"] < 1
         or type(resources.get("memoryBudgetBytes")) is not int or resources["memoryBudgetBytes"] < 1):
@@ -123,7 +140,7 @@ def run(request: dict[str, Any], *, workspace: Path, executable: str | None = No
         material_identity(source), material_identity(parameters),
         material_identity(request.get("analysis_parameters") or {}),
         resources, binary_sha256, settings_sha256,
-        material_identity(request.get("companions") or {})])
+        material_identity(companions), configured.get("atomic_references")])
     context.update(sourceId=context.get("sourceId", "source." + source.get("sourceRevision", "")[:16]),
         sourceRevision=source.get("sourceRevision", context.get("sourceRevision")),
         generation=context.get("generation", 0), sourceFrameIndex=context.get("sourceFrameIndex", 0))
@@ -204,7 +221,7 @@ def run(request: dict[str, Any], *, workspace: Path, executable: str | None = No
                 captured[basename] = text.encode("utf-8")
                 (workspace / basename).write_bytes(captured[basename])
 
-        result = analyze({**opened, "sourcePath": source["sourcePath"],
+        result = analyze({**opened, "sourcePath": source["sourcePath"], "referenceIdentity": configured.get("atomic_references"),
             "sourceRevision": source["sourceRevision"], "request": parameters, "captureEvidence": True},
             evidence_callback=capture)
         result = _jsonable(result, retain_export)
@@ -226,12 +243,6 @@ def run(request: dict[str, Any], *, workspace: Path, executable: str | None = No
             closed.close()
         closed = None
     elif family in {"excitation", "reactivity"}:
-        companions = request.get("companions") or {}
-        allowed = {"output", "orcaJson", "orcaCis"} if family == "excitation" else set()
-        if set(companions) - allowed or any(not isinstance(item, dict) for item in companions.values()):
-            raise ValueError("unsupported_native_companion")
-        if "resources" in parameters:
-            raise ValueError("native_resources_require_top_level_grant")
         module_name, name = ("excitation_analysis", "ExcitationAnalysisService") if family == "excitation" else ("reactivity_analysis", "ReactivityAnalysisService")
         closed = getattr(importlib.import_module("chem_compute_core._ester." + module_name), name)(str(workspace))
         try:

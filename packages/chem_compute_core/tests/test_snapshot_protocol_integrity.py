@@ -113,3 +113,39 @@ def test_gaussian_probe_does_not_merge_different_runs_or_invent_exit_status():
     assert probe([module, utility])["probe_status"] == "invalid_output"
     assert probe([module, utility, DONE, DONE])["probe_status"] == "invalid_output"
     assert probe([], status="failed", code=255)["probe_status"] == "transport_failed"
+
+
+def replay_fetch(monkeypatch, tmp_path, stdout, *, marker=None):
+    path = "/fixture/owned"
+    if marker is None:
+        marker = f"{rt.REMOTE_PATH_PROBE_MARKER}|observed|{path.encode().hex()}|\n"
+    monkeypatch.setattr(rt, "run_remote_snapshot_process", lambda **_: dict(
+        status="completed", stdout=stdout, stderr=marker, exit_code=0, tool_id="local-fixture"))
+    return rt.fetch_remote_file_snapshot(
+        source_workdir=path, filenames=["water.log"], target="default", destination=tmp_path,
+        max_file_bytes=1024, remote_root="/fixture")
+
+
+@pytest.mark.parametrize("extra", [framed("other.log"), framed("water.log.tail", b"unrelated"),
+                                   "__CHEM_FILE_UNAVAILABLE__|other.log|missing\n"])
+def test_unrequested_frames_are_blocked_before_publication(tmp_path, monkeypatch, extra):
+    result = replay_fetch(monkeypatch, tmp_path, framed() + extra)
+    assert result["status"] == "BLOCK" and result["failure_class"] == "remote_snapshot_protocol"
+    assert not list(tmp_path.iterdir())
+
+
+def test_snapshot_tail_and_source_receipt_recovery(tmp_path, monkeypatch):
+    data = b"a" * 200001
+    digest = hashlib.sha256(data).hexdigest()
+    content = f"{META}|water.log|{len(data)}|oversized|{digest}\n" + framed("water.log.tail", data[-200000:])
+    for marker in ("", f"{rt.REMOTE_PATH_PROBE_MARKER}|observed|not-hex|\n",
+                   f"{rt.REMOTE_PATH_PROBE_MARKER}|observed|6162|\n" * 2):
+        broken = replay_fetch(monkeypatch, tmp_path, content, marker=marker)
+        assert broken["status"] == "failed" and not list(tmp_path.iterdir())
+    result = replay_fetch(monkeypatch, tmp_path, content)
+    assert result["status"] == "completed"
+    assert result["file_metadata"]["water.log"]["reason"] == "oversized"
+    assert not result["file_metadata"]["water.log"]["fetched"]
+    assert (tmp_path / "water.log.tail").read_bytes() == data[-200000:]
+    assert not (tmp_path / "water.log").exists()
+    assert result["transport_receipt"]["observations"][0]["resolved_path"] == "/fixture/owned"

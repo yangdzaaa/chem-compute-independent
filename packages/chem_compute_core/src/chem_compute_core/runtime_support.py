@@ -1100,6 +1100,7 @@ def fetch_remote_file_snapshot(
         file_metadata = decode_remote_snapshot_stdout(
             str(result.get("stdout") or ""),
             destination,
+            requested_names=set(filenames),
             max_total_bytes=decode_total_limit_bytes,
             max_file_bytes=decode_file_limit_bytes,
         )
@@ -1456,6 +1457,7 @@ def decode_remote_snapshot_stdout(
     stdout: str,
     destination: Path,
     *,
+    requested_names: set[str] | None = None,
     max_total_bytes: int = MAX_REMOTE_SNAPSHOT_DECODE_BYTES,
     max_file_bytes: int = MAX_REMOTE_SNAPSHOT_FILE_BYTES,
 ) -> JsonDict:
@@ -1639,6 +1641,20 @@ def decode_remote_snapshot_stdout(
         if isinstance(item, dict)
     ):
         raise RemoteSnapshotDecodeError("remote_snapshot_file_body_missing")
+    if requested_names is not None:
+        # Only the oversized-log branch of the producer emits an extra file.
+        # A partial log is evidence about a tail, never a complete log.
+        for name in metadata.keys() - requested_names:
+            original = name.removesuffix(".tail")
+            parent = metadata.get(original, {})
+            if not (
+                original in requested_names
+                and (original in {"OUTCAR", "OUTCAR-", "OSZICAR", "vasp.err"} or original.endswith((".out", ".log")))
+                and parent.get("reason") == "oversized"
+                and name in bodies
+                and len(bodies[name]) == min(parent["size"], 200000)
+            ):
+                raise RemoteSnapshotDecodeError("remote_snapshot_unrequested_file")
     # Never overwrite a different snapshot or follow a local alias. A
     # duplicate delivery of the same bytes may safely reuse a regular file.
     try:

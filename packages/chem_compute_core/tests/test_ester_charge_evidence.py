@@ -103,3 +103,32 @@ def test_hirshfeld_requires_positive_convergence_criterion(value):
     else:
         with pytest.raises(OrbitalError):
             wf.hirshfeld_convergence(evidence)
+
+
+def test_hirshfeld_revision_uses_the_staged_valid_state_for_each_element(tmp_path):
+    executable = tmp_path / "multiwfn"
+    primary = tmp_path / "atmrad"
+    fallback = tmp_path / "examples" / "atmrad"
+    primary.mkdir()
+    fallback.mkdir(parents=True)
+    work = tmp_path / "work"
+    work.mkdir()
+    with pytest.raises(OrbitalError, match=r"H_0\.rad"):
+        wf.prepare_hirshfeld_densities(executable, H2, work)
+    (primary / "H+1.rad").write_text("0\n")
+    (primary / "H_0.rad").write_text("2\n0 1\n1.5 0.2\n")
+    (fallback / "H_0.rad").write_text("2\n0 1\n1.5 0.4\n")
+    (primary / "H-1.rad").write_text("2\n0 2\n0 0\n")
+    (fallback / "H-1.rad").write_text("2\n0 2\n1 0\n")
+    (primary / "H-2.rad").write_text("2\n0 2\n1 -1\n")
+    (primary / "O_0.rad").write_text("2\n0 2\n1 0\n")
+    preview, missing = wf.prepare_hirshfeld_densities(executable, H2, None, required=False)
+    assert not missing and preview["atomicDensityFiles"] == 3
+    assert preview["unusableAtomicDensityFiles"] == "H-2.rad"
+    assert not (work / "atmrad").exists()
+    assert wf.prepare_hirshfeld_densities(executable, H2, work) == preview
+    assert (work / "atmrad/H_0.rad").read_bytes() == (primary / "H_0.rad").read_bytes()
+    assert (work / "atmrad/H-1.rad").read_bytes() == (fallback / "H-1.rad").read_bytes()
+    assert (work / "atmrad/H+1.rad").read_bytes() == b"0\n"
+    assert "H_0.rad" in wf.hirshfeld_missing_reference("H_0.rad not found")
+    assert wf.hirshfeld_missing_reference("All atomic charges have converged") is None

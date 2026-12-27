@@ -2,11 +2,14 @@
 
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 from chem_compute_ops.project_analysis import ProjectAnalysisService
 from chem_compute_ops.project_file_store import ProjectFileStore
 from chem_compute_ops.project_plots import ProjectPlotService
+from packages.chem_compute_core.tests.test_ester_excitation_identity import MOLDEN
+from packages.chem_compute_core.tests.test_ester_grid_surface import RAW
 
 from chem_compute_core import multiwfn_backend
 
@@ -123,3 +126,118 @@ def test_profile_keeps_producer_independent_of_cube_reader(handoff):
     with pytest.raises(ValueError, match="task_output_identity_mismatch"):
         records["b"]["operation_results"]["analyze"]["output_identity"]["run.out"]["sha256"] = "d" * 64
         service.execute(dict(args, task_id="b"))
+
+
+def test_crosscheck_cannot_silently_discard_an_explicit_task(handoff):
+    service, _, _ = handoff
+    with pytest.raises(ValueError, match="task"):
+        service.execute(dict(operation="multiwfn", family="crosscheck", task_id="missing",
+                             parameters={"sources": [{"path": "run.out"}]}))
+
+
+def test_restricted_grid_is_not_an_unmasked_scalar_field(handoff):
+    service, _, _ = handoff
+    grid = dict(dimensions=[2, 2, 2], origin=[0] * 3, unit="a.u.", values=[0] * 8,
+                step_vectors=[[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                validDomain=dict(kind="node-mask", mask=[1] * 7 + [0]))
+    with pytest.raises(ValueError, match="restricted"):
+        service.execute(dict(operation="integrate", grid=grid))
+
+
+def test_converter_returns_only_verified_published_identity(handoff, monkeypatch):
+    from chem_compute_core import runtime_support
+
+    service, path, _ = handoff
+    path.rename(path.with_suffix(".gbw"))
+    source = path.with_suffix(".gbw")
+    monkeypatch.setenv("CHEM_COMPUTE_ORCA_2MKL_EXECUTABLE", str(source))
+    reference = source.parent / "reference.molden"
+    reference.write_text(MOLDEN)
+    linked = True
+
+    def convert(**kwargs):
+        output = Path(kwargs["expected_outputs"][0])
+        if linked:
+            output.symlink_to(reference)
+        else:
+            output.write_bytes(reference.read_bytes())
+        return {"exit_code": 0}
+
+    monkeypatch.setattr(runtime_support, "run_process", convert)
+    args = dict(operation="convert_wavefunction", engine="orca", task_id="a",
+                source_path=source.name, output_path="bound.molden")
+    assert service.execute(args)["status"] == "blocked"
+    assert not (source.parent / args["output_path"]).exists()
+    linked = False
+    result = service.execute(args)
+    inspected = result["wavefunction"]
+    assert inspected["sourceName"] == inspected["sourcePath"] == args["output_path"]
+    assert inspected["sourceSha256"] == result["artifact"]["sha256"]
+    assert result["project_task"]["task_id"] == "a"
+    source.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="task_output_identity_mismatch"):
+        service.execute(args)
+
+
+def test_hirshfeld_cache_tracks_selected_radial_references(handoff, monkeypatch, tmp_path):
+    service, path, _ = handoff
+    original = path.with_suffix(".molden")
+    original.write_text(MOLDEN)
+    backend = tmp_path / "fixture"
+    backend.mkdir()
+    radial = backend / "atmrad"
+    radial.mkdir()
+    neutral = radial / "H_0.rad"
+    neutral.write_text("2\n0 1\n2 0.1\n")
+    monkeypatch.setattr(multiwfn_backend, "backend_identity", lambda: dict(
+        configured=True, executable=str(backend / "multiwfn"), binary_sha256="a" * 64, settings_sha256="b" * 64))
+    calls = []
+
+    def run(request, **kwargs):
+        calls.append(neutral.read_bytes() if neutral.exists() else None)
+        return dict(status="analyzed", analysis_id=f"run.{len(calls)}", result={"n": len(calls)})
+
+    monkeypatch.setattr(multiwfn_backend, "run", run)
+    args = dict(operation="multiwfn", family="wavefunction", source_path=original.name,
+                parameters=dict(kind="charges", method="hirshfeld-i"))
+    assert not service.execute(args)["result"]["analysis_reused"]
+    (radial / "O_0.rad").write_text("2\n0 1\n2 0.1\n")
+    assert service.execute(args)["result"]["analysis_reused"]
+    neutral.write_text("2\n0 1\n2 0.2\n")
+    assert not service.execute(args)["result"]["analysis_reused"]
+    neutral.unlink()
+    assert not service.execute(args)["result"]["analysis_reused"]
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize(("cube_name", "sidecar_name"), [
+    ("rdg.cub", "rdg.cub.domain.json"),
+    ("rdg.cube", "rdg.cube.sciyue-domain.json"),
+    ("c05e5af81503_func2.cub", "9edb3f4de4fd_func2.cub.domain.json"),
+])
+def test_external_cube_domain_is_not_lost_at_scalar_handoff(handoff, cube_name, sidecar_name):
+    service, path, _ = handoff
+    cube = path.parent / cube_name
+    cube.write_text(RAW)
+    digest = hashlib.sha256(cube.read_bytes()).hexdigest()
+    side = path.parent / sidecar_name
+
+    class Fields:
+        def read_field(self, file, stream, **options):
+            return {"format": "gaussian_cube", "source_sha256": hashlib.sha256(stream.read()).hexdigest()}
+
+    service.field_registry = Fields()
+    grid = {"operation": "field", "field_path": cube.name}
+    for revision, kind in [("0" * 64, "full-grid"), (digest, "node-mask"), (digest, "unknown")]:
+        side.write_text(json.dumps(dict(schema="sciyue-surface-domain/v1", sourceRevision=revision,
+                                        validDomain={"kind": kind})))
+        with pytest.raises(ValueError, match=r"cube_domain|restricted_cube"):
+            service.execute(grid)
+    side.write_text(json.dumps(dict(schema="sciyue-surface-domain/v1", sourceRevision=digest,
+                                    validDomain={"kind": "full-grid"})))
+    assert service.execute(grid)["result"]["source_sha256"] == digest
+    cube.write_text(RAW.replace("single scalar", "restricted-domain"))
+    with pytest.raises(ValueError, match="restricted_cube"):
+        service.execute(dict(operation="multiwfn", family="grid", source_path=cube.name,
+                             native_operation="analyze_basins", source_descriptor=dict(
+                                 kind="grid-basin-cube", partitionFunction="electron-density", coordinateUnit="bohr")))

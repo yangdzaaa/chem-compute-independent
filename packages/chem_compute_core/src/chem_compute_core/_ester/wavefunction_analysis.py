@@ -26,10 +26,11 @@ from .multiwfn_resources import (resolve_resources, total_physical_memory, _over
 NUMBER=r'[-+]?(?:\d*\.\d+|\d+\.?\d*)(?:[EeDd][-+]?\d+)?'
 
 def prepare_hirshfeld_densities(executable,metadata,work,required=True):
-    """Copy existing radial densities only; missing data must never invoke Gaussian.
+    """Inspect or stage existing radial densities only, never invoke Gaussian.
 
     Required charge states follow Multiwfn manual 3.9.13. Extra supplied states
     for the same elements are retained for iterations beyond the usual range.
+    Passing work=None identifies those exact inputs before cache lookup.
     """
     elements={SYMBOLS[a['atomicNumber']] for a in metadata['atoms']}
     group1=set('H Li Na K Rb Cs Fr He Ne Ar Kr Xe Rn Og'.split())
@@ -69,10 +70,12 @@ def prepare_hirshfeld_densities(executable,metadata,work,required=True):
     if missing and required:
         raise OrbitalError('analysis-atomic-density','Hirshfeld-I 缺少有效原子径向密度文件：'+', '.join(missing)+'。')
     if payloads:
-        target=work/'atmrad';target.mkdir()
+        if work is not None:
+            target=work/'atmrad';target.mkdir()
         for name,raw in sorted(payloads.items()):
             digest.update(name.encode('ascii')+b'\0'+raw)
-            (target/name).write_bytes(raw)
+            if work is not None:
+                (target/name).write_bytes(raw)
         parameters=dict(atomicDensity='supplied spherical radial densities',atomicDensityFiles=len(payloads),atomicDensityRevision=digest.hexdigest())
     else:
         parameters=dict(atomicDensity='Multiwfn native reference handling')
@@ -403,6 +406,8 @@ def analyze(request,progress=None,evidence_callback=None):
             if method=='resp': dialogue=RespDialogue()
             if method=='hirshfeld-i':
                 density_parameters,_=prepare_hirshfeld_densities(executable,metadata,work,required=False)
+                if request.get('referenceIdentity', density_parameters) != density_parameters:
+                    raise OrbitalError('analysis-atomic-density-changed', 'Hirshfeld-I atomic references changed during preparation. Retry with the current references.')
                 # Even if a future native version requests an unexpected state,
                 # the job must not launch the user's configured upstream engine.
                 disabled_gaussian='"'+str(work/'upstream-disabled.exe')+'"'
