@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 from dataclasses import dataclass
+from decimal import Decimal, DecimalException
 from pathlib import Path
 
 import numpy as np
@@ -48,8 +49,17 @@ def _lambda_vector(value: str) -> tuple[float, ...]:
     return vector
 
 
-def _read_rows(path: Path, *, width_budget: int):
-    metadata, rows = [], []
+def femtoseconds_to_ps(token: str) -> float:
+    """Scale decimal XVG time before rounding once to the comparison precision."""
+    try:
+        return float(Decimal(token).scaleb(-3))
+    except DecimalException as exc:
+        raise ValueError("invalid femtosecond timestamp") from exc
+
+
+def _read_rows(path: Path, *, width_budget: int, time_unit: str):
+    metadata: list[str] = []
+    rows: list[tuple[float, ...]] = []
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         before = os.fstat(stream.fileno())
@@ -76,7 +86,10 @@ def _read_rows(path: Path, *, width_budget: int):
             if len(rows) >= _MAX_ROWS or (len(rows) + 1) * width > width_budget:
                 raise ValueError("XVG exceeds the local analysis row or cell limit")
             try:
-                rows.append(tuple(map(float, fields)))
+                if time_unit == "fs":
+                    rows.append((femtoseconds_to_ps(fields[0]), *map(float, fields[1:])))
+                else:
+                    rows.append(tuple(map(float, fields)))
             except ValueError as exc:
                 raise ValueError(f"invalid XVG numeric row at line {line_number}") from exc
         after = path.stat()
@@ -117,10 +130,12 @@ def _header(metadata, states, state, temperature, time_unit):
     if {"mass-lambda", "temperature-lambda"}.intersection(components):
         raise ValueError("mass/temperature lambda schedules require explicit ensemble reduced potentials")
     xaxis = [line for line in metadata if re.match(r"@\s+xaxis\s+label\s+", line)]
-    if len(xaxis) != 1 or re.search(rf"\({time_unit}\)", xaxis[0]) is None:
+    if len(xaxis) != 1 or not re.fullmatch(
+        rf'@\s+xaxis\s+label\s+"Time\s*\({time_unit}\)"', xaxis[0], re.I
+    ):
         raise ValueError(f"expected the XVG time axis to declare {time_unit}")
     yaxis = [line for line in metadata if re.match(r"@\s+yaxis\s+label\s+", line)]
-    if len(yaxis) != 1 or "kJ/mol" not in yaxis[0]:
+    if len(yaxis) != 1 or not yaxis[0].endswith('(kJ/mol)"'):
         raise ValueError("expected the XVG energy axis to declare kJ/mol")
     labels = {}
     for line in metadata:
@@ -143,14 +158,16 @@ def read_dhdl_window(window, states, temperature, *, width_budget=_MAX_MATRIX_CE
     if unit not in {"ps", "fs"} or "time_column" in window:
         raise ValueError("native XVG time is the first column and must declare ps or fs")
     try:
-        metadata, data, digest, file_identity = _read_rows(path, width_budget=width_budget)
+        metadata, data, digest, file_identity = _read_rows(
+            path, width_budget=width_budget, time_unit=unit
+        )
         cells_read = data.size
         if window.get("expected_sha256", digest) != digest:
             raise ValueError("XVG SHA-256 differs from the collected artifact identity")
         components, labels = _header(metadata, states, state, temperature, unit)
         if labels.keys() != set(range(1, data.shape[1])):
             raise ValueError("XVG series legends must account for every numeric data column")
-        times = data[:, 0] * (0.001 if unit == "fs" else 1)
+        times = data[:, 0]
         if np.any(np.diff(times) <= 0):
             raise ValueError("XVG timestamps repeat or roll back. Recover a continuous restart export.")
         # GROMACS 2022 writes time to four decimal places.

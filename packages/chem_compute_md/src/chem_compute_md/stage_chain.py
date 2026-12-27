@@ -185,8 +185,9 @@ def _checks(base, checks, *, replay=False):
         yield f"printf '{term}\\n0\\n' | gmx energy -f {base}.edr -xvg none -o {output}"
         yield (
             f"tail -n {count} {output} | awk -v n={count} -v lo={low} -v hi={high} -v tol={drift} "
-            r"""'NF!=2 || $2 !~ /^[-+]?[0-9]+([.][0-9]*)?([Ee][-+]?[0-9]+)?$/ {bad=1}
-            {if (NR<=n/2) a+=$2; else b+=$2}
+            r"""'function number(v) {return v ~ /^[-+]?[0-9]+([.][0-9]*)?([Ee][-+]?[0-9]+)?$/}
+            NF!=2 || !number($1) || !number($2) || (NR>1 && $1+0<=previous) {bad=1}
+            {previous=$1+0; if (NR<=n/2) a+=$2; else b+=$2}
             END {m=(a+b)/n; d=2*(a-b)/n; print "mean",m,"half drift",-d;
             exit (bad || NR!=n || m<lo || m>hi || d>tol || d< -tol)}' """
             + f"|| {{ echo {base}_{term}_UNSTABLE >&2; exit 70; }}"
@@ -290,9 +291,10 @@ def stage_plan(options, coordinate, topology):
         production_base = prefix + "production"
         dhdl_path = f"{production_base}.dhdl.xvg" if dhdl else None
         lines = ["#!/usr/bin/env bash", "set -euo pipefail", f"test -s {topology}"]
-        previous = coordinate
         for i, name in enumerate(STAGES):
             base = prefix + name
+            previous = prefix + STAGES[i - 1] if i else None
+            gro = f"{previous}.gro" if previous else coordinate
             run = f"gmx mdrun -s {base}.tpr -deffnm {base}"
             if name == "production" and max_hours is not None:
                 run += f" -maxh {max_hours}"
@@ -304,11 +306,26 @@ def stage_plan(options, coordinate, topology):
             source = mdp[name].rstrip() + "\n"
             if name == "nvt":
                 source += f"gen-seed = {seed}\n"
-            if restart == "complete" or (restart and i < STAGES.index(restart)):
+            input_hashes = (
+                f"sha256sum {base}.tpr {base}.mdp {topology} {gro} {base}.processed.top"
+                + (f" {production_plumed}" if production_plumed else "")
+            )
+            restart_files = f"sha256sum {base}.cpt {base}.log {base}.tpr {base}.edr"
+            # Checking a manifest's own file list can validate a different
+            # replica. Reconstruct the exact names for this seed and stage.
+            verify_restart = (
+                f"test ! -L {base}.restart.sha256 && {restart_files} | cmp - {base}.restart.sha256 "
+                f"|| {{ echo {base}_RESTART_MISMATCH >&2; exit {67 if name == restart else 1}; }}"
+            )
+            if restart == "complete" or (restart and i <= STAGES.index(restart)):
                 lines.append(f"printf '%s' {shlex.quote(source)} | cmp - {base}.mdp")
-                lines.append(f"sha256sum -c {base}.sha256")
+                lines.append(
+                    f"test ! -L {base}.sha256 && {input_hashes} | cmp - {base}.sha256 "
+                    f"|| {{ echo {base}_INPUT_MISMATCH >&2; exit 1; }}"
+                )
+            if restart == "complete" or (restart and i < STAGES.index(restart)):
                 if i:
-                    lines.append(f"sha256sum -c {base}.restart.sha256")
+                    lines.append(verify_restart)
                 lines.append(f"grep -qx '{name}:checks_passed' {prefix}stages.log")
                 lines.extend(_checks(base, checks.get(name, {}), replay=True))
                 continue
@@ -322,17 +339,15 @@ def stage_plan(options, coordinate, topology):
                             'test "$dhdl_bytes_before" -gt 0',
                         ]
                     )
-                lines.append(f"sha256sum -c {base}.sha256")
                 lines.append(
-                    f"if test -s {base}.restart.sha256; then sha256sum -c {base}.restart.sha256 && mv {base}.restart.sha256 {base}.prior.sha256 || exit 67; fi"
+                    f"if test -e {base}.restart.sha256 || test -L {base}.restart.sha256; then "
+                    f"{verify_restart}; mv {base}.restart.sha256 {base}.prior.sha256; fi"
                 )
-                lines.append(f"printf '%s' {shlex.quote(source)} | cmp - {base}.mdp")
                 run += f" -cpi {base}.cpt -append"
             else:
                 state = f" -t {previous}.cpt" if i >= 2 else ""
                 if state:
                     lines.append(f"test -s {previous}.cpt")
-                gro = previous + ".gro" if i else previous
                 if production_plumed:
                     lines.append(f"test -s {production_plumed} && test ! -L {production_plumed}")
                     for output in plumed_outputs:
@@ -343,9 +358,7 @@ def stage_plan(options, coordinate, topology):
                         f"if compgen -G '{base}.*' >/dev/null; then echo '{base}: output exists' >&2; exit 66; fi",
                         f"printf '%s' {shlex.quote(source)} > {base}.mdp",
                         f"gmx grompp -f {base}.mdp -c {gro} -r {gro} -p {topology}{state} -po {base}.processed.mdp -pp {base}.processed.top -o {base}.tpr",
-                        f"sha256sum {base}.tpr {base}.mdp {topology} {gro} {base}.processed.top"
-                        + (f" {production_plumed}" if production_plumed else "")
-                        + f" > {base}.sha256",
+                        f"{input_hashes} > {base}.sha256",
                     ]
                 )
             lines.extend(
@@ -353,7 +366,7 @@ def stage_plan(options, coordinate, topology):
                     f"echo {name}:running >> {prefix}stages.log",
                     run,
                     *(
-                        [f"sha256sum {base}.cpt {base}.log {base}.tpr {base}.edr > {base}.restart.sha256"]
+                        [f"{restart_files} > {base}.restart.sha256"]
                         if i
                         else []
                     ),
@@ -391,7 +404,6 @@ def stage_plan(options, coordinate, topology):
             # Report the short stage (69) before testing the final structure.
             lines.append(f"test -s {base}.gro")
             lines.append(f"echo {name}:checks_passed >> {prefix}stages.log")
-            previous = base
         # The final GRO may be later than the last saved TRR/XTC frame. A
         # successful replay needs both, even for a previously completed seed.
         artifacts = [f"{production_base}.{suffix}", *plumed_outputs]

@@ -3,7 +3,10 @@
 import hashlib
 import json
 from bisect import bisect_left, bisect_right
+from collections.abc import Mapping
+from fractions import Fraction
 from functools import partial
+from math import ceil
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +27,21 @@ def xdr_discard_time(discard_ps):
     return float(np.float32(discard_ps)) or discard_ps
 
 
+def xdr_discard_step(discard_ps: float, clock: Mapping[str, float] | None) -> int | None:
+    """Return the first allowed step, including a round-tripped decimal endpoint."""
+    from chem_compute_md.online import validate_step_clock
+
+    if clock is None:
+        return None
+    validate_step_clock(clock)
+    origin = Fraction(str(clock["origin_ps"]))
+    dt = Fraction(str(clock["dt_ps"]))
+    first = ceil((Fraction(str(discard_ps)) - origin) / dt)
+    if float(origin + (first - 1) * dt) == discard_ps:
+        first -= 1
+    return first
+
+
 def _read(stream, count, atoms, read_stats=None):
     try:
         xyz, t, s, box = stream.read(n_frames=count)[:4]
@@ -38,7 +56,7 @@ def _read(stream, count, atoms, read_stats=None):
     return xyz, t.astype(float), s.astype(np.int64), box
 
 
-def _overlap(md, prior, current, t, atoms, chunk, step_interval, read=_read):
+def _overlap(md, prior, current, t, atoms, chunk, read=_read):
     # Re-read just the overlapping suffix. Avoid keeping all previous coordinates.
     matched = 0
     for path, offset, count, first, last in prior:
@@ -62,10 +80,9 @@ def _overlap(md, prior, current, t, atoms, chunk, step_interval, read=_read):
                     b = read(current, size, atoms)
                 except (ValueError, OSError, EOFError, RuntimeError) as exc:
                     raise ValueError("conflicting overlap or truncated restart") from exc
-                if any(
-                    not np.array_equal(a[k], b[k])
-                    for k in ((0, 1, 2, 3) if step_interval else (0, 1, 3))
-                ):
+                # Equal time and geometry do not license changing a recorded
+                # step, even when the save interval was not declared.
+                if any(not np.array_equal(x, y) for x, y in zip(a, b, strict=True)):
                     raise ValueError("conflicting overlap")
                 matched += size
     return matched
@@ -90,7 +107,7 @@ def _frame_digest(xyz, box):
     return digest.hexdigest()
 
 
-def _overlap_from_tail(path, start, trail, atoms, interval, read_stats):
+def _overlap_from_tail(path, start, trail, atoms, read_stats):
     from MDAnalysis.lib.formats.libmdaxdr import TRRFile, XTCFile
 
     from chem_compute_md.online import xdr_record_end
@@ -119,7 +136,7 @@ def _overlap_from_tail(path, start, trail, atoms, interval, read_stats):
             if (
                 stream._bytes_tell() != end
                 or frame.time != expected_time
-                or (interval and frame.step != expected_step)
+                or frame.step != expected_step
                 or not getattr(frame, "hasx", True)
                 or expected_digest is None
                 or _frame_digest(frame.x, frame.box) != expected_digest
@@ -192,9 +209,7 @@ def blocks(
             f.seek(0)
             overlap = 0
             if previous is not None and first <= previous:
-                overlap = _overlap(
-                    md, history, f, first, atoms, chunk, step_interval or step_clock, read
-                )
+                overlap = _overlap(md, history, f, first, atoms, chunk, read)
                 if read_stats is not None:
                     read_stats["overlap_reread_frames"] += overlap
             if overlap >= count:
@@ -283,7 +298,7 @@ def _rolling(
                     # even when the XDR index cannot enumerate that file.
                     if trail and start >= trail[0][0] and trail[-1][0] == previous:
                         skip, overlap_end = _overlap_from_tail(
-                            path, start, trail, atoms, interval or step_clock, read_stats
+                            path, start, trail, atoms, read_stats
                         )
                         if read_stats is not None:
                             read_stats["overlap_fingerprint_frames"] += skip
@@ -298,7 +313,6 @@ def _rolling(
                                 start,
                                 atoms,
                                 chunk,
-                                interval or step_clock,
                                 read,
                             )
                         if read_stats is not None:
@@ -1079,6 +1093,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     encoded_settings = json.dumps(json_state_numbers(settings), sort_keys=True).encode()
     old_config = hashlib.sha256(b"direct_cell_projection_v2:" + encoded_settings).hexdigest()
     threshold = xdr_discard_time(discard)
+    first_step = xdr_discard_step(discard, step_clock)
     # Only a time rounded down can recover a frame previously skipped by
     # searchsorted, changing the stride phase and all subsequent blocks.
     previous_config = (
@@ -1095,6 +1110,9 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         hashlib.sha256(b"reduced_mic_v4:" + encoded_settings).hexdigest()
         if image_dependent else previous_config
     )
+    stored_time_config = config
+    if first_step is not None:
+        config = hashlib.sha256(b"step_discard_v5:" + encoded_settings).hexdigest()
     files = [_identity(p) for p in paths]
     state = dict(state or {})
     rebuilt = False
@@ -1108,7 +1126,9 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     replay_reason = None
     if state and state["config"] != config:
         legacy = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
-        if state["config"] == previous_config:
+        if state["config"] == stored_time_config:
+            replay_reason = "discard_precision_changed"
+        elif state["config"] == previous_config:
             replay_reason = "minimum_image_changed"
         elif state["config"] == old_config:
             replay_reason = "discard_precision_changed"
@@ -1125,6 +1145,12 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     ):
         replay_reason = "trr_coordinates_unverified"
     old_segments = state.get("segments", [])
+    if (
+        not replay_reason and not step_clock and not interval
+        and not state.get("overlap_steps_checked")
+        and any(row[0] for row in old_segments)
+    ):
+        replay_reason = "overlap_steps_unverified"
     matching = 0
     for old, current in zip(old_files, files, strict=False):
         if old != current:
@@ -1359,7 +1385,9 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         total += len(t)
         if total > 1:
             dt = (float(t[-1]) - first) / (total - 1)
-        skip = int(np.searchsorted(t, threshold))
+        skip = int(
+            np.searchsorted(t, threshold) if first_step is None else np.searchsorted(s, first_step)
+        )
         take = slice(skip + (-raw) % stride, None, stride)
         raw += len(t) - skip
         if not len(t[take]):
@@ -1498,6 +1526,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         config=config,
         files=files,
         trr_coordinates_checked=True,
+        overlap_steps_checked=True,
         checkpoints=checkpoints,
         segments=[row[1:] for row in history],
     )

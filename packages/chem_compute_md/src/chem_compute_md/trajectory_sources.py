@@ -67,17 +67,19 @@ def colvar_data(spec, time_range_ps=None, period=None, cache=None):
     return dict(samples=data[:, 1].tolist(), rbias_kj_mol=w.tolist()), identity
 
 
+def _same_cv(a: NDArray[np.float64], b: NDArray[np.float64], width: float | None) -> bool:
+    if width is None:
+        return bool(np.array_equal(a, b))
+    delta = a - b
+    delta -= width * np.rint(delta / width)
+    return bool(np.all(np.abs(delta) <= width * 1e-9))
+
+
 def _same_colvar_records(a, b, period):
     periods = period if isinstance(period, tuple) else (period,)
     for column, width in enumerate(periods, 1):
-        if width is None:
-            if not np.array_equal(a[:, column], b[:, column]):
-                return False
-        else:
-            distance = a[:, column] - b[:, column]
-            distance -= width * np.rint(distance / width)
-            if not np.all(np.abs(distance) <= width * 1e-9):
-                return False
+        if not _same_cv(a[:, column], b[:, column], width):
+            return False
     return np.array_equal(a[:, 0], b[:, 0]) and np.array_equal(
         a[:, len(periods) + 1 :], b[:, len(periods) + 1 :]
     )
@@ -236,11 +238,24 @@ def colvar_restraint_windows(specs, time_range_ps, cv_unit, period=None, cache=N
     if not cv_unit or time_range_ps is None:
         raise ValueError("COLVAR windows require CV units and a common equilibrated time range")
     rows, sources, seen = [], [], set()
+    sampled: dict[tuple[float, float, int], list[NDArray[np.float64]]] = {}
     for spec in specs:
         data, source = _colvar_series(spec, time_range_ps, period=period, cache=cache)
         if seen.intersection(source["segment_sha256"]):
             raise ValueError("reused COLVAR segment across umbrella windows")
         seen.update(source["segment_sha256"])
+        # A copy of the same selected CV may have different file hashes,
+        # time units, wrapping and segment boundaries. Compare only repeats
+        # of the same restraint; matching histograms alone say nothing.
+        values = data[:, 1]
+        prior = sampled.setdefault((spec["center"], spec["k"], len(values)), [])
+        for previous in prior:
+            if _same_cv(previous, values, period):
+                raise ValueError(
+                    f"reused COLVAR sample sequence at center {spec['center']}; "
+                    "check independent replica sources"
+                )
+        prior.append(values)
         _attach_colvar_sampling(data, source, period, cache)
         rows.append({"center": spec["center"], "k": spec["k"], "samples": data[:, 1].tolist()})
         sources.append({**source, "path": spec["path"], "cv_unit": cv_unit})
@@ -409,7 +424,7 @@ def distance_windows(specs, topology, pair, time_range):
 
     from chem_compute_md.interface import _vectors
     from chem_compute_md.sampling_diagnostics import sampling_diagnostics
-    from chem_compute_md.trajectory_stream import blocks, update_xdr_digest
+    from chem_compute_md.trajectory_stream import blocks, update_xdr_digest, xdr_discard_step
 
     if (
         not topology
@@ -430,6 +445,8 @@ def distance_windows(specs, topology, pair, time_range):
         topology_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
     pinned = [spec["openmm_source"] for spec in specs if "openmm_source" in spec]
     if pinned:
+        if len(pinned) != len(specs):
+            raise ValueError("OpenMM source required for every window when verifying an ensemble")
         order = umbrella_atom_order(inputs[0], topology_sha256)
         if any(pin["atom_order_sha256"] != order for pin in pinned):
             raise ValueError("analysis topology atom order differs from OpenMM window")
@@ -488,12 +505,10 @@ def distance_windows(specs, topology, pair, time_range):
                     first_saved = int(steps[0])
                     origin = Fraction(str(clock["origin_ps"]))
                     dt = Fraction(str(clock["dt_ps"]))
-                    lo, hi = ((Fraction(str(t_ps)) - origin) / dt for t_ps in time_range)
-                    start, stop = ceil(lo), math.floor(hi)
+                    start = xdr_discard_step(time_range[0], clock)
+                    stop = math.floor((Fraction(str(time_range[1])) - origin) / dt)
                     # A decimal step time may need rounding for the JSON number.
                     # Accept that exact returned endpoint on a subsequent call.
-                    if float(origin + (start - 1) * dt) == time_range[0]:
-                        start -= 1
                     if float(origin + (stop + 1) * dt) == time_range[1]:
                         stop += 1
                 last_saved = int(steps[-1])
@@ -606,7 +621,7 @@ def _check_openmm_dcd(path):
         return
     if len(header) != 276:
         raise ValueError("incomplete OpenMM DCD header")
-    frames = struct.unpack_from("<i", header, 8)[0]
+    frames, first, interval, last = struct.unpack_from("<4i", header, 8)
     periodic = struct.unpack_from("<i", header, 48)[0]
     atoms = struct.unpack_from("<i", header, 268)[0]
     if periodic != 1 or atoms < 1 or frames < 1:
@@ -616,6 +631,11 @@ def _check_openmm_dcd(path):
     frame_bytes = 6 * 8 + 3 * atoms * 4 + 4 * 8
     if path.stat().st_size != len(header) + frames * frame_bytes:
         raise ValueError(f"OpenMM DCD length disagrees with {frames} declared frames")
+    # DCDFile.writeModel updates NSTEP on append but normally leaves
+    # ISTART/NSAVC unchanged. Check their internal relation only: DCDReporter
+    # can use a relative start and may rescale all three fields on overflow.
+    if interval < 1 or first + (frames - 1) * interval != last:
+        raise ValueError("inconsistent OpenMM DCD header steps; check append cadence and origin")
 
 
 def native_frames(paths, topology, spec, discard, stride, seed, options, analyze):

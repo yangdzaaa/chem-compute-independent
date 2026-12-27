@@ -28,6 +28,8 @@
 
 本机 CP2K MD 的首段和续段均检查预期末步。若引擎生成 `aimd-1.ener`，回执的 `ingest_segment.thermo_path` 会自动带入这份能量表。用 `frame` 读取同一步的 `temperature_k`、`kinetic_ev` 和 `cp2k_conserved_ev`。缺少能量表时保留已有结构与力，不用初始温度代替观测值。能量表与轨迹步数、时间或势能冲突时，用同次运行的完整文件复核。
 
+本机 CP2K MD 每个积分步都应有输出。新段从 0 开始，续段从父步或经核实的下一步开始。即使末步正确，中间缺步仍会得到 `output_unverified`，旧回执回放也会复核首末步和帧数。保留原始输出，先核对 XYZ、力、能量和日志，再从前一个完整检查点恢复。重复的粒子坐标或速度段会使检查点不可用，查看 `checkpoint_diagnostic`。Nose–Hoover 链内部的同名段另行核验。
+
 CP2K 恒温示例沿用下方 `local-aimd-prepare` 的 H₂，按本机版本填入 `expected_version`，第二个 H 的 x 设为 0.95 Å。改为 `task="md"`、`ensemble="NVT"`、`thermostat="csvr"`、`thermostat_tau_fs=25`、`temperature_k=100`、`timestep_fs=0.5`、`steps=2`。在 `input_text` 中同时确认 `TYPE CSVR` 和 `&CSVR`。按 [CP2K 7.1 手册](https://manual.cp2k.org/cp2k-7_1-branch/CP2K_INPUT/MOTION/MD/THERMOSTAT.html#TYPE)，仅声明子段时默认类型仍为 NOSE。
 
 执行后核对 `inspection.log.thermostat_type`。CP2K 7.1 的 CSVR 显示为 `Canonical Sampling/Velocity Rescaling`。若报告为 `Nose-Hoover-Chains`、没有类型或与请求冲突，保留原始输出，核对输入和版本后用新 ID 运行。切勿将该轨迹作为 CSVR 接续。

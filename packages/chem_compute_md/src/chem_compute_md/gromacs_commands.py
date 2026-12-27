@@ -349,10 +349,17 @@ def _gromacs_analysis_command(plan: JsonDict) -> str:
         [
             command,
             *after_lines,
-            f'if [ -e {quote_linux(output)} ]; then cmp -s -- "$analysis_output" {quote_linux(output)} || '
+            'test -s "$analysis_output" && test -f "$analysis_output" && test ! -L "$analysis_output" '
+            '|| { echo ANALYSIS_OUTPUT_EMPTY_OR_INVALID >&2; exit 65; }',
+            f"if [ -e {quote_linux(output)} ] || [ -L {quote_linux(output)} ]; then "
+            f"test ! -L {quote_linux(output)} && test -f {quote_linux(output)} && "
+            f'cmp -s -- "$analysis_output" {quote_linux(output)} || '
             "{ echo ANALYSIS_OUTPUT_CONTENT_CONFLICT >&2; exit 65; }; "
-            f'else mv -n -- "$analysis_output" {quote_linux(output)}; fi',
-            f"if [ -f {quote_linux(output)} ]; then sha256sum {quote_linux(str(plan['analysis_output_name']))}; else printf 'MISSING %s\\n' {quote_linux(str(plan['analysis_output_name']))}; fi",
+            f'else mv -n -- "$analysis_output" {quote_linux(output)}; '
+            'test ! -e "$analysis_output" || { echo ANALYSIS_OUTPUT_CONTENT_CONFLICT >&2; exit 65; }; fi',
+            f"if [ -f {quote_linux(output)} ] && [ ! -L {quote_linux(output)} ]; then "
+            f"sha256sum {quote_linux(str(plan['analysis_output_name']))}; "
+            f"else printf 'MISSING %s\\n' {quote_linux(str(plan['analysis_output_name']))}; fi",
         ]
     )
     return "bash -lc " + quote_linux("\n".join(lines))

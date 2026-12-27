@@ -154,13 +154,13 @@ def _json(data):
     ).encode()
 
 
-def _regular(path):
+def _regular(path: Path) -> None:
     meta = path.lstat()
     if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
         raise ValueError(f"{path.name} must be a regular, unlinked file")
 
 
-def _read(path, limit):
+def _read(path: Path, limit: int) -> bytes:
     _regular(path)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as handle:
@@ -280,6 +280,31 @@ def _attempt(project, request, *, create=False):
     return _child(run, f"attempt-{request.attempt}")
 
 
+def _complete_cp2k_clock(record: dict[str, object]) -> bool:
+    """Recheck pre-gap-detection receipts before handing off a restart."""
+    frames = record.get("parsed_trajectory")
+    segment = record.get("ingest_segment")
+    parent = record.get("continuation")
+    if not isinstance(frames, dict) or not isinstance(segment, dict):
+        return False
+    start, end = frames.get("first_native_step"), frames.get("last_native_step")
+    if type(start) is not int or type(end) is not int or end < start:
+        return False
+    if parent is None:
+        if start != 0:
+            return False
+    elif (
+        not isinstance(parent, dict)
+        or type(parent.get("native_step")) is not int
+        or start - parent["native_step"] not in (0, 1)
+    ):
+        return False
+    return (
+        end == segment.get("expected_last_step")
+        and frames.get("frame_count") == end - start + 1
+    )
+
+
 def _state(path, expected=None, request_hash=None, *, verify_checkpoint=True):
     if not path.exists():
         return {"status": "blocked", "blockers": ["aimd_attempt_not_found"]}
@@ -317,9 +342,25 @@ def _state(path, expected=None, request_hash=None, *, verify_checkpoint=True):
                 checkpoint=None,
                 blockers=["aimd_artifact_changed"],
             )
-        if verify_checkpoint and recorded["engine"] == "qe" and recorded.get("checkpoint"):
+        if (
+            recorded["engine"] == "cp2k"
+            and recorded["task"] == "md"
+            and recorded.get("state") == "finished"
+            and not _complete_cp2k_clock(recorded)
+        ):
+            recorded.pop("ingest_segment", None)
+            recorded.update(
+                status="partial",
+                state="output_unverified",
+                checkpoint=None,
+                diagnostic="incomplete CP2K MD clock in the recorded trajectory",
+            )
+        if verify_checkpoint and recorded.get("checkpoint"):
             try:
-                _read_qe_restart(path, recorded["checkpoint"], stage=False)
+                if recorded["engine"] == "qe":
+                    _read_qe_restart(path, recorded["checkpoint"], stage=False)
+                else:
+                    _checkpoint_sections(_read(path / _CHECKPOINT, _LIMIT).decode("utf-8"))
             except (OSError, ValueError) as exc:
                 recorded.update(checkpoint=None, checkpoint_diagnostic=str(exc))
         return recorded
@@ -414,6 +455,7 @@ def _continuation(project, request):
         data = _read(path / _CHECKPOINT, _LIMIT)
         if _digest(data) != checkpoint["sha256"]:
             raise ValueError("CP2K checkpoint changed")
+        _checkpoint_sections(data.decode("utf-8"))
         # Recheck even previously issued receipts. Older physics hashes omitted
         # the NVT target and a RESTART_THERMOSTAT flag alone was accepted.
         if protocol.ensemble == "NVT" and (
@@ -637,6 +679,13 @@ def _readback(path, segment, protocol, parent):
     for frame in read_frames(source, {}):
         if frame.symbols != tuple(protocol.geometry.symbols):
             raise ValueError("output atom order differs from the execution input")
+        # Local MD decks emit every integration step. A valid final step
+        # alone does not exclude a hole shared by XYZ and all companions.
+        if protocol.task == "md" and (
+            (last is not None and frame.native_step != last.native_step + 1)
+            or (last is None and parent is None and frame.native_step != 0)
+        ):
+            raise ValueError(f"local MD clock missing a step before {frame.native_step}")
         first = frame if first is None else first
         last = frame
         counts[frame.scf_status] += 1
@@ -773,6 +822,26 @@ def _thermostat_matches(text, protocol):
         return False
 
 
+def _checkpoint_sections(text: str) -> dict[str, str]:
+    # Nose-Hoover chains also store COORD and VELOCITY, inside MOTION/MD.
+    # Only the particle records outside MD can define the restart geometry.
+    particles = re.sub(
+        r"^[ \t]*&MD[ \t]*\n.*?^[ \t]*&END[ \t]+MD[ \t]*$", "", text, flags=re.M | re.S | re.I
+    )
+    sections: dict[str, str] = {}
+    for name, body in re.findall(
+        r"^[ \t]*&(VELOCITY|COORD)[ \t]*\n(.*?)^[ \t]*&END(?:[ \t]+\1)?[ \t]*$",
+        particles,
+        re.M | re.S | re.I,
+    ):
+        if name.upper() in sections:
+            raise ValueError(f"duplicate CP2K checkpoint section {name}")
+        sections[name.upper()] = body
+    if sections.keys() != {"VELOCITY", "COORD"}:
+        raise ValueError("incomplete CP2K checkpoint sections")
+    return sections
+
+
 def _checkpoint(path, protocol, last):
     if protocol.method.engine != "cp2k" or protocol.task != "md" or not path.exists():
         return None
@@ -784,14 +853,7 @@ def _checkpoint(path, protocol, last):
     times = re.findall(
         r"^[ \t]*TIME_START_VAL[ \t]+(?:\[fs\][ \t]+)?(\S+)[ \t]*$", text, re.M | re.I
     )
-    sections = {
-        name.upper(): body
-        for name, body in re.findall(
-            r"^[ \t]*&(VELOCITY|COORD)[ \t]*\n(.*?)^[ \t]*&END(?:[ \t]+(?:VELOCITY|COORD))?[ \t]*$",
-            text,
-            re.M | re.S | re.I,
-        )
-    }
+    sections = _checkpoint_sections(text)
     thermostat_state = "not_applicable"
     if protocol.thermostat in {"csvr", "nose_hoover"}:
         if not _thermostat_matches(text, protocol):
@@ -805,15 +867,19 @@ def _checkpoint(path, protocol, last):
         or last.time_fs is None
         or last.scf_status != "converged"
         or "potential_ev" not in last.thermo
-        or sections.keys() != {"VELOCITY", "COORD"}
     ):
         return None
     time = float(times[0].replace("D", "E").replace("d", "e"))
     if not math.isclose(time, last.time_fs, abs_tol=0.001, rel_tol=0):
         return None
     symbols, coords = _checkpoint_rows(sections["COORD"])
-    _, velocity = _checkpoint_rows(sections["VELOCITY"])
-    if symbols != list(last.symbols) or velocity.shape != last.positions.shape:
+    labels, velocity = _checkpoint_rows(sections["VELOCITY"])
+    if (
+        symbols != list(last.symbols)
+        or coords.shape != last.positions.shape
+        or velocity.shape != last.positions.shape
+        or (labels and labels != symbols)
+    ):
         return None
     if np.any(find_mic(coords - last.positions, last.cell)[1] > _CHECKPOINT_POSITION_TOLERANCE):
         return None

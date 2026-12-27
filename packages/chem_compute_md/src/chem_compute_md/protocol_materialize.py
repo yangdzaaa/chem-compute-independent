@@ -24,13 +24,18 @@ from chem_compute_core.authorization import (
 from chem_compute_core.contracts import (
     ComputeAuthorization,
     DomainRef,
+    EngineFamily,
     EvidenceLevel,
     GateResult,
     GateStatus,
     Severity,
 )
 from chem_compute_core.file_output import PinnedOutputDirectory, publish_new_bytes
-from chem_compute_core.final_input_approval import FinalInputApprovalDecision
+from chem_compute_core.final_input_approval import (
+    FinalInputApprovalDecision,
+    final_input_candidate_sha256,
+    validate_final_input_approval_for_candidate,
+)
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from chem_compute_md.final_input_approval import validate_md_final_input_approval
@@ -261,6 +266,25 @@ class MaterializeMdProtocolRequest(BaseModel):
             raise ValueError("output_interval_steps must be positive")
         if self.output_interval_steps > self.production_steps:
             raise ValueError("output_interval_steps cannot exceed production_steps")
+
+        # An approval ID does not bind the current temperature or coordinates.
+        # Older in-memory previews have no compiled manifest; use their original
+        # system + protocol digest. Publishing bytes still requires a manifest.
+        if preview.decision_bound_input_manifest is None:
+            gate = validate_final_input_approval_for_candidate(
+                decision=self.final_input_approval_decision,
+                engine_family=EngineFamily.MD,
+                input_candidate_ref=DomainRef(
+                    ref_id=preview.protocol_preview_id, ref_type="md_protocol_preview"
+                ),
+                input_candidate_sha256=final_input_candidate_sha256(self.system_preview, preview),
+            )
+        else:
+            gate = validate_md_final_input_approval(
+                self.system_preview, preview, self.final_input_approval_decision
+            )
+        if gate.status != GateStatus.PASS:
+            raise MdQualificationBoundaryError(f"MD protocol approval mismatch: {gate.blockers}")
 
         return self
 

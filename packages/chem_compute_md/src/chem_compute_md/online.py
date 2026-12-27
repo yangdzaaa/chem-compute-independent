@@ -2,6 +2,7 @@
 
 import hashlib
 import struct
+from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
@@ -127,7 +128,7 @@ def _validate_time_batch(times, steps, previous, last, dt, max_interval, step_in
     return float(times[-1]), int(steps[-1]), dt
 
 
-def validate_step_clock(spec):
+def validate_step_clock(spec: Mapping[str, float] | None) -> None:
     if spec is not None and (
         not np.isfinite([spec["dt_ps"], spec["origin_ps"]]).all()
         or spec["dt_ps"] <= 0
