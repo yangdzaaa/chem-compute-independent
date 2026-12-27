@@ -10,7 +10,7 @@ import sqlite3
 from collections import defaultdict
 from pathlib import Path
 
-from .library_store import digest, normalized, packed
+from .library_store import digest, embedding_matrix, normalized, packed
 
 VERSION = "science-v1"
 # Controlled bilingual terms. Abbreviations are matched as tokens, with long names retained.
@@ -508,9 +508,7 @@ def semantic_pairs(db: sqlite3.Connection, changed: str | None = None) -> int:
                 continue
             if changed and not any(r[0] == changed for r in rows):
                 continue
-            matrix = np.frombuffer(b"".join(row[-1] for row in rows), dtype="<f4").reshape(
-                len(rows), 384
-            )
+            matrix = embedding_matrix(rows, 384)
             labels = [_tokens(r[1]) for r in rows]
             positions = (
                 [i for i, r in enumerate(rows) if r[0] == changed]

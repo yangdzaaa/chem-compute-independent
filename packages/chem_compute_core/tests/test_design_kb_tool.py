@@ -147,6 +147,89 @@ def offline_design_index(tmp_path):
     return kb, args
 
 
+def test_partial_design_index_and_recovery(offline_design_index):
+    kb, args = offline_design_index
+    verify = dict(docs_root=args["docs_root"], db_path=args["db_path"])
+    summary = kb.index_design_tree(**args, max_chunks=1)
+    assert summary["truncated"]
+    check = kb.verify_design_kb(**verify)
+    assert check["status"] == "not_ready" and "truncated_vector_index" in check["problems"]
+    kb.incremental_index_design_tree(**args)
+    assert kb.verify_design_kb(**verify)["status"] == "ready"
+    with sqlite3.connect(args["db_path"]) as conn:
+        conn.execute("update chunks set embedding='[0]'")
+    check = kb.verify_design_kb(**verify)
+    assert check["status"] == "not_ready" and "invalid_embedding" in check["problems"]
+
+
+def test_design_verify_does_not_initialize_an_unrelated_database(offline_design_index):
+    kb, args = offline_design_index
+    empty = args["db_path"].with_name("empty.db")
+    empty.touch()
+    check = kb.verify_design_kb(docs_root=args["docs_root"], db_path=empty)
+    assert check["status"] == "not_ready" and empty.stat().st_size == 0
+
+
+def test_refresh_with_explicit_tree_keeps_database_in_that_tree(offline_design_index, monkeypatch):
+    from _mcp_router_helpers import load_mcp_module
+
+    _, args = offline_design_index
+    mcp = load_mcp_module("mcp_design_knowledge")
+    isolated = args["docs_root"]
+    other = isolated.parent / "unrelated.db"
+    monkeypatch.setattr(mcp, "DEFAULT_DESIGN_DB", other)
+    request = dict(docs_root=str(isolated), provider="offline", model="test")
+    report = mcp.design_kb_refresh({**request, "rebuild_vector_index": True})
+    assert not other.exists() and (isolated / ".kb/design_kb.sqlite").is_file()
+    assert report["status"] == "ok" and mcp.design_kb_verify(request)["status"] == "ready"
+
+
+def test_design_doc_index_cannot_follow_outside_symlink(tmp_path):
+    kb = load_design_kb()
+    docs = write_doc_tree(tmp_path)
+    original = tmp_path / "elsewhere.yaml"
+    index = docs / "DOC_INDEX.yaml"
+    index.rename(original)
+    try:
+        index.symlink_to(original)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    before = original.read_bytes()
+    with pytest.raises(ValueError, match="outside"):
+        kb.refresh_doc_index(docs)
+    assert original.read_bytes() == before
+
+
+def test_embedding_scale_is_finite_at_extreme_magnitudes():
+    kb = load_design_kb()
+    for x in (1e-300, 1e308):
+        assert kb.normalize_vector([x, x]) == pytest.approx([2**-0.5] * 2)
+
+
+def test_verify_finds_stale_source_and_changed_stored_content(offline_design_index):
+    kb, args = offline_design_index
+    params = {"docs_root": args["docs_root"], "db_path": args["db_path"]}
+    source = next(args["docs_root"].rglob("PROMPT*.md"))
+    original = source.read_text(encoding="utf-8")
+    source.write_text(original.replace("intake", "review"), encoding="utf-8")
+    report = kb.verify_design_kb(**params)
+    assert report["status"] == "not_ready" and "stale_document_content" in report["problems"]
+    kb.incremental_index_design_tree(**args)
+    assert kb.verify_design_kb(**params)["status"] == "ready"
+    with sqlite3.connect(args["db_path"]) as conn:
+        conn.execute("update chunks set content='wrong method' where path like '%PROMPT%'")
+    assert "chunk_content_mismatch" in kb.verify_design_kb(**params)["problems"]
+    kb.index_design_tree(**args)
+    assert kb.verify_design_kb(**params)["status"] == "ready"
+
+
+def test_design_slice_id_is_not_a_prefix_match(offline_design_index):
+    kb, args = offline_design_index
+    find = kb.find_slice_bound_documents
+    assert find(db_path=args["db_path"], slice_id="SLICE-VASP-001")
+    assert not find(db_path=args["db_path"], slice_id="SLICE-VASP-00")
+
+
 @pytest.mark.parametrize("key, value", [("batch_size", -1), ("max_chunks", 0), ("max_chunks", True)])
 def test_reject_invalid_index_size_before_replacing_rows(offline_design_index, key, value):
     kb, args = offline_design_index
@@ -164,13 +247,40 @@ def test_metadata_refresh_replaces_stale_owner_and_slice(offline_design_index):
     record = data["documents"][0]
     record.update(owner="new-team", slice_refs=["NEW-SLICE"], keywords=["new-keyword"])
     path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
-    kb.incremental_index_design_tree(**args)
+    params = {"docs_root": args["docs_root"], "db_path": args["db_path"]}
+    assert "stale_document_metadata" in kb.verify_design_kb(**params)["problems"]
+    refresh = kb.incremental_index_design_tree(**args)
+    assert refresh["changed_paths"] == ["DOC_INDEX.yaml"]
+    assert refresh["metadata_updated_paths"] == [record["path"]]
+    assert kb.verify_design_kb(**params)["status"] == "ready"
     search = dict(db_path=args["db_path"], query="VASP", provider="offline",
                   model="original", top_k=10, query_mode="lexical")
     assert not kb.query_design_kb(**search, slice_id="SLICE-VASP-001")
     rows = kb.query_design_kb(**search, slice_id="NEW-SLICE", owner="new-team")
     assert rows and all(row.path == record["path"] for row in rows)
     assert kb.incremental_index_design_tree(**args)["embedded_chunks"] == 0
+
+
+def test_verify_and_recover_stale_slice_without_reembedding(offline_design_index):
+    kb, args = offline_design_index
+    params = {"docs_root": args["docs_root"], "db_path": args["db_path"]}
+    with sqlite3.connect(args["db_path"]) as conn:
+        conn.execute("update chunks set slice_refs='[]' where doc_id='doc.prompt.vasp001'")
+        assert conn.total_changes
+    assert "stale_document_metadata" in kb.verify_design_kb(**params)["problems"]
+    assert kb.incremental_index_design_tree(**args)["embedded_chunks"] == 0
+    assert kb.verify_design_kb(**params)["status"] == "ready"
+
+
+def test_verify_and_recover_document_state_hash(offline_design_index):
+    kb, args = offline_design_index
+    params = {"docs_root": args["docs_root"], "db_path": args["db_path"]}
+    with sqlite3.connect(args["db_path"]) as conn:
+        conn.execute("update documents set document_hash='broken' where doc_id='doc.prompt.vasp001'")
+        assert conn.total_changes
+    assert "document_state_mismatch" in kb.verify_design_kb(**params)["problems"]
+    kb.incremental_index_design_tree(**args)
+    assert kb.verify_design_kb(**params)["status"] == "ready"
 
 
 def test_incremental_repair_of_missing_chunks(offline_design_index):

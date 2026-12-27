@@ -66,17 +66,43 @@ def resolve_under_any_root(raw_path: str, roots: list[Path]) -> Path:
 
 
 def read_text_window(*, path: Path, start_line: int, max_lines: int, max_chars: int) -> JsonDict:
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    if not path.is_file():
+        raise ValueError(f"expected a regular file: {path}")
     start_index = max(0, start_line - 1)
-    selected = lines[start_index : start_index + max_lines]
-    content = "\n".join(selected)
-    if len(content) > max_chars:
-        content = content[: max_chars - 20] + "\n...[truncated]"
+    # Count every line, but retain only the requested window and one lookahead
+    # character. In particular a generated single-line JSON can dwarf the limit.
+    parts = []
+    remaining = max_chars + 1
+    complete = 0
+    continued = False
+    with path.open(encoding="utf-8", errors="replace") as source:
+        while block := source.read(65536):
+            lines = block.splitlines()
+            first = max(0, start_index - complete)
+            stop = start_index + max_lines - complete
+            if remaining and first < len(lines) and first < stop:
+                prefix = "\n" if not continued and complete > start_index else ""
+                part = (prefix + "\n".join(lines[first:stop]))[:remaining]
+                parts.append(part)
+                remaining -= len(part)
+            continued = block[-1] not in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+            complete += len(lines) - int(continued)
+    total_lines = complete + continued
+    content = "".join(parts)
+    clipped = len(content) > max_chars
+    shown_lines = min(max_lines, max(0, total_lines - start_index))
+    if clipped:
+        marker = "\n...[truncated]"
+        preview = content[:max(0, max_chars - len(marker))]
+        shown_lines = len(preview.splitlines())
+        content = (preview + marker)[:max_chars]
     return {
         "status": "ok",
         "path": str(path),
         "start_line": start_index + 1,
-        "end_line": start_index + len(selected),
-        "total_lines": len(lines),
+        "end_line": start_index + shown_lines,
+        "truncated": clipped or start_index + shown_lines < total_lines,
+        "character_limit_reached": clipped,
+        "total_lines": total_lines,
         "content": content,
     }

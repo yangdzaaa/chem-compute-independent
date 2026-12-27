@@ -325,6 +325,19 @@ def description(title: str, tags: str, body: str) -> str:
     return terms(f"{title} {title} {tags} {body[:1400]}")
 
 
+def embedding_matrix(rows, width: int):
+    """Validate each blob before joining so a short row cannot borrow the next row's bytes."""
+    import numpy as np
+
+    buffers = [row[-1] for row in rows]
+    if width <= 0 or any(not isinstance(v, bytes) or len(v) != width * 4 for v in buffers):
+        raise ValueError("invalid embedding dimensions")
+    matrix = np.frombuffer(b"".join(buffers), dtype="<f4").reshape(len(rows), width)
+    if not np.isfinite(matrix).all():
+        raise ValueError("non-finite embedding")
+    return matrix
+
+
 def embed(db: sqlite3.Connection, text: str) -> Any:
     """Project into a locally fitted latent semantic space, with no network or model loading."""
     import numpy as np
@@ -344,6 +357,8 @@ def embed(db: sqlite3.Connection, text: str) -> Any:
     if not weights:
         return None
     value = np.sum(weights, axis=0)
+    if not value.size or not np.isfinite(value).all():
+        raise ValueError("invalid query embedding")
     return (value / max(1e-10, float(np.linalg.norm(value)))).astype("<f4")
 
 

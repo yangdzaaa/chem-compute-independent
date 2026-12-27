@@ -16,6 +16,7 @@ from chem_mcp_shared import JsonDict, ToolSpec, object_schema, optional_string
 
 USER_AGENT = "ChemComputeMCP/0.1 (metadata smoke; mailto:example@example.com)"
 _HTTP_SLOTS = BoundedSemaphore(4)
+_MAX_METADATA_BYTES = 8 * 1024 * 1024
 _TIMEOUT = {
     "type": "integer", "minimum": 1, "maximum": 120, "default": 20,
     "description": "Overall metadata time budget in seconds. Individual socket waits use up to 8 seconds.",
@@ -165,16 +166,23 @@ def literature_arxiv_query(arguments: JsonDict) -> JsonDict:
         "https://export.arxiv.org/api/query?" + params,
         arguments.get("timeout_seconds", 20),
     )
+    if "<!DOCTYPE" in text or "<!ENTITY" in text:
+        raise ValueError("Unexpected arXiv document declaration")
     root = ET.fromstring(text)
     ns = {"atom": "http://www.w3.org/2005/Atom"}
     if root.tag != "{http://www.w3.org/2005/Atom}feed":
         raise ValueError("Expected an arXiv Atom feed")
     entries = []
+    seen = set()
     for entry in root.findall("atom:entry", ns):
         identifier = text_or_none(entry.find("atom:id", ns))
         title = normalize_space(text_or_none(entry.find("atom:title", ns)))
         if not title or not re.fullmatch(r"https?://arxiv\.org/abs/\S+", identifier or ""):
             raise ValueError("Invalid arXiv record or provider error")
+        key = urllib.parse.urlsplit(identifier).path
+        if key in seen:
+            raise ValueError("Duplicate arXiv record")
+        seen.add(key)
         if len(entries) >= max_results:
             raise ValueError("arXiv exceeded max_results")
         entries.append(
@@ -220,7 +228,7 @@ def literature_pubmed_summary(arguments: JsonDict) -> JsonDict:
     term = str(arguments["term"]).strip()
     exact = re.fullmatch(r"PMID:\s*([1-9][0-9]*)|([1-9][0-9]*)\s*\[PMID\]", term, re.I)
     expected = (exact[1] or exact[2]) if exact else None
-    if not expected and term.lower().startswith("pmid:"):
+    if not expected and (term.lower().startswith("pmid:") or re.fullmatch(r"[+-]?\d+\s*\[PMID\]", term, re.I)):
         raise ValueError("Expected PMID: followed by a positive numeric identifier")
     search_term = f"{expected}[PMID]" if expected else term
     retmax = arguments.get("retmax", 1)
@@ -290,7 +298,9 @@ def http_text(url: str, timeout_seconds: float) -> str:
                 raise TimeoutError("Metadata request timed out")
             # Reserve time for alternate addresses and PubMed's summary lookup.
             with urllib.request.urlopen(request, timeout=min(8, timeout_seconds), context=context) as response:
-                body = response.read()
+                body = response.read(_MAX_METADATA_BYTES + 1)
+                if len(body) > _MAX_METADATA_BYTES:
+                    raise ValueError("Metadata response exceeds size limit")
             if monotonic() >= deadline:
                 raise TimeoutError("Metadata request timed out")
             result.set_result(body.decode("utf-8"))

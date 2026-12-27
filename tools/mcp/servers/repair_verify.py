@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from chem_mcp_shared import (
     PROJECT_ROOT,
     JsonDict,
@@ -24,6 +26,7 @@ MCP_TEST_TARGETS = [
     "packages/chem_compute_core/tests/test_project_mcp_vasp_inputs.py",
 ]
 MCP_TEST_COMMAND_TARGETS = " ".join(MCP_TEST_TARGETS)
+_PATH = {"type": "string", "pattern": r"^\s*[^\s@-]"}
 
 
 def tools() -> list[ToolSpec]:
@@ -39,8 +42,8 @@ def tools() -> list[ToolSpec]:
             description="Run ruff against selected paths.",
             input_schema=object_schema(
                 {
-                    "paths": {"type": "array", "items": {"type": "string"}},
-                    "workdir": {"type": "string"},
+                    "paths": {"type": "array", "items": dict(_PATH), "minItems": 1},
+                    "workdir": {"type": "string", "pattern": r"\S"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600},
                 },
                 required=["workdir"],
@@ -52,8 +55,8 @@ def tools() -> list[ToolSpec]:
             description="Run pytest for a selected file or test node.",
             input_schema=object_schema(
                 {
-                    "target": {"type": "string"},
-                    "workdir": {"type": "string"},
+                    "target": dict(_PATH),
+                    "workdir": {"type": "string", "pattern": r"\S"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600},
                     "quiet": {"type": "boolean"},
                 },
@@ -63,11 +66,11 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="run_compileall",
-            description="Run Python compileall for selected paths.",
+            description="Run Python compileall for source files or directories containing Python files.",
             input_schema=object_schema(
                 {
-                    "paths": {"type": "array", "items": {"type": "string"}},
-                    "workdir": {"type": "string"},
+                    "paths": {"type": "array", "items": dict(_PATH), "minItems": 1},
+                    "workdir": {"type": "string", "pattern": r"\S"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600},
                 },
                 required=["workdir"],
@@ -79,7 +82,7 @@ def tools() -> list[ToolSpec]:
             description="Run tools/verify_repo_contracts.py.",
             input_schema=object_schema(
                 {
-                    "workdir": {"type": "string"},
+                    "workdir": {"type": "string", "pattern": r"\S"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600},
                 },
                 required=["workdir"],
@@ -94,13 +97,14 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="repair_verify_bundle",
-            description="Run a small verification bundle for MCP development.",
+            description="Run MCP verification in an explicitly selected absolute workdir.",
             input_schema=object_schema(
                 {
                     "include_pytest": {"type": "boolean"},
-                    "workdir": {"type": "string"},
+                    "workdir": {"type": "string", "pattern": r"\S"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600},
-                }
+                },
+                required=["workdir"],
             ),
             handler=repair_verify_bundle,
         ),
@@ -121,13 +125,19 @@ def repair_verify_profile(_arguments: JsonDict) -> JsonDict:
             f"uv run ruff check tools/mcp {MCP_TEST_COMMAND_TARGETS}",
             "uv run python -m compileall tools/mcp",
             "uv run python tools/verify_repo_contracts.py",
+            f"uv run pytest {MCP_TEST_COMMAND_TARGETS} -q",
         ],
     }
 
 
 def run_ruff(arguments: JsonDict) -> JsonDict:
     paths = [str(path) for path in arguments.get("paths") or ["tools/mcp"]]
-    return enrich(run_command(["uv", "run", "ruff", "check", *paths], arguments, "ruff"), "ruff")
+    result = run_command(["uv", "run", "ruff", "check", *paths], arguments, "ruff")
+    # Ruff exits zero and prints "All checks passed!" even if all files were excluded.
+    if result["status"] == "completed" and "No Python files found under" in result.get("stderr", ""):
+        result.update(status="missing_input", failure_class="path", execution_performed=True)
+        return result
+    return enrich(result, "ruff")
 
 
 def run_pytest(arguments: JsonDict) -> JsonDict:
@@ -141,6 +151,22 @@ def run_pytest(arguments: JsonDict) -> JsonDict:
 
 def run_compileall(arguments: JsonDict) -> JsonDict:
     paths = [str(path) for path in arguments.get("paths") or ["tools/mcp"]]
+    # compileall exits zero for missing paths, non-Python files and empty directories.
+    workdir = Path(str(arguments["workdir"]))
+    if not workdir.is_absolute() or not workdir.is_dir():
+        raise ValueError("workdir must be an existing absolute directory")
+    missing = []
+    for raw in paths:
+        path = workdir / raw
+        if not (path.name.endswith(".py") and path.is_file()) and not (
+            path.is_dir() and any(file.is_file() for file in path.rglob("*.py", case_sensitive=True))
+        ):
+            missing.append(raw)
+    if missing:
+        return {
+            "status": "missing_input", "missing_paths": missing, "failure_class": "path",
+            "execution_performed": False, "can_promote_to_success": False,
+        }
     return enrich(
         run_command(["uv", "run", "python", "-m", "compileall", *paths], arguments, "compileall"),
         "compileall",
@@ -167,7 +193,7 @@ def classify_failure_tool(arguments: JsonDict) -> JsonDict:
 
 def repair_verify_bundle(arguments: JsonDict) -> JsonDict:
     timeout = int(arguments.get("timeout_seconds") or 300)
-    workdir = optional_string(arguments.get("workdir")) or str(PROJECT_ROOT)
+    workdir = optional_string(arguments.get("workdir"))
     results = [
         run_ruff(
             {
@@ -227,12 +253,12 @@ def enrich(result: JsonDict, default_class: str) -> JsonDict:
 
 def classify_failure_text(output: str) -> str:
     text = output.lower()
+    if "modulenotfounderror" in text or "importerror" in text:
+        return "import"
     if "ruff" in text or "would reformat" in text or "unused import" in text:
         return "ruff"
     if "pytest" in text or "failed " in text or "assertionerror" in text:
         return "pytest"
-    if "modulenotfounderror" in text or "importerror" in text:
-        return "import"
     if "jsonschema" in text or "schema" in text or "validationerror" in text:
         return "schema"
     if "filenotfounderror" in text or "no such file" in text or "path" in text:

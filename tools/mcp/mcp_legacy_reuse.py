@@ -53,7 +53,10 @@ def legacy_search(arguments: JsonDict) -> JsonDict:
     max_results = int(arguments.get("max_results") or 30)
     max_file_bytes = int(arguments.get("max_file_bytes") or 1_000_000)
     results: list[JsonDict] = []
-    for root in legacy_roots(arguments):
+    roots = legacy_roots(arguments)
+    requested = arguments.get("roots") or [DEFAULT_LEGACY_ROOT]
+    missing = [str(path) for path in requested if Path(path) not in roots]
+    for root in roots:
         rg = local_command_path("rg")
         if rg != "rg" or shutil.which("rg"):
             rg_result = subprocess.run(
@@ -64,7 +67,7 @@ def legacy_search(arguments: JsonDict) -> JsonDict:
                     "--line-number",
                     "--json",
                     "--max-count",
-                    str(max_results - len(results)),
+                    str(max_results + 1 - len(results)),
                     "--max-filesize",
                     str(max_file_bytes),
                     "--",
@@ -77,8 +80,10 @@ def legacy_search(arguments: JsonDict) -> JsonDict:
                 timeout=20,
                 check=False,
             )
-            for line in rg_result.stdout.split("\n"):
-                if len(results) >= max_results:
+            # If rg failed, the fallback will scan the same files. Do not
+            # append partial stdout from that attempt a second time.
+            for line in rg_result.stdout.split("\n") if rg_result.returncode == 0 else ():
+                if len(results) > max_results:
                     break
                 if not line:
                     continue
@@ -100,15 +105,15 @@ def legacy_search(arguments: JsonDict) -> JsonDict:
                         "preview": compact_text(preview.rstrip("\r\n")),
                     }
                 )
-            if len(results) >= max_results:
+            if len(results) > max_results:
                 break
             if rg_result.returncode in {0, 1}:
                 continue
         for path in iter_text_files(root):
-            if len(results) >= max_results:
+            if len(results) > max_results:
                 break
             try:
-                if path.stat().st_size > max_file_bytes:
+                if path.is_symlink() or path.stat().st_size > max_file_bytes:
                     continue
                 for line_number, line in enumerate(
                     path.read_text(encoding="utf-8", errors="ignore").splitlines(), start=1
@@ -122,15 +127,18 @@ def legacy_search(arguments: JsonDict) -> JsonDict:
                                 "preview": compact_text(line),
                             }
                         )
-                        break
+                        if len(results) > max_results:
+                            break
             except OSError:
                 continue
-        if len(results) >= max_results:
+        if len(results) > max_results:
             break
     return {
-        "status": "ok",
+        "status": "not_ready" if not roots else "partial" if missing else "ok",
+        "missing_roots": missing,
         "query": query,
-        "results": results,
+        "results": results[:max_results],
+        "truncated": len(results) > max_results,
         "boundary": "legacy hits are behavior references; do not import legacy packages as production dependencies",
     }
 
@@ -148,26 +156,32 @@ def legacy_read_file(arguments: JsonDict) -> JsonDict:
 
 def legacy_anchor_lookup(arguments: JsonDict) -> JsonDict:
     anchor_path = DEFAULT_DESIGN_ROOT / "08_实施规格" / "05_LEGACY_CODE_ANCHOR_MAP.yaml"
-    if not anchor_path.exists():
+    if not anchor_path.resolve().is_relative_to(DEFAULT_DESIGN_ROOT.resolve()):
+        return {"status": "blocked", "blockers": ["anchor_map_outside_design_root"]}
+    if not anchor_path.is_file():
         return {"status": "not_ready", "error": f"missing anchor map: {anchor_path}"}
-    data = yaml.safe_load(anchor_path.read_text(encoding="utf-8")) or {}
-    text = yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
     anchor_id = optional_string(arguments.get("anchor_id"))
     query = optional_string(arguments.get("query"))
+    if not anchor_id and not query:
+        return {
+            "status": "ok", "anchor_map": str(anchor_path), "truncated": False,
+            "results": [{"summary": "provide anchor_id or query", "map_bytes": anchor_path.stat().st_size}],
+        }
+    data = yaml.safe_load(anchor_path.read_text(encoding="utf-8")) or {}
     max_results = int(arguments.get("max_results") or 20)
     matches: list[JsonDict] = []
     for item in flatten_yaml_items(data):
-        rendered = yaml.safe_dump(item, allow_unicode=True, sort_keys=False)
-        if anchor_id and anchor_id not in rendered:
+        if anchor_id and str(item.get("anchor_id", item.get("id", ""))) != anchor_id:
             continue
-        if query and query.lower() not in rendered.lower():
+        if query and query.lower() not in yaml.safe_dump(item, allow_unicode=True, sort_keys=False).lower():
             continue
         matches.append(item)
-        if len(matches) >= max_results:
+        if len(matches) > max_results:
             break
-    if not anchor_id and not query:
-        matches = [{"summary": "provide anchor_id or query", "map_bytes": len(text.encode())}]
-    return {"status": "ok", "anchor_map": str(anchor_path), "results": matches}
+    return {
+        "status": "ok", "anchor_map": str(anchor_path), "results": matches[:max_results],
+        "truncated": len(matches) > max_results,
+    }
 
 
 def legacy_list_roots() -> JsonDict:

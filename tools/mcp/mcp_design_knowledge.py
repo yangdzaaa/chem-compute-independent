@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 import sqlite3
 import sys
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -52,24 +53,46 @@ def load_design_kb_module() -> Any:
     return module
 
 
+def _index_database(arguments: JsonDict) -> Path:
+    if arguments.get("db"):
+        return Path(arguments["db"])
+    root = Path(arguments.get("docs_root") or DEFAULT_DESIGN_ROOT)
+    db = root / ".kb" / "design_kb.sqlite"
+    if not db.resolve().is_relative_to(root.resolve()):
+        raise ValueError("implicit database outside design root; supply an explicit db")
+    return db
+
+
+def _index_request(handler):
+    """Keep CLI validation exits and provider errors inside the MCP request."""
+    @wraps(handler)
+    def invoke(arguments: JsonDict) -> JsonDict:
+        try:
+            return handler(arguments)
+        except (ValueError, SystemExit, RuntimeError, sqlite3.DatabaseError) as exc:
+            return {
+                "status": "failed",
+                "error_type": "sqlite_database_error" if isinstance(exc, sqlite3.DatabaseError)
+                else "design_kb_index_failed",
+                "error": "embedding request failed" if isinstance(exc, RuntimeError) else str(exc),
+                "docs_root": str(arguments.get("docs_root") or DEFAULT_DESIGN_ROOT),
+                **({"db": str(arguments["db"])} if arguments.get("db") else {}),
+            }
+    return invoke
+
+
+@_index_request
 def design_kb_verify(arguments: JsonDict) -> JsonDict:
     module = load_design_kb_module()
-    try:
-        return module.verify_design_kb(
-            docs_root=Path(str(arguments.get("docs_root") or DEFAULT_DESIGN_ROOT)),
-            db_path=Path(str(arguments.get("db") or DEFAULT_DESIGN_DB)),
-            expected_provider=str(arguments.get("provider") or DEFAULT_PROVIDER),
-            expected_model=str(arguments.get("model") or DEFAULT_MODEL),
-        )
-    except sqlite3.DatabaseError as exc:
-        return {
-            "status": "failed",
-            "error_type": "sqlite_database_error",
-            "error": str(exc),
-            "db": str(arguments.get("db") or DEFAULT_DESIGN_DB),
-        }
+    return module.verify_design_kb(
+        docs_root=Path(str(arguments.get("docs_root") or DEFAULT_DESIGN_ROOT)),
+        db_path=_index_database(arguments),
+        expected_provider=str(arguments.get("provider") or DEFAULT_PROVIDER),
+        expected_model=str(arguments.get("model") or DEFAULT_MODEL),
+    )
 
 
+@_index_request
 def design_kb_refresh_doc_index(arguments: JsonDict) -> JsonDict:
     module = load_design_kb_module()
     summary = module.refresh_doc_index(
@@ -80,12 +103,13 @@ def design_kb_refresh_doc_index(arguments: JsonDict) -> JsonDict:
     return summary
 
 
+@_index_request
 def design_kb_refresh(arguments: JsonDict) -> JsonDict:
     module = load_design_kb_module()
     docs_root = Path(str(arguments.get("docs_root") or DEFAULT_DESIGN_ROOT))
-    db_path = Path(str(arguments.get("db") or DEFAULT_DESIGN_DB))
+    db_path = _index_database(arguments) if arguments.get("rebuild_vector_index") else None
     doc_index_summary = module.refresh_doc_index(docs_root=docs_root)
-    if not bool(arguments.get("rebuild_vector_index")):
+    if db_path is None:
         return {
             "status": "doc_index_refreshed_vector_rebuild_skipped",
             "doc_index": doc_index_summary,
@@ -111,7 +135,7 @@ def design_kb_refresh(arguments: JsonDict) -> JsonDict:
         progress=False,
     )
     return {
-        "status": "ok",
+        "status": "partial" if vector_summary.get("truncated") else "ok",
         "doc_index": doc_index_summary,
         "vector_index": vector_summary,
         "boundary": "refresh updates developer retrieval only; query hits still require reading original files",

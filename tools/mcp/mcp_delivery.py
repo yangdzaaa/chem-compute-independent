@@ -28,6 +28,11 @@ _MEMORY: OrderedDict[str, bytes] = OrderedDict()
 # Keep only immutable JSON text, never the full parsed graph of a large batch.
 _SELECTIONS: OrderedDict[tuple, tuple[str, str, str | None]] = OrderedDict()
 _MAX_SELECTION_MEMORY = 16 * 1024 * 1024
+_SUBMISSION_EVIDENCE = (
+    "target_result_status", "scheduler_job_id", "scheduler_submit_attempted",
+    "scheduler_submission_confirmed", "scheduler_submit_outcome_known",
+    "resubmission_permitted", "submitted_script_sha256",
+)
 _LOCK = Lock()
 _REF = re.compile(r"[0-9a-f]{64}")
 _READ = "chem_compute_call_tool"
@@ -116,6 +121,16 @@ class _MissingPath(ValueError):
             self.detail = dict(index=index, expected="object_key" if isinstance(parent, dict) else "end_of_path")
 
 
+def _frequency_diagnostics(value: object) -> tuple[str, ...]:
+    if not isinstance(value, dict):
+        return ()
+    if value.get("status") == "ambiguous_frequency_source":
+        return ("candidates",)
+    if value.get("status") in ("missing_frequencies", "invalid_frequencies"):
+        return ("summary",)
+    return ()
+
+
 def _select(data: bytes, key: str, path: list, fields=None) -> tuple[str, str, str | None]:
     if len(data) > _MAX_DOCUMENT or _key(data) != key:
         raise ValueError("result_ref_integrity_failed")
@@ -144,11 +159,15 @@ def _select(data: bytes, key: str, path: list, fields=None) -> tuple[str, str, s
             "missing_task_ids", "missing_job_ids", "missing_fields", "missing_evidence", "limitations",
             "scientific_qualification_passed", "can_promote_to_success", "units", "unit",
             "truncated", "completeness", "path_status", "timed_out", "identity", "failure_class",
+            "character_limit_reached", "artifact_probe_failed", "wsl_workdir",
+            "validation_scope", "scientifically_qualified", "can_promote_to_claim_evidence",
             "deadline_exceeded", "terminal_state", "warning_classes", "fatal_markers", "freshness_status",
             "scheduler_terminal_confirmed", "can_unlock_dependencies", "history_is_authorization",
             "resolved_workdir", "force_source", "energy_source", "ionic_steps_source", "threshold_source",
             "scientific_warnings", "uncertainty", "quality_status", "newer_force_block_incomplete",
             "recording_error", "scheduler_accepted", "scheduler_request_sent", "submission_state",
+            "submission_performed", "next_action", "next_step", *_SUBMISSION_EVIDENCE,
+            *_frequency_diagnostics(value), *_frequency_diagnostics(document.get("result")),
         })
         value = {"data": selected, "selection": selection}
     raw = _json(value) if path or fields else data.decode()
@@ -249,6 +268,7 @@ def read_result(arguments: dict) -> dict:
 
 
 _CRITICAL = (
+    *_SUBMISSION_EVIDENCE,
     "scheduler_timezone", "estimated_start_time",
     "contract_version", "status", "call_status", "result_status", "handler_executed", "server",
     "canonical_tool", "action", "task_id", "engine", "job_id", "job_ids", "run_id", "task_record_ref",
@@ -269,11 +289,15 @@ _CRITICAL = (
     "task_count", "transport_status", "inspection_level", "escalated_task_ids", "deferred_detail_job_ids",
     "inspection_schema", "classification_counts", "missing_job_ids", "accounting_unavailable",
     "parse_status", "execution_status", "query",
+    "truncated", "character_limit_reached", "start_line", "end_line", "total_lines",
+    "completeness", "artifact_probe_failed", "wsl_workdir", "exit_code", "failure_class",
+    "validation_scope", "scientifically_qualified", "can_promote_to_claim_evidence",
     "can_submit", "check_passed", "submission_state", "recovery_action", "recovery_status",
     "catalog_version", "match_count", "offset", "unavailable_servers", "catalog_changed",
 )
 
 _ROW = (
+    *_SUBMISSION_EVIDENCE,
     "scheduler_timezone", "estimated_start_time", "StartTime", "SubmitTime",
     "persistence_status", "monitor_recording_error", "submission_uncertain", "submission_attempted",
     "id", "name", "server", "tool", "call_with", "schema_version", "site", "task_id", "job_id", "job_ids",
@@ -415,6 +439,7 @@ def _batch_failures(data: dict) -> dict:
 
 def _preview(data: dict, *, snapshot=False) -> dict:
     preview = _pick(data, _CRITICAL, 1536)
+    preview.update(_pick(data, _frequency_diagnostics(data), 1536))
     if "error" not in preview and isinstance(data.get("error"), dict):
         preview["error"] = _error_preview(data["error"])
     if data.get("contract_version") == "chem.mcp.discovery.v1":
@@ -517,12 +542,15 @@ def bounded_reply(reply: types.CallToolResult, *, full_text=False, full_receipt=
     message = dict(**_pick(data, ("status", "result_status"), 128), delivery=delivery)
     compact = _short_reply(message, preview, reply.isError)
     if len(compact.model_dump_json(by_alias=True).encode()) > WIRE_LIMIT:
-        essential = _pick(data, _CRITICAL, 64)
+        # Include JSON quotation marks around 64-character digests.
+        essential = _pick(data, _CRITICAL, 66)
+        essential.update(_pick(data, _frequency_diagnostics(data), 1536))
         if data.get("contract_version") == "chem.mcp.discovery.v1":
             essential.update(_discovery_controls(data))
         essential.update(_batch_progress(data, 256))
         if isinstance(data.get("result"), dict):
-            essential["result"] = _pick(data["result"], _CRITICAL, 64)
+            essential["result"] = _pick(data["result"], _CRITICAL, 66)
+            essential["result"].update(_pick(data["result"], _frequency_diagnostics(data["result"]), 1536))
             essential["result"].update(_batch_progress(data["result"], 256))
             essential["result"].update(_batch_failures(data["result"]))
         essential.update(delivery=delivery, can_promote_to_success=False)

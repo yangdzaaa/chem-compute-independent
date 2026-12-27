@@ -544,6 +544,13 @@ def stats(db):
     return counts
 
 
+def _checked_cells(prefix, line, raw, anchor):
+    cells = json.loads(raw)
+    if anchor != digest(packed([prefix, line, cells])):
+        raise ValueError("changed table row or descriptor")
+    return cells
+
+
 def validate_anchors(db, fp, items):
     if not isinstance(items, list):
         raise ValueError("invalid table anchors")
@@ -556,11 +563,13 @@ def validate_anchors(db, fp, items):
         ):
             raise ValueError("expected table, line and row digest")
         r = db.execute(
-            "SELECT anchor FROM table_rows WHERE fp=? AND ordinal=? AND line=?",
+            """SELECT anchor,cells,descriptor FROM table_rows JOIN paper_tables USING(fp,ordinal)
+               WHERE fp=? AND ordinal=? AND line=?""",
             (fp, a["ordinal"], a["line"]),
         ).fetchone()
         if not r or r[0] != a["anchor"]:
             raise ValueError("wrong table row fingerprint")
+        _checked_cells(digest(packed([fp, r[2]])), a["line"], r[1], r[0])
         validated.append(a)
     return validated
 
@@ -848,6 +857,7 @@ def read(db, record, action, part, other, limit, offset):
     if not table:
         raise ValueError("unknown table ordinal")
     result["table"] = _corrected(json.loads(table[0]), refs)
+    prefix = digest(packed([fp, table[0]]))
     if _formula_tables(db):
         result["mathml_count"] = db.execute(
             "SELECT count(*) FROM math_expressions WHERE fp=? AND tab=?", (fp, part)
@@ -864,7 +874,7 @@ def read(db, record, action, part, other, limit, offset):
             {
                 "ordinal": part,
                 "line": x[0],
-                "cells": json.loads(x[1]),
+                "cells": _checked_cells(prefix, x[0], x[1], x[2]),
                 "anchor": x[2],
                 **(
                     {"excluded_by": excluded[x[2]], "eligible_for_ranking": False}
@@ -915,8 +925,9 @@ def verify(db):
             (fp, n),
         ):
             total += 1
-            if line != total or anchor != digest(packed([prefix, line, json.loads(raw)])):
+            if line != total:
                 raise ValueError("changed table row or descriptor")
+            _checked_cells(prefix, line, raw, anchor)
         if total != json.loads(descriptor)["row_count"]:
             raise ValueError("missing table rows")
     for (meta,) in db.execute(

@@ -24,6 +24,7 @@ from .library_store import (
     VERSION,
     connect,
     embed,
+    embedding_matrix,
     first_passage,
     index_only,
     library_root,
@@ -170,8 +171,10 @@ def _semantic(db: sqlite3.Connection, query: str, where: str, args: list, cap: i
     rows = db.execute(sql, args).fetchall()
     if not rows:
         return {}
-    matrix = np.frombuffer(b"".join(r[1] for r in rows), dtype="<f4").reshape(len(rows), len(q))
+    matrix = embedding_matrix(rows, len(q))
     scores = np.einsum("ij,j->i", matrix, q)
+    if not np.isfinite(scores).all():
+        raise ValueError("non-finite embedding similarity")
     best = np.argsort(-scores, kind="stable")[:cap]
     return {rows[i][0]: float(scores[i]) for i in best if scores[i] >= 0.35}
 
@@ -485,7 +488,7 @@ def _rank(
     limit: int,
     offset: int,
     kind: str,
-) -> tuple[list, str]:
+) -> tuple[list, str, int | None]:
     # Hybrid requests also contain natural-language questions. Keep every term,
     # bounded by the question probe budget and the shared character limit.
     expr = _expression(query, max_terms=40 if mode == "hybrid" else 12)
@@ -549,7 +552,7 @@ def _rank(
             or (names and not rest)
             or terminology.code_variant(query)
         ):
-            return [], mode
+            return [], mode, None
     vector = {}
     model = model_root(db) if mode not in ("lexical", "lsa") else None
     if mode in ("neural", "domain") and model is None:
@@ -683,9 +686,9 @@ def _rank(
     if mode == "hybrid" and not lex and not partial and not linked_text and not focused:
         # Do not return arbitrary vector neighbours for an unsupported question.
         if logits and max(logits.values()) < 0:
-            return [], mode
+            return [], mode, None
         if not logits and not matched:
-            return [], mode
+            return [], mode, None
     result = []
     order = sorted(scores, key=scores.get, reverse=True)
     groups = {}
@@ -725,7 +728,7 @@ def _rank(
             )
             hit["semantic_similarity"] = round(vector[rid], 5)
         result.append(hit)
-    return result, mode
+    return result, mode, offset + limit if offset + limit < len(order) else None
 
 
 def _status(db: sqlite3.Connection) -> dict:
@@ -949,7 +952,7 @@ def search_library(
                             next_offset=offset + limit if offset + limit < len(titles) else None,
                         )
                     else:
-                        hits, actual_mode = _rank(
+                        hits, actual_mode, next_offset = _rank(
                             db,
                             root,
                             other.strip(),
@@ -960,7 +963,8 @@ def search_library(
                             offset,
                             kind,
                         )
-                        task = dict(hits=hits, returned=len(hits), offset=offset, mode=actual_mode)
+                        task = dict(hits=hits, returned=len(hits), offset=offset, mode=actual_mode,
+                                    next_offset=next_offset)
                     task["engine"] = engine
                 elif engine and engine != "ORCA":
                     task = dict(
@@ -1051,17 +1055,16 @@ def search_library(
             history = db.execute(
                 """SELECT seq,created,action,json_extract(payload,'$.rollback') AS rollback
                                   FROM history ORDER BY seq DESC LIMIT ? OFFSET ?""",
-                (limit, offset),
-            )
-            return {**result, "history": [dict(r) for r in history]}
+                (limit + 1, offset),
+            ).fetchall()
+            result["next_offset"] = offset + limit if len(history) > limit else None
+            return {**result, "history": [dict(r) for r in history[:limit]]}
         if action in ("explore", "duplicates", "assertions", "conflicts"):
-            pair_query = action in {"duplicates", "conflicts"}
             rows = scientific.explore(
-                db, action, query, where, args, limit + int(pair_query), offset
+                db, action, query, where, args, limit + 1, offset
             )
-            if pair_query:
-                result["next_offset"] = offset + limit if len(rows) > limit else None
-                rows = rows[:limit]
+            result["next_offset"] = offset + limit if len(rows) > limit else None
+            rows = rows[:limit]
             return {
                 **result,
                 "returned": len(rows),
@@ -1076,9 +1079,11 @@ def search_library(
             rows = db.execute(
                 f"""SELECT r.source AS source_id,count(*) AS records,min(r.id) AS example
                    FROM current r WHERE {where} GROUP BY r.source ORDER BY r.source LIMIT ? OFFSET ?""",
-                (*args, limit, offset),
+                (*args, limit + 1, offset),
             )
             hits = [dict(r) for r in rows]
+            result["next_offset"] = offset + limit if len(hits) > limit else None
+            hits = hits[:limit]
         elif action in ("get", "compare", "science"):
             hits = []
             compared = []
@@ -1140,12 +1145,13 @@ def search_library(
                 WHERE x.id=? AND x.id!=y.id AND x.visibility=y.visibility AND {SAME_PAYLOAD}
                 UNION SELECT value,'shared_reported_result','both' FROM json_each(?))
                 SELECT r.*,a.direction,a.relation FROM adjacent a JOIN current r ON r.id=a.id WHERE {where}
-                ORDER BY a.direction DESC,r.grade DESC,r.id LIMIT ? OFFSET ?""",
-                (query, query, query, json.dumps(shared), *args, limit, offset),
-            )
+                ORDER BY a.direction DESC,r.grade DESC,r.id,a.relation LIMIT ? OFFSET ?""",
+                (query, query, query, json.dumps(shared), *args, limit + 1, offset),
+            ).fetchall()
+            result["next_offset"] = offset + limit if len(rows) > limit else None
             hits = [
                 {**_hit(db, root, r), "relation": r["relation"], "direction": r["direction"]}
-                for r in rows
+                for r in rows[:limit]
             ]
         elif (
             (
@@ -1273,15 +1279,17 @@ def search_library(
                 ]
                 result["mode"] = "structured"
             else:
-                hits, result["mode"] = _rank(
+                hits, result["mode"], result["next_offset"] = _rank(
                     db, root, query.strip(), mode, where, args, limit, offset, kind
                 )
         else:
             order = "r.grade DESC,r.id" if action == "review" else "r.id"
             rows = db.execute(
                 f"SELECT * FROM current r WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
-                (*args, limit, offset),
-            )
+                (*args, limit + 1, offset),
+            ).fetchall()
+            result["next_offset"] = offset + limit if len(rows) > limit else None
+            rows = rows[:limit]
             hits = [_hit(db, root, row) for row in rows]
         response = {**result, "returned": len(hits), "offset": offset, "hits": hits}
         if with_evidence:

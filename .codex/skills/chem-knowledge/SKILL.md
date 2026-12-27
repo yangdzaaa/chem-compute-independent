@@ -17,9 +17,37 @@ description: Use for Chem Compute method and workflow research, local literature
 
 ## 核对主张与证据
 
+知识包资格回执 v3 保留原始证据等级，决策摘要包含方法版本和证据绑定。测试样例和解析回放最多支持工程验证，即使端点和图像摘要齐全也不能据此认定 CI-NEB 已收敛。背景材料仍限于背景用途。旧回执缺少证据等级时，回查原证据再评估。内部审阅、外部发布和科学收敛分别核对。
+
+`knowledge_claim_validate_evidence_record` 只检查字段。下面是本地示例，实际核查用项目记录替换 `record`，也可单独传一个 JSON 文件的 `path`，两者只选一个。
+
+```json mcp=knowledge_claim_validate_evidence_record case=shape-only
+{"server":"knowledge-claim","tool":"knowledge_claim_validate_evidence_record","arguments":{"record":{"evidence_id":"E1","source":"test","result_type":"test","qualification_boundary":"fixture only"}}}
+```
+
+`knowledge_claim_check_claim_boundary` 只筛查英文关键词，`needs_review` 时核对原文和适用条件。即使状态为 `ok`，来源与科学资格仍需另查。
+
+```json mcp=knowledge_claim_check_claim_boundary case=scope-screen
+{"server":"knowledge-claim","tool":"knowledge_claim_check_claim_boundary","arguments":{"claim":"Improved fit in this sample","boundary":"nonequilibrium fixture"}}
+```
+
+保存候选主张时填写非空主张、适用范围和至少一个非空证据 ID。负结果应记录实验 ID、原因与已有的证据 ID。写入前指定新路径，遇到 `local_output_exists` 先核对原文件。
+
 用 `chem-compute claim review --binding` 核对历史结果与当前主张。只有主张明确引用、未标为反证且来源未被拒绝的记录可以计入 `positive_evidence_record_refs`。仅有反证时该列表为空，仍保留全部原始记录供追溯。核对 `max_claim_eligibility` 和 `release_blockers` 后再判断支持范围。批次中最强证据的等级不能代表每条主张的支持等级，草稿也不会因存在强证据自动升级。
 
 ## 检查开发文档索引
+
+只在本人可写的隔离文档树上测试刷新。将示例中的 `/project` 换成测试目录，准备含 `documents` 列表的 `DOC_INDEX.yaml` 和待索引原文。指定 `docs_root` 后，省略 `db` 会在该树的 `.kb/design_kb.sqlite` 建库。可选路径和模型参数无需填写时直接省略，不传空字符串。离线哈希模型用于核对构建、读回和筛选流程，不能据此推断语义相关性。
+
+```json mcp=design_kb_refresh case=isolated-offline
+{"server":"design-kb","tool":"design_kb_refresh","arguments":{"docs_root":"/project","provider":"offline","model":"offline-hash-v1","rebuild_vector_index":true}}
+```
+
+核对同一棵树和模型。只更新文档目录时向量不会刷新。若 `max_chunks` 截断了索引，去掉限额再刷新。若原文或检索字段已变更（`stale_document_content`、`stale_document_metadata`），执行增量刷新，复查所属模块和切片。若存储内容或向量损坏，先保留原库，在新 `db` 路径上用 `full_rebuild=true` 重建并复核。返回 `not_ready`、`degraded` 或未知切片时，先核对库路径、原文和切片 ID，不能据空命中断言功能缺失。
+
+```json mcp=design_kb_verify case=isolated-offline
+{"server":"design-kb","tool":"design_kb_verify","arguments":{"docs_root":"/project","provider":"offline","model":"offline-hash-v1"}}
+```
 
 仅在查找软件实现依据时使用 `design-kb`。将示例中的 `db` 换成项目的设计索引文件。关键词检索无需向量服务，命中后回到原文核对，不能用设计说明判断科学计算是否收敛。
 
@@ -30,6 +58,10 @@ description: Use for Chem Compute method and workflow research, local literature
 语义检索需要与索引相同的 `provider` 和 `model`。如返回 `design_kb_query_failed`，先用 `design_kb_verify` 核对元数据，向量异常时可继续用 `lexical` 查原文。刷新索引后用 `metadata_updated_paths` 核对只改了归属或筛选条件的文档，这类更新可复用原向量。切勿对日常项目做测试性重建。
 
 ## 项目内只读检索
+
+分页时保留查询条件与快照，按 `next_offset` 继续。查看 `history`、`related`、`explore`、`assertions` 等列表时，最后一页的 `next_offset` 为 `null`。检索向量维度不符或含非有限值时，先用 `--mode lexical` 回查原文。表格行或列头与锚点不符时，停止引用该行，在可信快照上核对原表与更正记录。证据被暂缓或版本变化后，用 `--action quality` 核对重新出现的问题。
+
+指南按技能筛选时也遵守 `--limit`，需要完整目录时用 `--list`。按图像序列复算时，反应能须与末帧减首帧一致。离散最高点用于描述采样路径，不能填补缺失的活化能。
 
 本机托管安装的各个版本共用一份资料。需要定位时，用 `chem_compute_call_tool` 调用 `codex-ops` 的 `codex_ops_list_skills`，参数为 `{"filter":"chem-knowledge","limit":1}`。从返回的 `skills[0].path` 所在目录进入 `assets/chemexpert-73`，用共享 Python 运行下方查询。若未命中，核对当前发行清单的 `shared_skills_root` 和项目技能路径。安装目录本身不存放个人索引，无需向各版本复制资料。
 
@@ -93,7 +125,7 @@ Crossref 和 OpenAlex 保留原始 `doi`，比对时使用 `normalized_doi`。Pu
 {"server":"literature-source","tool":"literature_pubmed_summary","arguments":{"term":"PMID:10062328","retmax":1,"timeout_seconds":20}}
 ```
 
-`retmax` 与 `max_results` 默认 1 条，范围 1 到 100 条。`timeout_seconds` 默认 20 秒，范围 1 到 120 秒。PubMed 的检索和摘要共用时间预算。超时、标识冲突或服务错误均不能当作零命中。
+`retmax` 与 `max_results` 默认 1 条，范围 1 到 100 条。`timeout_seconds` 默认 20 秒，范围 1 到 120 秒。PubMed 的检索和摘要共用时间预算。单个元数据响应上限为 8 MiB，超限时缩小查询范围或减少返回条数。超时、重复标识、标识冲突或服务错误均不能当作零命中。
 
 1. 首次使用或库已更新时，用 `{"action":"status"}` 检查主题、条数、基础版本和快照。库缺失时说明缺口，保留可独立完成的工作。
 2. 用简短关键词、DOI、ASE ID 搜索。中文和英文均可，多个条件用空格分隔。程序参数、结构编号优先用 `mode=lexical`。概念拓展使用 `semantic`，说明相似命中需要复核。本地优先显式使用 `--mode lexical`。用 `kind`、`subject`、`source`、`min_level` 缩小范围。

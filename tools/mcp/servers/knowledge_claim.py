@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 
 from chem_mcp_shared import JsonDict, ToolSpec, object_schema
+
+_NONBLANK = {"type": "string", "pattern": r"\S"}
 
 
 def tools() -> list[ToolSpec]:
@@ -18,7 +21,8 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             name="knowledge_claim_validate_evidence_record",
             description="Check evidence record field shape only; does not verify sources, results or scientific qualification.",
-            input_schema=object_schema({"record": {"type": "object"}, "path": {"type": "string"}}),
+            input_schema=object_schema({"record": {"type": "object"}, "path": dict(_NONBLANK)})
+            | {"oneOf": [{"required": ["record"]}, {"required": ["path"]}]},
             handler=knowledge_claim_validate_evidence_record,
         ),
         ToolSpec(
@@ -26,10 +30,10 @@ def tools() -> list[ToolSpec]:
             description="Create a claim candidate JSON packet from text and evidence IDs.",
             input_schema=object_schema(
                 {
-                    "output_path": {"type": "string"},
-                    "claim": {"type": "string"},
-                    "evidence_ids": {"type": "array", "items": {"type": "string"}},
-                    "boundary": {"type": "string"},
+                    "output_path": dict(_NONBLANK),
+                    "claim": dict(_NONBLANK),
+                    "evidence_ids": {"type": "array", "items": dict(_NONBLANK), "minItems": 1},
+                    "boundary": dict(_NONBLANK),
                     "confidence": {"type": "number"},
                 },
                 required=["output_path", "claim", "evidence_ids", "boundary"],
@@ -40,7 +44,7 @@ def tools() -> list[ToolSpec]:
             name="knowledge_claim_check_claim_boundary",
             description="Check whether a claim text contains forbidden finality words without support.",
             input_schema=object_schema(
-                {"claim": {"type": "string"}, "boundary": {"type": "string"}},
+                {"claim": dict(_NONBLANK), "boundary": {"type": "string"}},
                 required=["claim", "boundary"],
             ),
             handler=knowledge_claim_check_claim_boundary,
@@ -50,10 +54,10 @@ def tools() -> list[ToolSpec]:
             description="Create a negative-result packet for failed or non-confirming evidence.",
             input_schema=object_schema(
                 {
-                    "output_path": {"type": "string"},
-                    "experiment_id": {"type": "string"},
-                    "reason": {"type": "string"},
-                    "evidence_ids": {"type": "array", "items": {"type": "string"}},
+                    "output_path": dict(_NONBLANK),
+                    "experiment_id": dict(_NONBLANK),
+                    "reason": dict(_NONBLANK),
+                    "evidence_ids": {"type": "array", "items": dict(_NONBLANK)},
                 },
                 required=["output_path", "experiment_id", "reason"],
             ),
@@ -135,13 +139,15 @@ def knowledge_claim_check_claim_boundary(arguments: JsonDict) -> JsonDict:
     boundary = str(arguments["boundary"])
     lower = claim.lower()
     forbidden = [
-        word for word in ["proved", "proves", "definitive", "final conclusion"] if word in lower
+        word for word in ["proved", "proves", "definitive", "final conclusion"]
+        if re.search(rf"\b{word}\b", lower)
     ]
-    boundary_ok = bool(boundary.strip()) and not any(
-        word in boundary.lower() for word in ["none", "unknown"]
-    )
+    boundary_ok = bool(boundary.strip()) and not re.search(r"\b(none|unknown)\b", boundary, re.I)
     status = "ok" if not forbidden and boundary_ok else "needs_review"
-    return {"status": status, "forbidden_finality_terms": forbidden, "boundary_ok": boundary_ok}
+    return {
+        "status": status, "forbidden_finality_terms": forbidden, "boundary_ok": boundary_ok,
+        "validation_scope": "english_keyword_screen", "scientifically_qualified": False,
+    }
 
 
 def knowledge_claim_negative_result_pack(arguments: JsonDict) -> JsonDict:
