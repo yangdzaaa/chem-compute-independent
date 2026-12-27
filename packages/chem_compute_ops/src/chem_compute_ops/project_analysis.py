@@ -76,14 +76,57 @@ class ProjectAnalysisService:
                 raise ValueError("source_changed_during_analysis_read")
         return raw, hashlib.sha256(raw).hexdigest()
 
+    def _task_source(self, request, *, digest=None):
+        """Bind explicit task selections before numerical work or cache lookup."""
+        task_id = request["task_id"]
+        record = self.read_task(task_id) if task_id and self.read_task else None
+        if not record:
+            raise ValueError("analyzed_project_task_required")
+        result = (record.get("operation_results") or {}).get("analyze") or {}
+        parsed = result.get("analysis_result") or (result.get("result") or {}).get("parsed") or {}
+        for key, expected in (("task_id", task_id), ("calculation_id", record.get("calculation_id"))):
+            ids = {item.get(key) for item in (record, result, parsed) if item.get(key)}
+            if expected:
+                ids.add(expected)
+            if len(ids) > 1:
+                raise ValueError("task_analysis_identity_mismatch")
+        engines = {v for v in ((record.get("context") or {}).get("engine"), parsed.get("engine"),
+                               request.get("engine")) if v and v != "unknown"}
+        if len(engines) > 1:
+            raise ValueError("task_engine_mismatch")
+        outputs = {}
+        for manifest in (record.get("output_identity"), result.get("output_identity")):
+            for name, item in (manifest or {}).items():
+                if not isinstance(item, dict) or not item.get("sha256"):
+                    continue
+                if name in outputs and outputs[name] != item["sha256"]:
+                    raise ValueError("task_output_identity_mismatch")
+                outputs[name] = item["sha256"]
+        if request["operation"] == "from_task":
+            segment = (parsed.get("current_segment") or parsed.get("log_scope") or {}).get("segment_index")
+            if request.get("segment_index", segment) != segment:
+                raise ValueError("task_segment_mismatch")
+            digest = parsed.get("source_sha256")
+            if digest and outputs and digest not in outputs.values():
+                raise ValueError("task_output_identity_mismatch")
+        elif not digest or digest not in outputs.values():
+            raise ValueError("task_output_identity_mismatch")
+        binding = {"task_id": task_id, "engine": next(iter(engines), None),
+                   "task_analysis_id": record.get("analysis_id"), "calculation_id": record.get("calculation_id")}
+        return binding, record, result, parsed
+
     def _grid(self, request):
-        if request.get("grid"):
+        if request.get("grid") is not None:
+            if request.get("field_path") or "task_id" in request:
+                raise ValueError("field_source_requires_one_verified_file_or_inline_grid")
             grid = dict(request["grid"])
         else:
             path = request["field_path"]
             with self.files.open_binary(path) as stream:
                 grid = self.field_registry.read_field(path, stream,
                     component=request.get("component"), max_points=request.get("max_points", 2_000_000))
+            if "task_id" in request:
+                grid["project_task"] = self._task_source(request, digest=grid["source_sha256"])[0]
         if "scalar_unit" in request:
             unit = request["scalar_unit"].strip()
             if unit.lower() in {"", "unknown", "not provided"}:
@@ -199,13 +242,9 @@ class ProjectAnalysisService:
             result = assess_paths(request.get("parameters") or {}, read)
             return self._finish(request, {**result, "engine": engine})
         if operation == "from_task":
-            record = self.read_task(request["task_id"]) if self.read_task else None
-            if not record:
-                raise ValueError("analyzed_project_task_required")
-            result = (record.get("operation_results") or {}).get("analyze") or {}
-            parsed = result.get("analysis_result") or (result.get("result") or {}).get("parsed") or {}
+            task, record, result, parsed = self._task_source(request)
             cclib = parsed.get("cclib") or {}
-            data = cclib.get("data", cclib)
+            data = dict(cclib.get("data", cclib))
             family = parsed.get("family_evidence") or {}
             if family.get("counterpoise_detected") or "oniom_gridpoints" in family or parsed.get("energy_scope")=="qmmm":
                 data = {**data, "energy_scope":"fragment_or_layer"}
@@ -213,7 +252,7 @@ class ProjectAnalysisService:
                 data = {**data, "printed_electronic": parsed["printed_electronic"]}
             if not data.get("atomcoords"):
                 raise ValueError("task_complete_scientific_arrays_unavailable_reanalyze_or_import_output")
-            document = molecular.result_document(data, engine=(record.get("context") or {}).get("engine", request.get("engine", "unknown")),
+            document = molecular.result_document(data, engine=task["engine"] or "unknown",
                 source={"task_id": request["task_id"], "task_analysis_id": record.get("analysis_id"),
                     "segment_index": (parsed.get("current_segment") or parsed.get("log_scope") or {}).get("segment_index"),
                     "calculation_id": record.get("calculation_id"),
@@ -225,14 +264,18 @@ class ProjectAnalysisService:
         if operation == "import":
             path, engine = request["source_path"], request["engine"]
             raw, digest = self._source(path)
+            task = self._task_source(request, digest=digest)[0] if "task_id" in request else {}
             version, reader = self.readers[engine]
             # Content + reader version identifies reuse; unchanged import never reruns a parser.
-            key = molecular.identity([digest, engine, version, path, request.get("segment_index")])
+            key = molecular.identity([digest, engine, version, path, request.get("segment_index"), task])
 
             def parse():
                 parsed = reader(path, raw, **({"segment_index": request["segment_index"]} if request.get("segment_index") is not None else {}))
+                source = parsed["source"]
+                if source.get("sha256", digest) != digest or source.get("path", path) != path:
+                    raise ValueError("analysis_source_identity_mismatch")
                 return molecular.result_document(parsed["data"], engine=engine,
-                    source={"path": path, "sha256": digest, "parser_version": version, **parsed["source"]})
+                    source={"path": path, "sha256": digest, "parser_version": version, **source, **task})
 
             document, reused = self._cached_projection("molecular-analysis", key, parse)
             if request.get("output_path"):
@@ -263,9 +306,19 @@ class ProjectAnalysisService:
                 result = scalar_analysis.isosurface(grid, mapping=self._grid(request["mapping"]) if request.get("mapping") else None, **parameters)
             else:
                 result = getattr(scalar_analysis, {"slice": "slice_grid"}.get(operation, operation))(grid, **parameters)
+            if grid.get("project_task") and not request.get("grid"):
+                result["project_task"] = grid["project_task"]
             if operation == "profile" and request.get("plot_path"):
                 if any(p["y"] is not None for p in result["points"]):
                     plot = plot_from_profile(result, grid)
+                    # A Gaussian Cube reader also serves ORCA and xTB fields.
+                    source = plot.datasets[0].source
+                    if grid.get("format") == "gaussian_cube":
+                        source.engine = request.get("engine")
+                    if "task_id" in request:
+                        task = grid["project_task"]
+                        source.task_id, source.task_analysis_id = task["task_id"], task["task_analysis_id"]
+                        source.calculation_id, source.engine = task["calculation_id"], task["engine"]
                     result["plot"] = self._save_plot(request, plot)
                 else:
                     result["plot"] = {"status": "blocked", "reason": "profile_outside_field"}
@@ -426,6 +479,11 @@ class ProjectAnalysisService:
         else:
             raw, digest = None, None
         source_descriptor = {"kind": "wavefunction", **(request.get("source_descriptor") or {})}
+        task = self._task_source(request, digest=digest)[0] if "task_id" in request else None
+        if "projectTask" in source_descriptor:
+            raise ValueError("task_binding_requires_project_record")
+        if task:
+            source_descriptor["projectTask"] = task
         if not isinstance(source_descriptor.get("context", {}), dict):
             raise ValueError("native_source_context_invalid")
         if raw is not None and (
@@ -452,6 +510,8 @@ class ProjectAnalysisService:
                 result = multiwfn_backend.inspect_wavefunction(source)
                 result["sourcePath"] = request["source_path"]
                 result["sourceName"] = Path(request["source_path"]).name
+                if task:
+                    result["project_task"] = task
                 return self._finish(request, result)
             if source is not None:
                 source_descriptor["sourcePath"], source_descriptor["sourceRevision"] = str(source), digest
@@ -515,7 +575,11 @@ class ProjectAnalysisService:
             source_descriptor = snapshot_descriptors(source_descriptor)
             companions = dict(request.get("companions") or {})
             for key, specification in list(companions.items()):
+                if not isinstance(specification, dict) or "project_path" not in specification:
+                    raise ValueError("native_companion_requires_project_path")
                 if isinstance(specification, dict) and "project_path" in specification:
+                    if "path" in specification or "sourcePath" in specification:
+                        raise ValueError("native_material_conflicting_paths")
                     target, revision = snapshot(specification["project_path"])
                     if any(specification[field] != revision for field in ("sourceRevision", "revision") if field in specification):
                         raise ValueError("native_material_revision_mismatch")
@@ -559,6 +623,8 @@ class ProjectAnalysisService:
                 "source": source_descriptor, "companions": companions, "parameters": parameters,
                 "analysis_parameters": analysis_parameters,
                 "_backend_identity": backend}, workspace=work / "native")
+            if task:
+                outcome["project_task"] = task
             if outcome.get("native_artifact_paths"):
                 directory = request.get("artifact_directory") or "04_分析/" + outcome["analysis_id"].replace(".", "_")[:30]
                 from chem_compute_ops.project_file_store import ProjectFileError

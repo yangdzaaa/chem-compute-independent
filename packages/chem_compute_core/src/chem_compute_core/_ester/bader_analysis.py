@@ -179,7 +179,9 @@ def run_bader_native(executable, work, plan, atom_count, budget, env, progress=N
     dialogue = BaderDialogue(plan, atom_count); pending = queue.Queue(); output = bytearray()
     process = start_multiwfn([str(executable), 'source.fchk'], resources=resources, cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     job = _windows_owned_job(process, budget); scanner = NativeProgressScanner(progress)
-    usage=dict(pid=process.pid,hardBudgetBytes=budget,windowsJobAttached=job is not None,limitType='JOB_OBJECT_LIMIT_PROCESS_MEMORY',killOnJobClose=job is not None)
+    usage=dict(pid=process.pid,windowsJobAttached=job is not None,killOnJobClose=job is not None)
+    if job is not None:
+        usage.update(hardBudgetBytes=budget,limitType='JOB_OBJECT_LIMIT_PROCESS_MEMORY')
     def sample_memory():
         if os.name!='nt': return
         import ctypes
@@ -227,13 +229,16 @@ def run_bader_native(executable, work, plan, atom_count, budget, env, progress=N
 
 def parse_bader(output, metadata, reference, plan):
     """Parse complete native basin evidence, not .chg or normalized charge alone."""
+    from .wavefunction_analysis import SYMBOLS, native_spin_electrons
     header = re.search(r'Total/Alpha/Beta electrons:\s*('+NUMBER+r')\s*('+NUMBER+r')\s*('+NUMBER+r')', output)
-    if not header or abs(_number(header[1])-reference['expectedElectronCount']) > 1e-6 or abs(_number(header[2])+_number(header[3])-_number(header[1])) > 1e-6:
+    alpha, beta = native_spin_electrons(header, metadata, 'bader-native-electrons', 1e-6)
+    if abs(alpha+beta-reference['expectedElectronCount']) > 1e-6:
         raise OrbitalError('bader-native-electrons', 'Native loaded electron count disagrees with the immutable all-electron source.')
-    if not re.search(r'Integrate[^\n]*exact refinement|Integrate and meantime refine basin boundary|exact refinement of basin boundary', output, re.I):
+    # The exact refinement menu entry alone is printed for all three choices.
+    if not re.search(r'Integrate[^\n]*exact refinement|Integrate and meantime refine basin boundary|exact refinement of basin boundary', output, re.I) or not re.search(r'Integrating grids at basin boundary.*?Basin boundary has been updated', output, re.S | re.I):
         raise OrbitalError('bader-integration', 'Native exact boundary refinement was not confirmed.')
-    grids = re.findall(r'Number of points in X,Y,Z\s*(?:is|:)\s*(\d+)\s+(\d+)\s+(\d+)(?:\s+Total:\s*\d+)?\s*$', output, re.M)
-    if not grids or list(map(int, grids[-1])) != plan['dimensions']:
+    grids = re.findall(r'Number of points in X,Y,Z\s*(?:is|:)\s*(\d+)\s+(\d+)\s+(\d+)(?:\s+Total:\s*(\d+))?\s*$', output, re.M)
+    if not grids or list(map(int, grids[-1][:3])) != plan['dimensions'] or (grids[-1][3] and int(grids[-1][3]) != math.prod(plan['dimensions'])):
         raise OrbitalError('bader-grid-proof', 'Native grid dimensions differ or are unconfirmed.')
     for label,key in [('Coordinate of origin in X,Y,Z is','originBohr'),('Grid spacing in X,Y,Z is','spacingBohr')]:
         found=re.findall(re.escape(label)+r'\s+('+NUMBER+r')\s+('+NUMBER+r')\s+('+NUMBER+r')\s+Bohr',output)
@@ -289,13 +294,16 @@ def parse_bader(output, metadata, reference, plan):
         if index in target:
             raise OrbitalError('bader-normalization', 'Duplicate normalized atom/basin identity.')
         target[index] = (row[2], _number(row[3]))
-    from .wavefunction_analysis import SYMBOLS
+        # Multiwfn prints Vol(rho>0.001), in Bohr^3, in both tables.
+        target[index] += (_number(row[4]),)
     atoms = []; seen_atoms = set(); native_mapping={}
     for basin_id,source_index,element in re.findall(r'Attractor\s+(\d+)\s+corresponds to atom\s+(\d+)\s*\(\s*([A-Za-z]+)\s*\)',output):
         basin_id=int(basin_id)
         if basin_id in native_mapping:
             raise OrbitalError('bader-atom-map','Duplicate native attractor/atom correspondence.')
         native_mapping[basin_id]=(int(source_index),element)
+    if native_mapping.keys() - basins.keys():
+        raise OrbitalError('bader-atom-map', 'Native attractor mapping contains an unintegrated basin.')
     # A sampled nuclear maximum must lie within its own grid voxel. This is a
     # bounded unique proximity proof, not an unconditional nearest-atom mapping.
     radius = math.sqrt(sum(x*x for x in plan['spacingBohr']))+1e-7
@@ -305,9 +313,12 @@ def parse_bader(output, metadata, reference, plan):
         if len(candidates) > 1:
             raise OrbitalError('bader-atom-map', 'Attractor lies within multiple nuclear grid neighborhoods.')
         if not candidates:
+            if basin_id in native_mapping:
+                raise OrbitalError('bader-atom-map', 'Native atomic attractor lies more than one grid diagonal from every nucleus. Its atomic assignment is unverified.')
             if basin_id not in nna_charges or abs(nna_charges[basin_id][1]+basin['electronPopulation']/ratio) > 2e-5:
                 raise OrbitalError('bader-nna', 'Non-atomic basin lacks native NNA identity/charge evidence; it was not assigned to a nearby atom.')
-            if basin_id in native_mapping:raise OrbitalError('bader-nna','Native nuclear mapping contradicts non-nuclear basin identity.')
+            if abs(nna_charges[basin_id][2]-basin['vdWVolumeBohr3']) > 1e-5:
+                raise OrbitalError('bader-normalization', 'Native non-nuclear volumes disagree.')
             basin.update(role='non-nuclear', referenceCharge=0., netCharge=-basin['electronPopulation'],mappingEvidence='native-nna-and-nonnuclear-position')
             continue
         index = candidates[0]; source_index = index+1; element = SYMBOLS[metadata['atoms'][index]['atomicNumber']]
@@ -316,6 +327,8 @@ def parse_bader(output, metadata, reference, plan):
         seen_atoms.add(source_index); nuclear = reference['referenceCharges'][index]; population = basin['electronPopulation']; value = nuclear-population
         if abs(nuclear-population/ratio-atom_charges[source_index][1]) > 2e-5:
             raise OrbitalError('bader-atom-map', 'Raw population, nuclear reference and native normalized charge disagree for an atom.')
+        if abs(atom_charges[source_index][2]-basin['vdWVolumeBohr3']) > 1e-5:
+            raise OrbitalError('bader-normalization', 'Native atomic volumes disagree with the mapped basin volumes.')
         basin.update(role='atomic', sourceIndex=source_index, atomId=f'a{source_index}', referenceCharge=nuclear, netCharge=value,mappingEvidence='native-atom-and-voxel')
         atoms.append(dict(atomId=f'a{source_index}', sourceIndex=source_index, element=element, value=value, electronPopulation=population, referenceCharge=nuclear, basinIds=[basin_id]))
     if seen_atoms != set(range(1, len(metadata['atoms'])+1)) or set(atom_charges) != seen_atoms or set(nna_charges) != {i for i, b in basins.items() if b['role'] == 'non-nuclear'}:
@@ -340,5 +353,5 @@ def parse_bader(output, metadata, reference, plan):
                 bader=dict(electronRepresentation='all-electron', referenceConvention='nuclear-charge', basins=list(basins.values()), unassigned=unassigned, boundary=boundary,
                            expectedElectronCount=expected, integratedElectronCount=total, electronResidual=expected-total,
                            chargeIncludingNonAtomicBasins=sum(reference['referenceCharges'])-total,
-                           normalizationFactor=factor, nativeNormalizedCharges=[dict(sourceIndex=i, value=q) for i, (_, q) in sorted(atom_charges.items())],
+                           normalizationFactor=factor, nativeNormalizedCharges=[dict(sourceIndex=i, value=q) for i, (_, q, _) in sorted(atom_charges.items())],
                            grid=plan, integrationMethod='mixed-exact', scientificAcceptance='pending-native-calibration'))

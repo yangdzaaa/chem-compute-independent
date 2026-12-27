@@ -14,13 +14,13 @@
       "module": "bader_analysis",
       "upstream_path": "desktop/chemistry/bader_analysis.py",
       "upstream_sha256": "a5f671c5874f9f7d7bbdc1ae92f57fd8d145f6a827969a01891713011470e538",
-      "integrated_sha256": "6776ed42fd0ef69408066aaf846efca64c06db14fd614e03198762da24c5c998"
+      "integrated_sha256": "0ab269532be5927c291a61324f59f58246f4dbdc5f13648d676a6c43e2e1e5a2"
     },
     {
       "module": "excitation_analysis",
       "upstream_path": "desktop/chemistry/excitation_analysis.py",
       "upstream_sha256": "76719f884614a023e62a2963cbe8fa81c54f599d0993178ead61512c40958ea2",
-      "integrated_sha256": "57a9e25e567cc337a446ebc19561394ad6b5fcf06043ed13d9267ec2ea77e565"
+      "integrated_sha256": "24247b36852ee44f8042148b6ae21769ea99bf3aba52d97ead9d481ab638f688"
     },
     {
       "module": "grid_generation",
@@ -98,7 +98,7 @@
       "module": "wavefunction_analysis",
       "upstream_path": "desktop/chemistry/wavefunction_analysis.py",
       "upstream_sha256": "b5287ba4b1606136a7992192782cb73c3e02d52478a95f352e2bea6c510921eb",
-      "integrated_sha256": "dec2774b16448b7093ad31f9915a84c46cdbfb225ddfee497096a80ac379db0c"
+      "integrated_sha256": "6281cb3077d04e8698b07dc1429c27b3bb628f5865f625984f7325d16875a389"
     },
     {
       "module": "wavefunction_prerequisites",
