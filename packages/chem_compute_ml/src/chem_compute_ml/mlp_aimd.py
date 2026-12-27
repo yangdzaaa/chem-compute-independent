@@ -10,6 +10,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, FiniteFloat, TypeAdapter
 
+from chem_compute_ml.local_worker import finite_json_number
 from chem_compute_ml.mlp_fitting_data import (
     SHA256,
     MlpElectronicState,
@@ -87,10 +88,6 @@ def _geometry(raw):
     )
 
 
-def _finite_quantity(value):
-    return type(value) in (int, float) and math.isfinite(value)
-
-
 def _verify_label(frame, label, mapped):
     import numpy as np
     from ase.geometry import find_mic
@@ -117,7 +114,7 @@ def _verify_label(frame, label, mapped):
     for vectors in (label["forces_ev_per_angstrom"], mapped):
         if not isinstance(vectors, (list, tuple)) or any(
             not isinstance(vector, (list, tuple))
-            or not all(_finite_quantity(value) for value in vector)
+            or not all(map(finite_json_number, vector))
             for vector in vectors
         ):
             raise MlpError("aimd_label_invalid_force_component", label["frame_id"])
@@ -225,7 +222,7 @@ def import_aimd_labels(
             or label["energy_kind"] != report["energy_kind"]
         ):
             raise MlpError("aimd_label_method_or_scf_mismatch", frame_id)
-        if not _finite_quantity(label["energy_ev"]):
+        if not finite_json_number(label["energy_ev"]):
             raise MlpError("aimd_label_invalid_energy", frame_id)
         origin = source.get("trajectory_id") or source["task_ref"]
         if planned is not None:

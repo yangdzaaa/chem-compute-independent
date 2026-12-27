@@ -569,8 +569,10 @@ Supply bindings for `accepted` only. A partial import can feed the next step
 for the returned frames. Reconcile outstanding IDs before requesting more DFT.
 
 When `scf_status` is `converged`, any explicit `electronic_converged` must be
-true. Supply finite JSON numbers for total energy in eV and every raw and
-mapped force component in eV/angstrom. For a conflicting SCF flag or an
+true. Total energy in eV and each raw and mapped force component in
+eV/angstrom must be JSON numbers within finite floating-point range.
+An oversized integer triggers the same invalid energy or force response
+as other invalid quantities. For a conflicting SCF flag or an
 invalid quantity, check the native log, regenerate the bind report and pin
 its new digest before retrying. Do not coerce booleans or numeric strings.
 Re-import old reports to apply these checks. Keep the native log hash as

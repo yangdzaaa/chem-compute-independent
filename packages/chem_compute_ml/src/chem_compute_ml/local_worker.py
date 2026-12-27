@@ -624,9 +624,15 @@ def _run_payload(payload: Any) -> Any:
     return _evaluate(payload)
 
 
-def finite_json_number(value):
+def finite_json_number(value: object) -> bool:
     # JSON booleans compare equal to 0 and 1, but are not measured quantities.
-    return type(value) in (int, float) and math.isfinite(value)
+    if type(value) is not int and type(value) is not float:
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        # JSON integers can exceed the range of the worker's floating-point values.
+        return False
 
 
 def _read_checkpoint(checkpoint, key, *, record_stress=False):

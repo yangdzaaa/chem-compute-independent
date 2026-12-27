@@ -25,7 +25,7 @@ class MlpInput(BaseModel):
 class MlpError(ValueError):
     """A domain rejection with a stable error code for callers."""
 
-    def __init__(self, code, detail=None):
+    def __init__(self, code: str, detail: object = None) -> None:
         self.code = code
         self.detail = detail
         super().__init__(f"{code}: {detail}" if detail is not None else code)
