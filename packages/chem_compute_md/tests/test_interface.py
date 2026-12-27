@@ -98,7 +98,11 @@ def test_segments(tmp_path):
     paths = []
     for i, segment in enumerate([traj[:2], traj[1:]]):
         paths.append(str(tmp_path / f"{i}.xtc"))
-        segment.save(paths[-1])
+        # Trajectory.save restarts the XTC step counter for each slice.
+        # This fixture saves every step, once per ps, across the restart.
+        with md.open(paths[-1], "w") as stream:
+            stream.write(segment.xyz, time=segment.time, step=segment.time.astype(np.int32),
+                         box=segment.unitcell_vectors)
     result = analyze_segments(paths, str(tmp_path / "top.gro"), discard_ps=0, stride=1, **data)
     assert result["frames"] == 4
     assert result["duplicates_removed"] == 1
