@@ -678,13 +678,18 @@ def align(rows, *, allow_pending_references=False):
                 raise ValueError("missing_finite_energy")
             if ml["force_basis"] != "raw":
                 raise ValueError("ranking_requires_raw_vectors")
+            mask = dft["active_mask"]
+            constraints = (
+                {"active_mask": mask, "mask_basis": row["mask_basis"]}
+                if any(len(set(flags)) > 1 for flags in mask) else mask
+            )
             common = dict(
                 comparison_group=name,
                 candidate_id=key,
                 status="ok",
                 geometry=dft["geometry"],
                 geometry_sha256=digest(dft["geometry"]),
-                constraints_sha256=digest(dft["active_mask"]),
+                constraints_sha256=digest(constraints),
                 force_basis="raw",
             )
             metadata = {k: row[k] for k in ("parent_id", "metal", "adsorbate", "facet") if k in row}

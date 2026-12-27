@@ -18,8 +18,14 @@ from typing import Any, cast
 from chem_compute_core.file_output import publish_new_bytes
 from chem_compute_core.local_process import local_science_environment, run_local_process
 
+from chem_compute_ml.json_records import parse_json_record
 from chem_compute_ml.local_catalog import read_catalog, select_local_model, verify_recipe
-from chem_compute_ml.local_worker import artifact_stats, optimizer_constraints, read_ase_frames
+from chem_compute_ml.local_worker import (
+    artifact_stats,
+    finite_json_number,
+    optimizer_constraints,
+    read_ase_frames,
+)
 
 LOCAL_FIELDS = {
     "execution_site": {"type": "string", "enum": ["local", "remote"]},
@@ -725,8 +731,8 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         }
     )
     try:
-        computed = json.loads(completed.stdout)
-    except ValueError:
+        computed = parse_json_record(completed.stdout)
+    except (ValueError, RecursionError):
         computed = None
     if not isinstance(computed, dict):
         return {**result, "status": "failed", "blockers": ["local_worker_invalid_json"]}
@@ -775,13 +781,13 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
     for index, (row, atoms) in enumerate(zip(rows, frames, strict=True)):
         energy, forces = row["energy_ev"], row["forces_ev_per_angstrom"]
         if (
-            not math.isfinite(energy)
+            not finite_json_number(energy)
             or len(forces) != len(atoms)
-            or any(len(force) != 3 or not all(math.isfinite(x) for x in force) for force in forces)
+            or any(len(force) != 3 or not all(map(finite_json_number, force)) for force in forces)
         ):
             raise ValueError("local_worker_invalid_energy_or_forces")
         energies.append(energy)
-        row["force_max_ev_per_angstrom"] = max(math.sqrt(sum(x * x for x in f)) for f in forces)
+        row["force_max_ev_per_angstrom"] = max(math.hypot(*f) for f in forces)
         geometry = row["geometry"]
         row_symbols, row_pbc = atoms.get_chemical_symbols(), atoms.pbc.tolist()
         if geometry["species"] != row_symbols or geometry["pbc"] != row_pbc:
@@ -794,8 +800,8 @@ def _local_inference(arguments: dict[str, Any], *, relax: bool) -> dict[str, Any
         ):
             raise ValueError("local_worker_invalid_geometry")
         if arguments.get("record_stress"):
-            stress = np.asarray(row.get("stress_tensile_ev_per_angstrom3"), dtype=float)
-            if stress.shape != (6,) or not np.isfinite(stress).all():
+            stress = row.get("stress_tensile_ev_per_angstrom3")
+            if not isinstance(stress, list) or len(stress) != 6 or not all(map(finite_json_number, stress)):
                 raise ValueError("local_mlip_invalid_tensile_stress")
         initial = atoms.copy()
         if scan and not relax:

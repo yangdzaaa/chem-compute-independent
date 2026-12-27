@@ -141,7 +141,10 @@ def test_upet_unconditioned_molecule_rejects_charge_and_open_shell():
             )
 
 
-@pytest.mark.parametrize("bad", ["nan", "shape", "missing_stress", "free_energy", "missing_pbc"])
+@pytest.mark.parametrize("bad", [
+    "nan", "shape", "missing_stress", "free_energy", "missing_pbc",
+    "boolean_energy", "boolean_force", "boolean_stress", "invalid_time",
+])
 def test_bad_checkpoint_rejected_then_repaired_without_violating_budget(batch, tmp_path, bad):
     batch["record_stress"] = True
     first = local_worker._run_payload(batch)
@@ -150,6 +153,14 @@ def test_bad_checkpoint_rejected_then_repaired_without_violating_budget(batch, t
     record = json.loads(envelope["record"])
     if bad == "nan":
         record["energy_ev"] = np.nan
+    elif bad == "boolean_energy":
+        record["energy_ev"] = False
+    elif bad == "boolean_force":
+        record["forces_ev_per_angstrom"][1][2] = True
+    elif bad == "boolean_stress":
+        record["stress_tensile_ev_per_angstrom3"][0] = False
+    elif bad == "invalid_time":
+        record["wall_seconds"] = np.inf
     elif bad == "shape":
         record["forces_ev_per_angstrom"][0] = [0]
     elif bad == "free_energy":

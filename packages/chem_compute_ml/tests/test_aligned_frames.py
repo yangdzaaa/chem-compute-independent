@@ -83,6 +83,27 @@ def call(monkeypatch):
     return run
 
 
+@pytest.mark.parametrize("value", [True, "1.0"])
+def test_force_components_require_numbers_before_numpy_conversion(call, value):
+    args = batch()
+    args["aligned_frames"][0]["dft"]["forces_ev_per_angstrom"][0][0] = value
+    report = call(args)
+    assert report["aligned"]["frames"][0]["reason"] == "nonnumeric_force_component"
+    assert report["status"] != "ok"
+
+
+def test_same_partial_mask_requires_same_basis_across_models(call):
+    args = batch()
+    for row in args["aligned_frames"]:
+        row["dft"]["active_mask"][1] = row["ml"]["active_mask"][2] = [0, 1, 0]
+        row["mask_basis"] = "direct"
+    assert call(args)["status"] == "ok"
+    args["aligned_frames"][1]["mask_basis"] = "cartesian"
+    report = call(args)
+    assert report["aligned"]["frames"][1]["reason"] == "inconsistent_reference_across_weights"
+    assert not report["comparisons"]
+
+
 def test_candidate_support(call):
     args = batch()
     for row in args["aligned_frames"]:

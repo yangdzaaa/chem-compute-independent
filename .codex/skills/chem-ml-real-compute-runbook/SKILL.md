@@ -21,6 +21,35 @@ Use the MCP `task_id` and `task_record_ref` for continuation. Query existing rec
 
 Use `chem_compute_project_*` or the applicable domain tool first for every ML operation. Discover live `ml-data`, `ml-train`, and `mlip` schemas with `chem_compute_list_tools` and invoke domain tools through `chem_compute_call_tool`. Follow the same-operation SSH fallback rule in `chem-real-compute-orchestration` when the applicable call cannot complete the task.
 
+## Verify input files
+
+Bind absolute project paths. Keep output outside the input glob. Fit each method and reference separately.
+
+```json mcp=ml_data_inspect_jsonl_dataset case=frame_labels
+{"path":"/project/dataset/cp2k.jsonl","required_keys":["energy","energy_unit","force_unit","parent_id","forces","source_receipt"]}
+```
+
+```json mcp=ml_data_freeze_manifest case=frame_labels
+{"dataset_path":"/project/dataset","output_path":"/project/labels.json","glob":"*.jsonl"}
+```
+
+Inspect `invalid_lines` (one-based) and `missing_required`. The reader skips blank lines and counts valid UTF-8 objects with unique keys and finite numbers. Correct malformed rows at source. Missing keys, an empty dataset or any invalid lines preclude a clean result. Missing directories, empty matches and symlink inputs block freezing. Verify every file hash, label unit and group assignment separately. Local MLIP rejects malformed cached numbers, including Boolean force components. A zero new-frame budget can identify a rejected checkpoint. Retry with a positive budget to recompute it.
+
+Aligned comparisons require numeric raw force components in eV/Å. Keep `mask_basis` consistent across weights for each partially constrained reference. Equal flags can represent different free directions on a skew cell. For explanation replay preserve the sample IDs, numeric labels, fold types and finite predictions from the original fit.
+
+## Controlled MLIP manifest
+
+Treat `mlip_probe_python_unavailable` as a missing probe interpreter. Verify the selected interpreter independently before use. A completed process with a missing or invalid final JSON object fails receipt validation even when the manifest exists. A partially failed batch retains its result with status `partial`. Inspect affected rows before reuse.
+
+Check the live remote runtime first. A registered weight alone does not prove that its interpreter exists. Discover `mlip` schemas with `execution_mode="controlled"`. Use the top-level fields of `chem_compute_call_tool` for the first two steps.
+
+1. Build `decision_context` from persistent admission. Supply `_ref`, `_version` and `_sha256` for each of `research_decision_package`, `method_decision` and `modeling_decision`. Include aligned `parameter_decision_set_refs`, `parameter_decision_set_versions`, `parameter_decision_set_sha256`, then `task_graph_ref`, `task_node_ref`, `task_center_admission_ref`, `state_center_snapshot_ref` and `state_center_snapshot_sha256`.
+2. Keep one `execution_binding.attempt_ref` with stable admitted `authorization_ref`, `input_refs` and `input_sha256`. Set a distinct `action_id` per stage and the matching `action_kind`. Keep target, project root, project lease path and authorized operation in domain arguments. If readback fails, reconcile admission first.
+3. For `prepare`, call `mlip_prepare_batch_manifest` with nonempty absolute `structures`, a fresh `manifest_path`, selected `model`, `weight_ref` and `operation`. Check `result.task_count`. Pin `result.manifest_sha256` as `manifest_sha256` on subsequent reads and submission. Verify structure hashes separately. Check `mlip_batch_status`. For `submit`, call `mlip_submit_batch` without `structures` only for an unrun manifest.
+4. Inspect the summary via `mlip_collect_batch_results` with `observe`. For `collect`, bind verified `artifact_refs` from observed results. Check counts, failures, model, units and convergence before use. On hash mismatch, existing results/summary or a busy marker, reconcile the original run before continuing. Never retry blindly or remove an earlier run.
+
+For a prepared batch, supplied model, weight, operation, steps and force threshold must match the manifest. A changed selection needs a fresh manifest. If the worker interpreter is missing, restore the configured environment before retrying. MatGL uses the configured `CHEM_MLIP_MATGL_LIBRARY_PATH` when present.
+
 ## Ordinary Work: assist and reproducible
 
 用 `ml_train_inspect_metrics` 读单个 JSON 对象或其 `metrics` 对象。例如将 `{"metrics":{"rmse":0.02,"mae":0.01}}` 保存为项目中的 metrics.json。零值有效。布尔值、非有限值、重名键、空对象或缺少指定指标时返回 `invalid`，需从训练输出核实原始数值。通过检查只说明格式和必需字段可用，比较模型前再对照单位、划分和样本编号。
@@ -60,7 +89,7 @@ Use default `assist` mode for project work. Neither `assist` nor `reproducible` 
 - Reading status or existing model/results needs no authorization ticket.
 - Apply the user's latest applicable resource/action authorization when it revises an older scope. Use a new ID with the existing `authorization_create_project_lease`, keep the prior execution record, and explicitly pass the returned `lease_path` as `project_lease_path` for subsequent calls. Do not reuse a stale ticket, treat an agent-selected default as a permanent user cap, or ask again for an already authorized adjustment. Preserve unchanged constraints and distinguish user authorization from actual backend/resource enforcement.
 - Existing bounded MLIP single-structure scoring and short-relaxation paths retain their ticket exemptions, step/resource limits, allowed-target checks, project confinement, and output protection. Do not extend those exemptions to batch training or unbounded compute.
-- For a selected remote MLIP batch, prefer `chem_compute_project_submit(engine="ml", execute=true)` with `structures`, a new `manifest_path`, and the selected model/weight/operation in `parameters`. It delegates to `mlip_submit_batch`, creates the manifest and runs the CPU batch internally, returning the manifest hash, task count and result summary. A synchronous batch has no Slurm job ID. Omit `structures` when resuming an existing manifest; keep `mlip_prepare_batch_manifest` for explicit manifest preparation or inspection. Batch operations reuse the existing project authorization scope and keep their current execution/resource limits.
+- For a selected remote MLIP batch, prefer `chem_compute_project_submit(engine="ml", execute=true)` with `structures`, a new `manifest_path`, and the selected model/weight/operation in `parameters`. It delegates to `mlip_submit_batch` and returns the CPU batch summary. A synchronous batch has a run identity and no Slurm job ID. Reuse existing project authorization and resource limits. Use the controlled sequence above for separate manifest creation.
 - `ml_train_prepare_inputs` and `ml_train_evaluation_preview` only prepare or inspect data. Discover `ml_train_mlp` on `ml-train` for local CHGNet execution. Reuse existing authorization for in-scope actions.
 - Validate actual data units and labels, dataset/model/checkpoint identity, resource limits, split consistency, path boundaries, and prevention of overwrite. Expose seed and parameter choices rather than silently changing them.
 - Start each operation through the current router. Apply the shared fallback rule within existing authorization and use the isolated test scope for developer validation.

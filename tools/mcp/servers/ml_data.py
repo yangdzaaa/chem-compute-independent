@@ -16,6 +16,7 @@ from chem_compute_ml.dataset_ops import (
     freeze_dataset_snapshot,
     validate_frozen_dataset_snapshot,
 )
+from chem_compute_ml.json_records import parse_json_record
 from chem_mcp_shared import (
     B_DRIVE_MAIN_PYTHON,
     JsonDict,
@@ -97,7 +98,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="ml_data_freeze_manifest",
-            description="Create a SHA256 freeze manifest for local dataset files.",
+            description="Freeze a nonempty set of local dataset files with SHA256. Keep output outside the input glob.",
             input_schema=object_schema(
                 {
                     "dataset_path": {"type": "string"},
@@ -110,7 +111,10 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="ml_data_inspect_jsonl_dataset",
-            description="Inspect a JSONL dataset for row count, key coverage, and invalid lines.",
+            description=(
+                "Inspect UTF-8 JSONL object rows. Reject empty datasets, duplicate keys, "
+                "nonfinite values and missing required keys. Line numbers start at one."
+            ),
             input_schema=object_schema(
                 {
                     "path": {"type": "string"},
@@ -280,7 +284,16 @@ def ml_data_freeze_manifest(arguments: JsonDict) -> JsonDict:
     dataset_path = Path(str(arguments["dataset_path"])).resolve()
     output_path = Path(str(arguments["output_path"])).absolute()
     pattern = str(arguments.get("glob") or "**/*")
-    files = [path for path in dataset_path.glob(pattern) if path.is_file()]
+    if not dataset_path.is_dir():
+        return {"status": "blocked", "blockers": ["dataset_directory_missing"]}
+    files = []
+    for path in dataset_path.glob(pattern):
+        if path.is_symlink() or not path.resolve().is_relative_to(dataset_path):
+            return {"status": "blocked", "blockers": ["dataset_path_not_confined"]}
+        if path.is_file():
+            files.append(path)
+    if not files:
+        return {"status": "blocked", "blockers": ["dataset_glob_empty"]}
     entries = []
     for path in sorted(files):
         entries.append(
@@ -311,25 +324,23 @@ def ml_data_inspect_jsonl_dataset(arguments: JsonDict) -> JsonDict:
     invalid_lines: list[int] = []
     missing_required: dict[str, int] = {key: 0 for key in required_keys}
     row_count = 0
-    for index, line in enumerate(
-        path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1
-    ):
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError:
-            invalid_lines.append(index)
-            continue
-        row_count += 1
-        if isinstance(row, dict):
+    with path.open("rb") as stream:
+        for index, line in enumerate(stream, start=1):
+            if not line.strip():
+                continue
+            try:
+                row = parse_json_record(line.decode("utf-8"))
+            except (ValueError, RecursionError):
+                invalid_lines.append(index)
+                continue
+            row_count += 1
             for key in row:
                 key_counts[key] = key_counts.get(key, 0) + 1
-            for key in required_keys:
+            for key in missing_required:
                 if key not in row:
                     missing_required[key] += 1
     return {
-        "status": "ok" if not invalid_lines else "invalid",
+        "status": "ok" if row_count and not invalid_lines and not any(missing_required.values()) else "invalid",
         "path": str(path),
         "row_count": row_count,
         "key_counts": key_counts,

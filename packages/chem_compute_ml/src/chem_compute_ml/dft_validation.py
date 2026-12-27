@@ -149,7 +149,14 @@ def compare_frame(row):
     if not isfinite(threshold) or threshold < 0 or np.linalg.norm(normal) == 0:
         raise ValueError("invalid_normal_or_zero_tolerance")
     normal = normal / np.linalg.norm(normal)
-    a, b = [_array(f["forces_ev_per_angstrom"], (n, 3)) for f in (ml, dft)]
+    vectors = [f["forces_ev_per_angstrom"] for f in (ml, dft)]
+    # NumPy's float coercion would silently turn True into 1 eV/Å.
+    if any(
+        type(value) not in (int, float)
+        for force in vectors for value in np.asarray(force, dtype=object).flat
+    ):
+        raise ValueError("nonnumeric_force_component")
+    a, b = [_array(force, (n, 3)) for force in vectors]
     result["force_basis"] = ml["force_basis"]
     result["groups"] = {}
     ads = row.get("adsorbate_indices")

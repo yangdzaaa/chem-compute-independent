@@ -440,6 +440,20 @@ def test_independent_joint_permutation_ablation_and_roundtrip():
     assert json.loads(json.dumps(report, allow_nan=False)) == report
 
 
+@pytest.mark.parametrize("field, value", [
+    ("fold", True), ("label", True), ("prediction", float("inf")), ("sample_id", ["s"]),
+])
+def test_reference_replay_rejects_ambiguous_or_nonfinite_values(field, value):
+    from types import SimpleNamespace
+
+    from chem_compute_ml.feature_explanation_model import _match_predictions
+
+    record = dict(sample_id="s", label=1.0, prediction=1.0, fold=1)
+    record[field] = value
+    with pytest.raises(ValueError, match="reference_prediction"):
+        _match_predictions([record], [SimpleNamespace(sample_id="s", label=1.0)], [record["prediction"]], 1)
+
+
 def test_out_of_fold_reuses_exact_receipt_with_shuffled_rows():
     batch = regression(explicit=False)
     batch.update(select_k=2, export_model=True)
