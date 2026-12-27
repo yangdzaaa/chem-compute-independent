@@ -1261,6 +1261,48 @@ def test_md_protocol_bytes_reject_wrong_authorized_command(tmp_path: Path) -> No
     assert not (request.workdir / "md-protocol-preview.json").exists()
 
 
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"allowed_actions": ["other"]}, "action_not_authorized"),
+        ({"allowed_plugins": ["other"]}, "plugin_not_authorized"),
+        ({"allowed_runner_profiles": ["other"]}, "runner_profile_not_authorized"),
+        ({"target_environment": "other"}, "target_environment_not_authorized"),
+        ({"side_effect_level": "P0"}, "authorization_side_effect_level_insufficient"),
+    ],
+)
+def test_md_materialization_checks_scope_before_write(tmp_path, change, reason):
+    request = _byte_materialization_request(tmp_path)
+    auth = request.authorization.model_copy(update=change)
+    with pytest.raises(ValueError, match=reason):
+        md.materialize_md_protocol_bytes(request.model_copy(update={"authorization": auth}))
+    assert not list(request.workdir.iterdir())
+
+
+def test_md_materialization_refuses_symlink_then_revalidates_receipt(tmp_path):
+    request = _byte_materialization_request(tmp_path)
+    alias = tmp_path / "link"
+    alias.symlink_to(request.workdir, target_is_directory=True)
+    with pytest.raises(ValueError, match="authorized_workdir_symlinked"):
+        md.materialize_md_protocol_bytes(
+            request.model_copy(update={"workdir": alias, "authorized_workdir": alias})
+        )
+    assert not list(request.workdir.iterdir())
+    receipt = md.materialize_md_protocol_bytes(request)
+    data = receipt.model_dump()
+    for update, reason in (
+        ({"relative_path": "other.json"}, "filename is fixed"),
+        ({"scientific_success": True}, "cannot claim execution"),
+        ({"runner_dispatch_permitted": True}, "cannot claim execution"),
+        ({"filesystem_materialized": False}, "completed local write"),
+        ({"workdir": Path("relative")}, "must be absolute"),
+        ({"readback_gate": data["readback_gate"] | {"status": GateStatus.BLOCKED}},
+         "passing readback gate"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            type(receipt).model_validate(data | update)
+
+
 def test_md_protocol_bytes_reject_directory_mismatch(tmp_path: Path) -> None:
     other = tmp_path / "other-authorized-directory"
     other.mkdir()

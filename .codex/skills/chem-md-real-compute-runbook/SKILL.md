@@ -110,6 +110,10 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 
 跨客户端续算时，将 `resume_state`、`colvar_segment_state` 或 `gk_stream_state` 原样传回各自的工具。新回执会按 [JavaScript JSON 序列化](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON/stringify)习惯写出可精确表示的整数值，避免 `1.0` 转成 `1` 触发全量重读。通过 `new_frames`、`reused_segments` 或 `stream_samples` 核对复用情况。旧回执若在转发时失去精度，应从原始数据重建，保留数值精度和来源校验。
 
+[LAMMPS dump 文档](https://docs.lammps.org/dump.html)说明，坐标可能到重建邻居表时才回到周期盒内。例如 20 Å 盒中一段末帧的 x 为 20.015 Å，重启首帧可为 0.0150006 Å。只对两段都是 `x y z` 且没有展开坐标或映像列的转储核对周期平移。晶胞必须相同。平移分量按默认六位有效数字重现较大绝对值，舍入残差每分量最多 0.00005 Å。查 `lammps_type_evidence.periodic_restart_frames` 和 `duplicates_removed`，重复帧只保留一次。若报告冲突，核对原始步号、ID、类型、晶胞及写出精度。不得放宽位移容差拼接不同状态。
+
+交给 `chem_compute_campaign_plan_followups` 时，LAMMPS 的 `particle_ids` 原样取自 `result.lammps_ids`，保留 `declared_time_grid` 和每帧的 `joined_frame`。XTC/TRR 若提供了 `step_clock`，保留返回的 `validated_step_clock`。交接会按步号复核时间和保存间隔，跳帧或标识不符时从源帧重新提取。弃去初期帧后，`first_step` 仍指原始首帧。
+
 ```json mcp=md_analysis_interface case=lammps_atom_types
 {
   "paths": ["types.lammpstrj"],
@@ -440,6 +444,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 `method=ti` 可对 `lambda` 和 `dudlambda_kj_mol` 均值积分。需要误差估计时，改传包含实际时间和同步导数的 `ti_windows`。用每窗的 `time_range_ps` 裁去热化段，用 `max_sample_gap_ps` 拒绝穿越记录空档的积分。每窗按物理时长分块，边界内插后计算时间均值，再传播各窗方差。区间假定窗口彼此独立、块足够长，且不含积分离散误差。时间回退或分块样本不足时，修正窗口输入。只提供窗口均值时省略 `blocks`。以下非均匀示例的积分为 3 kJ/mol。
 
 GROMACS `dhdl.xvg` 可用 `gromacs_dhdl_windows` 直接接入。对只有数值列的 TI 导出，每个窗口显式给出 `lambda`、`time_column`、`dudlambda_column` 和 `time_unit`，默认列号为 0 和 1，时间单位为 ps，导数按 kJ/mol 读取。下例使用两份构造的单导数列文件。
+
+按列读取时，不同 λ 窗口不能重复使用同一文件的同一导数列。宽表可分别指定不同列。不要同时传导数数组和文件。原生 MBAR 在抽稀前按热力学状态顺序核对所选外态能量差序列（`selected_delta_h_sha256`）。同一状态下完全相同的非恒定序列即使改了文件头、列顺序、时间原点或副本名也会被拒绝。保留原始输出并核对随机种子、重启父段和采样区间。部分重叠和恒定序列需要另查来源，摘要不同不能证明独立。
 
 ```json mcp=md_analysis_free_energy case=gromacs_dhdl_ti
 {
@@ -793,7 +799,9 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 在本机 OpenMM 8.6.1 Reference 实测中，分箱宽度从 0.02 降至 0.01 和 0.005 nm 时，邻窗重叠从 7.81% 降至 1.17% 和 0。每窗有效样本估计约 2.8 和 4.5，无法判断 PMF 收敛。用 `min_overlap=0.1` 复核时，首组分箱返回 `weak_neighbor_support`，两种估计器均拒绝计算。这里的 0.1 仅供演示，实际阈值应依据研究目标和采样误差确定。
 
-OpenMM 新版 `bias_window.openmm_source` 将有序轨迹摘要、温度、原子对、约束中心、力常数及采样时钟绑定。保留 `step_clock`、`step_interval` 和 `expected_last_step`，避免在选帧边界退回单精度时间。GRO 核对每行前 20 列的残基和原子标识，允许各窗初始坐标不同。AMBER 核对原始 PRMTOP 或 PARM7。已绑定的窗口之间还核对拓扑源文件摘要、截断半径和目标压力。若不符，找回原始拓扑和完整回执，按实际力场和条件分组。旧回执或外部轨迹的 `sources[].openmm_source_checked=false` 需要手工对照条件。即使全部为 true，也须独立核实平衡和副本独立性。
+OpenMM 新版 `bias_window.openmm_source` 将有序轨迹摘要、温度、原子对、约束中心、力常数、随机种子及采样时钟绑定。保留 `step_clock`、`step_interval` 和 `expected_last_step`，避免在选帧边界退回单精度时间。GRO 核对每行前 20 列的残基和原子标识，允许各窗初始坐标不同。AMBER 核对原始 PRMTOP 或 PARM7。已绑定的窗口之间还核对拓扑源文件摘要、截断半径和目标压力。若不符，找回原始拓扑和完整回执，按实际力场和条件分组。旧回执或外部轨迹的 `sources[].openmm_source_checked=false` 需要手工对照条件。即使全部为 true，也须独立核实平衡和副本独立性。
+
+不同重复组必须使用互不重叠的种子。续算分叉、重新分段或改变输出频率会得到不同文件，仍不能把同一种子的两条轨迹算作独立重复。新版回执若跨组复用 `openmm_source.seed`，可先用 `overlap_only=true` 检查窗口重叠，估计副本误差前须改用独立重跑的完整组。早期回执可能只有来源摘要而没有种子，需按原始 `record.json` 核对。种子不同也不能保证已平衡或样本无相关。
 
 #### 可解析的距离分布对照
 
@@ -1620,6 +1628,10 @@ Use `event_page` to read event and trusted source-window references without samp
 When rechecking a corrected event, bound `first_step` and `last_step` to its window, retaining the pre-event observations needed to recognize the crossing and the context after it. Clip materialization seeks outwards from the event and stops at the first gap or endpoint. Velocity spectra break at inconsistent cadence. If absolute time is too large to resolve the requested sample interval, recover the segment using time coordinates rebased to a common local origin.
 
 Set `execute=true` and a new project-local destination to publish. Keep the frame digest, cell, atom order, energy convention, force units and stress sign through `label` and `bind`. When extending a training set, pin the previous training manifest in `mlp_backfill` and use the same split for that mother trajectory. Shared coordinate artifact hashes also prevent identical trajectory files from entering different splits under aliases. Use stable mother IDs for separately exported or re-encoded windows. Review rejected single points before using the resulting EXTXYZ and bindings for [MLP feedback](../chem-ml-real-compute-runbook/SKILL.md).
+
+CP2K 的 XYZ 坐标及同格式的力、速度文件中，帧标题的 `i`、`time`、`E` 各只允许出现一次，大小写视作同一字段。遇到重复字段时，按原始输出核实帧与步号，不能任取最后一个值。早期缓存若返回 `parser_refresh_from_segment`，先核实原始文件与有序分段，再用 `ingest` 加 `replace_changed_suffix=true` 重新解析相应后缀。旧标签重用前须重新核对来源。
+
+VASP 的 `vasprun.xml` 完整文件和增量尾部均须以 `modeling` 为根，不能有 `DOCTYPE`。遇到文档类型错误时回查原始 VASP 文件。只有完整闭合的离子步可供抽帧，电子步达到 `NELM` 不代表 SCF 收敛。旧 XML 缓存也按 `parser_refresh_from_segment` 提示重放。
 
 Both `label` and `bind` require a verified single point for native output. Inspect moving or failed steps with `frame` and rerun the selected geometry as a static calculation. Split concatenated VASP, CP2K and PWscf logs by execution before ingesting each single point in a new store. Match OUTCAR to its XML and recover a complete final TOTEN for the same electronic cycle. For CP2K, recover one complete QS evaluation without a second unfinished SCF. For PWscf, recover the file with its electronic and force records before `JOB DONE.`. Reingest the corrected files and verify the frame before training.
 

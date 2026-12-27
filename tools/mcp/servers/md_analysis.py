@@ -108,9 +108,9 @@ def tools() -> list[ToolSpec]:
                             {
                                 name: {"type": "string", "pattern": "^[0-9a-f]{64}$"}
                                 for name in ("atom_order_sha256", "ensemble_sha256", "window_sha256")
-                            },
+                            } | {"seed": {"type": "integer", "minimum": 1, "maximum": 2147483647}},
                             required=["atom_order_sha256", "ensemble_sha256", "window_sha256"],
-                        ) | {"description": "Pass the complete OpenMM bias_window unchanged, including step_clock, step_interval and expected_last_step. Checks atom order, force-field sources, cutoff, pressure, restraint and sampling clock against the ordered segments."},
+                        ) | {"description": "Pass the complete OpenMM bias_window unchanged, including step_clock, step_interval and expected_last_step. Checks atom order, force-field sources, cutoff, pressure, restraint, sampling clock and (when present) seed. Do not share seeds between independent replica grids."},
                         "segment_sha256": {
                             "type": "array", "minItems": 1, "maxItems": 32,
                             "items": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
@@ -159,7 +159,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_interface",
-            description="Read ordered local XTC/TRR segments with coordinates and periodic box on every record. Right-handed triclinic or changing cell, one surface layer, normal a cross b. Zero-based indices and frames. Atomic C/N density, SEM, survival, laboratory and nonaffine MSD, optional RDF, orientation, fit and H bonds. discard_ps is absolute start time.",
+            description="Read ordered local trajectories with coordinates and periodic box on every record. XTC/TRR or native formats. LAMMPS Cartesian restart overlaps can match periodic images, counted in lammps_type_evidence.periodic_restart_frames. Right-handed triclinic or changing cell, one surface layer, normal a cross b. Zero-based indices and frames. Atomic C/N density, SEM, survival, laboratory and nonaffine MSD, optional RDF, orientation, fit and H bonds. discard_ps is absolute start time.",
             input_schema=object_schema(
                 {
                     "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
@@ -446,7 +446,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_free_energy",
-            description="Estimate A to B free energy in kJ/mol from arrays or fixed-state GROMACS dhdl XVG. Native lambda vectors bind XVG states for TI, BAR and MBAR.",
+            description="Estimate A to B free energy in kJ/mol from arrays or fixed-state GROMACS dhdl XVG. Native lambda vectors bind XVG states for TI, BAR and MBAR. Use distinct TI derivative columns. Repeated MBAR states need independent samples.",
             input_schema=object_schema({
                 "temperature_k": {"type":"number","exclusiveMinimum":0},
                 "method": {"enum":["fep_forward","fep_reverse","bar","ti","mbar"]},

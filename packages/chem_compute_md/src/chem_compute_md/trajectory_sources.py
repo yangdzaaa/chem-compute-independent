@@ -376,6 +376,11 @@ def umbrella_window_digest(spec, hashes, order, ensemble):
         or "expected_last_step" not in spec
     ):
         raise ValueError("OpenMM window requires its complete sampling clock and final step")
+    # Preserve pre-seed receipts exactly. New receipts also bind the seed
+    # because checkpoints can share a random stream without identical files.
+    source = spec.get("openmm_source", {})
+    if "seed" in source and (type(source["seed"]) is not int or not 0 < source["seed"] < 2**31):
+        raise ValueError("invalid OpenMM seed")
     # Dropping the clock falls back to float32 XDR times, which can select
     # extra boundary frames even with unchanged trajectory files.
     return _cache_digest(
@@ -393,6 +398,7 @@ def umbrella_window_digest(spec, hashes, order, ensemble):
             clock["max_step_gap"],
             float(clock["dt_ps"]),
             float(clock["origin_ps"]),
+            *([source["seed"]] if "seed" in source else []),
         ]
     )
 
@@ -521,7 +527,7 @@ def distance_windows(specs, topology, pair, time_range):
             expected = umbrella_window_digest(spec, hashes, order, ensemble)
             if spec["openmm_source"]["window_sha256"] != expected:
                 raise ValueError(
-                    "OpenMM restraint or segment identity mismatch (includes sampling clock)"
+                    "OpenMM restraint or segment identity mismatch (includes sampling clock and seed)"
                 )
         if clock is None:
             _time_limits(time_range, history[0][-2], history[-1][-1], paths[0].name, np.float32)
@@ -552,6 +558,8 @@ def distance_windows(specs, topology, pair, time_range):
         )
         stats = (diag["series"] or [{}])[0]
         rows.append(dict(center=spec["center"], k=spec["k"], samples=points[:, 1].tolist()))
+        if "seed" in spec.get("openmm_source", {}):
+            rows[-1]["openmm_seed"] = spec["openmm_source"]["seed"]
         sources.append(
             dict(
                 spec,
@@ -686,6 +694,32 @@ def native_frames(paths, topology, spec, discard, stride, seed, options, analyze
     return dict(seed=seed, duplicates_removed=removed, declared_time_grid=spec, **result)
 
 
+def _same_lammps_image(previous, current, cell):
+    """Allow a wrapped Cartesian atom to be remapped when reading a restart.
+
+    LAMMPS dump coordinates may be outside the box until the next neighbor
+    rebuild. Only translated components can incur a second %g rounding.
+    https://docs.lammps.org/dump.html
+    """
+    delta = current - previous
+    if not np.isfinite(delta).all() or not np.isfinite(cell).all() or np.linalg.det(cell) <= 0:
+        return False
+    translation = np.rint(delta @ np.linalg.inv(cell)) @ cell
+    if not np.any(translation):
+        return False
+    error = np.abs(delta - translation)
+    if np.any((translation == 0) & (error != 0)) or np.any(error > 5e-6):
+        return False
+    # Dump values are in angstrom, while the interface uses nm. Predict
+    # the less precise (larger magnitude) number at the default six digits.
+    for i, j in zip(*np.where(error > 1e-13), strict=True):
+        a, b, shift = previous[i, j], current[i, j], translation[i, j]
+        observed, predicted = (a, b - shift) if abs(a) > abs(b) else (b, a + shift)
+        if abs(float(f"{10 * predicted:.6g}") * 0.1 - observed) > 1e-13:
+            return False
+    return True
+
+
 def _join_lammps(paths, top, spec):
     from ase.io.lammpsrun import iread_lammps_dump_text
 
@@ -708,6 +742,8 @@ def _join_lammps(paths, top, spec):
     typed_frames = 0
     all_frames = 0
     removed = 0
+    cartesian = []
+    remapped = 0
     for path in paths:
         source = Path(path)
         before = _segment_identity(source)
@@ -721,7 +757,7 @@ def _join_lammps(paths, top, spec):
                 units=spec["engine"].split("_")[1],
                 specorder=types,
             )
-            for local, ((steps, ids, atom_types), frame) in enumerate(
+            for local, ((steps, ids, atom_types, wrapped), frame) in enumerate(
                 zip(audited, decoded, strict=True)
             ):
                 all_frames += 1
@@ -753,17 +789,25 @@ def _join_lammps(paths, top, spec):
                             )
                 positions = frame.positions * 0.1
                 cell = frame.cell.array * 0.1
+                if not np.isfinite(positions).all() or not np.isfinite(cell).all():
+                    raise ValueError(f"nonfinite LAMMPS geometry at step {steps}")
                 if index < len(x):
-                    if not np.array_equal(x[index], positions) or not np.array_equal(
-                        cells[index], cell
-                    ):
+                    if not np.array_equal(cells[index], cell):
                         raise ValueError("conflicting LAMMPS restart overlap")
+                    if not np.array_equal(x[index], positions):
+                        if not (
+                            wrapped and cartesian[index]
+                            and _same_lammps_image(x[index], positions, cell)
+                        ):
+                            raise ValueError("conflicting LAMMPS restart overlap")
+                        remapped += 1
                     removed += 1
                 else:
                     if (len(x) + 1) * top.n_atoms > 5_000_000:
                         raise ValueError("dump exceeds 5 million atom positions")
                     x.append(positions)
                     cells.append(cell)
+                    cartesian.append(wrapped)
                     locations.append((path, local))
         if before != _segment_identity(source):
             raise ValueError(f"LAMMPS dump changed during analysis: {source.name}")
@@ -777,6 +821,7 @@ def _join_lammps(paths, top, spec):
         else "unavailable",
         typed_frames=typed_frames,
         checked_frames=all_frames,
+        periodic_restart_frames=remapped,
     )
     if type_identity is not None:
         evidence["ordered_types_sha256"] = hashlib.sha256(
@@ -836,7 +881,11 @@ def _lammps_identities(stream, n_atoms, types):
                     raise ValueError(f"LAMMPS element conflicts with type_symbols at ID {key}")
                 mapping[key] = atom_type
             ids = sorted(mapping)
-            yield timestep, ids, [mapping[key] for key in ids] if type_col is not None else None
+            wrapped = {"x", "y", "z"}.issubset(cols) and not set(cols).intersection(
+                {"ix", "iy", "iz", "xu", "yu", "zu", "xs", "ys", "zs", "xsu", "ysu", "zsu"}
+            )
+            ordered_types = [mapping[key] for key in ids] if type_col is not None else None
+            yield timestep, ids, ordered_types, wrapped
             timestep = None
     if timestep is not None:
         raise ValueError("truncated LAMMPS frame header")

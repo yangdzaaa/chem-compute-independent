@@ -454,6 +454,41 @@ def test_materialized_protocol_validates_sampling_parameters():
         )
 
 
+@pytest.mark.parametrize(
+    ("updates", "reason"),
+    [
+        ({"system_preview_ref": "different-system"}, "system_preview_ref"),
+        ({"force_field_ref": "other-force-field"}, "force_field_ref"),
+        ({"duration_ps": 100.002}, "production_steps"),
+        ({"equilibration_duration_ps": 9.998}, "equilibration_steps"),
+        ({"trajectory_stride_steps": 999}, "output_interval_steps"),
+    ],
+)
+def test_materialization_respects_system_and_approved_clock(updates, reason):
+    system = _minimal_system_preview()
+    protocol = _minimal_protocol_preview().model_copy(update=updates)
+    with pytest.raises(ValueError, match=reason):
+        MaterializeMdProtocolRequest(
+            request_id="clock",
+            protocol_preview=protocol,
+            system_preview=system,
+            final_input_approval_decision=_minimal_approval_decision(system, protocol),
+            sampling_strategy_ref="uniform",
+            equilibration_steps=5000,
+            production_steps=50000,
+            output_interval_steps=1000,
+        )
+
+
+@pytest.mark.parametrize("field", ["temperature_k", "timestep_fs", "duration_ps",
+                                     "equilibration_duration_ps"])
+@pytest.mark.parametrize("value", [float("inf"), float("nan")])
+def test_protocol_preview_rejects_invalid_clock(field, value):
+    data = _minimal_protocol_preview().model_dump()
+    with pytest.raises(ValidationError, match=field):
+        MdProtocolPreviewPackage.model_validate(data | {field: value})
+
+
 def test_materialize_request_minimal():
     """Test materialize request with minimal valid data."""
     system_preview = _minimal_system_preview()

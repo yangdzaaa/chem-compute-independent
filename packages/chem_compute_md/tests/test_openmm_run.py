@@ -531,6 +531,7 @@ async def _check_ideal_distance(args, call):
             assert prior["segments"] == row["segments"][:2]
             _check_final_frame(row, ["Ar", "Ar"])
             window = row["bias_window"]
+            assert window["openmm_source"]["seed"] == row["seed"]
             assert window["step_clock"] == row["interface_inputs"]["step_clock"]
             assert window["segment_sha256"] == [s["files"]["trajectory.trr"] for s in row["segments"]]
             assert window["distance_pair"] == [0, 1]
@@ -553,6 +554,27 @@ async def _check_ideal_distance(args, call):
     request = skill_example("chem-md-real-compute-runbook", bias, case="ideal_distance")
     request["trajectory_windows"] = [window for grid in grids for window in grid]
     first, second = grids[0][:2]
+    # A seed cannot be relabelled or dropped from a new checkpoint receipt.
+    changed = first | dict(openmm_source=first["openmm_source"] | dict(seed=123456))
+    await call(
+        request | dict(trajectory_windows=[changed, second]),
+        bias,
+        error="restraint or segment identity",
+    )
+    # Different TRRs and window positions do not prove independent random streams.
+    from chem_compute_md.trajectory_sources import umbrella_window_digest
+
+    fork = grids[1][1].copy()
+    pin = fork["openmm_source"] = fork["openmm_source"] | dict(seed=first["openmm_source"]["seed"])
+    pin["window_sha256"] = umbrella_window_digest(
+        fork, fork["segment_sha256"], pin["atom_order_sha256"], pin["ensemble_sha256"]
+    )
+    shared = [first, second, grids[1][0], fork]
+    await call(
+        request | dict(trajectory_windows=shared, overlap_only=False, reference_bin=25),
+        bias,
+        error="reused OpenMM seed",
+    )
     # The 0.08 ps intervals at 370 ps cannot pass the scalar diagnostic's
     # uniformity test from TRR float32 times alone. Never assume a clock.
     incomplete = [{k: v for k, v in w.items() if k != "step_clock"} for w in (first, second)]

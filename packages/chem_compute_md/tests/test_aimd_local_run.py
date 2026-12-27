@@ -225,6 +225,22 @@ def test_local_aimd_stdio_prepare_execute_and_import(tmp_path, engine, task):
             == "termination_seen"
         )
         segment = result["ingest_segment"]
+        handoff = result["trajectory_ingest"]
+        assert replay["trajectory_ingest"] == observed["trajectory_ingest"] == handoff
+        namespace = Path(handoff["project_root"])
+        assert namespace == attempt.parent.parent
+        assert handoff["segment"]["expected_last_step"] == result["parsed_trajectory"]["last_native_step"]
+        for key, value in segment.items():
+            if key == "path" or key.endswith("_path"):
+                assert namespace / handoff["segment"][key] == attempt / value
+            else:
+                assert handoff["segment"][key] == value
+        shared = _ok(
+            await _call(
+                client, namespace, "ingest", execute=True, store_path="chain.db",
+                segments=[handoff["segment"]],
+            )
+        )
         ingest = _ok(
             await _call(
                 client, attempt, "ingest", execute=True, store_path="test.db", segments=[segment]
@@ -232,6 +248,7 @@ def test_local_aimd_stdio_prepare_execute_and_import(tmp_path, engine, task):
         )
         expected_count = 1 if task == "single_point" else 2
         assert ingest["frame_count"] == result["parsed_trajectory"]["frame_count"] == expected_count
+        assert shared["frame_count"] == expected_count
         frame = _ok(await _call(client, attempt, "frame", store_path="test.db", step=0))
         assert frame["scf"] == "converged"
         assert frame["forces_ev_per_angstrom"] is not None

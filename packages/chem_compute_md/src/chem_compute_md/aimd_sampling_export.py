@@ -18,7 +18,7 @@ from ase import Atoms
 from ase.calculators.singlepoint import SinglePointCalculator
 from ase.geometry import find_mic
 from ase.io import write
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from .aimd_models import EXPORT_SCHEMA, SamplingOptions, SelectionOptions
 from .aimd_sampling import _analyze, _energy_bases, frame_observables
@@ -1226,7 +1226,7 @@ class DFTLabel(BaseModel):
     forces_ev_per_angstrom: list[list[float]]
     energy_ev: float
     energy_kind: str = Field(min_length=1)
-    source_to_label_atom_index: list[int]
+    source_to_label_atom_index: list[StrictInt]
     stress_ev_per_angstrom3: list[float] | None = Field(default=None, min_length=6, max_length=6)
     force_source: str | None = None
 

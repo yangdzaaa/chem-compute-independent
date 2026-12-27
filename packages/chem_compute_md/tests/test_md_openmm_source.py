@@ -48,6 +48,11 @@ def test_bound_openmm_window_checks_restraint_and_model_without_pinning_gro_posi
         window_sha256=umbrella_window_digest(window, hashes, order, model),
     )
     spec = window | dict(openmm_source=identity, segment_sha256=hashes)
+    for invalid in (0, True, -1, 2**31):
+        with pytest.raises(ValueError, match="invalid OpenMM seed"):
+            umbrella_window_digest(
+                spec | dict(openmm_source=identity | dict(seed=invalid)), hashes, order, model
+            )
     original = top.read_text()
     top.write_text(original.replace("0.100", "0.050", 1))
     _, (source,) = distance_windows([spec], str(top), [1, 0], [0.3, 0.7])

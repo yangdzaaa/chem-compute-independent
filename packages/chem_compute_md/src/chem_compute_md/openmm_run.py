@@ -109,9 +109,12 @@ def _umbrella_evidence(sim, run, window, protocol, topology_info):
             ).encode()
         ).hexdigest()
         record["openmm_source"] = dict(
+            seed=run["seed"],
             atom_order_sha256=order,
             ensemble_sha256=ensemble,
-            window_sha256=umbrella_window_digest(record, record["segment_sha256"], order, ensemble),
+        )
+        record["openmm_source"]["window_sha256"] = umbrella_window_digest(
+            record, record["segment_sha256"], order, ensemble
         )
 
 

@@ -163,7 +163,8 @@ def tools() -> list[ToolSpec]:
                 "Execute commits seed-specific TRR, thermo and checkpoint segments below "
                 "CHEM_COMPUTE_EVIDENCE_ROOT. Optional orthorhombic distance umbrella windows "
                 "feed md_analysis_bias. Keep bias_window.openmm_source with the ordered "
-                "segments and restraint. Export final structures with export_final_frame."
+                "segments, seed and restraint. Use distinct seeds for independent replicas. "
+                "Export final structures with export_final_frame."
             ),
             input_schema=object_schema(
                 {

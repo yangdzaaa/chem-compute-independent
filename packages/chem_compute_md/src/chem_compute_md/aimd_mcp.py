@@ -99,7 +99,10 @@ class Ingest(Request):
     )
     replace_changed_suffix: bool = Field(
         default=False,
-        description="Atomically replay from the first changed sealed segment through the supplied suffix.",
+        description=(
+            "Atomically replay from the first changed sealed segment through the supplied suffix. "
+            "Use after parser_refresh_from_segment, including legacy XYZ or vasprun.xml checks."
+        ),
     )
     segments: list[Segment] = Field(
         min_length=1,

@@ -347,6 +347,7 @@ def test_restart_handoff_through_source_router(tmp_path, series):
                 "source_path": first,
                 "source_frame": 1,
                 "joined_frame": 4,
+                "step": frame["step"] + 1,
                 "nm_to_angstrom": 1,
                 "cell_nm": list(reversed(frame["cell_nm"])),
                 "box_nm": [20, 20, 20],
@@ -360,6 +361,8 @@ def test_restart_handoff_through_source_router(tmp_path, series):
             for override in (
                 dict(charge_mapping=dict(source_ref="controlled", charges_e=[0.0])),
                 dict(result=result | dict(area_nm2=[4.0] * 7 + [400.0])),
+                dict(result=result | dict(validated_step_clock=args["step_clock"] | {"first_step": 1})),
+                dict(result=result | dict(validated_step_clock=args["step_clock"] | {"max_step_gap": 19})),
                 dict(result=result | dict(C=result["C"] | dict(block_means_mol_L=[[-1, 0]]))),
             ):
                 rejected = await follow(profile | override)

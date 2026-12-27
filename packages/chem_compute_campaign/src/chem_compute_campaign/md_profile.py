@@ -109,6 +109,20 @@ def _uniform_time_grid(times):
     )
 
 
+class StepClock(Input):
+    dt_ps: float = Field(gt=0)
+    origin_ps: float
+    max_step_gap: int = Field(gt=0)
+    first_step: int | None = None
+
+    def check_time(self, step, time_ps):
+        # XDR stores single-precision times. Match the producer's tolerance.
+        expected = self.origin_ps + step * self.dt_ps
+        tolerance = max(1e-7, 2 * float(np.spacing(np.float32(abs(time_ps)))))
+        if not math.isfinite(expected) or abs(time_ps - expected) > tolerance:
+            raise ValueError("XDR_step_clock_mismatch")
+
+
 class Result(Input):
     model_config = ConfigDict(extra="ignore")
     status: Literal["ok"]
@@ -135,6 +149,8 @@ class Result(Input):
     charge_profile: dict | None = None
     source_format: str | None = None
     declared_time_grid: dict | None = None
+    validated_step_clock: StepClock | None = None
+    lammps_ids: Indices | None = None
 
     @property
     def embedded_topology(self):
@@ -168,6 +184,8 @@ class Analysis(Input):
         self._retain_elapsed_frames = retain_elapsed_frames
         r = self.result
         ids = self.particle_ids
+        if r.lammps_ids is not None and r.lammps_ids != ids:
+            raise ValueError("LAMMPS_particle_id_mismatch")
         selected = self.surface + self.carbon + self.nitrogen
         if (
             len(ids) != len(self.symbols)
@@ -278,6 +296,25 @@ class Analysis(Input):
                     )
                 ):
                     raise ValueError("AIMD_embedded_topology_or_time_grid_mismatch")
+            elif (grid := r.declared_time_grid) and grid.get("engine") in (
+                "openmm", "lammps_real", "lammps_metal"
+            ):
+                dt_ps = grid["dt"] * (0.001 if grid["engine"] == "lammps_real" else 1)
+                if (
+                    dt_ps <= 0
+                    or grid["step_interval"] <= 0
+                    or f.step != grid["first_step"] + f.joined_frame * grid["step_interval"]
+                    or not math.isclose(f.time_ps, f.step * dt_ps, rel_tol=1e-12, abs_tol=1e-10)
+                ):
+                    raise ValueError("native_step_grid_mismatch")
+            if clock := r.validated_step_clock:
+                clock.check_time(f.step, f.time_ps)
+                # first_step precedes discard. A retained stride may span
+                # multiple saves with unequal but bounded step intervals.
+                start = r.snapshots[i - 1].step if i else clock.first_step
+                saves = f.joined_frame - (r.snapshots[i - 1].joined_frame if i else 0)
+                if start is not None and not saves <= f.step - start <= saves * clock.max_step_gap:
+                    raise ValueError("XDR_step_gap_mismatch")
             if i:
                 prev = r.snapshots[i - 1]
                 stride = f.joined_frame - prev.joined_frame
@@ -428,6 +465,9 @@ class Analysis(Input):
             ):
                 raise ValueError("joint_block_window_not_contiguous")
             previous_step = row["last_step"]
+            if clock := r.validated_step_clock:
+                clock.check_time(row["first_step"], r.time_ps[first])
+                clock.check_time(row["last_step"], r.time_ps[last])
             for label in ("C", "N"):
                 actual = row[f"{label}_mean_mol_L"]
                 expected = getattr(r, label).block_means_mol_L[i]
@@ -686,7 +726,10 @@ class Analysis(Input):
 
     def provenance(self):
         r = self.result
-        digest = hashlib.sha256(json.dumps(r.model_dump(), sort_keys=True).encode()).hexdigest()
+        # Do not change historical profile IDs merely by adding optional checks.
+        absent = {k for k in ("lammps_ids", "validated_step_clock") if getattr(r, k) is None}
+        payload = json.dumps(r.model_dump(exclude=absent), sort_keys=True).encode()
+        digest = hashlib.sha256(payload).hexdigest()
         return {
             **self.model_dump(exclude={"result"}),
             "profile_sha256": digest,
