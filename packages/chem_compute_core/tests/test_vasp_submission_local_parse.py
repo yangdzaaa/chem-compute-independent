@@ -10,6 +10,7 @@ import sys
 from datetime import UTC, datetime
 from importlib import import_module
 from pathlib import Path
+from types import SimpleNamespace
 
 import _vasp_submission_output_cases as output_cases
 import _vasp_submission_parser_cases as parser_cases
@@ -333,11 +334,17 @@ def _forbid_persistent_and_remote(case, monkeypatch):
     def forbidden(*a, **kw):
         raise AssertionError("local parsing attempted persistent write or remote operation")
 
+    # Patch the consumers, not the shared authorization module. A scheduler
+    # imported during parsing would otherwise retain the stub after teardown.
+    auth = SimpleNamespace(**vars(case.auth))
+    auth.issue_project_operation_ticket = forbidden
+    for module in (case.module, case.materializer, case.local_source):
+        monkeypatch.setattr(module, "auth", auth)
+
     for owner, name in (
         (case.executor, "run"),
         (output_cases.factory, "_load_structure_review_runtime"),
         (output_cases.factory, "_validate_installed_runtime"),
-        (case.auth, "issue_project_operation_ticket"),
         (LocalArtifactStoreAdapter, "write"),
         (SqliteDurableStateStore, "compare_and_set"),
         (file_output.os, "link"),
@@ -478,7 +485,11 @@ def test_original_local_materializations_parse_replay_and_fail_closed_without_an
     local_parse_case, monkeypatch, tmp_path
 ):
     case = local_parse_case
+    issue_ticket = case.auth.issue_project_operation_ticket
     _forbid_persistent_and_remote(case, monkeypatch)
+    assert import_module("chem_compute_ops.project_task_actions").issue_project_operation_ticket is issue_ticket
+    with pytest.raises(AssertionError, match="local parsing attempted"):
+        case.local_source.auth.issue_project_operation_ticket()
     actual = case.outputs.parse_vasp_real_output_directory
     snapshots = []
 
