@@ -786,6 +786,14 @@ For [finite differences](https://www.vasp.at/wiki/index.php/Phonons_from_finite_
 {"server":"vasp","tool":"vasp_acceptance_check","arguments":{"backend":"remote","target":"cluster-alias","remote_root":"/authorized/root","workdir":"/authorized/root/calculations/si-static","task_type":"static","runbook":"/path/to/prepared-static/runbook.md"}}
 ```
 
+本地用 `vasp_acceptance_by_family` 复核同一静态任务。下例只展示路径，须从上游记录传入 `structure_package_ref`、`input_bundle_ref`、`method_profile_ref`、`reference_state_ref`、`convergence_gate_ref`、`convergence_gate_status`、`evidence_packet_ref` 和对应的 `structure_package_summary`、`input_bundle_summary`。原样传递收敛状态，缺少记录时保留拒绝结果。
+
+```json mcp=vasp_acceptance_by_family case=static_handoff
+{"server":"vasp","tool":"vasp_acceptance_by_family","arguments":{"workdir":"/path/to/collected-static","task_family":"static","runbook":"/path/to/prepared-static/runbook.md"}}
+```
+
+遇到 `static_parser_result_incomplete`，检查 `parser_result.blockers`、`profile_summary` 和 `failure_class`，从同一任务补齐方法记录或重新回收缺失产物。专用解析器须返回 `ok`，通用验收器须返回 `accepted`。引用错配时核实原始结构、输入与任务身份。引用检查不会解析引用指向的证据，即使通过也不能直接确认科学结论。
+
 静态能量验收时，若 XML 给出了末步 `e_fr_energy`，需与 OUTCAR 的 `free energy TOTEN` 一致（沿用弛豫的绝对容差 10⁻⁵ eV）。`static_final_vasprun_energy_mismatch` 提示先核对同一轮输出及文件哈希。σ→0 外推能量单独核对，不能替代自由能。
 
 When no spin channel contains both an occupied and an empty state, `band_gap` is null even if the cross-channel `fundamental_band_gap` can be read. Check occupations and the available band range before using either value.
@@ -879,6 +887,8 @@ moment_atoms_1based 选取 1–32 个 POSCAR 序号，省略时每图取绝对�
 ```
 
 仅当已获重投授权、原作业终态和目录匹配、首发段错误且每张图像确认尚无完整离子步，才可传 execute=true、expected_job_id、project_lease_path 和明确选择的 strategy（stack、disable_scalapack 或 combined）。只调整软栈限制或关闭 ScaLAPACK，保留原始输入与远端 POTCAR 的身份。每个原作业仅一次，使用独立子任务，禁止递归重试。回执不明或保留记录已存在，按 child_task_id 对账。检查 background_monitor 注册结果，按同一分配的两次快照核对 neb_images_advanced 或 neb_stall_suspected。通过原故障点和最终收敛分别判定。
+
+零步证据须为每张图像实测的整数 0。缺测、布尔值或浮点占位值均需重新检查进度。若提交回执缺少有效子作业号、与父号重复或仍标为不确定，`retry_job_identity_unverified` 要求先按子任务目录和调度记录对账，不可再次提交。
 
 ```json mcp=vasp_neb_input_consistency_gate case=runtime_retry
 {"server":"vasp","tool":"vasp_neb_input_consistency_gate","arguments":{"initial_poscar":"/path/to/retry/00/POSCAR","final_poscar":"/path/to/retry/09/POSCAR","neb_images":8,"incar":{"IMAGES":8,"LSCALAPACK":".FALSE."},"recovery_source_dir":"/path/to/original"}}
