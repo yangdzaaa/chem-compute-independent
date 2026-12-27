@@ -279,7 +279,7 @@ def snapshot_remote_vasp_workdir(
             target=target,
             max_file_bytes=max_file_bytes,
             read_metadata=read_metadata,
-            arguments=arguments or {},
+            arguments={**(arguments or {}), "remote_root": remote_root or (arguments or {}).get("remote_root")},
         )
     if arguments and arguments.get("include_vibration_snapshot") and execution.get("status") in {
         "fixture", "completed",
@@ -355,7 +355,9 @@ def copy_vasp_snapshot_tree(
         arguments=arguments,
     )
     for task_dir in [source, *dependencies]:
-        target_dir = destination_parent / task_dir.name
+        target_dir = destination if task_dir == source else Path(
+            rewrite_dependency_workdir(str(task_dir), source.parent, destination_parent)
+        )
         target_dir.mkdir(parents=True, exist_ok=True)
         file_metadata: JsonDict = {}
         for name in _snapshot_names(inputs_only, arguments):
@@ -434,7 +436,9 @@ def local_fixture_dependency_fetches(
         fetches.append(
             {
                 "source_workdir": str(dependency_dir),
-                "snapshot_workdir": str(destination_parent / dependency_dir.name),
+                "snapshot_workdir": rewrite_dependency_workdir(
+                    str(dependency_dir), source.parent, destination_parent
+                ),
                 "status": "fixture",
                 "failure_class": None,
             }
@@ -476,12 +480,15 @@ def fetch_remote_declared_dependency_dirs(
         if remote_dependency in seen:
             continue
         seen.add(remote_dependency)
-        destination = local_workdir.parent / Path(remote_dependency).name
+        destination = Path(rewrite_dependency_workdir(
+            remote_dependency, Path(source_workdir).parent, local_workdir.parent
+        ))
         result = fetch_remote_vasp_files(
             source_workdir=remote_dependency,
             target=target,
             destination=destination,
             max_file_bytes=max_file_bytes,
+            remote_root=optional_string(arguments.get("remote_root")),
         )
         fetches.append(
             {
@@ -826,38 +833,36 @@ def rewrite_metadata_dependency_paths(
             str(metadata["parent_workdir"]), source_parent, local_parent
         )
     dependencies = metadata.get("dependencies")
+    if isinstance(dependencies, dict):
+        dependencies = list(dependencies.values())
     if isinstance(dependencies, list):
         for dependency in dependencies:
-            if isinstance(dependency, dict) and dependency.get("workdir"):
-                dependency["workdir"] = rewrite_dependency_workdir(
-                    str(dependency["workdir"]), source_parent, local_parent
-                )
+            if isinstance(dependency, dict):
+                for key in ("workdir", "path"):
+                    if dependency.get(key):
+                        dependency[key] = rewrite_dependency_workdir(
+                            str(dependency[key]), source_parent, local_parent
+                        )
 
 
 def rewrite_dependency_workdir(raw_workdir: str, source_parent: Path, local_parent: Path) -> str:
-    dependency_name = Path(raw_workdir).name
-    source_name = source_parent.name
-    if dependency_name and source_name:
-        return str(local_parent / dependency_name)
-    return raw_workdir
+    # A child and both parents can all be called "relax". Keep each snapshot
+    # in its own namespace and retain the basename for directory checks.
+    path = source_parent / raw_workdir
+    identity = hashlib.sha256(str(path).encode()).hexdigest()
+    return str(local_parent / f".dependency-{identity}" / safe_snapshot_dir_name(path.name))
 
 
 def rewrite_remote_dependency_paths(arguments: JsonDict, snapshot: JsonDict) -> None:
     source_parent = Path(str(snapshot["source_workdir"])).parent
     local_parent = Path(str(snapshot["local_workdir"])).parent
-    if arguments.get("parent_workdir"):
-        arguments["parent_workdir"] = rewrite_dependency_workdir(
-            str(arguments["parent_workdir"]), source_parent, local_parent
-        )
     dependencies = arguments.get("dependencies")
     if isinstance(dependencies, list):
-        rewritten = []
-        for dependency in dependencies:
-            if isinstance(dependency, dict):
-                copy = dict(dependency)
-                if copy.get("workdir"):
-                    copy["workdir"] = rewrite_dependency_workdir(
-                        str(copy["workdir"]), source_parent, local_parent
-                    )
-                rewritten.append(copy)
-        arguments["dependencies"] = rewritten
+        arguments["dependencies"] = [dict(row) for row in dependencies if isinstance(row, dict)]
+    rewrite_metadata_dependency_paths(arguments, source_parent, local_parent)
+    receipt = arguments.get("parent_acceptance_json")
+    if isinstance(receipt, dict):
+        receipt = arguments["parent_acceptance_json"] = dict(receipt)
+        for key in ("workdir", "source_workdir"):
+            if receipt.get(key):
+                receipt[key] = rewrite_dependency_workdir(str(receipt[key]), source_parent, local_parent)

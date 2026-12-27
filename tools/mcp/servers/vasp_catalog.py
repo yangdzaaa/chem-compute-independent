@@ -2125,7 +2125,7 @@ def execution_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_task_dependency_dag_check",
-            description="Check VASP task parent/child DAG prerequisites such as relax->static and static->postprocess lineage.",
+            description="Check VASP task lineage including relax->static, static->postprocess and two distinct accepted NEB endpoints. A parent receipt must identify one dependency.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
@@ -2135,7 +2135,10 @@ def execution_tools(_handlers) -> list[ToolSpec]:
                     "metadata_path": {"type": "string"},
                     "parent_workdir": {"type": "string"},
                     "parent_accepted": {"type": "boolean"},
-                    "parent_acceptance_json": {"type": "object"},
+                    "parent_acceptance_json": {
+                        "type": "object",
+                        "description": "Parent result with acceptance status. Identify a unique dependency by task_id, logical_task_id or source_workdir/workdir. Contradictions block reuse.",
+                    },
                     "dependencies": {"type": "array", "items": {"type": "object"}},
                 },
                 required=["workdir"],
@@ -2213,7 +2216,10 @@ def execution_tools(_handlers) -> list[ToolSpec]:
                     "metadata_path": {"type": "string"},
                     "parent_workdir": {"type": "string"},
                     "parent_accepted": {"type": "boolean"},
-                    "parent_acceptance_json": {"type": "object"},
+                    "parent_acceptance_json": {
+                        "type": "object",
+                        "description": "Parent result with acceptance status. Identify a unique dependency by task_id, logical_task_id or source_workdir/workdir. Contradictions block reuse.",
+                    },
                     "dependencies": {"type": "array", "items": {"type": "object"}},
                     "campaign_root": {"type": "string"},
                     "logical_task_id": {"type": "string"},

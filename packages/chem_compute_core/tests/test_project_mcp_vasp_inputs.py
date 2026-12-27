@@ -758,6 +758,117 @@ def test_vasp_dag_canonical_and_cost_keep_remote_paths_unresolved() -> None:
         process.kill()
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_parent_receipt_binds_one_matching_dependency_independent_of_order(reverse):
+    vasp = import_vasp_server()
+    dependencies = [
+        {"task_id": "left", "workdir": "/case/left", "task_family": "relax", "status": "unknown"},
+        {"task_id": "right", "workdir": "/case/right", "task_family": "relax", "status": "unknown"},
+    ]
+    request = {
+        "backend": "remote", "workdir": "/case/static", "task_family": "static",
+        "dependencies": dependencies[::-1] if reverse else dependencies,
+    }
+    receipt = {"status": "accepted", "workdir": "/case/right", "task_id": "right"}
+    result = vasp.vasp_task_dependency_dag_check(dict(request, parent_acceptance_json=receipt))
+    assert result["status"] == "PASS"
+    assert {row["task_id"]: row["accepted"] for row in result["dependencies"]} == {
+        "left": False, "right": True,
+    }
+    for invalid in ({"status": "accepted"}, dict(receipt, task_id="left"), dict(receipt, workdir="/other/right")):
+        result = vasp.vasp_task_dependency_dag_check(dict(request, parent_acceptance_json=invalid))
+        assert result["status"] == "BLOCK"
+        assert not any(row["accepted"] for row in result["dependencies"])
+        assert "dag.parent_receipt_identity" in str(result["findings"])
+
+
+@pytest.mark.parametrize("contradiction", [
+    {"accepted": True, "status": "failed"},
+    {"accepted": False, "status": "accepted"},
+    {"status": "accepted", "acceptance_status": "rejected"},
+    {"status": "failed", "acceptance_status": "accepted"},
+    {"status": "running", "accepted": True},
+])
+def test_parent_receipt_never_overrides_a_contradictory_dependency(contradiction):
+    vasp = import_vasp_server()
+    dependency = {"task_id": "a", "task_family": "relax", **contradiction}
+    for extra in ({}, {"parent_acceptance_json": {"task_id": "a", "status": "PASS"}}):
+        result = vasp.vasp_task_dependency_dag_check({
+            "backend": "remote", "workdir": "/case/static", "task_family": "static",
+            "dependencies": [dependency], **extra,
+        })
+        assert result["status"] == "BLOCK"
+        assert not result["dependencies"][0]["accepted"]
+
+
+def test_neb_requires_two_distinct_accepted_parents():
+    vasp = import_vasp_server()
+    first = {"workdir": "/case/A", "task_id": "a", "status": "accepted"}
+    for other, expected in (
+        (dict(first), "BLOCK"), (dict(first, task_id="b"), "BLOCK"),
+        (dict(first, workdir="/case/B"), "BLOCK"),
+        (dict(first, workdir="/case/B", task_id="b"), "PASS"),
+    ):
+        result = vasp.vasp_task_dependency_dag_check({
+            "backend": "remote", "workdir": "/case/neb", "task_family": "neb",
+            "dependencies": [first, other],
+        })
+        assert result["status"] == expected
+    ambiguous = vasp.vasp_task_dependency_dag_check({
+        "backend": "remote", "workdir": "/case/neb", "task_family": "neb",
+        "dependencies": [{"task_id": "a", "accepted": True}, {"workdir": "/case/a", "accepted": True}],
+    })
+    assert ambiguous["status"] == "BLOCK"
+
+
+def test_remote_parent_snapshot_keeps_same_basename_directories_distinct(tmp_path):
+    vasp = import_vasp_server()
+    workdir = tmp_path / "child" / "same"
+    left, right = (tmp_path / side / "same" for side in ("left", "right"))
+    for path in (left, right, workdir):
+        write_minimal_vasp_input_set(path)
+        (path / "metadata.json").write_text(json.dumps({
+            "task_id": path.parent.name, "task_family": "static" if path == workdir else "relax",
+        }))
+    args = {
+        "workdir": str(workdir), "backend": "remote", "target": "fixture-site",
+        "remote_fixture_mode": "local_snapshot", "mode": "preflight",
+        "dependencies": [{"workdir": str(left)}, {"workdir": str(right)}],
+        "parent_acceptance_json": {"workdir": str(right), "status": "accepted"},
+    }
+    result = vasp.vasp_compute_task_audit(args)
+    rows = result["dependency_dag"]["dependencies"]
+    assert result["task_family"] == "static"
+    assert len({row["workdir"] for row in rows}) == 2
+    assert [(row["task_id"], row["accepted"]) for row in rows] == [("left", False), ("right", True)]
+    assert args["parent_acceptance_json"]["workdir"] == str(right)
+    args["parent_acceptance_json"]["workdir"] = str(tmp_path / "unrelated" / "same")
+    assert vasp.vasp_compute_task_audit(args)["dependency_dag"]["status"] == "BLOCK"
+
+
+def test_remote_parent_fetch_uses_the_requested_root_and_distinct_directories(tmp_path, monkeypatch):
+    import_vasp_server()
+    from servers import vasp_remote_audit
+
+    paths = ["/experiment/a/relax", "/experiment/b/relax"]
+    calls = []
+
+    def fetch(**kwargs):
+        calls.append(kwargs)
+        return {"status": "completed"}
+
+    monkeypatch.setattr(vasp_remote_audit, "fetch_remote_vasp_files", fetch)
+    vasp_remote_audit.fetch_remote_declared_dependency_dirs(
+        local_workdir=tmp_path / "static", source_workdir="/experiment/static", target="fixture-site",
+        max_file_bytes=1024, read_metadata=lambda *_: {},
+        arguments={"remote_root": "/experiment", "dependencies": [{"workdir": x} for x in paths]},
+    )
+    assert [row["source_workdir"] for row in calls] == paths
+    assert {row["remote_root"] for row in calls} == {"/experiment"}
+    assert len({row["destination"] for row in calls}) == 2
+    assert all(row["destination"].is_relative_to(tmp_path) for row in calls)
+
+
 def test_vasp_dependency_dag_blocks_static_without_relax_parent(tmp_path: Path) -> None:
     write_completed_vasp_task(
         tmp_path,

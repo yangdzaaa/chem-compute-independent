@@ -854,36 +854,74 @@ def collect_task_dependencies(arguments: JsonDict, metadata: JsonDict) -> list[J
         and not any(str(parent_workdir) == str(dep.get("workdir")) for dep in dependencies)
         and not has_explicit_accepted_parent_dependency(dependencies)
     ):
-        accepted = arguments.get("parent_accepted")
         parent_record: JsonDict = {
-            "task_id": metadata.get("parent_task_id") or "parent",
             "task_family": metadata.get("parent_task_family") or "relax",
             "stage": metadata.get("parent_stage") or "relax",
             "workdir": str(parent_workdir),
-            "status": "accepted"
-            if accepted is True
-            else metadata.get("parent_status") or "unknown",
         }
-        if accepted is True:
-            parent_record["accepted"] = True
+        if metadata.get("parent_task_id"):
+            parent_record["task_id"] = metadata["parent_task_id"]
+        if metadata.get("parent_status"):
+            parent_record["status"] = metadata["parent_status"]
         dependencies.append(
             enrich_dependency_record(
                 parent_record,
                 remote_backend=remote_backend,
             )
         )
-    parent_acceptance = arguments.get("parent_acceptance_json")
-    if isinstance(parent_acceptance, dict) and dependencies:
-        dependencies[0]["status"] = parent_acceptance.get("status") or dependency_status(
-            dependencies[0]
-        )
-        dependencies[0]["accepted"] = parent_acceptance.get("status") in {
-            "PASS",
-            "ok",
-            "accepted",
-            "verified",
-        }
     return dependencies
+
+
+_ACCEPTED = {"accepted", "verified", "pass", "passed", "ok"}
+_REJECTED = {
+    "failed", "fail", "rejected", "not_accepted", "block", "blocked", "error", "cancelled",
+    "canceled", "timeout", "incomplete", "not_converged", "unconverged", "invalid", "missing",
+    "running", "pending", "queued", "submitted", "not_qualified", "partial",
+}
+
+
+def _negative_dependency(row: JsonDict) -> bool:
+    return (
+        (row.get("accepted") is not None and row["accepted"] is not True)
+        or any(str(row.get(key)).strip().lower() in _REJECTED for key in ("status", "acceptance_status"))
+    )
+
+
+def bind_parent_acceptance(
+    arguments: JsonDict, metadata: JsonDict, dependencies: list[JsonDict], *, remote: bool
+) -> str | None:
+    """Bind a separate receipt only when every supplied identifier selects one parent."""
+    receipt = arguments.get("parent_acceptance_json")
+    flag = arguments.get("parent_accepted")
+    parent = arguments.get("parent_workdir") or metadata.get("parent_workdir")
+    if receipt is None and (flag is None or not parent):
+        return None
+    if receipt is not None and not isinstance(receipt, dict):
+        return "dag.parent_receipt_identity"
+    receipt = receipt or {}
+    matches = dependencies
+    for key in ("task_id", "logical_task_id"):
+        if key in receipt:
+            value = optional_string(receipt[key])
+            matches = [row for row in matches if value and optional_string(row.get(key)) == value]
+    receipt_path = receipt.get("source_workdir") or receipt.get("workdir")
+    if ("source_workdir" in receipt or "workdir" in receipt) and not optional_string(receipt_path):
+        return "dag.parent_receipt_identity"
+    for raw in (parent, receipt_path):
+        if raw:
+            path = str(raw).rstrip("/") if remote else str(Path(str(raw)).resolve())
+            matches = [row for row in matches if str(row.get("workdir") or "").rstrip("/") == path]
+    if len(matches) != 1:
+        return "dag.parent_receipt_identity"
+    row = matches[0]
+    if (
+        flag is False or _negative_dependency(row) or _negative_dependency(receipt)
+        or ("parent_acceptance_json" in arguments and not dependency_accepted(receipt))
+    ):
+        row["accepted"] = False
+        return "dag.parent_receipt_conflict"
+    row.update(accepted=True, status="accepted")
+    return None
 
 
 def has_explicit_accepted_parent_dependency(dependencies: list[JsonDict]) -> bool:
@@ -922,6 +960,11 @@ def enrich_dependency_record(record: JsonDict, *, remote_backend: bool = False) 
 
 
 def dependency_status(dependency: JsonDict) -> str:
+    if _negative_dependency(dependency) and (
+        dependency.get("accepted") is True
+        or any(str(dependency.get(k)).strip().lower() in _ACCEPTED for k in ("status", "acceptance_status"))
+    ):
+        return "conflict"
     for key in ["status", "acceptance_status"]:
         value = optional_string(dependency.get(key))
         if value:
@@ -934,9 +977,11 @@ def dependency_status(dependency: JsonDict) -> str:
 
 
 def dependency_accepted(dependency: JsonDict) -> bool:
+    if _negative_dependency(dependency):
+        return False
     if dependency.get("accepted") is True:
         return True
-    return dependency_status(dependency) in {"accepted", "verified", "pass", "passed", "ok"}
+    return dependency_status(dependency) in _ACCEPTED
 
 
 def compact_dependency(dependency: JsonDict) -> JsonDict:

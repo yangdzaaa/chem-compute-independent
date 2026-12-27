@@ -183,6 +183,7 @@ def vasp_restart_plan(arguments: JsonDict) -> JsonDict:
 def vasp_task_dependency_dag_check(arguments: JsonDict) -> JsonDict:
     from servers.vasp_compute_audit import (
         add_audit_finding,
+        bind_parent_acceptance,
         collect_task_dependencies,
         compact_dependency,
         dependency_accepted,
@@ -202,6 +203,14 @@ def vasp_task_dependency_dag_check(arguments: JsonDict) -> JsonDict:
     stage = str(arguments.get("stage") or metadata.get("stage") or family).lower()
     dependencies = collect_task_dependencies(arguments, metadata)
     findings: list[JsonDict] = []
+    issue = bind_parent_acceptance(arguments, metadata, dependencies, remote=remote_backend)
+    if issue:
+        add_audit_finding(
+            findings, "dependency_dag", issue, "BLOCK", path_display(raw_workdir, workdir),
+            [compact_dependency(row) for row in dependencies],
+            "A parent receipt must identify one dependency with consistent acceptance evidence",
+            "Resolve the parent identity and status before using its results.",
+        )
 
     for dependency in dependencies:
         if str(
@@ -297,10 +306,8 @@ def vasp_task_dependency_dag_check(arguments: JsonDict) -> JsonDict:
                 "Submitted work would not be traceable to a validated upstream structure or run.",
             )
     if family == "neb":
-        endpoint_count = len(
-            [dependency for dependency in dependencies if dependency_accepted(dependency)]
-        )
-        if endpoint_count < 2:
+        endpoints = [row for row in dependencies if dependency_accepted(row)]
+        if not _distinct_endpoint_pair(endpoints):
             add_audit_finding(
                 findings,
                 "dependency_dag",
@@ -339,6 +346,24 @@ def vasp_task_dependency_dag_check(arguments: JsonDict) -> JsonDict:
         "findings": findings,
         "can_promote_to_success": False,
     }
+
+
+def _distinct_endpoint_pair(endpoints: list[JsonDict]) -> bool:
+    """Two aliases for one endpoint cannot establish a reaction path."""
+    identities: list[dict[str, str]] = []
+    for row in endpoints:
+        identifiers = {
+            key: str(row[key]).strip().rstrip("/")
+            for key in ("task_id", "logical_task_id", "workdir")
+            if row.get(key) and str(row[key]).strip().rstrip("/")
+        }
+        if identifiers:
+            for other in identities:
+                common = identifiers.keys() & other.keys()
+                if common and all(identifiers[key] != other[key] for key in common):
+                    return True
+            identities.append(identifiers)
+    return False
 
 
 def has_same_workdir_restart_evidence(

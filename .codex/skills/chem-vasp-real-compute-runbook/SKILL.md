@@ -15,6 +15,14 @@ description: Use for periodic DFT preparation, VASP job execution, monitoring, r
 
 ## 科学判断与证据
 
+复用父任务时，`parent_acceptance_json` 按 `task_id`、`logical_task_id` 和来源目录匹配。远端回执优先用 `source_workdir`，否则用 `workdir`。多项依赖须准确选中一项，`dag.parent_receipt_identity` 表示无法唯一定位，`dag.parent_receipt_conflict` 表示验收记录冲突或未通过。先查原作业和验收结果，再重试检查，不凭列表顺序选择。NEB 要有两个可区分且通过验收的端点，路径检查不能代替核对端点结构、原子映射和势垒收敛。
+
+以下仅演示已有验收回执如何匹配任务，实际调用须使用对应计算的真实依赖和验收记录。
+
+```json mcp=vasp_task_dependency_dag_check case=select_relaxed_parent
+{"server":"vasp","tool":"vasp_task_dependency_dag_check","arguments":{"workdir":"/path/to/project/static_01","task_family":"static","dependencies":[{"task_id":"relax_01","task_family":"relax","status":"unknown"}],"parent_acceptance_json":{"task_id":"relax_01","status":"accepted"}}}
+```
+
 输入检查用 `stage=preflight`，没有作业号和计算输出属于预期情况。`vasp_compute_task_audit` 也接受 `mode=preflight`，显式 `stage` 优先。输入通过后仍需查看 `handling_notices`，POTCAR 不得提交到 Git。出现 `remote_snapshot_incomplete` 时核实本阶段必需的文件后重试。计算完成后用 `stage=acceptance` 核对实际作业、输出、收敛和来源，不能引用预检通过作为结果验收。
 
 ```json mcp=vasp_task_readiness_audit case=inputs_before_submission
