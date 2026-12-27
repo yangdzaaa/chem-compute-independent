@@ -670,7 +670,7 @@ def build_structure_preflight_section(workdir: Path, arguments: JsonDict) -> Jso
         "min_lateral_image_distance": arguments.get("min_lateral_image_distance"),
         "min_vacuum_thickness": arguments.get("min_vacuum_thickness"),
         "require_selective_dynamics": arguments.get("require_selective_dynamics"),
-        "fixed_layer_indices": arguments.get("fixed_layer_indices") or scientific_policy.get("fixed_layer_indices") or [],
+        "fixed_layer_indices": arguments.get("fixed_layer_indices", scientific_policy.get("fixed_layer_indices")),
         "adsorbate_bond_pairs": arguments.get("adsorbate_bond_pairs", scientific_policy.get("bond_pairs")),
         **{field: arguments[field] for field in (
             "adsorption_scientific_policy", "adsorption_scientific_review",

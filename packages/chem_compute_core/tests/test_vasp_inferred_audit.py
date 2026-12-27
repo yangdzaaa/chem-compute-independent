@@ -48,6 +48,30 @@ def test_audit_reuses_metadata_from_task_directory(tmp_path):
         assert audit(dict(args, task_family="static"))["task_family"] == "static"
 
 
+@pytest.mark.parametrize(("supplied", "policy", "expected"), [
+    ({}, {}, None), ({}, {"fixed_layer_indices": [0]}, [0]),
+    ({"fixed_layer_indices": []}, {"fixed_layer_indices": [0]}, []),
+    ({"fixed_layer_indices": [1]}, {}, [1]),
+])
+def test_adsorption_gate_preserves_explicit_mask_and_omission(tmp_path, monkeypatch, supplied, policy, expected):
+    from _mcp_router_helpers import load_mcp_module
+
+    write_minimal_vasp_input_set(tmp_path)
+    audit = load_mcp_module("servers.vasp_compute_audit")
+    captured = {}
+
+    def preflight(arguments):
+        captured.update(arguments)
+        return {"status": "ok"}
+
+    monkeypatch.setattr(load_mcp_module("servers.structure"), "structure_adsorption_preflight", preflight)
+    audit.build_structure_preflight_section(tmp_path, {
+        "task_family": "adsorption", "structure_preflight": True, "adsorbate_indices": [2],
+        "adsorption_scientific_policy": policy, **supplied,
+    })
+    assert captured["fixed_layer_indices"] == expected
+
+
 def test_skill_preflight_uses_current_incar(tmp_path):
     write_minimal_vasp_input_set(tmp_path)
     request = skill_example("chem-vasp-real-compute-runbook", "vasp_compute_task_audit", case="infer_ionic")

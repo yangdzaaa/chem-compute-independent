@@ -1873,7 +1873,10 @@ def research_tools(_handlers) -> list[ToolSpec]:
                         ]
                     },
                     "materials": {"type": "array", "items": {"type": "string"}},
-                    "available_resources": {"type": "object"},
+                    "available_resources": {
+                        "type": "object", "minProperties": 1,
+                        "description": "Supply at least the project root or a task resource such as free_energy or kinetic_task.",
+                    },
                     "project_root": {"type": "string", "minLength": 1},
                     "recipe_id": {
                         "type": "string",
