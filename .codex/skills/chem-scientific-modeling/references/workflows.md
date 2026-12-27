@@ -54,6 +54,18 @@
 
 核对 `thresholds_angstrom`、实际横向距离及 `constraint_policy_audit`。横向距离默认下限 6 Å，真空间隙下限在任务族吸附入口默认为 10 Å，在单项及批量吸附入口默认为 12 Å。跨入口对照时显式传入相同阈值。高度有正负方向，距离和真空间隙下限需非负，所有阈值须有限。研究孤立吸附时若周期近邻过近，请扩大横向超胞并重新核对冻结行号。
 
+## 含表面 O 的 OH 末态复核
+
+使用 `structure_build_adsorption_sites` 生成的原始 POSCAR 及同批 `adsorption_candidates.json`。示例顺序是 Cu、Cu、表面 O、吸附 O、H。传入清单后按原文件摘要及原子映射提取分组与全冻结行，`selective_dynamics.frozen_direct_axes` 给出零基 Direct 轴。全弛豫时冻结行为空。若没有可核实的映射，请先确认分组，不能按元素猜测。
+
+```json mcp=structure_adsorption_batch_preflight case=oh_endpoints
+{"server":"structure","tool":"structure_adsorption_batch_preflight","arguments":{"structure_paths":["/project/CONTCAR.intact","/project/CONTCAR.broken","/project/CONTCAR.moved","/project/CONTCAR.lifted"],"candidate_manifest_path":"/project/poses/adsorption_candidates.json","reference":{"path":"/project/poses/POSCAR.ads_00_top","target_indices":[0,1,2,3,4]},"adsorption":{"ranges":{"Cu-Cu":[0.5,1.3],"Cu-O":[0.5,1.2],"Cu-H":[0.5,1.2],"H-O":[0.65,1.3],"O-O":[0.5,1.3]}}}}
+```
+
+`target_indices` 按参考行依次列出目标零基行号，批内需用同一映射。范围为距离与 ASE 共价半径和之比，仅供此小胞演示，应按研究模型指定。仅在参考键图可判定时从参考构型提取内部键。O–H 从 1.0 拉至 2.2 Å 时，检查 `endpoint_identity.events` 中的解离及原 H 归属变化，带冒号的 VASP 事件行号从 1 开始。迁移或失去接触时分子图可能保持，`reference_comparison.retain_original_label` 只反映分子图。使用 `endpoint_identity.retain_original_label` 判断原吸附态是否仍可沿用，false 或 null 时另存新标签和原始路径、摘要、能量及力表，不以原吸附态进入能量差。失去接触需复核是否脱附。预检只读，`geometry_ready_paths` 可独立进入下一步，仍需另验收敛及能量参考。
+
+单个末态用 `structure_adsorption_preflight` 或 `structure_scientific_preflight_by_task_family` 的 `adsorption` 族，将 `structure_paths` 换为 `structure_path`。已有清单或参考映射时按原始坐标核对固定轴，不进行平移居中。若确需居中请保留原件，在新文件同步转换参考和目标，重新绑定清单。没有原始结构也没有父任务记录的空批次不能通过。
+
 ## 缺陷行号和输出顺序
 
 下例把两层 Ni 膜的第一行替换为 Cu。输入行号从零开始，最终按元素分组。按 `output_to_parent_indices` 逐行核对导出原子的母体编号、`symbols`、`counts` 和冻结标记。新增的间隙原子没有母体编号，记作 `null`。

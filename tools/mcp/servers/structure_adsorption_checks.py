@@ -18,6 +18,7 @@ from chem_mcp_shared import (
     normalize_remote_target,
 )
 
+from servers.structure_adsorption_endpoints import bind_candidate, classify_endpoint
 from servers.structure_geometry import (
     adsorption_height_summary,
     adsorption_key_bond_lengths,
@@ -65,6 +66,21 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
         for field in ("adsorbate_indices", "slab_indices", "fixed_layer_indices"):
             arguments.setdefault(field, scientific_policy.get(field))
         arguments.setdefault("adsorbate_bond_pairs", scientific_policy.get("bond_pairs"))
+    reference_bytes = None
+    try:
+        if "reference" in arguments:
+            reference_bytes = Path(arguments["reference"]["path"]).read_bytes()
+        if "candidate_manifest_path" in arguments:
+            arguments = bind_candidate(arguments, structure, reference_bytes)
+    except (OSError, KeyError, IndexError, TypeError, AttributeError, ValueError) as exc:
+        return {
+            "status": "invalid",
+            "structure_path": str(structure_path),
+            "source_poscar_sha256": structure["source_poscar_sha256"],
+            "problems": ["adsorption_mapping_invalid:" + str(exc)],
+            "warnings": [],
+            "can_promote_to_success": False,
+        }
     selective_policy = arguments.get("selective_dynamics_policy")
     normalized_policy = None
     if selective_policy is not None:
@@ -177,6 +193,10 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
     if vacuum is not None and vacuum < thresholds["min_vacuum_thickness"]:
         problems.append("slab_vacuum_too_thin")
     selective_summary = selective_dynamics_summary(structure, fixed_layer_indices)
+    selective_summary["frozen_direct_axes"] = {
+        str(i): [axis for axis, free in enumerate(mask) if not free]
+        for i, mask in enumerate(structure["selective_flags"]) if not all(mask)
+    }
     constraint_policy = arguments.get("selective_dynamics_policy")
     constraint_audit = None
     if constraint_policy is not None:
@@ -192,6 +212,7 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
         fixed_layer_indices
         and not selective_summary["exact_fixed_mask"]
         and constraint_audit is None
+        and "candidate_manifest_path" not in arguments
     ):
         problems.append("fixed_layer_mask_mismatch")
     periodic_representation = (
@@ -254,18 +275,36 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
         try:
             atoms = read(StringIO(geometry.decode()), format="vasp")
             policy = {**arguments["adsorption"], "adsorbate_indices": adsorbate_indices}
-            if "reference" in arguments:
+            if reference_bytes is not None:
                 from chem_compute_ml.adsorption import compare_reference
 
                 reference = arguments["reference"]
                 comparison = compare_reference(
-                    read(reference["path"], format="vasp"), atoms, policy, reference
+                    read(StringIO(reference_bytes.decode()), format="vasp"), atoms, policy, reference
                 )
                 result["reference_comparison"] = comparison
-                policy = comparison["final"]["policy"]
+                detail = comparison["final"]
+                if comparison["reference_kind"] == "full":
+                    endpoint = classify_endpoint(comparison, reference_bytes, geometry, structure)
+                    result["endpoint_identity"] = endpoint
+                    problems.extend(endpoint["geometry_blockers"])
+                    if endpoint["retain_original_label"] is not True:
+                        result["review_reasons"].append("adsorption_state_not_confirmed")
+                    initial = comparison["initial"]
+                    if arguments.get("adsorbate_bond_pairs") is None and "bonds" not in initial["incomplete"]:
+                        result["key_bond_lengths"], bond_errors = adsorption_key_bond_lengths(
+                            measured, adsorbate_indices, initial["bonds"]
+                        )
+                        problems.extend(bond_errors)
+                        result["review_reasons"].remove("adsorbate_bond_pairs_not_provided")
+                    if problems:
+                        result["status"] = "invalid"
+                    elif not result["review_reasons"]:
+                        result["status"] = "ok"
                 if comparison["events"] or comparison["retain_original_label"] is False:
                     result["review_reasons"].append("reference_identity_review")
-            detail = describe(atoms, policy)
+            else:
+                detail = describe(atoms, policy)
             result["adsorption"] = detail
             result["same_atom_lateral_repeat_A"] = lateral_distance
             result["min_lateral_image_distance"] = detail["image_min_A"]
@@ -283,7 +322,7 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
                     result["review_reasons"].append("adsorption_" + key)
             if result["review_reasons"] and result["status"] == "ok":
                 result["status"] = "review"
-        except (ValueError, IndexError, KeyError, TypeError, ZeroDivisionError, OSError) as exc:
+        except (ValueError, IndexError, KeyError, TypeError, ZeroDivisionError, OSError, RuntimeError, AttributeError) as exc:
             result["problems"].append("adsorption_metrics_invalid:" + str(exc))
             result["status"] = "invalid"
     elif "reference" in arguments:
@@ -294,8 +333,15 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
         result["problems"].append("xy_centering_policy_invalid")
         result["status"] = "invalid"
         return result
+    if centering_policy == "always" and (
+        reference_bytes is not None or "candidate_manifest_path" in arguments
+    ):
+        result["review_reasons"].append("centering_requires_new_reference_binding")
+        if result["status"] == "ok":
+            result["status"] = "review"
     if (
-        not problems and arguments.get("_adsorption_centering") is not False
+        not problems and reference_bytes is None and "candidate_manifest_path" not in arguments
+        and arguments.get("_adsorption_centering") is not False
         and centering_policy != "off"
         and (centering_policy == "always" or "adsorbate_xy_coordinates_cross_periodic_boundary" in review_reasons)
     ):
@@ -324,6 +370,8 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
     elif arguments.get("adsorption_scientific_review") is not None:
         result["problems"].append("adsorption_scientific_policy_required")
         result["status"] = "invalid"
+    if "candidate_manifest_path" in arguments:
+        result["atom_identity_map_sha256"] = arguments["_candidate_map_sha256"]
     return result
 
 
@@ -363,6 +411,14 @@ def structure_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict:
             return {"status":"invalid","problems":[str(exc)]}
         if not arguments["structure_paths"]:
             return {"status":"review" if extra["parent_review"]["review_children"] else "ok", **extra}
+    if not arguments["structure_paths"]:
+        return {
+            "status": "invalid",
+            "problems": ["structure_paths_or_parent_review_required"],
+            "geometry_ready_paths": [],
+            "count": 0,
+            "results": [],
+        }
     for raw_path in arguments["structure_paths"]:
         item_args = dict(arguments)
         item_args["structure_path"] = str(raw_path)
@@ -398,6 +454,9 @@ def structure_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict:
             else "ok"
         ),
         "count": len(results),
+        "geometry_ready_paths": [
+            result["structure_path"] for result in results if result["status"] == "ok"
+        ],
         "invalid_paths": [
             result["structure_path"] for result in results if result["status"] == "invalid"
         ],

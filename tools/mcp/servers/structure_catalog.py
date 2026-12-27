@@ -18,6 +18,13 @@ def _clearance_properties() -> JsonDict:
     }
 
 
+def _candidate_manifest() -> JsonDict:
+    return {
+        "type": "string",
+        "description": "Path to adsorption_candidates.json. Match the exact POSCAR digest, or a full reference.path with mapped target_indices. Derive groups and fixed rows from the verified atom map.",
+    }
+
+
 def _structure_review_request_input_schema(
     _handlers: dict[str, Any], *, prepare: bool = False
 ) -> JsonDict:
@@ -378,6 +385,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
             input_schema=object_schema(
                 {
                     **adsorption_policy_schema_properties(),
+                    "candidate_manifest_path": _candidate_manifest(),
                     "adsorption": {"type": "object", "description": "Optional ASE metrics. Zero-based surface_indices, normal, layers, axis, site_A, ranges by sorted element pair (distance/radii sum), required_contacts, reference_coordinates. Use fragments (disjoint ordered index arrays covering all adsorbate atoms) for separate molecule-image and cross-molecule distances."},
                     "reference": {"type":"object","description":"Reference POSCAR/CONTCAR path and target_indices (zero-based target atom for each reference atom), optional clean_slab=true."},
                     "structure_path": {"type": "string"},
@@ -398,7 +406,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                     },
                     **_clearance_properties(),
                 },
-                required=["structure_path", "adsorbate_indices"],
+                required=["structure_path"],
             ),
             handler=_handlers["structure_adsorption_preflight"],
         ),
@@ -408,6 +416,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
             input_schema=object_schema(
                 {
                     **adsorption_policy_schema_properties(),
+                    "candidate_manifest_path": _candidate_manifest(),
                     "adsorption": {"type": "object", "description": "Optional ASE metrics with same adsorption policy as single preflight. fragments partitions adsorbate_indices by molecule. symprec_A requests geometric equivalence with an optional separate slab_symprec_A."},
                     "fit_recheck":{"type":"array","minItems":1,"items":{"type":"object"},"description":"For one template and adsorption.symprec_A, supply candidate_id, rigid_A and fitted_A as ordered adsorbate Cartesian arrays for each candidate. Never infer endpoint equivalence from rigid seeds."},
                     "reference": {"type":"object","description":"Shared reference path and target_indices (zero-based), optional clean_slab=true."},
@@ -430,7 +439,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                         },
                     },
                 },
-                required=["structure_paths", "adsorbate_indices"],
+                required=["structure_paths"],
             ),
             handler=_handlers["structure_adsorption_batch_preflight"],
         ),
@@ -681,6 +690,9 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
             description="Dispatch task-family checks. Adsorption accepts explicit indices or constraint groups. Inspect thresholds_angstrom (family vacuum default 10 Å, direct 12 Å).",
             input_schema=object_schema(
                 {
+                    "candidate_manifest_path": _candidate_manifest(),
+                    "adsorption": {"type": "object", "description": "Adsorption geometry options including model-specific normalized pair ranges."},
+                    "reference": {"type": "object", "description": "For adsorption, supply path and target_indices in reference order."},
                     "task_family": {"type": "string"},
                     "structure_path": {"type": "string"},
                     "potcar_path": {"type": "string"},
