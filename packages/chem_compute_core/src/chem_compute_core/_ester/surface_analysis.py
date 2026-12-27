@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import codecs
+import copy
 import ctypes
 import hashlib
 import itertools
@@ -28,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+from typing import Literal, TypedDict, overload
 
 import numpy as np
 from .analysis_result_wire import PackedArray, packed_values, packed_mask, write_domain_record, read_domain_record, sha256_file, cube_export_file
@@ -49,7 +51,15 @@ class SurfaceError(OrbitalError):
     pass
 
 
-def number(raw, nullable=False):
+@overload
+def number(raw: str, nullable: Literal[False] = False) -> float: ...
+
+
+@overload
+def number(raw: str, nullable: bool) -> float | None: ...
+
+
+def number(raw: str, nullable: bool = False) -> float | None:
     try:
         value = float(raw.replace('D', 'E').replace('d', 'e'))
     except (ValueError, AttributeError):
@@ -98,7 +108,7 @@ def domain_node_mask(domain, count):
 
 
 def packed_cube_domain(domain, count):
-    if domain.get('kind') != 'node-mask' or 'maskBinary' in domain:
+    if domain.get('kind') != 'node-mask':
         return domain
     return {**{key: value for key, value in domain.items() if key not in ('maskBase64', 'mask')},
             'maskBinary': packed_mask(domain_node_mask(domain, count))}
@@ -172,15 +182,21 @@ def parse_metrics(output):
 
 def parse_extrema(text, function, region_id='molecule'):
     result, kind, expected, counts = [], None, {}, {}
+    seen = set()
     for line, raw in enumerate(text.splitlines(), 1):
         heading = re.search(r'Number of surface (minima|maxima):\s*(\d+)', raw)
         if heading:
             kind = 'minimum' if heading[1] == 'minima' else 'maximum'
+            if kind in expected:
+                raise SurfaceError('surface-extrema', 'Duplicate native surface extrema block.')
             expected[kind] = int(heading[2]); counts[kind] = 0
             continue
         match = re.match(r'\s*(\*)?\s*(\d+)\s+(' + NUMBER + r')\s+(' + NUMBER + r')\s+(' + NUMBER + r')\s+(' + NUMBER + r')\s+(' + NUMBER + r')\s+(' + NUMBER + r')\s*$', raw)
         if match and kind:
             index = int(match[2]); counts[kind] += 1
+            if not 1 <= index <= expected[kind] or (kind, index) in seen:
+                raise SurfaceError('surface-extrema', 'Native surface extremum index is duplicated or out of range.')
+            seen.add((kind, index))
             result.append(dict(id=f'{region_id}:{kind}:{index}', sourceIndex=index, type=kind, scope='global' if match[1] else 'local',
                                regionId=region_id, function=function, position=[number(match[i]) for i in (6, 7, 8)],
                                coordinateUnit='angstrom', value=number(match[3]), valueUnit='a.u.', sourceLine=line))
@@ -189,7 +205,7 @@ def parse_extrema(text, function, region_id='molecule'):
     return result
 
 
-def selected_atoms(selection, atom_count):
+def selected_atoms(selection: object, atom_count: int) -> str:
     if not isinstance(selection, dict) or selection.get('kind') not in ('molecule', 'atoms', 'fragment'):
         raise SurfaceError('surface-region', 'Select an explicit native surface region.')
     indices = selection.get('atomIndices', [])
@@ -213,26 +229,41 @@ def region_result(selection, output, extrema=None):
 def parse_distribution(output, request, whole_area):
     if not math.isfinite(whole_area) or whole_area <= 0:
         raise SurfaceError('surface-distribution', 'A positive whole-molecule area is required for the native denominator.')
-    rows, in_table, total = [], False, None
+    rows: list[dict[str, float]] = []
+    in_table, total = False, None
+    total_percent = None
+    # Areas and percentages are printed separately to four decimals, the
+    # molecular denominator to five. Compare in area units, even near zero.
+    area_tolerance = .000051 + .0000051 + whole_area * .00000051
     for line, raw in enumerate(output.splitlines(), 1):
         if re.search(r'Begin\s+End\s+Center\s+Area\s+%', raw):
             in_table = True; continue
         if not in_table:
             continue
-        summary = re.match(r'\s*Sum:\s*(' + NUMBER + r')\s+(' + NUMBER + r')', raw)
+        summary = re.fullmatch(r'\s*Sum:\s*(' + NUMBER + r')\s+(' + NUMBER + r')\s*', raw)
         if summary:
-            total = number(summary[1]); break
+            total = number(summary[1]); total_percent = number(summary[2]); break
         values = raw.split()
         if len(values) == 5 and all(re.fullmatch(NUMBER, token) for token in values):
-            lower, upper, _center, area, percent = map(number, values)
+            lower, upper, center, area, percent = map(number, values)
+            if (lower >= upper or not lower <= center <= upper or (rows and lower != rows[-1]['upper'])
+                    or area < 0 or not 0 <= percent <= 100
+                    or abs(area - whole_area * percent / 100) > area_tolerance):
+                raise SurfaceError('surface-distribution', 'Invalid area, fraction or unresolved printed interval; check the range and bin count.')
             rows.append(dict(lower=lower, upper=upper, lowerInclusive=True, upperInclusive=False, area=area,
                              fraction=percent / 100, nativePercent=percent))
-    if total is None or len(rows) != request['binCount']:
+        elif values:
+            raise SurfaceError('surface-distribution', 'Native distribution contains an unreadable row.')
+    if total is None or total_percent is None or len(rows) != request['binCount']:
         raise SurfaceError('surface-distribution', 'Native distribution table is incomplete or has a different bin count.')
     # Native printed values have four decimals. Preserve its reported sum and %;
     # never renormalize a selected fragment or a deliberately truncated range.
-    if any(row['area'] < 0 or row['upper'] < row['lower'] for row in rows):
-        raise SurfaceError('surface-distribution', 'Native distribution contains an invalid interval or area.')
+    tolerance = (len(rows) + 1) * .000051
+    if (total < 0 or not 0 <= total_percent <= 100
+            or abs(total - whole_area * total_percent / 100) > area_tolerance
+            or abs(math.fsum(row['area'] for row in rows) - total) > tolerance
+            or abs(math.fsum(row['nativePercent'] for row in rows) - total_percent) > tolerance):
+        raise SurfaceError('surface-distribution', 'Native distribution totals disagree with the printed bins or molecular area.')
     return dict(stamp=request['stamp'], regionId=request['regionId'], valueUnit=request['valueUnit'], areaUnit='angstrom^2',
                 bins=rows, denominator=dict(area=whole_area, definition='Native main-12 percentages use the whole molecular surface area.', scope='molecule'),
                 coveredArea=total, method='native-area')
@@ -324,6 +355,8 @@ def read_scalar_cube(path, memory_budget=None, coordinate_unit=None, *, allow_at
 
 def verify_project_material_cube(slot, cube):
     metadata = slot['fieldMetadata']
+    if metadata.get('grid', {}).get('ordering', 'z-fastest') != cube['grid']['ordering']:
+        raise SurfaceError('surface-cube-project-geometry', 'The supplied grid order conflicts with the native Cube.')
     if not slot.get('materialId'):
         # File-backed MCP descriptors may omit geometry, but supplied grid
         # or atom evidence still has to describe the bytes just parsed.
@@ -715,6 +748,18 @@ def _stamp_context(stamp):
     return {key: value for key, value in stamp.items() if key not in ('requestId', 'analysisId')}
 
 
+class _MolecularRegion(TypedDict):
+    selection: dict[str, object]
+    extrema: list[dict[str, object]]
+
+
+def _bind_molecule(region: _MolecularRegion, selection: dict[str, object]) -> None:
+    region['selection'] = selection
+    for extremum in region['extrema']:
+        extremum['regionId'] = selection['id']
+        extremum['id'] = f"{selection['id']}:{extremum['type']}:{extremum['sourceIndex']}"
+
+
 def _cube_field(cube, field_id, context, function, unit, name, domain):
     # Numeric precision is retained by the original Cube and its revision. The
     # owned canonical writer emits 16 decimal places rather than claiming a
@@ -1053,9 +1098,7 @@ class SurfaceAnalysisSession:
         regions = [molecule]
         for selection in request.get('regions', []):
             if selection['kind'] == 'molecule':
-                molecule['selection'] = selection
-                for extremum in extrema:
-                    extremum['regionId'] = selection['id']
+                _bind_molecule(molecule, selection)
                 continue
             regions.append(self._region(selection))
         # Option 9 uses the surface already held by main-12. Prepare its native
@@ -1077,7 +1120,7 @@ class SurfaceAnalysisSession:
                                                   [('analysis-metrics', 'analysis-output.txt'), ('surface-extrema', 'surfanalysis.txt'), ('surface-vertices', 'vtx.txt'), ('quantitative-density', 'surf.cub'), *getattr(native, 'region_artifacts', []), *getattr(native, 'distribution_artifacts', [])]))
         self._current()
         cache = native.work / ('mapped-values.txt' if self.source['kind'] == 'cube-pair' else 'vtx.txt')
-        self.analysis = dict(request=json.loads(json.dumps(request)), result=result, native=native, vtx=cache,
+        self.analysis = dict(request=copy.deepcopy(request), result=copy.deepcopy(result), native=native, vtx=cache,
                              vtxRevision=hashlib.sha256(cache.read_bytes()).hexdigest(), wholeArea=molecule['area'])
         return result
 
@@ -1108,16 +1151,32 @@ class SurfaceAnalysisSession:
         return region_result(selection, output)
 
     def region(self, request):
-        self._check_stamp(request['stamp'], True); self._ensure_analysis()
+        self._check_stamp(request['stamp'], True)
         selection = request['selection']
+        indices = selected_atoms(selection, self.atom_count)
+        key = selection.get('id')
+        regions = self.analysis['result']['regions']
+        index = next((i for i, row in enumerate(regions) if row['selection']['id'] == key), None)
+        prior = regions[index]['selection'] if index is not None else None
+        if (not isinstance(key, str) or not key.strip()
+                or (key == 'molecule' and selection['kind'] != 'molecule')
+                or (prior and (prior['kind'] != selection['kind']
+                               or selected_atoms(prior, self.atom_count) != indices))):
+            raise SurfaceError('surface-region', 'Use a distinct region ID for each surface selection.')
+        self._ensure_analysis()
         if selection['kind'] == 'molecule':
-            region = json.loads(json.dumps(self.analysis['result']['regions'][0])); region['selection'] = selection
+            region = copy.deepcopy(next(row for row in regions if row['selection']['kind'] == 'molecule'))
+            _bind_molecule(region, selection)
         else:
             region = self._region(selection)
         region['distribution'] = self._native_distribution(
             dict(stamp=request['stamp'], regionId=selection['id'], **self._distribution_bounds(self.native)), selection, self.analysis['wholeArea'])
         self._current()
-        regions = self.analysis['result']['regions']; regions[:] = [value for value in regions if value['selection']['id'] != selection['id']] + [region]
+        # Keep the original molecular row in place for subsequent alias requests.
+        if index is not None:
+            regions[index] = copy.deepcopy(region)
+        else:
+            regions.append(copy.deepcopy(region))
         return dict(stamp=request['stamp'], region=region)
 
     def distribution(self, request):
@@ -1183,6 +1242,8 @@ class SurfaceAnalysisSession:
 
     def generate(self, request):
         self._check_stamp(request['stamp'], True)
+        if request['stamp']['requestId'] in self.generations:
+            raise SurfaceError('surface-generation', 'The requested surface generation already exists.')
         if self.source['kind'] != 'wavefunction':
             raise SurfaceError('surface-source-grid', 'External Cubes already define their grid; use the existing fields without resampling or relabelling their quality.')
         if request['function'] != self.analysis['request']['function'] or request['isovalue'] != self.analysis['request']['isovalue']:
@@ -1279,11 +1340,11 @@ class SurfaceAnalysisSession:
             for field, path in ((shape_field, shape_final), (mapping_field, mapping_final)):
                 descriptor = {key: value for key, value in field.items() if key != 'valuesBinary'}
                 descriptor['validDomain'] = {key: value for key, value in field['validDomain'].items() if key not in ('mask', 'maskBase64', 'maskBinary')}
-                self.fields[field['id']] = dict(path=str(path), revision=field['source']['revision'], restricted=field['validDomain']['kind'] != 'full-grid', stamp=request['stamp'], descriptor=descriptor)
+                self.fields[field['id']] = dict(path=str(path), revision=field['source']['revision'], restricted=field['validDomain']['kind'] != 'full-grid', stamp=copy.deepcopy(request['stamp']), descriptor=copy.deepcopy(descriptor))
                 if self.fields[field['id']]['restricted']:
                     self.fields[field['id']]['domainRevision'] = sha256_file(str(path) + '.domain.json')
-            self.generations[request['stamp']['requestId']] = dict(analysisId=request['stamp']['analysisId'], quality=quality,
-                shapeId=shape_id, mappingId=mapping_id, isovalue=request['isovalue'], provenance=provenance)
+            self.generations[request['stamp']['requestId']] = dict(analysisId=request['stamp']['analysisId'], quality=copy.deepcopy(quality),
+                shapeId=shape_id, mappingId=mapping_id, isovalue=request['isovalue'], provenance=copy.deepcopy(provenance))
             return result
         finally:
             native.stop()
@@ -1296,19 +1357,37 @@ class SurfaceAnalysisSession:
         saved = self.generations.get(request.get('generationId'))
         if saved is None or saved['analysisId'] != request['stamp']['analysisId']:
             raise SurfaceError('surface-field-missing', 'This generation is not a completed field pair owned by this analysis.')
-        work = Path(self.fields[saved['shapeId']]['path']).parent
+        items = []
+        for key in ('shapeId', 'mappingId'):
+            item = self.fields.get(saved[key])
+            if not item or item['stamp']['analysisId'] != saved['analysisId']:
+                raise SurfaceError('surface-field-missing', 'Both fields must belong to this completed surface analysis.')
+            items.append(item)
+        work = Path(items[0]['path']).parent
+        revisions = {Path(item['path']): item['revision'] for item in items}
         for artifact in saved['provenance']['rawArtifacts']:
             raw = work / artifact['name']
-            if raw.parent != work or sha256_file(raw) != artifact['revision']:
+            if (raw.parent != work or raw.is_symlink() or not raw.is_file()
+                    or (revisions[raw] if raw in revisions else sha256_file(raw)) != artifact['revision']):
                 raise SurfaceError('surface-artifact-changed', 'The generation native artifact identity changed; cached fields were not restored.')
         pair = dict(isovalue=saved['isovalue']); cubes = {}
-        for slot, key in (('shape', 'shapeId'), ('mapping', 'mappingId')):
-            item = self.fields[saved[key]]; cube = read_scalar_cube(item['path'], self.resources['memoryBudgetBytes'])
+        remaining = self.resources['memoryBudgetBytes']
+        for slot, item in zip(('shape', 'mapping'), items):
+            path = Path(item['path'])
+            if path.parent != work or path.is_symlink() or not path.is_file():
+                raise SurfaceError('surface-field-changed', 'Owned surface field is missing or replaced.')
+            cube = read_scalar_cube(path, remaining)
+            remaining -= cube['values'].nbytes
             if cube['revision'] != item['revision']:
                 raise SurfaceError('surface-field-changed', 'The completed Cube bytes changed; cached values were not restored.')
             cubes[slot] = cube
-            field = dict(item['descriptor'])
+            field = copy.deepcopy(item['descriptor'])
             if item['restricted']:
+                if remaining < cube['values'].size:
+                    raise SurfaceError('surface-memory', 'The paired fields and domain mask exceed the available memory.')
+                remaining -= cube['values'].size
+                if Path(item['path'] + '.domain.json').is_symlink():
+                    raise SurfaceError('surface-domain', 'The owned surface mask was replaced.')
                 try: sidecar = read_domain_record(item['path'] + '.domain.json', item['domainRevision'], cube['values'].size)
                 except (ValueError, OSError) as exc: raise SurfaceError('surface-domain', 'Cached bound domain metadata changed or is invalid; fields were not restored.') from exc
                 if (sidecar.get('sourceRevision') != cube['revision'] or sidecar.get('context') != self.context
@@ -1322,7 +1401,7 @@ class SurfaceAnalysisSession:
         if domain['kind'] == 'node-mask':
             _check_restriction(domain, pair['shape'], cubes['mapping'], saved['isovalue'], cubes['mapping']['values'].size)
         self._current()
-        return dict(stamp=request['stamp'], quality=saved['quality'], pair=pair, provenance=saved['provenance'])
+        return dict(stamp=request['stamp'], quality=copy.deepcopy(saved['quality']), pair=pair, provenance=copy.deepcopy(saved['provenance']))
 
     def export_cube(self, request):
         self._check_stamp(request['stamp'])
@@ -1332,12 +1411,12 @@ class SurfaceAnalysisSession:
             if request['stamp']['analysisId'] != item['stamp']['analysisId']:
                 raise SurfaceError('surface-field-stamp', 'The requested field belongs to another analysis.')
             path = Path(item['path'])
-            if sha256_file(path) != item['revision']:
+            if path.is_symlink() or not path.is_file() or sha256_file(path) != item['revision']:
                 raise SurfaceError('surface-field-changed', 'The generated Cube identity changed before export.')
             domain = None
             if item['restricted']:
                 sidecar = path.with_name(path.name + '.domain.json')
-                if sha256_file(sidecar) != item['domainRevision']:
+                if sidecar.is_symlink() or not sidecar.is_file() or sha256_file(sidecar) != item['domainRevision']:
                     raise SurfaceError('surface-domain', 'The generated Cube domain identity changed before export.')
                 domain = (sidecar, item['domainRevision'])
             return cube_export_file(path.name, path, item['revision'], domain)

@@ -3,12 +3,14 @@
 # See ../ester_studio_LICENSE.txt and SOURCE.json.
 """Multiwfn spatial fields with a private source, work directory and process."""
 from collections import deque
+from collections.abc import Callable, Iterator
 import math
 from pathlib import Path
 import re
 import shutil
 import tempfile
 import threading
+from typing import TextIO, TypedDict
 
 import numpy as np
 
@@ -44,7 +46,7 @@ POINT_MODE = ['100', 'points.txt', 'point-values.txt']
 ATOM_HEADER = ['5', '8', '4', '2,2,2', '2', '0']
 
 
-def expect(condition, message):
+def expect(condition: object, message: str) -> None:
     if not condition:
         raise SurfaceError('grid-generation', message)
 
@@ -194,6 +196,7 @@ def native_recipe_plan(spec, structure_only):
     recipe, options = spec.get('recipe'), spec.get('options') or {}
     if recipe == 'dual-function':
         functions = [options.get('firstFunction'), options.get('secondFunction')]
+        allowed = {'firstFunction', 'secondFunction'}
         expect(all(type(number) is int and number in MAIN5 - {17, 19, 20, 21, 44} for number in functions),
                'Select two real-space functions supported by this native pair route.')
         expect(not structure_only or all(number in STRUCTURE_FUNCTIONS for number in functions),
@@ -201,11 +204,14 @@ def native_recipe_plan(spec, structure_only):
         prefix = ['100', '1', answers(functions)]
         for number, slot in zip(functions, ('firstOrbital', 'secondOrbital')):
             if number == 4:
+                allowed.add(slot)
                 orbital = options.get(slot)
                 expect(type(orbital) is int and 1 <= orbital < 2**31, 'Select one positive native orbital index per orbital function.')
                 prefix.append(str(orbital))
+        expect(options.keys() <= allowed, 'Unsupported dual-function option.')
         return prefix, ['3', '0', '0', 'q'], {}, ['func1.cub', 'func2.cub']
     if recipe == 'surface-grid':
+        expect(options.keys() <= {'isovalue', 'spacingBohr', 'mapping'}, 'Unsupported surface grid option.')
         expect(not structure_only, 'The native electron-density surface requires a wavefunction.')
         isovalue, spacing = options.get('isovalue'), options.get('spacingBohr')
         mapping = options.get('mapping')
@@ -217,10 +223,13 @@ def native_recipe_plan(spec, structure_only):
             return prefix + ['6', '-2', '-1', '-1', 'q'], [], {}, ['surf.cub']
         return prefix + ['2', '1' if mapping == 'esp' else '2', '0', '-2', '13', '-1', '-1', 'q'], [], {}, ['surf.cub', 'mapfunc.cub']
     if recipe == 'ow-fukui':
+        expect(options.keys() <= {'deltaHartree'}, 'Unsupported Fukui option.')
         delta = options.get('deltaHartree')
         expect(not structure_only and finite(delta) and delta > 0, 'Orbital-weighted Fukui needs a wavefunction and positive delta in Hartree.')
         return ['22', '4', str(delta), '7'], ['5', '6', '7', '8', '0', '0', 'q'], {}, ['OW_f+.cub', 'OW_f-.cub', 'OW_f0.cub', 'OW_DD.cub']
     if recipe == 'free-volume':
+        expect(options.keys() <= {'originAngstrom', 'lengthsAngstrom', 'spacingAngstrom', 'radiusScale', 'smooth', 'closeBoundary'},
+               'Unsupported free-volume option.')
         origin, lengths = options.get('originAngstrom'), options.get('lengthsAngstrom')
         spacing, scale = options.get('spacingAngstrom'), options.get('radiusScale', 1.0)
         smooth, closed = options.get('smooth', True), options.get('closeBoundary', True)
@@ -239,6 +248,7 @@ def native_recipe_plan(spec, structure_only):
             outputs.append('free_smooth.cub')
         return prefix + ['0', '0', '0', 'q'], [], {}, outputs
     expect(recipe == 'vdw-components', 'Unknown native Cube recipe.')
+    expect(options.keys() <= {'probeAtomicNumber'}, 'Unsupported vdW option.')
     probe = options.get('probeAtomicNumber')
     expect(type(probe) is int and 1 <= probe <= 103, 'Select a Multiwfn probe element in 1–103.')
     return ['20', '6'], ['4', '5', '6', '0', '0', 'q'], {'probeAtomicNumber': probe}, ['repul.cub', 'disp.cub', 'vdW.cub']
@@ -246,12 +256,23 @@ def native_recipe_plan(spec, structure_only):
 
 def build_plan(spec, grid, structure_only, attachment_names=()):
     route = spec.get('route')
-    options = spec.get('options') or {}
+    options = spec.get('options', {})
+    expect(isinstance(grid, dict), 'A native grid description is required.')
+    if grid.get('pointMode'):
+        expect(grid.get('mode') == 'reference' and route == 'main5', 'Point sampling requires a main-5 reference grid.')
+    # Only options actually consumed by the selected menu can be recorded
+    # alongside native evidence. Never let request keys override provenance.
+    expect(isinstance(options, dict), 'Native options must be an object.')
     settings = {}
     expected = None
     if route == 'main5':
         number = spec.get('function')
         expect(type(number) is int and number in MAIN5, 'Unsupported main-5 function.')
+        allowed = {
+            4: {'orbital'}, 44: {'orbital'}, 17: {'referenceBohr'}, 19: {'referenceBohr', 'sourceMode'},
+            20: {'lengthBohr'}, 21: {'edrExpansion'}, 25: {'probeAtomicNumber'}, 100: {'userFunction'},
+        }
+        expect(options.keys() <= allowed.get(number, set()), 'Unsupported option for this main-5 function.')
         expect(not structure_only or number in STRUCTURE_FUNCTIONS, 'This function requires a wavefunction.')
         prefix, suffix = ['5', str(number)], ['2', '0', 'q']
         expected = [MAIN5_OUTPUT[number]]
@@ -289,6 +310,8 @@ def build_plan(spec, grid, structure_only, attachment_names=()):
     elif route == 'interaction':
         number = spec.get('function')
         expect(type(number) is int and number in (1, 2, 4, 5, 10, -10, 11), 'Unsupported native interaction grid profile.')
+        expect(not options or (number in (10, -10, 11) and options.keys() <= {'fragments'}),
+               'Unsupported interaction grid option.')
         expect(not structure_only or number in (2, 10, -10), 'This interaction profile requires a wavefunction.')
         prefix, suffix = ['20', str(number)], ['3', '0', '0', 'q']
         expected = ['func1.cub', 'func2.cub']
@@ -305,6 +328,7 @@ def build_plan(spec, grid, structure_only, attachment_names=()):
                 prefix += ['2']  # Promolecular signed density matches the IGM/mIGM definition.
             expected = ['sl2r.cub', 'dg_inter.cub', 'dg_intra.cub', 'dg.cub']
     elif route == 'orbitals':
+        expect(options.keys() <= {'orbitals', 'output'}, 'Unsupported orbital grid option.')
         orbital_list = options.get('orbitals')
         output = options.get('output', 'separate')
         expect(not structure_only and isinstance(orbital_list, str)
@@ -328,16 +352,28 @@ def build_plan(spec, grid, structure_only, attachment_names=()):
             return prefix, settings, expected
     else:
         expect(route == 'custom', 'Unknown Cube generation route.')
+        expect(not options, 'Custom menu answers cannot carry additional native options.')
         prefix, suffix, expected = custom_answers(spec, attachment_names)
         if not spec.get('useGrid', True):
             return prefix + suffix + ['q'], settings, expected
 
     mode = grid.get('mode')
+    # Only publish geometry that was passed to the selected grid menu. In
+    # particular, Multiwfn chooses its own origin and steps for option 4.
+    grid_fields = {
+        'spacing': {'spacingBohr'},
+        'dimensions': {'dimensions'},
+        'box': {'originBohr', 'spacingBohr', 'dimensions'},
+        'reference': {'geometry', 'fieldId', 'pointMode'},
+        'periodic-cell': {'originBohr', 'spacingBohr'},
+    }
+    expect(isinstance(mode, str) and grid.keys() - {'mode'} <= grid_fields.get(mode, set()),
+           'Grid parameters do not match the selected native mode.')
     if mode in ('low', 'medium', 'high'):
         grid_input = [str({'low': 1, 'medium': 2, 'high': 3}[mode])]
     elif mode == 'spacing':
         spacing = grid.get('spacingBohr')
-        expect(finite(spacing) and spacing > 0, 'Grid spacing must be positive and finite.')
+        expect(finite(spacing) and float(f'{spacing:.17f}') > 0, 'Grid spacing must remain positive in the native menu.')
         grid_input = ['4', f'{float(spacing):.17f}']
     elif mode == 'dimensions':
         dims = grid.get('dimensions')
@@ -358,12 +394,14 @@ def build_plan(spec, grid, structure_only, attachment_names=()):
     else:
         expect(mode == 'periodic-cell', 'Unknown native grid mode.')
         origin, spacing = grid.get('originBohr', [0, 0, 0]), grid.get('spacingBohr')
-        expect(vector(origin) and finite(spacing) and spacing > 0, 'Periodic cells need a finite origin and positive native spacing.')
+        expect(vector(origin) and finite(spacing) and float(f'{spacing:.17f}') > 0,
+               'Periodic cells need a finite origin and positive native spacing.')
         grid_input = ['9', answers(origin), '0,0,0', f'{float(spacing):.17f}']
     return prefix + grid_input + suffix + (['q'] if route == 'custom' else []), settings, expected
 
 
 def reference_header(grid):
+    expect(grid.get('ordering', 'z-fastest') == 'z-fastest', 'Reference Cube requires z-fastest sample order.')
     origin, axes, dims = grid.get('origin'), grid.get('axes'), grid.get('dimensions')
     unit = grid.get('coordinateUnit')
     expect(unit in ('bohr', 'angstrom') and vector(origin) and isinstance(axes, list) and len(axes) == 3
@@ -379,7 +417,14 @@ def reference_header(grid):
     return '\n'.join(lines) + '\n'
 
 
-def affine_points(grid):
+class _AffineGrid(TypedDict):
+    coordinateUnit: str
+    origin: list[float]
+    axes: list[list[float]]
+    dimensions: list[int]
+
+
+def affine_points(grid: _AffineGrid) -> Iterator[list[float]]:
     factor = 1 / 0.529177210903 if grid['coordinateUnit'] == 'angstrom' else 1
     origin = [value * factor for value in grid['origin']]
     axes = [[value * factor for value in axis] for axis in grid['axes']]
@@ -399,7 +444,20 @@ def write_point_input(work, grid, check_current):
             stream.write(' '.join(f'{coord:.17g}' for coord in point) + '\n')
 
 
-def write_affine_cube(work, grid, check_current):
+def write_affine_cube(work: Path, grid: _AffineGrid, check_current: Callable[[], None]) -> None:
+    output = work / 'affine.cub'
+    created = False
+    try:
+        with output.open('x', encoding='ascii') as cube:
+            created = True
+            _write_affine_rows(work, grid, check_current, cube)
+    except BaseException:
+        if created:
+            output.unlink(missing_ok=True)
+        raise
+
+
+def _write_affine_rows(work: Path, grid: _AffineGrid, check_current: Callable[[], None], cube: TextIO) -> None:
     # The native 2x2x2 pass supplies the true atoms/effective nuclear charges.
     # The point evaluator supplies values in exactly the requested sample order.
     with (work / 'nucleiesp.cub').open(encoding='ascii') as atoms:
@@ -411,7 +469,7 @@ def write_affine_cube(work, grid, check_current):
         expect(all(line.strip() for line in atom_lines), 'The native Cube atom header is incomplete.')
     factor = 1 / 0.529177210903 if grid['coordinateUnit'] == 'angstrom' else 1
     origin = ' '.join(f'{coord * factor:.16E}' for coord in grid['origin'])
-    with (work / 'point-values.txt').open(encoding='ascii') as values, (work / 'affine.cub').open('x', encoding='ascii') as cube:
+    with (work / 'point-values.txt').open(encoding='ascii') as values:
         count = math.prod(grid['dimensions'])
         expect(values.readline().strip() == str(count), 'The native point count differs from the grid.')
         cube.write('Sampled by Multiwfn at explicit Bohr points\nES affine grid CUBE encoding\n')
@@ -423,11 +481,13 @@ def write_affine_cube(work, grid, check_current):
         for index, point in enumerate(affine_points(grid)):
             if index % 4096 == 0:
                 check_current()
-            row = values.readline().replace('D', 'E').split()
-            expect(len(row) == 4, 'The native point value table is incomplete.')
-            coordinates = [float(item) for item in row[:3]]
-            expect(all(math.isclose(actual, expected, abs_tol=5.1e-8, rel_tol=0) for actual, expected in zip(coordinates, point)) and
-                   math.isfinite(float(row[3])), 'Native point coordinates or values are invalid.')
+            row = values.readline().replace('D', 'E').replace('d', 'e').split()
+            expect(len(row) == 4 and all(re.fullmatch(NUMBER, token) for token in row),
+                   'The native point value table is incomplete or malformed.')
+            coordinates = [parse_number(item) for item in row[:3]]
+            parse_number(row[3])
+            expect(all(math.isclose(actual, expected, abs_tol=5.1e-8, rel_tol=0) for actual, expected in zip(coordinates, point)),
+                   'Native point coordinates differ from the requested grid.')
             cube.write(' ' + row[3])
             if (index + 1) % nz == 0 or (index % nz + 1) % 6 == 0:
                 cube.write('\n')
@@ -610,9 +670,9 @@ class GridGenerationSession:
         expect(artifacts, 'No declared native Cube could be read: ' + ', '.join(missing))
         parameters = dict(route=spec['route'], menu=' → '.join(plan), gridMode=grid['mode'] if shared_grid else 'native-options',
                           threads=native.backend['threads'], settingsRevision=self.resources['settingsRevision'])
-        if 'function' in spec:
+        if spec['route'] in ('main5', 'interaction'):
             parameters['nativeFunction'] = spec['function']
-        if 'recipe' in spec:
+        if spec['route'] == 'native':
             parameters['nativeRecipe'] = spec['recipe']
         if spec.get('catalogueId'):
             parameters['catalogueId'] = spec['catalogueId']

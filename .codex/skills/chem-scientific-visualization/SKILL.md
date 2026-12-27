@@ -63,6 +63,8 @@ The charge-analysis dialog can publish CHGDIFF and open the common field panel. 
 
 Cube 采用 Gaussian 文件格式，解析器名称不能证明生成它的计算引擎。导出剖面前用 `visualization_scientific_plot` 的 `load` 核对原文件、`source_sha256` 与 `parser_contract`。根据上游证据填写图例、源引擎和 `input_identity`，保留网格摘要与解析器信息，使用当前 `base_sha256` 保存后复查图稿。
 
+回读轨道 Cube 时保留原始正负号和真实的零。若报告浮点下溢、缺行或多余数据，恢复同一轨道的完整原件并重新导出。核对源轨道 ID、步矢及 `squared_norm`。固定盒子缩小步长与固定步长扩大盒子是两项独立检查。
+
 ```json mcp=visualization_molecular_analysis case=native_orbital
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"multiwfn","source_path":"h2.molden","family":"orbitals","native_operation":"export_cube","parameters":{"orbital_ids":["restricted:1"],"grid":{"originBohr":[-4,-4,-4],"axesBohr":[[0.5,0,0],[0,0.5,0],[0,0,0.5]],"dimensions":[17,17,17]}},"resources":{"threads":1,"memoryBudgetBytes":536870912}}}
 ```
@@ -84,6 +86,12 @@ Cube 采用 Gaussian 文件格式，解析器名称不能证明生成它的计�
 ```
 
 静电势示例在 0.001 e/bohr³ 的等密度面上取值。区分定量分析步长和显示网格，核对 `pair.shape`、`pair.mapping` 的源修订、完整坐标和维数。ESP 仅在指定密度面邻域求值，保留映射 Cube 与配套 `.domain.json`。仅在八个邻点都有效的单元插值，保留真实零点，缺测处留空。等值面或来源改变时重新生成配对。分区和直方图使用原生单位及分母，局部面积百分比仍相对于全分子表面。预算不足时调粗网格做诊断，再按问题精度复查。
+
+分区 ID 要与原子选择一一对应，`molecule` 留给全分子。下例使用 O 在第一位的 OH 双重态波函数，返回氧原子表面的面积和分布。若改用全分子别名，请核对 `selection.id`、极值的 `regionId` 和分布的 `regionId` 一致。限制取值范围后 `coveredArea` 可以小于所选区域的面积。原生区间端点只打印四位小数，区间重合时减少分箱数或扩大范围。核对定量步长和显示网格的分辨率影响，勿将粗网格插值面积等同于波函数直接分析结果。
+
+```json mcp=visualization_molecular_analysis case=native_oxygen_region
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"multiwfn","source_path":"oh.fchk","family":"surface","native_operation":"region","analysis_parameters":{"function":"esp","isovalue":0.001,"quantitativeGrid":{"mode":"spacing","spacingBohr":0.5}},"parameters":{"selection":{"id":"oxygen","kind":"atoms","label":"O","atomIndices":[1]}},"resources":{"threads":1,"memoryBudgetBytes":536870912}}}
+```
 
 RDG 和 IRI 的原生 Cube 注释可能没有限制标记。保留同一回执内的 `*.domain.json` 与 Cube，在配套文件中核对 `sourceRevision`、有效节点和密度阈值。若通用场分析拒绝受限数据，使用带 `validDomain` 的原生结果。不得通过删除、改名或拆开配套文件来解除限制。只有裸 Cube 时无法单凭数值识别哪些零来自填充。
 
