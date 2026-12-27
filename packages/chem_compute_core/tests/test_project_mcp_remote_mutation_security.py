@@ -1570,20 +1570,21 @@ def test_remote_cancel_gaussian_job_binds_exact_scheduler_job(
 
 def test_remote_gaussian_scratch_check_is_read_only(monkeypatch: Any) -> None:
     server = import_mcp_server()
+    scratch = "/home/fixture/session/scratch"
     calls: list[dict[str, Any]] = []
     monkeypatch.setattr(
         load_mcp_module("mcp_gaussian_observation"),
         "run_remote_process",
         lambda **kwargs: calls.append(kwargs) or {
             "status": "completed", "exit_code": 0,
-            "stdout": "resolved_scratch=/home/gengzi/yzw/security/scratch\n",
+            "stdout": f"resolved_scratch={scratch}\n",
         },
     )
 
     payload = server.remote_gaussian_scratch_check(
         {
             "target": "default",
-            "scratch_path": "/home/gengzi/yzw/security/scratch",
+            "scratch_path": scratch,
             "timeout_seconds": 60,
         }
     )
