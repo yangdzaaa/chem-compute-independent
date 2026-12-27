@@ -17,7 +17,11 @@ from typing import Any
 from chem_compute_core.log_stream import scan_text_log
 from chem_compute_core.runtime_support import JsonDict
 
-from chem_compute_vasp.force_metrics import poscar_free_mask, poscar_mask_text
+from chem_compute_vasp.force_metrics import (
+    check_hessian_subspace,
+    poscar_free_mask,
+    poscar_mask_text,
+)
 from chem_compute_vasp.text_output import (
     ElectronicCycleTracker,
     _finite_outcar_energy_number,
@@ -123,7 +127,7 @@ def review_outcar_method(
 
 def compare_outcar_method(handle: Iterable[str], incar: dict[str, str], result: JsonDict) -> None:
     observed: dict[str, str] = {}
-    ionic_settings = {} if incar.get("IBRION") in ("5", "6") else None
+    ionic_settings: dict[str, int] | None = {} if incar.get("IBRION") in ("5", "6") else None
     collect_outcar_method(handle, observed, ionic_settings=ionic_settings)
     review_outcar_method(observed, incar, result, ionic_settings=ionic_settings)
 
@@ -797,13 +801,30 @@ def _check_static_execution(
 
 
 def resolve_scientific_method(spec: dict[str, Any]) -> dict[str, Any] | None:
-    if spec.get("method_profile") != "method.vasp.si-static-validation":
+    if str(spec.get("method_profile")).strip() != "method.vasp.si-static-validation":
         return None
     data = files("chem_compute_vasp").joinpath("si_static_validation_v1.json").read_bytes()
     profile = json.loads(data)
-    if spec["method_version"] != profile["version"]:
+    if str(spec.get("method_version", "")).strip() != profile["version"]:
         raise ValueError("scientific_method_version_unavailable")
     return {**profile, "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def _relaxation_threshold(spec: JsonDict, ediffg: float | None, source: str) -> tuple[float, str]:
+    if "force_threshold_ev_per_ang" not in spec:
+        if ediffg is None or ediffg >= 0:
+            raise ValueError("force_threshold_required_without_negative_ediffg")
+        return -ediffg, source
+    threshold = spec["force_threshold_ev_per_ang"]
+    if isinstance(threshold, bool):
+        raise ValueError("force_threshold_invalid")
+    try:
+        value = float(threshold)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ValueError("force_threshold_invalid") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("force_threshold_invalid")
+    return value, "scientific_spec"
 
 
 def assess_directory(
@@ -816,8 +837,9 @@ def assess_directory(
 ) -> dict[str, Any]:
     if stage not in {"relax", "static", "frequency"}:
         raise ValueError("scientific_stage_invalid")
-    if not spec.get("method_profile") or not spec.get("method_version"):
+    if any(not isinstance(spec.get(k), str) or not spec[k].strip() for k in ("method_profile", "method_version")):
         raise ValueError("explicit_method_profile_and_version_required")
+    spec = {**spec, "method_profile": spec["method_profile"].strip(), "method_version": spec["method_version"].strip()}
     method = resolve_scientific_method(spec)
     inputs_directory = input_directory if input_directory is not None else directory
     for name, root in (
@@ -843,6 +865,7 @@ def assess_directory(
     if stage == "relax" and not final.strip():
         raise ValueError("scientific_output_empty:CONTCAR")
     values = incar_values((inputs_directory / "INCAR").read_text())
+    thresholds = {}
     allow_cell_change = stage == "relax" and variable_cell(values)
     geometry = compare_geometry_text(
         reference.read_text(), final, spec, allow_cell_change=allow_cell_change
@@ -850,11 +873,13 @@ def assess_directory(
     # Both observers see exactly the same stable byte stream and source digest.
     observed: dict[str, str] = {}
 
-    def static_settings(block: str) -> None:
-        if "ENCUT" in block:
-            collect_outcar_method((line for line in block.splitlines() if "ENCUT" in line), observed)
+    tracked_tag = "EDIFFG" if stage == "relax" else "ENCUT"
 
-    consume, electronic_snapshot = _electronic_collector(static_settings if stage == "static" else None)
+    def executed_settings(block: str) -> None:
+        if tracked_tag in block:
+            collect_outcar_method((line for line in block.splitlines() if tracked_tag in line), observed)
+
+    consume, electronic_snapshot = _electronic_collector(executed_settings if stage != "frequency" else None)
     identity: JsonDict = {}
     outcar = directory / "OUTCAR"
     initial_stat = outcar.stat()
@@ -867,6 +892,10 @@ def assess_directory(
     )
     electronic = electronic_snapshot(identity)
     blockers = list(geometry["blockers"])
+    warnings: list[str] = []
+    changed = any(b.startswith(("chemical_bond_changed:", "hydrogen_owner_changed:",
+                                "structure_species_or_order_changed")) for b in blockers)
+    checked = bool(geometry.get("bonds") or geometry.get("hydrogen_assignments"))
     if summary["run_header_count"] > 1:
         blockers.append("outcar_multiple_run_headers")
     health = summary.get("trajectory_health") or {}
@@ -911,7 +940,10 @@ def assess_directory(
             calculation_count=parsed_xml["calculation_count"],
         )
         if not complete:
-            blockers.append("vasprun_xml_incomplete_or_changed")
+            if not require_xml and stage == "relax" and parsed_xml["source_unchanged"]:
+                warnings.append("optional_vasprun_xml_incomplete")
+            else:
+                blockers.append("vasprun_xml_incomplete_or_changed")
         elif stage == "static" and parsed_xml["free_energy_ev"] is not None:
             # Compare the same thermodynamic quantity with the relaxation
             # cross-check tolerance. The extrapolated sigma-zero value may differ.
@@ -942,14 +974,22 @@ def assess_directory(
     ):
         blockers.append("final_static_energy_missing_or_nonfinite")
     if stage == "relax":
-        threshold = float(spec["force_threshold_ev_per_ang"])
+        if "EDIFFG" in observed and "EDIFFG" in values and not outcar_scalar_setting_matches(
+            values["EDIFFG"], observed["EDIFFG"]
+        ):
+            blockers.append("relaxation_ediffg_mismatch")
+        effective = observed.get("EDIFFG", values.get("EDIFFG"))
+        ediffg = _finite_outcar_energy_number(effective or "")
+        source = "OUTCAR.EDIFFG" if "EDIFFG" in observed else "INCAR.EDIFFG"
+        threshold, source = _relaxation_threshold(spec, ediffg, source)
+        thresholds = {"force_threshold_ev_per_ang": threshold, "force_threshold_source": source}
         if summary["complete_force_blocks"] > electronic["cycles"]:
             blockers.append("final_force_electronic_cycle_unverified")
-        if "EDIFFG" in values:
-            stop = ionic_stop_check(float(values["EDIFFG"]), summary["ionic_stop"], summary)
+        if effective is not None:
+            if ediffg is None:
+                raise ValueError("force_threshold_invalid_ediffg")
+            stop = ionic_stop_check(ediffg, summary["ionic_stop"], summary)
             blockers.extend(stop["blockers"])
-        if not math.isfinite(threshold) or threshold <= 0:
-            raise ValueError("force_threshold_invalid")
         force = summary["active_max_force_ev_per_ang"]
         step = summary["final_ionic_step"]
         if not any(any(row) for row in poscar_free_mask(original_poscar, project_lattice=True)):
@@ -984,7 +1024,8 @@ def assess_directory(
                 if step["ionic_iteration"] != parsed_xml["calculation_count"]:
                     blockers.append("relaxation_vasprun_ionic_step_mismatch")
                 if xml_energy is None:
-                    blockers.append("relaxation_final_vasprun_energy_missing")
+                    xml["status"] = "missing_final_energy"
+                    (blockers if require_xml else warnings).append("relaxation_final_vasprun_energy_missing")
                 elif energy is not None and not math.isclose(xml_energy, energy, abs_tol=1e-5, rel_tol=0):
                     blockers.append("relaxation_final_vasprun_energy_mismatch")
     thermochemistry = None
@@ -992,6 +1033,10 @@ def assess_directory(
         if values.get("IBRION") != "5":
             blockers.append("local_frequency_requires_ibrion_5")
         mask = poscar_free_mask(inputs_directory / "POSCAR", project_lattice=True)
+        try:
+            check_hessian_subspace(mask, _read_single_vasp(original_poscar).cell, values.get("IBRION"))
+        except ValueError as exc:
+            blockers.append(str(exc))
         expected = sum(sum(row) for row in mask)
         if not expected or len(electronic["modes"]) != expected:
             blockers.append("frequency_mode_count_mismatch")
@@ -1055,6 +1100,16 @@ def assess_directory(
     return {
         "status": "accepted" if not blockers else "blocked",
         "blockers": sorted(set(blockers)),
+        "warnings": warnings,
+        "result_readable": bool(
+            summary["source_unchanged"] and electronic["energy_sigma0_ev"] is not None
+            and math.isfinite(electronic["energy_sigma0_ev"])
+            and "scientific_output_changed_during_assessment" not in blockers
+        ),
+        "original_species_status": "changed" if changed else "declared_checks_passed" if checked else "not_evaluated",
+        "retain_original_label": False if changed else True if checked else None,
+        "method_profile_source": "registered" if method else "caller_declared",
+        **thresholds,
         "input_sha256": hashes,
         "stage": stage,
         "method_profile": spec["method_profile"],

@@ -271,11 +271,15 @@ def inspect_job(
     recent = progress.get("recent_max_forces_ev_per_ang", [])
     trend = progress.get("force_trend") or {}
     source = progress.get("force_source")
+    trends = summarize_output_trends(metrics, None)
+    raw_trend = trends["raw_force_trend"]
+    if not raw_trend and source == "last_complete_total_force":
+        raw_trend = trend
     if active is not None and history:
         recent = [r["active_max_force_ev_per_ang"] for r in history[-5:]]
         source = "projected_active_atoms"
         # A raw or pre-restart series cannot diagnose a stall in the active suffix.
-        detail_trend = summarize_output_trends(metrics, None)["force_trend"]
+        detail_trend = trends["active_force_trend"]
         trend = {
             k: detail_trend[k]
             for k in ("label", "window_steps", "theil_sen_slope_ev_per_ang_per_step")
@@ -315,7 +319,9 @@ def inspect_job(
     scf_status = (
         "warning" if warning else "healthy" if (electronic and nelm) or failed == 0 else "unknown"
     )
-    if warning:
+    # High iteration counts alone do not contradict a complete run with
+    # explicit EDIFF evidence. Retain the warning and any actual failures.
+    if warning and not (terminal and confirmed is True and not markers):
         blockers.append("scf_warning")
     stalled = label in {"flat", "rising"} and ibrion in {1, 2, 3} and nsw != 0
     if label in {"flat", "rising"} and state == "running" and ibrion not in {-1, 0} and nsw != 0:
@@ -417,6 +423,7 @@ def inspect_job(
             last_electronic_step=electronic,
             nelm=nelm,
             nelm_contact=contact,
+            near_nelm=near,
             nonconverged_steps=failed,
             nonconverged_fraction=0.0 if confirmed else segment.get("nonconverged_fraction"),
             error_markers=sorted(markers),
@@ -439,7 +446,10 @@ def inspect_job(
                 history and not metrics.get("latest_force_block_complete")
             ),
             max_force_atom=metrics.get("active_max_force_atom_1based"),
+            active_max_force_atom=metrics.get("active_max_force_atom_1based"),
             raw_max_force_atom=metrics.get("max_force_atom_1based"),
+            active_force_trend=trends["active_force_trend"],
+            raw_force_trend=raw_trend,
             recent_fmax_ev_per_angstrom=recent,
             force_source=source,
             force_trend=trend,

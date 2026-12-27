@@ -1280,6 +1280,9 @@ def check_postprocess_readiness(context: JsonDict, findings: list[JsonDict]) -> 
             "Bader all-electron pair available when Bader requested",
             "Bader charge quality may be limited",
         )
+    if context["stage"] == "preflight":
+        # These are products of the requested run, not its input dependencies.
+        return
     if (
         family == "dos_band"
         and not files["vasprun.xml"]["exists"]

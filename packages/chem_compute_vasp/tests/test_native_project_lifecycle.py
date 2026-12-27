@@ -26,6 +26,29 @@ def test_native_slurm_matches_explicit_resources(exclusive):
     assert "'mpirun' '-np' '4' 'vasp_std'" in script
 
 
+def test_infer_native_optimization_only_for_clear_ionic_inputs(tmp_path):
+    from chem_compute_vasp.project_engine import VaspProjectEngine, _project_family
+
+    engine = VaspProjectEngine(None)
+    contents = {"POSCAR": POSCAR.encode(), "KPOINTS": KPOINTS.encode(), "POTCAR": POTCAR.encode(),
+                "INCAR": b"NSW=60\nIBRION=2\nISIF=2\nENCUT=400\nEDIFFG=-0.05\n"}
+    args = dict(task_id="test", workdir=str(tmp_path), remote_workdir="/scratch/test",
+                resources=dict(nodes=1, ntasks=2, mem="2G", partition="cpu", walltime="00:05:00"))
+    check = engine.check(contents, args)
+    assert check["prepared_task_family"] == "relax"
+    assert check["task_family_source"] == "INCAR"
+    assert check["can_submit"]
+    prepared = {**args, "_project_preparation_plan": {"check": check}}
+    assert _project_family(prepared) == "relax"
+    with pytest.raises(ValueError, match="vasp_task_family_changed_check_stale"):
+        _project_family({"_project_preparation_plan": {"check": {**check, "prepared_task_family": 2}}})
+    assert _project_family({**prepared, "task_family": "static"}) == "static"
+    assert "static_requires_nsw_zero" in engine.check(contents, dict(args, task_family="static"))["blockers"]
+    assert engine.check(contents, dict(args, task_family="surface_adsorption"))["prepared_task_family"] == "adsorption"
+    for text in (b"NSW=10", b"NSW=5\nIBRION=5", b"NSW=10\nIBRION=0", b"NSW=10\nIBRION=44"):
+        assert "explicit_task_family_required" in engine.check({**contents, "INCAR": text}, args)["blockers"]
+
+
 def test_native_static_artifacts_feed_band_preparation(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[3]
     monkeypatch.syspath_prepend(str(root / "packages" / "chem_compute_core" / "tests"))

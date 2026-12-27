@@ -337,6 +337,32 @@ def test_live_and_final(probe):
     assert result["transport_status"] == "completed"
 
 
+@pytest.mark.parametrize("step,reached", [(53, True), (54, True), (60, True), (60, False)])
+def test_terminal_ediff_and_independent_force_trends(probe, tmp_path, step, reached):
+    inspect, _ = probe
+    path = tmp_path / "4" / "OUTCAR"
+    text = path.read_text().replace("Iteration 5( 4)", f"Iteration 5( {step})")
+    if not reached:
+        text = text.rsplit("aborting loop because EDIFF is reached", 1)
+        text = "aborting loop because NELM reached".join(text)
+    path.write_text(text)
+    row = inspect([4])["tasks"][0]
+    assert row["classification"]["state"] == ("converged" if reached else "completed_unverified"), row["classification"]
+    assert row["scf"]["status"] == ("healthy" if step < 54 else "warning")
+    assert row["scf"]["nelm_contact"] == (step == 60)
+    assert row["scf"]["last_electronic_step"] == step
+    if reached:
+        assert not row["classification"]["blockers"]
+        assert row["classification"]["recommended_action"] == "collect_results"
+    ionic = row["ionic"]
+    assert ionic["raw_force_trend"]["label"] == "flat"
+    assert ionic["active_force_trend"]["label"] == "down"
+    assert ionic["raw_max_force_atom"] == 1
+    assert ionic["active_max_force_atom"] == 2
+    assert ionic["active_fmax_ev_per_angstrom"] == 0.01
+    assert ionic["raw_fmax_ev_per_angstrom"] == 3
+
+
 def test_selective_upgrade(probe):
     inspect, calls = probe
     result = inspect(range(1, 33), max_detail_tasks=3, detail_job_ids=["32"])
