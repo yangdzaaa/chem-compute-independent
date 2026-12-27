@@ -7,7 +7,9 @@ Every attachment lives directly in the host-created workspace. Metadata retains
 the exact source/frame/unit contract; the host consumes and removes attachments
 before accepting a result. A failed/closed session retains its usual root owner.
 """
+from os import PathLike
 from pathlib import Path
+from typing import NotRequired, TypedDict
 from contextlib import ExitStack
 import base64
 import hashlib
@@ -36,7 +38,7 @@ def packed_mask(array):
     return PackedArray(array, 'uint8')
 
 
-def sha256_file(path):
+def sha256_file(path: str | PathLike[str]) -> str:
     with Path(path).open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
@@ -142,7 +144,7 @@ def read_domain_record(path, revision, points):
 
 
 class ExportFile:
-    def __init__(self, path, revision):
+    def __init__(self, path: str | PathLike[str], revision: str) -> None:
         self.path, self.revision = Path(path), revision
 
     def copy_verified(self, target):
@@ -183,8 +185,20 @@ class ExportRows:
         return digest.hexdigest()
 
 
-def cube_export_file(name, path, revision, sidecar=None):
-    result = dict(name=name, file=ExportFile(path, revision))
+class _ExportAttachment(TypedDict):
+    name: str
+    file: ExportFile
+
+
+class CubeExport(_ExportAttachment):
+    domain: NotRequired[_ExportAttachment]
+
+
+def cube_export_file(
+    name: str, path: str | PathLike[str], revision: str,
+    sidecar: tuple[str | PathLike[str], str] | None = None,
+) -> CubeExport:
+    result: CubeExport = dict(name=name, file=ExportFile(path, revision))
     if sidecar:
         path, revision = sidecar
         result['domain'] = dict(name=name + '.sciyue-domain.json', file=ExportFile(path, revision))

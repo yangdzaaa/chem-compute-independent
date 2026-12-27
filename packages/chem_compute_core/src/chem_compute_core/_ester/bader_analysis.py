@@ -15,12 +15,27 @@ import re
 import subprocess
 import threading
 import time
+from typing import Literal, NotRequired, TypedDict
 from .orbitals import OrbitalError, _number
 from .multiwfn_resources import start_multiwfn
 
 NUMBER = r'[-+]?(?:\d*\.\d+|\d+\.?\d*)(?:[EeDd][-+]?\d+)?'
 BOHR_ANGSTROM = .529177210903
 DEFAULTS = dict(spacingBohr=.1, paddingBohr=6., integration='mixed-exact')
+
+
+class _Basin(TypedDict):
+    basinId: int
+    electronPopulation: float
+    volumeBohr3: float
+    vdWVolumeBohr3: float
+    attractorPositionBohr: NotRequired[list[float]]
+    role: NotRequired[Literal['atomic', 'non-nuclear']]
+    sourceIndex: NotRequired[int]
+    atomId: NotRequired[str]
+    referenceCharge: NotRequired[float]
+    netCharge: NotRequired[float]
+    mappingEvidence: NotRequired[str]
 
 
 def options(raw=None):
@@ -247,7 +262,8 @@ def parse_bader(output, metadata, reference, plan):
     tables = re.findall(r'#Basin\s+Integral\(a\.u\.\)\s+Vol\(Bohr\^3\)\s+Vol\(rho>0\.001\)\s*\n(.*?)Sum of above integrals:\s*('+NUMBER+r')', output, re.S)
     if not tables:
         raise OrbitalError('bader-output', 'Complete raw mixed-grid basin integral table is absent.')
-    body, reported = tables[-1]; basins = {}; table_sum = _number(reported)
+    body, reported = tables[-1]; table_sum = _number(reported)
+    basins: dict[int, _Basin] = {}
     for line in body.splitlines():
         if not line.strip():
             continue
@@ -319,7 +335,10 @@ def parse_bader(output, metadata, reference, plan):
                 raise OrbitalError('bader-nna', 'Non-atomic basin lacks native NNA identity/charge evidence; it was not assigned to a nearby atom.')
             if abs(nna_charges[basin_id][2]-basin['vdWVolumeBohr3']) > 1e-5:
                 raise OrbitalError('bader-normalization', 'Native non-nuclear volumes disagree.')
-            basin.update(role='non-nuclear', referenceCharge=0., netCharge=-basin['electronPopulation'],mappingEvidence='native-nna-and-nonnuclear-position')
+            basin.update({
+                'role': 'non-nuclear', 'referenceCharge': 0., 'netCharge': -basin['electronPopulation'],
+                'mappingEvidence': 'native-nna-and-nonnuclear-position',
+            })
             continue
         index = candidates[0]; source_index = index+1; element = SYMBOLS[metadata['atoms'][index]['atomicNumber']]
         if source_index in seen_atoms or source_index not in atom_charges or atom_charges[source_index][0] != element or basin_id in nna_charges or native_mapping.get(basin_id)!=(source_index,element):
@@ -329,7 +348,10 @@ def parse_bader(output, metadata, reference, plan):
             raise OrbitalError('bader-atom-map', 'Raw population, nuclear reference and native normalized charge disagree for an atom.')
         if abs(atom_charges[source_index][2]-basin['vdWVolumeBohr3']) > 1e-5:
             raise OrbitalError('bader-normalization', 'Native atomic volumes disagree with the mapped basin volumes.')
-        basin.update(role='atomic', sourceIndex=source_index, atomId=f'a{source_index}', referenceCharge=nuclear, netCharge=value,mappingEvidence='native-atom-and-voxel')
+        basin.update({
+            'role': 'atomic', 'sourceIndex': source_index, 'atomId': f'a{source_index}',
+            'referenceCharge': nuclear, 'netCharge': value, 'mappingEvidence': 'native-atom-and-voxel',
+        })
         atoms.append(dict(atomId=f'a{source_index}', sourceIndex=source_index, element=element, value=value, electronPopulation=population, referenceCharge=nuclear, basinIds=[basin_id]))
     if seen_atoms != set(range(1, len(metadata['atoms'])+1)) or set(atom_charges) != seen_atoms or set(nna_charges) != {i for i, b in basins.items() if b['role'] == 'non-nuclear'}:
         raise OrbitalError('bader-atom-map', 'Not every source atom and native non-nuclear basin has a unique complete result.')

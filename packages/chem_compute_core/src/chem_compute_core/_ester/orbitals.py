@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 from array import array
+from collections.abc import Mapping
 import math
 import os
 from pathlib import Path
@@ -59,7 +60,7 @@ def _windows_owned_job(process, memory_limit=None):
 
 
 class OrbitalError(ValueError):
-    def __init__(self, code, message, diagnostics=None):
+    def __init__(self, code: str, message: str, diagnostics: Mapping[str, object] | None = None) -> None:
         super().__init__(message)
         self.code = code
         self.diagnostics = diagnostics
@@ -85,7 +86,7 @@ def _native_memory_snapshot(process):
         return {}
 
 
-def _number(raw):
+def _number(raw: str) -> float:
     try:
         if '_' in raw:
             raise ValueError
@@ -135,7 +136,10 @@ class _FileLines:
 
 def _fchk_metadata(text, *, excitation_evidence=False):
     lines = text.splitlines()
-    fields, provenance, evidence = {}, {}, {}
+    # Coefficient blocks retain only a count. Other arrays keep their values.
+    fields: dict[str, float] = {}
+    arrays: dict[str, list[float]] = {}
+    provenance, evidence = {}, {}
     scf_records = 0
     pattern = re.compile(r'^(.+?)\s+([IR])\s+(?:N=\s*(\d+)|([^\s]+))\s*$')
     scalars = {'Charge', 'Multiplicity', 'Number of atoms', 'Number of basis functions',
@@ -160,7 +164,7 @@ def _fchk_metadata(text, *, excitation_evidence=False):
                 evidence.pop('scfEnergyToken', None)
         if label not in wanted:
             continue
-        if label in fields:
+        if label in provenance:
             raise OrbitalError('duplicate-field', 'Duplicate FCHK wavefunction field: ' + label)
         if (label in scalars) != (count is None):
             raise OrbitalError('field-shape', 'Unexpected scalar/array declaration in FCHK field: ' + label)
@@ -183,8 +187,13 @@ def _fchk_metadata(text, *, excitation_evidence=False):
             raise OrbitalError('truncated-field', 'Incomplete FCHK wavefunction field: ' + label)
         if kind == 'I' and any(v != int(v) for v in values):
             raise OrbitalError('source-integer', 'Non-integer FCHK integer field.')
-        fields[label] = count if coefficient_count_only else values
+        if coefficient_count_only:
+            fields[label] = count
+        else:
+            arrays[label] = values
     def required(label):
+        if label in arrays:
+            return arrays[label]
         if label not in fields:
             raise OrbitalError('missing-field', 'Required FCHK wavefunction field is missing: ' + label)
         return fields[label]
@@ -212,22 +221,22 @@ def _fchk_metadata(text, *, excitation_evidence=False):
     nprimitive = sum(map(int, counts))
     if len(required('Primitive exponents')) != nprimitive or len(required('Contraction coefficients')) != nprimitive:
         raise OrbitalError('primitive-count', 'FCHK primitive arrays disagree.')
-    if any(v <= 0 for v in fields['Primitive exponents']):
+    if any(v <= 0 for v in arrays['Primitive exponents']):
         raise OrbitalError('primitive-exponent', 'Primitive exponents must be positive.')
     if -1 in shells and len(required('P(S=P) Contraction coefficients')) != nprimitive:
         raise OrbitalError('primitive-count', 'FCHK SP coefficient array disagrees.')
-    unrestricted = 'Beta MO coefficients' in fields or 'Beta Orbital Energies' in fields
+    unrestricted = 'Beta MO coefficients' in fields or 'Beta Orbital Energies' in arrays
     na = _integer(required('Number of alpha electrons')); nb = _integer(required('Number of beta electrons'))
     if fields.get('Number of electrons', na + nb) != na + nb:
         raise OrbitalError('spin-count', 'FCHK total and spin-resolved electron counts disagree.')
-    if not unrestricted and 'Beta Orbital Occupation Numbers' in fields:
+    if not unrestricted and 'Beta Orbital Occupation Numbers' in arrays:
         raise OrbitalError('occupation', 'FCHK beta occupations require a corresponding orbital channel.')
     orbitals = []
     for channel, prefix in ([('alpha', 'Alpha'), ('beta', 'Beta')] if unrestricted else [('restricted', 'Alpha')]):
         energies = required(prefix + ' Orbital Energies'); coeff = required(prefix + ' MO coefficients')
         if coeff != basis * len(energies) or not energies or len(energies)>basis:
             raise OrbitalError('coefficient-count', 'FCHK MO coefficient count disagrees with the declared basis and orbitals.')
-        explicit = fields.get(prefix + ' Orbital Occupation Numbers')
+        explicit = arrays.get(prefix + ' Orbital Occupation Numbers')
         if explicit is not None and (len(explicit) != len(energies) or any(v < 0 or v > (2 if channel == 'restricted' else 1) for v in explicit)):
             raise OrbitalError('occupation', 'Invalid FCHK orbital occupation array.')
         occupied = na if prefix == 'Alpha' else nb
@@ -238,7 +247,7 @@ def _fchk_metadata(text, *, excitation_evidence=False):
         for index, energy in enumerate(energies, 1):
             occupation = explicit[index-1] if explicit is not None else ((int(index<=na)+int(index<=nb)) if channel=='restricted' else int(index<=occupied))
             orbitals.append(dict(id=f'{channel}:{index}', spin=channel, index=index, sourceIndex=index, displayIndex=index,
-                                 multiwfnIndex=index+(len(fields.get('Alpha Orbital Energies',[])) if channel=='beta' else 0), energyHartree=energy, occupation=occupation,
+                                 multiwfnIndex=index+(len(arrays.get('Alpha Orbital Energies',[])) if channel=='beta' else 0), energyHartree=energy, occupation=occupation,
                                  sourceLine=provenance[prefix + ' Orbital Energies'], sourceField=prefix + ' Orbital Energies',
                                  occupationSource=prefix + ' Orbital Occupation Numbers' if explicit is not None else 'Number of alpha/beta electrons'))
     charge=fields.get('Charge'); multiplicity=fields.get('Multiplicity')
