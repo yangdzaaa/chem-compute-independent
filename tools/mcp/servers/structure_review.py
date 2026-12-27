@@ -8,8 +8,12 @@ import os
 import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from chem_mcp_shared import JsonDict, is_remote_sensitive_content_name
+
+if TYPE_CHECKING:
+    from chem_compute_core import StructureReviewRequest
 
 STRUCTURE_REVIEW_SERVICE_FACTORY_ENV = "CHEM_COMPUTE_STRUCTURE_REVIEW_SERVICE_FACTORY"
 
@@ -50,7 +54,7 @@ def structure_review_vasp(arguments: JsonDict) -> JsonDict:
         return _blocked_structure_review_payload(request.request_id, str(blocker))
     if not hasattr(raw_result, "model_dump"):
         raise TypeError("structure review service returned an untyped result")
-    return _structure_review_result_payload(raw_result, request_id=request.request_id)
+    return _structure_review_result_payload(raw_result, request=request)
 
 
 def structure_review_prepare_vasp(arguments: JsonDict) -> JsonDict:
@@ -75,10 +79,7 @@ def structure_review_prepare_vasp(arguments: JsonDict) -> JsonDict:
         )
     try:
         raw_prepared = prepare(request)
-        return _structure_review_prepared_payload(
-            raw_prepared,
-            request_id=request.request_id,
-        )
+        return _structure_review_prepared_payload(raw_prepared, request=request)
     except Exception as exc:
         blocker = getattr(exc, "blocker", "structure_review_prepare_failed")
         return _blocked_structure_review_payload(request.request_id, str(blocker))
@@ -158,14 +159,21 @@ def _manual_geometry_preview(request, system_kind: object) -> JsonDict:
 def _structure_review_prepared_payload(
     raw_prepared: object,
     *,
-    request_id: str,
+    request: StructureReviewRequest,
 ) -> JsonDict:
     from structure_review_factory import CodexHostPreparedReview
+
+    from chem_compute_core import canonical_model_sha256
 
     if not hasattr(raw_prepared, "model_dump"):
         raise TypeError("structure review prepare returned an untyped result")
     prepared = CodexHostPreparedReview.model_validate(raw_prepared.model_dump(mode="python"))
     bundle = prepared.review_bundle
+    packet = prepared.preparation.packet
+    if packet.resolved_request.authority_resolution_evidence.content.request != request:
+        return _blocked_structure_review_payload(request.request_id, "structure_review_request_mismatch")
+    if bundle.review_packet_sha256 != canonical_model_sha256(packet):
+        return _blocked_structure_review_payload(request.request_id, "structure_review_packet_mismatch")
     images_by_ref = {
         (image.artifact_ref.ref_id, image.artifact_ref.ref_type): image for image in prepared.images
     }
@@ -213,7 +221,7 @@ def _structure_review_prepared_payload(
         raise ValueError("prepared review contains unbound images")
     return {
         "status": "prepared_for_codex_review",
-        "request_id": request_id,
+        "request_id": request.request_id,
         "preparation_ref": prepared.preparation_ref.model_dump(mode="json"),
         "review_packet_sha256": bundle.review_packet_sha256,
         "model_id": bundle.model_id,
@@ -326,7 +334,7 @@ def _structure_review_request(arguments: JsonDict):
 def _structure_review_result_payload(
     raw_result: object,
     *,
-    request_id: str | None = None,
+    request: StructureReviewRequest | None = None,
 ) -> JsonDict:
     from chem_compute_core import StructureReviewRunResult
 
@@ -334,10 +342,13 @@ def _structure_review_result_payload(
         raise TypeError("structure review service returned an untyped result")
     result = StructureReviewRunResult.model_validate(raw_result.model_dump(mode="python"))
     receipt = result.review_receipt
+    original = receipt.resolved_request.authority_resolution_evidence.content.request
+    if request is not None and original != request:
+        return _blocked_structure_review_payload(request.request_id, "structure_review_request_mismatch")
     requirements = receipt.resolved_request.resolved_requirements
     return {
         "status": "ok",
-        "request_id": request_id or receipt.resolved_request.request_id,
+        "request_id": receipt.resolved_request.request_id,
         "outcome": receipt.outcome.value,
         "review_receipt": receipt.model_dump(mode="json"),
         "review_receipt_ref": result.review_receipt_ref.model_dump(mode="json"),

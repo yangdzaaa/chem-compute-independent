@@ -190,6 +190,30 @@ def _resolved_neb_request(
     return resolver.resolve(request, _authority_for_profile(request, "neb")), writer
 
 
+def test_verifier_checks_each_neb_image_and_rejects_redirects(tmp_path: Path) -> None:
+    from chem_compute_vasp.structure_review_service import StructureReviewServiceError
+
+    resolved, writer = _resolved_neb_request(tmp_path)
+    resolver = ProductionVaspStructureReviewRequestResolver(
+        artifact_writer=writer, runtime_fingerprint_sha256="9" * 64
+    )
+    resolver.verify_current_inputs(resolved)
+    middle = tmp_path / "01" / "POSCAR"
+    original = middle.read_bytes()
+    middle.write_bytes((tmp_path / "00" / "POSCAR").read_bytes())
+    with pytest.raises(StructureReviewServiceError, match="digest changed"):
+        resolver.verify_current_inputs(resolved)
+    backup = tmp_path / "backup.vasp"
+    backup.write_bytes(original)
+    middle.unlink()
+    try:
+        middle.symlink_to(backup)
+    except OSError:
+        pytest.skip("symlinks unavailable on this platform")
+    with pytest.raises(StructureReviewServiceError, match="unavailable"):
+        resolver.verify_current_inputs(resolved)
+
+
 def test_request_resolver_reads_and_persists_only_the_controlled_structure_input(
     tmp_path: Path,
 ) -> None:

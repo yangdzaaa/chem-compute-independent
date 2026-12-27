@@ -19,6 +19,7 @@ from chem_compute_core import (
     StructureReviewAuthorityResolver,
     StructureReviewEvidenceResolver,
     StructureReviewFinding,
+    StructureReviewOutcome,
     StructureReviewPathEvidenceBinding,
     StructureReviewReceipt,
     StructureReviewReductionRequest,
@@ -125,6 +126,11 @@ class VaspStructureReviewRequestResolver(Protocol):
             StructureReviewAuthorityResolutionReceipt
         ],
     ) -> ResolvedStructureReviewRequest: ...
+
+
+@runtime_checkable
+class _CurrentInputVerifier(Protocol):
+    def verify_current_inputs(self, request: ResolvedStructureReviewRequest) -> None: ...
 
 
 @runtime_checkable
@@ -287,6 +293,13 @@ class StructureReviewService:
                 issued_at=self._clock(),
             )
         )
+        # Replay resolvers have immutable evidence only. Local inputs can change
+        # while reviewers work, even across a server restart.
+        if receipt.outcome in (
+            StructureReviewOutcome.PASS,
+            StructureReviewOutcome.PASS_WITH_WARNINGS,
+        ) and isinstance(self._request_resolver, _CurrentInputVerifier):
+            self._request_resolver.verify_current_inputs(packet.resolved_request)
         receipt_evidence = self._write_and_resolve(
             receipt,
             object_type="structure_review_receipt",

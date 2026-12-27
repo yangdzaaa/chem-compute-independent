@@ -122,6 +122,20 @@
 
 单结构正式准备成功会返回 `prepared_for_codex_review`，应包含同一审查包的 `preparation_ref`、三份独立审阅提示和两个后端各四张 PNG。预览的联系图和哈希不能充当这一引用。若后端版本、视角、图像摘要或源文件变化，保留已有证据，核对原子顺序和当前文件后重新准备。不要提交预览引用或代填审核结果。
 
+例如核对硅结构和拟采用的候选文件。先确认项目中的 `POSCAR` 与 `CONTCAR` 对应同一待审构型。使用 Codex 主机审查时，准备后分发同一审查包给三个独立角色。
+
+```json mcp=structure_review_prepare_vasp case=silicon_review
+{"server":"structure","tool":"structure_review_prepare_vasp","arguments":{"project_root":"/project/silicon","request_id":"silicon-review","invocation_kind":"manual","review_subject_locator":"/project/silicon/POSCAR","input_candidate_locator":"/project/silicon/CONTCAR"}}
+```
+
+仅在已配置且获授权使用单次审查服务时，才按下例一次完成审查。返回 `structure_review_requires_prepare_finalize` 时使用上面的分步流程。
+
+```json mcp=structure_review_vasp case=silicon_review
+{"server":"structure","tool":"structure_review_vasp","arguments":{"project_root":"/project/silicon","request_id":"silicon-review","invocation_kind":"manual","review_subject_locator":"/project/silicon/POSCAR","input_candidate_locator":"/project/silicon/CONTCAR"}}
+```
+
+签发通过回执前会复核本地源文件和候选文件。遇到 `structure_review_input_changed` 时检查文件缺失、重定向及字节变化。遇到 `structure_review_request_mismatch` 或 `structure_review_packet_mismatch` 时检查请求与审查服务返回的证据是否串用。对当前构型重新准备并独立审查。使用回执前还需比对当前输入摘要、有效期和签发身份，不能只凭 `status=ok` 或同名请求复用。隔离测试签发仅验证协议，不能用作项目签审。
+
 调用 `structure_review_finalize_vasp` 时使用原项目和正式准备引用。`reviewer_outputs` 必须包含三个角色各自返回的 `reviewer_role`、`outcome` 和 `findings`。逐条核对发现中的 `evidence_refs` 能回到本次审查包。遇到 `schema_validation_failed` 时按返回的数组下标和字段路径复核原意见。缺字段、缺证据或收到 `invalid_structure_review_outputs` 时，交回对应审阅者补全。没有审查回执时不得放行，审查通过也不授予任务提交权限。
 
 部署检查受阻时，先核对安装清单、受保护身份和设置文件的完整性。初次配置失败只回退本次尚未发布的身份和新建空目录。发现已存在的身份或设置时，不删除、不覆盖，按既有部署流程核对原绑定后再更新。运行时恢复后仍需从受信存储重新核验准备记录，缺少评审意见不能放行。

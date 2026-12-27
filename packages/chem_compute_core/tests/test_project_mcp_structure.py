@@ -114,7 +114,7 @@ def test_structure_provider_catalog_exposes_registered_source_boundaries() -> No
     assert "ResearchDecisionPackage" in payload["qualification_boundary"]
 
 
-def test_structure_review_vasp_delegates_to_formal_service_and_preserves_receipt(
+def test_structure_review_vasp_rejects_relabelled_receipt(
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
@@ -172,7 +172,7 @@ def test_structure_review_vasp_delegates_to_formal_service_and_preserves_receipt
 
     payload = structure.structure_review_vasp(
         {
-            "request_id": "mcp-review.fixture",
+            "request_id": expected.review_receipt.resolved_request.request_id,
             "invocation_kind": "manual",
             "project_root": str(tmp_path),
             "review_subject_locator": str(poscar),
@@ -189,6 +189,16 @@ def test_structure_review_vasp_delegates_to_formal_service_and_preserves_receipt
     assert request.review_subject_locator == str(poscar.resolve())
     assert request.raw_source_locators == (str(poscar.resolve()),)
     assert request.caller_claims == (("task_family", "adsorption"),)
+    assert payload["blockers"] == ["structure_review_request_mismatch"]
+    assert payload["status"] == "blocked" and payload["review_receipt"] is None
+    assert not payload["review_receipt_ref"] and not payload["artifact_refs"]
+
+    from servers.structure_review import _structure_review_result_payload
+
+    payload = _structure_review_result_payload(
+        expected,
+        request=expected.review_receipt.resolved_request.authority_resolution_evidence.content.request,
+    )
     assert payload["status"] == "ok"
     assert payload["outcome"] == expected.review_receipt.outcome.value
     assert payload["review_receipt"] == expected.review_receipt.model_dump(mode="json")
@@ -333,7 +343,7 @@ def test_structure_connectivity_reports_components_as_unreviewed_candidates(
     assert identity["human_review_required"] is True
 
 
-def test_structure_review_prepare_vasp_returns_codex_prompts_and_mcp_images(
+def test_structure_review_prepare_vasp_only_returns_matching_prompts_and_images(
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
@@ -454,9 +464,25 @@ def test_structure_review_prepare_vasp_returns_codex_prompts_and_mcp_images(
     )
 
     assert len(runtime.requests) == 1
+    assert payload["blockers"] == ["structure_review_request_mismatch"]
+    assert payload["status"] == "blocked" and not payload.get("preparation_ref")
+    assert "__mcp_content__" not in payload
+
+    from servers.structure_review import _structure_review_prepared_payload
+
+    from chem_compute_core import canonical_model_sha256
+
+    original = reduction.resolved_request.authority_resolution_evidence.content.request
+    rejected = _structure_review_prepared_payload(prepared, request=original)
+    assert rejected["blockers"] == ["structure_review_packet_mismatch"]
+    digest = canonical_model_sha256(prepared.preparation.packet)
+    prepared = prepared.model_copy(
+        update={"review_bundle": bundle.model_copy(update={"review_packet_sha256": digest})}
+    )
+    payload = _structure_review_prepared_payload(prepared, request=original)
     assert payload["status"] == "prepared_for_codex_review"
     assert payload["preparation_ref"] == preparation_ref.model_dump(mode="json")
-    assert payload["review_packet_sha256"] == "a" * 64
+    assert payload["review_packet_sha256"] == digest
     assert [item["reviewer_role"] for item in payload["reviewer_prompts"]] == list(roles)
     assert payload["output_schema"] == CodexHostStructureReviewOutput.model_json_schema()
     assert payload["images"] == [
@@ -630,9 +656,10 @@ def test_structure_review_vasp_source_backed_mcp_loads_configured_service(
     finally:
         process.kill()
 
-    assert payload["status"] == "ok", payload
+    assert payload["status"] == "blocked", payload["status"]
+    assert payload["blockers"] == ["structure_review_request_mismatch"]
     assert payload["request_id"] == "mcp-review.subprocess"
-    assert payload["review_receipt"]["outcome"] == "pass"
+    assert payload["review_receipt"] is None and payload["review_receipt_ref"] is None
     assert payload["scientific_success"] is False
     assert payload["capability_promotion_performed"] is False
 
