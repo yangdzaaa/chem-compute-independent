@@ -267,7 +267,12 @@ def scheduler_observation_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_project_tree",
-            description="List a bounded project tree including the root. Only status=ok and truncated=false indicate a complete listing to max_depth. Symlinks are leaves.",
+            description=(
+                "List a bounded project tree including the root. mode is an octal permission string "
+                "(e.g. 700 or 2750), absent on legacy records. Remote entries include owner. "
+                "Only status=ok and truncated=false indicate a complete listing to max_depth. "
+                "Symlinks are leaves and report their own mode."
+            ),
             input_schema=object_schema(
                 {
                     "backend": {"type": "string"},
