@@ -696,7 +696,7 @@ def test_array_uses_real_scoped_tickets_and_strict_transport_signature(
             return {"status": "failed"}
         if submit_state == "creation_write_blocked":
             raise OSError("connection dropped before submitting")
-        return {"status": "completed", "stdout": "999\n" if tool_id == "sbatch" else ""}
+        return {"status": "completed", "exit_code": 0, "stdout": "999\n" if tool_id == "sbatch" else ""}
 
     monkeypatch.setattr(vasp_submission, "submit_vasp_job", preview)
     if submit_state in {"start_blocked", "start_write_blocked"}:

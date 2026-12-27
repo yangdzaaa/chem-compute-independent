@@ -594,7 +594,11 @@ def _normalize_submission_request(arguments, result, *, render_only, plan_only):
     else:
         authorization = (
             vasp.validate_vasp_mutation_authorization(
-                checked, action="submit_canonical_vasp_task", expected_artifacts=list(_OUTPUTS)
+                # Legacy tickets check a declared memory cap only when
+                # the key is present. Keep that probe out of the receipt.
+                {**checked, "resources": {**resources, "mem": resources.get("mem")}},
+                action="submit_canonical_vasp_task",
+                expected_artifacts=list(_OUTPUTS),
             )
             if not dry_run
             else {"status": "not_required"}

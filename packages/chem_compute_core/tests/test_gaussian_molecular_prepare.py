@@ -84,6 +84,7 @@ def linux_executor(tmp_path):
         result = subprocess.run(["bash", "-c", command], capture_output=True, text=True)
         return {
             "status": "completed" if result.returncode == 0 else "failed",
+            "exit_code": result.returncode,
             "stdout": result.stdout,
             "stderr": result.stderr,
         }
@@ -403,7 +404,7 @@ def test_existing_geometry_is_preserved_without_force_field_reoptimization(
         assert initial["optimization_status"] == "not_requested"
 
 
-@pytest.mark.parametrize("damage", ["existing", "symlink_parent", "denied", "wrong_hash"])
+@pytest.mark.parametrize("damage", ["existing", "symlink_parent", "denied", "wrong_hash", "missing_exit"])
 def test_staging_refuses_overwrite_scope_denial_and_false_readback(
     setup, monkeypatch, linux_executor, damage
 ):
@@ -436,8 +437,12 @@ def test_staging_refuses_overwrite_scope_denial_and_false_readback(
 
     def execute(**kwargs):
         calls.append(kwargs)
+        if damage == "missing_exit":
+            receipt = linux_executor(**kwargs)
+            assert receipt.pop("exit_code") == 0
+            return receipt
         return (
-            {"status": "completed", "stdout": "0" * 64 + "  water.gjf\n"}
+            {"status": "completed", "exit_code": 0, "stdout": "0" * 64 + "  water.gjf\n"}
             if damage == "wrong_hash"
             else linux_executor(**kwargs)
         )
@@ -447,6 +452,8 @@ def test_staging_refuses_overwrite_scope_denial_and_false_readback(
     )
     assert not result["readback_verified"], result
     assert not result["input_identity"]
+    if damage == "missing_exit":
+        assert "remote_execution_receipt_incomplete" in result["blockers"]
     if damage == "denied":
         assert not calls
     if damage == "existing":
