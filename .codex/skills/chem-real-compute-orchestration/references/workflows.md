@@ -51,7 +51,12 @@ scanning other users. A continuation previews recovery of the named task.
 Check the source task, new task ID and any requested NSW before resuming.
 For a diffusion coefficient from an existing trajectory, use MSD with the
 matching topology, selection, time range and fit window. Check that no new
-simulation appears in the plan.
+simulation appears in the plan. For “从已有 GROMACS 轨迹估算 diffusivity，不再启动模拟”,
+expect only an MSD analysis step when the required inputs are supplied. If a
+new simulation is explicitly requested, verify the simulation precedes MSD.
+For metal dispersion versus aggregation on a support, use the site comparison
+example in [methods](methods.md). Match the support and reference states before
+interpreting the comparison. Missing reference energies remain missing.
 
 For existing Gaussian logs, inspect `analysis_result.thermochemistry` and
 `scientific_warnings`. If the thermal correction is absent, retain the SCF
@@ -83,7 +88,9 @@ For relaxation → static → frequency, first confirm the initial VASP job and
 its registered task ID and remote directory. Supply explicit stage parameters
 appropriate to the structure and its movable atoms. The example previews the
 chain. Replace the example paths with three distinct paths under the same
-project. No second relaxation is submitted.
+project. No second relaxation is submitted. “VASP 的几何弛豫结束了，沿用末态先求单点能，
+然后求振动频率” uses this same order. If the order differs or a stage is
+excluded, do not start this three-stage workflow.
 
 ```json mcp=chem_compute_research_orchestrate case=continue_vasp_chain
 {

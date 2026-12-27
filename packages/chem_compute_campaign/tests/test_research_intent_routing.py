@@ -95,6 +95,43 @@ def test_vasp_chain_requests_only_missing_bindings_and_saves_without_launching()
     assert not plan(CHAIN, **scope).steps
 
 
+@pytest.mark.parametrize("question", [
+    "VASP 的几何弛豫结束了\uff0c沿用末态先求单点能\uff0c然后求振动频率",
+    "After the VASP relaxation, use the final geometry for a single point and then compute vibrational frequencies.",
+    "Continue from a relaxed VASP cell with a static calculation followed by a frequency analysis.",
+])
+def test_chain_preserves_selected_stages_and_does_not_repeat_relaxation(question):
+    scope = _chain_scope()
+    result = plan(question, **scope)
+    assert result.research_task_kind == "vasp_relax_static_frequency"
+    assert not result.needs_information
+    create, = result.steps
+    assert create.tool_name == "chem_compute_project_workflow"
+    assert create.arguments["branches"][0]["stages"] == scope["stages"]
+    assert create.arguments["start_on_create"] is False
+
+
+@pytest.mark.parametrize("question", [
+    "VASP 弛豫后做单点\uff0c不需要振动频率",
+    "After VASP relaxation run a single point without calculating frequencies",
+    "VASP 优化结束后跑静态\uff0c不再计算振动频率",
+    "VASP 优化后先算频率\uff0c再算静态单点",
+])
+def test_chain_does_not_add_excluded_stages_or_reorder_them(question):
+    result = plan(question, **_chain_scope(), start_on_create=True)
+    assert not any(step.tool_name == "chem_compute_project_workflow" for step in result.steps)
+
+
+@pytest.mark.parametrize("question", [
+    "同一载体为何一种金属保持分散、另一种聚集\uff0c给比较锚定和聚集的方案",
+    "Compare isolated metal anchoring versus aggregation on the same support",
+])
+def test_comparing_dispersion_and_aggregation_needs_compatible_references(question):
+    result = plan(question)
+    assert result.research_task_kind == "site_stability"
+    assert "site_comparison_required" in result.needs_information and not result.steps
+
+
 @pytest.mark.parametrize(("terminal", "expected"), [
     ("completed", "completed"), ("finished_with_blocks", "blocked"), ("expired", "blocked"),
 ])
@@ -204,7 +241,13 @@ def test_thermochemistry_from_existing_log(q):
     assert not result.needs_information
 
 
-@pytest.mark.parametrize("question", ["对已有的轨迹计算扩散系数", "Compute diffusion coefficient from existing MD trajectory"])
+@pytest.mark.parametrize("question", [
+    "对已有的轨迹计算扩散系数", "Compute diffusion coefficient from existing MD trajectory",
+    "从已有 GROMACS 轨迹估算 diffusivity\uff0c不再启动模拟",
+    "Estimate diffusivity from my GROMACS trajectory. Do not start a new simulation.",
+    "不要重新运行 GROMACS\uff0c从现有轨迹算扩散系数",
+    "Estimate diffusivity from existing GROMACS trajectories without running another simulation",
+])
 def test_trajectory_not_surface_neb(question):
     result = plan(question, ["traj.xtc"], engine="md", analysis_source_path="traj.xtc", analysis_kind="msd")
     assert not result.steps and "gromacs_tpr_path_required" in result.needs_information
@@ -218,6 +261,24 @@ def test_trajectory_not_surface_neb(question):
     assert not complete.needs_information
     step, = complete.steps
     assert step.stage_kind == "analyze" and step.arguments["analysis_kind"] == "msd"
+
+
+def test_fresh_simulation_is_not_silently_replaced_by_postprocessing():
+    result = plan("Run a new GROMACS simulation then analyze trajectory MSD")
+    assert result.research_task_kind == "molecular_dynamics"
+
+
+@pytest.mark.parametrize("question", [
+    "从已有 GROMACS 轨迹估算 diffusivity\uff0c不再启动模拟",
+    "Do not launch a simulation. Estimate diffusivity from my GROMACS trajectory.",
+])
+def test_no_simulation_with_supplied_submission_step(question):
+    result = build_autonomous_research_plan(AutonomousResearchRequest(
+        research_question=question, available_resources={"project_root": "/project"}, execute_requested=True,
+        steps=[{"step_id": "bad", "tool_name": "chem_compute_project_submit",
+                "arguments": {"engine": "md", "execute": True}}],
+    ))
+    assert not result.steps and "requested_operation_conflict" in result.needs_information
 
 
 @pytest.mark.parametrize("q", ["计算吸附能\uff0c不要跑 NEB", "Calculate adsorption energy without NEB"])

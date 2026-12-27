@@ -18,14 +18,37 @@ class _GoalClassification:
 def _positive_goal(text: str) -> str:
     """Remove excluded methods only. Preserve the user's positive request in the same clause."""
     return re.sub(
-        r"(?:不要|不用|无需|不需要|禁止|不做|不跑|不算|不使用|不读取?|不画|排除|"
+        r"(?:不要|不用|无需|不需要|不再|不必|禁止|不做|不跑|不算|不使用|不读取?|不画|排除|"
         r"\b(?:without|no|exclude|do not|don't)\b)\s*"
         r"(?:(?:再|重新)?(?:跑|算|做|计算|进行|运行|使用|提交|读取?|绘制|画|分析)|"
-        r"(?:running|using|run|use|read|plot)\s+)?\s*"
-        r"(?:ci[- ]?neb|neb|gaussian|orca|vasp|gromacs|扩散(?:势垒)?|单点(?:能)?|频率|吸附能|选择性|"
+        r"(?:running|using|run|use|read|plot|calculating|calculate|computing|compute)\s+)?\s*"
+        r"(?:ci[- ]?neb|neb|gaussian|orca|vasp|gromacs|扩散(?:势垒)?|单点(?:能)?|(?:振动)?频率|吸附能|选择性|"
+        r"(?:vibrational\s+)?frequenc(?:y|ies)|"
         r"selectivity|doscar|vasprun\.xml|pdos|投影态密度|分波态密度)"
         r"(?![a-z0-9_])", " ", text.casefold(),
     )
+
+
+_EXCLUDED_RUN = re.compile(
+    r"(?:不要|不需要|不必|不再|无需|不用|别|禁止|不得|不)\s*(?:再|重新|再次)?\s*"
+    r"(?:启动|运行|执行|开展|进行|重启|续算|重跑)|"
+    r"\b(?:do not|don['\u2019]t|never|without|no need to)\s+(?:re)?"
+    r"(?:run(?:ning)?|start(?:ing)?|launch(?:ing)?|simulat(?:e|ing)|resum(?:e|ing))\b",
+    re.I,
+)
+
+
+def _vasp_stage_order(goal: str) -> list[str]:
+    """Identify the supported continuation in order, coalescing 'static single point'."""
+    stages = []
+    for match in re.finditer(
+        r"(?P<relax>优化|弛豫|\b(?:relax(?:ed|ation)?|optimi[sz](?:ation|ed|e))\b)|"
+        r"(?P<static>静态|单点|\b(?:static|single[- ]point)\b)|"
+        r"(?P<frequency>频率|\bfrequenc(?:y|ies)\b)", goal,
+    ):
+        if match.lastgroup and (not stages or stages[-1] != match.lastgroup):
+            stages.append(match.lastgroup)
+    return stages
 
 
 def _operation_kind(goal: str) -> str | None:
@@ -51,7 +74,7 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
     Multiple independent topics remain visible to the planning entry point.
     """
     goal = _positive_goal(user_goal_text)
-    operation = _operation_kind(goal)
+    operation = _operation_kind(_EXCLUDED_RUN.sub(" ", goal))
     if operation:
         return _GoalClassification(operation, operation, {"system_class": "project"}, [operation])
     trajectory_diffusion = bool(
@@ -64,10 +87,20 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
         r"优化.{0,12}频率|optimi[sz].{0,24}frequenc", goal
     ):
         goal += " thermochemistry"
-    if "vasp" in goal and "优化" in goal and "静态" in goal and "频率" in goal:
-        return _GoalClassification("vasp_relax_static_frequency", "relax → static → frequency",
-                                   {"system_class": "periodic_solid"}, ["structure", "energy", "frequencies"])
-    if "团簇" in goal and "形成能" in goal and "稳定性" in goal:
+    if _goal_has_term(goal, "vasp"):
+        stages = _vasp_stage_order(goal)
+        if stages == ["relax", "static", "frequency"]:
+            return _GoalClassification("vasp_relax_static_frequency", "relax → static → frequency",
+                                       {"system_class": "periodic_solid"}, ["structure", "energy", "frequencies"])
+        if len(set(stages)) == 3:
+            return _GoalClassification("ambiguous", "confirm VASP stage order",
+                                       {"system_class": "periodic_solid", "requested_stages": stages}, [])
+    supported_metal = (
+        re.search(r"载体|基底|\b(?:support|substrate)\b", goal)
+        and re.search(r"锚定|分散|单原子|\b(?:anchoring|dispersion|isolated atoms?)\b", goal)
+        and re.search(r"聚集|团聚|团簇|\b(?:aggregation|clustering|clusters?)\b", goal)
+    )
+    if supported_metal or ("团簇" in goal and "形成能" in goal and "稳定性" in goal):
         return _GoalClassification("site_stability", "site and cluster stability",
                                    {"system_class": "surface"}, ["formation_energy", "site_stability"])
     if "vasp" in goal and re.search(r"mace|sevennet|mlip|机器学习势", goal) and re.search(
@@ -497,7 +530,7 @@ def _new_md_run_requested(goal: str) -> bool:
             r"(?:simulation|molecular dynamics|gromacs(?!\s+(?:energy|analysis)\b))\b|"
             r"(?:运行|启动|开展|进行|执行)\s*(?:新的?|一次|经典)?\s*"
             r"(?:分子动力学|模拟|gromacs(?!\s*(?:能量分析|势能分析|energy|analysis)))",
-            goal,
+            _EXCLUDED_RUN.sub(" ", goal),
         )
         is not None
     )
