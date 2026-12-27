@@ -123,7 +123,9 @@ def _research_local_output_identity(arguments: JsonDict, root: Path) -> JsonDict
         raise ValueError("analysis_source_outside_project")
     if field == "log_path":
         return {path.name: file_identity(path)}
-    names = local_vasp_output_names(path, neb=arguments.get("analysis_kind") == "neb")
+    names = local_vasp_output_names(
+        path, neb=arguments.get("analysis_kind") == "neb", parser=arguments.get("parser")
+    )
     if len(names) > 1024:
         raise ValueError("neb_output_artifact_names_invalid")
     identity = {}

@@ -6,6 +6,22 @@ from chem_compute_campaign.autonomous_planning import (
 )
 
 
+@pytest.mark.parametrize(("question", "projection"), [
+    ("只读取本地 DOSCAR", "total"),
+    ("只读取本地 DOSCAR\uff0c画 DOS\uff0c不要画 PDOS", "total"),
+    ("不读 vasprun.xml\uff0c只读取已有 DOSCAR 的投影态密度", "spd"),
+    ("只读取本地 DOSCAR\uff0c画 DOS 和 PDOS", "spd"),
+])
+def test_explicit_doscar_read_is_local_and_excludes_negated_components(question, projection):
+    result = plan(question, vasp_output_dir="si")
+    step, = result.steps
+    assert step.tool_name == "chem_compute_project_analyze"
+    assert step.arguments["analysis_kind"] == "dos"
+    assert step.arguments["parser"] == "doscar"
+    assert step.arguments.get("dos_projection", "total") == projection
+    assert step.arguments["backend"] == "local"
+
+
 def plan(question, materials=(), **scope):
     return build_autonomous_research_plan(
         AutonomousResearchRequest(

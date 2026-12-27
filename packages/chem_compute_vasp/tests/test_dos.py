@@ -9,6 +9,49 @@ from pymatgen.electronic_structure.core import OrbitalType, Spin
 from chem_compute_vasp import dos
 
 
+def _doscar(tmp_path, total, orbital, *, nions=2, projected=1):
+    path = tmp_path / "DOSCAR"
+    header = "5 -2 2 1 0\n"
+    def body(row):
+        return f"0 {row}\n2 {row}\n"
+
+    path.write_text(
+        f"{nions} {nions} {projected} 0\n" + "header\n" * 4 + header + body(total)
+        + (header + body(orbital)) * (nions if projected else 0)
+    )
+    return path
+
+
+@pytest.mark.parametrize(("total", "columns", "expected"), [
+    ("9 0", "1 2 3", [9, 2, 4, 6]),
+    ("9 0", "1 2 3 4 5 6 7 8 9", [9, 2, 18, 70]),
+    ("9 7 0 0", "1 2 3 4 5 6", [9, 7, 2, 4, 6, 8, 10, 12]),
+])
+def test_project_doscar_sums_all_ions_on_original_grid(tmp_path, total, columns, expected):
+    path = _doscar(tmp_path, total, columns)
+    plot = dos.parse_project_doscar(path, "spd")
+    assert plot["source_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert plot["source_name"] == "DOSCAR"
+    assert plot["projection"] == "spd"
+    assert [s["points"] for s in plot["series"]] == [[[-1, n], [1, n]] for n in expected]
+
+
+def test_doscar_total_does_not_depend_on_incomplete_or_ambiguous_projections(tmp_path):
+    path = _doscar(tmp_path, "9 0", " ".join(["1"] * 12))
+    with pytest.raises(ValueError, match="doscar_projection_layout"):
+        dos.parse_project_doscar(path, "spd")
+    path.write_bytes(path.read_bytes().splitlines(keepends=True)[0] + b"header\n" * 4
+                     + b"5 -2 2 1 0\n0 9 0\n2 9 0\n")
+    assert dos.parse_project_doscar(path, "total")["series"][0]["points"] == [[-1, 9], [1, 9]]
+    with pytest.raises(ValueError, match="doscar_truncated"):
+        dos.parse_project_doscar(path, "spd")
+    path = _doscar(tmp_path, "9 0", "", projected=0)
+    with pytest.raises(ValueError, match="doscar_projection_missing"):
+        dos.parse_project_doscar(path, "spd")
+    with pytest.raises(ValueError, match="doscar_projection_unsupported"):
+        dos.parse_project_doscar(path, "element_spd")
+
+
 def artifact(tmp_path):
     path = tmp_path / "vasprun.xml"
     path.write_text("<modeling/>")

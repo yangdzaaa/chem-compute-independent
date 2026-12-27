@@ -488,6 +488,15 @@ def analysis_metrics(receipt: JsonDict) -> JsonDict:
         "qualification_ceiling",
     )
     metrics = {k: data[k] for k in fields if data.get(k) is not None}
+    if data.get("analysis_kind") == "dos":
+        plot = data.get("plot_data")
+        if isinstance(plot, dict) and plot.get("schema_version") == "chem.compute.vasp.dos-plot.v1":
+            metrics["plot_data_available"] = bool(plot.get("series"))
+            metrics["plot_row_count"] = plot.get("row_count")
+            metrics["plot_projection"] = plot.get("projection")
+        elif data.get("dos_diagnostic"):
+            metrics["plot_data_available"] = False
+            metrics["dos_diagnostic"] = data["dos_diagnostic"]
     convergence = data.get("convergence")
     if isinstance(convergence, dict):
         metrics["convergence"] = {

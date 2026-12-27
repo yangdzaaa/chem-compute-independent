@@ -18,10 +18,12 @@ class _GoalClassification:
 def _positive_goal(text: str) -> str:
     """Remove excluded methods only. Preserve the user's positive request in the same clause."""
     return re.sub(
-        r"(?:不要|不用|无需|不需要|禁止|不做|不跑|不算|不使用|排除|"
+        r"(?:不要|不用|无需|不需要|禁止|不做|不跑|不算|不使用|不读取?|不画|排除|"
         r"\b(?:without|no|exclude|do not|don't)\b)\s*"
-        r"(?:(?:再|重新)?(?:跑|算|做|计算|进行|运行|使用|提交)|(?:running|using|run|use)\s+)?\s*"
-        r"(?:ci[- ]?neb|neb|gaussian|orca|vasp|gromacs|扩散(?:势垒)?|单点(?:能)?|频率|吸附能|选择性|selectivity)"
+        r"(?:(?:再|重新)?(?:跑|算|做|计算|进行|运行|使用|提交|读取?|绘制|画|分析)|"
+        r"(?:running|using|run|use|read|plot)\s+)?\s*"
+        r"(?:ci[- ]?neb|neb|gaussian|orca|vasp|gromacs|扩散(?:势垒)?|单点(?:能)?|频率|吸附能|选择性|"
+        r"selectivity|doscar|vasprun\.xml|pdos|投影态密度|分波态密度)"
         r"(?![a-z0-9_])", " ", text.casefold(),
     )
 
@@ -443,7 +445,7 @@ def _quantum_output_request(goal: str) -> tuple[list[str] | None, list[str]]:
     observables = [
         name
         for name, terms in (
-            ("dos", ("dos", "pdos", "density of states", "态密度")),
+            ("dos", ("dos", "pdos", "doscar", "density of states", "态密度")),
             ("convergence", ("convergence", "收敛")),
         )
         if any(_goal_has_term(goal, term) for term in terms)

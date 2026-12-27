@@ -518,6 +518,16 @@ Inspect current schemas for operation-specific resource and write limits.
 {"project_root":"/path/to/project","engine":"vasp","analysis_kind":"output","local_outputs":{"probe":"/path/to/project/run"},"execute":true}
 ```
 
+## 只读已有 DOSCAR
+
+本地目录显式选择 `parser=doscar` 时只读取并核验 DOSCAR。默认 XML 路径保持不变。下例按原能量网格绘出总态密度与全晶胞各角动量分量，横轴为 E−E_F，单位 eV。自旋向下保持原值。短回执核对 `output_identity.DOSCAR.sha256` 与 `analysis_result.plot_data_available`。工作台可直接查看曲线，导出可用 `visualization_scientific_plot` 的 `from_figure` 和 `export`。
+
+```json mcp=chem_compute_project_analyze case=doscar_only
+{"project_root":"/path/to/project","task_id":"si-dos","engine":"vasp","backend":"local","vasp_output_dir":"Si","analysis_kind":"dos","parser":"doscar","dos_projection":"spd","execute":true}
+```
+
+按 [VASP DOSCAR 格式](https://vasp.at/wiki/index.php/DOSCAR) 核对列顺序。投影不保证加和为总 DOS。缺投影块、列数含义不唯一或站点网格不一致时，可改用 `dos_projection=total` 单独读总量。元素投影需另用含结构的完整 XML。DOSCAR 无法单独确认收敛及采样质量。
+
 ## 倾斜晶胞的约束和弛豫
 
 对 a、b 张成表面的 slab，核对 `structure.vacuum_thickness`。将全部原子投影到 a×b 的单位法向，在周期 |c·n| 内取最大相邻空隙，含跨界空隙，单位 Å。`z_span` 保留笛卡尔 z 跨距。`min_distance` 为不同原子的三维周期最短距离。多层分离或含孔体系要确认最大空隙对应目标真空。只有 POSCAR 时可以读几何，整套输入仍缺文件，补齐后重新检查。

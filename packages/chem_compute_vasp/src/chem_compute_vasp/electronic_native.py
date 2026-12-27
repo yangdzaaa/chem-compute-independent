@@ -4,8 +4,11 @@ import hashlib
 import math
 import re
 import struct
+from collections.abc import Iterator
 from contextlib import contextmanager
 from io import BytesIO
+from pathlib import Path
+from typing import Any
 
 from chem_compute_vasp.electronic_field import open_grid
 
@@ -191,18 +194,25 @@ def verify_orbital_selection(orbitals):
         raise ValueError("doscar_overlapping_orbital_selections")
 
 
-def doscar_table(path, options, structure=None):
+def doscar_table(
+    path: Path, options: dict[str, Any], structure: Any = None, *, plot_projection: str | None = None
+) -> dict[str, Any]:
     """Read total DOS or sum selected ion and orbital columns on the native grid."""
     if path.name.removesuffix(".gz") != "DOSCAR":
         raise ValueError("DOSCAR_required")
     with spectral_lines(path, keep_blank_prefix=5) as lines:
         try:
-            return _doscar_table(lines, options, structure)
+            return _doscar_table(lines, options, structure, plot_projection=plot_projection)
         except StopIteration as exc:
             raise ValueError("doscar_truncated") from exc
+        except IndexError as exc:
+            raise ValueError("doscar_header_invalid") from exc
 
 
-def _doscar_table(lines, options, structure):
+def _doscar_table(
+    lines: Iterator[list[str]], options: dict[str, Any], structure: Any,
+    *, plot_projection: str | None = None,
+) -> dict[str, Any]:
     import numpy as np
 
     first = next(lines)
@@ -234,6 +244,15 @@ def _doscar_table(lines, options, structure):
         "up": total[:, 3], "down": total[:, 4], "sum": total[:, 3] + total[:, 4],
     }
     channels = dict(cell)
+    if plot_projection is not None:
+        if plot_projection not in ("total", "spd") or options.get("projection") is not None:
+            raise ValueError("doscar_projection_unsupported")
+        if nedos > 10000:
+            raise ValueError("vasp_dos_point_limit")
+        if plot_projection == "spd" and (not projected_dos or count != atoms):
+            raise ValueError("doscar_projection_missing")
+    shell_sums = {}
+    nspin = 2 if width == 5 else 1
     chosen = []
     mode = None
     selected = set()
@@ -260,7 +279,8 @@ def _doscar_table(lines, options, structure):
         sums = np.zeros((nedos, len(labels)))
         offsets = [1 + len(labels) * basis.index(orbital) for orbital in orbitals]
         expected_width = 1 + len(labels) * len(basis)
-    sections = count if projected_dos else 0
+    # A request for total DOS alone does not depend on any trailing site blocks.
+    sections = count if projected_dos and plot_projection != "total" else 0
     for ion in range(1, sections + 1):
         block = next(lines)
         if int(block[2]) != nedos or abs(numbers(block[:4])[3] - fermi) > 1e-6:
@@ -270,22 +290,42 @@ def _doscar_table(lines, options, structure):
             row = numbers(next(lines))
             if expected_width is None:
                 expected_width = len(row)
+                if plot_projection == "spd":
+                    # LORBIT l and lm groups in DOSCAR order. Never interpret
+                    # noncollinear charge/magnetization tuples as orbitals.
+                    columns, remainder = divmod(expected_width - 1, nspin)
+                    layout: dict[int, tuple[int, ...]] = {3: (1, 1, 1), 9: (1, 3, 5)}
+                    if nspin == 2:
+                        layout.update({4: (1, 1, 1, 1), 16: (1, 3, 5, 7)})
+                    if remainder or columns not in layout:
+                        raise ValueError("doscar_projection_layout_ambiguous")
+                    if nedos * nspin * (1 + len(layout[columns])) > 50000:
+                        raise ValueError("vasp_dos_total_point_limit")
+                    offset = 1
+                    for index, size in enumerate(layout[columns]):
+                        end = offset + nspin * size
+                        shell_sums["spdf"[index]] = (slice(offset, end), np.zeros((nedos, nspin)))
+                        offset = end
             if len(row) != expected_width or len(row) < 2:
                 raise ValueError("doscar_projection_column_mismatch")
             if abs(row[0] - axis[i]) > 1e-6:
                 raise ValueError("doscar_projection_energy_grid_mismatch")
+            for group, density in shell_sums.values():
+                density[i] += np.asarray(row[group]).reshape(-1, nspin).sum(axis=0)
             if keep_ion:
                 for start in offsets:
                     sums[i] += row[start : start + len(labels)]
     if projection is not None:
         channels = {label: sums[:, i] for i, label in enumerate(labels)}
-    if next(lines, None) is not None:
+    if plot_projection != "total" and next(lines, None) is not None:
         raise ValueError("doscar_unexpected_extra_table")
     if "up" in channels and "sum" not in channels:
         channels["sum"] = channels["up"] + channels["down"]
     return {
         "ion_count": atoms,
         "fermi_ev": fermi,
+        **({"shells": {key: data.T.tolist() for key, (_, data) in shell_sums.items()}}
+           if shell_sums else {}),
         "energy_ev": (axis - fermi).tolist(),
         "density_states_per_ev": {name: values.tolist() for name, values in channels.items()},
         **({

@@ -73,6 +73,12 @@ reported SCF energy. A single point supplies no optimization or frequency check.
 {"research_question":"从已有 Gaussian 日志提取自由能","available_resources":{"engine":"gaussian","log_path":"water.log"},"execute":true}
 ```
 
+指定只读 DOSCAR 时，传本地目录。核对 `parser=doscar`、`dos_projection=spd`、工作台总量和投影曲线及单文件哈希。投影列不明确时单独读总 DOS，不能推断元素身份或数值收敛。
+
+```json mcp=chem_compute_research_orchestrate case=existing_doscar
+{"research_question":"只读取本地 DOSCAR，画 DOS 和 PDOS","available_resources":{"engine":"vasp","vasp_output_dir":"Si"},"execute":true}
+```
+
 For relaxation → static → frequency, first confirm the initial VASP job and
 its registered task ID and remote directory. Supply explicit stage parameters
 appropriate to the structure and its movable atoms. The example previews the

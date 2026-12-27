@@ -15,6 +15,7 @@ from chem_compute_campaign.autonomous_values import (
     _scope_string,
 )
 from chem_compute_campaign.research_decision import ResearchQuestionModel
+from chem_compute_campaign.research_goal_classification import _goal_has_term, _positive_goal
 
 _QUANTUM_OUTPUT_FIELDS = (
     "project_root",
@@ -112,6 +113,19 @@ def _quantum_existing_analysis_scope(
         "remote" if scope.get("remote_workdir") else "local"
     )
     scope["backend"] = backend
+    if engine == "vasp" and kind == "dos":
+        text = _positive_goal(request.research_question)
+        if _goal_has_term(text, "doscar") and "vasprun.xml" not in text and scope.get("parser") != "vaspkit":
+            if scope.get("parser") not in (None, "", "doscar"):
+                missing.append("doscar_parser_conflict")
+            scope["parser"] = "doscar"
+        if scope.get("parser") == "doscar":
+            if backend != "local" or joint_dos:
+                missing.append("doscar_local_dos_only")
+            if _goal_has_term(text, "pdos") or "分波态密度" in text or "投影态密度" in text:
+                scope.setdefault("dos_projection", "spd")
+            if scope.get("dos_projection") == "element_spd" or scope.get("dos_elements"):
+                missing.append("doscar_element_requires_structure")
     if not _scope_string(scope, "project_root", "workspace_root"):
         missing.append("project_root_required")
     local_field = "vasp_output_dir" if engine == "vasp" else "log_path"

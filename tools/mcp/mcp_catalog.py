@@ -996,7 +996,7 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     "task_family": {"type": "string"},
                     "parser": {
                         "type": "string",
-                        "description": "VASPKIT supports total DOS, element-resolved DOS, bands (task_family=hybrid for task 252), and band_gap. Remote execution uses the job directory and returns derived artifact metadata and summaries.",
+                        "description": "For local VASP analysis_kind=dos, doscar reads DOSCAR alone (total or spd). The default uses vasprun.xml. VASPKIT supports total DOS, element-resolved DOS, bands (task_family=hybrid for task 252), and band_gap. Remote execution uses the job directory and returns derived artifact metadata and summaries.",
                     },
                     "local_dir": {"type": "string"},
                     "project_lease_path": {"type": "string"},

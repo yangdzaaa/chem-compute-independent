@@ -69,6 +69,16 @@ def _project_facade_vasp_analyze(arguments: JsonDict, *, project_root: Path, tas
     }
     analysis_kind = optional_string(arguments.get("analysis_kind")) or "output"
     normalized_backend = str(backend or "local").strip().lower()
+    if arguments.get("parser") == "doscar" and (
+        analysis_kind != "dos" or normalized_backend != "local" or arguments.get("remote_workdir")
+        or arguments.get("dos_elements") or arguments.get("dos_projection") == "element_spd"
+    ):
+        return _project_facade_projection(
+            action="analyze", project_root=project_root, task_id=task_id, engine="vasp",
+            workdir=workdir, backend=backend, execution_allowed=False,
+            execute_requested=execute_requested,
+            delegated={"status": "blocked", "blockers": ["doscar_requires_local_total_or_spd"]},
+        )
     if optional_string(arguments.get("parser")) == "vaspkit":
         return _project_facade_vaspkit_analysis(
             arguments,

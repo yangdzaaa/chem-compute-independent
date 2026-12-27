@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 from pathlib import Path
 
 import pytest
 from _mcp_router_helpers import load_mcp_module
-from _mcp_test_helpers import write_completed_vasp_task
+from _mcp_test_helpers import skill_example, write_completed_vasp_task
 from chem_compute_campaign.autonomous_orchestration import (
     AutonomousResearchRequest,
     build_autonomous_research_plan,
@@ -13,6 +15,52 @@ from chem_compute_campaign.autonomous_orchestration import (
 from chem_compute_ops.research_plan_store import ResearchPlanStore
 
 pytest_plugins = ["test_project_execution_flow"]
+
+
+def test_doscar_skill_reads_only_requested_source_and_refreshes_changed_curve(project):
+    server, args, _ = project
+    root = Path(args["project_root"])
+    directory = root / "Si"
+    directory.mkdir()
+    source = directory / "DOSCAR"
+    header = "2 -2 2 1.0 0\n"
+    source.write_text("1 1 1 0\n" + "header\n" * 4 + header + "0 7 1\n2 8 2\n"
+                      + header + "0 1 2 3\n2 2 3 4\n")
+    xml = directory / "vasprun.xml"
+    xml.write_text("unrelated XML")
+    values = skill_example("chem-real-compute-orchestration", "chem_compute_research_orchestrate",
+                           case="existing_doscar", reference="workflows.md")
+    values["project_root"] = str(root)
+    first = server.chem_compute_research_orchestrate(values)
+    assert first["status"] == "completed"
+    step, = first["completed_steps"]
+    assert step["tool_name"] == "chem_compute_project_analyze"
+    result = step["result"]
+    assert result["output_parsed"] and list(result["output_identity"]) == ["DOSCAR"]
+    plot = result["analysis_result"]["plot_data"]
+    assert plot["source_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+    assert [s["label"] for s in plot["series"]] == ["Total", "s", "p", "d"]
+    assert plot["series"][2]["points"] == [[-1.0, 2.0], [1.0, 3.0]]
+    projection = json.loads((root / ".chem-compute/workbench/projection.json").read_bytes())
+    assert any(len(fig["series"]) == 4 for fig in projection["figures"])
+    xml.write_text("changed but still unrelated")
+    assert server.chem_compute_research_orchestrate(values)["plan_id"] == first["plan_id"]
+    before = source.stat()
+    source.write_bytes(source.read_bytes().replace(b"0 7 1", b"0 9 1"))
+    os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+    fresh = server.chem_compute_research_orchestrate(values)
+    assert fresh["plan_id"] != first["plan_id"]
+    assert fresh["completed_steps"][0]["result"]["analysis_result"]["plot_data"]["series"][0][
+        "points"
+    ][0] == [-1.0, 9.0]
+    direct = skill_example("chem-vasp-real-compute-runbook", "chem_compute_project_analyze",
+                           case="doscar_only")
+    direct.update(project_root=str(root), receipt_detail="summary")
+    short = server.chem_compute_project_analyze(direct)["analysis_result"]
+    assert short["plot_data_available"] and short["plot_row_count"] == 2
+    assert "plot_data" not in short
+    source.write_text("truncated")
+    assert server.chem_compute_research_orchestrate(values)["status"] != "completed"
 
 
 @pytest.mark.parametrize("engine", ["vasp", "gaussian"])

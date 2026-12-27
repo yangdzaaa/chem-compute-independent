@@ -1,7 +1,8 @@
-"""Bounded, hash-bound DOS observations from an existing VASP XML output."""
+"""Bounded, hash-bound DOS observations from VASP XML and DOSCAR outputs."""
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from collections.abc import Sequence
@@ -134,6 +135,38 @@ def _load_vasprun(path: Path) -> Any:
         parse_potcar_file=False,
         exception_on_bad_xml=True,
     )
+
+
+def parse_project_doscar(path: Path, projection: str) -> dict[str, Any]:
+    """Read a verified DOSCAR snapshot without requiring any sibling files."""
+    from chem_compute_vasp.electronic_native import doscar_table
+
+    table = doscar_table(path, {}, plot_projection=projection)
+    density = table["density_states_per_ev"]
+    axis = table["energy_ev"]
+    total = [density["scalar"]] if "scalar" in density else [density["up"], density["down"]]
+    channels = {"Total": total, **table.get("shells", {})}
+    series = []
+    for label, spins in channels.items():
+        for index, values in enumerate(spins):
+            if not all(map(math.isfinite, values)) or not all(map(math.isfinite, axis)):
+                raise ValueError("vasp_dos_density_nonfinite")
+            series.append({
+                "label": label if len(spins) == 1 else label + (" ↑", " ↓")[index],
+                "spin": "unpolarized" if len(spins) == 1 else (1, -1)[index],
+                "points": [[x, y] for x, y in zip(axis, values, strict=True)],
+            })
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    return {
+        "schema_version": "chem.compute.vasp.dos-plot.v1",
+        "source_sha256": digest, "source_name": "DOSCAR",
+        "projection": projection, "elements": [],
+        "fermi_energy_ev": table["fermi_ev"], "energy_reference": "E-E_F",
+        "x_axis_unit": "eV", "y_axis_unit": "states/eV/cell",
+        "spin_convention": "raw_channels_no_mirroring",
+        "sampled": False, "row_count": len(axis), "series": series,
+    }
 
 
 def parse_vasp_dos(

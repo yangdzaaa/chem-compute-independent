@@ -22,8 +22,10 @@ from mcp_project_context import _project_facade_projection as _project_facade_pr
 from mcp_project_context import _project_facade_result_payload as _project_facade_result_payload
 
 
-def local_vasp_output_names(output_dir: Path, *, neb: bool) -> list[str]:
+def local_vasp_output_names(output_dir: Path, *, neb: bool, parser: str | None = None) -> list[str]:
     """Use the same candidate set for parsing and checking an existing analysis."""
+    if parser == "doscar":
+        return ["DOSCAR"]
     if not neb:
         return [
             "OUTCAR", "OSZICAR", "CONTCAR", "vasprun.xml", "vasp.err",
@@ -170,7 +172,7 @@ def _project_facade_vasp_parse_local_outputs(arguments: JsonDict, *, project_roo
             collection=collection,
         delegate=delegate)
 
-    names = local_vasp_output_names(output_dir, neb=False)
+    names = local_vasp_output_names(output_dir, neb=False, parser=arguments.get("parser"))
     try:
         with verified_output_snapshot(
             [output_dir / name for name in names], collection=collection
@@ -223,7 +225,7 @@ def _project_facade_vasp_parse_local_outputs(arguments: JsonDict, *, project_roo
                 parser_parameters={
                     **{
                         key: arguments[key]
-                        for key in ("analysis_kind", "task_family", "dos_projection", "dos_elements",
+                        for key in ("analysis_kind", "task_family", "parser", "dos_projection", "dos_elements",
                                     "adsorbate_indices_1based", "surface_normal", "include_force_reference")
                         if key in arguments
                     },
@@ -247,7 +249,9 @@ def _project_facade_vasp_parse_local_outputs(arguments: JsonDict, *, project_roo
                 and analysis.get("outcar_summary")
             ) or (
                 kind == "dos"
-                and snapshot.identity.get("vasprun.xml", {}).get("bytes", 0) > 0
+                and snapshot.identity.get(
+                    "DOSCAR" if arguments.get("parser") == "doscar" else "vasprun.xml", {}
+                ).get("bytes", 0) > 0
                 and analysis.get("plot_data")
             )
             if execute_requested and result.get("status") == "ok" and parsed:
@@ -263,7 +267,7 @@ def _project_facade_vasp_parse_local_outputs(arguments: JsonDict, *, project_roo
     except (ValueError, OSError) as exc:
         code = (
             str(exc)
-            if isinstance(exc, ValueError) and str(exc).startswith("output_")
+            if isinstance(exc, ValueError) and str(exc).startswith(("output_", "doscar_", "vasp_dos_"))
             else "output_snapshot_failed"
         )
         return _project_facade_projection(
@@ -440,6 +444,27 @@ def _project_facade_vasp_parse_snapshot(arguments: JsonDict, *, project_root: Pa
     )
     from project_tasks import latest_task
 
+    if arguments.get("parser") == "doscar":
+        from chem_compute_vasp.dos import parse_project_doscar
+
+        source = (identity or {}).get("DOSCAR")
+        if not source or not source.get("bytes"):
+            raise ValueError("doscar_missing")
+        plot = parse_project_doscar(output_dir / "DOSCAR", arguments.get("dos_projection", "total"))
+        if plot["source_sha256"] != source["sha256"]:
+            raise ValueError("output_identity_changed")
+        warnings = ["vasp_dos_settings_not_evaluated", "vasp_dos_convergence_not_evaluated"]
+        analysis = {
+            "analysis_kind": "dos", "plot_data": plot, "scientific_warnings": warnings,
+            "files": {"DOSCAR": True}, "observations": ["vasp_dos_raw_curves_observed"],
+            "convergence": {"status": "unknown"},
+        }
+        return _project_facade_projection(
+            action="analyze", project_root=project_root, task_id=task_id, engine="vasp",
+            workdir=workdir, backend=backend, execute_requested=execute_requested,
+            execution_allowed=True, delegated={"status": "ok", "result": analysis},
+            extra={"analysis_result": analysis, "scientific_warnings": warnings},
+        )
     reference = {"project_root": str(project_root), "task_id": task_id}
     task_context = (
         latest_task(reference)
