@@ -228,7 +228,9 @@ This skill applies before any real:
 
 用 `remote-cluster.remote_project_tree` 查看目录时先传已确认的 `project_root`、`backend="remote"`、`max_depth=0`、`max_entries=1` 核对根目录及属主。根目录计一项，符号链接不展开。只有 `status="ok"` 且 `truncated=false` 才能判断指定深度内的清单完整。截断时按子目录分批读取，失败时核对路径和权限，不依据部分清单判断产物缺失或清理目录。
 
-旧节点缺少 `head -z` 时自动使用 Bash 按 NUL 分隔记录。核对 `entries[0]` 的 `type="dir"`、`owner` 和 `path`，再结合目标上的 `whoami` 和 `pwd` 结果确认归属和物理路径。深度为零时无法判断子目录是否存在。
+旧节点缺少 `head -z` 时自动使用 Bash 按 NUL 分隔记录。核对 `entries[0]` 的 `type="dir"`、`owner`、`path` 和 `mode`，再结合目标上的 `whoami` 和 `pwd` 结果确认归属和物理路径。深度为零时无法判断子目录是否存在。
+
+`mode` 是八进制权限字符串，例如 `"700"`、`"600"` 或带特殊位的 `"2750"`。符号链接显示链接本身的权限。旧记录缺少该值时重新只读查询。权限位不能证明实际访问权，仍需核对 ACL 和授权。大回执按 `delivery.next_call` 用同一 `result_ref` 读取 `result_path=["result","entries",0]` 和 `["result","truncated"]`。
 
 ```json mcp=remote_project_tree case=root_owner
 {"server":"remote-cluster","tool":"remote_project_tree","arguments":{"backend":"remote","target":"cluster-alias","project_root":"/project","max_depth":0,"max_entries":1}}
