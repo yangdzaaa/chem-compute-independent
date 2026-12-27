@@ -255,6 +255,7 @@ Discover monitoring actions with `chem_compute_list_tools` using
 `chem-compute project monitor --request request.json` with the same project
 arguments. A partial snapshot can include jobs without current observations.
 Read the per-task results before deciding which tasks require a new query.
+提交或上传回执不明时先核对原任务。作业号、账号、目录或时间冲突时不要重提或引用该作业日志。监控 `partial` 保留已核验帧，只重读失败来源。`resource_fields_available=false` 表示资源用量未知。回收不完整时按 `next_action=collect` 补齐并复核内容。调度终态与数值收敛分开判断。
 Keep each array child ID and its original work directory, including non-ASCII
 characters. Batch status frames measure payloads in bytes.
 For a VASP task, read `job_summary.inspection.scheduler.state` first.

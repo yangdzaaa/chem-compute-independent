@@ -13,6 +13,7 @@ from .result_cost import (
     FAILED_STATES,
     OPEN_STATES,
     _cost_bounds,
+    _cost_lower_bound,
     _decision,
     _outcomes,
     _stats,
@@ -181,7 +182,9 @@ def _arm_summary(rows, closed, population, attempt_groups):
         ],
         "observed_core_hours",
     )
-    minimum = _cost_bounds(rows, "dft_core_hours", False)[0] + (observed["sum"] or 0)
+    minimum = _cost_lower_bound(rows, "dft_core_hours", exact=costs) + (observed["sum"] or 0)
+    if not isfinite(minimum):
+        raise ValueError("cost_sum_overflow: dft_core_hours")
     results = [r.get("result_id") for r in rows if r.get("accepted") is True]
     unique = len(set(results)) if all(results) else None
     identified = {value for value in results if value}
@@ -207,7 +210,7 @@ def _arm_summary(rows, closed, population, attempt_groups):
             metric: _cost_bounds(rows, metric, closed) for metric in _RESOURCE_METRICS[1:]
         },
         "dft_core_hours_per_unique_valid": costs["sum"] / unique
-        if closed and unique and not accepted["pending"] and not costs["unknown"]
+        if closed and unique and not accepted["pending"] and not costs["unknown"] and costs["sum"] is not None
         else None,
     }
     if costs["n"] or minimum:

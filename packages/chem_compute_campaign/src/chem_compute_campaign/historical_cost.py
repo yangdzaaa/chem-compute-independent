@@ -15,7 +15,7 @@ from .result_cost import (
     DIMENSIONS,
     FAILED_STATES,
     _accounting_epoch,
-    _cost_bounds,
+    _cost_lower_bound,
     _identity_mismatch,
     _number,
     _outcomes,
@@ -597,7 +597,6 @@ def _summary(rows):
     gpu = _stats(terminal, "gpu_hours")
     for stats in (dft, gpu):
         stats["unknown"] += len(rows) - len(terminal)
-    incomplete = [r for r in rows if r.get("allocation_state") not in _TERMINAL]
     return dict(
         matched_arm_pairs=None,
         unassigned_arm_receipts=len(rows),
@@ -609,13 +608,11 @@ def _summary(rows):
         dft_core_hours=dft,
         gpu_hours=gpu,
         dft_core_hours_bounds=[
-            _cost_bounds(terminal, "dft_core_hours", False)[0]
-            + _cost_bounds(incomplete, "dft_core_hours", False)[0],
+            _cost_lower_bound(rows, "dft_core_hours"),
             None if dft["unknown"] else dft["sum"],
         ],
         gpu_hours_bounds=[
-            _cost_bounds(terminal, "gpu_hours", False)[0]
-            + _cost_bounds(incomplete, "gpu_hours", False)[0],
+            _cost_lower_bound(rows, "gpu_hours"),
             None if gpu["unknown"] else gpu["sum"],
         ],
     )

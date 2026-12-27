@@ -24,7 +24,7 @@ from chem_compute_campaign.research_goal_classification import _positive_goal
 
 _PROJECT_OPERATIONS = {
     "scheduler_status", "project_status", "project_recovery", "input_check",
-    "vasp_relax_static_frequency", "che_free_energy",
+    "vasp_relax_static_frequency", "che_free_energy", "ml_dft_screening",
 }
 
 
@@ -125,6 +125,37 @@ def _selectivity_step(request: AutonomousResearchRequest) -> AutonomousToolStep 
     )
 
 
+def _prescreen_step(request: AutonomousResearchRequest) -> tuple[list[AutonomousToolStep], list[str]]:
+    """Only the locally executable part of an ML-to-DFT request is automatic."""
+    from chem_compute_vasp.modeling import StructureScreeningRequest
+
+    raw = request.available_resources.get("screening")
+    if not isinstance(raw, dict) or type(raw.get("top_k")) is not int:
+        return [], ["screening_request_required"]
+    try:
+        screen = StructureScreeningRequest.model_validate(raw)
+    except (TypeError, ValueError):
+        return [], ["screening_request_required"]
+    model = screen.local_mlip
+    goal = _positive_goal(request.research_question)
+    if (screen.mode != "execute_local" or model is None or model.optimizer_id == "none"
+            or any(name in goal and name != model.model_id for name in ("mace", "sevennet", "chgnet"))):
+        return [], ["screening_request_required"]
+    entries = screen.manifest.candidates
+    counts = re.findall(r"(\d+)\s*个?\s*(?:构型|结构|candidates?|structures?)", goal)
+    selected = re.findall(r"(?:挑选?|选出|筛出|前|top[- ]?|select)\s*(\d+)", goal)
+    if ((counts and int(counts[0]) != len(entries))
+            or any(int(value) != screen.top_k for value in selected)
+            or len({tuple(sorted(item.structure.species)) for item in entries}) != 1
+            or any(not all(item.structure.pbc) for item in entries)
+            or _resolve_materials(request)):
+        return [], ["screening_scope_conflict"]
+    return [AutonomousToolStep(
+        step_id="ml_dft_prescreen", tool_name="chem_compute_project_structure_screen",
+        stage_kind="screen", arguments=deepcopy(raw),
+    )], []
+
+
 def _project_operation(
     request: AutonomousResearchRequest, task_kind: str, *, engine: str | None, plan_id: str
 ) -> tuple[list[AutonomousToolStep], list[str]]:
@@ -134,6 +165,8 @@ def _project_operation(
     if not root:
         return [], ["project_root_required"]
     task = _scope_string(scope, "task_id", "logical_task_id")
+    if task_kind == "ml_dft_screening":
+        return _prescreen_step(request)
     if _wants_selectivity(request, task_kind):
         step = _selectivity_step(request)
         return ([step], []) if step else ([], ["kinetic_task_required"])
@@ -236,7 +269,7 @@ def _explicit_step_conflict(
     }
     for step in request.steps:
         name = step.tool_name
-        if _wants_selectivity(request, task_kind):
+        if _wants_selectivity(request, task_kind) or task_kind == "ml_dft_screening":
             return "requested_operation_conflict"
         if task_kind == "che_free_energy" and (
             name != "chem_compute_project_free_energy" or not step.arguments.get("che_profile")

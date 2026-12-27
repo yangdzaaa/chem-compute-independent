@@ -156,6 +156,24 @@ def test_stiff_skill_runs_without_replacing_species_or_rates(run):
         assert row["stability"]["dominant_real_eigenvalue_s_inv"] == pytest.approx(derivative, abs=1e-7)
 
 
+def test_incomplete_accounting_keeps_finite_lower_bound():
+    from chem_compute_campaign.historical_cost import _summary
+    from chem_compute_campaign.paired_screening import _arm_summary
+
+    base = {"scientific_evidence": "unknown", "historical_state": "unknown", "rel": "sample"}
+    rows = [
+        dict(base, allocation_state="COMPLETED", dft_core_hours=3.0),
+        dict(base, allocation_state="RUNNING", dft_core_hours_lower=1.25),
+    ]
+    assert _summary(rows)["dft_core_hours_bounds"] == [4.25, None]
+    rows[0]["dft_core_hours"] = rows[1]["dft_core_hours_lower"] = 1.5e308
+    with pytest.raises(ValueError, match="cost_sum_overflow"):
+        _summary(rows)
+    rows[1]["observed_core_hours"] = rows[1].pop("dft_core_hours_lower")
+    with pytest.raises(ValueError, match="cost_sum_overflow"):
+        _arm_summary(rows, False, 2, {})
+
+
 def accounting():
     return skill_example("chem-real-compute-orchestration", COST, case="allocation-observations")
 

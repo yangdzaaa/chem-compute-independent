@@ -188,7 +188,10 @@ def build_autonomous_research_plan(
         if quantum_output_analysis
         else _resolve_materials(request)
     )
-    if not resolved_materials and not quantum_output_analysis and not operation and not sweep and not trajectory_analysis and (
+    needs_materials = not (
+        quantum_output_analysis or operation or sweep or trajectory_analysis or research_task_kind == "ml_dft_screening"
+    )
+    if not resolved_materials and needs_materials and (
         engine != "orca" or "orca_input_path_required" not in preconditions
     ):
         needs_information.append("materials_or_structure_source")
@@ -407,6 +410,8 @@ def replan_autonomous_research(
             resources["free_energy"] = deepcopy(answer.value)
         elif request.reason_code == "kinetic_task_required":
             resources["kinetic_task"] = deepcopy(answer.value)
+        elif request.reason_code in {"screening_request_required", "screening_scope_conflict"}:
+            resources["screening"] = deepcopy(answer.value)
         else:
             context.append({"request_id": answer.request_id, "value": answer.value})
     materials = _unique_strings(materials)
@@ -671,6 +676,13 @@ def _clarification_requests_for_information(
             )
             answer_type = "mapping"
             required_for = ["che_profile"]
+        elif reason_code in {"screening_request_required", "screening_scope_conflict"}:
+            question = (
+                "请给出 screening 对象。按 project_structure_screen 填入同组候选清单、"
+                "已核实的本机势函数及优化参数、选择数量与排序规则。不要另传冲突结构。"
+            )
+            answer_type = "mapping"
+            required_for = ["ml_dft_prescreen"]
         elif reason_code == "kinetic_task_required":
             question = (
                 "请提供已通过检查的微观动力学源任务 kinetic_task\uff0c包括开放网络、CHE 标尺、"

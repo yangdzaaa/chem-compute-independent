@@ -166,6 +166,46 @@ _WAITING_LIFECYCLES = frozenset(
 _ALLOWED_PROJECT_TOOLS = PROJECT_TOOL_ALLOWLIST
 
 
+def _candidate_selection(step: AutonomousToolStep, result: dict[str, Any]) -> dict[str, Any]:
+    """Bind the optimized structures to the actual selection used by the VASP recipe."""
+    from chem_compute_campaign.workflow_recipe_registry import (
+        VASP_CANDIDATE_LIFECYCLE_RECIPE_ID,
+        _checked_vasp_candidate_preview,
+    )
+
+    if result.get("status") != "ok":
+        return result
+    try:
+        payload = result["vasp_prepare_preview"]
+        preview, _ = _checked_vasp_candidate_preview({
+            "candidate_prepare_preview": payload,
+            "selected_candidate_id": payload["selected_candidates"][0]["candidate_id"],
+        })
+        receipt = preview.screening_receipt
+        model = step.arguments["local_mlip"]
+        if (not result.get("local_backend_executed") or result.get("scheduler_submit_performed") is not False
+                or receipt.manifest_sha256 != step.arguments["manifest"]["content_sha256"]
+                or receipt.weights_sha256 != model["weights_sha256"] or receipt.model_id != model["model_id"]
+                or receipt.top_k != step.arguments["top_k"] or receipt.backend != "local_mlip"
+                or any(score.optimized_structure is None or score.optimizer_id != model["optimizer_id"]
+                       for score in receipt.candidate_scores)):
+            raise ValueError("selection_identity_mismatch")
+    except (KeyError, TypeError, ValueError, IndexError):
+        return {**result, "status": "blocked", "blockers": ["ml_dft_selection_unverified"]}
+    # The validated preview already embeds the full receipt and output reference.
+    compact = {k: v for k, v in result.items() if k not in {"prescreen_receipt", "prescreen_output_ref"}}
+    compact["dft_handoff"] = {
+        "recipe_id": VASP_CANDIDATE_LIFECYCLE_RECIPE_ID,
+        "selected_candidate_ids": list(receipt.selected_candidate_ids),
+        "requested_count": receipt.top_k,
+        "unconverged_candidate_ids": [
+            score.candidate_id for score in receipt.candidate_scores if score.optimizer_converged is not True
+        ],
+        "expires_at": receipt.expires_at.isoformat(),
+    }
+    return compact
+
+
 def _is_bound_sweep(request: AutonomousResearchRequest, step: AutonomousToolStep) -> bool:
     from chem_compute_campaign.autonomous_tool_steps import _selectivity_step, _wants_selectivity
     from chem_compute_campaign.research_goal_classification import _classify_goal
@@ -753,6 +793,9 @@ def orchestrate_autonomous_research(
             result = {"status": "error", "blockers": [type(exc).__name__]}
         if step.tool_name == "chem_compute_campaign_plan_followups":
             result = _sweep_outcome(step, result)
+        if (recipe is None and step.step_id == "ml_dft_prescreen"
+                and step.tool_name == "chem_compute_project_structure_screen"):
+            result = _candidate_selection(step, result)
         recorded = AutonomousStepResult(
             step_id=step.step_id,
             tool_name=step.tool_name,
@@ -854,6 +897,14 @@ def orchestrate_autonomous_research(
             status=status,
             current_stage=failed[0] if failed else skipped[0],
             next_action="独立分支的结果已保留;核对失败原因和不确定作业后再制定恢复方案,不要重放原提交。",
+        )
+    if (recipe is None and len(ordered) == 1 and ordered[0].step_id == "ml_dft_prescreen"
+            and ordered[0].tool_name == "chem_compute_project_structure_screen"):
+        common["needs_user_intervention"] = True
+        return AutonomousRunReceipt(
+            **common, status="needs_information", current_stage="ml_dft_prescreen",
+            information_requests=["vasp_candidate_lifecycle_inputs_required"],
+            next_action="仅完成本机预筛。核对候选数、末态力与约束后按 dft_handoff 逐项绑定 VASP 参数和任务目录。尚未精修或提交。",
         )
     status = "completed" if completed else "planned"
     workflow_fields = _recipe_receipt_projection(workflow_plan, completed, state=status)

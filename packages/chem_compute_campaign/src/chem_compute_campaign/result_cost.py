@@ -446,6 +446,15 @@ def _cost_bounds(
 ) -> list[float | None]:
     if exact is None:
         exact = _stats(rows, key)
+    lower = _cost_lower_bound(rows, key, exact=exact)
+    return [lower, exact["sum"] if complete and not exact["unknown"] else None]
+
+
+def _cost_lower_bound(
+    rows: Sequence[Mapping[str, object]], key: str, *, exact: _CostStats | None = None
+) -> float:
+    if exact is None:
+        exact = _stats(rows, key)
     lower_key = key + "_lower"
     partial_rows = []
     for row in rows:
@@ -463,7 +472,7 @@ def _cost_bounds(
     lower = (exact["sum"] or 0) + (partial["sum"] or 0)
     if not _number(lower):
         raise ValueError(f"cost_sum_overflow: {key}")
-    return [lower, exact["sum"] if complete and not exact["unknown"] else None]
+    return lower
 
 
 def _slurm_count(value):

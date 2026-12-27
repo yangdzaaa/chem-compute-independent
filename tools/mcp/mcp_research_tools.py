@@ -215,6 +215,21 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
                     ):
                         # A live observation or input preview has no submission to replay.
                         latest = None
+                    elif (step.step_id == "ml_dft_prescreen"
+                          and step.tool_name == "chem_compute_project_structure_screen"
+                          and latest.get("status") == "needs_information"):
+                        from datetime import UTC, datetime
+
+                        # An expired screening preview cannot enter the candidate lifecycle.
+                        try:
+                            saved_result = latest["completed_steps"][0]["result"]
+                            expires_at = datetime.fromisoformat(saved_result["dft_handoff"]["expires_at"])
+                        except (IndexError, KeyError, TypeError, ValueError):
+                            return _research_blocked("ml_dft_selection_unverified", plan=plan_payload)
+                        if expires_at.tzinfo and expires_at > datetime.now(UTC):
+                            return {**latest, "plan": _research_plan_view(saved), "screening_reused": True,
+                                    "side_effects_executed": False}
+                        latest = None
                     elif (
                         step.tool_name == "chem_compute_project_analyze"
                         and step.arguments.get("backend") == "local"

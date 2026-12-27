@@ -2,6 +2,23 @@
 
 跨版本复用 Multiwfn 表面分区或 VASP Bader 数据时，用原始波函数或匹配的 ACF.dat 和结构重新读取。程序会跳过旧版分区和电荷缓存，并保留其他分析缓存。原件不完整时只恢复所缺原件，勿把先前导出的电荷表当作独立验证。
 
+### 从势函数预筛到 VASP 候选
+
+```json mcp=chem_compute_research_orchestrate case=ml-dft-handoff
+{
+  "project_root": "/path/to/project",
+  "research_question": "用 MACE 对 20 个构型预优化，然后挑 3 个用 VASP 精修",
+  "available_resources": {"project_root": "/path/to/project"},
+  "execute": false
+}
+```
+
+首问缺清单和模型时补 `available_resources.screening`，沿用 `chem_compute_project_structure_screen` 的完整入参。用同一组成、参考与电子态的周期性清单，指定 `mode=execute_local`、`backend=local_mlip`、模型权重与摘要、FIRE 或 BFGS、力阈值和步数、`top_k`。不要把异组成体系的总能放在一起排序。
+
+执行后从 `completed_steps[0].result` 读取 `dft_handoff` 和 `vasp_prepare_preview`。核对请求数、实际入选数及未收敛项，结合固定轴、位点与物种判断是否保留。预览内的 `screening_receipt` 存有原始输入摘要、末态和排序。预筛只在本机运行。此时 `needs_information` 表示 VASP 尚未提交。同一请求可在回执期限内复用，过期重新筛选。
+
+对每个确认的候选，复用 `vasp.candidate-lifecycle.v1`，将同一预览传给 `recipe_inputs.candidate_prepare_preview`，从入选列表取 `selected_candidate_id`。绑定独立任务、目录、参数与授权后先预览，确认生成的是预优化末态再执行。不要将预筛能量当作 DFT 结果。
+
 ### 在不同电位和 pH 下比较覆盖度与选择性
 
 ```json mcp=chem_compute_research_orchestrate case=coverage-selectivity
