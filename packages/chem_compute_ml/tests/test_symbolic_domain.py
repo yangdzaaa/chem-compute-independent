@@ -31,6 +31,8 @@ def test_regular_zero_negative_and_integer_values_are_supported():
 
 
 def test_bad_constant_and_nonfinite_leaf_cannot_disappear():
+    with pytest.raises(ValueError, match="unsupported_symbolic_expression"):
+        _formula(f"x / {10**400}", {"x": 0})
     with pytest.raises(ValueError, match="nonfinite_symbolic_prediction"):
         evaluate_formula(["constant", 10**400], np.array([[1.0]]), [SCALAR], SCALAR)
     with pytest.raises(ValueError, match="nonfinite_symbolic_prediction"):

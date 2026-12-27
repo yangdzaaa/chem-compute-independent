@@ -125,7 +125,9 @@ def test_sevennet_retry_clears_inner_ase_cache(injected, monkeypatch, defect):
         def calculate(self, atoms, properties, system_changes):
             super().calculate(atoms, properties, system_changes)
             attempts.append(1)
-            self.results = dict(energy=0., forces=good["f"], stress=np.zeros(6))
+            # ASE accepts full Cartesian stress as well as a Voigt vector.
+            stress = np.array([[1., 6., 5.], [6., 2., 4.], [5., 4., 3.]])
+            self.results = dict(energy=0., forces=good["f"], stress=stress)
             if len(attempts) == 1:
                 if defect == "force":
                     self.results["forces"] = good["f"][:1]
@@ -142,3 +144,4 @@ def test_sevennet_retry_clears_inner_ase_cache(injected, monkeypatch, defect):
     rejected, recovered, duplicate = result["records"]
     assert rejected["code"] == ("nonfinite_prediction" if defect == "nan" else "invalid_prediction_shape")
     assert recovered["forces_ev_per_angstrom"] == duplicate["forces_ev_per_angstrom"] == good["f"].tolist()
+    assert recovered["stress_ev_per_angstrom3"] == duplicate["stress_ev_per_angstrom3"] == [1, 2, 3, 4, 5, 6]
