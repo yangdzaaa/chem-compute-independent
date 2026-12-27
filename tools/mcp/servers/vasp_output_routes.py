@@ -1030,7 +1030,7 @@ def parse_floats(text: str) -> list[float]:
     ]
 
 
-def parse_family_output(family: str, workdir: Path) -> JsonDict:
+def parse_family_output(family: str, workdir: Path, runbook: str | None = None) -> JsonDict:
     from servers.vasp_family_checks import vasp_acceptance_check
     from servers.vasp_incar_profiles import normalize_profile
     from servers.vasp_recovery import vasp_restart_plan
@@ -1047,7 +1047,9 @@ def parse_family_output(family: str, workdir: Path) -> JsonDict:
         return parse_elastic_eos_result(workdir)
     if family == "restart":
         return vasp_restart_plan({"workdir": str(workdir)})
-    return vasp_acceptance_check({"workdir": str(workdir), "task_type": normalize_profile(family)})
+    return vasp_acceptance_check({
+        "workdir": str(workdir), "task_type": normalize_profile(family), "runbook": runbook,
+    })
 
 
 def build_postprocess_route(workdir: Path, family: str) -> JsonDict:

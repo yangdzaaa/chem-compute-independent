@@ -33,7 +33,7 @@ def vasp_acceptance_by_family(arguments: JsonDict) -> JsonDict:
         profile=profile,
         runbook=arguments.get("runbook"),
     )
-    parser_result = parse_family_output(family, workdir)
+    parser_result = parse_family_output(family, workdir, arguments.get("runbook"))
     postprocess = build_postprocess_route(workdir, family)
     task_readiness_audit = vasp_task_readiness_audit(
         {
@@ -55,8 +55,9 @@ def vasp_acceptance_by_family(arguments: JsonDict) -> JsonDict:
             blockers.extend(scientific_assessment["blockers"])
         except (KeyError, OSError, TypeError, ValueError) as exc:
             blockers.append("scientific_assessment_unavailable:" + str(exc))
-    if family == "neb" and parser_result.get("status") != "ok":
-        blockers.append("neb_parser_result_incomplete")
+    # Specialized readers return "ok"; the common acceptance check returns "accepted".
+    if parser_result.get("status") not in {"ok", "accepted"}:
+        blockers.append(f"{family}_parser_result_incomplete")
     matrix = VASP_TASK_FAMILY_MATRIX.get(family, {})
     remote_file_metadata = arguments.get("remote_file_metadata")
     for output in matrix.get("expected_outputs", []):
@@ -66,7 +67,6 @@ def vasp_acceptance_by_family(arguments: JsonDict) -> JsonDict:
         blockers.append("task_readiness_audit_blocked")
     if result_qualification["status"] != "PASS":
         blockers.extend(result_qualification.get("blockers") or [])
-        blockers.append("result_qualification_refs_missing")
     status = "accepted" if not blockers else "rejected"
     return {
         "status": status,

@@ -166,10 +166,16 @@ def _evaluate(args, key, record):
             or summary.get("scheduler_state") != "FAILED"):
         blocked.append("confirmed_failed_allocation_required")
     if (diagnosis.get("first_observed_signal") != 11 or diagnosis.get("phase") not in {"startup", "electronic"}
-            or not diagnosis.get("signal_scan_complete") or str(diagnosis.get("job_id")) != job):
+            or diagnosis.get("signal_scan_complete") is not True or str(diagnosis.get("job_id")) != job):
         blocked.append("early_primary_sigsegv_not_verified")
-    if (not band.get("image_sequence_verified") or len(band.get("images", [])) != count
-            or any(r.get("completed_ionic_steps") != 0 for r in band["images"])):
+    images = band.get("images")
+    # False compares equal to zero but does not establish an observed step count.
+    verified = (
+        band.get("image_sequence_verified") is True and isinstance(images, list) and len(images) == count
+        and all(isinstance(row, dict) and type(row.get("completed_ionic_steps")) is int
+                and row["completed_ionic_steps"] >= 0 for row in images)
+    )
+    if not verified or any(row["completed_ionic_steps"] for row in images):
         blocked.append("zero_completed_steps_not_verified_review_continuation")
     if not changes or key["task_id"].startswith("neb-retry-") or ctx.get("jobsub") or ctx.get(
             "reviewed_slurm_script_sha256") or ctx.get("scheduler_dependency"):
@@ -188,9 +194,9 @@ def _evaluate(args, key, record):
                    can_promote_to_success=False)
     if summary.get("status") == "completed":
         receipt["observed_seconds_per_ionic_step"] = _timing(record, count)
-        if band.get("image_sequence_verified") and len(band.get("images", [])) == count:
+        if verified:
             receipt["all_images_completed_first_step"] = all(
-                (row.get("completed_ionic_steps") or 0) > 0 for row in band["images"]
+                row["completed_ionic_steps"] > 0 for row in images
             )
     if blocked or args.get("execute") is not True:
         return receipt
@@ -275,7 +281,17 @@ def _submit(args, key, record, payload, receipt):
     except Exception as exc:
         return {**receipt, "status": "uncertain", "submission_performed": None, "retry_permitted": False,
                 "next_action": "reconcile", "blockers": ["submit_receipt_unavailable:" + type(exc).__name__]}
-    accepted = bool(submitted.get("job_id") and submitted.get("status") == "submitted")
+    return _submission_receipt(receipt, submitted)
+
+
+def _submission_receipt(receipt, submitted):
+    accepted = submitted.get("status") == "submitted"
+    child = str(submitted.get("job_id"))
+    if accepted and (not re.fullmatch(r"[1-9][0-9]*", child) or child == receipt["job_id"]
+                     or submitted.get("submission_uncertain")):
+        return {**receipt, "status": "uncertain", "submission_performed": None, "retry_permitted": False,
+                "next_action": "reconcile", "blockers": ["retry_job_identity_unverified"],
+                "recovery_verified": False}
     return {**receipt, "status": submitted.get("status", "uncertain"),
             "submission_performed": True if accepted else False if submitted.get("status") == "blocked" else None,
             "retry_permitted": False, "child_job_id": submitted.get("job_id"),
