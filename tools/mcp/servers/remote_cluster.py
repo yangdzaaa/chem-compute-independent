@@ -817,7 +817,7 @@ def remote_project_tree(arguments: JsonDict) -> JsonDict:
     limit = max_entries + 1
     find_script = (
         f"set -o pipefail; find {quote_linux(project_root)} -maxdepth {max_depth} "
-        "-printf '%y:%u|%s|%p\\0' | "
+        "-printf '%y:%u|%s:%m|%p\\0' | "
         f"if head -z -n 0 </dev/null 2>/dev/null; then head -z -n {limit}; else "
         "export LC_ALL=C; count=0; "
         "while IFS= read -r -d '' row; do "
@@ -832,13 +832,18 @@ def remote_project_tree(arguments: JsonDict) -> JsonDict:
         side_effect_level="P3_remote_read",
         preserve_stdout=True,
     )
-    entries = parse_find_rows(stdout, project_root)
+    fixture = execution.get("status") == "fixture"
+    entries = parse_find_rows(stdout, project_root) if fixture or "\0" in stdout else []
     capped = len(entries) > max_entries
-    clipped = bool(execution.get("stdout_truncated"))
+    clipped = bool(execution.get("stdout_truncated") or execution.get("stderr_truncated"))
+    reliable = not (clipped or execution.get("timed_out") or execution.get("blockers"))
+    exit_code = execution.get("exit_code")
     # Only the limiter closing a full pipe can legitimately stop find early.
     diagnostics = str(execution.get("stderr") or "").splitlines()
     pipe_closed = (
-        len(entries) == limit and not clipped and not execution.get("timed_out") and execution.get("exit_code") == 141
+        len(entries) == limit and reliable and exit_code == 141
+        and execution.get("status") in {"completed", "failed"}
+        and execution.get("failure_class") in (None, "nonzero_exit", "scheduler_command_exit_nonzero")
         and stdout.endswith("\0") and all(re.fullmatch(
             r"(?:/bin/)?(?:ba)?sh: warning: setlocale: LC_ALL: cannot change locale \([A-Za-z0-9_.-]+\)",
             line,
@@ -846,9 +851,9 @@ def remote_project_tree(arguments: JsonDict) -> JsonDict:
     )
     if pipe_closed:
         execution = dict(execution, status="completed", failure_class=None, limit_reached=True)
-    complete = execution.get("status") in {"fixture", "completed"} and not clipped
-    if execution.get("status") != "fixture":
-        complete = complete and (pipe_closed or execution.get("exit_code", 0) == 0)
+    complete = reliable and not execution.get("failure_class") and execution.get("status") in {"fixture", "completed"}
+    if not fixture:
+        complete = complete and (pipe_closed or (type(exit_code) is int and exit_code == 0))
         complete = complete and 0 < len(entries) <= limit and entries[0]["relative_path"] == "."
         complete = complete and stdout.endswith("\0") and len(entries) == stdout.count("\0")
     return {
@@ -1446,6 +1451,7 @@ def project_tree_entry(path: Path, root: Path) -> JsonDict:
         "path": str(path),
         "relative_path": path.relative_to(root).as_posix(),
         "type": kind,
+        "mode": format(stat.S_IMODE(info.st_mode), "03o"),
         "size": info.st_size if kind == "file" else None,
     }
 
@@ -1461,6 +1467,11 @@ def parse_find_rows(stdout: str, root: str) -> list[JsonDict]:
             continue
         raw_type, raw_size, path = parts
         raw_type, _, owner = raw_type.partition(":")
+        # %m has no leading zero. Keep legacy rows mode-less and never
+        # interpret delimiters inside a filename as permission metadata.
+        raw_size, separator, mode = raw_size.partition(":")
+        if separator and not re.fullmatch(r"[0-7]{1,4}", mode):
+            continue
         relative = "." if path.rstrip("/") == root_text else path.removeprefix(root_text + "/")
         entries.append(
             {
@@ -1468,6 +1479,7 @@ def parse_find_rows(stdout: str, root: str) -> list[JsonDict]:
                 "relative_path": relative,
                 "type": "dir" if raw_type == "d" else "file" if raw_type == "f" else raw_type,
                 "size": int(raw_size) if raw_size.isdigit() else None,
+                **({"mode": format(int(mode, 8), "03o")} if separator else {}),
                 **({"owner": owner} if owner else {}),
             }
         )
