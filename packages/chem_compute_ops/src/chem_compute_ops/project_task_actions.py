@@ -49,6 +49,7 @@ from chem_compute_ops.project_task_store import (
     task_recovery_card,
 )
 from chem_compute_ops.remote_artifact_manifest import _reject_constant, _unique_object
+from chem_compute_ops.remote_observation import matches_submission_window
 from chem_compute_ops.remote_slurm_monitor import confirmed_slurm_state
 from chem_compute_ops.task_record_storage import (
     IMPORTED_EVENT_SCOPE,
@@ -269,7 +270,8 @@ class _ProjectTaskActions:
         if not isinstance(receipt, dict):
             return {"status": "unknown", "error": "scheduler_receipt_missing"}
         if receipt.get("status") == "completed" and (
-            receipt.get("timed_out") or receipt.get("exit_code", 0) != 0
+            receipt.get("timed_out") or type(receipt.get("exit_code", 0)) is not int
+            or receipt.get("exit_code", 0) != 0
             or (kwargs["tool_id"] != "squeue" and receipt.get("stdout_truncated"))
         ):
             return {**receipt, "status": "unknown", "error": "scheduler_receipt_incomplete"}
@@ -875,6 +877,7 @@ class _ProjectTaskActions:
         accounting_current_conflicts = set()
         conflicting_jobs = []
         account_value_count = len(account_columns.split(",")) - 1 if account_columns else None
+        received_at = (record.get("scheduler_identity") or {}).get("submission_received_at_utc")
         for job, rows in accounting_rows.items():
             matched = {}
             descendants = {}
@@ -894,6 +897,10 @@ class _ProjectTaskActions:
                             or metadata.setdefault("het_job_offset", offset) != offset):
                         continue
                 if not expected_owner or row[2:4] != [expected_owner, scheduler_workdir]:
+                    continue
+                if received_at is not None and not expected_time and not matches_submission_window(
+                    received_at, row[4] if len(row) >= 5 else None,
+                ):
                     continue
                 if (expected_time and len(row) >= 5 and row[4] >= expected_time
                         and SLURM_SUBMIT_TIME.fullmatch(row[4])
@@ -949,6 +956,9 @@ class _ProjectTaskActions:
             expected_time = (requeue_candidates.get(job) or self.submit_time(record, job)
                              or accounting_times.get(job) or queue_times.get(job))
             if expected_time and expected_time != submit_time:
+                replaced_active_jobs.add(job)
+                continue
+            if received_at is not None and not expected_time and not matches_submission_window(received_at, submit_time):
                 replaced_active_jobs.add(job)
                 continue
             if job in accounting_current_conflicts or not self.scheduler_identity_matches(record, job, metadata):

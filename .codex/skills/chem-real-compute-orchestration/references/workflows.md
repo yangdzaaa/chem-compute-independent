@@ -46,6 +46,21 @@ After an interrupted submit, cancel or queue adjustment, call the project reconc
 with the same project and task. A Slurm submit receipt identifies the allocated job.
 Queue acceptance, current settings, and terminal accounting are separate observations.
 
+For a prepared remote bundle, check `readback_verified` and the per-file
+byte counts and SHA-256 digests. `remote_input_staging_not_verified` blocks
+dispatch even when the visible checksums match. Inspect the execution record
+for a missing, truncated, timed-out or nonzero transport receipt. If dispatch
+never began, use the same prepared task and verify the existing directory
+against the complete input set. Preserve conflicting files. An interrupted
+retained upload needs a matching readback before the next file can proceed.
+If a lease, internal ticket or execution record is damaged, check its project,
+target, directory and original authorization before continuing. Keep the
+original records intact and never reuse a run ID for a different attempt.
+For an SSH fallback already executed under a ticket, replaying an identical
+receipt reuses the original record even when it has no task ID. A damaged
+log or a conflicting job number requires checking the original submission
+before recording anything further.
+
 On a POSIX host configured with an absolute `CHEM_COMPUTE_LOCAL_ORCA_EXECUTABLE`,
 prepare a native ORCA `.inp` inside the project with `backend="local"`.
 Supply one node, the input's process count, a memory budget, a finite walltime
@@ -56,6 +71,10 @@ partition label has no scheduling effect and the memory budget checks the input'
 is unclear or persistence fails, reconcile the same task before taking further
 action. The reconciler only reads local execution evidence and records it in the
 task authority. A missing worker and exit receipt leaves the attempt uncertain.
+The exit receipt must identify the same run and contain a nonempty primary
+output for a successful exit. An invalid receipt keeps collection blocked.
+After recovering the original evidence, reconcile before collecting and
+compare the output size and SHA-256 with the recorded values.
 
 Preview an indexed restart by its own task ID. A stored child restores its
 directory, resource plan and checkpoint identities. Resolve any context conflict
@@ -302,6 +321,12 @@ An active allocation with a different submission time leaves the older terminal
 record unresolved for the task. Queue and accounting probes are local to the
 task's recorded site. A truncated response leaves reconciliation pending.
 Treat a truncated submit reply as unknown even if the visible part is numeric.
+When only a UTC submission receipt time survived, a new Slurm binding requires
+a valid scheduler submit time within ten minutes of that receipt. This window
+does not replace a known exact submission time. A matching job number, owner
+and directory can still refer to an older run. Recheck the recorded site
+and time on a conflict. Queue outages can leave independent logs readable
+while scheduler completion remains unknown.
 After a lost submission reply, wait for a complete queue probe before
 attaching an accounting row to the task. The same ID in an older accounting
 row can belong to a previous run. If the
@@ -889,6 +914,11 @@ Start from the research question, current evidence and authorized scope. Discove
 | record | Record commands, job IDs, artifacts, status, usage, outcome | `chem-authorization`, compute run registry |
 
 For resumable downloads, discover `remote_transfer_get` on `remote-transfer` and invoke it through `chem_compute_call_tool`. Use `incremental: true` for a regular-file snapshot, or supply an independently known `expected_sha256` for a fixed revision. Use SCP or SFTP. Supply the authorized source path and a destination under `allowed_local_root`. The timeout is a single read budget in seconds for source probes, transfer, and retry backoff. Keep the same destination to resume after an interruption or to reuse a verified complete file. Use a new destination for a new source revision. If an earlier local snapshot is available, `previous_local_path` can seed the download after source-prefix verification.
+
+Do not publish a staged copy from a missing or contradictory transport receipt.
+For a partial collection, retry the original file set and recheck the outputs
+against the current source manifest. Already verified matching files can be
+reused. An output missing on retry keeps the collection incomplete.
 
 ```json mcp=remote_transfer_get case=resumable_file_snapshot
 {

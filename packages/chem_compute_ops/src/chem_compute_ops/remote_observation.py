@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import subprocess
 from collections.abc import Callable
+from datetime import UTC, datetime
 from time import monotonic
 from typing import Any
 
@@ -29,11 +30,29 @@ def slurm_accounting_unavailable(message: object) -> bool:
     return bool(re.search(SLURM_ACCOUNTING_UNAVAILABLE_PATTERN, str(message or ""), re.IGNORECASE))
 
 
+def matches_submission_window(received_at: object, submit_time: object) -> bool:
+    """Only bind an unconfirmed UTC submission within the existing ten-minute window."""
+    if not isinstance(received_at, str) or not isinstance(submit_time, str):
+        return False
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}", submit_time):
+        return False
+    try:
+        received = datetime.fromisoformat(received_at)
+        submitted = datetime.fromisoformat(submit_time).replace(tzinfo=UTC)
+        return received.tzinfo is not None and abs((submitted - received).total_seconds()) <= 600
+    except (ValueError, OverflowError):
+        return False
+
+
 def allocation_conflicts(controller: JsonDict, accounting: JsonDict) -> bool:
     """Compare explicit evidence for one Slurm ID in the same clock domain."""
     primary_id = str(controller.get("SchedulerJobId") or controller.get("JobId") or "")
     raw_id = str(accounting.get("JobIdRaw") or "")
     if primary_id.isdecimal() and raw_id.isdecimal() and primary_id != raw_id:
+        return True
+    owners = [str(row.get("User") or row.get("UserId") or "").split("(", 1)[0]
+              for row in (controller, accounting)]
+    if all(owners) and owners[0] != owners[1]:
         return True
     directories = [str(row.get("WorkDir") or "").strip() for row in (controller, accounting)]
     if all(path.startswith("/") for path in directories) and directories[0].rstrip("/") != directories[1].rstrip("/"):
@@ -122,7 +141,7 @@ def compact_process_result(result: JsonDict) -> JsonDict:
     if receipt["status"] == "completed":
         if receipt["timed_out"]:
             receipt.update(status="failed", failure_class="scheduler_command_timeout")
-        elif receipt["exit_code"] not in (None, 0):
+        elif receipt["exit_code"] is not None and (type(receipt["exit_code"]) is not int or receipt["exit_code"] != 0):
             receipt.update(status="failed", failure_class="scheduler_command_exit_nonzero")
     return receipt
 
@@ -218,7 +237,7 @@ def parse_sacct_jobs(stdout: str) -> list[JsonDict]:
                 **({"SubmitTime": raw["Submit"]} if "Submit" in raw else {}),
                 **{
                     key: raw[key] for key in (
-                        "AllocCPUS", "AllocTRES", "ElapsedRaw", "NTasks", "TotalCPU", "MaxRSS"
+                        "User", "AllocCPUS", "AllocTRES", "ElapsedRaw", "NTasks", "TotalCPU", "MaxRSS"
                     ) if key in raw
                 },
             }

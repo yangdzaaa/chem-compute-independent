@@ -48,7 +48,7 @@ from mcp_transfer_paths import (
     sftp_batch_path,
     sftp_batch_remote_paths,
 )
-from mcp_transfer_retry import attempt_read
+from mcp_transfer_retry import attempt_read, checked_transfer_receipt
 
 
 def _execute_remote_transfer_put(
@@ -99,7 +99,7 @@ def _execute_remote_transfer_put(
         ),
     )
     return {
-        **result,
+        **checked_transfer_receipt(result),
         "requested_remote_path": receipt.requested_remote_path,
         "resolved_remote_path": receipt.resolved_remote_path,
         "remote_destination_guard": "PASS",
@@ -967,6 +967,10 @@ def _get_unverified(
             "artifacts": [],
             "can_promote_to_success": False,
         }
+    except ConnectionError:
+        result = {"status": "interrupted", "failure_class": "temporarily_unavailable",
+                  "artifacts": [], "can_promote_to_success": False}
+    result = checked_transfer_receipt(result)
     if result.get("status") == "completed":
         try:
             if staged_path.is_symlink() or (
@@ -1466,7 +1470,7 @@ def remote_checksum(arguments: JsonDict, *, process_executor, remote_executor) -
             )
 
         result = (
-            attempt_read(checksum, remaining) if deadline is not None else checksum(timeout_seconds)
+            attempt_read(checksum, remaining) if deadline is not None else checked_transfer_receipt(checksum(timeout_seconds))
         )
         return {
             **result,

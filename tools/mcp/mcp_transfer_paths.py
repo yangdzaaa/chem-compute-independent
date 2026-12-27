@@ -27,7 +27,7 @@ from mcp_operation_values import (
 )
 from mcp_paths import PROJECT_ROOT as PROJECT_ROOT
 from mcp_remote_admission import remote_policy_block
-from mcp_transfer_retry import attempt_read
+from mcp_transfer_retry import attempt_read, checked_transfer_receipt
 from servers.authorization import path_in_scope
 
 
@@ -211,6 +211,9 @@ def resolve_remote_transfer_destination(
         tool_id="remote-transfer-destination-guard",
         side_effect_level="P0_readonly",
     )
+    result = checked_transfer_receipt(result)
+    if result.get("stdout_truncated"):
+        return {**result, "status": "blocked", "blockers": ["invalid_destination_probe"], "path": None}
     lines = [line.strip() for line in str(result.get("stdout") or "").splitlines() if line.strip()]
     return {**result, "path": lines[-1] if lines else None, "remote_root": effective_root}
 
@@ -506,7 +509,7 @@ def resolve_remote_transfer_source(
         side_effect_level="P0_readonly",
     )
     if remaining is None:
-        result = remote_executor(**command_args)
+        result = checked_transfer_receipt(remote_executor(**command_args))
         if is_transient_ssh_disconnect(result):
             result = remote_executor(**command_args)
     else:
@@ -519,10 +522,13 @@ def resolve_remote_transfer_source(
 
 
 def transfer_source_result(result, *, snapshot):
+    result = checked_transfer_receipt(result)
+    if result.get("stdout_truncated"):
+        return {**result, "status": "blocked", "blockers": ["invalid_snapshot_probe"], "path": None}
     lines = [line.strip() for line in str(result.get("stdout") or "").splitlines() if line.strip()]
     if snapshot and result.get("status") == "completed":
         match = (
-            re.fullmatch(r"chem_snapshot\|(\d+)\|([a-f0-9]{64})\|([a-f0-9]{64})", lines[-2])
+            re.fullmatch(r"chem_snapshot\|([0-9]{1,20})\|([a-f0-9]{64})\|([a-f0-9]{64})", lines[-2])
             if len(lines) >= 2
             else None
         )
