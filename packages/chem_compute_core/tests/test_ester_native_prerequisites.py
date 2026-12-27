@@ -6,7 +6,7 @@ from chem_compute_core._ester import bader_analysis as bader
 from chem_compute_core._ester import hirshfeld_analysis as hs
 from chem_compute_core._ester import interaction_analysis as interaction
 from chem_compute_core._ester import orca_excitation as orca
-from chem_compute_core._ester.hirshfeld_session import plan_analysis
+from chem_compute_core._ester.hirshfeld_session import effective_settings, plan_analysis
 from chem_compute_core._ester.orbitals import OrbitalError
 from chem_compute_core._ester.surface_analysis import domain_node_mask
 from chem_compute_core._ester.wavefunction_prerequisites import xtb_native_prerequisites
@@ -51,6 +51,16 @@ def finite_pair():
                 completeFiniteCluster=True, targetAtomIndices=[1], environmentAtomIndices=[2],
                 atoms=[dict(element="He", stableId=f"He{i}", sourceIndex=i, position=[0, 0, 3 * i])
                        for i in [1, 2]])
+
+
+def test_hirshfeld_effective_grid_settings_and_radius_source():
+    raw = b"\xef\xbb\xbfaug3D=4.D0\natomdenscut=1\nispecial=0\nvdwrfile=none // internal\n"
+    assert effective_settings(raw) == {
+        "aug3D": 4.0, "atomdenscut": 1.0, "ispecial": 0.0, "vdwRadii": "native built-in Bondi (vdwrfile=none)",
+    }
+    for invalid in (raw + b"aug3D=4\n", raw.replace(b"none", b"custom"), raw.replace(b"4.D0", b"0")):
+        with pytest.raises(hs.HirshfeldError):
+            effective_settings(invalid)
 
 
 def test_hirshfeld_partition_is_complete_and_bound_by_memory():

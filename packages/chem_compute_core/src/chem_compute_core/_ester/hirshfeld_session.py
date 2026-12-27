@@ -53,9 +53,9 @@ def validate_context(context):
             'context', 'HS document identity is invalid.')
 
 
-def effective_settings(settings):
+def effective_settings(settings: bytes) -> dict[str, float | str]:
     raw = settings.removeprefix(b'\xef\xbb\xbf')
-    result = {}
+    result: dict[str, float] = {}
     for key in ('aug3D', 'atomdenscut', 'ispecial'):
         values = _values(raw, key)
         require(len(values) == 1 and re.fullmatch(NUMBER.encode(), values[0]) is not None,
@@ -66,8 +66,7 @@ def effective_settings(settings):
             'The first HS profile requires the native built-in vdW radius set; configured custom files remain unchanged and need separate provenance support.')
     require(result['aug3D'] > 0 and result['atomdenscut'] in (0, 1, 2, 3, 4) and result['ispecial'] == 0,
             'settings', 'The configured native special mode or density/bounding parameters are outside this HS profile.')
-    result['vdwRadii'] = 'native built-in Bondi (vdwrfile=none)'
-    return result
+    return {**result, 'vdwRadii': 'native built-in Bondi (vdwrfile=none)'}
 
 
 def plan_analysis(cluster, spacing, parameters, memory_budget, retained_bytes=0):
