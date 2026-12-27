@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import json
 from collections import Counter, defaultdict
 
 from . import library_documents as documents
 from .library_fields import MAX_REQUIREMENTS, _table, _validate_requirement, bind_field
 from .library_quality import notice_alerts, quality_alerts
+from .library_store import digest, packed
 
 
 def _version(db, root, record, part):
@@ -26,11 +26,20 @@ def _index(db, version):
     table = version["table"]
     excluded = {a["anchor"]: a["notice_id"] for a in table.get("excluded_table_rows", [])}
     index = defaultdict(list)
+    key = (version["fingerprint"], table["ordinal"])
+    descriptor = db.execute(
+        "SELECT descriptor FROM paper_tables WHERE fp=? AND ordinal=?", key
+    ).fetchone()[0]
+    prefix = digest(packed([version["fingerprint"], descriptor]))
+    count = 0
     for line, cells, anchor in db.execute(
         "SELECT line,cells,anchor FROM table_rows WHERE fp=? AND ordinal=? ORDER BY line",
-        (version["fingerprint"], table["ordinal"]),
+        key,
     ):
-        row = {"line": line, "cells": json.loads(cells), "anchor": anchor}
+        count += 1
+        if line != count:
+            raise ValueError("missing table rows")
+        row = {"line": line, "cells": documents._checked_cells(prefix, line, cells, anchor), "anchor": anchor}
         if anchor in excluded:
             row["excluded_by"] = excluded[anchor]
         for uid, fp, path, value, extra in _table({**version, "hits": [row]}):
@@ -38,6 +47,8 @@ def _index(db, version):
                 continue
             key = (extra["row_key"], tuple(extra["header"]))
             index[key].append((uid, fp, path, value, extra))
+    if count != table["row_count"]:
+        raise ValueError("missing table rows")
     return index
 
 

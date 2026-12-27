@@ -240,7 +240,11 @@ def get_embedding_provider(provider: str, model: str) -> EmbeddingProvider:
 
 
 def normalize_vector(vector: list[float]) -> list[float]:
-    norm = math.sqrt(sum(value * value for value in vector))
+    norm = math.hypot(*vector)
+    if math.isinf(norm):
+        scale = max(map(abs, vector))
+        vector = [value / scale for value in vector]
+        norm = math.hypot(*vector)
     if norm == 0:
         return vector
     return [value / norm for value in vector]
@@ -320,6 +324,13 @@ def doc_id_for_path(path: str) -> str:
     return f"doc.{hashlib.sha1(path.encode('utf-8')).hexdigest()[:12]}"
 
 
+def _document_path(docs_root: Path, path: str) -> Path:
+    candidate = docs_root / path
+    if not candidate.resolve().is_relative_to(docs_root.resolve()):
+        raise ValueError(f"document outside design root: {path}")
+    return candidate
+
+
 def iter_indexable_document_paths(docs_root: Path) -> list[str]:
     paths = []
     for path in docs_root.rglob("*"):
@@ -329,12 +340,14 @@ def iter_indexable_document_paths(docs_root: Path) -> list[str]:
             continue
         if path.suffix.lower() not in INDEXABLE_SUFFIXES:
             continue
-        paths.append(path.relative_to(docs_root).as_posix())
+        relative = path.relative_to(docs_root).as_posix()
+        _document_path(docs_root, relative)
+        paths.append(relative)
     return sorted(paths)
 
 
 def load_doc_index(docs_root: Path) -> list[DocumentRecord]:
-    index_path = docs_root / DOC_INDEX_FILENAME
+    index_path = _document_path(docs_root, DOC_INDEX_FILENAME)
     if not index_path.exists():
         raise SystemExit(f"Missing DOC_INDEX.yaml under {docs_root}")
     data = yaml.safe_load(index_path.read_text(encoding="utf-8"))
@@ -348,6 +361,7 @@ def load_doc_index(docs_root: Path) -> list[DocumentRecord]:
         path = str(row.get("path", ""))
         if not path:
             continue
+        _document_path(docs_root, path)
         records.append(
             DocumentRecord(
                 doc_id=str(row.get("doc_id", "")),
@@ -366,7 +380,7 @@ def load_doc_index(docs_root: Path) -> list[DocumentRecord]:
 
 
 def load_doc_index_data(docs_root: Path) -> dict[str, Any]:
-    index_path = docs_root / DOC_INDEX_FILENAME
+    index_path = _document_path(docs_root, DOC_INDEX_FILENAME)
     if not index_path.exists():
         raise SystemExit(f"Missing DOC_INDEX.yaml under {docs_root}")
     data = yaml.safe_load(index_path.read_text(encoding="utf-8"))
@@ -761,20 +775,25 @@ def init_db(db_path: Path) -> None:
         )
 
 
+def _retrieval_fields(doc: DocumentRecord) -> tuple[str, ...]:
+    return (
+        doc.doc_id, doc.title, doc.layer, doc.owner,
+        json.dumps(list(doc.capability_refs), ensure_ascii=False),
+        json.dumps(list(doc.slice_refs), ensure_ascii=False),
+        json.dumps(list(doc.keywords), ensure_ascii=False),
+        doc.chunk_priority, doc.update_policy,
+    )
+
+
 def chunk_insert_row(chunk: ChunkRecord, embedding: list[float]) -> tuple[Any, ...]:
+    doc_id, title, *filters = _retrieval_fields(chunk.doc)
     return (
         chunk.chunk_id,
-        chunk.doc.doc_id,
+        doc_id,
         chunk.doc.path,
-        chunk.doc.title,
+        title,
         chunk.heading_path,
-        chunk.doc.layer,
-        chunk.doc.owner,
-        json.dumps(list(chunk.doc.capability_refs), ensure_ascii=False),
-        json.dumps(list(chunk.doc.slice_refs), ensure_ascii=False),
-        json.dumps(list(chunk.doc.keywords), ensure_ascii=False),
-        chunk.doc.chunk_priority,
-        chunk.doc.update_policy,
+        *filters,
         chunk.content,
         chunk.content_sha256,
         chunk.token_estimate,
@@ -848,6 +867,7 @@ def write_index_metadata(
     max_chunks: int | None,
     started: float,
     index_mode: str,
+    truncated: bool = False,
 ) -> None:
     conn.execute("delete from metadata")
     metadata = {
@@ -861,6 +881,7 @@ def write_index_metadata(
         "max_chunks": str(max_chunks) if max_chunks is not None else "all",
         "created_at_unix": str(int(started)),
         "index_mode": index_mode,
+        "truncated": str(truncated).lower(),
     }
     conn.executemany("insert into metadata (key, value) values (?, ?)", metadata.items())
 
@@ -930,7 +951,8 @@ def index_design_tree(
         include_large_raw=include_large_raw,
         include_priorities=include_priorities,
     )
-    if max_chunks is not None:
+    truncated = max_chunks is not None and len(chunks) > max_chunks
+    if truncated:
         chunks = chunks[:max_chunks]
     embedder = get_embedding_provider(provider=provider, model=model)
     init_db(db_path)
@@ -972,6 +994,7 @@ def index_design_tree(
             max_chunks=max_chunks,
             started=started,
             index_mode="full",
+            truncated=truncated,
         )
     return {
         "db_path": str(db_path),
@@ -980,6 +1003,7 @@ def index_design_tree(
         "model": embedder.model,
         "documents": len(records),
         "chunks": len(chunks),
+        "truncated": truncated,
         "include_large_raw": include_large_raw,
         "include_priorities": sorted(include_priorities) if include_priorities else "all",
         "max_chunks": max_chunks if max_chunks is not None else "all",
@@ -1113,13 +1137,7 @@ def incremental_index_design_tree(
         metadata_paths = []
         for path in unchanged_paths:
             doc = chunks_by_path[path][0].doc
-            fields = (
-                doc.doc_id, doc.title, doc.layer, doc.owner,
-                json.dumps(list(doc.capability_refs), ensure_ascii=False),
-                json.dumps(list(doc.slice_refs), ensure_ascii=False),
-                json.dumps(list(doc.keywords), ensure_ascii=False),
-                doc.chunk_priority, doc.update_policy,
-            )
+            fields = _retrieval_fields(doc)
             updated = conn.execute(
                 """update chunks set (doc_id,title,layer,owner,capability_refs,slice_refs,
                                       keywords,chunk_priority,update_policy) = (?,?,?,?,?,?,?,?,?)
@@ -1229,10 +1247,46 @@ def verify_design_kb(
     if not db_path.exists():
         problems.append("missing_vector_db")
     else:
-        init_db(db_path)
-        with sqlite3.connect(db_path) as conn:
+        with sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True) as conn:
+            conn.execute("begin")
+            tables = {row[0] for row in conn.execute("select name from sqlite_master where type='table'")}
+            if not {"metadata", "chunks", "documents"} <= tables:
+                return {
+                    "status": "not_ready", "docs_root": str(docs_root),
+                    "document_count": len(records), "missing_doc_paths": missing_doc_paths,
+                    "unindexed_doc_paths": unindexed_doc_paths, "db": db_summary,
+                    "problems": [*problems, "missing_index_tables"],
+                }
             metadata_rows = conn.execute("select key, value from metadata").fetchall()
             metadata = {str(key): str(value) for key, value in metadata_rows}
+            if metadata.get("truncated") == "true":
+                problems.append("truncated_vector_index")
+            dimensions = (
+                OfflineHashEmbeddingProvider().dimensions if metadata.get("provider") == "offline" else None
+            )
+            stored: dict[str, list[tuple[str, str]]] = {}
+            filters = {doc.path: _retrieval_fields(doc) for doc in records}
+            for path, chunk_id, text, digest, raw, *fields in conn.execute(
+                "select path,chunk_id,content,content_sha256,embedding,doc_id,title,layer,owner,"
+                "capability_refs,slice_refs,keywords,chunk_priority,update_policy from chunks"
+            ):
+                stored.setdefault(path, []).append((chunk_id, digest))
+                if "stale_document_metadata" not in problems and tuple(fields) != filters.get(path):
+                    problems.append("stale_document_metadata")
+                if "chunk_content_mismatch" not in problems and (
+                    not isinstance(text, str) or hashlib.sha256(text.encode()).hexdigest() != digest
+                ):
+                    problems.append("chunk_content_mismatch")
+                if "invalid_embedding" in problems:
+                    continue
+                try:
+                    vector = vector_from_json(raw)
+                except (ValueError, TypeError):
+                    problems.append("invalid_embedding")
+                    continue
+                dimensions = dimensions or len(vector)
+                if len(vector) != dimensions:
+                    problems.append("invalid_embedding")
             chunk_count = int(conn.execute("select count(*) from chunks").fetchone()[0])
             priority_counts = {
                 str(priority): int(count)
@@ -1240,11 +1294,32 @@ def verify_design_kb(
                     "select chunk_priority, count(*) from chunks group by chunk_priority"
                 ).fetchall()
             }
-            chunk_paths = [
-                str(row[0]) for row in conn.execute("select distinct path from chunks").fetchall()
-            ]
-            document_state_count = int(conn.execute("select count(*) from documents").fetchone()[0])
-        missing_chunk_paths = [path for path in chunk_paths if not (docs_root / path).exists()]
+            chunk_paths = list(stored)
+            states = {
+                path: (count, digest)
+                for path, count, digest in conn.execute("select path,chunk_count,document_hash from documents")
+            }
+            document_state_count = len(states)
+            if "chunk_content_mismatch" not in problems and any(
+                states.get(path) != (len(items), document_hash_for_chunk_fingerprints(items))
+                for path, items in stored.items()
+            ):
+                problems.append("document_state_mismatch")
+        missing_chunk_paths = [path for path in chunk_paths if not _document_path(docs_root, path).exists()]
+        # Compare the indexed view, without asking an embedding provider or keeping
+        # the entire corpus in memory. Counting files misses edits at the same path.
+        priorities = metadata.get("include_priorities", "all")
+        selected = set(priorities.split(",")) if priorities != "all" else None
+        if not problems and metadata.get("docs_root") == str(docs_root):
+            for doc in records:
+                chunks = build_chunks(
+                    docs_root, [doc], include_priorities=selected,
+                    include_large_raw=metadata.get("include_large_raw") == "true",
+                )
+                expected = sorted((chunk.chunk_id, chunk.content_sha256) for chunk in chunks)
+                if sorted(stored.get(doc.path, [])) != expected:
+                    problems.append("stale_document_content")
+                    break
         db_summary.update(
             {
                 "metadata": metadata,
@@ -1267,7 +1342,7 @@ def verify_design_kb(
             metadata_chunk_count_value = -1
         if metadata_chunk_count_value != chunk_count:
             problems.append("metadata_chunk_count_mismatch")
-        if document_state_count and document_state_count != len(chunk_paths):
+        if document_state_count != len(chunk_paths):
             problems.append("document_state_count_mismatch")
         if missing_chunk_paths:
             problems.append("db_chunk_paths_missing_from_docs_root")
@@ -1312,21 +1387,26 @@ def query_design_kb(
     if query_mode not in {"semantic", "lexical"}:
         raise ValueError("query_mode must be one of: semantic, lexical")
     query_vector = None
-    with sqlite3.connect(db_path) as conn:
+    with sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("begin")
         if query_mode == "semantic":
             metadata = dict(conn.execute("select key, value from metadata"))
             if metadata.get("provider") != provider.lower() or metadata.get("model") != model:
                 raise ValueError("embedding provider or model differs from the index")
-        rows = conn.execute("select * from chunks").fetchall()
+        columns = (
+            "chunk_id,doc_id,path,title,heading_path,owner,capability_refs,slice_refs,keywords,"
+            "chunk_priority,content,layer"
+        )
+        if query_mode == "semantic":
+            columns += ",embedding"
+        sql = f"select {columns} from chunks"
+        rows = conn.execute(sql + " where owner=?", (owner,)).fetchall() if owner else conn.execute(sql).fetchall()
     if query_mode == "semantic":
         embedder = get_embedding_provider(provider=provider, model=model)
         query_vector = embedder.embed([query])[0]
     scored = []
     for row in rows:
-        if owner and row["owner"] != owner:
-            continue
         slice_refs = tuple(json.loads(row["slice_refs"]))
         capability_refs = tuple(json.loads(row["capability_refs"]))
         if slice_id and slice_id not in slice_refs:
@@ -1480,13 +1560,16 @@ def build_slice_gate_report(
 
 
 def find_slice_bound_documents(*, db_path: Path, slice_id: str) -> list[str]:
-    with sqlite3.connect(db_path) as conn:
+    with sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True) as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute("select distinct path, title, slice_refs from chunks").fetchall()
     paths = []
     for row in rows:
         slice_refs = tuple(json.loads(row["slice_refs"]))
-        if slice_id in slice_refs or slice_id in row["path"] or slice_id in row["title"]:
+        if slice_id in slice_refs or any(
+            re.search(rf"(?<![a-zA-Z0-9_]){re.escape(slice_id)}(?![a-zA-Z0-9_-])", row[key])
+            for key in ("path", "title")
+        ):
             paths.append(str(row["path"]))
     return dedupe_paths(paths)
 

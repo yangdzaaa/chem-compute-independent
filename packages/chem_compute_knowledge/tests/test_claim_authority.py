@@ -2,7 +2,13 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from chem_compute_core.contracts import ClaimEligibility, EvidenceLevel
+import pytest
+from chem_compute_core.contracts import (
+    ELIGIBILITY_RANK,
+    EVIDENCE_LEVEL_CEILING,
+    ClaimEligibility,
+    EvidenceLevel,
+)
 from chem_compute_knowledge.claim_authority import (
     ClaimEvidenceBinding,
     ClaimQualificationRequest,
@@ -154,3 +160,78 @@ def test_fabricated_qualification_cannot_release_claim() -> None:
     assert result.claim_release_performed is False
     assert result.decision is ClaimReleaseDecisionKind.HOLD
     assert "core_release_policy_blocked" in result.blockers
+
+
+def _request(tier, **evidence):
+    return ClaimQualificationRequest(
+        campaign_id="campaign.a", task_key="task.1", requested_tier=tier,
+        evidence=_evidence(**evidence), method_profile_ref="vasp.neb.scientific.v1",
+        method_profile_sha256=SHA, reviewer_state="approved", requested_at=NOW,
+    )
+
+
+@pytest.mark.parametrize("level", list(EvidenceLevel))
+@pytest.mark.parametrize("tier", list(ClaimQualificationTier))
+def test_claim_qualification_obeys_core_evidence_ceiling(level, tier):
+    result = evaluate_claim_qualification(_request(tier, evidence_level=level))
+    assert ELIGIBILITY_RANK[result.claim_eligibility] <= ELIGIBILITY_RANK[EVIDENCE_LEVEL_CEILING[level]]
+    if level in {EvidenceLevel.FIXTURE, EvidenceLevel.PARSER_REPLAY}:
+        if tier is not ClaimQualificationTier.SCREENING:
+            assert result.achieved_tier is None and result.blockers
+        assert not result.can_release_claim
+    if level is EvidenceLevel.AUTHORIZED_REAL_COMPUTE:
+        assert result.achieved_tier is tier
+
+
+def test_qualification_decision_tracks_evidence_and_method():
+    request = _request(ClaimQualificationTier.CI_NEB_CONVERGED)
+    revised = request.model_copy(update={"method_profile_sha256": "d"*64})
+    other_path = _request(ClaimQualificationTier.CI_NEB_CONVERGED, image_energy_hash="c"*64)
+    assert len({evaluate_claim_qualification(q).decision_sha256 for q in (request, revised, other_path)}) == 3
+
+
+def test_blocked_internal_decision_does_not_promote_background():
+    result = evaluate_claim_qualification(_request(
+        ClaimQualificationTier.CLAIM_READY, evidence_level=EvidenceLevel.LITERATURE_BACKGROUND
+    ))
+    request = ClaimReleaseRequest(
+        campaign_id=result.campaign_id, task_key=result.task_key, qualification=result,
+        requested_decision=ClaimReleaseDecisionKind.INTERNAL_ONLY,
+        wording="background", reviewer_state="approved", target_audience="internal",
+        durable_evidence_package_ref=result.evidence_package_ref,
+        durable_evidence_package_sha256=result.evidence_package_sha256, requested_at=NOW,
+    )
+    decision = decide_claim_release(request)
+    assert decision.decision is ClaimReleaseDecisionKind.HOLD and decision.blockers
+    assert decision.claim_eligibility is ClaimEligibility.BACKGROUND_ONLY
+    assert not decision.claim_release_performed
+
+
+def test_review_decision_tracks_wording_and_rechecks_legacy_evidence():
+    ready = evaluate_claim_qualification(_request(ClaimQualificationTier.CLAIM_READY))
+    request = ClaimReleaseRequest(
+        campaign_id=ready.campaign_id, task_key=ready.task_key, qualification=ready,
+        requested_decision=ClaimReleaseDecisionKind.INTERNAL_ONLY,
+        wording="compare profile A", reviewer_state="approved", target_audience="internal",
+        durable_evidence_package_ref=ready.evidence_package_ref,
+        durable_evidence_package_sha256=ready.evidence_package_sha256, requested_at=NOW,
+    )
+    decision = decide_claim_release(request)
+    assert decision.decision is ClaimReleaseDecisionKind.INTERNAL_ONLY and not decision.blockers
+    assert decision.claim_eligibility is ClaimEligibility.INTERNAL_REVIEW
+    revised = decide_claim_release(request.model_copy(update={"wording": "compare profile B"}))
+    assert revised.decision_sha256 != decision.decision_sha256
+    old = ready.model_dump(mode="json", exclude={"evidence_level"})
+    old["contract_version"] = "chem_compute_knowledge.claim_authority.v2"
+    for change, expected in (
+        ({"qualification": ClaimQualificationResult.model_validate(old)}, "qualification_evidence_level_missing"),
+        ({"reviewer_state": "pending"}, "reviewer_not_approved"),
+        ({"durable_evidence_package_ref": "different"}, "durable_evidence_package_ref_mismatch"),
+        ({"task_key": "task.2"}, "qualification_key_mismatch"),
+    ):
+        held = decide_claim_release(request.model_copy(update=change))
+        assert held.decision is ClaimReleaseDecisionKind.HOLD and expected in held.blockers
+    rejected = decide_claim_release(request.model_copy(update={"requested_decision": ClaimReleaseDecisionKind.REJECT}))
+    assert rejected.decision is ClaimReleaseDecisionKind.REJECT
+    assert rejected.claim_eligibility is ClaimEligibility.BACKGROUND_ONLY
+    assert not decision.claim_release_performed

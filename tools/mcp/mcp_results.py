@@ -50,7 +50,10 @@ def mcp_business_result_status(payload: JsonDict) -> str:
         .strip()
         .lower()
     )
-    if raw_status in {"block", "blocked", "denied"}:
+    if raw_status in {
+        "block", "blocked", "denied", "not_ready", "retrieval_gate_empty",
+        "retrieval_gate_blocked_unknown_slice", "ambiguous_frequency_source",
+    }:
         return "blocked"
     # A lifecycle REVIEW can wrap an unconfirmed submission or a failed
     # readback of a job already accepted by the scheduler.
@@ -71,6 +74,8 @@ def mcp_business_result_status(payload: JsonDict) -> str:
         "format_error",
         "invalid",
         "invalid_configuration",
+        "invalid_frequencies",
+        "missing_frequencies",
         "missing",
         "missing_input",
         "missing_output",
@@ -90,6 +95,8 @@ def mcp_business_result_status(payload: JsonDict) -> str:
             "interrupted",
             "in_progress",
             "incomplete",
+            "degraded",
+            "needs_review",
             "uncertain",
             "submission_result_unknown",
             "partial",

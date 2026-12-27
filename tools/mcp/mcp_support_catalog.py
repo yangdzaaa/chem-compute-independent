@@ -14,20 +14,24 @@ def design_kb_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
             description="Regenerate DOC_INDEX.yaml from the current desktop design document tree.",
             input_schema=object_schema(
                 {
-                    "docs_root": {"type": "string"},
+                    "docs_root": {"type": "string", "pattern": r"\S"},
                 }
             ),
             handler=_handlers['design_kb_refresh_doc_index'],
         ),
         ToolSpec(
             name="design_kb_refresh",
-            description="Regenerate DOC_INDEX.yaml and optionally rebuild the SQLite vector index.",
+            description=(
+                "Regenerate DOC_INDEX.yaml and optionally rebuild the SQLite vector index. "
+                "The default db is .kb/design_kb.sqlite under docs_root. A max_chunks cap "
+                "that omits records produces a partial index."
+            ),
             input_schema=object_schema(
                 {
-                    "docs_root": {"type": "string"},
-                    "db": {"type": "string"},
-                    "provider": {"type": "string"},
-                    "model": {"type": "string"},
+                    "docs_root": {"type": "string", "pattern": r"\S"},
+                    "db": {"type": "string", "pattern": r"\S"},
+                    "provider": {"type": "string", "pattern": r"\S"},
+                    "model": {"type": "string", "pattern": r"\S"},
                     "include_large_raw": {"type": "boolean"},
                     "max_chunks": {"type": "integer", "minimum": 1},
                     "rebuild_vector_index": {"type": "boolean"},
@@ -38,13 +42,16 @@ def design_kb_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="design_kb_verify",
-            description="Verify the ChemCompute desktop design KB index health and metadata.",
+            description=(
+                "Read-only check of design index metadata, source content and embedding shape. "
+                "The default db is .kb/design_kb.sqlite under docs_root."
+            ),
             input_schema=object_schema(
                 {
-                    "docs_root": {"type": "string"},
-                    "db": {"type": "string"},
-                    "provider": {"type": "string"},
-                    "model": {"type": "string"},
+                    "docs_root": {"type": "string", "pattern": r"\S"},
+                    "db": {"type": "string", "pattern": r"\S"},
+                    "provider": {"type": "string", "pattern": r"\S"},
+                    "model": {"type": "string", "pattern": r"\S"},
                 }
             ),
             handler=_handlers['design_kb_verify'],
@@ -56,9 +63,9 @@ def design_kb_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
                 {
                     "query": {"type": "string", "minLength": 1, "pattern": r"\S"},
                     "top_k": {"type": "integer", "minimum": 1, "maximum": 30},
-                    "db": {"type": "string"},
-                    "provider": {"type": "string"},
-                    "model": {"type": "string"},
+                    "db": {"type": "string", "pattern": r"\S"},
+                    "provider": {"type": "string", "pattern": r"\S"},
+                    "model": {"type": "string", "pattern": r"\S"},
                     "owner": {"type": "string"},
                     "slice_id": {"type": "string"},
                     "capability_id": {"type": "string"},
@@ -73,11 +80,11 @@ def design_kb_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
             description="Run the pre-development retrieval gate for one implementation slice.",
             input_schema=object_schema(
                 {
-                    "slice_id": {"type": "string"},
+                    "slice_id": {"type": "string", "pattern": r"\S"},
                     "top_k": {"type": "integer", "minimum": 1, "maximum": 20},
-                    "db": {"type": "string"},
-                    "provider": {"type": "string"},
-                    "model": {"type": "string"},
+                    "db": {"type": "string", "pattern": r"\S"},
+                    "provider": {"type": "string", "pattern": r"\S"},
+                    "model": {"type": "string", "pattern": r"\S"},
                     "query_mode": {"type": "string", "enum": ["lexical", "semantic"]},
                 },
                 required=["slice_id"],
@@ -89,8 +96,8 @@ def design_kb_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
             description="Read a bounded slice of an original design document by returned path.",
             input_schema=object_schema(
                 {
-                    "path": {"type": "string"},
-                    "docs_root": {"type": "string"},
+                    "path": {"type": "string", "pattern": r"\S"},
+                    "docs_root": {"type": "string", "pattern": r"\S"},
                     "start_line": {"type": "integer", "minimum": 1},
                     "max_lines": {"type": "integer", "minimum": 1, "maximum": 500},
                     "max_chars": {"type": "integer", "minimum": 100, "maximum": 50000},
@@ -106,11 +113,14 @@ def legacy_reuse_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
     return [
         ToolSpec(
             name="legacy_search",
-            description="Search old project files for behavior reuse candidates.",
+            description=(
+                "Search old project files for literal matches. Check missing_roots before interpreting "
+                "an empty result. truncated=true means more matching lines exist."
+            ),
             input_schema=object_schema(
                 {
-                    "query": {"type": "string"},
-                    "roots": {"type": "array", "items": {"type": "string"}},
+                    "query": {"type": "string", "pattern": r"\S"},
+                    "roots": {"type": "array", "items": {"type": "string", "pattern": r"\S"}},
                     "max_results": {"type": "integer", "minimum": 1, "maximum": 100},
                     "max_file_bytes": {"type": "integer", "minimum": 1000, "maximum": 5000000},
                 },
@@ -123,7 +133,7 @@ def legacy_reuse_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
             description="Read a bounded window from an old project file.",
             input_schema=object_schema(
                 {
-                    "path": {"type": "string"},
+                    "path": {"type": "string", "pattern": r"\S"},
                     "start_line": {"type": "integer", "minimum": 1},
                     "max_lines": {"type": "integer", "minimum": 1, "maximum": 500},
                     "max_chars": {"type": "integer", "minimum": 100, "maximum": 50000},
@@ -134,7 +144,7 @@ def legacy_reuse_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="legacy_anchor_lookup",
-            description="Look up stable legacy anchor IDs from the design tree anchor map.",
+            description="Match anchor_id exactly or search the text of legacy anchor records with query.",
             input_schema=object_schema(
                 {
                     "anchor_id": {"type": "string"},
@@ -176,7 +186,7 @@ def local_runtime_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
                     "args": {"type": "array", "items": {"type": "string"}},
                     "workdir": {"type": "string"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600},
-                    "expected_outputs": {"type": "array", "items": {"type": "string"}},
+                    "expected_outputs": {"type": "array", "items": {"type": "string", "pattern": r"\S"}},
                 },
                 required=["tool_id", "workdir"],
             ),
@@ -203,7 +213,7 @@ def local_runtime_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
                     "args": {"type": "array", "items": {"type": "string"}},
                     "workdir": {"type": "string", "pattern": r"\S"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600},
-                    "expected_outputs": {"type": "array", "items": {"type": "string"}},
+                    "expected_outputs": {"type": "array", "items": {"type": "string", "pattern": r"\S"}},
                 },
                 required=["env_id", "workdir"],
             ) | {
@@ -226,20 +236,23 @@ def wsl_runtime_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
     return [
         ToolSpec(
             name="wsl_list_commands",
-            description="List audited WSL commands and WSL-backed local wrappers.",
+            description="Check WSL launcher availability and list command names. Linux tools remain unprobed.",
             input_schema=object_schema({"filter": {"type": "string"}}),
             handler=_handlers['wsl_list_commands'],
         ),
         ToolSpec(
             name="wsl_run_command",
-            description="Run a WSL executable directly with an argument array.",
+            description=(
+                "Run a WSL executable with an argument array. Relative expected_outputs refer "
+                "to the Linux workdir. Missing or unverified outputs give partial results."
+            ),
             input_schema=object_schema(
                 {
-                    "executable": {"type": "string"},
+                    "executable": {"type": "string", "pattern": r"\S"},
                     "args": {"type": "array", "items": {"type": "string"}},
                     "workdir": {"type": "string"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600},
-                    "expected_outputs": {"type": "array", "items": {"type": "string"}},
+                    "expected_outputs": {"type": "array", "items": {"type": "string", "pattern": r"\S"}},
                 },
                 required=["executable"],
             ),
@@ -250,10 +263,10 @@ def wsl_runtime_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
             description="Run a WSL bash command for module/source/pipeline/redirection workflows.",
             input_schema=object_schema(
                 {
-                    "command": {"type": "string"},
+                    "command": {"type": "string", "pattern": r"\S"},
                     "workdir": {"type": "string"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600},
-                    "expected_outputs": {"type": "array", "items": {"type": "string"}},
+                    "expected_outputs": {"type": "array", "items": {"type": "string", "pattern": r"\S"}},
                 },
                 required=["command"],
             ),
@@ -261,7 +274,7 @@ def wsl_runtime_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="wsl_run_python",
-            description="Run code, a script, or a module through a WSL Python executable.",
+            description="Run exactly one of code, script or module through a WSL Python executable.",
             input_schema=object_schema(
                 {
                     "python": {"type": "string"},
@@ -271,9 +284,14 @@ def wsl_runtime_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
                     "args": {"type": "array", "items": {"type": "string"}},
                     "workdir": {"type": "string"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600},
-                    "expected_outputs": {"type": "array", "items": {"type": "string"}},
+                    "expected_outputs": {"type": "array", "items": {"type": "string", "pattern": r"\S"}},
                 },
-            ),
+            ) | {
+                "oneOf": [
+                    {"required": [key], "properties": {key: {"pattern": r"\S"}}}
+                    for key in ("code", "script", "module")
+                ],
+            },
             handler=_handlers['wsl_run_python'],
         ),
         ToolSpec(
@@ -285,7 +303,7 @@ def wsl_runtime_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
                     "args": {"type": "array", "items": {"type": "string"}},
                     "workdir": {"type": "string"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600},
-                    "expected_outputs": {"type": "array", "items": {"type": "string"}},
+                    "expected_outputs": {"type": "array", "items": {"type": "string", "pattern": r"\S"}},
                 },
                 required=["tool_id"],
             ),

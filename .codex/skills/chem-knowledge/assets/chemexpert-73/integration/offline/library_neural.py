@@ -10,7 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from .library_store import first_passage, normalized, sha
+from .library_store import embedding_matrix, first_passage, normalized, sha
 
 REVISION = "e5-small-int8-v1.96"
 FILES = {
@@ -58,7 +58,8 @@ def _load(root: Path, role: str) -> tuple[Any, Any]:
     adapter.enable_padding(pad_id=adapter.token_to_id("<pad>"), pad_token="<pad>")
     adapter.enable_truncation(max_length=96 if role == "encoder" else 160)
     settings = ort.SessionOptions()
-    settings.intra_op_num_threads = 4
+    budget = os.environ.get("OMP_NUM_THREADS", "4")
+    settings.intra_op_num_threads = int(budget) if budget in {"1", "2", "3"} else 4
     settings.inter_op_num_threads = 1
     settings.add_session_config_entry("session.intra_op.allow_spinning", "0")
     session = ort.InferenceSession(
@@ -87,9 +88,10 @@ def encode(root: Path, documents: list[str], *, query: bool = False) -> Any:
     states, mask = _forward(root, "encoder", [prefix + normalized(s) for s in documents])
     weights = mask.astype(np.float32)
     values = np.einsum("bth,bt->bh", states, weights)
-    values /= np.maximum(1e-10, np.linalg.norm(values, axis=1, keepdims=True))
-    if values.shape != (len(documents), 384) or not np.isfinite(values).all():
+    norms = np.linalg.norm(values, axis=1, keepdims=True)
+    if values.shape != (len(documents), 384) or not np.isfinite(norms).all() or (norms <= 1e-10).any():
         raise ValueError("invalid encoder result")
+    values /= norms
     return values.astype("<f4")
 
 
@@ -188,8 +190,10 @@ def nearest(
     ).fetchall()
     if not rows:
         return {}
-    array = np.frombuffer(b"".join(v for _, v in rows), dtype="<f4").reshape(len(rows), 384)
+    array = embedding_matrix(rows, 384)
     values = np.einsum("ij,j->i", array, vector)
+    if not np.isfinite(values).all():
+        raise ValueError("non-finite embedding similarity")
     top = np.argsort(-values, kind="stable")[:cap]
     return {rows[i][0]: float(values[i]) for i in top}
 

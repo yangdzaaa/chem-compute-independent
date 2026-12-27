@@ -13,6 +13,8 @@ from hashlib import sha256
 from typing import Self
 
 from chem_compute_core.contracts import (
+    ELIGIBILITY_RANK,
+    EVIDENCE_LEVEL_CEILING,
     ClaimEligibility,
     ClaimReleasePolicy,
     ClaimReleaseState,
@@ -22,7 +24,7 @@ from chem_compute_core.contracts import (
 )
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-CLAIM_AUTHORITY_CONTRACT_VERSION = "chem_compute_knowledge.claim_authority.v2"
+CLAIM_AUTHORITY_CONTRACT_VERSION = "chem_compute_knowledge.claim_authority.v3"
 _SHA256_PATTERN = "^[0-9a-f]{64}$"
 
 
@@ -81,6 +83,9 @@ class ClaimQualificationResult(_FrozenModel):
     task_key: str
     achieved_tier: ClaimQualificationTier | None
     claim_eligibility: ClaimEligibility
+    # Older decisions did not persist the source level. They remain readable
+    # but cannot be turned into an authorized computation at release time.
+    evidence_level: EvidenceLevel | None = None
     evidence_package_ref: str
     evidence_package_sha256: str = Field(pattern=_SHA256_PATTERN)
     blockers: tuple[str, ...] = ()
@@ -92,8 +97,14 @@ class ClaimQualificationResult(_FrozenModel):
     def validate_flags(self) -> Self:
         if self.fabricated_by_mcp:
             raise ValueError("claim qualification cannot be fabricated by MCP callers")
+        ceiling = EVIDENCE_LEVEL_CEILING.get(self.evidence_level)
+        if ceiling is not None and ELIGIBILITY_RANK[self.claim_eligibility] > ELIGIBILITY_RANK[ceiling]:
+            raise ValueError("claim eligibility exceeds evidence level")
         if self.blockers or self.achieved_tier is None:
-            expected_eligibility = ClaimEligibility.ENGINEERING_VALIDATION
+            expected_eligibility = (
+                ClaimEligibility.BACKGROUND_ONLY if ceiling is ClaimEligibility.BACKGROUND_ONLY
+                else ClaimEligibility.ENGINEERING_VALIDATION
+            )
             expected_release = False
         elif self.achieved_tier is ClaimQualificationTier.CLAIM_READY:
             expected_eligibility = ClaimEligibility.ACCEPTED_CLAIM
@@ -131,11 +142,6 @@ class ClaimReleaseRequest(_FrozenModel):
     def normalize_sha(cls, value: str) -> str:
         return value.lower()
 
-    @model_validator(mode="after")
-    def bind_evidence_ref(self) -> Self:
-        # release must cite the same durable package hash used for qualification
-        return self
-
 
 class ClaimReleaseResult(_FrozenModel):
     contract_version: str = CLAIM_AUTHORITY_CONTRACT_VERSION
@@ -162,6 +168,7 @@ def evaluate_claim_qualification(request: ClaimQualificationRequest) -> ClaimQua
     request = ClaimQualificationRequest.model_validate(request.model_dump(mode="json"))
     blockers: list[str] = []
     evidence = request.evidence
+    ceiling = EVIDENCE_LEVEL_CEILING[evidence.evidence_level]
 
     if evidence.evidence_level not in {
         EvidenceLevel.AUTHORIZED_REAL_COMPUTE,
@@ -185,6 +192,8 @@ def evaluate_claim_qualification(request: ClaimQualificationRequest) -> ClaimQua
                 blockers.append("endpoint_inclusive_profile_required")
             if not evidence.endpoint_energy_hash or not evidence.image_energy_hash:
                 blockers.append("endpoint_and_image_energy_hashes_required")
+            if ELIGIBILITY_RANK[ceiling] < ELIGIBILITY_RANK[ClaimEligibility.INTERNAL_REVIEW]:
+                blockers.append("evidence_level_below_convergence_review")
             if not blockers:
                 achieved = ClaimQualificationTier.CI_NEB_CONVERGED
 
@@ -208,7 +217,7 @@ def evaluate_claim_qualification(request: ClaimQualificationRequest) -> ClaimQua
 
     if blockers:
         achieved = None
-        eligibility = ClaimEligibility.ENGINEERING_VALIDATION
+        eligibility = min(ceiling, ClaimEligibility.ENGINEERING_VALIDATION, key=ELIGIBILITY_RANK.__getitem__)
         can_release = False
     elif achieved is ClaimQualificationTier.CLAIM_READY:
         eligibility = ClaimEligibility.ACCEPTED_CLAIM
@@ -228,7 +237,10 @@ def evaluate_claim_qualification(request: ClaimQualificationRequest) -> ClaimQua
         "blockers": blockers,
         "campaign_id": request.campaign_id,
         "contract_version": CLAIM_AUTHORITY_CONTRACT_VERSION,
-        "evidence_package_sha256": evidence.evidence_package_sha256,
+        "evidence": evidence.model_dump(mode="json"),
+        "method_profile_ref": request.method_profile_ref,
+        "method_profile_sha256": request.method_profile_sha256,
+        "reviewer_state": request.reviewer_state,
         "requested_tier": request.requested_tier.value,
         "task_key": request.task_key,
     }
@@ -241,6 +253,7 @@ def evaluate_claim_qualification(request: ClaimQualificationRequest) -> ClaimQua
         campaign_id=request.campaign_id,
         task_key=request.task_key,
         achieved_tier=achieved,
+        evidence_level=evidence.evidence_level,
         claim_eligibility=eligibility,
         evidence_package_ref=evidence.evidence_package_ref,
         evidence_package_sha256=evidence.evidence_package_sha256,
@@ -277,26 +290,29 @@ def decide_claim_release(request: ClaimReleaseRequest) -> ClaimReleaseResult:
         ClaimReleaseDecisionKind.RELEASE: ClaimReleaseState.EXTERNAL_RELEASE,
         ClaimReleaseDecisionKind.REJECT: ClaimReleaseState.REJECTED,
     }[request.requested_decision]
-    evidence_record = EvidenceRecord(
-        evidence_id=f"qualification:{qualification.decision_sha256}",
-        level=EvidenceLevel.AUTHORIZED_REAL_COMPUTE,
-        claim_eligibility=qualification.claim_eligibility,
-        artifact_refs=[
-            DomainRef(
-                ref_id=request.durable_evidence_package_ref,
-                ref_type="evidence_package",
-            )
-        ],
-        summary=request.wording,
-        limitations=["qualification result is not a persisted release authority"],
-    )
+    records = []
+    if qualification.evidence_level is None:
+        blockers.append("qualification_evidence_level_missing")
+    else:
+        records.append(EvidenceRecord(
+            evidence_id=f"qualification:{qualification.decision_sha256}",
+            level=qualification.evidence_level,
+            claim_eligibility=qualification.claim_eligibility,
+            artifact_refs=[DomainRef(
+                ref_id=request.durable_evidence_package_ref, ref_type="evidence_package",
+            )],
+            summary=request.wording,
+            limitations=["qualification result is not a persisted release authority"],
+        ))
     policy = ClaimReleasePolicy.default(
         policy_id="chem_compute_core.claim_release.default",
         version="1",
     )
-    if not policy.allows_state([evidence_record], target_state):
+    if not policy.allows_state(records, target_state):
         blockers.append("core_release_policy_blocked")
-    if request.requested_decision is ClaimReleaseDecisionKind.RELEASE and blockers:
+    if blockers and request.requested_decision in {
+        ClaimReleaseDecisionKind.RELEASE, ClaimReleaseDecisionKind.INTERNAL_ONLY,
+    }:
         decision = ClaimReleaseDecisionKind.HOLD
     else:
         decision = request.requested_decision
@@ -311,7 +327,10 @@ def decide_claim_release(request: ClaimReleaseRequest) -> ClaimReleaseResult:
         performed = False
     else:
         release_state = ClaimReleaseState.NEEDS_MORE_EVIDENCE
-        eligibility = ClaimEligibility.ENGINEERING_VALIDATION
+        eligibility = min(
+            qualification.claim_eligibility, ClaimEligibility.ENGINEERING_VALIDATION,
+            key=ELIGIBILITY_RANK.__getitem__,
+        )
         performed = False
         if request.requested_decision is ClaimReleaseDecisionKind.RELEASE:
             blockers = list(blockers) or ["release_blocked"]
@@ -321,6 +340,11 @@ def decide_claim_release(request: ClaimReleaseRequest) -> ClaimReleaseResult:
         "campaign_id": request.campaign_id,
         "contract_version": CLAIM_AUTHORITY_CONTRACT_VERSION,
         "decision": decision.value,
+        "requested_decision": request.requested_decision.value,
+        "reviewer_state": request.reviewer_state,
+        "wording": request.wording,
+        "target_audience": request.target_audience,
+        "durable_evidence_package_ref": request.durable_evidence_package_ref,
         "durable_evidence_package_sha256": request.durable_evidence_package_sha256,
         "qualification_sha256": qualification.decision_sha256,
         "task_key": request.task_key,

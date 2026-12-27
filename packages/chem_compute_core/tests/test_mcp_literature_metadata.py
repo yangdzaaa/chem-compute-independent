@@ -28,6 +28,32 @@ def source():
     return load_mcp_module("servers.literature_source")
 
 
+def test_large_provider_response_is_bounded_before_json_decode(source, monkeypatch):
+    class Body(BytesIO):
+        def read(self, size=-1):
+            assert 0 < size <= 16 * 1024 * 1024
+            return b"a" * size
+
+    monkeypatch.setattr(source.urllib.request, "urlopen", lambda *a, **kw: Body())
+    with pytest.raises(ValueError, match="limit"):
+        source.http_text("https://example.invalid/work", 5)
+
+
+@pytest.mark.parametrize("term", ["0[PMID]", "0123[pmid]", "-1[PMID]"])
+def test_malformed_numeric_pmid_selector_does_not_become_search(source, monkeypatch, term):
+    monkeypatch.setattr(source, "http_json", lambda *_: pytest.fail("no free-text fallback"))
+    with pytest.raises(ValueError, match="PMID"):
+        source.literature_pubmed_summary({"term": term})
+
+
+def test_duplicate_arxiv_rows_are_not_distinct_results(source, monkeypatch):
+    row = "<entry><id>https://arxiv.org/abs/2601.12345</id><title>Record</title></entry>"
+    body = '<feed xmlns="http://www.w3.org/2005/Atom">' + row * 2 + "</feed>"
+    monkeypatch.setattr(source, "http_text", lambda *_: body)
+    with pytest.raises(ValueError, match="arXiv"):
+        source.literature_arxiv_query({"query": "fixture", "max_results": 2})
+
+
 @pytest.mark.parametrize("payload", [
     {},
     {"error": "provider unavailable"},

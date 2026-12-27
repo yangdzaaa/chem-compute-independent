@@ -57,7 +57,7 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             name="codex_ops_read_config_snippet",
             description=(
-                "Locate a bare key or table name in Codex config.toml. Values and comments "
+                "Show up to five matches of a bare key or table name in Codex config.toml. Values and comments "
                 "are redacted. Use context_lines=0 for matching lines only."
             ),
             input_schema=object_schema(
@@ -215,4 +215,7 @@ def codex_ops_read_config_snippet(arguments: JsonDict) -> JsonDict:
         start = max(0, index - context)
         end = min(len(lines), index + context + 1)
         snippets.append({"line": index + 1, "text": "\n".join(line for _, line in lines[start:end])})
-    return {"status": "ok", "marker": marker, "match_count": len(matches), "snippets": snippets}
+    return {
+        "status": "ok", "marker": marker, "match_count": len(matches), "snippets": snippets,
+        "truncated": len(snippets) < len(matches),
+    }

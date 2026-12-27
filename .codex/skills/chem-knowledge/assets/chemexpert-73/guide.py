@@ -74,6 +74,8 @@ def reaction(ledger, identifier):
     if identifier not in ledger["reactions"] or ledger["snapshot"] != 73:
         raise ValueError("Unknown reaction: " + identifier)
     item = ledger["reactions"][identifier]
+    if not item["terms"]:
+        raise ValueError("Missing reaction terms: " + identifier)
     details = []
     for role, factor, uid in item["terms"]:
         asset = ledger["structures"][uid]
@@ -95,6 +97,10 @@ def reaction(ledger, identifier):
         "signed coefficients": "系数为产物减反应物，反应物内的负数移项后为正。",
     }
     if item["basis"] == "image endpoints":
+        if len(details) < 2 or abs(
+            details[-1]["energy_eV"] - details[0]["energy_eV"] - delta
+        ) > 1e-8:
+            raise ValueError("Image endpoint energy mismatch: " + identifier)
         maximum = max(t["energy_eV"] for t in details) - details[0]["energy_eV"]
         if not (
             abs(maximum - item["image_max_eV"]) <= 1e-8
@@ -171,6 +177,8 @@ def lookup(index, key):
         raise ValueError("Unknown citation: " + key)
     record, part = key.rsplit("@", 1)
     info = index["sources"].get(record)
+    if not part.isdecimal() and (not location or not info or not info.get("fingerprint")):
+        raise ValueError("Unverified source: " + key)
     os.environ["CHEM_COMPUTE_KNOWLEDGE_ROOT"] = str(ROOT)
     from integration.offline.local_library import search_library
 
@@ -400,7 +408,7 @@ def main():
         parser.print_help()
         return
     ids = ranked(cards, " ".join(args.query).strip(), args.skill, args.task)
-    if not args.list and args.query:
+    if not args.list:
         ids = ids[: args.limit]
     results = [dict(id=k, title=cards[k]["title"], skill=cards[k]["skill"]) for k in ids]
     if args.json:

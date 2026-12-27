@@ -46,6 +46,15 @@ def local_get_tool(arguments: JsonDict) -> JsonDict:
     return {"status": "ok", "tool_id": tool_id, **registry[tool_id]}
 
 
+def _run_local(**kwargs) -> JsonDict:
+    result = run_process(**kwargs)
+    if result.get("status") == "completed" and any(
+        not artifact["exists"] for artifact in result["artifacts"]
+    ):
+        result["completeness"] = "partial"
+    return result
+
+
 def local_run_tool(arguments: JsonDict) -> JsonDict:
     tool_id = str(arguments["tool_id"])
     registry = local_tool_registry()
@@ -56,7 +65,7 @@ def local_run_tool(arguments: JsonDict) -> JsonDict:
     if not command.is_file():
         raise ValueError(f"tool has no resolved command path: {tool_id}")
     args = [str(arg) for arg in arguments.get("args") or []]
-    return run_process(
+    return _run_local(
         command=[str(command), *args],
         workdir=optional_string(arguments.get("workdir")),
         timeout_seconds=int(arguments.get("timeout_seconds") or 120),
@@ -88,7 +97,7 @@ def local_run_python_env(arguments: JsonDict) -> JsonDict:
         command = [str(python_path), "-m", module, *tail_args]
     else:
         command = [str(python_path), str(script), *tail_args]
-    return run_process(
+    return _run_local(
         command=command,
         workdir=optional_string(arguments.get("workdir")),
         timeout_seconds=int(arguments.get("timeout_seconds") or 120),
