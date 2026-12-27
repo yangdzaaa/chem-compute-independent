@@ -48,6 +48,7 @@ from chem_compute_ops.task_record_storage import (
     EVENT_SCHEMA,
     apply_record_changes,
     incomplete_collection_names,
+    observation_failed,
     task_record_ref,
 )
 
@@ -176,8 +177,13 @@ class ProjectApplication:
             attempt = saved.get("last_observation_attempt")
             monitor = observation.get("monitor")
             context = (record or {}).get("context") or {}
-            stale = bool(attempt and attempt.get("status") in {"blocked", "unknown", "error"}
-                         and attempt.get("observed_at") != observation.get("observed_at"))
+            # Older records have no retention flag. Equal timestamps alone
+            # cannot establish that a failed read refreshed the observation.
+            stale = bool(attempt and attempt.get("status") in {"blocked", "unknown", "error"} and (
+                attempt.get("retained_previous") or attempt.get("status") != observation.get("status")
+                or attempt.get("observed_at") != observation.get("observed_at")
+                or observation_failed("monitor", observation)
+            ))
             row = {
                 "task_id": task, "engine": context.get("engine"), "backend": context.get("backend"),
                 "target": context.get("target"), "job_ids": (record or {}).get("job_ids", []),
@@ -214,11 +220,14 @@ class ProjectApplication:
                         "task_record_ref", "blockers", "recording_error", "observed_at", "persistence_status",
                     ) if key in result})
                     row.update(source="live", stale=bool(
-                        not result.get("monitor") or result.get("recording_error")
+                        not result.get("monitor") or observation_failed("monitor", result)
+                        or result.get("recording_error")
                         or result.get("persistence_status") == "failed"
                     ))
                     if row["stale"]:
                         row.update(recovery=None, receipt_sha256=None, task_record_ref=None)
+                        if row["next_action"] not in {"reconcile", "status"}:
+                            row["next_action"] = "monitor"
             rows.append(row)
         incomplete = {"missing", "blocked", "unknown", "uncertain", "unobserved", "error",
                       "output_unverified", "evidence_changed"}

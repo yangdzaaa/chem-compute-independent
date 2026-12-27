@@ -19,6 +19,7 @@ from chem_compute_ops.task_record_storage import (
     incomplete_collection_names,
     interrupted_artifact_names,
     meaningful_task_change,
+    observation_failed,
     stored_result,
     task_event,
     task_record_ref,
@@ -481,11 +482,7 @@ def _history_values(record: Any, previous: Any, arguments: dict[str, Any], resul
                   "monitor_snapshot", "receipt_sha256", "input_sha256", "task", "next_action",
                   "recovery", "task_engine", "task_site"}
         observation = {key: deepcopy(value) for key, value in result.items() if key in fields}
-        failed = result.get("status") in {"unknown", "blocked", "error"} and not (
-            action == "monitor" and result.get("monitor_snapshot")
-            and (result["monitor_snapshot"].get("state") == "exit_unconfirmed"
-                 or result["monitor_snapshot"].get("source") == "openmm_native_checkpoints")
-        )
+        failed = observation_failed(action, result)
         record["last_observation_attempt"] = {"observed_at": result.get("observed_at"),
             "status": result.get("status"), "blockers": result.get("blockers") or [],
             "diagnostics": [{"source_id": source.get("source_id"), **(source.get("error") or {})}
@@ -493,6 +490,8 @@ def _history_values(record: Any, previous: Any, arguments: dict[str, Any], resul
                             if source.get("error")]}
         if not failed or damaged_collection or not previous.get("last_observation"):
             record["last_observation"] = observation
+        else:
+            record["last_observation_attempt"]["retained_previous"] = True
         if result.get("analysis_result"):
             from chem_compute_ops.task_record_storage import compact_analysis_payload
 

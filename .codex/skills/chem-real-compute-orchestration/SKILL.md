@@ -29,6 +29,8 @@ For interpreting scheduler outcomes, retrieve `review:R17` and `review:R18`, or 
 
 项目回收返回 `partial` 时只使用 `artifacts` 中已核对远端清单和本地哈希的文件。即使 `output_identity_bound=true`，只要监控仍显示 `collection.status=partial` 就按原任务再执行 `collect`，等补齐后再分析。遇到 `artifact_missing_on_retry` 先核实 `missing_artifacts`，保留此前已校验的本地文件。清单不可读时先恢复只读核查，同名文件冲突时保留原件。日志回读失败单独显示 `unavailable`，不能据此判断计算失败。启动诊断和信号扫描需要额外读取文件开头或扫描记录，只有尾部缓存时应补读。作业重排队后需核对新的 `allocation_epoch` 和最新日志，旧进度不能证明重启成功。
 
+批量查询 `chem_compute_project_monitor` 时，`last_attempt.retained_previous=true` 表示本次读取失败，保留了上次观测。即使两次时间戳相同，也要先按 `next_action` 复查该任务。不要用 `stale=true` 行中的历史状态决定续算。已读到原生检查点但进程退出状态未知时，仍需单独核对执行结果。
+
 仅用 `fixture_stdout` 回放 `remote_job_detail` 时无需配置站点。真实查询若返回 `remote_target_not_configured`，补充原任务的 `target` 后只重试查询。缺少作业行不能据此判定作业已结束。
 
 独立批次和接管批次按 `progress.next_offset` 续页，不能按预览显示的行数跳转。提交时连接中断先按 `progress.reconcile_task_ids` 对账。若摘要只含 `reconcile_task_ids_count`，用原引用和 `result_path=["progress","reconcile_task_ids"]` 取回任务 ID。准备失败与提交回执不明分开处置，其他独立项按 `failure_policy` 继续。

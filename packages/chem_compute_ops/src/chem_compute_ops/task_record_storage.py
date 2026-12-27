@@ -63,6 +63,17 @@ def compact_analysis_payload(result: JsonDict) -> JsonDict:
     return output
 
 
+def observation_failed(action: str, result: JsonDict) -> bool:
+    """A missing process exit or partial native checkpoint can still be observed."""
+    status = result.get("status")
+    if status == "unknown" and action == "monitor":
+        snapshot = result.get("monitor_snapshot") or {}
+        if (snapshot.get("state") == "exit_unconfirmed"
+                or snapshot.get("source") == "openmm_native_checkpoints"):
+            return False
+    return status in {"unknown", "blocked", "error"}
+
+
 def incomplete_collection_names(record: JsonDict) -> set[str]:
     """Restore the expected set, including partial receipts written before it was persisted."""
     if "incomplete_collection" in record:

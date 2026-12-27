@@ -207,6 +207,7 @@ def test_project_monitor_reads_local_aimd_attempt_via_skill(native_case):
         saved = call_mcp_tool(first, MONITOR, batch, 6)
         assert [row["status"] for row in saved["tasks"]] == ["missing", "saved", "missing"], saved
         assert saved["tasks"][1]["monitor"]["lifecycle"] == "unknown"
+        assert saved["tasks"][1]["stale"] is False
         next_call = call_mcp_tool(first, TASKS, {
             "project_root": str(root), "task_id": result["task_id"],
         }, 7)["task"]["next_call"]

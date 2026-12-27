@@ -459,6 +459,45 @@ def test_independent_scheduler_resources_and_unknown_identity(application, monke
     assert failed_task["action_reasons"]["submit"]
 
 
+@pytest.mark.parametrize("stamp", [None, "2026-01-01T00:00:00Z"])
+def test_monitor_batch_keeps_history_without_reusing_a_failed_refresh(application, stamp):
+    from chem_compute_ops.project_task_store import save_task_event
+
+    app, _, _, _ = application
+    assert prepare_gaussian(app)["status"] == "prepared"
+    args, _ = app.hydrate({**app.configuration, "task_id": "water"})
+    saved = {"status": "failed", "observed_at": stamp, "monitor": {"lifecycle": "failed"},
+             "next_action": "recover", "recovery": {"source_preserved": True}}
+    save_task_event(args, action="monitor", result=saved)
+    batch = {"task_ids": ["water"]}
+    before = app.call("monitor", batch)["tasks"][0]
+    assert before["recovery"] and not before["stale"]
+    save_task_event(args, action="monitor", result={
+        "status": "unknown", "observed_at": stamp, "blockers": ["transport_failed"],
+        "monitor": {"lifecycle": "blocked"},
+    })
+    result = app.call("monitor", batch)
+    row, = result["tasks"]
+    assert row["monitor"] == saved["monitor"]
+    assert row["last_attempt"]["blockers"] == ["transport_failed"]
+    assert row["last_attempt"]["retained_previous"] is True
+    assert row["stale"] and result["status"] == "partial"
+    assert row["next_action"] == "monitor" and not row["recovery"]
+
+
+@pytest.mark.parametrize("status", ["blocked", "unknown", "error"])
+def test_live_monitor_rejection_cannot_offer_a_recovery_action(application, monkeypatch, status):
+    app, _, _, _ = application
+    assert prepare_gaussian(app, backend="local")["status"] == "prepared"
+    monkeypatch.setattr(app, "_engine_action", lambda *_: {
+        "status": status, "blockers": ["observation_failed"], "receipt_sha256": "a" * 64,
+    })
+    row, = app.call("monitor", {"task_ids": ["water"], "execute": True})["tasks"]
+    assert row["monitor"]["failure"]["blockers"] == ["observation_failed"]
+    assert row["stale"] and not row["recovery"] and not row["receipt_sha256"]
+    assert not row["task_record_ref"] and row["next_action"] == "monitor"
+
+
 def test_one_shot_monitor_returns_lifecycle_progress_and_recovery_card(application):
     app, runtime, _, _ = application
     prepared = prepare_gaussian(app)
