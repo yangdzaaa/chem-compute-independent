@@ -1268,9 +1268,9 @@ def _analyze_vasp_outputs(
     collected_origin = not requires_collected_origin or result.get("output_origin") == "collected"
     parsed = (
         state == "completed"
-        and _matches_project_task(invocation, result)
         and result.get("output_parsed", True) is True
         and isinstance(analysis_result, Mapping)
+        and _matches_project_task(invocation, result, analysis_result)
         and bool(expected_output_names)
         and output_matches
         and collected_origin
@@ -1708,15 +1708,24 @@ def _submit_vasp_candidate(
     submission = submission if isinstance(submission, Mapping) else {}
     job_id = result.get("job_id") or submission.get("job_id")
     acceptance = (result.get("submit_executed"), submission.get("submission_performed"))
+    status = str(result.get("status") or "").strip().lower()
+    records = (result, details, submission)
+    uncertain = status in {"uncertain", "submission_result_unknown"} or any(
+        record.get("submission_uncertain") is True for record in records
+    )
     if not (
         _confirmed(*acceptance)
+        and not uncertain
+        and status in {"", "ok", "submitted"}
+        and all(record.get("scheduler_accepted", True) is True for record in records)
         and _matching_jobs(job_id, result.get("job_id"), submission.get("job_id"), details.get("job_id"))
-        and _matches_project_task(invocation, result, details, submission)
+        and _matches_project_task(invocation, *records)
     ):
         # An inconsistent acknowledgement is still evidence of a possible
         # submission. Reconcile it before issuing any further write.
-        attempted = submission.get("submission_attempted") is True or any(
-            value is True for value in acceptance
+        attempted = uncertain or any(value is True for value in acceptance) or any(
+            record.get("submission_attempted") is True or record.get("scheduler_accepted") is True
+            for record in records
         )
         blocker = (
             "workflow_vasp_submission_outcome_unknown_do_not_resubmit"

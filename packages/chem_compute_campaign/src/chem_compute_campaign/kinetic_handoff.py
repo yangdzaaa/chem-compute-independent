@@ -25,9 +25,10 @@ class Input(BaseModel):
         "coverage", "surface_coverages", "gas_mole_fractions", "gas_partial_pressures_bar",
         "net_gas_flux_per_site_s", "reservoir_change", "inventory", "reservoir_activities",
         "activities", "transfer_coefficients", "state_checks", "reference_stoichiometry",
-        "reference_formulas", "film_boundary", "site_type_pools",
+        "reference_formulas", "film_boundary", "site_type_pools", "initial_overrides",
+        "surface", "reservoirs",
         "surface_ev", "transition_ev", "species_g_ev", "forward_barriers_ev",
-        "slope_ev_per_amount", "reference_amount_per_site", "interactions_ev_per_amount",
+        "slope_ev_per_amount", "reference_amount_per_site",
         mode="before", check_fields=False,
     )
     @classmethod
@@ -42,6 +43,19 @@ class Input(BaseModel):
         if len(normalized) != len(value):
             raise ValueError("duplicate_normalized_kinetic_key")
         return normalized
+
+    @field_validator(
+        "interactions_ev_per_amount", "equilibrium_state_grand_energies_ev",
+        mode="before", check_fields=False,
+    )
+    @classmethod
+    def distinct_energy_matrix_keys(cls, value):
+        if not isinstance(value, dict):
+            return value
+        return {
+            name: cls.distinct_kinetic_keys(row)
+            for name, row in cls.distinct_kinetic_keys(value).items()
+        }
 
 
 class State(Input):

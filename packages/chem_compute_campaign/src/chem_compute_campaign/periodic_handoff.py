@@ -347,9 +347,9 @@ def _check_neb_image_path(report):
         return False  # Compact historical receipts carry only the directional barriers.
     images = report.get("image_ids")
     if (
-        not isinstance(images, (list, tuple)) or len(images) < 2
+        not isinstance(images, (list, tuple)) or len(images) < 3
         or any(not isinstance(i, str) or not i.strip() for i in images)
-        or len(set(images)) != len(images) or transition not in images
+        or len(set(images)) != len(images) or transition not in images[1:-1]
     ):
         raise ValueError("neb_image_path_identity_mismatch")
     reference = None

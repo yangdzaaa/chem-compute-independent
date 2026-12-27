@@ -18,6 +18,10 @@ The transient alone does not establish steady state or turnover frequency.
 
 ## Run and resume spatial kMC through MCP
 
+Use unique names after trimming leading and trailing whitespace across populations, species, stoichiometry, state energies and transfer coefficients. On `duplicate_normalized_kinetic_key`, resolve the collision in the source. Check every positive site pool against its initial populations. For an underflowed activity, check the pressure or solution units and standard state before solving again.
+
+Check both rows and columns of the lateral interaction and lattice grand-energy matrices. Each site may have only one initial override. For `steady_review.initials`, compare physically distinct populations, including the original `initial`. Renaming a species by padding it with spaces cannot supply a second starting state.
+
 For `model="open"`, read `integrated_balance_error.elements_per_site` and `charge_e_per_site` for the numerical difference between the final and initial surface inventory plus signed reservoir yields. A staged prediction reports each segment and the whole protocol. Inspect the film inventory separately when exchange with a bulk phase is present. A small residual checks conservation within the supplied model. It cannot establish chemical identity.
 
 For supplied spatial rates, include `document.chemistry` with the surface and reservoir formulas, signed charges and source to obtain a chemical balance check. Empty formulas can represent empty sites and electron reservoirs. A neutral reservoir needs an elemental composition, and explicit element counts must be positive. Correct `invalid_formula` at the source. If the compositions are unknown, omit chemistry and report `chemical_balance.status="unchecked"`.
@@ -121,6 +125,8 @@ For finite feed or product inventories, add `document.inventory` with `initial_a
 
 Call this example with the internal backend. After the partial response, copy its checkpoint into the handoff and raise the event budget. Verify each event's `before` and `after` inventory, nonnegative depletion, refill between events, and equality of direct and resumed checkpoints. Add `backend="kmos"` or `backend="kmcos"` only to receive the explicit unsupported-feedback blocker.
 
+On `invalid_lattice_checkpoint_inventory_event`, recover the original checkpoint with the same model and seeds or restart from its initial state. The retained events must agree with the rule, sites, direction, signed reservoir exchange and counts. The cumulative block counts must also leave a feasible population at each block boundary. Recomputing a digest cannot repair inconsistent physical records.
+
 For rates at a fixed potential, use `document.network.potential_response` with the unshifted reference MKM, matched surface-state and transition-state grand energies in eV, the potential scale, and evidence per grid point. The same interpolation as the open MKM yields both directional standard-state rates. Spatial mapping then applies activities and the assignment factor once. If you declare `local_balance`, supply the grand-energy change at the **run** potential and reservoir activities. Pair-energy parameters still need their own evidence at those conditions. A target outside the supplied bracket, a reference mismatch or a request for verified constant-potential evidence blocks the run.
 
 ```json mcp=chem_compute_campaign_plan_followups case=spatial_fixed_potential
@@ -151,6 +157,8 @@ For rates at a fixed potential, use `document.network.potential_response` with t
 ```
 
 Inspect `rates[].provenance.potential_response` for the bracket and evaluated network digest, and `input_receipt.potential_energy_point_sources` for the grid sources. This fixture interpolates forward and reverse barriers to 0.74 and 0.77 eV before the forward adsorption activity of 0.35 is applied. If the grid changes, start from fresh initialization and keep the earlier checkpoint with its original input.
+
+For an independent check, pass the nested `network.document` as the open handoff with the same `potential_response` at 0, 0.1 and 0.2 V. At 0.1 V the spatial rates are a = 0.35 × k_forward ≈ 0.810147 s⁻¹ and b = k_reverse ≈ 0.725300 s⁻¹. The initially empty independent site has θ(t) = a[1 − exp(−(a+b)t)]/(a+b), yielding θ(12 s) ≈ 0.527629. Compare this with the open endpoint and check a + b against the relaxation rate. The four-site trajectory has sampling noise.
 
 For fixed-charge CHE rates, use the unshifted open network in `network.document` with `network.che`. Supply finite numeric reference energies in eV before either CHE shifts or grid interpolation. Set both electrode scales, both pH values, the temperature, reference evidence and the transfer coefficient of each exchanging step. Keep electron and proton activities at unity. A grand-energy grid, separate inventory or activity overrides for those reservoirs would apply the conditions twice. Supplied rates cannot represent CHE exchange. Use mapped steps for these reactions. See [electrode scales and correction accounting](../chem-electrocatalysis/SKILL.md).
 
@@ -846,6 +854,10 @@ An exit on an observed endpoint closes an episode when the available samples sup
 
 ## Method references and other interfaces
 
+For a kinetic NEB handoff, keep the producer's qualification ID, image order and both electronic and harmonic energy data. When the path is supplied, the saddle must be an interior image. `rates[].neb_evidence.electronic_path_checked` records whether the discrete maximum and both electronic barriers were checked from image energies. Compact receipts without these energies leave this flag false. Check the separate harmonic profile, endpoint states and excluded imaginary mode before reversing the direction. On a mismatch, recover one consistent producer report and its spectra. A passing gate with blockers or a mismatched digest suffix cannot support a handoff.
+
+For cost attribution, replay `allocation-observations` in the [orchestration workflows](../chem-real-compute-orchestration/references/workflows.md) through `chem_compute_campaign_evidence_matrix`. The two cumulative observations describe one allocation worth 2 core-hours. Match any allocation segments to that job, directory and allocation epoch, excluding step records. A conflicting task in a nested analysis or collection result blocks attribution. Recover the matching receipt. If a submission acknowledgement is contradictory or uncertain, reconcile the task, directory and job before retrying. Scheduler acceptance, successful parsing and scientific qualification are separate observations.
+
 For a periodic saddle whose interpretation depends on verified relaxation towards both endpoints, apply this fragment to its existing NEB binding. The bridge checks the two direction records and their distinct OUTCAR digests, along with thermal closure and both nonnegative activation free energies in eV. In an exploratory run the response reports whether downhill evidence was supplied and checked. For strict replay, obtain both producer receipts and replace the failed binding before retry. A caller-supplied grand-free-energy grid supports interpolation on its declared potential reference. Set `potential_response.require_verified_constant_potential=true` when independently verified constant-potential barriers are required. The grid alone leaves that requirement blocked.
 
 ```json mcp=chem_compute_campaign_plan_followups case=require-constant-potential
@@ -941,6 +953,8 @@ Check `condition_limits` before selecting a backend. Preserve the original poten
 Discover `schema=external_kinetics_replay` and apply this fragment to the matching closed single-pool network and its free-energy receipt. Coverage fractions are dimensionless. List species in the order of the external values. CatMAP requires a unique descriptor match. Cantera requires the same initial coverages and elapsed seconds as the network. Inspect the residual in s⁻¹ for both and the maximum absolute transient coverage difference for Cantera. The source version and digest are supplied by the caller. Correct the context or run the matching case again on rejection.
 
 For a native Cantera surface calculation, discover the domain schema with a gated microkinetics handoff of `{"cantera_schema":"surface"}`, then pass `cantera_surface` as below. The built-in mechanism and phase names are allowlisted. The fixed gas state uses K, Pa and mole fractions summing to one. Interface production rates for both phases are in kmol m⁻² s⁻¹, and the coverage derivative is in s⁻¹. Read the requested transient times in `history`. With `steady_state=true`, the endpoint rates and coverage refer to the subsequent steady solve. The selectivity uses molar net gas production through the interface, for the named products only. A missing Cantera installation or unknown mechanism blocks the request. Correct the input or retry in a runtime with Cantera available. [Cantera 3.1 kinetics API](https://cantera.org/3.1/python/kinetics.html)
+
+For the bundled surface mechanisms, read `thermo_temperature_range_k` for the inclusive intersection of the surface and adjacent [phase limits](https://cantera.org/3.1/python/thermo.html). With Cantera 3.1 the ranges here are 300–3000 K for Pt combustion and 200–3500 K for diamond. If blocked, check the requested Kelvin value and select a mechanism with data covering it. These limits alone do not establish kinetic accuracy or convergence.
 
 ```json mcp=chem_compute_campaign_plan_followups case=cantera-surface-native
 {
@@ -1081,6 +1095,8 @@ At 300 K the barriers are 0.20 and 0.18 eV. For initial A, the B fraction is k�
 For a two-state generator, `analytic_reversible_pair.v1` evaluates the expression above with `expm1` to preserve small transient fractions. Larger networks use the column-conserving matrix algorithm. Check the slow channels separately when fast steps have already equilibrated.
 
 ### External coverage replay
+
+Validate every CatMAP coverage point, including points outside the selected descriptor. Keep a consistent descriptor dimension and species order, unique coordinates and physically valid populations. On a grid or reference mismatch, rebuild the export and matching readback together. Preserve the original signed turnover frequencies for a driven system.
 
 ```json mcp=chem_compute_campaign_plan_followups case=external-kinetics-replay
 {

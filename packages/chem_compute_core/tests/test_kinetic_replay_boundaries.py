@@ -79,6 +79,37 @@ def test_cross_task_collection_and_cost_recovery(invoke):
     assert costs["dft_core_hours"]["sum"] == 2
 
 
+def test_cost_segments_and_nested_analysis_must_match_the_allocation(invoke):
+    args = skill_example("chem-real-compute-orchestration", COST, case="allocation-observations")
+    task = args["tasks"][0]
+    task["target"] = "local-fixture"
+    latest = task["scheduler_receipt"]["accounting_observations"][-1]
+    segment = {
+        "segment_id": "s", "start_s": 0, "end_s": 1800, "AllocCPUS": 6,
+        "JobId": task["job_id"], "WorkDir": task["remote_workdir"], "task_id": task["task_id"],
+    }
+    latest.update(allocation_segments=[segment], allocation_segments_complete=True)
+    for conflict in (
+        {"JobId": "other"}, {"job_id": "other"}, {"WorkDir": "/elsewhere"},
+        {"remote_workdir": "/elsewhere"}, {"SLUID": "wrong-allocation"},
+        {"target": "another"}, {"task_id": "another"}, {"record_scope": "step"},
+    ):
+        latest["allocation_segments"] = [segment | conflict]
+        blocked = invoke(COST, args)
+        assert blocked.get("reason") == "scheduler_allocation_segment_identity_mismatch", conflict
+    latest["allocation_segments"] = [segment]
+    task["analysis_receipt"] = {
+        "task_id": task["task_id"], "status": "ok", "engine": "vasp", "output_parsed": True,
+        "output_identity": {"OUTCAR": {"sha256": "a" * 64}},
+        "analysis_result": {"task_id": "another"}, "parse_seconds": 7,
+    }
+    assert invoke(COST, args).get("reason") == "analysis_receipt_mismatch"
+    task["analysis_receipt"]["analysis_result"]["task_id"] = task["task_id"]
+    costs = invoke(COST, args)["efficiency"]["costs"]
+    assert costs["dft_core_hours"]["sum"] == 3
+    assert costs["parse_s"]["sum"] == 7
+
+
 @pytest.mark.parametrize("case,low,high", [
     ("cantera-diamond-flux", 200, 3500), ("cantera-surface-native", 300, 3000),
 ])
@@ -95,6 +126,122 @@ def test_cantera_phase_data_limits_are_joint_not_gas_only(run, case, low, high):
     assert bounds["minimum"] == low and bounds["maximum"] == high
     assert bounds["minimum"] <= state["temperature_k"] <= bounds["maximum"]
     assert prediction["provenance"]["scientific_qualification"] == "not_assessed"
+
+
+def test_che_labels_are_resolved_before_counting_or_reversing_charge_transfer(run):
+    h = example("split_che", "chem-electrocatalysis")
+    original = run(h)
+    reduction = original["rates"][-1]
+    step = h["steps"][-1]
+    step["reactants"][" e "] = step["reactants"].pop("e")
+    factors = h["che"]["transfer_coefficients"]
+    alpha = factors.pop("e-transfer")
+    run(h, "explicit_non_NEB_charge_transfer_model_required")
+    factors[" e-transfer "] = alpha
+    step["ts"] = " e-transfer "
+    h["species"][" e "] = h["species"].pop("e")
+    replay = run(h)
+    restored = replay["rates"][-1]
+    # Reordering species changes the BDF state layout. The two gross fluxes
+    # nearly cancel here, so compare their difference on the same scale.
+    fluxes = {f"{key}_flux_per_site_s" for key in ("forward", "reverse", "net")}
+    assert restored.keys() == reduction.keys()
+    for key in reduction.keys() - fluxes:
+        assert restored[key] == reduction[key]
+    scale = max(abs(reduction[k]) for k in fluxes)
+    for key in fluxes:
+        assert restored[key] == pytest.approx(reduction[key], rel=0, abs=1e-12 * scale)
+    assert restored["forward_barrier_ev"] == pytest.approx(0.6814317151987966, abs=1e-12)
+    assert replay["che"]["shifts"] == original["che"]["shifts"]
+    step["reactants"], step["products"] = step["products"], step["reactants"]
+    step["forward_barrier_ev"] = 0.64
+    factors[" e-transfer "] = 1 - alpha
+    reversed_step = run(h)
+    oxidation = reversed_step["rates"][-1]
+    assert oxidation["forward_s_inv"] == pytest.approx(reduction["reverse_s_inv"], rel=1e-12)
+    assert oxidation["reverse_s_inv"] == pytest.approx(reduction["forward_s_inv"], rel=1e-12)
+    assert reversed_step["che"]["shifts"]["e-transfer"]["electrons_consumed"] == -1
+    for result in (original, replay, reversed_step):
+        coverage = result["coverage"]
+        assert math.fsum(coverage.values()) == pytest.approx(1, abs=1e-12)
+        assert coverage == pytest.approx(original["coverage"], abs=1e-12)
+        assert result["yield_per_site"] == pytest.approx(
+            {"e": -coverage["H*"], "H+": -coverage["H*"] - coverage["Hp*"]}, abs=1e-12
+        )
+        balance = result["integrated_balance_error"]
+        assert abs(balance["charge_e_per_site"]) < 1e-12
+        assert abs(balance["elements_per_site"]["H"]) < 1e-12
+    step["products"]["e"] = 1
+    run(h, "duplicate_normalized_kinetic_key")
+
+
+def test_grand_energy_grid_to_spatial_rates_matches_independent_adsorption_solution(run):
+    spatial = example("spatial_fixed_potential")
+    network = spatial["document"]["network"]
+    response = network["potential_response"]
+    model = dict(network["document"], potential_response=response)
+    for outside in (math.nextafter(0, -math.inf), math.nextafter(0.2, math.inf)):
+        response["potential_v"] = outside
+        for handoff in (model, spatial):
+            run(handoff, "potential_outside_sampled_grid_or_reference_missing")
+    response["potential_v"] = 0.1
+    model["steps"][0]["ts"] = " ads "
+    model["steps"][0]["reactants"] = {" * ": 1, "C(g)": 1}
+    surface = response["points"][1]["surface_ev"]
+    surface[" C "] = -0.5
+    run(model, "duplicate_normalized_kinetic_key")
+    del surface[" C "]
+    # Exact SI constants. One independent site with adsorption activity 0.35
+    # has d(theta)/dt = k_ads*(1-theta) - k_des*theta.
+    thermal = 1.380649e-23 * 300
+    prefactor = thermal / 6.62607015e-34
+    beta = 1.602176634e-19 / thermal
+    for u in (0.0, 0.1, 0.2):
+        response["potential_v"] = u
+        solution = run(model)
+        rate = solution["rates"][0]
+        mapped = run(spatial)["rates"][0]
+        forward = 0.76 - 0.2 * u
+        reverse = 0.76 + 0.1 * u
+        adsorption = 0.35 * prefactor * math.exp(-forward * beta)
+        desorption = prefactor * math.exp(-reverse * beta)
+        assert rate["forward_barrier_ev"] == pytest.approx(forward, abs=1e-14)
+        assert rate["reverse_barrier_ev"] == pytest.approx(reverse, abs=1e-14)
+        assert rate["reaction_ev"] == pytest.approx(-0.3 * u, abs=1e-14)
+        assert rate["forward_s_inv"] * 0.35 == pytest.approx(adsorption, rel=1e-12)
+        assert mapped["forward_s_inv"] == pytest.approx(adsorption, rel=1e-12)
+        assert mapped["reverse_s_inv"] == pytest.approx(desorption, rel=1e-12)
+        total = adsorption + desorption
+        expected = -math.expm1(-total * 12) * adsorption / total
+        assert solution["coverage"]["C"] == pytest.approx(expected, abs=1e-9)
+        assert solution["yield_per_site"]["C(g)"] == pytest.approx(-expected, abs=1e-9)
+        assert abs(solution["integrated_balance_error"]["elements_per_site"]["C"]) < 1e-12
+        assert solution["potential_response"]["constant_potential_verified"] is False
+
+
+def test_catmap_export_recovery_preserves_the_reference_and_order(run):
+    h = example("catmap-data-export")
+    params = h["catmap_export"]
+    original = run(h)
+    for mutation, reason in (
+        ({"descriptor_names": ["binding_ev", " binding_ev "]}, "descriptor_names_must_be_distinct"),
+        ({"descriptor_values": [[-0.2], [0.1, 0]]}, "must_be_finite_and_rectangular"),
+        ({"descriptor_values": [[-0.2], [-0.2]]}, "descriptor_points_must_be_distinct"),
+        ({"barrier_reference_descriptor": [0]}, "requires_exported_descriptor_point"),
+        ({"steps": params["steps"] * 2}, "step_ids_must_be_distinct"),
+        ({"species_names": ["*", "A*", " A* "]}, "species_must_be_distinct"),
+        ({"coverage_species": ["missing"]}, "coverage_species_must_be_distinct_and_declared"),
+        ({"gas_partial_pressures_bar": {"g": 1, " g ": 0}}, "duplicate_normalized_kinetic_key"),
+        ({"selectivity_products": ["*"]}, "must_be_declared_gas_species"),
+        ({"gas_partial_pressures_bar": {"A*": 1}}, "matching_total"),
+        ({"species_names": ["A*"]}, "step_species_must_be_declared"),
+    ):
+        run({"catmap_export": params | mutation}, reason)
+    params["steps"][0]["reactants"] = {" * ": 1}
+    restored = run(h)
+    assert restored["payload_sha256"] == original["payload_sha256"]
+    assert restored["payload"]["descriptors"]["barrier_reference"] == [-0.2]
+    assert restored["readback"]["scientific_qualification"] == "not_assessed"
 
 
 def test_gas_and_solution_underflow_cannot_silently_switch_off_supply(run):
@@ -167,6 +314,19 @@ def test_neb_gate_and_discrete_image_path_must_support_the_supplied_barriers(run
     run(data, "neb_")
 
 
+def test_neb_declared_image_order_requires_two_endpoints_and_an_interior_saddle(run):
+    r = receipt()
+    data = network(r)
+    assert not run(data)["rates"][-1]["neb_evidence"]["electronic_path_checked"]
+    for ids in (["00", "01"], ["01", "02", "03"], ["00", "02", "01"]):
+        r["image_ids"] = ids
+        run(data, "neb_image_path_identity_mismatch")
+    r["image_ids"] = ["00", "01", "02"]
+    assert not run(data)["rates"][-1]["neb_evidence"]["electronic_path_checked"]
+    r["absolute_energies_ev"] = [-10, -9.2, -9.8]
+    assert run(data)["rates"][-1]["neb_evidence"]["electronic_path_checked"]
+
+
 def test_neb_reverse_electronic_peak_and_thermal_profile_remain_distinct(run):
     r = receipt()
     r.update(image_ids=["00", "01", "02"], absolute_energies_ev=[-4, -3.2, -3.8],
@@ -232,3 +392,128 @@ def test_block_counts_cannot_overdraw_surface_even_if_final_state_is_correct(run
     first[0], second[0] = 0, first[0] + second[0]
     run(dict(data, checkpoint=rehash(cp)), "lattice_checkpoint_state_inventory_mismatch")
     assert run(dict(data, checkpoint=original["checkpoint"]))["windows"] == original["windows"]
+
+
+def test_inventory_event_must_fit_the_recorded_sampling_window_and_competition(run):
+    data = example("spatial_inventory")
+    data["document"].update(equilibration_s=0.2, production_blocks=4)
+    data["options"]["event_budget"] = 1000
+    direct = run(data)
+    checkpoint = direct["checkpoint"]
+    edited = deepcopy(checkpoint)
+    replica = edited["replicas"][0]
+    events = replica["inventory_events"]
+    assert replica["counts"][0][0] == 1
+    assert events[1]["time_s"] < 0.2 < events[2]["time_s"]
+    # Preserve event order and overall exchanges, but move a second
+    # adsorption into an equilibration window with only one recorded.
+    events[2]["time_s"] = (events[1]["time_s"] + 0.2) / 2
+    run(dict(data, checkpoint=rehash(edited)), "invalid_lattice_checkpoint_inventory_event")
+    edited = deepcopy(checkpoint)
+    edited["replicas"][0]["inventory_events"][0]["available_events"] *= 2
+    run(dict(data, checkpoint=rehash(edited)), "invalid_lattice_checkpoint_inventory_event")
+    assert run(dict(data, checkpoint=checkpoint))["windows"] == direct["windows"]
+
+
+def test_invalid_native_phase_or_product_names_recover_without_reusing_state(run):
+    pytest.importorskip("cantera")
+    state = example("cantera-surface-native")["cantera_surface"]
+    for change, failure in (
+        ({"gas_mole_fractions": {"missing": 1}}, "cantera_unknown_gas_species"),
+        ({"surface_coverages": {"missing": 1}}, "cantera_unknown_surface_species"),
+        ({"selectivity_products": ["CO2", " CO2 "]}, "products_must_be_distinct"),
+        ({"selectivity_products": ["PT(S)"]}, "product_must_be_gas_species"),
+        ({"gas_mole_fractions": {"CH4": 0, " CH4 ": 1}}, "duplicate_normalized_kinetic_key"),
+    ):
+        run({"cantera_surface": state | change}, failure)
+    restored = run({"cantera_surface": state})
+    assert restored["temperature_k"] == state["temperature_k"]
+    mapped = example("cantera-pathway")["cantera_mapped"]
+    bad = mapped | {"sensitivity": mapped["sensitivity"] | {"transition_state": "missing"}}
+    run({"cantera_mapped": bad}, "cantera_sensitivity_requires_declared_transition_state")
+    reference = run({"cantera_mapped": mapped})
+    assert reference["comparison"]["max_abs_coverage_difference"] < 1e-9
+    assert reference["comparison"]["max_abs_reservoir_flux_difference_per_site_s"] < 1e-9
+
+
+def test_closed_population_and_descriptor_errors_cannot_change_network_identity(run, invoke):
+    calc = skill_example("chem-reaction-kinetics", FREE, case="fast-isomerization-free-energies")
+    model = dict(example("fast-isomerization"), free_energy=invoke(FREE, calc))
+    for change, reason in (
+        ({"steps": model["steps"] * 2}, "ambiguous_transition_state"),
+        ({"initial": {"A": 1, "B": 0.1}}, "invalid_initial_site_balance"),
+        ({"steps": [model["steps"][0] | {"ts": "another"}]}, "inconsistent_network_states"),
+    ):
+        run(model | change, reason)
+    replay = example("external-kinetics-replay")
+    _, catmap = replay["observations"]
+    for change, reason in (
+        ({"temperature_k": 301}, "incompatible_coverage_context"),
+        ({"species_names": ["A", "A"]}, "incompatible_coverage_context"),
+        ({"descriptor": [3, 4]}, "unique_descriptor_required"),
+        ({"coverage_map": catmap["coverage_map"] + [[[3, 4], [0.7, 0.5]]]},
+         "invalid_observed_site_balance"),
+    ):
+        run(model | {"observations": [catmap | change]}, reason)
+    assert run(model | replay)["coverage"] == run(model)["coverage"]
+
+
+def test_film_couplings_cannot_overwrite_a_column_by_whitespace(run):
+    film = example("film-pathway", "chem-electrocatalysis")
+    baseline = run(film)
+    row = film["lateral_interactions"]["interactions_ev_per_amount"]["X"]
+    row[" X "] = -0.04
+    run(film, "duplicate_normalized_kinetic_key")
+    del row[" X "]
+    assert run(film)["extent_per_site"] == baseline["extent_per_site"]
+    film["lateral_interactions"]["interactions_ev_per_amount"] = [["X", 0.04]]
+    run(film, "interactions_ev_per_amount")
+
+
+def test_vanishing_thermal_energy_is_rejected_before_rate_evaluation(run):
+    net = example("cantera-pathway")["cantera_mapped"]["network"]
+    for record in [*net["species"].values(), *net["steps"]]:
+        record["temperature_k"] = 1e-320
+    run(net, "thermal_energy_out_of_range")
+
+
+def test_steady_review_needs_independent_normalized_initial_conditions(run):
+    net = example("cantera-pathway")["cantera_mapped"]["network"]
+    start = net["initial"]
+    start[" X "] = start.pop("X")
+    review = {"initials": [{"*": 1, "X": 0}], "coverage_tolerance": 1e-6}
+    net["steady_review"] = review
+    run(net, "distinct_initials_required")
+    review["initials"] = [{"*": 0, "X": 0, " X ": 1}]
+    run(net, "duplicate_normalized_kinetic_key")
+    review["initials"] = [{"*": 0, "X": 1}]
+    assert run(net)["steady_review"]["status"] == "consistent_sampled_endpoints"
+
+
+def test_lattice_overrides_must_resolve_to_one_initial_state_per_site(run):
+    h = example("spatial_fixed_potential")
+    lattice = h["document"]["lattice"]
+    lattice["initial_overrides"] = {"0:a": "C", " 0:a ": "*"}
+    run(h, "duplicate_normalized_kinetic_key")
+    lattice["initial_overrides"] = {" 0:a ": "*"}
+    with_override = run(h)
+    lattice["initial_overrides"] = {"0:a": "*"}
+    assert run(h)["windows"] == with_override["windows"]
+
+
+def test_lattice_state_energy_and_chemical_identity_must_be_unique(run):
+    h = example("spatial_native")
+    h["options"] = {"event_budget": 200}
+    model = h["document"]
+    model.update(seeds=[17], equilibration_s=0, end_time_s=1)
+    energies = model["thermodynamics"]["equilibrium_state_grand_energies_ev"]
+    chemistry = model["chemistry"]
+    for table, key in (
+        (energies, "top"), (energies["top"], "C"),
+        (chemistry["surface"], "C"), (chemistry["reservoirs"], "C(g)"),
+    ):
+        table[f" {key} "] = table[key]
+        run(h, "duplicate_normalized_kinetic_key")
+        del table[f" {key} "]
+    result = run(h)
+    assert result["local_detailed_balance"]["equilibrium_state_function"] == "checked"

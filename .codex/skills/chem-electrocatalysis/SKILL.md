@@ -93,6 +93,10 @@ description: Use for electrocatalysis, electrode potentials, adsorption energies
 
 比较平均场与空间模型时，用相同时间窗。可把上面的分步转移网络映射到四个互相独立的位点，固定 0.05 V vs SHE，在 pH 1、0、1、0 下各保持 0.02 s。初态全空，不舍弃预平衡时间。用三态主方程积分得到空位、Hp*、H* 的时间平均占比分别约为 0.09505、0.84872、0.05623。核对平均场各段 `history` 的积分和 kMC 的 `windows.production.coverage`，避免拿末帧覆盖度与整段平均值比较。有限次 kMC 轨迹仍有抽样误差。
 
+重放 `split_che` 时，先把物种、反应两侧和过渡态的标识符按去除首尾空白后的名称逐一匹配。重名会触发 `duplicate_normalized_kinetic_key`。回查计量和占位，避免直接覆盖一项。每个交换电子或质子的步骤都要有对应的转移系数。示例中电子步骤的正逆势垒约为 0.6814317152 和 0.6123788565 eV。反写该步时取参考势垒 0.64 eV 和 α = 0.4，再检查正逆速率互换。接近平衡时，净通量是两个相近通量的差，数值误差应结合两项单向通量的量级判断。同时核对表面总占位为 1、氢和电荷的积分收支接近零。
+
+若改用随电位变化的巨势能数据，参考[动力学 Skill](../chem-reaction-kinetics/SKILL.md) 的 `spatial_fixed_potential`，从同一未移位网络分别计算平均场和格点速率。网格外的电位需要补充同一参考态的原始数据或回到采样区间。插值结果没有验证恒电位条件，不能再叠加 CHE 位移。
+
 ## 分段电位下的净反应量与有限薄膜
 
 先向 `chem_compute_campaign_plan_followups` 传入 `{"task":{"task_family":"microkinetics","schema":"potential_protocol"}}` 核对当前字段。以下合成模型用两个不同的 CO 储库 A、B 表示进料与产物。三段电位依次为 0.05、0.20、0 V vs SHE，每段 3 s。吸附态间存在排斥，过渡态能量随覆盖度变化。末段切断 A 的体相进料，薄膜内的剩余 A 仍可参与反应。电位网格只提供插值，`constant_potential_verified` 保持为 `false`。本例没有独立的质子和电子储库。
