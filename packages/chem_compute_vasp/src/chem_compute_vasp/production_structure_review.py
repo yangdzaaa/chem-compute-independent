@@ -147,7 +147,7 @@ class ProductionVaspStructureReviewRequestResolver:
             subject_path,
             expected_sha256=raw_sha256,
         )
-        semantic = _core_semantic(semantic_record)
+        semantic = semantic_record.to_core_semantic()
         subject_ref = self._artifact_writer.write_artifact(
             content=raw_bytes,
             object_type="structure_review_input",
@@ -235,7 +235,7 @@ class ProductionVaspStructureReviewRequestResolver:
             if source.expected_sha256 is not None and source.expected_sha256 != digest:
                 raise ValueError(f"VASP NEB image hash mismatch:{source.image_id}")
             semantic_record = parse_pymatgen_vasp_semantic(path, expected_sha256=digest)
-            semantic = _core_semantic(semantic_record)
+            semantic = semantic_record.to_core_semantic()
             preflight_images.append((source, path, content, digest, semantic))
 
         preflight_sources = tuple(
@@ -394,8 +394,23 @@ class _DualRenderer:
         ))
         if self.compare(raw_path, raw_sha256, *outputs) != semantic_sha256:
             raise VaspDualRenderBackendError("semantic consensus mismatch")
+        if sha256(raw_path.read_bytes()).hexdigest() != raw_sha256:
+            raise VaspDualRenderBackendError("raw structure input hash drift")
         for receipt, profile in zip((first, second), profiles, strict=True):
-            if receipt.backend_id != profile.backend_id:
+            if receipt.exit_status != "completed":
+                raise VaspDualRenderBackendError("renderer did not complete")
+            if receipt.required_view_ids != profile.required_view_ids:
+                raise VaspDualRenderBackendError("render receipt view roster mismatch")
+            if (
+                receipt.backend_id != profile.backend_id
+                or receipt.backend_version != profile.backend_version
+                or receipt.renderer_id != profile.renderer_id
+                or receipt.renderer_version != profile.renderer_version
+                or receipt.parser_path_id != profile.parser_path_id
+                or receipt.parser_version != profile.parser_version
+                or receipt.render_profile_ref.ref_id != profile.profile_id
+                or receipt.render_profile_ref.ref_type != "render_profile"
+            ):
                 raise VaspDualRenderBackendError("renderer backend identity mismatch")
             if receipt.raw_input_sha256 != raw_sha256:
                 raise VaspDualRenderBackendError("render receipt raw hash mismatch")
@@ -448,6 +463,7 @@ def preview_vasp_geometry(
     subject = _controlled_vasp_structure_path(request.review_subject_locator)
     digest, semantic = _preview_input(subject, expected.get("review_subject"))
     semantic_hash = semantic.core_semantic_sha256()
+    candidate = None
     candidate_hash = None
     if request.input_candidate_locator is not None:
         candidate = _controlled_vasp_structure_path(request.input_candidate_locator)
@@ -472,7 +488,7 @@ def preview_vasp_geometry(
         receipts = renderer.render(subject, digest, semantic_hash, profiles, outputs)
         sheets = tuple((out / "contact-sheet.png").read_bytes() for out in outputs)
         if sha256(subject.read_bytes()).hexdigest() != digest or (
-            request.input_candidate_locator is not None
+            candidate is not None
             and sha256(candidate.read_bytes()).hexdigest() != candidate_hash
         ):
             raise GeometryPreviewError("preview_input_changed_during_render")
@@ -649,6 +665,15 @@ class VaspDualRenderBackend:
             )
             image_receipts = tuple((*ovito_receipts, *pyvista_receipts))
             image_outputs = tuple((*ovito_outputs, *pyvista_outputs))
+            # Earlier images can change while later images render. Do not
+            # publish a path assembled from a superseded set of inputs.
+            for image in request.image_sequence:
+                binding = image.raw_source_binding
+                path = _controlled_vasp_structure_path(binding.logical_path)
+                if sha256(path.read_bytes()).hexdigest() != binding.sha256:
+                    raise VaspDualRenderBackendError(
+                        f"NEB image raw structure hash drift:{image.image_id}"
+                    )
             artifact_refs = (
                 *self._persist_images(request.request_id, image_receipts, image_outputs),
                 *self._persist_images(
@@ -957,30 +982,9 @@ def _validate_semantic_consensus(
     return comparison.canonical_semantic_sha256
 
 
-def _core_semantic(record: StructureSemanticRecord) -> StructureSemantic:
-    constraints: list[tuple[str, tuple[int, ...]]] = []
-    selective = record.selective_dynamics_fixed
-    if selective is not None:
-        for axis, axis_name in enumerate(("x", "y", "z")):
-            indices = tuple(index for index, fixed in enumerate(selective) if fixed[axis])
-            if indices:
-                constraints.append((f"selective_fixed_{axis_name}", indices))
-    return StructureSemantic(
-        periodic=any(record.pbc),
-        pbc=record.pbc,
-        lattice=record.lattice_angstrom,
-        atom_order=record.species,
-        fractional_coordinates=record.wrapped_fractional_coordinates,
-        constraints=tuple(constraints),
-    )
-
-
 def _checked_render_receipt(value: Any) -> RenderBackendReceipt:
     try:
-        checked: RenderBackendReceipt = value.__class__.model_validate(
-            value.model_dump(mode="python")
-        )
-        return checked
+        return RenderBackendReceipt.model_validate(value.model_dump(mode="python"))
     except (AttributeError, TypeError, ValueError) as exc:
         raise VaspDualRenderBackendError("renderer returned an invalid typed receipt") from exc
 

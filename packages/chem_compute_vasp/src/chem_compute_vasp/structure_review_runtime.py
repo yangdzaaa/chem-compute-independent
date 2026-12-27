@@ -52,6 +52,7 @@ def runtime_source_files_for_process(process_id: str) -> tuple[Path, ...]:
         package_dir / "structure_review_profiles.py",
         package_dir / "structure_review_rules.py",
         package_dir / "structure_review_runtime.py",
+        package_dir / "structure_review_vasp_input.py",
     )
 
 

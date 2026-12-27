@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import tempfile
 from collections.abc import Mapping
 from datetime import timedelta
@@ -332,6 +333,21 @@ def _nested_deployment_error_detail(exc: BaseException) -> str | None:
     return ";".join(dict.fromkeys(details))
 
 
+def _require_non_authorizing_result(domain_result: Mapping[str, object]) -> None:
+    boundary_fields = (
+        "execution_authorized",
+        "materialization_permitted",
+        "runner_dispatch_permitted",
+        "scientific_success",
+        "claim_release_performed",
+        "capability_promotion_performed",
+    )
+    if any(domain_result.get(field) is not False for field in boundary_fields):
+        raise StructureReviewDeploymentError(
+            "installed MCP acceptance crossed a prohibited authority boundary"
+        )
+
+
 def _validate_installed_mcp_prepare_response(
     response: Mapping[str, object],
 ) -> dict[str, object]:
@@ -341,9 +357,15 @@ def _validate_installed_mcp_prepare_response(
     )
     if domain_result.get("status") != "prepared_for_codex_review":
         raise StructureReviewDeploymentError("installed MCP prepare result status mismatch")
+    _require_non_authorizing_result(domain_result)
+    if not re.fullmatch("[a-f0-9]{64}", str(domain_result.get("review_packet_sha256"))):
+        raise StructureReviewDeploymentError("installed MCP packet digest is invalid")
     preparation_ref = domain_result.get("preparation_ref")
-    if not isinstance(preparation_ref, dict) or preparation_ref.get("ref_type") != (
-        "vasp_structure_review_preparation"
+    if (
+        not isinstance(preparation_ref, dict)
+        or preparation_ref.get("ref_type") != "vasp_structure_review_preparation"
+        or not isinstance(preparation_ref.get("ref_id"), str)
+        or not preparation_ref["ref_id"].strip()
     ):
         raise StructureReviewDeploymentError("installed MCP preparation ref is invalid")
     reviewer_prompts = domain_result.get("reviewer_prompts")
@@ -357,7 +379,7 @@ def _validate_installed_mcp_prepare_response(
         "vasp_task_family_reviewer",
         "adversarial_consistency_reviewer",
     ]
-    if reviewer_roles != expected_roles:
+    if len(reviewer_prompts) != len(expected_roles) or reviewer_roles != expected_roles:
         raise StructureReviewDeploymentError("installed MCP reviewer roster mismatch")
     if not isinstance(domain_result.get("output_schema"), dict):
         raise StructureReviewDeploymentError("installed MCP output schema is missing")
@@ -387,6 +409,9 @@ def _validate_installed_mcp_prepare_response(
     image_content = [item for item in content[1:] if item.get("type") == "image"]
     if len(image_content) != len(expected_bindings):
         raise StructureReviewDeploymentError("installed MCP image content count mismatch")
+    from chem_compute_vasp.structure_review_rules import inspect_rgba_panel
+    from PIL import Image
+
     observed_bindings: set[tuple[str, str]] = set()
     image_sha256s: list[str] = []
     for item in image_content:
@@ -411,8 +436,16 @@ def _validate_installed_mcp_prepare_response(
             raise StructureReviewDeploymentError("installed MCP image is not a PNG")
         digest = sha256(pixels).hexdigest()
         expected = expected_bindings[key]
-        if digest != expected.get("artifact_sha256") or metadata != expected:
+        if (
+            digest != expected.get("artifact_sha256")
+            or expected.get("media_type") != "image/png"
+            or metadata != expected
+        ):
             raise StructureReviewDeploymentError("installed MCP image evidence mismatch")
+        try:
+            inspect_rgba_panel(pixels)
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+            raise StructureReviewDeploymentError("installed MCP panel is invalid") from exc
         observed_bindings.add(key)
         image_sha256s.append(digest)
     if "__mcp_content__" in json.dumps(router_payload, sort_keys=True):
@@ -449,18 +482,7 @@ def _validate_installed_mcp_finalize_response(
         "structure_review_receipt"
     ):
         raise StructureReviewDeploymentError("installed MCP final receipt ref is invalid")
-    boundary_fields = (
-        "execution_authorized",
-        "materialization_permitted",
-        "runner_dispatch_permitted",
-        "scientific_success",
-        "claim_release_performed",
-        "capability_promotion_performed",
-    )
-    if any(domain_result.get(field) is not False for field in boundary_fields):
-        raise StructureReviewDeploymentError(
-            "installed MCP acceptance crossed a prohibited authority boundary"
-        )
+    _require_non_authorizing_result(domain_result)
     return {
         "status": "pass",
         "outcome": "fail",

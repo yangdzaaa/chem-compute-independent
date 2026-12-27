@@ -29,6 +29,8 @@ def configure_structure_review_service_factory(
 def structure_review_vasp(arguments: JsonDict) -> JsonDict:
     project_root = _structure_review_project_root(arguments)
     request = _structure_review_request(arguments)
+    if "mode" in arguments or "preview_system_kind" in arguments:
+        return _blocked_structure_review_payload(request.request_id, "invalid_review_prepare_mode")
     try:
         factory = _structure_review_service_factory or _structure_review_factory_from_environment()
         service = factory(project_root)
@@ -85,6 +87,7 @@ def structure_review_prepare_vasp(arguments: JsonDict) -> JsonDict:
 def _manual_geometry_preview(request, system_kind: object) -> JsonDict:
     from chem_compute_vasp.production_structure_review import (
         GeometryPreviewError,
+        VaspDualRenderBackendError,
         preview_vasp_geometry,
     )
     from chem_compute_vasp.structure_review_profiles import RenderBackendFailure
@@ -104,6 +107,12 @@ def _manual_geometry_preview(request, system_kind: object) -> JsonDict:
         return _blocked_structure_review_payload(request.request_id, str(exc))
     except SemanticComparisonError as exc:
         return _blocked_structure_review_payload(request.request_id, str(exc).split(":")[0])
+    except VaspDualRenderBackendError as exc:
+        reason = (
+            "preview_input_changed_during_render" if "hash drift" in str(exc)
+            else "preview_render_consensus_failed"
+        )
+        return _blocked_structure_review_payload(request.request_id, reason)
     except RenderBackendFailure as exc:
         # Worker diagnostics can include local paths. Return a bounded reason.
         reason = "geometry_preview_backend_failed"
@@ -237,6 +246,14 @@ def structure_review_finalize_vasp(arguments: JsonDict) -> JsonDict:
     )
     if preparation_ref is None:
         raise ValueError("preparation_ref is required")
+    if (
+        "mode" in arguments
+        or "preview_system_kind" in arguments
+        or preparation_ref.ref_type != "vasp_structure_review_preparation"
+    ):
+        return _blocked_structure_review_finalize_payload(
+            preparation_ref, "invalid_structure_review_preparation_ref"
+        )
     raw_outputs = arguments.get("reviewer_outputs")
     if not isinstance(raw_outputs, list) or len(raw_outputs) != 3:
         raise ValueError("reviewer_outputs must contain exactly three objects")

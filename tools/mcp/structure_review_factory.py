@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -25,6 +26,7 @@ from chem_compute_ops.structure_review_store import (
     Ed25519SigningIdentity,
     PersistentReviewerAuthorityResolver,
     PersistentStructureReviewRequirementResolver,
+    PrivateKeyProtector,
     ReviewerAuthorityPolicy,
     SignedStructureReviewStore,
     StructureReviewAuthorityPolicy,
@@ -597,21 +599,59 @@ def issue_signed_runtime_config(
     return unsigned.model_copy(update={"signature_b64": identity.sign(unsigned.signing_bytes())})
 
 
+def _rollback_new_path(path: Path, created: os.stat_result, content: str | None = None) -> None:
+    # Preserve replacements and any files added to a new directory by another process.
+    with suppress(FileNotFoundError):
+        if not os.path.samestat(path.lstat(), created):
+            return
+        if content is None:
+            with suppress(OSError):
+                path.rmdir()
+        elif sha256(path.read_bytes()).hexdigest() == content:
+            path.unlink()
+
+
+@contextmanager
+def create_runtime_identity(
+    identity_path: Path, config_path: Path, *, protector: PrivateKeyProtector, now: datetime,
+) -> Iterator[Ed25519SigningIdentity]:
+    """Roll back only this new identity if ACL or config publication fails."""
+    with ExitStack() as rollback:
+        for directory in (identity_path.parent, config_path.parent):
+            directory.mkdir(mode=0o700)
+            rollback.callback(_rollback_new_path, directory, directory.lstat())
+        identity = Ed25519SigningIdentity.create(
+            identity_path, protector=protector, clock=lambda: now,
+        )
+        digest = sha256(identity_path.read_bytes()).hexdigest()
+        rollback.callback(_rollback_new_path, identity_path, identity_path.lstat(), digest)
+        yield identity
+        rollback.pop_all()
+
+
 def write_signed_runtime_config(
     path: Path,
     document: SignedStructureReviewRuntimeConfig,
     *,
     replace: bool = False,
 ) -> None:
+    if path.is_symlink():
+        raise FileExistsError("runtime config must not be a symbolic link")
     path = path.resolve(strict=False)
     data = _canonical_json_bytes(document.model_dump(mode="json")) + b"\n"
     path.parent.mkdir(parents=True, exist_ok=True)
     if not replace:
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
+        created = os.fstat(descriptor)
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except BaseException:
+            if path.exists() and os.path.samestat(path.lstat(), created):
+                path.unlink()
+            raise
         return
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     if temporary.exists():

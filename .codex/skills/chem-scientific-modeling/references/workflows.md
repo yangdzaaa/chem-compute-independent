@@ -10,7 +10,7 @@
 {"server":"structure","tool":"structure_run_atomsk","arguments":{"workdir":"/project/copper","args":["--create","fcc","3.60","Cu","-duplicate","2","1","1","POSCAR"],"expected_outputs":["POSCAR"],"timeout_seconds":30}}
 ```
 
-Atomsk 可能遇到参数错误仍返回退出码 0。检查 `status` 和每项 `artifacts`，确认全部预期文件在本次运行中生成且非空。缺件或读回不符时，先核对晶格常数、元素、复制数和输出名，再用空目录重试。
+在已创建的绝对路径 `workdir` 内为每个输出指定未占用的文件名。`--create` 必须列出 `expected_outputs`，同名文件和符号链接会触发 `local_output_exists`。不使用覆盖选项。其他命令若未声明输出，只能证明进程状态。Atomsk 可能遇到参数错误仍返回退出码 0。检查 `status` 和每项 `artifacts`，确认全部预期文件在本次运行中生成且非空。`atomsk_reported_error` 表示程序报告错误，`atomsk_expected_output_missing_or_empty` 表示无法确认有效新文件。保留残留文件，核对晶格常数、元素、复制数和输出名，再用空目录重试。
 
 ## 单结构几何预览
 
@@ -25,6 +25,10 @@ Atomsk 可能遇到参数错误仍返回退出码 0。检查 `status` 和每项 
 成功时 `status=geometry_preview`，核对 `geometry` 中的哈希、元素计数、全冻结及部分冻结行数，并查看两张四视图 PNG。两张图从左至右、从上至下均为 TOP、SIDE-U、SIDE-V、OBLIQUE。检查 CO 顶视遮挡时，`geometry.occlusions_by_view` 给出各方向完全被遮住的中心探测区数量，以及前 24 对零基行号 `[被遮挡行,前景行]`。投影按实际折回后的晶胞计算。用侧视、斜视和原始坐标交叉核对。前景缺失、裁切、解析分歧或渲染失败时，保留原构型，按阻断原因检查输入、环境与图像。
 
 预览的 `qualification_ceiling=unsigned_geometry_only`。它不创建审查准备记录或签名凭据，无法证明收敛、放行结构或授权执行。需要正式审查时另用默认 `authority_review` 流程，去掉预览参数。配置缺失时保留阻断，恢复受信配置后重新准备并按审查流程独立复核。
+
+单结构正式准备成功会返回 `prepared_for_codex_review`，应包含同一审查包的 `preparation_ref`、三份独立审阅提示和两个后端各四张 PNG。预览的联系图和哈希不能充当这一引用。若后端版本、视角、图像摘要或源文件变化，保留已有证据，核对原子顺序和当前文件后重新准备。不要提交预览引用或代填审核结果。
+
+部署检查受阻时，先核对安装清单、受保护身份和设置文件的完整性。初次配置失败只回退本次尚未发布的身份和新建空目录。发现已存在的身份或设置时，不删除、不覆盖，按既有部署流程核对原绑定后再更新。运行时恢复后仍需从受信存储重新核验准备记录，缺少评审意见不能放行。
 
 ## Cu(111) 和 CO
 
