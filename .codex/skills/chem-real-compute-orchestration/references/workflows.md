@@ -1,5 +1,28 @@
 # Chem Compute operations and executable examples
 
+## Recover observation and ambiguous submissions
+
+Keep one authorized remote root throughout staging, transfer and recovery.
+If a submission disconnects, check `scheduler_submit_outcome_known`,
+`scheduler_submission_confirmed`, `resubmission_permitted` and the script
+hash, then use `chem_compute_project_reconcile` against the original task.
+On a transfer conflict preserve the verified copy and check the source again.
+After a cancellation request, `cancel_requested` and `cancel_unconfirmed`
+require scheduler reconciliation. Never repeat the request on that evidence.
+PBS requires the full server-qualified job ID, the original
+`Jobs[job_id].ctime` from JSON qstat as `pbs_ctime`, a matching physical
+working directory and authorization. Check the terminal state before any
+authorized task-specific scratch cleanup. Verify `cleanup_confirmed`.
+
+For an expired, incomplete monitor with `completion_reason=deadline_reached`,
+verify the task bindings and recover the same monitor with a new duration in
+seconds. Use at least 60 seconds and one poll interval, at most 604800 seconds.
+This keeps past events and resumes observation only.
+
+```json mcp=chem_compute_background_monitor case=renew_expired_observation
+{"action":"recover","project_root":"/project","monitor_id":"monitor.test","max_seconds":86400}
+```
+
 ## Use the selected VASP structure
 
 Use `input_path` for the exact structure, including a relaxation's CONTCAR.

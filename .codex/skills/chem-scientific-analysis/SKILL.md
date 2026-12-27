@@ -5,6 +5,10 @@ description: Analyze Chem Compute source-bound electronic structure, charges, bo
 
 # Source-bound scientific analysis
 
+Phonopy 返回 `ambiguous_frequency_source` 时，从 `candidates` 核实采样来源后指定 `frequency_file`。
+遇到 `missing_frequencies` 或 `invalid_frequencies`，先查摘要中的 `path`、`source_sha256`、
+`frequency_count` 和 `invalid_records`。虚频数缺测时无法判断振动稳定性。
+
 自由能交接使用同一方法和温度下的三个带符号 eV 分量。下面的演示按 1/2 H₂ 平衡 H，结果应为 −0.08 eV。替换为实算来源后再用于研究。参考项的能量已含符号，不能按计量系数再次加权。显式传入的行内参考系数应与顶层一致。
 
 ```json mcp=chem_compute_project_free_energy case=signed_components

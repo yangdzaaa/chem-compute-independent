@@ -27,6 +27,8 @@ def background_monitor_tools() -> list[ToolSpec]:
                 "without a user menu; auto records its effective choice. For action=start, always pass "
                 "the exact project_root, target, job_ids, and (for VASP mode) remote_root plus workdirs "
                 "under that root; monitor_id is returned for later actions. update preserves ID, deadline and bindings. "
+                "For a deadline-expired incomplete observation, recover with an explicit max_seconds "
+                "to renew the same monitor. This does not extend job time or submit a job. "
                 "Chinese wake messages put readable progress and next steps first and tool references below. status "
                 "returns trend_sample_counts and latest_snapshot_ref for direct action=snapshot use. "
                 "Event snapshot_refs are SHA-256 verified. "
@@ -65,7 +67,9 @@ def background_monitor_tools() -> list[ToolSpec]:
                     "workdirs": {"type": "array", "items": {"type": "string"}, "maxItems": MAX_WORKDIRS, "uniqueItems": True},
                     "poll_seconds": {"type": "integer", "minimum": 15, "maximum": MAX_POLL_SECONDS, "default": 180},
                     **notification_schema(),
-                    "max_seconds": {"type": "integer", "minimum": 60, "maximum": MAX_RUNTIME_SECONDS, "default": 86400},
+                    "max_seconds": {"type": "integer", "minimum": 60, "maximum": MAX_RUNTIME_SECONDS,
+                                    "description": "Start defaults to 86400. Recovery of an expired monitor "
+                                                   "requires an explicit duration at least as long as poll_seconds."},
                     "stall_after": {
                         "type": "integer",
                         "minimum": 3,

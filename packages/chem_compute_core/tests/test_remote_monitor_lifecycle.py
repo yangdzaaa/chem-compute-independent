@@ -415,7 +415,9 @@ def test_expired_observer_extends_only_its_observation_window(transport, monkeyp
         phase.write_text("reconnect")
         try:
             before = time.time()
-            resumed = recover(7, max_seconds=day)
+            renewal = skill_example("chem-real-compute-orchestration", tool, case="renew_expired_observation")
+            assert renewal["action"] == "recover" and renewal["max_seconds"] == day
+            resumed = recover(7, max_seconds=renewal["max_seconds"])
             assert resumed["status"] == "recovered", resumed
             assert resumed["monitor_id"] == state["monitor_id"] and not resumed["remote_job_changed"]
             _wait_for(lambda: background._read_state(directory)["status"] == "completed")

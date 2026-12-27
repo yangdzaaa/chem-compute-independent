@@ -1,5 +1,18 @@
 # Chem Compute shared scientific execution
 
+For `chem_compute_mp_fetch_many`, supply at most 100 comma-separated identifiers per call.
+For local and WSL commands, use nonempty output paths and pass verification targets
+as paths or pytest node IDs. On `missing_input`, verify that Ruff has input files
+and compileall has Python sources. Use an absolute project or sandbox workdir for
+`repair_verify_bundle`. Check `wsl_list_commands.launcher_available` before WSL use.
+Pass one of code, script or module to `wsl_run_python`. Relative output paths refer
+to the Linux workdir. Check partial results and missing artifacts separately.
+
+Use `anchor_id` for exact legacy anchor lookups and `query` for text search.
+On `character_limit_reached`, reread from `end_line` or expand the character
+limit to recover a truncated final line. Narrow public search terms when the
+configuration preview reaches its five-match limit.
+
 ### Preview a recovered log locally
 
 For a downloaded VASP or Gaussian text log, select `backend=local` explicitly. The local tail reader limits bytes and returns the last requested lines. Check `truncated` before interpreting the first returned line. Missing files and non-regular files block preview. The default backend is remote. Use the parser and qualification tools to assess completion and convergence.

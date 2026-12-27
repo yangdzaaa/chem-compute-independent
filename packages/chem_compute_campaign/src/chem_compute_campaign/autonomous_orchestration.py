@@ -189,6 +189,16 @@ def _step_succeeded(step: AutonomousToolStep, recorded: AutonomousStepResult) ->
     stage_receipt = _workflow_stage_receipt(recorded.result)
     if stage_receipt is not None:
         return str(stage_receipt.get("state") or "").lower() == "completed"
+    if recorded.status == "prepared":
+        # Native project adapters bind the input identity during preparation.
+        # An inspection-only or incomplete preparation has no submission authority.
+        return (
+            step.tool_name == "chem_compute_project_prepare"
+            and recorded.result.get("can_submit") is True
+            and recorded.result.get("prepare_executed") is True
+            and bool(recorded.result.get("input_identity"))
+            and not recorded.result.get("blockers")
+        )
     successful = {"ok", "completed", "submitted", "running", "planned"}
     if step.stage_kind in {"monitor", "collect"}:
         successful.add("collected")

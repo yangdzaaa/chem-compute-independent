@@ -119,7 +119,7 @@ def materials_project_router_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
         ToolSpec(
             name="chem_compute_mp_fetch_many",
             description=(
-                "Fetch up to 100 Materials Project entries by comma-separated IDs, formulas, "
+                "Fetch Materials Project entries for at most 100 comma-separated IDs, formulas, "
                 "or chemical systems."
             ),
             input_schema=object_schema(
@@ -1382,6 +1382,10 @@ def real_run_tools(_handlers, native_output_definitions, native_output_schema, s
                     "target": {"type": "string"},
                     "scheduler": {"type": "string"},
                     "job_id": {"type": "string"},
+                    "pbs_ctime": {
+                        "type": "string", "minLength": 1,
+                        "description": "Original PBS creation time reported for this exact job by qstat -f -F json.",
+                    },
                     "authorization_ticket": {"type": "string"},
                     "authorization_ticket_path": {"type": "string"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 7200},

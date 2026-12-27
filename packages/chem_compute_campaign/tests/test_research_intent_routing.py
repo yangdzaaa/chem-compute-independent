@@ -126,3 +126,39 @@ def test_read_only_status(q):
     assert step.tool_name == "chem_compute_project_status"
     assert step.arguments["task_id"] == "current"
     assert step.arguments["include_progress"] is ("Slurm" not in q)
+
+
+@pytest.mark.parametrize("ready", [True, False, None, "true", 1])
+def test_only_verified_native_prepare_can_enter_submission(ready):
+    from chem_compute_campaign.autonomous_orchestration import orchestrate_autonomous_research
+
+    request = AutonomousResearchRequest(
+        research_question="用 ORCA 做一个单点能",
+        available_resources={"engine": "orca", "input_path": "water.inp",
+                             "project_root": "/project", "project_lease_path": "/scope"},
+        execute_requested=True,
+    )
+    planned = build_autonomous_research_plan(request)
+    assert planned.steps[0].arguments["task_family"] == "single_point"
+    seen = []
+
+    def invoke(name, args):
+        assert args["engine"] == "orca"
+        assert ("project_lease_path" in args) == (name != "chem_compute_project_status")
+        seen.append(name.removeprefix("chem_compute_project_"))
+        return {
+            "prepare": {"status": "prepared", "can_submit": ready, "prepare_executed": True,
+                        "input_identity": {"water.inp": {"sha256": "a" * 64}}},
+            "submit": {"status": "submitted", "job_id": "50"},
+            "status": {"status": "completed"},
+            "collect": {"status": "collected"},
+            "analyze": {"status": "ok"},
+        }[seen[-1]]
+
+    receipt = orchestrate_autonomous_research(request.model_copy(update={"steps": planned.steps}), invoke)
+    if ready is True:
+        assert seen == ["prepare", "submit", "status", "collect", "analyze"]
+        assert receipt.status == "completed"
+    else:
+        assert seen == ["prepare"]
+        assert receipt.status != "completed"
