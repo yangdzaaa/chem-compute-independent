@@ -1,6 +1,6 @@
 import { InputDialog } from "@jupyterlab/apputils";
 import { WorkbenchApi, errorText } from "./api";
-import { formatDiagnostic, formatDuration, formatLocalTime, formatMonitor, formatResource, formatSource, formatStatus, formatText, operationFeedback, rawValue, taskActionReason } from "./task-presentation";
+import { formatDiagnostic, formatDuration, formatForceProgress, formatLocalTime, formatMonitor, formatResource, formatSource, formatStatus, formatText, operationFeedback, rawValue, taskActionReason } from "./task-presentation";
 
 type Task = Record<string, any>;
 const actions = [
@@ -201,6 +201,8 @@ export class TasksPane {
       ["退出码", observation.exit_code], ["程序进度及来源", task.progress || observation.progress],
       ["查询 / 失败诊断", formatDiagnostic(task.failure || task.diagnostics || observation.error || queryDiagnostics), task.failure || task.diagnostics || observation.error || queryDiagnostics]
     ];
+    const force = formatForceProgress(task);
+    if (force) schedulerFields.push(["OUTCAR 受力", force, task.scientific_progress ?? task.progress]);
     const absentField = ([label, value]: [string, unknown, unknown?]) => {
       const displayed = /资源|用量/.test(label) ? formatResource(value) : missing(value);
       return /^未提供(?:\s*\/\s*未提供)*$/.test(displayed);

@@ -1109,6 +1109,7 @@ def build_remote_vasp_monitor_snapshot_script(
         if adaptive_sampling:
             controller, accounting = job_commands[-2:]
             job_commands[-2:] = [controller,
+                *([f"monitor_force_job {quote_linux(job_id)}"] if include_convergence_evidence else []),
                 "monitor_active=0; "
                 'if [[ " $payload " =~ [[:space:]]JobState=(PENDING|RUNNING|CONFIGURING|COMPLETING)[[:space:]] ]]; then '
                 'monitor_active=1; if [[ " $payload " == *" JobState=PENDING "* '
@@ -1122,8 +1123,9 @@ def build_remote_vasp_monitor_snapshot_script(
         progress = cluster.build_remote_vasp_progress_script(
             [workdir], lines, remote_root=_MONITOR_ROOT.get(), include_loop_timing=True,
         )
-        if include_convergence_evidence and not include_parser_files and not include_structure_files:
-            # Keep the combined convergence and NEB readers within the transport limit.
+        if include_convergence_evidence and not adaptive_sampling and not include_parser_files and not include_structure_files:
+            # Adaptive batches compress the script as a whole so repeated
+            # progress readers can share the same compression dictionary.
             progress = _compressed_shell_script(progress)
         commands.append(
             _emit_command(
@@ -1155,7 +1157,7 @@ def build_remote_vasp_monitor_snapshot_script(
             command = "\n".join([
                 *_guarded_workdir_prefix(workdir),
                 "if command -v python3 >/dev/null 2>&1; then",
-                f"  {_convergence_reader()} {quote_linux(workdir)}",
+                f'  {_convergence_reader()} {quote_linux(workdir)} "${1:-}"',
                 "else",
                 "  printf '%s\\n' " + quote_linux(json.dumps({
                     "schema": "chem.compute.vasp.monitor-convergence.v1", "workdir": workdir,
@@ -1163,7 +1165,11 @@ def build_remote_vasp_monitor_snapshot_script(
                 })),
                 "fi",
             ])
-            commands.append(_emit_command("convergence", workdir, "convergence_evidence_unavailable", command))
+            frame = _emit_command("convergence", workdir, "convergence_evidence_unavailable", command)
+            if adaptive_sampling:
+                commands.append(f"monitor_force_mode {quote_linux(workdir)}")
+                frame += ' _ "$force_mode"'
+            commands.append(frame)
         if adaptive_sampling:
             commands[start:] = [f"if monitor_workdir_pending {quote_linux(workdir)}; then",
                 f"emit_monitor_skip progress {quote_linux(workdir)}",
@@ -1171,6 +1177,30 @@ def build_remote_vasp_monitor_snapshot_script(
                 *([f"emit_monitor_skip convergence {quote_linux(workdir)}"] if include_convergence_evidence else []),
                 "else", *commands[start:], "fi"]
     commands = [*shared_commands, *job_commands, *commands] if adaptive_sampling else [*commands, *shared_commands, *job_commands]
+    if adaptive_sampling and include_convergence_evidence:
+        # A polled directory alone does not establish which live job owns the inputs.
+        commands.insert(0, r"""
+force_dirs=()
+monitor_force_job() {
+    [[ $status == observed && "$payload" != *$'\n'* ]] || return
+    if [[ $1 == *_* ]]; then
+        [[ " $payload " == *" ArrayJobId=${1%_*} "* && " $payload " == *" ArrayTaskId=${1#*_} "* ]] || return
+    else
+        [[ " $payload " == *" JobId=$1 "* ]] || return
+    fi
+    [[ " $payload " =~ [[:space:]]StartTime=[0-9]{4}-[0-9]{2}-[0-9]{2}T ]] || return
+    [[ " $payload " =~ [[:space:]]JobState=(RUNNING|COMPLETING)[[:space:]] ]] || return
+    [[ " $payload " =~ [[:space:]]WorkDir=([^[:space:]]+) ]] && force_dirs+=("${BASH_REMATCH[1]}")
+}
+monitor_force_mode() {
+    local dir matches=0
+    force_mode=
+    for dir in "${force_dirs[@]}"; do
+        if [[ $dir == "$1" ]]; then ((matches+=1)); fi
+    done
+    if (( matches == 1 )); then force_mode=background; fi
+}
+""")
     if workdirs:
         commands.insert(0, "tail_reader=" + quote_linux(_guarded_tail_script(lines)))
     if workdirs and not include_parser_files and not include_structure_files:
@@ -1179,11 +1209,11 @@ def build_remote_vasp_monitor_snapshot_script(
         # Native follow-up evidence is compared with the status-only UTC receipt.
         commands.insert(0, "export TZ=UTC0 SLURM_TIME_FORMAT=standard")
     script = _framed_script(commands, source_timeout_seconds, convergence_timeout_seconds)
-    if (include_convergence_evidence and len(workdirs) == 1 and not job_ids
+    if (include_convergence_evidence and workdirs and (adaptive_sampling or (len(workdirs) == 1 and not job_ids))
             and len(quote_linux(script).encode("utf-8")) + _MONITOR_COMMAND_RESERVE
             > MONITOR_REMOTE_COMMAND_MAX_CHARS):
-        # A single long path cannot be split further. Reuse the convergence
-        # transport without changing the per-source timeout or path guards.
+        # Keep the controller and its workdir together for active-force reads.
+        # A single long path cannot be split further either.
         return _compressed_shell_script(script)
     return script
 

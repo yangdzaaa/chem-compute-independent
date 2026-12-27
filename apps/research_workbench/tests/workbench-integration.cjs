@@ -42,6 +42,13 @@ const taskTimestamp = "2026-11-25T14:08:39.538640+00:00";
 const projects = [projectId, secondProjectId].map((id, index) => ({ id, name: `隔离集成项目 ${index + 1}`, root: `/stage-0-memory-mock/project-${index + 1}`, engines: ["vasp", "gaussian"], capabilities: { task_actions: ["check", "prepare", "submit", "status", "logs", "collect", "analyze", "reconcile", "recover"] } }));
 const unavailableProjects = [1, 2].map(index => ({ id: `historical-${index}`, name: `旧项目 ${index}`, root: `/stage-0-memory-mock/removed-${index}`, availability: "unavailable", error: "directory_removed" }));
 const task = { task_id: "ui-fixture", title: "阶段0任务", engine: "vasp", status: "prepared", updated_at: taskTimestamp, input_revision: "rev-stage-0", can_submit: true, check_stale: false, check: { status: "passed" }, scientific_qualification: "not_evaluated", job_id: "42", scheduler: { state: "RUNNING", job_id: "42", partition: "fixture", source: "mock scheduler", observed_at: taskTimestamp, stale: false, requested: { cpus: 8, nodes: 1, partition: "fixture", max_ntasks: 8, whole_node: false, max_walltime_minutes: 60 }, allocated: { cpus: 4, nodes: 1 }, elapsed: "00:00:03", time_limit: "00:01:00" }, monitor: { status: "running", deadline: null, stale: false }, logs: { source: "mock-output", truncated: true, observed_at: now(), text: "fixture log only" } };
+task.scientific_progress = {
+  job_id: "42", workdir: "/fixture/h2", sampled_at: taskTimestamp,
+  max_force_ev_per_ang: 3, max_force_atom_1based: 1, active_max_force_ev_per_ang: .01, active_max_force_atom_1based: 2,
+  force_threshold_ev_per_ang: .03, force_to_threshold_ratio: 1 / 3, latest_force_block_complete: true,
+  active_force_trend: { label: "down", recent_ev_per_ang: [.12, .09, .06, .03, .01] },
+};
+const forceText = /活动方向最大力 0\.01 eV\/Å（原子 2）.*力阈值 0\.03 eV\/Å（0\.3333 倍）.*近 5 步.*下降.*原始最大力 3 eV\/Å（原子 1，含固定原子）/;
 let geometry = { symbols: ["Si", "O"], positions: [[0, 0, 0], [1.5, 1.5, 1.5]], cell: [[3, 0, 0], [0, 3, 0], [0, 0, 3]], pbc: [true, true, true], site_ids: ["site:0", "site:1"] };
 function model(filename, content = true) {
   if (directories.has(filename)) {
@@ -282,6 +289,7 @@ async function run() {
     assert.match(cardText, /节点 1/);
     assert.match(cardText, /最多任务数 8/);
     assert.match(cardText, /分区 fixture/);
+    assert.match(cardText, forceText);
     assert.match(cardText, /(?:最长)?时限 1 小时/);
     assert.match(cardText, /2026[\/.-]11[\/.-]25/);
     assert.match(cardText, /09:08/);
@@ -730,6 +738,7 @@ async function run() {
     const taskDetails = page.locator(".wb-workspace:not([hidden]) .wb-task-body");
     const detailFields = await taskDetails.locator("dl").allInnerTexts();
     const detailsText = detailFields.join("\n");
+    assert.match(detailsText, forceText);
     assert.match(detailsText, /未提供/);
     assert.match(detailsText, /运行中/);
     assert.match(detailsText, /CPU 8/);
