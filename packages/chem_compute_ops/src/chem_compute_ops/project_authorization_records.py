@@ -15,6 +15,17 @@ import yaml
 from chem_compute_core.runtime_support import JsonDict, optional_string
 
 from chem_compute_ops.project_authorization_scope import is_unlimited_slurm_time
+from chem_compute_ops.remote_artifact_manifest import _reject_constant, _unique_object
+
+
+def _execution_line(line: str) -> JsonDict:
+    try:
+        row = json.loads(line, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+    except RecursionError as exc:
+        raise ValueError("execution_record_invalid") from exc
+    if not isinstance(row, dict) or not line.endswith("\n") or not isinstance(row.get("run_id"), str):
+        raise ValueError("execution_record_invalid")
+    return row
 
 
 def record_scheduler_outcome(recorder: Any, arguments: JsonDict) -> JsonDict:
@@ -115,23 +126,30 @@ def record_project_execution(arguments: JsonDict) -> JsonDict:
         with project_file_lock(record_path):
             if record_path.is_symlink():
                 return {"status": "denied", "blockers": ["project_execution_log_symlink"]}
-            if event != "started":
-                if not record_path.exists() or not record_path.is_file():
-                    return {"status": "denied", "blockers": ["project_execution_started_event_required"]}
-                started_record = None
-                terminal_found = False
+            started_record = None
+            terminal_found = False
+            if record_path.exists():
+                if not record_path.is_file():
+                    return {"status": "denied", "blockers": ["project_execution_log_not_regular"]}
                 with record_path.open(encoding="utf-8") as handle:
                     for existing_line in handle:
                         try:
-                            existing = json.loads(existing_line)
-                        except json.JSONDecodeError:
+                            existing = _execution_line(existing_line)
+                        except ValueError:
                             return {"status": "denied", "blockers": ["project_execution_log_invalid"]}
-                        if not isinstance(existing, dict) or existing.get("run_id") != record["run_id"]:
+                        if existing.get("lease_id") != lease_id:
+                            return {"status": "denied", "blockers": ["project_execution_log_invalid"]}
+                        if existing["run_id"] != record["run_id"]:
                             continue
+                        if event == "started" or existing.get("event") == "observed":
+                            return {"status": "denied", "blockers": ["execution_record_run_id_conflict"]}
                         if existing.get("event") == "started":
+                            if started_record is not None:
+                                return {"status": "denied", "blockers": ["execution_record_run_id_conflict"]}
                             started_record = existing
                         if existing.get("event") in {"completed", "failed"}:
                             terminal_found = True
+            if event != "started":
                 if started_record is None:
                     return {"status": "denied", "blockers": ["project_execution_started_event_required"]}
                 if terminal_found:
@@ -618,14 +636,16 @@ def authorization_record_execution(arguments: JsonDict) -> JsonDict:
 
     reused = False
     with project_file_lock(record_path):
+        if record_path.exists() and not record_path.is_file():
+            return {"status": "denied", "blockers": ["execution_record_invalid"]}
         if execution_source == "ssh_fallback" and (task_id or project_lease_path) and record_path.is_file():
             with record_path.open(encoding="utf-8") as handle:
                 for line in handle:
                     try:
-                        existing = json.loads(line)
-                    except json.JSONDecodeError:
+                        existing = _execution_line(line)
+                    except ValueError:
                         return {"status": "denied", "blockers": ["execution_record_invalid"]}
-                    if not isinstance(existing, dict):
+                    if project_lease_path and existing.get("lease_id") != record["lease_id"]:
                         return {"status": "denied", "blockers": ["execution_record_invalid"]}
                     if existing.get("run_id") != record["run_id"]:
                         continue
@@ -633,7 +653,6 @@ def authorization_record_execution(arguments: JsonDict) -> JsonDict:
                         return {"status": "denied", "blockers": ["execution_record_run_id_conflict"]}
                     record = existing
                     reused = True
-                    break
         if not reused:
             with record_path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(record, ensure_ascii=False) + "\n")

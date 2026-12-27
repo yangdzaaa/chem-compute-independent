@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from chem_compute_core.contracts import ComputeAuthorization
+from chem_compute_ops.production_submission_staging import UploadNotStarted
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -156,7 +157,8 @@ class _Uploader:
         self.calls.append((remote_workdir, relative_path))
         if self.fail_once_label == relative_path:
             self.fail_once_label = None
-            return ops.RemoteCommandResult(
+            # This transport rejects the request before touching the destination.
+            return UploadNotStarted(
                 return_code=1,
                 stderr="fixture upload interrupted",
             )

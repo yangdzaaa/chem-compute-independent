@@ -521,18 +521,20 @@ def authorization_create_project_lease(arguments: JsonDict) -> JsonDict:
     if end_value:
         try:
             expires_at = parse_timestamp(end_value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             expires_at = None
         if expires_at is None or expires_at.tzinfo is None:
             raise AuthorizationTicketRootPolicyError("project_lease_end_invalid")
         ttl_seconds = int((expires_at - created_at).total_seconds())
     else:
         assert ttl_value is not None
+        if type(ttl_value) is not int and not isinstance(ttl_value, str):
+            raise AuthorizationTicketRootPolicyError("project_lease_ttl_invalid")
         try:
             ttl_seconds = int(ttl_value)
-        except (TypeError, ValueError) as error:
+            expires_at = created_at + timedelta(seconds=ttl_seconds)
+        except (TypeError, ValueError, OverflowError) as error:
             raise AuthorizationTicketRootPolicyError("project_lease_ttl_invalid") from error
-        expires_at = created_at + timedelta(seconds=ttl_seconds)
     if not 1 <= ttl_seconds <= PROJECT_LEASE_MAX_TTL_SECONDS:
         raise AuthorizationTicketRootPolicyError("project_lease_ttl_invalid")
     target = str(arguments["target"]).strip()
@@ -707,13 +709,12 @@ def authorization_check_project_lease(arguments: JsonDict) -> JsonDict:
     if expires_at is not None and expires_at.tzinfo is None:
         raise AuthorizationTicketRootPolicyError("project_lease_invalid")
     revoked = bool(lease.get("revoked_at"))
-    expired = expires_at is None or now > expires_at
+    expired = expires_at is None or now >= expires_at
     target = optional_string(arguments.get("target"))
     engine = optional_string(arguments.get("engine"))
     operation = optional_string(arguments.get("operation"))
-    remote_paths = [
-        str(value) for value in arguments.get("remote_paths") or [] if optional_string(value)
-    ]
+    raw_paths = arguments.get("remote_paths", [])
+    remote_paths = raw_paths if _valid_scope_names(raw_paths) else []
     target_allowed = not target or str(lease.get("target")) in {target, "any", "*"}
     engine_allowed = not engine or engine.lower() in {
         str(item).lower() for item in lease.get("engines") or []
@@ -734,9 +735,9 @@ def authorization_check_project_lease(arguments: JsonDict) -> JsonDict:
         blockers.append("project_lease_operation_not_allowed")
     remote_root = optional_string(lease.get("remote_root"))
     remote_path_allowed = True
-    if any(
-        not normalize_path_text(value).startswith("/")
-        or ".." in PurePosixPath(normalize_path_text(value)).parts
+    if not _valid_scope_names(raw_paths) or any(
+        not value.startswith("/") or ".." in PurePosixPath(value).parts
+        or any(c in value for c in "\\\0\r\n")
         for value in remote_paths
     ):
         remote_path_allowed = False
@@ -750,9 +751,9 @@ def authorization_check_project_lease(arguments: JsonDict) -> JsonDict:
     if remote_paths and not remote_root:
         remote_path_allowed = False
         blockers.append("project_lease_remote_root_missing")
-    elif remote_root:
+    elif remote_root and remote_path_allowed:
         remote_path_allowed = all(
-            path_in_scope(normalize_path_text(path), normalize_path_text(remote_root))
+            path_in_scope(path, remote_root)
             for path in remote_paths
         )
         if not remote_path_allowed:
@@ -762,6 +763,8 @@ def authorization_check_project_lease(arguments: JsonDict) -> JsonDict:
     if isinstance(resources, dict):
         resource_scope = evaluate_resource_scope(lease, resources)
         blockers.extend(resource_scope["blockers"])
+    elif resources is not None:
+        blockers.append("authorization_resource_scope_invalid")
     expected_artifacts = arguments.get("expected_artifacts")
     artifact_scope = {"request": [], "allowed": lease.get("expected_artifacts") or [], "blockers": []}
     if expected_artifacts is not None:
@@ -1033,9 +1036,9 @@ def issue_project_operation_ticket(
     ticket_path = assert_confined_ticket_path(
         ticket_root / f"{ticket_id}.yaml", approved_root=ticket_root
     )
-    if not ticket_path.exists():
+    def projected_ticket() -> JsonDict:
         now = datetime.now(UTC)
-        ticket = {
+        return {
             "schema_version": "chem.compute.internal-operation-ticket.v1",
             "status": "authorized",
             "authorization_id": ticket_id,
@@ -1064,12 +1067,29 @@ def issue_project_operation_ticket(
             "created_at": now.isoformat().replace("+00:00", "Z"),
             "expires_at": lease.get("expires_at"),
         }
+
+    ticket = projected_ticket()
+    if not ticket_path.exists():
         try:
             _publish_authorization(ticket_path, ticket)
         except FileExistsError:
             # Concurrent derivations of the same content-addressed operation share one ticket.
             if not ticket_path.is_file():
                 raise
+    # An existing name (including a concurrent winner) is not evidence that
+    # its scope is still the one just authorized. Preserve damaged originals.
+    try:
+        cached = _read_authorization(ticket_path, "authorization_ticket_invalid")
+        issued = parse_timestamp(str(cached.get("created_at") or ""))
+        if (
+            issued is None or issued.tzinfo is None or issued > datetime.now(UTC)
+            or json.dumps({**cached, "created_at": ticket["created_at"]}, sort_keys=True, allow_nan=False)
+            != json.dumps(ticket, sort_keys=True, allow_nan=False)
+        ):
+            raise ValueError("internal ticket binding mismatch")
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        return {**checked, "status": "denied", "mode": "project_lease_internal_ticket",
+                "action": action, "blockers": ["authorization_ticket_invalid"], "ticket_path": None}
     return {
         **checked,
         "status": "authorized",
@@ -1249,12 +1269,12 @@ def validate_authorization_ticket_scope(
         blockers.append("authorization_command_not_allowed")
 
     scope_text = ticket_scope_text(ticket)
-    requested_paths = [
-        normalize_path_text(path_value) for path_value in remote_paths or [] if path_value
-    ]
+    requested_paths = list(remote_paths or [])
     if require_remote_namespace and not requested_paths:
         blockers.append("authorization_remote_namespace_required")
-    path_scopes = extract_scope_paths(scope_text)
+    path_scopes = ticket.get("remote_paths") if "remote_paths" in ticket else extract_scope_paths(scope_text)
+    if not _valid_scope_names(path_scopes):
+        path_scopes = []
     if requested_paths and not path_scopes:
         blockers.append("authorization_remote_path_scope_missing")
     elif requested_paths:
