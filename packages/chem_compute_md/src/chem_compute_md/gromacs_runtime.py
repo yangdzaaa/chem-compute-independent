@@ -266,7 +266,10 @@ def tools() -> list[ToolSpec]:
                             ),
                             "seeds": {"type": "array", "minItems": 1, "maxItems": 64,
                                       "items": {"type": "integer", "minimum": 1, "maximum": 2147483647}},
-                            "resume": {"type": ["string", "object"]},
+                            "resume": {
+                                "type": ["string", "object"],
+                                "description": "Dynamics stage or per-seed stage map. A completed seed requires its original trajectory checksum manifest including the final production GRO.",
+                            },
                             "production_max_hours": {
                                 "type": "number", "exclusiveMinimum": 0,
                                 "description": "Optional per-seed production mdrun -maxh. A checkpoint stop before the target step is incomplete. Use a new deffnm and resume=production after verifying the job.",
@@ -1228,6 +1231,15 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
             f"if [ -f {manifest} ] && [ ! -L {manifest} ]; then "
             f"awk -F '\\t' 'NR>1 && NF==2 {{print \"REPLICA\",$1,$2}}' {manifest}; fi"
         )
+        # Read only the small saved manifests. The collection above already
+        # hashes each requested trajectory, which may be many GB.
+        for replica in plan["pipeline"]["replicas"]:
+            receipt = quote_linux(replica["production_prefix"] + ".trajectory.sha256")
+            lines.append(
+                f"if [ -f {receipt} ] && [ ! -L {receipt} ]; then "
+                f"awk -v seed={replica['seed']} 'NF==2 && length($1)==64 && $1~/^[a-f0-9]+$/ "
+                f"&& $2~/^[A-Za-z0-9_.-]+$/ {{print \"BOUND\",seed,$2,$1}}' {receipt}; fi"
+            )
     project_record = _gromacs_project_log_arguments(arguments, plan=plan, run_id=run_id)
     if project_record is not None:
         started = _record_gromacs_project_event(
@@ -1271,11 +1283,16 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
     replica_results = []
     if plan.get("pipeline"):
         outputs = {}
+        bound: dict[tuple[int, str], list[str]] = {}
         for line in str(execution.get("stdout") or "").splitlines():
             match = re.fullmatch(r"REPLICA ([0-9]+) ([0-9]+)", line)
             if match:
                 seed, code = map(int, match.groups())
                 outputs[seed] = code if seed not in outputs else None
+            digest = re.fullmatch(r"BOUND ([0-9]+) (\S+) ([0-9a-f]{64})", line)
+            if digest:
+                key = (int(digest[1]), digest[2])
+                bound.setdefault(key, []).append(digest[3])
         replica_results = [
             {"seed": replica["seed"], "exit_code": outputs.get(replica["seed"])}
             for replica in plan["pipeline"]["replicas"]
@@ -1284,6 +1301,15 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
             row["exit_code"] != 0 for row in replica_results
         ):
             blockers.append("gromacs_pipeline_not_complete")
+            status = "BLOCK"
+        collected = {item["name"]: item["remote_sha256"] for item in present}
+        if any(
+            bound.get((replica["seed"], name)) != [collected[name]]
+            for replica in plan["pipeline"]["replicas"]
+            for name in replica["production_artifacts"]
+            if name in collected and outputs.get(replica["seed"]) == 0
+        ):
+            blockers.append("gromacs_production_artifact_mismatch")
             status = "BLOCK"
     if project_record is not None:
         _record_gromacs_project_event(

@@ -933,6 +933,8 @@ AIMD 分析按实际路径读取带 `@` 的 ExtXYZ 或 XDATCAR，使用内嵌拓
 
 用 `md_engine_gromacs_run(operation="collect", execute=true)` 核对实际目录中的常规文件。符号链接按缺失处理。遇到 `gromacs_artifact_manifest_incomplete`，先核对远端路径、读取错误和输出是否截断，再按 `artifact_names` 分组重查。保留已核实的哈希。清单完整后，下载并核对本地副本，再判断轨迹与科学资格。
 
+流水线的 `production_artifacts` 列出每个种子的轨迹、可选偏置和自由能输出、最终 GRO。`resume={"17":"complete"}` 会逐项核对生产结束时的 `r17_production.trajectory.sha256`，回收时也核对本次请求的这些文件。遇到 `PRODUCTION_ARTIFACT_MISMATCH` 或 `gromacs_production_artifact_mismatch`，核对种子、原始目录与末步，从可信备份恢复匹配的清单和文件。旧清单可能没有 GRO，可用 `artifact_names` 单独回收仍能核实的轨迹。不要用当前文件重制清单来证明其历史身份。末步未按轨迹步距写出时，单独核验 GRO 与检查点。
+
 OpenMM 原生生产回执的 `interface_inputs.step_clock.first_step` 是首个应保存的步号，在 `discard_ps` 前核对。从生产起点分析时随同有序 `paths` 传给分析入口，首段缺失时按原段清单恢复。明确只读生产的后半段时，用已核验的实际首步调整该字段，保留原始时间轴。
 
 ```json mcp=md_system_preflight case=gromacs_contiguous_trr

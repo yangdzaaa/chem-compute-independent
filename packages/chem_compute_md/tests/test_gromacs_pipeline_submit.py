@@ -430,6 +430,71 @@ def test_pipeline_collect_propagates_partial_replica(tmp_path, monkeypatch):
     assert "gromacs_pipeline_not_complete" in result["blockers"]
 
 
+def test_pipeline_replay_and_collection_bind_the_final_gro_to_its_own_seed(tmp_path, monkeypatch):
+    import shlex
+
+    from chem_compute_md import gromacs_runtime
+
+    work = tmp_path / "replicas"
+    work.mkdir()
+    args = request(tmp_path, work)
+    args.update(operation="collect", execute=True, execution_mode="assist", deffnm="chain")
+    plan, blockers = _gromacs_run_plan(args, run_id="fresh")
+    assert not blockers
+    for name in plan["artifact_names"]:
+        (work / name).write_text(name + "\n")
+    (work / "chain.replicas.tsv").write_text("seed\texit_code\n7\t0\n9\t0\n")
+    for row in plan["pipeline"]["replicas"]:
+        prefix = row["production_prefix"]
+        assert row["production_artifacts"] == [prefix + ".xtc", prefix + ".gro"]
+        # Execute the generated checksum step against isolated production outputs.
+        command = row["bash"].splitlines()[-1]
+        subprocess.run(["bash", "-ec", command], cwd=work, check=True)
+
+    def execute(**kwargs):
+        command = shlex.split(kwargs["remote_command"])[-1]
+        done = subprocess.run(["bash", "-c", command], cwd=tmp_path, capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+        return dict(status="completed", stdout=done.stdout, stderr=done.stderr, exit_code=0)
+
+    monkeypatch.setattr(gromacs_runtime, "run_remote_process", execute)
+
+    def collect(**options):
+        return gromacs_runtime.md_engine_gromacs_run(args | options)
+
+    replay = request(tmp_path, work, resume={"7": "complete"})
+    checked, blockers = _gromacs_run_plan(replay, run_id="reuse")
+    assert not blockers
+    script = checked["pipeline"]["replicas"][0]["bash"]
+    checksum = script.splitlines()[-1]
+
+    def verify(exit_code):
+        result = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", checksum], cwd=work, capture_output=True
+        )
+        assert result.returncode == exit_code
+        if exit_code:
+            assert b"PRODUCTION_ARTIFACT_MISMATCH" in result.stderr
+
+    assert collect()["collection_performed"]
+    verify(0)
+    final = work / "r7_production.gro"
+    original = final.read_bytes()
+    final.write_bytes((work / "r9_production.gro").read_bytes())
+    verify(67)
+    failed = collect()
+    assert not failed["collection_performed"]
+    assert "gromacs_production_artifact_mismatch" in failed["blockers"]
+    final.write_bytes(original)
+    verify(0)
+    assert collect()["collection_performed"]
+    manifest = work / "r7_production.trajectory.sha256"
+    manifest.write_text(manifest.read_text().splitlines()[0] + "\n")
+    verify(67)
+    assert not collect()["collection_performed"]
+    assert collect(artifact_names=["r7_production.xtc"])["collection_performed"]
+
+
 def test_project_preparation_binds_protocol_parameters(tmp_path):
     from chem_compute_md.project_engine import MdProjectEngine
 

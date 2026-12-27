@@ -392,19 +392,31 @@ def stage_plan(options, coordinate, topology):
             lines.append(f"test -s {base}.gro")
             lines.append(f"echo {name}:checks_passed >> {prefix}stages.log")
             previous = base
+        # The final GRO may be later than the last saved TRR/XTC frame. A
+        # successful replay needs both, even for a previously completed seed.
+        artifacts = [f"{production_base}.{suffix}", *plumed_outputs]
+        if dhdl_path:
+            artifacts.append(dhdl_path)
+        artifacts.append(f"{production_base}.gro")
+        manifest = f"{production_base}.trajectory.sha256"
+        lines.extend(
+            f"test -f {name} && test -s {name} && test ! -L {name} || exit 67"
+            for name in artifacts
+        )
+        lines.append(f"test ! -L {manifest}")
+        hashes = f"sha256sum {' '.join(artifacts)}"
         if restart == "complete":
-            lines.append(f"sha256sum -c {production_base}.trajectory.sha256")
+            lines.append(f"test -f {manifest}")
+            lines.append(
+                f"{hashes} | cmp - {manifest} || "
+                "{ echo PRODUCTION_ARTIFACT_MISMATCH >&2; exit 67; }"
+            )
         else:
-            lines.append(f"test -s {production_base}.{suffix}")
-            lines.extend(f"test -s {output} && test ! -L {output}" for output in plumed_outputs)
-            artifacts = [f"{production_base}.{suffix}", *plumed_outputs]
-            if dhdl_path:
-                lines.append(f"test -s {dhdl_path} && test ! -L {dhdl_path}")
-                artifacts.append(dhdl_path)
-            lines.append(f"sha256sum {' '.join(artifacts)} > {production_base}.trajectory.sha256")
+            lines.append(f"{hashes} > {manifest}")
         replicas.append(
             dict(
                 seed=seed, bash="\n".join(lines) + "\n", production_prefix=production_base,
+                production_artifacts=artifacts,
                 **({"dhdl_path": dhdl_path} if dhdl_path else {}),
             )
         )
