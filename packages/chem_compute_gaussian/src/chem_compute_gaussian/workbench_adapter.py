@@ -258,7 +258,7 @@ class GaussianWorkbenchAdapter:
 
 
 def _container(text: str) -> dict[str, Any]:
-    from chem_compute_gaussian.toolkit import route_length_unit
+    from chem_compute_gaussian.toolkit import route_length_unit, uses_checkpoint_geometry
 
     lines = text.splitlines(keepends=True)
     first_link = next(
@@ -291,9 +291,7 @@ def _container(text: str) -> dict[str, Any]:
         "link1_count": sum(line.strip().lower() == "--link1--" for line in lines),
         "blockers": blockers,
     }
-    if re.search(
-        r"\bgeom\s*=\s*(?:\([^)]*\b(?:allcheck|check)\b|(?:allcheck|check)\b)", route, re.IGNORECASE
-    ):
+    if uses_checkpoint_geometry(route):
         blockers.append("gaussian_checkpoint_geometry_has_no_editable_cartesian_block")
         return result
     cursor = route_end + 1

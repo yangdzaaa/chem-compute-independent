@@ -24,8 +24,8 @@ from chem_compute_gaussian.workbench_adapter import GaussianWorkbenchAdapter
 
 class GaussianProjectEngine(NativeProjectEngine):
     engine_id = "gaussian"
-    adapter_version = "chem.compute.gaussian.native-project.v4"
-    analysis_version = "gaussian.toolkit.native.v8"
+    adapter_version = "chem.compute.gaussian.native-project.v5"
+    analysis_version = "gaussian.toolkit.native.v9"
     analysis_reads_bytes = True
     capabilities: ClassVar[dict[str, Any]] = {
         "input_mode": "existing_cartesian_or_checkpoint_gjf_com",

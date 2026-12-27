@@ -25,6 +25,7 @@ from chem_compute_orca.results import (
     OPTIMIZATION_FAILURE,
     THERMAL_FIELDS,
     _cclib,
+    contains_gaussian_output,
     current_segment,
     electronic_route,
     initial_frequencies_only,
@@ -37,7 +38,7 @@ from chem_compute_orca.results import (
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v39"
+VERSION = "orca.scientific-reader.v40"
 
 
 def _summary_thermochemistry(segment):
@@ -190,6 +191,8 @@ def _summary(segment, route, selected, tag, source, include_evidence, *, origina
             evidence["vibrations"] = dict(status="unavailable", reason="orca_stationary_frequencies_missing")
         result["imaginary_count"] = evidence["vibrations"].get("imaginary_count")
         evidence["thermochemistry"] = _summary_thermochemistry(segment)
+        if evidence["thermochemistry"]["status"] == "available" and evidence["vibrations"]["status"] != "available":
+            evidence["thermochemistry"]["qualification_blockers"] = ["vibrations_unavailable"]
         result["evidence"] = evidence
     return result
 
@@ -205,9 +208,12 @@ class _SummaryStream:
         self.tags = set()
         self.mayer = False
         self.credit_start = None
+        self.foreign_output = False
 
     def consume(self, block):
-        for line in block.decode("utf-8", errors="replace").splitlines(keepends=True):
+        text = block.decode("utf-8", errors="replace")
+        self.foreign_output |= contains_gaussian_output(text)
+        for line in text.splitlines(keepends=True):
             stripped = line.strip()
             if stripped == "With contributions from (in alphabetic order):":
                 self.credit_start = len(self.review_lines)
@@ -235,6 +241,8 @@ class _SummaryStream:
                 self.review_lines.append(line)
 
     def result(self):
+        if self.foreign_output:
+            raise ValueError("orca_log_contains_gaussian_output")
         segment = "".join(self.review_lines)
         route = " ".join(self.route)
         return _summary(segment, route, _accepted_energy(segment, self.level, route),
@@ -268,6 +276,8 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         segment, source = text, {"segment_index": 0, "segment_count": 1, "start_line": 1}
     else:
         segment, source = current_segment(text, segment_index)
+    if contains_gaussian_output(segment):
+        raise ValueError("orca_log_contains_gaussian_output")
     if spectral:
         ending = NORMAL_END.search(segment)
         if ending is None or RUN_ERROR.search(segment):

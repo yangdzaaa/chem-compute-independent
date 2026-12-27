@@ -199,12 +199,15 @@ def cube_handler(kind: str):
 
 
 def gaussian_restart_from_chk(arguments: JsonDict) -> JsonDict:
-    return toolkit.write_gaussian_input("checkpoint_restart", arguments)
+    return _checkpoint_render(arguments, "restart")
 
 
 def _checkpoint_render(arguments: JsonDict, job_keyword: str) -> JsonDict:
-    kind = "checkpoint_freq" if job_keyword == "freq" else "checkpoint_population"
-    return toolkit.write_gaussian_input(kind, arguments)
+    kind = {"freq": "checkpoint_freq", "pop=full": "checkpoint_population", "restart": "checkpoint_restart"}[job_keyword]
+    try:
+        return toolkit.write_gaussian_input(kind, arguments)
+    except ValueError as exc:
+        return _block(str(exc), {"kind": kind})
 
 
 def _gaussian_file_utility(

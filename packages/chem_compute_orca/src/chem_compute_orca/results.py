@@ -23,7 +23,16 @@ from chem_compute_core.molecular_spectroscopy import build_infrared_spectrum
 from chem_compute_orca.electronic_methods import NORMAL_END, RESULT_LINE, RUN_ERROR
 from chem_compute_orca.inputs import NUMBER, printed_number
 
-PARSER_CONTRACT = "orca.native-output.v15"
+PARSER_CONTRACT = "orca.native-output.v16"
+
+_GAUSSIAN_MARKERS = re.compile(
+    r"(?m)^[ \t]*(?:Normal termination of Gaussian\b|SCF Done:[ \t]+E\([^)\r\n]+\)[ \t]*=)"
+)
+
+
+def contains_gaussian_output(segment: str) -> bool:
+    return ("termination of Gaussian" in segment or "SCF Done:" in segment) and bool(_GAUSSIAN_MARKERS.search(segment))
+
 
 SCAN_STEP = re.compile(r"^[ \t*=-]*RELAXED SURFACE SCAN\s+(?:STEP|POINT)\s*[:#]?\s*(\d+)\b", re.I)
 IRC_POINT = re.compile(r"^[ \t*=\-]*IRC[ \t]+(?:STEP|POINT)[ \t]*[:#]?[ \t]*(\d+)\b", re.I | re.M)
@@ -499,7 +508,8 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
     segment, source = current_segment(text)
     digest = hashlib.sha256(raw).hexdigest()
     versions = re.findall(r"\bProgram Version\s+(\S+)", text)
-    energy = _last_energy(segment)
+    foreign = contains_gaussian_output(segment)
+    energy = None if foreign else _last_energy(segment)
     vibrations = printed_vibrations(segment)
     steps = list(re.finditer(SCAN_STEP.pattern, segment, re.I | re.M))
     scan_points = []
@@ -516,7 +526,9 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
         scan_points.append(row)
     # Missing first-step gradients/energy changes are NaN in cclib arrays.
     # Retain their positions as null for strict JSON clients and cached results.
-    if use_cclib:
+    if foreign:
+        enrichment = {"status": "unavailable", "reason": "orca_log_contains_gaussian_output"}
+    elif use_cclib:
         from chem_compute_core.molecular_analysis import scientific_json
 
         enrichment = scientific_json(_cclib(segment))
@@ -548,6 +560,7 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
     return {
         "engine": "orca",
         "parser_contract": PARSER_CONTRACT,
+        **({"foreign_engine_output": "gaussian"} if foreign else {}),
         "source_sha256": digest,
         "source": str(path),
         "source_unchanged": unchanged,
@@ -575,6 +588,8 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
 
 def assess_output(parsed: dict[str, Any], expected: dict[str, Any]) -> dict[str, Any]:
     blockers = []
+    if parsed.get("foreign_engine_output"):
+        blockers.append("orca_log_contains_gaussian_output")
     if not parsed["normal_termination"]:
         blockers.append("orca_normal_termination_missing")
     if parsed["error_markers"]:

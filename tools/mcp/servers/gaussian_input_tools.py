@@ -95,7 +95,7 @@ def normalize_gaussian_task_family(value: object) -> str:
 def parse_gaussian_route_for_reason_fields(route: str) -> JsonDict:
     from chem_compute_gaussian.log_metadata import _route_metadata
 
-    normalized = re.sub(r"\s*([=,])\s*", r"\1", route.strip())
+    normalized = re.sub(r"\s*([=,])\s*", r"\1", toolkit.route_keywords(route).strip())
     model = _route_metadata(normalized)
     tokens = model["job_keywords"]
     job_tokens = []
@@ -234,7 +234,7 @@ def render_handler(kind: str):
         try:
             return toolkit.write_gaussian_input(kind, arguments)
         except ValueError as exc:
-            if not str(exc).startswith("gaussian_"):
+            if not str(exc).startswith(("gaussian_", "qst_")):
                 raise
             return toolkit.boundary_payload(
                 {"blockers": [str(exc)]}, status="BLOCK", side_effect_level="P0_readonly",
@@ -264,7 +264,7 @@ def audit_handler(kind: str):
             return toolkit.boundary_payload(
                 {
                     "warnings": [],
-                    "blockers": ["modredundant_scan_initial_value_missing"] if findings else [],
+                    "blockers": list(dict.fromkeys(item["finding"] for item in findings)),
                     "modredundant_findings": findings,
                     "audit_kind": kind,
                     "input_refs": [str(arguments["path"])] if arguments.get("path") else [],
@@ -311,10 +311,11 @@ def parse_handler(kind: str):
             args["use_cclib"] = False
         if arguments.get("log_text") and not arguments.get("path"):
             parsed = toolkit.parse_gaussian_text(str(arguments["log_text"]))
+            foreign = parsed.get("foreign_engine_output")
             result = toolkit.boundary_payload(
-                {"kind": kind, "parsed": parsed},
-                status="ok",
-                gaussian_normal_termination=bool(parsed["normal_termination"]),
+                {"kind": kind, "parsed": parsed, "blockers": ["gaussian_log_contains_orca_output"] if foreign else []},
+                status="BLOCK" if foreign else "ok",
+                gaussian_normal_termination=bool(parsed["normal_termination"]) and not foreign,
                 scientific_gate_status="not_evaluated",
                 side_effect_level="P0_readonly",
             )

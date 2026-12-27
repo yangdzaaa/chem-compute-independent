@@ -60,6 +60,12 @@ from chem_compute_core.provenance_store import (
 )
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .toolkit import (
+    frequency_consistency_blocker,
+    thermal_condition_blockers,
+    thermal_totals_complete,
+)
+
 if TYPE_CHECKING:
     from .thermochemistry_evidence import GaussianThermochemistryEvidenceRequest
 
@@ -151,7 +157,7 @@ class GaussianDurableArtifactEvidence(BaseModel):
     @field_validator("read_receipt")
     @classmethod
     def _validate_read_receipt(cls, v: ObjectStoreReadReceipt) -> ObjectStoreReadReceipt:
-        if not v.integrity_verified:
+        if v.integrity_verified is not True:
             msg = "Read receipt must have integrity_verified=True"
             raise ValueError(msg)
         return v
@@ -167,7 +173,7 @@ class GaussianDurableArtifactEvidence(BaseModel):
             raise ValueError("Durable artifact evidence requires a stored write receipt")
         if write.manifest_sha256 is None:
             raise ValueError("Durable artifact evidence requires a manifest hash")
-        if not read.integrity_verified:
+        if read.integrity_verified is not True:
             raise ValueError("Durable artifact evidence requires verified readback")
         if write.content_sha256 != read.content_sha256:
             msg = (
@@ -390,7 +396,7 @@ def _validate_runtime_artifact(
         _add_blocker(blockers, f"artifact_write_not_stored:{kind}")
     if write.manifest_sha256 is None:
         _add_blocker(blockers, f"artifact_manifest_missing:{kind}")
-    if not read.integrity_verified:
+    if read.integrity_verified is not True:
         _add_blocker(blockers, f"artifact_readback_not_verified_{kind}")
     if stored is None:
         _add_blocker(blockers, f"artifact_receipt_missing:{kind}")
@@ -749,6 +755,8 @@ def _check_parser_science_chain(
         if request.parsed_result.task_id != request.task_id:
             _add_blocker(blockers, "parsed_result_task_id_mismatch")
         data = request.parsed_result.data
+        if data.get("foreign_engine_output"):
+            _add_blocker(blockers, "gaussian_log_contains_orca_output")
         if data.get("normal_termination") is not True:
             _add_blocker(blockers, "gaussian_normal_termination_required")
         if data.get("error_termination"):
@@ -760,8 +768,17 @@ def _check_parser_science_chain(
             _add_blocker(blockers, "frequency_data_required_for_thermochemistry")
         if data.get("invalid_frequency_count"):
             _add_blocker(blockers, "frequency_values_invalid_or_nonfinite")
+        if reason := frequency_consistency_blocker(data):
+            _add_blocker(blockers, reason)
         if data.get("thermochemistry_available") is not True:
             _add_blocker(blockers, "thermochemistry_data_not_available")
+        # Compact v1 records carry only the gate receipts and availability.
+        # A detailed parse must substantiate them with both totals and T/P.
+        if "thermochemistry" in data or "conditions" in data:
+            if not thermal_totals_complete(data.get("thermochemistry")):
+                _add_blocker(blockers, "thermochemistry_data_incomplete")
+            for reason in thermal_condition_blockers(data.get("conditions")):
+                _add_blocker(blockers, reason)
         if data.get("rotational_temperature_overflow"):
             _add_blocker(blockers, "gaussian_rotational_temperature_overflow")
         if data.get("invalid_thermal_fields"):
@@ -782,16 +799,19 @@ def _check_parser_science_chain(
                 )
         if not request.parsed_result.artifact_refs:
             _add_blocker(blockers, "parsed_result_artifact_refs_required")
-        log_artifact_ids = {
-            receipt.artifact_id
+        log_digests = {
+            receipt.artifact_id: receipt.sha256.lower()
             for artifact in request.artifact_evidence
             if artifact.kind.value == GaussianEvidenceArtifactKind.LOG_FILE.value
             and (receipt := artifact.write_receipt.artifact_receipt) is not None
         }
-        if log_artifact_ids and not log_artifact_ids.intersection(
-            request.parsed_result.artifact_refs
-        ):
+        bound_logs = log_digests.keys() & set(request.parsed_result.artifact_refs)
+        if log_digests and not bound_logs:
             _add_blocker(blockers, "parsed_result_log_artifact_ref_required")
+        elif "source_sha256" in data and str(data["source_sha256"]).lower() not in {
+            log_digests[key] for key in bound_logs
+        }:
+            _add_blocker(blockers, "parsed_result_log_digest_mismatch")
         if request.parser_version and request.parsed_result.parser_id != request.parser_version:
             _add_blocker(blockers, "parser_version_mismatch")
         if request.parsed_result_ref is not None and request.parsed_result_ref.ref_type != (

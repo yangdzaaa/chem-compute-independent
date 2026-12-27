@@ -65,7 +65,56 @@ def conformer_input(candidate, settings):
     return text
 
 
-def inspect_input(text: str) -> dict[str, Any]:
+def _geometry_options(visible: str, atom_count: int | None) -> dict[str, Any]:
+    """Read explicit zero-based constraints and the supported one-coordinate grid."""
+    if not re.search(r"(?i)%geom\b", visible):
+        return {"constraints_requested": False, "scan_requested": False, "scan_point_count": None, "blockers": []}
+    blockers = []
+    arity = {"B": 2, "A": 3, "D": 4, "C": 1}
+
+    def check_indices(role: str, indices: list[int]) -> None:
+        if len(set(indices)) != len(indices) or (
+            atom_count is not None and any(index >= atom_count for index in indices)
+        ):
+            blockers.append(f"orca_{role}_atom_index_invalid")
+
+    # Constraints and Scan are sibling blocks, each with its own end. A
+    # quoted filename (e.g. "scan.hess") cannot introduce either directive.
+    stripped = re.sub(r'"[^"\r\n]*"', '""', visible)
+    bodies = re.findall(r"(?ims)%geom\b(.*?)(?=%|^[ \t]*[!*]|\Z)", stripped)
+    constraints = []
+    scans = []
+    for body in bodies:
+        constraints.extend(re.findall(r"(?is)\bconstraints\b(.*?)\bend\b", body))
+        scans.extend(re.findall(r"(?is)\bscan\b(.*?)\bend\b", body))
+    for section in constraints:
+        for entry in re.findall(r"\{([^{}]+)\}", section):
+            tokens = entry.upper().split()
+            if not tokens or tokens[0] not in arity or tokens[-1] != "C":
+                continue
+            indices = tokens[1:1 + arity[tokens[0]]]
+            # Ranges, wildcards and other native forms remain in the raw input.
+            if len(indices) == arity[tokens[0]] and all(token.isdecimal() for token in indices):
+                check_indices("constraint", [int(token) for token in indices])
+    count = None
+    if len(scans) == 1 and (grid := re.fullmatch(
+        rf"\s*([BAD])\s+(\d+(?:\s+\d+)*)\s*=\s*({NUMBER})\s*,\s*({NUMBER})\s*,\s*(\d+)\s*",
+        scans[0], re.I,
+    )):
+        atoms = [int(token) for token in grid[2].split()]
+        if len(atoms) != arity[grid[1].upper()]:
+            blockers.append("orca_scan_atom_index_invalid")
+        check_indices("scan", atoms)
+        count = int(grid[5])
+        if count < 2 or not all(math.isfinite(printed_number(v)) for v in (grid[3], grid[4])):
+            blockers.append("orca_scan_grid_invalid")
+    return {
+        "constraints_requested": bool(constraints), "scan_requested": bool(scans),
+        "scan_point_count": count, "blockers": blockers,
+    }
+
+
+def inspect_input(text: str, *, external_atom_count: int | None = None) -> dict[str, Any]:
     if not isinstance(text, str) or "\0" in text:
         raise ValueError("orca_input_text_invalid")
     # Replace comment bytes with spaces to retain exact offsets for edits.
@@ -140,6 +189,8 @@ def inspect_input(text: str) -> dict[str, Any]:
         geometry_source.casefold() == filename.casefold() for filename in (*moinp, *hessians)
     ):
         blockers.append("orca_geometry_dependency_has_conflicting_role")
+    if {name.casefold() for name in moinp}.intersection(name.casefold() for name in hessians):
+        blockers.append("orca_restart_dependency_has_conflicting_role")
     solvents = re.findall(r"(?i)\b(CPCM|SMD)\(([^)]+)\)", words)
     solvents.extend(("SMD", m[1]) for m in re.finditer(r'(?i)\bSMDsolvent\s+"([^"]+)"', visible))
     task_words = set(words.lower().split())
@@ -155,16 +206,8 @@ def inspect_input(text: str) -> dict[str, Any]:
     if re.search(r"(?i)\bInHess\s+Read\b", visible) and not hessians:
         blockers.append("orca_inhess_read_requires_explicit_hessian")
     ts = "optts" in task_words
-    scan = re.search(r"(?is)%geom\b(?:(?!\bend\b).)*?\bscan\b(.*?)\bend\b", visible)
-    grid = (
-        re.fullmatch(
-            rf"\s*[BAD]\s+(?:\d+\s*){{2,4}}=\s*{NUMBER}\s*,\s*{NUMBER}\s*,\s*(\d+)\s*",
-            scan[1],
-            re.I,
-        )
-        if scan
-        else None
-    )
+    options = _geometry_options(visible, len(atoms) if atoms else external_atom_count)
+    blockers.extend(options.pop("blockers"))
     td = re.search(r"(?is)%(?:tddft|cis)\b(.*?)\bend\b", visible)
     roots = re.search(r"(?i)\bnroots\s+(\d+)\b", td[1]) if td else None
     return {
@@ -190,14 +233,13 @@ def inspect_input(text: str) -> dict[str, Any]:
             {"model": model.upper(), "solvent": solvent} for model, solvent in solvents
         ],
         "transition_state_requested": ts,
-        "scan_requested": bool(scan),
-        "scan_point_count": int(grid[1]) if grid else None,
+        **options,
         "irc_requested": "irc" in task_words,
         "nmr_requested": "nmr" in task_words,
         "excited_states_requested": bool(td or task_words & {"tddft", "tda", "cis"}),
         "requested_roots": int(roots[1]) if roots else None,
         "optimization_requested": ts
-        or bool(scan)
+        or options["scan_requested"]
         or bool(task_words & {"opt", "tightopt", "looseopt", "verytightopt", "copt"}),
         "frequency_requested": bool(task_words & {"freq", "anfreq", "numfreq"}),
         "blockers": list(dict.fromkeys(blockers)),
@@ -244,6 +286,7 @@ def audit_input(text: str) -> dict[str, Any]:
             "optimization_requested",
             "frequency_requested",
             "transition_state_requested",
+            "constraints_requested",
             "scan_requested",
             "scan_point_count",
             "irc_requested",

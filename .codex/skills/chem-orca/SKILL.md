@@ -13,6 +13,12 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 {"project_root":"/path/to/project","task_id":"audit-orca-sp","engine":"orca","input_path":"water-sp.inp","resources":{"nodes":1,"ntasks":1,"mem":"1GB"},"execute":false}
 ```
 
+扫描预览可在水分子输入的 `! HF STO-3G Opt`、`%maxcore 256` 后加入 `%geom Constraints { B 0 2 C } end Scan B 0 1 = 0.9, 1.1, 3 end end`，按 O、H、H 排列坐标。查看 `input_audit.constraints_requested`、`scan_requested` 及 `scan_point_count=3`，逐点检查优化收敛。内嵌坐标和 `xyzfile` 均按零基原子编号核对。这里只校验明确列出的索引和单坐标等步长扫描，范围、通配符及多维扫描需核对原文。轨道和 Hessian 必须来自不同文件，避免用同一名称的大小写变体。
+
+```json mcp=chem_compute_project_prepare case=orca_constrained_scan
+{"project_root":"/path/to/project","task_id":"audit-orca-scan","engine":"orca","input_path":"water-scan.inp","resources":{"nodes":1,"ntasks":1,"mem":"1GB"},"execute":false}
+```
+
 工作台修改关键词时会合并多行关键词并保留各行注释。单位切换会换算内嵌原子坐标，外部 xyzfile 需同步检查文件中的长度单位。
 
 单点计算可让 `sample.inp` 引用同名 `sample.xyz`，该坐标文件只属于输入。优化和 IRC 可能生成同名输出，须给初始 XYZ 使用独立文件名。回收将保留存在的 .carthess 和 .bibtex。前者不能直接当作驻点频率证明。资源用对象传入，Slurm 正整数 K 单位保持原值，不能截断为 0M。检查每进程 %maxcore 与进程总数的乘积。
@@ -240,6 +246,8 @@ ORCA 4.2 的 Raman 表可按打印模式号回读 `Activity`（Å⁴/Da）和 `D
 用 `io.read_bytes` 和 `io.final_review_bytes` 区分总源读取与审查重读。`io.inline_review_bytes` 统计随源读取一并审查的字节，包含随后被重启替换的旧段。正常结束后出现新的 IRC 点或能量、且无作业边界时，确认是否拼接了另一份输出再重查。收到 `compressed_log_requires_plain_text` 时，给该行改填同一日志的解压文本，单独重跑。混合引擎分页、失败重试和变化行导出沿用[分子轮询示例](../chem-gaussian-real-compute-runbook/SKILL.md#末段失败与逐步复核)。
 
 `evidence.thermochemistry` 保留当段打印的 K、atm 及 Eh。温度、压力、焓或 Gibbs 自由能缺项时检查 `partial`。出现多套热化学块或同一字段有冲突时检查 `ambiguous_printed_thermochemistry`。扫描只在进度中显示已收敛点，整段 FINAL 仍需独立能量的证据。
+
+遇到 `orca_log_contains_gaussian_output` 时检查文件归属，分别用对应引擎读取独立日志。若热化学打印齐全但 `qualification_blockers` 含 `vibrations_unavailable`，保留电子能，打印的自由能仅供回查，继续核实同一驻点的频率证据。
 
 `poll` 示例中的 `evidence.thermochemistry.rotational_symmetry_number` 读取热化学段 `Point Group` 行的无量纲对称数。后续 `sn=` 表列出不同假设下的转动熵，不能据此选值。若出现 `orca_invalid_rotational_symmetry_number`，保留已打印的 G，检查原始输出中冲突或损坏的行。跨引擎比较先核实对称数和准谐振子设置。
 
