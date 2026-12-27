@@ -17,7 +17,11 @@ if TYPE_CHECKING:
     from PIL import Image
 
 if __package__:
-    from .structure_review_coverage import validate_atom_style_visibility
+    from .structure_review_coverage import (
+        validate_atom_style_visibility,
+        validate_projected_render_coverage,
+        visible_atom_styles,
+    )
     from .structure_review_profiles import (
         REQUIRED_VIEW_IDS,
         RawVaspRenderRequest,
@@ -38,6 +42,8 @@ if __package__:
 else:
     from structure_review_coverage import (  # type: ignore[no-redef]
         validate_atom_style_visibility,
+        validate_projected_render_coverage,
+        visible_atom_styles,
     )
     from structure_review_profiles import (  # type: ignore[no-redef]
         REQUIRED_VIEW_IDS,
@@ -373,6 +379,13 @@ def parse_pymatgen_vasp_semantic(
         raise SemanticComparisonError("raw_vasp_not_utf8") from exc
     poscar = Poscar.from_str(text)
     selective = poscar.selective_dynamics
+    # Poscar drops an all-T mask. Keep the explicit all-mobile Direct rows
+    # for agreement with ASE, but never infer a missing non-trivial mask.
+    if selective is None and _has_selective_dynamics(raw_bytes):
+        flags = _selective_rows(raw_bytes.splitlines())
+        if any(b"F" in row for row in flags):
+            raise SemanticComparisonError("selective_dynamics_mismatch")
+        selective = [[True] * 3 for _ in flags]
     fixed = (
         None
         if selective is None
@@ -468,10 +481,15 @@ def _inspect_rgba_image(
         if image.mode != "RGBA":
             raise RenderIntegrityError(f"panel_mode_mismatch:{image.mode}")
         rgba = image.copy()
-    pixels = cast("list[tuple[int, int, int, int]]", list(rgba.get_flattened_data()))
-    total = len(pixels)
+    total = rgba.width * rgba.height
     background = (255, 255, 255, 255)
-    color_counts = Counter(pixels)
+    # Count the flat / shaded palette in Pillow rather than allocating four
+    # million Python tuples for each contact sheet. Keep exact RGBA semantics.
+    palette = rgba.getcolors(maxcolors=65536)
+    color_counts = (
+        {color: count for count, color in palette}
+        if palette is not None else Counter(rgba.get_flattened_data())
+    )
     foreground_counts = {
         pixel: count for pixel, count in color_counts.items() if pixel != background
     }
@@ -705,14 +723,10 @@ def finalize_backend_result(
         integrity = canonicalize_rgba_png(
             raw_panel,
             panel_path,
-            expected_atom_styles=expected_atom_styles,
+            expected_atom_styles=visible_atom_styles(
+                expected_atom_styles, semantic, camera_view, request.profile
+            ),
         )
-        if __package__:
-            from .structure_review_coverage import validate_projected_render_coverage
-        else:
-            from structure_review_coverage import (  # type: ignore[no-redef]
-                validate_projected_render_coverage,
-            )
 
         validate_projected_render_coverage(
             raw_panel,
@@ -943,14 +957,10 @@ def validate_render_output(
         validate_rgba_panel(
             panel_path,
             integrity,
-            expected_atom_styles=expected_atom_styles,
+            expected_atom_styles=visible_atom_styles(
+                expected_atom_styles, semantic, camera_by_id[view_id], profile
+            ),
         )
-        if __package__:
-            from .structure_review_coverage import validate_projected_render_coverage
-        else:
-            from structure_review_coverage import (  # type: ignore[no-redef]
-                validate_projected_render_coverage,
-            )
 
         validate_projected_render_coverage(
             panel_path,
@@ -1310,12 +1320,29 @@ def _validated_raw_vasp(raw_path: Path, expected_sha256: str) -> bytes:
     species_line = lines[5].decode("ascii", errors="ignore").split()
     if not species_line or _is_integer(species_line[0]):
         raise SemanticComparisonError("vasp4_species_evidence_required")
+    if _has_selective_dynamics(raw_bytes):
+        _selective_rows(lines)
     return raw_bytes
 
 
+def _selective_rows(lines: list[bytes]) -> list[list[bytes]]:
+    # ASE checks for 'F' whereas pymatgen checks for 'T'. Both silently
+    # accept unexpected text, but infer opposite constraints.
+    try:
+        count = sum(int(token) for token in lines[6].split(b"!")[0].split())
+    except ValueError as exc:
+        raise SemanticComparisonError("invalid_atom_counts") from exc
+    rows = [line.split()[3:6] for line in lines[9:9 + count]]
+    if count < 1 or len(rows) != count or any(
+        len(row) != 3 or any(flag not in (b"F", b"T") for flag in row) for row in rows
+    ):
+        raise SemanticComparisonError("invalid_selective_dynamics_flags")
+    return rows
+
+
 def _has_selective_dynamics(raw_bytes: bytes) -> bool:
-    lines = raw_bytes.decode("utf-8").splitlines()
-    return len(lines) > 7 and lines[7].strip().lower().startswith("s")
+    lines = raw_bytes.splitlines()
+    return len(lines) > 7 and lines[7].strip().lower().startswith(b"s")
 
 
 def _is_integer(value: str) -> bool:

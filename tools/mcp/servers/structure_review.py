@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import importlib.util
 import os
+import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
@@ -53,6 +54,11 @@ def structure_review_vasp(arguments: JsonDict) -> JsonDict:
 def structure_review_prepare_vasp(arguments: JsonDict) -> JsonDict:
     project_root = _structure_review_project_root(arguments)
     request = _structure_review_request(arguments)
+    mode = arguments.get("mode", "authority_review")
+    if mode == "geometry_preview":
+        return _manual_geometry_preview(request, arguments.get("preview_system_kind"))
+    if mode != "authority_review" or "preview_system_kind" in arguments:
+        return _blocked_structure_review_payload(request.request_id, "invalid_review_prepare_mode")
     try:
         factory = _structure_review_service_factory or _structure_review_factory_from_environment()
         service = factory(project_root)
@@ -74,6 +80,70 @@ def structure_review_prepare_vasp(arguments: JsonDict) -> JsonDict:
     except Exception as exc:
         blocker = getattr(exc, "blocker", "structure_review_prepare_failed")
         return _blocked_structure_review_payload(request.request_id, str(blocker))
+
+
+def _manual_geometry_preview(request, system_kind: object) -> JsonDict:
+    from chem_compute_vasp.production_structure_review import (
+        GeometryPreviewError,
+        preview_vasp_geometry,
+    )
+    from chem_compute_vasp.structure_review_profiles import RenderBackendFailure
+    from chem_compute_vasp.structure_review_rules import SemanticComparisonError
+
+    if not isinstance(system_kind, str):
+        return _blocked_structure_review_payload(request.request_id, "preview_system_kind_required")
+    try:
+        main = Path(sys.executable)
+        renderer = Path(os.environ.get("CHEM_COMPUTE_RENDER_PYTHON") or sys.executable)
+        if not renderer.is_absolute() or not renderer.is_file():
+            raise GeometryPreviewError("preview_interpreter_unavailable")
+        geometry, sheets = preview_vasp_geometry(
+            request, system_kind=system_kind, main_python=main, render_python=renderer
+        )
+    except GeometryPreviewError as exc:
+        return _blocked_structure_review_payload(request.request_id, str(exc))
+    except SemanticComparisonError as exc:
+        return _blocked_structure_review_payload(request.request_id, str(exc).split(":")[0])
+    except RenderBackendFailure as exc:
+        # Worker diagnostics can include local paths. Return a bounded reason.
+        reason = "geometry_preview_backend_failed"
+        for code in (
+            "unsupported_ovito_runtime_version", "pyvista_runtime_version_mismatch",
+            "atom_coverage_missing", "atom_style_not_visible", "cell_coverage_missing",
+            "safe_frame_violated", "atom_identity_mismatch", "selective_dynamics_mismatch",
+            "subprocess_timeout", "raw_input_sha256_mismatch",
+        ):
+            if code in str(exc):
+                reason = code
+                break
+        return _blocked_structure_review_payload(request.request_id, reason)
+    except (ImportError, OSError, RuntimeError, ValueError, IndexError):
+        return _blocked_structure_review_payload(request.request_id, "geometry_preview_failed")
+    return {
+        "status": "geometry_preview",
+        "request_id": request.request_id,
+        "geometry": geometry,
+        "qualification_ceiling": "unsigned_geometry_only",
+        "preparation_ref": None,
+        "review_receipt_ref": None,
+        "review_receipt": None,
+        "outcome": None,
+        "execution_authorized": False,
+        "materialization_permitted": False,
+        "runner_dispatch_permitted": False,
+        "scientific_success": False,
+        "claim_release_performed": False,
+        "capability_promotion_performed": False,
+        "__mcp_content__": [
+            {
+                "type": "image",
+                "mimeType": "image/png",
+                "data": base64.b64encode(sheet).decode("ascii"),
+                "_meta": item,
+            }
+            for sheet, item in zip(sheets, geometry["images"], strict=True)
+        ],
+    }
 
 
 def _structure_review_prepared_payload(

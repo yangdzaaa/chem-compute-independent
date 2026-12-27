@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import subprocess
 import sys
@@ -10,10 +9,10 @@ from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any, SupportsFloat, SupportsIndex, SupportsInt, cast
+from typing import Any, SupportsFloat, SupportsIndex, cast
 
 if __package__:
-    from .structure_review_coverage import _matches_expected_atom_color
+    from .structure_review_coverage import validate_projected_render_coverage
     from .structure_review_profiles import (
         OVITO_INTEL_MAC_RENDER_PROFILE,
         OVITO_RENDER_PROFILE,
@@ -42,7 +41,9 @@ if __package__:
     )
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from structure_review_coverage import _matches_expected_atom_color  # type: ignore[no-redef]
+    from structure_review_coverage import (
+        validate_projected_render_coverage,  # type: ignore[no-redef]
+    )
     from structure_review_profiles import (  # type: ignore[no-redef]
         OVITO_INTEL_MAC_RENDER_PROFILE,
         OVITO_RENDER_PROFILE,
@@ -364,115 +365,9 @@ def _validate_ovito_output_coverage(
     semantic: StructureSemanticRecord,
     profile: RenderBackendProfile,
 ) -> None:
-    from PIL import Image
-
-    if not panel_path.is_file():
-        raise RenderIntegrityError("ovito_output_panel_missing")
-    if len(target) != 3:
-        raise RenderIntegrityError("ovito_output_target_invalid")
-    try:
-        width = int(profile.image_width)
-        height = int(profile.image_height)
-        target_vector = _float_tuple(target)
-        look = _float_tuple(view["look_direction"])
-        up = _float_tuple(view["up"])
-        parallel_scale = _as_float(view["parallel_scale"])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise RenderIntegrityError("ovito_output_projection_invalid") from exc
-    if (
-        width <= 0
-        or height <= 0
-        or parallel_scale <= 0
-        or not all(math.isfinite(value) for value in (*target_vector, *look, *up, parallel_scale))
-    ):
-        raise RenderIntegrityError("ovito_output_projection_invalid")
-
-    right = (
-        look[1] * up[2] - look[2] * up[1],
-        look[2] * up[0] - look[0] * up[2],
-        look[0] * up[1] - look[1] * up[0],
+    validate_projected_render_coverage(
+        panel_path, view=view, target=target, semantic=semantic, profile=profile
     )
-    right_norm = math.sqrt(sum(value * value for value in right))
-    if right_norm <= 1e-12:
-        raise RenderIntegrityError("ovito_output_projection_basis_invalid")
-    right = (right[0] / right_norm, right[1] / right_norm, right[2] / right_norm)
-
-    def cartesian(fractional: Sequence[float]) -> tuple[float, float, float]:
-        lattice = semantic.lattice_angstrom
-        values = [
-            sum(float(fractional[row]) * float(lattice[row][axis]) for row in range(3))
-            for axis in range(3)
-        ]
-        return (values[0], values[1], values[2])
-
-    def pixel(point: Sequence[float]) -> tuple[float, float]:
-        offset = tuple(float(point[index]) - target_vector[index] for index in range(3))
-        projected_x = sum(offset[index] * right[index] for index in range(3))
-        projected_y = sum(offset[index] * up[index] for index in range(3))
-        return (
-            (0.5 + projected_x / (2.0 * parallel_scale)) * width,
-            (0.5 - projected_y / (2.0 * parallel_scale)) * height,
-        )
-
-    with Image.open(panel_path) as source:
-        if source.size != (width, height) or source.mode != profile.color_mode:
-            raise RenderIntegrityError("ovito_output_panel_shape_invalid")
-        pixels = cast(
-            "list[tuple[int, int, int, int]]",
-            list(source.convert("RGBA").get_flattened_data()),
-        )
-
-    background = tuple(int(value) for value in profile.background_rgba)
-    frame_margin = max(2, math.ceil(float(profile.cell_line_width)))
-    edge_pixels: list[tuple[int, int]] = []
-    for index, observed in enumerate(pixels):
-        if observed == background:
-            continue
-        x = index % width
-        y = index // width
-        if (
-            x < frame_margin
-            or x >= width - frame_margin
-            or y < frame_margin
-            or y >= height - frame_margin
-        ):
-            edge_pixels.append((x, y))
-    if edge_pixels:
-        raise RenderIntegrityError(f"ovito_safe_frame_violated:{edge_pixels[0]}")
-
-    atom_radius_pixels = float(profile.atom_radius_angstrom) * height / (2.0 * parallel_scale)
-    search_radius = max(3, math.ceil(atom_radius_pixels * 0.72))
-    minimum_matches = max(8, math.ceil(math.pi * search_radius * search_radius * 0.01))
-    for atom_index, (symbol, fractional) in enumerate(
-        zip(semantic.species, semantic.wrapped_fractional_coordinates, strict=True)
-    ):
-        center_x, center_y = pixel(cartesian(fractional))
-        if not all(math.isfinite(value) for value in (center_x, center_y)):
-            raise RenderIntegrityError(f"ovito_atom_projection_invalid:{atom_index}")
-        if (
-            center_x - search_radius < frame_margin
-            or center_x + search_radius >= width - frame_margin
-            or center_y - search_radius < frame_margin
-            or center_y + search_radius >= height - frame_margin
-        ):
-            raise RenderIntegrityError(f"ovito_safe_frame_violated:atom_{atom_index}")
-        expected_color = _rgba_tuple(species_style(symbol, profile)["color_rgba"])
-        matches = 0
-        left = max(0, math.floor(center_x - search_radius))
-        right_edge = min(width, math.ceil(center_x + search_radius + 1))
-        top = max(0, math.floor(center_y - search_radius))
-        bottom = min(height, math.ceil(center_y + search_radius + 1))
-        radius_squared = search_radius * search_radius
-        for y in range(top, bottom):
-            for x in range(left, right_edge):
-                if (x - center_x) ** 2 + (y - center_y) ** 2 > radius_squared:
-                    continue
-                if _matches_expected_atom_color(pixels[y * width + x], expected_color):
-                    matches += 1
-        if matches < minimum_matches:
-            raise RenderIntegrityError(
-                f"ovito_atom_coverage_missing:{atom_index}:{matches}<{minimum_matches}"
-            )
 
 
 def _ovito_scene_manifest(
@@ -534,13 +429,6 @@ def _float_tuple(value: object) -> tuple[float, ...]:
 def _float_triple(value: object) -> tuple[float, float, float]:
     # Length is checked by the camera manifest validator before rendering.
     return cast("tuple[float, float, float]", _float_tuple(value))
-
-
-def _rgba_tuple(value: object) -> tuple[int, int, int, int]:
-    return cast(
-        "tuple[int, int, int, int]",
-        tuple(int(cast("str | SupportsInt", item)) for item in cast("Iterable[object]", value)),
-    )
 
 
 def _utc_now() -> str:
