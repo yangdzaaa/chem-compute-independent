@@ -542,6 +542,12 @@ as `record_ref` to `chem_compute_project_tasks` with `view="full"`.
 Verify `operation_results.submit.slurm_script` against the child's
 `slurm_script_sha256`. Each child retains its own job ID and input identity.
 
+For independent submissions, reconcile each ID in `progress.reconcile_task_ids`
+before retrying. An unknown scheduler outcome or an unconfirmed receipt
+requires reconciliation even if the reply contains a job ID. With
+`failure_policy="isolate"` the remaining independent tasks can proceed.
+`"stop"` stops the page at the affected task. Never replay the whole page.
+
 ```json mcp=chem_compute_project_batch case=independent_mixed_preview
 {
   "submission_mode": "independent",

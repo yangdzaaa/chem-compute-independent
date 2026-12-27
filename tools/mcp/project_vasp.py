@@ -1488,7 +1488,8 @@ class _ProjectVaspActions:
         reconcile, incomplete, reused, retry_adoption = [], [], [], []
         failures = {"blocked", "block", "failed", "error", "uncertain", "unknown", "",
                     "denied", "invalid", "cancelled", "canceled", "timeout", "partial", "missing",
-                    "out_of_memory", "node_fail", "preempted"}
+                    "out_of_memory", "node_fail", "preempted", "rejected", "interrupted",
+                    "incomplete", "partial_failed", "invalid_argument", "submission_failed"}
         for task in page:
             values = {
                 **arguments,
@@ -1589,8 +1590,11 @@ class _ProjectVaspActions:
                 outcome["next_action"] = "verify_environment_before_followups"
             if reply.get("submission_reused"):
                 reused.append(task["task_id"])
+            blockers = reply.get("blockers")
             if (reply.get("persistence_status") == "failed" or reply.get("next_action") == "reconcile"
-                    or reply.get("submission_uncertain") or status in {"unknown", "uncertain"}):
+                    or reply.get("submission_uncertain") or status in {"unknown", "uncertain", "submission_result_unknown"}
+                    or reply.get("scheduler_submit_outcome_known") is False
+                    or (isinstance(blockers, (list, tuple)) and "scheduler_receipt_unconfirmed" in blockers)):
                 outcome["next_action"] = "reconcile"
                 reconcile.append(task["task_id"])
             if (outcome.get("next_action") or status in failures or reply.get("blockers")

@@ -549,16 +549,24 @@ def test_batch_does_not_submit_incomplete_preparations(project, monkeypatch, res
     assert row["preparation"] == response
 
 
-def test_native_array_rejects_control_path_alias_before_preparing(project):
+@pytest.mark.parametrize(("suffix", "reason"), [
+    ("", "array_control_directory_must_be_distinct"),
+    ("/", "array_control_directory_must_be_distinct"),
+    ("/.", "remote_path_outside_project"),
+])
+def test_native_array_rejects_control_path_alias_before_preparing(project, suffix, reason):
     _, args, _ = project
     result = tool("batch", None, facade={"prepare": lambda _: pytest.fail("control alias")})({
         **args, "tasks": [args], "execute": False, "submission_mode": "array",
-        "array_concurrency": 1, "array_workdir": args["remote_workdir"] + "/.",
+        "array_concurrency": 1, "array_workdir": args["remote_workdir"] + suffix,
     })
-    assert "array_control_directory_must_be_distinct" in result["blockers"]
+    assert reason in result["blockers"]
 
 
-@pytest.mark.parametrize("status", ["denied", "invalid", "cancelled", "timeout", "partial", None])
+@pytest.mark.parametrize("status", [
+    "denied", "invalid", "cancelled", "timeout", "partial", None, "rejected", "interrupted",
+    "incomplete", "partial_failed", "invalid_argument", "submission_failed",
+])
 def test_failed_submission_receipts_are_incomplete(project, status):
     _, args, _ = project
     result = tool("batch", None, facade={
@@ -741,6 +749,36 @@ def test_batch_preserves_receipts_across_adapter_failures(project, policy):
         assert result["progress"]["reconcile_task_ids"] == ["empty", "timeout", "missing"]
         assert result["tasks"][-1]["submission"]["job_id"] == "2123"
         assert result["status"] == "partial"
+
+
+@pytest.mark.parametrize("receipt", [
+    {"status": "submission_result_unknown", "scheduler_submit_attempted": True},
+    {"status": "submitted", "job_id": "225", "scheduler_submit_outcome_known": False},
+    {"status": "submitted", "job_id": "225", "blockers": ["scheduler_receipt_unconfirmed"]},
+])
+@pytest.mark.parametrize("policy", ["stop", "isolate"])
+def test_batch_preserves_unknown_submission_until_reconciled(project, receipt, policy):
+    _, args, _ = project
+    seen = []
+
+    def submit(values):
+        seen.append(values["task_id"])
+        if len(seen) == 1:
+            return receipt
+        return {"status": "submitted", "job_id": "226"}
+
+    result = tool("batch", None, facade={
+        "prepare": lambda _: {"status": "prepared"}, "submit": submit,
+    })({**args, "execute": True, "failure_policy": policy, "tasks": [
+        {"task_id": key, "remote_workdir": args["remote_root"] + "/" + key} for key in ["first", "next"]
+    ]})
+    assert seen == (["first"] if policy == "stop" else ["first", "next"])
+    assert result["status"] == ("blocked" if policy == "stop" else "partial")
+    assert result["tasks"][0]["submission"] == receipt
+    assert result["tasks"][0]["next_action"] == "reconcile"
+    assert result["progress"]["reconcile_task_ids"] == ["first"]
+    assert result["progress"]["incomplete_task_ids"] == ["first"]
+    assert not result["retry_permitted"]
 
 
 def test_batch_uncertain_submission_never_reports_completion(project):
