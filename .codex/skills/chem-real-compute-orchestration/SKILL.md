@@ -277,6 +277,8 @@ This skill applies before any real:
 
 同样查询可传入保留的 `task_version` 作为 `if_task_version`。仅在 `not_modified=true` 时沿用先前页面，仍须处理缺项。任务记录反映保存时的状态，实时进度用 `chem_compute_project_status`。
 
+若回收中断，单独读回一份日志仍不能证明全部输出已齐。确认作业结束后，按原文件范围重新回收。此时任务卡可提示 `collect` 并省略 `next_call`，以免默认请求只下载主日志。待回收完整后再分析，无需重新提交作业。
+
 ## 专项操作
 
 按需定位以下小节。用标题或对应工具名在参考文件中查找，从目标标题读到下一节。不要整本读取或把全部示例送进会话。

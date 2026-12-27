@@ -32,6 +32,7 @@ from chem_compute_ops.task_record_storage import (
     TASK_DIRECTORY,
     TASK_SCOPE,
     apply_record_changes,
+    incomplete_collection_names,
     parse_task_record_ref,
 )
 
@@ -625,9 +626,25 @@ def recorded_result_card(record: JsonDict) -> JsonDict:
     return result
 
 
+def collection_stage(record: JsonDict, stage: str, *, pending: bool) -> str:
+    """Distinguish completed execution from complete collection for this attempt."""
+    if pending:
+        # A narrower successful read does not complete the original transfer.
+        if stage == "collected":
+            if record.get("local_process_status") in {"completed", "failed", "timeout"}:
+                return str(record["local_process_status"])
+            return "submitted" if record.get("job_ids") or record.get("local_run_id") else "planned"
+    elif (stage == "completed" and record.get("action") in {"monitor", "status", "reconcile"}
+          and record.get("output_origin") == "collected" and record.get("output_identity")):
+        return "collected"
+    return stage
+
+
 def task_recovery_card(record: JsonDict) -> JsonDict:
     """Project a short, read-only continuation from an existing task event."""
     stage = _canonical_task_stage(record.get("lifecycle_stage") or _observed_task_stage(record, {}))
+    pending = bool(incomplete_collection_names(record))
+    stage = collection_stage(record, stage, pending=pending)
     intent = _safe_task_intent(record.get("task_intent"), legacy=True)
     next_action = {
         "planned": "prepare",
@@ -658,6 +675,9 @@ def task_recovery_card(record: JsonDict) -> JsonDict:
         next_action = "review"
     if record.get("status") == "blocked" and record.get("action") == "prepare":
         next_action = "prepare"
+    terminal = record.get("scheduler_terminal_confirmed") or record.get("local_terminal_confirmed")
+    if pending and terminal and stage in {"submitted", "running", "completed"} and next_action != "done":
+        next_action = "collect"
     if record.get("submission_uncertain"):
         next_action = "reconcile"
     context = record.get("context") or {}
@@ -698,7 +718,11 @@ def task_recovery_card(record: JsonDict) -> JsonDict:
     }
     if preparation.get("lease_id"):
         scope["lease_id"] = preparation["lease_id"]
-    next_call = _task_next_call(record, next_action, stop_after=stop_after)
+    # A default single-log request can omit files from the original scope.
+    next_call = (
+        None if pending and next_action == "collect"
+        else _task_next_call(record, next_action, stop_after=stop_after)
+    )
     monitor = _safe_background_monitor(record.get("background_monitor")) or {}
     recovery = {}
     if context.get("aimd_run_id") and next_action in {"prepare", "recover", "analyze"}:

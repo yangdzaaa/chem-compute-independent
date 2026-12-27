@@ -236,6 +236,9 @@ def test_interrupted_submit_monitor_and_collection(transport, interrupt):
         assert partial["status"] == "partial", (partial, trace.read_text())
         assert list(partial["output_identity"]) == ["water.out"]
         assert partial["next_action"] == "collect"
+        tasks = "chem_compute_project_tasks"
+        card = call_mcp_tool(server, tasks, {"task_id": key["task_id"]}, 13)["task"]
+        assert card["next_action"] == "collect" and "next_call" not in card, card
         pending_file = home / "outputs" / "stdout"
         saved = pending_file.read_bytes()
         pending_file.unlink()
@@ -255,6 +258,8 @@ def test_interrupted_submit_monitor_and_collection(transport, interrupt):
         observed = call(MONITOR, monitor, 5)
         assert observed["monitor"]["collection"]["status"] == "collected"
         assert observed["next_action"] == "analyze"
+        card = call_mcp_tool(server, tasks, {"task_id": key["task_id"]}, 14)["task"]
+        assert card["next_action"] == "analyze", card
         assert not complete["scientific_qualification_passed"]
         for name in ("water.out", "stdout"):
             expected = (home / "outputs" / name).read_bytes()

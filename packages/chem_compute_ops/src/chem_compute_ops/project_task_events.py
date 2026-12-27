@@ -442,7 +442,12 @@ def _qualification_values(record: Any, previous: Any, result: dict[str, Any], *,
         )
     ):
         stage = previous_stage
-    record["lifecycle_stage"] = stage
+    pending = bool(incomplete_collection_names(record))
+    if pending and same_calculation and previous_stage in {"failed", "timeout", "cancelled", "completed"} and (
+        stage in {"planned", "submitted", "running", "collected"}
+    ):
+        stage = previous_stage
+    record["lifecycle_stage"] = tasks.collection_stage(record, stage, pending=pending)
 
 
 def _history_values(record: Any, previous: Any, arguments: dict[str, Any], result: dict[str, Any], *, action: Any, thread_id: Any) -> Any:

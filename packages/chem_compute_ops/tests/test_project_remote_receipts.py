@@ -207,6 +207,9 @@ def test_partial_receipt_survives_observation_until_verified_retry(
     monitor = app.call("monitor", key)
     assert monitor["monitor"]["collection"] == {"status": "collected", "output_identity_bound": True}
     assert monitor["next_action"] == "analyze"
+    listed = app.call("tasks", {"view": "summary"})["tasks"][0]
+    assert "analyze" in listed["available_actions"]
+    assert listed["stage"] == "collected"
     assert not monitor.get("scientific_qualification_passed")
 
 
@@ -257,6 +260,15 @@ def test_partial_collection_survives_blocked_retry_and_narrower_read(application
     assert blocked["blockers"] == ["collection_incomplete"]
     assert blocked["next_action"] == "collect" and not blocked.get("output_parsed")
     if mode != "legacy":
+        listed = app.call("tasks", {"view": "summary"})["tasks"][0]
+        assert "analyze" not in listed["available_actions"]
+        assert "补齐" in listed["action_reasons"]["analyze"]
+        assert listed["task_card"]["next_action"] == "monitor"
+        save_task_event(args, action="monitor", result=monitor)
+        after = app.call("tasks", {"view": "summary"})["tasks"][0]
+        assert after["task_card"]["next_action"] == "collect"
+        assert "next_call" not in after["task_card"]
+        assert "collect" in after["available_actions"] and "analyze" not in after["available_actions"]
         save_task_event(args, action="reconcile", result={
             "status": "observed", "job_ids": ["123"], "scheduler_terminal_confirmed": False,
             "verified_requeue_submit_times": {"123": "2026-12-16T11:05:01"},
@@ -264,6 +276,27 @@ def test_partial_collection_survives_blocked_retry_and_narrower_read(application
         })
         renewed = app.task("water")
         assert not renewed.get("incomplete_collection") and not renewed["output_identity"]
+
+
+@pytest.mark.parametrize("status", ["failed", "timeout", "cancelled"])
+def test_narrow_retry_does_not_turn_terminal_failure_into_completion(application, status):
+    app, *_ = application
+    prepare_gaussian(app)
+    args, _ = app.hydrate({"task_id": "water", "execute": True})
+    save_task_event(args, action="submit", result={"status": "submitted", "job_id": "123"})
+    save_task_event(args, action="monitor", result={"status": status, "scheduler_terminal_confirmed": True})
+    partial = {"output_identity": {"water.log": {"sha256": "b" * 64, "bytes": 100}},
+               "output_origin": "collected", "collect_executed": True}
+    save_task_event(args, action="collect", result={
+        **partial, "status": "partial", "collection_status": "partial",
+        "blockers": ["artifact_transfer_failed:stdout"],
+    })
+    save_task_event(args, action="collect", result={
+        **partial, "status": "collected", "collection_status": "completed",
+    })
+    row = app.call("tasks", {"view": "summary"})["tasks"][0]
+    assert row["stage"] == status and row["task_card"]["next_action"] == "review"
+    assert "analyze" not in row["available_actions"]
 
 
 @pytest.mark.parametrize("expire_after", ["scheduler", "manifest", "scp", None])

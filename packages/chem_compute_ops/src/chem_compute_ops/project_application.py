@@ -39,6 +39,7 @@ from chem_compute_ops.project_task_store import (
     selected_latest_tasks,
     task_integrations,
     task_integrations_scope,
+    task_recovery_card,
 )
 from chem_compute_ops.project_task_store import (
     task_directory as task_directory_for_event,
@@ -713,7 +714,8 @@ class ProjectApplication:
                 actions.append("recover")
                 if full.get("local_process_status") == "completed":
                     actions.append("collect")
-            if full.get("output_identity"):
+            incomplete = incomplete_collection_names(full)
+            if full.get("output_identity") and not incomplete:
                 actions.append("analyze")
             context = full.get("context") or {}
             operations = full.get("operation_results") or {}
@@ -745,7 +747,7 @@ class ProjectApplication:
                 "submit": "需要对已保存输入完成有效检查。且本任务尚未提交。",
                 "reconcile": "当前没有待核对的提交。",
                 "collect": "需先查询并核实本次作业已经结束。",
-                "analyze": "需先回收可解析的输出文件。",
+                "analyze": "只回收了部分输出。请按原范围补齐后再分析。" if incomplete else "需先回收可解析的输出文件。",
                 "recover": "需先核实本次运行已结束再创建下一轮。",
                 "cancel": "尚未核实作业归属。请先查询状态。已结束作业不需要取消。",
                 "logs": "本任务尚未登记作业号。",
@@ -802,7 +804,10 @@ class ProjectApplication:
             state = "analyzed" if full.get("action") == "analyze" and full.get("parser_contract") else (
                 full.get("lifecycle_stage") or full.get("status") or "planned")
             card = dict(record.get("task_card") or {})
-            if stale:
+            if incomplete:
+                card = task_recovery_card(full)
+                state = card["stage"]
+            elif stale:
                 card.update(next_action="prepare", submission_state="check_stale")
             elif not can_submit and state == "prepared":
                 card.update(next_action="configure", submission_state="configuration_required")
