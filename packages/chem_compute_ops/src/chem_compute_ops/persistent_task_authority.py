@@ -906,7 +906,18 @@ class PersistentTaskAuthority:
         components = payload.get("component_revisions")
         pinned = components.get("admission") if isinstance(components, dict) else None
         persisted = self.read_task_center_admission(admission_id, revision=pinned) if _valid_revision(pinned) else None
-        if persisted is None or persisted.model_dump(mode="json") != admission:
+        # Snapshot creation and restoration allow the independent TaskCenter
+        # write to timestamp entry separately. Match every other field exactly.
+        entered = admission.get("entered_at")
+        try:
+            timestamp = datetime.fromisoformat(entered) if isinstance(entered, str) else None
+        except ValueError:
+            timestamp = None
+        if (
+            persisted is None or timestamp is None or timestamp.tzinfo is None
+            or _model_payload_without_fields(persisted, {"entered_at"})
+            != {key: value for key, value in admission.items() if key != "entered_at"}
+        ):
             raise PersistentTaskAuthorityIntegrityError("execution attempt admission revision mismatch")
 
     def _validate_execution_attempt_update(

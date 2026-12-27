@@ -72,6 +72,7 @@ def _key(job_id):
     ("admission.admission_id", "another", "admission reference"),
     ("admission.task_graph_ref", "another", "admission graph"),
     ("admission.operator", "other", "admission revision"),
+    ("admission.entered_at", "not-a-time", "admission revision"),
     ("component_revisions.admission", 100, "admission revision"),
     ("task_graph.task_graph_id", "other", "graph reference"),
     ("task_graph.nodes", [], "missing or ambiguous"),
