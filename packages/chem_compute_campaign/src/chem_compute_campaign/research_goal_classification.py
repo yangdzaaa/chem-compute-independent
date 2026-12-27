@@ -362,7 +362,7 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
     kinds = {item[0] for item in matches}
     # Keep the more specific route; do not infer an unrelated extra calculation.
     suppressed: set[str] = set()
-    if (existing_quantum_output and "gaussian" in (output_engines or [])
+    if (existing_quantum_output and {"gaussian", "orca"}.intersection(output_engines or [])
             and re.search(r"自由能|free energy|gibbs|热化学|thermochemistry", goal)):
         suppressed.add("thermochemistry")
     if (
@@ -426,6 +426,7 @@ def _quantum_output_request(goal: str) -> tuple[list[str] | None, list[str]]:
         for engine, terms in (
             ("vasp", ("vasp", "outcar", "oszicar", "vasprun.xml", "doscar")),
             ("gaussian", ("gaussian",)),
+            ("orca", ("orca",)),
         )
         if any(_goal_has_term(goal, term) for term in terms)
     ]
@@ -433,7 +434,10 @@ def _quantum_output_request(goal: str) -> tuple[list[str] | None, list[str]]:
         _goal_has_term(goal, term)
         for term in ("quantum chemistry", "quantum calculation", "量化计算", "量子化学")
     )
-    analysis = any(
+    analysis = bool(re.search(
+        r"(?:输出|日志|结果)(?:文件)?中?\s*(?:取|读出|获取)|"
+        r"\b(?:get|retrieve|report)\b.{0,60}\bfrom\b", goal,
+    )) or any(
         _goal_has_term(goal, term)
         for term in (
             "analyze",
@@ -454,6 +458,7 @@ def _quantum_output_request(goal: str) -> tuple[list[str] | None, list[str]]:
             "提取",
             "抽取",
             "extract",
+            "read",
             "绘图",
         )
     )
@@ -493,14 +498,14 @@ def _new_quantum_run_requested(goal: str) -> bool:
         r"\b(?:do not|don't|no need to)\s+(?:recalculate|calculate|run|submit)\b[^,.;]*|"
         r"(?:不需要|不必|不要|无需|不再|不)\s*(?:重新|再次)?(?:计算|运行|提交)[^,\uff0c。;\uff1b]*",
         "",
-        goal,
+        _EXCLUDED_RUN.sub(" ", goal),
     )
     return bool(
         re.search(
             r"\b(?:calculate|recalculate|optimize|optimise|submit)\b|"
-            r"\b(?:run|start|launch)\s+(?:(?:a|new)\s+)*(?:vasp|gaussian|calculation)\b|"
+            r"\b(?:run|start|launch)\s+(?:(?:a|new)\s+)*(?:vasp|gaussian|orca|calculation)\b|"
             r"(?:重新|再次|新建)\s*(?:进行)?\s*(?:计算|优化)|"
-            r"(?:运行|提交|启动|执行)\s*(?:新的?|一次)?\s*(?:vasp|gaussian|计算)|"
+            r"(?:运行|提交|启动|执行)\s*(?:新的?|一次)?\s*(?:vasp|gaussian|orca|计算)|"
             r"计算[^\uff0c。;\uff1b]*(?:并|然后)(?:分析|查看|绘制)",
             positive,
         )

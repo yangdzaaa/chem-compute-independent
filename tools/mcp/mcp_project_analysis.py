@@ -36,6 +36,70 @@ from servers.authorization import issue_project_operation_ticket as issue_projec
 from servers.authorization import validate_project_lease_scope
 
 
+def _analyze_orca_output(
+    arguments: JsonDict, *, project_root: Path, task_id: str, workdir: Path,
+    backend: str, execute_requested: bool,
+) -> JsonDict:
+    """Inspect an imported ORCA output without inferring a prepared input or job."""
+    from chem_compute_orca.scientific_reader import VERSION, read_scientific
+    from output_identity import verified_output_snapshot
+
+    def receipt(status: str, *blockers: str, **extra: object) -> JsonDict:
+        return _project_facade_projection(
+            action="analyze", project_root=project_root, task_id=task_id, workdir=workdir,
+            engine="orca", backend=backend, execute_requested=execute_requested,
+            execution_allowed=not blockers,
+            delegated={"status": status, "blockers": list(blockers), "execution_performed": status == "ok"},
+            extra=extra,
+        )
+
+    if backend != "local" or arguments.get("remote_workdir"):
+        return receipt("blocked", "orca_existing_output_local_only")
+    if arguments.get("analysis_kind") not in (None, "log", "output") or any(
+        arguments.get(key) for key in ("parser", "vasp_output_dir", "gaussian_log_name", "artifact_names")
+    ):
+        return receipt("blocked", "orca_local_summary_required")
+    nested = arguments.get("analyze_arguments") or {}
+    if not isinstance(nested, dict) or any(
+        key not in {"log_path", "engine", "backend", "analysis_kind"} or arguments.get(key) != value
+        for key, value in nested.items()
+    ):
+        return receipt("blocked", "orca_analysis_argument_conflict")
+    path, problem = _project_facade_resolve_local_path(
+        arguments.get("log_path"), project_root=project_root, field="log_path"
+    )
+    if problem:
+        return receipt("blocked", *problem["blockers"])
+    if path is None or not path.is_file():
+        return receipt("blocked", "orca_log_path_required")
+    if not execute_requested:
+        return receipt("planned")
+    try:
+        with verified_output_snapshot([path]) as snapshot:
+            raw = (snapshot.directory / path.name).read_bytes()
+            row = read_scientific(path.name, raw, summary_level="FINAL", summary_evidence=True)
+            if not isinstance(row, dict):
+                return receipt("blocked", "orca_summary_unavailable")
+    except (ValueError, OSError) as exc:
+        code = str(exc)
+        if not re.fullmatch(r"(?:orca_|output_)[a-z0-9_]+|ambiguous_restart_after_termination", code):
+            code = "orca_summary_unavailable"
+        return receipt("blocked", code)
+    evidence = row["evidence"]
+    return receipt(
+        "ok", output_identity=snapshot.identity, output_origin=snapshot.origin,
+        parser_contract=VERSION, parser_parameters={"level": "FINAL", "include_evidence": True},
+        source_mode="real.local", output_collected=True, output_parsed=True, integrity_passed=True,
+        analysis_result={
+            "analysis_kind": arguments.get("analysis_kind") or "log",
+            "normal_termination": True, "segment": row["segment"],
+            "energy_hartree": row["energy_hartree"], "energy_selection": row["energy_selection"],
+            "thermochemistry": evidence["thermochemistry"], "vibrations": evidence["vibrations"],
+            "imaginary_frequency_count": row.get("imaginary_count"),
+        },
+    )
+
+
 def _infer_analyze_backend(arguments: JsonDict, engine: str | None) -> str:
     """Default to local analysis when the caller points at existing local output.
 
@@ -46,6 +110,8 @@ def _infer_analyze_backend(arguments: JsonDict, engine: str | None) -> str:
 
     if optional_string(arguments.get("remote_workdir")):
         return "remote"
+    if engine == "orca":
+        return "local"
     if engine == "vasp":
         output_dir = optional_string(arguments.get("vasp_output_dir"))
         if output_dir and Path(output_dir).expanduser().is_dir():
@@ -58,7 +124,7 @@ def _infer_analyze_backend(arguments: JsonDict, engine: str | None) -> str:
 
 
 def chem_compute_project_analyze(arguments: JsonDict, *, engine_call, native_application, delegate, checksum_tool, download, resolve_source) -> JsonDict:
-    """Analyze MD/Gaussian/VASP results, locally or from the project cluster."""
+    """Analyze MD and quantum results, locally or from the project cluster."""
 
     if shared := native_application("analyze", arguments):
         return shared
@@ -156,6 +222,9 @@ def chem_compute_project_analyze(arguments: JsonDict, *, engine_call, native_app
                 }
             },
         )
+    if engine == "orca":
+        return _analyze_orca_output(arguments, project_root=project_root, task_id=task_id,
+                                    workdir=workdir, backend=backend, execute_requested=execute_requested)
     if engine == "gaussian":
         return _project_facade_gaussian_analyze(
             arguments,

@@ -521,7 +521,7 @@ def _route_candidates_for_question(
     }
     if md_analysis_kind in {"rdf", "energy", "msd"}:
         connected_routes["md_trajectory_analysis"] = f"gromacs_{md_analysis_kind}_analysis"
-    if quantum_output_engine in {"vasp", "gaussian"}:
+    if quantum_output_engine in {"vasp", "gaussian", "orca"}:
         connected_routes["quantum_output_analysis"] = (
             f"{quantum_output_engine}_existing_output_analysis"
         )

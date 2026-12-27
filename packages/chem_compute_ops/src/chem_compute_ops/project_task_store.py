@@ -482,6 +482,7 @@ def analysis_metrics(receipt: JsonDict) -> JsonDict:
         "normal_termination",
         "error_termination",
         "last_scf_energy_hartree",
+        "energy_hartree",
         "frequency_count",
         "imaginary_frequency_count",
         "parser_status",
@@ -502,9 +503,13 @@ def analysis_metrics(receipt: JsonDict) -> JsonDict:
         metrics["convergence"] = {
             k: convergence[k] for k in ("mode", "status", "thresholds") if k in convergence
         }
-    for key in ("diagnostic_summary", "thermochemistry"):
+    for key in ("diagnostic_summary", "thermochemistry", "energy_selection"):
         if isinstance(data.get(key), dict):
             metrics[key] = {k: v for k, v in data[key].items() if isinstance(v, (str, int, float))}
+    if isinstance(data.get("thermochemistry"), dict):
+        limits = data["thermochemistry"].get("qualification_blockers")
+        if isinstance(limits, list) and all(isinstance(item, str) for item in limits):
+            metrics["thermochemistry"]["qualification_blockers"] = list(limits)
     diagnostic = metrics.get("diagnostic_summary", {})
     criteria = metrics.get("convergence", {})
     thresholds = criteria.get("thresholds")

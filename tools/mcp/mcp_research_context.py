@@ -115,7 +115,7 @@ def _research_local_output_identity(arguments: JsonDict, root: Path) -> JsonDict
     from mcp_project_context import _project_facade_resolve_local_path
     from mcp_vasp_parse import local_vasp_output_names
 
-    field = "log_path" if arguments["engine"] == "gaussian" else "vasp_output_dir"
+    field = "log_path" if arguments["engine"] in {"gaussian", "orca"} else "vasp_output_dir"
     path, problem = _project_facade_resolve_local_path(
         arguments.get(field), project_root=root, field=field
     )

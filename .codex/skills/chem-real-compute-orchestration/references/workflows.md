@@ -66,6 +66,15 @@ a local Gaussian or VASP analysis checks the parser input hashes, including
 new VASP files. Changed data get a separate plan linked to the original.
 Restore missing files or select the correct source before reading a result.
 
+For an existing ORCA output, the plan contains only local analysis. Supply the
+project-relative log path. Check the selected FINAL energy in hartree and
+source hash. Missing thermochemistry leaves the electronic energy available.
+Use [ORCA](../../chem-orca/SKILL.md) for batch or segment checks.
+
+```json mcp=chem_compute_research_orchestrate case=existing_orca_energy
+{"research_question":"只从已完成 ORCA 的输出取最终电子能量，不再提交","available_resources":{"engine":"orca","log_path":"water.out"},"execute":true}
+```
+
 For an ORCA single point, inspect the preview, then use the same resources
 and task with `execute=true`. Set `available_resources.background_monitor=false`
 when the calling session will follow the job directly. A verified `prepared`

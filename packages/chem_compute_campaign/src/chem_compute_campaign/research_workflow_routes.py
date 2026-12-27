@@ -63,7 +63,7 @@ def _quantum_output_analysis_routes(question: ResearchQuestionModel) -> list[dic
     engine = question.target_system.get("quantum_output_engine") or (
         requested_engines[0] if len(requested_engines) == 1 else None
     )
-    if engine not in {"vasp", "gaussian"}:
+    if engine not in {"vasp", "gaussian", "orca"}:
         return []
     return [
         _route_spec(

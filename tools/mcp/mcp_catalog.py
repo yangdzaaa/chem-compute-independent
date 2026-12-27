@@ -936,7 +936,7 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
             name="chem_compute_project_analyze",
             description=(
                 "Run one bounded MD energy/MSD/RDF analysis with cluster GROMACS, parse a Gaussian "
-                "log, or inspect collected VASP outputs/DOS from the project/cluster, then return "
+                "log or local ORCA output (log_path, FINAL energy), or inspect collected VASP outputs/DOS, then return "
                 "non-promoting observations plus scientific warnings. For a batch, replace task_id "
                 "with local_outputs mapping task IDs to project-local files or directories. "
                 "Check review_task_ids against saved records before retrying unverified writes."
@@ -953,7 +953,7 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                         "type": "object", "minProperties": 1, "maxProperties": 100,
                         "propertyNames": {"pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"},
                         "additionalProperties": {"type": "string", "minLength": 1},
-                        "description": "One engine per batch. VASP directories or Gaussian logs inside project_root. Preview by default. execute=true parses and records each independently. Use view=results via project_tasks to read the saved results.",
+                        "description": "One engine per batch. VASP directories or Gaussian/ORCA logs inside project_root. Preview by default. execute=true parses and records each independently. Use view=results via project_tasks to read the saved results.",
                     },
                     "engine": {"type": "string", "enum": ["md", "gaussian", "orca", "vasp"]},
                     "receipt_detail": {
@@ -1821,8 +1821,9 @@ def research_tools(_handlers) -> list[ToolSpec]:
                 "Single internal orchestration entry for Codex: turn the user's research question, "
                 "characterization, materials, and allowed resources into an inspectable plan, then "
                 "optionally run prepare/submit/monitor/collect/analyze through existing project tools. "
-                "Name the engine and provide input_path for native ORCA inputs. Use log_path or "
-                "vasp_output_dir for existing results. Input-only checks preview preparation. "
+                "Name the engine and provide input_path for native ORCA inputs. Use log_path for "
+                "existing Gaussian logs or local ORCA outputs, vasp_output_dir for VASP results. "
+                "Input-only checks preview preparation. "
                 "For a confirmed VASP relaxation followed by static and frequency stages, "
                 "supply workflow_id, max_seconds and the three ordered stages in available_resources. "
                 "For a CHE profile supply available_resources.free_energy using project_free_energy inputs including che_profile. "

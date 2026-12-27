@@ -94,7 +94,7 @@ def test_existing_output_call_matches_public_schema(project, engine, remote):
     assert not server.validate_mcp_arguments(spec.input_schema, plan.steps[0].arguments)
 
 
-@pytest.mark.parametrize("engine", ["vasp", "gaussian"])
+@pytest.mark.parametrize("engine", ["vasp", "gaussian", "orca"])
 def test_existing_local_output_runs_actual_parser_then_reopens_completed_plan(
     project, engine, monkeypatch
 ):
@@ -104,6 +104,10 @@ def test_existing_local_output_runs_actual_parser_then_reopens_completed_plan(
         source = root / "outputs"
         write_completed_vasp_task(source, task_family="static", logical_task_id="existing")
         inputs = {"vasp_output_dir": str(source)}
+    elif engine == "orca":
+        source = root / "water.out"
+        source.write_text("FINAL SINGLE POINT ENERGY -1.117\n****ORCA TERMINATED NORMALLY****\n")
+        inputs = {"log_path": source.name}
     else:
         source = root / "input.log"
         source.write_text(
@@ -146,7 +150,7 @@ def test_existing_local_output_runs_actual_parser_then_reopens_completed_plan(
     assert again["completed_steps"][0]["result"]["analysis_id"] == result["analysis_id"]
     assert calls == ["chem_compute_project_analyze"]
 
-    if engine == "gaussian":
+    if engine in {"gaussian", "orca"}:
         original_time = source.stat().st_mtime_ns
         source.write_text(source.read_text().replace("-1.117", "-2.718"))
         os.utime(source, ns=(original_time, original_time))
@@ -167,6 +171,11 @@ def test_existing_local_output_runs_actual_parser_then_reopens_completed_plan(
     if engine == "gaussian":
         assert fresh["analysis_result"]["last_scf_energy_hartree"] == pytest.approx(-2.718)
         source.unlink()
+    elif engine == "orca":
+        assert fresh["analysis_result"]["energy_hartree"] == pytest.approx(-2.718)
+        assert fresh["analysis_result"]["energy_selection"]["label"] == "FINAL SINGLE POINT ENERGY"
+        assert fresh["analysis_result"]["thermochemistry"]["status"] == "unavailable"
+        source.unlink()
     else:
         assert "vasp.err" in fresh["output_identity"]
         source.rename(root / "moved")
@@ -174,6 +183,68 @@ def test_existing_local_output_runs_actual_parser_then_reopens_completed_plan(
     assert missing["status"] != "completed"
     assert not any(s.get("result", {}).get("analysis_result") for s in missing.get("completed_steps", []))
     assert ResearchPlanStore(root).read(first["plan_id"])["latest_receipt"]["status"] == "completed"
+
+
+def test_orca_local_output_guards_and_batch_isolation(project):
+    server, args, _ = project
+    root = Path(args["project_root"])
+    good = root / "sp.out"
+    good.write_text("FINAL SINGLE POINT ENERGY -11.5\n****ORCA TERMINATED NORMALLY****\n")
+    (root / "partial.out").write_text("FINAL SINGLE POINT ENERGY -123.0\n")
+    (root / "foreign.out").write_text("SCF Done: E(RHF) = -1.0 A.U.\nNormal termination of Gaussian 16\n")
+    run = server.chem_compute_project_analyze
+    params = dict(project_root=str(root), engine="orca", task_id="read", log_path=good.name)
+    preview = run({**params, "execute": False})
+    assert preview["status"] == "planned" and not preview.get("analysis_result")
+    for edit in (
+        {"log_path": "partial.out"}, {"log_path": "foreign.out"}, {"log_path": "../other.out"},
+        {"remote_workdir": "/jobs/other"}, {"analysis_kind": "dos"},
+        {"analyze_arguments": {"log_path": "other.out"}}, {"require_authenticated_source": True},
+    ):
+        result = run({**params, "execute": True, **edit})
+        assert result["status"] == "blocked" and not result.get("analysis_result"), edit
+    batch = run(dict(project_root=str(root), engine="orca", execute=True, max_workers=2,
+                     local_outputs={"good": good.name, "bad": "partial.out"}))
+    assert batch["status"] == "partial" and batch["retry_task_ids"] == ["bad"]
+    assert batch["results"][0]["metrics"]["energy_hartree"] == pytest.approx(-11.5)
+    assert batch["results"][0]["metrics"]["energy_selection"]["unit"] == "hartree"
+    assert "metrics" not in batch["results"][1]
+
+
+def test_orca_skill_rejects_changed_source_and_binds_repaired_output(project, monkeypatch):
+    from chem_compute_orca import scientific_reader
+
+    server, args, _ = project
+    root = Path(args["project_root"])
+    request = skill_example("chem-orca", "chem_compute_project_analyze", case="existing_project_output")
+    request["project_root"] = str(root)
+    source = root / request["log_path"]
+    source.write_text("FINAL SINGLE POINT ENERGY -1.0\n****ORCA TERMINATED NORMALLY****\n")
+    original = scientific_reader.read_scientific
+
+    def change_during_parse(*args, **kwargs):
+        source.write_text("FINAL SINGLE POINT ENERGY -2.0\n****ORCA TERMINATED NORMALLY****\n")
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as changes:
+        changes.setattr(scientific_reader, "read_scientific", change_during_parse)
+        blocked = server.chem_compute_project_analyze(request)
+    assert "output_changed_during_parse" in blocked["blockers"]
+    assert not blocked.get("analysis_result")
+    retry = server.chem_compute_project_analyze(request)
+    assert retry["analysis_result"]["energy_hartree"] == -2.0
+    assert retry["output_identity"][source.name]["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+    orchestrate = skill_example("chem-real-compute-orchestration", "chem_compute_research_orchestrate",
+                                case="existing_orca_energy")
+    answer = server.chem_compute_research_orchestrate(dict(orchestrate, project_root=str(root)))
+    step, = answer["completed_steps"]
+    assert step["tool_name"] == "chem_compute_project_analyze"
+    assert step["result"]["output_identity"] == retry["output_identity"]
+    assert answer["publication_ready"] is False
+    monkeypatch.setattr(scientific_reader, "VERSION", "test.updated")
+    updated = server.chem_compute_research_orchestrate(dict(orchestrate, project_root=str(root)))
+    assert updated["plan_id"] != answer["plan_id"]
+    assert updated["completed_steps"][0]["result"]["parser_contract"] == "test.updated"
 
 
 def test_explicit_queue_read_refreshes_observation_without_replaying_submissions(project, monkeypatch):

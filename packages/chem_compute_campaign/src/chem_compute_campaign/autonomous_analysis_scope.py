@@ -68,7 +68,7 @@ def _quantum_existing_analysis_scope(
     if engine and goal_engines and engine not in goal_engines:
         missing.append("quantum_output_engine_conflict")
     engine = engine or (goal_engines[0] if len(goal_engines) == 1 else None)
-    if engine not in {"vasp", "gaussian"}:
+    if engine not in {"vasp", "gaussian", "orca"}:
         missing.append("quantum_output_engine_required")
         return scope, missing
     scope["engine"] = engine
@@ -99,7 +99,7 @@ def _quantum_existing_analysis_scope(
         else requested[0]
         if len(requested) == 1
         else "log"
-        if engine == "gaussian"
+        if engine in {"gaussian", "orca"}
         else "output"
     )
     scope["analysis_kind"] = kind
@@ -109,10 +109,15 @@ def _quantum_existing_analysis_scope(
         missing.append(f"{engine}_output_analysis_kind_required")
     if engine == "gaussian" and scope.get("parser") not in (None, "", "text_summary"):
         missing.append("gaussian_log_parser_required")
+    if engine == "orca" and (kind not in {"log", "output"} or scope.get("parser")
+                             or scope.get("gaussian_log_name") or scope.get("artifact_names")):
+        missing.append("orca_local_summary_required")
     backend = _scope_string(scope, "backend") or (
         "remote" if scope.get("remote_workdir") else "local"
     )
     scope["backend"] = backend
+    if engine == "orca" and backend != "local":
+        return scope, [*missing, "orca_existing_output_local_only"]
     if engine == "vasp" and kind == "dos":
         text = _positive_goal(request.research_question)
         if _goal_has_term(text, "doscar") and "vasprun.xml" not in text and scope.get("parser") != "vaspkit":
@@ -137,7 +142,7 @@ def _quantum_existing_analysis_scope(
             missing.append("quantum_output_source_scope_conflict")
         if not _scope_string(scope, local_field):
             missing.append(
-                "vasp_output_dir_required" if engine == "vasp" else "gaussian_log_path_required"
+                "vasp_output_dir_required" if engine == "vasp" else f"{engine}_log_path_required"
             )
     elif backend in {"remote", engine, f"{engine}-slurm", f"{engine}_slurm"}:
         if scope.get(local_field):

@@ -5,6 +5,12 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 
 # ORCA 计算核对
 
+把本地已有输出登记到项目时，使用独立的分析任务 ID 和项目内的 `log_path`。省略 `execute` 仅预览。执行后核对 `output_identity`、`analysis_result.energy_hartree`、`energy_selection` 和 `thermochemistry`。读取末段已正常结束且能量归属明确的 FINAL 值，不能把它当成指定方法的 SCF 能量。多段来源查完整回执的 `segment`。截断、能量有歧义或来源变化时先核对文件。已登记的远端任务仍沿用原回收及输入绑定流程。
+
+```json mcp=chem_compute_project_analyze case=existing_project_output
+{"engine":"orca","task_id":"read-water","backend":"local","log_path":"water.out","analysis_kind":"log","execute":true}
+```
+
 已有 `.out` 时优先按下方 `thermal_source` 示例只读解析。用 `rows[].energy_hartree` 读取电子能，用 `evidence.thermochemistry.sum_electronic_thermal_gibbs_hartree` 读取打印的 G，同时检查温压、对称数及 `evidence.vibrations.status`。缺频率时保留电子能和已打印的数值，不能据此确认驻点或自由能。与 Gaussian 对照时先统一参考态、对称数及低频处理。
 
 已有 ORCA 单点输入时按原引擎预览，如下例。核对 `input_audit.keywords`、电荷和多重度，避免把 Opt Freq 当作单点。只要分配内存已知，即可核查 `%maxcore` 乘进程数。超过 75% 时告警，超过分配值则阻断。分区或时限缺失见 `configuration_blockers`，`planned` 只表示已生成预览。

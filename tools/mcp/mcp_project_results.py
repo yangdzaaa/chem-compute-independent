@@ -136,7 +136,7 @@ def chem_compute_project_analyze(arguments: JsonDict) -> JsonDict:
         execution_performed=False,
         can_promote_to_success=False,
     )
-    field = {"vasp": "vasp_output_dir", "gaussian": "log_path"}.get(engine)
+    field = {"vasp": "vasp_output_dir", "gaussian": "log_path", "orca": "log_path"}.get(engine)
     if (
         not field
         or not arguments.get("project_root")
@@ -160,6 +160,7 @@ def chem_compute_project_analyze(arguments: JsonDict) -> JsonDict:
         )
         or arguments.get("analysis_kind")
         not in (
+            (None, "log", "output") if engine == "orca" else
             (None, "log") if engine == "gaussian" else (None, "output", "convergence", "dos", "neb")
         )
     ):

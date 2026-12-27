@@ -233,7 +233,7 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
                     elif (
                         step.tool_name == "chem_compute_project_analyze"
                         and step.arguments.get("backend") == "local"
-                        and step.arguments.get("engine") in {"gaussian", "vasp"}
+                        and step.arguments.get("engine") in {"gaussian", "orca", "vasp"}
                     ):
                         try:
                             identity = _research_local_output_identity(step.arguments, store.project_root)
@@ -242,7 +242,8 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
                                 str(exc) if isinstance(exc, ValueError) else "analysis_source_unavailable",
                                 plan=plan_payload,
                             )
-                        if not _same_analysis(latest, identity):
+                        engine = step.arguments["engine"]
+                        if not _same_analysis(latest, identity, engine):
                             # The original plan lock also serializes these content-specific reads.
                             digest = hashlib.sha256(json.dumps(
                                 [plan.plan_id, identity], sort_keys=True
@@ -255,7 +256,7 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
                             store.bind_plan(objective["objective_ref"], child_id)
                             saved = store.read(child_id)
                             latest = saved.get("latest_receipt")
-                            if latest and not _same_analysis(latest, identity):
+                            if latest and not _same_analysis(latest, identity, engine):
                                 latest = None
                 if latest:
                     if latest.get("status") in {"waiting", "completed", "partial_failed"}:
@@ -314,14 +315,19 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
     }
 
 
-def _same_analysis(receipt: JsonDict, identity: JsonDict) -> bool:
+def _same_analysis(receipt: JsonDict, identity: JsonDict, engine: str) -> bool:
     steps = receipt.get("completed_steps") or []
-    return (
-        receipt.get("status") == "completed"
-        and len(steps) == 1
-        and steps[0].get("tool_name") == "chem_compute_project_analyze"
-        and (steps[0].get("result") or {}).get("output_identity") == identity
-    )
+    if (receipt.get("status") != "completed" or len(steps) != 1
+            or steps[0].get("tool_name") != "chem_compute_project_analyze"):
+        return False
+    result = steps[0].get("result") or {}
+    if result.get("engine") != engine or result.get("output_identity") != identity:
+        return False
+    if engine == "orca":
+        from chem_compute_orca.scientific_reader import VERSION
+
+        return result.get("parser_contract") == VERSION
+    return True
 
 
 def chem_compute_research_replan(arguments: JsonDict) -> JsonDict:
