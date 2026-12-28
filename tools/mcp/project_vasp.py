@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from chem_compute_ops.project_task_actions import (
+    SLURM_ACCOUNTING_IDENTITY,
     SLURM_ALLOCATION_ID,
     scheduler_accounting_format,
     scheduler_accounting_metadata,
@@ -740,8 +741,15 @@ def verify_project_scheduler_job(
     )
     source = next((line[7:] for line in lines if line.startswith("SOURCE=")), None)
     matches = [line.split("|") for line in lines if line.split("|")[0] == job]
-    columns = next((line.removeprefix("ACCOUNT_FIELDS=") for line in lines
-                    if line.startswith("ACCOUNT_FIELDS=")), "")
+    headers = [line.removeprefix("ACCOUNT_FIELDS=") for line in lines if line.startswith("ACCOUNT_FIELDS=")]
+    columns = headers[0] if headers else ""
+    if headers:
+        names = [field.split("%", 1)[0] for field in columns.split(",")]
+        if (source != "sacct" or len(headers) != 1 or len(names) != len(set(names))
+                or names[:6] != ["JobID", "User", "WorkDir", "State", "ExitCode", "Submit"]
+                or any(name not in SLURM_ACCOUNTING_IDENTITY for name in names[6:])):
+            return {"status": "blocked", "blockers": ["adoption_accounting_columns_invalid"],
+                    "job_id": job, "side_effects_executed": False, "next_action": "reconcile"}
     if source == "sacct" and columns:
         counts = {len(columns.split(","))}
     elif source == "sacct":
@@ -762,6 +770,7 @@ def verify_project_scheduler_job(
         or len(matches) != 1
         or len(matches[0]) not in counts
         or matches[0][1:3] != [owner, observed_scheduler_workdir]
+        or not matches[0][3].strip()
     ):
         return {
             "status": "blocked",

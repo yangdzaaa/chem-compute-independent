@@ -1807,6 +1807,30 @@ def test_adoption_requires_complete_unambiguous_receipt(project, fault):
     assert result["status"] == "blocked" and not result.get("task_record_ref")
 
 
+@pytest.mark.parametrize("damage", ["short", "duplicate", "reordered", "state", "conflicting_metadata"])
+def test_adoption_rejects_incomplete_accounting_schema_before_registration(project, damage):
+    _, args, _ = project
+    path = args["remote_workdir"]
+    cols = ["JobID%64", "User%128", "WorkDir%4096", "State%32", "ExitCode", "Submit%32", "Cluster"]
+    fields = ["123", "me", path, "COMPLETED", "0:0", "2026-03-01T09:00:00", "alpha"]
+    if damage == "short":
+        cols, fields = cols[:3], fields[:3]
+    elif damage == "reordered":
+        cols[3], cols[4] = cols[4], cols[3]
+    elif damage == "state":
+        fields[3] = " "
+    elif damage == "conflicting_metadata":
+        cols.append("Cluster")
+        fields.append("beta")
+    header = f"ACCOUNT_FIELDS={','.join(cols)}\n"
+    reply = {"status": "completed", "stdout": (
+        header * (2 if damage == "duplicate" else 1)
+        + f"OWNER=me\nWORKDIR={path}\nSCHEDULER_WORKDIR={path}\nSOURCE=sacct\n" + "|".join(fields)
+    )}
+    result = tool("adopt", lambda **kw: reply)({**args, "job_id": "123", "execute": True})
+    assert result["status"] == "blocked" and not result.get("task_record_ref")
+
+
 def test_reused_job_number_must_match_supplied_receipt(project):
     _, args, _ = project
     path = args["remote_workdir"]
