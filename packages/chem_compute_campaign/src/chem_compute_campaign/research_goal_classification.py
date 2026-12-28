@@ -57,7 +57,7 @@ _STAGE_EXCLUSION = re.compile(
 
 def _vasp_stages(goal: str) -> tuple[list[str], bool]:
     """Read stage order and exclusions together before removing negated method names."""
-    stages = []
+    stages: list[str] = []
     excluded = False
     for match in re.finditer(
         r"(?P<relax>优化|弛豫|\b(?:relax(?:ed|ation)?|optimi[sz](?:ation|ed|e))\b)|"
