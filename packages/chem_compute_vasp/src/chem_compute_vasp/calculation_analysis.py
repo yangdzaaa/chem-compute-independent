@@ -298,13 +298,31 @@ def _read_single_vasp(source: Any) -> Any:
     return atoms
 
 
+def _atom_index(value: Any, error: str) -> int:
+    if type(value) is int or (isinstance(value, str) and re.fullmatch(r"[0-9]+", value)):
+        return int(value) - 1
+    raise ValueError(error)
+
+
 def _pair_indices(rule: JsonDict, *, hydrogen: bool = False) -> tuple[int, int]:
     keys = ("h_1based", "owner_1based") if hydrogen else ("i_1based", "j_1based")
-    if isinstance(rule, dict):
-        a, b = (rule.get(k) for k in keys)
-        if all(type(v) is int or (isinstance(v, str) and re.fullmatch(r"[0-9]+", v)) for v in (a, b)):
-            return int(a) - 1, int(b) - 1
-    raise ValueError("hydrogen_owner_index_invalid" if hydrogen else "bond_atom_index_invalid")
+    error = "hydrogen_owner_index_invalid" if hydrogen else "bond_atom_index_invalid"
+    if not isinstance(rule, dict):
+        raise ValueError(error)
+    return _atom_index(rule.get(keys[0]), error), _atom_index(rule.get(keys[1]), error)
+
+
+def _geometry_tolerance(spec: JsonDict, key: str) -> float:
+    raw = spec.get(key, 1e-8)
+    try:
+        if isinstance(raw, bool):
+            raise ValueError
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{key}_invalid") from exc
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{key}_invalid")
+    return value
 
 
 def _distance_bounds(rule: JsonDict, *, hydrogen: bool = False) -> tuple[float, float]:
@@ -329,6 +347,8 @@ def compare_geometry_text(
 
     parent = _read_single_vasp(io.StringIO(reference))
     atoms = _read_single_vasp(io.StringIO(current))
+    cell_tol = _geometry_tolerance(spec, "cell_tolerance_ang")
+    frozen_tol = _geometry_tolerance(spec, "frozen_tolerance_ang")
     blockers: list[str] = []
     mobile = poscar_mask_text(reference, project_lattice=True)
     if mobile != poscar_mask_text(current, project_lattice=True):
@@ -338,7 +358,7 @@ def compare_geometry_text(
     if any(not math.isfinite(cell.volume) or cell.volume <= 0 for cell in (parent.cell, atoms.cell)):
         return {"blockers": ["structure_cell_invalid"]}
     if not allow_cell_change and not np.allclose(
-        parent.cell, atoms.cell, atol=float(spec.get("cell_tolerance_ang", 1e-8)), rtol=0
+        parent.cell, atoms.cell, atol=cell_tol, rtol=0
     ):
         return {"blockers": ["structure_cell_changed"]}
     if not np.isfinite(atoms.positions).all() or not np.isfinite(parent.positions).all():
@@ -360,22 +380,26 @@ def compare_geometry_text(
         forbidden = (selected * axes) @ atoms.cell.array
         _, distances_ang = find_mic(forbidden, atoms.cell, pbc=axes)  # type: ignore[no-untyped-call]
         frozen_motion = max(frozen_motion, float(distances_ang.max()))
-    if frozen_motion > float(spec.get("frozen_tolerance_ang", 1e-8)):
+    if frozen_motion > frozen_tol:
         blockers.append("frozen_parent_coordinates_changed")
     parent_mapping = spec.get("frozen_parent_map") or []
     if spec.get("frozen_parent_path") or spec.get("frozen_parent_text"):
-        if not parent_mapping:
+        if not isinstance(parent_mapping, list) or not parent_mapping:
             raise ValueError("explicit_frozen_parent_atom_mapping_required")
         mother = _read_single_vasp(
             io.StringIO(spec["frozen_parent_text"])
             if spec.get("frozen_parent_text") else spec["frozen_parent_path"]
         )
         if not np.allclose(
-            mother.cell, atoms.cell, atol=float(spec.get("cell_tolerance_ang", 1e-8)), rtol=0
+            mother.cell, atoms.cell, atol=cell_tol, rtol=0
         ):
             blockers.append("frozen_mother_cell_changed")
         for pair in parent_mapping:
-            i, j = int(pair["parent_1based"]) - 1, int(pair["current_1based"]) - 1
+            error = "frozen_parent_atom_mapping_invalid"
+            if not isinstance(pair, dict):
+                raise ValueError(error)
+            i = _atom_index(pair.get("parent_1based"), error)
+            j = _atom_index(pair.get("current_1based"), error)
             if (
                 min(i, j) < 0
                 or i >= len(mother)
@@ -386,9 +410,7 @@ def compare_geometry_text(
             _, motion = find_mic(  # type: ignore[no-untyped-call]
                 atoms.positions[j] - mother.positions[i], mother.cell, pbc=True
             )
-            if not np.isfinite(motion) or float(motion) > float(
-                spec.get("frozen_tolerance_ang", 1e-8)
-            ):
+            if not np.isfinite(motion) or float(motion) > frozen_tol:
                 blockers.append(f"frozen_mother_coordinate_changed:{j + 1}")
     distances: list[dict[str, Any]] = []
     assignments: list[dict[str, Any]] = []
@@ -406,10 +428,13 @@ def compare_geometry_text(
         if min(h, owner) < 0 or max(h, owner) >= len(atoms) or atoms[h].symbol != "H" or h == owner:
             raise ValueError("hydrogen_owner_index_invalid")
         neighbors = [j for j in range(len(atoms)) if j != h]
-        nearest = min(neighbors, key=lambda j: atoms.get_distance(h, j, mic=True))
-        distance = float(atoms.get_distance(h, owner, mic=True))
+        distances_h = atoms.get_distances(h, neighbors, mic=True)
+        nearest_index = int(np.argmin(distances_h))
+        nearest = neighbors[nearest_index]
+        distance = float(distances_h[neighbors.index(owner)])
         assignments.append(
-            {"h_1based": h + 1, "owner_1based": nearest + 1, "distance_ang": distance}
+            {"h_1based": h + 1, "owner_1based": nearest + 1, "distance_ang": float(distances_h[nearest_index]),
+             "expected_owner_1based": owner + 1, "expected_distance_ang": distance}
         )
         _, upper = _distance_bounds(rule, hydrogen=True)
         if nearest != owner or distance > upper:
@@ -448,15 +473,13 @@ def align_endpoint(final: str, spec: dict[str, Any]) -> dict[str, Any]:
     ads = indices("adsorbate_indices_1based")
     limit = float(config["max_stable_residual_ang"])
     normal = np.asarray(config["surface_normal"], dtype=float)
-    cell_tol = float(spec.get("cell_tolerance_ang", 1e-8))
+    cell_tol = _geometry_tolerance(spec, "cell_tolerance_ang")
     if (
         len(candidate) != n
         or len(order) != n
         or set(stable) & set(ads)
         or not math.isfinite(limit)
         or limit < 0
-        or not math.isfinite(cell_tol)
-        or cell_tol < 0
         or normal.shape != (3,)
         or not 0 < np.linalg.norm(normal) < math.inf
         or not np.array_equal(candidate.numbers[order], dft.numbers)
@@ -653,6 +676,28 @@ def _electronic_collector(observe: Any = None):
 def electronic_and_modes(path: Path, *, observe: Any = None) -> dict[str, Any]:
     consume, snapshot = _electronic_collector(observe)
     return snapshot(scan_text_log(path, consume))
+
+
+def frequency_reference_blockers(observed: JsonDict, poscar: str) -> list[str]:
+    """Check the undisplaced geometry only. The last force block can be a displacement."""
+    import numpy as np
+    from ase.geometry import find_mic
+
+    atoms = _read_single_vasp(io.StringIO(poscar))
+    cell, positions = observed.get("cell_ang"), observed.get("positions_direct")
+    blockers = []
+    if cell is not None and (
+        np.shape(cell) != (3, 3) or not np.allclose(cell, atoms.cell, atol=2e-5, rtol=0)
+    ):
+        blockers.append("frequency_parent_executed_lattice_mismatch")
+    if positions is not None:
+        if np.shape(positions) != (len(atoms), 3) or not np.isfinite(positions).all():
+            blockers.append("frequency_parent_executed_geometry_unavailable")
+        else:
+            distances = find_mic(np.asarray(positions) @ atoms.cell - atoms.positions, atoms.cell)[1]
+            if not np.isfinite(distances).all() or np.max(distances) > 2e-5:
+                blockers.append("frequency_parent_executed_positions_mismatch")
+    return blockers
 
 
 def _check_relaxation_geometry(
@@ -898,6 +943,13 @@ def assess_directory(
     geometry = compare_geometry_text(
         reference.read_text(), final, spec, allow_cell_change=allow_cell_change
     )
+    if stage == "relax" and reference != original_poscar:
+        # A second reference can add constraints, never replace those in the actual POSCAR.
+        tolerances = {k: spec[k] for k in ("cell_tolerance_ang", "frozen_tolerance_ang") if k in spec}
+        actual = compare_geometry_text(original_poscar.read_text(), final, tolerances,
+                                       allow_cell_change=allow_cell_change)
+        geometry["blockers"].extend(actual["blockers"])
+        geometry["input_frozen_max_displacement_ang"] = actual.get("frozen_max_displacement_ang")
     # Both observers see exactly the same stable byte stream and source digest.
     observed: dict[str, str] = {}
 
@@ -907,12 +959,13 @@ def assess_directory(
         if tracked_tag in block:
             collect_outcar_method((line for line in block.splitlines() if tracked_tag in line), observed)
 
-    consume, electronic_snapshot = _electronic_collector(executed_settings if stage != "frequency" else None)
+    consume, electronic_snapshot = _electronic_collector(executed_settings)
     identity: JsonDict = {}
     outcar = directory / "OUTCAR"
     initial_stat = outcar.stat()
     summary = stream_outcar_summary(
         outcar, poscar_path=original_poscar, capture_relaxation_step=stage in {"static", "relax"},
+        capture_initial_geometry=stage == "frequency",
         require_observed_lattice=allow_cell_change,
         history_limit=1 if stage == "static" else None,
         health_options=spec if stage == "relax" else {} if stage == "static" and kpoints in inputs else None,
@@ -968,7 +1021,7 @@ def assess_directory(
             calculation_count=parsed_xml["calculation_count"],
         )
         if not complete:
-            if not require_xml and stage == "relax" and parsed_xml["source_unchanged"]:
+            if not require_xml and parsed_xml["source_unchanged"]:
                 warnings.append("optional_vasprun_xml_incomplete")
             else:
                 blockers.append("vasprun_xml_incomplete_or_changed")
@@ -1058,6 +1111,20 @@ def assess_directory(
                     blockers.append("relaxation_final_vasprun_energy_mismatch")
     thermochemistry = None
     if stage == "frequency":
+        from chem_compute_vasp.input_validation import int_or_none
+
+        initial = summary.pop("initial_geometry")
+        geometry_errors = frequency_reference_blockers(initial, final)
+        blockers.extend(geometry_errors)
+        geometry["frequency_reference_verified"] = (
+            not geometry_errors and initial["cell_ang"] is not None and initial["positions_direct"] is not None
+        )
+        if not geometry_errors and not geometry["frequency_reference_verified"]:
+            warnings.append("frequency_reference_geometry_unverified")
+        settings = {**observed, **summary["ionic_settings"]}
+        for tag in ("IBRION", "ENCUT", "POTIM"):
+            if tag in values and tag in settings and not outcar_scalar_setting_matches(values[tag], str(settings[tag])):
+                blockers.append("frequency_outcar_setting_mismatch:" + tag)
         blockers.extend(summary["frequency_mode_blockers"])
         if values.get("IBRION") != "5":
             blockers.append("local_frequency_requires_ibrion_5")
@@ -1069,10 +1136,10 @@ def assess_directory(
         expected = sum(sum(row) for row in mask)
         if not expected or len(electronic["modes"]) != expected:
             blockers.append("frequency_mode_count_mismatch")
-        if (
-            not electronic["all_cycles_converged"]
-            or electronic["cycles"] < 1 + int(values.get("NFREE", "2")) * expected
-        ):
+        nfree = int_or_none(values.get("NFREE", "2"))
+        if nfree not in (2, 4):
+            blockers.append("frequency_invalid_nfree")
+        elif not electronic["all_cycles_converged"] or electronic["cycles"] < 1 + nfree * expected:
             blockers.append("frequency_displacement_cycles_incomplete")
         policy = spec["small_imaginary_policy"]
         if policy not in {"reject", "absolute_below_threshold"}:

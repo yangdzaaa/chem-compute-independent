@@ -85,18 +85,18 @@ def infer_vasp_stage(values, record, input_directory, *, binding=None):
         if digest != expected:
             raise ValueError("upstream_input_identity_changed:INCAR")
     from chem_compute_vasp.calculation_analysis import incar_values
+    from chem_compute_vasp.input_validation import int_or_none
 
     values_by_key = incar_values(_read_stable_text(project, path))
-    try:
-        ibrion = int(float(values_by_key["IBRION"]))
-        nsw = int(float(values_by_key["NSW"]))
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ValueError("scientific_stage_identity_required") from exc
+    ibrion = int_or_none(values_by_key.get("IBRION"))
+    nsw = int_or_none(values_by_key.get("NSW"))
+    if nsw is None or "ICHAIN" in values_by_key or int_or_none(values_by_key.get("IMAGES", "0")) != 0:
+        raise ValueError("scientific_stage_identity_required")
     if ibrion == -1 and nsw == 0:
         return "static"
     if ibrion in {5, 6} and nsw > 0:
         return "frequency"
-    if nsw > 0 and ibrion not in {-1, 5, 6}:
+    if nsw > 0 and ibrion in {1, 2, 3}:
         return "relax"
     raise ValueError("scientific_stage_identity_required")
 

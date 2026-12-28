@@ -393,7 +393,78 @@ def test_changed_hydrogen_owner_is_rejected():
         .replace("1.0 0 0 T T T", "2 0 0 F F F\n1.2 0 0 T T T")
     )
     rules = {"hydrogen_owners": [{"h_1based": 3, "owner_1based": 1, "max_ang": 1.3}]}
-    assert "hydrogen_owner_changed:3" in compare_geometry_text(first, first, rules)["blockers"]
+    result = compare_geometry_text(first, first, rules)
+    assert "hydrogen_owner_changed:3" in result["blockers"]
+    owner, = result["hydrogen_assignments"]
+    assert owner["owner_1based"] == 2 and owner["distance_ang"] == pytest.approx(0.8)
+    assert owner["expected_owner_1based"] == 1 and owner["expected_distance_ang"] == pytest.approx(1.2)
+
+
+@pytest.mark.parametrize("field", ["cell_tolerance_ang", "frozen_tolerance_ang"])
+@pytest.mark.parametrize("invalid", [True, "nan", "inf", -0.1])
+def test_geometry_tolerances_cannot_disable_checks(field, invalid):
+    with pytest.raises(ValueError, match=field):
+        compare_geometry_text(structure(), structure(support=0.05), {field: invalid})
+
+
+@pytest.mark.parametrize("invalid", [True, 1.1, "1.1"])
+def test_parent_mapping_never_truncates_atom_indices(invalid):
+    with pytest.raises(ValueError, match="frozen_parent_atom_mapping_invalid"):
+        compare_geometry_text(structure(), structure(), {
+            "frozen_parent_text": structure(),
+            "frozen_parent_map": [{"parent_1based": invalid, "current_1based": 1}],
+        })
+
+
+def test_parent_reference_cannot_replace_actual_constraints(tmp_path):
+    root = directory(tmp_path)
+    other = structure().replace("F F F", "T T T")
+    (root / "CONTCAR").write_text(other)
+    result = assess_directory(root, {**spec(), "parent_path": str(root / "CONTCAR")})
+    assert "selective_dynamics_mask_changed" in result["blockers"]
+
+
+@pytest.mark.parametrize("stage", ["static", "frequency"])
+def test_unreadable_optional_xml_does_not_replace_independent_outcar_check(tmp_path, stage):
+    root = directory(tmp_path, cycles=7 if stage == "frequency" else 1)
+    (root / "vasprun.xml").write_text("<modeling><calculation/>")
+    result = assess_directory(root, spec(), stage=stage)
+    assert result["status"] == "accepted"
+    assert "optional_vasprun_xml_incomplete" in result["warnings"]
+    assert result["vasprun_xml"]["status"] == "invalid"
+    mandatory = assess_directory(root, {**spec(), "require_vasprun_xml": True}, stage=stage)
+    assert "vasprun_xml_incomplete_or_changed" in mandatory["blockers"]
+
+
+@pytest.mark.parametrize(("change", "blocker"), [
+    ("geometry", "frequency_parent_executed_positions_mismatch"),
+    ("mode", "frequency_outcar_setting_mismatch:IBRION"),
+    ("cutoff", "frequency_outcar_setting_mismatch:ENCUT"),
+    ("step", "frequency_outcar_setting_mismatch:POTIM"),
+    ("periodic", None),
+])
+def test_frequency_checks_undisplaced_reference_and_effective_settings(tmp_path, change, blocker):
+    root = directory(tmp_path, cycles=7)
+    (root / "INCAR").write_text("IBRION=5; NFREE=2; POTIM=0.015; ENCUT=400\n")
+    header = (
+        " IBRION = 5 ionic relax\n ENCUT = 400.0 eV\n POTIM = 0.015 time-step for ionic-motion\n"
+        " direct lattice vectors                 reciprocal lattice vectors\n"
+        "10 0 0\n0 10 0\n0 0 10\nposition of ions in fractional coordinates (direct lattice)\n"
+        "0 0 0\n1.1 0 0\n\n"
+    )
+    before, after = {"geometry": ("1.1", "0.4"), "mode": ("= 5", "= 2"),
+                     "cutoff": ("400.0", "300.0"), "step": ("0.015", "0.025"),
+                     "periodic": ("1.1", "1.1")}[change]
+    log = root / "OUTCAR"
+    log.write_text(header.replace(before, after) + log.read_text().replace("1 0 0 .04", "1.015 0 0 .04"))
+    result = assess_directory(root, spec(), stage="frequency")
+    if blocker:
+        assert blocker in result["blockers"]
+        assert result["thermochemistry"] is None
+    else:
+        assert result["status"] == "accepted", result["blockers"]
+        assert result["geometry"]["frequency_reference_verified"] is True
+        assert result["thermochemistry"] is not None
 
 
 def test_final_electronic_failure_blocks_even_with_ionic_marker(tmp_path):
@@ -401,6 +472,26 @@ def test_final_electronic_failure_blocks_even_with_ionic_marker(tmp_path):
         "final_electronic_cycle_not_converged"
         in assess_directory(directory(tmp_path, unconverged=True), spec())["blockers"]
     )
+
+
+@pytest.mark.parametrize("bad", ["0", "-2", "2.5", "inf", "3"])
+def test_frequency_invalid_displacement_count_cannot_bypass_cycle_check(tmp_path, bad):
+    root = directory(tmp_path, cycles=2)
+    (root / "INCAR").write_text(f"IBRION=5; NFREE={bad}")
+    result = assess_directory(root, spec(), stage="frequency")
+    assert "frequency_invalid_nfree" in result["blockers"]
+    assert result["thermochemistry"] is None
+
+
+@pytest.mark.parametrize("bad", ["0.1", "-0.9", "inf", "NaN", "1 extra", "1.00000000000000001"])
+def test_stage_step_count_is_an_exact_integer(tmp_path, bad):
+    from chem_compute_vasp.input_validation import check_relax, check_static, int_or_none
+
+    assert int_or_none(bad) is None
+    assert int_or_none("1.0") == 1
+    assert int_or_none("2E1") == 20
+    assert "static_requires_nsw_zero" in check_static(tmp_path, {"NSW": bad}, {}, {}, "preflight")["blockers"]
+    assert "relax_requires_ionic_steps" in check_relax(tmp_path, {"NSW": bad}, {}, {}, "preflight")["blockers"]
 
 
 def test_local_frequency_requires_all_cycles_and_explicit_imaginary_policy(tmp_path):

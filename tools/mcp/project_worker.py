@@ -169,6 +169,15 @@ def workflow_control(arguments):
                 if key not in {"branches", "stages", "action", "start_on_create"}
             }
             context.update(engine="vasp", backend="remote", execute=True, execution_mode=mode)
+            # A restored submission profile is not an explicit review override.
+            # Resolve the latest criteria when a stage is actually evaluated.
+            context.pop("scientific_spec", None)
+            overrides = {}
+            for request in (arguments, branch):
+                patch = request.get("scientific_spec", {})
+                if not isinstance(patch, dict):
+                    raise ValueError("invalid_scientific_spec")
+                overrides.update(patch)
             for index, stage in enumerate(stages):
                 task_directory({**context, "task_id": stage["task_id"]})
                 scoped_paths(context, stage["remote_workdir"])
@@ -192,6 +201,7 @@ def workflow_control(arguments):
             if stages[0]["remote_workdir"] != values["remote_workdir"]:
                 raise ValueError("workflow_initial_directory_mismatch")
             rows.append({"context": context, "stages": stages, "index": 0, "status": "waiting",
+                         "review_overrides": overrides,
                          "active_calculation_id": record["calculation_id"]})
         if arguments.get("execute") is not True:
             return {
@@ -553,6 +563,16 @@ def tick(directory, state, facade, task_tools):
                 for row in states.values()
             ):
                 raise ValueError("upstream_scheduler_failed")
+            from chem_compute_ops.project_task_store import vasp_review_spec
+
+            # Older checkpoints mixed submission settings and overrides. Only
+            # the first stage may inherit the branch's explicit review patch.
+            patch = {} if index else branch.get("review_overrides")
+            if patch is None:
+                patch = branch["context"].get("scientific_spec", {})
+                if patch == (record.get("context") or {}).get("scientific_spec"):
+                    patch = {}
+            args["scientific_spec"] = vasp_review_spec(record, {"scientific_spec": patch})
             if not branch.get("source_dir"):
                 from chem_compute_ops.retained_collection import load_retained_vasp_collection
                 from chem_compute_vasp.calculation_analysis import resolve_scientific_method
@@ -560,7 +580,9 @@ def tick(directory, state, facade, task_tools):
 
                 scientific_spec = args.get("scientific_spec") or {}
                 method = resolve_scientific_method(scientific_spec)
-                artifact_names = ["INCAR", "POSCAR", "KPOINTS", "OUTCAR", "CONTCAR"]
+                artifact_names = ["INCAR", "POSCAR", "KPOINTS", "OUTCAR"]
+                if current["stage"] == "relax":
+                    artifact_names.append("CONTCAR")
                 if scientific_spec.get("require_vasprun_xml") or (method and method["require_vasprun_xml"]):
                     artifact_names.append("vasprun.xml")
                 retained = load_retained_vasp_collection(args)

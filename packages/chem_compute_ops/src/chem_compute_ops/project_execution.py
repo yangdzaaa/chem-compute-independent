@@ -967,15 +967,27 @@ class ProjectExecutionRuntime:
         # Include all effective options, not just the parser's visible defaults.
         # Request/run bookkeeping cannot affect numerical analysis identity.
         options = {key: value for key, value in arguments.items() if not key.startswith("_")
-                   and key not in {"execute", "dry_run", "run_id", "observed_at", "timeout_seconds",
+                   and key not in {"execute", "dry_run", "run_id", "observed_at", "timeout_seconds", "parse",
                                    "background_monitor", "codex_thread_id", "receipt_detail",
                                    "project_lease_path", "lease_id", "authorization_ticket_path",
                                    "resources", "target", "remote_root", "remote_workdir"}}
         signature = _signature({"outputs": identity, "inputs": inputs, "options": options,
                                 "analysis_contract": "native-analysis-reuse.v1"})
         prior = (record.get("operation_results") or {}).get("analyze") or {}
-        reused = prior.get("analysis_signature") == signature and prior.get("output_parsed") is True
-        result = deepcopy(prior) if reused else parser(root, {**arguments, "_analysis_bytes": contents})
+        reused = (prior.get("analysis_signature") == signature and prior.get("output_parsed") is True
+                  and prior.get("status") == "analyzed" and prior.get("integrity_passed") is True)
+        if reused:
+            # The stored operation can be collect(parse=True). A fresh analysis
+            # must not claim an earlier transfer, observation or invocation ID.
+            envelope = {"action", "run_id", "observed_at", "execution_mode", "source_mode",
+                        "execution_allowed", "execution_performed", "execute_requested"}
+            if prior.get("collect_executed"):
+                envelope.update({"collect_executed", "collection", "collection_status", "artifacts",
+                                 "transfer", "files_written", "remote_collection_observation",
+                                 "scheduler_terminal_confirmed"})
+            result = deepcopy({key: value for key, value in prior.items() if key not in envelope})
+        else:
+            result = parser(root, {**arguments, "_analysis_bytes": contents})
         for name, observed in observations.items():
             # Content was hashed above. Device/inode/ctime/mtime/size/mode
             # detect replacement, truncate, rewrite and restoration during

@@ -7,7 +7,7 @@ import math
 import os
 import re
 from collections.abc import Mapping
-from io import BytesIO, StringIO, TextIOWrapper
+from io import BytesIO, TextIOWrapper
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, ClassVar
@@ -386,23 +386,13 @@ def _native_method_observation(workdir: Path, family: str, prepared: dict[str, A
 def _frequency_parent_geometry(
     observed: dict[str, Any] | None, poscar: bytes | None, parent: dict[str, Any],
 ) -> list[str]:
-    import numpy as np
-    from ase.geometry import find_mic
-    from ase.io.vasp import read_vasp
+    from chem_compute_vasp.calculation_analysis import frequency_reference_blockers
 
     if not poscar or len(poscar) != parent["bytes"] or hashlib.sha256(poscar).hexdigest() != parent["sha256"]:
         return ["frequency_parent_input_hash_mismatch"]
     if not observed or observed["cell_ang"] is None or observed["positions_direct"] is None:
         return ["frequency_parent_executed_geometry_unavailable"]
-    atoms = read_vasp(StringIO(poscar.decode("utf-8")))
-    cell = np.asarray(observed["cell_ang"])
-    positions = np.asarray(observed["positions_direct"])
-    if not np.allclose(cell, atoms.cell, atol=2e-5, rtol=0):
-        return ["frequency_parent_executed_lattice_mismatch"]
-    if positions.shape != (len(atoms), 3):
-        return ["frequency_parent_executed_geometry_unavailable"]
-    distances = find_mic(positions @ atoms.cell - atoms.positions, atoms.cell)[1]
-    return ["frequency_parent_executed_positions_mismatch"] if np.max(distances) > 2e-5 else []
+    return frequency_reference_blockers(observed, poscar.decode("utf-8"))
 
 
 def _static_parent_observation(prepared: dict[str, Any], contents: dict[str, bytes],

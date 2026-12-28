@@ -1472,6 +1472,8 @@ Set `anomalies_only=true` or select specific `anomaly_reasons` available in the 
 
 For a retained VASP collection with a saved scientific specification, reassess the same task without submitting it again.
 
+Reassessment and advancement apply the supplied `scientific_spec` keys to the last criteria for this attempt, including a blocked assessment. Omitted keys keep their values. Pass an explicit empty list to clear a list of checks. The input record remains unchanged. A workflow branch can explicitly override the first stage. Later stages use their own task records. Keep `endpoint_alignment` on the relaxation and check its result before advancing.
+
 ```json mcp=chem_compute_project_vasp_assess case=retained_assessment
 {
   "project_root": "/absolute/project",

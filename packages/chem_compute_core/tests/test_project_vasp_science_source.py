@@ -311,6 +311,60 @@ def test_reassessment_preserves_only_this_runs_evidence(science_source_case, mon
     assert not changed["output_identity"]
 
 
+def test_partial_reassessment_keeps_last_constraints(science_source_case, monkeypatch):
+    from project_tasks import latest_task
+
+    case = science_source_case
+    _collect(case, monkeypatch)
+    request = {key: case.arguments[key] for key in ("project_root", "task_id")}
+    strict = {"force_threshold_ev_per_ang": 0.01}
+    for patch in (strict, {"method_profile": "test", "method_version": "1",
+                           "temperature_k": 300}):
+        result = _public(case, "vasp_assess", request | {"scientific_spec": patch, "execute": True})
+        assert "ionic_or_active_force_not_converged" in result["blockers"]
+    assert latest_task(request)["vasp_assessment_spec"]["force_threshold_ev_per_ang"] == 0.01
+    assert latest_task(request)["context"]["scientific_spec"]["force_threshold_ev_per_ang"] == 0.05
+    assert "ionic_or_active_force_not_converged" in _public(
+        case, "advance", request | {"new_task_id": "strict-child"}
+    )["blockers"]
+
+
+@pytest.mark.parametrize("settings", ["IBRION=0;NSW=50", "IBRION=44;NSW=10", "IBRION=7;NSW=1",
+                                      "IBRION=-1;NSW=0.8", "IBRION=2.1;NSW=100", "IBRION=2;NSW=inf"])
+def test_unrelated_or_fractional_stage_is_not_an_optimization(project, settings):
+    from vasp_science_source import infer_vasp_stage
+
+    _, args, _ = project
+    folder = Path(args["project_root"]) / "independent"
+    folder.mkdir()
+    (folder / "INCAR").write_text(settings)
+    with pytest.raises(ValueError, match="scientific_stage_identity_required"):
+        infer_vasp_stage(args, None, folder)
+
+
+def test_advance_keeps_alignment_in_parent_only(project):
+    from test_project_usability import tool
+
+    _, args, _ = project
+    args, path = scientific_source(args)
+    poscar = "OH\n1\n10 0 0\n0 10 0\n0 0 10\nO H\n1 1\nCartesian\n0 0 0\n1 0 0\n"
+    for name in ("POSCAR", "CONTCAR"):
+        (path / name).write_text(poscar)
+    out = path / "OUTCAR"
+    out.write_text(out.read_text().replace("0 0 0 .04 0 0", "0 0 0 .04 0 0\n1 0 0 0 0 0"))
+    alignment = {"candidate_poscar": poscar, "candidate_indices_in_dft_order_1based": [1, 2],
+                 "stable_substrate_1based": [1], "adsorbate_indices_1based": [2],
+                 "surface_normal": [0, 0, 1], "max_stable_residual_ang": 0.01}
+    request = {**args, "scientific_spec": {"endpoint_alignment": alignment},
+               "new_task_id": "static-next", "new_remote_workdir": "/scratch/project/calculations/static_next_01",
+               "stage_incar_overrides": {"IBRION": -1, "NSW": 0, "ISTART": 0, "ICHARG": 2}}
+    result = tool("advance", None)(request)
+    assert result["status"] == "planned", result
+    assert result["assessment"]["endpoint_alignment"]["dft_gate_passed"]
+    assert result["next_task"]["scientific_spec"] == args["scientific_spec"]
+    assert "endpoint_alignment" in request["scientific_spec"]
+
+
 def test_mismatched_collected_force_geometry_cannot_advance(science_source_case, monkeypatch):
     case = science_source_case
     case.payloads["OUTCAR"] = case.payloads["OUTCAR"].replace(
@@ -708,6 +762,13 @@ def test_static_to_frequency_uses_original_static_poscar_and_retains_remote_potc
     assert (Path(next_task["workdir"]) / "POSCAR").read_bytes() == case.original_geometry
     assert (Path(next_task["workdir"]) / "POSCAR").read_bytes() != case.final_geometry
     assert next_task["expected_remote_hashes"]["POTCAR"] == potcar_digest
+    from chem_compute_ops.project_task_store import _task_next_call
+
+    terminal = {"task_id": next_task["task_id"], "project_root": next_task["project_root"],
+                "context": next_task, "scheduler_terminal_confirmed": True}
+    call = _task_next_call(terminal, "collect", stop_after=None)
+    assert call and call["tool"] == "chem_compute_project_collect"
+    assert call["arguments"]["artifact_names"] == ["OUTCAR"]
     hydrated, _ = project_tasks.hydrate_task(
         {"project_root": case.arguments["project_root"], "task_id": "frequency-next"}
     )

@@ -344,6 +344,10 @@ Inspect current schemas for operation-specific resource and write limits.
 
 将 OSZICAR 随静态作业回收。项目验收会核对回收记录中的 OSZICAR，返回 `electronic.oszicar_sha256`，检查电子步、末步 F 和显式正 EDIFF 对应的两项能量变化。未回收时不读取同目录其它 OSZICAR。若 XML 中有电子步、ISMEAR、SIGMA，也应与 OUTCAR 步数及相应的显式输入一致。文件截断或步数冲突时，先核查同一作业完整文件。
 
+弛豫需要 CONTCAR。静态和频率任务按原 POSCAR 核对，勿拿频率位移后的末帧替换母结构。可选 XML 截断且文件稳定时，独立核对 OUTCAR 并保留告警。方法要求 XML 或读取时文件发生变化时，须先找回同任务的稳定完整文件。
+
+局部有限位移验收使用 IBRION=5、NFREE=2 或 4，核对 OUTCAR 的原始晶胞、分数坐标和实际参数。`geometry.frequency_reference_verified` 为假时检查缺项告警或错配原因。动力学、多图像及二聚体任务不能按普通弛豫自动推断。另给冻结母结构时，输入 POSCAR 自身的约束仍有效。氢归属变化时，`hydrogen_assignments` 中的 `owner_1based` 和 `distance_ang` 表示实际最近邻及距离，原指定对象及距离见 `expected_owner_1based`、`expected_distance_ang`。
+
 已绑定的 KPOINTS 即使未随输出回收，也须与原任务记录一致。静态 Si 两原子验证可用以下方法版本，仅适用于 ENCUT=350 eV、IBRION=-1、NSW=0 且保留完整 vasprun.xml 的工程验证。其它体系应选择相应的研究方法。
 
 ```json mcp=chem_compute_project_vasp_assess case=si_static_readback

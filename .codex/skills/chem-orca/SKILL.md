@@ -223,7 +223,9 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。若发现程序但 `co
 
 约束扫描先看 `progress.scan_energy_count` 与 `last_confirmed_scan_point`。若该点的标题附有坐标，`coordinates` 保留打印原子序号及单位，键长为 Å，角度和二面角为度。扫描段返回 `orca_relaxed_scan_requires_point_qualification` 时，结合项目设定的网格核对每点的收敛与能量。
 
-原生作业首次回收遇到 `collected_output_identity_required` 时，用 `chem_compute_project_collect` 设置 `execute=true, parse=false`，确认输出哈希后对同一任务调用 `chem_compute_project_analyze`。用 `.hess` 中的频率核对 `.out` 的模式编号和打印精度。预览从末帧恢复时用 `chem_compute_project_recover`，设置 `recovery_mode="final_geometry", execute=false`，核对新目录和父任务身份。
+已登记的远端原生任务按任务卡 `next_call` 查状态。确认成功结束后，用原任务的输出范围回收并解析。设置 `stop_after="collected"` 时仅回收。回收不完整时先按原范围补齐。若遇到 `collected_output_identity_required`，先用 `chem_compute_project_collect` 设置 `execute=true, parse=false`，确认输出哈希后对同一任务调用 `chem_compute_project_analyze`。复用解析结果仍会核对文件身份，`analysis_reused` 不表示本次重新下载过文件。
+
+用 `.hess` 中的频率核对 `.out` 的模式编号和打印精度。预览从末帧恢复时用 `chem_compute_project_recover`，设置 `recovery_mode="final_geometry", execute=false`，核对新目录和父任务身份。
 
 在 `spectra_batch` 按 `sample_index` 选步，检查起止行。下例读取项目内 ORCA 6 电偶极吸收表，保留初态和根编号。eV 与 cm⁻¹ 相互冲突、初态混合或谱线行不完整时，核对对应日志段后重试。展宽为 0.1 eV。
 

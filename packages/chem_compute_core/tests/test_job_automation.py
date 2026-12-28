@@ -286,6 +286,48 @@ def test_worker_cannot_adopt_an_unrelated_submitted_child(project, tmp_path, cha
     assert latest_task(child)["job_ids"] == ["124"]
 
 
+@pytest.mark.parametrize("stage", ["static", "frequency"])
+@pytest.mark.parametrize("override", [False, True])
+def test_worker_collects_stage_outputs_with_current_review(project, tmp_path, stage, override):
+    from project_tasks import save_task_event
+    from project_worker import tick, workflow_control
+
+    _, args, _ = project
+    args = initial_task({**args, "scientific_spec": {"method_profile": "from-input",
+                                                    "method_version": "1", "require_vasprun_xml": False}})
+    state = worker_state(args)
+    branch = state["branches"][0]
+    branch["stages"] = [{**branch["stages"][0], "stage": stage}]
+    if override:
+        # An explicit choice can intentionally match the original submission.
+        plan = workflow_control({
+            "project_root": args["project_root"], "workflow_id": "follow-up", "action": "create",
+            "max_seconds": 60, "execute": False,
+            "branches": [{"stages": branch["stages"], "scientific_spec": args["scientific_spec"]}],
+        })
+        state["branches"] = plan["branches"]
+        branch = state["branches"][0]
+    review = {**args["scientific_spec"], "require_vasprun_xml": True}
+    save_task_event({**args, "scientific_spec": review}, action="assess",
+                    result={"status": "blocked", "summary": {"completed": True}})
+    requests, assessments = [], []
+
+    def collect(values):
+        requests.append(values["artifact_names"])
+        path = Path(values["local_dir"])
+        path.mkdir(parents=True)
+        for name in ("INCAR", "POSCAR", "KPOINTS"):
+            (path / name).write_text(name)
+        return {"status": "collected"}
+
+    tick(tmp_path, state, {"collect": collect}, {"reconcile": lambda _: observation(),
+         "vasp_assess": lambda v: assessments.append(v) or {"status": "accepted"}})
+    expected = ["INCAR", "POSCAR", "KPOINTS", "OUTCAR"]
+    assert requests == [expected if override else [*expected, "vasprun.xml"]]
+    assert assessments[0]["scientific_spec"] == (args["scientific_spec"] if override else review)
+    assert branch["status"] == "completed"
+
+
 def test_worker_rejects_changed_allocation_before_using_collected_source(project, tmp_path):
     from project_tasks import latest_task, save_task_event
     from project_worker import tick

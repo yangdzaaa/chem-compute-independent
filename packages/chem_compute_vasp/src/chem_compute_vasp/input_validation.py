@@ -6,6 +6,7 @@ import hashlib
 import math
 import re
 from collections.abc import Mapping
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from chem_compute_core.runtime_support import JsonDict, quote_linux
@@ -410,7 +411,7 @@ def check_static(
 ) -> JsonDict:
     blockers = []
     warnings = []
-    if int_or_none(incar.get("NSW")) not in {0, None}:
+    if "NSW" in incar and int_or_none(incar["NSW"]) != 0:
         blockers.append("static_requires_nsw_zero")
     if mode != "preflight" and "OSZICAR" not in files:
         blockers.append("missing_oszicar")
@@ -455,7 +456,7 @@ def check_relax(
 ) -> JsonDict:
     blockers = []
     warnings = []
-    if int_or_none(incar.get("NSW")) in {None, 0}:
+    if (int_or_none(incar.get("NSW")) or 0) <= 0:
         blockers.append("relax_requires_ionic_steps")
     if mode != "preflight" and "CONTCAR" not in files:
         blockers.append("missing_contcar")
@@ -478,9 +479,16 @@ def existing_names(files: dict[str, Path], names: list[str]) -> list[str]:
     return [name for name in names if name in files]
 
 def int_or_none(value: str | None) -> int | None:
-    if value is None:
+    """Accept exact integer settings, never truncate a step count or switch."""
+    if value is None or isinstance(value, bool):
+        return None
+    token = str(value).strip()
+    if not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eEdD][+-]?[0-9]+)?", token):
         return None
     try:
-        return int(float(value.split()[0]))
-    except (ValueError, IndexError):
+        number = Decimal(token.upper().replace("D", "E"))
+    except InvalidOperation:
         return None
+    if number.adjusted() > 9 or number != number.to_integral_value():
+        return None
+    return int(number)

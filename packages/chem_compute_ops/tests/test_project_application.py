@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -271,10 +270,13 @@ def test_native_workbench_never_runs_controlled_without_its_existing_gates(appli
     assert not (root / "03_计算").exists()
 
 
-def test_mcp_uses_same_native_service_and_history(application):
+@pytest.fixture
+def mcp_modules(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+
+
+def test_mcp_uses_same_native_service_and_history(application, mcp_modules):
     app, _, root, _ = application
-    repo = Path(__file__).resolve().parents[3]
-    sys.path.insert(0, str(repo / "tools" / "mcp"))
     import chem_mcp_server
     import project_tasks
 
@@ -290,11 +292,9 @@ def test_mcp_uses_same_native_service_and_history(application):
     assert "indexed_scheduler_job_required" in status["blockers"]
 
 
-def test_agent_draft_human_parameter_edit_and_agent_analysis_share_one_task(application):
+def test_agent_draft_human_parameter_edit_and_agent_analysis_share_one_task(application, mcp_modules):
     import time
 
-    repo = Path(__file__).resolve().parents[3]
-    sys.path.insert(0, str(repo / "tools" / "mcp"))
     import chem_mcp_server
     from chem_compute_gaussian.workbench_adapter import GaussianWorkbenchAdapter
     from chem_compute_ops.project_file_store import ProjectFileStore
@@ -362,9 +362,8 @@ def test_agent_draft_human_parameter_edit_and_agent_analysis_share_one_task(appl
         assert history["events"][-1]["task_id"] == "water"
 
 
-def test_orca_agent_draft_human_edit_and_agent_analysis_share_one_task(application):
+def test_orca_agent_draft_human_edit_and_agent_analysis_share_one_task(application, mcp_modules):
     repo = Path(__file__).resolve().parents[3]
-    sys.path.insert(0, str(repo / "tools" / "mcp"))
     import chem_mcp_server
     from chem_compute_ops.project_file_store import ProjectFileStore
     from chem_compute_ops.workbench_api import create_workbench_app
@@ -837,7 +836,7 @@ def test_prepare_without_resources_is_saved_but_not_submit_ready(application):
     assert "submit" not in task["available_actions"]
 
 
-def test_mcp_native_submit_reuses_service_without_creating_codex_worker(application, monkeypatch):
+def test_mcp_native_submit_reuses_service_without_creating_codex_worker(application, monkeypatch, mcp_modules):
     app, _, root, _ = application
     lease = authorization_create_project_lease({**app.configuration, "lease_id": "lease.test.mcp-native",
         "ttl_seconds": 3600, "resource_budget": "nodes<=1; ntasks<=1; memory<=1GB", "walltime_budget": "00:01:00"})
@@ -1008,8 +1007,7 @@ def collect_fixture_outputs(app, runtime, outputs, task_id, *, collect=True):
 
 
 @pytest.mark.parametrize("engine", ["orca", "gaussian"])
-def test_native_mcp_collect_parse_binds_first_download_and_rechecks_bytes(application, monkeypatch, engine):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+def test_native_mcp_collect_parse_binds_first_download_and_rechecks_bytes(application, monkeypatch, engine, mcp_modules):
     import chem_mcp_server
     import mcp_project_adapters
 
@@ -1046,6 +1044,19 @@ def test_native_mcp_collect_parse_binds_first_download_and_rechecks_bytes(applic
         example = skill_example("chem-real-compute-orchestration", tool, case="native_orca_outputs")
         example.pop("project_lease_path")
         args = {**example, "task_id": "water", "project_root": str(root)}
+        from chem_compute_ops.project_task_store import task_recovery_card
+
+        submitted = app.task("water")
+        assert task_recovery_card(submitted)["next_call"]["tool"] == "chem_compute_project_status"
+        finished = {**submitted, "lifecycle_stage": "completed", "scheduler_terminal_confirmed": True}
+        assert "next_call" not in task_recovery_card({**finished, "scheduler_terminal_confirmed": False})
+        assert "next_call" not in task_recovery_card({**finished, "preparation_plan": {}})
+        collect_call = task_recovery_card(finished)["next_call"]
+        assert collect_call["tool"] == tool
+        assert collect_call["arguments"] == {k: args[k] for k in ("project_root", "task_id", "execute", "parse")}
+        stopped = {**finished, "task_intent": {"goal": "save files", "stop_after": "collected"}}
+        assert not task_recovery_card(stopped)["next_call"]["arguments"].get("parse")
+        assert "next_call" not in task_recovery_card({**finished, "incomplete_collection": ["water.hess"]})
         with start_mcp_server("compute", env_overrides={
             "CHEM_COMPUTE_PROJECT_ROOT": str(root),
             "CHEM_COMPUTE_EVIDENCE_ROOT": str(application[3]),
@@ -1054,6 +1065,7 @@ def test_native_mcp_collect_parse_binds_first_download_and_rechecks_bytes(applic
             initialize_mcp(process)
             preview = call_mcp_tool(process, tool, {**args, "execute": False}, 2)
             assert preview["status"] == "planned" and not preview["collect_executed"]
+        args = {**collect_call["arguments"], "receipt_detail": "full"}
     collect = chem_mcp_server.chem_compute_project_collect
     assert collect({**args, "execute": False})["status"] == "planned"
     assert not calls
@@ -1071,6 +1083,19 @@ def test_native_mcp_collect_parse_binds_first_download_and_rechecks_bytes(applic
     assert card["metrics"]["last_scf_energy_hartree"] == -75.0
     if engine == "orca":
         quality = first["analysis_result"]["quality"]
+        only_files = {**record, "operation_results": {}, "action": "collect", "status": "collected"}
+        analysis = task_recovery_card(only_files)["next_call"]
+        assert analysis["tool"] == "chem_compute_project_analyze"
+        before = list(calls)
+        reread = chem_mcp_server.chem_compute_project_analyze({**analysis["arguments"], "receipt_detail": "full"})
+        assert reread["status"] == "analyzed" and reread["action"] == "analyze"
+        assert reread["analysis_reused"] and reread["analysis_id"] == first["analysis_id"]
+        assert reread["analysis_result"] == first["analysis_result"]
+        assert not reread.get("collect_executed") and not reread.get("files_written")
+        assert not {"remote_collection_observation", "transfer", "collection", "artifacts"} & reread.keys()
+        assert calls == before
+        assert "next_call" not in task_recovery_card({**only_files, "output_identity": {}})
+        assert "next_call" not in task_recovery_card({**only_files, "output_origin": "local_import"})
         assert card["metrics"]["quality"]["method_species_binding"] == quality["method_species_binding"]
         assert card["metrics"]["quality"]["blockers"] == quality["blockers"]
     assert (card["stage"], card["next_action"]) == ("collected", "review")
@@ -1094,6 +1119,7 @@ def test_native_mcp_collect_parse_binds_first_download_and_rechecks_bytes(applic
         assert "metrics" not in recorded_result_card(altered)
     second = collect(args)
     assert second["analysis_id"] == first["analysis_id"] and second["analysis_reused"]
+    assert second["action"] == "collect" and second["run_id"] != first["run_id"]
     assert not second["files_written"] and calls.count("transfer") == 1
     assert all(item["reused"] for item in second["artifacts"])
     (Path(app.task("water")["context"]["workdir"]) / name).write_bytes(b"changed")

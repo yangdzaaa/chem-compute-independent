@@ -26,6 +26,7 @@ from chem_compute_ops.project_task_store import (
     allocation_stage,
     bundle_input_path,
     remote_geometry_context,
+    vasp_review_spec,
 )
 from chem_compute_vasp.incar_annotations import (
     missing_task_parameter_reasons,
@@ -1338,12 +1339,7 @@ class _ProjectVaspActions:
         values, record = hydrate_task(arguments)
         if not record:
             raise ValueError("task_record_missing")
-        if "vasp_assessment_spec" in record:
-            # A partial update must not erase the parent's explicit structural checks.
-            override = arguments.get("scientific_spec", {})
-            if not isinstance(override, dict):
-                raise ValueError("invalid_scientific_spec")
-            values["scientific_spec"] = {**record["vasp_assessment_spec"], **override}
+        values["scientific_spec"] = vasp_review_spec(record, arguments)
         assessment, source, input_directory, binding, previous_stage = self.assess_source(
             values, record, required_inputs=("INCAR", "POSCAR", "KPOINTS")
         )
@@ -1476,7 +1472,6 @@ class _ProjectVaspActions:
                 "mpi_library", "stack_limit",
                 "project_lease_path",
                 "lease_id",
-                "scientific_spec",
                 "authorized_nodes",
                 "background_monitor",
                 "codex_thread_id",
@@ -1485,6 +1480,11 @@ class _ProjectVaspActions:
                 "monitor_options",
             )
             if key in values
+        }
+        # Alignment compares a relaxation endpoint with the original candidate.
+        # Its result belongs to the parent and cannot be evaluated on a static run.
+        next_values["scientific_spec"] = {
+            key: value for key, value in values["scientific_spec"].items() if key != "endpoint_alignment"
         }
         next_values.update(
             task_id=new_id,
@@ -1877,7 +1877,8 @@ def _project_vasp_action_tools(actions):
             "execute": {"type": "boolean"},
             "remote_input_sources": {"type": "object"},
             "scientific_spec": {"type": "object", "description":
-                "Optional endpoint_alignment: candidate_poscar, candidate_indices_in_dft_order_1based, "
+                "Assessment and advance patch this attempt's last criteria. Relaxation-only endpoint_alignment: "
+                "candidate_poscar, candidate_indices_in_dft_order_1based, "
                 "stable_substrate_1based, adsorbate_indices_1based, surface_normal and max_stable_residual_ang."},
             "resources": {"type": "object"},
             "background_monitor": {"type": "boolean"},

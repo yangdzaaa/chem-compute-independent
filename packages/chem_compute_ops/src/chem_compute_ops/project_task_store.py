@@ -410,6 +410,23 @@ def _task_next_call(record: JsonDict, action: str, *, stop_after: str | None) ->
         tool = {"monitor": "status", "collect": "collect", "analyze": "analyze"}.get(action)
         if tool:
             return {"tool": "chem_compute_project_" + tool, "arguments": arguments}
+    if engine == "orca" and context.get("backend") == "remote":
+        # The saved native plan knows which output names belong to the run
+        # (e.g. a same-stem XYZ can be an input). Never guess from the suffix.
+        plan = record.get("preparation_plan") or {}
+        if not str(plan.get("engine_adapter_version", "")).startswith("chem.compute.orca."):
+            return None
+        if action == "monitor" and record.get("job_ids"):
+            return {"tool": "chem_compute_project_status", "arguments": arguments}
+        if record.get("scheduler_terminal_confirmed") is not True:
+            return None
+        if action == "collect" and context.get("remote_workdir"):
+            if stop_after != "collected":
+                arguments["parse"] = True
+            return {"tool": "chem_compute_project_collect", "arguments": arguments}
+        if action == "analyze" and record.get("output_origin") == "collected" and record.get("output_identity"):
+            return {"tool": "chem_compute_project_analyze", "arguments": arguments}
+        return None
     if action == "monitor" and record.get("job_ids") and (
         engine in {"vasp", "gaussian"}
         or (engine == "md" and context.get("remote_workdir"))
@@ -442,12 +459,12 @@ def _task_next_call(record: JsonDict, action: str, *, stop_after: str | None) ->
         return {"tool": "chem_compute_project_collect", "arguments": arguments}
     if (
         engine == "vasp"
-        and context.get("task_family") in {"relax", "adsorption", "static", "frequency"}
+        and context.get("task_family") in {"relax", "adsorption", "static", "frequency", "phonon", "cell_relax"}
     ):
         names = ["OUTCAR"]
-        if context["task_family"] in {"relax", "adsorption"}:
+        if context["task_family"] in {"relax", "adsorption", "cell_relax"}:
             names.append("CONTCAR")
-        spec = context.get("scientific_spec") or {}
+        spec = vasp_review_spec(record, {})
         if context["task_family"] == "static" or spec.get("require_vasprun_xml") is True:
             names.append("vasprun.xml")
         if not context.get("workdir"):
@@ -1854,6 +1871,18 @@ def merge_task_context(context: JsonDict, updates: JsonDict) -> JsonDict:
         if updates.get(supplied) and updates[supplied] != context.get(supplied) and counterpart not in updates:
             merged.pop(counterpart, None)
     return merged
+
+
+def vasp_review_spec(record: JsonDict, arguments: JsonDict) -> JsonDict:
+    """Patch the last review within this attempt, keeping the original inputs immutable."""
+    overrides = arguments.get("scientific_spec", {})
+    if not isinstance(overrides, dict):
+        raise ValueError("invalid_scientific_spec")
+    return {
+        **(record.get("context", {}).get("scientific_spec") or {}),
+        **(record.get("vasp_assessment_spec") or {}),
+        **overrides,
+    }
 
 
 def hydrate_task(
