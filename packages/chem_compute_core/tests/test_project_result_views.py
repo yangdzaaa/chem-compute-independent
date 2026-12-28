@@ -344,6 +344,21 @@ def test_gaussian_batch_qualification_and_parsing_are_separate(project):
     assert saved["metrics"] == row["metrics"] and saved["assessment_status"] == "not_evaluated"
 
 
+def test_compact_orca_receipts_keep_printed_energy_definition_and_mode_counts():
+    from chem_compute_ops.project_task_store import analysis_metrics
+
+    data = {
+        "last_scf_energy_hartree": -75.2, "energy_scope": "qmmm",
+        "energy_selection": {"label": "FINAL SINGLE POINT ENERGY", "kind": "final_electronic",
+                             "unit": "hartree"},
+        "frequency_count": 3, "imaginary_frequency_count": 0,
+    }
+    receipt = {"engine": "orca", "analysis_result": data}
+    compact = load_mcp_module("mcp_results")._project_collect_parse_receipt(receipt)
+    assert compact["analysis_result"] == data
+    assert analysis_metrics(receipt) == data
+
+
 def test_batch_conflicts_block_before_any_analysis(project):
     server, args = project
     for extra in (

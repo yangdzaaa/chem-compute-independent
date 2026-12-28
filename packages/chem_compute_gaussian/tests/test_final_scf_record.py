@@ -5,6 +5,7 @@ from chem_compute_core.contracts import ArtifactReceipt, ArtifactRole, GateStatu
 from chem_compute_gaussian.parse import parse_gaussian_log_fixture
 from chem_compute_gaussian.toolkit import (
     GaussianLogScanner,
+    audit_input_text,
     gate_gaussian_result,
     parse_gaussian_file,
     parse_gaussian_text,
@@ -17,6 +18,57 @@ INVALID = ["NaN", "Infinity", "*****", "", "-1.2junk", "-1.2D+03junk"]
 
 def _scf(token):
     return f" SCF Done: E(RHF) = {token} A.U.\n"
+
+
+@pytest.mark.parametrize(("label", "level"), [
+    ("EUMP2", "MP2"), ("E3 = -0.1 EROMP3", "MP3"),
+    ("E4(SDTQ) = -0.1 UMP4(SDTQ)", "MP4(SDTQ)"), ("CCSD(T)", "CCSD(T)"),
+])
+@pytest.mark.parametrize("bad", ["********", "-1.4D+999", "-1.4junk", ""])
+def test_damaged_final_correlated_total_cannot_reuse_an_earlier_value(label, level, bad):
+    base = PREFIX + f" CCSD = -1.2\n {label} = -1.3\n {label} = {bad}\n"
+    parsed = parse_gaussian_text(base + NORMAL)
+    assert parsed["last_scf_energy_hartree"] == -1.1
+    evidence = parsed["printed_electronic"]
+    assert evidence["correlated_total_hartree"] == {"CCSD": -1.2}
+    assert level not in evidence["correlated_total_labels"]
+    repaired = parse_gaussian_text(base + f" {label} = -1.5D+00\n" + NORMAL)
+    assert repaired["printed_electronic"]["correlated_total_hartree"][level] == -1.5
+
+
+def test_gaussian_title_cannot_select_checkpoint_geometry_or_skip_charge():
+    text = "#p HF/STO-3G\n SP\n\n# Geom=AllCheck CCSD(T)\n\nH 0.0 0.0 0.0\n\n"
+    audit = audit_input_text({"text": text})
+    assert not audit["checkpoint_geometry"]
+    assert len(audit["route_lines"]) == 1
+    assert "charge_multiplicity_missing" in audit["blockers"]
+
+
+def test_streamed_energy_invalidates_the_same_level_across_blocks():
+    from chem_compute_gaussian.log_progress import advance
+    from chem_compute_gaussian.scientific_reader import read_scientific
+
+    first = (PREFIX.replace("HF", "MP2") + " EUMP2 = -1.3\n").encode()
+    last = (" EUMP2 = *****\n" + NORMAL).encode()
+    assert advance(advance({}, first), last)["progress"]["correlated_total_hartree"] == {}
+    with pytest.raises(ValueError, match="requested_gaussian_total_unavailable"):
+        read_scientific("sample.log", b"", summary_level="MP2", review_blocks=[first, last])
+    assert read_scientific("sample.log", b"", summary_level="SCF",
+                           review_blocks=[first, last])["energy_hartree"] == -1.1
+    with pytest.raises(ValueError, match="summary_level_required"):
+        read_scientific("sample.log", b"", review_stream=True)
+
+
+@pytest.mark.parametrize("line", [" G4(0 K)= ****", " G4(0 K)= -1D+999",
+                                  " G4 Enthalpy= **** G4 Free Energy= -1.4"])
+def test_partial_composite_repeat_does_not_inherit_old_thermochemistry(line):
+    block = (" Temperature= 298.15 Pressure= 1.0\n G4(0 K)= -1.2 G4 Energy= -1.3\n"
+             " G4 Enthalpy= -1.3 G4 Free Energy= -1.4\n")
+    parsed = parse_gaussian_text(PREFIX + block + NORMAL)
+    assert parsed["printed_electronic"]["composite_totals"]["G4"]["gibbs_hartree"] == -1.4
+    parsed = parse_gaussian_text(PREFIX + block + line + "\n" + NORMAL)
+    assert parsed["printed_electronic"]["composite_totals"] == {}
+    assert parsed["last_scf_energy_hartree"] == -1.1
 
 
 @pytest.mark.parametrize("trailing", [

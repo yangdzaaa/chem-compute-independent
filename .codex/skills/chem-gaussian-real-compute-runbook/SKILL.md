@@ -13,6 +13,8 @@ description: Use for Gaussian molecular inputs, job execution, monitoring, scans
 
 ## 读取已有日志或只检查输入
 
+每个 Link1 步只从首个路由段读取方法和 `Geom`。标题中的 `#` 不会切换检查点模式。末条 MP2、MP3、MP4 或 CCSD 系列总能损坏时，`printed_electronic.correlated_total_hartree` 会移除该级别的旧值。复合方法重复打印的热化学块不完整时，先核查完整日志。可独立读取有效 SCF 能量，不能用它补齐缺失的相关能或自由能。
+
 用户已提供日志并要求提取自由能时，直接读取原文件。只读解析无需准备新计算。用 `path` 指向完整日志，保留 `parsed.log_scope` 的段号和 `source_sha256`。自由能取 `parsed.thermochemistry.sum_electronic_thermal_gibbs_hartree`，不要误用热修正项。对照 `conditions`、`rotational_symmetry_number`、振动模式和 `parsed.checks.thermochemistry`。没有频率或温度时保留 `last_scf_energy_hartree`，若仍有打印的 G，只列作未核实的观察值。单点能不能代填 G。
 
 ```json mcp=gaussian_parse_log_summary case=existing_gibbs

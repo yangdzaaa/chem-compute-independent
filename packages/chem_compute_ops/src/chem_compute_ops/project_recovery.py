@@ -37,7 +37,10 @@ def _identity(contents: Any) -> Any:
             for name, raw in contents.items()}
 
 
-def geometry_recovery_report(arguments, parent_hashes, source_hash, identity, changes, *, readback):
+def geometry_recovery_report(
+    arguments: dict[str, Any], parent_hashes: dict[str, str], source_hash: str,
+    identity: dict[str, dict[str, Any]], changes: dict[str, dict[str, Any]], *, readback: bool,
+) -> dict[str, Any]:
     reasons = arguments.get("parameter_reasons") or {}
     return {
         "parent_task_id": arguments["task_id"],
@@ -60,7 +63,10 @@ def _stamp(path: Path) -> tuple[int, ...]:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-def _verified(path: Path, expected: Any, stamps: dict, *, code: str) -> bytes:
+_Stamps = dict[Path, tuple[tuple[int, ...], str]]
+
+
+def _verified(path: Path, expected: dict[str, Any], stamps: _Stamps, *, code: str) -> bytes:
     before = _stamp(path)
     raw = _read(path)
     if _stamp(path) != before or hashlib.sha256(raw).hexdigest() != expected.get("sha256") or (
@@ -71,7 +77,10 @@ def _verified(path: Path, expected: Any, stamps: dict, *, code: str) -> bytes:
     return raw
 
 
-def _unchanged_parent(source: Any, parent: Any, input_identity: Any, output_name: Any, output_identity: Any, stamps: dict) -> None:
+def _unchanged_parent(
+    source: Any, parent: Any, input_identity: Any, output_name: str, output_identity: Any,
+    stamps: _Stamps,
+) -> None:
     current = latest_task(source) or {}
     if (_calculation_id(current) != _calculation_id(parent)
         or current.get("input_identity") != input_identity
@@ -195,7 +204,7 @@ def recover_final_geometry(runtime: Any, arguments: dict[str, Any], source: Any,
     scratch_root.mkdir(exist_ok=True)
     with project_file_lock(project_files_lock(source)):
         originals = {}
-        stamps = {}
+        stamps: _Stamps = {}
         for name, expected in original_identity.items():
             if Path(name).name != name:
                 raise ValueError("native_recovery_input_basename_required")

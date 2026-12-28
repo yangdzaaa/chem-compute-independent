@@ -38,7 +38,7 @@ _IRC_OUTPUT_SUFFIXES = (
 )
 
 
-def _external_geometry(container, content):
+def _external_geometry(container: dict[str, Any], content: bytes) -> dict[str, Any]:
     geometry = read_xyz_structure("orca", container["geometry_source"], content)
     factor = angstrom_per_unit(container["input_length_unit"])
     if factor != 1:
@@ -335,9 +335,9 @@ class OrcaProjectEngine(NativeProjectEngine):
 
     def parse(self, workdir: Path, arguments: dict[str, Any]) -> dict[str, Any]:
         name = self.output_names(arguments)[0]
-        contents = arguments.get("_analysis_bytes") or {}
+        contents: dict[str, bytes] = arguments.get("_analysis_bytes") or {}
 
-        def read(path):
+        def read(path: Path) -> bytes:
             return contents[path.name] if path.name in contents else path.read_bytes()
 
         parsed = parse_output(workdir / name, raw=contents.get(name))

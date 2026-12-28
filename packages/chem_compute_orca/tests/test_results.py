@@ -226,11 +226,102 @@ def test_broken_frequency_does_not_silently_reduce_mode_count(tmp_path, bad):
     assert parsed["ir_spectrum"]["status"] == "unavailable"
 
 
+@pytest.mark.parametrize("bad", ["0.35D+***", "0.35abc", "1e999", "****", ""])
+def test_mayer_table_does_not_return_partial_or_truncated_pairs(tmp_path, bad):
+    text = OUTPUT.replace(
+        "FINAL SINGLE",
+        "Expectation value of <S**2> : 0.80\nMayer bond orders larger than 0.1\n"
+        f" B( 0-Fe, 1-N ) : {bad} B( 0-Fe, 2-O ) : 0.5\nFINAL SINGLE",
+    )
+    electronic = parse(tmp_path, text)["printed_electronic"]
+    assert electronic["s2"] == 0.8
+    assert "mayer" not in electronic
+    assert electronic["mayer_reason"] == "orca_invalid_mayer_row"
+
+
+@pytest.mark.parametrize("row", [" 6: na 0.0001 7.29\n 6: 1000.00 0.0001 42.0",
+                                 " 6: 1000.00 0.0001 4_2.0", " 6: 1000.00 0.0001 4e999"])
+def test_invalid_ir_row_keeps_frequencies_without_a_spectrum(tmp_path, row):
+    parsed = parse(tmp_path, OUTPUT.replace(" 6: 1000.00 0.0001 42.0", row))
+    assert parsed["vibrations"]["vibfreqs"] == [1000, 2000, 3000]
+    assert parsed["ir_spectrum"]["status"] == "unavailable"
+    assert "vibirs" not in parsed["vibrations"]
+
+
+@pytest.mark.parametrize("bad", ["-75.2D+***", "*****", "-75.2 eV", ""])
+def test_correlated_summary_rejects_broken_repeated_total_but_keeps_final(bad):
+    from chem_compute_orca.scientific_reader import _accepted_energy
+
+    segment = ("MP2 TOTAL ENERGY ... -75.2 Eh\n"
+               f"MP2 TOTAL ENERGY ... {bad}\n"
+               "FINAL SINGLE POINT ENERGY -75.2\n****ORCA TERMINATED NORMALLY****\n")
+    assert _accepted_energy(segment, "FINAL", "MP2")[0] == -75.2
+    with pytest.raises(ValueError, match="orca_correlated_energy_evidence_invalid"):
+        _accepted_energy(segment, "MP2", "MP2")
+
+
+def test_orca_result_preserves_final_energy_scope_and_stationary_mode_counts(tmp_path):
+    parsed = parse(tmp_path, OUTPUT.replace("6: 1000.00", "6: -1000.00"))
+    assert parsed["energy_selection"] == {
+        "kind": "final_electronic", "unit": "hartree", "label": "FINAL SINGLE POINT ENERGY",
+    }
+    assert (parsed["frequency_count"], parsed["imaginary_frequency_count"]) == (3, 1)
+    missing = parse(tmp_path, "Program Version 6.1.0\n")
+    for key in ("energy_selection", "frequency_count", "imaginary_frequency_count"):
+        assert key not in missing
+    initial = parse(tmp_path, OUTPUT.replace("****ORCA", "THE OPTIMIZATION HAS CONVERGED\n****ORCA"))
+    assert initial["initial_frequencies_only"]
+    assert "frequency_count" not in initial
+
+
+@pytest.mark.parametrize(("replacement", "cclib_freqs", "expected"), [
+    ("4_2.0", [1000, 2000, 3000], None),
+    ("42.0", [3000, 2000, 1000], None),
+    ("42.0", [1000, 2000, 3000], [42.0, 0, 84.0]),
+])
+def test_cclib_cannot_reintroduce_unverified_ir_sticks(
+    tmp_path, monkeypatch, replacement, cclib_freqs, expected,
+):
+    from chem_compute_orca import results, scientific_reader
+
+    def read(_segment):
+        return {"status": "ok", "data": {
+            "vibfreqs": cclib_freqs, "vibirs": [0.0] * 3, "atomnos": [8, 1, 1],
+        }}
+
+    monkeypatch.setattr(results, "_cclib", read)
+    monkeypatch.setattr(scientific_reader, "_cclib", read)
+    path = tmp_path / "water.out"
+    path.write_text(OUTPUT.replace("42.0 0.1", replacement + " 0.1"))
+    project = parse_output(path)["cclib"]["data"]
+    imported = scientific_reader.read_scientific(path.name, path.read_bytes())["data"]
+    for data in (project, imported):
+        assert data.get("vibirs") == expected
+        assert data["vibfreqs"] == cclib_freqs
+        assert data["atomnos"] == [8, 1, 1]
+        if expected is None:
+            assert data["ir_intensity_unavailable_reason"] in {
+                "ir_intensity_row_incomplete", "ir_frequency_mode_mapping_mismatch",
+            }
+
+
 def test_duplicate_ir_rows_do_not_overwrite_modes(tmp_path):
     text = OUTPUT.replace("****ORCA", " 6: 1000.00 0.0001 135.0 0.1 ( 0.0 0.0 0.0 )\n****ORCA")
     parsed = parse(tmp_path, text)
     assert parsed["vibrations"]["vibfreqs"] == [1000, 2000, 3000]
     assert parsed["ir_spectrum"]["status"] == "unavailable"
+
+
+def test_chunked_review_does_not_erase_malformed_ir_duplicates():
+    with pytest.raises(ValueError, match="summary_level_required"):
+        read_scientific("test.out", b"", review_stream=True)
+    single_point = OUTPUT.replace("THE OPTIMIZATION HAS CONVERGED\n", "")
+    text = single_point.replace(" 6: 1000.00 0.0001", " 6: ***\n 6: 1000.00 0.0001")
+    result = read_scientific("test.out", b"", review_blocks=text.encode().splitlines(keepends=True),
+                             summary_level="FINAL", summary_evidence=True)
+    vibr = result["evidence"]["vibrations"]
+    assert vibr["ir_reason"] == "orca_duplicate_ir_mode"
+    assert "ir_intensities_km_mol" not in vibr
 
 
 def test_frequency_index_gap_cannot_hide_a_missing_mode(tmp_path):
@@ -364,7 +455,7 @@ def test_output_integrity_and_minimum_checks_are_separate(tmp_path):
 
 
 def test_cclib_elapsed_times_can_be_persisted_with_explicit_units(tmp_path, monkeypatch):
-    import cclib.parser
+    import cclib.parser.orcaparser
 
     attributes = {
         "metadata": {
@@ -375,7 +466,7 @@ def test_cclib_elapsed_times_can_be_persisted_with_explicit_units(tmp_path, monk
         "atomnos": [1, 1],
     }
     monkeypatch.setattr(
-        cclib.parser,
+        cclib.parser.orcaparser,
         "ORCA",
         lambda *args, **kwargs: SimpleNamespace(
             parse=lambda: SimpleNamespace(getattributes=lambda **kwargs: attributes)

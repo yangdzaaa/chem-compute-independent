@@ -13,17 +13,17 @@ import io
 import logging
 import math
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, TypeGuard
+from typing import Any, Protocol, TypedDict, TypeGuard
 
 from chem_compute_core.molecular_spectroscopy import build_infrared_spectrum
 
 from chem_compute_orca.electronic_methods import NORMAL_END, RESULT_LINE, RUN_ERROR
 from chem_compute_orca.inputs import NUMBER, printed_number
 
-PARSER_CONTRACT = "orca.native-output.v17"
+PARSER_CONTRACT = "orca.native-output.v19"
 
 _GAUSSIAN_MARKERS = re.compile(
     r"(?m)^[ \t]*(?:Normal termination of Gaussian\b|SCF Done:[ \t]+E\([^)\r\n]+\)[ \t]*=)"
@@ -133,7 +133,11 @@ def negative_rotational_entropy(text: str) -> bool:
     return any(printed_number(m[1]) < 0 for m in ROTATIONAL_ENTROPY.finditer(text))
 
 
-def final_energy_records(segment: str):
+def final_energy_selection() -> dict[str, str]:
+    return {"kind": "final_electronic", "unit": "hartree", "label": "FINAL SINGLE POINT ENERGY"}
+
+
+def final_energy_records(segment: str) -> Iterator[tuple[int, float | None]]:
     """Keep malformed rows in sequence so a broken final row cannot inherit an earlier energy."""
     for row in _FINAL_RECORD.finditer(segment):
         match = FINAL_ENERGY.fullmatch(row[1].rstrip())
@@ -155,7 +159,7 @@ def termination_evidence(segment: str) -> tuple[bool, bool]:
     )
 
 
-def scan_coordinate(line):
+def scan_coordinate(line: str) -> dict[str, Any] | None:
     match = SCAN_COORDINATE.fullmatch(line)
     if match is None:
         return None
@@ -172,7 +176,7 @@ def scan_coordinate(line):
     return None
 
 
-def starts_job(line, state):
+def starts_job(line: str, state: dict[str, bool]) -> bool:
     if not line:
         return False
     version = bool(line.startswith("Program Version") and _JOB_VERSION.match(line))
@@ -198,8 +202,8 @@ def starts_job(line, state):
     return new
 
 
-def current_segment(text: str, segment_index=None) -> tuple[str, dict[str, Any]]:
-    state = {}
+def current_segment(text: str, segment_index: int | None = None) -> tuple[str, dict[str, Any]]:
+    state: dict[str, bool] = {}
     boundaries = [(0, 0)]
     line_count = 0
     for line_count, line in enumerate(_OUTPUT_LINE.finditer(text), 1):
@@ -234,7 +238,7 @@ def without_credits(segment: str) -> str:
     )
 
 
-def electronic_route(segment):
+def electronic_route(segment: str) -> str:
     """Retain simple keywords and explicit solvent settings echoed from the input."""
     route, echoed = [], []
     for match in re.finditer(r"(?m)^[ \t]*(?:\|[ \t]*\d+>[ \t]?([^\r\n]*)|!([^\r\n]*))", segment):
@@ -283,29 +287,47 @@ def single_point_reference(segment: str) -> dict[str, Any]:
     return {"complex_energy_hartree": value}
 
 
+_MAYER_PAIR = re.compile(
+    rf"\s*B\(\s*(\d+)-[A-Za-z]+\s*,\s*(\d+)-[A-Za-z]+\s*\)\s*:\s*({NUMBER})(?=\s|$)"
+)
+
+
 def printed_electronic(text: str) -> dict[str, Any]:
     """Last printed spin expectation and thresholded Mayer pairs, zero-based."""
     spin = re.findall(r"(?im)^[ \t]*Expectation value of <S\*\*2>[ \t]*[:=]([^\r\n]*)", text)
     headings = list(re.finditer(r"(?im)^\s*Mayer bond orders[^\n]*", text))
-    result = {}
+    result: dict[str, Any] = {}
     if spin and re.fullmatch(NUMBER, spin[-1].strip()):
         value = printed_number(spin[-1].strip())
         if math.isfinite(value):
             result["s2"] = value
     if headings:
         rows = []
+        seen = set()
         for line in text[headings[-1].end() :].strip().splitlines():
-            pairs = re.findall(
-                rf"B\(\s*(\d+)-[A-Za-z]+\s*,\s*(\d+)-[A-Za-z]+\s*\)\s*:\s*({NUMBER})", line
-            )
-            if not pairs:
+            if "B(" not in line:
                 break
-            for a, b, raw in pairs:
-                value = printed_number(raw)
-                if math.isfinite(value):
-                    rows.append({"atoms": [int(a), int(b)], "order": value})
+            line = line.rstrip()
+            offset = 0
+            while offset < len(line):
+                pair = _MAYER_PAIR.match(line, offset)
+                if not pair:
+                    return {**result, "mayer_reason": "orca_invalid_mayer_row"}
+                a, b, value = int(pair[1]), int(pair[2]), printed_number(pair[3])
+                key = (min(a, b), max(a, b))
+                if not math.isfinite(value) or a == b or key in seen:
+                    return {**result, "mayer_reason": "orca_invalid_mayer_row"}
+                seen.add(key)
+                rows.append({"atoms": [a, b], "order": value})
+                offset = pair.end()
         result["mayer"] = {"heading": headings[-1][0].strip(), "pairs": rows}
     return result
+
+
+class _Mode(TypedDict):
+    mode_index: int
+    frequency_cm1: float
+    ir_intensity_km_mol: float | None
 
 
 def printed_vibrations(text: str) -> dict[str, Any]:
@@ -316,7 +338,7 @@ def printed_vibrations(text: str) -> dict[str, Any]:
     frequency_text = re.split(
         r"^\s*(?:NORMAL MODES|IR SPECTRUM|THERMOCHEMISTRY.*?)\s*$", section, maxsplit=1, flags=re.M
     )[0]
-    modes = {}
+    modes: dict[int, _Mode] = {}
     for row in re.finditer(r"(?m)^[ \t]*\d+:[^\r\n]*", frequency_text):
         match = re.match(rf"^\s*(\d+):\s+({NUMBER})\s+cm(?:\*\*|\^)?-1\b", row[0], re.I)
         if not match:
@@ -339,6 +361,7 @@ def printed_vibrations(text: str) -> dict[str, Any]:
         for line in lines:
             tokens = line.split()
             if tokens and tokens[0].lower() == "mode":
+                unit = False
                 column = next(
                     (i for i, token in enumerate(tokens) if token.lower() in {"int", "intensity"}),
                     None,
@@ -349,9 +372,9 @@ def printed_vibrations(text: str) -> dict[str, Any]:
                 unit = (
                     column is not None and len(tokens) >= column and tokens[column - 1] == "km/mol"
                 )
-            row = re.match(rf"^\s*(\d+):\s+({NUMBER})\s+", line)
-            if row:
-                index = int(row[1])
+            # Count the mode even if its frequency field is unreadable.
+            if ir_row := re.match(r"^\s*(\d+):", line):
+                index = int(ir_row[1])
                 if index in seen_indices:
                     if index in modes:
                         modes[index]["ir_intensity_km_mol"] = None
@@ -362,18 +385,23 @@ def printed_vibrations(text: str) -> dict[str, Any]:
                     if reason != "orca_ir_reports_transition_moment_squared":
                         reason = "ir_km_mol_intensity_column_unavailable"
                     continue
-                if index not in modes or not math.isclose(
-                    printed_number(row[2]), modes[index]["frequency_cm1"], abs_tol=0.02
+                if (
+                    index not in modes or not tokens[0].endswith(":") or len(tokens) < 2
+                    or not re.fullmatch(NUMBER, tokens[1])
+                    or not math.isclose(
+                        printed_number(tokens[1]), modes[index]["frequency_cm1"], abs_tol=0.02
+                    )
                 ):
                     reason = "ir_frequency_mode_mapping_mismatch"
                     continue
-                try:
-                    intensity = printed_number(tokens[column])
-                except (ValueError, IndexError):
+                if len(tokens) <= column or not re.fullmatch(NUMBER, tokens[column]):
                     reason = "ir_intensity_row_incomplete"
                     continue
+                intensity = printed_number(tokens[column])
                 if math.isfinite(intensity) and intensity >= 0:
                     modes[index]["ir_intensity_km_mol"] = intensity
+                else:
+                    reason = "ir_intensity_row_incomplete"
             elif modes and re.match(
                 r"\s*(?:RAMAN SPECTRUM|THERMOCHEMISTRY|ORCA TERMINATED|NORMAL MODES)", line
             ):
@@ -404,12 +432,40 @@ def printed_vibrations(text: str) -> dict[str, Any]:
     return result
 
 
+def bind_printed_ir(data: dict[str, Any], printed: dict[str, Any]) -> None:
+    """Only attach intensities to mode arrays in the same printed order."""
+    frequencies = data.get("vibfreqs")
+    if frequencies is None and "vibirs" not in data:
+        return
+    # cclib may supply zeros for a malformed table. Zero itself is a valid intensity.
+    strengths = printed.get("vibirs")
+    if strengths is not None and isinstance(frequencies, list) and (
+        len(frequencies) == len(strengths)
+        and all(
+            type(value) in (float, int) and math.isclose(value, expected, rel_tol=0, abs_tol=0.02)
+            for value, expected in zip(frequencies, printed["vibfreqs"], strict=True)
+        )
+    ):
+        data["vibirs"] = list(strengths)
+        return
+    data.pop("vibirs", None)
+    data["ir_intensity_unavailable_reason"] = printed.get("reason", "ir_frequency_mode_mapping_mismatch")
+
+
+class _Attributes(Protocol):
+    def getattributes(self, *, tolists: bool) -> dict[str, Any]: ...
+
+
+class _Parser(Protocol):
+    def parse(self) -> _Attributes: ...
+
+
 def _cclib(text: str) -> dict[str, Any]:
-    from cclib.parser import ORCA
+    from cclib.parser.orcaparser import ORCA
 
     print_limits = re.findall(r"\*Only the first (\d+) virtual orbitals were printed", text)
     try:
-        reader = ORCA
+        reader: Callable[..., _Parser] = ORCA
         if "ORCA LEAN-SCF" in text:
             from chem_compute_orca.cclib_reader import Orca611Reader, reader_text
 
@@ -515,7 +571,7 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
     scan_points = []
     for i, step in enumerate(steps):
         block = segment[step.end() : steps[i + 1].start() if i + 1 < len(steps) else None]
-        row = {
+        row: dict[str, Any] = {
             "point": int(step[1]),
             "converged": OPTIMIZATION_CONVERGED in block and not SCAN_FAILURE.search(block),
             "energy_hartree": _last_energy(block),
@@ -532,6 +588,8 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
         from chem_compute_core.molecular_analysis import scientific_json
 
         enrichment = scientific_json(_cclib(segment))
+        if enrichment["status"] == "ok":
+            bind_printed_ir(enrichment["data"], vibrations)
     else:
         enrichment = {"status": "not_requested"}
     after = path.stat()
@@ -557,6 +615,12 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
     route = electronic_route(segment)
     if multireference := multireference_evidence(segment, route):
         electronic["multireference"] = multireference
+    initial_only = initial_frequencies_only(segment)
+    frequencies = vibrations["vibfreqs"]
+    counts = {}
+    if not foreign and frequencies and not initial_only and vibrations["stationary_table_count"] == 1:
+        counts = {"frequency_count": len(frequencies),
+                  "imaginary_frequency_count": sum(value < 0 for value in frequencies)}
     return {
         "engine": "orca",
         "parser_contract": PARSER_CONTRACT,
@@ -571,10 +635,13 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
         "error_markers": errors,
         "optimization_converged": OPTIMIZATION_CONVERGED in segment and not failed_optimization,
         "optimization_failed": failed_optimization,
-        "initial_frequencies_only": initial_frequencies_only(segment),
+        "initial_frequencies_only": initial_only,
+        **counts,
         "scan_points": scan_points,
         "irc_converged": bool(IRC_CONVERGED.search(segment)),
+        # Retain the historic field name even for correlated and QM/MM totals.
         "last_scf_energy_hartree": energy,
+        **({"energy_selection": final_energy_selection()} if energy is not None else {}),
         "energy_scope": "qmmm"
         if re.search(r"\bQM/?MM\b", without_credits(segment), re.I)
         else "molecular",

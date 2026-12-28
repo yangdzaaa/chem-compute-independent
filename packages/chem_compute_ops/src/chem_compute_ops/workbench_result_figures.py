@@ -17,7 +17,11 @@ from chem_compute_ops.workbench_projection_models import (
     WorkbenchReference,
 )
 from chem_compute_ops.workbench_projection_text import _identifier, _safe_text, _stable_id
-from chem_compute_ops.workbench_result_values import _action_label, _portable_file_identity
+from chem_compute_ops.workbench_result_values import (
+    _action_label,
+    _molecular_energy_label,
+    _portable_file_identity,
+)
 from chem_compute_ops.workbench_vasp_figures import (
     _vasp_electronic_figures,
     _vasp_force_figures,
@@ -38,9 +42,10 @@ def _numeric_figures(
     analysis = result.get("analysis_result")
     if not isinstance(analysis, Mapping):
         return []
+    energy_label = _molecular_energy_label(engine, analysis)
     candidates = {
         "energy_ev": ("计算能量", "计算能量", "eV", "custom_xy"),
-        "last_scf_energy_hartree": ("SCF 总能量", "SCF 总能量", "Hartree", "custom_xy"),
+        "last_scf_energy_hartree": (energy_label, energy_label, "Hartree", "custom_xy"),
         "diffusion_coefficient": ("扩散系数", "扩散系数", None, "custom_xy"),
     }
     if engine.lower() == "vasp":

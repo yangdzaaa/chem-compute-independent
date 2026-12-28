@@ -566,12 +566,13 @@ def audit_input_text(arguments: JsonDict, *, kind: str = "input") -> JsonDict:
         lines = iter(section.splitlines())
         for line in lines:
             if line.strip().startswith("#"):
-                route = [line.strip()]
+                route_parts = [line.strip()]
                 for continuation in lines:
                     if not continuation.strip():
                         break
-                    route.append(continuation.strip())
-                route_lines.append(route_keywords("\n".join(route)))
+                    route_parts.append(continuation.strip())
+                route_lines.append(route_keywords("\n".join(route_parts)))
+                break  # A title or later payload beginning with # is not a second route.
     modes = [_checkpoint_modes(route) for route in route_lines]
     for route in route_lines:
         try:
@@ -1310,7 +1311,8 @@ def gate_gaussian_result(gate_kind: str, arguments: JsonDict) -> JsonDict:
     if expectation.get("require_stationary_point") and parsed.get("stationary_point_found") is not True:
         blockers.append("stationary_point_missing")
     count = parsed.get("frequency_count")
-    has_frequencies = type(count) is int and count > 0
+    count = count if type(count) is int and count > 0 else 0
+    has_frequencies = count > 0
     if (
         (expectation.get("require_freq") or "imaginary" in expectation)
         and (reason := frequency_consistency_blocker(parsed))

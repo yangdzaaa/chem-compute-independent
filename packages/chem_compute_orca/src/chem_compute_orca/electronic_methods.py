@@ -2,6 +2,7 @@
 
 import math
 import re
+from typing import Any
 
 from .inputs import NUMBER
 
@@ -57,11 +58,11 @@ STREAM_MARKER = (
 )
 
 
-def input_methods(keywords, text):
+def input_methods(keywords: str, text: str) -> dict[str, Any]:
     words = set(keywords.upper().split())
     methods = sorted(words & CORRELATED_METHODS.keys())
     multireference = words & _MULTIREFERENCE
-    active = {}
+    active: dict[str, int | list[int] | str] = {}
     blocks = _CAS_BLOCK.findall(re.sub(r"#[^\r\n]*", "", text))
     if blocks:
         multireference.add("CASSCF")
@@ -83,7 +84,7 @@ def input_methods(keywords, text):
             "active_space": active, "casscf_block_count": len(blocks)}
 
 
-def echoed_methods(segment, route):
+def echoed_methods(segment: str, route: str) -> dict[str, Any]:
     if "|" not in segment and "%casscf" not in segment.lower():
         return input_methods(route, "")
     echo = "\n".join(_ECHO.findall(segment))
@@ -91,11 +92,11 @@ def echoed_methods(segment, route):
     return input_methods(route, echo or segment)
 
 
-def _value(raw):
+def _value(raw: str) -> float:
     return float(re.sub("[Dd]", "E", raw))
 
 
-def corroborate_total(segment, level, energy):
+def corroborate_total(segment: str, level: str, energy: float) -> dict[str, Any]:
     """Tie a requested post-HF energy to its printed total before job termination."""
     ending = NORMAL_END.search(segment)
     stop = ending.start() if ending else len(segment)
@@ -108,22 +109,23 @@ def corroborate_total(segment, level, energy):
         if level.endswith("(T1)") and not re.search(r"(?im)^[ \t]*[^\r\n]*iterative triples[^\r\n]*", segment[:stop]):
             labels = ("E(CCSD(T1))",)
     pattern = re.compile(
-        rf"(?im)^[ \t]*({'|'.join(map(re.escape, labels))})[ \t]*(?:\.+|:)[ \t]*({NUMBER})"
-        r"(?:[ \t]+Eh)?[ \t\r]*$",
+        rf"(?im)^[ \t]*({'|'.join(map(re.escape, labels))})[ \t]*(?:\.+|:)[ \t]*([^\r\n]*)",
     )
     matches = list(pattern.finditer(segment, 0, stop))
     if not matches:
         raise ValueError("orca_correlated_energy_evidence_missing")
-    reference = _value(matches[-1][2])
-    if not math.isfinite(reference) or any(
-        not math.isclose(_value(match[2]), energy, rel_tol=0, abs_tol=5e-8) for match in matches
-    ):
-        raise ValueError("orca_correlated_energy_mismatch")
+    for match in matches:
+        value = re.fullmatch(rf"({NUMBER})(?:[ \t]+Eh)?", match[2].strip(), re.I)
+        if not value:
+            raise ValueError("orca_correlated_energy_evidence_invalid")
+        reference = _value(value[1])
+        if not math.isfinite(reference) or not math.isclose(reference, energy, rel_tol=0, abs_tol=5e-8):
+            raise ValueError("orca_correlated_energy_mismatch")
     return {"method": level, "label": matches[-1][1], "printed_total_hartree": reference,
             "final_total_hartree": energy}
 
 
-def casscf_states(segment):
+def casscf_states(segment: str) -> list[dict[str, Any]]:
     """Read printed converged CI roots, separate from iterative E(CAS)."""
     ending = NORMAL_END.search(segment)
     limit = ending.start() if ending else len(segment)
@@ -131,7 +133,7 @@ def casscf_states(segment):
     if not convergence:
         return []
     blocks = list(_CAS_STATE_BLOCK.finditer(segment, convergence[-1].end(), limit))
-    rows = []
+    rows: list[dict[str, Any]] = []
     seen = set()
     for i, block in enumerate(blocks):
         ordinal, multiplicity, expected = map(int, block.groups())
@@ -149,7 +151,7 @@ def casscf_states(segment):
     return rows
 
 
-def active_occupations(segment, space):
+def active_occupations(segment: str, space: dict[str, Any]) -> dict[str, Any]:
     results = list(_CAS_RESULTS.finditer(segment))
     start = next(reversed(list(_CAS_FINAL_PRINT.finditer(segment))), None)
     if start is None or not results or results[-1].start() < start.end():
@@ -172,8 +174,8 @@ def active_occupations(segment, space):
             "sum_e": math.fsum(occupations), "scope": "active_space_final_iteration"}
 
 
-def root_inventory(roots, space):
-    observed = {}
+def root_inventory(roots: list[dict[str, Any]], space: dict[str, Any]) -> dict[str, Any]:
+    observed: dict[int, dict[str, int]] = {}
     for root in roots:
         block = observed.setdefault(root["block"], {"multiplicity": root["multiplicity"], "root_count": 0})
         block["root_count"] += 1
@@ -190,7 +192,7 @@ def root_inventory(roots, space):
     return {"status": status, "blocks": [{"block": index, **row} for index, row in observed.items()]}
 
 
-def multireference_evidence(segment, route):
+def multireference_evidence(segment: str, route: str) -> dict[str, Any] | None:
     if "%casscf" not in segment.lower() and not (set(route.upper().split()) & _MULTIREFERENCE):
         return None
     method = echoed_methods(segment, route)

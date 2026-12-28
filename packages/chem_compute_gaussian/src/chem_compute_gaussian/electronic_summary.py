@@ -1,6 +1,7 @@
 """Gaussian total energies, NPA charges and explicitly printed Wiberg blocks."""
 
 import re
+from typing import Any
 
 from .family_evidence import NUMBER, finite_numbers
 from .log_segments import RESULT_LINE
@@ -21,6 +22,11 @@ _MP4_TOTAL = re.compile(
     rf"((?:RO|R|U)?MP4\(\1\))[ \t]*=[ \t]*({NUMBER})[ \t\r]*$"
 )
 _CC_TOTAL = re.compile(rf"^[ \t]*(CCSD(?:\(T\))?)\s*=\s*({NUMBER})[ \t\r]*$")
+# Identify the method even when the last value is truncated or overflows.
+_TOTAL_ASSIGNMENT = re.compile(
+    r"^\s*(?:(?:E[23]|E4\((?:DQ|SDQ|SDTQ)\))\s*=\s*\S*\s+)?"
+    r"(?:E(?:RO|R|U)?(MP[23])|(?:RO|R|U)?(MP4\((?:DQ|SDQ|SDTQ)\))|(CCSD(?:\(T\))?))\s*="
+)
 _COMPOSITE_TOTAL = re.compile(
     rf"^[ \t]*({'|'.join(COMPOSITE_METHODS)})[ \t]*\(0[ \t]*K\)[ \t]*=[ \t]*({NUMBER})"
     rf"(?:[ \t]+\1 Energy[ \t]*=[ \t]*({NUMBER}))?[ \t\r]*$", re.I,
@@ -32,41 +38,44 @@ _COMPOSITE_THERMAL = re.compile(
 _COMPOSITE_CONDITIONS = re.compile(
     rf"^[ \t]*Temperature[ \t]*=[ \t]*({NUMBER})[ \t]+Pressure[ \t]*=[ \t]*({NUMBER})[ \t\r]*$"
 )
+_COMPOSITE_ASSIGNMENT = re.compile(
+    rf"^\s*({'|'.join(COMPOSITE_METHODS)})\s*(?:\(0\s*K\)|Enthalpy)\s*=", re.I
+)
 ENERGY_MARKERS = ("MP2", "MP3", "MP4", "CCSD", "CBS-", "G3", "G4", "W1BD", "Temperature=")
 _NORMAL_END = re.compile(r"^[ \t]*Normal termination of Gaussian\b", re.I)
 
 
-def route_methods(route):
+def route_methods(route: str) -> dict[str, Any]:
     methods = [match["method"].upper() for match in _METHOD.finditer(route)]
     active = [dict(electrons=int(match[1]), orbitals=int(match[2])) for match in _ACTIVE_SPACE.finditer(route)]
     return {"methods": list(dict.fromkeys(methods)), "active_spaces": active}
 
 
 class ElectronicSummary:
-    def __init__(self):
-        self.energies = {}
-        self.energy_labels = {}
-        self.composite = {}
+    def __init__(self) -> None:
+        self.energies: dict[str, float] = {}
+        self.energy_labels: dict[str, str] = {}
+        self.composite: dict[str, dict[str, Any]] = {}
         self.duplicate_composite = False
-        self.composite_conditions = None
-        self.composite_thermal_method = None
+        self.composite_conditions: dict[str, float] | None = None
+        self.composite_thermal_method: str | None = None
         self.terminated = False
         self.post_termination_energy = False
         self.results_after_termination = False
-        self.atom_count = None
+        self.atom_count: int | None = None
         self._reset_population()
 
-    def _reset_population(self):
-        self.section = None
-        self.charges = {}
+    def _reset_population(self) -> None:
+        self.section: str | None = None
+        self.charges: dict[int, dict[str, Any]] = {}
         self.npa_complete = False
-        self.columns = []
-        self.bonds = {}
+        self.columns: list[int] = []
+        self.bonds: dict[tuple[int, int], float] = {}
         self.complete = False
-        self.matrix_size = None
+        self.matrix_size: int | None = None
         self.row_count = 0
 
-    def consume(self, line):
+    def consume(self, line: str) -> None:
         if "NAtoms" in line and (atoms := re.match(r"\s*NAtoms\s*=\s*(\d+)\b", line)):
             self.atom_count = int(atoms[1])
         if self.terminated and RESULT_LINE.match(line):
@@ -112,7 +121,7 @@ class ElectronicSummary:
         elif self.section == "wiberg":
             self._wiberg_line(line)
 
-    def _wiberg_line(self, line):
+    def _wiberg_line(self, line: str) -> None:
         # Each column block repeats every atom row. The footer alone does
         # not establish a complete matrix, nor can it repair a missing row.
         if "Wiberg bond index, Totals" in line:
@@ -156,7 +165,7 @@ class ElectronicSummary:
                         return
             self.row_count += 1
 
-    def consume_correlated(self, line):
+    def consume_correlated(self, line: str) -> None:
         if (match := _MP_TOTAL.match(line)) and (values := finite_numbers(match[2])):
             level = re.sub(r"^(?:RO|R|U)(?=MP)", "", match[1].upper())
             label = "E" + match[1]
@@ -181,7 +190,7 @@ class ElectronicSummary:
         elif match := _COMPOSITE_THERMAL.match(line):
             if self.terminated:
                 self.post_termination_energy = True
-            elif match[1].upper() == self.composite_thermal_method:
+            elif self.composite_thermal_method is not None and match[1].upper() == self.composite_thermal_method:
                 total = self.composite[self.composite_thermal_method]
                 thermal = finite_numbers(f"{match[2]} {match[3]}")
                 if len(thermal) == 2 and "gibbs_hartree" not in total:
@@ -197,6 +206,18 @@ class ElectronicSummary:
             if not self.terminated and len(values) == 2 and min(values) > 0:
                 self.composite_conditions = dict(temperature_kelvin=values[0], pressure_atm=values[1])
             return
+        elif composite := _COMPOSITE_ASSIGNMENT.match(line):
+            # A damaged repeated record makes the same block ambiguous.
+            self.post_termination_energy |= self.terminated
+            self.duplicate_composite |= composite[1].upper() in self.composite
+            self.composite_thermal_method = None
+            return
+        elif assignment := _TOTAL_ASSIGNMENT.match(line):
+            level = next(name for name in assignment.groups() if name)
+            self.energies.pop(level, None)
+            self.energy_labels.pop(level, None)
+            self.post_termination_energy |= self.terminated
+            return
         else:
             return
         if self.terminated:
@@ -205,7 +226,7 @@ class ElectronicSummary:
         self.energies[level] = values[0]
         self.energy_labels[level] = label
 
-    def result(self):
+    def result(self) -> dict[str, Any]:
         return {
             "correlated_total_hartree": dict(self.energies),
             "correlated_total_labels": dict(self.energy_labels),

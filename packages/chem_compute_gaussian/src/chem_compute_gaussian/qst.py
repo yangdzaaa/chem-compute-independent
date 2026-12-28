@@ -8,7 +8,10 @@ from ase.data import atomic_numbers
 OPTIMIZATION = re.compile(r"(?<![\w/])opt\b\s*=?\s*(?:\(([^()]*)\)|([\w-]+))?", re.I)
 
 
-def mapped_sections(kind, reactant, sections, maps, charge, multiplicity, route):
+def mapped_sections(
+    kind: str, reactant: str, sections: list[str], maps: list[list[int]] | None,
+    charge: int, multiplicity: int, route: str,
+) -> list[str]:
     from .toolkit import route_keywords, uses_checkpoint_geometry
 
     n = int(kind[-1])
@@ -26,7 +29,7 @@ def mapped_sections(kind, reactant, sections, maps, charge, multiplicity, route)
     ):
         raise ValueError("qst_route_requires_matching_cartesian_optimization")
 
-    def parse(text):
+    def parse(text: str) -> tuple[list[int], list[str]]:
         lines = text.splitlines()
         elements = []
         for line in lines:

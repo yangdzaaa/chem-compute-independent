@@ -6,6 +6,25 @@ from chem_compute_ops.workbench_projection import record_project_operation_resul
 from chem_compute_ops.workbench_report import _figure_rows
 
 
+def test_orca_final_energy_is_not_labeled_as_scf_in_legacy_or_new_results(tmp_path):
+    for scope in ("molecular", "qmmm"):
+        path = record_project_operation_result(
+            project_root=tmp_path, task_id=scope, engine="orca", action="analyze",
+            result={"status": "ok", "analysis_result": {
+                "last_scf_energy_hartree": -75.2, "energy_scope": scope,
+            }},
+        )
+        payload = json.loads(path.read_text())
+        row = next(r for r in payload["raw_results"] if r["type"] == "last_scf_energy_hartree"
+                   and scope in r["label"])
+        figure = next(f for f in payload["figures"] if scope in f["title"])
+        for label in (row["label"], figure["title"], figure["y_axis_label"]):
+            assert "FINAL SINGLE POINT ENERGY" in label and "SCF" not in label
+            assert ("QM/MM" in label) == (scope == "qmmm")
+        assert figure["series"][0]["points"][0]["y"] == -75.2
+        assert figure["y_axis_unit"] == "Hartree"
+
+
 def test_output_sources_reach_numeric_rows_figures_and_export_without_paths(tmp_path):
     outputs = {
         "OUTCAR": {"sha256": "a" * 64, "bytes": 17, "path": "/secret/location"},

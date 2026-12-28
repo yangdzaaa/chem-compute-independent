@@ -115,6 +115,13 @@ def _operation_structures(
     return structures
 
 
+def _molecular_energy_label(engine: str, analysis: Mapping[str, Any]) -> str:
+    if engine.lower() == "orca":
+        prefix = "QM/MM · " if analysis.get("energy_scope") == "qmmm" else ""
+        return prefix + "FINAL SINGLE POINT ENERGY"
+    return "SCF 总能量"
+
+
 def _numeric_result_rows(
     *,
     analysis: Any,
@@ -127,7 +134,7 @@ def _numeric_result_rows(
         return []
     values = {
         "energy_ev": ("计算能量", "eV"),
-        "last_scf_energy_hartree": ("SCF 总能量", "Hartree"),
+        "last_scf_energy_hartree": (_molecular_energy_label(engine, analysis), "Hartree"),
         "max_force_ev_per_ang": ("最大受力", "eV/Å"),
         "diffusion_coefficient": ("扩散系数", ""),
     }

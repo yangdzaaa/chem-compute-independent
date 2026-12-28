@@ -4,8 +4,9 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from chem_compute_orca.electronic_methods import (
     CORRELATED_METHODS,
@@ -25,9 +26,11 @@ from chem_compute_orca.results import (
     OPTIMIZATION_FAILURE,
     THERMAL_FIELDS,
     _cclib,
+    bind_printed_ir,
     contains_gaussian_output,
     current_segment,
     electronic_route,
+    final_energy_selection,
     initial_frequencies_only,
     negative_rotational_entropy,
     printed_electronic,
@@ -38,15 +41,18 @@ from chem_compute_orca.results import (
     without_credits,
 )
 
-VERSION = "orca.scientific-reader.v40"
+if TYPE_CHECKING:
+    from chem_compute_core.molecular_log_evidence import LogObservations
+
+VERSION = "orca.scientific-reader.v41"
 
 
-def _summary_thermochemistry(segment):
+def _summary_thermochemistry(segment: str) -> dict[str, Any]:
     segment = segment.rpartition(OPTIMIZATION_CONVERGED)[2]
     blocks = re.split(r"(?im)^[ \t]*THERMOCHEMISTRY\s+AT\b", segment, maxsplit=2)
     if len(blocks) > 2:
         return dict(status="unavailable", reason="ambiguous_printed_thermochemistry")
-    printed = {}
+    printed: dict[str, list[tuple[float | None, str | None]]] = {}
     try:
         for label, number, unit in thermal_records(segment):
             # ORCA repeats the same H in its enthalpy and Gibbs summaries.
@@ -63,14 +69,17 @@ def _summary_thermochemistry(segment):
             return dict(status="unavailable", reason="ambiguous_printed_thermochemistry")
         if matches:
             number, unit = next(iter(matches))
-            if unit != expected_unit.casefold() or not math.isfinite(number):
+            if unit != expected_unit.casefold() or number is None or not math.isfinite(number):
                 return dict(status="unavailable", reason="orca_invalid_thermal_record")
             values[key] = number
     complete = THERMAL_FIELDS.keys() <= values.keys()
     if corrections := printed.get("g-e(el)"):
         if len(corrections) != 1:
             return dict(status="unavailable", reason="ambiguous_printed_thermochemistry")
-        values["thermal_correction_gibbs_hartree"] = next(iter(corrections))[0]
+        correction = corrections[0][0]
+        if correction is None:
+            return dict(status="unavailable", reason="orca_invalid_thermal_record")
+        values["thermal_correction_gibbs_hartree"] = correction
     if negative_rotational_entropy(segment):
         return dict(status="partial", reason="orca_negative_rotational_entropy", **values)
     try:
@@ -84,7 +93,7 @@ def _summary_thermochemistry(segment):
     )
 
 
-def _candidate_title(segment):
+def _candidate_title(segment: str) -> str | None:
     tags = set(re.findall(r"(?m)^[ \t]*(?:\|[ \t]*\d+>[ \t]*)?#[ \t]*([a-f0-9]{64})[ \t\r]*$", segment))
     return tags.pop() if len(tags) == 1 else None
 
@@ -101,7 +110,9 @@ _REVIEW_MARKER = re.compile(
 )
 
 
-def _accepted_energy(segment, level, route):
+def _accepted_energy(
+    segment: str, level: str, route: str,
+) -> tuple[float, dict[str, Any] | None]:
     from .results import single_point_reference
 
     if level not in {*CORRELATED_METHODS, "CASSCF", "FINAL"}:
@@ -154,7 +165,10 @@ def _accepted_energy(segment, level, route):
             raise ValueError("orca_casscf_active_space_spin_incompatible")
         if not math.isclose(root["energy_hartree"], energy, rel_tol=0, abs_tol=5e-8):
             raise ValueError("orca_casscf_root_energy_mismatch")
-        before_end = NORMAL_END.search(segment).start()
+        end = NORMAL_END.search(segment)
+        if not end:
+            raise ValueError("orca_unambiguous_uncorrected_single_point_required")
+        before_end = end.start()
         if active_occupations(segment[:before_end], space)["status"] == "inconsistent":
             raise ValueError("orca_casscf_active_occupation_mismatch")
         return energy, {"method": level, "label": "CAS-SCF STATES FOR BLOCK", "root": root,
@@ -162,19 +176,22 @@ def _accepted_energy(segment, level, route):
     return energy, None
 
 
-def _summary(segment, route, selected, tag, source, include_evidence, *, original_segment=None, observations=None):
+def _summary(
+    segment: str, route: str, selected: tuple[float, dict[str, Any] | None],
+    tag: str | None, source: dict[str, Any], include_evidence: bool, *,
+    original_segment: str | None = None, observations: LogObservations | None = None,
+) -> dict[str, Any]:
     energy, energy_evidence = selected
-    result = dict(echoed_candidate_id=tag, energy_hartree=energy, segment=source["segment_index"],
+    result: dict[str, Any] = dict(echoed_candidate_id=tag, energy_hartree=energy, segment=source["segment_index"],
                   route=route, printed_electronic=printed_electronic(segment))
     if energy_evidence is not None:
         result["printed_electronic"]["energy_evidence"] = energy_evidence
-    result["energy_selection"] = dict(
-        kind="final_electronic" if energy_evidence is None else (
-            "casscf_root_electronic" if energy_evidence["method"] == "CASSCF" else "correlated_electronic"
-        ),
-        unit="hartree",
-        label="FINAL SINGLE POINT ENERGY" if energy_evidence is None else energy_evidence["label"],
-    )
+        result["energy_selection"] = dict(
+            kind="casscf_root_electronic" if energy_evidence["method"] == "CASSCF" else "correlated_electronic",
+            unit="hartree", label=energy_evidence["label"],
+        )
+    else:
+        result["energy_selection"] = final_energy_selection()
     if energy_evidence and energy_evidence["method"] == "CASSCF":
         result["printed_electronic"]["multireference"] = multireference_evidence(segment, route)
     if include_evidence:
@@ -198,19 +215,19 @@ def _summary(segment, route, selected, tag, source, include_evidence, *, origina
 
 
 class _SummaryStream:
-    def __init__(self, level, include_evidence):
+    def __init__(self, level: str, include_evidence: bool) -> None:
         from chem_compute_core.molecular_log_evidence import LogObservations
 
         self.level = level
         self.observations = LogObservations("orca") if include_evidence else None
-        self.review_lines = []
-        self.route = []
-        self.tags = set()
+        self.review_lines: list[str] = []
+        self.route: list[str] = []
+        self.tags: set[str] = set()
         self.mayer = False
-        self.credit_start = None
+        self.credit_start: int | None = None
         self.foreign_output = False
 
-    def consume(self, block):
+    def consume(self, block: bytes) -> None:
         text = block.decode("utf-8", errors="replace")
         self.foreign_output |= contains_gaussian_output(text)
         for line in text.splitlines(keepends=True):
@@ -240,7 +257,7 @@ class _SummaryStream:
             elif self.level == "CASSCF" and line.lstrip().startswith("|"):
                 self.review_lines.append(line)
 
-    def result(self):
+    def result(self) -> dict[str, Any]:
         if self.foreign_output:
             raise ValueError("orca_log_contains_gaussian_output")
         segment = "".join(self.review_lines)
@@ -251,14 +268,24 @@ class _SummaryStream:
                         observations=self.observations)
 
 
-def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, irc_prepare=None, irc_source=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False, summary_evidence=False, scoped_segment=False, review_blocks=None, review_stream=False) -> dict[str, Any] | _SummaryStream:
+def read_scientific(
+    path: str, raw: bytes, *, segment_index: int | None = None,
+    irc_role: str | None = None, irc_prepare: dict[str, Any] | None = None,
+    irc_source: Callable[[str], tuple[bytes, str]] | None = None,
+    fragment_energy: bool = False, summary_level: str | None = None,
+    progress_state: dict[str, Any] | None = None, spectral: bool = False,
+    summary_evidence: bool = False, scoped_segment: bool = False,
+    review_blocks: Iterable[bytes] | None = None, review_stream: bool = False,
+) -> dict[str, Any] | _SummaryStream | tuple[str, dict[str, Any], dict[str, Any]]:
     if progress_state is not None:
         from .log_progress import advance
 
         return advance(progress_state, raw)
     if review_stream or review_blocks is not None:
+        if summary_level is None:
+            raise ValueError("summary_level_required")
         summary = _SummaryStream(summary_level, summary_evidence)
-        if review_stream:
+        if review_stream or review_blocks is None:
             return summary
         for block in review_blocks:
             summary.consume(block)
@@ -346,8 +373,8 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
     route = electronic_route(segment)
     if evidence := multireference_evidence(segment, route):
         data["printed_electronic"]["multireference"] = evidence
-    # Printed IR mode identities override no other scientific quantity.
     vibrations = printed_vibrations(segment)
+    bind_printed_ir(data, vibrations)
     if vibrations.get("vibfreqs"):
         data["printed_vibrations"] = vibrations
         data["source_sha256"] = hashlib.sha256(raw).hexdigest()

@@ -522,6 +522,7 @@ def analysis_metrics(receipt: JsonDict) -> JsonDict:
         "normal_termination",
         "error_termination",
         "last_scf_energy_hartree",
+        "energy_scope",
         "energy_hartree",
         "frequency_count",
         "imaginary_frequency_count",
@@ -1632,7 +1633,7 @@ def remote_geometry_context(context: JsonDict) -> JsonDict:
 
 def _restored_context(record: JsonDict) -> JsonDict:
     """Restore an unsubmitted recovery without inheriting its parent's input or script."""
-    context = record.get("context", {})
+    context: JsonDict = record.get("context", {})
     key = "reviewed_slurm_script_sha256"
     if record.get("job_ids") or record.get("submission_uncertain"):
         return context

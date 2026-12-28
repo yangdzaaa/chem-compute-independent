@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][-+]?\d+)?"
@@ -32,7 +33,7 @@ def angstrom_per_unit(unit: str) -> float:
     return 1.0
 
 
-def replace_positions(parsed, positions_angstrom):
+def replace_positions(parsed: dict[str, Any], positions_angstrom: Iterable[Sequence[float]]) -> str:
     """Replace only the coordinate fields, retaining comments and line endings."""
     text = parsed["text"]
     factor = angstrom_per_unit(parsed["input_length_unit"])
@@ -46,7 +47,7 @@ def replace_positions(parsed, positions_angstrom):
     return "".join(parts)
 
 
-def conformer_input(candidate, settings):
+def conformer_input(candidate: dict[str, Any], settings: dict[str, Any]) -> str:
     cores, memory = settings["nprocs"], settings["maxcore_mb"]
     if any(type(v) is not int or v < 1 for v in (cores, memory)):
         raise ValueError("positive_orca_resources_required")
@@ -246,7 +247,9 @@ def inspect_input(text: str, *, external_atom_count: int | None = None) -> dict[
     }
 
 
-def geometry_blockers(atoms, charge, multiplicity):
+def geometry_blockers(
+    atoms: Sequence[tuple[str, Sequence[float]]], charge: int | None, multiplicity: int | None,
+) -> list[str]:
     from ase.data import atomic_numbers
 
     if any(

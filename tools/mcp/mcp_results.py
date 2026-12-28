@@ -622,7 +622,7 @@ def mcp_success_call_result(
             )
         else:
             text_payload = structured_content
-    content: list[mcp_types.TextContent | mcp_types.ImageContent] = [
+    content: list[mcp_types.ContentBlock] = [
         mcp_types.TextContent(
             type="text",
             text=json.dumps(text_payload, ensure_ascii=False, separators=(",", ":")),
@@ -788,6 +788,8 @@ def _project_collect_parse_receipt(payload: JsonDict) -> JsonDict:
                 "normal_termination",
                 "error_termination",
                 "last_scf_energy_hartree",
+                "energy_scope",
+                "frequency_count",
                 "imaginary_frequency_count",
                 "failure_class",
                 "suggested_next_action",
@@ -797,6 +799,11 @@ def _project_collect_parse_receipt(payload: JsonDict) -> JsonDict:
             )
             if key in analysis
         }
+        selection = analysis.get("energy_selection")
+        if isinstance(selection, dict):
+            receipt["analysis_result"]["energy_selection"] = {
+                k: selection[k] for k in ("label", "unit", "kind") if isinstance(selection.get(k), str)
+            }
         convergence = analysis.get("convergence")
         if isinstance(convergence, dict) and "status" in convergence:
             receipt["analysis_result"]["convergence"] = convergence["status"]

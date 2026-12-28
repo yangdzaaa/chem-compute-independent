@@ -143,6 +143,8 @@ CHEM_COMPUTE_TEST_PYTHON="$PY" "$PY" tools/run_focused_tests.py packages/chem_co
 ```
 
 - PostgreSQL 集成回归使用 `~/.local/bin/chem-compute-test <测试路径>`，连接专用测试库。
+- 全仓验证先复用已核实的本机配置。把运行测试的 Python 所在 `bin` 目录加入本次进程的 `PATH`，用 `command -v packmol` 核查原生入口。单独指定测试解释器不会改变子进程的程序搜索路径。
+- Multiwfn 原生验收同时核对 `CHEM_COMPUTE_MULTIWFN_EXECUTABLE` 和实际 `settings.ini`。配置在程序目录之外时，给测试进程显式传入区分大小写的 `Multiwfnpath`。SISSO++ 用 `CHEM_COMPUTE_SISSOPP_EXECUTABLE` 和安装时独立保存的 `CHEM_COMPUTE_SISSOPP_SHA256`。缺项时按用例补验，保留全仓原始结果和复验版本，勿把缺配置误记为平台限制。
 - 本机各工作树复用 `main-py312` 的 pytest 和 pytest-xdist，无需在项目内安装副本。多文件回归可用 `~/.local/bin/chem-compute-test <测试路径> -n 4 --dist loadfile`，按本机负载调整进程数。对共享资源敏感的用例单独串行复验。
 - 对改动的 Python 文件运行 `"$PY" -m ruff check <文件路径>`。涉及包边界或仓库契约时运行 `"$PY" tools/verify_repo_contracts.py`，同时遵循包级验证要求。
 - 仅改文档时核对本地链接、示例路径和 `git diff --check`。改动 Skill 调用示例仍须通过 MCP 实跑。核对新文件时也检查暂存区差异。

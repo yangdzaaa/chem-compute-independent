@@ -5,6 +5,8 @@ description: Analyze Chem Compute source-bound electronic structure, charges, bo
 
 # Source-bound scientific analysis
 
+Multiwfn 的原生执行和缓存校验需要同一份配置。核对服务进程的 `CHEM_COMPUTE_MULTIWFN_EXECUTABLE`，优先使用程序同目录的 `settings.ini`，缺少时从 `Multiwfnpath` 指定的目录读取。遇到 `interaction-settings` 或 `orca-threshold`，先确认实际配置中有唯一有效的 `RDG_maxrho` 或 `ORCAloadcoeff`，再重试受影响的分析。不要补猜阈值或重提交上游计算。
+
 Phonopy 返回 `ambiguous_frequency_source` 时，从 `candidates` 核实采样来源后指定 `frequency_file`。
 遇到 `missing_frequencies` 或 `invalid_frequencies`，先查摘要中的 `path`、`source_sha256`、
 `frequency_count` 和 `invalid_records`。虚频数缺测时无法判断振动稳定性。

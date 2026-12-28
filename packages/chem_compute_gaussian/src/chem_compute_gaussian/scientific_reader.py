@@ -4,10 +4,12 @@ from __future__ import annotations
 import io
 import logging
 import re
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from cclib.parser import FChk, Gaussian
+from cclib.parser.fchkparser import FChk
+from cclib.parser.gaussianparser import Gaussian
 from chem_compute_core.molecular_analysis import scientific_json
 
 from chem_compute_gaussian.electronic_summary import COMPOSITE_METHODS, route_methods
@@ -19,20 +21,23 @@ from chem_compute_gaussian.toolkit import (
     parse_spin_diagnostics,
 )
 
-VERSION = "gaussian.scientific-reader.v36"
+if TYPE_CHECKING:
+    from chem_compute_core.molecular_log_evidence import LogObservations
+
+VERSION = "gaussian.scientific-reader.v37"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
 _POST_END_RESULT = re.compile(RESULT_LINE.pattern, re.M)
 
 
-def _spin_values(diagnostics):
+def _spin_values(diagnostics: dict[str, Any]) -> dict[str, float | None]:
     if not diagnostics.get("available"):
         return {"s2": None}
     return {"s2": diagnostics["s2_after"], "s2_before": diagnostics["s2_before"]}
 
 
-def _summary_thermochemistry(parsed):
+def _summary_thermochemistry(parsed: dict[str, Any]) -> dict[str, Any]:
     values = {
         key: value for key, value in {**parsed["conditions"], **parsed["thermochemistry"]}.items()
         if value is not None
@@ -50,12 +55,12 @@ def _summary_thermochemistry(parsed):
     return dict(status="available" if complete else "partial" if values else "unavailable", **values)
 
 
-def _candidate_title(segment):
+def _candidate_title(segment: str) -> str | None:
     tags = set(re.findall(r"(?m)^[ \t]*([a-f0-9]{64})[ \t\r]*$", segment))
     return tags.pop() if len(tags) == 1 else None
 
 
-def _accepted_energy(parsed, level):
+def _accepted_energy(parsed: dict[str, Any], level: str) -> float:
     if parsed.get("foreign_engine_output"):
         raise ValueError("gaussian_log_contains_orca_output")
     if not parsed["normal_termination"] or parsed["error_termination"]:
@@ -96,12 +101,13 @@ def _accepted_energy(parsed, level):
             methods = {level if method == "MP4" else method for method in methods}
         if (route.get("route_line") or level not in {"MP2", "CCSD", "CCSD(T)"}) and methods != {level}:
             raise ValueError("gaussian_method_not_confirmed")
-    if energies.get(level) is None:
+    energy: float | None = energies.get(level)
+    if energy is None:
         raise ValueError("requested_gaussian_total_unavailable")
-    return energies[level]
+    return energy
 
 
-def _energy_selection(parsed, level):
+def _energy_selection(parsed: dict[str, Any], level: str) -> dict[str, str]:
     electronic = parsed["printed_electronic"]
     if level in COMPOSITE_METHODS:
         return dict(kind="composite_0k_with_zpve", unit="hartree",
@@ -117,8 +123,11 @@ def _energy_selection(parsed, level):
     return dict(kind="correlated_electronic", unit="hartree", label=label)
 
 
-def _summary(parsed, energy, level, tag, segment, source, include_evidence, observations=None):
-    result = dict(
+def _summary(
+    parsed: dict[str, Any], energy: float, level: str, tag: str | None, segment: str,
+    source: dict[str, Any], include_evidence: bool, observations: LogObservations | None = None,
+) -> dict[str, Any]:
+    result: dict[str, Any] = dict(
         echoed_candidate_id=tag, energy_hartree=energy, segment=source["segment_index"],
         printed_electronic=parsed["printed_electronic"],
         energy_selection=_energy_selection(parsed, level),
@@ -149,17 +158,17 @@ def _summary(parsed, energy, level, tag, segment, source, include_evidence, obse
 
 
 class _SummaryStream:
-    def __init__(self, level, include_evidence):
+    def __init__(self, level: str, include_evidence: bool) -> None:
         from chem_compute_core.molecular_log_evidence import LogObservations
 
         from .toolkit import GaussianLogScanner
 
         self.level = level
         self.scanner = GaussianLogScanner()
-        self.tags = set()
+        self.tags: set[str] = set()
         self.observations = LogObservations("gaussian") if include_evidence else None
 
-    def consume(self, block):
+    def consume(self, block: bytes) -> None:
         text = block.decode("utf-8", errors="replace")
         self.scanner.consume_scoped(text)
         if len(self.tags) < 2:
@@ -170,21 +179,30 @@ class _SummaryStream:
         if self.observations is not None:
             self.observations.consume_block(text)
 
-    def result(self):
+    def result(self) -> dict[str, Any]:
         parsed = self.scanner.result()
         return _summary(parsed, _accepted_energy(parsed, self.level), self.level,
                         next(iter(self.tags)) if len(self.tags) == 1 else None, "",
                         parsed["log_scope"], self.observations is not None, self.observations)
 
 
-def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, irc_role=None, irc_prepare=None, fragment_energy=False, summary_level=None, progress_state=None, spectral=False, summary_evidence=False, scoped_segment=False, review_blocks=None, review_stream=False) -> dict[str, Any] | _SummaryStream:
+def read_scientific(
+    path: str, raw: bytes, *, segment_index: int | None = None,
+    irc_role: str | None = None, irc_prepare: dict[str, Any] | None = None,
+    fragment_energy: bool = False, summary_level: str | None = None,
+    progress_state: dict[str, Any] | None = None, spectral: bool = False,
+    summary_evidence: bool = False, scoped_segment: bool = False,
+    review_blocks: Iterable[bytes] | None = None, review_stream: bool = False,
+) -> dict[str, Any] | _SummaryStream | tuple[str, dict[str, Any], dict[str, Any]]:
     if progress_state is not None:
         from .log_progress import advance
 
         return advance(progress_state, raw)
     if review_stream or review_blocks is not None:
+        if summary_level is None:
+            raise ValueError("summary_level_required")
         summary = _SummaryStream(summary_level, summary_evidence)
-        if review_stream:
+        if review_stream or review_blocks is None:
             return summary
         for block in review_blocks:
             summary.consume(block)
@@ -284,13 +302,13 @@ def read_scientific(path: str, raw: bytes, *, segment_index: int | None = None, 
         keys = ("counterpoise_corrected_energy_hartree", "bsse_energy_hartree", "fragment_sum_hartree")
         if "oniom_gridpoints" in family or any(family.get(k) is None for k in keys[:2]):
             raise ValueError("gaussian_counterpoise_summary_required")
-        summary = {"segment_index": selected, **{k: family[k] for k in keys if k in family}}
+        fragment = {"segment_index": selected, **{k: family[k] for k in keys if k in family}}
         if route := (parsed.get("route_metadata") or {}).get("route_line"):
             counts = re.findall(r"(?i)\bCounterpoise[ \t]*=[ \t]*(\d+)\b", route)
             if len(counts) != 1:
                 raise ValueError("gaussian_counterpoise_route_required")
-            summary.update(route=route, fragment_count=int(counts[0]))
-        return summary
+            fragment.update(route=route, fragment_count=int(counts[0]))
+        return fragment
     if irc_role:
         from .irc import endpoint_record
 
