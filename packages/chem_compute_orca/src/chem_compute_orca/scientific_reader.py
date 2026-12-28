@@ -22,6 +22,8 @@ from chem_compute_orca.electronic_methods import (
 )
 from chem_compute_orca.hess_reader import parse_hess
 from chem_compute_orca.results import (
+    MAYER_ATOM,
+    MAYER_ATOMS,
     OPTIMIZATION_CONVERGED,
     OPTIMIZATION_FAILURE,
     THERMAL_FIELDS,
@@ -44,7 +46,7 @@ from chem_compute_orca.results import (
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "orca.scientific-reader.v41"
+VERSION = "orca.scientific-reader.v42"
 
 
 def _summary_thermochemistry(segment: str) -> dict[str, Any]:
@@ -224,6 +226,7 @@ class _SummaryStream:
         self.route: list[str] = []
         self.tags: set[str] = set()
         self.mayer = False
+        self.mayer_atoms = False
         self.credit_start: int | None = None
         self.foreign_output = False
 
@@ -243,6 +246,20 @@ class _SummaryStream:
                 self.tags.add(tag)
             if self.observations is not None:
                 self.observations.consume(line if self.credit_start is None else "\n")
+            if stripped.startswith("ATOM") and MAYER_ATOMS.match(line):
+                self.mayer_atoms = True
+                self.mayer = False
+                self.review_lines.append(line)
+                continue
+            if self.mayer_atoms:
+                if atom := MAYER_ATOM.match(line):
+                    self.review_lines.append(atom[0] + "\n")
+                    continue
+                self.mayer_atoms = False
+                if stripped and not stripped.casefold().startswith("mayer bond orders"):
+                    # Retain a damaged row for the same decision as the full reader.
+                    self.review_lines.append(line)
+                    continue
             # Matrix rows may carry geometry or mode evidence, but cannot
             # contain any review label. Keep the Mayer block terminator.
             if not self.mayer and _NUMERIC_ROW.fullmatch(stripped):

@@ -239,6 +239,42 @@ def test_mayer_table_does_not_return_partial_or_truncated_pairs(tmp_path, bad):
     assert electronic["mayer_reason"] == "orca_invalid_mayer_row"
 
 
+@pytest.mark.parametrize("substitution, extra", [
+    ("9-H", ""), ("2-O", ""), ("2-H", "2 H  ..."), ("2-H", "***"), ("2-H", "")
+])
+def test_mayer_bonds_match_the_current_population_table(tmp_path, substitution, extra):
+    population = (
+        "  ATOM       NA         ZA         QA         VA         BVA        FA\n"
+        "  0 O      8.3305     8.0000    -0.3305     1.9284     1.9284     0.0000\n"
+        "  1 H      0.8347     1.0000     0.1653     0.9727     0.9727     0.0000\n"
+        "  2 H      0.8347     1.0000     0.1653     0.9727     0.9727     0.0000\n\n"
+        "  Mayer bond orders larger than 0.100000\n"
+    )
+    text = (
+        population.replace("2 H", "2 O") + "B( 0-O, 2-O ) : 0.1\n\n"
+        + population.replace("\n\n", f"\n{extra}\n")
+        + f"B( 0-O, 1-H ) : 0.9642 B( 0-O, {substitution} ) : 0.9642\n"
+        "FINAL SINGLE POINT ENERGY -75.0\n****ORCA TERMINATED NORMALLY****\n"
+    )
+    parsed = parse(tmp_path, text)
+    summary = read_scientific("water.out", text.encode(), summary_level="FINAL")
+    streamed = read_scientific("water.out", b"", summary_level="FINAL", review_blocks=text.encode().splitlines(True))
+    assert summary["energy_hartree"] == streamed["energy_hartree"] == -75.0
+    electronic = parsed["printed_electronic"]
+    assert electronic == summary["printed_electronic"] == streamed["printed_electronic"]
+    if substitution == "2-H" and not extra:
+        assert electronic["mayer"]["pairs"] == [
+            {"atoms": [0, 1], "order": 0.9642}, {"atoms": [0, 2], "order": 0.9642}
+        ]
+    else:
+        assert electronic == {"mayer_reason": "orca_invalid_mayer_row"}
+
+
+def test_mayer_without_population_table_still_requires_consistent_labels(tmp_path):
+    text = "Mayer bond orders larger than 0.1\n B( 0-Fe, 1-N ) : 0.4 B( 0-Co, 2-N ) : 0.5\n"
+    assert parse(tmp_path, text)["printed_electronic"] == {"mayer_reason": "orca_invalid_mayer_row"}
+
+
 @pytest.mark.parametrize("row", [" 6: na 0.0001 7.29\n 6: 1000.00 0.0001 42.0",
                                  " 6: 1000.00 0.0001 4_2.0", " 6: 1000.00 0.0001 4e999"])
 def test_invalid_ir_row_keeps_frequencies_without_a_spectrum(tmp_path, row):

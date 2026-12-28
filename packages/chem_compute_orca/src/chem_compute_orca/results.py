@@ -23,7 +23,7 @@ from chem_compute_core.molecular_spectroscopy import build_infrared_spectrum
 from chem_compute_orca.electronic_methods import NORMAL_END, RESULT_LINE, RUN_ERROR
 from chem_compute_orca.inputs import NUMBER, printed_number
 
-PARSER_CONTRACT = "orca.native-output.v19"
+PARSER_CONTRACT = "orca.native-output.v20"
 
 _GAUSSIAN_MARKERS = re.compile(
     r"(?m)^[ \t]*(?:Normal termination of Gaussian\b|SCF Done:[ \t]+E\([^)\r\n]+\)[ \t]*=)"
@@ -287,8 +287,10 @@ def single_point_reference(segment: str) -> dict[str, Any]:
     return {"complex_energy_hartree": value}
 
 
+MAYER_ATOMS = re.compile(r"(?m)^[ \t]*ATOM[ \t]+NA[ \t]+ZA[ \t]+QA[ \t]+VA[ \t]+BVA[ \t]+FA[ \t\r]*$")
+MAYER_ATOM = re.compile(r"[ \t]*(\d+)[ \t]+([A-Za-z]+)(?=\s|$)")
 _MAYER_PAIR = re.compile(
-    rf"\s*B\(\s*(\d+)-[A-Za-z]+\s*,\s*(\d+)-[A-Za-z]+\s*\)\s*:\s*({NUMBER})(?=\s|$)"
+    rf"\s*B\(\s*(\d+)-([A-Za-z]+)\s*,\s*(\d+)-([A-Za-z]+)\s*\)\s*:\s*({NUMBER})(?=\s|$)"
 )
 
 
@@ -302,6 +304,18 @@ def printed_electronic(text: str) -> dict[str, Any]:
         if math.isfinite(value):
             result["s2"] = value
     if headings:
+        # Use only the population table for this block. Some logs contain
+        # just the thresholded pairs, without the population table.
+        start = headings[-2].end() if len(headings) > 1 else 0
+        stop = headings[-1].start()
+        tables = list(MAYER_ATOMS.finditer(text, start, stop))
+        elements: dict[int, str] = {}
+        if tables:
+            for line in text[tables[-1].end():stop].strip().splitlines():
+                atom = MAYER_ATOM.match(line)
+                if not atom or int(atom[1]) in elements:
+                    return {**result, "mayer_reason": "orca_invalid_mayer_row"}
+                elements[int(atom[1])] = atom[2].casefold()
         rows = []
         seen = set()
         for line in text[headings[-1].end() :].strip().splitlines():
@@ -313,7 +327,12 @@ def printed_electronic(text: str) -> dict[str, Any]:
                 pair = _MAYER_PAIR.match(line, offset)
                 if not pair:
                     return {**result, "mayer_reason": "orca_invalid_mayer_row"}
-                a, b, value = int(pair[1]), int(pair[2]), printed_number(pair[3])
+                a, b, value = int(pair[1]), int(pair[3]), printed_number(pair[5])
+                for index, label in ((a, pair[2]), (b, pair[4])):
+                    if not tables:
+                        elements.setdefault(index, label.casefold())
+                    if elements.get(index) != label.casefold():
+                        return {**result, "mayer_reason": "orca_invalid_mayer_row"}
                 key = (min(a, b), max(a, b))
                 if not math.isfinite(value) or a == b or key in seen:
                     return {**result, "mayer_reason": "orca_invalid_mayer_row"}

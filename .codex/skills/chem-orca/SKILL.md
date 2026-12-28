@@ -9,7 +9,7 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 
 项目结果的兼容字段 \`last_scf_energy_hartree\` 取自 \`FINAL SINGLE POINT ENERGY\`。核对 \`energy_selection\` 和 \`energy_scope\`，尤其留意相关方法及 QM/MM。任务卡的 \`frequency_count\` 和 \`imaginary_frequency_count\` 统计单一可读的末态频率表。仅有优化前频率或存在多套末态频率时请查看完整输出，缺值不能按零处理。
 
-遇到 `orca_correlated_energy_evidence_invalid` 时，核实该方法的所有总能行和单位。可单独读取有效的 `FINAL`，不能把它当作已核实的特定方法总能。若 `printed_electronic.mayer_reason=orca_invalid_mayer_row`，先取回完整键级表。红外行残缺、重复或强度字段异常时，保留独立的振动频率，待原始列和单位核实后再使用强度。
+遇到 `orca_correlated_energy_evidence_invalid` 时，核实该方法的所有总能行和单位。可单独读取有效的 `FINAL`，不能把它当作已核实的特定方法总能。若 `printed_electronic.mayer_reason=orca_invalid_mayer_row`，取回完整键级表并核对同一批 Mayer 布居表中的原子编号和元素。缺少布居表时只能检查键级行内部的一致性。红外行残缺、重复或强度字段异常时，保留独立的振动频率，待原始列和单位核实后再使用强度。
 
 把本地已有输出登记到项目时，使用独立的分析任务 ID 和项目内的 `log_path`。省略 `execute` 仅预览。执行后核对 `output_identity`、`analysis_result.energy_hartree`、`energy_selection` 和 `thermochemistry`。读取末段已正常结束且能量归属明确的 FINAL 值，不能把它当成指定方法的 SCF 能量。多段来源查完整回执的 `segment`。截断、能量有歧义或来源变化时先核对文件。已登记的远端任务仍沿用原回收及输入绑定流程。
 
