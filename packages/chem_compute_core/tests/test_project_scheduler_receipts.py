@@ -909,7 +909,7 @@ def test_reconciliation_binds_array_cluster_and_sluid_metadata(project):
 
 
 def test_active_requeue_retires_output_and_terminal_evidence_from_prior_run(project):
-    from chem_compute_ops.project_task_store import latest_task, save_task_event
+    from chem_compute_ops.project_task_store import latest_task, save_task_event, task_review
 
     _, args, _ = project
     job = "123"
@@ -926,7 +926,11 @@ def test_active_requeue_retires_output_and_terminal_evidence_from_prior_run(proj
         "status": "collected", "scheduler_terminal_confirmed": True,
         "output_origin": "collected", "output_identity": {"CONTCAR": {"sha256": "a" * 64}},
     })
+    save_task_event(args, action="supplement", result={
+        "status": "collected", "note": "reviewed initial run", "labels": {"reviewed": "yes"},
+    })
     stale = latest_task(args)
+    assert task_review(stale)["labels"] == {"reviewed": "yes"}
     output = (
         f"WORKDIR={path}\nACCOUNT_USER=fixture\n{job}|{path}|{new_submit}|{job}|N/A\n"
         "ACCOUNT_FIELDS=JobID,State,ExitCode,User,WorkDir,Submit,Cluster,SLUID,OriginalSLUID,Restarts\n"
@@ -944,6 +948,12 @@ def test_active_requeue_retires_output_and_terminal_evidence_from_prior_run(proj
         assert not record["output_origin"] and not record["output_identity"]
         assert "collect" not in record["operation_results"]
         assert record["lifecycle_stage"] in {"submitted", "running"}
+        assert task_review(record)["labels"] == {}
+        assert record["supplements"] == stale["supplements"]
+    save_task_event(args, action="supplement", result={
+        "status": "running", "note": "second attempt", "labels": {"progress": "checking"},
+    })
+    assert task_review(latest_task(args))["labels"] == {"progress": "checking"}
     with pytest.raises(ValueError, match="task_context_changed_during_operation"):
         save_task_event(args, action="collect", expected_record=stale, result={
             "status": "collected", "scheduler_terminal_confirmed": True,
@@ -1829,6 +1839,103 @@ def test_adoption_rejects_incomplete_accounting_schema_before_registration(proje
     )}
     result = tool("adopt", lambda **kw: reply)({**args, "job_id": "123", "execute": True})
     assert result["status"] == "blocked" and not result.get("task_record_ref")
+
+
+@pytest.mark.parametrize("state,stage,action", [
+    ("PENDING", "submitted", "monitor"), ("RUNNING", "running", "monitor"),
+    ("COMPLETED", "completed", "collect"), ("FAILED", "failed", "review"),
+    ("CANCELLED by 1000", "cancelled", "review"), ("TIMEOUT", "timeout", "review"),
+])
+def test_adoption_stage_matches_verified_allocation(project, state, stage, action):
+    from chem_compute_ops.project_task_store import latest_task, task_recovery_card
+    from chem_compute_ops.workbench_service import _task_overview_row
+
+    _, args, _ = project
+    path = args["remote_workdir"]
+    data = (f"OWNER=me\nWORKDIR={path}\nSCHEDULER_WORKDIR={path}\nSOURCE=sacct\n"
+            f"123|me|{path}|{state}|0:0|2026-03-01T09:00:00")
+    adopt = tool("adopt", lambda **kw: {"status": "completed", "stdout": data})
+    assert adopt(dict(args, job_id="123", execute=True))["status"] == "adopted"
+    record = latest_task(args)
+    assert record["lifecycle_stage"] == stage
+    assert task_recovery_card(record)["next_action"] == action
+    assert not record["scientific_qualification_passed"]
+    overview = _task_overview_row({"record": record}, "", 30)
+    assert overview["scheduler"]["state"] == state
+    assert overview["scheduler"]["exit_code"] == "0:0"
+    assert overview["observed_at"] and not overview["stale"]
+
+
+def test_repeated_adoption_refreshes_only_after_live_identity_check(project):
+    from chem_compute_ops.project_task_store import latest_task
+
+    _, args, _ = project
+    path = args["remote_workdir"]
+    stamp = "2026-03-01T09:00:00"
+    observed = {"status": "completed", "stdout": (
+        f"OWNER=me\nWORKDIR={path}\nSCHEDULER_WORKDIR={path}\nSOURCE=squeue\n123|me|{path}|PENDING|{stamp}"
+    )}
+    adopt = tool("adopt", lambda **kw: observed)
+    request = dict(args, job_id="123", execute=True)
+    assert adopt(request)["status"] == "adopted"
+    observed["stdout"] = observed["stdout"].replace("squeue", "sacct").replace("PENDING", "COMPLETED|0:0")
+    assert not adopt(request)["live_state_verified"]
+    assert latest_task(args)["lifecycle_stage"] == "submitted"
+    checked = dict(request, expected_job_identity={"submit_time": stamp})
+    assert adopt(checked)["status"] == "already_adopted"
+    completed = latest_task(args)
+    assert completed["lifecycle_stage"] == "completed"
+    assert completed["last_observation"]["scheduler_states"] == ["COMPLETED"]
+    assert adopt(checked)["event_id"] == completed["event_id"]
+    assert latest_task(args)["event_id"] == completed["event_id"]
+    observed["stdout"] = observed["stdout"].replace("COMPLETED", "FAILED")
+    conflict = adopt(checked)
+    assert conflict["status"] == "blocked" and conflict["next_action"] == "reconcile"
+    assert latest_task(args)["event_id"] == completed["event_id"]
+
+
+def test_adoption_clock_reuses_utc_for_native_submission(project):
+    from chem_compute_ops.project_task_store import save_task_event
+
+    _, args, _ = project
+    path = args["remote_workdir"]
+    stamp = "2026-03-01T09:00:00"
+    save_task_event(args, action="submit", result={
+        "status": "submitted", "job_id": "123", "scheduler_identity": {
+            "job_id": "123", "submit_time_clock": "UTC", "submit_time": stamp, "owner": "me",
+        },
+    })
+
+    def probe(**values):
+        seen = stamp if "TZ=UTC" in values["remote_command"] else "2026-03-01T17:00:00"
+        return {"status": "completed", "stdout": (
+            f"OWNER=me\nWORKDIR={path}\nSCHEDULER_WORKDIR={path}\nSOURCE=squeue\n123|me|{path}|RUNNING|{seen}"
+        )}
+
+    result = tool("adopt", probe)(dict(args, job_id="123", execute=True, expected_job_identity={"submit_time": stamp}))
+    assert result["status"] == "already_adopted", result
+    assert result["job_identity"]["submit_time_clock"] == "UTC"
+
+
+def test_invalid_submit_calendar_is_not_allocation_evidence(project):
+    _, args, _ = project
+    path = args["remote_workdir"]
+    stamp = "2026-02-30T10:00:00"
+    data = f"OWNER=me\nWORKDIR={path}\nSCHEDULER_WORKDIR={path}\nSOURCE=squeue\n123|me|{path}|RUNNING|{stamp}"
+    adopt = tool("adopt", lambda **kw: {"status": "completed", "stdout": data})
+    result = adopt(dict(args, job_id="123", execute=True, expected_job_identity={"submit_time": stamp}))
+    assert result["status"] == "blocked" and "task_record_ref" not in result
+    assert adopt(dict(args, job_id="123", execute=True))["status"] == "blocked"
+
+
+def test_adoption_does_not_advance_completed_job_with_failed_exit(project):
+    _, args, _ = project
+    path = args["remote_workdir"]
+    data = f"OWNER=me\nWORKDIR={path}\nSCHEDULER_WORKDIR={path}\nSOURCE=sacct\n123|me|{path}|COMPLETED|1:0"
+    adopt = tool("adopt", lambda **kw: {"status": "completed", "stdout": data})
+    result = adopt(dict(args, job_id="123", execute=True))
+    assert result["status"] == "blocked" and result["next_action"] == "reconcile"
+    assert result["scheduler_exit_code"] == "1:0" and "task_record_ref" not in result
 
 
 def test_reused_job_number_must_match_supplied_receipt(project):

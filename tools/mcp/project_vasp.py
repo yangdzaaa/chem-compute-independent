@@ -19,8 +19,14 @@ from chem_compute_ops.project_task_actions import (
     SLURM_ALLOCATION_ID,
     scheduler_accounting_format,
     scheduler_accounting_metadata,
+    scheduler_uses_utc,
+    valid_submit_time,
 )
-from chem_compute_ops.project_task_store import bundle_input_path, remote_geometry_context
+from chem_compute_ops.project_task_store import (
+    allocation_stage,
+    bundle_input_path,
+    remote_geometry_context,
+)
 from chem_compute_vasp.incar_annotations import (
     missing_task_parameter_reasons,
     render_annotated_incar,
@@ -667,7 +673,7 @@ _ADOPT_OPERATION = {
 }
 _EXPECTED_ALLOCATION = {
     "type": "object", "minProperties": 1, "additionalProperties": False,
-    "description": "Match every supplied Slurm receipt field against fresh scheduler evidence, even on reuse. Use the site's submit_time clock.",
+    "description": "Match all supplied fields against fresh Slurm evidence. Use the recorded submit_time clock (site time for historical imports, UTC for UTC receipts). A verified state change refreshes the bound task.",
     "properties": {key: {"type": "string", "minLength": 1} for key in (
         "owner", "submit_time", "cluster", "sluid", "original_sluid", "job_id",
         "remote_workdir", "scheduler_workdir", "target", "remote_root",
@@ -676,7 +682,7 @@ _EXPECTED_ALLOCATION = {
 
 
 def verify_project_scheduler_job(
-    arguments, executor, *, project, input_hashes=None, scheduler_workdir=None
+    arguments, executor, *, project, input_hashes=None, scheduler_workdir=None, existing=None
 ):
     job = str(arguments.get("job_id") or "")
     if not SLURM_ALLOCATION_ID.fullmatch(job):
@@ -685,10 +691,12 @@ def verify_project_scheduler_job(
     scheduler_workdir = str(scheduler_workdir or workdir)
     root = scoped_paths(arguments, workdir, scheduler_workdir)
     inputs = input_hashes or {}
+    utc = scheduler_uses_utc(existing or {})
     command = "\n".join(
         [
             "set -euo pipefail",
             "export LC_ALL=C",
+            "export TZ=UTC SLURM_TIME_FORMAT=standard" if utc else "export SLURM_TIME_FORMAT=standard",
             "unset SLURM_CLUSTERS",
             f"root=$(readlink -f -- {quote_linux(root)})",
             f"path=$(readlink -f -- {quote_linux(workdir)})",
@@ -794,6 +802,14 @@ def verify_project_scheduler_job(
     row = matches[0]
     submit_time_index = 5 if source == "sacct" else 4
     submit_time = row[submit_time_index] if len(row) > submit_time_index else None
+    if submit_time not in (None, "", "Unknown", "N/A") and not valid_submit_time(submit_time):
+        return {"status": "blocked", "blockers": ["adoption_submit_time_invalid"],
+                "job_id": job, "next_action": "reconcile", "side_effects_executed": False}
+    stage = allocation_stage(row[3])
+    if source == "sacct" and stage == "completed" and len(row) >= 5 and row[4] not in {"", "0:0"}:
+        return {"status": "blocked", "blockers": ["adoption_scheduler_exit_conflict"],
+                "job_id": job, "scheduler_state": row[3], "scheduler_exit_code": row[4],
+                "next_action": "reconcile", "side_effects_executed": False}
     identity_metadata = scheduler_accounting_metadata(columns, row[1:])
     if "_" in job:
         array_job, array_task = job.split("_", 1)
@@ -821,19 +837,14 @@ def verify_project_scheduler_job(
             "remote_workdir": path,
             "scheduler_workdir": observed_scheduler_workdir,
             "source": source if source in {"squeue", "sacct"} else None,
-            **({"submit_time": submit_time} if submit_time and re.fullmatch(
-                r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", submit_time
-            ) else {}),
+            **({"submit_time": submit_time} if valid_submit_time(submit_time) else {}),
+            **({"submit_time_clock": "UTC"} if utc else {}),
             "history_is_authorization": False,
             **identity_metadata,
         },
         "scheduler_state": matches[0][3],
         **({"scheduler_exit_code": row[4]} if source == "sacct" and len(row) >= 5 else {}),
-        "scheduler_terminal_confirmed": matches[0][3].split(" ", 1)[0]
-        in {
-            "COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "NODE_FAIL",
-            "OUT_OF_MEMORY", "PREEMPTED", "BOOT_FAIL", "DEADLINE",
-        },
+        "scheduler_terminal_confirmed": stage in {"completed", "failed", "timeout", "cancelled"},
         "history_is_authorization": False,
         **({"input_identity": {
             name: {"sha256": digest, "source": "verified_remote_adoption",
@@ -1051,6 +1062,7 @@ class _ProjectVaspActions:
             project=project,
             input_hashes=input_hashes,
             scheduler_workdir=arguments.get("scheduler_workdir"),
+            existing=existing,
         )
         if result["status"] != "verified":
             return result
@@ -1059,6 +1071,9 @@ class _ProjectVaspActions:
             return {"status": "blocked", "blockers": ["adoption_scheduler_identity_conflict"],
                     "job_id": result["job_id"], "identity_conflicts": mismatches,
                     "next_action": "reconcile", "side_effects_executed": False}
+        previous_identity = {}
+        current = (existing or {}).get("lifecycle_stage")
+        observed = allocation_stage(result["scheduler_state"])
         if existing and existing.get("job_ids"):
             previous_identity = existing.get("scheduler_identity") or existing.get("historical_job") or {}
             observed_identity = result["job_identity"]
@@ -1067,6 +1082,11 @@ class _ProjectVaspActions:
                 if previous_identity.get(field) and (expected or "inherit_lease_for" in arguments or observed_identity.get(field))
                 and previous_identity[field] != observed_identity.get(field)
             ]
+            if existing.get("scheduler_terminal_confirmed") and (
+                not result["scheduler_terminal_confirmed"]
+                or (current in {"completed", "failed", "cancelled", "timeout"} and current != observed)
+            ):
+                conflicts.append("scheduler_state")
             if conflicts:
                 return {"status": "blocked", "blockers": ["adoption_scheduler_identity_conflict"],
                         "job_id": result["job_id"], "identity_conflicts": conflicts,
@@ -1095,9 +1115,16 @@ class _ProjectVaspActions:
             binding = {"project_lease_path": checked["lease_path"], "lease_id": checked["lease_id"]}
             result["lease_id"] = checked["lease_id"]
             result["lease_checked_for"] = operation
-        if reused and (not binding or all(existing["context"].get(k) == v for k, v in binding.items())):
+        # Reuse a matching record without another write unless its allocation advanced.
+        unchanged_binding = reused and all(existing["context"].get(k) == v for k, v in binding.items())
+        refresh = bool(
+            unchanged_binding and (previous_identity.get("submit_time") or previous_identity.get("sluid"))
+            and current in {"submitted", "running"} and observed not in {"submitted", current}
+        )
+        if unchanged_binding and not refresh:
             return {**reused, "live_state_verified": True, "job_identity": result["job_identity"],
                     "scheduler_state": result["scheduler_state"], "history_is_authorization": False,
+                    **({"scheduler_exit_code": result["scheduler_exit_code"]} if "scheduler_exit_code" in result else {}),
                     **({"lease_id": binding["lease_id"], "lease_checked_for": operation} if binding else {})}
         result["status"] = "adopted"
         if existing:
@@ -1143,6 +1170,8 @@ class _ProjectVaspActions:
                     "blockers": [str(exc)], "next_action": "adopt", "job_identity_verified": True,
                     "submission_attempted": False, "retry_submission_permitted": False}
         result["persistence_status"] = "saved"
+        if refresh:
+            result.update(reused, live_state_verified=True, event_id=result["task_record_ref"].rsplit("/", 1)[-1])
         if existing:
             result["input_identity_bound"] = bool(result.get("input_identity") or recorded)
         return result

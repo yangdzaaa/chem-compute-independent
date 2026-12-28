@@ -639,7 +639,9 @@ alone establishes no numerical convergence or scientific qualification.
 [Slurm sbatch 25.05](https://slurm.schedmd.com/archive/slurm-25.05.0/sbatch.html)
 [Slurm sacct 25.05](https://slurm.schedmd.com/archive/slurm-25.05.0/sacct.html)
 
-接管历史 Slurm 作业时，先用原回执中的 `expected_job_identity` 对照新查询。可按已知信息给出 `submit_time`（站点时间）、`owner`、`cluster`、`sluid`、`original_sluid` 或工作目录等，批量接管逐项填写。已有记录也会复查。超时、截断、同号冲突或身份不明先核对，禁止重投。历史记录不授予权限。若需要保留已授权范围，显式给出当前 `project_lease_path` 或 `lease_id` 和 `inherit_lease_for`（例如 `collect`）。撤销、过期、目标变更后重新核对，取消或调队还需要可核对的提交时间。通用 shell 写操作仍需匹配具体命令的票据。
+接管历史 Slurm 作业时，按原回执逐项填写 `expected_job_identity`，例如 `submit_time`、`owner`、`cluster`、`sluid`、`original_sluid` 或工作目录。首次导入使用站点时间，已有 UTC 回执沿用 UTC。已接管任务只复用本地记录时，`live_state_verified=false`。提供预期身份或显式继承授权时重新查询，已绑定提交时间或 SLUID 的作业可据此更新阶段。完成后查看回收建议，失败、取消或超时先复查原因。退出码与完成状态冲突、时间无效或作业身份不明时先对账，禁止重投。确认重新排队后旧标签只留在历史中。
+
+历史记录不授予权限。若需要保留已授权范围，显式给出当前 `project_lease_path` 或 `lease_id` 和 `inherit_lease_for`（例如 `collect`）。撤销、过期、目标变更后重新核对，取消或调队还需要可核对的提交时间。通用 shell 写操作仍需匹配具体命令的票据。
 
 ```json mcp=chem_compute_project_batch case=adopt_scheduler_receipts
 {

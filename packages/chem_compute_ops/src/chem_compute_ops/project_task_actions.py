@@ -97,6 +97,21 @@ def cancellation_scope_guard(job: str) -> list[str]:
     ]
 
 
+def valid_submit_time(value: object) -> bool:
+    if not isinstance(value, str) or not SLURM_SUBMIT_TIME.fullmatch(value):
+        return False
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def scheduler_uses_utc(record: dict[str, Any]) -> bool:
+    identity = record.get("scheduler_identity") or {}
+    return bool(identity.get("submission_received_at_utc") or identity.get("submit_time_clock") == "UTC")
+
+
 def scheduler_accounting_format(fields: str) -> str:
     """Request optional columns only when the target's sacct advertises them."""
     requested = " ".join(SLURM_ACCOUNTING_IDENTITY)
@@ -309,9 +324,10 @@ class _ProjectTaskActions:
         # for an action, since an ID can belong to a different allocation.
         identity = record.get("scheduler_identity") or {}
         env = ["export LC_ALL=C", "unset SLURM_CLUSTERS"]
-        if (identity.get("submission_received_at_utc") or identity.get("submit_time_clock") == "UTC"
-                or not (identity or record.get("historical_job"))):
+        if scheduler_uses_utc(record) or not (identity or record.get("historical_job")):
             env.append("export TZ=UTC SLURM_TIME_FORMAT=standard")
+        else:
+            env.append("export SLURM_TIME_FORMAT=standard")
         return env
 
     def historical_owner_guard(self, record: Any) -> Any:
@@ -358,7 +374,7 @@ class _ProjectTaskActions:
     def submit_time(record: dict[str, Any], job: str) -> str | None:
         identity = record.get("scheduler_identity") or record.get("historical_job") or {}
         value = identity.get("submit_time")
-        if str(identity.get("job_id")) == job and isinstance(value, str) and SLURM_SUBMIT_TIME.fullmatch(value):
+        if str(identity.get("job_id")) == job and isinstance(value, str) and valid_submit_time(value):
             return value
         return None
 
@@ -935,7 +951,7 @@ class _ProjectTaskActions:
                 ):
                     continue
                 if (expected_time and len(row) >= 5 and row[4] >= expected_time
-                        and SLURM_SUBMIT_TIME.fullmatch(row[4])
+                        and valid_submit_time(row[4])
                         and self.verified_requeue(record, job, metadata)
                         and self.scheduler_identity_matches(
                             record, job, {k: v for k, v in metadata.items() if k != "sluid"},
@@ -955,7 +971,7 @@ class _ProjectTaskActions:
                 row, metadata = next(iter(matched.items()))
                 if descendants:
                     requeue_candidates[job] = row[4]
-                if len(row) >= 5 and SLURM_SUBMIT_TIME.fullmatch(row[4]):
+                if len(row) >= 5 and valid_submit_time(row[4]):
                     accounting_times[job] = row[4]
                 accounting[job] = {"state": row[0], "exit_code": row[1], **(
                     metadata if account_columns else {}
@@ -1000,7 +1016,7 @@ class _ProjectTaskActions:
                 continue
             if not indexed_jobs and array_index is None and scheduler_workdir != workdir:
                 continue
-            if SLURM_SUBMIT_TIME.fullmatch(submit_time):
+            if valid_submit_time(submit_time):
                 queue_times[job] = submit_time
             matches.append(job)
         # Slurm resets Submit on requeue. An older terminal row and an active

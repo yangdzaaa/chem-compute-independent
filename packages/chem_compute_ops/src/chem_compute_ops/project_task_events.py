@@ -7,6 +7,7 @@ import time
 import uuid
 from contextlib import suppress
 from copy import deepcopy
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -451,7 +452,23 @@ def _history_values(record: Any, previous: Any, arguments: dict[str, Any], resul
                 history[key] = deepcopy(receipt)
                 meaningful = True
     damaged_collection = action == "collect" and (result.get("monitor") or {}).get("lifecycle") == "evidence_changed"
-    if action in {"status", "monitor", "reconcile"} or damaged_collection:
+    adopted = action in {"adopt", "reconcile"} and result.get("status") == "adopted" and result.get("job_identity")
+    if adopted:
+        # Use the verified scheduler row directly. A second query can observe a different allocation.
+        job = str(result["job_id"])
+        row = {"JobId": job, "JobState": result["scheduler_state"]}
+        if result.get("scheduler_exit_code"):
+            row["ExitCode"] = result["scheduler_exit_code"]
+        observed_at = datetime.fromtimestamp(record["recorded_at_ns"] / 1e9, UTC).isoformat()
+        record["last_observation"] = {
+            "status": "adopted", "observed_at": observed_at, "job_ids": [job],
+            "scheduler_states": [row["JobState"]], "scheduler_identity_verified": True,
+            "scheduler_terminal_confirmed": result["scheduler_terminal_confirmed"],
+            "scheduler": {"jobs": {"lookup_by_job": {job: row}}},
+        }
+        record["last_observation_attempt"] = {"observed_at": observed_at, "status": "adopted"}
+        record["last_queried_at_ns"] = record["recorded_at_ns"]
+    if (action in {"status", "monitor", "reconcile"} and not adopted) or damaged_collection:
         record["last_queried_at_ns"] = time.time_ns()
         fields = {"status", "scheduler", "scheduler_states", "scheduler_resources", "job_ids",
                   "scheduler_terminal_confirmed", "scheduler_identity_verified", "submission_uncertain",
@@ -478,7 +495,7 @@ def _history_values(record: Any, previous: Any, arguments: dict[str, Any], resul
                 key: value for key, value in result.items() if key in {
                     "analysis_result", "analysis_id", "output_identity", "parser_contract"}})
             record["last_observation"]["analysis_ref"] = "#/operation_results/status_analysis"
-    else:
+    elif action != "reconcile":
         from chem_compute_ops.task_record_storage import compact_operation_payload
 
         record["operation_results"] = {

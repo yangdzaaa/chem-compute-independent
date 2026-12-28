@@ -273,9 +273,17 @@ def _scheduler_terminal_stage(value: object) -> str | None:
         "FAILED": "failed",
         "NODE_FAIL": "failed",
         "OUT_OF_MEMORY": "failed",
+        "OOM": "failed",
         "PREEMPTED": "failed",
         "BOOT_FAIL": "failed",
     }.get(state)
+
+
+def allocation_stage(value: object) -> str:
+    state = str(value or "").split(" ", 1)[0]
+    if state in {"RUNNING", "COMPLETING", "CONFIGURING"}:
+        return "running"
+    return _scheduler_terminal_stage(state) or "submitted"
 
 
 def _canonical_task_stage(value: object) -> str:
@@ -335,14 +343,13 @@ def _observed_task_stage(record: JsonDict, result: JsonDict) -> str:
         if local in {"running", "completed", "failed", "timeout"}:
             return str(local)
         return "submitted"
-    if action == "record_ssh_fallback":
-        fallback = result.get("ssh_fallback_execution") or record.get("ssh_fallback_execution") or {}
-        scheduler_state = str(fallback.get("scheduler_state") or "").split(" ", 1)[0]
-        terminal_stage = _scheduler_terminal_stage(scheduler_state)
-        if record.get("scheduler_terminal_confirmed") and terminal_stage:
-            return terminal_stage
-        if scheduler_state in {"RUNNING", "COMPLETING", "CONFIGURING"}:
-            return "running"
+    if action == "record_ssh_fallback" or (action in {"adopt", "reconcile"} and status == "adopted"):
+        receipt = result
+        if action == "record_ssh_fallback":
+            receipt = result.get("ssh_fallback_execution") or record.get("ssh_fallback_execution") or {}
+        stage = allocation_stage(receipt.get("scheduler_state"))
+        if stage == "running" or record.get("scheduler_terminal_confirmed"):
+            return stage
     if action in {"status", "monitor", "reconcile"}:
         if status == "completed" or (
             record.get("scheduler_terminal_confirmed")
@@ -631,6 +638,11 @@ def analysis_metrics(receipt: JsonDict) -> JsonDict:
 
 def label_binding(record: JsonDict) -> str | None:
     if record.get("calculation_id"):
+        # A verified requeue keeps the job number and inputs but starts another run.
+        identity = record.get("scheduler_identity") or {}
+        if identity.get("requeue_verified"):
+            attempt = [record["calculation_id"], identity.get("sluid"), identity.get("submit_time")]
+            return hashlib.sha256(json.dumps(attempt).encode()).hexdigest()
         return str(record["calculation_id"])
     if record.get("analysis_id") and record.get("output_identity"):
         data = [record["analysis_id"], record["output_identity"]]

@@ -79,6 +79,7 @@ def _ssh_fallback_task_binding(arguments: JsonDict, job_ids: list[str]) -> tuple
         project=project_root,
         input_hashes=input_hashes,
         scheduler_workdir=scheduler_workdir,
+        existing=record,
     )
     if checked.get("status") != "verified":
         raise ValueError((checked.get("blockers") or ["ssh_fallback_job_not_verified"])[0])
