@@ -84,7 +84,7 @@ def progress_metadata(task, observed_at, stale_seconds=1800):
     }
 
 
-def _live_metrics(texts, window, rules):
+def _live_metrics(texts, window, rules=None):
     # Only the mask is materialised. Never read unrelated files from a local project.
     with tempfile.TemporaryDirectory(prefix="vasp-inspection-") as root:
         path = Path(root)

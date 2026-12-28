@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import base64
+import gzip
 import importlib
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -362,9 +365,17 @@ def test_terminal_outcar_scan_can_use_its_own_budget_within_deadline(monkeypatch
             "include_convergence_evidence": True, "timeout_seconds": total,
         })
     for call, seconds in zip(calls, [25, 9], strict=True):
-        assert 'if [ "$source" = convergence ]' in call["remote_command"]
-        assert f"timeout --kill-after=1s {seconds}.000s" in call["remote_command"]
-        assert "timeout --kill-after=1s 5.000s" in call["remote_command"]
+        command = call["remote_command"]
+        # A larger embedded reader can trigger compression even for one directory.
+        if command.startswith("bash -lc "):
+            command = shlex.split(command)[2]
+        if command.startswith("set -o pipefail; printf %s "):
+            payload, pipe = command.removeprefix("set -o pipefail; printf %s ").split(" ", 1)
+            assert pipe == "| base64 -d | gzip -dc | bash"
+            command = gzip.decompress(base64.b64decode(payload, validate=True)).decode()
+        assert 'if [ "$source" = convergence ]' in command
+        assert f"timeout --kill-after=1s {seconds}.000s" in command
+        assert "timeout --kill-after=1s 5.000s" in command
 
 
 def test_long_convergence_path_preserves_tail_frames_and_budget(tmp_path):
