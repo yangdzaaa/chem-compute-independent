@@ -661,6 +661,8 @@ alone establishes no numerical convergence or scientific qualification.
 
 可按 `check_blocked`（见 `blocked_checks`）、`termination_incomplete`、`imaginary_modes`、`sampling_review` 或 `dos_unavailable` 筛选。结合任务目标判断虚频，区分末次 SCF、所选电子能和指定温压的吉布斯能。热化学缺项不抹去已解析的电子能。扩散系数候选值仍须核实拟合区间和采样质量。
 
+按 `sampling_review` 查部分可用或无法估计的结果，查看 `review.observations` 中的 `sampling_status`、`msd_fit_status` 和对应的 `_reason`。检查收敛还可筛选 `not_converged`、`convergence_unverified`、`runtime_error`、`output_incomplete`、`alignment_unverified`、`kpoints_mismatch`。区分 `energy_ev`、全部最大力与活动最大力。弛豫过程中可用活动力除以负 EDIFFG 的绝对值判断还差多少。比值低于 1 也要核实末步完整性和电子收敛。
+
 ```json mcp=chem_compute_project_tasks case=review_observations
 {"project_root":"/path/to/project","view":"results","review_filter":{"findings":["distance_outside","electronic_failure","partial_collection","reconcile"]},"limit":50}
 ```

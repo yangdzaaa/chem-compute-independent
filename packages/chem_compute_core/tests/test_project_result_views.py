@@ -277,6 +277,7 @@ def test_result_view_does_not_reread_or_accept_unverified_data(project):
     assert page["missing_task_ids"] == ["not-recorded"]
     row = page["tasks"][0]
     assert row["metrics"]["energy_ev"] == receipt["analysis_result"]["energy_ev"]
+    assert row["review"]["observations"]["energy_ev"] == row["metrics"]["energy_ev"]
     assert row["assessment_status"] == "not_evaluated"
     assert row["analysis_status"] == "recorded" and row["analysis_id"] == receipt["analysis_id"]
     assert tasks(query)["tasks"][0] == row
@@ -288,6 +289,64 @@ def test_result_view_does_not_reread_or_accept_unverified_data(project):
     from chem_compute_ops.project_task_store import recorded_result_card
 
     assert "metrics" not in recorded_result_card(record)
+    assert "observations" not in recorded_result_card(record)["review"]
+
+
+@pytest.mark.parametrize("status", ["partial", "unavailable", "estimated"])
+def test_review_exposes_unavailable_sampling_and_only_valid_candidates(status):
+    from chem_compute_ops.project_task_store import _task_review
+
+    def review(key, data):
+        return _task_review({"analysis_id": "test"}, {"analysis_result": {key: data}})
+
+    for key in ("sampling_diagnostics", "msd_fit_diagnostics"):
+        data = {"status": status}
+        if status == "estimated":
+            data["candidate_diffusion_cm2_s"] = 0.0
+        else:
+            data["reason"] = "too_few_fit_points"
+        checked = review(key, data)
+        obs = checked["observations"]
+        assert ("sampling_review" in checked["findings"]) == (status != "estimated")
+        prefix = "sampling" if key == "sampling_diagnostics" else "msd_fit"
+        assert obs[prefix + "_status"] == status
+        if status != "estimated":
+            assert obs[prefix + "_reason"] == "too_few_fit_points"
+        elif key == "msd_fit_diagnostics":
+            assert obs["candidate_diffusion_cm2_s"] == 0.0
+
+
+def test_review_separates_recorded_energy_force_and_numeric_convergence():
+    from chem_compute_ops.project_task_store import _task_review
+
+    data = {"diagnostic_summary": {"active_max_force_ev_per_ang": 0.015},
+            "convergence": {"mode": "ionic_and_electronic", "status": "not_converged",
+                            "thresholds": {"EDIFFG": -0.02}},
+            "max_force_ev_per_ang": 3.0, "energy_ev": -5.3752}
+    receipt = {"analysis_result": data, "scientific_warnings": ["vasp_runtime_error", "vasp_output_incomplete"]}
+    record = {"analysis_id": "test", "context": {"engine": "vasp"}}
+    checked = _task_review(record, receipt)
+    assert {"not_converged", "runtime_error", "output_incomplete"} <= set(checked["findings"])
+    obs = checked["observations"]
+    assert obs["energy_ev"] == -5.3752 and obs["max_force_ev_per_ang"] == 3.0
+    assert obs["force_threshold_ev_per_ang"] == 0.02
+    assert obs["active_force_to_target_ratio"] == pytest.approx(0.75)
+    assert obs["convergence_status"] == "not_converged"
+    data["convergence"].update(mode="ionic", status="unknown")
+    data["diagnostic_summary"]["endpoint_force_below_negative_ediffg"] = True
+    open_run = _task_review(record, receipt)
+    assert "convergence_unverified" in open_run["findings"]
+    assert open_run["observations"]["active_force_to_target_ratio"] == pytest.approx(0.75)
+    data["outcar_summary"] = {"ionic_settings": {"IBRION": 0}}
+    assert "force_threshold_ev_per_ang" not in _task_review(record, receipt)["observations"]
+    data.pop("outcar_summary")
+    data["convergence"]["thresholds"]["EDIFFG"] = 0.02
+    assert "active_force_to_target_ratio" not in _task_review(record, receipt)["observations"]
+    data["convergence"]["thresholds"]["EDIFFG"] = -0.02
+    data["scalar_scope"] = "finite_difference_series"
+    displaced = _task_review(record, receipt)["observations"]
+    assert not {"energy_ev", "max_force_ev_per_ang", "active_max_force_ev_per_ang",
+                "active_force_to_target_ratio"} & displaced.keys()
 
 
 def test_explicit_summary_keeps_metrics_and_links_to_persisted_details(project):

@@ -13,6 +13,8 @@ const findings: Record<string, string> = {
   moment_sign_change: "投影磁矩变号", incomplete_endpoint: "末帧未确认",
   termination_incomplete: "未确认正常结束", check_blocked: "检查受阻", imaginary_modes: "存在虚频",
   dos_unavailable: "态密度数据不可用", sampling_review: "采样待复核",
+  not_converged: "未收敛", convergence_unverified: "收敛未确认", runtime_error: "运行异常",
+  output_incomplete: "输出不完整", alignment_unverified: "输出对应关系未确认", kpoints_mismatch: "K 点不匹配",
   assessed: "评估通过", parsed_only: "已解析", no_bound_analysis: "暂无绑定分析",
 };
 
@@ -24,6 +26,19 @@ export function reviewNotes(review?: Record<string, any>): string {
 
 export function resultValues(obs: Record<string, any>): string {
   const parts: string[] = [];
+  if (Number.isFinite(obs.energy_ev)) parts.push("记录能量 " + obs.energy_ev + " eV");
+  if (Number.isFinite(obs.max_force_ev_per_ang)) parts.push("全部最大力 " + measurement(obs.max_force_ev_per_ang) + " eV/Å");
+  if (Number.isFinite(obs.force_threshold_ev_per_ang))
+    parts.push("力阈值 " + measurement(obs.force_threshold_ev_per_ang) + " eV/Å");
+  if (Number.isFinite(obs.active_force_to_target_ratio))
+    parts.push("活动力为阈值的 " + measurement(obs.active_force_to_target_ratio) + " 倍");
+  const states: Record<string, string> = {converged:"已收敛", not_converged:"未收敛", unknown:"未确认",
+    partial:"部分可用", unavailable:"不可用", estimated:"已估计", insufficient:"数据不足"};
+  for (const [prefix, label] of [["convergence", "收敛"], ["sampling", "采样"], ["msd_fit", "MSD 拟合"]]) {
+    const status = obs[prefix + "_status"], reason = obs[prefix + "_reason"];
+    if (status) parts.push(label + " " + (Object.hasOwnProperty.call(states, status) ? states[status] : status) +
+      (reason ? "（" + reason + "）" : ""));
+  }
   if (Number.isFinite(obs.energy_hartree))
     parts.push((obs.energy_label || "记录能量") + " " + obs.energy_hartree + " Eh");
   if (Number.isFinite(obs.last_scf_energy_hartree))

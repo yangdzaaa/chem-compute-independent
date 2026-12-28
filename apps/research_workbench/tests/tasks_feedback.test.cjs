@@ -40,6 +40,19 @@ test("comparison preserves energy definitions, scopes and missing thermodynamic 
   assert.equal(presentation.resultValues({}),"");
 });
 
+test("comparison keeps raw and active forces separate and shows incomplete fits", () => {
+  const text = presentation.resultValues({energy_ev:-17.8713251, max_force_ev_per_ang:3,
+    force_threshold_ev_per_ang:0.02, active_force_to_target_ratio:0, convergence_status:"not_converged"});
+  assert.match(text, /-17.8713251 eV/);
+  assert.match(text, /全部最大力 3 eV\/Å/);
+  assert.match(text, /力阈值 0.02 eV\/Å/);
+  assert.match(text, /活动力为阈值的 0 倍/);
+  assert.match(text, /未收敛/);
+  assert.match(presentation.resultValues({msd_fit_status:"unavailable", msd_fit_reason:"too_few_fit_points"}),
+    /MSD 拟合.*too_few_fit_points/);
+  assert.match(presentation.reviewNotes({findings:["runtime_error","output_incomplete"]}), /运行异常.*输出不完整/);
+});
+
 test("forces stay with their job, preserve measured zeros and label unresolved constraints", () => {
   const row = { job_id: "13", workdir: "/test/13", max_force_ev_per_ang: 3, max_force_atom_1based: 1,
     active_max_force_ev_per_ang: 0, active_max_force_atom_1based: 2, latest_force_block_complete: false,

@@ -7,6 +7,7 @@ import binascii
 import hashlib
 import heapq
 import json
+import math
 import os
 import re
 from collections.abc import Callable, Iterator, Sequence
@@ -518,6 +519,32 @@ def _bound_analysis(record: JsonDict) -> JsonDict | None:
     return result
 
 
+def _force_comparison(data: JsonDict) -> JsonDict:
+    criteria = data.get("convergence")
+    diagnostic = data.get("diagnostic_summary")
+    if (not isinstance(criteria, dict) or criteria.get("mode") not in {"ionic", "ionic_and_electronic"}
+            or not isinstance(diagnostic, dict) or diagnostic.get("force_scope") == "finite_difference_series"
+            or data.get("scalar_scope") == "finite_difference_series"):
+        return {}
+    # Without a stop marker, compare observed forces but never infer convergence.
+    if criteria["mode"] == "ionic" and type(diagnostic.get("endpoint_force_below_negative_ediffg")) is not bool:
+        return {}
+    settings = (data.get("outcar_summary") or {}).get("ionic_settings") or {}
+    if str(settings.get("IBRION")) in {"-1", "0", "5", "6", "7", "8"}:
+        return {}
+    thresholds = criteria.get("thresholds")
+    target = thresholds.get("EDIFFG") if isinstance(thresholds, dict) else None
+    if type(target) not in (int, float) or not math.isfinite(target) or target >= 0:
+        return {}
+    result = {"force_threshold_ev_per_ang": -target}
+    force = diagnostic.get("active_max_force_ev_per_ang")
+    if type(force) in (int, float) and math.isfinite(force) and force >= 0:
+        ratio = force / -target
+        if math.isfinite(ratio):
+            result["active_force_to_target_ratio"] = ratio
+    return result
+
+
 def analysis_metrics(receipt: JsonDict) -> JsonDict:
     """Keep units and distinguish total, active and molecular quantities."""
     data = receipt.get("analysis_result") or {}
@@ -563,15 +590,8 @@ def analysis_metrics(receipt: JsonDict) -> JsonDict:
         limits = data["thermochemistry"].get("qualification_blockers")
         if isinstance(limits, list) and all(isinstance(item, str) for item in limits):
             metrics["thermochemistry"]["qualification_blockers"] = list(limits)
-    diagnostic = metrics.get("diagnostic_summary", {})
-    criteria = metrics.get("convergence", {})
-    thresholds = criteria.get("thresholds")
-    if criteria.get("mode") == "ionic_and_electronic" and isinstance(thresholds, dict):
-        target = thresholds.get("EDIFFG")
-        force = diagnostic.get("active_max_force_ev_per_ang")
-        if (isinstance(target, (int, float)) and not isinstance(target, bool) and target < 0
-                and isinstance(force, (int, float)) and not isinstance(force, bool) and force >= 0):
-            diagnostic["active_force_to_target_ratio"] = force / abs(target)
+    if diagnostic := metrics.get("diagnostic_summary"):
+        diagnostic.update(_force_comparison(data))
     if isinstance(data.get("checks"), dict):
         metrics["checks"] = {
             k: v.get("status", "unknown") for k, v in data["checks"].items() if isinstance(v, dict)
@@ -681,11 +701,28 @@ def _task_review(record: JsonDict, bound: JsonDict | None, *, replay: bool = Fal
         flags.append("imaginary_modes")
     if analysis.get("analysis_kind") == "dos" and analysis.get("dos_diagnostic") and not analysis.get("plot_data"):
         flags.append("dos_unavailable")
-    for key in ("sampling_diagnostics", "msd_fit_diagnostics"):
-        sample = analysis.get(key)
-        if isinstance(sample, dict) and sample.get("status") in {"blocked", "review", "failed", "insufficient"}:
-            flags.append("sampling_review")
-            break
+    sampling = {}
+    for prefix in ("sampling", "msd_fit"):
+        sample = analysis.get(prefix + "_diagnostics")
+        if isinstance(sample, dict):
+            for key in ("status", "reason"):
+                if isinstance(sample.get(key), str):
+                    sampling[prefix + "_" + key] = sample[key]
+    if any(sampling.get(k) in {"blocked", "review", "failed", "insufficient", "unavailable", "partial"}
+           for k in ("sampling_status", "msd_fit_status")):
+        flags.append("sampling_review")
+    convergence = analysis.get("convergence")
+    status = convergence.get("status") if isinstance(convergence, dict) else None
+    warnings = (bound or {}).get("scientific_warnings") or analysis.get("scientific_warnings") or []
+    if status == "not_converged" or "vasp_not_converged" in warnings:
+        flags.append("not_converged")
+    elif "vasp_ionic_convergence_unverified" in warnings or status == "unknown":
+        flags.append("convergence_unverified")
+    for warning, finding in (("vasp_runtime_error", "runtime_error"), ("vasp_output_incomplete", "output_incomplete"),
+                             ("vasp_output_alignment_unverified", "alignment_unverified"),
+                             ("vasp_kpoints_mismatch", "kpoints_mismatch")):
+        if warning in warnings:
+            flags.append(finding)
     if record.get("submission_uncertain"):
         flags.append("reconcile")
     if record.get("incomplete_collection"):
@@ -701,7 +738,7 @@ def _task_review(record: JsonDict, bound: JsonDict | None, *, replay: bool = Fal
         flags.append("distance_excursion")
     if diagnostic.get("pairs_unobserved_at_last_frame") or diagnostic.get("frame_discontinuities"):
         flags.append("incomplete_trajectory")
-    if diagnostic.get("last_frame_scf") == "failed":
+    if diagnostic.get("last_frame_scf") == "failed" or diagnostic.get("endpoint_scf_converged") is False:
         flags.append("electronic_failure")
     elif diagnostic.get("nonconverged_steps"):
         flags.append("earlier_scf_failures")
@@ -724,8 +761,19 @@ def _task_review(record: JsonDict, bound: JsonDict | None, *, replay: bool = Fal
         observations = review["observations"] = {k: diagnostic[k] for k in (
             "last_frame_scf", "trailing_scf_failures", "longest_scf_failure_streak",
             "nonconverged_steps", "unknown_scf_steps", "complete_steps", "frame_discontinuities",
-            "active_max_force_ev_per_ang", "pairs_outside_at_last_frame", "projected_x_sign_change_frames",
+            "pairs_outside_at_last_frame", "projected_x_sign_change_frames",
         ) if diagnostic.get(k) is not None}
+        observations.update(sampling)
+        if isinstance(status, str):
+            observations["convergence_status"] = status
+        if (analysis.get("scalar_scope") != "finite_difference_series"
+                and diagnostic.get("force_scope") != "finite_difference_series"):
+            for key in ("energy_ev", "max_force_ev_per_ang"):
+                if analysis.get(key) is not None:
+                    observations[key] = analysis[key]
+            if diagnostic.get("active_max_force_ev_per_ang") is not None:
+                observations["active_max_force_ev_per_ang"] = diagnostic["active_max_force_ev_per_ang"]
+            observations.update(_force_comparison(analysis))
         for k in ("frequency_count", "imaginary_frequency_count", "energy_hartree", "last_scf_energy_hartree",
                   "energy_scope", "normal_termination", "analysis_kind"):
             if analysis.get(k) is not None:
@@ -739,7 +787,8 @@ def _task_review(record: JsonDict, bound: JsonDict | None, *, replay: bool = Fal
                 if thermal.get(k) is not None:
                     observations[k] = thermal[k]
         fit = analysis.get("msd_fit_diagnostics")
-        if isinstance(fit, dict) and fit.get("candidate_diffusion_cm2_s") is not None:
+        if (isinstance(fit, dict) and fit.get("candidate_diffusion_cm2_s") is not None
+                and fit.get("status") not in {"failed", "blocked", "unavailable"}):
             observations["candidate_diffusion_cm2_s"] = fit["candidate_diffusion_cm2_s"]
         if replay:
             health = analysis.get("trajectory_health") or {}
