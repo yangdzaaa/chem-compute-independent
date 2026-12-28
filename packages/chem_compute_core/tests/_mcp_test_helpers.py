@@ -57,8 +57,17 @@ def router_stdio_parameters(project: Path, **overrides: str):
         **overrides,
     }
     if binding is None:
-        env["PYTHONPATH"] = os.pathsep.join(map(str, sorted((ROOT / "packages").glob("*/src"))))
-        args = [str(ROOT / "tools" / "mcp" / "chem_mcp_server.py")]
+        sources = sorted((ROOT / "packages").glob("*/src"))
+        entry = ROOT / "tools" / "mcp" / "chem_mcp_server.py"
+        if directory := os.environ.get("CHEM_COMPUTE_TEST_MCP_COVERAGE_DIR"):
+            env.setdefault("CHEM_COMPUTE_TEST_MCP_COVERAGE_DIR", directory)
+        if env.get("CHEM_COMPUTE_TEST_MCP_COVERAGE_DIR"):
+            # Preserve a single script argument for crash/recovery fixtures
+            # that run their own setup before executing this entrypoint.
+            sources.insert(0, entry.parent)
+            entry = Path(__file__).with_name("_mcp_coverage.py").resolve()
+        env["PYTHONPATH"] = os.pathsep.join(map(str, sources))
+        args = [str(entry)]
     else:
         args = ["-I", str(binding[0])]
     return StdioServerParameters(command=sys.executable, args=args, env=env, cwd=project)
@@ -539,14 +548,10 @@ def _launch_server(server, env_overrides, fixture_evidence_root, owned: ExitStac
         # The source fixture is often killed immediately after a response.
         # Keep the installed launcher and ordinary test commands untouched.
         probe = Path(__file__).with_name("_mcp_coverage.py").resolve()
-        prelude = f"import runpy; runpy.run_path({str(probe)!r}); "
         if command[1] == "-c":
-            command[2] = prelude + command[2]
+            command[2] = f"import runpy; runpy.run_path({str(probe)!r}); " + command[2]
         else:
-            command[1:1] = [
-                "-c",
-                prelude + "import sys; sys.argv.pop(0); runpy.run_path(sys.argv[0], run_name='__main__')",
-            ]
+            command[1] = str(probe)
     process = _FixtureServer(
         command,
         stdin=subprocess.PIPE,

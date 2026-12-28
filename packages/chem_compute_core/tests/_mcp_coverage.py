@@ -1,6 +1,7 @@
 """Opt-in, source-only coverage for MCP fixtures that cannot rely on atexit."""
 
 import os
+import runpy
 import sys
 from pathlib import Path
 from uuid import uuid4
@@ -49,5 +50,9 @@ def _start() -> None:
     monitor.set_local_events(tool, _handle_sdk_call_tool.__code__, monitor.events.PY_RETURN)
 
 
-if __name__ == "<run_path>":
+if __name__ in {"<run_path>", "__main__"}:
     _start()
+
+if __name__ == "__main__":
+    entry = Path(__file__).resolve().parents[3] / "tools/mcp/chem_mcp_server.py"
+    runpy.run_path(str(entry), run_name="__main__")
