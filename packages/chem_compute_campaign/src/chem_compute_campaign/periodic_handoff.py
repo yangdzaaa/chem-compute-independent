@@ -344,6 +344,7 @@ def _valid_neb_frequencies(state, transition):
     excluded = state.get("excluded_imaginary_mode_indices")
     if (
         not _outcar_digest(state.get("outcar_sha256"))
+        or state["zero_point_energy_ev"] < 0
         or not isinstance(excluded, list)
         or len(excluded) != int(transition)
         or any(type(idx) is not int or idx < 1 for idx in excluded)
@@ -357,6 +358,8 @@ def _valid_neb_frequencies(state, transition):
     if not isinstance(modes, list) or not modes:
         return False
     imaginary = []
+    real_energies = []
+    numeric = any(isinstance(m, dict) and ("energy_ev" in m or "cm1" in m) for m in modes)
     for index, mode in enumerate(modes, 1):
         if (
             not isinstance(mode, dict)
@@ -367,20 +370,28 @@ def _valid_neb_frequencies(state, transition):
             return False
         if mode["imaginary"]:
             imaginary.append(index)
-        if "energy_ev" in mode or "cm1" in mode:
+        if numeric:
             from scipy.constants import c, electron_volt, h
 
             # Match the wavenumber/meV rounding used by evaluate_outcar_spectrum.
             energy = mode.get("energy_ev")
             wavenumber = mode.get("cm1")
             if (
-                not _finite_number(energy) or energy <= 0 or not _finite_number(wavenumber)
+                not _finite_number(energy) or energy <= 0 or not _finite_number(wavenumber) or wavenumber == 0
                 or not math.isclose(
                     abs(wavenumber) * 100 * c * h / electron_volt,
                     energy, abs_tol=5e-5, rel_tol=1e-5,
                 )
             ):
                 return False
+            if not mode["imaginary"]:
+                real_energies.append(energy)
+    # The producer passes these printed energies (excluding the saddle mode)
+    # to HarmonicThermo. Do not re-round the wavenumber column here.
+    if numeric and (not real_energies or not math.isclose(
+        sum(real_energies) * 0.5, state["zero_point_energy_ev"], abs_tol=1e-9, rel_tol=1e-9,
+    )):
+        return False
     return imaginary == excluded
 
 
@@ -426,7 +437,7 @@ def _check_neb_image_path(report: Mapping[str, object]) -> bool:
     images = report.get("image_ids")
     if (
         not isinstance(images, (list, tuple)) or len(images) < 3
-        or any(not isinstance(i, str) or not i.strip() for i in images)
+        or any(not isinstance(i, str) or not i.strip() or i.strip() != i for i in images)
         or len(set(images)) != len(images) or transition not in images[1:-1]
     ):
         raise ValueError("neb_image_path_identity_mismatch")
@@ -559,6 +570,9 @@ def bind_neb(data):
         reactant, product = (a, b) if direction == "forward" else (b, a)
         if (
             "forward_barrier_ev" in row
+            or any(not isinstance(v, str) or not v.strip()
+                   for v in (row["reference_state"], row["method_profile"], binding["method_version"]))
+            or a == b
             or not data["species"][a]["sites"]
             or data["species"][a]["sites"] != data["species"][b]["sites"]
             or row["reactants"] != {reactant: 1}
@@ -629,6 +643,8 @@ def bind_neb(data):
                     raise ValueError("inconsistent_neb_thermal_closure")
             if el != terms["electronic_barrier_ev"]:
                 raise ValueError("electronic_barrier_mismatch")
+            if el < 0:
+                raise ValueError("neb_discrete_energy_path_mismatch")
             for key, field in (
                 ("zero_point_energy_ev", "zero_point_corrected_barrier_ev"),
                 ("frequency_correction_ev", "harmonic_free_energy_barrier_ev"),
@@ -707,6 +723,10 @@ def bind_neb(data):
             excluded_imaginary_mode_index=states["transition"]["excluded_imaginary_mode_indices"][0],
             full_frequency_modes_checked=all(
                 "modes" in states[k] for k in ("initial", "transition", "final")
+            ),
+            zero_point_from_modes_checked=all(
+                bool(states[k].get("modes")) and "energy_ev" in states[k]["modes"][0]
+                for k in ("initial", "transition", "final")
             ),
             reference_state_source="caller",
             closure_error_ev=comparison["closure_error_ev"],

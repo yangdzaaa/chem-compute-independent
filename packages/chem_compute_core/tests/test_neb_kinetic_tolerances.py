@@ -86,6 +86,58 @@ def test_historical_periodic_inputs_use_numeric_evidence(mcp_process):
             assert observation["energy_sigma0_ev"] == 0
 
 
+def test_neb_handoff_reconciles_numeric_modes_with_zpe_and_path(mcp_process):
+    report = receipt()
+    doc = network(report)
+    binding = doc["steps"][-1]["neb"]
+    states = report["harmonic_barriers"]["states"]
+    for label, state in states.items():
+        state["modes"] = [dict(index=1, imaginary=False, cm1=161.31, energy_ev=0.02)]
+        if label == "transition":
+            state["modes"].append(dict(index=2, imaginary=True, cm1=80.65, energy_ev=0.01))
+            state["excluded_imaginary_mode_indices"] = [2]
+    task = dict(task_family="microkinetics", task_id="hopping", gate_status="PASS", handoff=doc)
+
+    def invoke(i):
+        return call_mcp_tool(mcp_process, TOOL, {"task": task}, i)
+
+    initial = states["initial"]
+    baseline = invoke(50)
+    assert baseline["status"] == "ok", baseline
+    assert baseline["required_followups"][0]["rates"][-1]["neb_evidence"]["zero_point_from_modes_checked"]
+    mode = initial["modes"][0]
+    for i, (row, changed, reason) in enumerate((
+        (mode, dict(cm1=0.0, energy_ev=1e-6), "invalid_neb_frequency_evidence"),
+        (mode, dict(cm1=322.62, energy_ev=0.04), "invalid_neb_frequency_evidence"),
+        (initial, dict(modes=[mode, dict(index=2, imaginary=False)]), "invalid_neb_frequency_evidence"),
+        (report, dict(image_ids=["00", "01", " 00"], relative_energies_ev=[0, 0.8, 0.2]),
+         "neb_image_path_identity_mismatch"),
+    ), 51):
+        saved = row.copy()
+        row.update(changed)
+        result = invoke(i)
+        assert result["status"] == "BLOCK" and result["caveats"] == [reason], result
+        row.clear()
+        row.update(saved)
+    assert invoke(55)["required_followups"][0]["rates"] == baseline["required_followups"][0]["rates"]
+    report["method_profile"]["profile_version"] = binding["method_version"] = "   "
+    assert invoke(56)["caveats"] == ["neb_context_or_direction_mismatch"]
+    report["method_profile"]["profile_version"] = binding["method_version"] = "1"
+    for state in states.values():
+        state.pop("modes")
+        state["zero_point_energy_ev"] = -0.6
+    assert invoke(57)["caveats"] == ["invalid_neb_frequency_evidence"]
+    for state in states.values():
+        state["zero_point_energy_ev"] = 0.01
+    assert not invoke(58)["required_followups"][0]["rates"][-1]["neb_evidence"]["zero_point_from_modes_checked"]
+    for direction in ("forward", "reverse"):
+        report[direction + "_barrier_ev"] -= 0.61
+        terms = report["harmonic_barriers"][direction]
+        for key in ("electronic_barrier_ev", "zero_point_corrected_barrier_ev", "harmonic_free_energy_barrier_ev"):
+            terms[key] -= 0.61
+    assert invoke(59)["caveats"] == ["neb_discrete_energy_path_mismatch"]
+
+
 def test_neb_tolerance_and_actual_reverse_barriers_stdio(mcp_process):
     doc = network(receipt())
     step = doc["steps"][-1]

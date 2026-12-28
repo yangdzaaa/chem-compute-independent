@@ -1204,6 +1204,8 @@ set `neb.direction="reverse"`, and check that the signed reaction energy changes
 the thermal rates exchange directions at the same reference state. This review covers
 fixed-reference data. A constant-potential barrier needs separate evidence.
 
+For a discrete NEB maximum, check both electronic barriers before applying thermal corrections. Supply a nonblank method version and distinct endpoint identities. If any mode in a state's spectrum supplies a numerical frequency or energy, include both columns for all modes of that state. Exact zero frequency needs a separate treatment. The bridge recomputes the zero-point energy from the real modes, excluding the imaginary saddle mode. Check `rates[].neb_evidence.zero_point_from_modes_checked` for all three states. Historical mode indices alone can establish the excluded index but cannot verify the numerical zero-point correction.
+
 ```json mcp=chem_compute_campaign_plan_followups case=strict-neb-directions
 {
   "task": {
