@@ -6,6 +6,12 @@ from typing import Any
 
 from chem_compute_vasp.diagnostic_trends import bounded_progress_trends
 from chem_compute_vasp.fixture_replay import IONIC_SUMMARY_PATTERN, SCF_STEP_PATTERN
+from chem_compute_vasp.neb_band_reader import (
+    current_neb_run,
+    frame_energy,
+    ionic_footer,
+    optimizer_summary,
+)
 from chem_compute_vasp.text_output import collect_outcar_error_markers
 from chem_compute_vasp.walltime_monitor import last_electronic_loop_seconds
 
@@ -17,8 +23,13 @@ def image_progress(image_id: str, logs: dict[str, str], truncated: bool) -> dict
     ionic = list(IONIC_SUMMARY_PATTERN.finditer(osz))
     scf = list(SCF_STEP_PATTERN.finditer(osz))
     active = bool(scf and (not ionic or scf[-1].start() > ionic[-1].start()))
+    footer = next((item for line in reversed(osz.splitlines()) if (item := ionic_footer(line))), None)
+    damaged = footer is not None and footer[1] is None
+    if damaged:
+        trends.pop("energy_ev", None)
+        trends.pop("ionic_steps", None)
     completed = trends.get("ionic_steps")
-    if active and not truncated and completed is None:
+    if active and not truncated and completed is None and not damaged:
         completed = 0
     current = trends.get("outcar_ionic_step")
     electronic = trends.get("outcar_electronic_step")
@@ -29,12 +40,23 @@ def image_progress(image_id: str, logs: dict[str, str], truncated: bool) -> dict
     elif ionic:
         current = completed
         electronic = None
+    out = current_neb_run(out)
     section = out.rsplit("TOTAL-FORCE", 1)
     force = None
-    if (len(section) == 2 and re.search(r"NEB:.*?FORCES:\s+max atom,", section[-1], re.S)
-            and trends.get("force_source") == "outcar_optimizer_summary"):
-        force = trends["max_force_ev_per_ang"]
+    if len(section) == 2 and completed and not damaged:
+        frame = re.split(r"\bIteration\s+\d+\s*\(", section[-1], maxsplit=1)[0]
+        summary = optimizer_summary(frame)
+        steps = re.findall(r"\bIteration\s+(\d+)\s*\(", section[0])
+        energy = frame_energy(frame)
+        if (summary and (not steps or int(steps[-1]) == completed)
+                and ("TOTEN" not in frame or (
+                    energy is not None and trends.get("energy_ev") is not None
+                    and math.isclose(energy, trends["energy_ev"], abs_tol=6e-6, rel_tol=6e-8)
+                ))):
+            force = summary[1]
     errors = sorted(set(collect_outcar_error_markers(out + "\n" + osz)))
+    if damaged:
+        errors.append("oszicar_last_ionic_step_invalid")
     perpendicular = re.findall(r"NEB:\s+forces: par spring, perp REAL, dneb\s+\S+\s+([-+0-9.Ee]+)", out)
     try:
         projected = float(perpendicular[-1])

@@ -120,6 +120,66 @@ def test_do_not_join_adjacent_iterations_or_fake_climbing_force(band):
     assert all(row["projection_status"] == "unsupported_neb_variant" for row in result["images"])
 
 
+@pytest.mark.parametrize("bad", ["3 F= **** E0= -2\n", "3 F= -2 E0= -2E+\n", "3 F= -2 E0=", "3 F= -2 E0= NaN\n"])
+def test_torn_ionic_footer_never_restarts_from_previous_frame(band, bad):
+    from chem_compute_vasp.neb_progress import image_progress
+
+    path = band / "01/OSZICAR"
+    original = path.read_text()
+    path.write_text(original + bad)
+    logs = {"OSZICAR": path.read_text(), "OUTCAR": (band / "01/OUTCAR").read_text()}
+    progress = image_progress("01", logs, False)
+    assert "oszicar_last_ionic_step_invalid" in progress["errors"]
+    assert progress["completed_ionic_steps"] is None and progress["energy_ev"] is None
+    assert progress["neb_optimizer_max_force_ev_per_ang"] is None
+    result = diagnose_band(read_band(str(band)))
+    assert result["status"] == "partial" and result["force_ratio"] is None
+    assert result["images"][1]["optimizer_max_ev_per_ang"] == 0.05
+    with pytest.raises(ValueError, match="neb_restart_source_invalid"):
+        read_band(str(band), restart=True)
+    path.write_text(original)
+    assert diagnose_band(read_band(str(band)))["status"] == "ok"
+
+
+@pytest.mark.parametrize("before,after", [
+    ("-2.00000000 eV", "-2.00000000 eV/atom"),
+    ("NEB: Tangent", "NEB: Tangent\n FORCES: max atom, RMS 0.01 0.004"),
+    ("0.050000    0.01", "0.050000    1e999"),
+    ("0.050000    0.01", "0.050000    -0.01"),
+    ("0.050000    0.01", "0.050000    0.01\n FORCES: max atom, RMS *****"),
+])
+def test_monitor_and_band_reject_contradictory_summary(band, before, after):
+    from chem_compute_vasp.neb_progress import image_progress
+
+    path = band / "01/OUTCAR"
+    damaged = path.read_text().partition(" Iteration 3")[0].replace(before, after)
+    path.write_text(damaged)
+    progress = image_progress("01", {"OSZICAR": (band/"01/OSZICAR").read_text(), "OUTCAR": damaged}, False)
+    assert progress["neb_optimizer_max_force_ev_per_ang"] is None
+    result = diagnose_band(read_band(str(band)))
+    assert result["status"] == "partial" and result["force_ratio"] is None
+    assert "max_optimizer_force_ev_per_ang" not in result["band_history"][-1]
+
+
+@pytest.mark.parametrize("header", ["vasp.6.4.3\n", ""])
+def test_reused_ionic_step_never_inherits_previous_runs_force(band, header):
+    from chem_compute_vasp.neb_progress import image_progress
+
+    path = band / "01/OUTCAR"
+    frame = path.read_text().partition(" Iteration 3")[0]
+    prefix = frame + header
+    # A restarted image can repeat both the ionic step number and the energy.
+    path.write_text(prefix + frame.partition(" FORCES:")[0])
+    result = diagnose_band(read_band(str(band)))
+    assert result["status"] == "partial" and result["force_ratio"] is None
+    assert "max_optimizer_force_ev_per_ang" not in result["band_history"][-1]
+    logs = {"OSZICAR": (band / "01/OSZICAR").read_text(), "OUTCAR": prefix + " Iteration 2( 1)\n"}
+    assert image_progress("01", logs, False)["neb_optimizer_max_force_ev_per_ang"] is None
+    if header:
+        path.write_text(prefix + frame.replace("0.050000", "0.060000"))
+        assert diagnose_band(read_band(str(band)))["max_optimizer_force_ev_per_ang"] == .06
+
+
 def test_restart_no_interpolation_or_silent_constraint_loss(band):
     path = restart_path(read_band(str(band), restart=True), expected_step=2)
     assert path.operation == "neb_contcar_restart"

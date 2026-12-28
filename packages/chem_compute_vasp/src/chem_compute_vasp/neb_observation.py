@@ -20,6 +20,7 @@ from chem_compute_core.transport_observation import (
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from chem_compute_vasp.checkpoint_probe import scaled_lattice
+from chem_compute_vasp.neb_band_reader import frame_energy, ionic_footer, optimizer_summary
 
 NEB_OBSERVATION_CONTRACT_VERSION = "chem_compute_vasp.neb_observation.v1"
 NEB_OBSERVATION_MAX_IMAGES = 34
@@ -30,10 +31,6 @@ RuntimeFatalState = Literal["observed", "none_observed", "unknown"]
 LocalMomentsState = Literal["observed", "missing", "incomplete", "unknown"]
 
 _FLOAT = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?"
-_IONIC_SUMMARY_PATTERN = re.compile(
-    rf"\s*(\d+)\s+F\s*=\s*({_FLOAT})\s+E0\s*=\s*({_FLOAT})(?=\s|$)"
-)
-_TOTEN_PATTERN = re.compile(rf"TOTEN\s*=\s*({_FLOAT})\s+eV", re.IGNORECASE)
 _NUMBER_PATTERN = re.compile(_FLOAT)
 
 _OUTCAR_FATAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -399,13 +396,20 @@ def _parse_image(image: VaspNebImageInput) -> VaspNebImageObservation:
     oszicar_text = oszicar.text if oszicar is not None and oszicar.exists else ""
     outcar_text = outcar.text if outcar is not None and outcar.exists else ""
     # Old runs and prior ionic cycles cannot supply a restarted image's final forces.
-    boundaries = list(re.finditer(r"(?im)^\s*vasp\.\d|Iteration\s+\d+\(\s*1\)", outcar_text))
+    boundaries = list(re.finditer(r"(?im)^[ \t]*vasp\.\d|\bIteration\s+\d+\s*\(\s*1\s*\)", outcar_text))
     final_cycle = outcar_text[boundaries[-1].start():] if boundaries else outcar_text
     ionic_step, oszicar_energy, oszicar_e0, pending = _parse_latest_oszicar(oszicar_text)
-    outcar_energy = _parse_latest_toten(final_cycle)
-    sigma = re.findall(r"energy\(sigma->0\)\s*=\s*(\S+)", final_cycle)
-    sigma0 = _finite_float(sigma[-1]) if sigma else None
-    final_energy = outcar_energy if outcar_energy is not None else oszicar_energy
+    # The final SCF iteration often has exactly the same energy as the ionic
+    # footer. It cannot repair a damaged or missing final ionic record.
+    _, force_heading, tail = final_cycle.rpartition("TOTAL-FORCE")
+    iterations = re.findall(r"\bIteration\s+(\d+)\s*\(\s*\d+\s*\)", final_cycle)
+    ionic_output = tail if force_heading or not iterations else ""
+    outcar_energy = frame_energy(ionic_output)
+    sigma = re.findall(r"energy\(sigma->0\)[ \t]*=[ \t]*([^\r\n]*)", ionic_output)
+    sigma0 = _finite_float(sigma[0].strip()) if len(sigma) == 1 and _NUMBER_PATTERN.fullmatch(sigma[0].strip()) else None
+    final_energy = outcar_energy
+    if not boundaries and not iterations and not force_heading and "TOTEN" not in tail:
+        final_energy = oszicar_energy
     structure = _select_structure(files)
     max_force = _parse_last_complete_force(
         final_cycle,
@@ -416,12 +420,15 @@ def _parse_image(image: VaspNebImageInput) -> VaspNebImageObservation:
     local_moments, local_moments_status = _parse_local_moments(
         outcar,
         structure,
+        final_cycle,
     )
     blockers: list[str] = []
     if ionic_step is None:
         blockers.append("oszicar_has_no_ionic_step")
     elif oszicar_energy is None or oszicar_e0 is None:
         blockers.append("oszicar_last_ionic_step_invalid")
+    if iterations and ionic_step is not None and iterations[-1].lstrip("0") != str(ionic_step):
+        blockers.append("oszicar_outcar_step_mismatch")
     if pending:
         blockers.append("oszicar_newer_electronic_cycle_pending")
     if final_energy is None:
@@ -432,7 +439,7 @@ def _parse_image(image: VaspNebImageInput) -> VaspNebImageObservation:
         blockers.append("outcar_truncated_before_required_accuracy_evidence")
     elif image.role == "internal" and required_accuracy != "reached":
         blockers.append("internal_image_accuracy_not_reached")
-    if boundaries and outcar_energy is None:
+    if (boundaries or force_heading or "TOTEN" in tail) and outcar_energy is None:
         blockers.append("latest_cycle_energy_missing")
     # OSZICAR F is free energy (TOTEN). E0 is a separate extrapolation.
     if outcar_energy is not None and oszicar_energy is not None and not math.isclose(
@@ -452,15 +459,12 @@ def _parse_image(image: VaspNebImageInput) -> VaspNebImageObservation:
     if image.role != "internal" and not outcar_text and not oszicar_text and structure is not None:
         blockers = ["endpoint_output_missing"]
     optimizer_max = None
-    if image.role == "internal" and max_force is not None:
-        tail = final_cycle.rsplit("TOTAL-FORCE", 1)[-1]
-        # The optimizer diagnostic follows projection on a native NEB step.
-        # Raw Cartesian forces on fixed atoms and along the path can remain large.
-        if "NEB:" in tail:
-            match = re.search(rf"^\s*FORCES:\s+max atom,\s*RMS\s+({_FLOAT})\s+{_FLOAT}\s*$", tail, re.M)
-            if match:
-                observed = _finite_float(match[1])
-                optimizer_max = observed if observed is not None and observed >= 0 else None
+    if image.role == "internal" and max_force is not None and "NEB:" in tail:
+        summary = optimizer_summary(tail)
+        if summary is not None:
+            optimizer_max = summary[1]
+        elif re.search(r"(?m)^[ \t]*FORCES:[ \t]*max atom\b", tail):
+            blockers.append("neb_optimizer_summary_invalid")
     return VaspNebImageObservation(
         image_id=image.image_id,
         role=image.role,
@@ -487,21 +491,14 @@ def _parse_latest_oszicar(text: str) -> tuple[int | None, float | None, float | 
     for line in reversed(text.splitlines()):
         if re.match(r"^\s*(DAV|RMM|CG)\s*:", line):
             pending = True
-        elif footer := re.match(r"^\s*(\d+)\s+F\s*=", line):
+        else:
             try:
-                step = int(footer[1])
+                footer = ionic_footer(line)
             except ValueError:
                 return None, None, None, pending
-            match = _IONIC_SUMMARY_PATTERN.match(line)
-            if not match:
-                return step, None, None, pending
-            return step, _finite_float(match[2]), _finite_float(match[3]), pending
+            if footer is not None:
+                return *footer, pending
     return None, None, None, pending
-
-
-def _parse_latest_toten(text: str) -> float | None:
-    matches = _TOTEN_PATTERN.findall(text)
-    return _finite_float(matches[-1]) if matches else None
 
 
 def _parse_last_complete_force(
@@ -521,16 +518,23 @@ def _parse_last_complete_force(
             continue
         if current is None:
             continue
-        values = [_finite_float(value) for value in _NUMBER_PATTERN.findall(line)]
-        finite_values = [value for value in values if value is not None]
-        if len(finite_values) >= 6:
-            force_x, force_y, force_z = finite_values[-3:]
-            current.append(math.sqrt(force_x**2 + force_y**2 + force_z**2))
+        if not line or not line.strip("-"):
             continue
-        if "total drift" in line.lower():
+        if line.lower().startswith("total drift"):
             if len(current) == expected_atom_count:
                 last_block = current
             current = None
+            continue
+        fields = line.split()
+        if len(fields) != 6 or not all(_NUMBER_PATTERN.fullmatch(field) for field in fields):
+            current = None
+            continue
+        values = [float(field) for field in fields]
+        norm = math.hypot(*values[-3:])
+        if not math.isfinite(norm) or not all(map(math.isfinite, values)):
+            current = None
+            continue
+        current.append(norm)
     if last_block:
         return max(last_block)
     return None
@@ -648,11 +652,12 @@ def parse_neb_structure_fingerprint(
 def _parse_local_moments(
     outcar: VaspNebParserFile | None,
     structure: VaspStructureFingerprint | None,
+    final_cycle: str,
 ) -> tuple[tuple[VaspLocalMoment, ...], LocalMomentsState]:
     if outcar is None or not outcar.exists:
         return (), "unknown"
     tables: list[tuple[list[tuple[int, float, float, float, float]], bool]] = []
-    lines = outcar.text.splitlines()
+    lines = final_cycle.splitlines()
     for index, line in enumerate(lines):
         if "magnetization (x)" not in line.casefold():
             continue

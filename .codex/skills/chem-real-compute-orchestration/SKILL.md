@@ -308,6 +308,7 @@ Gaussian 和 ORCA 可用 [末态恢复预览](references/workflows.md#分子末�
 ## Output Standard
 
 NEB 路径优先用项目状态的 neb_progress 查看同一步的优化力、峰值图像与力阈值比，短回执保留 image_forces_ev_per_ang。需要逐原子受力、局域磁矩或修改精度续算时按 VASP runbook 使用 vasp_neb_band_diagnostics 和 neb_restart。
+下一步还在电子迭代时可以查看上一完整步。若末条 F 或 E0 损坏、重启后步号重复且新力表不全，按[逐像诊断](../chem-vasp-real-compute-runbook/references/workflows.md#路径与逐像诊断)核对受影响图像，不沿用前一轮的力和磁矩。
 
 NEB 后台监控可在 wake_on 中显式选择 neb_images_advanced 与 neb_stall_suspected。前者要求同一分配内全部图像迭代推进，后者提示持续静默的图像。默认通知频率保持不变，静默不会触发自动取消。
 

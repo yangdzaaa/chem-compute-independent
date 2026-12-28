@@ -376,6 +376,8 @@ An unreadable PROCAR header leaves the independent DOS and band edges available.
 
 本地回收后检查编号缺口、各像的 `parser_blockers` 和最新完整离子步。缺 INCAR 时仍能检出可见编号间的缺像，但无法证明末端之后没有缺像。OSZICAR 末条损坏或有新电子步时，先补齐该像同一轮日志。保留的旧能量仅供诊断。
 
+遇到 `oszicar_last_ionic_step_invalid` 或 `oszicar_outcar_step_mismatch`，先核对 OSZICAR 同一步的 F、E0 和 OUTCAR 迭代号。`latest_cycle_energy_missing` 时查看力表后的离子步 TOTEN（eV），不能用先前的电子步能量补齐。`neb_optimizer_summary_invalid` 时核对该步投影力摘要是否唯一且完整。仅重新回收受影响图像的对应文件再复核，缺端点能量或路径未收敛时不据此给出势垒。
+
 ```json mcp=vasp_neb_check case=collected_images
 {"server":"vasp","tool":"vasp_neb_check","arguments":{"backend":"local","workdir":"/path/to/collected-neb"}}
 ```

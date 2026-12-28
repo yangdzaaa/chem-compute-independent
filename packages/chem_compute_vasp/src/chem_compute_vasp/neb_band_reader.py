@@ -6,16 +6,51 @@ import re
 import stat
 import sys
 
-_NUMBER = r"[-+0-9.Ee]+"
+_NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?"
 _FORCE = re.compile(r"^[ \t]*POSITION\s+TOTAL-FORCE\b", re.M)
 _ITER = re.compile(r"\bIteration\s+(\d+)\s*\(\s*\d+\s*\)")
 
 
-def _number(value):
+def _number(value: str) -> float:
     result = float(value)
     if not math.isfinite(result):
         raise ValueError("nonfinite_neb_value")
     return result
+
+
+def ionic_footer(line: str) -> "tuple[int, float | None, float | None] | None":
+    """A torn F/E0 footer supersedes earlier steps, unlike a pending DAV line."""
+    start = re.match(r"\s*(\d+)\s+F\s*=", line)
+    if not start:
+        return None
+    step = int(start[1])
+    values = re.match(r"\s*("+_NUMBER+r")\s+E0\s*=\s*("+_NUMBER+r")(?=\s|$)", line[start.end():])
+    if step > 0 and values:
+        energy, e0 = float(values[1]), float(values[2])
+        if math.isfinite(energy) and math.isfinite(e0):
+            return step, energy, e0
+    return step, None, None
+
+
+def frame_energy(text: str) -> "float | None":
+    """Require a single total in eV after the force table, never an SCF subtotal."""
+    totals = re.findall(r"(?im)^[ \t]*(?:free[ \t]+energy[ \t]+)?TOTEN\b([^\r\n]*)", text)
+    if len(totals) == 1:
+        value = re.fullmatch(r"\s*=\s*("+_NUMBER+r")\s+eV\s*", totals[0])
+        if value and math.isfinite(float(value[1])):
+            return float(value[1])
+    return None
+
+
+def optimizer_summary(text: str) -> "tuple[int, float] | None":
+    """The maximum and RMS must come from one unambiguous post-projection row."""
+    rows = list(re.finditer(r"(?m)^[ \t]*FORCES:[ \t]*max atom\b[^\r\n]*", text))
+    if len(rows) != 1 or "NEB:" not in text[:rows[0].start()]:
+        return None
+    match = re.fullmatch(r"\s*FORCES:\s*max atom,\s*RMS\s*=?\s+("+_NUMBER+r")\s+("+_NUMBER+r")\s*", rows[0][0])
+    if match and all(0 <= float(value) < math.inf for value in match.groups()):
+        return rows[0].end(), float(match[1])
+    return None
 
 
 def _moment_totals(block):
@@ -48,8 +83,20 @@ def _moment_totals(block):
     return None
 
 
+def current_neb_run(text: str) -> str:
+    """An appended restart may repeat an ionic step and its energy."""
+    start = previous = 0
+    for marker in re.finditer(r"(?im)^[ \t]*vasp\.\d|\bIteration\s+(\d+)\s*\(\s*1\s*\)", text):
+        step = int(marker[1] or 0)
+        if step <= previous:
+            start = marker.start()
+        previous = step
+    return text[start:]
+
+
 def _frames(text, history, moments=None):
     """Keep positions and tangents together, before the next SCF iteration."""
+    text = current_neb_run(text)
     starts = list(_FORCE.finditer(text))
     iterations = list(_ITER.finditer(text))
     for index in reversed(range(len(starts))):
@@ -62,16 +109,16 @@ def _frames(text, history, moments=None):
         step = int(iterations[-1][1]) if iterations else None
         if step not in history:
             continue
-        total = re.search(r"free\s+energy\s+TOTEN\s*=\s*("+_NUMBER+r")\s+eV", block)
-        summary = re.search(r"FORCES:\s*max atom,\s*RMS\s+("+_NUMBER+r")\s+"+_NUMBER+r"\s", block)
-        if not total or not summary or total.end() >= summary.start() or "NEB:" not in block[:summary.start()]:
+        summary = optimizer_summary(block)
+        if summary is None:
+            continue
+        end, value = summary
+        total = frame_energy(block[:end])
+        if total is None:
             continue
         # Compare to the precision actually printed by OSZICAR.
         target = history[step]["energy_ev"]
-        if abs(_number(total[1]) - target) > max(6e-6, abs(target)*6e-8):
-            continue
-        value = _number(summary[1])
-        if value < 0:
+        if abs(total - target) > max(6e-6, abs(target)*6e-8):
             continue
         if "optimizer_max_ev_per_ang" in history[step]:
             history[step]["optimizer_max_ev_per_ang"] = None
@@ -83,21 +130,22 @@ def _frames(text, history, moments=None):
                 segment = text[iterations[-1].start():following.start() if following else stop]
                 moments[str(step)] = _moment_totals(segment)
         if step == max(history):
-            yield block[:summary.end()]
+            yield block[:end]
 
 
 def ionic_history(osz, history_steps):
     history = {}
     for line in osz.splitlines(keepends=True):
-        item = re.match(r"^\s*(\d+)\s+F=\s*("+_NUMBER+r")\s+E0=", line)
-        if item and line.endswith("\n"):
+        item = ionic_footer(line)
+        if item:
+            step, energy, _ = item
+            if energy is None or not line.endswith("\n"):
+                history.clear()
+                continue
             mag = re.search(r"\bmag=\s*("+_NUMBER+r")\s*$", line)
-            step = int(item[1])
-            if step < 1:
-                raise ValueError("neb_step_invalid")
             if history and step != max(history)+1:
                 history.clear()
-            history[step] = dict(step=step, energy_ev=_number(item[2]),
+            history[step] = dict(step=step, energy_ev=energy,
                                  magnetization_mu_b=_number(mag[1]) if mag else None)
             if len(history) > history_steps:
                 del history[min(history)]

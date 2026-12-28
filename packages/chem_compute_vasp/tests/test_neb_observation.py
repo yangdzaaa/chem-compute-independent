@@ -165,7 +165,15 @@ def test_restart_does_not_inherit_old_force_or_accuracy():
         image = result.images[0]
         assert image.required_accuracy != "reached"
         assert image.max_force_ev_per_ang is None
+        assert image.local_moments == () and image.local_moments_status == "missing"
         assert result.status == "partial"
+
+
+def test_new_electronic_cycle_cannot_supply_final_ionic_energy():
+    text = OUTCAR + "Iteration 8( 1)\n free energy TOTEN = -10.5 eV\n energy(sigma->0) = -10.45\n"
+    image = parse_vasp_neb_observation(_request(outcar=_file("01", "OUTCAR", text))).images[0]
+    assert image.final_energy_ev is None and image.energy_sigma0_ev is None
+    assert "latest_cycle_energy_missing" in image.parser_blockers
 
 
 def test_neb_observation_keeps_snapshot_fatal_global_and_downgrades_image_attribution() -> None:
@@ -251,6 +259,47 @@ def test_neb_optimizer_force_does_not_replace_raw_cartesian_force():
         outcar=_file("01", "OUTCAR", text + "Iteration 8( 1)\n")
     )).images[0]
     assert image.neb_optimizer_max_force_ev_per_ang is None
+
+
+@pytest.mark.parametrize("damaged", ["******** eV", "-10.5 eV/atom", "-10.5D+*** eV", "-10.5"])
+def test_damaged_ionic_toten_cannot_use_equal_scf_energy(damaged):
+    text = "Iteration 7( 1)\n free energy TOTEN = -10.500000 eV\n" + OUTCAR.split("vasp.6.4.3\n")[1]
+    text = text.replace("-10.500000 eV\n magnetization", damaged+"\n magnetization")
+    result = parse_vasp_neb_observation(_request(outcar=_file("01", "OUTCAR", text)))
+    image = result.images[0]
+    assert result.status == "partial"
+    assert image.final_energy_ev is None and "latest_cycle_energy_missing" in image.parser_blockers
+    assert image.max_force_ev_per_ang == pytest.approx(.5)
+
+
+@pytest.mark.parametrize("invalid", ["0.5D+***", "0.5e", "0.5 0 0 0", "0.5_0", "NaN", "1e999"])
+def test_invalid_neb_force_cannot_shift_columns(invalid):
+    text = OUTCAR.replace("0.0 0.5\n total drift", f"0.0 {invalid}\n total drift")
+    image = parse_vasp_neb_observation(_request(outcar=_file("01", "OUTCAR", text))).images[0]
+    assert image.max_force_ev_per_ang is None
+    assert "outcar_tail_has_no_complete_force_block" in image.parser_blockers
+    assert image.final_energy_ev == -10.5
+
+
+def test_large_finite_force_keeps_its_scale_without_overflow():
+    text = OUTCAR.replace("0.0 0.5\n total drift", "0.0 1e200\n total drift")
+    image = parse_vasp_neb_observation(_request(outcar=_file("01", "OUTCAR", text))).images[0]
+    assert image.max_force_ev_per_ang == 1e200
+
+
+def test_neb_energy_agreement_does_not_establish_step_alignment():
+    text = OUTCAR.replace("vasp.6.4.3", "vasp.6.4.3\nIteration 8( 1)")
+    image = parse_vasp_neb_observation(_request(outcar=_file("01", "OUTCAR", text))).images[0]
+    assert "oszicar_outcar_step_mismatch" in image.parser_blockers
+
+
+@pytest.mark.parametrize("last", ["0.3 0.1", "**** 0.1", "0.3 -0.1", "0.3 1e999"])
+def test_only_one_complete_optimizer_summary_per_frame(last):
+    text = OUTCAR + "NEB: Tangent\n FORCES: max atom, RMS 0.0001 0.0001\n FORCES: max atom, RMS "+last+"\n"
+    image = parse_vasp_neb_observation(_request(outcar=_file("01", "OUTCAR", text))).images[0]
+    assert image.neb_optimizer_max_force_ev_per_ang is None
+    assert "neb_optimizer_summary_invalid" in image.parser_blockers
+    assert image.max_force_ev_per_ang == .5
 
 
 def test_neb_f_must_match_toten_even_if_sigma_zero_matches_instead():

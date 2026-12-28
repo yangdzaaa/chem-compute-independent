@@ -5,6 +5,7 @@ import json
 import math
 from collections.abc import Callable, Mapping
 from io import StringIO
+from itertools import pairwise
 from pathlib import PurePath
 from sys import float_info
 from typing import Protocol, TypedDict, TypeGuard
@@ -394,19 +395,33 @@ def _neb_gate_open(report: Mapping[str, object]) -> bool:
     )
 
 
+def _check_neb_source(report: Mapping[str, object]) -> None:
+    """Recheck the VASP electronic receipt before consuming the appended thermal data."""
+    from .lattice_kmc_model import digest
+
+    if "content_sha256" in report or report.get("contract_version") == "chem_compute_vasp.neb_barrier_qualification.v1":
+        # These three MCP extensions are added after the qualification is issued.
+        excluded = {"qualification_id", "content_sha256", "ts_frequency_input", "harmonic_barriers", "endpoint_comparison"}
+        checksum = report.get("content_sha256")
+        if (
+            not _outcar_digest(checksum)
+            or report.get("qualification_id") != f"vasp-neb-barrier-qualification.{checksum}"
+            or digest({k: v for k, v in report.items() if k not in excluded}) != checksum
+        ):
+            raise ValueError("neb_qualification_identity_mismatch")
+    if "energy_convention" in report and report["energy_convention"] not in ("toten", "sigma_to_zero"):
+        raise ValueError("neb_energy_convention_invalid")
+
+
+_NEB_PATH_FIELDS = ("image_ids", "absolute_energies_ev", "relative_energies_ev", "reaction_coordinates_angstrom")
+
+
 def _check_neb_image_path(report: Mapping[str, object]) -> bool:
     """Reconstruct the producer's discrete maximum when path data are present."""
     transition = report.get("transition_image_id")
     if not isinstance(transition, str) or not transition.strip():
         raise ValueError("neb_transition_image_id_required")
-    if "content_sha256" in report:
-        digest = report["content_sha256"]
-        if (
-            not _outcar_digest(digest)
-            or report["qualification_id"] != f"vasp-neb-barrier-qualification.{digest}"
-        ):
-            raise ValueError("neb_qualification_identity_mismatch")
-    if not any(k in report for k in ("image_ids", "absolute_energies_ev", "relative_energies_ev")):
+    if not any(k in report for k in _NEB_PATH_FIELDS):
         return False  # Compact historical receipts carry only the directional barriers.
     images = report.get("image_ids")
     if (
@@ -415,6 +430,14 @@ def _check_neb_image_path(report: Mapping[str, object]) -> bool:
         or len(set(images)) != len(images) or transition not in images[1:-1]
     ):
         raise ValueError("neb_image_path_identity_mismatch")
+    if "reaction_coordinates_angstrom" in report:
+        coordinates = report["reaction_coordinates_angstrom"]
+        if (
+            not isinstance(coordinates, (list, tuple)) or len(coordinates) != len(images)
+            or not all(map(_finite_number, coordinates)) or coordinates[0] != 0
+            or any(b <= a for a, b in pairwise(coordinates))
+        ):
+            raise ValueError("neb_reaction_coordinate_invalid")
     reference = None
     for key in ("absolute_energies_ev", "relative_energies_ev"):
         if key not in report:
@@ -479,6 +502,7 @@ def bind_neb(data):
         used_qualifications.add(qualification)
         if not _neb_gate_open(r):
             raise ValueError("neb_not_reviewable")
+        _check_neb_source(r)
         path_checked = _check_neb_image_path(r)
         h = r["harmonic_barriers"]
         if h["status"] != "review" or h.get("blockers"):
@@ -672,6 +696,7 @@ def bind_neb(data):
             status="review",
             qualification_id=qualification,
             transition_image_id=r["transition_image_id"],
+            energy_convention=r.get("energy_convention"),
             electronic_path_checked=path_checked,
             upstream_tst=tst,
             forward=h["forward"],
@@ -1065,7 +1090,8 @@ def review_periodic(data: object) -> dict[str, object]:
             or not data["system_ref"].strip()
         ):
             raise ValueError("reviewable_system_bound_NEB_receipt_required")
-        if any(k in report for k in ("image_ids", "absolute_energies_ev", "relative_energies_ev")):
+        _check_neb_source(report)
+        if any(k in report for k in _NEB_PATH_FIELDS):
             _check_neb_image_path(report)
         if all(k in report for k in ("reaction_energy_ev", "forward_barrier_ev", "reverse_barrier_ev")):
             delta = report["reaction_energy_ev"]

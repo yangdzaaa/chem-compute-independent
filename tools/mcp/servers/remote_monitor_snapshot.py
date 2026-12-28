@@ -1632,7 +1632,10 @@ def _band_scan_program():
         f"_ITER = re.compile({reader._ITER.pattern!r})",
         f"_FORCE = re.compile({reader._FORCE.pattern!r}, re.M)",
         f"_NUMBER = {reader._NUMBER!r}",
-        *(inspect.getsource(fn) for fn in (reader._number, reader._frames, reader.ionic_history)),
+        *(inspect.getsource(fn) for fn in (
+            reader._number, reader.ionic_footer, reader.frame_energy, reader.optimizer_summary,
+            reader.current_neb_run, reader._frames, reader.ionic_history,
+        )),
         _BAND_SCAN,
     ])
     return _compressed_reader(program, "timeout 15 python3 -I -")

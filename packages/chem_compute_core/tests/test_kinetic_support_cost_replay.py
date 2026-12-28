@@ -274,6 +274,43 @@ def test_periodic_parent_and_rate_consumer_reject_contradictory_neb(invoke, run)
     run(network(report), "neb_context_or_direction_mismatch")
 
 
+@pytest.mark.parametrize("change", [
+    {"reaction_coordinates_angstrom": [0, 1, .5]},
+    {"reaction_coordinates_angstrom": [0, .5]},
+    {"reaction_coordinates_angstrom": [False, .5, 1]},
+    {"energy_convention": "kJ/mol"},
+])
+def test_neb_declared_path_metadata_is_checked_before_rate_calculation(invoke, run, change):
+    report = path_receipt()
+    report.update(change)
+    assert periodic_parent(invoke, report)["status"] == "BLOCK"
+    run(network(report), "neb_")
+
+
+def test_neb_full_receipt_cannot_inherit_another_paths_digest(invoke, run):
+    import hashlib
+    import json
+
+    report = path_receipt()
+    report.update(contract_version="chem_compute_vasp.neb_barrier_qualification.v1",
+                  reaction_coordinates_angstrom=[0, .5, 1], energy_convention="toten",
+                  source_snapshot_id="band-A")
+    # The MCP appends thermal evidence after the electronic report is issued.
+    payload = {k: v for k, v in report.items() if k not in {"qualification_id", "harmonic_barriers", "endpoint_comparison"}}
+    checksum = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    report.update(content_sha256=checksum, qualification_id="vasp-neb-barrier-qualification." + checksum)
+    for update in ({"source_snapshot_id": "band-B"}, {"energy_convention": "sigma_to_zero"},
+                   {"reaction_coordinates_angstrom": [0, .4, 1]}, {"content_sha256": None}):
+        changed = {**report, **update}
+        assert periodic_parent(invoke, changed)["status"] == "BLOCK"
+        run(network(changed), "neb_qualification_identity_mismatch")
+    assert periodic_parent(invoke, report)["status"] == "ok"
+    rate = run(network(report))["rates"][-1]
+    assert rate["neb_evidence"]["energy_convention"] == "toten"
+    assert rate["neb_evidence"]["electronic_path_checked"]
+    assert rate["forward_barrier_ev"] == pytest.approx(.83)
+
+
 def test_neb_reverses_network_energies_not_source_identity(invoke, run):
     report = path_receipt()
     parent = periodic_parent(invoke, report)
