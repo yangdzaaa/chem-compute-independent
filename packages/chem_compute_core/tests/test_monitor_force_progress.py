@@ -70,6 +70,23 @@ def test_unbound_raw_only(tmp_path):
     assert row["force_mask_warning"] and row["raw_force_trend"]["label"] == "flat"
 
 
+def test_monitor_recent_values_follow_the_same_segment_as_the_slope(tmp_path):
+    from chem_compute_vasp.diagnostic_trends import bounded_progress_trends
+
+    root = _files(tmp_path)
+    text = (HEADER + "Iteration 2( 1)\n" + _step(.9)
+            + "Iteration 3( 1)\nIteration 4( 1)\n" + _step(.2)
+            + "Iteration 5( 1)\n" + _step(.1))
+    (tmp_path / "OUTCAR").write_text(text)
+    evidence = _read_convergence(root, [], background=True)
+    row = _row(root, _snapshot(root, evidence))
+    assert row["active_force_trend"]["recent_ev_per_ang"] == [.2, .1]
+    assert row["raw_force_trend"]["recent_ev_per_ang"] == [3, 3]
+    progress = bounded_progress_trends({"outcar_tail": text})
+    assert progress["recent_max_forces_ev_per_ang"] == [3, 3]
+    assert progress["force_trend"]["window_steps"] == 2
+
+
 def test_active_background_observation(tmp_path):
     root = _files(tmp_path)
     assert _read_convergence(root, [])["status"] == "not_ready"

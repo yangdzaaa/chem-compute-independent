@@ -273,7 +273,11 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_parse_outcar_summary",
-            description="Parse a bounded VASP OUTCAR completion and error summary.",
+            description=(
+                "Parse a bounded VASP OUTCAR completion and error summary. In force_history, "
+                "step counts complete force blocks and ionic_iteration is the reported ionic "
+                "step, omitted when unknown. Join SCF observations by ionic iteration within a run."
+            ),
             input_schema={
                 **object_schema(
                 {

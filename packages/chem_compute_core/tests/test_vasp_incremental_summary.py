@@ -17,6 +17,19 @@ def probe(kind, path, **kwargs):
     return result["result"]
 
 
+def test_incremental_force_series_preserves_pending_ionic_iteration(tmp_path):
+    path = tmp_path / "OUTCAR"
+    block = "TOTAL-FORCE\n-----\n0 0 0 0 0 1\n-----\n"
+    path.write_text("NIONS = 1\nIteration 12( 1)\n" + block + "Iteration 13( 1)\nIteration 14( 1)\n")
+    initial = probe("outcar_summary", path, persistent_cursor=True)
+    assert initial["force_history"][0]["ionic_iteration"] == 12
+    with path.open("a") as handle:
+        handle.write(block)
+    updated = probe("outcar_summary", path, persistent_cursor=True)
+    assert [(r["step"], r["ionic_iteration"]) for r in updated["force_history"]] == [(1, 12), (2, 14)]
+    assert probe("outcar_summary", path, persistent_cursor=True)["bytes_read"] == 0
+
+
 def test_incremental_outcar_waits_for_lines_and_complete_forces(tmp_path):
     path = tmp_path / "OUTCAR"
     path.write_text(

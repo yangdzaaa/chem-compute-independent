@@ -115,7 +115,10 @@ def _recent_forces(metrics: JsonDict, field: str) -> JsonDict | None:
     trend = _force_trend(history, field)
     if not trend:
         return None
-    return {"label": trend["label"], "recent_ev_per_ang": [row[field] for row in history]}
+    return {
+        "label": trend["label"],
+        "recent_ev_per_ang": [row[field] for row in history[-trend["window_steps"]:]],
+    }
 
 
 def _force_summary(metrics: JsonDict, values: JsonDict) -> JsonDict:

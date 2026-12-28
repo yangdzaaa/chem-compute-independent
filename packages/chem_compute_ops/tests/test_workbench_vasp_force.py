@@ -29,6 +29,20 @@ def _figures(payload):
     ]
 
 
+def test_workbench_force_series_separates_missing_ionic_iterations(tmp_path):
+    rows = [
+        {"step": index, "ionic_iteration": step, "max_force_ev_per_ang": 0.5}
+        for index, step in enumerate((11, 12, 14, 15, 1), 1)
+    ]
+    path = record_project_operation_result(
+        project_root=tmp_path, task_id="relax", engine="vasp", action="analyze", result=_result(rows),
+    )
+    for figure in _figures(json.loads(path.read_text())):
+        assert figure["x_axis_label"] == "离子步号"
+        assert [[p["x"] for p in s["points"]] for s in figure["series"]] == [[11, 12], [14, 15], [1]]
+        assert "完整力块 3" in figure["series"][1]["points"][0]["label"]
+
+
 def test_force_history_is_source_bound_and_keeps_observation_boundary(tmp_path):
     path = record_project_operation_result(
         project_root=tmp_path,

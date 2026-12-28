@@ -13,6 +13,34 @@ def block(*forces):
     )
 
 
+def test_force_series_keeps_block_ordinals_and_breaks_trends_at_missing_iterations(tmp_path):
+    from chem_compute_vasp.diagnostic_trends import summarize_output_trends
+
+    outcar = tmp_path / "OUTCAR"
+    outcar.write_text(
+        "NIONS = 1\nIteration 12( 1)\n" + block((9, 0, 0))
+        + "Iteration 13( 1)\nIteration 13(135)\nIteration 14( 1)\n" + block((2, 0, 0))
+        + "Iteration 15( 1)\n" + block((1, 0, 0))
+    )
+    for metrics in (stream_outcar_summary(outcar), parse_force_metrics(outcar.read_text())):
+        rows = metrics["force_history"]
+        assert [r["step"] for r in rows] == [1, 2, 3]
+        assert [r["ionic_iteration"] for r in rows] == [12, 14, 15]
+        trend = summarize_output_trends(metrics, None)["raw_force_trend"]
+        assert trend["window_steps"] == 2
+        assert trend["theil_sen_slope_ev_per_ang_per_step"] == -1
+
+
+def test_force_series_does_not_invent_or_reuse_an_ionic_iteration():
+    sample = block((1, 0, 0))
+    text = ("Iteration 7( 1)\n" + sample + sample
+            + "Iteration 8( 1)\nvasp.6.4\n" + sample
+            + "Iteration 1( 1)\nTOTAL-FORCE\n---\n" + sample)
+    history = parse_force_metrics(text)["force_history"]
+    assert history[0]["ionic_iteration"] == 7
+    assert all("ionic_iteration" not in row for row in history[1:])
+
+
 def test_hessian_subspace_uses_cartesian_flags_even_for_direct_coordinates():
     from chem_compute_vasp.force_metrics import check_hessian_subspace
 

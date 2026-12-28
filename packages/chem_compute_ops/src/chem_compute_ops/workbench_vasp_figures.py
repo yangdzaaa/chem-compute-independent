@@ -50,16 +50,23 @@ def _vasp_force_figures(
     )
     segments: list[list[tuple[int, int, Any]]] = []
     current: list[tuple[int, int, Any]] = []
+    use_iterations = bool(history) and all(
+        isinstance(row, Mapping)
+        and type(row.get("ionic_iteration")) is int
+        and row["ionic_iteration"] > 0
+        for row in history
+    )
     previous = None
     for index, row in enumerate(history):
-        step = row.get("step") if isinstance(row, Mapping) else None
-        if type(step) is not int or step <= 0:
+        ordinal = row.get("step") if isinstance(row, Mapping) else None
+        if type(ordinal) is not int or ordinal <= 0:
             if current:
                 segments.append(current)
                 current = []
             previous = None
             continue
-        if previous is not None and step <= previous:
+        step = row["ionic_iteration"] if use_iterations else ordinal
+        if previous is not None and (step != previous + 1 or ordinal <= current[-1][2]["step"]):
             segments.append(current)
             current = []
         current.append((index, step, row))
@@ -79,8 +86,10 @@ def _vasp_force_figures(
         "OUTCAR完整TOTAL-FORCE块的逐步力观察（解析版本 chem.compute.vasp.outcar-force-history.v1）；"
         "不代表收敛合格、科学资格或论文结论\uff1b"
         "仅保留已完成力块的最大力\uff0c活动自由度最大力按解析器提供的约束摘要记录。"
-        "缺失值留空\uff0c步号不递增或无效处断段\uff0c不排序、不补值、不自动判定失败。"
+        "缺失值留空，步号不连续或无效处断段，不排序、不补值、不自动判定失败。"
     )
+    if segments and not use_iterations:
+        note += "未能逐块核实离子步号，横轴按完整力块顺序显示。"
     if not segments:
         note += "本次快照未获得已绑定来源的有效完整力块\uff0c不能沿用旧曲线。"
     figures = []
@@ -95,7 +104,7 @@ def _vasp_force_figures(
                 figure_type="convergence_curve",
                 chart_type="line",
                 title=f"VASP · {task_id} · {title}",
-                x_axis_label="完整力块顺序号",
+                x_axis_label="离子步号" if use_iterations else "完整力块顺序号",
                 y_axis_label=label,
                 y_axis_unit="eV/Å",
                 data_note=note,
@@ -113,7 +122,8 @@ def _vasp_force_figures(
                                 point_id=_stable_id(f"force:{task_id}:{key}:{index}"),
                                 x=step,
                                 y=finite(row.get(field)),
-                                label=f"完整力块 {index + 1} · 序号 {step}",
+                                label=(f"完整力块 {row['step']} · 离子步 {step}" if use_iterations
+                                       else f"完整力块 {index + 1} · 序号 {step}"),
                                 source_ref=source,
                             )
                             for index, step, row in segment

@@ -632,10 +632,12 @@ def local_vasp_status(args, base, delegate, resolve_path):
         else "继续观察完整的电子循环与离子步。",
     )
     if args.get("receipt_detail") != "full":
+        from chem_compute_vasp.diagnostic_trends import contiguous_force_window
+
         history = result["progress"].pop("force_history", [])
         result["progress"]["recent_active_forces_ev_per_ang"] = [
             row["active_max_force_ev_per_ang"]
-            for row in history[-5:]
+            for row in contiguous_force_window(history[-5:])
             if row.get("active_max_force_ev_per_ang") is not None
         ]
     return result

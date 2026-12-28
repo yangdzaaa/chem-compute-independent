@@ -24,7 +24,7 @@ from chem_compute_vasp.text_output import outcar_collector
 _HISTORY = 12
 _CACHE_LOCK = Lock()
 _CHECKPOINT_LIMIT = 4 * 1024 * 1024
-_CHECKPOINT_VERSION = "vasp-live-log-v11"
+_CHECKPOINT_VERSION = "vasp-live-log-v12"
 _NUMBER = r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?)"
 _ELECTRONIC_ROW = re.compile(
     rf"^\s*(?:DAV|RMM|CG)\s*:\s*(\d+)\s+{_NUMBER}\s+{_NUMBER}\s+{_NUMBER}(?=\s|$)"

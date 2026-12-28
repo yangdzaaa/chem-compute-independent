@@ -4,6 +4,8 @@
 
 ## 增量巡检与活动力
 
+在 `force_history` 中，`step` 是完整受力块顺序号，`ionic_iteration` 是 OUTCAR 明示的离子步号。某一步可能只有电子迭代，没有完整力表。跨文件核对时先确认是同一次运行，再按离子步号匹配，缺步留空。步号未知时保留受力读数，勿按行号关联 SCF。力趋势只比较最近一段连续记录，不能用早期 SCF 异常直接决定取消。
+
 For monitoring a growing local OUTCAR or OSZICAR, use `vasp_parse_outcar_summary` or `vasp_parse_oszicar` with `incremental=true`. Check `read_strategy`, pending lines and the latest complete frame. Prefix checks are sampled on growth and history is bounded to 12 steps. Use full verified parsing for qualification. To collect a new snapshot via `remote_transfer_get`, set `incremental=true` and optionally pass `previous_local_path` under the allowed local root. Use a new destination with the same filename. Check `snapshot_current` and source changes before interpreting the result.
 
 ```json mcp=vasp_parse_outcar_summary case=local_progress

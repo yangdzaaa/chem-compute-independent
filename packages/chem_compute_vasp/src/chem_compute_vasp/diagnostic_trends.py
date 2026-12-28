@@ -94,6 +94,7 @@ def bounded_progress_trends(item: dict[str, Any]) -> dict[str, Any]:
             else "outcar_force_summary",
         )
     trends = summarize_output_trends(forces, {"ionic_steps": steps})
+    history = contiguous_force_window(history[-5:])
     if len(history) >= 2:
         result["recent_max_forces_ev_per_ang"] = [
             row["max_force_ev_per_ang"] for row in history[-5:]
@@ -166,10 +167,22 @@ def summarize_output_trends(
     }
 
 
+def contiguous_force_window(samples: Sequence[dict[str, Any]]) -> Sequence[dict[str, Any]]:
+    """Keep the latest continuous run. Headerless logs retain force-block order."""
+    for index in range(len(samples) - 1, 0, -1):
+        previous = samples[index - 1].get("ionic_iteration")
+        current = samples[index].get("ionic_iteration")
+        if previous is None and current is None:
+            continue
+        if type(previous) is not int or type(current) is not int or current != previous + 1:
+            return samples[index:]
+    return samples
+
+
 def _force_trend(
     history: Sequence[dict[str, Any]], force_field: str
 ) -> dict[str, Any] | None:
-    samples = history[-30:]
+    samples = contiguous_force_window(history[-30:])
     if not samples:
         return None
     recent = [sample[force_field] for sample in samples]

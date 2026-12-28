@@ -15,7 +15,11 @@ from chem_compute_vasp.calculation_analysis import (
     incar_values,
     variable_cell,
 )
-from chem_compute_vasp.diagnostic_trends import latest_outcar_segment, summarize_output_trends
+from chem_compute_vasp.diagnostic_trends import (
+    contiguous_force_window,
+    latest_outcar_segment,
+    summarize_output_trends,
+)
 from chem_compute_vasp.monitor_convergence import EVIDENCE_SCHEMA, assess_monitor_convergence
 from chem_compute_vasp.text_output import outcar_collector
 from chem_compute_vasp.walltime_monitor import parse_slurm_duration
@@ -276,7 +280,7 @@ def inspect_job(
     if not raw_trend and source == "last_complete_total_force":
         raw_trend = trend
     if active is not None and history:
-        recent = [r["active_max_force_ev_per_ang"] for r in history[-5:]]
+        recent = [r["active_max_force_ev_per_ang"] for r in contiguous_force_window(history[-5:])]
         source = "projected_active_atoms"
         # A raw or pre-restart series cannot diagnose a stall in the active suffix.
         detail_trend = trends["active_force_trend"]

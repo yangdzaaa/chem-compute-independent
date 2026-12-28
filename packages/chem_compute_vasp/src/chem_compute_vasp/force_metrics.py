@@ -23,6 +23,8 @@ class ForceMetrics:
         self.rows: list[tuple[float, float, float]] | None = None
         self.last: list[tuple[float, float, float]] | None = None
         self.steps = 0
+        self.pending_iteration: int | None = None
+        self.block_iteration: int | None = None
         self.peak: float | None = None
         self.summary_force: float | None = None
         self.atom_count = len(self.mask) if self.mask else None
@@ -84,6 +86,7 @@ class ForceMetrics:
             self.history.append(
                 {
                     "step": self.steps,
+                    **({"ionic_iteration": self.block_iteration} if self.block_iteration is not None else {}),
                     "max_force_ev_per_ang": value,
                     "max_force_atom_1based": values.index(value) + 1,
                     "active_max_force_ev_per_ang": max(active) if active else None,
@@ -107,6 +110,13 @@ class ForceMetrics:
             start = end
 
     def consume_line(self, line: str) -> None:
+        # A cycle can end without a force table. Bind the marker once, at the
+        # table header, independently of the ordinal of complete force blocks.
+        if "Iteration" in line:
+            marker = re.search(r"\bIteration\s+(\d{1,12})\(\s*\d+\)", line)
+            self.pending_iteration = (int(marker[1]) or None) if marker else None
+        elif "vasp." in line and re.match(r"^\s*vasp\.\d", line):
+            self.pending_iteration = None
         if "NIONS" in line:
             count = re.search(r"\bNIONS\s*=\s*(\d+)", line)
             if count:
@@ -132,6 +142,7 @@ class ForceMetrics:
                     self.lattice, self.cell_rows = self.cell_rows, None
         if "TOTAL-FORCE" in line.upper():
             # A new header cannot complete a truncated previous block.
+            self.block_iteration, self.pending_iteration = self.pending_iteration, None
             self.rows = []
             self.positions = []
             self.latest_complete = False
