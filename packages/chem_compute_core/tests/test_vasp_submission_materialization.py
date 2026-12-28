@@ -191,6 +191,19 @@ def _never_publish(monkeypatch):
     monkeypatch.setattr(SqliteDurableStateStore, "__init__", readonly_only)
 
 
+def test_materialization_without_local_scope_never_opens_submission(schema_case, monkeypatch):
+    monkeypatch.setattr(
+        schema_case.materializer,
+        "build_vasp_submission_output_source",
+        lambda *a, **kw: pytest.fail("missing scope opened original source"),
+    )
+    payload = dict(schema_case.materialize_payload)
+    del payload["materialization_project_lease_path"]
+    result = _call(schema_case, payload)
+    _assert_blocked(result)
+    _assert_no_payload_writes(result)
+
+
 def test_original_service_materialization_tool_is_discoverable():
     server = load_chem_mcp_server()
     module = import_module("servers.vasp_submission_materialization")

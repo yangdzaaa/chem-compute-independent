@@ -34,6 +34,39 @@ def test_server_reclaims_only_owned_paths_after_exit(tmp_path, monkeypatch):
     assert not list(tmp_path.glob("chem-mcp-project-*"))
 
 
+def test_source_coverage_preserves_completed_calls_before_forced_exit(tmp_path, monkeypatch):
+    import ast
+
+    from _mcp_test_helpers import ROOT, call_mcp_tool, initialize_mcp, start_mcp_server
+    from coverage import CoverageData
+
+    monkeypatch.delenv("CHEM_COMPUTE_TEST_PORTABLE_ROOT", raising=False)
+    monkeypatch.setenv("CHEM_COMPUTE_TEST_MCP_COVERAGE_DIR", str(tmp_path))
+    (tmp_path / "phonopy.yaml").write_text("frequency: -0.2\nfrequency: 1.3\n")
+    (tmp_path / "wannier90.win").write_text("num_wann = 4\n")
+    (tmp_path / "wannier90.wout").write_text("Total spread 10.5\n")
+    process = start_mcp_server("electronic-post")
+    try:
+        initialize_mcp(process)
+        args = {"workdir": str(tmp_path)}
+        first = call_mcp_tool(process, "phonopy_run_and_parse", dict(args, parse_only=True), 1)
+        second = call_mcp_tool(process, "wannier90_postprocess_check", args, 2)
+    finally:
+        process.kill()
+        process.wait()
+    assert first["summary"]["imaginary_mode_count"] == 1
+    assert second["summary"]["total_spread"] == 10.5
+    shard, = tmp_path.glob(".coverage.*")
+    data = CoverageData(basename=str(shard))
+    data.read()
+    source = ROOT / "tools/mcp/servers/electronic_post.py"
+    hits = set(data.lines(str(source)) or ())
+    functions = {node.name: node for node in ast.parse(source.read_bytes()).body
+                 if isinstance(node, ast.FunctionDef)}
+    for name in ("parse_phonopy_summary", "parse_wannier_summary"):
+        assert functions[name].body[0].lineno in hits
+
+
 def test_source_has_one_unified_mcp_wrapper() -> None:
     wrapper_root = Path(__file__).parents[3] / "tools" / "mcp" / "wrappers"
     wrapper_names = {

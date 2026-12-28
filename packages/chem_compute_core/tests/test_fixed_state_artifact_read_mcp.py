@@ -423,6 +423,8 @@ def test_failed_transport_output_does_not_release_unverified_payload_in_error(by
     [
         "publication",
         "revocation",
+        "execution_mode",
+        "inspection_root",
         "original_collection",
         "output_artifact",
         "output_collection",
@@ -452,6 +454,15 @@ def test_drift_during_byte_transport_does_not_release_content(byte_case, monkeyp
                 path.write_bytes(path.read_bytes() + b" ")
             elif fault == "revocation":
                 _change(c["base"]["lease"], revoked_at=datetime.now(UTC).isoformat())
+            elif fault == "execution_mode":
+                from servers import ml_state_artifact_read as reader
+
+                monkeypatch.setattr(reader, "active_execution_mode", lambda: reader.ExecutionMode.CONTROLLED)
+            elif fault == "inspection_root":
+                from servers import ml_state_inspection
+
+                root = Path(c["base"]["config"].project_root)
+                monkeypatch.setattr(ml_state_inspection, "resolve_project_root", lambda _: root.parent)
             elif fault == "original_collection":
                 with closing(
                     sqlite3.connect(c["read_payload"]["runtime"]["runner_database_path"])

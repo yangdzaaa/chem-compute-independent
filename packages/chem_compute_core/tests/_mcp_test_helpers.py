@@ -535,6 +535,18 @@ def _launch_server(server, env_overrides, fixture_evidence_root, owned: ExitStac
             str(ROOT / "tools" / "mcp"),
             server,
         ]
+    if portable is None and env.get("CHEM_COMPUTE_TEST_MCP_COVERAGE_DIR"):
+        # The source fixture is often killed immediately after a response.
+        # Keep the installed launcher and ordinary test commands untouched.
+        probe = Path(__file__).with_name("_mcp_coverage.py").resolve()
+        prelude = f"import runpy; runpy.run_path({str(probe)!r}); "
+        if command[1] == "-c":
+            command[2] = prelude + command[2]
+        else:
+            command[1:1] = [
+                "-c",
+                prelude + "import sys; sys.argv.pop(0); runpy.run_path(sys.argv[0], run_name='__main__')",
+            ]
     process = _FixtureServer(
         command,
         stdin=subprocess.PIPE,

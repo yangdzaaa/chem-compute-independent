@@ -113,6 +113,30 @@ PY
 3. 将本轮实测与仅历史命中分开。内容相同且配置可比的历史命中可用于累计统计，不能证明当前行为。比较修改过的文件时按差异对齐保留行，单列旧缺口补齐、原有命中丢失、新增或改写的漏行、删除及无法对齐的行。不得把删除行、缩小口径、跳过用例或放宽断言算成补测。
 4. 同一套件不再命中目标缺口时，检查未进入的条件、数据依赖、子进程和版本。换用能触发该路径的样本或恢复场景。不可达或仅特定平台可达的路径给出依据，保留未验证范围。验收同时说明真实业务结果和剩余风险。
 
+#### 源码 MCP 子进程的覆盖率
+
+通过 `start_mcp_server` 测试时，客户端收到响应后可能立即强制退出子进程，常规退出钩子来不及保存数据。需要统计这类调用时，在原回归命令上启用下列选项。不要为补采数据再跑一遍全仓。目录应在仓外且每批独立，所有并行进程结束后再合并。
+
+```bash
+(
+  set -e
+  work=$(mktemp -d /tmp/cc.XXXXXXXX)
+  printf '验证目录 %s\n' "$work"
+  export TMPDIR="$work" CHEM_COMPUTE_EVIDENCE_ROOT="$work/evidence"
+  export CHEM_COMPUTE_TEST_MCP_COVERAGE_DIR="$work/mcp" COVERAGE_FILE="$work/.coverage"
+  mkdir "$CHEM_COMPUTE_EVIDENCE_ROOT" "$CHEM_COMPUTE_TEST_MCP_COVERAGE_DIR"
+  ~/.local/bin/chem-compute-test -q -o cache_dir="$work/cache" \
+    packages/chem_compute_core/tests/test_electronic_spectra.py::test_source_mcp_prepares_and_reuses_followups
+  python="$HOME/Python/environments/main-py312/bin/python"
+  "$python" -m coverage combine --keep "$CHEM_COMPUTE_TEST_MCP_COVERAGE_DIR"
+  "$python" -m coverage report --include='*/servers/electronic_post.py'
+)
+```
+
+每个源码服务进程在工具处理函数返回时保存一份累计分片。若子进程已启用覆盖采集，沿用其路径过滤规则。合并时保持 `COVERAGE_FILE` 的文件名为 `.coverage`，目录可以不同。已有同版本的父进程数据时加 `--append`。此选项不改变安装版启动器、普通测试或强制退出方式。无工具调用、响应前崩溃和外部求解器内部执行均不能据此认定已验证。采集会增加耗时，性能对照应关闭采集。
+
+#### 本机聚焦测试
+
 以下本机示例用本地命令替身检查 Slurm 批量读取，输出单个模块的缺失行。它不接触集群，也不代表全仓覆盖率。需要定位单个失败时，可将测试文件替换为对应的 pytest 节点。
 
 ```bash

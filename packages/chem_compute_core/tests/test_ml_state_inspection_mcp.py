@@ -374,6 +374,24 @@ def test_all_paths_admitted_before_source_or_queue_read(
     assert result["result_status"] == "blocked", result
 
 
+def test_pinned_group_rejects_duplicate_tasks_and_bounds_distinct_dependencies():
+    from types import SimpleNamespace
+
+    load_chem_mcp_server()
+    from servers.ml_state_inspection import _pinned_admission, _state_group_ids
+
+    with pytest.raises(ValueError, match="request schema"):
+        _pinned_admission({"admission_request": {}})
+    task = SimpleNamespace(task_id="selected", depends_on_task_ids=["d0"] * 2)
+    with pytest.raises(ValueError, match="must be unique"):
+        _state_group_ids([task, task])
+    task.depends_on_task_ids.extend(f"d{i}" for i in range(1, 999))
+    assert _state_group_ids([task])[1] == ["selected", *(f"d{i}" for i in range(999))]
+    task.depends_on_task_ids.append("extra")
+    with pytest.raises(ValueError, match="task budget"):
+        _state_group_ids([task])
+
+
 def test_controlled_mode_stops_before_handling_arguments(monkeypatch):
     load_chem_mcp_server()
     from chem_compute_core.execution_mode import ExecutionMode
