@@ -1795,6 +1795,71 @@ def _adopt_twice(args, rows):
     assert batch({**request, "limit": 1})["tasks"][0]["status"] == "blocked"
 
 
+@pytest.mark.parametrize("fault", [{"timed_out": True}, {"exit_code": 1}, {"exit_code": False},
+                                   {"stderr_truncated": True}, {"failure_class": "ssh_transport"},
+                                   {"blockers": ["probe_failed"]}, None])
+def test_adoption_requires_complete_unambiguous_receipt(project, fault):
+    _, args, _ = project
+    path = args["remote_workdir"]
+    data = f"OWNER=me\nWORKDIR={path}\nSCHEDULER_WORKDIR={path}\nSOURCE=squeue\n123|me|{path}|PENDING\n"
+    reply = None if fault is None else {"status": "completed", "stdout": data, **fault}
+    result = tool("adopt", lambda **kw: reply)({**args, "job_id": "123", "execute": True})
+    assert result["status"] == "blocked" and not result.get("task_record_ref")
+
+
+def test_reused_job_number_must_match_supplied_receipt(project):
+    _, args, _ = project
+    path = args["remote_workdir"]
+    stamp = "2026-03-01T09:00:00"
+    data = f"OWNER=me\nWORKDIR={path}\nSCHEDULER_WORKDIR={path}\nSOURCE=squeue\n123|me|{path}|PENDING|"
+    observed = {"status": "completed", "stdout": data + stamp}
+    adopt = tool("adopt", lambda **kw: observed)
+    request = {**args, "job_id": "123", "execute": True, "expected_job_identity": {"submit_time": stamp}}
+    for wrong in ({"owner": "other"}, {"submit_time": "2025-03-01T09:00:00"}, {"sluid": "old"}):
+        result = adopt({**request, "expected_job_identity": wrong})
+        assert result["status"] == "blocked"
+        assert result["identity_conflicts"] == list(wrong)
+    assert adopt(request)["status"] == "adopted"
+    observed["stdout"] = data + "2026-03-02T09:00:00"
+    assert adopt(request)["status"] == "blocked"
+    assert adopt({**request, "expected_job_identity": {"owner": "me"}})["status"] == "blocked"
+    observed["stdout"] = data + stamp
+    assert adopt(request)["status"] == "already_adopted"
+
+
+def test_adoption_remembers_only_explicit_checked_lease_and_revalidates(project):
+    from chem_compute_ops.project_task_store import hydrate_task
+    from servers.authorization import (
+        authorization_create_project_lease,
+        authorization_revoke_project_lease,
+    )
+
+    _, args, _ = project
+    path = args["remote_workdir"]
+    data = f"OWNER=me\nWORKDIR={path}\nSCHEDULER_WORKDIR={path}\nSOURCE=squeue\n123|me|{path}|RUNNING|2026-04-01T09:30:11"
+    adopt = tool("adopt", lambda **kw: {"status": "completed", "stdout": data})
+    lease = authorization_create_project_lease({
+        **args, "engines": ["vasp"], "allowed_operations": ["collect"],
+        "resource_budget": "nodes<=1; ntasks<=2", "walltime_budget": "00:02:00",
+        "ttl_seconds": 600,
+    })
+    request = {**args, "job_id": "123", "execute": True, "inherit_lease_for": "collect"}
+    assert adopt(request)["blockers"] == ["explicit_project_lease_required"]
+    request["project_lease_path"] = lease["lease_path"]
+    assert adopt({**request, "inherit_lease_for": "cancel"})["status"] == "blocked"
+    assert hydrate_task(args)[1] is None
+    result = adopt(request)
+    assert result["status"] == "adopted", result
+    assert result["history_is_authorization"] is False
+    assert adopt(request)["status"] == "already_adopted"
+    restored, _ = hydrate_task({"project_root": args["project_root"], "task_id": args["task_id"]})
+    assert restored["lease_id"] == result["lease_id"] and restored["project_lease_path"] == lease["lease_path"]
+    assert "project_lease_path" not in hydrate_task({**args, "lease_id": "other"})[0]
+    assert "lease_id" not in hydrate_task({**args, "project_lease_path": "/other"})[0]
+    authorization_revoke_project_lease({**args, "lease_path": lease["lease_path"], "reason": "test"})
+    assert "project_lease_revoked" in adopt(request)["blockers"]
+
+
 def test_adoption_write_failure_preserves_verified_job(project, monkeypatch):
     import project_vasp
 

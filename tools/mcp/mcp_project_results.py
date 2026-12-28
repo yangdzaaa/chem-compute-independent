@@ -117,6 +117,16 @@ def _project_facade_collect(arguments: JsonDict) -> JsonDict:
 
 
 def chem_compute_project_analyze(arguments: JsonDict) -> JsonDict:
+    checks = arguments.get("trajectory_checks", {})
+    if "trajectory_checks" in arguments:
+        fields = {"bonds", "adsorbate_indices_1based", "surface_normal"}
+        if (arguments.get("engine") != "vasp" or not isinstance(arguments.get("local_outputs"), dict)
+                or arguments.get("analysis_kind") not in (None, "output", "convergence")
+                or not isinstance(checks, dict) or not checks or set(checks) - set(arguments["local_outputs"])
+                or fields.intersection(arguments)
+                or any(not isinstance(row, dict) or not row or set(row) - fields for row in checks.values())):
+            return {"status": "blocked", "blockers": ["trajectory_checks_require_scoped_vasp_outputs"],
+                    "execution_performed": False}
     if "local_outputs" not in arguments:
         return _analyze_one(arguments)
     engine = arguments.get("engine")
@@ -175,12 +185,14 @@ def chem_compute_project_analyze(arguments: JsonDict) -> JsonDict:
         return dict(base, status="blocked", blockers=["batch_per_task_override_not_allowed"])
     workers = min(len(outputs), arguments.get("max_workers", 1))
     base["max_workers"] = workers
-    common = {k: v for k, v in arguments.items() if k not in {"local_outputs", "run_id", "max_workers"}}
+    common = {k: v for k, v in arguments.items()
+              if k not in {"local_outputs", "run_id", "max_workers", "trajectory_checks"}}
     # Resolve all paths before the first task write. Each child still goes through
     # the ordinary project authorization, context checks, snapshots and recording.
     for task, raw in outputs.items():
         path = None
         child = dict(common, task_id=task, backend="local", receipt_detail="full", execute=execute)
+        child.update(checks.get(task, {}))
         root, _, _, error = _project_facade_project_and_task(child)
         if not error:
             path, error = _project_facade_resolve_local_path(raw, project_root=root, field=field)

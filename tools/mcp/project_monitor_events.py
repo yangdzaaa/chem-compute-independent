@@ -100,7 +100,10 @@ def _force_observation(job: JsonDict, item: JsonDict, outcar: str, evidence: Jso
         and isinstance(evidence.get("forces"), dict)
     ):
         values = evidence.get("force_parameters") or incar_values((evidence.get("input_texts") or {}).get("INCAR", ""))
-        return _force_summary(evidence["forces"], {**values, **(evidence.get("ionic_settings") or {})})
+        summary = _force_summary(evidence["forces"], {**values, **(evidence.get("ionic_settings") or {})})
+        if isinstance(evidence.get("recent_scf"), dict):
+            summary["recent_scf"] = evidence["recent_scf"]
+        return summary
     try:
         raw = parse_force_metrics(latest_outcar_segment(outcar)[0])
     except ValueError:
@@ -328,6 +331,19 @@ def _progress_events(state, snapshot, summary, add):
             continue
         previous = previous_progress.get(job) or {}
         same_allocation = bool(previous) and progress["allocation_epoch"] == previous.get("allocation_epoch")
+        review = progress.get("recent_scf") or {}
+        failures = review.get("trailing_failed_streak")
+        if (type(failures) is int and failures >= 2 and progress.get("allocation_epoch")
+                and type(review.get("last_ionic_iteration")) is int):
+            first = review["last_ionic_iteration"] - failures + 1
+            prior = previous.get("recent_scf") or {}
+            last = prior.get("last_ionic_iteration")
+            continuing = (same_allocation and type(last) is int and first <= last <= review["last_ionic_iteration"]
+                          and type(prior.get("trailing_failed_streak")) is int and prior["trailing_failed_streak"] >= 2)
+            if not continuing:
+                add("scf_consecutive_failures", "warning", f"{job}:{progress['allocation_epoch']}:{first}",
+                    {"job_id": job, "first_observed_iteration": first, "failed_cycles": failures,
+                     "recommended_action": "review_electronic_settings_spin_and_structure", "advisory_only": True})
         band = progress.get("neb_progress") or {}
         if band.get("image_sequence_verified") and same_allocation and progress.get("allocation_epoch"):
             from chem_compute_vasp.neb_progress import advancement

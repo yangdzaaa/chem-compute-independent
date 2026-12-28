@@ -62,10 +62,9 @@ def _event_context(action: Any, arguments: dict[str, Any], result: dict[str, Any
         # scientific_spec, which contributes to the calculation identity.
         request = {key: value for key, value in request.items() if key != "scientific_spec"}
     previous_context = tasks._restored_context(previous)
-    context = {
-        **previous_context,
-        **{key: request[key] for key in tasks.CONTEXT_FIELDS if request.get(key) is not None},
-    }
+    context = tasks.merge_task_context(
+        previous_context, {key: request[key] for key in tasks.CONTEXT_FIELDS if request.get(key) is not None}
+    )
     if previous.get("preparation_plan") and (
         action == "submit_intent"
         or (action == "prepare" and result.get("blockers"))
@@ -436,6 +435,8 @@ def _history_values(record: Any, previous: Any, arguments: dict[str, Any], resul
             record["event_id"]: {
                 "recorded_at_ns": record["recorded_at_ns"],
                 "note": result["note"],
+                **({"labels": result["labels"], "label_binding": tasks.label_binding(record)}
+                   if result.get("labels") else {}),
                 "evidence_refs": result.get("evidence_refs", []),
                 "codex_thread_id": thread_id,
             },
@@ -594,6 +595,17 @@ def _save_task_event_locked(
                         same_attempt=same_attempt)
     _analysis_values(record, previous, result, action=action, same_calculation=same_attempt)
     _qualification_values(record, previous, result, same_calculation=same_attempt)
+    if action == "assess":
+        if (context.get("engine") == "vasp" and result.get("original_species_status") == "changed"
+                and record.get("output_identity")):
+            record["species_change"] = {
+                "calculation_id": record["calculation_id"], "analysis_id": record.get("analysis_id"),
+                "input_identity": tasks._safe_input_identity(record),
+                "output_identity": safe_file_identity(record["output_identity"]),
+                "event_id": record["event_id"],
+            }
+    elif same_attempt and tasks._assessment_matches_record(record, previous.get("species_change")):
+        record["species_change"] = deepcopy(previous["species_change"])
     if (
         same_calculation
         and job_ids

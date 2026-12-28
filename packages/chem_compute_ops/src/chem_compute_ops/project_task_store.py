@@ -629,6 +629,76 @@ def analysis_metrics(receipt: JsonDict) -> JsonDict:
     return metrics
 
 
+def label_binding(record: JsonDict) -> str | None:
+    if record.get("calculation_id"):
+        return str(record["calculation_id"])
+    if record.get("analysis_id") and record.get("output_identity"):
+        data = [record["analysis_id"], record["output_identity"]]
+        return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+    return None
+
+
+def task_review(record: JsonDict, *, replay: bool = False) -> JsonDict:
+    """Review only evidence bound to this calculation. Never authorize a transition here."""
+    context = record.get("context") or {}
+    supplements = (record.get("supplements") or {}).values()
+    labels = {}
+    binding = label_binding(record) if supplements else None
+    for note in sorted(supplements, key=lambda item: item.get("recorded_at_ns", 0)):
+        if binding and note.get("label_binding") == binding:
+            labels.update(note.get("labels") or {})
+    review: JsonDict = {"labels": labels, "task_family": context.get("task_family"),
+                        "source_rechecked": False}
+    bound = _bound_analysis(record)
+    analysis = (bound or {}).get("analysis_result") or {}
+    diagnostic = analysis.get("diagnostic_summary") or {}
+    flags = []
+    if record.get("submission_uncertain"):
+        flags.append("reconcile")
+    if record.get("incomplete_collection"):
+        flags.append("partial_collection")
+    evidence = (record.get("operation_results") or {}).get("assess") or {}
+    if (_assessment_matches_record(record, record.get("species_change"))
+            or (record.get("action") == "assess" and evidence.get("original_species_status") == "changed")):
+        flags.append("species_changed")
+        review["retain_original_label"] = False
+    if diagnostic.get("pairs_outside_at_last_frame"):
+        flags.append("distance_outside")
+    elif diagnostic.get("pairs_ever_outside"):
+        flags.append("distance_excursion")
+    if diagnostic.get("pairs_unobserved_at_last_frame") or diagnostic.get("frame_discontinuities"):
+        flags.append("incomplete_trajectory")
+    if diagnostic.get("last_frame_scf") == "failed":
+        flags.append("electronic_failure")
+    elif diagnostic.get("nonconverged_steps"):
+        flags.append("earlier_scf_failures")
+    if diagnostic.get("unknown_scf_steps"):
+        flags.append("scf_unconfirmed")
+    if diagnostic.get("projected_x_sign_change_frames"):
+        flags.append("moment_sign_change")
+    if diagnostic.get("latest_frame_confirmed") is False and diagnostic.get("complete_steps"):
+        flags.append("incomplete_endpoint")
+    assessment = record.get("assessment")
+    if (isinstance(assessment, dict) and _assessment_matches_record(record, assessment)
+            and assessment.get("status") == "accepted"
+            and assessment.get("scientific_qualification_passed") is True):
+        flags.append("assessed")
+    if not bound and "assessed" not in flags:
+        flags.append("no_bound_analysis")
+    review["findings"] = flags or ["parsed_only"]
+    if bound:
+        review["analysis_id"] = record["analysis_id"]
+        review["observations"] = {k: diagnostic[k] for k in (
+            "last_frame_scf", "trailing_scf_failures", "longest_scf_failure_streak",
+            "nonconverged_steps", "unknown_scf_steps", "complete_steps", "frame_discontinuities",
+            "active_max_force_ev_per_ang", "pairs_outside_at_last_frame", "projected_x_sign_change_frames",
+        ) if diagnostic.get(k) is not None}
+        if replay:
+            health = analysis.get("trajectory_health") or {}
+            review["segments"] = health.get("segments", [])
+    return review
+
+
 def recorded_result_card(record: JsonDict) -> JsonDict:
     """Stored evidence only. A newer file on disk requires a fresh analysis."""
     from chem_compute_ops.task_record_storage import task_record_ref
@@ -657,6 +727,7 @@ def recorded_result_card(record: JsonDict) -> JsonDict:
         "output_origin": record.get("output_origin"),
         "analysis_status": "recorded" if analysis else "unavailable",
         "assessment_status": "accepted" if accepted else "not_evaluated",
+        "review": task_review(record),
         "source_rechecked": False,
         "can_promote_to_success": False,
     }
@@ -1677,6 +1748,15 @@ def _restored_context(record: JsonDict) -> JsonDict:
     return {name: value for name, value in context.items() if name != key}
 
 
+def merge_task_context(context: JsonDict, updates: JsonDict) -> JsonDict:
+    """Never combine a new lease reference with half of a previous lease."""
+    merged = {**context, **updates}
+    for supplied, counterpart in (("lease_id", "project_lease_path"), ("project_lease_path", "lease_id")):
+        if updates.get(supplied) and updates[supplied] != context.get(supplied) and counterpart not in updates:
+            merged.pop(counterpart, None)
+    return merged
+
+
 def hydrate_task(
     arguments: JsonDict, *, revise_unsubmitted: bool = False
 ) -> tuple[JsonDict, JsonDict | None]:
@@ -1723,8 +1803,7 @@ def hydrate_task(
     ):
         raise ValueError("task_context_conflict:remote_input_sources")
     hydrated = {
-        **context,
-        **arguments,
+        **merge_task_context(context, arguments),
         "project_root": str(record.get("project_root") or arguments.get("project_root") or ""),
         "_project_preparation_plan": record.get("preparation_plan"),
         "_project_local_run_id": record.get("local_run_id"),

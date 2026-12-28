@@ -165,7 +165,11 @@ def admit_remote_mutation(
         "remote_scheduler:scancel",
         "remote_scheduler:qdel",
     }
-    if project_lease_path and project_operation and action in project_lease_actions:
+    lease_requested = project_lease_path or optional_string(arguments.get("lease_id"))
+    if (lease_requested and project_operation and action in project_lease_actions
+            and action.startswith("remote_scheduler:") and project_operation != "cancel"):
+        authorization = {"status": "denied", "blockers": ["project_lease_cancel_operation_required"]}
+    elif lease_requested and project_operation and action in project_lease_actions:
         raw_resources = arguments.get("resources")
         resources = dict(raw_resources) if isinstance(raw_resources, dict) else {}
         authorization = validate_project_lease_scope(
@@ -224,6 +228,15 @@ def admit_remote_mutation(
         "authorization": authorization,
         "action": action,
         "command_candidate": command_candidate,
+        "side_effects_executed": False,
+        "next_step": (
+            "Check project_lease_path or lease_id, project_operation, target, engine and paths "
+            "with authorization_check_project_lease before retrying."
+            if action in project_lease_actions and lease_requested else
+            "Provide authorization_ticket_path for this exact command. For existing Slurm jobs use "
+            "chem_compute_project_adopt to verify job_id, owner and workdir, then the scoped project "
+            "operation. Adoption never authorizes shell commands."
+        ),
         "side_effect_level": side_effect_level,
         "can_promote_to_success": False,
     }, authorization

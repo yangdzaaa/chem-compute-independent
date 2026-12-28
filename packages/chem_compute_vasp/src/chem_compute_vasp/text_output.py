@@ -102,18 +102,29 @@ class ElectronicCycleTracker:
         self.current = False
         self.converged = False
         self.last_iteration: tuple[int, int] | None = None
+        self.recent: list[dict[str, Any]] = []
 
     def consume_line(self, line: str) -> None:
         iteration = self.ITERATION.search(line)
         if iteration:
             self.last_iteration = (int(iteration[1]), int(iteration[2]))
         if iteration and int(iteration[2]) == 1:
+            ionic = int(iteration[1])
+            if self.recent and ionic <= self.recent[-1]["ionic_iteration"]:
+                self.recent.clear()
+            self.recent.append({"ionic_iteration": ionic, "scf_converged": None})
+            del self.recent[:-20]
             if self.current:
                 self.all_cycles_converged &= self.converged
             self.cycles += 1
             self.current, self.converged = True, False
         if "EDIFF is reached" in line and self.current:
             self.converged = True
+        if self.recent and self.last_iteration and self.recent[-1]["ionic_iteration"] == self.last_iteration[0]:
+            if "EDIFF is reached" in line:
+                self.recent[-1]["scf_converged"] = True
+            elif "EDIFF was not reached" in line:
+                self.recent[-1]["scf_converged"] = False
 
     def result(self) -> JsonDict:
         last = bool(self.current and self.converged)
@@ -482,6 +493,8 @@ def outcar_collector(
                 continue
             if re.match(r"^\s*vasp\.\d", line):
                 summary["run_header_count"] += 1
+                if relaxation is not None and summary["run_header_count"] > 1:
+                    relaxation.cell = relaxation.cell_rows = None
                 summary["ionic_settings"].clear()
             if "=" in line:
                 collect_ionic_settings(line, summary["ionic_settings"])

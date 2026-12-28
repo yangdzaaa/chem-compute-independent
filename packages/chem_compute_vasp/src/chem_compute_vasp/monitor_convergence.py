@@ -18,7 +18,9 @@ from chem_compute_vasp.calculation_analysis import (
     static_mode_blockers,
     variable_cell,
 )
+from chem_compute_vasp.diagnostic_trends import contiguous_force_window
 from chem_compute_vasp.force_metrics import ForceMetrics, _mobile_force_norms, poscar_mask_text
+from chem_compute_vasp.ionic_health import _adjacent, _scf_history
 from chem_compute_vasp.text_output import (
     OUTCAR_ERROR_PATTERNS,
     ElectronicCycleTracker,
@@ -68,6 +70,21 @@ def _live_window(handle: Any, size: int) -> str:
     if len(window) > 131072:
         window = window[-131072:].partition(b"\n")[2]
     return window.decode("utf-8", errors="replace")
+
+
+def recent_cycles(cycles):
+    if not cycles.recent:
+        return {}
+    observed = cycles.recent
+    pending = observed[-1]["scf_converged"] is None
+    if pending:
+        observed = observed[:-1]
+    review = _scf_history(observed) if observed else {"latest_status": "unknown"}
+    if pending:
+        review["open_or_unconfirmed_iteration"] = cycles.recent[-1]["ionic_iteration"]
+    review["scope"] = "last_20_observed_cycles"
+    review["last_ionic_iteration"] = observed[-1]["ionic_iteration"] if observed else None
+    return {"recent_scf": review}
 
 
 def _read_convergence(
@@ -127,11 +144,15 @@ def _read_convergence(
             # Bound the reply as well as the read. A running poll is never
             # terminal convergence evidence and must not export input texts.
             run_starts = list(re.finditer(r"(?im)^[ \t]*vasp\.\d", window))
-            forces.consume(window[run_starts[-1].start():] if run_starts else window)
+            window = window[run_starts[-1].start():] if run_starts else window
+            forces.consume(window)
+            cycles = ElectronicCycleTracker()
+            for line in window.splitlines():
+                cycles.consume_line(line)
             metrics = forces.result()
             metrics["force_history"] = metrics["force_history"][-5:]
             return dict(
-                result, status="window", forces=metrics, run_headers=len(run_starts),
+                result, status="window", forces=metrics, run_headers=len(run_starts), **recent_cycles(cycles),
                 force_parameters={k: values[k] for k in ("IBRION", "NSW", "EDIFFG") if k in values},
                 timezone_offset_seconds=time.localtime().tm_gmtoff,
                 outcar_size=before[2], outcar_mtime=before[3] / 1e9,
@@ -184,6 +205,7 @@ def _read_convergence(
             electronic["unconfirmed_cycles"] = unconfirmed + int(not cycles.converged)
         result.update(
             status="observed", electronic=electronic, forces=forces.result(), run_headers=headers,
+            **recent_cycles(cycles),
             ionic_stop=ionic_stop.result(), ionic_settings=settings,
             timezone_offset_seconds=time.localtime().tm_gmtoff,
             reached_required_accuracy=accuracy, normal_termination=completed, error_markers=sorted(errors),
@@ -225,6 +247,7 @@ def remote_convergence_program() -> str:
 
     source = "\n".join(inspect.getsource(parser) for parser in (
         ElectronicCycleTracker, IonicStopTracker, ForceMetrics, _mobile_force_norms,
+        contiguous_force_window, _adjacent, _scf_history, recent_cycles,
         poscar_mask_text, incar_values, variable_cell, collect_ionic_mode, _live_window, _read_convergence,
     ))
     source = ast.unparse(ast.fix_missing_locations(ClusterSource().visit(ast.parse(source))))

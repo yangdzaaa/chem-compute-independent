@@ -828,7 +828,10 @@ class ProjectApplication:
                 from chem_compute_ops.task_record_storage import task_record_ref
 
                 base["task_record_ref"] = task_record_ref(full, current=True)
+            from chem_compute_ops.project_task_store import task_review
+
             return {**base, "title": title, "display_name": title, "engine": context.get("engine"),
+                "review": task_review(full, replay=not listing),
                 "backend": context.get("backend"), "task_phase": state, "stage": state,
                 "check_status": check_status, "configuration_blockers": check.get("configuration_blockers") or [],
                 "checked_version": plan.get("check_id"), "checked_at": plan.get("checked_at"),

@@ -298,6 +298,28 @@ def _read_single_vasp(source: Any) -> Any:
     return atoms
 
 
+def _pair_indices(rule: JsonDict, *, hydrogen: bool = False) -> tuple[int, int]:
+    keys = ("h_1based", "owner_1based") if hydrogen else ("i_1based", "j_1based")
+    if isinstance(rule, dict):
+        a, b = (rule.get(k) for k in keys)
+        if all(type(v) is int or (isinstance(v, str) and re.fullmatch(r"[0-9]+", v)) for v in (a, b)):
+            return int(a) - 1, int(b) - 1
+    raise ValueError("hydrogen_owner_index_invalid" if hydrogen else "bond_atom_index_invalid")
+
+
+def _distance_bounds(rule: JsonDict, *, hydrogen: bool = False) -> tuple[float, float]:
+    lower, upper = 0 if hydrogen else rule.get("min_ang"), rule.get("max_ang")
+    try:
+        if isinstance(lower, bool) or isinstance(upper, bool):
+            raise ValueError
+        lo, hi = float(lower), float(upper)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ValueError("distance_range_invalid") from exc
+    if not 0 <= lo <= hi or not math.isfinite(hi):
+        raise ValueError("distance_range_invalid")
+    return lo, hi
+
+
 def compare_geometry_text(
     reference: str, current: str, spec: dict[str, Any], *, allow_cell_change: bool = False,
     fixed_geometry: bool = False,
@@ -371,15 +393,16 @@ def compare_geometry_text(
     distances: list[dict[str, Any]] = []
     assignments: list[dict[str, Any]] = []
     for rule in spec.get("bonds", []):
-        i, j = int(rule["i_1based"]) - 1, int(rule["j_1based"]) - 1
+        i, j = _pair_indices(rule)
         if i == j or min(i, j) < 0 or max(i, j) >= len(atoms):
             raise ValueError("bond_atom_index_invalid")
         distance = float(atoms.get_distance(i, j, mic=True))
         distances.append({**rule, "distance_ang": distance})
-        if not float(rule["min_ang"]) <= distance <= float(rule["max_ang"]):
+        lo, hi = _distance_bounds(rule)
+        if not lo <= distance <= hi:
             blockers.append(f"chemical_bond_changed:{i + 1}:{j + 1}")
     for rule in spec.get("hydrogen_owners", []):
-        h, owner = int(rule["h_1based"]) - 1, int(rule["owner_1based"]) - 1
+        h, owner = _pair_indices(rule, hydrogen=True)
         if min(h, owner) < 0 or max(h, owner) >= len(atoms) or atoms[h].symbol != "H" or h == owner:
             raise ValueError("hydrogen_owner_index_invalid")
         neighbors = [j for j in range(len(atoms)) if j != h]
@@ -388,7 +411,8 @@ def compare_geometry_text(
         assignments.append(
             {"h_1based": h + 1, "owner_1based": nearest + 1, "distance_ang": distance}
         )
-        if nearest != owner or distance > float(rule["max_ang"]):
+        _, upper = _distance_bounds(rule, hydrogen=True)
+        if nearest != owner or distance > upper:
             blockers.append(f"hydrogen_owner_changed:{h + 1}")
     return {
         "blockers": blockers,
@@ -471,12 +495,12 @@ def align_endpoint(final: str, spec: dict[str, Any]) -> dict[str, Any]:
     }
     bonds = []
     for rule in spec.get("bonds", []):
-        i, j = int(rule["i_1based"]) - 1, int(rule["j_1based"]) - 1
+        i, j = _pair_indices(rule)
         if i == j or min(i, j) < 0 or max(i, j) >= n:
             raise ValueError("bond_atom_index_invalid")
         a = float(candidate.get_distance(order[i], order[j], mic=True))
         b = float(dft.get_distance(i, j, mic=True))
-        lo, hi = float(rule["min_ang"]), float(rule["max_ang"])
+        lo, hi = _distance_bounds(rule)
         bonds.append(
             {
                 **rule,

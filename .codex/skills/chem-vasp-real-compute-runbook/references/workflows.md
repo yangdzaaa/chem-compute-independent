@@ -308,6 +308,14 @@ Inspect current schemas for operation-specific resource and write limits.
 {"project_root":"/path/to/project","engine":"vasp","analysis_kind":"output","local_outputs":{"probe":"/path/to/project/run"},"execute":true}
 ```
 
+多构型复盘使用 `trajectory_checks`，每个键对应 `local_outputs` 中的一个任务，不能和全批统一的分组或距离判据混用。原子序号从 1 开始，须按本任务的 POSCAR 顺序核实。距离区间（Å）由具体模型确定，以下数字仅演示参数格式。仅在晶胞有效时按周期最短距离统计越界、返回和持续帧数。未指定区间时不推断断键。
+
+```json mcp=chem_compute_project_analyze case=trajectory_review
+{"project_root":"/path/to/project","engine":"vasp","backend":"local","task_family":"relax","local_outputs":{"first":"run-a","second":"run-b"},"trajectory_checks":{"first":{"adsorbate_indices_1based":[1,2],"bonds":[{"i_1based":1,"j_1based":2,"min_ang":0.6,"max_ang":1.5}]}},"execute":true}
+```
+
+批量先看 `metrics.diagnostic_summary`。从任务详情读取相应分析的 `trajectory_health.segments`，按段查看 `frames`、`bond_history` 和 `scf_history`。最近 5、10、20 个完整帧列出实际样本数，缺步、重启和未知状态不能证明连续失败。后台 `recent_scf` 按电子循环计，另列未确认末步。连续失败先复核电子参数、初始磁性及结构变化，不自动停算。投影磁矩 x 分量变号和距离越界都只提示复核，须结合末态、活动力和收敛判断。静态接频率时沿用已保存的检查条件，局部更新仅覆盖同名字段，有限差分位移必须有限且为正。
+
 ## 电子结构与谱线来源
 
 对回收的非自洽 DOS 任务，先核对输入、显式 NEDOS 与 DOSCAR 声明值和两份原生表的完整性。若只保留了 XML，`xml_spectral_rows` 统计最后一个计算步骤中数值可读的本征值与总 DOS 记录。空表、坏数值或截断时，恢复同一次计算的文件。即使存在数值行，也需要用相应的 DOS 或能带解析核实网格、占据和归一化。下例只适用于非自洽 DOS 方案，自洽静态单点使用下文的静态验收。

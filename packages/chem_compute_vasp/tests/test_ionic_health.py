@@ -19,6 +19,45 @@ def frame(step, force, converged=True):
 """
 
 
+def test_scf_and_force_trends_stop_at_missing_step(tmp_path):
+    path = tmp_path / "OUTCAR"
+    path.write_text("NELM = 2\n" + frame(1, .4, False) + frame(3, .2, False) + frame(4, .1))
+    segment = stream_outcar_summary(path, health_options={})["trajectory_health"]["segments"][-1]
+    assert segment["frames"][1].get("energy_change_ev") is None
+    assert segment["frames"][1]["repeated_geometry"] is False
+    assert segment["frames"][2]["energy_change_ev"] == 0
+    scf = segment["scf_history"]
+    assert scf["longest_failed_streak"] == 1 and scf["trailing_failed_streak"] == 0
+    assert scf["latest_status"] == "recovered"
+    assert scf["windows"]["5"]["observed"] == 2
+    assert scf["windows"]["5"]["converged_fraction"] == .5
+
+
+def test_periodic_bond_excursions_recovery_and_spin_are_observations(tmp_path):
+    path = tmp_path / "OUTCAR"
+    def step(i, z, moment):
+        return frame(i, .5, i != 2).replace("0 0 1 0 0", f"0 0 {z} 0 0").replace(
+            " POSITION", f" magnetization (x)\n 1 0.0\n 2 {moment}\n POSITION"
+        )
+    path.write_text("direct lattice vectors reciprocal lattice vectors\n5 0 0\n0 5 0\n0 0 5\n"
+                    + step(1, 4, .5) + step(2, 2, -.5) + step(3, .9, -.4) + step(5, 2, .3))
+    rules = [{"i_1based": 1, "j_1based": 2, "min_ang": .8, "max_ang": 1.2}]
+    options = {"bonds": rules, "adsorbate_indices_1based": [2]}
+    segment = stream_outcar_summary(path, health_options=options)["trajectory_health"]["segments"][0]
+    bond = segment["bond_history"][0]
+    assert segment["frames"][0]["bond_distances_ang"] == pytest.approx([1.])
+    assert bond["outside_frames"] == 2 and bond["first_outside_iteration"] == 2
+    assert bond["returns_inside"] == 1 and bond["last_outside"] is True
+    assert segment["sign_changes_with_scf_failure"] == segment["projected_x_sign_change_frames"] == 1
+    assert segment["frames"][-1]["max_displacement_ang"] is None
+    path.write_text(step(1, 4, .5))
+    segment = stream_outcar_summary(path, health_options=options)["trajectory_health"]["segments"][0]
+    assert segment["bond_history"][0]["last_outside"] is None
+    for invalid in ({"i_1based": True}, {"min_ang": 4}, {"j_1based": 3}):
+        with pytest.raises(ValueError):
+            stream_outcar_summary(path, health_options={"bonds": [{**rules[0], **invalid}]})
+
+
 def test_electronic_and_ionic_evidence_are_bound_to_complete_frames(tmp_path):
     (tmp_path / "POSCAR").write_text(
         "CuH\n1\n5 0 0\n0 5 0\n0 0 5\nCu H\n1 1\nSelective dynamics\nDirect\n0 0 0 F F F\n0 0 .2 T T T\n"

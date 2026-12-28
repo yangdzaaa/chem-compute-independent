@@ -87,6 +87,24 @@ def test_monitor_recent_values_follow_the_same_segment_as_the_slope(tmp_path):
     assert progress["force_trend"]["window_steps"] == 2
 
 
+def test_real_background_program_reports_consecutive_failures_only_as_warning(tmp_path):
+    from chem_compute_vasp.monitor_convergence import remote_convergence_program
+    from project_monitor_events import _progress_events
+
+    suffix = "".join(f" Iteration {i}( 1)\n aborting loop because EDIFF was not reached\n"
+                     + _step(.2) for i in range(1, 4)) + " Iteration 4( 1)\n"
+    root = _files(tmp_path, suffix=suffix)
+    evidence = json.loads(subprocess.check_output(
+        [sys.executable, "-c", remote_convergence_program(), root, "background"]))
+    row = _row(root, _snapshot(root, evidence))
+    assert row["recent_scf"]["trailing_failed_streak"] == 3
+    assert row["recent_scf"]["last_ionic_iteration"] == 3
+    assert row["recent_scf"]["open_or_unconfirmed_iteration"] == 4
+    events = []
+    _progress_events({}, {}, {"scientific_progress": [row]}, lambda *event: events.append(event))
+    assert any(e[0] == "scf_consecutive_failures" and e[3]["advisory_only"] for e in events)
+
+
 def test_active_background_observation(tmp_path):
     root = _files(tmp_path)
     assert _read_convergence(root, [])["status"] == "not_ready"

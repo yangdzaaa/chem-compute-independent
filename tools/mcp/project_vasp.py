@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import posixpath
 import re
 import subprocess
@@ -36,6 +37,8 @@ from project_tasks import (
 from servers.authorization import (
     assert_no_reparse_path,
     configured_authorization_context,
+    project_authorization_scope,
+    validate_project_lease_scope,
 )
 from servers.structure_poscar import strip_poscar_velocity_block
 
@@ -657,6 +660,20 @@ def recover_remote_geometry(arguments, source, record, executor):
     return result
 
 
+_ADOPT_OPERATION = {
+    "type": "string", "enum": ["collect", "analyze", "observe", "adjust_queue", "cancel"],
+    "description": "Verify explicit project_lease_path or lease_id and remember its reference. Every operation rechecks current scope and validity.",
+}
+_EXPECTED_ALLOCATION = {
+    "type": "object", "minProperties": 1, "additionalProperties": False,
+    "description": "Match every supplied Slurm receipt field against fresh scheduler evidence, even on reuse. Use the site's submit_time clock.",
+    "properties": {key: {"type": "string", "minLength": 1} for key in (
+        "owner", "submit_time", "cluster", "sluid", "original_sluid", "job_id",
+        "remote_workdir", "scheduler_workdir", "target", "remote_root",
+    )},
+}
+
+
 def verify_project_scheduler_job(
     arguments, executor, *, project, input_hashes=None, scheduler_workdir=None
 ):
@@ -709,6 +726,12 @@ def verify_project_scheduler_job(
         side_effect_level="P3_remote_probe",
         expected_outputs=[],
     )
+    if (not isinstance(observed, dict) or observed.get("timed_out") or observed.get("stderr_truncated")
+            or type(observed.get("exit_code", 0)) is not int or observed.get("exit_code", 0) != 0
+            or observed.get("failure_class") or observed.get("blockers")):
+        return {"status": "blocked", "blockers": ["adoption_probe_incomplete"],
+                "job_id": job, "next_action": "adopt", "side_effects_executed": False,
+                "retry_submission_permitted": False}
     lines = str(observed.get("stdout") or "").splitlines()
     owner = next((line[6:] for line in lines if line.startswith("OWNER=")), None)
     path = next((line[8:] for line in lines if line.startswith("WORKDIR=")), None)
@@ -730,6 +753,8 @@ def verify_project_scheduler_job(
         observed.get("status") != "completed"
         or observed.get("stdout_truncated")
         or source not in {"squeue", "sacct"}
+        or any(sum(line.startswith(key) for line in lines) != 1
+               for key in ("OWNER=", "WORKDIR=", "SCHEDULER_WORKDIR=", "SOURCE="))
         or not owner
         or path != workdir
         or not observed_scheduler_workdir
@@ -952,6 +977,14 @@ class _ProjectVaspActions:
         self.facade = facade
 
     def adopt(self, arguments, *, existing=_UNREAD):
+        expected = arguments.get("expected_job_identity", {})
+        if "expected_job_identity" in arguments and (
+            not isinstance(expected, dict) or not expected
+            or any(k not in _EXPECTED_ALLOCATION["properties"] or not isinstance(v, str)
+                   or not v.strip() for k, v in expected.items())
+        ):
+            raise ValueError("expected_job_identity_invalid")
+        reused = None
         engine = arguments.get("engine") or "vasp"
         if engine not in PROJECT_BATCH_ENGINES:
             raise ValueError("unsupported_engine")
@@ -996,10 +1029,12 @@ class _ProjectVaspActions:
                     return {"status": "blocked", "blockers": ["adoption_input_identity_conflict"],
                             "input_identity_mismatches": conflicts}
             if not binding_job and (not input_hashes or all(recorded.get(name, {}).get("sha256") for name in input_hashes)):
-                return {"status": "already_adopted", "job_id": existing["job_ids"][0],
+                reused = {"status": "already_adopted", "job_id": existing["job_ids"][0],
                         "task_id": arguments["task_id"], "event_id": existing["event_id"],
                         "input_identity_bound": bool(recorded), "reused": True,
                         "live_state_verified": False, "side_effects_executed": False}
+                if not expected and "inherit_lease_for" not in arguments:
+                    return reused
         _, project = task_directory(arguments)
         result = verify_project_scheduler_job(
             arguments,
@@ -1010,18 +1045,51 @@ class _ProjectVaspActions:
         )
         if result["status"] != "verified":
             return result
+        mismatches = [key for key, value in expected.items() if result["job_identity"].get(key) != value]
+        if mismatches:
+            return {"status": "blocked", "blockers": ["adoption_scheduler_identity_conflict"],
+                    "job_id": result["job_id"], "identity_conflicts": mismatches,
+                    "next_action": "reconcile", "side_effects_executed": False}
         if existing and existing.get("job_ids"):
             previous_identity = existing.get("scheduler_identity") or existing.get("historical_job") or {}
             observed_identity = result["job_identity"]
             conflicts = [
                 field for field in ("owner", "submit_time", "cluster", "sluid", "original_sluid")
-                if previous_identity.get(field) and observed_identity.get(field)
-                and previous_identity[field] != observed_identity[field]
+                if previous_identity.get(field) and (expected or "inherit_lease_for" in arguments or observed_identity.get(field))
+                and previous_identity[field] != observed_identity.get(field)
             ]
             if conflicts:
                 return {"status": "blocked", "blockers": ["adoption_scheduler_identity_conflict"],
                         "job_id": result["job_id"], "identity_conflicts": conflicts,
                         "next_action": "reconcile", "side_effects_executed": False}
+        binding = {}
+        operation = arguments.get("inherit_lease_for")
+        if "inherit_lease_for" in arguments:
+            if operation not in _ADOPT_OPERATION["enum"]:
+                raise ValueError("invalid_adoption_operation")
+            if operation in {"cancel", "adjust_queue"} and not result["job_identity"].get("submit_time"):
+                return {"status": "blocked", "blockers": ["scheduler_submit_time_required"],
+                        "next_action": "reconcile", "side_effects_executed": False}
+            if not (arguments.get("project_lease_path") or arguments.get("lease_id")):
+                raise ValueError("explicit_project_lease_required")
+            with project_authorization_scope(str(project)):
+                checked = validate_project_lease_scope(
+                    arguments, target=arguments["target"], engine=engine, operation=operation,
+                    remote_paths=list(dict.fromkeys(result["job_identity"][key]
+                                                   for key in ("remote_workdir", "scheduler_workdir"))),
+                )
+            if checked.get("status") != "authorized":
+                return {"status": "blocked", "blockers": checked["blockers"], "job_id": result["job_id"],
+                        "next_action": "adopt", "side_effects_executed": False}
+            if arguments.get("lease_id") and arguments["lease_id"] != checked["lease_id"]:
+                raise ValueError("project_lease_identity_mismatch")
+            binding = {"project_lease_path": checked["lease_path"], "lease_id": checked["lease_id"]}
+            result["lease_id"] = checked["lease_id"]
+            result["lease_checked_for"] = operation
+        if reused and (not binding or all(existing["context"].get(k) == v for k, v in binding.items())):
+            return {**reused, "live_state_verified": True, "job_identity": result["job_identity"],
+                    "scheduler_state": result["scheduler_state"], "history_is_authorization": False,
+                    **({"lease_id": binding["lease_id"], "lease_checked_for": operation} if binding else {})}
         result["status"] = "adopted"
         if existing:
             result["submission_uncertain"] = False
@@ -1035,7 +1103,9 @@ class _ProjectVaspActions:
         try:
             result["task_record_ref"] = save_task_event(
                 {
-                    **recorded_context, "engine": engine, "backend": "remote",
+                    **(existing["context"] if reused else recorded_context), **binding,
+                    "task_id": arguments["task_id"], "project_root": str(project),
+                    "engine": engine, "backend": "remote",
                     "scheduler_workdir": result["job_identity"]["scheduler_workdir"],
                 },
                 action="reconcile" if existing else "adopt",
@@ -1049,6 +1119,7 @@ class _ProjectVaspActions:
                 if (
                     current.get("job_ids") == [result["job_id"]]
                     and current.get("historical_job") == result["job_identity"]
+                    and all((current.get("context") or {}).get(k) == v for k, v in binding.items())
                     and (current.get("context") or {}).get("engine") == engine
                     and all(
                         (current.get("input_identity") or {}).get(name, {}).get("sha256") == digest
@@ -1064,7 +1135,7 @@ class _ProjectVaspActions:
                     "submission_attempted": False, "retry_submission_permitted": False}
         result["persistence_status"] = "saved"
         if existing:
-            result["input_identity_bound"] = True
+            result["input_identity_bound"] = bool(result.get("input_identity") or recorded)
         return result
 
     def route(self, arguments):
@@ -1229,8 +1300,12 @@ class _ProjectVaspActions:
         values, record = hydrate_task(arguments)
         if not record:
             raise ValueError("task_record_missing")
-        if "scientific_spec" not in arguments and "vasp_assessment_spec" in record:
-            values["scientific_spec"] = record["vasp_assessment_spec"]
+        if "vasp_assessment_spec" in record:
+            # A partial update must not erase the parent's explicit structural checks.
+            override = arguments.get("scientific_spec", {})
+            if not isinstance(override, dict):
+                raise ValueError("invalid_scientific_spec")
+            values["scientific_spec"] = {**record["vasp_assessment_spec"], **override}
         assessment, source, input_directory, binding, previous_stage = self.assess_source(
             values, record, required_inputs=("INCAR", "POSCAR", "KPOINTS")
         )
@@ -1287,7 +1362,8 @@ class _ProjectVaspActions:
         )
         if any(incar.get(key) != value for key, value in required.items()) or (
             next_stage == "frequency"
-            and (float(incar.get("POTIM", "0")) <= 0 or int(incar.get("NSW", "0")) < 1)
+            and (not math.isfinite(float(incar.get("POTIM", "0")))
+                 or float(incar.get("POTIM", "0")) <= 0 or int(incar.get("NSW", "0")) < 1)
         ):
             raise ValueError("explicit_stage_incar_parameters_required")
         annotated_incar = render_annotated_incar(
@@ -1492,6 +1568,8 @@ class _ProjectVaspActions:
         if shared_inputs is not None:
             tasks = [_with_shared_inputs(arguments, task, shared_inputs) for task in tasks]
         if mode != "adopt" and any(key in row for row in [arguments, *tasks] for key in ("job_id", "job_ids")):
+            raise ValueError("existing_jobs_require_adopt_mode")
+        if mode != "adopt" and any("expected_job_identity" in row or "inherit_lease_for" in row for row in tasks):
             raise ValueError("existing_jobs_require_adopt_mode")
         if mode == "array":
             if any(row.get("engine") not in {None, "vasp"} for row in [arguments, *tasks]):
@@ -1808,6 +1886,9 @@ def _project_vasp_action_tools(actions):
             object_schema(
                 {
                     **common,
+                    "expected_job_identity": _EXPECTED_ALLOCATION,
+                    "inherit_lease_for": _ADOPT_OPERATION,
+                    "scheduler_workdir": {"type": "string", "minLength": 1},
                     "engine": {"type": "string", "enum": ["vasp", "gaussian", "orca", "md", "ml"]},
                     "input_hashes": {"type": "object", "description": "Optional complete four-file VASP identity. Each remote input is read back after owner/workdir verification; mismatches name the field and both hashes.", "properties": {name: {"type": "string", "pattern": "^[a-f0-9]{64}$"} for name in INPUTS}, "required": list(INPUTS), "additionalProperties": False},
                 },
@@ -1874,6 +1955,8 @@ def _project_vasp_action_tools(actions):
                         "maxItems": 10000,
                         "items": {"type": "object", "properties": {
                             "task_id": {"type": "string", "minLength": 1},
+                            "expected_job_identity": _EXPECTED_ALLOCATION,
+                            "inherit_lease_for": _ADOPT_OPERATION,
                             "remote_workdir": {"type": "string", "minLength": 1},
                             "input_revision_reason": {"type": "string", "maxLength": 160},
                             "input_bundle_arguments": {"type": "object"},

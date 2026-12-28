@@ -639,6 +639,8 @@ alone establishes no numerical convergence or scientific qualification.
 [Slurm sbatch 25.05](https://slurm.schedmd.com/archive/slurm-25.05.0/sbatch.html)
 [Slurm sacct 25.05](https://slurm.schedmd.com/archive/slurm-25.05.0/sacct.html)
 
+接管历史 Slurm 作业时，先用原回执中的 `expected_job_identity` 对照新查询。可按已知信息给出 `submit_time`（站点时间）、`owner`、`cluster`、`sluid`、`original_sluid` 或工作目录等，批量接管逐项填写。已有记录也会复查。超时、截断、同号冲突或身份不明先核对，禁止重投。历史记录不授予权限。若需要保留已授权范围，显式给出当前 `project_lease_path` 或 `lease_id` 和 `inherit_lease_for`（例如 `collect`）。撤销、过期、目标变更后重新核对，取消或调队还需要可核对的提交时间。通用 shell 写操作仍需匹配具体命令的票据。
+
 ```json mcp=chem_compute_project_batch case=adopt_scheduler_receipts
 {
   "submission_mode": "adopt",
@@ -651,6 +653,12 @@ alone establishes no numerical convergence or scientific qualification.
      "job_id": "123", "remote_root": "/scratch/project", "remote_workdir": "/scratch/project/orca-b"}
   ]
 }
+```
+
+批量复盘时可在 `view=annotate` 的 `note` 旁加 `labels`（键值均为字符串），只对该计算生效。按阶段、任务族、标签或异常筛选已记录结果。不同条件同时满足，同一字段内任一值命中即可。按 `selection.task_ids` 复核，`total` 是筛选前数量，即便当前页为空也要跟随 `next_cursor`。此操作不读取新的源文件，不执行任何作业变更。
+
+```json mcp=chem_compute_project_tasks case=review_observations
+{"project_root":"/path/to/project","view":"results","review_filter":{"findings":["distance_outside","electronic_failure","partial_collection","reconcile"]},"limit":50}
 ```
 
 ### 分子末态恢复

@@ -26,6 +26,23 @@ class DetailBudget:
             return selected
 
 
+def trajectory_bonds_schema():
+    return {
+        "type": "array", "maxItems": 128,
+        "description": "One-based atom pairs with user-provided inclusive distance intervals in angstrom. Track periodic distances on complete frames with a valid OUTCAR lattice.",
+        "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["i_1based", "j_1based", "min_ang", "max_ang"],
+            "properties": {
+                "i_1based": {"type": "integer", "minimum": 1},
+                "j_1based": {"type": "integer", "minimum": 1},
+                "min_ang": {"type": "number", "minimum": 0},
+                "max_ang": {"type": "number", "minimum": 0},
+            },
+        },
+    }
+
+
 def inspection_options():
     def rules(*fields):
         return {
@@ -75,7 +92,7 @@ def inspection_options():
                 "additionalProperties": False,
                 "minProperties": 1,
                 "properties": {
-                    "bonds": rules("i_1based", "j_1based", "min_ang", "max_ang"),
+                    "bonds": trajectory_bonds_schema(),
                     "hydrogen_owners": rules("h_1based", "owner_1based", "max_ang"),
                 },
             },

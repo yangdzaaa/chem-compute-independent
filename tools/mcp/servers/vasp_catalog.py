@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from chem_mcp_shared import JsonDict, ToolSpec, object_schema
+from vasp_run_inspection import trajectory_bonds_schema
 
 from servers.adsorption_policy_schema import adsorption_policy_schema_properties
 from servers.parser_checkpoint_inspection import parser_checkpoint_inspection_tool
@@ -391,6 +392,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "task_type": {"type": "string"},
                     "incar_text": {"type": "string", "maxLength": 1000000},
                     "oszicar": {"type": "string"},
+                    "bonds": trajectory_bonds_schema(),
                     "include_force_reference": {
                         "type": "boolean", "default": False,
                         "description": "Return raw first-step forces only for a verified species order and converged first SCF.",

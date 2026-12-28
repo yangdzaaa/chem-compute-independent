@@ -30,11 +30,12 @@ from project_background import background_monitor_tools, submission_monitor_opti
 from project_tasks import TASK_INTENT_SCHEMA
 from servers.adsorption_policy_schema import adsorption_policy_schema_properties
 from servers.authorization import execution_source_schema
-from vasp_run_inspection import inspection_options
+from vasp_run_inspection import inspection_options, trajectory_bonds_schema
 
 
 def _vasp_parse_options():
     return {
+        "bonds": trajectory_bonds_schema(),
         "include_force_reference": {
             "type": "boolean", "default": False,
             "description": "Include first SCF-converged ionic step 1 raw forces with OUTCAR geometry and POSCAR mask, or null if unavailable.",
@@ -949,6 +950,15 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     "task_id": {"type": "string", "minLength": 1},
                     "max_workers": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1,
                                     "description": "Concurrent local_outputs analyses. Each task is independently recorded."},
+                    "trajectory_checks": {
+                        "type": "object", "minProperties": 1, "maxProperties": 100,
+                        "description": "For VASP local_outputs only. Key atom mappings and bond intervals by exact task ID. Omitted tasks have no mapping.",
+                        "additionalProperties": {
+                            "type": "object", "minProperties": 1, "additionalProperties": False,
+                            "properties": {k: _vasp_parse_options()[k] for k in (
+                                "bonds", "adsorbate_indices_1based", "surface_normal")},
+                        },
+                    },
                     "local_outputs": {
                         "type": "object", "minProperties": 1, "maxProperties": 100,
                         "propertyNames": {"pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"},

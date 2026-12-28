@@ -17,6 +17,18 @@ def structure(h=1.0, support=0.0):
     )
 
 
+@pytest.mark.parametrize(("group", "key", "bad"), [
+    ("bonds", "i_1based", True), ("bonds", "j_1based", 2.5), ("bonds", "max_ang", "inf"),
+    ("bonds", "min_ang", -1), ("hydrogen_owners", "max_ang", "NaN"),
+    ("hydrogen_owners", "owner_1based", True),
+])
+def test_geometry_checks_do_not_coerce_invalid_bounds_or_atom_identity(group, key, bad):
+    profile = spec()
+    profile[group][0][key] = bad
+    with pytest.raises(ValueError, match=r"(atom_index|owner_index|distance_range)_invalid"):
+        compare_geometry_text(structure(), structure(), profile)
+
+
 def spec():
     return {
         "method_profile": "test-local",

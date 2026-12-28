@@ -92,6 +92,23 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                     "remote_root": {"type": "string"}, "target": {"type": "string"},
                     "engine": {"type": "string"}, "project_lease_path": {"type": "string"},
                     "lease_id": {"type": "string"},
+                    "labels": {
+                        "type": "object", "minProperties": 1, "maxProperties": 32,
+                        "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 128},
+                        "description": "Optional for annotate with note. Named scientific labels for this calculation only.",
+                    },
+                    "review_filter": {
+                        "type": "object", "additionalProperties": False, "minProperties": 1,
+                        "description": "Filter each results page. AND across fields, OR within values. Follow next_cursor even on empty pages. Total counts unfiltered records.",
+                        "properties": {
+                            **{k: {"type": "array", "minItems": 1, "maxItems": 100,
+                                   "items": {"type": "string", "minLength": 1}}
+                               for k in ("task_family", "findings", "stage")},
+                            "labels": {"type": "object", "minProperties": 1, "maxProperties": 32,
+                                       "additionalProperties": {"type": "array", "minItems": 1, "maxItems": 100,
+                                                                "items": {"type": "string", "minLength": 1}}},
+                        },
+                    },
                     "note": {"type": "string", "maxLength": 100000},
                     "evidence_refs": {"type": "array", "items": {"type": "string"}, "maxItems": 100},
                     "export_path": {"type": "string", "description": "Only for an explicitly requested export."},

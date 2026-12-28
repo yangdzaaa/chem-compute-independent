@@ -287,7 +287,16 @@ def test_reassessment_preserves_only_this_runs_evidence(science_source_case, mon
     assert _public(case, "vasp_assess", minimal)["status"] == "blocked"
     blocked = _public(case, "advance", minimal | {"new_task_id": "strict-static"})
     assert "ionic_or_active_force_not_converged" in blocked["blockers"]
+    partial = _public(case, "advance", minimal | {"new_task_id": "unchanged-threshold",
+                                                "scientific_spec": {"bonds": []}})
+    assert "ionic_or_active_force_not_converged" in partial["blockers"]
+    from chem_compute_ops.project_task_store import task_review
+
+    save_task_event(minimal, action="assess", result={"status": "blocked", "original_species_status": "changed"})
+    save_task_event(minimal, action="status", result={"status": "completed"})
+    assert "species_changed" in task_review(latest_task(minimal))["findings"]
     assert reassess(submitted)["status"] == "accepted"
+    assert "species_changed" not in task_review(latest_task(minimal))["findings"]
     if revision == "inputs":
         save_task_event(minimal, action="prepare", result={
             "status": "prepared", "input_identity": {"POSCAR": {"sha256": "e" * 64, "bytes": 1}},
@@ -645,8 +654,9 @@ def test_advance_revalidates_collected_source_after_assessment_before_creating_d
 
 
 @pytest.mark.parametrize("science_source_case", [("assist", "full")], indirect=True)
+@pytest.mark.parametrize("displacement", [0.015, "NaN", "Inf"])
 def test_static_to_frequency_uses_original_static_poscar_and_retains_remote_potcar_hash(
-    science_source_case, monkeypatch
+    science_source_case, monkeypatch, displacement
 ):
     import project_tasks
 
@@ -673,7 +683,7 @@ def test_static_to_frequency_uses_original_static_poscar_and_retains_remote_potc
                 "IBRION": 5,
                 "NFREE": 2,
                 "NSW": 7,
-                "POTIM": 0.015,
+                "POTIM": displacement,
                 "ISTART": 0,
                 "ICHARG": 2,
             },
@@ -688,6 +698,10 @@ def test_static_to_frequency_uses_original_static_poscar_and_retains_remote_potc
             "execute": True,
         },
     )
+    if isinstance(displacement, str):
+        assert result["status"] == "blocked" and "explicit_stage_incar_parameters_required" in result["blockers"]
+        assert not result.get("submission_performed")
+        return
     assert result["status"] == "stage_inputs_prepared", result
     next_task = result["next_task"]
     assert not result["submission_performed"]

@@ -16,7 +16,7 @@ HARD_EVENTS = frozenset({
 })
 SCIENCE_EVENTS = HARD_EVENTS | {
     "scientific_converged", "abnormal", "stalled", "remote_unreachable",
-    "monitor_observation_failed", "scientific_identity_violation_persistent",
+    "monitor_observation_failed", "scientific_identity_violation_persistent", "scf_consecutive_failures",
 }
 BALANCED_EVENTS = SCIENCE_EVENTS | {
     "walltime_budget_risk", "scheduler_mismatch", "scientific_monitor_unavailable",
@@ -258,6 +258,7 @@ EVENT_TEXT = {
     "scheduler_mismatch": "调度器信息存在冲突，需要核对作业状态",
     "scheduler_state_changed": "作业调度阶段发生变化",
     "scientific_identity_violation_persistent": "结构连续不满足已设置的身份检查，需要检查模型",
+    "scf_consecutive_failures": "连续电子自洽失败，请检查收敛设置、磁矩和结构演化。仅预警，不自动停止",
     "scientific_identity_suspect": "结构身份出现一次可疑观察，尚需确认",
     "scientific_monitor_unavailable": "结构检查缺少有效证据",
     "scientific_progress_needs_diagnosis": "首个电子自洽阶段连续多次未观察到新输出，需要核对计算进度",

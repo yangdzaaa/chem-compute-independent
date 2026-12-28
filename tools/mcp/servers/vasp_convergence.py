@@ -380,8 +380,8 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
     incar = parse_incar(Path(workdir) / "INCAR") if workdir else {}
     if not incar and arguments.get("incar_text"):
         incar = parse_incar_text(str(arguments["incar_text"]))
-    outcar = (
-        vasp_parse_outcar_summary(
+    try:
+        outcar = vasp_parse_outcar_summary(
             {
                 "path": str(outcar_path),
                 "max_bytes": 2_000_000,
@@ -390,10 +390,13 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
                 "_poscar_path": Path(arguments["poscar"]) if arguments.get("poscar") else None,
             },
             observe=observe_outcar,
-        )
-        if outcar_path.is_file()
-        else None
-    )
+        ) if outcar_path.is_file() else None
+    except ValueError as exc:
+        if str(exc) not in {"bond_atom_index_invalid", "adsorbate_index_out_of_range",
+                            "trajectory_bonds_invalid", "trajectory_bond_rule_invalid",
+                            "adsorbate_indices_must_be_one_based", "finite_nonzero_surface_normal_required"}:
+            raise
+        return {"status": "blocked", "blockers": [str(exc)]}
     stderr_summary = parse_vasp_stderr(err_path) if err_path.is_file() else None
     contcar_summary = None
     structure_issues = []

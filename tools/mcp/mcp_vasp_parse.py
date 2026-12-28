@@ -45,7 +45,7 @@ def local_vasp_output_names(output_dir: Path, *, neb: bool, parser: str | None =
 def _parser_version():
     from mcp_identity import runtime_server_version
 
-    versions = [runtime_server_version(), "vasp.output-alignment.v3"]
+    versions = [runtime_server_version(), "vasp.output-alignment.v4"]
     for lib in ("ase", "pymatgen", "pymatgen-core", "numpy"):
         try:
             versions.append(version(lib))
@@ -226,7 +226,7 @@ def _project_facade_vasp_parse_local_outputs(arguments: JsonDict, *, project_roo
                     **{
                         key: arguments[key]
                         for key in ("analysis_kind", "task_family", "parser", "dos_projection", "dos_elements",
-                                    "adsorbate_indices_1based", "surface_normal", "include_force_reference")
+                                    "adsorbate_indices_1based", "surface_normal", "include_force_reference", "bonds")
                         if key in arguments
                     },
                     **(
@@ -485,7 +485,7 @@ def _project_facade_vasp_parse_snapshot(arguments: JsonDict, *, project_root: Pa
     diagnosis, reused = _diagnose_snapshot(
         delegate, {
             "workdir": str(output_dir),
-            **{k: arguments[k] for k in ("adsorbate_indices_1based", "surface_normal", "include_force_reference") if k in arguments},
+            **{k: arguments[k] for k in ("adsorbate_indices_1based", "surface_normal", "include_force_reference", "bonds") if k in arguments},
             **({"incar_text": saved_incar} if saved_incar else {}),
             **(
                 {"task_type": arguments["task_family"]}
@@ -642,7 +642,23 @@ def _diagnostic_summary(diagnosis, outcar, health, files):
     else:
         structure = "parsed"
     force_trend = (diagnosis.get("output_trends") or {}).get("force_trend") or {}
+    latest = segments[-1] if segments else {}
+    history = latest.get("scf_history") or {}
+    bonds = latest.get("bond_history") or []
     return {
+        **({
+            "last_frame_scf": history["latest_status"],
+            "trailing_scf_failures": history["trailing_failed_streak"],
+            "longest_scf_failure_streak": max(s["scf_history"]["longest_failed_streak"] for s in segments),
+            "frame_discontinuities": total("discontinuities"),
+            "projected_x_sign_change_frames": total("projected_x_sign_change_frames"),
+        } if history else {}),
+        **({
+            "pairs_outside_at_last_frame": sum(b["last_outside"] is True for b in bonds),
+            "pairs_unobserved_at_last_frame": sum(b["last_outside"] is None for b in bonds),
+            "pairs_ever_outside": len({(b["i_1based"], b["j_1based"]) for segment in segments
+                                       for b in segment.get("bond_history", []) if b["outside_frames"]}),
+        } if bonds else {}),
         "outcar_completed": outcar.get("completed"),
         "outcar_error_markers": outcar.get("error_markers"),
         "stderr_markers": (diagnosis.get("stderr_summary") or {}).get("markers"),

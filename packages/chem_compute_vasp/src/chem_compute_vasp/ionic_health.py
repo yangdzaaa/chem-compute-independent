@@ -9,7 +9,7 @@ from collections import Counter
 from itertools import pairwise
 from statistics import mean
 
-from chem_compute_vasp.diagnostic_trends import _force_trend
+from chem_compute_vasp.diagnostic_trends import _force_trend, contiguous_force_window
 from chem_compute_vasp.force_metrics import ForceMetrics
 
 _PARAM = re.compile(r"^\s*(NELM|IBRION|POTIM|EDIFFG?|IALGO|ALGO|ISIF|ISPIN|ENCUT)\s*=\s*([^;\s]+)")
@@ -30,7 +30,80 @@ def _number(value: str | None) -> float | None:
     return n if math.isfinite(n) else None
 
 
-def _segment(frames, parameters):
+def _adjacent(previous, current):
+    a, b = previous["ionic_iteration"], current["ionic_iteration"]
+    return a is not None and b == a + 1
+
+
+def _scf_history(frames):
+    """Only complete, numbered force frames can establish consecutive evidence."""
+    failed = longest = successes = 0
+    previous = None
+    recovered = False
+    for frame in frames:
+        if not previous or not _adjacent(previous, frame):
+            failed = successes = 0
+            recovered = False
+        status = frame["scf_converged"]
+        if status is True:
+            recovered = recovered or bool(failed)
+            successes += 1
+            failed = 0
+        else:
+            failed = failed + 1 if status is False else 0
+            longest = max(longest, failed)
+            successes = 0
+            recovered = False
+        previous = frame
+    suffix = contiguous_force_window(frames)
+    windows = {}
+    for n in (5, 10, 20):
+        sample = [f["scf_converged"] for f in suffix[-n:]]
+        windows[str(n)] = {
+            "observed": len(sample), "unknown": sample.count(None), "failed": sample.count(False),
+            "converged_fraction": sample.count(True) / len(sample) if sample and None not in sample else None,
+        }
+    return {
+        "scope": "complete_force_frames", "windows": windows,
+        "longest_failed_streak": longest, "trailing_failed_streak": failed,
+        "trailing_converged_streak": successes,
+        "latest_status": "failed" if failed else "recovered" if recovered else "converged" if successes else "unknown",
+    }
+
+
+def _bond_history(frames, rules):
+    for index, rule in enumerate(rules):
+        first = peak = previous = None
+        streak = longest = outside = unknown = recoveries = 0
+        for frame in frames:
+            if previous is None or not _adjacent(previous, frame):
+                streak = 0
+            previous = frame
+            distances = frame.get("bond_distances_ang")
+            if distances is None:
+                unknown += 1
+                streak = 0
+                continue
+            distance = distances[index]
+            peak = distance if peak is None else max(peak, distance)
+            if not rule["min_ang"] <= distance <= rule["max_ang"]:
+                if not outside:
+                    first = frame["ionic_iteration"]
+                outside += 1
+                streak += 1
+                longest = max(longest, streak)
+            else:
+                recoveries += int(streak > 0)
+                streak = 0
+        yield {
+            **rule, "first_outside_iteration": first, "outside_frames": outside,
+            "max_distance_ang": peak, "longest_outside_streak": longest,
+            "unknown_frames": unknown, "returns_inside": recoveries,
+            "last_outside": bool(streak) if frames[-1].get("bond_distances_ang") else None,
+        }
+
+
+def _segment(frames, parameters, bonds):
     count = len(frames)
     field = (
         "active_max_force_ev_per_ang"
@@ -38,7 +111,8 @@ def _segment(frames, parameters):
         else "max_force_ev_per_ang"
     )
     forces = [frame[field] for frame in frames]
-    differences = [b - a for a, b in pairwise(forces)] if None not in forces else []
+    gaps = sum(not _adjacent(a, b) for a, b in pairwise(frames))
+    differences = [b - a for a, b in pairwise(forces)] if None not in forces and not gaps else []
     turns = sum(a * b < 0 for a, b in pairwise(differences))
     stall = 0
     for change in reversed(differences):
@@ -62,11 +136,28 @@ def _segment(frames, parameters):
                 (f["step"] for f in frames if f.get(key) is not None and f[key] < -threshold), None
             )
     for first, second in pairwise(frames):
+        if not _adjacent(first, second):
+            continue
         if second["free_energy_ev"] is not None and first["free_energy_ev"] is not None:
             second["energy_change_ev"] = second["free_energy_ev"] - first["free_energy_ev"]
+        before = first.get("adsorbate_site_moments_mu_b") or {}
+        after = second.get("adsorbate_site_moments_mu_b") or {}
+        flips = [int(i) for i, m in after.items() if i in before and m * before[i] < 0]
+        if flips:
+            second["projected_x_sign_changes_1based"] = flips
     return {
         "parameters": parameters,
         "frames": frames,
+        "scf_history": _scf_history(frames),
+        "discontinuities": gaps,
+        **({"bond_history": list(_bond_history(frames, bonds))} if bonds else {}),
+        "projected_x_sign_change_frames": sum("projected_x_sign_changes_1based" in f for f in frames),
+        "sign_changes_with_scf_failure": sum(
+            "projected_x_sign_changes_1based" in f and f["scf_converged"] is False for f in frames
+        ),
+        "max_force_atom_counts_1based": dict(Counter(
+            str(f["active_max_force_atom_1based"]) for f in frames if f.get("active_max_force_atom_1based")
+        )),
         "first_scf_iterations": iterations[0],
         "total_scf_iterations": sum(known) if len(known) == count else None,
         "mean_scf_iterations": mean(known) if len(known) == count else None,
@@ -96,6 +187,17 @@ def _segment(frames, parameters):
 
 class IonicHealth:
     def __init__(self, options):
+        self.bonds = options.get("bonds", [])
+        if not isinstance(self.bonds, list) or len(self.bonds) > 128:
+            raise ValueError("trajectory_bonds_invalid")
+        for rule in self.bonds:
+            if (not isinstance(rule, dict)
+                    or any(type(rule.get(k)) is not int or rule[k] < 1 for k in ("i_1based", "j_1based"))
+                    or rule["i_1based"] == rule["j_1based"]
+                    or any(type(rule.get(k)) not in (float, int) or not math.isfinite(rule[k])
+                           for k in ("min_ang", "max_ang"))
+                    or not 0 <= rule["min_ang"] <= rule["max_ang"]):
+                raise ValueError("trajectory_bond_rule_invalid")
         self.ads = set(options.get("adsorbate_indices_1based") or [])
         if any(type(i) is not int or i < 1 for i in self.ads):
             raise ValueError("adsorbate_indices_must_be_one_based")
@@ -139,7 +241,7 @@ class IonicHealth:
 
     def _finish(self):
         if self.frames:
-            self.segments.append(_segment(self.frames, self.params.copy()))
+            self.segments.append(_segment(self.frames, self.params.copy(), self.bonds))
         self.frames = []
         self.previous = None
         self.seen.clear()
@@ -147,6 +249,10 @@ class IonicHealth:
         self._reset()
 
     def consume(self, line: str, forces: ForceMetrics, cell, iteration, energy, sample):
+        if line.lstrip().lower().startswith("vasp."):
+            self._finish()
+            self.params.clear()
+            self.last_converged_geometry = None
         if self.capture_reference and not self.last_step:
             if "VRHFIN" in line and (symbol := re.search(r"VRHFIN\s*=\s*([A-Z][a-z]?)\s*:", line)):
                 self.elements.append(symbol[1])
@@ -231,6 +337,18 @@ class IonicHealth:
             repeated_geometry=None,
             max_displacement_ang=None,
         )
+        if self.frames and not _adjacent(self.frames[-1], row):
+            self.previous = None
+            self.seen.clear()
+        if self.bonds and any(max(b["i_1based"], b["j_1based"]) > len(forces.last) for b in self.bonds):
+            raise ValueError("bond_atom_index_invalid")
+        row["force_scf_status"] = (
+            "unconfirmed" if self.converged is None else "converged" if self.converged else "failed"
+        )
+        if self.ads and row.get("active_max_force_atom_1based"):
+            row["active_max_force_region"] = (
+                "adsorbate" if row["active_max_force_atom_1based"] in self.ads else "substrate"
+            )
         if forces.last_positions:
             if (
                 self.capture_reference and self.force_headers == forces.steps == self.ionic == 1
@@ -260,15 +378,29 @@ class IonicHealth:
             key = hashlib.sha256(repr((cell, forces.last_positions)).encode()).digest()
             row["repeated_geometry"] = key in self.seen
             self.seen.add(key)
-            if cell and self.previous and len(self.previous) == len(forces.last_positions):
+            valid_cell = bool(cell)
+            if cell and (self.bonds or self.previous):
                 import numpy as np
                 from ase.geometry import find_mic
 
-                if abs(np.linalg.det(cell)) > 0:
-                    row["max_displacement_ang"] = float(
-                        max(find_mic(np.array(forces.last_positions) - self.previous, cell)[1])
-                    )
-            self.previous = forces.last_positions
+                valid_cell = np.isfinite(cell).all() and np.linalg.matrix_rank(cell) == 3
+                if valid_cell:
+                    xyz = np.asarray(forces.last_positions)
+                    if self.bonds:
+                        vectors = [xyz[b["i_1based"] - 1] - xyz[b["j_1based"] - 1] for b in self.bonds]
+                        row["bond_distances_ang"] = find_mic(np.asarray(vectors), cell)[1].tolist()
+                    if self.previous and len(self.previous) == len(xyz):
+                        moves = find_mic(xyz - self.previous, cell)[1]
+                        row["max_displacement_ang"] = float(max(moves))
+                        if self.ads:
+                            for group, selected in (("adsorbate", True), ("substrate", False)):
+                                row[group + "_max_displacement_ang"] = max(
+                                    (float(d) for i, d in enumerate(moves, 1) if (i in self.ads) == selected),
+                                    default=None,
+                                )
+            self.previous = forces.last_positions if valid_cell else None
+        else:
+            self.previous = None
         indices = set(range(1, len(forces.last) + 1))
         if not self.ads.issubset(indices):
             raise ValueError("adsorbate_index_out_of_range")

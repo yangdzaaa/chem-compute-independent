@@ -401,6 +401,13 @@ class _ProjectTaskActions:
 
     def listing(self, arguments: dict[str, Any]) -> Any:
         view = arguments.get("view", "summary")
+        criteria = arguments.get("review_filter")
+        if criteria is not None and (view != "results" or "task_id" in arguments
+                                     or "record_ref" in arguments or not isinstance(criteria, dict)
+                                     or not criteria or set(criteria) - {"findings", "labels", "task_family", "stage"}):
+            return self.blocked("review_filter_requires_results_page")
+        if "labels" in arguments and view != "annotate":
+            return self.blocked("labels_require_annotation")
         read_view = view in {"summary", "results", "full"}
         if not read_view and ("fields" in arguments or "if_task_version" in arguments):
             return self.blocked("task_projection_requires_read_view")
@@ -417,6 +424,13 @@ class _ProjectTaskActions:
                 row["engine"] = (record.get("context") or {}).get("engine")
                 if not single and "fields" not in arguments:
                     row = {k: row[k] for k in _TASK_LIST_KEYS if k in row}
+            if criteria:
+                review = row["review"]
+                if (any(row.get(k, review.get(k)) not in criteria[k] for k in ("stage", "task_family") if k in criteria)
+                        or ("findings" in criteria and not set(criteria["findings"]).intersection(review["findings"]))
+                        or any(review["labels"].get(k) not in choices
+                               for k, choices in criteria.get("labels", {}).items())):
+                    return None
             if fields := arguments.get("fields"):
                 row, selection = select_result_fields(row, fields, _TASK_FIELD_GUARDS)
                 if selection["missing"]:
@@ -428,7 +442,16 @@ class _ProjectTaskActions:
         result = self._list_records(arguments, project_record)
         if not read_view or result.get("status") not in {"ok", "partial"}:
             return result
+        if criteria:
+            rows = result["tasks"]
+            result["tasks"] = [row for row in rows if row is not None]
+            result["selection"] = {
+                "scope": "current_page", "examined": len(rows), "matched": len(result["tasks"]),
+                "task_ids": [row["task_id"] for row in result["tasks"]],
+                "live_state_verified": False, "side_effects_executed": False,
+            }
         scope = {k: arguments[k] for k in (
+            "review_filter",
             "project_root", "task_id", "task_ids", "record_ref", "engine", "cursor", "limit", "fields"
         ) if k in arguments}
         version = hashlib.sha256(json.dumps(
@@ -507,10 +530,18 @@ class _ProjectTaskActions:
                 return self.blocked("task_record_missing")
             if arguments.get("view") == "annotate":
                 note = str(arguments.get("note") or "").strip()
+                labels = arguments.get("labels") or {}
+                if (not isinstance(labels, dict) or len(labels) > 32
+                        or any(not isinstance(v, str) or not v.strip() or len(v) > 128
+                               for pair in labels.items() for v in pair)):
+                    return self.blocked("invalid_task_labels")
                 if not note:
                     return self.blocked("task_note_required")
+                if labels and not _store.label_binding(record):
+                    return self.blocked("task_label_identity_required")
                 reference = save_task_event(arguments, action="supplement", result={
                     "status": record["status"], "note": note,
+                    "labels": labels,
                     "evidence_refs": arguments.get("evidence_refs") or [],
                 }, expected_record=record, expected_event_id=record["event_id"])
                 return {"status": "recorded", "task_id": record["task_id"], **task_record_receipt(reference)}

@@ -84,14 +84,14 @@ def progress_metadata(task, observed_at, stale_seconds=1800):
     }
 
 
-def _live_metrics(texts, window):
+def _live_metrics(texts, window, rules):
     # Only the mask is materialised. Never read unrelated files from a local project.
     with tempfile.TemporaryDirectory(prefix="vasp-inspection-") as root:
         path = Path(root)
         (path / "POSCAR").write_text(texts["POSCAR"], encoding="utf8")
         consume, snapshot = outcar_collector(
             path / "POSCAR",
-            health_options={},
+            health_options=rules,
             project_lattice_forces=True,
             require_observed_lattice=variable_cell(incar_values(texts.get("INCAR", ""))),
             history_limit=20,
@@ -247,7 +247,7 @@ def inspect_job(
             nsw = _number(params.get("NSW", nsw), int)
             ibrion = _number(params.get("IBRION", ibrion), int)
             if native["status"] == "window":
-                metrics = _live_metrics(texts, native["window"])
+                metrics = _live_metrics(texts, native["window"], structure_rules or {})
                 if metrics["restart_in_window"]:
                     # Do not carry old raw forces, energies or SCF warnings
                     # into the current launch before it emits its first step.
@@ -310,6 +310,11 @@ def inspect_job(
         markers.update(metrics.get("error_markers") or [])
     health = metrics.get("trajectory_health") or {}
     segment = (health.get("segments") or [{}])[-1]
+    if segment.get("bond_history"):
+        structure["recent_bond_history"] = segment["bond_history"]
+    recent_scf = native.get("recent_scf") if detailed else None
+    if not recent_scf and segment.get("scf_history") and health.get("latest_frame_confirmed") is not False:
+        recent_scf = segment["scf_history"]
     failed = segment.get("nonconverged_steps")
     electronic_evidence = native.get("electronic", {}) if detailed else {}
     # A missing EDIFF marker is unconfirmed, not proof of a failed iteration.
@@ -420,6 +425,7 @@ def inspect_job(
         **({"final_evidence": final} if final else {}),
         scf=dict(
             status=scf_status,
+            **({"history": recent_scf} if recent_scf else {}),
             scope="complete_run" if electronic_evidence else "recent_window",
             unconfirmed_cycles=electronic_evidence.get(
                 "unconfirmed_cycles", segment.get("unknown_scf_steps")

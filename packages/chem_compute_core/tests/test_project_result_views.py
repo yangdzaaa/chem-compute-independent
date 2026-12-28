@@ -26,6 +26,18 @@ def project(tmp_path, monkeypatch):
     return server, dict(project_root=str(project), engine="vasp", backend="local")
 
 
+def test_trajectory_rules_do_not_leak_between_batch_items(project):
+    server, args = project
+    args.update(local_outputs={"first": "a", "next": "b"}, execute=True, task_family="relax", max_workers=2)
+    rule = {"bonds": [{"i_1based": 1, "j_1based": 999, "min_ang": 0, "max_ang": 3}]}
+    for checks in ({"elsewhere": rule}, {"first": {"workdir": "b"}}):
+        assert server.chem_compute_project_analyze(dict(args, trajectory_checks=checks))["status"] == "blocked"
+    result = server.chem_compute_project_analyze(dict(args, trajectory_checks={"first": rule}))
+    first, second = result["results"]
+    assert not first["analysis_recorded"] and "bond_atom_index_invalid" in str(first)
+    assert second["analysis_recorded"] and result["recorded_count"] == 1
+
+
 def test_parallel_project_analysis_preserves_scope_order_and_failure(project, monkeypatch):
     import contextvars
     import threading
@@ -112,6 +124,32 @@ def test_local_batch_retains_good_results_and_reuses_their_parses(project):
     repeat = analyze(dict(query, execute=True, local_outputs={"first": "a"}))
     assert repeat["results"][0]["parse_reused"]
     assert not repeat["can_promote_to_success"]
+
+
+def test_batch_review_uses_bound_labels_and_explicit_pagination(project):
+    server, args = project
+    tasks = server.build_tools("compute")["chem_compute_project_tasks"].handler
+    outputs = {"a": "a", "b": "b"}
+    query = dict(args, local_outputs=outputs, task_family="relax", execute=True)
+    assert server.chem_compute_project_analyze(query)["recorded_count"] == 2
+    common = dict(project_root=args["project_root"])
+    for task_id, phase in (("a", "alpha"), ("b", "beta")):
+        saved = tasks(dict(common, view="annotate", task_id=task_id, note="phase comparison",
+                           labels={"phase": phase, "model": "test"}))
+        assert saved["status"] == "recorded", saved
+    criteria = {"labels": {"phase": ["alpha", "gamma"], "model": ["test"]}}
+    select = dict(common, view="results", task_ids=["b", "missing", "a"], review_filter=criteria)
+    page = tasks(select)
+    assert page["status"] == "partial" and page["missing_task_ids"] == ["missing"]
+    assert page["selection"]["task_ids"] == ["a"] and page["selection"]["examined"] == 2
+    assert page["tasks"][0]["review"]["analysis_id"] == page["tasks"][0]["analysis_id"]
+    assert tasks(dict(select, if_task_version=page["task_version"]))["not_modified"]
+    criteria["labels"]["phase"] = ["beta"]
+    assert tasks(dict(select, if_task_version=page["task_version"]))["selection"]["task_ids"] == ["b"]
+    assert tasks(dict(common, view="full", review_filter=criteria))["status"] == "blocked"
+    assert tasks(dict(common, view="results", task_id="b", review_filter=criteria))["status"] == "blocked"
+    page = tasks(dict(common, view="results", review_filter={"findings": ["absent"]}, limit=1))
+    assert page["selection"]["matched"] == 0 and page["has_more"] and page["total"] == 2
 
 
 def test_result_selection_uses_one_filtered_read(project, monkeypatch):
