@@ -21,6 +21,11 @@ class Element {
   get textContent() { return this._text + this.children.map(child => child.textContent).join(""); }
   set textContent(value) { this._text = String(value ?? ""); this.children = []; }
   get childElementCount() { return this.children.length; }
+  add(tag) { const el = new Element(tag); this.append(el); return el; }
+  createTHead() { return this.add("thead"); }
+  createTBody() { return this.add("tbody"); }
+  insertRow() { return this.add("tr"); }
+  insertCell() { return this.add("td"); }
 }
 const presentation = compile("task-presentation");
 
@@ -124,6 +129,48 @@ test("a partial task listing cannot silently deselect the active task", async ()
   assert.equal(pane.tasks[0].task_id, "one");
 });
 function all(node) { return [node, ...node.children.flatMap(all)]; }
+
+test("local filtering, paged comparison and lazy numerical playback retain zero, gaps and task identity", async () => {
+  const tasks = Array.from({length:101}, (_, i) => ({ task_id:"test-" + i, engine:"vasp", review: {
+    labels:{group:i === 2 ? "beta" : "alpha"}, findings:["distance_excursion"],
+    analysis_id:"analysis." + i, observations:{complete_steps:2,active_max_force_ev_per_ang:0} } }));
+  const segments = [{frames:[{ionic_iteration:5,scf_converged:false,bond_distances_ang:[2.4]}],
+    bond_history:[{i_1based:1,j_1based:2,min_ang:1,max_ang:2}]},
+    {frames:[{ionic_iteration:1,scf_converged:true,active_max_force_ev_per_ang:0,max_force_ev_per_ang:3}]}];
+  let reads = 0;
+  const get = async (kind, path) => {
+    if (!path) return {tasks};
+    reads++;
+    return {task:{...tasks[2],review:{...tasks[2].review,segments}}};
+  };
+  const selected = [];
+  const pane = new TasksPane(new Element("section"),{get},()=>{},()=>false,id => selected.push(id));
+  await pane.refresh();
+  pane.comparison.open = true; pane.comparison.ontoggle();
+  assert.match(pane.compareTable.textContent,/1 \/ 3/);
+  all(pane.compareTable).find(el => el.textContent === "下一页").onclick();
+  assert.match(pane.compareTable.textContent,/test-50/);
+  pane.filter.value = "VASP group=beta 越界"; pane.filter.oninput();
+  assert.equal(pane.list.children.length, 1);
+  assert.equal(reads,0);
+  all(pane.compareTable).find(el => el.tagName === "button" && el.textContent === "test-2").onclick();
+  assert.equal(pane.taskId,"test-2");
+  const open = async () => {
+    const el = all(pane.detail).find(e => e.tagName === "details" && e.textContent.includes("轨迹回放"));
+    el.open = true; await el.ontoggle(); return el;
+  };
+  const replay = await open();
+  assert.match(replay.textContent,/段 2 .*帧 2 \/ 2[\s\S]*活动最大力 0 .*全部最大力 3/);
+  all(replay).find(el => el.textContent === "下一处异常").onclick();
+  assert.match(replay.textContent,/离子步 5 .*SCF 失败[\s\S]*距离 2.4 Å.*越界/);
+  replay.open = false; await replay.ontoggle(); await open();
+  assert.equal(reads,1);
+  pane.filter.value = "alpha"; pane.filter.oninput();
+  assert.equal(pane.taskId,null); assert.equal(selected.at(-1),null);
+  pane.list.children[0].onclick();
+  assert.match((await open()).textContent,/版本或任务已变化/);
+  assert.doesNotMatch(pane.detail.textContent,/距离 2.4 Å/);
+});
 
 test("a local process has no Slurm identity and its exit is separate from scientific qualification", async () => {
   const task = {

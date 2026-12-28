@@ -6,6 +6,52 @@
 
 export const MISSING_LABEL = "未提供";
 
+const findings: Record<string, string> = {
+  reconcile: "提交待核对", partial_collection: "回收不完整", species_changed: "物种变化",
+  distance_outside: "末帧距离越界", distance_excursion: "曾有距离越界", incomplete_trajectory: "轨迹缺测",
+  electronic_failure: "末帧 SCF 失败", earlier_scf_failures: "曾有 SCF 失败", scf_unconfirmed: "SCF 未确认",
+  moment_sign_change: "投影磁矩变号", incomplete_endpoint: "末帧未确认",
+  assessed: "评估通过", parsed_only: "已解析", no_bound_analysis: "暂无绑定分析",
+};
+
+export function reviewNotes(review?: Record<string, any>): string {
+  const labels = Object.entries(review?.labels || {}).map(([key, value]) => key + "=" + value);
+  const flags = (review?.findings || []).map((key: string) => Object.hasOwnProperty.call(findings, key) ? findings[key] : key);
+  return [...labels, ...flags].join(" · ");
+}
+
+export function measurement(value: unknown): string {
+  return typeof value === "number" && Number.isFinite(value) ? String(Number(value.toPrecision(6))) : "—";
+}
+
+function outside(rule: Record<string, any>, distance: number): boolean {
+  return Number.isFinite(distance) && (distance < rule.min_ang || distance > rule.max_ang);
+}
+
+export function frameFlagged(frame: Record<string, any>, rules: Record<string, any>[]): boolean {
+  return frame.scf_converged === false || Boolean(frame.projected_x_sign_changes_1based?.length) ||
+    rules.some((rule, i) => outside(rule, frame.bond_distances_ang?.[i]));
+}
+
+export function frameReading(frame: Record<string, any>, rules: Record<string, any>[]): string {
+  const scf = frame.scf_converged === false ? "失败" : frame.scf_converged === true ? "收敛" : "未确认";
+  const force = (key: string) => measurement(frame[key + "max_force_ev_per_ang"]) + " eV/Å（原子 " +
+    measurement(frame[key + "max_force_atom_1based"]) + "）";
+  const lines = [
+    "离子步 " + measurement(frame.ionic_iteration) + " · SCF " + scf + " · 迭代 " + measurement(frame.scf_iterations) + " 次",
+    "活动最大力 " + force("active_") + " · 全部最大力 " + force(""),
+    "最大位移 " + measurement(frame.max_displacement_ang) + " Å · 能量变化 " + measurement(frame.energy_change_ev) + " eV",
+  ];
+  rules.forEach((rule, i) => {
+    const d = frame.bond_distances_ang?.[i];
+    lines.push("原子 " + rule.i_1based + "–" + rule.j_1based + " 距离 " + measurement(d) +
+      " Å（" + measurement(rule.min_ang) + "–" + measurement(rule.max_ang) + " Å）" + (outside(rule, d) ? "越界" : ""));
+  });
+  if (frame.projected_x_sign_changes_1based?.length)
+    lines.push("投影磁矩 x 分量变号 · 原子 " + frame.projected_x_sign_changes_1based.join("、"));
+  return lines.join("\n");
+}
+
 const STATUS_LABELS: Record<string, string> = {
   planned: "已规划",
   draft: "草稿",

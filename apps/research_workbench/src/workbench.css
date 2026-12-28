@@ -139,6 +139,12 @@ body { font-family: var(--jp-ui-font-family); font-size: var(--jp-ui-font-size1)
 .wb-task-list button[aria-pressed="true"] { border-left: 3px solid var(--jp-brand-color1); }
 .wb-task-body { flex: 1; min-width: 0; padding: 8px 12px; overflow: auto; }
 .wb-task-body details { margin: 9px 0; }
+.wb-review-table { overflow: auto; max-height: 45vh; }
+.wb-review-table table { border-spacing: 0; width: 100%; font-variant-numeric: tabular-nums; }
+.wb-review-table :is(th, td) { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--jp-border-color2); white-space: nowrap; }
+.wb-review-table th { position: sticky; top: 0; background: var(--jp-layout-color2); }
+.wb-review-table td:last-child { white-space: normal; min-width: 14em; }
+.wb-task-body input[type="range"] { flex: 1; min-width: 100px; }
 .wb-task-body dl { display: grid; grid-template-columns: minmax(110px, 180px) 1fr; gap: 5px 12px; }
 .wb-task-body dt { font-weight: 600; color: var(--jp-ui-font-color2); }
 .wb-task-body dd { margin: 0; overflow-wrap: anywhere; }

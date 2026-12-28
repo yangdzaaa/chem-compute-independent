@@ -1,6 +1,6 @@
 import { InputDialog } from "@jupyterlab/apputils";
 import { WorkbenchApi, errorText } from "./api";
-import { formatDiagnostic, formatDuration, formatForceProgress, formatLocalTime, formatMonitor, formatResource, formatSource, formatStatus, formatText, operationFeedback, rawValue, taskActionReason } from "./task-presentation";
+import { formatDiagnostic, formatDuration, formatForceProgress, formatLocalTime, formatMonitor, formatResource, formatSource, formatStatus, formatText, frameFlagged, frameReading, measurement, operationFeedback, rawValue, reviewNotes, taskActionReason } from "./task-presentation";
 
 type Task = Record<string, any>;
 const actions = [
@@ -20,6 +20,12 @@ export class TasksPane {
   private readonly logReads = new Map<string, OperationView>();
   private closed = false;
   private readonly list = document.createElement("nav");
+  private readonly filter = document.createElement("input");
+  private readonly comparison = document.createElement("details");
+  private readonly compareTable = document.createElement("div");
+  private readonly count = document.createElement("span");
+  private page = 0;
+  private playback?: { id: string; analysis: string; segments: Task[] };
   private readonly detail = document.createElement("div");
   private readonly operation = document.createElement("pre");
   private readonly operationPanel = document.createElement("section");
@@ -41,7 +47,17 @@ export class TasksPane {
     const body = document.createElement("section"); body.className = "wb-task-body";
     const toolbar = document.createElement("div"); toolbar.className = "wb-toolbar";
     const refresh = document.createElement("button"); refresh.textContent = "刷新任务"; refresh.onclick = () => void this.refresh();
-    toolbar.append(refresh);
+    this.filter.type = "search";
+    this.filter.placeholder = "任务、作业号、标签或异常";
+    this.filter.setAttribute("aria-label", "筛选任务");
+    this.filter.oninput = () => { this.page = 0; this.render(); };
+    this.count.setAttribute("aria-live", "polite");
+    toolbar.append(refresh, this.filter, this.count);
+    const compare = document.createElement("summary");
+    compare.textContent = "对比筛选结果";
+    this.compareTable.className = "wb-review-table";
+    this.comparison.append(compare, this.compareTable);
+    this.comparison.ontoggle = () => this.renderComparison(this.filtered());
     const create = document.createElement("details");
     const summary = document.createElement("summary"); summary.textContent = "从项目输入创建任务";
     for (const id of ["vasp", "gaussian", "orca", "gromacs", "ml"]) { const option = document.createElement("option"); option.value = id; option.textContent = id; this.engine.append(option); }
@@ -62,7 +78,7 @@ export class TasksPane {
     this.operationSummary.className = "wb-task-operation-summary";
     const operationDetailsTitle = document.createElement("summary"); operationDetailsTitle.textContent = "操作技术详情";
     this.operationDetails.append(operationDetailsTitle, this.operation); this.operationPanel.append(this.operationSummary, this.operationDetails);
-    body.append(toolbar, create, argumentDetails, this.detail);
+    body.append(toolbar, this.comparison, create, argumentDetails, this.detail);
     host.append(this.list, body);
     window.addEventListener("pagehide", event => {
       if (event.persisted) return; // polling resumes with the browser's suspended timers
@@ -80,6 +96,8 @@ export class TasksPane {
   }
   get taskId(): string | null { return this.selectedId; }
   async selectTask(id: string): Promise<void> {
+    this.filter.value = "";
+    this.page = 0;
     this.selectedId = id;
     await this.refresh();
     if (this.selectedId === id) this.selectResult(id);
@@ -125,10 +143,139 @@ export class TasksPane {
 
   private id(task: Task): string { return task.task_id || task.id || task.logical_task_id; }
 
+  private filtered(): Task[] {
+    const words = this.filter.value.trim().toLowerCase().split(/\s+/);
+    if (!words[0]) return this.tasks;
+    return this.tasks.filter(t => {
+      const fields = [this.id(t), t.title, t.engine, t.target, t.job_id, t.scheduler?.job_id, ...(t.job_ids || []),
+        t.phase, t.status, t.stage, t.scheduler?.state, formatStatus(t.scheduler?.state || t.phase || t.status),
+        t.review?.task_family, ...(t.review?.findings || []), reviewNotes(t.review)].join(" ").toLowerCase();
+      return words.every(word => fields.includes(word));
+    });
+  }
+
+  private choose(task: Task): void {
+    this.selectedId = this.id(task);
+    this.selectResult(this.selectedId);
+    this.render();
+  }
+
+  private renderComparison(rows: Task[]): void {
+    this.compareTable.replaceChildren();
+    if (!this.comparison.open) return;
+    const pageSize = 50;
+    const pages = Math.max(1, Math.ceil(rows.length / pageSize));
+    this.page = Math.min(this.page, pages - 1);
+    const table = document.createElement("table");
+    const header = table.createTHead().insertRow();
+    for (const label of ["任务", "引擎", "运行阶段", "SCF 失败 / 完整帧", "SCF 未确认", "最长连续失败", "活动最大力 (eV/Å)", "末帧越界对", "变号帧", "标签与复核项"]) {
+      const cell = document.createElement("th"); cell.scope = "col"; cell.textContent = label; header.append(cell);
+    }
+    const body = table.createTBody();
+    for (const t of rows.slice(this.page * pageSize, (this.page + 1) * pageSize)) {
+      const row = body.insertRow(), button = document.createElement("button");
+      button.textContent = this.id(t);
+      button.onclick = () => { this.comparison.open = false; this.choose(t); };
+      row.insertCell().append(button);
+      const obs = t.review?.observations || {};
+      for (const value of [t.engine || "—", formatStatus(t.phase || t.stage || t.status),
+        measurement(obs.nonconverged_steps) + " / " + measurement(obs.complete_steps),
+        measurement(obs.unknown_scf_steps), measurement(obs.longest_scf_failure_streak),
+        measurement(obs.active_max_force_ev_per_ang), measurement(obs.pairs_outside_at_last_frame),
+        measurement(obs.projected_x_sign_change_frames), reviewNotes(t.review) || "—"]) row.insertCell().textContent = value;
+    }
+    const note = document.createElement("p");
+    note.textContent = "已记录的分析 · 未重读源文件 · — 表示缺测或不适用。请按相同方法和约束比较。";
+    this.compareTable.append(note);
+    if (pages > 1) {
+      const prev = document.createElement("button"), next = document.createElement("button"), page = document.createElement("span");
+      prev.textContent = "上一页"; next.textContent = "下一页"; page.textContent = " " + (this.page + 1) + " / " + pages + " ";
+      prev.disabled = this.page === 0; next.disabled = this.page === pages - 1;
+      prev.onclick = () => { this.page--; this.renderComparison(rows); };
+      next.onclick = () => { this.page++; this.renderComparison(rows); };
+      this.compareTable.append(prev, page, next);
+    }
+    this.compareTable.append(table);
+  }
+
+  private addReplay(task: Task): void {
+    const id = this.id(task), analysis = task.review.analysis_id;
+    const view = document.createElement("details"), heading = document.createElement("summary");
+    heading.textContent = "轨迹回放 · 逐帧诊断";
+    const content = document.createElement("div");
+    view.append(heading, content); this.detail.append(view);
+    let loading = false;
+    view.ontoggle = async () => {
+      if (!view.open || loading || content.childElementCount) return;
+      loading = true;
+      content.textContent = "正在读取已保存的帧…";
+      try {
+        if (!this.playback) {
+          const response = await this.api.get<{task?: Task}>("tasks", id);
+          if (this.closed || this.selectedId !== id || !this.tasks.includes(task)) return;
+          const detail = response.task;
+          if (!detail || this.id(detail) !== id || detail.review?.analysis_id !== analysis)
+            throw new Error("分析版本或任务已变化，请刷新任务。");
+          const segments = detail.review.segments;
+          if (!Array.isArray(segments) || !segments.every(s => Array.isArray(s?.frames)) ||
+              segments.reduce((sum, s) => sum + s.frames.length, 0) !== task.review.observations.complete_steps)
+            throw new Error("已保存的帧与摘要不完整，请核对解析记录。");
+          this.playback = { id, analysis, segments };
+        }
+        if (this.playback.id === id && this.playback.analysis === analysis)
+          this.renderReplay(content, this.playback.segments);
+      } catch (error) {
+        content.textContent = errorText(error);
+      } finally { loading = false; }
+    };
+  }
+
+  private renderReplay(content: HTMLElement, segments: Task[]): void {
+    const frames = segments.flatMap((s, index) => s.frames.map((frame: Task) => ({
+      frame, segment: index + 1, rules: s.bond_history || []
+    })));
+    const slider = document.createElement("input"), prev = document.createElement("button"), next = document.createElement("button");
+    const jump = document.createElement("button"), reading = document.createElement("pre"), controls = document.createElement("div");
+    controls.className = "wb-toolbar";
+    slider.type = "range"; slider.min = "1"; slider.max = String(frames.length);
+    slider.setAttribute("aria-label", "完整受力帧");
+    reading.setAttribute("aria-live", "polite");
+    prev.textContent = "上一帧"; next.textContent = "下一帧"; jump.textContent = "下一处异常";
+    const flagged: number[] = [];
+    frames.forEach(({frame, rules}, i) => {
+      if (frameFlagged(frame, rules)) flagged.push(i);
+    });
+    jump.disabled = !flagged.length;
+    const show = (index: number) => {
+      const {frame, segment, rules} = frames[index];
+      const label = "段 " + segment + " · 帧 " + (index + 1) + " / " + frames.length;
+      slider.value = String(index + 1); slider.setAttribute("aria-valuetext", label);
+      prev.disabled = index === 0; next.disabled = index === frames.length - 1;
+      reading.textContent = label + (frameFlagged(frame, rules) ? " · 待复核" : "") + "\n" + frameReading(frame, rules);
+    };
+    slider.oninput = () => show(Number(slider.value) - 1);
+    prev.onclick = () => show(Number(slider.value) - 2);
+    next.onclick = () => show(Number(slider.value));
+    jump.onclick = () => show(flagged.find(index => index >= Number(slider.value)) ?? flagged[0]);
+    controls.append(prev, slider, next, jump);
+    content.replaceChildren(controls, reading);
+    show(frames.length - 1);
+  }
+
   private render(): void {
+    const rows = this.filtered();
+    if (this.filter.value.trim() && this.selectedId && !rows.some(t => this.id(t) === this.selectedId)) {
+      this.selectedId = null;
+      this.selectResult(null);
+    }
+    this.count.textContent = rows.length + " / " + this.tasks.length;
+    this.renderComparison(rows);
     this.list.replaceChildren();
     if (!this.tasks.length) { const note = document.createElement("p"); note.textContent = "本项目尚无已登记任务。文件编辑不需要先创建任务。"; this.list.append(note); }
-    for (const task of this.tasks) {
+    if (this.tasks.length && !rows.length) {
+      const empty = document.createElement("p"); empty.textContent = "没有匹配的任务。"; this.list.append(empty);
+    }
+    for (const task of rows) {
       const button = document.createElement("button"); button.type = "button";
       button.dataset.taskId = this.id(task);
       const schedulerState = task.scheduler?.state || task.scheduler_observation?.state || task.scheduler_state;
@@ -137,11 +284,13 @@ export class TasksPane {
       button.textContent = `${task.title || this.id(task)} · ${task.engine || "未提供"} · ${formatStatus(listedState)}`;
       button.title = rawValue(listedState) || "";
       button.setAttribute("aria-pressed", String(this.id(task) === this.selectedId));
-      button.onclick = () => { this.selectedId = this.id(task); this.selectResult(this.selectedId); this.render(); };
+      button.onclick = () => this.choose(task);
       this.list.append(button);
     }
     this.detail.replaceChildren();
     const task = this.tasks.find(item => this.id(item) === this.selectedId);
+    if (this.playback && (this.playback.id !== this.selectedId || this.playback.analysis !== task?.review?.analysis_id))
+      this.playback = undefined;
     if (!task) { const note = document.createElement("p"); note.textContent = "选择一项任务查看输入版本、调度器证据、日志、回收和分析。"; this.detail.append(note, this.operationPanel); this.renderOperation(); return; }
     const heading = document.createElement("h2"); heading.textContent = task.title || this.id(task);
     const stages = document.createElement("div"); stages.className = "wb-task-stages";
@@ -244,7 +393,13 @@ export class TasksPane {
     const stageDetails = document.createElement("details"), stageSummary = document.createElement("summary"); stageSummary.textContent = "输入、运行阶段与科学资格"; stageDetails.append(stageSummary, stages, blockers);
     const provenance = document.createElement("details"), provenanceSummary = document.createElement("summary"); provenanceSummary.textContent = "计算标识与输入版本详情";
     const provenanceText = document.createElement("pre"); provenanceText.textContent = JSON.stringify({ calculation_id: task.calculation_id || task.run_id, input_revision: task.input_revision, input_files: task.input_files || task.input_hashes }, null, 2); provenance.append(provenanceSummary, provenanceText);
-    this.detail.append(heading, headline, toolbar, this.operationPanel, actionReasons, scheduler, stageDetails, provenance, logs, history);
+    this.detail.append(heading, headline);
+    if (task.review) {
+      const notes = document.createElement("p"); notes.textContent = reviewNotes(task.review);
+      this.detail.append(notes);
+      if (task.review.analysis_id && task.review.observations?.complete_steps > 0) this.addReplay(task);
+    }
+    this.detail.append(toolbar, this.operationPanel, actionReasons, scheduler, stageDetails, provenance, logs, history);
     this.renderOperation();
   }
 
