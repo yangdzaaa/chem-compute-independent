@@ -954,7 +954,9 @@ def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
         for key in ("engine", "target", "remote_root", "lease_id")
         if context.get(key)
     }
-    if preparation.get("lease_id"):
+    # A later project lease supersedes the original plan for continuation.
+    # A path alone cannot establish the identity of the lease it now refers to.
+    if preparation.get("lease_id") and not (context.get("lease_id") or context.get("project_lease_path")):
         scope["lease_id"] = preparation["lease_id"]
     # A default single-log request can omit files from the original scope.
     next_call = (

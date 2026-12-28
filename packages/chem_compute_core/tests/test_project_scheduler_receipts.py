@@ -1958,6 +1958,42 @@ def test_reused_job_number_must_match_supplied_receipt(project):
     assert adopt(request)["status"] == "already_adopted"
 
 
+def test_new_recovery_lease_supersedes_preparation_scope_without_rewriting_history(project):
+    from chem_compute_ops.project_task_store import latest_task, save_task_event, task_recovery_card
+    from servers.authorization import authorization_create_project_lease
+
+    _, args, _ = project
+    stamp = "2026-03-01T09:00:00"
+    path = args["remote_workdir"]
+    old = "lease.initial"
+    save_task_event(args, action="prepare", result={
+        "status": "prepared", "preparation_plan": {"lease_id": old},
+    })
+    save_task_event(args, action="submit", result={
+        "status": "submitted", "job_id": "123",
+        "scheduler_identity": {"job_id": "123", "submit_time": stamp, "owner": "me"},
+    })
+    assert task_recovery_card(latest_task(args))["authorization_scope"]["lease_id"] == old
+    data = f"OWNER=me\nWORKDIR={path}\nSCHEDULER_WORKDIR={path}\nSOURCE=sacct\n123|me|{path}|COMPLETED|0:0|{stamp}"
+    lease = authorization_create_project_lease({
+        **args, "engines": ["vasp"], "allowed_operations": ["collect"],
+        "resource_budget": "nodes<=1; ntasks<=2", "walltime_budget": "00:02:00", "ttl_seconds": 600,
+    })
+    result = tool("adopt", lambda **kw: {"status": "completed", "stdout": data})({
+        **args, "job_id": "123", "execute": True, "inherit_lease_for": "collect",
+        "project_lease_path": lease["lease_path"],
+    })
+    assert result["status"] == "adopted", result
+    record = latest_task(args)
+    assert record["preparation_plan"]["lease_id"] == old
+    assert record["context"]["lease_id"] == result["lease_id"] != old
+    card = task_recovery_card(record)
+    assert card["authorization_scope"]["lease_id"] == result["lease_id"]
+    assert card["history_is_authorization"] is False
+    record["context"].pop("lease_id")
+    assert "lease_id" not in task_recovery_card(record)["authorization_scope"]
+
+
 def test_adoption_remembers_only_explicit_checked_lease_and_revalidates(project):
     from chem_compute_ops.project_task_store import hydrate_task
     from servers.authorization import (

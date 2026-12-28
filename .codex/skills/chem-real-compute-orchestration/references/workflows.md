@@ -643,6 +643,8 @@ alone establishes no numerical convergence or scientific qualification.
 
 历史记录不授予权限。若需要保留已授权范围，显式给出当前 `project_lease_path` 或 `lease_id` 和 `inherit_lease_for`（例如 `collect`）。撤销、过期、目标变更后重新核对，取消或调队还需要可核对的提交时间。通用 shell 写操作仍需匹配具体命令的票据。
 
+续做摘要的 `authorization_scope.lease_id` 优先显示当前任务绑定。只有新路径而没有已核实的标识时不显示旧标识。原准备计划保留原值供追溯，执行前仍须核实当前操作范围。
+
 ```json mcp=chem_compute_project_batch case=adopt_scheduler_receipts
 {
   "submission_mode": "adopt",
