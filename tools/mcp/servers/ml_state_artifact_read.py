@@ -26,12 +26,12 @@ from chem_compute_ops.ssh_slurm_runner import SshSlurmArtifactReadError
 from chem_mcp_shared import ToolSpec
 from jsonschema import Draft202012Validator
 
-from chem_compute_core import QueueTaskRecord
 from servers import authorization as auth
 from servers import ml_state_reconciliation as runtime_tools
+from servers.ml_queue_admission import _queue_path
 from servers.ml_state_dispatch import _COLLECT_FILES, _restore_fixed_vasp_state_sources
+from servers.ml_state_inspection import _pinned_admission, _read_state_group, _state_group_ids
 from servers.ml_state_inspection import _schema as inspection_schema
-from servers.ml_state_inspection import ml_train_inspect_vasp_states
 from servers.ml_state_lifecycle import (
     ProjectLeaseFixedStateLifecycleAuthorizationResolver,
     _accepted_source,
@@ -140,20 +140,24 @@ def _load_source(payload, runtime, mode, state):
 
     def observe():
         check_paths()
-        result = ml_train_inspect_vasp_states(inspection)
-        if result["status"] != "ok":
-            raise ValueError(
-                "original state sources or queue inspection failed: " + str(result.get("blockers"))
-            )
-        _restore_fixed_vasp_state_sources(config, payload["task_id"], mode)
-        record = next(
-            (
-                QueueTaskRecord.model_validate(o["record"])
-                for o in result["task_observations"]
-                if o["record"]["spec"]["task_id"] == payload["task_id"]
-            ),
-            None,
+        if mode not in {ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE} or (
+            active_execution_mode() or configured_execution_mode()
+        ) != mode:
+            raise ValueError("current state inspection mode mismatch")
+        # Bind the caller and the publication to one admission *before* using
+        # its ranking. Re-read every source and the whole queue group at each
+        # boundary, without rendering the same inputs twice per check.
+        _, root, _, _, admission = _pinned_admission(inspection)
+        if root != project:
+            raise ValueError("state inspection project changed")
+        context, *_ = _restore_fixed_vasp_state_sources(
+            config, payload["task_id"], mode,
+            expected_operation_id="state-queue.operation." + sha(admission),
         )
+        ids, group = _state_group_ids(context.expected)
+        _queue_path(project, str(context.database))
+        _, records = _read_state_group(context.database, context.expected, ids, group)
+        record = records.get(payload["task_id"])
         if (
             record is None
             or record.state.value != "completed"

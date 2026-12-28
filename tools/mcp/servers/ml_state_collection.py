@@ -267,7 +267,7 @@ class _PublishedStateInputs:
     raw: bytes
 
 
-def _restore_published_state_inputs(payload, task_id):
+def _restore_published_state_inputs(payload, task_id, *, expected_operation_id=None):
     """Admit current paths/scope and reconstruct a pinned publication, read-only.
 
     Mutable task progress is intentionally checked by the operation's caller.
@@ -299,6 +299,9 @@ def _restore_published_state_inputs(payload, task_id):
     if _bytes(binding) != raw:
         raise ValueError("publication binding must preserve canonical saved bytes")
     admission = binding["admission_request"]
+    operation = "state-queue.operation." + sha(admission)
+    if expected_operation_id is not None and expected_operation_id != operation:
+        raise ValueError("publication differs from the caller's pinned admission")
     if not Draft202012Validator(admission_schema(artifact_scope=True)).is_valid(
         admission
     ) or admission["project_root"] != str(project):
@@ -322,7 +325,6 @@ def _restore_published_state_inputs(payload, task_id):
     ).model_dump(mode="json")
     if plan != plan_request["expected_plan"] or sha(plan) != plan_request["expected_plan_sha256"]:
         raise ValueError("historical plan content commitment mismatch")
-    operation = "state-queue.operation." + sha(admission)
     expected = _admitted_specs(plan, operation)
     selected = next((s for s in expected if s.task_id == task_id), None)
     if selected is None:

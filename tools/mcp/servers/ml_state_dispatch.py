@@ -154,7 +154,7 @@ def _observe_claim(context, request):
     return task
 
 
-def _restore_fixed_vasp_state_sources(config, task_id, mode):
+def _restore_fixed_vasp_state_sources(config, task_id, mode, *, expected_operation_id=None):
     """Recheck the original publication and pinned script without claiming a task."""
     context = _restore_published_state_inputs(
         config.model_dump(
@@ -167,6 +167,7 @@ def _restore_fixed_vasp_state_sources(config, task_id, mode):
             },
         ),
         task_id,
+        expected_operation_id=expected_operation_id,
     )
     files = _verify_published_state_inputs(context, mode)
     script = _project_path(context.project, config.submission_script_path)

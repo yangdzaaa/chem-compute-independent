@@ -132,6 +132,51 @@ def _observation(record, records):
     }
 
 
+def _pinned_admission(arguments):
+    from servers.ml_train import _artifact_read_scope, _artifact_scope_result
+
+    payload = json.loads(json.dumps(arguments, allow_nan=False))
+    if not Draft202012Validator(_schema()).is_valid(payload):
+        raise ValueError("state inspection request schema is invalid")
+    if sha(payload["admission_request"]) != payload["admission_request_sha256"]:
+        raise ValueError("pinned admission request hash mismatch")
+    lexical = Path(payload["project_root"])
+    if lexical.is_absolute():
+        assert_no_reparse_path(Path(lexical.anchor), lexical)
+    project = resolve_project_root(payload["project_root"])
+    payload["project_root"] = str(project)
+    raw_preparation = payload["admission_request"]["plan_request"]["preparation_request"]
+    scope = _artifact_read_scope(raw_preparation)
+    scope_result = _artifact_scope_result(scope)
+    raw_preparation.pop("artifact_read_root", None)
+    raw_preparation.update(scope_result)
+    # Pin the caller's bytes above, then retain the same canonical admission
+    # identity used by enqueue. Null is the original project-only contract.
+    payload["admission_request_sha256"] = sha(payload["admission_request"])
+    admission = {"project_root": str(project), **payload["admission_request"]}
+    return payload, project, scope, scope_result, admission
+
+
+def _state_group_ids(expected):
+    ids = [spec.task_id for spec in expected]
+    if len(set(ids)) != len(ids):
+        raise ValueError("committed state tasks must be unique")
+    selected = list(
+        dict.fromkeys([*ids, *(d for s in expected for d in s.depends_on_task_ids)])
+    )
+    if len(selected) > 1000:
+        raise ValueError("state inspection explicit task budget exceeded")
+    return ids, selected
+
+
+def _read_state_group(database, expected, ids, selected):
+    records = read_sqlite_queue_tasks(database_path=database, task_ids=selected)
+    by_id = {record.spec.task_id: record for record in records}
+    if [by_id[task_id].spec for task_id in ids] != list(expected):
+        raise ValueError("committed state group differs from current queue specs")
+    return records, by_id
+
+
 def ml_train_inspect_vasp_states(arguments: JsonDict) -> JsonDict:
     mode = active_execution_mode() or configured_execution_mode()
     attempted = False
@@ -159,27 +204,8 @@ def ml_train_inspect_vasp_states(arguments: JsonDict) -> JsonDict:
         return result(blockers=["ml_state_inspection_requires_assist_or_reproducible"])
     try:
         from servers.ml_queued_candidate_check import _admit_ranking_paths
-        from servers.ml_train import _artifact_read_scope, _artifact_scope_result
 
-        payload = json.loads(json.dumps(arguments, allow_nan=False))
-        if not Draft202012Validator(_schema()).is_valid(payload):
-            raise ValueError("state inspection request schema is invalid")
-        if sha(payload["admission_request"]) != payload["admission_request_sha256"]:
-            raise ValueError("pinned admission request hash mismatch")
-        lexical = Path(payload["project_root"])
-        if lexical.is_absolute():
-            assert_no_reparse_path(Path(lexical.anchor), lexical)
-        project = resolve_project_root(payload["project_root"])
-        payload["project_root"] = str(project)
-        raw_preparation = payload["admission_request"]["plan_request"]["preparation_request"]
-        scope = _artifact_read_scope(raw_preparation)
-        scope_result = _artifact_scope_result(scope)
-        raw_preparation.pop("artifact_read_root", None)
-        raw_preparation.update(scope_result)
-        # Pin the caller's bytes above, then retain the same canonical admission
-        # identity used by enqueue. Null is the original project-only contract.
-        payload["admission_request_sha256"] = sha(payload["admission_request"])
-        admission = {"project_root": str(project), **payload["admission_request"]}
+        payload, project, scope, scope_result, admission = _pinned_admission(arguments)
         request = admission["plan_request"]
         preparation = {"project_root": str(project), **request["preparation_request"]}
         database = _queue_path(project, preparation["queue_database_path"])
@@ -191,23 +217,13 @@ def ml_train_inspect_vasp_states(arguments: JsonDict) -> JsonDict:
             raise ValueError("historical plan content commitment mismatch")
         operation = "state-queue.operation." + sha(admission)
         expected = _admitted_specs(plan, operation)
-        ids = [spec.task_id for spec in expected]
-        if len(set(ids)) != len(ids):
-            raise ValueError("committed state tasks must be unique")
+        ids, selected = _state_group_ids(expected)
         # The existing recovery checks every ranking source path before its
         # first domain read, and rederives inputs without replaying admission.
         _revalidate_inputs(project, preparation, plan, mode, artifact_scope=True)
-        selected = list(
-            dict.fromkeys([*ids, *(d for s in expected for d in s.depends_on_task_ids)])
-        )
-        if len(selected) > 1000:
-            raise ValueError("state inspection explicit task budget exceeded")
         _queue_path(project, str(database))
         attempted = True
-        records = read_sqlite_queue_tasks(database_path=database, task_ids=selected)
-        by_id = {record.spec.task_id: record for record in records}
-        if [by_id[task_id].spec for task_id in ids] != list(expected):
-            raise ValueError("committed state group differs from current queue specs")
+        records, by_id = _read_state_group(database, expected, ids, selected)
         observations = [_observation(by_id[task_id], by_id) for task_id in ids]
         digest = sha([record.model_dump(mode="json") for record in records])
         return result(

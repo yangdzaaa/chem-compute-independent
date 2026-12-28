@@ -40,7 +40,7 @@ from chem_compute_ops.materialization_staging_cleanup import (
     plan_materialization_staging_cleanup,
 )
 from chem_compute_ops.sqlite_durable_state_store import SqliteDurableStateStore
-from chem_compute_vasp.submission_service import VaspSubmissionLocatorRequest
+from chem_compute_vasp.submission_service import VaspSubmissionLocatorRequest, submission_read_scope
 from chem_mcp_shared import ToolSpec
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from vasp_submission_factory import build_vasp_submission_output_source
@@ -997,5 +997,6 @@ class _SubmissionMaterialization:
         )
 
 
+@submission_read_scope()
 def vasp_submission_materialization(arguments):
     return _SubmissionMaterialization().run(arguments)

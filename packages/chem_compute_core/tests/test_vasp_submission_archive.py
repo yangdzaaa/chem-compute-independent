@@ -443,6 +443,37 @@ def test_machine_evidence_base_resolves_to_original_project_archive_scope(
     assert _uri_path(result["archived_artifact"]["uri"]).read_bytes() == case.content
 
 
+def test_archive_rereads_checkpoint_but_decodes_identical_bytes_once_per_call(
+    archive_case, monkeypatch
+):
+    from chem_compute_vasp import submission_service as service
+
+    _respond(archive_case)
+    reads, decoded = [], []
+    read = SqliteDurableStateStore.read
+    decode = service._checkpoint_from_record
+
+    def observe(store, key):
+        record = read(store, key)
+        if record and record.schema_ref == service.VASP_SUBMISSION_CHECKPOINT_CONTRACT_VERSION:
+            reads.append(record.model_dump_json())
+        return record
+
+    def parse(record):
+        decoded.append(record.model_dump_json())
+        return decode(record)
+
+    monkeypatch.setattr(SqliteDurableStateStore, "read", observe)
+    monkeypatch.setattr(service, "_checkpoint_from_record", parse)
+    result = _call(archive_case.module, archive_case.archive_payload)
+    assert result["status"] == "archived", result
+    assert len(reads) > 1 and len(set(reads)) == 1
+    assert decoded == [reads[0]]
+    inspected = _call(archive_case.module, _inspect_payload(archive_case, result))
+    assert inspected["complete"], inspected
+    assert decoded == [reads[0], reads[0]]
+
+
 def test_unknown_archive_id_does_not_adopt_objects_or_write(archive_case):
     case = archive_case
     _respond(case)
@@ -553,7 +584,7 @@ def test_total_archive_budget_counts_source_descriptor(archive_case):
     assert len(list((case.evidence_root / "archive-store").rglob("*.metadata.json"))) == 1
 
 
-@pytest.mark.parametrize("fault", ["source", "authority"])
+@pytest.mark.parametrize("fault", ["source", "authority", "checkpoint"])
 def test_source_or_current_archive_authority_drift_after_bytes_prevents_writes(
     archive_case, monkeypatch, fault
 ):
@@ -565,6 +596,17 @@ def test_source_or_current_archive_authority_drift_after_bytes_prevents_writes(
         result = run(**kwargs)
         if fault == "source":
             case.evidence = case.evidence.model_copy(update={"scheduler_job_id": "999"})
+        elif fault == "checkpoint":
+            read = SqliteDurableStateStore.read
+
+            def changed_schema(store, key):
+                record = read(store, key)
+                if record is not None and key.scope == "vasp_submission":
+                    # Identical payload, key and revision, but not the schema we decoded.
+                    return record.model_copy(update={"schema_ref": "unknown.schema"})
+                return record
+
+            monkeypatch.setattr(SqliteDurableStateStore, "read", changed_schema)
         else:
             _change_lease(case, revoked_at=datetime.now(UTC).isoformat())
         return result

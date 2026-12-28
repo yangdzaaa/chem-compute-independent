@@ -29,7 +29,7 @@ from chem_compute_ops.ssh_slurm_artifact_archive import (
     _request_binding,
     read_ssh_slurm_artifact_archive,
 )
-from chem_compute_vasp.submission_service import VaspSubmissionLocatorRequest
+from chem_compute_vasp.submission_service import VaspSubmissionLocatorRequest, submission_read_scope
 from chem_mcp_shared import ToolSpec
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from vasp_submission_factory import build_vasp_submission_output_source
@@ -273,6 +273,7 @@ def _summary(record, readback=None):
     }
 
 
+@submission_read_scope()
 def vasp_submission_archive(arguments):
     mode = active_execution_mode() or configured_execution_mode()
     state = {

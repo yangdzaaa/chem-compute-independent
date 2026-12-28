@@ -118,6 +118,29 @@ def _transport_calls(c):
     return sum(len(e.calls) for e in c["executors"])
 
 
+def test_each_byte_guard_rechecks_one_ranking_and_the_live_queue(byte_case, monkeypatch):
+    from servers import ml_state_dispatch, ml_state_inspection, ml_train
+
+    counts = {"ranking": 0, "publication": 0, "queue": 0}
+
+    def count(module, function, name):
+        original = getattr(module, function)
+
+        def checked(*args, **kwargs):
+            counts[name] += 1
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, function, checked)
+
+    count(ml_train, "ml_train_validate_ranking", "ranking")
+    count(ml_state_dispatch, "_verify_published_state_inputs", "publication")
+    count(ml_state_inspection, "read_sqlite_queue_tasks", "queue")
+    result = read(byte_case)
+    assert result["result_status"] == "ok", result
+    assert counts["publication"] >= 3
+    assert counts["queue"] == counts["publication"] == counts["ranking"]
+
+
 def _repin(c):
     c["read_payload"]["expected_runtime_sha256"] = sha(c["read_payload"]["runtime"])
 
@@ -153,6 +176,7 @@ def test_each_other_original_file_retains_its_identity_and_role(byte_case, filen
     [
         "runtime_hash",
         "admission_hash",
+        "different_admission",
         "filename",
         "boolean_budget",
         "response_cap",
@@ -175,6 +199,10 @@ def test_invalid_source_or_request_is_refused_before_byte_transport(byte_case, t
         payload["expected_runtime_sha256"] = "0" * 64
     elif fault == "admission_hash":
         payload["admission_request_sha256"] = "0" * 64
+    elif fault == "different_admission":
+        admission = payload["admission_request"]
+        admission["plan_request"]["preparation_request"]["queue_database_path"] = "other.db"
+        payload["admission_request_sha256"] = sha(admission)
     elif fault == "filename":
         payload["filename"] = "../OUTCAR"
     elif fault == "boolean_budget":

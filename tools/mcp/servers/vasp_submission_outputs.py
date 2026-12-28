@@ -29,7 +29,7 @@ from chem_compute_vasp.parse import (
     VaspRealOutputDirectoryRequest,
     parse_vasp_real_output_directory,
 )
-from chem_compute_vasp.submission_service import VaspSubmissionLocatorRequest
+from chem_compute_vasp.submission_service import VaspSubmissionLocatorRequest, submission_read_scope
 from chem_mcp_shared import ToolSpec
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from vasp_submission_factory import (
@@ -426,6 +426,7 @@ def _parse_verified_contents(
     return result
 
 
+@submission_read_scope()
 def vasp_submission_outputs(arguments):
     base = {
         "schema_version": "chem.compute.vasp-submission-outputs.v1",

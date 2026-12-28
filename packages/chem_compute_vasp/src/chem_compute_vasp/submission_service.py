@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from enum import StrEnum
 from hashlib import sha256
@@ -370,6 +372,25 @@ class VaspSubmissionEvidencePort(Protocol):
     def record(self, evidence: VaspSubmissionEvidence) -> str: ...
 
 
+_read_checkpoint: ContextVar[tuple[str, VaspSubmissionCheckpoint] | tuple[()] | None] = (
+    ContextVar("vasp_read_checkpoint", default=None)
+)
+
+
+@contextmanager
+def submission_read_scope() -> Iterator[None]:
+    """Reuse one decoded checkpoint within a single synchronous output operation.
+
+    Every guard still reads the live store and checks its key and bindings.
+    Never share the decoded object with writers or return it to the caller.
+    """
+    token = _read_checkpoint.set(())
+    try:
+        yield
+    finally:
+        _read_checkpoint.reset(token)
+
+
 def read_vasp_submission_result(
     *,
     state_store: DurableStateStorePort,
@@ -390,10 +411,17 @@ def read_vasp_submission_result(
     raw = state_store.read(key)
     if raw is None:
         raise QualificationBoundaryError("VASP original submission checkpoint missing")
-    record = DurableStateRecord.model_validate_json(raw.model_dump_json())
+    serialized = raw.model_dump_json()
+    record = DurableStateRecord.model_validate_json(serialized)
     if record.key != key:
         raise QualificationBoundaryError("VASP original submission checkpoint key mismatch")
-    checkpoint = _checkpoint_from_record(record)
+    previous = _read_checkpoint.get()
+    if previous and previous[0] == serialized:
+        checkpoint = previous[1]
+    else:
+        checkpoint = _checkpoint_from_record(record)
+        if previous is not None:
+            _read_checkpoint.set((serialized, checkpoint))
     result = checkpoint.terminal_result
     if (
         checkpoint.saga.campaign_id != resolved.campaign_id
