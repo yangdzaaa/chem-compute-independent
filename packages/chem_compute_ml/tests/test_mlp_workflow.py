@@ -26,6 +26,7 @@ from chem_compute_ml.mlp_fitting_data import (
     canonical_labels,
     geometry_key,
 )
+from packages.chem_compute_core.tests._mcp_test_helpers import source_router_stdio_parameters
 
 from chem_compute_ml import mlp_workflow
 
@@ -314,21 +315,18 @@ async def _md_event_selections(client, project):
     return selections
 
 
+def _source_router(project, evidence):
+    return source_router_stdio_parameters(
+        project, CHEM_COMPUTE_EVIDENCE_ROOT=str(evidence), **_environment(),
+    )
+
+
 async def _wire_flow(project, evidence, import_req):
     from mcp.client.stdio import stdio_client
 
-    from mcp import ClientSession, StdioServerParameters
+    from mcp import ClientSession
 
-    server = StdioServerParameters(
-        command=sys.executable,
-        args=[str(ROOT / "tools/mcp/chem_mcp_server.py")],
-        cwd=ROOT,
-        env={
-            **_environment(),
-            "CHEM_COMPUTE_PROJECT_ROOT": str(project),
-            "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
-        },
-    )
+    server = _source_router(project, evidence)
     async with stdio_client(server) as (reader, writer), ClientSession(reader, writer) as client:
         await client.initialize()
         available = await client.call_tool("chem_compute_list_servers", {"compact": True})
@@ -2102,14 +2100,10 @@ async def _sevennet_workflow(project, evidence, import_request):
     from mcp.client.stdio import stdio_client
     from packages.chem_compute_ml.tests._mlp_methods import method_arguments
 
-    from mcp import ClientSession, StdioServerParameters
+    from mcp import ClientSession
 
     # The interruption fixture injects a fault into this source server only.
-    server = StdioServerParameters(
-        command=sys.executable, args=[str(ROOT / "tools/mcp/chem_mcp_server.py")], cwd=ROOT,
-        env={**_environment(), "CHEM_COMPUTE_PROJECT_ROOT": str(project),
-             "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence.parent)},
-    )
+    server = _source_router(project, evidence.parent)
     example = method_arguments(
         "sevennet_step_checkpoint", project, evidence, evidence, skills_root=ROOT / ".codex" / "skills",
     )
@@ -2342,19 +2336,10 @@ def _ase_partitions(project, rows):
 async def _read_large_trajectory(project, evidence, receipt, plan, tail_request, lost_tail, fit):
     from mcp.client.stdio import stdio_client
 
-    from mcp import ClientSession, StdioServerParameters
+    from mcp import ClientSession
 
     # Fresh process, with no model load. The stateless offset pages bind the same receipt hash.
-    server = StdioServerParameters(
-        command=sys.executable,
-        args=[str(ROOT / "tools/mcp/chem_mcp_server.py")],
-        cwd=ROOT,
-        env={
-            **_environment(),
-            "CHEM_COMPUTE_PROJECT_ROOT": str(project),
-            "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
-        },
-    )
+    server = _source_router(project, evidence)
     started = perf_counter()
     async with stdio_client(server) as (reader, writer), ClientSession(reader, writer) as client:
         await client.initialize()

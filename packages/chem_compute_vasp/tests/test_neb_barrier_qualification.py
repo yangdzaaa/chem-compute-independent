@@ -825,7 +825,10 @@ def acceptance_module(monkeypatch):
 
 def test_neb_protocol_preserves_venv_and_searches_path_for_git(tmp_path, acceptance_module):
     venv = tmp_path / "venv-python"
-    venv.symlink_to(sys.executable)
+    try:
+        venv.symlink_to(sys.executable)
+    except OSError:
+        pytest.skip("symlinks unavailable")
     args = acceptance_module._build_parser().parse_args([
         "preflight", "--source-root", ".", "--installation-root", ".",
         "--request-json", "request.json", "--config-path", "config.toml",
@@ -861,7 +864,14 @@ def test_neb_acceptance_checks_both_manifest_layouts(tmp_path, acceptance_module
         )
     path = tmp_path / "install-manifest.json"
     path.write_text(json.dumps(manifest))
-    assert a._manifest_audit(paths)["manifest_file_count"] == len(files)
+    audit = a._manifest_audit(paths)
+    assert audit["manifest_file_count"] == len(files)
+    handler = "tools/mcp/servers/vasp_neb_observation.py"
+    assert handler in audit["required_files"]
+    (tmp_path / handler).write_text("# stale handler")
+    with pytest.raises(a.NebBarrierAcceptanceError, match="vasp_neb_observation"):
+        a._manifest_audit(paths)
+    shutil.copyfile(root / handler, tmp_path / handler)
     if portable:
         assert a._installed_server_parameters(paths).args == ["-I", str(launcher)]
         launcher.write_text("# changed")

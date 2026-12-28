@@ -41,6 +41,8 @@ description: Use for Chem Compute method and workflow research, local literature
 
 ## 检查开发文档索引
 
+命令行 `tools/design_kb.py` 的 `index`、`refresh` 和 `verify` 与 MCP 共用选库规则。指定 `--docs-root` 后默认使用该树内的 `.kb/design_kb.sqlite`，若该路径通过链接指向树外会停止。复用独立库时显式传 `--db`。用 `query` 或 `slice-gate` 读取测试库时也要传同一个 `--db`。
+
 只在本人可写的隔离文档树上测试刷新。将示例中的 `/project` 换成测试目录，准备含 `documents` 列表的 `DOC_INDEX.yaml` 和待索引原文。指定 `docs_root` 后，省略 `db` 会在该树的 `.kb/design_kb.sqlite` 建库。可选路径和模型参数无需填写时直接省略，不传空字符串。离线哈希模型用于核对构建、读回和筛选流程，不能据此推断语义相关性。
 
 ```json mcp=design_kb_refresh case=isolated-offline

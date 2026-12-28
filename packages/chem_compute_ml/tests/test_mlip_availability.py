@@ -4,7 +4,6 @@ import asyncio
 import hashlib
 import json
 import os
-import runpy
 import sys
 from pathlib import Path
 
@@ -116,25 +115,23 @@ def test_source_stdio_mcp_exposes_availability_receipt(tmp_path, availability_ca
 
 async def _source_stdio_mcp_exposes_availability_receipt(tmp_path):
     from mcp.client.stdio import stdio_client
+    from packages.chem_compute_core.tests._mcp_test_helpers import (
+        skill_example,
+        source_router_stdio_parameters,
+    )
 
-    from mcp import ClientSession, StdioServerParameters
+    from mcp import ClientSession
 
     root = Path(__file__).resolve().parents[3]
-    helpers = runpy.run_path(str(root / "packages/chem_compute_core/tests/_mcp_test_helpers.py"))
-    sample = helpers["skill_example"](
-        "chem-ml-real-compute-runbook", "mlip_runtime_profile", case="local_family_availability"
+    sample = skill_example(
+        "chem-ml-real-compute-runbook", "mlip_runtime_profile", case="local_family_availability",
+        skills_root=root / ".codex" / "skills",
     )
-    server = StdioServerParameters(
-        command=sys.executable,
-        args=[str(root / "tools/mcp/chem_mcp_server.py")],
-        cwd=root,
-        env={
-            **os.environ,
-            "PYTHONPATH": os.pathsep.join(map(str, sorted((root / "packages").glob("*/src")))),
-            "CHEM_COMPUTE_REPO_ROOT": str(root),
-            "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
-            "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
-        },
+    server = source_router_stdio_parameters(
+        tmp_path,
+        CHEM_COMPUTE_REPO_ROOT=str(root),
+        CHEM_LOCAL_MODELS_CONFIG=os.environ["CHEM_LOCAL_MODELS_CONFIG"],
+        CHEM_MLIP_REGISTRY_PATH=os.environ["CHEM_MLIP_REGISTRY_PATH"],
     )
     async with stdio_client(server) as (reader, writer), ClientSession(reader, writer) as client:
         await client.initialize()

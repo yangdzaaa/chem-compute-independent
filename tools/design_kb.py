@@ -1606,6 +1606,16 @@ def print_results(results: list[QueryResult]) -> None:
         print(f"   preview={result.text_preview}")
 
 
+def index_database(docs_root: Path, db: str | Path | None = None) -> Path:
+    """Keep implicit index files within the selected tree, including through symlinks."""
+    if db:
+        return Path(db)
+    db = docs_root / ".kb" / "design_kb.sqlite"
+    if not db.resolve().is_relative_to(docs_root.resolve()):
+        raise ValueError("implicit database outside design root; supply an explicit db")
+    return db
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Build and query the ChemCompute design document KB."
@@ -1613,7 +1623,7 @@ def main(argv: list[str] | None = None) -> int:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     def add_common_embedding_args(command: argparse.ArgumentParser) -> None:
-        command.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
+        command.add_argument("--db", type=Path)
         command.add_argument(
             "--provider", default=os.environ.get("CHEMCOMPUTE_DESIGN_KB_PROVIDER", DEFAULT_PROVIDER)
         )
@@ -1689,6 +1699,13 @@ def main(argv: list[str] | None = None) -> int:
     gate_parser.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
+    if args.command in {"index", "refresh", "verify"}:
+        try:
+            args.db = index_database(args.docs_root, args.db)
+        except ValueError as exc:
+            parser.error(str(exc))
+    elif args.command in {"query", "slice-gate"} and args.db is None:
+        args.db = DEFAULT_DB_PATH
     if args.command == "index":
         summary = index_design_tree(
             docs_root=args.docs_root,

@@ -184,6 +184,47 @@ def test_refresh_with_explicit_tree_keeps_database_in_that_tree(offline_design_i
     assert report["status"] == "ok" and mcp.design_kb_verify(request)["status"] == "ready"
 
 
+def test_cli_and_mcp_use_the_selected_tree_without_replacing_default(offline_design_index, monkeypatch):
+    from _mcp_router_helpers import load_mcp_module
+
+    kb, args = offline_design_index
+    root, other = args["docs_root"], args["db_path"]
+    before = other.read_bytes()
+    monkeypatch.setattr(kb, "DEFAULT_DB_PATH", other)
+    common = ["--docs-root", str(root), "--provider", "offline", "--model", "isolated"]
+    assert kb.main(["index", *common]) == 0
+    assert other.read_bytes() == before
+    db = root / ".kb/design_kb.sqlite"
+    assert db.is_file()
+    request = dict(docs_root=str(root), provider="offline", model="isolated")
+    mcp = load_mcp_module("mcp_design_knowledge")
+    assert mcp.design_kb_verify(request)["status"] == "ready"
+    assert kb.main(["refresh", *common]) == 0
+    assert kb.main(["verify", *common]) == 0
+    assert other.read_bytes() == before
+    assert kb.main(["index", *common, "--db", str(other)]) == 0
+    assert mcp.design_kb_verify({**request, "db": str(other)})["status"] == "ready"
+
+
+def test_implicit_database_symlink_rejected_before_refresh(tmp_path, monkeypatch, capsys):
+    kb = load_design_kb()
+    docs = write_doc_tree(tmp_path)
+    outside = tmp_path / "other"
+    outside.mkdir()
+    try:
+        (docs / ".kb").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    monkeypatch.setattr(kb, "DEFAULT_DB_PATH", outside / "unrelated.sqlite")
+    index = docs / "DOC_INDEX.yaml"
+    before = index.read_bytes()
+    (docs / "new.md").write_text("new entry", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        kb.main(["refresh", "--docs-root", str(docs), "--provider", "offline"])
+    assert exc.value.code == 2 and "outside design root" in capsys.readouterr().err
+    assert index.read_bytes() == before and not list(outside.iterdir())
+
+
 def test_design_doc_index_cannot_follow_outside_symlink(tmp_path):
     kb = load_design_kb()
     docs = write_doc_tree(tmp_path)

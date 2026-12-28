@@ -106,6 +106,7 @@ def collector_case(request, tmp_path, monkeypatch):
         "directory": directory,
         "filename": filename,
         "filename_holder": filename_holder,
+        "authorization": authorization,
         "archive": archive,
         "manifest": manifest,
         "output": output,
@@ -212,18 +213,31 @@ def test_remote_vasp_structure_archive_extracts_with_vesta_extension(
     collector_case, monkeypatch, name
 ):
     c = collector_case
-    if c["engine"] != "vasp":
-        pytest.skip("VASP collection only")
     c["filename"] = name
     c["filename_holder"]["value"] = name
-    c["output"] = c["directory"] / f"{name}.vasp"
     c["arguments"]["artifact_names"] = [name]
+    c["authorization"]["artifact_request"] = [name]
+    original = c["directory"] / name
+    converted = c["directory"] / f"{name}.vasp"
+    if c["engine"] == "gaussian":
+        # A named companion must not inherit VASP's naming policy or
+        # replace a structure previously delivered by the other collector.
+        converted.write_bytes(b"earlier VASP structure")
     content = b"downloaded VASP structure\n"
     _transfer(c, monkeypatch, "completed", downloaded=content)
 
     result = c["handler"](c["arguments"])
 
     assert result["status"] == "ok", result
-    assert c["output"].read_bytes() == content
-    assert not (c["directory"] / name).exists()
-    assert result["artifacts"][0]["path"] == str(c["output"])
+    assert len(result["artifacts"]) == 1
+    artifact = result["artifacts"][0]
+    assert artifact["sha256"] == sha256(content).hexdigest()
+    if c["engine"] == "vasp":
+        assert converted.read_bytes() == content
+        assert not original.exists()
+        assert artifact["path"] == str(converted)
+    else:
+        assert original.read_bytes() == content
+        assert converted.read_bytes() == b"earlier VASP structure"
+        assert artifact["path"] == str(original) and artifact["role"] == "artifact"
+        assert artifact["relative_source"] == name and c["manifest"].is_file()

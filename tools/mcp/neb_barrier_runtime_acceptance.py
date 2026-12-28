@@ -30,6 +30,7 @@ REQUIRED_SOURCE_FILES = (
     "tools/mcp/chem_mcp_server.py",
     "tools/mcp/neb_barrier_runtime_acceptance.py",
     "tools/mcp/servers/vasp.py",
+    "tools/mcp/servers/vasp_neb_observation.py",
 )
 
 

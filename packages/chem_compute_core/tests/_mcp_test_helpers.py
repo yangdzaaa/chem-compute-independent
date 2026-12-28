@@ -46,9 +46,19 @@ def portable_test_binding() -> tuple[Path, Path] | None:
 
 def router_stdio_parameters(project: Path, **overrides: str):
     """Use the same installation for SDK calls and Skill fixtures."""
+    return _router_parameters(project, portable_test_binding(), project, overrides)
+
+
+def source_router_stdio_parameters(project: Path, **overrides: str):
+    """Run checkout-only fixtures (including fault injection) from the repository."""
+    return _router_parameters(project, None, ROOT, overrides)
+
+
+def _router_parameters(
+    project: Path, binding: tuple[Path, Path] | None, cwd: Path, overrides: dict[str, str]
+):
     from mcp import StdioServerParameters
 
-    binding = portable_test_binding()
     env = {
         "CHEM_COMPUTE_PROJECT_ROOT": str(project),
         "CHEM_COMPUTE_EVIDENCE_ROOT": str(project),
@@ -70,7 +80,7 @@ def router_stdio_parameters(project: Path, **overrides: str):
         args = [str(entry)]
     else:
         args = ["-I", str(binding[0])]
-    return StdioServerParameters(command=sys.executable, args=args, env=env, cwd=project)
+    return StdioServerParameters(command=sys.executable, args=args, env=env, cwd=cwd)
 
 
 def instrumented_router(params, setup):

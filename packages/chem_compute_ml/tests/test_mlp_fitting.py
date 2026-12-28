@@ -4,8 +4,6 @@ import asyncio
 import base64
 import io
 import json
-import os
-import sys
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
@@ -447,23 +445,13 @@ def test_upstream_force_receipt_contract():
 
 async def _source_router_vasp_health(workdir):
     from mcp.client.stdio import stdio_client
+    from packages.chem_compute_core.tests._mcp_test_helpers import source_router_stdio_parameters
 
-    from mcp import ClientSession, StdioServerParameters
+    from mcp import ClientSession
 
     root = Path(__file__).resolve().parents[3]
-    server = StdioServerParameters(
-        command=sys.executable,
-        args=[str(root / "tools/mcp/chem_mcp_server.py")],
-        cwd=root,
-        env={
-            "PYTHONPATH": os.pathsep.join(map(str, sorted((root / "packages").glob("*/src")))),
-            "CHEM_COMPUTE_REPO_ROOT": str(root),
-            "CHEM_COMPUTE_PROJECT_ROOT": str(workdir),
-            "CHEM_COMPUTE_EVIDENCE_ROOT": str(workdir),
-            "CHEM_COMPUTE_AUTHORITY_DB": "",
-            "OPENBLAS_NUM_THREADS": "1",
-            "OMP_NUM_THREADS": "1",
-        },
+    server = source_router_stdio_parameters(
+        workdir, CHEM_COMPUTE_REPO_ROOT=str(root), CHEM_COMPUTE_AUTHORITY_DB="",
     )
     async with stdio_client(server) as (reader, writer), ClientSession(reader, writer) as client:
         await client.initialize()

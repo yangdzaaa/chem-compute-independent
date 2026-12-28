@@ -53,16 +53,6 @@ def load_design_kb_module() -> Any:
     return module
 
 
-def _index_database(arguments: JsonDict) -> Path:
-    if arguments.get("db"):
-        return Path(arguments["db"])
-    root = Path(arguments.get("docs_root") or DEFAULT_DESIGN_ROOT)
-    db = root / ".kb" / "design_kb.sqlite"
-    if not db.resolve().is_relative_to(root.resolve()):
-        raise ValueError("implicit database outside design root; supply an explicit db")
-    return db
-
-
 def _index_request(handler):
     """Keep CLI validation exits and provider errors inside the MCP request."""
     @wraps(handler)
@@ -84,9 +74,10 @@ def _index_request(handler):
 @_index_request
 def design_kb_verify(arguments: JsonDict) -> JsonDict:
     module = load_design_kb_module()
+    docs_root = Path(str(arguments.get("docs_root") or DEFAULT_DESIGN_ROOT))
     return module.verify_design_kb(
-        docs_root=Path(str(arguments.get("docs_root") or DEFAULT_DESIGN_ROOT)),
-        db_path=_index_database(arguments),
+        docs_root=docs_root,
+        db_path=module.index_database(docs_root, arguments.get("db")),
         expected_provider=str(arguments.get("provider") or DEFAULT_PROVIDER),
         expected_model=str(arguments.get("model") or DEFAULT_MODEL),
     )
@@ -107,7 +98,9 @@ def design_kb_refresh_doc_index(arguments: JsonDict) -> JsonDict:
 def design_kb_refresh(arguments: JsonDict) -> JsonDict:
     module = load_design_kb_module()
     docs_root = Path(str(arguments.get("docs_root") or DEFAULT_DESIGN_ROOT))
-    db_path = _index_database(arguments) if arguments.get("rebuild_vector_index") else None
+    db_path = None
+    if arguments.get("rebuild_vector_index"):
+        db_path = module.index_database(docs_root, arguments.get("db"))
     doc_index_summary = module.refresh_doc_index(docs_root=docs_root)
     if db_path is None:
         return {
