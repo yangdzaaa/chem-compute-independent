@@ -11,13 +11,33 @@ const findings: Record<string, string> = {
   distance_outside: "末帧距离越界", distance_excursion: "曾有距离越界", incomplete_trajectory: "轨迹缺测",
   electronic_failure: "末帧 SCF 失败", earlier_scf_failures: "曾有 SCF 失败", scf_unconfirmed: "SCF 未确认",
   moment_sign_change: "投影磁矩变号", incomplete_endpoint: "末帧未确认",
+  termination_incomplete: "未确认正常结束", check_blocked: "检查受阻", imaginary_modes: "存在虚频",
+  dos_unavailable: "态密度数据不可用", sampling_review: "采样待复核",
   assessed: "评估通过", parsed_only: "已解析", no_bound_analysis: "暂无绑定分析",
 };
 
 export function reviewNotes(review?: Record<string, any>): string {
   const labels = Object.entries(review?.labels || {}).map(([key, value]) => key + "=" + value);
   const flags = (review?.findings || []).map((key: string) => Object.hasOwnProperty.call(findings, key) ? findings[key] : key);
-  return [...labels, ...flags].join(" · ");
+  return [...labels, ...flags, ...(review?.blocked_checks || [])].join(" · ");
+}
+
+export function resultValues(obs: Record<string, any>): string {
+  const parts: string[] = [];
+  if (Number.isFinite(obs.energy_hartree))
+    parts.push((obs.energy_label || "记录能量") + " " + obs.energy_hartree + " Eh");
+  if (Number.isFinite(obs.last_scf_energy_hartree))
+    parts.push("末次 SCF " + obs.last_scf_energy_hartree + " Eh");
+  if (obs.energy_scope) parts.push("范围 " + obs.energy_scope);
+  if (Number.isFinite(obs.sum_electronic_thermal_gibbs_hartree))
+    parts.push("G " + obs.sum_electronic_thermal_gibbs_hartree + " Eh（" + measurement(obs.temperature_kelvin) +
+      " K，" + measurement(obs.pressure_atm) + " atm）");
+  if (Number.isFinite(obs.frequency_count)) parts.push("频率数 " + obs.frequency_count);
+  if (Number.isFinite(obs.imaginary_frequency_count) && obs.frequency_count !== 0)
+    parts.push("虚频数 " + obs.imaginary_frequency_count);
+  if (Number.isFinite(obs.candidate_diffusion_cm2_s))
+    parts.push("候选 D " + measurement(obs.candidate_diffusion_cm2_s) + " cm²/s");
+  return parts.join(" · ");
 }
 
 export function measurement(value: unknown): string {

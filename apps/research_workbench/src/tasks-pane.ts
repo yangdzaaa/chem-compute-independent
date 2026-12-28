@@ -1,6 +1,6 @@
 import { InputDialog } from "@jupyterlab/apputils";
 import { WorkbenchApi, errorText } from "./api";
-import { formatDiagnostic, formatDuration, formatForceProgress, formatLocalTime, formatMonitor, formatResource, formatSource, formatStatus, formatText, frameFlagged, frameReading, measurement, operationFeedback, rawValue, reviewNotes, taskActionReason } from "./task-presentation";
+import { formatDiagnostic, formatDuration, formatForceProgress, formatLocalTime, formatMonitor, formatResource, formatSource, formatStatus, formatText, frameFlagged, frameReading, measurement, operationFeedback, rawValue, resultValues, reviewNotes, taskActionReason } from "./task-presentation";
 
 type Task = Record<string, any>;
 const actions = [
@@ -168,7 +168,7 @@ export class TasksPane {
     this.page = Math.min(this.page, pages - 1);
     const table = document.createElement("table");
     const header = table.createTHead().insertRow();
-    for (const label of ["任务", "引擎", "运行阶段", "SCF 失败 / 完整帧", "SCF 未确认", "最长连续失败", "活动最大力 (eV/Å)", "末帧越界对", "变号帧", "标签与复核项"]) {
+    for (const label of ["任务", "引擎", "运行阶段", "记录值", "SCF 失败 / 完整帧", "SCF 未确认", "最长连续失败", "活动最大力 (eV/Å)", "末帧越界对", "变号帧", "标签与复核项"]) {
       const cell = document.createElement("th"); cell.scope = "col"; cell.textContent = label; header.append(cell);
     }
     const body = table.createTBody();
@@ -178,7 +178,7 @@ export class TasksPane {
       button.onclick = () => { this.comparison.open = false; this.choose(t); };
       row.insertCell().append(button);
       const obs = t.review?.observations || {};
-      for (const value of [t.engine || "—", formatStatus(t.phase || t.stage || t.status),
+      for (const value of [t.engine || "—", formatStatus(t.phase || t.stage || t.status), resultValues(obs) || "—",
         measurement(obs.nonconverged_steps) + " / " + measurement(obs.complete_steps),
         measurement(obs.unknown_scf_steps), measurement(obs.longest_scf_failure_streak),
         measurement(obs.active_max_force_ev_per_ang), measurement(obs.pairs_outside_at_last_frame),
@@ -397,6 +397,8 @@ export class TasksPane {
     if (task.review) {
       const notes = document.createElement("p"); notes.textContent = reviewNotes(task.review);
       this.detail.append(notes);
+      const values = resultValues(task.review.observations || {});
+      if (values) { const p = document.createElement("p"); p.textContent = values; this.detail.append(p); }
       if (task.review.analysis_id && task.review.observations?.complete_steps > 0) this.addReplay(task);
     }
     this.detail.append(toolbar, this.operationPanel, actionReasons, scheduler, stageDetails, provenance, logs, history);

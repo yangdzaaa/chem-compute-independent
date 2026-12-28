@@ -29,6 +29,17 @@ class Element {
 }
 const presentation = compile("task-presentation");
 
+test("comparison preserves energy definitions, scopes and missing thermodynamic conditions", () => {
+  const text = presentation.resultValues({last_scf_energy_hartree:-13.00000014, energy_scope:"QM",
+    energy_hartree:-14.2, energy_label:"FINAL SINGLE POINT ENERGY", frequency_count:0, imaginary_frequency_count:0,
+    sum_electronic_thermal_gibbs_hartree:-13.5, candidate_diffusion_cm2_s:0});
+  assert.match(text,/FINAL SINGLE POINT ENERGY -14.2 Eh .*末次 SCF -13.00000014 Eh .*范围 QM/);
+  assert.match(text,/G -13.5 Eh（— K，— atm）/);
+  assert.doesNotMatch(text,/虚频数/);
+  assert.match(text,/候选 D 0 cm²\/s/);
+  assert.equal(presentation.resultValues({}),"");
+});
+
 test("forces stay with their job, preserve measured zeros and label unresolved constraints", () => {
   const row = { job_id: "13", workdir: "/test/13", max_force_ev_per_ang: 3, max_force_atom_1based: 1,
     active_max_force_ev_per_ang: 0, active_max_force_atom_1based: 2, latest_force_block_complete: false,

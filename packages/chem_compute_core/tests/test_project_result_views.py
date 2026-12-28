@@ -380,6 +380,13 @@ def test_gaussian_batch_qualification_and_parsing_are_separate(project):
     tasks = server.build_tools("compute")["chem_compute_project_tasks"].handler
     saved = tasks(dict(project_root=str(root), view="results", task_id="molecule"))["task"]
     assert saved["metrics"] == row["metrics"] and saved["assessment_status"] == "not_evaluated"
+    query = dict(project_root=str(root), view="results", review_filter={"findings": ["check_blocked"]})
+    selection = tasks(query)
+    assert selection["selection"]["task_ids"] == ["molecule"]
+    review = selection["tasks"][0]["review"]
+    assert review["blocked_checks"] == ["thermochemistry"]
+    assert review["observations"]["last_scf_energy_hartree"] == -12.34
+    assert "imaginary_modes" not in review["findings"]
 
 
 def test_compact_orca_receipts_keep_printed_energy_definition_and_mode_counts():

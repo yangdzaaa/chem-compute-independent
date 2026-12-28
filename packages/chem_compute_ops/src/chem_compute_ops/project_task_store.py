@@ -640,6 +640,10 @@ def label_binding(record: JsonDict) -> str | None:
 
 def task_review(record: JsonDict, *, replay: bool = False) -> JsonDict:
     """Review only evidence bound to this calculation. Never authorize a transition here."""
+    return _task_review(record, _bound_analysis(record), replay=replay)
+
+
+def _task_review(record: JsonDict, bound: JsonDict | None, *, replay: bool = False) -> JsonDict:
     context = record.get("context") or {}
     supplements = (record.get("supplements") or {}).values()
     labels = {}
@@ -649,10 +653,27 @@ def task_review(record: JsonDict, *, replay: bool = False) -> JsonDict:
             labels.update(note.get("labels") or {})
     review: JsonDict = {"labels": labels, "task_family": context.get("task_family"),
                         "source_rechecked": False}
-    bound = _bound_analysis(record)
     analysis = (bound or {}).get("analysis_result") or {}
     diagnostic = analysis.get("diagnostic_summary") or {}
     flags = []
+    if analysis.get("error_termination") is True or analysis.get("normal_termination") is False:
+        flags.append("termination_incomplete")
+    checks = analysis.get("checks")
+    blocked = sorted(name for name, check in (checks if isinstance(checks, dict) else {}).items()
+                     if isinstance(check, dict) and str(check.get("status")).lower() in {"block", "blocked", "failed"})
+    if blocked:
+        flags.append("check_blocked")
+        review["blocked_checks"] = blocked
+    imaginary = analysis.get("imaginary_frequency_count")
+    if type(imaginary) is int and imaginary > 0:
+        flags.append("imaginary_modes")
+    if analysis.get("analysis_kind") == "dos" and analysis.get("dos_diagnostic") and not analysis.get("plot_data"):
+        flags.append("dos_unavailable")
+    for key in ("sampling_diagnostics", "msd_fit_diagnostics"):
+        sample = analysis.get(key)
+        if isinstance(sample, dict) and sample.get("status") in {"blocked", "review", "failed", "insufficient"}:
+            flags.append("sampling_review")
+            break
     if record.get("submission_uncertain"):
         flags.append("reconcile")
     if record.get("incomplete_collection"):
@@ -688,11 +709,26 @@ def task_review(record: JsonDict, *, replay: bool = False) -> JsonDict:
     review["findings"] = flags or ["parsed_only"]
     if bound:
         review["analysis_id"] = record["analysis_id"]
-        review["observations"] = {k: diagnostic[k] for k in (
+        observations = review["observations"] = {k: diagnostic[k] for k in (
             "last_frame_scf", "trailing_scf_failures", "longest_scf_failure_streak",
             "nonconverged_steps", "unknown_scf_steps", "complete_steps", "frame_discontinuities",
             "active_max_force_ev_per_ang", "pairs_outside_at_last_frame", "projected_x_sign_change_frames",
         ) if diagnostic.get(k) is not None}
+        for k in ("frequency_count", "imaginary_frequency_count", "energy_hartree", "last_scf_energy_hartree",
+                  "energy_scope", "normal_termination", "analysis_kind"):
+            if analysis.get(k) is not None:
+                observations[k] = analysis[k]
+        selection = analysis.get("energy_selection")
+        if isinstance(selection, dict) and selection.get("label"):
+            observations["energy_label"] = selection["label"]
+        thermal = analysis.get("thermochemistry")
+        if isinstance(thermal, dict):
+            for k in ("sum_electronic_thermal_gibbs_hartree", "temperature_kelvin", "pressure_atm"):
+                if thermal.get(k) is not None:
+                    observations[k] = thermal[k]
+        fit = analysis.get("msd_fit_diagnostics")
+        if isinstance(fit, dict) and fit.get("candidate_diffusion_cm2_s") is not None:
+            observations["candidate_diffusion_cm2_s"] = fit["candidate_diffusion_cm2_s"]
         if replay:
             health = analysis.get("trajectory_health") or {}
             review["segments"] = health.get("segments", [])
@@ -727,7 +763,7 @@ def recorded_result_card(record: JsonDict) -> JsonDict:
         "output_origin": record.get("output_origin"),
         "analysis_status": "recorded" if analysis else "unavailable",
         "assessment_status": "accepted" if accepted else "not_evaluated",
-        "review": task_review(record),
+        "review": _task_review(record, analysis),
         "source_rechecked": False,
         "can_promote_to_success": False,
     }

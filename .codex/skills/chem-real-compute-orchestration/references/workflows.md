@@ -657,6 +657,8 @@ alone establishes no numerical convergence or scientific qualification.
 
 批量复盘时可在 `view=annotate` 的 `note` 旁加 `labels`（键值均为字符串），只对该计算生效。按阶段、任务族、标签或异常筛选已记录结果。不同条件同时满足，同一字段内任一值命中即可。按 `selection.task_ids` 复核，`total` 是筛选前数量，即便当前页为空也要跟随 `next_cursor`。此操作不读取新的源文件，不执行任何作业变更。
 
+可按 `check_blocked`（见 `blocked_checks`）、`termination_incomplete`、`imaginary_modes`、`sampling_review` 或 `dos_unavailable` 筛选。结合任务目标判断虚频，区分末次 SCF、所选电子能和指定温压的吉布斯能。热化学缺项不抹去已解析的电子能。扩散系数候选值仍须核实拟合区间和采样质量。
+
 ```json mcp=chem_compute_project_tasks case=review_observations
 {"project_root":"/path/to/project","view":"results","review_filter":{"findings":["distance_outside","electronic_failure","partial_collection","reconcile"]},"limit":50}
 ```
