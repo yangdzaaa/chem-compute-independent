@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import importlib
+import json
+import shutil
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -813,6 +815,80 @@ def test_neb_barrier_installed_acceptance_reissues_drift_evidence(
     )
     assert "analysis_energy_observation_mismatch" in drift.gate.blockers
     assert drift.qualification_ceiling is VaspNebBarrierQualificationCeiling.BLOCKED
+
+
+@pytest.fixture
+def acceptance_module(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    return importlib.import_module("neb_barrier_runtime_acceptance")
+
+
+def test_neb_protocol_preserves_venv_and_searches_path_for_git(tmp_path, acceptance_module):
+    venv = tmp_path / "venv-python"
+    venv.symlink_to(sys.executable)
+    args = acceptance_module._build_parser().parse_args([
+        "preflight", "--source-root", ".", "--installation-root", ".",
+        "--request-json", "request.json", "--config-path", "config.toml",
+        "--code-commit", "HEAD", "--protocol-python", str(venv), "--output", "out.json",
+    ])
+    paths = acceptance_module._runtime_paths(args)
+    assert paths.protocol_python == venv
+    assert shutil.which(str(paths.git_executable)) == shutil.which("git")
+
+
+@pytest.mark.parametrize("portable", [True, False])
+def test_neb_acceptance_checks_both_manifest_layouts(tmp_path, acceptance_module, portable):
+    a = acceptance_module
+    root = Path(__file__).resolve().parents[3]
+    paths = a.RuntimePaths(root, tmp_path, Path(sys.executable), tmp_path, tmp_path)
+    files = {}
+    for relative in a.REQUIRED_SOURCE_FILES:
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / relative, target)
+        files[relative] = {"sha256": a._sha256_file(target), "bytes": target.stat().st_size}
+    if portable:
+        launcher = tmp_path / "launch.py"
+        launcher.write_text("# isolated launcher fixture")
+        files["launch.py"] = {"sha256": a._sha256_file(launcher), "bytes": launcher.stat().st_size}
+        manifest = dict(schema_version="chem.compute.portable-install.v1", files=files)
+    else:
+        manifest = dict(
+            schema_version="chem_compute_mcp.independent_install_manifest.v1",
+            layout="self_contained_source_snapshot",
+            files=[dict(relative_path=k, **v) for k, v in files.items()],
+            file_count=len(files),
+        )
+    path = tmp_path / "install-manifest.json"
+    path.write_text(json.dumps(manifest))
+    assert a._manifest_audit(paths)["manifest_file_count"] == len(files)
+    if portable:
+        assert a._installed_server_parameters(paths).args == ["-I", str(launcher)]
+        launcher.write_text("# changed")
+        with pytest.raises(a.NebBarrierAcceptanceError, match=r"launch\.py"):
+            a._manifest_audit(paths)
+        launcher.write_text("# isolated launcher fixture")
+    else:
+        manifest["files"].append(manifest["files"][0])
+        path.write_text(json.dumps(manifest))
+        with pytest.raises(a.NebBarrierAcceptanceError, match="duplicate"):
+            a._manifest_audit(paths)
+        manifest["files"].pop()
+        path.write_text(json.dumps(manifest))
+    (tmp_path / a.REQUIRED_SOURCE_FILES[0]).write_text("# changed")
+    with pytest.raises(a.NebBarrierAcceptanceError, match="hash mismatch"):
+        a._manifest_audit(paths)
+
+
+def test_neb_preflight_binds_exact_request_before_loading_runtime(tmp_path, acceptance_module):
+    a = acceptance_module
+    request = tmp_path / "request.json"
+    request.write_text(_request().model_dump_json())
+    before = a._sha256_file(request)
+    request.write_text(request.read_text() + "\n")
+    paths = a.RuntimePaths(tmp_path, tmp_path, Path(sys.executable), tmp_path, request)
+    with pytest.raises(a.NebBarrierAcceptanceError, match="request changed"):
+        a._load_request(paths, installed=True, expected_digest=before)
 
 
 def test_neb_barrier_installed_acceptance_validates_discovery_schema(

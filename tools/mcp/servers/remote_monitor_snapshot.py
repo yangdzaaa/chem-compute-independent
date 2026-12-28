@@ -2434,6 +2434,8 @@ def _parser_file_log_observation(frame: JsonDict) -> MonitorLogObservation:
 
 
 def _image_observations(frames: list[JsonDict]) -> tuple[MonitorImageObservation, ...]:
+    from chem_compute_vasp.neb_band_reader import declared_image_count, image_role
+
     images: list[MonitorImageObservation] = []
     image_logs: dict[str, list[MonitorLogObservation]] = {}
     for frame in frames:
@@ -2449,10 +2451,13 @@ def _image_observations(frames: list[JsonDict]) -> tuple[MonitorImageObservation
             for line in str(frame["payload"]).splitlines()
             if re.fullmatch(r"\d+", line.strip())
         ]
-        for index, image_id in enumerate(image_ids):
-            role = (
-                "initial" if index == 0 else "final" if index == len(image_ids) - 1 else "internal"
-            )
+        try:
+            count = declared_image_count(str(frame["payload"]))
+            final = count + 1 if count is not None else max(map(int, image_ids), default=None)
+        except ValueError:
+            final = None
+        for image_id in image_ids:
+            role = image_role(image_id, final)
             image_path = posixpath.join(str(frame["key"]), image_id)
             images.append(
                 MonitorImageObservation(

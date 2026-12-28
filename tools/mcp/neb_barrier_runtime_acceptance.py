@@ -5,6 +5,7 @@ import importlib
 import importlib.metadata
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,7 @@ TOOL_NAME = "vasp_neb_qualify_barrier"
 TASK_ID = "TASK-0201"
 PROTOCOL_TIMEOUT = timedelta(seconds=120)
 SESSION_TIMEOUT_SECONDS = 180
+PORTABLE_SCHEMA = "chem.compute.portable-install.v1"
 REQUIRED_SOURCE_FILES = (
     "packages/chem_compute_vasp/src/chem_compute_vasp/neb_barrier_qualification.py",
     "tools/mcp/chem_mcp_server.py",
@@ -130,11 +132,16 @@ def _build_drift_request(request: Any, analysis_type: Any, request_type: Any) ->
     return request_type.model_validate(request_payload)
 
 
-def _load_request(paths: RuntimePaths, *, installed: bool) -> tuple[Any, Any, dict[str, Any]]:
+def _load_request(
+    paths: RuntimePaths, *, installed: bool, expected_digest: str
+) -> tuple[Any, Any, dict[str, Any]]:
+    data = paths.request_path.read_bytes()
+    if sha256(data).hexdigest() != expected_digest:
+        raise NebBarrierAcceptanceError("NEB request changed since preflight")
     symbols = _load_qualification_symbols(
         paths.installation_root if installed else paths.source_root
     )
-    raw_request = json.loads(paths.request_path.read_text(encoding="utf-8"))
+    raw_request = json.loads(data)
     request = symbols["request_type"].model_validate(raw_request)
     drift_request = _build_drift_request(
         request,
@@ -192,7 +199,9 @@ def build_preflight(paths: RuntimePaths, *, code_commit: str) -> dict[str, Any]:
         _assert_code_snapshot(paths, code_commit)
         source_hashes = _source_file_hashes(paths.source_root)
         request_sha256 = _sha256_file(paths.request_path)
-        request, drift_request, symbols = _load_request(paths, installed=False)
+        request, drift_request, symbols = _load_request(
+            paths, installed=False, expected_digest=request_sha256
+        )
         candidate = symbols["qualify"](request)
         drift = symbols["qualify"](drift_request)
         candidate_gate = candidate.gate.status.value
@@ -212,7 +221,7 @@ def build_preflight(paths: RuntimePaths, *, code_commit: str) -> dict[str, Any]:
         blockers.append("codex_config_missing")
     if not paths.protocol_python.is_file():
         blockers.append("protocol_python_missing")
-    if Path(sys.executable).resolve() != paths.protocol_python.resolve():
+    if Path(sys.executable).absolute() != paths.protocol_python.absolute():
         blockers.append("preflight_not_running_with_protocol_python")
     if not paths.installation_root.is_dir():
         blockers.append("installation_root_missing")
@@ -231,7 +240,7 @@ def build_preflight(paths: RuntimePaths, *, code_commit: str) -> dict[str, Any]:
         "code_commit": code_commit,
         "source_root": str(paths.source_root.resolve()),
         "installation_root": str(paths.installation_root.resolve()),
-        "protocol_python": str(paths.protocol_python.resolve()),
+        "protocol_python": str(paths.protocol_python.absolute()),
         "protocol_python_sha256": (
             _sha256_file(paths.protocol_python) if paths.protocol_python.is_file() else None
         ),
@@ -268,22 +277,36 @@ def build_preflight(paths: RuntimePaths, *, code_commit: str) -> dict[str, Any]:
 
 def _manifest_audit(paths: RuntimePaths) -> dict[str, Any]:
     manifest_path = paths.installation_root / "install-manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest.get("schema_version") != "chem_compute_mcp.independent_install_manifest.v1":
+    raw = manifest_path.read_bytes()
+    manifest = json.loads(raw)
+    files = manifest.get("files")
+    if manifest.get("schema_version") == PORTABLE_SCHEMA:
+        if not isinstance(files, dict):
+            raise NebBarrierAcceptanceError("installed manifest file map missing")
+        rows = files
+        launcher = paths.installation_root / "launch.py"
+        entry = rows.get("launch.py")
+        if (not isinstance(entry, dict) or launcher.is_symlink() or not launcher.is_file()
+                or entry.get("sha256") != _sha256_file(launcher)):
+            raise NebBarrierAcceptanceError("installed launch.py hash mismatch")
+    elif manifest.get("schema_version") == "chem_compute_mcp.independent_install_manifest.v1":
+        if manifest.get("layout") != "self_contained_source_snapshot" or not isinstance(files, list):
+            raise NebBarrierAcceptanceError("installed runtime is not self-contained")
+        rows = {}
+        for row in files:
+            if not isinstance(row, dict) or not isinstance(row.get("relative_path"), str):
+                raise NebBarrierAcceptanceError("invalid installed manifest row")
+            if row["relative_path"] in rows:
+                raise NebBarrierAcceptanceError("duplicate installed manifest path")
+            rows[row["relative_path"]] = row
+    else:
         raise NebBarrierAcceptanceError("installed manifest schema mismatch")
-    if manifest.get("layout") != "self_contained_source_snapshot":
-        raise NebBarrierAcceptanceError("installed runtime is not self-contained")
-    rows = {
-        row["relative_path"]: row
-        for row in manifest.get("files", [])
-        if isinstance(row, dict) and isinstance(row.get("relative_path"), str)
-    }
     audited: dict[str, dict[str, str]] = {}
     for relative_path in REQUIRED_SOURCE_FILES:
         installed_path = paths.installation_root / relative_path
         source_path = paths.source_root / relative_path
         row = rows.get(relative_path)
-        if row is None or not installed_path.is_file():
+        if not isinstance(row, dict) or not installed_path.is_file() or installed_path.is_symlink():
             raise NebBarrierAcceptanceError(
                 f"installed manifest is missing required file: {relative_path}"
             )
@@ -298,13 +321,30 @@ def _manifest_audit(paths: RuntimePaths) -> dict[str, Any]:
             "installed_sha256": installed_sha256,
         }
     return {
-        "manifest_sha256": _sha256_file(manifest_path),
-        "manifest_file_count": manifest.get("file_count"),
+        "manifest_sha256": sha256(raw).hexdigest(),
+        "manifest_file_count": len(rows),
         "required_files": audited,
     }
 
 
-def _installed_server_parameters(paths: RuntimePaths) -> StdioServerParameters:
+def _installed_server_parameters(
+    paths: RuntimePaths, expected_manifest: str | None = None
+) -> StdioServerParameters:
+    manifest = paths.installation_root / "install-manifest.json"
+    if expected_manifest is not None or manifest.is_file():
+        raw = manifest.read_bytes()
+        digest = sha256(raw).hexdigest()
+        if expected_manifest is not None and digest != expected_manifest:
+            raise NebBarrierAcceptanceError("installed manifest changed before launch")
+        if json.loads(raw).get("schema_version") == PORTABLE_SCHEMA:
+            # Let the registered launcher verify all files and import its own snapshot.
+            return StdioServerParameters(
+                command=str(paths.protocol_python),
+                args=["-I", str(paths.installation_root / "launch.py")],
+                env={"CHEM_COMPUTE_EXPECTED_MANIFEST_SHA256": digest,
+                     "OPENBLAS_NUM_THREADS": "1"},
+                cwd=paths.installation_root,
+            )
     roots = _package_roots(paths.installation_root)
     return StdioServerParameters(
         command=str(paths.protocol_python),
@@ -384,6 +424,10 @@ def _validate_qualification(payload: dict[str, Any], *, expect_blocked: bool) ->
         raise NebBarrierAcceptanceError("installed qualification ceiling mismatch")
     if result.get("scientific_success") is not False:
         raise NebBarrierAcceptanceError("installed qualification crossed scientific boundary")
+    if any(result.get(k) is not False for k in (
+        "claim_release_performed", "capability_promotion_performed",
+    )):
+        raise NebBarrierAcceptanceError("installed qualification crossed release boundary")
     blockers = gate.get("blockers")
     if expect_blocked and (
         not isinstance(blockers, list) or "analysis_energy_observation_mismatch" not in blockers
@@ -403,14 +447,14 @@ def _validate_qualification(payload: dict[str, Any], *, expect_blocked: bool) ->
 
 
 async def _run_protocol_session(
-    paths: RuntimePaths, request: Any, drift_request: Any
+    paths: RuntimePaths, request: Any, drift_request: Any, expected_manifest: str | None = None
 ) -> dict[str, Any]:
     stage = "transport_open"
     with _stderr_capture() as stderr:
         try:
             with anyio.fail_after(SESSION_TIMEOUT_SECONDS):
                 async with stdio_client(
-                    _installed_server_parameters(paths), errlog=stderr
+                    _installed_server_parameters(paths, expected_manifest), errlog=stderr
                 ) as streams:
                     async with ClientSession(
                         *streams, read_timeout_seconds=PROTOCOL_TIMEOUT
@@ -475,15 +519,27 @@ def run_acceptance(
     expected_config_sha256: str,
     record_root: Path,
 ) -> dict[str, Any]:
-    preflight_sha256 = _sha256_file(preflight_path)
+    raw = preflight_path.read_bytes()
+    preflight_sha256 = sha256(raw).hexdigest()
     if preflight_sha256 != expected_preflight_sha256:
         raise NebBarrierAcceptanceError("preflight hash mismatch")
-    preflight = json.loads(preflight_path.read_text(encoding="utf-8"))
+    preflight = json.loads(raw)
     if preflight.get("status") != "pass" or preflight.get("code_commit") != code_commit:
         raise NebBarrierAcceptanceError("preflight is not passing for the requested code commit")
+    if not authorization_id.strip():
+        raise NebBarrierAcceptanceError("authorization identifier is empty")
+    for name in ("source_root", "installation_root", "request_path", "config_path"):
+        if preflight.get(name) != str(getattr(paths, name).resolve()):
+            raise NebBarrierAcceptanceError(f"{name} differs from preflight")
+    if (preflight.get("protocol_python") != str(paths.protocol_python.absolute())
+            or preflight.get("protocol_python_sha256") != _sha256_file(paths.protocol_python)
+            or Path(sys.executable).absolute() != paths.protocol_python.absolute()):
+        raise NebBarrierAcceptanceError("protocol Python differs from preflight")
     _assert_code_snapshot(paths, code_commit)
+    if preflight.get("source_file_sha256") != _source_file_hashes(paths.source_root):
+        raise NebBarrierAcceptanceError("source files differ from preflight")
     config_pre_sha256 = _sha256_file(paths.config_path)
-    if config_pre_sha256 != expected_config_sha256:
+    if config_pre_sha256 != expected_config_sha256 or config_pre_sha256 != preflight.get("config_sha256"):
         raise NebBarrierAcceptanceError("Codex config hash changed before acceptance")
     manifest_audit = _manifest_audit(paths)
 
@@ -503,8 +559,16 @@ def run_acceptance(
     )
 
     try:
-        request, drift_request, _symbols = _load_request(paths, installed=True)
-        protocol = anyio.run(_run_protocol_session, paths, request, drift_request)
+        request, drift_request, _symbols = _load_request(
+            paths, installed=True, expected_digest=preflight["request_sha256"]
+        )
+        protocol = anyio.run(
+            _run_protocol_session, paths, request, drift_request, manifest_audit["manifest_sha256"]
+        )
+        if _sha256_file(paths.request_path) != preflight["request_sha256"]:
+            raise NebBarrierAcceptanceError("NEB request changed during acceptance")
+        if _manifest_audit(paths) != manifest_audit:
+            raise NebBarrierAcceptanceError("installed files changed during acceptance")
         config_post_sha256 = _sha256_file(paths.config_path)
         if config_post_sha256 != config_pre_sha256:
             raise NebBarrierAcceptanceError("Codex config changed during acceptance")
@@ -515,7 +579,7 @@ def run_acceptance(
             "status": "pass",
             "code_commit": code_commit,
             "preflight_sha256": preflight_sha256,
-            "request_sha256": _sha256_file(paths.request_path),
+            "request_sha256": preflight["request_sha256"],
             "config_pre_sha256": config_pre_sha256,
             "config_post_sha256": config_post_sha256,
             "config_updated": False,
@@ -554,10 +618,10 @@ def _runtime_paths(arguments: argparse.Namespace) -> RuntimePaths:
     return RuntimePaths(
         source_root=Path(arguments.source_root).resolve(),
         installation_root=Path(arguments.installation_root).resolve(),
-        protocol_python=Path(arguments.protocol_python).resolve(),
+        protocol_python=Path(arguments.protocol_python).absolute(),
         config_path=Path(arguments.config_path).resolve(),
         request_path=Path(arguments.request_json).resolve(),
-        git_executable=Path(arguments.git_executable).resolve(),
+        git_executable=Path(shutil.which(arguments.git_executable) or arguments.git_executable).absolute(),
     )
 
 

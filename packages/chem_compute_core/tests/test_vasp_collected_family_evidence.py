@@ -132,6 +132,21 @@ def test_projected_spin_channels_and_partial_exports(route, tmp_path):
     assert (tmp_path / "summed.dat").read_text() == expected
 
 
+def test_neb_collection_preserves_declared_endpoint_and_rejects_duplicate_tags(route, tmp_path):
+    import chem_compute_vasp
+
+    source = Path(chem_compute_vasp.__file__).parent / "reference_fixtures/neb_project_qualification"
+    root = shutil.copytree(source, tmp_path / "neb")
+    (root / "INCAR").write_text("ENCUT=400; IMAGES=2 ! IMAGES=1\n")
+    report = route("vasp_neb_check", root)
+    assert report["status"] == "partial" and "missing_neb_image:03" in report["parser_blockers"]
+    assert report["images"][-1]["role"] == "internal"
+    (root / "INCAR").write_text("IMAGES=2; images=1\n")
+    ambiguous = route("vasp_neb_check", root)
+    assert "neb_images_invalid" in ambiguous["parser_blockers"]
+    assert all(i["role"] != "final" for i in ambiguous["images"])
+
+
 def test_neb_missing_interior_and_interrupted_cycle(route, tmp_path):
     import chem_compute_vasp
 

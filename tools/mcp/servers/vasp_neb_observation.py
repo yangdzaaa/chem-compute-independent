@@ -30,6 +30,7 @@ from chem_compute_vasp.calculation_analysis import evaluate_outcar_spectrum, rea
 from chem_compute_vasp.input_validation import (
     parse_potcar_metadata_bytes as parse_potcar_metadata_bytes,
 )
+from chem_compute_vasp.neb_band_reader import declared_image_count, image_role
 from chem_compute_vasp.neb_barrier_qualification import (
     VaspNebBarrierQualificationRequest,
     qualify_vasp_neb_barrier,
@@ -321,11 +322,36 @@ def _remote_vasp_neb_observation(
         remote_workdir=remote_workdir,
         resolved_root=resolved_root,
     )
+    from servers.vasp_incar_profiles import _observed_monitor_log_text, _snapshot_root_parser_log
+
+    incar = _snapshot_root_parser_log(snapshot, remote_workdir, resolved_root, "INCAR")
+    blockers = []
+    count = None
+    if incar and incar.truncated:
+        blockers.append("incar_snapshot_truncated")
+    else:
+        try:
+            count = declared_image_count(_observed_monitor_log_text(incar))
+        except ValueError as exc:
+            blockers.append(str(exc))
+    images = snapshot.images
+    if count is not None:
+        expected = [f"{i:02d}" for i in range(count + 2)]
+        present = {image.image_id for image in images}
+        blockers.extend("missing_neb_image:" + name for name in expected if name not in present)
+        blockers.extend("unexpected_neb_image:" + name for name in sorted(present.difference(expected)))
+        # Preserve the actual directory identities, including on incomplete transfers.
+        valid = tuple(image for image in images if image.image_id in expected)
+        if valid:
+            images = valid
     image_inputs = tuple(
         VaspNebImageInput.model_validate(
             {
                 "image_id": image.image_id,
-                "role": image.role,
+                "role": (
+                    image_role(image.image_id, count + 1 if count is not None else None)
+                    if count is not None or blockers else image.role
+                ),
                 "requested_workdir": image.workdir_observation.requested_path,
                 "resolved_workdir": (
                     str(resolved_workdirs[image.image_id])
@@ -343,7 +369,7 @@ def _remote_vasp_neb_observation(
                 ),
             }
         )
-        for image in snapshot.images
+        for image in images
     )
     request = VaspNebObservationRequest(
         request_id=request_id,
@@ -358,7 +384,7 @@ def _remote_vasp_neb_observation(
         snapshot_runtime_fatal_markers=snapshot_fatal_markers,
         snapshot_runtime_fatal_status=snapshot_fatal_status,
     )
-    return _indexed_observation(request)
+    return _indexed_observation(request, blockers)
 
 
 def _indexed_observation(
@@ -526,7 +552,6 @@ def _local_vasp_stderr_evidence(
 def _local_vasp_neb_observation(
     workdir: Path, *, operation: VaspNebObservationOperation
 ) -> VaspNebObservation:
-    from chem_compute_vasp.calculation_analysis import incar_values
     from chem_compute_vasp.neb_image_review import image_sequence
 
     observed_at = datetime.now(UTC)
@@ -542,7 +567,10 @@ def _local_vasp_neb_observation(
         if len(raw_incar) > 65_536:
             path_blockers.append("neb_incar_read_limit_exceeded")
         else:
-            declared = incar_values(raw_incar.decode("utf-8", errors="replace")).get("IMAGES")
+            try:
+                declared = declared_image_count(raw_incar.decode("utf-8", errors="replace"))
+            except ValueError as exc:
+                path_blockers.append(str(exc))
     image_dirs = (
         sorted(
             (child for child in workdir.iterdir()
@@ -554,8 +582,8 @@ def _local_vasp_neb_observation(
     )
     if declared is not None:
         try:
-            indexed, missing, unexpected = image_sequence(workdir, declared)
-            final_index = int(declared) + 1
+            indexed, missing, unexpected = image_sequence(workdir, str(declared))
+            final_index = declared + 1
             image_dirs = list(indexed.values())
             path_blockers.extend(f"missing_neb_image:{index:02d}" for index in missing)
             path_blockers.extend("unexpected_neb_image:" + name for name in unexpected)
@@ -581,7 +609,9 @@ def _local_vasp_neb_observation(
     )
     path_observations.append(stderr_observation)
     image_inputs: list[VaspNebImageInput] = []
-    for index, image_dir in enumerate(image_dirs):
+    if declared is None and not path_blockers and image_dirs:
+        final_index = int(image_dirs[-1].name)
+    for image_dir in image_dirs:
         path_observations.append(
             TransportPathObservation(
                 logical_name="image_workdir",
@@ -605,14 +635,7 @@ def _local_vasp_neb_observation(
             VaspNebImageInput.model_validate(
                 {
                     "image_id": image_dir.name,
-                    "role": (
-                        "initial"
-                        if int(image_dir.name) == 0
-                        else "final"
-                        if (final_index is not None and int(image_dir.name) == final_index)
-                        or (declared is None and index == len(image_dirs) - 1)
-                        else "internal"
-                    ),
+                    "role": image_role(image_dir.name, final_index),
                     "requested_workdir": str(image_dir),
                     "resolved_workdir": str(image_dir.resolve()),
                     "files": tuple(files),

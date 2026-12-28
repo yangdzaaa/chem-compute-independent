@@ -96,6 +96,7 @@ def mcp_business_result_status(payload: JsonDict) -> str:
             "in_progress",
             "incomplete",
             "degraded",
+            "needs_attention",
             "needs_review",
             "uncertain",
             "submission_result_unknown",

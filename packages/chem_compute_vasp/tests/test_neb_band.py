@@ -92,6 +92,15 @@ def test_site_moments_use_only_aligned_complete_tables(band):
     assert diagnose_band(read_band(band))["local_moments"]["observed_images"] == []
 
 
+@pytest.mark.parametrize("duplicate", ["0", "bad", "2", "", "2.1"])
+def test_restart_rejects_ambiguous_image_declarations(band, duplicate):
+    (band / "INCAR").write_text(f"IMAGES=2; images={duplicate} ! ignored\n")
+    with pytest.raises(ValueError, match="neb_images_invalid"):
+        read_band(band, restart=True)
+    (band / "INCAR").write_text("ENCUT=400; images=02 ! IMAGES=3\n# IMAGES=7\n")
+    assert list(read_band(band)["images"]) == ["00", "01", "02", "03"]
+
+
 def test_misalignment_and_projection_mismatch(band):
     path = band / "01/OUTCAR"
     path.write_text(path.read_text().replace("0.050000", "0.070000"))

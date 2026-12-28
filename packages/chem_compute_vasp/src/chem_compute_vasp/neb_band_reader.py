@@ -152,6 +152,24 @@ def ionic_history(osz, history_steps):
     return history
 
 
+def declared_image_count(incar: str) -> "int | None":
+    """Distinguish an absent IMAGES tag from conflicting or malformed declarations."""
+    entries = re.sub(r"[#!][^\n]*", "", incar).replace(";", "\n")
+    counts = re.findall(r"^[ \t]*IMAGES[ \t]*=([^\n]*)", entries, re.I | re.M)
+    if not counts:
+        return None
+    value = counts[0].strip()
+    if len(counts) != 1 or not re.fullmatch(r"[0-9]{1,2}", value) or not 1 <= int(value) <= 32:
+        raise ValueError("neb_images_invalid")
+    return int(value)
+
+
+def image_role(image_id: str, final_index: "int | None") -> str:
+    if int(image_id) == 0:
+        return "initial"
+    return "final" if int(image_id) == final_index else "internal"
+
+
 def read_band(root, restart=False, history_steps=3, inherit_settings=False):
     root = os.path.abspath(root)
     if os.path.realpath(root) != root:
@@ -178,11 +196,10 @@ def read_band(root, restart=False, history_steps=3, inherit_settings=False):
             os.close(fd)
 
     incar = read("INCAR", 65536)
-    entries = re.sub(r"[#!][^\n]*", "", incar).replace(";", "\n")
-    counts = re.findall(r"^\s*IMAGES\s*=\s*(\d+)\s*$", entries, re.I | re.M)
-    if len(counts) != 1 or not 1 <= int(counts[0]) <= 32:
+    count = declared_image_count(incar)
+    if count is None:
         raise ValueError("neb_images_invalid")
-    ids = [f"{i:02d}" for i in range(int(counts[0])+2)]
+    ids = [f"{i:02d}" for i in range(count+2)]
     if sorted(name for name in os.listdir(root) if name.isdigit()) != ids:
         raise ValueError("neb_image_sequence_invalid")
     result = {"incar": incar, "images": {}}

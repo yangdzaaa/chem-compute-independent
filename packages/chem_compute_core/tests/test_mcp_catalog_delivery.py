@@ -198,12 +198,34 @@ def test_failed_local_lookups_keep_diagnostics_when_selecting_fields(invoke, too
         assert result["exists"] is False
 
 
+def test_incomplete_neb_review_keeps_blockers_through_router(invoke, tmp_path):
+    args = skill_example(
+        "chem-vasp-real-compute-runbook", "vasp_task_family_check",
+        case="neb_saddle", reference="workflows.md",
+    )
+    args["arguments"]["workdir"] = str(tmp_path)
+    (tmp_path / "INCAR").write_text("IMAGES = 2\nLCLIMB = .TRUE.\n")
+    reply = invoke(CALL, dict(args, fields=["workdir"]))
+    assert reply["handler_executed"] and reply["call_status"] == "ok"
+    assert reply["result"]["status"] == "needs_attention"
+    assert "neb_image_count_or_sequence_mismatch" in reply["result"]["blockers"]
+    assert reply["status"] == reply["result_status"] == "partial"
+    assert not reply["can_promote_to_success"]
+    assert "selection" not in reply
+    args["arguments"].update(series_directories=["band-a", "band-b"], workers=2)
+    series = invoke(CALL, dict(args, fields=["ready"]))
+    assert series["status"] == series["result_status"] == "partial"
+    assert series["result"]["ready"] == []
+    assert series["result"]["retry"] == ["band-a", "band-b"]
+    assert all(row["blockers"] == ["missing_or_invalid_directory"] for row in series["result"]["rows"])
+
+
 def test_failed_and_uncertain_domain_results_are_not_successful():
     normalize = load_mcp_module("mcp_results").mcp_business_result_status
     for status in ("FAIL", "format_error", "invalid_configuration", "missing_input", "missing_output",
                    "persistence_failed", "permission_denied", "remote_unreachable"):
         assert normalize({"status": status}) == "failed"
-    for status in ("incomplete", "uncertain", "timeout"):
+    for status in ("incomplete", "uncertain", "timeout", "needs_attention"):
         assert normalize({"status": status}) == "partial"
     assert normalize({"status": "ok", "submission_uncertain": True}) == "partial"
     assert normalize({"status": "cancelled"}) == "ok"

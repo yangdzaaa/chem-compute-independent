@@ -464,6 +464,8 @@ For each recovered NEB image, `final_energy_ev` is the free energy (OUTCAR TOTEN
 
 For [NEB](https://www.vasp.at/wiki/index.php/Nudged_elastic_bands), match ordered atom identities and fixed sites before `vasp_modeling_neb_interpolate`. Retain the reviewed path manifest locally. Project staging verifies the numbered POSCAR files on the target. Set `remote_root` to the actual authorized root for remote reads.
 
+For `IMAGES=N`, the endpoints are `00` and `N+1` with two-digit numbering. With `IMAGES=2`, directory `02` remains internal if `03` is missing. Both local and remote reads retain available images and flag `missing_neb_image:03`. Resolve unexpected directories or duplicate declarations (`neb_images_invalid`) against the original input before reusing a path.
+
 ```json mcp=vasp_parse_neb case=remote_indexed_path
 {"server":"vasp","tool":"vasp_parse_neb","arguments":{"backend":"remote","target":"cluster-alias","remote_root":"/authorized/project","remote_workdir":"/authorized/project/calculations/h3-band_01"}}
 ```
@@ -502,6 +504,8 @@ For NEB, require these before submit:
 The registered `vasp_neb_input_consistency_gate` checks endpoint parseability, atom count, element order/count, and an `IMAGES` mismatch when both values are supplied. These mismatches block. Non-`ISIF=2`, missing `LCLIMB`, and `IBRION=3` without `IOPT` are warnings, not blockers; review them explicitly and do not describe the tool as enforcing those settings.
 
 ## 鞍点与能垒
+
+When `vasp_task_family_check` returns `needs_attention`, the router reports `call_status="ok"` and `result_status="partial"`. Inspect `blockers` and `details.retry_internal_images` before using a barrier. For a directory series keep the `ready` results and inspect the `retry` rows individually. A missing image may only need collection.
 
 For a collected fixed-cell CI-NEB path, discover `vasp_task_family_check` and pass these arguments to `chem_compute_call_tool`. Replace the directory and use the expected mode count and force threshold for the actual active subspace. The one-mode example is an isolated parser fixture.
 

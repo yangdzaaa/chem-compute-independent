@@ -123,6 +123,8 @@ This example is for an isolated adapter test with the submission factory disable
 {"server":"vasp","tool":"submit_canonical_vasp_task","arguments":{"request_id":"test-monitor-options","submission_locator":"test-only/nonexistent","submission_ref":{"ref_id":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ref_type":"vasp_submission_request"},"project_root":"/project","background_monitor":false,"monitor_max_seconds":600,"monitor_poll_seconds":60,"monitor_options":{"stall_after":5}}}
 ```
 
+For a tool returning `needs_attention`, the router preserves its diagnostics and reports `result_status="partial"` even when the call itself succeeded. Resolve each affected item before using its result downstream. Do not resubmit a job based on this status alone.
+
 ### Check for an existing job before a retry
 
 For routed calls inspect `call_status`, `result_status` and the original scheduler receipt separately. A completed request can return `partial` for `submission_result_unknown` or `scheduler_receipt_unconfirmed`. A failed readback (`failed_after_submit`) returns `failed` even if the scheduler accepted a job. An explicit block stays blocked. A reused job ID can identify an earlier failed or cancelled run.

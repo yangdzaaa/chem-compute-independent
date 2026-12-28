@@ -78,6 +78,8 @@ def remote_neb_parser_fixture(
     progress_status: str = "observed",
     progress_resolved_path: str | None = None,
     duplicate_progress: bool = False,
+    images_tag: str = "1",
+    image_ids: tuple[str, ...] = ("00", "01", "02"),
 ) -> str:
     resolved_overrides = resolved_overrides or {}
     poscar = """single atom image
@@ -114,13 +116,13 @@ Direct
     frames = [
         *([progress_frame] if include_progress else []),
         *([progress_frame] if include_progress and duplicate_progress else []),
-        vasp_monitor_frame(source="images", key=workdir, payload="00\n01\n02"),
+        vasp_monitor_frame(source="images", key=workdir, payload="\n".join(image_ids)),
         vasp_parser_file_frame(
             source="parser_file",
             requested_path=f"{workdir}/INCAR",
             resolved_path=resolved_overrides.get(f"{workdir}/INCAR"),
             payload=(
-                "ENCUT = 400\nEDIFF = 1E-5\nIMAGES = 1\nIBRION = 3\n"
+                f"ENCUT = 400\nEDIFF = 1E-5\nIMAGES = {images_tag}\nIBRION = 3\n"
                 "POTIM = 0.1\nLCLIMB = .TRUE.\nSPRING = -5\n"
             ),
         ),
@@ -131,7 +133,7 @@ Direct
             payload="method profile: neb\n",
         ),
     ]
-    for image_id in ("00", "01", "02"):
+    for image_id in image_ids:
         image_path = f"{workdir}/{image_id}"
         for name, text in (
             ("POSCAR", poscar),
@@ -426,6 +428,44 @@ def test_vasp_neb_remote_snapshot_parser_never_localizes_posix_workdir(
     assert outcar_observation["byte_size"] > 0
     assert payload["can_promote_to_success"] is False
     assert path_calls == []
+
+
+@pytest.mark.parametrize(
+    "declared, ids, blocker, roles",
+    [
+        ("2", ("00", "01", "02"), "missing_neb_image:03", ["initial", "internal", "internal"]),
+        ("2", ("01", "02", "03"), "missing_neb_image:00", ["internal", "internal", "final"]),
+        ("1", ("00", "01", "02", "03"), "unexpected_neb_image:03", ["initial", "internal", "final"]),
+        ("1; IMAGES = 2", ("00", "01", "02"), "neb_images_invalid", None),
+        ("-1", ("00", "01", "02"), "neb_images_invalid", None),
+    ],
+)
+def test_neb_snapshot_never_substitutes_a_present_directory_for_an_endpoint(
+    declared, ids, blocker, roles, monkeypatch,
+):
+    monkeypatch.syspath_prepend(str(ROOT / "tools" / "mcp"))
+    vasp = importlib.import_module("servers.vasp")
+    root = "/work/neb"
+    arguments = dict(
+        remote_workdir=root, target="yzw-cluster",
+        fixture_stdout=remote_neb_parser_fixture(root, images_tag=declared, image_ids=ids),
+    )
+    for tool in (vasp.vasp_parse_neb, vasp.vasp_neb_check):
+        payload = tool(arguments)
+        assert payload["status"] == "partial"
+        assert blocker in payload["parser_blockers"]
+        if roles is not None:
+            assert [row["role"] for row in payload["images"]] == roles
+        assert all(row["final_energy_ev"] == -8.0 for row in payload["images"])
+
+
+def test_monitor_projection_keeps_internal_images_when_endpoints_are_missing(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "tools" / "mcp"))
+    monitor = importlib.import_module("servers.remote_monitor_snapshot")
+    frame = {"source": "images", "status": "observed", "key": "/work/neb"}
+    for declaration in ("IMAGES=2", "IMAGES=1\nIMAGES=2"):
+        images = monitor._image_observations([dict(frame, payload=declaration + "\n01\n02\n")])
+        assert [(row.image_id, row.role) for row in images] == [("01", "internal"), ("02", "internal")]
 
 
 def test_vasp_neb_check_remote_uses_the_same_snapshot_observation_contract() -> None:
