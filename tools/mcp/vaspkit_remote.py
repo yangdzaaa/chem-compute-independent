@@ -42,6 +42,7 @@ from chem_mcp_shared import (
 )
 from servers import structure, vasp
 from servers.structure import parse_poscar, resolve_selective_dynamics_policy
+from servers.structure_poscar import strip_poscar_velocity_block
 from servers.vasp import (
     parse_potcar_metadata_bytes,
     vaspkit_constraint_menu,
@@ -433,6 +434,7 @@ def recovery_script(source, arguments, record, *, old, new):
         structure.frac_to_cart,
         is_ionic_velocity_block,
         structure._parse_poscar_bytes,
+        strip_poscar_velocity_block,
         parse_poscar,
         structure.normalize_selective_dynamics_policy,
         structure.infer_slab_layers,
@@ -615,6 +617,9 @@ def recover_on_cluster(config):
         check = compare_geometry_text(reference, current, config["spec"])
         if check["blockers"]:
             return {"status": "blocked", "blockers": check["blockers"], "geometry": check}
+        # Keep the full parent digest, but stage geometry alone for non-MD restarts.
+        if int(settings.get("NSW", "0")) <= 0 or int(settings.get("IBRION", "0")) != 0:
+            contents["POSCAR"] = strip_poscar_velocity_block(geometry)
         # Use element groups in the VASP 5/6 header to verify licensed datasets.
         symbols = current.splitlines()[5].split()
         if any(not re.fullmatch(r"[A-Z][a-z]?", symbol) for symbol in symbols):
@@ -622,7 +627,7 @@ def recover_on_cluster(config):
         child.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".chem-vasp-recover-", dir=str(child.parent)) as temp:
             scratch = Path(temp) / "inputs"
-            scratch.mkdir()
+            scratch.mkdir(mode=0o700)
             identity, constraint, potential = _recover_in_workdir(
                 scratch, contents, potcar, symbols, config
             )

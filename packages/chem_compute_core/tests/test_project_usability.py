@@ -1313,7 +1313,7 @@ def test_advance_prepares_and_submits_only_after_independent_science_gate(projec
     facade = {
         "prepare": lambda values: calls.append(("prepare", values)) or {"status": "prepared"},
         "submit": lambda values: (
-            calls.append(("submit", values)) or {"status": "submitted", "submit_executed": True}
+            calls.append(("submit", values)) or {"status": "submitted", "submit_executed": True, "job_id": "124"}
         ),
     }
     values = {
@@ -1357,6 +1357,107 @@ def test_advance_does_not_submit_an_unverified_child(project, preparation):
     assert result["status"] == "blocked" and result["preparation"] == preparation
     assert result["next_task"]["task_id"] == "static-next"
     assert not result["submission_performed"]
+
+
+@pytest.mark.parametrize("reply", [
+    None, {}, TimeoutError("lost after dispatch"),
+    {"status": "submitted", "submit_executed": True},
+    {"status": "submitted", "job_id": "124", "submit_executed": True, "persistence_status": "failed"},
+    {"status": "submitted", "job_id": "124", "submit_executed": True, "scheduler_accepted": False},
+    {"status": "submitted", "job_id": "124", "submit_executed": False},
+    {"status": "submitted", "job_id": "124", "submit_executed": True, "job_ids": ["125"]},
+    {"status": "submission_result_unknown", "submit_executed": True},
+])
+def test_advance_lost_child_receipt_requires_reconciliation(project, reply):
+    _, args, _ = project
+    args, _ = scientific_source(args)
+    calls = []
+
+    def submit(values):
+        calls.append(values["task_id"])
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    advance = tool("advance", None, {"prepare": lambda _: {"status": "prepared"}, "submit": submit})
+    values = {
+        **args, "new_task_id": "static-next", "execute": True, "submit_next": True,
+        "new_remote_workdir": "/scratch/project/calculations/static_next_01",
+        "stage_incar_overrides": {"IBRION": -1, "NSW": 0, "ISTART": 0, "ICHARG": 2},
+        "parameter_reasons": STATIC_PARAMETER_REASONS,
+    }
+    result = advance(values)
+    assert result["status"] == "uncertain" and result["next_action"] == "reconcile"
+    assert result["submission_uncertain"] and not result["retry_permitted"]
+    assert result["next_task"]["task_id"] == "static-next"
+    assert advance(values)["status"] == "blocked"
+    assert calls == ["static-next"]
+
+
+def test_advance_preserves_confirmed_scheduler_refusal(project):
+    _, args, _ = project
+    args, _ = scientific_source(args)
+    refusal = {"status": "blocked", "submit_executed": False, "blockers": ["project_capacity_exceeded"],
+               "next_action": "retry_when_project_capacity_available", "retry_permitted": True}
+    advance = tool("advance", None, {"prepare": lambda _: {"status": "prepared"},
+                                      "submit": lambda _: refusal})
+    result = advance({
+        **args, "new_task_id": "static-next", "execute": True, "submit_next": True,
+        "new_remote_workdir": "/scratch/project/calculations/static_next_01",
+        "stage_incar_overrides": {"IBRION": -1, "NSW": 0, "ISTART": 0, "ICHARG": 2},
+        "parameter_reasons": STATIC_PARAMETER_REASONS,
+    })
+    assert not result["submission_performed"]
+    assert {key: result[key] for key in ("status", "blockers", "next_action", "retry_permitted")} == {
+        key: value for key, value in refusal.items() if key != "submit_executed"
+    }
+
+
+@pytest.mark.parametrize("tilted, submit", [(True, True), (True, False), (False, False)])
+def test_advance_detects_incompatible_frequency_axes_before_auto_submit(project, tilted, submit, monkeypatch):
+    from _mcp_test_helpers import skill_example
+    from project_tasks import latest_task, save_task_event
+
+    from chem_compute_vasp import force_metrics
+
+    _, args, _ = project
+    args, path = scientific_source(args)
+    poscar = (path / "POSCAR").read_text().replace("T T T", "T F F")
+    if tilted:
+        poscar = poscar.replace("10 0 0\n0 10 0", "6 6 0\n-6 6 0")
+    (path / "POSCAR").write_text(poscar)
+    (path / "CONTCAR").write_text(poscar)
+    (path / "INCAR").write_text("IBRION=-1\nNSW=0\nISTART=0\nICHARG=2\n")
+    save_task_event(args, action="submit_intent", result={"status": "submitted", "job_id": "123"})
+    request = {
+        **args, **skill_example("chem-real-compute-orchestration", "chem_compute_project_advance",
+                                case="frequency_axis_preview"),
+        "task_id": args["task_id"], "new_task_id": "fd-check", "submit_next": submit,
+        "new_remote_workdir": "/scratch/project/calculations/axis_phonon_01",
+    }
+    advance = tool("advance", None, {"prepare": lambda _: pytest.fail("unexpected remote preparation")})
+    warning = "cartesian_hessian_differs_from_relaxation_subspace"
+    preview = advance({**request, "execute": False})
+    assert preview["assessment"]["status"] == "accepted", preview.get("blockers")
+    assert (warning in preview.get("warnings", [])) is tilted
+    result = advance({**request, "execute": True})
+    assert not result["submission_performed"]
+    if submit:
+        assert result["status"] == "blocked" and warning in result["blockers"]
+        assert not latest_task({**args, "task_id": "fd-check"})
+
+        def invalid_basis(*args):
+            raise ValueError("invalid_displacement_basis")
+
+        # A hard validation error must not be demoted to a manual-preview warning.
+        monkeypatch.setattr(force_metrics, "check_hessian_subspace", invalid_basis)
+        invalid = advance({**request, "execute": True, "submit_next": False})
+        assert invalid["status"] == "blocked" and "invalid_displacement_basis" in invalid["blockers"]
+        assert not latest_task({**args, "task_id": "fd-check"})
+    else:
+        assert result["status"] == "stage_inputs_prepared"
+        assert (warning in result.get("warnings", [])) is tilted
+        assert (Path(result["next_task"]["workdir"]) / "POSCAR").read_text() == poscar
 
 
 def test_advance_failed_science_creates_no_next_task(project):
@@ -1660,6 +1761,9 @@ def test_final_geometry_recovery_executes_remote_script_and_records_receipt(proj
     new_remote_workdir = f"{source['remote_root']}/calculations/{new_task_id}_01"
     request = {
         **source,
+        "local_bundle_dir": str(Path(source["project_root"]) / "parent"),
+        "input_paths": [str(Path(source["project_root"]) / "parent/POSCAR")],
+        "job_name": "parent",
         "recovery_mode": "final_geometry",
         "new_task_id": new_task_id,
         "new_remote_workdir": new_remote_workdir,
@@ -1698,8 +1802,12 @@ def test_final_geometry_recovery_executes_remote_script_and_records_receipt(proj
             expected_outputs=[],
         )
 
+    def save(arguments, **kwargs):
+        assert not {"local_bundle_dir", "input_paths", "job_name"} & arguments.keys()
+        return "chem-task://test/recovered"
+
     monkeypatch.setattr(project_vasp, "mutation", fake_mutation)
-    monkeypatch.setattr(project_tasks, "save_task_event", lambda *_args, **_kwargs: "chem-task://test/recovered")
+    monkeypatch.setattr(project_tasks, "save_task_event", save)
 
     result = project_vasp.recover_remote_geometry(request, source, record, fake_executor)
 
@@ -1714,6 +1822,36 @@ def test_final_geometry_recovery_executes_remote_script_and_records_receipt(proj
     assert "def recover_on_cluster(config)" in remote_script
     assert "CONTCAR" in remote_script
     assert not list((Path(source["project_root"]) / "03_计算").glob("*geometry*"))
+
+
+def test_remote_recovery_restores_child_inputs_without_rebinding_parent(monkeypatch):
+    from chem_compute_ops import project_task_store as tasks
+
+    remote = "/isolated/calculations/child_01"
+    hashes = {name: str(i) * 64 for i, name in enumerate(("INCAR", "KPOINTS", "POSCAR", "POTCAR"))}
+    context = dict(engine="vasp", backend="remote", workdir="/local/child_01",
+                   remote_workdir=remote, local_bundle_dir="/local/parent_01",
+                   input_paths=["/local/parent_01/POSCAR"], job_name="parent")
+    receipt = dict(status="prepared", task_id="child", execution_location="remote_target",
+                   readback_verified=True, remote_workdir=remote)
+    record = dict(context=context, task_id="child", operation_results={"recover_inputs": receipt},
+                  lineage=dict(recovery_mode="final_geometry", recovery_report={"child_sha256": hashes}),
+                  input_identity={name: {"sha256": digest} for name, digest in hashes.items()})
+    monkeypatch.setattr(tasks, "latest_task", lambda args: record)
+    args, _ = tasks.hydrate_task({"task_id": "child", "job_name": "chosen"})
+    assert args["job_name"] == "chosen"
+    assert "input_paths" not in args and "local_bundle_dir" not in args
+    assert args["expected_remote_hashes"] == hashes
+    assert args["remote_input_sources"] == {name: remote + "/" + name for name in hashes}
+    assert context["job_name"] == "parent"
+    with pytest.raises(ValueError, match="task_context_conflict"):
+        tasks.hydrate_task({"task_id": "child", "expected_remote_hashes": {}})
+    for change in ({"job_ids": ["12"]}, {"submission_uncertain": True},
+                   {"preparation_plan": {"script_sha256": "f"*64}}, {"lineage": {}}):
+        assert tasks._restored_context({**record, **change}) == context
+    record["input_identity"]["POSCAR"]["sha256"] = "a" * 64
+    with pytest.raises(ValueError, match="recovery_input_identity_mismatch"):
+        tasks.hydrate_task({"task_id": "child"})
 
 
 @pytest.mark.parametrize(("extra", "budget", "expected"), [

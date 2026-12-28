@@ -8,15 +8,17 @@ import json
 import posixpath
 import re
 import subprocess
+from collections.abc import Callable
 from functools import wraps
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 from chem_compute_ops.project_task_actions import (
     SLURM_ALLOCATION_ID,
     scheduler_accounting_format,
     scheduler_accounting_metadata,
 )
-from chem_compute_ops.project_task_store import bundle_input_path
+from chem_compute_ops.project_task_store import bundle_input_path, remote_geometry_context
 from chem_compute_vasp.incar_annotations import (
     missing_task_parameter_reasons,
     render_annotated_incar,
@@ -423,7 +425,7 @@ def recover_remote_geometry(arguments, source, record, executor):
                     "recovery_report": report,
                 }
             result["task_record_ref"] = save_task_event(
-                next_args, action="recover_inputs", result={**result, "job_ids": []}
+                remote_geometry_context(next_args), action="recover_inputs", result={**result, "job_ids": []}
             )
         return result
     # Source geometry must be parsed and species/count/cell compared before copy.
@@ -855,7 +857,35 @@ def _with_shared_inputs(arguments, task, shared):
     return {**task, "input_bundle_arguments": bundle}
 
 
-def _batch_submission(submit, values):
+def _requires_reconciliation(reply: dict[str, Any], status: str) -> bool:
+    blockers = reply.get("blockers")
+    return (
+        reply.get("persistence_status") == "failed" or reply.get("next_action") == "reconcile"
+        or bool(reply.get("submission_uncertain")) or status in {"unknown", "uncertain", "submission_result_unknown"}
+        or reply.get("scheduler_submit_outcome_known") is False
+        or (status == "submitted" and reply.get("scheduler_accepted") is False)
+        or (isinstance(blockers, (list, tuple)) and "scheduler_receipt_unconfirmed" in blockers)
+    )
+
+
+def _frequency_axis_warning(poscar: bytes) -> str | None:
+    """Use the final assessment's displacement test on the exact inherited bytes."""
+    from chem_compute_vasp.force_metrics import ForceMetrics, check_hessian_subspace
+
+    geometry = ForceMetrics.from_poscar(poscar.decode("utf-8"))
+    if geometry.lattice is not None and geometry.mask is not None:
+        try:
+            check_hessian_subspace(geometry.mask, geometry.lattice, "5")
+        except ValueError as exc:
+            if str(exc) != "cartesian_hessian_differs_from_relaxation_subspace":
+                raise
+            return str(exc)
+    return None
+
+
+def _batch_submission(
+    submit: Callable[[dict[str, Any]], object], values: dict[str, Any],
+) -> dict[str, Any]:
     reply = submit(values)
     dispatched = values["execute"] and values.get("backend") != "local"
     if not isinstance(reply, dict):
@@ -1372,11 +1402,19 @@ class _ProjectVaspActions:
             assessment_hashes=assessment["input_sha256"],
             outcar_sha256=assessment["summary"]["source_sha256"],
         )
+        warning = _frequency_axis_warning(data["POSCAR"]) if next_stage == "frequency" else None
+        if warning and values.get("submit_next") is True:
+            return {
+                "status": "blocked", "assessment": assessment, "next_task": next_values,
+                "warnings": [warning], "blockers": [warning], "submission_performed": False,
+                "next_action": "review_displacement_axes", "incar_preview": annotated_incar,
+            }
         if values.get("execute") is not True:
             return {
                 "status": "planned",
                 "assessment": assessment,
                 "next_task": next_values,
+                **({"warnings": [warning]} if warning else {}),
                 "incar_preview": annotated_incar,
                 "missing_incar_parameter_reasons": missing,
                 "submission_performed": False,
@@ -1393,6 +1431,7 @@ class _ProjectVaspActions:
             "status": "stage_inputs_prepared",
             "assessment": assessment,
             "next_task": next_values,
+            **({"warnings": [warning]} if warning else {}),
             "submission_performed": False,
         }
         if values.get("submit_next") is True:
@@ -1405,12 +1444,34 @@ class _ProjectVaspActions:
                 result["blockers"] = preparation.get("blockers") or ["stage_preparation_unverified"]
                 result["next_action"] = "reconcile" if preparation.get("submission_uncertain") else "prepare"
                 return result
-            submission = self.facade["submit"](next_values)
-            result.update(
-                status=submission.get("status"),
-                submission=submission,
-                submission_performed=bool(submission.get("submit_executed")),
+            from mcp_project_context import _project_submission_job_id
+
+            try:
+                submission = _batch_submission(self.facade["submit"], next_values)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                # A timeout can occur after Slurm has accepted the job.
+                submission = {"status": "uncertain", "blockers": ["stage_submission_transport_error"],
+                              "exception_type": type(exc).__name__}
+            status = str(submission.get("status") or "unknown").strip().lower()
+            job_id = _project_submission_job_id(submission)
+            result.update(status=status, submission=submission)
+            confirmed = (
+                status == "submitted" and submission.get("submit_executed") is True
+                and job_id is not None and not submission.get("blockers")
+                and ("job_ids" not in submission or submission["job_ids"] == [job_id])
+                and str(submission.get("scheduler_job_id", job_id)) == job_id
             )
+            if _requires_reconciliation(submission, status) or (
+                (status == "submitted" or submission.get("submit_executed")) and not confirmed
+            ):
+                result.update(status="uncertain", submission_uncertain=True, retry_permitted=False,
+                              next_action="reconcile", blockers=submission.get("blockers")
+                              or ["scheduler_receipt_unconfirmed"])
+            else:
+                result["submission_performed"] = confirmed
+                for key in ("blockers", "next_action", "retry_permitted"):
+                    if key in submission:
+                        result[key] = submission[key]
         return result
 
     def batch(self, arguments):
@@ -1590,11 +1651,7 @@ class _ProjectVaspActions:
                 outcome["next_action"] = "verify_environment_before_followups"
             if reply.get("submission_reused"):
                 reused.append(task["task_id"])
-            blockers = reply.get("blockers")
-            if (reply.get("persistence_status") == "failed" or reply.get("next_action") == "reconcile"
-                    or reply.get("submission_uncertain") or status in {"unknown", "uncertain", "submission_result_unknown"}
-                    or reply.get("scheduler_submit_outcome_known") is False
-                    or (isinstance(blockers, (list, tuple)) and "scheduler_receipt_unconfirmed" in blockers)):
+            if _requires_reconciliation(reply, status):
                 outcome["next_action"] = "reconcile"
                 reconcile.append(task["task_id"])
             if (outcome.get("next_action") or status in failures or reply.get("blockers")
@@ -1773,7 +1830,9 @@ def _project_vasp_action_tools(actions):
         ),
         ToolSpec(
             "chem_compute_project_advance",
-            "Assess collected outputs and prepare/optionally submit the next static or local-frequency stage. A failed assessment prevents advancement. An unverified preparation retains the child without submitting it.",
+            "Assess collected outputs and prepare/optionally submit the next static or local-frequency stage. "
+            "Incompatible displacement axes warn on preparation and block automatic submission. "
+            "If next_action=reconcile, check next_task.task_id before any retry.",
             object_schema(
                 {
                     **common,

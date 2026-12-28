@@ -1568,13 +1568,48 @@ def _save_task_event_locked(arguments: JsonDict, **event: Any) -> str:
     return save(arguments, **event)
 
 
+def remote_geometry_context(context: JsonDict) -> JsonDict:
+    """Remote geometry recovery creates a new POSCAR, not a local copy of the parent."""
+    inherited = {"local_bundle_dir", "input_paths", "input_path", "source_directory",
+                 "structure_path", "job_name", "reviewed_slurm_script_sha256"}
+    return {**{k: v for k, v in context.items() if k not in inherited}, "input_file": "POSCAR"}
+
+
 def _restored_context(record: JsonDict) -> JsonDict:
-    """Discard orphaned parent digests on legacy recoveries before child overrides."""
+    """Restore an unsubmitted recovery without inheriting its parent's input or script."""
     context = record.get("context", {})
     key = "reviewed_slurm_script_sha256"
-    if key not in context or record.get("job_ids") or record.get("submission_uncertain"):
+    if record.get("job_ids") or record.get("submission_uncertain"):
         return context
     plan = record.get("preparation_plan") or {}
+    receipt = (record.get("operation_results") or {}).get("recover_inputs") or {}
+    lineage = record.get("lineage") or {}
+    if (
+        not plan and context.get("engine") == "vasp" and context.get("backend") == "remote"
+        and lineage.get("recovery_mode") == "final_geometry"
+        and receipt.get("execution_location") == "remote_target"
+        and receipt.get("status") == "prepared" and receipt.get("readback_verified") is True
+    ):
+        # Use the existing staging path to recheck all four files in place.
+        remote = context.get("remote_workdir")
+        hashes = (lineage.get("recovery_report") or {}).get("child_sha256") or {}
+        identity = record.get("input_identity") or {}
+        if (
+            not remote or receipt.get("remote_workdir") != remote
+            or receipt.get("task_id") != record.get("task_id")
+            or set(hashes) != {"INCAR", "KPOINTS", "POSCAR", "POTCAR"}
+            or any(not re.fullmatch(r"[a-f0-9]{64}", str(digest))
+                   or (identity.get(name) or {}).get("sha256") != digest
+                   for name, digest in hashes.items())
+        ):
+            raise ValueError("recovery_input_identity_mismatch")
+        return {
+            **remote_geometry_context(context),
+            "remote_input_sources": {name: str(PurePosixPath(remote) / name) for name in hashes},
+            "expected_remote_hashes": dict(hashes),
+        }
+    if key not in context:
+        return context
     # Native geometry recovery creates its own plan. Do not disturb a later
     # independent preparation or a submitted task's script identity.
     recovered = (

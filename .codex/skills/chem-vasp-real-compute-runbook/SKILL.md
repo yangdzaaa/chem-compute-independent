@@ -11,7 +11,7 @@ description: Use for periodic DFT preparation, VASP job execution, monitoring, r
 {"server":"vasp","tool":"vasp_profile","arguments":{}}
 ```
 
-`chem_compute_project_advance` 在上游通过检查后才创建下游输入。若返回 `stage_preparation_unverified`，保留 `next_task.task_id`，按 `next_action` 复查该子任务的预检或对账。仅有 planned 回执不能证明远端已准备好。勿另建同一阶段或重复提交。
+`chem_compute_project_advance` 在上游通过检查后才创建下游输入。`stage_preparation_unverified` 时复查子任务预检，`uncertain` 时按 `next_task.task_id` 对账，不能重投。静态转频率先[核对位移方向](../chem-real-compute-orchestration/references/workflows.md#静态转频率前的检查)。仅有 planned 回执不能证明远端已准备好。
 
 ## 科学判断与证据
 
@@ -423,7 +423,7 @@ For remote VASP preparation, a local licensed `POTCAR` is not always required. I
 
 生成的 Slurm 脚本按每任务分配的 CPU 数设置 OpenMP 线程，未分配额外线程时取 1。VASP 6 的 OUTCAR 首部若报告 MPI 进程数与请求不符，脚本在程序返回后以 97 退出并提示 `vasp_mpi_rank_mismatch`。多进程各自独立写入同一组文件可能破坏输出。核对作业身份、模块和启动器后，在新任务目录用站点验证过的 `launcher="mpirun"` 或配置好 PMI 的 `srun` 重新计算。缺少进程数记录时仍须单独核实输出完整性。参见 [Slurm MPI 指南](https://slurm.schedmd.com/mpi_guide.html)。
 
-For a user-requested relaxation from CONTCAR, call `chem_compute_project_recover` once with `recovery_mode="final_geometry"`, a fresh `new_task_id`, and `execute=true` when creation is authorized. Put only explicitly requested `IBRION` (1, 2, 3) and/or positive `NSW` integers in `incar_overrides` and give the scientific reasons in `parameter_reasons`. Omit overrides to preserve the original INCAR. Read `recovery_report` or the child task's `lineage.recovery_report` for changes, parent and child hashes, CONTCAR identity and readback. Reuse the receipt instead of rereading files, hashing them individually or transcribing a report. Submission remains separate.
+For relaxation from CONTCAR, call `chem_compute_project_recover` once with `recovery_mode="final_geometry"`, a fresh `new_task_id`, and `execute=true` when authorized. Set only explicitly requested `IBRION` (1, 2, 3) and/or positive `NSW` integers in `incar_overrides` with `parameter_reasons`. Omit overrides to preserve INCAR. Read `lineage.recovery_report` for changes and hashes. Remote non-MD recovery retains the full CONTCAR digest and removes a recognized ionic velocity block from the new POSCAR. Prepare by child ID to recheck all four remote inputs in place. Submit separately.
 
 Use local VASPKIT for input preparation and small result sets already on the Mac. Local analysis snapshots and validates its declared inputs, limits their combined size to 32 MiB, and publishes only checked derived outputs. On the patched macOS VASPKIT 1.5.0 binary, task 402 is interactive and runs through the local PTY path with the native `04 -> 402` menu. The local menu writes the independent `POSCAR_FIX.vasp` output. Chem Compute audits its geometry and complete selective-dynamics mask against the source `POSCAR`, while preserving existing fixed directions. When a Mac-prepared input set will be uploaded, task 104 can generate POTCAR from the configured local PBE library; verify element order and POTCAR metadata before staging the bundle.
 

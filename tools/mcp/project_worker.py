@@ -15,11 +15,12 @@ import time
 import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
+from typing import Any
 
 from chem_compute_ops.task_record_storage import TASK_DIRECTORY
 
 
-def atomic_json(path, value):
+def atomic_json(path: Path, value: object) -> None:
     temporary = path.with_name(path.name + "." + uuid.uuid4().hex)
     with temporary.open("x", encoding="utf-8") as stream:
         json.dump(value, stream, allow_nan=False)
@@ -190,7 +191,8 @@ def workflow_control(arguments):
                     raise ValueError("explicit_stage_incar_parameters_required")
             if stages[0]["remote_workdir"] != values["remote_workdir"]:
                 raise ValueError("workflow_initial_directory_mismatch")
-            rows.append({"context": context, "stages": stages, "index": 0, "status": "waiting"})
+            rows.append({"context": context, "stages": stages, "index": 0, "status": "waiting",
+                         "active_calculation_id": record["calculation_id"]})
         if arguments.get("execute") is not True:
             return {
                 "status": "planned", "branches": rows, "max_seconds": seconds,
@@ -441,6 +443,54 @@ def _record_workflow_completion(directory, state):
         atomic_json(path, completion)
 
 
+def _confirm_successor(
+    branch: dict[str, Any], parent: dict[str, Any], child: dict[str, Any] | None,
+    receipt: dict[str, Any] | None = None,
+) -> None:
+    """A job under the requested name alone cannot identify a stage after a crash."""
+    from mcp_project_context import _project_submission_job_id
+
+    following = branch["stages"][branch["index"] + 1]
+    context = (child or {}).get("context") or {}
+    lineage = (child or {}).get("lineage") or {}
+    if (
+        not child or child.get("task_id") != following["task_id"] or child.get("submission_uncertain")
+        or not _project_submission_job_id({"job_ids": child.get("job_ids")})
+        or (receipt is not None and _project_submission_job_id(receipt) != child["job_ids"][0])
+        or not child.get("calculation_id") or not parent.get("calculation_id")
+        or context.get("remote_workdir") != following["remote_workdir"]
+        or context.get("target") != branch["context"].get("target")
+        or context.get("remote_root") != branch["context"].get("remote_root")
+        or context.get("engine", "vasp") != "vasp" or context.get("backend", "remote") != "remote"
+        or lineage.get("parent_task_id") != parent["task_id"]
+        or lineage.get("parent_calculation_id") != parent["calculation_id"]
+        or lineage.get("reason") != "stage_transition:" + following["stage"]
+    ):
+        raise ValueError("interrupted_stage_advance_requires_reconciliation")
+    branch.update(index=branch["index"] + 1, status="waiting", wait_reason="scheduler",
+                  active_calculation_id=child["calculation_id"])
+    # Collection belongs to the parent, including when resuming from 'advancing'.
+    branch.pop("source_dir", None)
+
+
+def _stage_request(branch: dict[str, Any]) -> dict[str, Any]:
+    """After advancement, restore stage-local fields only from the child's own record."""
+    context = branch["context"]
+    if branch["index"]:
+        shared = {
+            "project_root", "engine", "backend", "target", "remote_root", "execution_mode",
+            "workflow_id", "project_lease_path", "lease_id", "background_monitor", "codex_thread_id",
+            "monitor_max_seconds", "monitor_poll_seconds", "monitor_options",
+        }
+        return {key: value for key, value in context.items() if key in shared}
+    restored = {
+        "remote_workdir", "workdir", "job_id", "job_ids", "source_dir", "scheduler_dependency",
+        "scheduler_workdir", "array_task_index", "task_family", "local_bundle_dir",
+        "remote_input_sources", "expected_remote_hashes",
+    }
+    return {key: value for key, value in context.items() if key not in restored}
+
+
 def tick(directory, state, facade, task_tools):
     if state.get("workflow_kind") == "research_queue":
         return tick_research(directory, state)
@@ -460,25 +510,7 @@ def tick(directory, state, facade, task_tools):
         try:
             args, record = hydrate_task(
                 {
-                    **{
-                        key: value
-                        for key, value in branch["context"].items()
-                        if key
-                        not in {
-                            "remote_workdir",
-                            "workdir",
-                            "job_id",
-                            "job_ids",
-                            "source_dir",
-                            "scheduler_dependency",
-                            "scheduler_workdir",
-                            "array_task_index",
-                            "task_family",
-                            "local_bundle_dir",
-                            "remote_input_sources",
-                            "expected_remote_hashes",
-                        }
-                    },
+                    **_stage_request(branch),
                     "task_id": current["task_id"],
                     "execute": True,
                 }
@@ -489,19 +521,22 @@ def tick(directory, state, facade, task_tools):
             atomic_json(directory / "state.json", state)
             continue
         try:
+            if (
+                not record or not record.get("job_ids") or record.get("submission_uncertain")
+                or args.get("remote_workdir") != current["remote_workdir"]
+                or (branch.get("active_calculation_id") and
+                    branch["active_calculation_id"] != record.get("calculation_id"))
+                or (index == 0 and branch["context"].get("job_ids") and
+                    branch["context"]["job_ids"] != record["job_ids"])
+            ):
+                raise ValueError("workflow_stage_identity_requires_reconciliation")
             if branch["status"] == "advancing":
                 following = stages[index + 1]
                 next_record = latest_task({**args, "task_id": following["task_id"]})
-                if (
-                    next_record
-                    and next_record.get("job_ids")
-                    and not next_record.get("submission_uncertain")
-                ):
-                    branch.update(index=index + 1, status="waiting")
-                    branch["wait_reason"] = "scheduler"
-                    state["last_progress_at"] = time.time()
-                    continue
-                raise ValueError("interrupted_stage_advance_requires_reconciliation")
+                _confirm_successor(branch, record, next_record)
+                state["last_progress_at"] = time.time()
+                atomic_json(directory / "state.json", state)
+                continue
             observation = task_tools["reconcile"](args)
             branch["last_observed_at"] = time.time()
             states = observation.get("accounting") or {}
@@ -587,15 +622,15 @@ def tick(directory, state, facade, task_tools):
                 }
             )
             branch["last_advance"] = result
-            if not result.get("submission_performed"):
+            if (result.get("submission_performed") is not True or result.get("submission_uncertain")
+                    or result.get("next_action") == "reconcile"):
                 raise ValueError(
                     "stage_advance_not_confirmed:"
                     + str(result.get("blockers", result.get("status")))
                 )
-            branch.update(index=index + 1, status="waiting")
-            branch["wait_reason"] = "scheduler"
+            next_record = latest_task({**args, "task_id": following["task_id"]})
+            _confirm_successor(branch, record, next_record, result.get("submission") or {})
             state["last_progress_at"] = time.time()
-            branch.pop("source_dir", None)
         except Exception as exc:
             branch.update(status="blocked", error=str(exc), wait_reason="branch_failure")
             state["last_progress_at"] = time.time()

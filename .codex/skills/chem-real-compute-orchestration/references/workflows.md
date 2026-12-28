@@ -93,6 +93,23 @@ reported SCF energy. A single point supplies no optimization or frequency check.
 {"research_question":"只读取本地 DOSCAR，画 DOS 和 PDOS","available_resources":{"engine":"vasp","vasp_output_dir":"Si"},"execute":true}
 ```
 
+### 静态转频率前的检查
+
+先用已收回的静态任务预览，按实际输入补齐继承参数的理由。斜晶胞部分固定轴在弛豫和有限差分中可能代表不同位移方向。出现 `cartesian_hessian_differs_from_relaxation_subspace` 时，静态能仍可读取，`submit_next=false` 可保留输入供检查。`submit_next=true` 会在生成子任务前返回 `review_displacement_axes`。先核对研究需要的方向，不自动取消固定或把不同方向的振动当作原自由度的热修正。
+
+```json mcp=chem_compute_project_advance case=frequency_axis_preview
+{
+  "task_id":"static","new_task_id":"frequency-check","stage":"static",
+  "stage_incar_overrides":{"IBRION":5,"NSW":1,"NFREE":2,"POTIM":0.015,"ISTART":0,"ICHARG":2},
+  "parameter_reasons":{"IBRION":"仅位移选定坐标。","NSW":"启用有限差分。","NFREE":"正负位移中心差分。","POTIM":"用小位移检查振动响应。","ISTART":"不读取未核实的波函数。","ICHARG":"从原子电荷叠加开始。"},
+  "execute":false,"submit_next":false
+}
+```
+
+### 接续已提交的阶段
+
+推进收到 `status=uncertain` 或 `next_action=reconcile` 时，取 `next_task.task_id` 和相应目录调用 `chem_compute_project_reconcile`，保留原回执，不另建任务。工作流恢复会比对当前计算、目标、目录、父计算和阶段。出现 `workflow_stage_identity_requires_reconciliation` 时核对当前任务，`interrupted_stage_advance_requires_reconciliation` 时核对子任务。确认接续后重新读取子任务的输出，不能沿用父任务回收目录。
+
 For relaxation → static → frequency, first confirm the initial VASP job and
 its registered task ID and remote directory. Supply explicit stage parameters
 appropriate to the structure and its movable atoms. The example previews the
@@ -643,6 +660,8 @@ change, use a fresh child task and review its recovery report before submitting.
 For a VASP relaxation, use the explicit parameter overrides and reasons from
 the current request. The recovery report preserves input provenance and does
 not establish convergence of the parent or child.
+
+远端 VASP 末态恢复后，用子任务 ID 调用 `chem_compute_project_prepare`。程序会按已记录的四个摘要在子目录原位回读，勿传父任务的本地输入路径。出现 `recovery_input_identity_mismatch` 时先核对恢复回执与子任务记录。已提交的计算从对应阶段接续，按子任务 ID、作业号和目录核实后回收，无需重投。
 
 ```json mcp=chem_compute_project_recover case=vasp_relaxation_replay
 {

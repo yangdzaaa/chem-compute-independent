@@ -196,8 +196,9 @@ def observation(state="COMPLETED", exit_code="0:0"):
     }
 
 
-def test_worker_advances_completed_branch_and_never_repeats_after_crash(project, tmp_path):
-    from project_tasks import save_task_event
+@pytest.mark.parametrize("reported_job", ["124", "125"])
+def test_worker_advances_completed_branch_and_never_repeats_after_crash(project, tmp_path, reported_job):
+    from project_tasks import latest_task, save_task_event
     from project_worker import tick
 
     _, args, _ = project
@@ -205,6 +206,9 @@ def test_worker_advances_completed_branch_and_never_repeats_after_crash(project,
     args["scheduler_workdir"] = args["remote_root"] + "/array-control"
     state = worker_state(args)
     calls = []
+    parent = latest_task(args)
+    state["branches"][0]["active_calculation_id"] = parent["calculation_id"]
+    checkpoints = []
 
     def collect(values):
         path = Path(values["local_dir"])
@@ -215,12 +219,16 @@ def test_worker_advances_completed_branch_and_never_repeats_after_crash(project,
 
     def advance(values):
         calls.append(values)
+        checkpoints.append(json.loads((tmp_path / "state.json").read_text()))
         save_task_event(
             {**args, "task_id": "next", "remote_workdir": args["remote_root"] + "/calculations/Cu111_static_02"},
             action="submit",
-            result={"status": "submitted", "job_id": "124"},
+            result={"status": "submitted", "job_id": "124", "lineage": {
+                "parent_task_id": args["task_id"], "parent_calculation_id": parent["calculation_id"],
+                "reason": "stage_transition:static",
+            }},
         )
-        return {"submission_performed": True}
+        return {"submission_performed": True, "submission": {"job_id": reported_job}}
 
     updated = tick(
         tmp_path,
@@ -228,13 +236,69 @@ def test_worker_advances_completed_branch_and_never_repeats_after_crash(project,
         {"collect": collect},
         {"reconcile": lambda _: observation(), "advance": advance},
     )
-    assert updated["branches"][0]["index"] == 1
     assert len(calls) == 1
     assert "scheduler_dependency" not in calls[0]
-    state["branches"][0].update(index=0, status="advancing")
+    if reported_job != "124":
+        blocked = updated["branches"][0]
+        assert blocked["index"] == 0 and blocked["status"] == "blocked"
+        assert blocked["error"] == "interrupted_stage_advance_requires_reconciliation"
+        return
+    assert updated["branches"][0]["index"] == 1
+    state = checkpoints[0]
+    assert state["branches"][0]["status"] == "advancing" and state["branches"][0]["source_dir"]
     tick(tmp_path, state, {}, {})
     assert state["branches"][0]["index"] == 1
+    assert "source_dir" not in state["branches"][0]
+    assert json.loads((tmp_path / "state.json").read_text())["branches"][0]["index"] == 1
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("change", ["directory", "parent_task", "parent_calculation", "stage", "no_lineage"])
+def test_worker_cannot_adopt_an_unrelated_submitted_child(project, tmp_path, change):
+    from project_tasks import latest_task, save_task_event
+    from project_worker import tick
+
+    _, args, _ = project
+    args = initial_task(args)
+    state = worker_state(args)
+    branch = state["branches"][0]
+    branch.update(status="advancing", source_dir=str(tmp_path / "collected-parent"))
+    child = {**args, "task_id": "next", "remote_workdir": branch["stages"][1]["remote_workdir"]}
+    lineage = {"parent_task_id": args["task_id"],
+               "parent_calculation_id": latest_task(args)["calculation_id"],
+               "reason": "stage_transition:static"}
+    if change == "directory":
+        child["remote_workdir"] += "_different"
+    elif change == "parent_task":
+        lineage["parent_task_id"] = "different-relax"
+    elif change == "parent_calculation":
+        lineage["parent_calculation_id"] = "different-calculation"
+    elif change == "stage":
+        lineage["reason"] = "stage_transition:frequency"
+    else:
+        lineage = {}
+    save_task_event(child, action="submit", result={"status": "submitted", "job_id": "124", "lineage": lineage})
+
+    tick(tmp_path, state, {}, {})
+    assert branch["index"] == 0 and branch["status"] == "blocked"
+    assert "reconciliation" in branch["error"]
+    assert branch["source_dir"] == str(tmp_path / "collected-parent")
+    assert latest_task(child)["job_ids"] == ["124"]
+
+
+def test_worker_rejects_changed_allocation_before_using_collected_source(project, tmp_path):
+    from project_tasks import latest_task, save_task_event
+    from project_worker import tick
+
+    _, args, _ = project
+    args = initial_task(args)
+    state = worker_state(args)
+    branch = state["branches"][0]
+    branch.update(active_calculation_id=latest_task(args)["calculation_id"], source_dir=args["workdir"])
+    save_task_event(args, action="submit", result={"status": "submitted", "job_id": "125"})
+    tick(tmp_path, state, {}, {"reconcile": lambda _: pytest.fail("must not observe another run")})
+    assert branch["status"] == "blocked" and branch["index"] == 0
+    assert branch["error"] == "workflow_stage_identity_requires_reconciliation"
 
 
 def test_worker_restores_current_stage_remote_hashes_instead_of_branch_initial_hashes(
@@ -246,10 +310,13 @@ def test_worker_restores_current_stage_remote_hashes_instead_of_branch_initial_h
     _, args, _ = project
     old_hashes = {"POTCAR": "a" * 64}
     current_hashes = {"POTCAR": "b" * 64, "CHGCAR": "c" * 64}
-    args = initial_task({**args, "expected_remote_hashes": old_hashes})
+    args = initial_task({**args, "expected_remote_hashes": old_hashes, "display_name": "Cu111_relax",
+                         "job_name": "previous", "input_file": "POSCAR", "input_paths": ["old/POSCAR"]})
     current = {
-        **args,
+        **{k: v for k, v in args.items() if k not in {"input_file", "input_paths"}},
         "task_id": "next",
+        "display_name": "Cu111_static",
+        "job_name": "current",
         "remote_workdir": args["remote_root"] + "/calculations/Cu111_static_02",
         "expected_remote_hashes": current_hashes,
     }
@@ -278,6 +345,8 @@ def test_worker_restores_current_stage_remote_hashes_instead_of_branch_initial_h
         assert values["task_id"] == "next"
         assert values["job_id"] == "124"
         assert values["expected_remote_hashes"] == current_hashes
+        assert values["display_name"] == "Cu111_static" and values["job_name"] == "current"
+        assert "input_file" not in values and "input_paths" not in values
     assert state["branches"][0]["context"]["expected_remote_hashes"] == old_hashes
 
 
