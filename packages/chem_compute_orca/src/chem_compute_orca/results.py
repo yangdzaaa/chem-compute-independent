@@ -16,14 +16,14 @@ import re
 from collections.abc import Iterator
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from chem_compute_core.molecular_spectroscopy import build_infrared_spectrum
 
 from chem_compute_orca.electronic_methods import NORMAL_END, RESULT_LINE, RUN_ERROR
 from chem_compute_orca.inputs import NUMBER, printed_number
 
-PARSER_CONTRACT = "orca.native-output.v16"
+PARSER_CONTRACT = "orca.native-output.v17"
 
 _GAUSSIAN_MARKERS = re.compile(
     r"(?m)^[ \t]*(?:Normal termination of Gaussian\b|SCF Done:[ \t]+E\([^)\r\n]+\)[ \t]*=)"
@@ -669,6 +669,22 @@ def assess_output(parsed: dict[str, Any], expected: dict[str, Any]) -> dict[str,
     }
 
 
+def valid_atom_numbers(numbers: Any) -> bool:
+    from ase.data import chemical_symbols
+
+    return isinstance(numbers, list) and bool(numbers) and all(
+        type(n) is int and 0 < n < len(chemical_symbols) for n in numbers
+    )
+
+
+def complete_coordinates(positions: Any, count: int) -> TypeGuard[list[list[float]]]:
+    return isinstance(positions, list) and len(positions) == count and all(
+        isinstance(row, list) and len(row) == 3
+        and all(type(v) in (float, int) and math.isfinite(v) for v in row)
+        for row in positions
+    )
+
+
 def input_binding(
     parsed: dict[str, Any], expected: dict[str, Any], geometry: dict[str, Any]
 ) -> dict[str, Any]:
@@ -678,7 +694,7 @@ def input_binding(
     reader = parsed.get("cclib") or {}
     data, metadata = reader.get("data", {}), reader.get("metadata", {})
     result = {
-        "version": "orca.printed-input-binding.v1",
+        "version": "orca.printed-input-binding.v2",
         "coordinate_tolerance_angstrom": 1e-6,
         "observed_methods": metadata.get("methods"),
         "observed_basis": metadata.get("basis_set"),
@@ -704,14 +720,13 @@ def input_binding(
             "blockers": blockers,
             "reason": "orca_printed_input_binding_fields_missing",
         }
-    symbols = [chemical_symbols[number] for number in data["atomnos"]]
-    positions = data["atomcoords"][0] if data["atomcoords"] else []
-    if symbols != geometry["symbols"]:
+    numbers, frames = data["atomnos"], data["atomcoords"]
+    positions = frames[0] if isinstance(frames, list) else None
+    if not valid_atom_numbers(numbers) or [chemical_symbols[n] for n in numbers] != geometry["symbols"]:
         blockers.append("orca_initial_atom_mapping_input_mismatch")
-    elif len(positions) != len(geometry["positions"]) or any(
-        len(left) != 3
-        or any(
-            a is None or not math.isclose(float(a), float(b), abs_tol=1e-6, rel_tol=0)
+    elif not complete_coordinates(positions, len(geometry["positions"])) or any(
+        any(
+            not math.isclose(a, b, abs_tol=1e-6, rel_tol=0)
             for a, b in zip(left, right, strict=True)
         )
         for left, right in zip(positions, geometry["positions"], strict=True)

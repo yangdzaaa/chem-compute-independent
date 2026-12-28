@@ -218,7 +218,7 @@ This skill applies before any real:
 
 预览时将 `execute` 设为 `false`。仅在回收完整且主输出通过身份核验后读取结果。遇到 `partial` 先补齐回收，遇到 `collected_output_conflict` 核对本地与远端文件来源，保留两份数据。检查 `output_parsed` 和计算自身的收敛信息。再次回收会核对文件并复用内容一致的本地副本。
 
-由分子输入生成器准备的 Gaussian 任务也可用 `recovery_mode=final_geometry` 预览新任务。需要已回收的日志和可核验的原始输入。若最终坐标不完整或原子顺序不符，检查原日志后再决定如何恢复。
+Gaussian 和 ORCA 可用 [末态恢复预览](references/workflows.md#分子末态恢复) 核对新任务。先匹配原始输入和已回收日志的起始结构，再核对末态及原子顺序。错配时核对来源，已有结果仍可单独查看。
 
 使用自定义传输客户端时，项目回收沿用 `CHEM_COMPUTE_COMMAND_SCP`。若返回 `artifact_transfer_client_unavailable`，先修复本机客户端路径，然后仅重试回收，保留原作业。
 

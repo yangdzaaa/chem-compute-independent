@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 import time
 import uuid
@@ -360,28 +359,7 @@ def _analysis_values(record: Any, previous: Any, result: dict[str, Any], *, acti
         and result.get("output_identity")
         and result.get("parser_contract")
     ):
-        binding = {
-            "schema": "chem.compute.analysis-identity.v1",
-            "project": record["project_root_sha256"],
-            "task": record["task_id"],
-            "calculation": record["calculation_id"],
-            "outputs": record["output_identity"],
-            **(
-                {"analysis_inputs": record["analysis_input_identity"]}
-                if record["analysis_input_identity"]
-                else {}
-            ),
-            "origin": record["output_origin"],
-            "parser": record["parser_contract"],
-            "options": record["parser_parameters"],
-            **({"native_signature": result["analysis_signature"]} if result.get("analysis_signature") else {}),
-        }
-        record["analysis_id"] = (
-            "analysis."
-            + hashlib.sha256(
-                json.dumps(binding, sort_keys=True, ensure_ascii=True, allow_nan=False).encode()
-            ).hexdigest()
-        )
+        record["analysis_id"] = tasks.analysis_identity(record, result.get("analysis_signature"))
     elif (
         action in {"collect", "analyze"} or "intermediate_observation_status" in result
     ) and "output_identity" in result and (

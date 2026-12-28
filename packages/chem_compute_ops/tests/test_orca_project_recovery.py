@@ -107,3 +107,22 @@ def test_orca_project_recovers_a_collected_final_geometry(
         child_identity = recovered["input_identity"][name]
         assert (parent_identity != child_identity) == (name == geometry_name)
     assert app.call("recover", {**request, "execute": True})["recovery_reused"] is True
+
+    # Another request publishes the same child between the two lock scopes.
+    # Simulate the first read preceding publication, then read the actual event.
+    from chem_compute_ops import project_recovery
+
+    saved = app.task("child")
+    latest = project_recovery.latest_task
+    reads = []
+
+    def delayed_read(arguments):
+        reads.append(arguments["task_id"])
+        return None if len(reads) == 1 else latest(arguments)
+
+    monkeypatch.setattr(project_recovery, "latest_task", delayed_read)
+    replay = app.call("recover", {**request, "execute": True})
+    assert reads == ["child", "parent", "parent", "child"]
+    assert replay["recovery_reused"] and not replay["submission_performed"]
+    assert replay["event_id"] == saved["event_id"] == app.task("child")["event_id"]
+    assert replay["input_identity"] == recovered["input_identity"]

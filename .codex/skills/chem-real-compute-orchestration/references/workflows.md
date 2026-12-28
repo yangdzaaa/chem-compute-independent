@@ -653,6 +653,28 @@ alone establishes no numerical convergence or scientific qualification.
 }
 ```
 
+### 分子末态恢复
+
+用父任务的引擎和已回收输出预览。远端任务另传专用项目根下未占用的 `new_remote_workdir`。ORCA 用 `engine=orca` 和对应的父子标识。核对来源和生成文件的摘要后再设 `execute=true`，这一步只准备新输入。
+
+```json mcp=chem_compute_project_recover case=molecular_final_geometry
+{
+  "task_id": "water-opt",
+  "engine": "gaussian",
+  "new_task_id": "water-continued",
+  "recovery_mode": "final_geometry",
+  "execute": false
+}
+```
+
+### Reusing a recovered task
+
+Pass the current project lease when recovering remote inputs. If an existing
+unsubmitted child returns `execution_configuration_changed_check_stale`, run
+`chem_compute_project_prepare` on that child with the new `project_lease_path`
+and verify the unchanged input hashes. Follow the child card for a submitted
+job. Reconcile uncertain submissions first.
+
 For native final-geometry recovery, an identical request reuses the recorded child
 after verifying the parent artifact, lineage, and child input hashes. Inspect the
 child task card for current progress. If the inputs or requested INCAR settings

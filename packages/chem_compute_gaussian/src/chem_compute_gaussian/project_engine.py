@@ -19,6 +19,7 @@ from chem_compute_gaussian.input_validation import (
     render_gaussian_batch_sbatch,
     slurm_memory,
 )
+from chem_compute_gaussian.recovery_geometry import RecoveryGeometry
 from chem_compute_gaussian.workbench_adapter import GaussianWorkbenchAdapter
 
 
@@ -161,8 +162,11 @@ class GaussianProjectEngine(NativeProjectEngine):
             raise ValueError("gaussian_final_geometry_original_input_not_editable:" + ",".join(original["blockers"]))
         if original["metadata"]["link1_count"]:
             raise ValueError("gaussian_final_geometry_link1_requires_specialized_route")
-        parsed = toolkit.parse_gaussian_file({"path": str(output),
-            "python": sys.executable, "use_cclib": True})["parsed"]
+        recovery = RecoveryGeometry(original)
+        parsed = toolkit.parse_gaussian_file(
+            {"path": str(output), "python": sys.executable, "use_cclib": True},
+            recovery_geometry=recovery,
+        )["parsed"]
         if parsed.get("results_after_termination"):
             raise ValueError("ambiguous_restart_after_termination")
         geometry = (parsed.get("cclib") or {}).get("geometry_xyz")
@@ -175,6 +179,7 @@ class GaussianProjectEngine(NativeProjectEngine):
             value = parsed["cclib"].get(key)
             if value is not None and value != original["metadata"][field]:
                 raise ValueError("gaussian_final_geometry_" + field + "_mismatch")
+        recovery.verify(observed["positions"])
         # cclib's complete XYZ is used here. The summary's last_atomcoords is
         # intentionally unsuitable because it contains at most twenty atoms.
         observed["site_ids"] = original["site_ids"]

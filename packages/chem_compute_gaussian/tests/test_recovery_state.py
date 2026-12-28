@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 from chem_compute_gaussian.project_engine import GaussianProjectEngine
+from chem_compute_gaussian.recovery_geometry import RecoveryGeometry
 from chem_compute_gaussian.toolkit import render_gaussian_input
 
 
@@ -212,6 +213,68 @@ def test_collected_h2_singlet_cannot_restart_different_state(state, field):
         GaussianProjectEngine(None).final_geometry_inputs(
             {"h2.gjf": inp}, path, {"input_file": "h2.gjf"}
         )
+
+
+@pytest.mark.parametrize(("distance", "append", "reason"), [
+    ("0.8", False, "gaussian_initial_coordinates_input_mismatch"),
+    ("0.74", True, "gaussian_final_geometry_multiple_jobs"),
+])
+def test_recovery_checks_first_geometry_and_invocation(tmp_path, distance, append, reason):
+    source = (Path(__file__).resolve().parents[2]
+              / "chem_compute_core/tests/fixtures/reference_state_calibration/h2_thermo_41472.log")
+    output = tmp_path / "h2.log"
+    output.write_bytes(source.read_bytes() * (2 if append else 1))
+    inp = f"#p HF/STO-3G Opt Freq\n\nH2\n\n0 1\nH 0 0 0\nH 0 0 {distance}\n\n".encode()
+    with pytest.raises(ValueError, match=reason):
+        GaussianProjectEngine(None).final_geometry_inputs(
+            {"h2.gjf": inp}, output, {"input_file": "h2.gjf"}
+        )
+
+
+def test_internal_frequency_step_must_start_at_optimized_geometry(tmp_path):
+    source = (Path(__file__).resolve().parents[2]
+              / "chem_compute_core/tests/fixtures/reference_state_calibration/h2_thermo_41472.log")
+    step, marker, freq = source.read_text().rpartition("Link1:  Proceeding")
+    assert marker and freq.count("0.726118\n") == 1
+    output = tmp_path / "h2.log"
+    output.write_text(step + marker + freq.replace("0.726118\n", "0.826118\n"))
+    inp = b"#p HF/STO-3G Opt Freq\n\nH2\n\n0 1\nH 0 0 0\nH 0 0 0.74\n\n"
+    with pytest.raises(ValueError, match="gaussian_recovery_checkpoint_geometry_mismatch"):
+        GaussianProjectEngine(None).final_geometry_inputs(
+            {"h2.gjf": inp}, output, {"input_file": "h2.gjf"}
+        )
+
+
+def test_standard_orientation_allows_rotation_but_not_mirror_or_damaged_frame():
+    original = [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]]
+    rotated = [[1, 1, 1], [1, 2, 1], [0, 1, 1], [1, 1, 2]]
+    header = "Standard orientation:\n-----\nCenter Atomic Coordinates (Angstroms)\nNumber Type X Y Z\n-----\n"
+    rows = "1 6 0 1 1 1\n2 1 0 1 2 1\n3 9 0 0 1 1\n4 17 0 1 1 2\n"
+
+    def scan(body):
+        binding = RecoveryGeometry({"symbols": ["C", "H", "F", "Cl"], "positions": original})
+        for line in (header + body).splitlines():
+            binding.consume(line, boundary=False)
+        return binding
+
+    valid = scan(rows + "-----")
+    valid.verify(rotated)
+    with pytest.raises(ValueError, match="readback_mismatch"):
+        valid.verify([*rotated[:3], [1, 1, 0]])
+    with pytest.raises(ValueError, match="initial_coordinates_input_mismatch"):
+        scan(rows.replace("1 1 2", "1 1 0") + "-----").verify(rotated)
+    for bad in (rows, rows + "-----\n" + header, rows.split("4 17")[0] + "-----",
+                rows.replace("4 17", "3 17"), rows.replace("1 1 2", "1 1 nan")):
+        with pytest.raises(ValueError, match="gaussian_recovery_orientation"):
+            scan(bad).verify(rotated)
+    for table, reason in ((header, "multiple_jobs"),
+                          (header.replace("Angstroms", "Bohr"), "orientation_invalid")):
+        binding = scan(rows + "-----")
+        binding.consume("Link1: Proceeding to internal job step number 2.", boundary=True)
+        for line in (table + rows + "-----").splitlines():
+            binding.consume(line, boundary=False)
+        with pytest.raises(ValueError, match=reason):
+            binding.verify(rotated)
 
 
 def test_recovery_excludes_appended_geometry_after_termination(tmp_path):

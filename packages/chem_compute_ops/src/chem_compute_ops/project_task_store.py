@@ -321,12 +321,19 @@ def _observed_task_stage(record: JsonDict, result: JsonDict) -> str:
         or (status == "ok" and record.get("output_origin") == "collected" and record.get("output_identity"))
     ):
         return "collected"
+    if (
+        action == "analyze" and status == "analyzed"
+        and result.get("collect_executed") is True and result.get("collection_status") == "completed"
+        and result.get("integrity_passed") is True and record.get("output_origin") == "collected"
+        and record.get("output_identity") and record.get("scheduler_terminal_confirmed") is True
+    ):
+        return "collected"
     if _has_collected_gaussian_analysis(record):
         return "collected"
     if record.get("local_run_id") and action in {"submit", "status", "monitor", "reconcile"}:
         local = record.get("local_process_status")
         if local in {"running", "completed", "failed", "timeout"}:
-            return local
+            return str(local)
         return "submitted"
     if action == "record_ssh_fallback":
         fallback = result.get("ssh_fallback_execution") or record.get("ssh_fallback_execution") or {}
@@ -444,6 +451,25 @@ def _task_next_call(record: JsonDict, action: str, *, stop_after: str | None) ->
     return None
 
 
+def analysis_identity(record: JsonDict, native_signature: str | None) -> str:
+    """Bind the parser's optional cache key to this project, attempt and output set."""
+    binding = {
+        "schema": "chem.compute.analysis-identity.v1",
+        "project": record["project_root_sha256"],
+        "task": record["task_id"],
+        "calculation": record["calculation_id"],
+        "outputs": record["output_identity"],
+        **({"analysis_inputs": record["analysis_input_identity"]} if record.get("analysis_input_identity") else {}),
+        "origin": record["output_origin"],
+        "parser": record["parser_contract"],
+        "options": record.get("parser_parameters", {}),
+        **({"native_signature": native_signature} if native_signature else {}),
+    }
+    return "analysis." + hashlib.sha256(
+        json.dumps(binding, sort_keys=True, ensure_ascii=True, allow_nan=False).encode()
+    ).hexdigest()
+
+
 def _bound_analysis(record: JsonDict) -> JsonDict | None:
     """Exclude prior attempts, partial observations and invalidated analyses."""
     result = (record.get("operation_results") or {}).get("analyze")
@@ -454,8 +480,7 @@ def _bound_analysis(record: JsonDict) -> JsonDict | None:
     ):
         return None
     if (
-        result.get("status") not in {"ok", "completed"}
-        or not isinstance(result.get("analysis_result"), dict)
+        not isinstance(result.get("analysis_result"), dict)
         or not result["analysis_result"]
         or result.get("task_id") != record.get("task_id")
         or not record.get("parser_contract")
@@ -465,8 +490,23 @@ def _bound_analysis(record: JsonDict) -> JsonDict | None:
         or result.get("parser_parameters", {}) != record.get("parser_parameters", {})
         or safe_file_identity(result.get("analysis_input_identity"))
         != record.get("analysis_input_identity", {})
-        or result.get("analysis_id", record["analysis_id"]) != record["analysis_id"]
     ):
+        return None
+    if result.get("status") == "analyzed":
+        # Native receipts store the cache ID. The task stores an independently
+        # computed identity. Validate both, including on pre-existing records.
+        signature = result.get("analysis_signature")
+        if (
+            not isinstance(signature, str) or not re.fullmatch(r"[0-9a-f]{64}", signature)
+            or result.get("analysis_id") != "analysis." + signature
+            or result.get("output_parsed") is not True
+            or result.get("integrity_passed") is not True
+            or not all(record.get(k) for k in ("project_root_sha256", "task_id", "calculation_id", "output_origin"))
+            or record["analysis_id"] != analysis_identity(record, signature)
+        ):
+            return None
+    elif (result.get("status") not in {"ok", "completed"}
+          or result.get("analysis_id", record["analysis_id"]) != record["analysis_id"]):
         return None
     return result
 
@@ -489,6 +529,11 @@ def analysis_metrics(receipt: JsonDict) -> JsonDict:
         "qualification_ceiling",
     )
     metrics = {k: data[k] for k in fields if data.get(k) is not None}
+    quality = data.get("quality")
+    if isinstance(quality, dict) and "method_species_binding" in quality:
+        metrics["quality"] = {key: quality[key] for key in (
+            "status", "method_species_binding", "blockers", "scientifically_qualified",
+        ) if key in quality}
     if data.get("analysis_kind") == "dos":
         plot = data.get("plot_data")
         if isinstance(plot, dict) and plot.get("schema_version") == "chem.compute.vasp.dos-plot.v1":
@@ -516,7 +561,8 @@ def analysis_metrics(receipt: JsonDict) -> JsonDict:
     if criteria.get("mode") == "ionic_and_electronic" and isinstance(thresholds, dict):
         target = thresholds.get("EDIFFG")
         force = diagnostic.get("active_max_force_ev_per_ang")
-        if type(target) in (int, float) and target < 0 and type(force) in (int, float) and force >= 0:
+        if (isinstance(target, (int, float)) and not isinstance(target, bool) and target < 0
+                and isinstance(force, (int, float)) and not isinstance(force, bool) and force >= 0):
             diagnostic["active_force_to_target_ratio"] = force / abs(target)
     if isinstance(data.get("checks"), dict):
         metrics["checks"] = {
@@ -586,11 +632,11 @@ def recorded_result_card(record: JsonDict) -> JsonDict:
     """Stored evidence only. A newer file on disk requires a fresh analysis."""
     from chem_compute_ops.task_record_storage import task_record_ref
 
-    card = task_recovery_card(record)
     analysis = _bound_analysis(record)
+    card = _recovery_card(record, analysis)
     assessment = record.get("assessment")
     accepted = bool(
-        _assessment_matches_record(record, assessment)
+        isinstance(assessment, dict) and _assessment_matches_record(record, assessment)
         and assessment.get("status") == "accepted"
         and assessment.get("scientific_qualification_passed") is True
         and assessment.get("calculation_id")
@@ -656,6 +702,10 @@ def collection_stage(record: JsonDict, stage: str, *, pending: bool) -> str:
 
 def task_recovery_card(record: JsonDict) -> JsonDict:
     """Project a short, read-only continuation from an existing task event."""
+    return _recovery_card(record, _bound_analysis(record))
+
+
+def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
     stage = _canonical_task_stage(record.get("lifecycle_stage") or _observed_task_stage(record, {}))
     pending = bool(incomplete_collection_names(record))
     stage = collection_stage(record, stage, pending=pending)
@@ -669,9 +719,14 @@ def task_recovery_card(record: JsonDict) -> JsonDict:
         "collected": "analyze",
         "scientifically_qualified": "done",
     }.get(stage, "review")
-    if next_action in {"collect", "analyze"} and _has_collected_gaussian_analysis(record):
+    if (stage in {"submitted", "running", "completed", "collected"} and not pending
+            and record.get("output_origin") == "collected"
+            and (record.get("scheduler_terminal_confirmed") is True or record.get("local_terminal_confirmed") is True)
+            and analysis and analysis.get("status") == "analyzed"):
+        stage, next_action = "collected", "review"
+    elif next_action in {"collect", "analyze"} and _has_collected_gaussian_analysis(record):
         next_action = "review"
-    if stage == "planned" and record.get("output_origin") == "local_import" and _bound_analysis(record):
+    if stage == "planned" and record.get("output_origin") == "local_import" and analysis:
         # Presentation only. An imported log says nothing about a live scheduler job.
         stage = "analyzed"
         next_action = "review"

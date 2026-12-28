@@ -97,6 +97,8 @@ ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准�
 
 末态恢复需要能绑定父输入的单作业输出。若出现 `orca_final_geometry_requires_single_job_output`，先查各段的输入与坐标证据，再用核对过的几何新建输入。复合输出的末段可能属于另一个计算任务。
 
+遇到 `orca_initial_atom_mapping_input_mismatch` 或 `orca_initial_coordinates_input_mismatch`，先核对原子编号、顺序和首帧坐标。读出异常编号或残缺坐标时，保留可读的能量记录，核实原始输出后再用几何续算。
+
 [ORCA 6.1 的几何优化](https://www.faccts.de/docs/orca/6.1/manual/contents/structurereactivity/optimizations.html)达到 MaxIter 后仍可能正常退出。遇到 `orca_optimization_not_converged`，项目解析仍保留最后打印的电子能与几何，`output_summaries` 会阻止该行作为独立单点能或驻点总能使用。检查最后完整梯度和步长，从核实过的构型恢复，并按需要调整迭代上限再提交。`orca_stationary_frequencies_missing` 表示只见优化前的振动表，需在最终几何补算频率。IR 表出现找不到对应频率的模式时，先核对两套表是否完整。末步 ⟨S²⟩ 损坏时不得沿用前一步数值。
 
 用 Gaussian 技能中的 `thermal_reference` 示例时可将 `engine` 改为 `orca`，填写 ORCA 输出。热化学段如同时打印电子能、内能和焓增量，会核对它们与所选电子能及总焓的一致性。电子参考冲突时修复所选频率段。仅焓不一致时回查 `enthalpy_reason`，已核对的 G 仍可用于自由能比较。ORCA 旧输出明确打印 Grimme QRRHO 振动熵时，须去掉外加准谐或受阻转子替换，或改用确认采用 RRHO 的频率输出。[ORCA 4.2 热化学输出](https://github.com/cclib/cclib-data/blob/master/ORCA/ORCA4.2/dvb_raman.out)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import math
 import os
 import re
 from pathlib import Path
@@ -25,23 +24,18 @@ from chem_compute_orca.results import (
     OPTIMIZATION_FAILURE,
     PARSER_CONTRACT,
     assess_output,
+    complete_coordinates,
     current_segment,
     input_binding,
     parse_output,
     termination_evidence,
+    valid_atom_numbers,
 )
 from chem_compute_orca.workbench_adapter import OrcaWorkbenchAdapter
 
 _IRC_OUTPUT_SUFFIXES = (
     "_IRC_F.xyz", "_IRC_B.xyz", "_IRC_F_trj.xyz", "_IRC_B_trj.xyz", "_IRC_Full_trj.xyz",
 )
-
-
-def _complete_coordinates(positions, symbols):
-    return len(positions) == len(symbols) and all(
-        len(row) == 3 and all(value is not None and math.isfinite(value) for value in row)
-        for row in positions
-    )
 
 
 def _external_geometry(container, content):
@@ -320,7 +314,7 @@ class OrcaProjectEngine(NativeProjectEngine):
         if binding["status"] != "verified":
             raise ValueError("orca_final_geometry_input_binding_unverified")
         positions = data["atomcoords"][-1]
-        if not _complete_coordinates(positions, original["symbols"]):
+        if not complete_coordinates(positions, len(original["symbols"])):
             raise ValueError("orca_complete_final_geometry_unavailable")
         if external and container["input_length_unit"] == "bohr":
             factor = angstrom_per_unit(container["input_length_unit"])
@@ -366,8 +360,9 @@ class OrcaProjectEngine(NativeProjectEngine):
             parsed["quality"]["status"] = "blocked"
         structures = []
         data = parsed["cclib"].get("data", {})
-        if (data.get("atomcoords") and data.get("atomnos")
-                and _complete_coordinates(data["atomcoords"][-1], data["atomnos"])):
+        if (isinstance(data.get("atomcoords"), list) and data["atomcoords"]
+                and valid_atom_numbers(data.get("atomnos"))
+                and complete_coordinates(data["atomcoords"][-1], len(data["atomnos"]))):
             from ase.data import chemical_symbols
 
             rows = [

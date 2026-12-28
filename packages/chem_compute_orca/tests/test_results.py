@@ -436,6 +436,20 @@ def test_orca611_enthalpy_sentinel_alias_preserves_all_printed_numbers():
     assert reader_text(text) == text.replace("Total thermal energy", "Total free energy")
 
 
+@pytest.mark.parametrize(("number", "row"), [
+    (True, [0, 0, 0]), (-118, [0, 0, 0]), (999, [0, 0, 0]),
+    (1, None), (1, [False, 0, 0]), (1, ["bad", 0, 0]),
+])
+def test_printed_input_binding_rejects_invalid_reader_data(number, row):
+    expected = {"keywords": "HF", "charge": 0, "multiplicity": 2}
+    geometry = {"symbols": ["H"], "positions": [[0, 0, 0]]}
+    data = {"atomnos": [number], "atomcoords": [[row]], "charge": 0, "mult": 2}
+    parsed = {"cclib": {"status": "ok", "metadata": {"keywords": ["HF"]}, "data": data}}
+    binding = input_binding(parsed, expected, geometry)
+    assert binding["status"] == "blocked"
+    assert binding["blockers"]
+
+
 def test_printed_input_binding_detects_a_different_basis_charge_or_geometry():
     expected = {"keywords": "HF STO-3G Opt Freq", "charge": 0, "multiplicity": 1}
     geometry = {

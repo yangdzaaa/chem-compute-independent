@@ -39,6 +39,11 @@ uncertain. Check each returned `analysis_id` against the original receipt.
 ```
 
 Keep valid rows on a partial page. Resolve `missing_task_ids` separately.
+For native Gaussian and ORCA runs, match the recorded project `analysis_id`
+to the original receipt. A complete, matched collection points to review.
+Check ORCA's `metrics.quality.method_species_binding` and `blockers` before
+using the energy for the requested structure and method.
+Resume an incomplete transfer even if some metrics can already be read.
 Reuse a page only for the same selection and an unchanged `task_version`.
 `metrics.energy_ev` is the recorded energy in eV. A recorded analysis alone
 does not establish comparable reference states, force convergence or scientific

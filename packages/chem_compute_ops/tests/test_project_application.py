@@ -1063,6 +1063,35 @@ def test_native_mcp_collect_parse_binds_first_download_and_rechecks_bytes(applic
     assert first["output_identity"][name]["sha256"] == hashlib.sha256(output).hexdigest()
     assert app.task("water")["output_identity"] == first["output_identity"]
     assert not first["scientific_qualification_passed"]
+    from chem_compute_ops.project_task_store import recorded_result_card
+
+    record = app.task("water")
+    card = recorded_result_card(record)
+    assert card["analysis_status"] == "recorded" and card["analysis_id"] == first["analysis_id"]
+    assert card["metrics"]["last_scf_energy_hartree"] == -75.0
+    if engine == "orca":
+        quality = first["analysis_result"]["quality"]
+        assert card["metrics"]["quality"]["method_species_binding"] == quality["method_species_binding"]
+        assert card["metrics"]["quality"]["blockers"] == quality["blockers"]
+    assert (card["stage"], card["next_action"]) == ("collected", "review")
+    assert not card["can_promote_to_success"]
+    assert "metrics" not in recorded_result_card({**record, "calculation_id": "other"})
+    assert "metrics" not in recorded_result_card({**record, "analysis_id": "analysis.stale"})
+    assert "metrics" not in recorded_result_card({**record, "parser_parameters": {"changed": True}})
+    interrupted = recorded_result_card({**record, "incomplete_collection": ["missing"]})
+    assert interrupted["next_action"] == "collect"
+    # A saved analysis alone cannot prove a later local process has stopped.
+    running = {**record, "lifecycle_stage": None, "action": "monitor", "status": "running",
+               "job_ids": [], "scheduler_terminal_confirmed": False,
+               "local_run_id": "local-water", "local_process_status": "running",
+               "local_terminal_confirmed": False}
+    progress = recorded_result_card(running)
+    assert (progress["stage"], progress["next_action"]) == ("running", "monitor")
+    saved = record["operation_results"]["analyze"]
+    for changed in ({"analysis_signature": "1" * 64}, {"analysis_id": "analysis.stale"},
+                    {"output_parsed": False}, {"integrity_passed": False}, {"status": "failed"}):
+        altered = {**record, "operation_results": {"analyze": {**saved, **changed}}}
+        assert "metrics" not in recorded_result_card(altered)
     second = collect(args)
     assert second["analysis_id"] == first["analysis_id"] and second["analysis_reused"]
     assert not second["files_written"] and calls.count("transfer") == 1
@@ -1076,9 +1105,10 @@ def test_native_mcp_collect_parse_binds_first_download_and_rechecks_bytes(applic
 
 @pytest.mark.parametrize("engine", ["gaussian", "vasp"])
 @pytest.mark.parametrize("recovery_mode", ["original", "final_geometry"])
-def test_native_collect_parse_and_new_run_preserve_parent(application, engine, recovery_mode):
+def test_native_collect_parse_and_new_run_preserve_parent(application, engine, recovery_mode, monkeypatch):
     app, runtime, root, _ = application
     repo = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(repo / "tools" / "mcp"))
     if engine == "vasp":
         fixtures = repo / "packages/chem_compute_vasp/tests/fixtures"
         source = root / "vasp-inputs"
@@ -1098,7 +1128,7 @@ def test_native_collect_parse_and_new_run_preserve_parent(application, engine, r
             source = root / "inputs"
             (source / "water.gjf").write_text(
                 "%nprocshared=1\n%mem=1GB\n#p hf/sto-3g sp\n\nH2 original title\n\n0 1\n"
-                "H 0.0 0.0 0.0\nH 0.0 0.0 0.8\n\n"
+                "H 0.0 0.0 0.0\nH 0.0 0.0 0.74\n\n"
             )
             outputs = {"water.log": (repo / "packages/chem_compute_core/tests/fixtures/reference_state_calibration/h2_thermo_41472.log").read_bytes()}
         prepared = prepare_gaussian(app, task_id="native")
@@ -1166,7 +1196,6 @@ def test_native_collect_parse_and_new_run_preserve_parent(application, engine, r
     if recovery_mode == "final_geometry":
         # The MCP host uses the same native recovery port and authority, even
         # though it still retains its specialized legacy VASP recovery hook.
-        sys.path.insert(0, str(repo / "tools" / "mcp"))
         from project_host import project_task_tools
 
         handler = next(tool.handler for tool in project_task_tools(runtime.executor)
@@ -1223,6 +1252,13 @@ def test_native_collect_parse_and_new_run_preserve_parent(application, engine, r
     child_event_before_retry = app.task("next")["event_id"]
     duplicate = app.call("recover", {**arguments, "execute": True})
     assert duplicate["recovery_reused"] is True, duplicate
+    if recovery_mode == "final_geometry":
+        refreshed = app.call("recover", {**arguments, "execute": False,
+            "project_lease_path": str(root / "renewed.lease.yaml")})
+        assert refreshed["check_stale"] and refreshed["next_action"] == "prepare", refreshed
+        assert not refreshed["can_submit"] and not refreshed["submission_performed"]
+        assert refreshed["task_card"]["next_action"] == "prepare"
+        assert not refreshed["task_card"].get("next_call")
     if recovery_mode == "final_geometry" and engine == "vasp":
         assert duplicate["recovery_report"] == recovered["recovery_report"]
         conflict = app.call("recover", {

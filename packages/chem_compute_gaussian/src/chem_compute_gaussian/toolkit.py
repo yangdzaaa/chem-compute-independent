@@ -31,6 +31,7 @@ from chem_compute_gaussian.log_metadata import (
     frequency_values,
 )
 from chem_compute_gaussian.log_segments import ENTER_LINK, GaussianLogBoundary
+from chem_compute_gaussian.recovery_geometry import RecoveryGeometry
 
 JsonDict = dict[str, Any]
 
@@ -710,6 +711,7 @@ class GaussianLogScanner:
         self.source = source
         self.all_frequencies = all_frequencies
         self.boundary = GaussianLogBoundary()
+        self.recovery_geometry: RecoveryGeometry | None = None
         self.history: list[JsonDict] = []
         self.history_truncated = False
         self.route_history: list[JsonDict] = []
@@ -762,7 +764,10 @@ class GaussianLogScanner:
         start = offset = 0
         self._start_line = self.boundary.start_line
         for line in text.splitlines(keepends=True):
-            if self.boundary.consume_line(line):
+            boundary = self.boundary.consume_line(line)
+            if self.recovery_geometry is not None:
+                self.recovery_geometry.consume(line, boundary=boundary)
+            if boundary:
                 self._consume_part(text[start:offset])
                 start = offset
                 self._archive(end_line=self.boundary.line_number - 1)
@@ -900,12 +905,15 @@ def _clean_termination(parsed: JsonDict) -> bool:
     )
 
 
-def parse_gaussian_file(arguments: JsonDict, *, kind: str = "generic") -> JsonDict:
+def parse_gaussian_file(
+    arguments: JsonDict, *, kind: str = "generic", recovery_geometry: RecoveryGeometry | None = None,
+) -> JsonDict:
     path = Path(str(arguments["path"])).resolve()
     limit = int(arguments.get("max_bytes", 4_000_000))
     if kind == "fchk":
         return _parse_fchk(path, arguments, limit)
     scanner = GaussianLogScanner(source=str(path))
+    scanner.recovery_geometry = recovery_geometry
     readback = scan_text_log(path, scanner.consume, buffer_bytes=limit, contents=arguments.get("_source_bytes"))
     parsed = scanner.result()
     parsed.update(readback)

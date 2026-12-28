@@ -97,7 +97,8 @@ def _check_destination(child: Path, identity: dict[str, Any], *, unpublished: bo
 
 
 def _reuse_recovery(
-    existing: dict[str, Any], child: Path, remote: str | None, lineage: dict[str, Any]
+    existing: dict[str, Any], child: Path, remote: str | None, lineage: dict[str, Any],
+    requested_lease: str | None,
 ) -> dict[str, Any]:
     previous = existing.get("lineage") or {}
     context = existing.get("context") or {}
@@ -117,10 +118,24 @@ def _reuse_recovery(
         raise ValueError("recovery_child_task_already_exists")
     identity = lineage["child_input_identity"]
     _check_destination(child, identity)
+    card = task_recovery_card(existing)
+    # A new lease changes the execution check, never the child's bytes. Do
+    # not replace a child event or restart a job while replaying recovery.
+    stale = bool(
+        requested_lease and requested_lease != context.get("project_lease_path")
+        and not existing.get("job_ids") and not existing.get("local_run_id")
+        and not existing.get("submission_uncertain") and card["stage"] == "prepared"
+    )
+    if stale:
+        card.pop("next_call", None)
+        card.update(check_stale=True, next_action="prepare", submission_state="configuration_required")
     return {
-        "status": "prepared", "task_id": existing["task_id"], "workdir": str(child),
+        "status": "blocked" if stale else "prepared", "task_id": existing["task_id"], "workdir": str(child),
         "remote_workdir": remote, "input_identity": identity, "lineage": previous,
-        "calculation_id": _calculation_id(existing), "task_card": task_recovery_card(existing),
+        "calculation_id": _calculation_id(existing), "task_card": card,
+        "next_action": card["next_action"],
+        **({"check_stale": True, "blockers": ["execution_configuration_changed_check_stale"],
+            "can_submit": False} if stale else {}),
         "event_id": existing["event_id"], **task_record_receipt(task_record_ref(existing)),
         **({"recovery_report": report} if report else {}),
         "recovery_reused": True, "submission_performed": False,
@@ -260,7 +275,7 @@ def recover_final_geometry(runtime: Any, arguments: dict[str, Any], source: Any,
             lineage["recovery_report"] = report
         _unchanged_parent(source, record, original_identity, output_name, output_identity, stamps)
         if existing:
-            return _reuse_recovery(existing, child, remote, lineage)
+            return _reuse_recovery(existing, child, remote, lineage, arguments.get("project_lease_path"))
         if not execute:
             return {"status": "planned", "task_id": new_id, "new_workdir": str(child),
                     "new_remote_workdir": remote, "input_identity": identity, "lineage": lineage,
@@ -295,7 +310,7 @@ def recover_final_geometry(runtime: Any, arguments: dict[str, Any], source: Any,
         _unchanged_parent(source, record, original_identity, output_name, output_identity, stamps)
         existing = latest_task(next_args)
         if existing:
-            return _reuse_recovery(existing, child, remote, lineage)
+            return _reuse_recovery(existing, child, remote, lineage, arguments.get("project_lease_path"))
         _check_destination(child, identity)
         reference = save_task_event(next_args, action="prepare", result=prepared, expected_record={})
     saved = read_task_record(reference, next_args)
