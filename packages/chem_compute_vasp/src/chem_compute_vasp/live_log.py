@@ -24,7 +24,7 @@ from chem_compute_vasp.text_output import outcar_collector
 _HISTORY = 12
 _CACHE_LOCK = Lock()
 _CHECKPOINT_LIMIT = 4 * 1024 * 1024
-_CHECKPOINT_VERSION = "vasp-live-log-v12"
+_CHECKPOINT_VERSION = "vasp-live-log-v13"
 _NUMBER = r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?)"
 _ELECTRONIC_ROW = re.compile(
     rf"^\s*(?:DAV|RMM|CG)\s*:\s*(\d+)\s+{_NUMBER}\s+{_NUMBER}\s+{_NUMBER}(?=\s|$)"
@@ -32,7 +32,7 @@ _ELECTRONIC_ROW = re.compile(
 _MARKERS = re.compile(
     r"(?im)^[ \t]*(?P<header>vasp\.\d)"
     r"|^.*?\bIteration[ \t]+(?P<ionic>\d+)\([ \t]*1\)"
-    r"|^[ \t]*(?P<tag>NELM|IBRION|POTIM|EDIFFG?|ISIF|ENCUT)[ \t]*=[ \t]*(?P<value>[^;\s]+)"
+    r"|^[ \t]*(?P<tag>NELM|IBRION|NSW|POTIM|EDIFFG?|ISIF|ENCUT)[ \t]*=[ \t]*(?P<value>[^;\s!#]+)"
 )
 
 
@@ -304,12 +304,17 @@ class _Cursor:
             self.segment = self.steps.segment
             return
         start = 0
-        for match in _MARKERS.finditer(chunk):
+        # Split inline INCAR assignments outside comments while keeping offsets
+        # into the original stream for restart detection.
+        markers = chunk
+        if ";" in chunk:
+            markers = re.sub(r"[!#][^\n]*|;", lambda m: "\n" if m[0] == ";" else m[0], chunk)
+        for match in _MARKERS.finditer(markers):
             tag = match["tag"]
             value = None
             if tag:
                 try:
-                    value = float(match["value"])
+                    value = float(match["value"].upper().replace("D", "E"))
                 except ValueError:
                     continue
                 if not math.isfinite(value):

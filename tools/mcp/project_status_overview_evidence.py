@@ -294,6 +294,20 @@ def _original_inputs(evidence, allocation):
     )
 
 
+def _force_criterion_status(*, aimd, inactive, ratio, complete, terminal):
+    if aimd:
+        return "not_applicable_to_aimd"
+    if inactive:
+        return "not_applicable"
+    if ratio is None or not math.isfinite(ratio):
+        return "unknown"
+    if not complete:
+        return "last_complete_step_only"
+    if ratio < 1:
+        return "below_threshold"
+    return "criterion_not_met_at_terminal_output" if terminal else "above_or_at_threshold_at_observation"
+
+
 def _vasp_evidence(row, task, candidate, allocation):
     from chem_compute_vasp.calculation_analysis import incar_values
     from chem_compute_vasp.force_metrics import ForceMetrics
@@ -391,22 +405,12 @@ def _vasp_evidence(row, task, candidate, allocation):
     if electronic_status == "unknown":
         reasons["electronic_convergence"] = "complete_cycle_evidence_unavailable"
     force_complete = forces.get("latest_force_block_complete")
-    if aimd:
-        force_criterion = "not_applicable_to_aimd"
-    elif inactive:
-        force_criterion = "not_applicable"
-    elif ratio is None:
-        force_criterion = "unknown"
-    elif not force_complete:
-        force_criterion = "last_complete_step_only"
-    elif ratio < 1:
-        force_criterion = "below_threshold"
-    elif evidence and evidence.get("normal_termination") and (
-        not header or any("General timing and accounting" in line for line in lines)
-    ):
-        force_criterion = "criterion_not_met_at_terminal_output"
-    else:
-        force_criterion = "above_or_at_threshold_at_observation"
+    force_criterion = _force_criterion_status(
+        aimd=aimd, inactive=inactive, ratio=ratio, complete=force_complete,
+        terminal=evidence and evidence.get("normal_termination") and (
+            not header or any("General timing and accounting" in line for line in lines)
+        ),
+    )
     return dict(
         active_max_force_ev_per_ang=force,
         force_threshold_ev_per_ang=threshold,
@@ -605,16 +609,21 @@ def local_vasp_status(args, base, delegate, resolve_path):
         force = data.get("active_max_force_ev_per_ang")
         settings = data.get("executed_optimization_settings") or {}
         ediffg = settings.get("EDIFFG")
+        # Use the current OUTCAR segment, never the next run's editable INCAR.
+        # Older logs may only expose EDIFFG. Explicit non-relaxation settings
+        # override that fallback without hiding the force observation.
+        mode = settings.get("IBRION")
+        inactive = (mode is not None and mode not in (1, 2, 3)) or settings.get("NSW", 1) <= 0
         threshold = (
             -ediffg
-            if type(ediffg) in (int, float) and math.isfinite(ediffg) and ediffg < 0
+            if not inactive and type(ediffg) in (int, float) and math.isfinite(ediffg) and ediffg < 0
             else None
         )
         electronic = data.get("electronic_cycles") or {}
         missing = {}
         if force is None:
             missing["active_force"] = "complete_force_table_and_poscar_constraints_required"
-        if threshold is None:
+        if threshold is None and not inactive:
             missing["force_threshold"] = (
                 "ediffg_uses_energy"
                 if ediffg and ediffg > 0
@@ -623,14 +632,14 @@ def local_vasp_status(args, base, delegate, resolve_path):
         if not electronic.get("cycles"):
             missing["electronic_convergence"] = "complete_cycle_evidence_unavailable"
         ratio = force / threshold if force is not None and threshold else None
-        criterion_missed = (
-            ratio is not None
-            and ratio >= 1
-            and data.get("latest_force_block_complete")
-            and data.get("completed")
+        criterion = _force_criterion_status(
+            aimd=mode == 0 and settings.get("NSW", 1) > 0,
+            inactive=inactive or (ediffg is not None and ediffg >= 0),
+            ratio=ratio, complete=data.get("latest_force_block_complete"), terminal=data.get("completed"),
         )
         evidence = dict(
-            status="criterion_not_met_at_terminal_output" if criterion_missed else "observed",
+            status=criterion if criterion == "criterion_not_met_at_terminal_output" else "observed",
+            force_criterion_status=criterion,
             active_max_force_ev_per_ang=force,
             force_threshold_ev_per_ang=threshold,
             force_to_threshold_ratio=ratio if ratio is not None and math.isfinite(ratio) else None,
@@ -676,6 +685,8 @@ def local_vasp_status(args, base, delegate, resolve_path):
         },
         next_step="核对 OUTCAR 与本次运行的 POSCAR。"
         if not valid
+        else "按本次计算类型核对电子步和目标结果。结构优化的力阈值不适用。"
+        if evidence["force_criterion_status"].startswith("not_applicable")
         else "结合已完成的末步与力阈值核对收敛。"
         if data.get("completed")
         else "继续观察完整的电子循环与离子步。",

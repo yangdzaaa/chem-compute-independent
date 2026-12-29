@@ -1486,6 +1486,8 @@ Set `anomalies_only=true` or select specific `anomaly_reasons` available in the 
 }
 ```
 
+Compare the current OUTCAR segment with the workbench sample for the same job and timestamp. Static, vibrational and molecular dynamics runs can report forces without an optimization threshold. Check `numerical_evidence.force_criterion_status`. A ratio from the last complete step does not establish convergence of a newer incomplete step.
+
 ```json mcp=chem_compute_project_status case=local_vasp_progress
 {
   "project_root": "/absolute/project",

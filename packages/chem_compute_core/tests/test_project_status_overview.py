@@ -1427,6 +1427,24 @@ def test_local_vasp_status_skill_incremental_and_restarts(tmp_path):
         assert restarted["progress"]["segment"] == 2 and not restarted["progress"]["completed"]
         assert restarted["numerical_evidence"]["force_to_threshold_ratio"] is None
         assert not restarted["scientific_qualification_passed"]
+        for index, (mode, nsw) in enumerate(((-1, 0), (2, 0), (5, 1), (0, 5), (2, 3)), 21):
+            with outcar.open("a") as stream:
+                stream.write(
+                    f"vasp.6.5\nNIONS = 2\nIBRION = {mode}; NSW = {nsw} ! old; NSW = 0\n"
+                    "EDIFFG = -3D-2\nIteration 1(1)\nEDIFF is reached\n"
+                    "TOTAL-FORCE\n-----\n0 0 0 .06 0 0\n.5 .5 .5 0 0 40\n-----\n"
+                    "General timing and accounting informations\n"
+                )
+            row = call_mcp_tool(process, tool, args, index)["numerical_evidence"]
+            assert row["active_max_force_ev_per_ang"] == pytest.approx(.06)
+            if mode == 2 and nsw:
+                assert row["force_to_threshold_ratio"] == pytest.approx(2)
+                assert row["status"] == "criterion_not_met_at_terminal_output"
+            else:
+                assert row["force_to_threshold_ratio"] is row["force_threshold_ev_per_ang"] is None
+                assert row["force_criterion_status"].startswith("not_applicable")
+                assert "force_threshold" not in row["missing"]
+                assert row["status"] == "observed"
     finally:
         process.kill()
         process.communicate(timeout=10)
