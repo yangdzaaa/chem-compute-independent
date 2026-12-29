@@ -161,6 +161,28 @@ def _prescreen_step(request: AutonomousResearchRequest) -> tuple[list[Autonomous
     )], []
 
 
+def _site_chemistry_matches(question: str, config: dict[str, Any]) -> bool:
+    """Resolve explicit metals and the support with the energy tool's composition rules."""
+    from chem_compute_campaign.free_energy_checks import support_ratio
+    from chem_compute_campaign.free_energy_profile import SiteComparison
+
+    text = question.translate(str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789"))
+    element = r"[A-Z][a-z]?(?:[0-9]+(?:\.[0-9]+)?)?"
+    names = re.finditer(rf"(?<![A-Za-z0-9])(?:{element}|\((?:{element})+\)[0-9]+)+(?![A-Za-z0-9])", text)
+    try:
+        series = SiteComparison.model_validate(config)
+        support = support_ratio(series.support_formula)
+        for match in names:
+            token = match.group()
+            if token in {"VASP", "DFT"} or token in series.monomers:
+                continue
+            if support_ratio(token) != support:
+                return False
+    except ValueError:
+        return False
+    return True
+
+
 def _project_operation(
     request: AutonomousResearchRequest, task_kind: str, *, engine: str | None, plan_id: str
 ) -> tuple[list[AutonomousToolStep], list[str]]:
@@ -185,17 +207,8 @@ def _project_operation(
         required = {"method_profile", "temperature_k", "states", "reference_stoichiometry", key}
         if set(inputs) != required:
             return [], ["che_energy_inputs_required" if key == "che_profile" else "site_comparison_required"]
-        if key == "site_comparison":
-            from chem_compute_campaign.free_energy_profile import SiteComparison
-
-            try:
-                series = SiteComparison.model_validate(inputs[key])
-            except ValueError:
-                return [], ["site_comparison_required"]
-            names = re.findall(r"(?<![A-Za-z0-9])(?:[A-Z][a-z]?\d*)+(?![A-Za-z0-9])", request.research_question)
-            if any(symbol != series.support_formula and symbol not in series.monomers
-                   for symbol in names if symbol not in {"VASP", "DFT"}):
-                return [], ["site_comparison_required"]
+        if key == "site_comparison" and not _site_chemistry_matches(request.research_question, inputs[key]):
+            return [], ["site_comparison_required"]
         return [AutonomousToolStep(
             step_id=key, tool_name="chem_compute_project_free_energy",
             arguments=deepcopy(inputs), stage_kind="analyze",

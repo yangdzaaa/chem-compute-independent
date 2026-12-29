@@ -51,6 +51,31 @@ def test_site_comparison_through_research_and_energy_tools(tmp_path):
             assert not response.get("completed_steps")
 
 
+@pytest.mark.parametrize(("requested", "declared", "compatible"), [
+    ("TiO2", "O4Ti2", True), ("O4Ti2", "TiO2", True), ("TiO₂", "TiO2", True),
+    ("Ti0.5O1", "TiO2", True), ("Ca(OH)2", "CaH2O2", True), ("Al₂O₃", "Al4O6", True),
+    ("TiO3", "O4Ti2", False), ("TiO₂", "TiO3", False), ("Ti0.5O2", "TiO2", False),
+    ("Ti0O2", "TiO2", False), ("QqO2", "TiO2", False), ("TiO2 和 MgO", "TiO2", False),
+])
+def test_site_plan_and_replan_match_support_proportions(requested, declared, compatible):
+    doc = skill_example("chem-real-compute-orchestration", "chem_compute_research_orchestrate",
+                        case="site-comparison", reference="methods.md")
+    energy = doc["available_resources"]["free_energy"]
+    energy["site_comparison"]["support_formula"] = declared
+    question = doc["research_question"].replace("TiO2", requested)
+    request = AutonomousResearchRequest(research_question=question, available_resources={"project_root": "/project"})
+    plan = build_autonomous_research_plan(request)
+    revised = replan_autonomous_research(
+        plan, [{"request_id": plan.clarification_requests[0].request_id, "value": energy}],
+    )
+    if compatible:
+        step, = revised.steps
+        assert step.tool_name == "chem_compute_project_free_energy" and step.arguments == energy
+        assert not revised.needs_information
+    else:
+        assert not revised.steps and revised.needs_information == ["site_comparison_required"]
+
+
 def test_che_plan_requests_only_missing_profile():
     request = AutonomousResearchRequest(
         research_question="做一张 CHE 自由能图",
