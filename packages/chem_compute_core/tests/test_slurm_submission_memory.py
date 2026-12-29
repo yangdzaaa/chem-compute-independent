@@ -237,6 +237,16 @@ def test_submission_capacity_skill_previews_through_stdio(tmp_path, engine):
             assert result["status"] == "dry_run"
             assert "--mem-per-cpu=256M" in result["submission"]["command_preview"]
             assert result["node_strategy"]["requested_memory_mib_per_node"] == 512
+        for seq, path in enumerate((f"{work.parent}/./{work.name}//.", f"{work}1"), 7):
+            args["fixture_squeue_stdout"] = f"42|short|other|owner|RUNNING|1:00|1|node-b|{path}|none"
+            result = run(seq)
+            conflict = result["active_job_conflict" if vasp else "active_conflict"]
+            if seq == 7:
+                assert conflict["status"] == "BLOCK"
+                assert not result["can_submit"] if vasp else result["status"] == "BLOCK"
+            else:
+                assert conflict["status"] == "PASS"
+                assert result["can_submit"] if vasp else result["status"] == "dry_run"
     assert not list(work.glob("*.sbatch"))
 
 

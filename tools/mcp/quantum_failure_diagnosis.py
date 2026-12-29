@@ -7,6 +7,8 @@ import re
 from collections.abc import Callable
 from typing import Any
 
+from chem_compute_core.slurm_queue import normalize_scheduler_workdir
+from chem_compute_ops.remote_observation import complete_remote_receipt
 from remote_log_tail import (
     build_remote_log_tail_command,
     decode_remote_log_tails,
@@ -118,9 +120,8 @@ def quantum_failure_diagnosis(
     if job.get("source_kind") == "remote" and isinstance(workdir, str) and workdir:
         scheduler_dir = job.get("workdir")
         reason = "scheduler_workdir_conflict"
-        if not scheduler_dir or posixpath.normpath(str(scheduler_dir)) == posixpath.normpath(
-            workdir
-        ):
+        directory_key = normalize_scheduler_workdir(workdir)
+        if directory_key and (not scheduler_dir or normalize_scheduler_workdir(str(scheduler_dir)) == directory_key):
             reason = "log_read_unavailable"
             try:
                 command = build_remote_log_tail_command(
@@ -134,7 +135,7 @@ def quantum_failure_diagnosis(
                     tool_id=f"{engine}-failure-logs",
                     side_effect_level="P3_remote_probe",
                 )
-                if execution.get("status") == "completed" and execution.get("exit_code") == 0:
+                if complete_remote_receipt(execution):
                     rows = decode_remote_log_tails(str(execution.get("stdout") or ""), names=names)
                     reason = "bounded_log_observation"
             except (OSError, ValueError, RuntimeError):
@@ -154,6 +155,12 @@ def quantum_failure_diagnosis(
         )
     startup = {}
     details = {}
+    # Generic stdout/stderr can outlive several attempts. Do not mix their
+    # signal streams with the job-specific scan or count mirrored logs twice.
+    signal_source = next((
+        item["name"] for item in rows if item["status"] == "observed"
+        and item["name"] == f"slurm-{job['job_id']}.out" and (item.get("scan") or {}).get("counts")
+    ), None)
     for row in rows:
         if row["status"] != "observed":
             continue
@@ -179,9 +186,12 @@ def quantum_failure_diagnosis(
             if re.search(r"(?im)^\s*vasp_stack_limit_failed\s*$", text):
                 markers.append("stack_limit_failed")
             scan = row.get("scan")
+            if signal_source and row["name"] != signal_source:
+                scan = None
+                markers = [marker for marker in markers if marker != "segmentation_fault"]
             if scan and scan["counts"]:
                 counts = scan["counts"]
-                details.update(signal_counts=counts, first_observed_signal=scan["first"],
+                details.update(signal_counts=counts, signal_source=row["name"], first_observed_signal=scan["first"],
                                signal_scan_complete=scan["complete"], phase=scan["phase"] or "unknown",
                                scheduler_exit_code=job.get("exit_code"))
                 if "11" in counts:

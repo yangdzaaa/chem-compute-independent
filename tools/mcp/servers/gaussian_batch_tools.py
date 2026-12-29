@@ -17,7 +17,7 @@ from chem_compute_gaussian.input_validation import (
     render_gaussian_batch_sbatch,
     slurm_memory,
 )
-from chem_compute_ops.job_execution import submit_job_script
+from chem_compute_ops.job_execution import active_queue_guard, submit_job_script
 from chem_compute_ops.remote_observation import complete_remote_receipt, run_observation
 from chem_mcp_shared import (
     REMOTE_PROJECT_ROOT,
@@ -743,6 +743,7 @@ def stage_and_submit_gaussian_manifest_task(
         target=target, workdir=remote_dir, remote_root=remote_root, script=script_text,
         input_hashes={input_file.name: digest}, protected_outputs=outputs,
         protected_symlink_paths=(".scratch",), timeout_seconds=timeout_seconds,
+        pre_submit_guard=active_queue_guard(remote_dir),
         executor=run_remote_process,
     )
     result.pop("slurm_script", None)

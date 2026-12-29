@@ -311,7 +311,8 @@ def test_gaussian_submission_scope_denial_precedes_remote_read(submission_case, 
 
 @pytest.mark.parametrize(
     "damage",
-    ["normal", "output", "checkpoint", "broken_link", "changed_input", "duplicate", "symlink"],
+    ["normal", "output", "checkpoint", "broken_link", "changed_input", "duplicate", "symlink",
+     "new_job", "queue_unavailable"],
 )
 def test_gaussian_submission_executes_real_guard_with_fake_scheduler(
     submission_case, monkeypatch, tmp_path, damage
@@ -331,6 +332,13 @@ def test_gaussian_submission_executes_real_guard_with_fake_scheduler(
     sbatch = bindir / "sbatch"
     sbatch.write_text("#!/bin/sh\ncat >/dev/null\nprintf '23456;cluster\\n'\n")
     sbatch.chmod(0o755)
+    squeue = bindir / "squeue"
+    response = {
+        "new_job": 'echo "other|$PWD/./|RUNNING"',
+        "queue_unavailable": "exit 1",
+    }.get(damage, "exit 0")
+    squeue.write_text("#!/bin/sh\n" + response + "\n")
+    squeue.chmod(0o755)
 
     def execute(**kwargs):
         if damage == "changed_input":

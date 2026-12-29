@@ -899,9 +899,11 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only, expec
             blockers.append("mpi_type_only_supported_with_srun")
         if whole_node:
             ranks = (
-                'ranks="${SLURM_CPUS_ON_NODE:?SLURM_CPUS_ON_NODE required}"\n'
-                '[[ "$ranks" =~ ^[1-9][0-9]*$ ]]\n'
-                f'test "$ranks" -le {resources["ntasks"]}\n'
+                'ranks="${SLURM_CPUS_ON_NODE:-unknown}"\n'
+                'if ! [[ "$ranks" =~ ^[1-9][0-9]{0,8}$ ]] || '
+                f'(( ranks > {resources["ntasks"]} )); then\n'
+                f'  echo "vasp_mpi_rank_mismatch maximum={resources["ntasks"]} observed=$ranks" >&2\n'
+                '  exit 97\nfi\n'
                 'export SLURM_NTASKS="$ranks"\n'
                 'export SLURM_NTASKS_PER_NODE="$ranks"\n'
                 'export OMP_NUM_THREADS=1\n'
@@ -911,6 +913,14 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only, expec
                 'mpirun -np "$ranks"' if launcher_name == "mpirun"
                 else 'srun --ntasks="$ranks"' + (f" --mpi={quote_linux(mpi_type)}" if mpi_type else "")
             )
+        else:
+            # A singleton can agree with its own OUTCAR while silently using
+            # fewer ranks than the reviewed allocation.
+            mpi_setup = (
+                f'if [[ -n "${{SLURM_NTASKS+x}}" && "$SLURM_NTASKS" != "{resources["ntasks"]}" ]]; then\n'
+                f'  echo "vasp_mpi_rank_mismatch expected={resources["ntasks"]} observed=$SLURM_NTASKS" >&2\n'
+                '  exit 97\nfi\n'
+            ) + mpi_setup
         checks = (
             f"command -v {quote_linux(launcher_name)} >/dev/null || "
             "{ printf '%s\\n' 'vasp_launcher_missing' >&2; exit 97; }\n"
