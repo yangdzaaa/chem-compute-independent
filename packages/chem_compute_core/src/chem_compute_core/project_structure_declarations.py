@@ -11,6 +11,22 @@ if TYPE_CHECKING:
     from rdkit.Chem.rdchem import Mol
 
 
+MAX_STATE_INTEGER = 2**53 - 1
+
+
+def state_integer(value: object, field: str) -> int:
+    """Keep signed integer labels exact across Python, text and JSON readers."""
+    if isinstance(value, str):
+        token = value.strip()
+        if re.fullmatch(r"[+-]?[0-9]{1,16}", token):
+            value = int(token)
+    if (type(value) is not int or abs(value) > MAX_STATE_INTEGER
+            or (field == "multiplicity" and value < 1)
+            or (field == "electron_count" and value < 0)):
+        raise ValueError("invalid_" + field)
+    return value
+
+
 def check_molecular_state(nuclear_charge: int, charge: int, multiplicity: int | None) -> None:
     """Necessary electron counts only, as in molecular_irc.continuation_seed."""
     electrons = nuclear_charge - charge

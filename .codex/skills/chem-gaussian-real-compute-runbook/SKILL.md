@@ -25,6 +25,8 @@ description: Use for Gaussian molecular inputs, job execution, monitoring, scans
 
 以下 H₂ 示例用 `h2.xyz` 作公共参照，另用 `candidate.extxyz` 核对单重态。公共文件的电荷和多重度只记录在 `geometry_evidence` 中。候选单独指定几何或摘要时，其中声明的电荷和多重度必须与该候选一致。公共参照含混返回 `BLOCK`，局部冲突只排除涉及该候选的配对。核对 `candidates[].blockers`，还原正确文件和独立摘要后重试。
 
+总电荷用有符号整数，多重度用正整数。帧级 `charge`、`total_charge` 和 `net_charge` 同时出现时必须一致，标题和原子局部电荷不作为总电荷。离子按实际电子数检查自旋，缺电子数时保留未知。复用时核对计算段、电子态、方法和几何。
+
 ```json mcp=gaussian_compare_electronic_states case=ordered_xyz_candidates
 {"server":"gaussian","tool":"gaussian_compare_electronic_states","arguments":{"project_root":"/path/to/project","geometry_path":"h2.xyz","model":{"method":"UHF","basis":"STO-3G","environment":"gas"},"max_rmsd_angstrom":0.0001,"spin_tolerance":0.05,"candidates":[{"id":"m1","charge":0,"multiplicity":1,"geometry_path":"candidate.extxyz","source":{"engine":"gaussian","path":"state0.log","role":"single_point"}},{"id":"m3","charge":0,"multiplicity":3,"source":{"engine":"gaussian","path":"state1.log","role":"single_point"}}]}}
 ```

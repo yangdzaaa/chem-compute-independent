@@ -5,21 +5,8 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 
-# Keep state labels exactly representable across JSON readers, as in the
-# project structure declarations. This is not an estimate of ion stability.
-MAX_STATE_INTEGER = 2**53 - 1
-
-
-def state_integer(value: object, field: str) -> int:
-    if isinstance(value, str):
-        token = value.strip()
-        if re.fullmatch(r"[+-]?[0-9]{1,16}", token):
-            value = int(token)
-    if (type(value) is not int or abs(value) > MAX_STATE_INTEGER
-            or (field == "multiplicity" and value < 1)
-            or (field == "electron_count" and value < 0)):
-        raise ValueError("invalid_" + field)
-    return value
+from chem_compute_core.project_structure_declarations import MAX_STATE_INTEGER as MAX_STATE_INTEGER
+from chem_compute_core.project_structure_declarations import state_integer as state_integer
 
 
 def multiplicity(args: Mapping[str, object]) -> int:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
 from hashlib import sha256
@@ -9,6 +10,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from chem_compute_core.project_structure_declarations import state_integer
 from chem_compute_core.recovery_receipts import RecoveryProposalReceipt
 
 
@@ -1198,6 +1200,22 @@ class CanonicalStructure(BaseModel):
     source_metadata: dict[str, Any] = Field(default_factory=dict)
     limitations: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def exact_state(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        fields = dict(data)
+        for key, name, aliases in (
+            ("charge", "charge", ("net_charge", "total_charge")),
+            ("spin_multiplicity", "multiplicity", ("multiplicity",)),
+        ):
+            if key in fields:
+                fields[key] = state_integer(fields[key], name)
+                if any(state_integer(fields[k], name) != fields[key] for k in aliases if k in fields):
+                    raise ValueError("conflicting_declared_" + name)
+        return fields
 
     def ref(self) -> DomainRef:
         return DomainRef(ref_id=self.canonical_object_id, ref_type="canonical_structure")

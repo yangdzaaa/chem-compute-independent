@@ -54,6 +54,29 @@ def test_state_errors_stay_in_selected_frame(header, reason):
     assert info["charge"]["value"] == 1 and info["frame_count"] == 2
 
 
+@pytest.mark.parametrize("header", [
+    "charge=0 total_charge=1 multiplicity=1", "charge=0 net_charge=-1",
+    "net_charge=2 total_charge=-2", "Net_Charge=0 net_charge=0", "total_charge=1e-999",
+])
+def test_state_comparison_rejects_the_same_conflicting_xyz_headers(header):
+    from servers.gaussian_state_tools import _geometry
+
+    with pytest.raises(ValueError, match="charge"):
+        _geometry(h2(header))
+
+
+@pytest.mark.parametrize("header", [
+    "net_charge=-1 multiplicity=2", "Total_Charge=-1 net_charge=-1 charge=-1 spin_multiplicity=2",
+    'net_charge="-1.0" multiplicity=2 title="charge=0"',
+])
+def test_state_comparison_reuses_declared_frame_charge(header):
+    from servers.gaussian_state_tools import _geometry
+
+    _, _, evidence = _geometry(h2(header))
+    assert evidence["charge"] == -1 and evidence["multiplicity"] == 2
+    assert "charge" not in _geometry(h2('title="charge=0" partial_charge=1'))[2]
+
+
 def test_only_explicit_state_is_inherited():
     plain, info = read_xyz_record(h2('spin=2 partial_charge=1 title="charge=0 net_charge=2"'), None)
     assert not declared_state(plain)

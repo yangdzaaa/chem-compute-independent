@@ -493,6 +493,26 @@ def test_knowledge_binding_package_preserves_source_and_claim_boundaries() -> No
         )
 
 
+@pytest.mark.parametrize("model", [CanonicalStructure, CanonicalMolecule])
+def test_molecular_state_survives_canonical_validation_without_loss(model) -> None:
+    fields = dict(
+        canonical_object_id="canonical.molecule.h2",
+        source_artifact_ref=_ref("artifact.xyz.h2", "artifact"),
+        representation_kind="molecule", element_symbols=["H", "H"],
+        coordinate_ref=_ref("coords.h2", "coordinate_set"),
+        charge="-1", spin_multiplicity="+2",
+        provenance_refs=[_ref("provenance.molecule.import", "provenance_event")],
+    )
+    ion = model.model_validate(fields)
+    assert (ion.charge, ion.spin_multiplicity) == (-1, 2)
+    assert model.model_validate_json(ion.model_dump_json()) == ion
+    for invalid in ({"charge": False}, {"charge": 1.0}, {"charge": "1.0"},
+                    {"charge": 2**53}, {"spin_multiplicity": True}, {"spin_multiplicity": 2.0},
+                    {"spin_multiplicity": 0}, {"multiplicity": 3}, {"net_charge": 0}):
+        with pytest.raises(ValueError):
+            model.model_validate({**fields, **invalid})
+
+
 def test_canonical_structure_conversion_and_topology_contracts_block_partial_inputs() -> None:
     structure = CanonicalStructure(
         canonical_object_id="canonical.structure.ni111.001",

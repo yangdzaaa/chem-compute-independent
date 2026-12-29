@@ -17,7 +17,9 @@ from chem_compute_core.project_structure_declarations import (
     ANGSTROM_UNITS,
     XYZ_CARTESIAN,
     XYZ_COORDINATE_KEYS,
+    XYZ_STATE_FIELDS,
     XYZ_UNIT_KEYS,
+    ase_state_info,
 )
 from chem_compute_gaussian.state_values import explicit_state, state_integer
 from chem_mcp_shared import JsonDict, ToolSpec, object_schema
@@ -212,7 +214,7 @@ _XYZ_ALIASES = {
     "pbc": "pbc", "periodic": "pbc", "lattice": "lattice", "properties": "properties",
     **dict.fromkeys(XYZ_UNIT_KEYS, "unit"),
     **dict.fromkeys(XYZ_COORDINATE_KEYS, "coordinates"),
-    "charge": "charge", "multiplicity": "multiplicity", "spin_multiplicity": "multiplicity",
+    **{k: "multiplicity" if k == "spin_multiplicity" else k for k in XYZ_STATE_FIELDS},
     "native_ensemble_sha256": "native_ensemble_sha256", "native_frame_index": "native_frame_index",
     "spin": "spin",
 }
@@ -274,15 +276,17 @@ def _xyz_evidence(comment: str) -> JsonDict:
         "unit": "angstrom", "unit_declared": "unit" in fields, "nonperiodic_declared": "pbc" in fields,
         "properties": fields.get("properties"),
     }
-    for key in ("charge", "multiplicity"):
+    declared = {}
+    for key in ("charge", "total_charge", "net_charge", "multiplicity"):
         if key in fields:
             integral = re.fullmatch(r"([+-]?[0-9]+)(?:\.0+)?", fields[key])
             if not integral:
                 raise ValueError("invalid_xyz_" + key)
             try:
-                result[key] = state_integer(integral[1], key)
+                declared[key] = state_integer(integral[1], "multiplicity" if key == "multiplicity" else "charge")
             except ValueError as exc:
                 raise ValueError("invalid_xyz_" + key) from exc
+    result.update(ase_state_info(declared))
     if "native_ensemble_sha256" in fields:
         # Older native exports also contain ASE tags such as (conda-forge)=T.
         # Only our indexed native frames define spin as a multiplicity.
