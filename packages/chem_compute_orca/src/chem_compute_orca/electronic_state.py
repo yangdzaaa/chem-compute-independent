@@ -21,6 +21,7 @@ from .results import (
     final_energy_records,
     observe_scan_coordinate,
     printed_electronic,
+    printed_state_values,
     printed_vibrations,
     termination_evidence,
     without_credits,
@@ -190,9 +191,9 @@ def read_state(
     ))
     result.update(orbital_links(segment, issues))
     record = _observe(segment, "boundary_observation")
-    counts = set(re.findall(r"(?im)^[ \t]*Number of Electrons[^\r\n]*?\.\.+[ \t]*(\d+)[ \t\r]*$", segment))
+    counts = printed_state_values(segment, "Number of Electrons", 0)
     references = set(re.findall(r"(?im)^[ \t]*Hartree-Fock type\s+HFTyp\s+\.+\s+(\w+)", segment))
-    if len(counts) > 1:
+    if len(counts) > 1 or None in counts:
         issues.append("mixed_electron_counts")
     if len(references) != 1:
         issues.append("reference_not_confirmed")
@@ -202,7 +203,7 @@ def read_state(
     modes = printed_vibrations(current[current.rfind(OPTIMIZATION_CONVERGED):] if optimized else current)
     frequency = modes["vibfreqs"] or re.search(r"(?i)\b(?:an|num)?freq\b", route)
     result.update(
-        electron_count=int(counts.pop()) if len(counts) == 1 else None,
+        electron_count=counts.pop() if len(counts) == 1 else None,
         reference=references.pop().upper() if len(references) == 1 else None,
         restart_requested=restart, energy_label="FINAL SINGLE POINT ENERGY",
         evaluated_frame=record.get("evaluated_frame"),

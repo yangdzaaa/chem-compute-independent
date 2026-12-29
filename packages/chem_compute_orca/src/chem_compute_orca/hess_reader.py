@@ -6,13 +6,14 @@ diagonalization or inference of stationary-point convergence is performed.
 from __future__ import annotations
 
 import re
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import numpy as np
 from ase.data import atomic_numbers
 from ase.units import Bohr
 
-from .inputs import printed_number
+from .inputs import NUMBER, printed_number
 
 
 def parse_hess(text: str) -> dict[str, Any]:
@@ -54,10 +55,19 @@ def parse_hess(text: str) -> dict[str, Any]:
         if section in sections:
             if len(sections[section]) != 1:
                 raise ValueError("hess_invalid_" + key)
-            value = printed_number(sections[section][0][1])
-            if not value.is_integer() or (key == "mult" and value < 1):
+            token = sections[section][0][1]
+            # .hess accepts decimal/exponent notation. Never round it through
+            # binary64 before deciding whether the declaration is integral.
+            if not re.fullmatch(NUMBER, token, re.ASCII):
                 raise ValueError("hess_invalid_" + key)
-            result[key] = int(value)
+            try:
+                exact = Decimal(token.replace("d", "E").replace("D", "E"))
+            except InvalidOperation as exc:
+                raise ValueError("hess_invalid_" + key) from exc
+            if (exact.copy_abs() >= 2**53 or exact != exact.to_integral_value()
+                    or (key == "mult" and exact < 1)):
+                raise ValueError("hess_invalid_" + key)
+            result[key] = int(exact)
     frequencies = sections.get("$vibrational_frequencies", [])
     if "$vibrational_frequencies" in sections:
         if len(frequencies) != dim + 1 or int(frequencies[0][1]) != dim:

@@ -52,8 +52,12 @@ def prepare_molecular_input(arguments, executor):
     for field in ("charge", "multiplicity"):
         if type(spec.get(field)) is not int:
             return blocked("explicit_gaussian_" + field + "_required")
-    if spec["multiplicity"] < 1:
-        return blocked("invalid_multiplicity")
+        # A preview stops before geometry generation. Reject invalid labels
+        # here too, without inferring any electrons from the source.
+        try:
+            gaussian.toolkit.state_integer(spec[field], field)
+        except ValueError as exc:
+            return blocked(str(exc))
     allowed_spec = {
         "method",
         "basis",

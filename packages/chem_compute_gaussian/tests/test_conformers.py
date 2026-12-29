@@ -32,6 +32,40 @@ def native_installation(tmp_path, monkeypatch):
             "workdir": str(tmp_path / "prepared"), "charge": 0, "multiplicity": 1}, atoms
 
 
+@pytest.mark.parametrize("mutation", ["net charge 1", "unpaired electrons 2", "# electrons 10",
+                                      "unpaired electrons 0.1", "short_molden", "valid"])
+def test_xtb_state_checked_against_request_and_molden(native_installation, monkeypatch, mutation):
+    from ase.units import Bohr
+
+    from chem_compute_core import multiwfn_backend
+
+    request, atoms = native_installation
+    rows = [":  # electrons   8 :", ": net charge    0 :", ": unpaired electrons   0 :"]
+    if mutation not in {"short_molden", "valid"}:
+        rows.append(f":  {mutation} :")
+    log = "\n".join([*rows, "GEOMETRY OPTIMIZATION CONVERGED"])
+
+    def run(command, **kwargs):
+        write(kwargs["cwd"] / "xtbopt.xyz", atoms)
+        (kwargs["cwd"] / "molden.input").write_text("fixture")
+        return subprocess.CompletedProcess(command, 0, log, "")
+
+    monkeypatch.setattr(conformers, "run_local_process", run)
+    meta = {
+        "atoms": [{"atomicNumber": a.number, "positionBohr": a.position / Bohr} for a in atoms],
+        "orbitals": [{"occupation": 2.0}] * (3 if mutation == "short_molden" else 4),
+    }
+    monkeypatch.setattr(multiwfn_backend, "inspect_wavefunction", lambda _: meta)
+    result = conformers.prepare_conformers(dict(request, dry_run=False, search=False, export_molden=True))
+    assert result["stages"][0]["exit_code"] == 0
+    if mutation == "valid":
+        assert result["status"] == "ok" and result["wavefunction"]["occupation_sum"] == 8
+        assert result["xtb_state"]["represented_electron_count"] == 8
+    else:
+        assert result["status"] == "failed" and result["blockers"][0].startswith("xtb_")
+        assert "gaussian_inputs" not in result and "wavefunction" not in result
+
+
 def test_molden_rejects_wrong_order(native_installation, monkeypatch):
     from chem_compute_core import multiwfn_backend
 

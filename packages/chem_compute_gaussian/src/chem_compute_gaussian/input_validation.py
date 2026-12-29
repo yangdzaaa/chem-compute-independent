@@ -32,9 +32,10 @@ def _input_checks(
     text: str, resources: JsonDict, *, allow_checkpoint_input: bool = False,
     previous_checkpoint: str | None = None,
 ) -> tuple[JsonDict, list[str], list[str]]:
-    audit = toolkit.audit_input_text({"text": text})
-    blockers = list(audit.get("blockers") or [])
     sections = toolkit.LINK1_SEPARATOR.split(text)
+    kind = "link1" if len(sections) > 1 and allow_checkpoint_input else "input"
+    audit = toolkit.audit_input_text({"text": text}, kind=kind)
+    blockers = list(audit.get("blockers") or [])
     if len(sections) > 1 and allow_checkpoint_input:
         # Each job has its own Link 0 namespace. A checkpoint created in an
         # earlier step of this file can be read without an external %oldchk.
@@ -42,13 +43,10 @@ def _input_checks(
         steps = []
         previous = None
         for index, section in enumerate(sections):
-            step, issues, names = _input_checks(
+            _, issues, names = _input_checks(
                 section, resources, allow_checkpoint_input=True, previous_checkpoint=previous,
             )
-            if re.search(r"(?im)^[ \t]*%oldchk\b", section):
-                issues.append("gaussian_link1_external_checkpoint_requires_specialized_path")
-            if len(step["route_lines"]) != 1:
-                issues.append("gaussian_link1_requires_one_route_per_step")
+            issues = list(dict.fromkeys([*issues, *audit["link1_steps"][index]["blockers"]]))
             blockers.extend(issues)
             previous = names[0] if names else None
             checkpoints.extend(names)

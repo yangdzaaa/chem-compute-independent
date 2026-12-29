@@ -21,9 +21,52 @@ from typing import Any, Protocol, TypedDict, TypeGuard
 from chem_compute_core.molecular_spectroscopy import build_infrared_spectrum
 
 from chem_compute_orca.electronic_methods import NORMAL_END, RESULT_LINE, RUN_ERROR
-from chem_compute_orca.inputs import NUMBER, printed_number
+from chem_compute_orca.inputs import NUMBER, printed_number, state_value
 
-PARSER_CONTRACT = "orca.native-output.v20"
+
+def printed_state_values(segment: str, label: str, minimum: int | None = None) -> set[int | None]:
+    """Preserve bad repeats of ORCA summary rows, including truncated values."""
+    rows = re.finditer(rf"(?im)^[ \t]*{label}\b[^\r\n]*?(?:\.{{2,}}|:)[ \t]*([^\r\n]*)", segment)
+    return {state_value(m[1], minimum=minimum) for m in rows}
+
+
+def _printed_state(segment: str) -> dict[str, int | None]:
+    result = {}
+    for key, label, minimum in (("charge", "Total Charge", None), ("multiplicity", "Multiplicity", 1)):
+        values = printed_state_values(segment, label, minimum)
+        if values:
+            result[key] = values.pop() if len(values) == 1 else None
+    return result
+
+
+def _state_conflicts(parsed: dict[str, Any], expected: dict[str, Any]) -> list[str]:
+    # Stored records and native calls can bypass the text parser. Never let
+    # Python's False == 0 or True == 1 certify a requested state.
+    printed = parsed.get("printed_state", {})
+    if not isinstance(printed, dict):
+        return ["orca_invalid_printed_state"]
+    issues = []
+    for key, minimum in (("charge", None), ("multiplicity", 1)):
+        requested = state_value(expected.get(key), minimum=minimum)
+        observed = state_value(printed.get(key), minimum=minimum)
+        if key in expected and requested is None:
+            issues.append("orca_invalid_expected_" + key)
+        if key not in printed:
+            continue
+        if observed is None:
+            issues.append("orca_printed_" + key + "_invalid_or_mixed")
+        elif key in expected and observed != requested:
+            issues.append("orca_printed_" + key + "_input_mismatch")
+    for record in (expected, printed):
+        if "spin_multiplicity" in record:
+            alias = state_value(record["spin_multiplicity"], minimum=1)
+            if alias is None or alias != state_value(record.get("multiplicity"), minimum=1):
+                issues.append("orca_conflicting_spin_multiplicity")
+                break
+    return issues
+
+
+PARSER_CONTRACT = "orca.native-output.v21"
 
 _GAUSSIAN_MARKERS = re.compile(
     r"(?m)^[ \t]*(?:Normal termination of Gaussian\b|SCF Done:[ \t]+E\([^)\r\n]+\)[ \t]*=)"
@@ -713,6 +756,7 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
         else "molecular",
         "vibrations": vibrations,
         "printed_electronic": electronic,
+        "printed_state": _printed_state(segment) if not foreign else {},
         "ir_spectrum": spectrum,
         "cclib": enrichment,
         "warnings": [] if enrichment["status"] == "ok" else ["cclib_enrichment_unavailable"],
@@ -720,7 +764,7 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
 
 
 def assess_output(parsed: dict[str, Any], expected: dict[str, Any]) -> dict[str, Any]:
-    blockers = []
+    blockers = _state_conflicts(parsed, expected)
     if parsed.get("foreign_engine_output"):
         blockers.append("orca_log_contains_gaussian_output")
     if not parsed["normal_termination"]:
@@ -763,8 +807,9 @@ def assess_output(parsed: dict[str, Any], expected: dict[str, Any]) -> dict[str,
             blockers.append("orca_scan_point_convergence_unverified")
     ts = expected.get("transition_state_requested")
     spin = {}
-    if expected.get("multiplicity"):
-        target = (expected["multiplicity"] ** 2 - 1) / 4
+    multiplicity = state_value(expected.get("multiplicity"), minimum=1)
+    if multiplicity is not None:
+        target = (multiplicity**2 - 1) / 4
         observed = parsed.get("printed_electronic", {}).get("s2")
         spin = {
             "expected_s2": target,
@@ -827,7 +872,7 @@ def input_binding(
     reader = parsed.get("cclib") or {}
     data, metadata = reader.get("data", {}), reader.get("metadata", {})
     result = {
-        "version": "orca.printed-input-binding.v2",
+        "version": "orca.printed-input-binding.v3",
         "coordinate_tolerance_angstrom": 1e-6,
         "observed_methods": metadata.get("methods"),
         "observed_basis": metadata.get("basis_set"),
@@ -838,14 +883,18 @@ def input_binding(
         result["reason"] = "orca_input_binding_geometry_or_reader_unavailable"
         return result
     keywords = metadata.get("keywords")
-    blockers = []
+    blockers = _state_conflicts(parsed, expected)
     if keywords is not None and sorted(str(word).casefold() for word in keywords) != sorted(
         expected["keywords"].casefold().split()
     ):
         blockers.append("orca_printed_keywords_input_mismatch")
     for key, printed in (("charge", "charge"), ("multiplicity", "mult")):
-        if printed in data and data[printed] != expected[key]:
-            blockers.append("orca_printed_" + key + "_input_mismatch")
+        minimum = 1 if key == "multiplicity" else None
+        requested = state_value(expected.get(key), minimum=minimum)
+        if printed in data and (requested is None or state_value(data[printed], minimum=minimum) != requested):
+            issue = "orca_printed_" + key + "_input_mismatch"
+            if issue not in blockers:
+                blockers.append(issue)
     if not data.get("atomnos") or not data.get("atomcoords"):
         return {
             **result,

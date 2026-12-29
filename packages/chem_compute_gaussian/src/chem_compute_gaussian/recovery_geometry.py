@@ -7,6 +7,8 @@ import re
 from collections.abc import Callable
 from typing import Any
 
+from .state_values import PrintedState, explicit_state
+
 _INTERNAL_STEP = re.compile(r"Link1:\s+Proceeding to internal job step number\s+(\d+)\.?", re.I)
 _ORIENTATIONS = {"input orientation:", "standard orientation:"}
 _Positions = list[list[float]]
@@ -42,6 +44,19 @@ class RecoveryGeometry:
         self.step = 1
         self.checkpoint = False
         self.error: str | None = None
+        self.expected_state = explicit_state(original["metadata"]) if "metadata" in original else None
+        self.printed_state = PrintedState()
+
+    def _check_state(self) -> None:
+        if self.expected_state is None:
+            return
+        state = self.printed_state.value
+        if state is None:
+            self.error = "gaussian_final_geometry_state_missing_or_mixed"
+        elif state[0] != self.expected_state[0]:
+            self.error = "gaussian_final_geometry_charge_mismatch"
+        elif state[1] != self.expected_state[1]:
+            self.error = "gaussian_final_geometry_multiplicity_mismatch"
 
     def consume(self, line: str, *, boundary: bool) -> None:
         if self.error:
@@ -52,9 +67,15 @@ class RecoveryGeometry:
             if not step or step[1] != str(self.step + 1) or not self.last or self.pending is not None:
                 self.error = "gaussian_final_geometry_multiple_jobs"
                 return
+            self._check_state()
+            if self.error:
+                return
+            self.printed_state = PrintedState()
             self.step += 1
             self.expected, self.last = self.last, None
             self.checkpoint = False
+        if text.startswith("charge"):
+            self.printed_state.observe(line)
         if text.startswith("structure from the checkpoint file:"):
             self.checkpoint = True
         if self.pending is None:
@@ -93,6 +114,8 @@ class RecoveryGeometry:
             self.error = "gaussian_recovery_orientation_invalid"
 
     def verify(self, final: _Positions) -> None:
+        if not self.error:
+            self._check_state()
         if self.error:
             raise ValueError(self.error)
         if self.pending is not None or not self.last:

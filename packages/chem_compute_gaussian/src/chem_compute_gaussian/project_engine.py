@@ -26,7 +26,7 @@ from chem_compute_gaussian.workbench_adapter import GaussianWorkbenchAdapter
 class GaussianProjectEngine(NativeProjectEngine):
     engine_id = "gaussian"
     adapter_version = "chem.compute.gaussian.native-project.v5"
-    analysis_version = "gaussian.toolkit.native.v10"
+    analysis_version = "gaussian.toolkit.native.v11"
     analysis_reads_bytes = True
     capabilities: ClassVar[dict[str, Any]] = {
         "input_mode": "existing_cartesian_or_checkpoint_gjf_com",
@@ -177,7 +177,7 @@ class GaussianProjectEngine(NativeProjectEngine):
             raise ValueError("gaussian_final_geometry_site_mapping_mismatch")
         for key, field in (("charge", "charge"), ("mult", "multiplicity")):
             value = parsed["cclib"].get(key)
-            if value is not None and value != original["metadata"][field]:
+            if value is not None and (type(value) is not int or value != original["metadata"][field]):
                 raise ValueError("gaussian_final_geometry_" + field + "_mismatch")
         recovery.verify(observed["positions"])
         # cclib's complete XYZ is used here. The summary's last_atomcoords is

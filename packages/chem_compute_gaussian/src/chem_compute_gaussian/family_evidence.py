@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 from typing import Any
+
+from .state_values import PrintedState, state_integer
 
 NUMBER = r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[DEde][+-]?\d+)?"
 _SCAN_VALUE = re.compile(NUMBER)
@@ -85,7 +88,6 @@ def _extract_chunk_evidence(text: str) -> dict[str, Any]:
     ]
     malformed = len(_EXCITED_LABEL.findall(text)) - len(excited)
     shieldings = _SHIELDING.findall(text)
-    multiplicity = re.findall(r"Multiplicity\s*=\s*(\d+)", text, re.I)
     return {
         "irc_completion_count": len(IRC_COMPLETION.findall(text)),
         "excited_state_count": len(excited),
@@ -119,7 +121,6 @@ def _extract_chunk_evidence(text: str) -> dict[str, Any]:
         "oniom_layer_energy_count": len(
             re.findall(rf"ONIOM:\s*gridpoint.*?energy:\s*{NUMBER}", text, re.I)
         ),
-        "multiplicity": int(multiplicity[-1]) if multiplicity else None,
     }
 
 
@@ -148,6 +149,7 @@ class FamilyEvidenceScanner:
 
     def __init__(self) -> None:
         self.evidence: dict[str, Any] = {}
+        self._state = PrintedState()
         self._segments: list[dict[str, Any]] = []
         self._table: dict[str, Any] | None = None
         self._columns: list[int] = []
@@ -184,6 +186,8 @@ class FamilyEvidenceScanner:
         part = _extract_chunk_evidence(text)
         for line in text.splitlines():
             lower = line.lower()
+            if lower.lstrip().startswith("charge"):
+                self._state.observe(line)
             if (
                 self._irc_progress_point is not None or "point number" in lower
                 or "path complete" in lower or "path calculation complete" in lower
@@ -414,6 +418,7 @@ class FamilyEvidenceScanner:
             self._consume_lines(self._tail)
             self._tail = ""
         result = dict(self.evidence)
+        result["multiplicity"] = self._state.value[1] if self._state.value else None
         result["oniom_extrapolated_energy_hartree"] = self._extrapolated
         if "oniom_gridpoints" in result:
             rows = result["oniom_gridpoints"]
@@ -512,8 +517,40 @@ def extract_family_evidence(text: str) -> dict[str, Any]:
     return scanner.result()
 
 
+def _consistent_state(parsed: dict[str, Any], evidence: dict[str, Any]) -> bool:
+    if parsed.get("invalid_printed_state"):
+        return False
+    try:
+        if parsed.get("charge") is not None:
+            state_integer(parsed["charge"], "charge")
+        labels = {
+            state_integer(row[key], "multiplicity")
+            for row in (parsed, evidence)
+            for key in ("multiplicity", "spin_multiplicity")
+            if row.get(key) is not None
+        }
+    except ValueError:
+        return False
+    return len(labels) <= 1
+
+
+def _spin_matches(value: object, expected: float, tolerance: float) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (str, float, int)):
+        return False
+    try:
+        observed = float(value)
+    except (ValueError, OverflowError):
+        return False
+    return math.isfinite(observed) and abs(observed - expected) <= tolerance
+
+
 def family_blockers(kind: str, parsed: dict[str, Any], arguments: dict[str, Any]) -> list[str]:
     evidence = parsed.get("family_evidence") or {}
+    if not isinstance(evidence, dict):
+        return ["invalid_gaussian_family_evidence"]
+    # ONIOM and counterpoise can print distinct layer/fragment states.
+    if kind not in {"oniom", "counterpoise"} and not _consistent_state(parsed, evidence):
+        return ["gaussian_printed_state_invalid_or_mixed"]
     blockers = []
     if kind == "irc":
         directions = arguments.get("irc_directions") or ["forward", "reverse"]
@@ -578,19 +615,19 @@ def family_blockers(kind: str, parsed: dict[str, Any], arguments: dict[str, Any]
             blockers.append("oniom_layer_or_extrapolated_energy_missing")
     elif kind == "open_shell":
         spin = parsed.get("spin_diagnostics") or {}
-        multiplicity = evidence.get("multiplicity")
-        if not multiplicity or multiplicity < 2 or not spin.get("available"):
+        label = evidence.get("multiplicity")
+        multiplicity = state_integer(label, "multiplicity") if label is not None else None
+        if not multiplicity or multiplicity < 2 or not isinstance(spin, dict) or spin.get("available") is not True:
             blockers.append("open_shell_multiplicity_or_spin_missing")
         else:
             expected = (multiplicity - 1) * (multiplicity + 1) / 4
             tolerance = arguments.get("spin_tolerance")
             if tolerance is None:
                 blockers.append("spin_tolerance_required")
-            elif not math.isfinite(float(tolerance)) or float(tolerance) < 0:
+            elif type(tolerance) not in (int, float) or not 0 <= tolerance <= sys.float_info.max:
                 blockers.append("spin_tolerance_invalid")
             elif any(
-                spin.get(key) is None or not math.isfinite(float(spin[key]))
-                or abs(float(spin[key]) - expected) > float(tolerance)
+                not _spin_matches(spin.get(key), expected, tolerance)
                 for key in ("s2_before", "s2_after")
             ):
                 blockers.append("spin_contamination_exceeds_tolerance")

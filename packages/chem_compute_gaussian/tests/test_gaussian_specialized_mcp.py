@@ -272,6 +272,12 @@ def test_charge_and_modredundant_examples(gaussian):
     assert result["status"] == "PASS" and result["electron_count"] == 9
     odd = gaussian("audit_charge_multiplicity", case="water_cation", multiplicity=1)
     assert "charge_multiplicity_electron_parity_mismatch" in odd["blockers"]
+    path = gaussian.project / "cation.gjf"
+    rejected = gaussian("render_sp", case="water_cation", output_path=str(path), multiplicity=1)
+    assert "gaussian_charge_multiplicity_electron_parity_mismatch" in rejected["blockers"]
+    assert not path.exists()
+    assert gaussian("render_sp", case="water_cation", output_path=str(path))["status"] == "ok"
+    assert "\n1 2\n" in path.read_text()
     result = gaussian("audit_modredundant", case="hydrogen_scan")
     assert result["status"] == "ok" and not result["modredundant_findings"]
     assert gaussian("audit_modredundant", modredundant="B 1 2 1.0 S 0 0.1")["blockers"] == [

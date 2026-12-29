@@ -32,6 +32,8 @@ from chem_compute_gaussian.log_metadata import (
 )
 from chem_compute_gaussian.log_segments import ENTER_LINK, GaussianLogBoundary
 from chem_compute_gaussian.recovery_geometry import RecoveryGeometry
+from chem_compute_gaussian.state_values import explicit_state, state_integer
+from chem_compute_gaussian.state_values import multiplicity as declared_multiplicity
 
 JsonDict = dict[str, Any]
 
@@ -223,6 +225,17 @@ def render_gaussian_input(kind: str, arguments: JsonDict) -> RenderedInput:
     if kind in {"checkpoint_restart", "checkpoint_freq", "checkpoint_population"}:
         return render_checkpoint_input(kind, arguments)
 
+    # Only the template has defaults. Explicit blank/null fields are not omissions.
+    state_args = {"charge": 0, "multiplicity": 1, **arguments}
+    try:
+        charge, multiplicity = explicit_state(state_args)
+        if "electron_count" in state_args:
+            _check_parity(state_integer(state_args["electron_count"], "electron_count"), multiplicity)
+    except ValueError as exc:
+        if kind in {"qst2", "qst3"}:
+            raise ValueError("qst_electronic_state_incompatible") from exc
+        raise ValueError("gaussian_" + str(exc)) from exc
+
     if "raw_text" in arguments and _optional_string(arguments.get("raw_text")):
         text = str(arguments["raw_text"])
         return RenderedInput(text=text if text.endswith("\n") else text + "\n", route="", title="")
@@ -239,10 +252,6 @@ def render_gaussian_input(kind: str, arguments: JsonDict) -> RenderedInput:
         return render_gaussian_input("link1", {"sections": arguments["sections"]})
     route = route_for_kind(kind, arguments)
     title = _optional_string(arguments.get("title")) or f"Chem Compute Gaussian {kind}"
-    charge = int(arguments.get("charge") or 0)
-    multiplicity = int(arguments.get("multiplicity", 1))
-    if multiplicity < 1:
-        raise ValueError("invalid_multiplicity")
     coordinates = str(arguments.get("coordinates") or "").strip()
     # molecular_candidates supplies Cartesian angstroms. Direct GJF authors
     # already supply values in the units specified on their route.
@@ -277,6 +286,18 @@ def render_gaussian_input(kind: str, arguments: JsonDict) -> RenderedInput:
     geometry_mode = checkpoint_geometry_mode(route)
     if not coordinates and not geometry_mode:
         raise ValueError("coordinates are required unless raw_text is supplied")
+    if (not geometry_mode and "charge" in arguments and "multiplicity" in arguments
+            and kind not in {"counterpoise", "oniom", "qst2", "qst3"}):
+        nuclear = _plain_nuclear_charge(coordinates.splitlines(), route)
+        if nuclear is not None:
+            count = nuclear - charge
+            if ("electron_count" in arguments
+                    and count != state_integer(arguments["electron_count"], "electron_count")):
+                raise ValueError("gaussian_electron_count_mismatch")
+            try:
+                _check_parity(count, multiplicity)
+            except ValueError as exc:
+                raise ValueError("gaussian_" + str(exc)) from exc
 
     header: list[str] = []
     if checkpoint := _optional_string(arguments.get("checkpoint")):
@@ -292,7 +313,7 @@ def render_gaussian_input(kind: str, arguments: JsonDict) -> RenderedInput:
         from .qst import mapped_sections
         blocks = mapped_sections(
             kind, coordinates, [_cartesian_decimals(section) for section in sections], arguments.get("atom_maps"),
-            arguments.get("charge", 0), arguments.get("multiplicity", 1), route,
+            charge, multiplicity, route,
         )
         for name,block in zip([title,"Product","Transition state guess"],blocks,strict=False):
             lines.extend([name,"",f"{charge} {multiplicity}",block,""])
@@ -308,7 +329,13 @@ def render_gaussian_input(kind: str, arguments: JsonDict) -> RenderedInput:
         state = f"{charge} {multiplicity}"
         if kind == "counterpoise":
             for fragment in arguments.get("fragment_states", []):
-                state += f" {fragment['charge']} {fragment['multiplicity']}"
+                if not isinstance(fragment, dict):
+                    raise ValueError("gaussian_counterpoise_fragment_states_required")
+                try:
+                    q, mult = explicit_state(fragment)
+                except ValueError as exc:
+                    raise ValueError("gaussian_counterpoise_fragment_states_required") from exc
+                state += f" {q} {mult}"
         lines.extend([title, "", state])
         lines.extend(coordinates.splitlines())
         lines.append("")
@@ -446,21 +473,30 @@ def render_checkpoint_input(kind: str, arguments: JsonDict) -> RenderedInput:
 def _checkpoint_state(lines: list[str], mode: str, arguments: JsonDict) -> str:
     title = ""
     if mode == "check":
-        charge, multiplicity = arguments.get("charge"), arguments.get("multiplicity")
-        if type(charge) is not int or type(multiplicity) is not int or multiplicity < 1:
-            raise ValueError("geom_check_requires_explicit_charge_and_multiplicity")
+        try:
+            charge, multiplicity = explicit_state(arguments)
+        except ValueError as exc:
+            raise ValueError("geom_check_requires_explicit_charge_and_multiplicity") from exc
         title = _optional_string(arguments.get("title")) or "Chem Compute checkpoint continuation"
         if "\n" in title or "\r" in title:
             raise ValueError("single_gaussian_checkpoint_title_required")
         lines.extend([title, "", f"{charge} {multiplicity}", ""])
-    elif arguments.get("charge") is not None or arguments.get("multiplicity") is not None:
+    elif any(key in arguments for key in ("charge", "multiplicity", "spin_multiplicity")):
         raise ValueError("geom_allcheck_inherits_charge_and_multiplicity")
     return title
 
 
 def write_gaussian_input(kind: str, arguments: JsonDict) -> JsonDict:
     output_path = Path(str(arguments["output_path"])).absolute()
-    return _write_rendered_input(kind, output_path, render_gaussian_input(kind, arguments))
+    rendered = render_gaussian_input(kind, arguments)
+    if not rendered.route and kind != "link1":
+        # Raw input and the generic sections shortcut bypass template formatting.
+        audit = audit_input_text({**arguments, "text": rendered.text}, kind=(
+            "link1" if LINK1_SEPARATOR.search(rendered.text) else "input"
+        ))
+        if audit["blockers"]:
+            return audit
+    return _write_rendered_input(kind, output_path, rendered)
 
 
 def _write_rendered_input(kind: str, output_path: Path, rendered: RenderedInput) -> JsonDict:
@@ -550,7 +586,54 @@ def checkpoint_payload_blockers(mode: str, payload: str) -> list[str]:
     blocks = re.split(r"\n[ \t]*\n", payload)
     if len(blocks) != 2 or not re.fullmatch(r"[ \t]*[+-]?\d+[ \t]+[1-9]\d*", blocks[1]):
         return ["geom_check_requires_title_charge_and_multiplicity"]
+    try:
+        charge, mult = blocks[1].split()
+        state_integer(charge, "charge")
+        state_integer(mult, "multiplicity")
+    except ValueError as exc:
+        return [str(exc)]
     return []
+
+
+def _linked_nuclear_charge(
+    section: str, step: JsonDict, route: str, previous: int | None,
+) -> int | None:
+    # Geom=Check inherits the nuclei, not the old electron count. AllCheck
+    # preserves both through intermediate jobs. Only use validated step text.
+    if step["checkpoint_charge_multiplicity"]:
+        return previous
+    lines = section.splitlines()
+    start = _molecule_start(lines)
+    if start is None:
+        return None
+    if not step["checkpoint_geometry"]:
+        return _plain_nuclear_charge(lines[start + 1:], route)
+    if previous is not None and len(lines[start].split()) == 2:
+        charge, multiplicity = map(int, lines[start].split())
+        _check_parity(previous - charge, multiplicity)
+    return previous
+
+
+def _audit_state_line(
+    lines: list[str], index: int, route: str, checkpoint_geometry: bool, arguments: JsonDict,
+) -> None:
+    labels = [
+        state_integer(token, "multiplicity" if i % 2 else "charge")
+        for i, token in enumerate(lines[index].replace(",", " ").split())
+    ]
+    charge, mult = labels[:2]
+    for key, value in (("charge", charge), ("multiplicity", mult), ("spin_multiplicity", mult)):
+        field = "multiplicity" if key == "spin_multiplicity" else key
+        if key in arguments and state_integer(arguments[key], field) != value:
+            raise ValueError("gaussian_raw_state_mismatch")
+    if checkpoint_geometry:
+        return
+    nuclear = _plain_nuclear_charge(lines[index + 1:], route)
+    if nuclear is not None:
+        if ("electron_count" in arguments
+                and state_integer(arguments["electron_count"], "electron_count") != nuclear - charge):
+            raise ValueError("gaussian_electron_count_mismatch")
+        _check_parity(nuclear - charge, mult)
 
 
 def audit_input_text(arguments: JsonDict, *, kind: str = "input") -> JsonDict:
@@ -565,6 +648,7 @@ def audit_input_text(arguments: JsonDict, *, kind: str = "input") -> JsonDict:
     if len(sections) > 1:
         steps = []
         previous = None
+        nuclear_charge: int | None = None
         for index, section in enumerate(sections):
             step = audit_input_text({"text": section})
             if kind == "link1":
@@ -592,6 +676,13 @@ def audit_input_text(arguments: JsonDict, *, kind: str = "input") -> JsonDict:
                             if not line.strip():
                                 break
                         issues.extend(checkpoint_payload_blockers(mode, "\n".join(lines)))
+                if not issues:
+                    try:
+                        nuclear_charge = _linked_nuclear_charge(section, step, route, nuclear_charge)
+                    except ValueError as exc:
+                        issues.append(str(exc))
+                if issues:
+                    nuclear_charge = None
                 previous = name
                 steps.append({"index": index, "checkpoint": name, "blockers": issues})
                 blockers.extend(issues)
@@ -633,10 +724,16 @@ def audit_input_text(arguments: JsonDict, *, kind: str = "input") -> JsonDict:
     multi_state = re.search(r"\b(?:counterpoise|oniom)\b", " ".join(route_lines), re.I)
     state_pattern = (r"^[ \t]*[+-]?\d+[ \t,]+\d+(?:[ \t,]+[+-]?\d+[ \t,]+\d+)*[ \t\r]*$"
                      if multi_state else r"^[ \t]*[+-]?\d+[ \t]+\d+[ \t\r]*$")
-    if len(sections) == 1 and not checkpoint_charge_multiplicity and not re.search(
-        state_pattern, text, flags=re.MULTILINE
-    ):
-        blockers.append("charge_multiplicity_missing")
+    if len(sections) == 1 and not checkpoint_charge_multiplicity:
+        lines = text.splitlines()
+        state_index = _molecule_start(lines)
+        if state_index is None or not re.fullmatch(state_pattern, lines[state_index]):
+            blockers.append("charge_multiplicity_missing")
+        else:
+            try:
+                _audit_state_line(lines, state_index, " ".join(route_lines), checkpoint_geometry, arguments)
+            except ValueError as exc:
+                blockers.append(str(exc))
     if len(sections) == 1 and not checkpoint_geometry:
         lines = text.splitlines()
         charge_index = cartesian_charge_index(lines)
@@ -682,21 +779,53 @@ def audit_input_text(arguments: JsonDict, *, kind: str = "input") -> JsonDict:
     )
 
 
+def _plain_nuclear_charge(coordinates: list[str], route: str) -> int | None:
+    """Only plain, complete Cartesian element rows determine a nuclear total here."""
+    from ase.data import atomic_numbers
+
+    if re.search(r"(?i)\b(?:oniom|counterpoise|genecp|pseudo|external)\b", route):
+        return None
+    total = 0
+    for line in coordinates:
+        row = line.split()
+        if not row:
+            break
+        if len(row) != 4 or not all(token_is_float(token) for token in row[1:]):
+            return None
+        number = atomic_numbers.get(row[0].capitalize())
+        if not number:
+            return None
+        total += number
+    return total or None
+
+
+def _check_parity(count: int, multiplicity: int) -> None:
+    # N is already adjusted for ionic charge.
+    if multiplicity > count + 1 or (count + 1 - multiplicity) % 2:
+        raise ValueError("charge_multiplicity_electron_parity_mismatch")
+
+
 def audit_charge_multiplicity(arguments: JsonDict) -> JsonDict:
-    charge = int(arguments.get("charge") or 0)
-    multiplicity = int(arguments.get("multiplicity", 1))
-    electron_count = arguments.get("electron_count")
     warnings: list[str] = []
     blockers: list[str] = []
-    if multiplicity < 1:
-        blockers.append("invalid_multiplicity")
-    if electron_count is not None:
-        # electron_count is N, already adjusted for ionic charge.
-        unpaired = multiplicity - 1
-        if type(electron_count) is not int or electron_count < 0:
-            blockers.append("invalid_electron_count")
-        elif multiplicity > 0 and (unpaired > electron_count or (electron_count - unpaired) % 2):
-            blockers.append("charge_multiplicity_electron_parity_mismatch")
+    charge = multiplicity = electron_count = None
+    try:
+        charge = state_integer(arguments.get("charge"), "charge")
+    except ValueError as exc:
+        blockers.append(str(exc) if "charge" in arguments else "charge_missing")
+    try:
+        multiplicity = declared_multiplicity(arguments)
+    except ValueError as exc:
+        blockers.append(str(exc) if "multiplicity" in arguments else "multiplicity_missing")
+    if "electron_count" not in arguments:
+        warnings.append("electron_parity_not_checked")
+    else:
+        try:
+            electron_count = state_integer(arguments["electron_count"], "electron_count")
+            if multiplicity is not None:
+                _check_parity(electron_count, multiplicity)
+        except ValueError as exc:
+            blockers.append(str(exc))
     return boundary_payload(
         {
             "charge": charge,
@@ -1596,14 +1725,24 @@ def _cartesian_decimals(block: str) -> str:
     )
 
 
+def _molecule_start(lines: list[str]) -> int | None:
+    # Only the record after the route and title can declare the total state.
+    # Numeric titles and trailing connectivity are not a fallback.
+    index = next((i for i, line in enumerate(lines) if line.lstrip().startswith("#")), len(lines))
+    for _ in range(2):
+        while index < len(lines) and lines[index].strip():
+            index += 1
+        while index < len(lines) and not lines[index].strip():
+            index += 1
+    return index if index < len(lines) else None
+
+
 def cartesian_charge_index(lines: list[str]) -> int | None:
-    # A title (even a pair of numbers) ends at a blank line. The state
-    # record for an explicit Cartesian molecule must be followed by atoms.
-    return next(
-        (index for index, line in enumerate(lines[:-1]) if
-         re.fullmatch(r"\s*[+-]?\d+\s+\d+\s*", line) and lines[index + 1].strip()),
-        None,
-    )
+    index = _molecule_start(lines)
+    if (index is not None and index + 1 < len(lines) and lines[index + 1].strip()
+            and re.fullmatch(r"\s*[+-]?[0-9]{1,16}\s+[0-9]{1,16}\s*", lines[index])):
+        return index
+    return None
 
 
 def gaussian_cartesian_atom_count(text: str) -> int:
@@ -1705,6 +1844,9 @@ def _failure_summary(parsed: JsonDict) -> JsonDict:
     progress = parsed.get("family_evidence", {}).get("scan_progress")
     return {
         **({"scan_progress": progress} if progress else {}),
+        **({"invalid_printed_state": True} if parsed.get("invalid_printed_state") else {}),
+        **({"charge": parsed["charge"], "multiplicity": parsed["multiplicity"]}
+           if parsed.get("charge") is not None else {}),
         "failure_class": parsed["failure_class"],
         "markers": parsed["error_markers"],
         "last_entered_link": parsed["last_entered_link"],
@@ -1823,13 +1965,14 @@ def render_recovery_input(arguments: JsonDict) -> JsonDict:
     # route suffixes. Those require their own explicit inputs and renderers.
     if plan["failure_class"] != "scf_convergence":
         return review("gaussian_recovery_requires_review")
-    if (
-        not _optional_string(arguments.get("coordinates"))
-        or type(arguments.get("charge")) is not int
-        or type(arguments.get("multiplicity")) is not int
-        or arguments["multiplicity"] < 1
-    ):
+    if not _optional_string(arguments.get("coordinates")):
         return review("gaussian_recovery_requires_explicit_geometry_and_state")
+    try:
+        requested_state = explicit_state(arguments)
+    except ValueError:
+        return review("gaussian_recovery_requires_explicit_geometry_and_state")
+    if plan.get("invalid_printed_state") or ("charge" in plan and requested_state != explicit_state(plan)):
+        return review("gaussian_recovery_parent_state_mismatch")
     if (
         arguments.get("raw_text") or arguments.get("sections") or arguments.get("extra_route")
         or not (arguments.get("route") or (arguments.get("method") and arguments.get("basis")))

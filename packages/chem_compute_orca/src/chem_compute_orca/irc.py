@@ -18,6 +18,7 @@ from .results import (
     electronic_route,
     final_energy_records,
     negative_rotational_entropy,
+    printed_state_values,
     printed_symmetry_number,
     printed_vibrations,
     thermal_records,
@@ -261,10 +262,11 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
         raise ValueError(role + "_orca_termination_or_layer_invalid")
     state = []
     for label in ("Total Charge", "Multiplicity"):
-        values = set(re.findall(rf"(?im)^[ \t]*{label}[^\n]*?\.\.+\s*(-?\d+)\s*$", segment))
-        if len(values) != 1:
+        values = printed_state_values(segment, label, 1 if label == "Multiplicity" else None)
+        value = next(iter(values), None)
+        if len(values) != 1 or value is None:
             raise ValueError(role + "_state_missing_or_mixed")
-        state.append(int(values.pop()))
+        state.append(value)
     frames = []
     headers = list(ANGSTROM_TABLE.finditer(segment))
     if role in ("forward", "reverse"):

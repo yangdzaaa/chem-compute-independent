@@ -7,6 +7,7 @@ import json
 import math
 import posixpath
 import re
+import sys
 from collections.abc import Callable
 from decimal import Decimal, InvalidOperation
 from itertools import combinations
@@ -18,6 +19,7 @@ from chem_compute_core.project_structure_declarations import (
     XYZ_COORDINATE_KEYS,
     XYZ_UNIT_KEYS,
 )
+from chem_compute_gaussian.state_values import explicit_state, state_integer
 from chem_mcp_shared import JsonDict, ToolSpec, object_schema
 
 from servers.gaussian_toolkit_runtime import toolkit
@@ -133,6 +135,10 @@ class _Sources:
 
     def record(self, spec: JsonDict) -> JsonDict:
         engine, index = spec["engine"], spec.get("segment_index")
+        # bool hashes exactly like job index 0/1. Validate before consulting
+        # the per-call segment cache, not just on a cache miss.
+        if index is not None and type(index) is not int:
+            raise ValueError("invalid_segment_index")
         raw, digest = self.read(spec["path"], spec.get("sha256"))
         bounds = self.bounds.get((engine, digest))
         text = None
@@ -271,9 +277,12 @@ def _xyz_evidence(comment: str) -> JsonDict:
     for key in ("charge", "multiplicity"):
         if key in fields:
             integral = re.fullmatch(r"([+-]?[0-9]+)(?:\.0+)?", fields[key])
-            if not integral or (key == "multiplicity" and int(integral[1]) < 1):
+            if not integral:
                 raise ValueError("invalid_xyz_" + key)
-            result[key] = int(integral[1])
+            try:
+                result[key] = state_integer(integral[1], key)
+            except ValueError as exc:
+                raise ValueError("invalid_xyz_" + key) from exc
     if "native_ensemble_sha256" in fields:
         # Older native exports also contain ASE tags such as (conda-forge)=T.
         # Only our indexed native frames define spin as a multiplicity.
@@ -285,7 +294,7 @@ def _xyz_evidence(comment: str) -> JsonDict:
         if "spin" in fields:
             if not re.fullmatch(r"[1-9][0-9]*", fields["spin"]):
                 raise ValueError("invalid_xyz_multiplicity")
-            spin = int(fields["spin"])
+            spin = state_integer(fields["spin"], "multiplicity")
             if result.get("multiplicity", spin) != spin:
                 raise ValueError("conflicting_native_multiplicity")
             result["multiplicity"] = spin
@@ -500,6 +509,10 @@ def _distance(numbers: list[int], left: list[list[float]], right: list[list[floa
     return distance
 
 
+def _valid_tolerance(value: object) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool) and 0 <= value <= sys.float_info.max
+
+
 def _evaluate(
     spec: JsonDict, candidate: JsonDict, targets: dict[int, int], sources: _Sources,
     geometry: tuple[list[int], list[list[float]]], options: JsonDict,
@@ -553,13 +566,14 @@ def _evaluate(
             issues.append("frequency_evidence_incomplete")
     if spec["role"] == "scan_endpoint":
         endpoint = record.get("scan_endpoint") or {}
-        if not spec.get("scan_points") or endpoint.get("point") != spec["scan_points"]:
+        if (type(spec.get("scan_points")) is not int or spec["scan_points"] < 1
+                or endpoint.get("point") != spec["scan_points"]):
             issues.append("scan_endpoint_count_unverified")
         elif endpoint.get("energy_hartree") is not None:
             tolerance = spec.get("scan_energy_tolerance_hartree", 0)
             residual = abs(endpoint["energy_hartree"] - record["energy_hartree"])
             row["scan_energy_residual_hartree"] = residual
-            if not math.isfinite(tolerance) or residual > tolerance:
+            if not _valid_tolerance(tolerance) or residual > tolerance:
                 issues.append("scan_endpoint_energy_mismatch")
     try:
         row["electronic_keywords"] = _model(record, options["model"])
@@ -588,6 +602,9 @@ def _bind_checkpoint(
     if spec["engine"] != "gaussian" or not spec.get("sha256"):
         raise ValueError("checkpoint_requires_pinned_gaussian_log")
     proof = spec["checkpoint_evidence"]
+    tolerance = proof.get("energy_tolerance_hartree")
+    if not _valid_tolerance(tolerance):
+        raise ValueError("checkpoint_invalid_tolerance")
     root = sources.root
     paths = root / proof["chk_path"], root / proof["fchk_path"], root / spec["path"]
     if any(not _resolve(p).is_relative_to(root) for p in paths):
@@ -630,11 +647,18 @@ def _candidate(
     item: JsonDict, sources: _Sources, geometry: tuple[list[int], list[list[float]]], options: JsonDict,
 ) -> JsonDict:
     numbers = geometry[0]
-    n = sum(numbers) - item["charge"]
+    try:
+        charge, mult = explicit_state(item)
+    except ValueError as exc:
+        return dict(id=item["id"], charge=None, multiplicity=None, electron_count=None,
+                    electron_compatible=False, blockers=[str(exc)], status="incompatible")
+    item = dict(item, charge=charge, multiplicity=mult)
+    n = sum(numbers) - charge
     count_check = toolkit.audit_charge_multiplicity({**item, "electron_count": n})
     issues = list(count_check["blockers"])
     sites = item.get("local_spins", [])
-    targets = {s["atom"]: s["sign"] for s in sites}
+    targets = {s["atom"]: s["sign"] for s in sites if isinstance(s, dict)
+               and type(s.get("atom")) is int and type(s.get("sign")) is int and s["sign"] in (-1, 0, 1)}
     if len(targets) != len(sites) or any(not 0 <= i < len(numbers) for i in targets):
         issues.append("local_spin_indices_invalid")
     row = dict(id=item["id"], charge=item["charge"], multiplicity=item["multiplicity"],
@@ -771,6 +795,8 @@ def _pair(
     distances: dict[tuple[int, int], float],
 ) -> JsonDict:
     pair = {"left": a["id"], "right": b["id"]}
+    if a["charge"] is None or b["charge"] is None:
+        return {**pair, "reason": "state_not_verified"}
     if a["charge"] != b["charge"]:
         return {**pair, "reason": "different_charge_requires_electron_reservoir"}
     if a["status"] != "verified" or b["status"] != "verified":
@@ -818,9 +844,9 @@ def compare_states(arguments: JsonDict) -> JsonDict:
         items = arguments["candidates"]
         if len({item["id"] for item in items}) != len(items):
             raise ValueError("duplicate_state_id")
-        if not all(math.isfinite(arguments.get(k, 0)) for k in (
+        if not all(_valid_tolerance(arguments.get(k, 0)) for k in (
             "spin_tolerance", "local_spin_threshold", "max_rmsd_angstrom",
-        )):
+        )) or arguments.get("local_spin_threshold") == 0:
             raise ValueError("invalid_state_tolerance")
         rows = [_candidate(item, sources, geometry, arguments) for item in items]
         distances: dict[tuple[int, int], float] = {}

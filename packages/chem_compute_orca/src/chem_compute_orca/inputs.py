@@ -14,10 +14,19 @@ from typing import Any
 NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][-+]?\d+)?"
 ATOM = re.compile(rf"^\s*([A-Za-z]{{1,2}})\s+({NUMBER})\s+({NUMBER})\s+({NUMBER})\s*(?:#.*)?$")
 GEOMETRY = re.compile(
-    r"^[ \t]*\*[ \t]*(xyzfile|xyz)[ \t]+([+-]?\d+)[ \t]+([1-9]\d*)(?=\s|$)([^\r\n]*)",
+    r"^[ \t]*\*[ \t]*(xyzfile|xyz)[ \t]+([+-]?[0-9]{1,16})[ \t]+([1-9][0-9]{0,15})(?=\s|$)([^\r\n]*)",
     re.M | re.I,
 )
 PAL_SHORTHAND = re.compile(r"(?<!\S)PAL(\d+)(?=\s|$)", re.I)
+
+
+def state_value(value: object, *, minimum: int | None = None) -> int | None:
+    """Require an exact integer label before any formatting or comparison."""
+    if isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]{1,16}", value.strip()):
+        value = int(value)
+    if type(value) is not int or abs(value) >= 2**53 or (minimum is not None and value < minimum):
+        return None
+    return value
 
 
 def printed_number(raw: str) -> float:
@@ -51,9 +60,15 @@ def conformer_input(candidate: dict[str, Any], settings: dict[str, Any]) -> str:
     cores, memory = settings["nprocs"], settings["maxcore_mb"]
     if any(type(v) is not int or v < 1 for v in (cores, memory)):
         raise ValueError("positive_orca_resources_required")
+    charge = state_value(candidate.get("charge"))
+    mult = state_value(candidate.get("multiplicity"), minimum=1)
+    if charge is None or mult is None:
+        raise ValueError("invalid_orca_charge_or_multiplicity")
+    if "spin_multiplicity" in candidate and state_value(candidate["spin_multiplicity"]) != mult:
+        raise ValueError("conflicting_spin_multiplicity")
     text = (
         f"! {settings['keywords']}\n%pal nprocs {cores} end\n%maxcore {memory}\n"
-        f"# {candidate['candidate_id']}\n* xyz {candidate['charge']} {candidate['multiplicity']}\n"
+        f"# {candidate['candidate_id']}\n* xyz {charge} {mult}\n"
         f"{candidate['coordinates']}\n*\n"
     )
     audit = audit_input(text)
@@ -128,7 +143,10 @@ def inspect_input(text: str, *, external_atom_count: int | None = None) -> dict[
     blockers = []
     if not keywords:
         blockers.append("orca_explicit_keywords_required")
-    if len(geometries) != 1:
+    # Count malformed declarations too. A valid sibling must not hide a
+    # second xyz/xyzfile block with an unparseable charge or multiplicity.
+    headers = re.findall(r"(?im)^[ \t]*\*[ \t]*xyz(?:file)?\b", visible)
+    if len(geometries) != 1 or len(headers) != 1:
         blockers.append("orca_one_explicit_xyz_geometry_required")
     if re.search(r"\$(?:new_job|compound)\b", visible, re.I):
         blockers.append("orca_multiple_jobs_require_separate_tasks")
@@ -145,7 +163,11 @@ def inspect_input(text: str, *, external_atom_count: int | None = None) -> dict[
     cores = int(nprocs[0][1]) if nprocs else int(shorthand[0]) if shorthand else 1
     if (pal and not nprocs) or cores < 1:
         blockers.append("orca_nprocs_invalid")
-    geometry = geometries[0] if len(geometries) == 1 else None
+    geometry = geometries[0] if len(geometries) == len(headers) == 1 else None
+    charge = state_value(geometry[2]) if geometry else None
+    multiplicity = state_value(geometry[3], minimum=1) if geometry else None
+    if geometry and (charge is None or multiplicity is None):
+        blockers.append("invalid_orca_charge_or_multiplicity")
     atoms = []
     rows = []
     dependencies = []
@@ -222,8 +244,8 @@ def inspect_input(text: str, *, external_atom_count: int | None = None) -> dict[
         "maxcore_matches": maxcore,
         "nprocs": cores,
         "maxcore_mb": int(maxcore[0][1]) if len(maxcore) == 1 else None,
-        "charge": int(geometry[2]) if geometry else None,
-        "multiplicity": int(geometry[3]) if geometry else None,
+        "charge": charge,
+        "multiplicity": multiplicity,
         "atoms": atoms,
         "atom_rows": rows,
         "dependencies": list(dict.fromkeys(dependencies)),
