@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import stat
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from chem_compute_core.transport_observation import (
     TransportPathObservation,
     TransportPathStatus,
 )
+from chem_compute_ops.remote_observation import complete_remote_receipt, scheduler_transport_matches
 from chem_mcp_shared import (
     REMOTE_PROJECT_ROOT,
     JsonDict,
@@ -97,19 +99,24 @@ def remote_tail_scheduler_logs(
     return result
 
 
+def _cancel_directory(workdir: str) -> bool:
+    return (workdir.startswith("/") and bool(workdir.rstrip("/"))
+            and ".." not in workdir.split("/") and not re.search(r"[\r\n\0]", workdir))
+
+
 def guarded_scancel(args: list[str], workdir: str) -> str | None:
     """Check each exact allocation and physical directory in the same SSH request."""
     from chem_compute_ops.project_task_actions import cancellation_scope_guard
 
     options, jobs = [], []
     for arg in args:
-        if re.fullmatch(r"[0-9]{1,20}(?:_[0-9]{1,20})?", arg):
+        if re.fullmatch(r"[1-9][0-9]{0,19}(?:_(?:0|[1-9][0-9]{0,19}))?", arg):
             jobs.append(arg)
         elif re.fullmatch(r"--(?:user|name|state|partition|signal)=[\w.-]+", arg):
             options.append(arg)
         elif arg != "--":
             return None
-    if not jobs or len(set(jobs)) != len(jobs) or not workdir.startswith("/"):
+    if not jobs or len(set(jobs)) != len(jobs) or not _cancel_directory(workdir):
         return None
     lines = [
         "set -eu", "unset SLURM_CLUSTERS", "export LC_ALL=C",
@@ -175,11 +182,54 @@ def guarded_qdel(args: list[str], workdir: str, created: str) -> str | None:
     if (
         len(args) != 1
         or not re.fullmatch(r"[1-9][0-9]{0,19}(?:\.[A-Za-z0-9_-]+)+", args[0])
-        or not workdir.startswith("/") or workdir == "/"
+        or not _cancel_directory(workdir)
         or not re.fullmatch(r"[A-Za-z]{3} [A-Za-z]{3} [ 0-9][0-9] \d\d:\d\d:\d\d \d{4}", created)
     ):
         return None
     return quote_linux_args(["python3", "-I", "-c", _PBS_CANCEL, args[0], workdir, created])
+
+
+def _cancel_result(result: JsonDict, jobs: list[str], scheduler_command: str, target: str) -> JsonDict:
+    """A successful cancel request does not establish the allocation's terminal state."""
+    if not isinstance(result, dict):
+        result = {"status": "unknown", "blockers": ["cancel_receipt_missing"]}
+    if result.get("status") == "BLOCK" and result.get("remote_scheduler_mutation_executed") is False:
+        return result
+    markers = {"PBS_CANCEL_IDENTITY_UNCONFIRMED"} if scheduler_command == "qdel" else {
+        "CANCEL_DIRECTORY_UNCONFIRMED", "JOB_OWNER_OR_WORKDIR_MISMATCH",
+        "SCHEDULER_ALLOCATION_UNCONFIRMED", "FEDERATED_CANCEL_SCOPE_UNVERIFIED",
+    }
+    stderr = str(result.get("stderr") or "")
+    if (
+        result.get("status") == "failed" and type(result.get("exit_code")) is int
+        and result["exit_code"] == 65 and stderr.strip() in markers
+        and scheduler_transport_matches(result, target)
+        and not any(result.get(k) for k in (
+            "stdout", "stdout_truncated", "stderr_truncated", "timed_out", "failure_class",
+            "scheduler_request_sent", "scheduler_accepted", "remote_scheduler_mutation_executed",
+        ))
+    ):
+        return {**result, "status": "BLOCK", "blockers": ["scheduler_cancel_identity_unverified"],
+                "remote_scheduler_mutation_executed": False}
+    response = {**result, "scheduler_terminal_confirmed": False, "retry_permitted": False, "next_action": "reconcile"}
+    if (
+        complete_remote_receipt(result, require_exit_code=False)
+        and scheduler_transport_matches(result, target)
+        and all(result.get(k, True) is True for k in (
+            "scheduler_request_sent", "scheduler_accepted", "remote_scheduler_mutation_executed",
+        ))
+        and all(k not in result or [str(result[k])] == jobs for k in ("job_id", "scheduler_job_id"))
+        and ("job_ids" not in result or (
+            isinstance(result["job_ids"], list) and sorted(map(str, result["job_ids"])) == sorted(jobs)
+        ))
+        and not re.search(r"^\s*(?:scancel|qdel):\s*(?!warning\b)\S", stderr, re.I | re.M)
+    ):
+        if "exit_code" in result:
+            return response
+        # Keep the legacy process status without confirming receipt of the request.
+        return {**response, "remote_scheduler_mutation_executed": None, "blockers": ["cancel_exit_code_missing"]}
+    return {**response, "status": "unknown", "remote_scheduler_mutation_executed": None,
+            "blockers": result.get("blockers") or ["cancel_receipt_unconfirmed"]}
 
 
 def remote_scheduler(arguments: JsonDict, *, process_executor, remote_executor) -> JsonDict:
@@ -304,17 +354,13 @@ def remote_scheduler(arguments: JsonDict, *, process_executor, remote_executor) 
             side_effect_level=side_effect_level,
         )
 
+    if scheduler_command in mutation_commands:
+        try:
+            result = execute(args)
+        except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+            result = {"status": "unknown", "failure_class": type(error).__name__}
+        return _cancel_result(result, [a for a in args if not a.startswith("-")], scheduler_command, target)
     result = execute(args)
-    if scheduler_command in mutation_commands and not isinstance(result, dict):
-        return {"status": "unknown", "blockers": ["cancel_receipt_missing"]}
-    if scheduler_command in mutation_commands and result.get("exit_code") == 65 and any(
-        reason in str(result.get("stderr")) for reason in (
-            "CANCEL_DIRECTORY_UNCONFIRMED", "JOB_OWNER_OR_WORKDIR_MISMATCH",
-            "PBS_CANCEL_IDENTITY_UNCONFIRMED",
-        )
-    ):
-        return {**result, "status": "BLOCK", "blockers": ["scheduler_cancel_identity_unverified"],
-                "remote_scheduler_mutation_executed": False}
     if scheduler_command != "sstat":
         return result
     has_alloc_cpus = not (

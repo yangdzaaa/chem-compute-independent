@@ -7,10 +7,16 @@ import os
 import re
 import tempfile
 import uuid
+from functools import partial
 from pathlib import Path, PurePosixPath
 
 from chem_compute_core.project_engine import clock_duration_seconds
-from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES, workdir_conflict_reason
+from chem_compute_core.slurm_queue import (
+    SLURM_CLUSTER_SUFFIX,
+    SLURM_JOB_NUMBER,
+    SLURM_TERMINAL_STATES,
+    workdir_conflict_reason,
+)
 from chem_compute_gaussian.input_validation import _input_checks as _input_checks
 from chem_compute_gaussian.input_validation import _memory_mb as _memory_mb
 from chem_compute_gaussian.input_validation import slurm_memory
@@ -21,7 +27,16 @@ from chem_compute_ops.job_execution import (
     submit_job_script,
 )
 from chem_compute_ops.project_authorization_scope import is_unlimited_slurm_time
-from chem_compute_ops.remote_observation import complete_remote_receipt
+from chem_compute_ops.remote_observation import (
+    complete_remote_receipt,
+    dispatch_may_have_started,
+    record_scheduler_event,
+    run_observation,
+    scheduler_receipt_conflict,
+    scheduler_transport_matches,
+    submission_guard_rejection,
+    unconfirmed_job_ids,
+)
 from chem_mcp_shared import JsonDict, fetch_remote_file_snapshot, run_remote_process
 
 from servers import gaussian, remote_cluster
@@ -105,6 +120,54 @@ def gaussian_request_blockers(arguments: JsonDict) -> list[str]:
     return blockers
 
 
+def _parsable_job_id(text: str) -> str | None:
+    match = re.fullmatch(f"({SLURM_JOB_NUMBER}){SLURM_CLUSTER_SUFFIX}", text.strip())
+    return match[1] if match else None
+
+
+def _reconcile_submission(submission: JsonDict, target: str) -> JsonDict:
+    """Validate the parsable sbatch reply before binding an execution record."""
+    if not isinstance(submission, dict):
+        submission = {"failure_class": "submission_receipt_missing"}
+    execution = submission.get("execution")
+    job_id = str(submission.get("job_id") or "")
+    if submission.get("status") == "blocked" and not dispatch_may_have_started(submission) and (
+        "execution" not in submission or (
+            isinstance(execution, dict)
+            and (reason := submission_guard_rejection(execution, target))
+            and submission.get("blockers") == [reason]
+        )
+    ):
+        return submission
+    raw = execution if isinstance(execution, dict) else {}
+    stdout = str(raw.get("stdout") or "")
+    observed = _parsable_job_id(stdout)
+    # Legacy projected results can omit execution. When supplied it must be
+    # a complete, matching process receipt, not merely a plausible stdout.
+    if (
+        submission.get("status") == "submitted" and submission.get("submission_performed") is True
+        and re.fullmatch(SLURM_JOB_NUMBER, job_id) and not scheduler_receipt_conflict(submission, job_id, target)
+        and ("execution" not in submission or (
+            observed == job_id and complete_remote_receipt(execution)
+            and not scheduler_receipt_conflict(execution, job_id, target)
+        ))
+    ):
+        return {**submission, "resubmission_permitted": False, "retry_permitted": False}
+    hints = unconfirmed_job_ids(raw, *(_parsable_job_id(line) for line in stdout.splitlines()))
+    metadata = {
+        k: v for k, v in submission.items()
+        if k not in ("scheduler_job_id", "scheduler_accepted", "scheduler_request_sent", "target",
+                     "scheduler_submission_confirmed")
+    }
+    return {
+        **metadata, "status": "uncertain", "submission_uncertain": True, "submission_performed": False,
+        "scheduler_submit_outcome_known": False, "submission_attempted": True,
+        "job_id": None, "job_ids": [], "unconfirmed_job_ids": unconfirmed_job_ids(submission, *hints),
+        "next_action": "reconcile", "retry_permitted": False, "resubmission_permitted": False,
+        "can_submit": False, "blockers": submission.get("blockers") or ["scheduler_receipt_unconfirmed"],
+    }
+
+
 def submit_gaussian_job(arguments: JsonDict) -> JsonDict:
     """Preview or submit a single, fresh Gaussian input without research paperwork."""
     dry_run = arguments.get("dry_run", True)
@@ -178,7 +241,8 @@ def submit_gaussian_job(arguments: JsonDict) -> JsonDict:
         )
         result["input_readback"] = fetched
         path = Path(temp) / name
-        if fetched.get("status") != "completed" or not path.is_file():
+        if (not isinstance(fetched, dict) or not complete_remote_receipt(fetched, require_exit_code=False)
+                or not scheduler_transport_matches(fetched, target) or not path.is_file()):
             blockers.append("gaussian_input_readback_failed")
             return result
         raw = path.read_bytes()
@@ -204,10 +268,14 @@ def submit_gaussian_job(arguments: JsonDict) -> JsonDict:
     queue = remote_cluster.remote_slurm_queue({"target": target})
     result["queue"] = queue
     if (
-        not complete_remote_receipt(queue.get("execution") or {}, require_exit_code=False)
+        not isinstance(queue, dict) or not isinstance(queue.get("execution"), dict)
+        or not scheduler_transport_matches(queue, target)
+        or not complete_remote_receipt(queue["execution"], require_exit_code=False)
+        or not scheduler_transport_matches(queue["execution"], target)
         or queue.get("status", "ok") not in {"ok", "no_jobs"}
         or queue.get("completeness", "complete") != "complete"
         or not isinstance(queue.get("jobs"), list)
+        or any(not isinstance(row, dict) for row in queue["jobs"])
     ):
         blockers.append("scheduler_observation_failed")
     else:
@@ -287,12 +355,13 @@ def submit_gaussian_job(arguments: JsonDict) -> JsonDict:
                 "resources": resources,
                 "run_id": str(arguments.get("run_id") or f"gaussian.submit.{uuid.uuid4().hex}"),
             }
-            started = {"status": "ok"} if execution_record_args is None else record_project_execution(
+            started = {"status": "ok"} if execution_record_args is None else record_scheduler_event(
+                record_project_execution,
                 {**execution_record_args, "event": "started", "status": "started"})
             if started.get("status") != "ok":
                 result["authorization"] = started
                 blockers.extend(started.get("blockers") or ["project_lease_required"])
-                result.update({"status": "BLOCK", "can_submit": False})
+                result.update(status="BLOCK", can_submit=False, scheduler_request_sent=False)
                 return result
         try:
             submission = submit_job_script(
@@ -307,25 +376,17 @@ def submit_gaussian_job(arguments: JsonDict) -> JsonDict:
                 maximum_project_nodes=(authorization.get("resource_limits") or {}).get("max_concurrent_nodes"),
                 requested_nodes=int(resources.get("nodes", 1)),
                 timeout_seconds=int(arguments.get("timeout_seconds") or 120),
-                executor=run_remote_process,
+                executor=partial(run_observation, run_remote_process, job_id_parser=_parsable_job_id),
             )
-        except Exception as error:
-            if execution_record_args is not None:
-                record_project_execution(
-                    {
-                        **execution_record_args,
-                        "event": "failed",
-                        "status": "failed",
-                        "result_summary": f"submission_error:{type(error).__name__}",
-                    }
-                )
-            raise
+        except (OSError, RuntimeError, UnicodeError) as error:
+            submission = {"status": "uncertain", "submission_uncertain": True,
+                          "failure_class": type(error).__name__}
+        submission = _reconcile_submission(submission, target)
         result.update(submission)
         if execution_record_args is not None:
             event = "completed" if submission.get("submission_performed") else "failed"
-            from chem_compute_ops.project_authorization_records import record_scheduler_outcome
-
-            result["execution_record"] = record_scheduler_outcome(record_project_execution,
+            result["execution_record"] = record_scheduler_event(
+                record_project_execution,
                 {
                     **execution_record_args,
                     "event": event,
@@ -334,7 +395,14 @@ def submit_gaussian_job(arguments: JsonDict) -> JsonDict:
                     "job_ids": submission.get("job_ids") or (
                         [str(submission["job_id"])] if submission.get("job_id") else []
                     ),
-                    "result_summary": submission.get("status"),
+                    "result_summary": ("reconcile:" + ",".join(submission["unconfirmed_job_ids"])
+                                       if submission.get("submission_uncertain") else submission.get("status")),
                 }
             )
+            if result["execution_record"].get("status") != "ok":
+                result.update(persistence_status="failed", retry_permitted=False,
+                              resubmission_permitted=False, next_action="reconcile", can_submit=False)
+                result["blockers"] = [*result.get("blockers", []), "gaussian_execution_record_failed"]
+                if submission.get("submission_performed"):
+                    result.update(status="REVIEW", scheduler_accepted=True)
     return result

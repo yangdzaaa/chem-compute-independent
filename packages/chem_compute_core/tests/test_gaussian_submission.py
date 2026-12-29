@@ -394,7 +394,7 @@ def test_gaussian_job_start_rechecks_inputs_and_scratch(submission_case, monkeyp
     module, args, workdir = submission_case
     args["dry_run"] = False
     monkeypatch.setattr(
-        module, "run_remote_process", lambda **k: {"status": "completed", "stdout": "1234\n"}
+        module, "run_remote_process", lambda **k: {"status": "completed", "exit_code": 0, "stdout": "1234\n"}
     )
     result = module.submit_gaussian_job(args)
     assert result["submission_performed"]
