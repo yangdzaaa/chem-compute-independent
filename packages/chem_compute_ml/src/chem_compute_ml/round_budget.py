@@ -7,6 +7,8 @@ from typing import Annotated, Any, Literal
 from chem_compute_core.durable_state import durable_state_payload_sha256
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
+from chem_compute_ml.target_units import validate_prediction_pool
+
 Ref = Annotated[str, Field(min_length=1, max_length=512, pattern=r"^\S(?:[^\n\r]*\S)?$")]
 Units = Annotated[StrictInt, Field(ge=0)]
 
@@ -46,7 +48,7 @@ class _Stability(_Model):
 class _Objective(_Model):
     """Compare like-unit predictions, using acquisition order to break ties."""
     target_column: Ref
-    unit: Ref
+    unit: Ref = Field(description="Same scale as the target and predictions, no implicit conversion.")
     mode: Literal["minimize", "maximize", "target", "interval"]
     value: float | None = None
     lower: float | None = None
@@ -123,12 +125,20 @@ class RoundDecision(_Model):
 def select_round(
     budget: RoundBudget, ranked: list[dict[str, Any]], top_k: int, metrics: dict[str, float],
     *, target_column: str, metric_directions: dict[str, str], uncertainty_field: str,
+    model_unit: str | None = None,
 ) -> tuple[list[dict[str, Any]], RoundDecision]:
     """Greedy in the requested acquisition order, skipping unavailable or unaffordable rows."""
     refs = {item["candidate_ref"] for item in ranked}
     costs = budget.candidates
     if refs != costs.keys() or not set(budget.exclude_candidates) <= refs:
         raise ValueError("costs must cover the exact candidate pool and exclusions must belong to it")
+    if budget.objective:
+        if budget.objective.target_column != target_column:
+            raise ValueError("round objective must match the model output target")
+        validate_prediction_pool(
+            ranked, target_column=target_column, model_unit=model_unit,
+            metrics=metrics, objective_unit=budget.objective.unit,
+        )
     available = max(0, budget.total - budget.spent - budget.reserved)
     known = set(budget.known_parent_refs)
     held_out = set(budget.held_out_parent_refs)
@@ -137,7 +147,15 @@ def select_round(
     eligible = []
     for row in ranked:
         ref = row["candidate_ref"]
-        if costs[ref].parent_ref in held_out:
+        parent = costs[ref].parent_ref
+        # Imported pools keep their declared identities under identity_refs.
+        # A budget must not rename a protected family to make it eligible.
+        identities = row.get("identity_refs")
+        if row.get("parent_ref", parent) != parent or (
+            isinstance(identities, dict) and identities.get("parent_ref", parent) != parent
+        ):
+            raise ValueError("round budget parent_ref disagrees with candidate identity")
+        if parent in held_out:
             skipped["held_out"] = skipped.get("held_out", 0) + 1
         elif ref in excluded:
             skipped["excluded"] = skipped.get("excluded", 0) + 1
@@ -145,8 +163,6 @@ def select_round(
             eligible.append(row)
 
     if budget.objective:
-        if budget.objective.target_column != target_column:
-            raise ValueError("round objective must match the model output target")
         priorities = []
         for row in eligible:
             priority = budget.objective.priority(row, uncertainty_field)

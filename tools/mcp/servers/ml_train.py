@@ -292,7 +292,10 @@ def tools() -> list[ToolSpec]:
                 "snapshot without training, inference, saving or queueing tasks. "
                 "request contains bridge parameters without training_preview; it is derived here. "
                 "Optional request.round_budget limits cost and new parents, excludes held-out groups "
-                "and can rank by prediction target. Check snapshot.bridge.round_decision.stop_reason "
+                "and can rank by prediction target. Match objective.unit to target_spec.unit, "
+                "model_output_contract.target_unit, imported target_unit or each candidate_scores[].unit. "
+                "No implicit conversion. Resource and acquisition score units are separate. "
+                "Check snapshot.bridge.round_decision.stop_reason "
                 "before proposing work. Costs and independent confirmation are caller-reported. "
                 "Explicit artifact_read_root admits historical model/prediction files, never sources/pools."
             ),

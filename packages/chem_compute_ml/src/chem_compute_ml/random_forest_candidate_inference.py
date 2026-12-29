@@ -42,6 +42,7 @@ from chem_compute_ml.random_forest_restore import (
     _restore_verified_context,
 )
 from chem_compute_ml.random_forest_validation import _canonical
+from chem_compute_ml.target_units import prediction_unit, target_unit
 from chem_compute_ml.training_manifest import load_ml_training_manifest
 
 
@@ -160,9 +161,11 @@ def _prepare_pool(
     recipe = snapshot.feature_recipe
     pool = _candidate_pool(request, snapshot)
     manifest = recovered.document.spec.training_request.manifest.request
-    declared_unit = manifest.training_preparation.input_preview.target_spec.get("unit")
-    if declared_unit is not None and declared_unit != request.target_unit:
-        raise ValueError("candidate inference target unit disagrees with original target_spec")
+    preparation = manifest.training_preparation
+    declared_unit = prediction_unit(
+        preparation.input_preview.target_spec, preparation.model_output_contract.target_unit
+    )
+    target_unit(request.target_unit, declared_unit)
     count = manifest.parameters["n_estimators"]
     if (
         not pool
