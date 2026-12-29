@@ -94,11 +94,18 @@ description: Use for electrocatalysis, electrode potentials, adsorption energies
 
 每个候选单独调用，读取本例 ΔE = −0.05 eV、ΔG = −0.01 eV 和 `state_checks`。有 `static_sources` 时，入口和回放都要复算吸附态减裸表面加有符号参考项。任一来源明确标注 `scf_converged=false`、能量单位冲突或总和不符时，回到该构型的原始电子能及其日志重新核对。
 
+参照项若带 `state_id`，应与化学计量和 `references` 中的键一致，例如 `H2`。保留各分项声明的 `method_version` 和 `energy_reference`。对同一帧核对原始能量、设置、原子顺序和约束。不同体系不能靠更换标签或混用 TOTEN 与 σ→0 能量对齐。
+
 复用时，`status` 描述这条能量来源本身。历史分项没有状态字段时保留原有核算方式。明确标为 `cancelled`、`nonconverged`、`not_converged`、`pending`、`running` 或 `unknown` 的来源不能参与计算。检查 `scientific_assessment`、`numerical_convergence`、`summary` 和 `electronic` 中互相矛盾的记录，外层成功不抵消内层失败。静态计算可有 `ionic=null`，弛豫的数值评估还需确认离子收敛。独立重算的调度快照与旧结果分开保存，不用新作业状态改写旧能量。只有能明确追溯到原结构、原输出和原方法的量才能继续复用。
 
 复验时在上例 `static_sources.references.H2` 内加入 `"scientific_assessment":{"status":"accepted","electronic":{"scf_converged":false}}`，应返回 `blocked`，缺失能量不填零。回到原始记录核查，换回完整有效的同级参考后重新计算。普通 CHE 能级图缺少必需态时整图不可用。下方 `peroxide-paths` 示例若仅将 OOH* 的来源状态改为 `pending`，应返回 `partial`，查看 `unavailable_states` 和各路径的 `status`。涉及 OOH* 的路径不再给出限制电位，独立可用的能级仍保留。
 
-裸总能可作为独立观测保留。吸附态、裸表面或参考分子的来源若明确不再保留原物种身份，不能以旧标签计算吸附自由能。核对同一来源时，`total_energy` 对照 `total_energy_ev`，`e_0_energy` 对照 `energy_sigma0_ev`。两种能量可有差异，同一分项求和须统一定义。
+把当前采用的回执放在 `energy_source`，已有的非空来源名称也可保留。数值核验覆盖该回执的 `electronic_cycles`、`summary` 和 `numerical_evidence`。已结束的一次重试若仍有 `last_cycle_converged=false` 或 `all_cycles_converged=false`，不可只凭外层 `completed` 沿用。更早的独立尝试留在历史中，不能把它的状态复制进当前回执。对 `adsorption-backfill` 的 H* 加入 `"energy_source":{"status":"failed"}`，应得到 `blocked`。恢复原例只在确认输入、方法、原始输出和构型一致后进行。
+
+弛豫要核实末轮完整力表和活动自由度上的最大力。负 EDIFFG 对应的力必须严格小于阈值。例如活动最大力 0.04 eV/Å、阈值 0.05 eV/Å，力比为 0.8。固定原子上的较大力不替代活动力。标为 `last_complete_step_only` 的旧力表或未达标的终步不能证明收敛。静态单点不要求满足弛豫力阈值。
+同一末帧的阈值和力可能分别位于评估主记录、`summary` 和 `numerical_evidence`。同时有 `scientific_spec` 单独声明的活动力上限时，还需满足该上限（可取等号）。保留各自来源，力比按对应阈值核算。
+
+裸总能可作为独立观测保留。吸附态、裸表面或参考分子的来源若明确不再保留原物种身份，不能以旧标签计算吸附自由能。按基底、周期映射和键连证据核对几何变化。弛豫后的真实迁移需按新位点复核，垂直能仍须使用同一几何。核对同一来源时，`total_energy` 对照 `total_energy_ev`，`e_0_energy` 对照 `energy_sigma0_ev`。两种能量可有差异，同一分项求和须统一定义。
 
 先将完整结果作为 `periodic_review` 的 `handoff` 复核，再交给[动力学示例](../chem-reaction-kinetics/SKILL.md) 的 `adsorption-che-grid`。不要在 `g_ev` 再填一次 ΔG。缺势垒时保留自由能及来源，覆盖度和选择性仍未知。只改变电位或 pH 时可复用同一参考态的完整回执。
 

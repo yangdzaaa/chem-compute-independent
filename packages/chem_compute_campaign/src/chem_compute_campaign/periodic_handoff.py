@@ -12,7 +12,12 @@ from typing import Protocol, TypeGuard
 
 import numpy as np
 from ase.io import read
-from chem_compute_core.energy_evidence import energy_evidence_issue, species_metric_issue
+from chem_compute_core.energy_evidence import (
+    energy_evidence_issue,
+    energy_source_layers,
+    same_evidence_value,
+    species_metric_issue,
+)
 
 
 def periodic_plan(selected, settings, result, render):
@@ -493,6 +498,8 @@ def _check_neb_image_path(report: Mapping[str, object]) -> bool:
         not isinstance(images, (list, tuple)) or len(images) < 3
         or any(not isinstance(i, str) or not i.strip() or i.strip() != i for i in images)
         or len(set(images)) != len(images) or transition not in images[1:-1]
+        or (all(i.isdecimal() for i in images)
+            and any(int(right) != int(left) + 1 for left, right in pairwise(images)))
     ):
         raise ValueError("neb_image_path_identity_mismatch")
     if "reaction_coordinates_angstrom" in report:
@@ -531,6 +538,139 @@ def _check_neb_image_path(report: Mapping[str, object]) -> bool:
             raise ValueError("neb_discrete_energy_path_mismatch")
         reference = relative
     return reference is not None
+
+
+def _check_projection_record(row: Mapping[str, object], force: float) -> None:
+    """Recheck the latest OSZICAR row and ranked active atoms, not earlier iterations."""
+    history = row.get("history")
+    if not isinstance(history, list) or not history or not isinstance(history[-1], dict):
+        raise ValueError("neb_band_history_missing")
+    final = history[-1]
+    _check_periodic_flags(final)
+    if type(final.get("step")) is not int or any(
+        not _finite_number(final.get(k)) or final[k] != row[k] for k in ("step", "energy_ev", "optimizer_max_ev_per_ang")
+    ):
+        raise ValueError("neb_band_history_mismatch")
+    atoms = row.get("atoms")
+    if not isinstance(atoms, list) or not atoms:
+        raise ValueError("neb_band_projection_unverified")
+    used: set[int] = set()
+    previous = math.inf
+    for atom in atoms:
+        if not isinstance(atom, dict):
+            raise ValueError("neb_band_projection_unverified")
+        index, projected = atom.get("atom_1based"), atom.get("projected_ev_per_ang")
+        if (type(index) is not int or index < 1 or index in used
+                or not _finite_number(projected) or not 0 <= projected <= previous):
+            raise ValueError("neb_band_projection_unverified")
+        # Same comparison as the standard NEB optimizer reconstruction.
+        if not used and not math.isclose(projected, force, abs_tol=5e-5):
+            raise ValueError("neb_band_projection_mismatch")
+        previous = projected
+        used.add(index)
+
+
+def _check_band_diagnostics(
+    band: object, images: list[str], report: Mapping[str, object],
+) -> int:
+    """Cross-check the standard NEB projection against the same internal TOTEN frames."""
+    if not isinstance(band, dict) or band.get("status") != "ok":
+        raise ValueError("neb_band_incomplete")
+    _check_periodic_flags(band)
+    step, rows = band.get("common_step"), band.get("images")
+    energies = report.get("absolute_energies_ev")
+    if (not images or report.get("energy_convention") != "toten"
+            or not isinstance(energies, (list, tuple)) or not isinstance(rows, list)
+            or len(rows) != len(images) or type(step) is not int or step <= 0):
+        raise ValueError("neb_band_unmatched_path_or_step")
+    peak = 0.0
+    for i, (name, row) in enumerate(zip(images, rows, strict=True), 1):
+        _check_periodic_flags(row)
+        if row.get("image_id") != name or type(row.get("step")) is not int or row["step"] != step:
+            raise ValueError("neb_band_unmatched_path_or_step")
+        # Same OSZICAR rounding allowance as neb_band_reader. A sigma-to-zero
+        # path cannot be aligned by equating these values to its energies.
+        value = row.get("energy_ev")
+        if not _finite_number(value) or abs(value - energies[i]) > max(6e-6, abs(value) * 6e-8):
+            raise ValueError("neb_band_toten_mismatch")
+        force = row.get("optimizer_max_ev_per_ang")
+        if (row.get("projection_status") != "verified_against_optimizer_max" or row.get("error")
+                or not _finite_number(force) or force < 0):
+            raise ValueError("neb_band_projection_unverified")
+        _check_projection_record(row, force)
+        peak = max(peak, force)
+    limit, observed, ratio = (band.get(k) for k in (
+        "threshold_ev_per_ang", "max_optimizer_force_ev_per_ang", "force_ratio",
+    ))
+    if (not _finite_number(limit) or limit <= 0 or peak >= limit
+            or not _finite_number(observed) or observed != peak or not _finite_number(ratio)
+            or not 0 <= ratio < 1 or not math.isclose(peak / limit, ratio, rel_tol=1e-9, abs_tol=1e-12)):
+        raise ValueError("neb_band_force_not_confirmed")
+    return step
+
+
+def _neb_path_review(report: Mapping[str, object], binding: Mapping[str, object]) -> dict[str, object]:
+    """Contradictory path evidence vetoes reuse, missing historical detail stays unknown."""
+    if report.get("path_converged", True) is not True or any(report.get(k) for k in (
+        "missing_images", "missing_image_dirs", "unexpected_image_dirs", "missing_poscar_images",
+        "retry_internal_images",
+    )):
+        raise ValueError("neb_path_incomplete_or_unconverged")
+    for key in ("maximum_tangent_force_ev_per_ang", "maximum_observed_cartesian_force_ev_per_ang"):
+        value = report.get(key)
+        if key in report and (not _finite_number(value) or value < 0):
+            raise ValueError(f"neb_force_unavailable:{key}")
+    ids = report.get("image_ids")
+    internal = list(ids[1:-1]) if isinstance(ids, (list, tuple)) else []
+    if "tangent_forces_ev_per_ang" in report:
+        forces = report["tangent_forces_ev_per_ang"]
+        if (not internal or not isinstance(forces, (list, tuple)) or len(forces) != len(internal) + 2
+                or not all(map(_finite_number, forces))):
+            raise ValueError("neb_tangent_forces_incomplete")
+        maximum = max(map(abs, forces[1:-1]))
+        if report.get("maximum_tangent_force_ev_per_ang", maximum) != maximum:
+            raise ValueError("neb_tangent_force_mismatch")
+    steps = []
+    if "image_observations" in report:
+        observations = report["image_observations"]
+        if not internal or not isinstance(observations, dict) or observations.keys() != set(internal):
+            raise ValueError("neb_image_observations_incomplete")
+        energies = report.get("absolute_energies_ev")
+        for index, image in enumerate(internal, 1):
+            row = observations[image]
+            _check_periodic_flags(row)
+            steps.append(row.get("final_ionic_step"))
+            if row.get("image_id", image) != image:
+                raise ValueError("neb_image_path_identity_mismatch")
+            for key in ("max_force_ev_per_ang", "active_max_force_ev_per_ang"):
+                if key in row and (not _finite_number(row[key]) or row[key] < 0):
+                    raise ValueError(f"neb_force_unavailable:{key}")
+            if "final_toten_ev" in row and report.get("energy_convention") == "toten":
+                value = row["final_toten_ev"]
+                if (not _finite_number(value) or not isinstance(energies, (list, tuple))
+                        or not math.isclose(value, energies[index], rel_tol=6e-8, abs_tol=6e-6)):
+                    raise ValueError("neb_image_toten_mismatch")
+    if "image_steps" in report:
+        supplied = report["image_steps"]
+        if not internal or not isinstance(supplied, (list, tuple)) or len(supplied) != len(internal):
+            raise ValueError("neb_internal_step_mismatch")
+        steps.extend(supplied)
+    if "band_diagnostics" in report and "band_diagnostics" in binding:
+        raise ValueError("duplicate_neb_band_diagnostics")
+    supplied_band = "band_diagnostics" in report or "band_diagnostics" in binding
+    band = binding.get("band_diagnostics", report.get("band_diagnostics"))
+    if supplied_band:
+        steps.append(_check_band_diagnostics(band, internal, report))
+    if steps and any(type(step) is not int or step <= 0 or step != steps[0] for step in steps):
+        raise ValueError("neb_internal_step_mismatch")
+    return {
+        "common_internal_step": steps[0] if steps else None,
+        "optimizer_projection_checked": supplied_band,
+        "optimizer_max_ev_per_ang": band["max_optimizer_force_ev_per_ang"] if isinstance(band, dict) else None,
+        "optimizer_threshold_ev_per_ang": band["threshold_ev_per_ang"] if isinstance(band, dict) else None,
+        "maximum_tangent_force_ev_per_ang": report.get("maximum_tangent_force_ev_per_ang"),
+        "maximum_observed_cartesian_force_ev_per_ang": report.get("maximum_observed_cartesian_force_ev_per_ang"),
+    }
 
 
 def _checked_neb_barriers(r: Mapping[str, object]) -> tuple[list[float], bool]:
@@ -696,6 +836,7 @@ def bind_neb(data):
             raise ValueError("neb_not_reviewable")
         _check_neb_source(r)
         path_checked = _check_neb_image_path(r)
+        path_review = _neb_path_review(r, binding)
         h = r["harmonic_barriers"]
         if h["status"] != "review" or h.get("blockers"):
             reason = h.get("blockers") or h.get("reason", "missing")
@@ -766,6 +907,7 @@ def bind_neb(data):
             transition_image_id=r["transition_image_id"],
             energy_convention=r.get("energy_convention"),
             electronic_path_checked=path_checked,
+            path_review=path_review,
             upstream_tst=tst,
             forward=h["forward"],
             reverse=h["reverse"],
@@ -1064,23 +1206,39 @@ def check_energy_flags(record: dict[str, object]) -> None:
         raise ValueError(issue)
     if record.get("energy_unit", "eV") != "eV":
         raise ValueError("free_energy_comparability_or_unit_mismatch")
+    _check_energy_source(record)
+
+
+def _check_energy_source(record: Mapping[str, object]) -> None:
+    """A separately identified frame cannot silently replace a signed electronic input."""
+    source = record.get("energy_source")
+    if not isinstance(source, Mapping):
+        return
+    for layer in energy_source_layers(source):
+        if layer.get("energy_unit", "eV") != "eV" or layer.get("unit", "eV") != "eV":
+            raise ValueError("free_energy_comparability_or_unit_mismatch")
+        for key in ("method_profile", "method_version", "state_id", "system_ref", "energy_reference",
+                    "geometry_hash", "frame_id", "artifact_sha256", "energy_kind", "settings",
+                    "atom_order", "constraints"):
+            if (key in layer and (key in record or key == "frame_id")
+                    and not same_evidence_value(layer[key], record.get(key))):
+                raise ValueError(f"periodic_energy_source_mismatch:{key}")
 
 
 def _check_static_value(point: dict[str, object]) -> None:
     """Compare only copies of the selected electronic quantity, never TOTEN to sigma→0."""
     kind = point["energy_kind"]
+    _check_energy_source(point)
     alias = "energy_sigma0_ev" if kind == "e_0_energy" else "total_energy_ev"
     energy = point["energy_ev"]
-    for scope in (point, point.get("scientific_assessment"), point.get("source"), point.get("parsed")):
-        if not isinstance(scope, dict):
-            continue
+    for scope in energy_source_layers(point):
         for record in (scope, scope.get("electronic"), scope.get("summary")):
             if not isinstance(record, dict):
                 continue
             value = record.get(alias, energy)
             if not _finite_number(value) or value != energy:
                 raise ValueError("periodic_static_energy_mismatch")
-            if record.get("energy_kind") == kind and (
+            if (record is point.get("energy_source") or record.get("energy_kind") == kind) and (
                 record.get("energy_unit", "eV") != "eV"
                 or record.get("applied_corrections")
                 or not _finite_number(record.get("energy_ev", energy))
@@ -1113,6 +1271,8 @@ def _electronic_point(point: dict[str, object]) -> float:
 
 def check_static_sources(row: Mapping[str, object]) -> None:
     """Recompute the signed electronic term on a common, uncorrected energy scale."""
+    from .free_energy_checks import check_energy_context
+
     sources = row.get("static_sources")
     coeffs = row.get("reference_stoichiometry")
     system = row.get("system_ref")
@@ -1133,6 +1293,9 @@ def check_static_sources(row: Mapping[str, object]) -> None:
     for point in points:
         if issue := species_metric_issue(point):
             raise ValueError(issue)
+    for name, point in sources["references"].items():
+        if any(layer.get("state_id", name) != name for layer in energy_source_layers(point)):
+            raise ValueError(f"periodic_static_reference_mismatch:{name}")
     if (
         not isinstance(system, str) or not system.strip()
         or any(p.get("system_ref") != system for p in points[:2])
@@ -1153,6 +1316,7 @@ def check_static_sources(row: Mapping[str, object]) -> None:
         ):
             raise ValueError("periodic_static_source_mismatch")
         identities.add((artifact, frame))
+    check_energy_context((row,))
     terms = [values[0], -values[1]]
     terms.extend(c * value for c, value in zip(coeffs.values(), values[2:], strict=True))
     total = math.fsum(terms)
@@ -1181,7 +1345,7 @@ def review_periodic(data: object) -> dict[str, object]:
     if "neb_qualification" in data:
         report = data["neb_qualification"]
         if (
-            set(data) - {"neb_qualification", "system_ref", "status"}
+            set(data) - {"neb_qualification", "system_ref", "status", "band_diagnostics"}
             or not isinstance(report, dict)
             or not _neb_gate_open(report)
             or report["harmonic_barriers"]["status"] != "review"
@@ -1205,6 +1369,7 @@ def review_periodic(data: object) -> dict[str, object]:
             _check_neb_extensions(harmonic, report["endpoint_comparison"])
         if any(k in report for k in _NEB_PATH_FIELDS):
             _check_neb_image_path(report)
+        path_review = _neb_path_review(report, data)
         if all(k in report for k in ("reaction_energy_ev", "forward_barrier_ev", "reverse_barrier_ev")):
             delta = report["reaction_energy_ev"]
             forward, reverse = report["forward_barrier_ev"], report["reverse_barrier_ev"]
@@ -1214,6 +1379,7 @@ def review_periodic(data: object) -> dict[str, object]:
         return dict(
             kind="observation",
             type="neb_qualification",
+            path_review=path_review,
             qualification_id=report["qualification_id"],
             system_ref=data["system_ref"],
             method_profile=report["method_profile"],

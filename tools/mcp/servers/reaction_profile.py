@@ -4,8 +4,14 @@ import json
 import math
 from collections import Counter
 from pathlib import Path
+from typing import TypeGuard
 
-from chem_compute_core.energy_evidence import energy_evidence_issue
+from chem_compute_core.energy_evidence import (
+    energy_evidence_issue,
+    energy_source_layers,
+    same_evidence_value,
+    species_metric_issue,
+)
 from chem_compute_core.file_output import write_new_text
 from chem_mcp_shared import JsonDict, ToolSpec, object_schema
 
@@ -103,10 +109,6 @@ def tools() -> list[ToolSpec]:
                             },
                         },
                     },
-                    "reference_requirements": {
-                        "type": "object",
-                        "description": "Expected method, charge, multiplicity, energy_kind and geometry_hash by label. Include temperature_k for thermal data.",
-                    },
                 }
             ),
             reaction_profile_missing_nodes,
@@ -129,6 +131,11 @@ def profile_schema(extra: JsonDict | None = None) -> JsonDict:
             "reference_state must be shared. Never infer thermal values from SCF.",
         },
         "required_labels": {"type": "array", "items": {"type": "string"}},
+        "reference_requirements": {
+            "type": "object",
+            "description": "Expected method, charge, multiplicity, energy_kind and geometry_hash by label. "
+            "Include temperature_k for thermal data. Explicit source records must agree with the reference.",
+        },
     }
     props.update(extra or {})
     return object_schema(props)
@@ -395,11 +402,6 @@ def _isotope_case_evidence(run):
     return (graphs, models), masses
 
 
-def _sources(node):
-    parsed = node.get("parsed")
-    return (node, parsed) if isinstance(parsed, dict) else (node,)
-
-
 def _energy_layers(node: JsonDict) -> tuple[JsonDict, JsonDict, JsonDict, bool, bool] | None:
     """Resolve the same energy family for inventory and numerical evaluation."""
     parsed = node.get("parsed", node)
@@ -414,10 +416,16 @@ def _energy_layers(node: JsonDict) -> tuple[JsonDict, JsonDict, JsonDict, bool, 
     return parsed, family, printed, oniom, cp
 
 
-def _excluded(node):
+def _excluded(node: JsonDict) -> bool:
     # A dissociated product may be the intended node on this reaction path.
-    if energy_evidence_issue(node, allow_dissociation=True) is not None or any(
-        source.get("connectivity_verified", True) is not True for source in _sources(node)
+    if _selected_source_conflicts(node) or species_metric_issue(node) or energy_evidence_issue(
+        node, allow_dissociation=True
+    ):
+        return True
+    if any(
+        source.get("connectivity_verified", True) is not True
+        or (source.get("dissociated") and node.get("identity_valid") is not True)
+        for source in energy_source_layers(node)
     ):
         return True
     layers = _energy_layers(node)
@@ -431,17 +439,19 @@ def _excluded(node):
     else:
         return False
     return (selected.get("connectivity_verified", True) is not True
+            or species_metric_issue(selected) is not None
+            or (bool(selected.get("dissociated")) and node.get("identity_valid") is not True)
             or energy_evidence_issue(selected, allow_dissociation=True) is not None)
 
 
-def _finite_number(value):
+def _finite_number(value: object) -> TypeGuard[float]:
     try:
-        return type(value) in (int, float) and math.isfinite(value)
+        return (type(value) is int or type(value) is float) and math.isfinite(value)
     except OverflowError:
         return False
 
 
-def _reference_matches(key, expected, actual):
+def _reference_matches(key: str, expected: object, actual: object) -> bool:
     if key in {"charge", "multiplicity"}:
         if type(expected) is not int or type(actual) is not int:
             return False
@@ -453,7 +463,7 @@ def _reference_matches(key, expected, actual):
     elif key in {"method", "energy_kind", "geometry_hash", "reference_state"}:
         if not isinstance(expected, str) or not expected.strip():
             return False
-    return expected is not None and expected != "" and expected == actual
+    return expected is not None and expected != "" and same_evidence_value(expected, actual)
 
 
 def _thermal_node(node: JsonDict) -> bool:
@@ -462,13 +472,30 @@ def _thermal_node(node: JsonDict) -> bool:
     }
 
 
+def _selected_source_conflicts(node: JsonDict) -> bool:
+    """Check the declared quantity only. A separate parsed SCF can differ from G."""
+    source = node.get("energy_source")
+    if not isinstance(source, dict):
+        return False
+    for key in ("method", "energy_kind", "temperature_k", "reference_state", "geometry_hash",
+                "charge", "multiplicity", "atom_order", "constraints", "settings"):
+        if key in node and key in source and not _reference_matches(key, node[key], source[key]):
+            return True
+    if "energy_hartree" in source:
+        value = source["energy_hartree"]
+        if not _finite_number(value) or value != normalize_nodes([node])[0]["energy_hartree"]:
+            return True
+    return False
+
+
 def reaction_profile_energy_table(arguments: JsonDict) -> JsonDict:
     raw = arguments.get("nodes") or []
-    if arguments.get("required_labels"):
+    if arguments.get("required_labels") or arguments.get("reference_requirements"):
         inventory = reaction_profile_missing_nodes(arguments)
         if inventory["status"] == "BLOCK":
             return boundary(
-                {"blockers": ["incomplete_node_inventory"], "missing": inventory["missing"], "table": []},
+                {"blockers": ["incomplete_node_inventory"], "missing": inventory["missing"],
+                 "reference_conflicts": inventory.get("reference_conflicts", {}), "table": []},
                 status="BLOCK", side_effect_level="P0_readonly",
             )
     mixed = [
@@ -480,7 +507,7 @@ def reaction_profile_energy_table(arguments: JsonDict) -> JsonDict:
     if raw and _thermal_node(raw[0]) and "temperature_k" not in raw[0]:
         mixed.append("temperature_k")
     references = [
-        [source["reference_state"] for source in _sources(node) if "reference_state" in source]
+        [source["reference_state"] for source in energy_source_layers(node) if "reference_state" in source]
         for node in raw
     ]
     if any(references) and (not all(references) or not all(
@@ -491,7 +518,7 @@ def reaction_profile_energy_table(arguments: JsonDict) -> JsonDict:
     if any(
         str(source.get(key, "hartree")).strip().lower() not in {"hartree", "eh", "ha"}
         for node in raw
-        for source in _sources(node)
+        for source in energy_source_layers(node)
         for key in ("unit", "energy_unit")
     ):
         mixed.append("energy_unit")
@@ -589,10 +616,15 @@ def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
         if len(matches) != 1:
             conflicts[label] = ["ambiguous" if matches else "absent"]
         else:
+            sources = energy_source_layers(matches[0])
             mismatch = sorted(
                 key
                 for key in fields
-                if not _reference_matches(key, expected.get(key), matches[0].get(key))
+                if any(not _reference_matches(key, expected.get(key), source.get(key))
+                       for source in sources if source is matches[0] or key in source)
+                or (key == "geometry_hash" and any(
+                    source.get("geometry_changed", False) is not False for source in sources
+                ))
             )
             if mismatch:
                 conflicts[label] = mismatch
@@ -607,12 +639,15 @@ def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
     }
     declared = {}
     evidence_gaps = {}
+    reference_users: dict[str, list[str]] = {label: [] for label in requirements}
     for hypothesis in arguments.get("hypotheses", []):
         name = hypothesis["name"]
         if name in declared:
             raise ValueError("duplicate_hypothesis_name")
         states = list(dict.fromkeys(hypothesis["required_labels"]))
         references = list(dict.fromkeys(hypothesis.get("references") or []))
+        for label in references:
+            reference_users.setdefault(label, []).append(name)
         needed = list(dict.fromkeys([*states, *references]))
         declared[name] = set(needed)
         required.extend(needed)
@@ -632,7 +667,9 @@ def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
                 "unverified": absent,
             }
             for label in absent:
-                evidence_gaps.setdefault(label, []).append(name)
+                users = evidence_gaps.setdefault(label, [])
+                if name not in users:
+                    users.append(name)
         hypotheses.append(
             {
                 **hypothesis,
@@ -701,6 +738,14 @@ def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
             if review_pending or missing
             else "ready_for_review",
             "reference_conflicts": conflicts,
+            "reference_usage": {
+                label: {
+                    "hypotheses": users,
+                    "requirements_matched": label in requirements and label not in conflicts,
+                    "verified": label in verified,
+                }
+                for label, users in reference_users.items()
+            },
             "mechanism": "not_evaluated",
             "review": ["barriers", "solvation", "experimental_controls"],
         },
