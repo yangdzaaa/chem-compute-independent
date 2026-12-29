@@ -94,6 +94,12 @@ description: Use for electrocatalysis, electrode potentials, adsorption energies
 
 每个候选单独调用，读取本例 ΔE = −0.05 eV、ΔG = −0.01 eV 和 `state_checks`。有 `static_sources` 时，入口和回放都要复算吸附态减裸表面加有符号参考项。任一来源明确标注 `scf_converged=false`、能量单位冲突或总和不符时，回到该构型的原始电子能及其日志重新核对。
 
+复用时，`status` 描述这条能量来源本身。历史分项没有状态字段时保留原有核算方式。明确标为 `cancelled`、`nonconverged`、`not_converged`、`pending`、`running` 或 `unknown` 的来源不能参与计算。检查 `scientific_assessment`、`numerical_convergence`、`summary` 和 `electronic` 中互相矛盾的记录，外层成功不抵消内层失败。静态计算可有 `ionic=null`，弛豫的数值评估还需确认离子收敛。独立重算的调度快照与旧结果分开保存，不用新作业状态改写旧能量。只有能明确追溯到原结构、原输出和原方法的量才能继续复用。
+
+复验时在上例 `static_sources.references.H2` 内加入 `"scientific_assessment":{"status":"accepted","electronic":{"scf_converged":false}}`，应返回 `blocked`，缺失能量不填零。回到原始记录核查，换回完整有效的同级参考后重新计算。普通 CHE 能级图缺少必需态时整图不可用。下方 `peroxide-paths` 示例若仅将 OOH* 的来源状态改为 `pending`，应返回 `partial`，查看 `unavailable_states` 和各路径的 `status`。涉及 OOH* 的路径不再给出限制电位，独立可用的能级仍保留。
+
+裸总能可作为独立观测保留。吸附态、裸表面或参考分子的来源若明确不再保留原物种身份，不能以旧标签计算吸附自由能。核对同一来源时，`total_energy` 对照 `total_energy_ev`，`e_0_energy` 对照 `energy_sigma0_ev`。两种能量可有差异，同一分项求和须统一定义。
+
 先将完整结果作为 `periodic_review` 的 `handoff` 复核，再交给[动力学示例](../chem-reaction-kinetics/SKILL.md) 的 `adsorption-che-grid`。不要在 `g_ev` 再填一次 ΔG。缺势垒时保留自由能及来源，覆盖度和选择性仍未知。只改变电位或 pH 时可复用同一参考态的完整回执。
 
 ## 按反应计量求分步自由能和限制电位

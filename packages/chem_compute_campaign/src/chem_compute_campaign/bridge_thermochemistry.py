@@ -3,6 +3,7 @@
 import math
 import re
 
+from chem_compute_core.energy_evidence import energy_evidence_issue
 from scipy.constants import Avogadro, elementary_charge, physical_constants
 
 EV_TO_KJ_MOL = elementary_charge * Avogadro / 1000
@@ -15,12 +16,16 @@ _UNIT_TO_KJ_MOL = {
 
 def checked_gibbs_entropy(evidence, enthalpy, *, temperature, reference, source, gibbs):
     """Validate separately sourced G and S for the same standard state as H."""
+    if isinstance(evidence, dict) and (issue := energy_evidence_issue(evidence)):
+        raise ValueError(f"gibbs_entropy_source_invalid:{issue}")
     values = {}
     for key, kind, unit in (
         ("gibbs", "standard_gibbs", "kJ/mol"),
         ("entropy", "standard_entropy", "J/mol/K"),
     ):
         row = evidence.get(key) if isinstance(evidence, dict) else None
+        if isinstance(row, dict) and (issue := energy_evidence_issue(row)):
+            raise ValueError(f"gibbs_entropy_source_invalid:{key}:{issue}")
         if (
             not isinstance(row, dict)
             or row.get("kind") != kind

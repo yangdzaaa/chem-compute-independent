@@ -6,6 +6,7 @@ from importlib.util import find_spec
 from typing import Annotated, Literal
 
 import numpy as np
+from chem_compute_core.energy_evidence import energy_evidence_issue
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from scipy.constants import Boltzmann, Planck, elementary_charge
 from scipy.linalg import expm
@@ -229,6 +230,7 @@ def _checked_states(network):
         checks = receipt.state_checks.get(name, {})
         if (
             checks.get("identity") != "graph_preserved"
+            or energy_evidence_issue(checks) is not None
             or checks.get("element_balance") != "balanced"
             or row.dissociated
             or row.excluded_from_target
