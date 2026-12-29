@@ -696,7 +696,11 @@ def orchestrate_autonomous_research(
     plan_id = plan_id or _plan_id_for_request(request)
     # A saved plan may predate the intent checks. Validate before dispatching any branch.
     if (request.execute_requested or request.steps) and (
-        conflict := research_execution_conflict(request.research_question)
+        conflict := research_execution_conflict(
+            request.research_question,
+            steps=None if request.recipe_id is not None else request.steps,
+            planning_sweep=any(_is_bound_sweep(request, step) for step in request.steps),
+        )
     ):
         return AutonomousRunReceipt(
             status="blocked", plan_id=plan_id, completed_steps=list(completed.values()),

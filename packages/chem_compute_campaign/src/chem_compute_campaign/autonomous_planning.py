@@ -29,7 +29,6 @@ from chem_compute_campaign.autonomous_tool_steps import (
     _PROJECT_OPERATIONS,
     _default_tool_steps,
     _explicit_step_conflict,
-    _forbids_submission,
     _project_operation,
     _requested_engine,
     _resolve_materials,
@@ -47,7 +46,7 @@ from chem_compute_campaign.research_decision import (
     build_research_question_from_mission,
     route_specs_for_question,
 )
-from chem_compute_campaign.research_goal_classification import preview_only
+from chem_compute_campaign.research_goal_classification import preview_only, submission_conflict
 from chem_compute_campaign.workflow_recipe_registry import (
     WorkflowRecipeRegistry,
     get_default_workflow_recipe_registry,
@@ -302,14 +301,9 @@ def build_autonomous_research_plan(
     ):
         steps = []
         needs_information.append("read_only_request_excludes_execution")
-    if _forbids_submission(request.research_question) and any(
-        step.tool_name not in {"chem_compute_project_analyze", "chem_compute_project_status", "chem_compute_project_free_energy"}
-        and not (preview and automatic and step.tool_name == "chem_compute_project_workflow"
-                 and step.arguments.get("execute") is False and step.arguments.get("start_on_create") is False)
-        and not (automatic and sweep and step.tool_name == "chem_compute_campaign_plan_followups")
-        and not (step.tool_name in {"chem_compute_project_prepare", "chem_compute_project_recover"}
-                 and step.arguments.get("execute") is False)
-        for step in steps
+    if submission_conflict(
+        request.research_question, None if recipe is not None else steps,
+        workflow_preview=preview and automatic, planning_sweep=automatic and sweep,
     ):
         steps = []
         needs_information.append("read_only_request_excludes_execution")

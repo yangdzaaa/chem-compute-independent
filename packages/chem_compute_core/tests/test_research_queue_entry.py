@@ -140,8 +140,9 @@ def test_queue_recipe_preview_does_not_create_queue_or_dispatch_adapters(
     assert not list((project / ".chem-compute").rglob("*.sqlite3"))
 
 
-def test_legacy_preview_queue_cannot_be_resumed_for_dispatch(project, screening_arguments, monkeypatch):
-    from chem_compute_campaign import research_goal_classification
+@pytest.mark.parametrize("restriction", ["preview only", "暂不提交\uff0c等我确认", "don't run it yet"])
+def test_legacy_preview_queue_cannot_be_resumed_for_dispatch(project, screening_arguments, monkeypatch, restriction):
+    from chem_compute_campaign import autonomous_planning, research_goal_classification
 
     server = _fresh_server(monkeypatch)
     calls = []
@@ -149,9 +150,10 @@ def test_legacy_preview_queue_cannot_be_resumed_for_dispatch(project, screening_
     # Recreate a waiting record from a client that ignored the explicit preview.
     with monkeypatch.context() as legacy:
         legacy.setattr(research_goal_classification, "preview_only", lambda _: False)
+        legacy.setattr(autonomous_planning, "submission_conflict", lambda *args, **kwargs: False)
         queued = server.chem_compute_research_orchestrate({
             **screening_arguments, "execute": True, "dispatch_limit": 0,
-            "research_question": screening_arguments["research_question"] + " preview only",
+            "research_question": screening_arguments["research_question"] + " " + restriction,
         })
     assert queued["status"] == "waiting" and queued["resume_token"]
     store = ResearchPlanStore(project)

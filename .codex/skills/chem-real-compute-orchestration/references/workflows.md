@@ -140,7 +140,11 @@ excluded, do not start this three-stage workflow.
 ```
 
 Explicit preview requests such as `只做预览` or `preview only` disable execution
-and auto-start even with a previously saved launch flag. If a stage was
+and auto-start even with a previously saved launch flag. For “暂不提交，等我确认”
+or “do not submit”, inspect existing results or run a read-only preflight.
+Do not resume a saved launch or queued recipe. If the request changes, use
+the new instruction to replan and reconcile existing jobs before dispatch.
+If a stage was
 excluded or the order changed, resolve `vasp_workflow_stage_conflict`
 by selecting the intended stages separately. Do not replay the old chain.
 With `execute=true` the default saves a workflow. A `created` receipt only

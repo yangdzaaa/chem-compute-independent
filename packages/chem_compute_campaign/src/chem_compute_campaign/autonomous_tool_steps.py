@@ -21,7 +21,6 @@ from chem_compute_campaign.autonomous_analysis_scope import (
 from chem_compute_campaign.autonomous_models import AutonomousResearchRequest, AutonomousToolStep
 from chem_compute_campaign.autonomous_values import _scope_string, _unique_strings
 from chem_compute_campaign.research_goal_classification import (
-    _EXCLUDED_RUN,
     _positive_goal,
     preview_only,
 )
@@ -306,15 +305,6 @@ def _explicit_step_conflict(
             return "requested_engine_conflict"
     return None
 
-
-def _forbids_submission(question: str) -> bool:
-    return bool(_EXCLUDED_RUN.search(question) or re.search(
-        r"(?:不要|无需|禁止|不得|不再|不用|不必|不需要|别|不)\s*(?:重新|再次|自动|再)?\s*(?:提交|投递|重投|运行计算)|"
-        r"只(?:分析|检查|查看|读|看|提取|解析|生成输入|预览)|怎么计算|如何计算|"
-        r"(?:不要|不必|禁止|不再|不要再|不用|别|无需)\s*(?:跑|重算|重做|计算|执行)(?!\s*(?:ci-?)?neb)|"
-        r"\b(?:do not|don't|never|without|no)\s+(?:submit(?:ting)?|submission|running|rerun)|"
-        r"\b(?:read[- ]only|dry[- ]run|how (?:do I|to) calculate)\b", question, re.I,
-    ))
 
 _EXECUTABLE_TASK_FAMILIES = frozenset(
     {

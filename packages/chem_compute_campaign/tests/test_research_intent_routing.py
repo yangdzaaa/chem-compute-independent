@@ -160,6 +160,49 @@ def test_preview_overrides_stale_workflow_start_flag(suffix):
     assert receipt.status == "blocked"
 
 
+@pytest.mark.parametrize("suffix", [
+    "先把计划列出来\uff0c不要启动计算", "只给我看看方案\uff0c先别跑", "暂不提交\uff0c等我确认",
+    "do not submit or start anything", "show me the plan, don't run it yet",
+    "不允许提交\uff0c也不要执行", "仅限预览\uff0c禁止执行", "先不要自动提交",
+    "hold off on submitting until I confirm", "请先别启动", "do not submit",
+])
+def test_new_restriction_covers_saved_steps_and_queue(suffix):
+    from chem_compute_campaign.autonomous_orchestration import orchestrate_autonomous_research
+    from chem_compute_campaign.research_goal_classification import research_execution_conflict
+
+    scope = dict(_chain_scope(), start_on_create=True)
+    question = CHAIN + ", " + suffix
+    previous = plan(CHAIN, **scope)
+    assert previous.steps[0].arguments["start_on_create"] is True
+    stale = AutonomousResearchRequest(research_question=question, steps=previous.steps,
+                                      available_resources=scope, execute_requested=True)
+    calls = []
+
+    def record(name, args):
+        calls.append((name, args))
+        return {"status": "blocked"}
+
+    receipt = orchestrate_autonomous_research(stale, record)
+    assert calls == []
+    assert receipt.blockers == ["read_only_request_excludes_execution"]
+    assert research_execution_conflict(question) == receipt.blockers[0]
+    assert not build_autonomous_research_plan(stale).steps
+    assert all(not step.arguments.get("execute") and not step.arguments.get("start_on_create")
+               for step in plan(question, **scope).steps)
+
+
+def test_no_submission_still_permits_reading_the_queue():
+    from chem_compute_campaign.autonomous_orchestration import orchestrate_autonomous_research
+
+    q = "只看 Slurm 队列\uff0c不要提交计算"
+    steps = plan(q, task_id="current", target="cluster").steps
+    calls = []
+    request = AutonomousResearchRequest(research_question=q, execute_requested=True, steps=steps,
+                                        available_resources={"project_root": "/project"})
+    orchestrate_autonomous_research(request, lambda name, args: calls.append(name) or {"status": "completed"})
+    assert calls == ["chem_compute_project_status"]
+
+
 @pytest.mark.parametrize("question", [
     "同一载体为何一种金属保持分散、另一种聚集\uff0c给比较锚定和聚集的方案",
     "Compare isolated metal anchoring versus aggregation on the same support",

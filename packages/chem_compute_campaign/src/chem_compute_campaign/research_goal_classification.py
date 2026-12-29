@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from chem_compute_campaign.autonomous_models import AutonomousToolStep
 
 
 @dataclass(frozen=True)
@@ -41,7 +45,7 @@ _EXCLUDED_RUN = re.compile(
 def preview_only(question: str) -> bool:
     """An explicit preview limits execution even when reusing a saved resource scope."""
     return bool(re.search(
-        r"(?:只|仅)(?:做|需|要|列出|给出|生成|看)?(?:预览|计划|方案)|"
+        r"(?:只|仅)(?:做|需|要|限|列出|给出|生成|看|给我看看?)?(?:预览|计划|方案)|"
         r"\b(?:(?:preview|plan)\s+only|(?:just|only)\s+(?:show\s+(?:the\s+)?plan|preview)|dry[- ]run)\b",
         question, re.I,
     ))
@@ -71,9 +75,42 @@ def _vasp_stages(goal: str) -> tuple[list[str], bool]:
     return stages, excluded
 
 
-def research_execution_conflict(question: str) -> str | None:
+def submission_conflict(
+    question: str, steps: Sequence[AutonomousToolStep] | None, *, workflow_preview: bool = False,
+    planning_sweep: bool = False,
+) -> bool:
+    """Apply the same restriction to newly planned steps and persisted dispatches.
+
+    A queued recipe has no inspectable project steps at this boundary. It can
+    still be observed, but never dispatched on a no-submission instruction.
+    """
+    if not (_EXCLUDED_RUN.search(question) or re.search(
+        r"(?:不要|不允许|无需|禁止|不得|不再|不用|不必|不需要|别|不)\s*(?:重新|再次|自动|再)?\s*(?:提交|投递|重投|运行计算)|"
+        r"只(?:分析|检查|查看|读|看|提取|解析|生成输入|预览)|怎么计算|如何计算|"
+        r"(?:不要|不必|禁止|不再|不要再|不用|别|无需)\s*(?:跑|重算|重做|计算|执行)(?!\s*(?:ci-?)?neb)|"
+        r"\b(?:do not|don['\u2019]t|never|without|no|hold off on)\s+(?:submit(?:ting)?|submission|running|rerun)|"
+        r"\b(?:read[- ]only|dry[- ]run|how (?:do I|to) calculate)\b", question, re.I,
+    )):
+        return False
+    if steps is None:
+        return True
+    return any(
+        step.tool_name not in {"chem_compute_project_analyze", "chem_compute_project_status",
+                               "chem_compute_project_tasks", "chem_compute_project_free_energy"}
+        and not (workflow_preview and step.tool_name == "chem_compute_project_workflow"
+                 and step.arguments.get("execute") is False and step.arguments.get("start_on_create") is False)
+        and not (planning_sweep and step.tool_name == "chem_compute_campaign_plan_followups")
+        and not (step.tool_name in {"chem_compute_project_prepare", "chem_compute_project_recover"}
+                 and step.arguments.get("execute") is False)
+        for step in steps
+    )
+
+
+def research_execution_conflict(
+    question: str, *, steps: Sequence[AutonomousToolStep] | None = None, planning_sweep: bool = False,
+) -> str | None:
     """Recheck explicit restrictions on previously persisted plans before dispatch."""
-    if preview_only(question):
+    if preview_only(question) or submission_conflict(question, steps, planning_sweep=planning_sweep):
         return "read_only_request_excludes_execution"
     if "vasp" in question.casefold() and "requested_stages" in _classify_goal(question).target_system:
         return "vasp_workflow_stage_conflict"
