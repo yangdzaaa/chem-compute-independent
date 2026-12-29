@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from functools import lru_cache
@@ -114,7 +115,7 @@ def compare_runtime_files(source_root: Path, installed_root: Path, *, managed: b
         name for name in set(source) & set(installed) if source[name] != installed[name]
     )
     return {
-        "status": "match" if not (missing or unexpected or drifted) else "drift",
+        "status": "match" if source and not (missing or unexpected or drifted) else "drift",
         "source_file_count": len(source),
         "installed_file_count": len(installed),
         "missing": missing,
@@ -254,7 +255,7 @@ def probe_new_process(
             check=False,
             timeout=120,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired, UnicodeError, ValueError) as exc:
         return {"status": "error", "error_code": type(exc).__name__}
     if completed.returncode:
         payload: dict[str, Any] = {}
@@ -278,20 +279,76 @@ def probe_new_process(
             "returncode": completed.returncode,
             "stdout": completed.stdout[-2000:],
         }
-    if (
-        not isinstance(payload, dict)
-        or not isinstance(payload.get("server_version"), str)
-        or not payload["server_version"]
-    ):
+    if not isinstance(payload, dict):
         return {"status": "error", "error_code": "runtime_probe_invalid_response"}
+    if payload.get("status", "ok") != "ok" or payload.get("error_code"):
+        return {
+            **payload, "status": "error", "returncode": completed.returncode,
+            "error_code": payload.get("error_code") or "runtime_probe_failed",
+        }
+    if not isinstance(payload.get("server_version"), str) or not payload["server_version"].strip():
+        return {"status": "error", "error_code": "runtime_probe_invalid_response"}
+    if "runtime_content_sha256" in payload and (
+        not isinstance(payload["runtime_content_sha256"], str)
+        or not re.fullmatch("[0-9a-f]{64}", payload["runtime_content_sha256"])
+    ):
+        return {"status": "error", "error_code": "runtime_probe_invalid_digest"}
+    if "runtime_content_sha256" in payload and "+sha256." in payload["server_version"]:
+        suffix = payload["server_version"].partition("+sha256.")[2]
+        if suffix != payload["runtime_content_sha256"][:12]:
+            return {"status": "error", "error_code": "runtime_probe_version_mismatch"}
     payload["status"] = "ok"
     if include_origin and "runtime_root" not in payload and launch_probe[0] == "-c":
         payload["runtime_root"] = str(runtime)
+    if include_origin or include_binding:
+        error = _probe_identity_error(payload, runtime, launch_probe[0])
+        if error:
+            return {"status": "error", "error_code": error}
     if include_binding and launch_probe[0] != "-c":
         _inspect_active_binding(Path(launch_probe[0]), payload)
     if not include_origin:
         payload.pop("runtime_root", None)
     return payload
+
+
+def _probe_identity_error(payload: dict[str, Any], runtime: Path, command: str) -> str | None:
+    """Check the probed import against the release *before* using it for file reads."""
+    binding = payload.get("probed_release")
+    if "probed_release" in payload and (
+        not isinstance(binding, dict)
+        or not all(
+            isinstance(binding.get(key), str) and binding[key].strip()
+            for key in ("release", "python", "release_id", "manifest_sha256")
+        )
+        or not all(Path(binding[key]).is_absolute() for key in ("release", "python"))
+        or not re.fullmatch("[0-9a-f]{64}", binding["manifest_sha256"])
+    ):
+        return "runtime_probe_invalid_binding"
+    origin = payload.get("runtime_root")
+    if "runtime_root" in payload and (
+        not isinstance(origin, str) or not Path(origin).is_absolute() or "\x00" in origin
+    ):
+        return "runtime_probe_invalid_origin"
+    if binding and origin and Path(origin) != Path(binding["release"]) / "tools" / "mcp":
+        return "runtime_probe_origin_mismatch"
+    if command == "-c":
+        expected = runtime
+    else:
+        try:
+            launcher = Path(command).resolve(strict=True)
+            if launcher.name == "launch_active.py":
+                return None  # The active pointer is checked separately.
+            with launcher.open(encoding="utf-8") as stream:
+                if stream.readline().rstrip() == "# chem.compute.portable-manager-entry.v1":
+                    return None
+            expected = launcher.parent / "tools" / "mcp"
+        except (OSError, RuntimeError, UnicodeError, ValueError):
+            return "runtime_layout_unavailable"
+    if origin and Path(origin) != expected:
+        return "runtime_probe_origin_mismatch"
+    if binding and Path(binding["release"]) != expected.parents[1]:
+        return "runtime_probe_origin_mismatch"
+    return None
 
 
 def session_transition(session_version: str, fresh_process: dict[str, Any]) -> dict[str, Any]:
@@ -305,7 +362,7 @@ def session_transition(session_version: str, fresh_process: dict[str, Any]) -> d
         }
     if (
         fresh_process.get("status") != "ok" or not isinstance(fresh_version, str)
-        or not fresh_version or "active_binding_error" in fresh_process
+        or not fresh_version.strip() or fresh_process.get("error_code") or "active_binding_error" in fresh_process
     ):
         return {
             **report, "status": "fresh_launch_unverified",
@@ -345,7 +402,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     source_path = source_process.get("runtime_root")
     installed_path = installed_process.get("runtime_root")
-    if source_path and installed_path:
+    failure = None
+    for probe in (source_process, installed_process):
+        if probe.get("status") != "ok" or "active_binding_error" in probe:
+            failure = probe.get("error_code") or probe.get("active_binding_error") or "runtime_probe_failed"
+            break
+        if probe.get("active_binding_status") == "changed_during_probe":
+            failure = "active_release_changed_during_probe"
+            break
+    if failure:
+        report = {"status": "unverified", "error_code": failure}
+    elif source_path and installed_path:
         report = compare_runtime_files(
             Path(source_path), Path(installed_path),
             managed=installed_process.get("managed_release") is True and installed_process.get("status") == "ok",
@@ -359,7 +426,7 @@ def main(argv: list[str] | None = None) -> int:
     content_available = all(
         isinstance(value, str) and len(value) == 64 for value in (source_content, installed_content)
     )
-    if source_process.get("status") == "ok" and installed_process.get("status") == "ok":
+    if not failure:
         report["process_version_match"] = source_process.get(
             "server_version"
         ) == installed_process.get("server_version")
@@ -369,15 +436,15 @@ def main(argv: list[str] | None = None) -> int:
         report["runtime_content_match"] = False
     if args.session_version is not None:
         report["session_transition"] = session_transition(args.session_version, installed_process)
-    print(json.dumps(report, ensure_ascii=True, sort_keys=True))
-    active_stable = (
-        installed_process.get("active_binding_status") != "changed_during_probe"
-        and "active_binding_error" not in installed_process
-    )
     matches = (
-        report["status"] == "match" and report["process_version_match"] and active_stable
-        and (not content_available or report["runtime_content_match"])
+        report["status"] == "match" and report["process_version_match"]
+        and report["runtime_content_match"]
     )
+    report["parity_verified"] = matches
+    if report["status"] == "match" and not matches:
+        report["status"] = "drift" if content_available else "unverified"
+        report["error_code"] = "runtime_identity_mismatch" if content_available else "runtime_content_unavailable"
+    print(json.dumps(report, ensure_ascii=True, sort_keys=True))
     return 0 if matches else 1
 
 

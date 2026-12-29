@@ -586,8 +586,16 @@ def verify_install(install_root: Path) -> dict[str, Any]:
             output_error = "manager_registered_binding_changed"
             launcher = None
 
-    launcher_ok = bool(launcher and launcher.get("status") == "ok")
-    legacy_installed_integrity = bool(launcher_ok and isinstance(launcher.get("verified_files"), int))
+    if (
+        layout == "portable_release" and launcher and launcher.get("status") == "ok"
+        and "release_root" in launcher and launcher["release_root"] != str(install_root)
+    ):
+        output_error = "verification_release_mismatch"
+        launcher = None
+
+    launcher_ok = bool(launcher and launcher.get("status") == "ok" and not launcher.get("error_code"))
+    count = launcher.get("verified_files") if launcher else None
+    legacy_installed_integrity = launcher_ok and type(count) is int and count > 0
     manifest_verified = launcher.get("manifest_integrity_verified") if launcher else None
     if manifest_verified is None and legacy_installed_integrity:
         manifest_verified = True
@@ -602,7 +610,7 @@ def verify_install(install_root: Path) -> dict[str, Any]:
         imports_verified = True
     status = (
         "verified"
-        if result.returncode == 0 and integrity_verified and imports_verified is True
+        if result.returncode == 0 and launcher_ok and integrity_verified and imports_verified is True
         else "needs_attention"
     )
     payload: dict[str, Any] = {
@@ -621,7 +629,9 @@ def verify_install(install_root: Path) -> dict[str, Any]:
         "runtime_imports_verified": imports_verified is True,
         "runtime_handshake_verified": False,
         "runtime_handshake_status": "not_checked",
-        "error_code": None if status == "verified" else output_error or (launcher or {}).get("error_code", "verification_failed"),
+        "error_code": None if status == "verified" else (
+            output_error or (launcher or {}).get("error_code") or "verification_failed"
+        ),
         "repair_hint": None
         if status == "verified"
         else "检查安装清单、文件哈希和运行依赖; 需要确认 Codex 握手时运行 portable_install_smoke.py.",
@@ -631,7 +641,7 @@ def verify_install(install_root: Path) -> dict[str, Any]:
         payload["registered_manager_root"] = str(launch.parent)
         payload["registered_launcher_path"] = str(install_root / "launch.py")
     if payload["error_code"] in {
-        "manifest_launcher_release_mismatch", "portable_release_unavailable",
+        "manifest_launcher_release_mismatch", "portable_release_unavailable", "verification_release_mismatch",
         "manager_launcher_release_mismatch", "manager_active_binding_invalid", "manager_registered_binding_changed",
     }:
         payload["repair_hint"] = (
@@ -644,7 +654,7 @@ def verify_install(install_root: Path) -> dict[str, Any]:
             "当前发行清单与 manager 绑定的 SHA-256 不符。可以恢复已核验的原发行。"
             "也可将可信发行安装到独立目录后启用。"
         )
-    if payload["error_code"] in {"runtime_dependency_missing", "runtime_dependency_import_failed"}:
+    if launcher and payload["error_code"] in {"runtime_dependency_missing", "runtime_dependency_import_failed"}:
         name = launcher.get("missing_dependency") or launcher.get("dependency")
         payload.update(
             dependency=name,

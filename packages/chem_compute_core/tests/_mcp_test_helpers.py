@@ -11,6 +11,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,11 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def portable_test_binding() -> tuple[Path, Path] | None:
+    paths = _portable_test_paths()
+    return paths[:2] if paths else None
+
+
+def _portable_test_paths() -> tuple[Path, Path, str | None, str | None] | None:
     location = os.environ.get("CHEM_COMPUTE_TEST_PORTABLE_ROOT")
     if not location:
         return None
@@ -34,14 +40,40 @@ def portable_test_binding() -> tuple[Path, Path] | None:
         if handle.readline().rstrip() == "# chem.compute.portable-manager-entry.v1":
             manager_entry = Path(json.loads(handle.readline().removeprefix("# "))).resolve(strict=True)
     release = entrypoint.parent
+    current = {}
     if manager_entry.name == "launch_active.py":
         state = json.loads(manager_entry.with_name("active-release.json").read_bytes())
-        release = Path(state["current"]["release"]).resolve(strict=True)
+        assert state["version"] == "chem.compute.active-release.v1"
+        current = state["current"]
+        assert Path(current["release"]).is_absolute()
+        release = Path(current["release"]).resolve(strict=True)
     elif entrypoint.name != "launch.py":
         raise AssertionError(f"unknown portable test entrypoint: {entrypoint}")
     assert not entrypoint.is_relative_to(ROOT) and not release.is_relative_to(ROOT)
     assert (release / "install-manifest.json").is_file()
-    return entrypoint, release
+    return entrypoint, release, current.get("release_id"), current.get("manifest_sha256")
+
+
+def _file_revision(path: Path) -> tuple[int, ...]:
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@lru_cache(maxsize=8)
+def _installed_skill_root(
+    manifest: Path, revision: tuple[int, ...], release_id: str | None, digest: str | None,
+) -> Path:
+    """Cache only the bound path. Re-read the manager pointer on each lookup."""
+    raw = manifest.read_bytes()
+    assert revision == _file_revision(manifest), f"installation manifest changed: {manifest}"
+    if digest is not None:
+        assert hashlib.sha256(raw).hexdigest() == digest, f"installation manifest mismatch: {manifest}"
+    payload = json.loads(raw)
+    if release_id is not None:
+        assert payload.get("release_id") == release_id, f"wrong installation manifest: {manifest}"
+    root = Path(payload.get("shared_skills_root") or manifest.parent / "skills")
+    assert root.is_absolute(), f"invalid skills root in installation manifest: {manifest}"
+    return root
 
 
 def router_stdio_parameters(project: Path, **overrides: str):
@@ -134,6 +166,18 @@ def _skill_sources(skill_dir: Path):
         yield workflows
 
 
+@lru_cache(maxsize=8)
+def _named_examples(source: Path, revision: tuple[int, ...]) -> tuple[list[str], dict[str, list[int]]]:
+    """Index marker positions only. Callers always decode fresh mutable arguments."""
+    lines = source.read_text(encoding="utf-8").splitlines()
+    assert revision == _file_revision(source), f"Skill changed during read: {source}"
+    positions: dict[str, list[int]] = {}
+    for start, line in enumerate(lines, 1):
+        if line.startswith("```json mcp="):
+            positions.setdefault(line, []).append(start)
+    return lines, positions
+
+
 def skill_example(
     skill: str,
     example: str,
@@ -144,11 +188,12 @@ def skill_example(
 ) -> dict[str, Any]:
     """Read only the named JSON arguments. The test chooses the allowed MCP operation."""
     if skills_root is None:
-        binding = portable_test_binding()
+        binding = _portable_test_paths()
         if binding:
-            release = binding[1]
-            manifest = json.loads((release / "install-manifest.json").read_bytes())
-            skills_root = Path(manifest.get("shared_skills_root") or release / "skills")
+            _, release, release_id, digest = binding
+            manifest = release / "install-manifest.json"
+            assert not manifest.is_symlink(), f"linked installation manifest: {manifest}"
+            skills_root = _installed_skill_root(manifest, _file_revision(manifest), release_id, digest)
         else:
             skills_root = ROOT / ".codex" / "skills"
     path = skills_root / skill
@@ -156,11 +201,25 @@ def skill_example(
     if case is not None:
         marker += f" case={case}"
     sources = [path / "references" / reference] if reference else _skill_sources(path)
-    lines = [line for source in sources
-             for line in source.read_text(encoding="utf-8").splitlines()]
-    assert lines.count(marker) == 1, f"{path} needs exactly one {marker} example"
-    start = lines.index(marker) + 1
-    return _example_arguments(lines, start, path, example, marker)
+    match = None
+    for source in sources:
+        source = source.absolute()
+        lines, positions = _named_examples(source, _file_revision(source))
+        if marker not in positions:
+            continue
+        assert match is None and len(positions[marker]) == 1, f"{path} needs exactly one {marker} example"
+        match = _example_arguments(lines, positions[marker][0], source, example, marker)
+    assert match is not None, f"{path} needs exactly one {marker} example"
+    return match
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
 
 
 def _example_arguments(
@@ -170,8 +229,13 @@ def _example_arguments(
         end = lines.index("```", start)
     except ValueError as exc:
         raise ValueError(f"{path}: unclosed {marker} example") from exc
-    arguments = json.loads("\n".join(lines[start:end]))
-    assert isinstance(arguments, dict)
+    try:
+        arguments = json.loads("\n".join(lines[start:end]), object_pairs_hook=_unique_keys)
+        # JSON's default decoder accepts NaN, Infinity and overflow to infinity.
+        json.dumps(arguments, allow_nan=False)
+    except ValueError as exc:
+        raise ValueError(f"{path}:{start}: {marker}: {exc}") from exc
+    assert isinstance(arguments, dict), f"{path}:{start}: {marker} requires a JSON object"
     if "server" in arguments and "tool" in arguments:
         assert arguments["tool"] == example, f"{path} tool does not match {marker}"
     return arguments
@@ -184,16 +248,17 @@ def _skill_markers(
     skills_root: Path, read_text: Callable[[Path], str]
 ) -> Iterator[tuple[_ExampleKey, Path, list[str], int]]:
     pattern = re.compile(r"```json mcp=([a-zA-Z0-9_-]+)(?: case=([a-zA-Z0-9_-]+))?")
+    candidate = re.compile(r"\s*(?:`{3,}|~{3,})\s*json\s+mcp\b", re.IGNORECASE)
     for path in sorted(skills_root.glob("*/SKILL.md")):
         references = path.parent / "references"
         for source in [path, *sorted(references.rglob("*.md"))]:
             reference = None if source == path else source.relative_to(references).as_posix()
             lines = read_text(source).splitlines()
             for start, line in enumerate(lines, 1):
-                if not line.startswith("```json mcp="):
+                if not candidate.match(line):
                     continue
                 match = pattern.fullmatch(line)
-                assert match is not None, f"{source}: malformed MCP example marker {line}"
+                assert match is not None, f"{source}:{start}: malformed MCP example marker {line}"
                 yield (path.parent.name, match[1], match[2], reference), source, lines, start
 
 

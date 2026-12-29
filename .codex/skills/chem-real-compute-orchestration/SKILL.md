@@ -23,6 +23,14 @@ For interpreting scheduler outcomes, retrieve `review:R17` and `review:R18`, or 
 
 ## Core Rule
 
+从普通项目连接后，用下例确认当前进程的 `server_version` 和 `skill_binding`。按 `root/<name>/SKILL.md` 读取所需入口，再按链接选读参考。结构、编排、量化、反应和机器学习可分别查 `chem-scientific-modeling`、`chem-real-compute-orchestration`、`chem-gaussian-real-compute-runbook` 或 `chem-orca`、`chem-reaction-kinetics`、`chem-ml-real-compute-runbook`。
+
+```json mcp=chem_compute_list_servers case=active_guides
+{"compact":true}
+```
+
+`kind` 区分源码 `source`、托管共享目录 `shared` 和独立副本 `portable`。宿主列表可能含同名旧版，核对实际路径。若 `truncated=true`，按已知名称在该根目录核对文件。缺少入口或目录不可用时先核对绑定，勿自动改用同名全局副本。共享指南可独立更新，旧连接仍使用原进程的代码，按[版本核对与恢复](references/workflows.md)比对新进程。执行前查询当前连接的工具定义，示例通过参数检查不代表已经执行或取得科学结果。
+
 桌面运行时可用 `defect_profile` 检查解释器和命令位置，再调用 `defect_python_probe` 核对各库的 `available`。显式指定的 `CHEM_COMPUTE_DEFECTS_PYTHON` 优先。没有独立缺陷环境时使用主解释器。DVC 和缺陷工具在显式命令及 PATH 之外还会查找相应解释器同级的命令。使用 `ml_data_dvc_version` 验证 DVC。探测成功仅能说明本机依赖可用。
 
 连接中断或进程重启后，按[结果恢复与证据核对](references/storage.md)读取原任务、核对输出身份。回执丢失时先对账，不能据此重投。
