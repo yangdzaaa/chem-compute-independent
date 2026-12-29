@@ -11,7 +11,8 @@ from pathlib import Path
 from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
 from chem_compute_vasp.input_validation import parse_toten_energy as parse_toten_energy
 from chem_compute_vasp.input_validation import summarize_outcar_tail as summarize_outcar_tail
-from chem_compute_vasp.text_output import parse_poscar_summary, parse_vasp_stderr, read_bounded
+from chem_compute_vasp.monitor_convergence import campaign_force_summary
+from chem_compute_vasp.text_output import parse_poscar_summary, parse_vasp_stderr
 from chem_mcp_shared import JsonDict, normalize_remote_target, optional_string
 
 from servers import vasp_remote_audit
@@ -35,11 +36,21 @@ def classify_vasp_campaign_local(arguments: JsonDict) -> JsonDict:
         summarize_vasp_campaign_tasks,
     )
 
-    task_dirs = resolve_campaign_task_dirs(arguments)
+    errors: list[JsonDict] = []
+    try:
+        task_dirs = resolve_campaign_task_dirs(arguments, errors=errors)
+    except (ValueError, OSError, RuntimeError) as error:
+        return {
+            "status": "BLOCK", "backend": "local", "tasks": [], "count": 0,
+            "blockers": ["campaign_inventory_unverified"], "reason": str(error),
+            "summary": summarize_vasp_campaign_tasks([]), "can_promote_to_success": False,
+        }
     finish_policy = dict(arguments.get("finish_policy") or {})
     tasks = [classify_vasp_task_dir(path, finish_policy) for path in task_dirs]
     return {
-        "status": "ok",
+        "status": "ok" if not errors else "partial" if tasks else "BLOCK",
+        **({"inventory_errors": errors, "can_promote_to_success": False} if errors else {}),
+        **({"blockers": ["campaign_inventory_unverified"]} if errors and not tasks else {}),
         "backend": "local",
         "project_root": optional_string(arguments.get("project_root")),
         "manifest_path": optional_string(arguments.get("manifest_path")),
@@ -140,6 +151,7 @@ def classify_vasp_campaign_dag(
         "summary": summary,
         "tasks": tasks,
         "scheduler_jobs": campaign.get("scheduler_jobs", []),
+        **({"inventory_errors": campaign["inventory_errors"]} if campaign.get("inventory_errors") else {}),
         "can_promote_to_success": False,
     }
 
@@ -441,20 +453,23 @@ def classify_vasp_campaign_remote(
     from servers.vasp_compute_audit import collect_task_dependencies, read_vasp_metadata
 
     target = normalize_remote_target(optional_string(arguments.get("target")))
-    snapshot_parent = Path(tempfile.mkdtemp(prefix="chem_compute_vasp_campaign_")).resolve()
     fixture = optional_string(arguments.get("remote_fixture_mode")) == "local_snapshot"
     remote_root = optional_string(arguments.get("remote_root"))
+    errors: list[JsonDict] = []
     try:
         if not fixture and not remote_root:
             remote_root, root_error = vasp_remote_audit.remote_project_root_for_target(target)
             if root_error:
                 raise ValueError(root_error)
         arguments = {**arguments, "remote_root": remote_root}
-        remote_task_dirs = resolve_remote_campaign_task_dirs(arguments, snapshot_parent, target)
+        remote_task_dirs = resolve_remote_campaign_task_dirs(arguments, None, target, errors=errors)
+        if errors and not remote_task_dirs:
+            raise ValueError("campaign_manifest_has_no_valid_task")
     except (ValueError, OSError, RuntimeError) as error:
         return {
             "status": "BLOCK", "backend": "remote", "target": target, "tasks": [],
             "blockers": ["campaign_inventory_unverified"], "reason": str(error),
+            **({"inventory_errors": errors} if errors else {}),
             "summary": summarize_vasp_campaign_tasks([]), "can_promote_to_success": False,
         }
     # An explicit snapshot byte budget requests bounded per-file snapshots.
@@ -463,14 +478,19 @@ def classify_vasp_campaign_remote(
         result = classify_vasp_campaign_remote_fast(
             arguments, target, remote_task_dirs, scheduler_jobs=scheduler_jobs,
         )
-        result["snapshot_root"] = str(snapshot_parent)
+        result["snapshot_root"] = None
+        if errors:
+            result.update(status="partial", inventory_errors=errors, can_promote_to_success=False)
         return result
     task_arguments = dict(arguments)
     task_arguments["task_dirs"] = []
     task_arguments.pop("manifest_path", None)
     task_arguments.pop("project_root", None)
     snapshots: list[JsonDict] = []
+    snapshot_parent = None
     for index, remote_workdir in enumerate(remote_task_dirs):
+        if snapshot_parent is None:
+            snapshot_parent = Path(tempfile.mkdtemp(prefix="chem_compute_vasp_campaign_")).resolve()
         snapshot_root = snapshot_parent / str(index) / safe_snapshot_dir_name(remote_path_name(remote_workdir))
         snapshot = vasp_remote_audit.snapshot_remote_vasp_workdir(
             source_workdir=remote_workdir,
@@ -517,7 +537,9 @@ def classify_vasp_campaign_remote(
     result["target"] = target
     result["source_manifest_path"] = optional_string(arguments.get("manifest_path"))
     result["source_project_root"] = optional_string(arguments.get("project_root"))
-    result["snapshot_root"] = str(snapshot_parent)
+    result["snapshot_root"] = str(snapshot_parent) if snapshot_parent else None
+    if errors:
+        result.update(status="partial", inventory_errors=errors, can_promote_to_success=False)
     result["scheduler_jobs"] = scheduler_jobs
     return result
 
@@ -570,9 +592,7 @@ def classify_vasp_task_dir(workdir: Path, finish_policy: JsonDict) -> JsonDict:
         read_campaign_outcar_tail,
         static_campaign_output_is_finished,
     )
-    from servers.vasp_family_checks import parse_incar, parse_incar_text
-    from servers.vasp_incar_profiles import float_or_none
-    from servers.vasp_output_routes import parse_max_force
+    from servers.vasp_family_checks import parse_incar_text
     from servers.vasp_parser_snapshots import vasp_parse_oszicar
 
     files = {
@@ -607,7 +627,6 @@ def classify_vasp_task_dir(workdir: Path, finish_policy: JsonDict) -> JsonDict:
         str(workdir), family_inputs["metadata"], parse_incar_text(family_inputs["incar_text"])
     )
     outcar_source = files["OUTCAR"] if files["OUTCAR"].exists() else workdir / "OUTCAR.tail"
-    outcar_text = read_bounded(outcar_source, 2_000_000) if outcar_source.exists() else ""
     oszicar = (
         vasp_parse_oszicar({"path": str(files["OSZICAR"])}) if files["OSZICAR"].exists() else {}
     )
@@ -630,10 +649,7 @@ def classify_vasp_task_dir(workdir: Path, finish_policy: JsonDict) -> JsonDict:
         "energy_toten_ev": parse_toten_energy(outcar_tail),
         "oszicar_last_free_energy_ev": oszicar.get("last_free_energy"),
         "ionic_steps": oszicar.get("ionic_step_count", 0),
-        "max_force_ev_per_ang": parse_max_force(outcar_text) if outcar_text else None,
-        "ediffg": float_or_none(parse_incar(files["INCAR"]).get("EDIFFG"))
-        if files["INCAR"].exists()
-        else None,
+        **read_campaign_force_metrics(workdir, outcar_tail, family_inputs["incar_text"]),
     }
     state = classify_vasp_task_state(files, outcar_summary, stderr, metrics, family, finish_policy)
     return {
@@ -704,7 +720,7 @@ def completed_vasp_task_is_finished(
 
 def read_campaign_input_text(path: Path) -> str | None:
     """Read one bounded, complete regular input that is stable throughout."""
-    limit = (256 if path.name == "INCAR" else 64) * 1024
+    limit = {"POSCAR": 2048, "INCAR": 256}.get(path.name, 64) * 1024
     try:
         initial = path.stat()
     except FileNotFoundError:
@@ -733,8 +749,17 @@ def read_campaign_input_text(path: Path) -> str | None:
     return raw.decode("utf-8", errors="replace")
 
 
+def read_campaign_force_metrics(workdir: Path, tail: str, incar: str) -> JsonDict:
+    try:
+        poscar = read_campaign_input_text(workdir / "POSCAR") if "TOTAL-FORCE" in tail.upper() else None
+    except ValueError:
+        # Keep independently observed values, without inferring free axes.
+        poscar = None
+    return campaign_force_summary(tail, poscar or "", incar)
+
+
 def read_campaign_family_inputs(workdir: Path) -> JsonDict:
-    """Project complete campaign inputs to just the declarations used for family."""
+    """Keep only the declarations needed for family and force interpretation."""
     metadata = {}
     for name in ("metadata.json", "run_metadata.json"):
         text = read_campaign_input_text(workdir / name)
@@ -749,15 +774,14 @@ def read_campaign_family_inputs(workdir: Path) -> JsonDict:
         # The first existing candidate wins even when malformed or not an object.
         break
     text = read_campaign_input_text(workdir / "INCAR") or ""
-    nsw_lines = []
+    settings = []
     for raw_line in text.splitlines():
         line = raw_line.split("#", 1)[0].split("!", 1)[0].strip()
         for assignment in line.split(";"):
             key, separator, _ = assignment.partition("=")
-            if separator and key.strip().upper() == "NSW":
-                nsw_lines.append(raw_line)
-                break
-    return {"metadata": metadata, "incar_text": "\n".join(nsw_lines)}
+            if separator and key.strip().upper() in ("NSW", "ISIF", "EDIFFG"):
+                settings.append(assignment.strip())
+    return {"metadata": metadata, "incar_text": "\n".join(settings)}
 
 
 def infer_campaign_task_family(workdir: Path, metadata: JsonDict) -> str:

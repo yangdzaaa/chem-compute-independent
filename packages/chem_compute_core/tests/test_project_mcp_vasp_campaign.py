@@ -1298,6 +1298,7 @@ def test_vasp_campaign_remote_fast_summary_batches_remote_tasks(monkeypatch) -> 
         batch = batches[-1]
         return {
             "status": "completed",
+            "exit_code": 0,
             "stdout": "\n".join(
                 json.dumps(
                     {
@@ -1346,6 +1347,7 @@ def test_remote_campaign_discovery_covers_wave_nested_task_dirs(monkeypatch) -> 
         commands.append(str(kwargs["remote_command"]))
         return {
             "status": "completed",
+            "exit_code": 0,
             "stdout": "/remote/project/wave1/dft_001\n/remote/project/wave2/dft_002\n",
         }
 
@@ -2406,6 +2408,7 @@ def test_vasp_campaign_classifier_uses_oversized_outcar_tail_summary(
             "backend": "remote",
             "target": "default",
             "task_dirs": [str(finished)],
+            "remote_root": str(remote_root),
             "remote_max_file_bytes": 1024,
         }
     )

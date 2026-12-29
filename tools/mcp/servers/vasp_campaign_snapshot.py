@@ -13,6 +13,7 @@ from pathlib import Path
 from chem_compute_vasp.input_validation import last_finite_record_float as last_finite_record_float
 from chem_compute_vasp.input_validation import parse_toten_energy as parse_toten_energy
 from chem_compute_vasp.input_validation import summarize_outcar_tail as summarize_outcar_tail
+from chem_compute_vasp.monitor_convergence import remote_campaign_force_source
 from chem_compute_vasp.text_output import (
     NELM_REACHED_PATTERNS,
     OUTCAR_ERROR_PATTERNS,
@@ -57,22 +58,27 @@ def fetch_remote_campaign_task_summary_batch(
     *,
     remote_root: str | None = None,
 ) -> list[JsonDict]:
+    from chem_compute_ops.remote_observation import complete_remote_receipt, run_observation
+
     requested_dirs = list(dict.fromkeys(remote_task_dirs))
     command = (
         build_remote_campaign_summary_script(requested_dirs, remote_root=remote_root)
         if remote_root else build_remote_campaign_summary_script(requested_dirs)
     )
-    result = run_remote_process(
+    result = run_observation(
+        run_remote_process,
         target=target,
         remote_command="bash -lc " + quote_linux(command),
         timeout_seconds=max(timeout_seconds, 30),
         tool_id="remote-vasp-campaign-summary",
         side_effect_level="P3_remote_read",
     )
-    if result.get("status") != "completed":
+    if (not complete_remote_receipt(result) or result.get("truncated")
+            or not isinstance(result.get("stdout"), str)):
         return [
             remote_campaign_summary_error_task(
                 path, result.get("stderr") or result.get("error_class")
+                or result.get("failure_class") or "remote_summary_transport_incomplete",
             )
             for path in remote_task_dirs
         ]
@@ -153,14 +159,23 @@ def remote_campaign_summary_row_is_valid(row: JsonDict) -> bool:
     steps = metrics.get("ionic_steps")
     if steps is not None and (type(steps) is not int or steps < 0):
         return False
+    if "latest_force_block_complete" in metrics and type(metrics["latest_force_block_complete"]) is not bool:
+        return False
+    for key in ("max_force_atom_1based", "active_max_force_atom_1based"):
+        value = metrics.get(key)
+        if value is not None and (type(value) is not int or value < 1):
+            return False
     for key in (
         "energy_toten_ev",
         "oszicar_last_free_energy_ev",
         "max_force_ev_per_ang",
+        "active_max_force_ev_per_ang",
         "ediffg",
     ):
         value = metrics.get(key)
         if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
+            return False
+        if value is not None and key.endswith("force_ev_per_ang") and value < 0:
             return False
     return True
 
@@ -174,6 +189,7 @@ def build_remote_campaign_summary_script(
 ) -> str:
     from servers.vasp_campaign_classification import (
         read_campaign_family_inputs,
+        read_campaign_force_metrics,
         read_campaign_input_text,
     )
 
@@ -196,6 +212,7 @@ def build_remote_campaign_summary_script(
     summary_helpers = remote_python_functions(
         read_campaign_input_text,
         read_campaign_family_inputs,
+        read_campaign_force_metrics,
         last_finite_record_float,
     )
     return f"""python3 - <<'PY'
@@ -209,6 +226,7 @@ import stat
 import zlib
 from pathlib import Path
 
+{remote_campaign_force_source()}
 {summary_helpers}
 
 task_dirs = json.loads({dirs_json!r})
@@ -312,8 +330,7 @@ for raw in task_dirs:
             "energy_toten_ev": last_finite_record_float(outcar_tail, r"free[ \\t]+energy[ \\t]+TOTEN[ \\t]*="),
             "oszicar_last_free_energy_ev": last_finite_record_float(oszicar_tail, r"\\bF[ \\t]*="),
             "ionic_steps": oszicar_steps,
-            "max_force_ev_per_ang": None,
-            "ediffg": None,
+            **read_campaign_force_metrics(workdir, outcar_tail, family_inputs.get("incar_text", "")),
         }},
     }}
     encoded = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
@@ -395,6 +412,10 @@ def classify_remote_campaign_summary(row: JsonDict, finish_policy: JsonDict) -> 
         if row_metrics
         else (parse_max_force(outcar_tail) if outcar_tail else None),
         "ediffg": row_metrics.get("ediffg") if row_metrics else None,
+        **{key: row_metrics[key] for key in (
+            "active_max_force_ev_per_ang", "max_force_atom_1based",
+            "active_max_force_atom_1based", "latest_force_block_complete",
+        ) if key in row_metrics},
     }
     workdir = str(row.get("workdir") or "")
     family_inputs = dict(row.get("family_inputs") or {})

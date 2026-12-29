@@ -8,6 +8,7 @@ import inspect
 import math
 import re
 import time
+from functools import lru_cache
 from pathlib import Path
 from textwrap import dedent
 from typing import Any
@@ -225,7 +226,49 @@ def _read_convergence(
     return result
 
 
-def remote_convergence_program() -> str:
+def campaign_force_summary(outcar_tail: str, poscar: str, incar: str) -> dict[str, Any]:
+    """Project the latest table only, without exporting coordinates or guessing a mask."""
+    values = incar_values(incar)
+    try:
+        ediffg = float(values.get("EDIFFG", "").upper().replace("D", "E"))
+    except ValueError:
+        ediffg = None
+    if ediffg is not None and not math.isfinite(ediffg):
+        ediffg = None
+    start = 0
+    for header in re.finditer(r"(?im)^[ \t]*vasp\.\d", outcar_tail):
+        start = header.start()
+    window = outcar_tail[start:]
+    try:
+        forces = ForceMetrics.from_poscar(poscar) if poscar else ForceMetrics()
+    except (ValueError, IndexError, OverflowError):
+        forces = ForceMetrics()
+    if forces.lattice is not None and variable_cell(values):
+        # A partially free atom in a changing cell needs the actual step lattice.
+        forces.lattice = []
+    forces.consume(window)
+    result = forces.result()
+    complete = result["latest_force_block_complete"]
+    active = complete and result["active_atom_count"] and result["active_force_available"]
+    has_table = "TOTAL-FORCE" in window.upper()
+    return {
+        "ediffg": ediffg,
+        "max_force_ev_per_ang": result["max_force_ev_per_ang"] if complete or not has_table else None,
+        "max_force_atom_1based": result["max_force_atom_1based"] if complete else None,
+        "active_max_force_ev_per_ang": result["active_max_force_ev_per_ang"] if active else None,
+        "active_max_force_atom_1based": result["active_max_force_atom_1based"] if active else None,
+        "latest_force_block_complete": complete,
+    }
+
+
+_FORCE_PARSERS = (
+    ForceMetrics, _cross, _check_projection_cell, _mobile_force_norms, poscar_mask_text,
+    incar_values, variable_cell,
+)
+
+
+@lru_cache(maxsize=2)
+def _cluster_parser_source(*parsers: Any) -> str:
     """Reuse the local parsers on cluster Python 3.6+ without extra packages."""
     class ClusterSource(ast.NodeTransformer):
         def visit_FunctionDef(self, node: Any) -> Any:
@@ -252,14 +295,8 @@ def remote_convergence_program() -> str:
                 node.func = ast.Name(id="_monitor_hypot", ctx=ast.Load())
             return node
 
-    source = "\n".join(inspect.getsource(parser) for parser in (
-        ElectronicCycleTracker, IonicStopTracker, ForceMetrics, _cross, _check_projection_cell,
-        _mobile_force_norms,
-        contiguous_force_window, _adjacent, _scf_history, recent_cycles,
-        poscar_mask_text, incar_values, variable_cell, collect_ionic_mode, _live_window, _read_convergence,
-    ))
+    source = "\n".join(inspect.getsource(parser) for parser in parsers)
     source = ast.unparse(ast.fix_missing_locations(ClusterSource().visit(ast.parse(source))))
-    patterns = [(name, pattern.pattern, pattern.flags) for name, pattern in OUTCAR_ERROR_PATTERNS]
     return "\n".join([
         "import hashlib, json, math, re, sys, time",
         "from pathlib import Path",
@@ -281,6 +318,22 @@ def remote_convergence_program() -> str:
                 norm = math.hypot(norm, value)
             return norm
         """),
+        source,
+    ])
+
+
+def remote_campaign_force_source() -> str:
+    return _cluster_parser_source(*_FORCE_PARSERS, campaign_force_summary)
+
+
+def remote_convergence_program() -> str:
+    source = _cluster_parser_source(
+        *_FORCE_PARSERS, ElectronicCycleTracker, IonicStopTracker,
+        contiguous_force_window, _adjacent, _scf_history, recent_cycles,
+        collect_ionic_mode, _live_window, _read_convergence,
+    )
+    patterns = [(name, pattern.pattern, pattern.flags) for name, pattern in OUTCAR_ERROR_PATTERNS]
+    return "\n".join([
         source,
         f"print(json.dumps(_read_convergence(sys.argv[1], {patterns!r}, sys.argv[2:]==['live'], "
         "background=sys.argv[2:]==['background']), separators=(',', ':')))",

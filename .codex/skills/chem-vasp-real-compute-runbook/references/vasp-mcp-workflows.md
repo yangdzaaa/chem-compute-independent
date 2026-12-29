@@ -4,7 +4,15 @@ Use `chem_compute_list_tools` with the named domain and tool to read the current
 
 ## Audit and queue
 
-Use explicit task directories or a manifest for a selected batch. An empty manifest leaves the selection empty. With more than 500 discovered directories or incomplete discovery, use a complete, bounded manifest and verify the returned count. The remote classifier uses batched tails by default. Request `remote_max_file_bytes` only when per-directory snapshots are needed. Set `include_scheduler_state=false` to skip node and queue probes in the monitor.
+Use `task_dirs` relative to `project_root` or a UTF-8 CSV/TSV manifest with a `workdir` column. Quote directory names containing commas in CSV. JSON accepts a list or one of `tasks` and `task_dirs`. Relative rows use the manifest directory. Empty lists and header-only tables select nothing. Inspect `inventory_errors` on partial results, correct the listed rows and verify the count. A running child stage can appear under its selected parent. Queue entries for ancestors and siblings never widen the selection.
+
+Without a list or manifest, discovery checks the project root and five directory levels below it. Use an explicit manifest for deeper layouts, more than 500 directories or incomplete discovery. The remote classifier uses batched tails by default. Request `remote_max_file_bytes` only when per-directory snapshots are needed. Set `include_scheduler_state=false` to skip node and queue probes in the monitor.
+
+```json mcp=classify_vasp_campaign case=selected_manifest
+{"server":"vasp","tool":"classify_vasp_campaign","arguments":{"backend":"local","manifest_path":"/project/tasks.csv","include_scheduler_state":false}}
+```
+
+For an ionic relaxation check `metrics.latest_force_block_complete` before comparing `active_max_force_ev_per_ang` with the magnitude of a negative `ediffg`. `max_force_ev_per_ang` includes fixed atoms in a complete table. The two atom indices are one-based. A missing mask, incomplete force table or unavailable projection leaves the movable force unknown. Inspect that task's full output before judging convergence. A positive `EDIFFG` refers to energy change. Keep electronic convergence, changed structures and NEB path forces separate.
 
 ```json mcp=monitor_vasp_campaign_readonly case=selected_outputs
 {"server":"vasp","tool":"monitor_vasp_campaign_readonly","arguments":{"backend":"remote","target":"my-cluster","remote_root":"/scratch/project","task_dirs":["/scratch/project/calculations/static_01","/scratch/project/calculations/static_02"],"include_scheduler_state":false}}

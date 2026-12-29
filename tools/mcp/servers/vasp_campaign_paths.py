@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
+import os
+import tempfile
+from itertools import chain
 from pathlib import Path
 
 from chem_compute_core.slurm_queue import normalize_scheduler_workdir
@@ -12,26 +17,60 @@ from servers import vasp_remote_audit
 from servers.vasp_remote_audit import remote_path_name, safe_snapshot_dir_name
 
 
-def resolve_campaign_task_dirs(arguments: JsonDict) -> list[Path]:
-    task_dirs = [Path(str(path)).resolve() for path in arguments.get("task_dirs") or []]
+def _check_inventory_request(arguments: JsonDict) -> None:
+    for name in ("manifest_path", "project_root"):
+        if arguments.get(name) is not None and not optional_string(arguments[name]):
+            raise ValueError("empty_campaign_source")
+    for path in arguments.get("task_dirs") or []:
+        if not isinstance(path, str) or not path.strip() or any(c in path for c in "\n\r\x00"):
+            raise ValueError("invalid_campaign_task_dir")
+
+
+def _discover_local_task_dirs(root: Path) -> list[Path]:
+    """Use the same file depth and inventory bound as the remote query."""
+    def fail(error: OSError) -> None:
+        raise error
+
+    result = []
+    for current, subdirs, names in os.walk(root, onerror=fail, followlinks=False):
+        workdir = Path(current)
+        if len(workdir.relative_to(root).parts) >= 5:
+            subdirs.clear()
+        if any(
+            not (workdir / name).is_symlink() and (workdir / name).is_file()
+            for name in {"INCAR", "POSCAR", "OUTCAR", "OSZICAR", "POTCAR"}.intersection(names)
+        ):
+            result.append(workdir)
+            if len(result) > 500:
+                raise ValueError("campaign_discovery_limit_use_manifest")
+    return sorted(result)
+
+
+def resolve_campaign_task_dirs(
+    arguments: JsonDict, *, errors: list[JsonDict] | None = None
+) -> list[Path]:
+    _check_inventory_request(arguments)
     manifest_path = optional_string(arguments.get("manifest_path"))
+    base = optional_string(arguments.get("project_root")) or (
+        str(Path(manifest_path).resolve().parent) if manifest_path else str(Path.cwd())
+    )
+    task_dirs = [
+        Path(normalize_vasp_workdir_reference(base, path)).resolve()
+        for path in arguments.get("task_dirs") or []
+    ]
     if manifest_path:
-        task_dirs.extend(read_campaign_manifest_task_dirs(Path(manifest_path).resolve()))
-    if not task_dirs and not manifest_path and arguments.get("project_root"):
-        project_root = Path(str(arguments["project_root"])).resolve()
-        task_dirs = [
-            path
-            for path in sorted(project_root.iterdir())
-            if path.is_dir() and looks_like_vasp_task_dir(path)
-        ]
+        task_dirs.extend(read_campaign_manifest_task_dirs(Path(manifest_path).resolve(), errors=errors))
+    if "task_dirs" not in arguments and not manifest_path and arguments.get("project_root"):
+        task_dirs = _discover_local_task_dirs(Path(base).resolve())
     return list(dict.fromkeys(task_dirs))
 
 
 def resolve_remote_campaign_task_dirs(
-    arguments: JsonDict, snapshot_parent: Path, target: str
+    arguments: JsonDict, snapshot_parent: Path | None, target: str, *, errors: list[JsonDict] | None = None
 ) -> list[str]:
     from servers.vasp_values import path_parent
 
+    _check_inventory_request(arguments)
     manifest_path = optional_string(arguments.get("manifest_path"))
     root = optional_string(arguments.get("remote_root"))
     if root:
@@ -49,9 +88,13 @@ def resolve_remote_campaign_task_dirs(
     ]
     if manifest_path:
         manifest_text = read_campaign_manifest_text(arguments, snapshot_parent, target)
-        task_dirs.extend(read_campaign_manifest_task_dirs_from_text(manifest_text, manifest_path))
-    if not task_dirs and not manifest_path and arguments.get("project_root"):
+        task_dirs.extend(read_campaign_manifest_task_dirs_from_text(manifest_text, manifest_path, errors=errors))
+    if "task_dirs" not in arguments and not manifest_path and arguments.get("project_root"):
         task_dirs.extend(discover_remote_vasp_task_dirs(arguments, target))
+    if root:
+        for path in task_dirs:
+            if issue := vasp_remote_audit.remote_read_path_blocker(path, remote_root=root):
+                raise ValueError(issue)
     return list(dict.fromkeys(task_dirs))
 
 
@@ -68,8 +111,6 @@ def snapshot_remote_single_vasp_workdir(
     structure_name: str | None = None,
     selected_files: tuple[str, ...] = (),
 ) -> JsonDict:
-    import tempfile
-
     from servers.vasp_compute_audit import collect_task_dependencies, read_vasp_metadata
 
     options: JsonDict = {}
@@ -95,12 +136,15 @@ def snapshot_remote_single_vasp_workdir(
     )
 
 
-def read_campaign_manifest_text(arguments: JsonDict, snapshot_parent: Path, target: str) -> str:
+def read_campaign_manifest_text(arguments: JsonDict, snapshot_parent: Path | None, target: str) -> str:
     from servers.vasp_values import path_name, path_parent
 
     manifest_path = str(arguments["manifest_path"])
     if optional_string(arguments.get("remote_fixture_mode")) == "local_snapshot":
-        return Path(manifest_path).read_text(encoding="utf-8", errors="replace")
+        return Path(manifest_path).read_text(encoding="utf-8-sig")
+    if snapshot_parent is None:
+        with tempfile.TemporaryDirectory(prefix="chem_compute_vasp_manifest_") as scratch:
+            return read_campaign_manifest_text(arguments, Path(scratch), target)
     manifest_dir = path_parent(manifest_path)
     manifest_name = path_name(manifest_path)
     from chem_mcp_shared import fetch_remote_file_snapshot
@@ -116,75 +160,111 @@ def read_campaign_manifest_text(arguments: JsonDict, snapshot_parent: Path, targ
         remote_root=optional_string(arguments.get("remote_root")),
     )
     local_manifest = snapshot_parent / "manifest" / manifest_name
-    if result.get("status") != "completed" or not local_manifest.exists():
+    if result.get("status") != "completed" or not local_manifest.is_file():
         raise RuntimeError(f"cannot read remote campaign manifest: {manifest_path}")
-    return local_manifest.read_text(encoding="utf-8", errors="replace")
+    return local_manifest.read_text(encoding="utf-8-sig")
 
 
-def read_campaign_manifest_task_dirs_from_text(text: str, manifest_path: str) -> list[str]:
+_DIRECTORY_COLUMNS = {
+    "workdir", "work_dir", "path", "dir", "directory", "output", "output_dir",
+    "output_path", "workdir_path",
+}
+
+
+def _unique_fields(pairs: list[tuple[str, object]]) -> JsonDict:
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise ValueError("duplicate_campaign_manifest_key")
+    return record
+
+
+def read_campaign_manifest_task_dirs_from_text(
+    text: str, manifest_path: str, *, errors: list[JsonDict] | None = None
+) -> list[str]:
     from servers.vasp_values import path_parent
 
-    stripped = text.lstrip()
-    if stripped.startswith("{") or stripped.startswith("["):
-        data = json.loads(text)
-        raw_tasks = (
-            data.get("tasks") or data.get("task_dirs") or [] if isinstance(data, dict) else data
-        )
-        return manifest_task_dirs_from_records(raw_tasks, path_parent(manifest_path))
-    return read_delimited_campaign_manifest_task_dirs(text, path_parent(manifest_path))
+    base = path_parent(manifest_path)
+    text = text.removeprefix("\ufeff")
+    if text.lstrip().startswith(("{", "[")):
+        data = json.loads(text, object_pairs_hook=_unique_fields)
+        if isinstance(data, dict):
+            choices = data.keys() & {"tasks", "task_dirs"}
+            if len(choices) != 1:
+                raise ValueError("campaign_manifest_requires_one_task_list")
+            data = data[choices.pop()]
+        return manifest_task_dirs_from_records(data, base, errors=errors)
+    return read_delimited_campaign_manifest_task_dirs(text, base, errors=errors)
 
 
-def read_campaign_manifest_task_dirs(path: Path) -> list[Path]:
-    task_dirs = read_campaign_manifest_task_dirs_from_text(
-        path.read_text(encoding="utf-8", errors="replace"), str(path)
+def read_campaign_manifest_task_dirs(
+    path: Path, *, errors: list[JsonDict] | None = None
+) -> list[Path]:
+    records = read_campaign_manifest_task_dirs_from_text(
+        path.read_text(encoding="utf-8-sig"), str(path), errors=errors
     )
-    return [Path(task_dir).resolve() for task_dir in task_dirs]
+    return [Path(value).resolve() for value in records]
 
 
-def manifest_task_dirs_from_records(raw_tasks: object, base: str) -> list[str]:
+def _record_directory(
+    values: list[object], base: str, row: int, errors: list[JsonDict] | None,
+) -> str | None:
+    paths = set()
+    for value in values:
+        if not isinstance(value, str) or not value.strip() or any(c in value for c in "\r\n\x00"):
+            break
+        paths.add(normalize_vasp_workdir_reference(base, value.strip()))
+    else:
+        if len(paths) == 1:
+            return paths.pop()
+    code = "conflicting_campaign_directories" if len(paths) > 1 else "invalid_campaign_directory"
+    if errors is None:
+        raise ValueError(f"{code}:row_{row}")
+    errors.append({"row": row, "reason": code})
+    return None
+
+
+def manifest_task_dirs_from_records(
+    raw_tasks: object, base: str, *, errors: list[JsonDict] | None = None
+) -> list[str]:
+    if not isinstance(raw_tasks, list):
+        raise ValueError("invalid_campaign_task_list")
     task_dirs = []
-    if isinstance(raw_tasks, list):
-        for raw in raw_tasks:
-            raw_path = raw.get("workdir") if isinstance(raw, dict) else raw
-            if raw_path:
-                task_dirs.append(normalize_vasp_workdir_reference(base, str(raw_path)))
+    for row, raw in enumerate(raw_tasks, start=1):
+        values = [
+            v for k, v in raw.items() if k.strip().lower() in _DIRECTORY_COLUMNS
+        ] if isinstance(raw, dict) else [raw]
+        if directory := _record_directory(values, base, row, errors):
+            task_dirs.append(directory)
     return task_dirs
 
 
-def read_delimited_campaign_manifest_task_dirs(text: str, base: str) -> list[str]:
-    lines = [
-        line.strip() for line in text.splitlines() if line.strip() and not line.startswith("#")
-    ]
-    if not lines:
-        return []
-    delimiter = "\t" if "\t" in lines[0] else ","
-    headers = [part.strip() for part in lines[0].split(delimiter)]
-    preferred_columns = {
-        "workdir",
-        "work_dir",
-        "path",
-        "dir",
-        "directory",
-        "output",
-        "output_dir",
-        "output_path",
-        "workdir_path",
-    }
-    workdir_index = next(
-        (index for index, header in enumerate(headers) if header.lower() in preferred_columns),
-        None,
-    )
-    if workdir_index is None:
-        return [
-            normalize_vasp_workdir_reference(base, line.split(delimiter)[0].strip())
-            for line in lines[1:]
-        ]
-    task_dirs = []
-    for line in lines[1:]:
-        parts = [part.strip() for part in line.split(delimiter)]
-        if len(parts) > workdir_index and parts[workdir_index]:
-            task_dirs.append(normalize_vasp_workdir_reference(base, parts[workdir_index]))
-    return task_dirs
+def read_delimited_campaign_manifest_task_dirs(
+    text: str, base: str, *, errors: list[JsonDict] | None = None
+) -> list[str]:
+    stream = io.StringIO(text, newline="")
+    offset = 0
+    for first in stream:
+        if first.strip() and not first.lstrip().startswith("#"):
+            break
+        offset += 1
+    else:
+        raise ValueError("empty_campaign_manifest")
+    reader = csv.reader(chain((first,), stream), delimiter="\t" if "\t" in first else ",", strict=True)
+    try:
+        headers = [value.strip().lower() for value in next(reader)]
+        columns = [index for index, name in enumerate(headers) if name in _DIRECTORY_COLUMNS]
+        if not columns or len({headers[i] for i in columns}) != len(columns):
+            raise ValueError("missing_or_duplicate_campaign_directory_column")
+        directories = []
+        for parts in reader:
+            if not parts or (len(parts) == 1 and not parts[0].strip()) or parts[0].lstrip().startswith("#"):
+                continue
+            values = [parts[i] for i in columns] if len(parts) == len(headers) else []
+            if directory := _record_directory(values, base, offset + reader.line_num, errors):
+                directories.append(directory)
+        return directories
+    except csv.Error as exc:
+        raise ValueError(f"invalid_delimited_campaign_manifest:row_{offset + reader.line_num}") from exc
 
 
 def summarize_vasp_campaign_tasks(tasks: list[JsonDict]) -> JsonDict:
@@ -299,16 +379,15 @@ def apply_scheduler_state_to_campaign_tasks(
                 "scheduler_job_name": job.get("name"),
             }
         )
-        known_workdirs.add(job_workdir)
 
 
 def scheduler_job_belongs_to_campaign(job_workdir: str, known_workdirs: set[str]) -> bool:
+    # A scheduled child can add a stage. Its ancestors must never widen the selection.
     return any(
         job_workdir == known
         or job_workdir.startswith(known.rstrip("/") + "/")
-        or known.startswith(job_workdir.rstrip("/") + "/")
         for known in known_workdirs
-        if known
+        if known and known != "/"
     )
 
 
@@ -395,6 +474,8 @@ def normalize_vasp_workdir_reference(base: str, raw_path: str) -> str:
 
 
 def discover_remote_vasp_task_dirs(arguments: JsonDict, target: str) -> list[str]:
+    from chem_compute_ops.remote_observation import complete_remote_receipt, run_observation
+
     project_root = str(arguments["project_root"])
     command = (
         # Real campaigns commonly group task directories under wave/recovery
@@ -402,34 +483,36 @@ def discover_remote_vasp_task_dirs(arguments: JsonDict, target: str) -> list[str
         # Keep discovery bounded while covering that layout.
         f"set -o pipefail; test -d {quote_linux(project_root)} || exit 64; "
         f"find {quote_linux(project_root)} -maxdepth 6 -type f "
-        "\\( -name INCAR -o -name POSCAR -o -name OUTCAR -o -name OSZICAR \\) "
+        "\\( -name INCAR -o -name POSCAR -o -name OUTCAR -o -name OSZICAR -o -name POTCAR \\) "
         "-printf '%h\\n' | sort -u | head -n 501"
     )
     if optional_string(arguments.get("remote_fixture_mode")) == "local_snapshot":
-        root = Path(project_root)
-        return [
-            str(path)
-            for path in sorted(root.iterdir())
-            if path.is_dir() and looks_like_vasp_task_dir(path)
-        ]
+        return [str(path) for path in _discover_local_task_dirs(Path(project_root))]
     if root := optional_string(arguments.get("remote_root")):
         command = (
             f"root=$(readlink -f -- {quote_linux(root)}) || exit 64; "
             f"path=$(readlink -f -- {quote_linux(project_root)}) || exit 64; "
             'case "$path" in "$root"|"$root"/*) ;; *) exit 64 ;; esac; '
         ) + command
-    result = run_remote_process(
+    result = run_observation(
+        run_remote_process,
         target=target,
         remote_command="bash -lc " + quote_linux(command),
         timeout_seconds=60,
         tool_id="remote-vasp-campaign-discover",
         side_effect_level="P3_remote_read",
     )
-    if result.get("status") != "completed" or result.get("stdout_truncated") or result.get("truncated"):
+    if (not complete_remote_receipt(result) or result.get("truncated")
+            or not isinstance(result.get("stdout"), str)):
         raise RuntimeError("campaign_discovery_incomplete")
-    rows = [line for line in str(result.get("stdout") or "").splitlines() if line.strip()]
+    rows = result["stdout"].splitlines()
     if len(rows) > 500:
         raise RuntimeError("campaign_discovery_limit_use_manifest")
+    parent = normalize_scheduler_workdir(project_root)
+    for row in rows:
+        path = normalize_scheduler_workdir(row)
+        if not path or not parent or (path != parent and not path.startswith(parent + "/")):
+            raise RuntimeError("campaign_discovery_path_mismatch")
     return rows
 
 

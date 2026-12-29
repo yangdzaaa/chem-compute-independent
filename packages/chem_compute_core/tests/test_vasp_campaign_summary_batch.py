@@ -52,6 +52,46 @@ def test_progress_files_are_not_a_live_scheduler_observation(tmp_path):
         assert task["state"] == "running"
 
 
+def _read_force_pair(path):
+    from servers.vasp_campaign_snapshot import classify_remote_campaign_summary
+
+    script = vasp.build_remote_campaign_summary_script([str(path)], remote_root=str(path))
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True, timeout=30)
+    assert "Selective dynamics" not in result.stdout
+    remote = classify_remote_campaign_summary(json.loads(result.stdout), {})["metrics"]
+    local = vasp.classify_vasp_campaign({"backend": "local", "task_dirs": [str(path)]})
+    return local["tasks"][0]["metrics"], remote
+
+
+def test_campaign_force_basis_on_local_and_remote_summary(tmp_path):
+    (tmp_path / "INCAR").write_text("NSW=20; EDIFFG= -2D-2 ! signed force target\n")
+    header = "H2\n1\n1 1 0\n0 1 0\n0 0 1\nH\n2\nSelective dynamics\nDirect\n0 0 0 F F F\n"
+    table = "POSITION TOTAL-FORCE (eV/Angst)\n---\n0 0 0 3 0 0\n0 0 .5 .01 0 0\n---\n"
+    (tmp_path / "OUTCAR").write_text(table)
+    for flags, target in (("T T T", .01), ("T F F", .01 / 2**.5)):
+        (tmp_path / "POSCAR").write_text(header + f"0 0 .5 {flags}\n")
+        for metrics in _read_force_pair(tmp_path):
+            assert metrics["max_force_ev_per_ang"] == 3
+            assert metrics["active_max_force_ev_per_ang"] == pytest.approx(target)
+            assert metrics["max_force_atom_1based"] == 1
+            assert metrics["active_max_force_atom_1based"] == 2
+            assert metrics["latest_force_block_complete"] is True
+            assert metrics["ediffg"] == -.02
+    (tmp_path / "OUTCAR").write_text(table + "POSITION TOTAL-FORCE\n---\n0 0 0 1 0 0\n")
+    for metrics in _read_force_pair(tmp_path):
+        assert metrics["latest_force_block_complete"] is False
+        assert metrics["active_max_force_ev_per_ang"] is None
+    (tmp_path / "OUTCAR").write_text(table + " vasp.6\n")
+    for metrics in _read_force_pair(tmp_path):
+        assert metrics["max_force_ev_per_ang"] is None
+    (tmp_path / "OUTCAR").write_text(table)
+    (tmp_path / "POSCAR").write_text("invalid\n")
+    (tmp_path / "INCAR").write_text("EDIFFG=NaN\n")
+    for metrics in _read_force_pair(tmp_path):
+        assert metrics["max_force_ev_per_ang"] == 3
+        assert metrics["active_max_force_ev_per_ang"] is None and metrics["ediffg"] is None
+
+
 def test_explicit_empty_manifest_never_expands_to_project(tmp_path):
     other = tmp_path / "other"
     other.mkdir()
@@ -63,6 +103,72 @@ def test_explicit_empty_manifest_never_expands_to_project(tmp_path):
     for backend in ("remote", "local"):
         result = vasp.classify_vasp_campaign({**args, "backend": backend})
         assert not result["tasks"] and result["count"] == 0
+
+
+@pytest.mark.parametrize("backend", ["local", "remote"])
+def test_campaign_inventory_preserves_object_and_surfaces_each_bad_record(tmp_path, backend):
+    path = tmp_path / "wave 1" / "run" / "surface" / "Cu,001"
+    path.mkdir(parents=True)
+    (path / "INCAR").write_text("NSW=0\n")
+    name = path.relative_to(tmp_path).as_posix()
+    args = dict(backend=backend, project_root=str(tmp_path), remote_root=str(tmp_path),
+                remote_fixture_mode="local_snapshot", include_scheduler_state=False)
+    manifest = tmp_path / "tasks.csv"
+    for options in ({}, {"task_dirs": [name]}, {"task_dirs": [name + "/INCAR"]}):
+        result = vasp.classify_vasp_campaign({**args, **options})
+        assert result["status"] == "ok" and result["count"] == 1
+        assert result["tasks"][0]["workdir"] == str(path)
+    for text in (
+        f'\ufeffid,workdir\r\n1,"{name}"\r\n',
+        f'site\toutput\nCu\t{name}/INCAR\n',
+        json.dumps({"tasks": [{"output": name}]}),
+        json.dumps([name, name + "/INCAR"]),
+    ):
+        manifest.write_text(text)
+        result = vasp.classify_vasp_campaign({**args, "manifest_path": str(manifest)})
+        assert result["status"] == "ok" and result["count"] == 1
+        assert result["tasks"][0]["workdir"] == str(path)
+    manifest.write_text(f"# selected structures\n\nid\tworkdir\n1\t{name}\n2\n3\t\n")
+    partial = vasp.classify_vasp_campaign_dag({**args, "manifest_path": str(manifest)})
+    assert partial["status"] == "partial" and len(partial["tasks"]) == 1
+    assert [row["row"] for row in partial["inventory_errors"]] == [5, 6]
+    assert partial["can_promote_to_success"] is False
+    for invalid in (
+        'id,other\nwrong,run\n',
+        'id,workdir,path\n1,wrong,run\n',
+        'id,workdir\n1,"broken\n',
+        'id,workdir,Workdir\n1,x,y\n',
+        '{"tasks": {"workdir": "wrong"}}',
+        '{"tasks": [], "task_dirs": ["other"]}',
+        '{"tasks": [], "tasks": ["other"]}',
+        '[{"workdir": false}]',
+        'not-json-or-header',
+    ):
+        manifest.write_text(invalid)
+        failed = vasp.classify_vasp_campaign({**args, "manifest_path": str(manifest)})
+        assert failed["status"] == "BLOCK" and not failed["tasks"], invalid
+        assert failed["blockers"] == ["campaign_inventory_unverified"]
+
+
+def test_fast_inventory_avoids_unused_directories_and_rejects_partial_transport(tmp_path, monkeypatch):
+    import tempfile
+
+    from servers import vasp_campaign_paths, vasp_campaign_snapshot
+
+    args = dict(backend="remote", target="fixture", project_root="/project",
+                remote_root="/project", include_scheduler_state=False)
+    completed = dict(status="completed", exit_code=0, stdout="/project/run\n")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(vasp_campaign_snapshot, "fetch_remote_campaign_task_summaries",
+                        lambda *args, **kwargs: [{"workdir": "/project/run", "state": "finished"}])
+    for change in (dict(exit_code=1), dict(timed_out=True), dict(stderr_truncated=True),
+                   dict(exit_code=None), dict(stdout="/other/run\n"), {}):
+        monkeypatch.setattr(vasp_campaign_paths, "run_remote_process",
+                            lambda response={**completed, **change}, **kw: response)
+        result = vasp.classify_vasp_campaign(args)
+        assert result["status"] == ("BLOCK" if change else "ok"), change
+        assert not result.get("snapshot_root")
+    assert not list(tmp_path.glob("chem_compute_vasp_campaign_*"))
 
 
 @pytest.mark.parametrize("transport", [
@@ -120,7 +226,7 @@ def test_remote_campaign_limits_resolved_reads_and_keeps_healthy_siblings(tmp_pa
     stdout = subprocess.run(["bash", "-c", script], check=True, capture_output=True, text=True, timeout=30).stdout
     assert "inaccessible" not in stdout
     monkeypatch.setattr(vasp_campaign_snapshot, "run_remote_process",
-                        lambda **kwargs: {"status": "completed", "stdout": stdout})
+                        lambda **kwargs: {"status": "completed", "exit_code": 0, "stdout": stdout})
     tasks = vasp.fetch_remote_campaign_task_summaries(
         "test-cluster", list(map(str, (static, linked, mixed))), 20, {}, remote_root=str(project),
     )
@@ -168,12 +274,35 @@ def fetch(monkeypatch):
             stdout = "\n".join(json.dumps(row) for row in rows)
         monkeypatch.setattr(
             'servers.vasp_campaign_snapshot.run_remote_process',
-            lambda **_kwargs: {"status": "completed", "stdout": stdout, "stderr": ""},
+            lambda **_kwargs: {"status": "completed", "exit_code": 0, "stdout": stdout, "stderr": ""},
         )
         return vasp.fetch_remote_campaign_task_summary_batch("fixture-target", workdirs, 30, {})
 
     run.builds = builds
     return run
+
+
+def test_scheduler_can_add_descendants_without_expanding_into_siblings():
+    names = ["/campaign", "/campaign/b", "/campaign/a/static", "/campaign/a2"]
+    jobs = [dict(job_id=str(i), workdir=path, state="RUNNING") for i, path in enumerate(names)]
+    for queue in [jobs, jobs[::-1]]:
+        tasks = [{"workdir": "/campaign/a", "state": "finished"}]
+        vasp.apply_scheduler_state_to_campaign_tasks(tasks, queue, add_scheduler_only_tasks=True)
+        assert [(t["workdir"], t["state"]) for t in tasks] == [
+            ("/campaign/a", "finished"), ("/campaign/a/static", "running"),
+        ]
+
+
+@pytest.mark.parametrize("change", [
+    {"exit_code": 1}, {"exit_code": None}, {"exit_code": False},
+    {"timed_out": True}, {"stdout_truncated": True}, {"stderr_truncated": True}, {"truncated": True},
+])
+def test_campaign_batch_requires_complete_transport(change, monkeypatch):
+    path = "/campaign/a/relax"
+    reply = {"status": "completed", "exit_code": 0, "stdout": json.dumps(_healthy_row(path)), **change}
+    monkeypatch.setattr("servers.vasp_campaign_snapshot.run_remote_process", lambda **kwargs: reply)
+    task, = vasp.fetch_remote_campaign_task_summary_batch("fixture", [path], 30, {})
+    assert task["state"] == "blocked" and task["remote_error"] == "remote_summary_transport_incomplete"
 
 
 def _assert_isolated(tasks, bad="/campaign/a/relax", good="/campaign/b/relax"):

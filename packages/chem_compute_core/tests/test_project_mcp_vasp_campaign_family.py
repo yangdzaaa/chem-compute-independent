@@ -303,7 +303,7 @@ def test_complete_incar_at_exact_256kib_boundary_is_usable(entry, tmp_path):
 def test_eight_large_family_inputs_compress_without_losing_precedence_or_rows(source, tmp_path):
     workdirs = []
     for index in range(8):
-        inputs = {"incar": "# unrelated settings\n" * 2_500 + "NSW=0\n"}
+        inputs = {"incar": "# unrelated settings\n" * 2_500 + "NSW=0 #large-sentinel-" + "x" * 5_000 + "\n"}
         if source == "metadata":
             inputs = {
                 "incar": "NSW=40\n",
@@ -334,7 +334,8 @@ def test_oversized_projection_preserves_missing_row_source_and_blocks(
     for index in range(8):
         parent = tmp_path / f"case-{index}"
         parent.mkdir()
-        inputs = {"incar": "NSW=0 #" + "x" * 5_000 + "\n"}
+        # The projection now removes inline comments. Make the value itself oversized.
+        inputs = {"incar": "NSW=" + "0" * 5_000 + "\n"}
         if source == "metadata":
             inputs = {
                 "incar": "NSW=0\n",
@@ -352,7 +353,7 @@ def test_oversized_projection_preserves_missing_row_source_and_blocks(
     assert rows == []
     monkeypatch.setattr(
         'servers.vasp_campaign_snapshot.run_remote_process',
-        lambda **kwargs: {"status": "completed", "stdout": stdout},
+        lambda **kwargs: {"status": "completed", "exit_code": 0, "stdout": stdout},
     )
     tasks = vasp.fetch_remote_campaign_task_summary_batch(
         "test-transport", [str(path) for path in workdirs], 30, {}

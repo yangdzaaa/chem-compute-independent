@@ -2159,6 +2159,26 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
     ]
 
 
+def _campaign_selection_properties() -> JsonDict:
+    return {
+        "manifest_path": {
+            "type": "string",
+            "description": (
+                "UTF-8 CSV/TSV with a workdir column, or JSON list, tasks or task_dirs. "
+                "Relative rows use the manifest directory. Check inventory_errors on partial results."
+            ),
+        },
+        "project_root": {
+            "type": "string",
+            "description": "Discover up to 500 directories at depths 0 through 5 only when no list or manifest is supplied.",
+        },
+        "task_dirs": {
+            "type": "array", "items": {"type": "string"},
+            "description": "Relative to project_root, otherwise the manifest directory. An empty list disables discovery.",
+        },
+    }
+
+
 def execution_tools(_handlers) -> list[ToolSpec]:
     return [
         ToolSpec(
@@ -2362,12 +2382,14 @@ def execution_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="classify_vasp_campaign",
-            description="Classify a batch of VASP task directories as finished, running/pending, continuable, not started, or blocked with energy/step/force metrics.",
+            description=(
+                "Classify VASP tasks with energy, ionic steps and signed ediffg. For the last complete "
+                "table compare active_max_force_ev_per_ang with a negative EDIFFG in magnitude. "
+                "max_force_ev_per_ang includes fixed atoms. Incomplete or missing evidence cannot verify a force stop."
+            ),
             input_schema=object_schema(
                 {
-                    "manifest_path": {"type": "string"},
-                    "project_root": {"type": "string"},
-                    "task_dirs": {"type": "array", "items": {"type": "string"}},
+                    **_campaign_selection_properties(),
                     "finish_policy": {"type": "object"},
                     "backend": {"type": "string"},
                     "target": {"type": "string"},
@@ -2386,9 +2408,7 @@ def execution_tools(_handlers) -> list[ToolSpec]:
             description="Classify a VASP campaign as a multi-stage workflow DAG such as relax->static->DOS/Bader/phonon/NEB.",
             input_schema=object_schema(
                 {
-                    "manifest_path": {"type": "string"},
-                    "project_root": {"type": "string"},
-                    "task_dirs": {"type": "array", "items": {"type": "string"}},
+                    **_campaign_selection_properties(),
                     "stage_rules": {"type": "array", "items": {"type": "object"}},
                     "finish_policy": {"type": "object"},
                     "backend": {"type": "string"},
@@ -2428,9 +2448,7 @@ def execution_tools(_handlers) -> list[ToolSpec]:
             description="Read-only VASP campaign monitor that merges queue, nodes, task classification, stage DAG, failures, and warnings.",
             input_schema=object_schema(
                 {
-                    "manifest_path": {"type": "string"},
-                    "project_root": {"type": "string"},
-                    "task_dirs": {"type": "array", "items": {"type": "string"}},
+                    **_campaign_selection_properties(),
                     "stage_rules": {"type": "array", "items": {"type": "object"}},
                     "finish_policy": {"type": "object"},
                     "backend": {"type": "string"},
