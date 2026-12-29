@@ -1,0 +1,242 @@
+"""Plan fixed-frame work from explicit inputs. No scheduler, file or ledger access."""
+from __future__ import annotations
+
+import hashlib
+import json
+from collections import Counter
+from typing import Annotated, Literal, get_args
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+Stage = Literal["optimization", "single_point", "vibration"]
+STAGES = get_args(Stage)
+Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+Label = Annotated[str, Field(pattern=r"\S")]
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class _Request(_Strict):
+    id: Label
+    role: Literal["reference", "candidate"] = "candidate"
+    structure_sha256: Digest
+    engine: Label
+    version: Label
+    method: Label
+    environment: Label
+    constraints: Label
+    charge: int
+    multiplicity: Annotated[int, Field(gt=0)]
+    stages: list[Stage] = Field(min_length=1, max_length=len(STAGES))
+
+
+class _Roster(_Strict):
+    defaults: dict = Field(default_factory=dict)
+    items: list[object]
+
+
+class _Quote(_Strict):
+    currency: Annotated[str, Field(pattern="^[A-Z]{3}$")]
+    source_ref: Label
+    minor_per_stage: dict[Stage, Annotated[int, Field(ge=0)]]
+
+
+class _Receipt(_Strict):
+    key: Digest
+    structure_sha256: Digest
+    result_id: Label
+    artifact_sha256: Digest
+    observed_sha256: Digest
+    source_ref: Label
+    accepted: bool
+    integrity_passed: bool
+    acceptance_withdrawn: bool = False
+
+
+class _Budget(_Roster):
+    previous: _Roster | None = None
+    rates: _Quote | None = None
+    receipts: list[object] = Field(default_factory=list)
+    detail_limit: int = Field(default=20, ge=0, le=200)
+    offset: int = Field(default=0, ge=0)
+
+
+def budget_schema():
+    """Inline definitions for embedding below efficiency in the router's schema."""
+    schema = _Budget.model_json_schema()
+    definitions = schema.pop("$defs", {})
+
+    def inline(value):
+        if isinstance(value, list):
+            return [inline(v) for v in value]
+        if not isinstance(value, dict):
+            return value
+        if "$ref" in value:
+            return inline(definitions[value["$ref"].split("/")[-1]])
+        return {k: inline(v) for k, v in value.items()}
+
+    schema = inline(schema)
+    schema["description"] = (
+        "Offline fixed-frame cost preview. Merge defaults with each item. "
+        "Invalid items are reported separately. Prior plans are not completed results."
+    )
+    # Per-row validation belongs to the planner so one bad entry cannot drop a batch.
+    fields = _Request.model_json_schema()["properties"]
+    for roster in (schema, schema["properties"]["previous"]["anyOf"][0]):
+        roster["properties"]["items"]["description"] = (
+            "id, structure_sha256, stages (optimization, single_point, vibration), optional role "
+            "(candidate or reference). Each item or its defaults must declare engine, version, "
+            "method, environment, constraints, charge and multiplicity."
+        )
+        roster["properties"]["defaults"]["properties"] = {k: fields[k] for k in _DEFAULT_FIELDS}
+    schema["properties"]["receipts"]["description"] = (
+        "One current review per key with result_id, structure_sha256, source_ref, "
+        "artifact_sha256, observed_sha256, integrity_passed, accepted and optional acceptance_withdrawn."
+    )
+    return schema
+
+
+_DEFAULT_FIELDS = sorted(set(_Request.model_fields) - {"id", "structure_sha256", "role", "stages"})
+
+
+def _roster(data, section, errors):
+    if data.defaults.keys() - set(_DEFAULT_FIELDS):
+        raise ValueError("invalid_budget_defaults")
+    valid = {}
+    conflicts = set()
+    for index, item in enumerate(data.items):
+        try:
+            if not isinstance(item, dict):
+                raise ValueError
+            request = _Request.model_validate({**data.defaults, **item})
+            if len(request.stages) != len(set(request.stages)):
+                raise ValueError
+        except ValueError as exc:
+            fields = (
+                sorted({str(e["loc"][0]) for e in exc.errors() if e["loc"]})
+                if isinstance(exc, ValidationError) else []
+            )
+            errors.append(dict(section=section, index=index, reason="invalid_item", fields=fields))
+            continue
+        request.stages.sort()
+        if valid.setdefault(request.id, request) != request:
+            conflicts.add(request.id)
+    for name in sorted(conflicts):
+        del valid[name]
+        errors.append(dict(section=section, id=name, reason="conflicting_request_id"))
+    jobs = {}
+    for item in valid.values():
+        identity = item.model_dump(exclude={"role", "stages", "id"})
+        for stage in item.stages:
+            payload = json.dumps(["budget.v1", stage, identity], sort_keys=True, separators=(",", ":"))
+            key = hashlib.sha256(payload.encode()).hexdigest()
+            job = jobs.setdefault(key, dict(stage=stage, structure_sha256=item.structure_sha256,
+                                            demand_count=0, reference_count=0, ids=[]))
+            job["demand_count"] += 1
+            job["reference_count"] += int(item.role == "reference")
+            if len(job["ids"]) < 10:
+                job["ids"].append(item.id)
+    return jobs
+
+
+def _replacements(receipts, jobs, errors):
+    reviews = {}
+    invalid = set()
+    bindings = {}
+    for index, item in enumerate(receipts):
+        try:
+            receipt = _Receipt.model_validate(item)
+        except ValidationError:
+            errors.append(dict(section="receipts", index=index, reason="invalid_receipt"))
+            if isinstance(item, dict) and isinstance(item.get("key"), str):
+                invalid.add(item["key"])
+            continue
+        key = receipt.key
+        original = bindings.setdefault(receipt.result_id, key)
+        if original != key or reviews.setdefault(key, receipt) != receipt:
+            invalid.update((original, key))
+            errors.append(dict(section="receipts", index=index, reason="conflicting_receipt"))
+        elif key in jobs and (
+            receipt.structure_sha256 != jobs[key]["structure_sha256"]
+            or receipt.artifact_sha256 != receipt.observed_sha256
+        ):
+            invalid.add(key)
+            errors.append(dict(section="receipts", index=index, reason="identity_mismatch"))
+    return {k: r.result_id for k, r in reviews.items()
+            if k in jobs and k not in invalid and r.accepted and r.integrity_passed and not r.acceptance_withdrawn}
+
+
+def preview_budget(spec):
+    """Keep scheduling deltas, verified savings and price comparisons independent."""
+    try:
+        data = _Budget.model_validate(spec)
+    except ValidationError as exc:
+        raise ValueError("invalid_budget_specification") from exc
+    errors = []
+    jobs = _roster(data, "items", errors)
+    complete = not errors
+    previous = _roster(data.previous, "previous", errors) if data.previous else {}
+    comparable = not errors
+    replacements = _replacements(data.receipts, jobs, errors)
+    keys, old = jobs.keys(), previous.keys()
+
+    def counts(group):
+        result = Counter((jobs.get(k) or previous[k])["stage"] for k in group)
+        return {stage: result[stage] for stage in STAGES}
+
+    breakdown = dict(
+        unique=counts(keys),
+        previous=counts(old),
+        retained=counts(keys & old),
+        added=counts(keys - old),
+        removed=counts(old - keys),
+        verified_reuse=counts(replacements),
+        required=counts(keys - replacements.keys()),
+        added_required=counts(keys - old - replacements.keys()),
+        shared_references=counts(k for k, j in jobs.items() if j["reference_count"] and j["demand_count"] > 1),
+    )
+    prices = None
+    if data.rates:
+        rates = data.rates.minor_per_stage
+        prices = {
+            field: sum(n * rates.get(stage, 0) for stage, n in values.items())
+            if all(not n or stage in rates for stage, n in values.items()) else None
+            for field, values in breakdown.items()
+        }
+        prices["net_change"] = (
+            prices["unique"] - prices["previous"]
+            if prices["unique"] is not None and prices["previous"] is not None else None
+        )
+        if not complete:
+            prices = dict.fromkeys(prices)
+    if not comparable:
+        for field in ("retained", "added", "removed", "added_required"):
+            breakdown[field] = None
+            if prices is not None:
+                prices[field] = None
+        if prices is not None:
+            prices["previous"] = prices["net_change"] = None
+    start, stop = data.offset, data.offset + data.detail_limit
+    ordered = sorted(jobs, key=lambda k: (k in old, k)) if data.detail_limit else []
+    removed = sorted(old - keys) if data.detail_limit and comparable else []
+    details = []
+    for key in ordered[start:stop]:
+        job = jobs[key]
+        cost = data.rates.minor_per_stage.get(job["stage"]) if data.rates else None
+        details.append(dict(
+            key=key, **job, retained=key in old if comparable else None, result_id=replacements.get(key),
+            unit_fee_minor=cost, required_fee_minor=0 if key in replacements else cost,
+        ))
+    return dict(
+        version="budget.v1", status="partial" if errors else "ok", submitted=False,
+        scope="valid_requests_only" if not complete else "supplied_requests",
+        demands=sum(j["demand_count"] for j in jobs.values()), **breakdown,
+        rates=data.rates.model_dump() if data.rates else None, estimated_fee_minor=prices,
+        details=details, next_offset=stop if data.detail_limit and stop < len(jobs) else None,
+        removed_details=[dict(key=k, **previous[k]) for k in removed[start:stop]],
+        next_removed_offset=stop if stop < len(removed) else None,
+        error_count=len(errors), errors=errors[start:stop],
+        next_error_offset=stop if data.detail_limit and stop < len(errors) else None,
+    )

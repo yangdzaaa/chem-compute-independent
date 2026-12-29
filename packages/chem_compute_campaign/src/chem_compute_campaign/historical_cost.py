@@ -566,7 +566,7 @@ def _remote_path(path):
     return path
 
 
-def _historical_review(review, workdir, hashes, allocation_state):
+def _historical_review(review, workdir, hashes, allocation_state, *, exit_conflict):
     if review is None:
         return "missing_review"
     if (
@@ -585,7 +585,7 @@ def _historical_review(review, workdir, hashes, allocation_state):
         not isinstance(review.get("artifact_sha256"), str) or not _SHA256.fullmatch(review["artifact_sha256"])
     ):
         raise ValueError("historical_review_needs_artifact_hash")
-    if decision == "accepted" and allocation_state in (FAILED_STATES | ACTIVE_STATES):
+    if decision == "accepted" and (exit_conflict or allocation_state in (FAILED_STATES | ACTIVE_STATES)):
         raise ValueError("historical_review_allocation_conflict")
     return decision
 
@@ -696,6 +696,19 @@ def _check_job_binding(*records):
     return target, task_id
 
 
+class HistoricalBindingError(ValueError):
+    """Keep diagnostics on independent jobs, never publish an incomplete snapshot."""
+
+    def __init__(self, conflicts, jobs):
+        super().__init__(conflicts[0]["reason"])
+        self.diagnostics = {
+            "scope": "unaffected_receipts_only",
+            "conflict_count": len(conflicts),
+            "conflicts": conflicts[:20],
+            "unaffected": _summary(jobs),
+        }
+
+
 def _historical_report(spec):
     inputs = _index(spec["inputs"], "rel")
     receipts = _index(spec["receipts"], "job_id")
@@ -736,6 +749,7 @@ def _historical_report(spec):
     details = {}
     excluded = 0
     chargeable = []
+    conflicts = []
     requested = set(_detail_ids(spec))
     if not requested <= receipts.keys():
         raise ValueError("unknown_historical_job")
@@ -745,7 +759,11 @@ def _historical_report(spec):
         allocation = allocations.get(jid)
         review = reviews.get(jid)
         snapshot = snapshots.get(jid)
-        target, task_id = _check_job_binding(r, snapshot, allocation, review)
+        try:
+            target, task_id = _check_job_binding(r, snapshot, allocation, review)
+        except ValueError as exc:
+            conflicts.append(dict(job_id=jid, reason=str(exc)))
+            continue
         if jid in requested:
             details[jid] = dict(
                 receipt=r,
@@ -786,7 +804,8 @@ def _historical_report(spec):
             group=key,
             historical_state=(snapshot.get("state") or "unknown") if snapshot else "unknown",
             scientific_evidence=_historical_review(
-                review, workdir, manifest.get("hashes", {}), allocation_state
+                review, workdir, manifest.get("hashes", {}), allocation_state,
+                exit_conflict=row.get("_exit_conflict", False),
             ),
         )
         if allocation_state is not None:
@@ -800,6 +819,8 @@ def _historical_report(spec):
         jobs.append(job)
 
     check_distinct_allocations(chargeable)
+    if conflicts:
+        raise HistoricalBindingError(conflicts, jobs)
     keys = sorted({row["group"] for row in jobs}) if group_by else []
     selected, next_cursor = _group_page(
         keys,

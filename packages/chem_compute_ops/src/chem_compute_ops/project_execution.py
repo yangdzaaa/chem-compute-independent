@@ -69,6 +69,16 @@ from chem_compute_ops.task_record_storage import (
 )
 
 
+def _allocation_start(row: JsonDict) -> str | None:
+    """Pending StartTime is a forecast. Missing timestamps are not identities."""
+    stamp = row.get("StartTime")
+    if row.get("allocation_epoch") and isinstance(stamp, str) and re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", stamp
+    ):
+        return stamp
+    return None
+
+
 def _valid_artifact_name(name: str) -> bool:
     return (isinstance(name, str) and bool(name) and name != "." and "\\" not in name
             and "\0" not in name and not Path(name).is_absolute() and not Path(name).drive
@@ -489,6 +499,8 @@ class ProjectExecutionRuntime:
                 scheduler_identity.update(submit_time=observed["SubmitTime"],
                     allocation_epoch=observed.get("allocation_epoch"),
                     identity_observed_at=snapshot.get("observed_at"))
+                if start := _allocation_start(observed):
+                    scheduler_identity["start_time"] = start
         return scheduler_identity
 
     def stage_prepared(self, arguments: JsonDict, *, prepared_record: JsonDict | None = None) -> JsonDict:
@@ -575,13 +587,19 @@ class ProjectExecutionRuntime:
                 states.append("UNKNOWN")
                 continue
             owner = str(row.get("User") or row.get("UserId") or "").split("(", 1)[0]
+            start = _allocation_start(row)
             if str(row.get("JobId")) != str(job) or row.get("WorkDir") != arguments.get("remote_workdir") or owner != expected["owner"] or (
                 expected.get("workdir") and expected["workdir"] != row.get("WorkDir")
             ) or (
                 expected.get("job_id") is not None and str(expected["job_id"]) != str(job)
             ) or (expected.get("target") and expected["target"] != arguments.get("target")) or (
                 expected.get("submit_time") and row.get("SubmitTime") != expected["submit_time"]
+            ) or (
+                start and expected.get("start_time") and expected["start_time"] != start
             ):
+                # Keep the raw observation for reconciliation only. It cannot
+                # supply this task's allocation, usage, or billing duration.
+                resources.pop(str(job), None)
                 errors[str(job)] = {"failure_class": "scheduler_job_identity_mismatch"}
                 states.append("UNKNOWN")
                 continue
@@ -594,6 +612,8 @@ class ProjectExecutionRuntime:
                 if recent and matches_submission_window(received, row.get("SubmitTime")):
                     pending_identity = {**expected, "submit_time": row["SubmitTime"],
                         "allocation_epoch": row.get("allocation_epoch"), "identity_observed_at": snapshot.get("observed_at")}
+                    if start:
+                        pending_identity["start_time"] = start
                 else:
                     errors[str(job)] = {"failure_class": "scheduler_submission_identity_not_bound"}
                     states.append("UNKNOWN")
@@ -760,6 +780,7 @@ class ProjectExecutionRuntime:
         artifacts, identity = [], {}
         failures = []
         transfer = {"status": "not_required"}
+        transfer_seconds = 0.0
         context = configured_authorization_context(arguments)
         temp_parent = Path(context["evidence_root"]) / "collection-staging"
         temp_parent.mkdir(exist_ok=True)
@@ -786,6 +807,7 @@ class ProjectExecutionRuntime:
                 remaining = deadline - monotonic() if deadline is not None else 300
                 if remaining <= 0:
                     return _blocked("collection_timeout", timed_out=True, next_action="collect")
+                copy_started = monotonic()
                 try:
                     receipt = self.transfer(command=[scp, "--",
                         *[f"{arguments['target']}:{remote}/{name}" for name in pending],
@@ -795,6 +817,7 @@ class ProjectExecutionRuntime:
                         side_effect_level="P2_local_file_write")
                 except (OSError, subprocess.SubprocessError) as exc:
                     receipt = {"status": "failed", "failure_class": type(exc).__name__}
+                transfer_seconds = monotonic() - copy_started
                 if not isinstance(receipt, dict):
                     receipt = {"status": "failed", "failure_class": "transfer_receipt_missing"}
                 transfer = {key: receipt.get(key) for key in ("status", "exit_code", "failure_class", "timed_out")}
@@ -850,7 +873,21 @@ class ProjectExecutionRuntime:
             if not identity:
                 return _blocked("artifact_transfer_failed", failures=failures, transfer=transfer)
         collection_status = "partial" if failures else "completed"
+        # A failed scp can leave unverified fragments. Report published payload
+        # only, not network traffic or the cost of earlier attempts.
+        copied = [item for item in artifacts if not item["reused"]]
+        summary = {
+            "scope": "verified_payload_this_call",
+            "files": len(artifacts), "transferred_files": len(copied),
+            "reused_files": len(artifacts) - len(copied),
+            "transferred_bytes": sum(item["size"] for item in copied),
+            "transfer_seconds": transfer_seconds,
+            "target": arguments["target"], "remote_workdir": remote,
+            **({"task_id": arguments["task_id"]} if arguments.get("task_id") else {}),
+            **({"job_id": arguments["job_id"]} if arguments.get("job_id") else {}),
+        }
         return {"status": "partial" if failures else "collected", "output_identity": identity, "output_origin": "collected",
+                "transfer_summary": summary,
                 "output_collected": True, "integrity_passed": True,
                 "files_written": any(not item["reused"] for item in artifacts),
                 "collection_status": collection_status, "collect_executed": True, "transfer": transfer,

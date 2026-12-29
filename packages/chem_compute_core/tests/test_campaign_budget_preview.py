@@ -1,0 +1,228 @@
+"""Offline budget contract and original observed-cost boundaries."""
+from copy import deepcopy
+from hashlib import sha256
+
+import pytest
+from _mcp_router_helpers import load_mcp_module
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+from chem_compute_campaign.result_cost import evaluate_efficiency
+
+TOOL = "chem_compute_campaign_evidence_matrix"
+STAGES = ["optimization", "single_point", "vibration"]
+
+
+def roster(candidates=6, references=3):
+    return dict(
+        defaults=dict(engine="orca", version="6.0", method="PBE0/def2-SVP",
+                      environment="gas", constraints="none", charge=0, multiplicity=1),
+        items=[
+            dict(id=f"{role}-{i}", structure_sha256=sha256(f"{role}-{i}".encode()).hexdigest(),
+                 role=role, stages=STAGES[:length])
+            for role, count, length in [("candidate", candidates, 3), ("reference", references, 2)]
+            for i in range(count)
+        ],
+    )
+
+
+def preview(spec):
+    return evaluate_efficiency([], dict(budget=spec))["budget"]
+
+
+def test_no_submit_counts_and_medium_change():
+    old = roster()
+    new = roster(10, 4)
+    spec = dict(**new, previous=old, rates=dict(
+        currency="CNY", source_ref="fixture", minor_per_stage=dict(zip(STAGES, (100, 20, 300), strict=True))
+    ))
+    untouched = deepcopy(spec)
+    plan = preview(spec)
+    assert spec == untouched
+    assert plan == preview(spec)
+    assert plan["submitted"] is False
+    assert list(plan["previous"].values()) == [9, 9, 6]
+    assert list(plan["unique"].values()) == [14, 14, 10]
+    assert list(plan["added"].values()) == [5, 5, 4]
+    assert sum(plan["removed"].values()) == 0
+    assert plan["estimated_fee_minor"]["added"] == 1800
+    assert plan["estimated_fee_minor"]["required"] == 4680
+    spec["defaults"]["environment"] = "CPCM(water)"
+    changed = preview(spec)
+    assert changed["added"] == plan["unique"]
+    assert changed["removed"] == plan["previous"]
+    assert not any(changed["retained"].values())
+    assert changed["estimated_fee_minor"]["added"] == 4680
+    assert changed["estimated_fee_minor"]["net_change"] == 1800
+    assert all(item["required_fee_minor"] in {100, 20, 300} for item in changed["details"])
+    assert not {d["key"] for d in changed["removed_details"]} & {d["key"] for d in changed["details"]}
+    assert changed["next_removed_offset"] == 20
+    assert len(preview(dict(spec, offset=20))["removed_details"]) == 4
+    spec["previous"] = new
+    same = preview(spec)
+    assert same["estimated_fee_minor"]["net_change"] == 0 and not sum(same["added"].values())
+
+
+def review(row):
+    return dict(key=row["key"], structure_sha256=row["structure_sha256"], source_ref="test",
+                result_id="review1", artifact_sha256="a"*64, observed_sha256="a"*64,
+                accepted=True, integrity_passed=True)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("method", "PBE0/def2-TZVP"), ("constraints", "fixed:1"), ("engine", "gaussian"),
+    ("version", "6.1"), ("environment", "SMD:water"), ("multiplicity", 3), ("charge", -1),
+    ("structure_sha256", "d"*64),
+])
+def test_shared_reference_is_not_an_accepted_result(field, value):
+    spec = roster(0, 1)
+    original = spec["items"][0]
+    spec["items"].append(dict(original, id="second"))
+    shared = preview(spec)
+    assert shared["demands"] == 4 and sum(shared["shared_references"].values()) == 2
+    assert sum(shared["required"].values()) == 2
+    spec["items"][1][field] = value
+    split = preview(spec)
+    assert sum(split["required"].values()) == 4
+    assert not any(split["shared_references"].values())
+    assert split["estimated_fee_minor"] is None
+    proof = review(shared["details"][0])
+    reused = preview(dict(spec, receipts=[proof, proof]))
+    assert sum(reused["required"].values()) == 3
+    assert sum(reused["verified_reuse"].values()) == 1
+
+
+@pytest.mark.parametrize("update", [
+    dict(accepted=False), dict(integrity_passed=False), dict(acceptance_withdrawn=True),
+    dict(accepted=1), dict(observed_sha256="0"*64), dict(structure_sha256="0"*64),
+    dict(source_ref=" "), dict(key="0"*64),
+])
+def test_bad_reviews_do_not_save_money(update):
+    spec = roster(1, 0)
+    proof = review(preview(spec)["details"][0])
+    spec["receipts"] = [dict(proof, **update)]
+    assert sum(preview(spec)["required"].values()) == 3
+    spec["receipts"].append(proof)
+    assert sum(preview(spec)["required"].values()) == 3
+
+
+def test_partial_price_missing_inputs_duplicate_conflicts_and_pages():
+    spec = roster(1, 1)
+    spec.update(detail_limit=2, rates=dict(currency="CNY", source_ref="test",
+                                         minor_per_stage={"optimization": 0}))
+    first = preview(spec)
+    assert first["estimated_fee_minor"]["unique"] is None
+    assert first["estimated_fee_minor"]["removed"] == 0
+    second = preview(dict(spec, offset=first["next_offset"]))
+    third = preview(dict(spec, offset=second["next_offset"]))
+    assert third["next_offset"] is None
+    assert len({d["key"] for page in (first, second, third) for d in page["details"]}) == 5
+    item = spec["items"][0]
+    bad = preview(dict(spec, items=[*spec["items"], dict(item, charge=1), dict(item, charge=True), None]))
+    assert bad["status"] == "partial" and bad["error_count"] == 3
+    assert bad["next_error_offset"] == 2
+    assert sum(bad["unique"].values()) == 2
+    assert bad["added"] is None and bad["estimated_fee_minor"]["required"] is None
+    with pytest.raises(ValueError, match="invalid_budget"):
+        preview(dict(spec, rates=dict(spec["rates"], minor_per_stage={"single_point": False})))
+
+
+def test_budget_skill_stdio(tmp_path):
+    from jsonschema import validate
+    schema = load_mcp_module("mcp_campaign_tools").campaign_budget_schema()
+    args = skill_example("chem-real-compute-orchestration", TOOL, reference="workflows.md",
+                         case="budget-shared")
+    budget = args["efficiency"]["budget"]
+    validate(budget, schema)
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path),
+               CHEM_COMPUTE_TASK_AUTHORITY_DSN="")
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server)
+        assert call_mcp_tool(server, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        live = call_mcp_tool(server, "chem_compute_list_tools",
+                             dict(server="compute", tool=TOOL, detail="full"), 2)
+        validate(args, live["tools"][0]["inputSchema"])
+        response = call_mcp_tool(server, TOOL, args, 3)
+        assert response["status"] == "ok" and response["can_promote_to_success"] is False
+        plan = response["efficiency"]["budget"]
+        assert plan["estimated_fee_minor"]["required"] == 440
+        assert plan["shared_references"]["single_point"] == 1
+        assert plan["submitted"] is False and plan["demands"] == 5
+        ref = next(d for d in plan["details"] if d["reference_count"])
+        budget["receipts"] = [review(ref)]
+        saving = call_mcp_tool(server, TOOL, args, 4)["efficiency"]["budget"]
+        assert saving["estimated_fee_minor"]["required"] == 420
+        budget["items"].append({"id":"missing-frame"})
+        partial = call_mcp_tool(server, TOOL, args, 5)
+        assert partial["status"] == "partial"
+        assert partial["efficiency"]["budget"]["unique"] == plan["unique"]
+        budget["items"].pop()
+        budget["receipts"][0]["acceptance_withdrawn"] = True
+        args["tasks"] = [dict(system_id="system", attempt=1, dft_core_hours=5)]
+        measured = call_mcp_tool(server, TOOL, args, 6)["efficiency"]
+        assert measured["budget"]["estimated_fee_minor"]["required"] == 440
+        assert measured["costs"]["dft_core_hours"]["sum"] == 5
+
+
+def test_cost_retry_follows_effective_identity_stdio(tmp_path):
+    from jsonschema import validate
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path),
+               CHEM_COMPUTE_TASK_AUTHORITY_DSN="")
+    guard = "chem_compute_campaign_idempotency_check"
+    lineage = "chem_compute_campaign_record_recovery_lineage"
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server)
+        assert call_mcp_tool(server, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        live = call_mcp_tool(server, "chem_compute_list_tools",
+                             dict(server="compute", tools=[guard, lineage], detail="full"), 2)
+        schemas = {item["name"]: item["inputSchema"] for item in live["tools"]}
+        pending = skill_example("chem-real-compute-orchestration", guard, reference="workflows.md",
+                                case="budget-pending")
+        validate(pending, schemas[guard])
+        assert call_mcp_tool(server, guard, pending, 3)["can_submit"] is False
+        pending["ledger_tasks"][0]["submission_uncertain"] = False
+        assert call_mcp_tool(server, guard, pending, 4)["status"] == "clear"
+        for index, job in enumerate([
+            dict(remote_workdir="/batch/A/", state="RUNNING"),
+            dict(task_id="calc-A", JobState="COMPLETED", state="RUNNING"),
+            dict(task_id="calc-A", JobState="COMPLETED", scheduler_identity_verified=False),
+        ], 5):
+            result = call_mcp_tool(server, guard, dict(pending, active_jobs=[job]), index)
+            assert result["can_submit"] is False
+        recovery = skill_example("chem-real-compute-orchestration", lineage, reference="workflows.md",
+                                 case="budget-medium")
+        validate(recovery, schemas[lineage])
+        updated = call_mcp_tool(server, lineage, recovery, 8)
+        assert updated["scientific_system_changed"] and not updated["lineage"]["same_workdir"]
+        recovery["changed_parameters"] = {"walltime": 3600}
+        assert not call_mcp_tool(server, lineage, recovery, 9)["scientific_system_changed"]
+        recovery["parent_task"]["multiplicity"] = 1
+        recovery["recovery_task"]["multiplicity"] = 3
+        assert call_mcp_tool(server, lineage, recovery, 10)["scientific_system_changed"]
+
+
+def test_cost_node_units_and_active_ranges_stdio(tmp_path):
+    from jsonschema import validate
+    tool = "chem_compute_campaign_evaluate_resource_policy"
+    args = skill_example("chem-real-compute-orchestration", tool, reference="workflows.md",
+                         case="budget-capacity")
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path),
+               CHEM_COMPUTE_TASK_AUTHORITY_DSN="")
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server)
+        assert call_mcp_tool(server, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        live = call_mcp_tool(server, "chem_compute_list_tools",
+                             dict(server="compute", tool=tool, detail="full"), 2)
+        validate(args, live["tools"][0]["inputSchema"])
+        args["nodes"].append({"node":"bad", "state":"idle", "cpus":"unknown"})
+        selected = call_mcp_tool(server, tool, args, 3)
+        assert selected["status"] == "ok", selected
+        assert len(selected["rejected_nodes"]) == 4
+        node, = selected["eligible_nodes"]
+        assert node["node"] == "cpu04" and node["node_class"] == 24
+        assert node["effective_cpus"] == node["schedulable_idle_cpus"] == 20
+        args["nodes"][-2]["schedulable_idle_cpus"] = 5
+        assert not call_mcp_tool(server, tool, args, 4)["eligible_nodes"]
+        args["policy"]["require_full_node_eligible"] = False
+        assert call_mcp_tool(server, tool, args, 5)["eligible_nodes"][0]["node"] == "cpu04"
+        for i, hosts in enumerate(("cpu[1-99999999]", "cpu[", ""), 6):
+            args["active_jobs"][0]["NodeList"] = hosts
+            assert call_mcp_tool(server, tool, args, i)["status"] == "BLOCK"
