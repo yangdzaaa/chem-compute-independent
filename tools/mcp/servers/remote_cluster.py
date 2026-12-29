@@ -424,6 +424,13 @@ def _apply_node_capacity(nodes: list[JsonDict], control: str) -> None:
         node.update(effective_cpus=capacity, schedulable_idle_cpus=idle)
 
 
+def is_shell_locale_warning(line: str) -> bool:
+    return re.fullmatch(
+        r"(?:/bin/)?(?:ba)?sh: warning: setlocale: LC_ALL: cannot change locale \([A-Za-z0-9_.-]+\)",
+        line,
+    ) is not None
+
+
 def remote_node_status(arguments: JsonDict) -> JsonDict:
     requested_nodes = [str(node) for node in arguments.get("nodes") or []]
     dedupe = arguments.get("dedupe", True)
@@ -854,10 +861,7 @@ def remote_project_tree(arguments: JsonDict) -> JsonDict:
         len(entries) == limit and reliable and exit_code == 141
         and execution.get("status") in {"completed", "failed"}
         and execution.get("failure_class") in (None, "nonzero_exit", "scheduler_command_exit_nonzero")
-        and stdout.endswith("\0") and all(re.fullmatch(
-            r"(?:/bin/)?(?:ba)?sh: warning: setlocale: LC_ALL: cannot change locale \([A-Za-z0-9_.-]+\)",
-            line,
-        ) for line in diagnostics)
+        and stdout.endswith("\0") and all(is_shell_locale_warning(line) for line in diagnostics)
     )
     if pipe_closed:
         execution = dict(execution, status="completed", failure_class=None, limit_reached=True)
@@ -1178,6 +1182,18 @@ def queue_job_matches_engine(job: JsonDict, engine: str) -> bool:
     if normalized == "vasp":
         return any(token in haystack for token in ["vasp", "potcar", "incar"])
     return normalized in haystack
+
+
+def submission_scheduler_fixture(arguments: JsonDict) -> tuple[list[JsonDict], list[JsonDict], JsonDict]:
+    """Preserve usable rows without treating malformed queue data as an empty queue."""
+    nodes, node_errors = parse_sinfo_rows_with_diagnostics(str(arguments.get("fixture_sinfo_stdout") or ""))
+    jobs, queue_errors = parse_squeue_rows_with_diagnostics(str(arguments.get("fixture_squeue_stdout") or ""))
+    execution: JsonDict = {"status": "fixture"}
+    if node_errors:
+        execution["node_status"] = {"status": "failed", "parse_failure_count": len(node_errors)}
+    if queue_errors:
+        execution.update(queue_complete=False, queue={"status": "failed", "parse_failure_count": len(queue_errors)})
+    return nodes, jobs, execution
 
 
 def parse_sinfo_rows(stdout: str) -> list[JsonDict]:

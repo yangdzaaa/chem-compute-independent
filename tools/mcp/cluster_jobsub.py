@@ -12,8 +12,10 @@ import uuid
 from pathlib import Path, PurePosixPath
 
 from chem_compute_ops.project_authorization_scope import is_unlimited_slurm_time
+from chem_compute_ops.remote_observation import complete_remote_receipt, run_observation
 from chem_mcp_shared import JsonDict, quote_linux
 from servers.adsorption_policy_schema import adsorption_policy_schema_properties
+from servers.slurm_node_memory import node_memory_request
 
 JOBSUB_SCHEMA = {
     "type": "object",
@@ -120,7 +122,8 @@ def plan_jobsub_submission(
     if force:
         argv.append("--force")
     preview = jobsub_command([*argv, "--dry-run"], stdin)
-    execution = executor(
+    execution = run_observation(
+        executor,
         target=target,
         remote_command="bash -lc " + quote_linux(preview),
         timeout_seconds=timeout_seconds,
@@ -128,7 +131,8 @@ def plan_jobsub_submission(
         side_effect_level="P3_remote_probe",
     )
     script = str(execution.get("stdout") or "")
-    if execution.get("status") != "completed" or not script.startswith("#!") or "\n" not in script:
+    if (not complete_remote_receipt(execution, require_exit_code=False)
+            or not script.startswith("#!") or "\n" not in script):
         return {"status": "blocked", "blockers": ["jobsub_preview_failed"], "execution": execution}
     selected = re.search(r"\[jobsub\].* 软件=(\S+) 版本=(\S+) 变体=(\S+) 分区=(\S+) 作业名=(\S+)", str(execution.get("stderr") or ""))
     if selected:
@@ -154,6 +158,16 @@ def plan_jobsub_submission(
         effective_resources["walltime"] = "UNLIMITED"
     nodes = effective_resources["nodes"]
     ntasks = effective_resources["ntasks"]
+    if "mem_per_cpu" in effective_resources:
+        # Keep the native directive intact. Project the final per-host request
+        # for resource checks only, after applying any sbatch CPU overrides.
+        try:
+            memory = node_memory_request(effective_resources)
+            total = memory.total(math.ceil(ntasks / nodes) * effective_resources["cpus_per_task"])
+        except ValueError as exc:
+            return {"status": "blocked", "blockers": [str(exc)]}
+        effective_resources.pop("mem_per_cpu")
+        effective_resources["mem"] = f"{int(total)}M" if total.is_integer() else f"{total}M"
     per_node_gpus = re.search(r"^#SBATCH\s+--(gres|gpus-per-node)[=\s]+([^\n]+)", script, re.MULTILINE)
     if per_node_gpus:
         if "gpus" not in resources:
@@ -274,7 +288,9 @@ def jobsub_script_resources(script: str) -> JsonDict:
     result = {"nodes": nodes, "ntasks": ntasks, "cpus_per_task": cpus}
     if min(nodes, cpus, ntasks) <= 0:
         raise ValueError("jobsub_template_resources_invalid")
-    for key, option in (("partition", "partition"), ("walltime", "time"), ("mem", "mem")):
+    for key, option in (
+        ("partition", "partition"), ("walltime", "time"), ("mem", "mem"), ("mem_per_cpu", "mem-per-cpu"),
+    ):
         if option in options:
             result[key] = options[option]
     gpu_count = options.get("gpus")

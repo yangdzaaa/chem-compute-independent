@@ -56,6 +56,22 @@ def allocation_conflicts(controller: JsonDict, accounting: JsonDict) -> bool:
     raw_id = str(accounting.get("JobIdRaw") or "")
     if primary_id.isdecimal() and raw_id.isdecimal() and primary_id != raw_id:
         return True
+    # A numeric allocation can alias an array element. Compare any concrete
+    # element and retry evidence before attaching usage to that allocation.
+    # Older sacct formats omit these fields. Missing values prove no conflict.
+    for keys in (
+        ("ArrayJobId", "ArrayJobID"), ("ArrayTaskId", "ArrayTaskID"),
+        ("Restarts", "RestartCnt"), ("Cluster",), ("SLUID",), ("OriginalSLUID",),
+    ):
+        values = {
+            str(row[key]).strip() for row in (controller, accounting) for key in keys
+            if row.get(key) is not None
+        }
+        known = {value for value in values if value.upper() not in {
+            "", "4294967294", "4294967295", "NO_VAL", "NO_VAL64", "(NULL)", "UNKNOWN", "N/A",
+        }}
+        if len(known) > 1:
+            return True
     owners = [str(row.get("User") or row.get("UserId") or "").split("(", 1)[0]
               for row in (controller, accounting)]
     if all(owners) and owners[0] != owners[1]:
@@ -265,7 +281,8 @@ def parse_sacct_jobs(stdout: str) -> list[JsonDict]:
                 **({"SubmitTime": raw["Submit"]} if "Submit" in raw else {}),
                 **{
                     key: raw[key] for key in (
-                        "User", "AllocCPUS", "AllocTRES", "ElapsedRaw", "NTasks", "TotalCPU", "MaxRSS"
+                        "User", "AllocCPUS", "AllocTRES", "ElapsedRaw", "NTasks", "TotalCPU", "MaxRSS",
+                        "Restarts", "Cluster", "SLUID", "OriginalSLUID", "ArrayJobID", "ArrayTaskID",
                     ) if key in raw
                 },
             }
