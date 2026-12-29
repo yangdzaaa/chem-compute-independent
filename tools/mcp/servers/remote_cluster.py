@@ -26,10 +26,13 @@ from chem_compute_ops.remote_observation import (
     SLURM_ALLOCATION_MISMATCH,
     SLURM_DETAIL_COLUMNS,
     allocation_conflicts,
+    annotate_slurm_exits,
     complete_remote_receipt,
+    controller_job_evicted,
     matching_scontrol_jobs,
     run_observation,
     slurm_accounting_unavailable,
+    terminal_accounting,
 )
 from chem_compute_ops.remote_observation import compact_process_result as compact_process_result
 from chem_compute_ops.remote_observation import parse_sacct_jobs as parse_sacct_jobs
@@ -123,11 +126,12 @@ def _normalize_allocation_directory(job: JsonDict) -> bool:
 def _terminal_allocations(payload: str, wanted: set[str]) -> JsonDict:
     """Use a unique dated allocation, never a job step, partial row or ambiguous ID."""
     lines = payload.splitlines()
-    if not lines or not lines[0].startswith("JobID|JobName|State|ExitCode|NodeList|WorkDir|Start|Submit"):
+    columns = lines[0].split("|") if lines else []
+    required = {"JobID", "JobName", "State", "ExitCode", "NodeList", "WorkDir", "Start", "Submit"}
+    if not required.issubset(columns) or columns[0] != "JobID" or len(columns) != len(set(columns)):
         return {}
     if any(line.count("|") != lines[0].count("|") for line in lines):
         return {}
-    columns = lines[0].split("|")
     conflicts = set()
     if "JobIDRaw" in columns:
         index = columns.index("JobIDRaw")
@@ -145,21 +149,8 @@ def _terminal_allocations(payload: str, wanted: set[str]) -> JsonDict:
             confirmed.pop(job, None)
             continue
         seen.add(job)
-        if not row.get("WorkDir") or not _normalize_allocation_directory(row):
-            continue
-        try:
-            start, submit = (
-                datetime.strptime(row[key], "%Y-%m-%dT%H:%M:%S")
-                for key in ("StartTime", "SubmitTime")
-            )
-        except (KeyError, ValueError):
-            continue
-        if start < submit or not re.fullmatch(r"[0-9]+:[0-9]+", row["ExitCode"]):
-            continue
-        if (row["JobState"] == "COMPLETED" and row["ExitCode"] == "0:0") or re.fullmatch(
-            r"CANCELLED( by [0-9]+)?|FAILED|TIMEOUT|OUT_OF_MEMORY|NODE_FAIL|BOOT_FAIL|DEADLINE",
-            row["JobState"],
-        ):
+        if (_normalize_allocation_directory(row) and terminal_accounting(row)
+                and not allocation_conflicts({"JobId": job}, row)):
             confirmed[job] = row
     return confirmed
 
@@ -785,6 +776,8 @@ class _JobDetailBatch:
             return "", {
                 "status": "failed", "tool_id": tool, "failure_class": frame["failure_class"],
                 "stderr": frame["payload"][-512:],
+                **({"stderr_truncated": True} if len(frame["payload"]) > 512 else {}),
+                **({"transport_incomplete": True} if not complete_remote_receipt(self.transport) else {}),
             }
         return frame["payload"], {"status": "completed", "tool_id": tool, "exit_code": 0}
 
@@ -798,12 +791,12 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
         return {
             "status": "blocked", "target": None, "blockers": [blocker], "job_ids": job_ids,
             "jobs": [], "found_job_ids": [], "missing_job_ids": job_ids, "failed_by_job": {},
+            "observations_by_job": {}, "reconciliation_required_job_ids": [],
             "can_promote_to_success": False,
         }
     executions: list[JsonDict] = []
     jobs: list[JsonDict] = []
-    failed_by_job: dict[str, JsonDict] = {}
-    fallback_used = False
+    observations: dict[str, JsonDict] = {}
     accounting_unavailable = False
     timeout = int(arguments.get("timeout_seconds") or 60)
     deadline = monotonic() + timeout
@@ -836,7 +829,7 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
         command = quote_linux_args(["scontrol", "show", "job", job_id, "-o"])
         stdout, execution = probe(job_id, command, "scontrol")
         executions.append(execution)
-        failed_by_job.setdefault(job_id, {})["primary"] = execution
+        observations[job_id] = {"primary": execution}
         parsed_jobs = []
         if execution.get("status") in {"fixture", "completed"}:
             parsed_jobs = matching_scontrol_jobs(stdout, job_id)
@@ -850,9 +843,11 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
             jobs.extend(enrich_job_detail_paths(parsed_jobs))
             if not arguments.get("include_sacct"):
                 continue
+        elif execution.get("status") in {"fixture", "completed"}:
+            execution["lookup_failure"] = "scheduler_job_not_found"
         if bool(arguments.get("include_sacct")):
             if accounting_unavailable:
-                failed_by_job[job_id]["fallback"] = {
+                observations[job_id]["fallback"] = {
                     "status": "not_run", "failure_class": SLURM_ACCOUNTING_UNAVAILABLE,
                 }
                 continue
@@ -867,7 +862,7 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
                 ]
             )
             sacct_stdout, sacct_execution = probe(job_id, sacct_command, "sacct")
-            failed_by_job.setdefault(job_id, {})["fallback"] = sacct_execution
+            observations[job_id]["fallback"] = sacct_execution
             if sacct_execution.get("failure_class") == SLURM_ACCOUNTING_UNAVAILABLE or (
                 sacct_execution.get("status") not in {"fixture", "completed"}
                 and slurm_accounting_unavailable(sacct_execution.get("stderr"))
@@ -888,21 +883,40 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
             elif parsed_jobs:
                 jobs[-1]["accounting"] = sacct_jobs[0] if sacct_jobs else None
             elif sacct_jobs:
-                fallback_used = True
                 jobs.extend(enrich_job_detail_paths(sacct_jobs))
-    ok = all(
-        execution.get("status") in {"fixture", "completed"}
-        or execution.get("failure_class") == SLURM_ACCOUNTING_UNAVAILABLE
-        for execution in executions
-    )
+                empty = execution.get("status") in {"completed", "fixture"} and not stdout.strip()
+                if (
+                    (empty or controller_job_evicted(execution))
+                    and (not batch or not batch.transport or complete_remote_receipt(batch.transport))
+                    and job_id in _terminal_allocations(sacct_stdout, {job_id})
+                ):
+                    execution["resolved_by"] = f"sacct:{job_id}"
+                else:
+                    jobs[-1]["reconciliation_required"] = True
+    for job in jobs:
+        if job.get("detail_source") == "sacct":
+            annotate_slurm_exits(None, job)
+        else:
+            annotate_slurm_exits(job, job.get("accounting"))
     found_job_ids = sorted({str(job.get("JobId") or job.get("JobID")) for job in jobs})
     found = set(found_job_ids)
     missing_job_ids = [job_id for job_id in job_ids if job_id not in found]
+    # The per-command history includes resolved misses. A job is incomplete
+    # only if a required read is still missing or failed.
+    failed_by_job = {
+        job_id: probes for job_id, probes in observations.items()
+        if job_id not in found or any(
+            (read.get("lookup_failure") or read.get("status") not in {"fixture", "completed"})
+            and not read.get("resolved_by")
+            and not (source == "fallback" and read.get("failure_class") == SLURM_ACCOUNTING_UNAVAILABLE)
+            for source, read in probes.items()
+        )
+    }
+    ok = not failed_by_job
     if batch and batch.transport is not None:
         executions = [batch.transport]
-        ok = ok and batch.transport["status"] == "completed" and not batch.transport["stdout_truncated"]
-    all_requested_found = not missing_job_ids
-    if ok and all_requested_found and not fallback_used:
+        ok = ok and complete_remote_receipt(batch.transport)
+    if ok:
         status = "ok"
     elif jobs or missing_job_ids:
         status = "partial_ok"
@@ -915,6 +929,10 @@ def remote_job_detail(arguments: JsonDict) -> JsonDict:
         "scheduler_timezone": "site_local",
         "found_job_ids": found_job_ids,
         "missing_job_ids": missing_job_ids,
+        "observations_by_job": observations,
+        "reconciliation_required_job_ids": [
+            job["JobId"] for job in jobs if job.get("exit_conflicts") or job.get("reconciliation_required")
+        ],
         "failed_by_job": failed_by_job,
         **({"accounting_unavailable": True} if accounting_unavailable else {}),
         "jobs": jobs,

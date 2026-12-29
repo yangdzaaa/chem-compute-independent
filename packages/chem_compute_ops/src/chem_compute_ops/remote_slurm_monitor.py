@@ -105,6 +105,12 @@ def _allocation_epoch(row: JsonDict) -> str | None:
             "StartTime",
         )
     }
+    # Keep legacy site-local identities stable. Explicit offsets identify an
+    # instant, so +08:00 and Z representations of that instant must agree.
+    for name in ("SubmitTime", "StartTime"):
+        stamp = remote_cluster.slurm_timestamp(identity[name])
+        if stamp and stamp.tzinfo is not None:
+            identity[name] = stamp.astimezone(UTC).isoformat()
     meaningful = {
         key: value
         for key, value in identity.items()
@@ -157,6 +163,8 @@ def confirmed_slurm_state(record: object) -> str:
     if not isinstance(record, dict):
         return ""
     state = _state(record)
+    if record.get("exit_conflicts") or record.get("reconciliation_required"):
+        return "UNKNOWN"
     if state in _ACTIVE_STATES or state in SLURM_TERMINAL_STATES:
         return state
     if state == "PREEMPTED" and str(record.get("Requeue")) == "0":
@@ -472,6 +480,8 @@ def remote_slurm_monitor_snapshot(arguments: JsonDict, *, controller_batch=None)
         if receipt.get("failure_class") == "scheduler_job_duplicate":
             return None, True, receipt
         row, duplicate = _scontrol_row(output, job_id) if _execution_succeeded(receipt) else (None, False)
+        if _execution_succeeded(receipt) and not row and output.strip() and not duplicate:
+            receipt = {**receipt, "status": "failed", "failure_class": "scheduler_job_not_found"}
         return row, duplicate, receipt
 
     controllers = {}
@@ -566,9 +576,11 @@ def remote_slurm_monitor_snapshot(arguments: JsonDict, *, controller_batch=None)
         )
         if len(account_rows) > 1:
             sources[-1].update(status="failed", error={"failure_class": "scheduler_job_duplicate"})
-        elif conflicting_id or (controller_row and account_rows
-                                and remote_cluster.allocation_conflicts(controller_row, account_rows[0])):
+        elif conflicting_id or (account_rows and remote_cluster.allocation_conflicts(
+            controller_row or {"JobId": job_id}, account_rows[0],
+        )):
             account_rows = []
+            conflicting_id = True
             sources[-1].update(
                 status="failed", error={"failure_class": remote_cluster.SLURM_ALLOCATION_MISMATCH},
             )
@@ -581,6 +593,7 @@ def remote_slurm_monitor_snapshot(arguments: JsonDict, *, controller_batch=None)
         )
         if conflicting_id and not controller_row and not duplicate:
             failure = remote_cluster.SLURM_ALLOCATION_MISMATCH
+        remote_cluster.annotate_slurm_exits(selected if controller_row else None, accounting)
         lookup[job_id] = selected
         accounting_by_job[job_id] = accounting
         if sacct_execution.get("failure_class") == "not_required_for_active_job":
@@ -593,12 +606,17 @@ def remote_slurm_monitor_snapshot(arguments: JsonDict, *, controller_batch=None)
                 failure = remote_cluster.SLURM_ACCOUNTING_UNAVAILABLE
         if (
             not failure and selected is not None and selected is accounting and sacct_ok
-            and not scontrol_ok
-            and re.search(r"\bInvalid job id specified\b", str(scontrol_execution.get("stderr") or ""), re.I)
+            and (scontrol_ok or remote_cluster.controller_job_evicted(scontrol_execution))
+            and remote_cluster.terminal_accounting(accounting)
         ):
-            # Keep the failed command receipt, while treating the exact sacct
-            # allocation as the successful fallback for an evicted job.
+            # Keep the command receipt. Empty successful output and explicit
+            # eviction both need a dated, exact accounting allocation.
             sources[-2]["resolved_by"] = f"sacct:{job_id}"
+        elif selected is accounting and accounting and _state(accounting) in SLURM_TERMINAL_STATES:
+            # A transport fault cannot distinguish a recycled job ID from an
+            # evicted allocation. Keep the accounting record for investigation.
+            accounting["reconciliation_required"] = True
+            failure = failure or "scheduler_terminal_state_unconfirmed"
         if failure:
             if failure == "scheduler_job_not_found":
                 failed_source = next(
