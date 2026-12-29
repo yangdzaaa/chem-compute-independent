@@ -1733,17 +1733,23 @@ spin initialization include the settings in the method identity. Use explicit
 items. A stage list requests independent counts on that frame. When a downstream
 stage needs optimized coordinates, replan using the actual final frame before
 considering reuse. Do not claim chemical equivalence from a formula or filename.
+Use `input_sha256` for an exact input revision, `boundary` for the physical
+boundary conditions, and `reference_state` for the reference convention.
+These optional bindings apply per item or through defaults. A missing binding
+does not match an explicit one. Omit unspecified fields, never clear a default
+with null. If an ID has conflicting or malformed copies, correct all copies
+before counting that consumer or deducting its reviewed work.
 
 ```json mcp=chem_compute_campaign_evidence_matrix case=budget-shared
 {
   "tasks": [],
   "efficiency": {
     "budget": {
-      "defaults": {"engine":"orca","version":"6.0","method":"PBE0/def2-SVP TightSCF","environment":"gas","constraints":"none","charge":0,"multiplicity":1},
+      "defaults": {"engine":"orca","version":"6.0","method":"PBE0/def2-SVP TightSCF","environment":"gas","boundary":"isolated","reference_state":"gas:1bar","constraints":"none","charge":0,"multiplicity":1},
       "items": [
         {"id":"A","structure_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","stages":["optimization","single_point","vibration"]},
-        {"id":"ref-A","role":"reference","structure_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","stages":["single_point"]},
-        {"id":"ref-B","role":"reference","structure_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","stages":["single_point"]}
+        {"id":"ref-A","role":"reference","structure_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","input_sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","stages":["single_point"]},
+        {"id":"ref-B","role":"reference","structure_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","input_sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","stages":["single_point"]}
       ],
       "rates": {"currency":"CNY","source_ref":"illustrative quote","minor_per_stage":{"optimization":100,"single_point":20,"vibration":300}}
     }

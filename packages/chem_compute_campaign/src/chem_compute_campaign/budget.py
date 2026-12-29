@@ -6,12 +6,20 @@ import json
 from collections import Counter
 from typing import Annotated, Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic.json_schema import SkipJsonSchema
+
+
+def _visible(value: str) -> str:
+    if not any(c.isprintable() and not c.isspace() for c in value):
+        raise ValueError("visible_label_required")
+    return value
+
 
 Stage = Literal["optimization", "single_point", "vibration"]
 STAGES = get_args(Stage)
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
-Label = Annotated[str, Field(pattern=r"\S")]
+Label = Annotated[str, Field(pattern=r"\S"), AfterValidator(_visible)]
 
 
 class _Strict(BaseModel):
@@ -26,10 +34,20 @@ class _Request(_Strict):
     version: Label
     method: Label
     environment: Label
+    input_sha256: Digest | SkipJsonSchema[None] = None
+    boundary: Label | SkipJsonSchema[None] = None
+    reference_state: Label | SkipJsonSchema[None] = None
     constraints: Label
     charge: int
     multiplicity: Annotated[int, Field(gt=0)]
     stages: list[Stage] = Field(min_length=1, max_length=len(STAGES))
+
+    @field_validator("input_sha256", "boundary", "reference_state")
+    @classmethod
+    def preserve_binding(cls, value: str | None) -> str:
+        if value is None:
+            raise ValueError("explicit_budget_binding_required")
+        return value
 
 
 class _Roster(_Strict):
@@ -84,11 +102,15 @@ def budget_schema():
     )
     # Per-row validation belongs to the planner so one bad entry cannot drop a batch.
     fields = _Request.model_json_schema()["properties"]
+    for name in ("input_sha256", "boundary", "reference_state"):
+        fields[name].pop("default", None)
     for roster in (schema, schema["properties"]["previous"]["anyOf"][0]):
         roster["properties"]["items"]["description"] = (
             "id, structure_sha256, stages (optimization, single_point, vibration), optional role "
             "(candidate or reference). Each item or its defaults must declare engine, version, "
-            "method, environment, constraints, charge and multiplicity."
+            "method, environment, constraints, charge and multiplicity. Optional input_sha256, "
+            "boundary and reference_state distinguish otherwise identical jobs. Omit unknown "
+            "optional fields. Explicit null cannot clear inherited identity."
         )
         roster["properties"]["defaults"]["properties"] = {k: fields[k] for k in _DEFAULT_FIELDS}
     schema["properties"]["receipts"]["description"] = (
@@ -106,6 +128,7 @@ def _roster(data, section, errors):
         raise ValueError("invalid_budget_defaults")
     valid = {}
     conflicts = set()
+    invalid_ids = set()
     for index, item in enumerate(data.items):
         try:
             if not isinstance(item, dict):
@@ -114,6 +137,8 @@ def _roster(data, section, errors):
             if len(request.stages) != len(set(request.stages)):
                 raise ValueError
         except ValueError as exc:
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                invalid_ids.add(item["id"])
             fields = (
                 sorted({str(e["loc"][0]) for e in exc.errors() if e["loc"]})
                 if isinstance(exc, ValidationError) else []
@@ -123,12 +148,13 @@ def _roster(data, section, errors):
         request.stages.sort()
         if valid.setdefault(request.id, request) != request:
             conflicts.add(request.id)
-    for name in sorted(conflicts):
+    for name in sorted(conflicts | (invalid_ids & valid.keys())):
         del valid[name]
         errors.append(dict(section=section, id=name, reason="conflicting_request_id"))
     jobs = {}
     for item in valid.values():
-        identity = item.model_dump(exclude={"role", "stages", "id"})
+        # Keep existing keys stable when no extra bindings were supplied.
+        identity = item.model_dump(exclude={"role", "stages", "id"}, exclude_none=True)
         for stage in item.stages:
             payload = json.dumps(["budget.v1", stage, identity], sort_keys=True, separators=(",", ":"))
             key = hashlib.sha256(payload.encode()).hexdigest()

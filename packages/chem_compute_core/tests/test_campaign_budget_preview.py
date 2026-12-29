@@ -70,7 +70,8 @@ def review(row):
 @pytest.mark.parametrize(("field", "value"), [
     ("method", "PBE0/def2-TZVP"), ("constraints", "fixed:1"), ("engine", "gaussian"),
     ("version", "6.1"), ("environment", "SMD:water"), ("multiplicity", 3), ("charge", -1),
-    ("structure_sha256", "d"*64),
+    ("structure_sha256", "d"*64), ("input_sha256", "9"*64),
+    ("boundary", "periodic:a"), ("reference_state", "solution:1M"),
 ])
 def test_shared_reference_is_not_an_accepted_result(field, value):
     spec = roster(0, 1)
@@ -93,7 +94,8 @@ def test_shared_reference_is_not_an_accepted_result(field, value):
 @pytest.mark.parametrize("update", [
     dict(accepted=False), dict(integrity_passed=False), dict(acceptance_withdrawn=True),
     dict(accepted=1), dict(observed_sha256="0"*64), dict(structure_sha256="0"*64),
-    dict(source_ref=" "), dict(key="0"*64),
+    dict(source_ref=" "), dict(key="0"*64), dict(source_ref="\u200b"),
+    dict(result_id="\ufeff\u2060"),
 ])
 def test_bad_reviews_do_not_save_money(update):
     spec = roster(1, 0)
@@ -102,6 +104,34 @@ def test_bad_reviews_do_not_save_money(update):
     assert sum(preview(spec)["required"].values()) == 3
     spec["receipts"].append(proof)
     assert sum(preview(spec)["required"].values()) == 3
+
+
+def test_extra_identity_cannot_be_erased_or_reuse_legacy_review():
+    spec = roster(1, 0)
+    original = preview(spec)["details"][0]
+    assert original["key"] == "b1922ba8194e9807cf98ad7386b2b0b5e624e736b212a80e9317359eb48c94a5"
+    spec["receipts"] = [review(original)]
+    spec["defaults"].update(input_sha256="f"*64, boundary="isolated", reference_state="gas:1bar")
+    assert sum(preview(spec)["verified_reuse"].values()) == 0
+    for key, value in (("input_sha256", None), ("boundary", ""), ("reference_state", "\u200d")):
+        invalid = deepcopy(spec)
+        invalid["items"][0][key] = value
+        result = preview(invalid)
+        assert result["status"] == "partial" and not any(result["unique"].values())
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_malformed_duplicate_cannot_request_a_discount_for_ambiguous_consumer(reverse):
+    spec = roster(1, 1)
+    original = next(row for row in preview(spec)["details"] if not row["reference_count"])
+    spec["receipts"] = [review(original)]
+    spec["items"].append(dict(spec["items"][0], multiplicity=False))
+    if reverse:
+        spec["items"].reverse()
+    report = preview(spec)
+    assert report["status"] == "partial" and not any(report["verified_reuse"].values())
+    assert [row["ids"] for row in report["details"]] == [["reference-0"]] * 2
+    assert any(e["reason"] == "conflicting_request_id" for e in report["errors"])
 
 
 def test_partial_price_missing_inputs_duplicate_conflicts_and_pages():
@@ -140,6 +170,9 @@ def test_budget_skill_stdio(tmp_path):
         live = call_mcp_tool(server, "chem_compute_list_tools",
                              dict(server="compute", tool=TOOL, detail="full"), 2)
         advertised = live["tools"][0]["inputSchema"]["properties"]["efficiency"]["properties"]
+        defaults = advertised["budget"]["properties"]["defaults"]["properties"]
+        for name in ("input_sha256", "boundary", "reference_state"):
+            assert defaults[name]["type"] == "string" and "default" not in defaults[name]
         assert advertised["budget"]["required"] == schema["required"]
         assert set(advertised["budget"]["properties"]) == set(schema["properties"])
         validate(args, live["tools"][0]["inputSchema"])
@@ -153,6 +186,14 @@ def test_budget_skill_stdio(tmp_path):
         budget["receipts"] = [review(ref)]
         saving = call_mcp_tool(server, TOOL, args, 4)["efficiency"]["budget"]
         assert saving["estimated_fee_minor"]["required"] == 420
+        for i, (field, different) in enumerate([
+            ("reference_state", "solution:1M"), ("boundary", "periodic:a"), ("input_sha256", "d"*64),
+        ], start=21):
+            revised = deepcopy(args)
+            revised["efficiency"]["budget"]["items"][-1][field] = different
+            split = call_mcp_tool(server, TOOL, revised, i)["efficiency"]["budget"]
+            assert split["submitted"] is False and split["unique"]["single_point"] == 3
+            assert split["estimated_fee_minor"]["required"] == 440
         budget["items"].append({"id":"missing-frame"})
         partial = call_mcp_tool(server, TOOL, args, 5)
         assert partial["status"] == "partial"
