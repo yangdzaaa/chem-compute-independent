@@ -1185,14 +1185,18 @@ def _task_authority_key(arguments: JsonDict) -> Any:
     )
 
 
+def _valid_input_name(name: object) -> bool:
+    return isinstance(name, str) and name not in {".", ".."} and bool(
+        re.fullmatch(r"(?:[A-Za-z0-9_.-]{1,128}|[0-9]{2,3}/POSCAR)", name)
+    )
+
+
 def _safe_input_identity(record: JsonDict) -> JsonDict:
     raw_identity = record.get("input_identity")
     identity: JsonDict = {}
     if isinstance(raw_identity, dict):
         for name, details in raw_identity.items():
-            if not isinstance(name, str) or not re.fullmatch(
-                r"(?:[A-Za-z0-9_.-]{1,128}|[0-9]{2,3}/POSCAR)", name
-            ):
+            if not _valid_input_name(name):
                 continue
             if not isinstance(details, dict):
                 continue
