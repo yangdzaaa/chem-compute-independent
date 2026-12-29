@@ -309,6 +309,8 @@ ExtXYZ 头包含选中记录的完整 SD 内容，包括原有属性。只在可
 
 按 `conformer_count` 核对 `conformers` 的实际返回条数，只在同一力场的收敛记录中比较能量。最低值应对应 `selected_conformer_id`。请求数是嵌入上限，力场排序不代表量子化学资格。ExtXYZ 必须包含元素及三列真实位置，不能用速度代替坐标。追加时各帧元素、周期性和已提供的原子 ID 顺序应相同。
 
+XYZ 转换和分子电子态比较都按 Å 读取笛卡尔坐标。`periodic` 与 `pbc` 表示同一字段，只写一次。若 `coords`、`coordinate_mode` 或 `coord_type` 指明分数坐标，先用原晶胞转换。若 `position_units` 或 `distance_unit` 指明其他长度单位，先换算坐标和晶胞，再更新单位声明。
+
 ```json mcp=structure_convert_with_ase case=species_blocks
 {"server":"structure","tool":"structure_convert_with_ase","arguments":{"input_path":"/project/support.extxyz","output_path":"/project/POSCAR","output_format":"vasp","frame":0}}
 ```

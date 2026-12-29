@@ -12,6 +12,12 @@ from decimal import Decimal, InvalidOperation
 from itertools import combinations
 from pathlib import Path
 
+from chem_compute_core.project_structure_declarations import (
+    ANGSTROM_UNITS,
+    XYZ_CARTESIAN,
+    XYZ_COORDINATE_KEYS,
+    XYZ_UNIT_KEYS,
+)
 from chem_mcp_shared import JsonDict, ToolSpec, object_schema
 
 from servers.gaussian_toolkit_runtime import toolkit
@@ -198,9 +204,8 @@ class _Sources:
 # declarations. Inspect individual top-level values before consuming the frame.
 _XYZ_ALIASES = {
     "pbc": "pbc", "periodic": "pbc", "lattice": "lattice", "properties": "properties",
-    "units": "unit", "unit": "unit", "length_unit": "unit", "length_units": "unit",
-    "coordinate_unit": "unit", "coordinate_units": "unit",
-    "coordinates": "coordinates", "coordinate_mode": "coordinates", "coord_type": "coordinates",
+    **dict.fromkeys(XYZ_UNIT_KEYS, "unit"),
+    **dict.fromkeys(XYZ_COORDINATE_KEYS, "coordinates"),
     "charge": "charge", "multiplicity": "multiplicity", "spin_multiplicity": "multiplicity",
 }
 _XYZ_FIELD = re.compile(
@@ -253,9 +258,9 @@ def _xyz_evidence(comment: str) -> JsonDict:
         lattice = fields["lattice"].split()
         if len(lattice) != 9 or not all(_XYZ_NUM.fullmatch(v) and math.isfinite(float(v)) for v in lattice):
             raise ValueError("invalid_xyz_lattice")
-    if fields.get("unit", "angstrom").casefold() not in {"angstrom", "angstroms", "å", "ångström"}:
+    if fields.get("unit", "angstrom").casefold() not in ANGSTROM_UNITS:
         raise ValueError("xyz_length_unit_not_angstrom")
-    if fields.get("coordinates", "cartesian").casefold() not in {"cartesian", "cart"}:
+    if fields.get("coordinates", "cartesian").casefold() not in XYZ_CARTESIAN:
         raise ValueError("cartesian_xyz_required")
     result: JsonDict = {
         "unit": "angstrom", "unit_declared": "unit" in fields, "nonperiodic_declared": "pbc" in fields,

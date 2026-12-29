@@ -17,6 +17,8 @@ description: Use for Gaussian molecular inputs, job execution, monitoring, scans
 
 普通 XYZ 逐行给出元素符号和三个笛卡尔坐标，单位 Å。扩展格式可用 `Properties="species:S:1:pos:R:3" pbc="F F F"`，也可用 `Z:I:1` 标识元素。按声明顺序排列各列，可额外给出 `forces:R:3`、`vel:R:3` 或唯一的 `atom_id:I:1`、`atom_id:S:1`。两边都有 ID 时核对顺序。含 `Lattice` 时须声明非周期，接受单值 `pbc=F` 或三个明确的假值（`F`、`False`、`0`）。重复 `pbc`、重复 `Properties`、分数坐标或单位不符时，核实原始文件后重新导出，不能靠取第一项或最后一项消除冲突。
 
+分子比较与建模转换共用坐标和单位约定。`units=A` 表示 Å，`position_units` 和 `distance_unit` 同样会检查。若 `coords` 标为分数坐标，先在原晶胞中换算为笛卡尔坐标。
+
 以下 H₂ 示例用 `h2.xyz` 作公共参照，另用 `candidate.extxyz` 核对单重态。公共文件的电荷和多重度只记录在 `geometry_evidence` 中。候选单独指定几何或摘要时，其中声明的电荷和多重度必须与该候选一致。公共参照含混返回 `BLOCK`，局部冲突只排除涉及该候选的配对。核对 `candidates[].blockers`，还原正确文件和独立摘要后重试。
 
 ```json mcp=gaussian_compare_electronic_states case=ordered_xyz_candidates

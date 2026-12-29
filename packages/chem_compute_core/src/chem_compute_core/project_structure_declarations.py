@@ -21,7 +21,12 @@ def check_molecular_state(nuclear_charge: int, charge: int, multiplicity: int | 
 
 
 _STATE = {"charge": "charge", "multiplicity": "multiplicity", "spin_multiplicity": "multiplicity"}
-_UNITS = {
+XYZ_COORDINATE_KEYS = frozenset({
+    "coordinates", "coords", "coordinate_mode", "coordinate_type", "coord_type", "coord_mode",
+})
+XYZ_CARTESIAN = frozenset({"cartesian", "cart"})
+ANGSTROM_UNITS = frozenset({"a", "å", "angstrom", "angstroms", "ångström", "ångströms"})
+XYZ_UNIT_KEYS = frozenset({
     "unit",
     "units",
     "length_unit",
@@ -32,7 +37,7 @@ _UNITS = {
     "position_units",
     "distance_unit",
     "distance_units",
-}
+})
 _SD_FIELDS = {
     **_STATE,
     **{
@@ -52,6 +57,8 @@ _HEADER = {
     "properties": "Properties",
     "lattice": "Lattice",
     "pbc": "pbc",
+    "periodic": "pbc",
+    **dict.fromkeys(XYZ_COORDINATE_KEYS, "coordinates"),
     **{
         k: k
         for k in (
@@ -71,14 +78,7 @@ _CLOSING = {'"': '"', "'": "'", "[": "]", "{": "}"}
 
 
 def _check_units(key: str, value: object) -> None:
-    if key.casefold() in _UNITS and str(value).strip().casefold() not in {
-        "a",
-        "å",
-        "angstrom",
-        "angstroms",
-        "ångström",
-        "ångströms",
-    }:
+    if key.casefold() in XYZ_UNIT_KEYS and str(value).strip().casefold() not in ANGSTROM_UNITS:
         raise ValueError("unsupported_coordinate_unit")
 
 
@@ -102,7 +102,7 @@ def check_sd_fields(block: bytes, mol: Mol) -> None:
         name = tag[1].decode("utf-8", errors="replace")
         lower = name.strip().casefold()
         key = _SD_FIELDS.get(lower, lower)
-        if lower not in _SD_FIELDS and lower not in _UNITS:
+        if lower not in _SD_FIELDS and lower not in XYZ_UNIT_KEYS:
             continue
         if key in seen:
             raise ValueError(f"duplicate_sd_field:{key}")
@@ -189,13 +189,13 @@ def xyz_header(line: str) -> dict[str, Any]:
     for raw, value in _fields(line.strip()):
         key = re.sub(r"\\(.)", r"\1", _unquote(raw))
         lower = key.casefold()
-        canonical = _HEADER.get(lower, lower if lower in _UNITS else key)
+        canonical = _HEADER.get(lower, lower if lower in XYZ_UNIT_KEYS else key)
         if value is None:
-            if lower not in _HEADER and lower not in _UNITS:
+            if lower not in _HEADER and lower not in XYZ_UNIT_KEYS:
                 header.setdefault(key, True)
             continue
         if canonical in declared:
-            if lower in _HEADER or lower in _UNITS:
+            if lower in _HEADER or lower in XYZ_UNIT_KEYS:
                 raise ValueError(f"duplicate_extxyz_key:{canonical}")
             duplicate = canonical
         declared.add(canonical)
@@ -223,7 +223,7 @@ def xyz_header(line: str) -> dict[str, Any]:
                 raise ValueError("invalid_extxyz_pbc")
             header[canonical] = flags[0] if len(flags) == 1 else flags
             continue
-        if lower in _HEADER or lower in _UNITS:
+        if lower in _HEADER or lower in XYZ_UNIT_KEYS:
             raw = canonical
         entry = parse(f"{raw}={value}")
         if canonical not in entry or len(entry) != 1:
@@ -231,7 +231,9 @@ def xyz_header(line: str) -> dict[str, Any]:
         header[canonical] = entry[canonical]
     if duplicate and "Properties" in header:
         raise ValueError(f"duplicate_extxyz_key:{duplicate}")
-    for name in _UNITS.intersection(header):
+    if "coordinates" in header and str(header["coordinates"]).strip().casefold() not in XYZ_CARTESIAN:
+        raise ValueError("cartesian_xyz_required")
+    for name in XYZ_UNIT_KEYS.intersection(header):
         _check_units(name, header[name])
     _native_multiplicity(header)
     return header
@@ -247,7 +249,7 @@ def normalize_trajectory_info(info: dict[str, Any]) -> None:
             raise ValueError("sd_graph_requires_extxyz_or_sdf")
         if (
             lower not in _STATE
-            and lower not in _UNITS
+            and lower not in XYZ_UNIT_KEYS
             and lower not in {"spin", "native_ensemble_sha256", "native_frame_index"}
         ):
             continue
