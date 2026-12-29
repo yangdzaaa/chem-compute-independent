@@ -5,8 +5,14 @@ import json
 from collections import defaultdict
 from math import isfinite
 
-from chem_compute_ml.candidate_eligibility import reference_exclusion
-from chem_compute_ml.dft_validation import compare_frame, reference_energy_convention, screening
+from chem_compute_ml.dft_validation import (
+    compare_frame,
+    descriptive_comparison,
+    frame_state_issue,
+    reference_energy_convention,
+    screening,
+    withhold_endpoint_scores,
+)
 from chem_compute_ml.grouped_regression import missing_group_label
 
 
@@ -543,38 +549,6 @@ def _electronic_checks(ml, dft):
                 dft_convergence="reported" if dft.get("converged") is True else "unverified")
 
 
-def _state(ml, dft):
-    if (
-        dft.get("converged") is not True or missing_group_label(dft.get("settings_hash"))
-        or reference_exclusion(dft)
-    ):
-        raise ValueError("unconfirmed_dft_settings_or_convergence")
-    if (
-        ml.get("status", "ok") not in ("ok", "executed")
-        or ml.get("dft_settings_hash", dft["settings_hash"]) != dft["settings_hash"]
-    ):
-        raise ValueError("failed_model_or_settings_conflict")
-    applicability = ml.get("applicability")
-    if (
-        isinstance(applicability, dict)
-        and "magnetic_state_uncontrolled" in applicability.get("limitations", ())
-    ):
-        raise ValueError("unverified_magnetic_state")
-    missing = []
-    for field in ("charge", "magnetic_state"):
-        if any(f.get(field) in (None, "", "unknown", "uncontrolled") for f in (ml, dft)):
-            missing.append(field)
-            continue
-        if ml[field] != dft[field]:
-            raise ValueError("mismatched_" + field)
-    if missing:
-        raise ValueError("unverified_" + missing[0])
-    if any(type(f["charge"]) not in (int, float) or not isfinite(f["charge"]) for f in (ml, dft)):
-        raise ValueError("invalid_charge")
-    if dft.get("label_scope") == "observation":
-        raise ValueError("reference_observation_only")
-
-
 def align(rows, *, allow_pending_references=False):
     reports = []
     grouped = defaultdict(list)
@@ -651,22 +625,12 @@ def align(rows, *, allow_pending_references=False):
             metrics = compare_frame(row)
             report["geometry_checked"] = not row.get("endpoint")
             report["electronic_checks"] = _electronic_checks(ml, dft)
-            try:
-                _state(ml, dft)
-            except ValueError as exc:
-                reason = str(exc)
-                historical_observation = (
-                    dft.get("label_scope") == "observation"
-                    and reason == "unconfirmed_dft_settings_or_convergence"
-                )
-                if not historical_observation and reason not in (
-                    "unverified_magnetic_state", "unverified_charge", "reference_observation_only"
-                ):
-                    raise
+            reason = frame_state_issue(ml, dft)
+            if reason:
+                if not descriptive_comparison(reason, dft):
+                    raise ValueError(reason)
                 if row.get("endpoint"):
-                    metrics["dft_relaxation_drop_ev"] = None
-                    for field in ("site", "dissociated", "coordination", "identity"):
-                        metrics[field + "_correct"] = None
+                    withhold_endpoint_scores(metrics)
                 report.update(metrics, status="geometry_only", reason=reason)
                 failed.add(name)
                 continue

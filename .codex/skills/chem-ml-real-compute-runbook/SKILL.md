@@ -124,6 +124,8 @@ The following illustrative eV scores leave only b and c ranked until a is reconc
 
 ## Compare against a DFT reference
 
+Use numbers for coordinates, normals and both tolerances. A boolean or numeric string can never set an alignment tolerance. Preserve boolean constraint masks. For `endpoint=true` give `stable_substrate` indices, a nonempty site ID and a boolean dissociation observation when available. Missing or malformed labels leave only the corresponding accuracy unknown. Recheck the electronic state before interpreting `geometry_only` results. See the [independent endpoint example](../chem-real-compute-orchestration/references/workflows.md#independent-endpoint-checks).
+
 Preserve source and SCF flags when transferring DFT rows. An intactness check may yield `valid=false` after a successful calculation. A failed SCF instead leaves a missing observation in `screens`, with the candidate still counted in the pool. Check `validated`, `limitations` and the sampling design before interpreting recall. Use distinct, traceable family IDs in calibration. Keep rotations together and omit unknown optional metadata instead of filling it with placeholders.
 
 Check `geometry.species` in atom order before pairing raw force arrays. A copied geometry digest cannot resolve contradictory species orders. For `ordered_species_mismatch`, recover the source geometries and use `aligned_frames` with the verified atom map. Preserve separate energy rankings while the force comparison is unresolved.

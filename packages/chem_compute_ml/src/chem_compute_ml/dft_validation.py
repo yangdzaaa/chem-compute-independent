@@ -12,20 +12,101 @@ from itertools import accumulate, pairwise
 from math import hypot, isfinite, log, sqrt
 from random import Random
 from statistics import variance
+from types import SimpleNamespace
 
 import numpy as np
 from ase.geometry import find_mic
 from scipy.stats import spearmanr
 
-from chem_compute_ml.candidate_eligibility import reference_exclusion
+from chem_compute_ml.candidate_eligibility import candidate_parent, reference_exclusion
 from chem_compute_ml.grouped_regression import missing_group_label
+from chem_compute_ml.split_calibration import components
 
 
-def _array(value, shape):
-    data = np.asarray(value, dtype=float)
-    if data.shape != shape or not np.isfinite(data).all():
+def _array(value, shape, *, mask=False, invalid="nonnumeric_frame_component"):
+    # Keep booleans distinct from 0/1 until we know this is a constraint mask.
+    raw = np.asarray(value, dtype=object)
+    if raw.shape != shape:
+        raise ValueError("invalid_shape_or_nonfinite")
+    accepted = (int, float, bool) if mask else (int, float)
+    if any(type(item) not in accepted for item in raw.flat):
+        raise ValueError(invalid)
+    data = raw.astype(float)
+    if not np.isfinite(data).all():
         raise ValueError("invalid_shape_or_nonfinite")
     return data
+
+
+def _finite_scalar(value):
+    return type(value) in (int, float) and isfinite(value)
+
+
+def _endpoint_label(key, value):
+    if key == "dissociated":
+        return type(value) is bool
+    if isinstance(value, str):
+        return not missing_group_label(value)
+    if isinstance(value, (list, dict)):
+        return bool(value)
+    return _finite_scalar(value)
+
+
+def frame_state_issue(ml, dft, *, require_metadata=True):
+    """Check declared state even for descriptive comparisons of legacy frame pairs."""
+    if (
+        ((require_metadata or "converged" in dft) and dft.get("converged") is not True)
+        or ((require_metadata or "settings_hash" in dft) and (
+            not isinstance(dft.get("settings_hash"), str) or missing_group_label(dft["settings_hash"])
+        ))
+        or reference_exclusion(dft)
+    ):
+        return "unconfirmed_dft_settings_or_convergence"
+    if (
+        ml.get("status", "ok") not in ("ok", "executed")
+        or ml.get("dft_settings_hash", dft.get("settings_hash")) != dft.get("settings_hash")
+    ):
+        return "failed_model_or_settings_conflict"
+    applicability = ml.get("applicability")
+    if applicability is not None:
+        if not isinstance(applicability, dict):
+            return "invalid_prediction_applicability"
+        if "magnetic_state_uncontrolled" in applicability.get("limitations", ()):
+            return "unverified_magnetic_state"
+    missing = []
+    for field in ("charge", "magnetic_state"):
+        if not require_metadata and field not in ml and field not in dft:
+            continue
+        values = (ml.get(field), dft.get(field))
+        if any(v is None or (isinstance(v, str) and (
+            missing_group_label(v) or v.strip().casefold() == "uncontrolled"
+        )) for v in values):
+            missing.append(field)
+        elif field == "charge" and not all(map(_finite_scalar, values)):
+            return "invalid_charge"
+        elif field == "magnetic_state" and any(isinstance(v, bool) or v in ([], {}) for v in values):
+            return "unverified_magnetic_state"
+        elif values[0] != values[1]:
+            return "mismatched_" + field
+    if missing:
+        return "unverified_" + missing[0]
+    if dft.get("label_scope") == "observation":
+        return "reference_observation_only"
+    return None
+
+
+def withhold_endpoint_scores(metrics):
+    metrics["dft_relaxation_drop_ev"] = None
+    for key in ("site", "dissociated", "coordination", "identity"):
+        metrics[key + "_correct"] = None
+
+
+def descriptive_comparison(issue, dft):
+    return issue in {
+        "unverified_magnetic_state", "unverified_charge", "reference_observation_only",
+    } or (
+        dft.get("label_scope") == "observation"
+        and issue == "unconfirmed_dft_settings_or_convergence"
+    )
 
 
 def _indices(ids, n):
@@ -56,9 +137,11 @@ def compare_frame(row):
     mg, dg = ml["geometry"], dft["geometry"]
     n = len(dg["species"])
     order = _indices(row["atom_map"], n)
-    tol = float(row["geometry_tolerance_angstrom"])
-    if tol < 0 or not isfinite(tol):
+    tol = row["geometry_tolerance_angstrom"]
+    if not _finite_scalar(tol) or tol < 0:
         raise ValueError("invalid_position_tolerance")
+    if type(row.get("endpoint", False)) is not bool:
+        raise ValueError("invalid_endpoint_flag")
     cell = _array(dg["cell_angstrom"], (3, 3))
     pbc = dg["pbc"]
     if (
@@ -103,8 +186,8 @@ def compare_frame(row):
     }
     if row.get("endpoint"):
         result.update(endpoint_alignment)
-        ml_mask = _array(ml["active_mask"], (n, 3))[order]
-        ref_mask = _array(dft["active_mask"], (n, 3))
+        ml_mask = _array(ml["active_mask"], (n, 3), mask=True)[order]
+        ref_mask = _array(dft["active_mask"], (n, 3), mask=True)
         if not np.isin(ref_mask, [0, 1]).all() or not np.array_equal(ml_mask, ref_mask):
             raise ValueError("endpoint_constraint_mismatch")
         if np.any(ref_mask != ref_mask[:, :1]):
@@ -118,12 +201,14 @@ def compare_frame(row):
         }
         for key in ("height_angstrom", "bond_length_angstrom"):
             result[key + "_error"] = (
-                ml[key] - dft[key] if None not in (ml.get(key), dft.get(key)) else None
+                ml[key] - dft[key]
+                if _finite_scalar(ml.get(key)) and _finite_scalar(dft.get(key)) else None
             )
         for key in ("site", "dissociated", "coordination", "identity"):
             result[key + "_correct"] = (
                 ml[key] == dft[key]
-                if dft.get("independent_label") is True and None not in (ml.get(key), dft.get(key))
+                if dft.get("independent_label") is True
+                and all(_endpoint_label(key, frame.get(key)) for frame in (ml, dft))
                 else None
             )
         result["dft_relaxation_drop_ev"] = None
@@ -139,7 +224,7 @@ def compare_frame(row):
         return result
     if dist.max() > tol:
         raise ValueError("geometry_mismatch")
-    masks = [_array(frame["active_mask"], (n, 3)) for frame in (ml, dft)]
+    masks = [_array(frame["active_mask"], (n, 3), mask=True) for frame in (ml, dft)]
     if (
         not np.isin(masks[0], [0, 1]).all()
         or not np.array_equal(masks[0][order], masks[1])
@@ -147,19 +232,17 @@ def compare_frame(row):
         or ml["force_basis"] not in ("raw", "active")
     ):
         raise ValueError("force_basis_or_constraint_mismatch")
-    threshold = float(row["near_zero_ev_per_angstrom"])
+    threshold = row["near_zero_ev_per_angstrom"]
     normal = _array(row["normal"], (3,))
-    if not isfinite(threshold) or threshold < 0 or np.linalg.norm(normal) == 0:
+    scale = abs(normal).max()
+    if not _finite_scalar(threshold) or threshold < 0 or scale == 0:
         raise ValueError("invalid_normal_or_zero_tolerance")
-    normal = normal / np.linalg.norm(normal)
-    vectors = [f["forces_ev_per_angstrom"] for f in (ml, dft)]
-    # NumPy's float coercion would silently turn True into 1 eV/Å.
-    if any(
-        type(value) not in (int, float)
-        for force in vectors for value in np.asarray(force, dtype=object).flat
-    ):
-        raise ValueError("nonnumeric_force_component")
-    a, b = [_array(force, (n, 3)) for force in vectors]
+    normal /= scale
+    normal /= np.linalg.norm(normal)
+    a, b = [
+        _array(frame["forces_ev_per_angstrom"], (n, 3), invalid="nonnumeric_force_component")
+        for frame in (ml, dft)
+    ]
     result["force_basis"] = ml["force_basis"]
     result["groups"] = {}
     ads = row.get("adsorbate_indices")
@@ -995,68 +1078,94 @@ def _screen_view(result, page):
     return result
 
 
+def _split_id(value):
+    if not isinstance(value, str) or value != value.strip() or missing_group_label(value):
+        raise ValueError("missing_calibration_split_identity")
+    return value
+
+
+def _calibration_units(rows, held):
+    """Link all declared families before filtering missing or failed observations."""
+    if not isinstance(held, list):
+        raise ValueError("invalid_holdout_metals")
+    metals = {_split_id(v) for v in held}
+    units = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("invalid_comparison_frame")
+        records = [item for item in (row, row.get("ml"), row.get("dft")) if isinstance(item, dict)]
+        parent = candidate_parent(*records)
+        metal = _split_id(row["metal"])
+        if not parent:
+            raise ValueError("missing_calibration_split_identity")
+        linked = {}
+        for field in ("metal", "material_id", "rotation_group"):
+            values = {_split_id(item[field]) for item in records if item.get(field) is not None}
+            if len(values) > 1:
+                raise ValueError("calibration_identity_conflict:" + field)
+            linked[field] = next(iter(values), None)
+        # Only the sample source links rows. The prediction and DFT files have distinct hashes.
+        source = row.get("source_sha256")
+        if source is not None and (
+            not isinstance(source, str) or not re.fullmatch("[a-fA-F0-9]{64}", source)
+        ):
+            raise ValueError("invalid_calibration_source_sha256")
+        units.append(SimpleNamespace(
+            parent_id=parent, source_sha256=source, split="test" if metal in metals else "other",
+            **linked,
+        ))
+    return zip(units, components(units), strict=True)
+
+
 def _calibration(rows, frames, plan):
     """Empirical error by predeclared disagreement bin, using held-out metals only."""
     if not plan:
         return {"status": "not_evaluated"}
+    if not all(_finite_scalar(x) for x in plan["edges"]):
+        raise ValueError("invalid_calibration_bins")
     edges = np.asarray(plan["edges"], dtype=float)
     if edges.ndim != 1 or not np.isfinite(edges).all() or (np.diff(edges) <= 0).any():
         raise ValueError("invalid_calibration_bins")
-    held = set(plan["holdout_metals"])
+    units = _calibration_units(rows, plan["holdout_metals"])
     limit = plan.get("max_component_rmse")
     minimum = plan.get("min_parents")
     if limit is not None and (
-        not isfinite(limit)
+        not _finite_scalar(limit)
         or limit < 0
         or type(minimum) is not int
         or minimum < 2
-        or not plan.get("rule_id")
+        or not isinstance(plan.get("rule_id"), str)
+        or missing_group_label(plan["rule_id"])
     ):
         raise ValueError("invalid_group_error_rule")
-    splits = {}
     bins = defaultdict(lambda: defaultdict(list))
+    methods = {}
     unverified = set()
-    for row, result in zip(rows, frames, strict=True):
-        test = row["metal"] in held
-        parent = row["parent_id"]
-        if missing_group_label(parent) or missing_group_label(row["metal"]):
-            raise ValueError("missing_calibration_split_identity")
-        if splits.setdefault(parent, test) != test:
-            raise ValueError("calibration_parent_leakage")
+    for row, result, (unit, parent) in zip(rows, frames, units, strict=True):
         if (
             "force_spread" not in row
-            or not test
+            or unit.split != "test"
             or "groups" not in result
             or row["dft"].get("independent_label") is not True
         ):
             continue
         spread = row["force_spread"]
-        if not isfinite(spread) or spread < 0:
+        if not _finite_scalar(spread) or spread < 0:
             raise ValueError("invalid_force_spread")
         key = (
-            row["model_version"],
-            row["metal"],
-            row.get("facet"),
-            row["adsorbate"],
+            _split_id(row["model_version"]),
+            unit.metal,
+            _split_id(row["facet"]) if row.get("facet") is not None else None,
+            _split_id(row["adsorbate"]),
             int(np.searchsorted(edges, spread, side="right")),
         )
+        ml, dft = row.get("ml", {}), row["dft"]
+        method = (ml.get("weight_ref"), ml.get("weights_sha256"), dft.get("settings_hash"))
+        if methods.setdefault(key[:-1], method) != method:
+            raise ValueError("calibration_method_conflict")
         bins[key][parent].append(result["groups"][plan["group"]]["component_rmse"])
-        if "ml" in row:
-            ml, dft = row["ml"], row["dft"]
-            applicability = ml.get("applicability") or {}
-            if (
-                dft.get("converged") is not True
-                or reference_exclusion(dft)
-                or missing_group_label(dft.get("settings_hash"))
-                or ml.get("dft_settings_hash", dft["settings_hash"]) != dft["settings_hash"]
-                or "magnetic_state_uncontrolled" in applicability.get("limitations", ())
-                or any(
-                    ml.get(field) in (None, "", "unknown", "uncontrolled")
-                    or ml.get(field) != dft.get(field)
-                    for field in ("charge", "magnetic_state")
-                )
-            ):
-                unverified.add(key)
+        if "ml" in row and frame_state_issue(row["ml"], row["dft"]):
+            unverified.add(key)
     records = []
     for (model, metal, facet, ads, index), parents in bins.items():
         errors = [float(np.mean(v)) for v in parents.values()]
@@ -1102,11 +1211,22 @@ def validate_predictions(data):
     frames = []
     for row in data.get("frames", []):
         try:
-            frames.append({"status": "compared", **compare_frame(row)})
-        except (KeyError, ValueError, IndexError, TypeError) as exc:
+            if not isinstance(row, dict):
+                raise ValueError("invalid_comparison_frame")
+            metrics = compare_frame(row)
+            issue = frame_state_issue(row["ml"], row["dft"], require_metadata=False)
+            if issue:
+                if row.get("endpoint"):
+                    withhold_endpoint_scores(metrics)
+                elif not descriptive_comparison(issue, row["dft"]):
+                    raise ValueError(issue)
+                frames.append(dict(metrics, status="geometry_only", reason=issue))
+            else:
+                frames.append(dict(metrics, status="compared"))
+        except (KeyError, ValueError, IndexError, TypeError, OverflowError) as exc:
             frames.append(
                 {
-                    "candidate_id": row.get("candidate_id"),
+                    "candidate_id": row.get("candidate_id") if isinstance(row, dict) else None,
                     "status": "not_evaluated",
                     "reason": str(exc),
                 }

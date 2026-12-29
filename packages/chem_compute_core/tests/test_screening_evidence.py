@@ -53,6 +53,30 @@ def test_same_frame_map_and_near_zero():
     assert endpoint["rmsd_angstrom"]["all"] == pytest.approx(0.4 / 2**0.5)
     assert endpoint["site_correct"] and endpoint["dft_relaxation_drop_ev"] == 2
 
+    aligned = dict(row, endpoint=True, stable_substrate=[0],
+                   ml=dict(pred, site="top", dissociated=True, charge=0, magnetic_state="AFM",
+                           dft_single_point_ev=-5, dft_settings_hash="a"),
+                   dft=dict(ref, independent_label=True, site="top", dissociated=True,
+                            valid=False, converged=True, energy_ev=-7, settings_hash="a",
+                            charge=0, magnetic_state="AFM"))
+    invalid = [
+        dict(aligned, **{side: dict(aligned[side], **changes)})
+        for side, changes in (
+            ("dft", {"converged": False}), ("ml", {"charge": 1}),
+            ("ml", {"magnetic_state": "FM"}), ("ml", {"status": "failed"}),
+            ("dft", {"status": "failed"}), ("dft", {"label_scope": "observation"}),
+            ("dft", {"settings_hash": " "}), ("ml", {"dft_settings_hash": "other"}),
+        )
+    ]
+    result = validate_predictions({"frames": [*invalid, aligned]})
+    for frame in result["frames"][:-1]:
+        assert frame["status"] == "geometry_only" and frame["reason"]
+        assert frame["rmsd_angstrom"] == endpoint["rmsd_angstrom"]
+        assert frame["site_correct"] is frame["dissociated_correct"] is None
+        assert frame["dft_relaxation_drop_ev"] is None
+    assert result["frames"][-1]["dft_relaxation_drop_ev"] == 2
+    assert result["independent_endpoints"]["dissociated_correct"] == {"n": 1, "accuracy": 1}
+
 
 def test_selection_bias_and_ties():
     rows = [

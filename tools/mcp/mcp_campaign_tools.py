@@ -962,6 +962,8 @@ def chem_compute_campaign_evidence_matrix(arguments: JsonDict) -> JsonDict:
             from chem_compute_ml.dft_validation import validate_predictions
 
             result["validation"] = validate_predictions(arguments["validation"])
+            if any(frame["status"] != "compared" for frame in result["validation"]["frames"]):
+                result["status"] = "partial"
     except (KeyError, ValueError, TypeError) as exc:
         result.update(status="BLOCK", blockers=["invalid_evaluation_input"], reason=str(exc))
         if isinstance(exc, HistoricalBindingError):

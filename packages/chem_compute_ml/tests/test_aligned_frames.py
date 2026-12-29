@@ -626,6 +626,34 @@ def test_alignment(call):
     assert result["comparisons"][0]["dft_check"]["models"]["m2"]["top_k_recall"] == 0
 
 
+@pytest.mark.parametrize("field,bad", [
+    ("geometry_tolerance_angstrom", True), ("geometry_tolerance_angstrom", "0.5"),
+    ("near_zero_ev_per_angstrom", True), ("normal", [False, False, True]),
+    ("endpoint", "false"),
+])
+def test_frame_comparison_never_coerces_non_numeric_thresholds_or_vectors(call, field, bad):
+    valid, invalid = batch()["aligned_frames"][:2]
+    invalid[field] = bad
+    invalid["comparison_group"] = "invalid"
+    if field == "geometry_tolerance_angstrom":
+        invalid["ml"]["geometry"]["positions_angstrom"][0][2] += 0.45
+    if field == "endpoint":
+        invalid["stable_substrate"] = [0]
+    aligned = call(dict(result_rows=[], aligned_frames=[invalid, valid]))["aligned"]
+    rejected, kept = aligned["frames"]
+    assert rejected["status"] == "not_evaluated" and "groups" not in rejected
+    assert kept["status"] == "aligned" and kept["groups"]["all"]["mean_cosine"] == -1
+
+
+def test_surface_normal_scale_cannot_erase_force_direction(call):
+    row = batch()["aligned_frames"][0]
+    for scale in (1e-250, 1e250):
+        row["normal"] = [0, 0, scale]
+        result = call(dict(result_rows=[], aligned_frames=[row]))["aligned"]["frames"][0]
+        assert result["groups"]["all"]["normal_sign_n"] == 1
+        assert result["groups"]["all"]["normal_sign_accuracy"] == 0
+
+
 def test_cancellation_and_projection(call):
     row = batch()["aligned_frames"][0]
     row["ml"]["forces_ev_per_angstrom"] = [[0, 0, -2], [0, 0, 1], [0, 0, 1]]
@@ -1375,6 +1403,63 @@ def test_compact_and_sampled(call):
     assert audit["false_elimination_interval"]["upper"] == 0.8
 
 
+@pytest.mark.parametrize("key,value", [
+    ("rotation_group", "rot"), ("material_id", "material"), ("source_sha256", "a" * 64),
+])
+def test_force_error_rule_counts_independent_sources_and_rejects_split_leaks(key, value):
+    from chem_compute_ml.dft_validation import validate_predictions
+
+    rows = batch()["aligned_frames"][::2]
+    for row in rows:
+        row.update(force_spread=0.2, model_version="v1")
+        row["dft"]["independent_label"] = True
+    plan = dict(edges=[0.1], holdout_metals=["Cu"], group="all",
+                max_component_rmse=0.1, min_parents=2, rule_id="held-out")
+
+    def record():
+        return validate_predictions(dict(frames=rows, calibration=plan))["calibration"]["records"][0]
+
+    assert record()["parents"] == 3 and record()["advice"]
+    rows[0][key] = rows[1][key] = value
+    rows[1]["ml"]["parent_ref"] = rows[2]["ml"]["parent_ref"] = "alias"
+    with pytest.raises(ValueError, match="parent"):
+        record()
+    for row in rows[1:]:
+        row["ml"].pop("parent_ref")
+        row["dft"]["rotation_group"] = "rot" if key == "rotation_group" else "shared"
+    assert record()["parents"] == 1 and record()["advice"] is None
+    rows[2]["metal"] = "Ag"
+    with pytest.raises(ValueError, match="leakage"):
+        record()
+
+
+def test_force_calibration_does_not_pool_incompatible_settings_or_model_weights():
+    from chem_compute_ml.dft_validation import validate_predictions
+
+    rows = batch()["aligned_frames"][::2]
+    for row in rows:
+        row.update(force_spread=0.2, model_version="v1")
+        row["dft"]["independent_label"] = True
+        row["ml"]["weights_sha256"] = "1" * 64
+    plan = dict(edges=[0.1], holdout_metals=["Cu"], group="all",
+                max_component_rmse=0.1, min_parents=2, rule_id="fixed")
+
+    def audit():
+        return validate_predictions(dict(frames=rows, calibration=plan))["calibration"]
+
+    assert audit()["records"][0]["advice"]
+    for frame, key, value in (("ml", "weights_sha256", "3" * 64),
+                              ("dft", "settings_hash", "PBEsol")):
+        original = rows[1][frame][key]
+        rows[1][frame][key] = value
+        with pytest.raises(ValueError, match="calibration_method_conflict"):
+            audit()
+        rows[1][frame][key] = original
+    rows[2]["parent_id"] = "0 "
+    with pytest.raises(ValueError, match="split_identity"):
+        audit()
+
+
 def test_unknown_state_does_not_weight():
     from chem_compute_ml.dft_validation import _calibration
 
@@ -1443,6 +1528,23 @@ def test_endpoint_is_not_force_or_acceptance(call):
     assert review()["reason"] == "endpoint_partial_constraint_basis_mismatch"
     row.update(mask_basis="direct")
     assert review()["status"] == "geometry_only"
+
+
+def test_independent_endpoint_metrics_require_typed_observations_in_both_routes(call):
+    from chem_compute_ml.dft_validation import validate_predictions
+
+    row = batch()["aligned_frames"][0]
+    row.update(endpoint=True, stable_substrate=[0])
+    row["ml"].update(site="", dissociated=True, height_angstrom=True, bond_length_angstrom=1.2)
+    row["dft"].update(independent_label=True, site="", dissociated=1,
+                      height_angstrom=1.3, bond_length_angstrom=1.1)
+    matrix = validate_predictions({"frames": [row]})
+    assert matrix["independent_endpoints"]["dissociated_correct"]["n"] == 0
+    mapped = call(dict(result_rows=[], aligned_frames=[row]))["aligned"]["frames"][0]
+    for result in (matrix["frames"][0], mapped):
+        assert result["site_correct"] is result["dissociated_correct"] is None
+        assert result["height_angstrom_error"] is None
+        assert result["bond_length_angstrom_error"] == pytest.approx(0.1)
 
 
 def test_endpoint_translation_crossing_periodic_seam(call):

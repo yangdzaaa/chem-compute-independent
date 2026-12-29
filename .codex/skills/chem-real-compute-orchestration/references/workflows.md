@@ -1874,6 +1874,28 @@ For A/B/C, keep `rotation_group` in the same metal split even when rotated files
 
 `paired-dft.v2` retains the latest scheduler state, the first still-supported `acceptance_attempt`, first-force evidence and per-arm retry cost bounds. A withdrawn acceptance requires `withdrawal_source_ref` and removes the result from scientific counts while retaining its resource use. `decision_reasons` explains why a trial remains observational or cannot be prioritized. `roster_bounds` on binary outcomes bounds acceptance or identity differences over the full supplied roster when only a sample is labelled. A cost comparison with mixed hardware, resource profile or shared-clean-reference evidence remains unqualified.
 
+### Independent endpoint checks
+
+Evaluate independent endpoints with `validation.frames` on `chem_compute_campaign_evidence_matrix`. The synthetic example tracks an OH group on a single Cu site. Expect one site match, one dissociation match and a 0.1 eV drop. Change only `dft.converged` to `false` to check recovery. The response becomes `partial`, retains the geometry with `geometry_only`, removes the energy difference and excludes the observation from both accuracy denominators. Restore verified evidence before recomputing. A confirmed change of species can still supply an independent dissociation label.
+
+For force calibration, keep parent IDs, material IDs, rotation groups and sample source hashes consistent. Linked samples count once. Use distinct model versions for distinct weights and compare one DFT setup within each group. Resolve conflicting provenance before requesting advice.
+
+```json mcp=chem_compute_campaign_evidence_matrix case=independent-endpoint
+{
+  "tasks": [],
+  "validation": {"frames": [{
+    "candidate_id": "ads-01", "endpoint": true, "stable_substrate": [0],
+    "atom_map": [0, 1, 2], "geometry_tolerance_angstrom": 0.000001,
+    "ml": {"geometry":{"species":["Cu","O","H"],"cell_angstrom":[[3,0,0],[0,3,0],[0,0,12]],"pbc":[true,true,false],"positions_angstrom":[[0,0,0],[0,0,2],[0,0,3]]},"active_mask":[[0,0,0],[1,1,1],[1,1,1]],"charge":0,"magnetic_state":"ISPIN=1","site":"top","dissociated":false,"dft_settings_hash":"pbe-fixed","dft_single_point_ev":-5},
+    "dft": {"geometry":{"species":["Cu","O","H"],"cell_angstrom":[[3,0,0],[0,3,0],[0,0,12]],"pbc":[true,true,false],"positions_angstrom":[[0,0,0],[0,0,1.9],[0,0,2.9]]},"active_mask":[[0,0,0],[1,1,1],[1,1,1]],"charge":0,"magnetic_state":"ISPIN=1","converged":true,"settings_hash":"pbe-fixed","energy_ev":-5.1,"independent_label":true,"site":"top","dissociated":false}
+  }]}
+}
+```
+
+### Sampled cost comparison
+
+The following A/B/C example pairs rotated members within the same holdout partition. Inspect the per-parent differences and unobserved results before comparing costs.
+
 ```json mcp=chem_compute_campaign_evidence_matrix case=paired-sampled-cost
 {
   "paired": {

@@ -1073,6 +1073,17 @@ def test_stratified_pair_estimate_and_rotation_holdout_stdio(tmp_path):
         assert paired_schema["per_stratum"]["minimum"] == 1
         assert paired_schema["stratify_by"]["uniqueItems"] is True
         assert "weights_sha256" in paired_schema["stratify_by"]["items"]["enum"]
+        check = skill_example("chem-real-compute-orchestration", tool, case="independent-endpoint")
+        reference = call_mcp_tool(process, tool, check, 201)
+        assert reference["status"] == "ok"
+        assert reference["validation"]["frames"][0]["dft_relaxation_drop_ev"] == approx(0.1)
+        assert reference["validation"]["independent_endpoints"]["site_correct"]["n"] == 1
+        check["validation"]["frames"][0]["dft"]["converged"] = False
+        partial = call_mcp_tool(process, tool, check, 202)
+        assert partial["status"] == "partial"
+        endpoint = partial["validation"]["frames"][0]
+        assert endpoint["status"] == "geometry_only" and endpoint["dft_relaxation_drop_ev"] is None
+        assert partial["validation"]["independent_endpoints"]["site_correct"]["n"] == 0
         draw = call_mcp_tool(process, tool, args, 3)["paired"]["design"]
         assert sorted(row["inclusion_probability"] for row in draw) == [0.5, 1]
         plan["runs"] = [

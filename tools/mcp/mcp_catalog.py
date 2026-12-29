@@ -1662,7 +1662,22 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                         },
                     },
                 },
-                "validation": {"type": "object", "description": "frames: candidate_id, ml, dft, zero-based atom_map, geometry_tolerance_angstrom, normal, near_zero_ev_per_angstrom, groups. calibration: edges, holdout_metals, group, optional rule_id, max_component_rmse and min_parents. screens: composition, model_version, dft_settings_hash, k, degeneracy_ev, validity_rule, candidates. For stratified_srswor sampling, optional draw: seed, rejected_per_stratum."},
+                "validation": {
+                    "type": "object",
+                    "description": (
+                        "For frames give candidate_id, ml, dft, zero-based atom_map and numeric "
+                        "geometry_tolerance_angstrom. Force checks use numeric normal, "
+                        "near_zero_ev_per_angstrom and optional groups. For endpoint=true give "
+                        "stable_substrate indices and dft.independent_label=true to score typed "
+                        "labels. Incompatible evidence leaves geometry only and a partial receipt. "
+                        "Calibration uses edges, holdout_metals, group, optional rule_id, "
+                        "max_component_rmse and min_parents. Linked parent_id, material_id, "
+                        "rotation_group and sample source_sha256 form one independent unit. "
+                        "Screens require composition, model_version, dft_settings_hash, k, "
+                        "degeneracy_ev, validity_rule and candidates. A stratified_srswor draw "
+                        "can set seed and rejected_per_stratum."
+                    ),
+                },
                 "paired": {
                     "type": "object",
                     "description": (
