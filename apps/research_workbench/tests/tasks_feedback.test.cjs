@@ -222,6 +222,93 @@ test("a partial task listing cannot silently deselect the active task", async ()
 });
 function all(node) { return [node, ...node.children.flatMap(all)]; }
 
+test("monitor and analysis stay separate on partial or failed refresh and recover without a cached ratio", async () => {
+  const row = {job_id:"11",workdir:"/one",sampled_at:new Date().toISOString(),
+    max_force_ev_per_ang:3,active_max_force_ev_per_ang:.3,active_max_force_atom_1based:2,
+    force_threshold_ev_per_ang:.01,force_to_threshold_ratio:30,latest_force_block_complete:true};
+  const task = {task_id:"same",engine:"vasp",job_ids:["11"],remote_workdir:"/one",scientific_progress:row,
+    review:{observations:{max_force_ev_per_ang:4,active_max_force_ev_per_ang:.1}}};
+  let data = {tasks:[task]};
+  const pane = new TasksPane(new Element("section"), {get:async () => {
+    if (!data) throw Error("offline");
+    return data;
+  }},()=>{},()=>false,()=>{});
+  await pane.selectTask("same");
+  pane.comparison.open = true; pane.comparison.ontoggle();
+  const displays = () => [pane.compareTable.textContent,pane.detail.textContent];
+  for (const text of displays()) assert.match(text,/活动方向最大力 0.3 .*30 倍.*采样于/);
+  assert.match(pane.compareTable.textContent,/全部最大力 4/);
+  for (data of [null,{tasks:[],status:"partial"}]) {
+    await pane.refresh();
+    for (const text of displays()) {
+      assert.match(text,/历史采样.*原始最大力 3/);
+      assert.doesNotMatch(text,/30 倍/);
+    }
+  }
+  data = {tasks:[{...task,scientific_progress:{...row,force_mask_warning:"unavailable",latest_force_block_complete:false}}]};
+  await pane.refresh();
+  for (const text of displays()) {
+    assert.match(text,/末步未完整.*活动方向最大力未知/);
+    assert.doesNotMatch(text,/30 倍/);
+  }
+  data = {tasks:[task]}; await pane.refresh();
+  for (const text of displays()) assert.match(text,/30 倍/);
+  data = {tasks:[{...task,scientific_progress:undefined}]}; await pane.refresh();
+  for (const text of displays()) assert.doesNotMatch(text,/30 倍|采样于/);
+});
+
+test("monitor suppresses impossible projections, inapplicable limits and stale verdicts", () => {
+  const row = {job_id:"11",workdir:"/one",sampled_at:new Date().toISOString(),
+    max_force_ev_per_ang:.2,active_max_force_ev_per_ang:.1,
+    force_threshold_ev_per_ang:.01,force_to_threshold_ratio:10};
+  const format = overrides => presentation.formatForceProgress({job_id:"11",scientific_progress:{...row,...overrides}});
+  assert.match(format({stale:true}),/历史采样/);
+  assert.match(format({sampled_at:"invalid"}),/采样时间未知/);
+  for (const invalid of [{stale:true},{active_force_available:false},{active_degrees_of_freedom:0},
+    {force_criterion_status:"not_applicable"},{active_max_force_ev_per_ang:.3,force_to_threshold_ratio:30}])
+    assert.doesNotMatch(format(invalid),/倍/);
+  assert.match(format({force_criterion_status:"not_applicable"}),/力阈值不适用/);
+  const scalar = format({force_scope:"summary_only",active_max_force_ev_per_ang:null});
+  assert.match(scalar,/力摘要 0.2 .*未核实完整力表/);
+  assert.doesNotMatch(scalar,/含固定原子|倍/);
+  const missing = format({force_scope:"unavailable",max_force_ev_per_ang:null,force_mask_warning:"unavailable",
+    latest_force_block_complete:false});
+  assert.match(missing,/末步未完整.*受力缺测.*力阈值 0.01.*采样于/);
+  assert.doesNotMatch(missing,/倍|原始最大力|活动方向最大力 0|最近可用值/);
+  assert.doesNotMatch(presentation.resultValues({...row,active_force_to_target_ratio:50}),/倍/);
+  assert.doesNotMatch(presentation.frameReading({...row,active_max_force_ev_per_ang:4},[]),/活动最大力 4/);
+});
+
+test("a mismatched project response cannot replace an identically named task or its monitor", async () => {
+  const project = {id:"first",root:"/one"};
+  let current = {task_id:"relax",project_root:"/one",job_id:"41",
+    scientific_progress:{job_id:"41",workdir:"/same",max_force_ev_per_ang:3}};
+  const api = {project,get:async () => ({tasks:[current]})};
+  const pane = new TasksPane(new Element("section"), api,()=>{},()=>false,()=>{});
+  await pane.selectTask("relax");
+  current={...current,project_root:"/two",scientific_progress:{...current.scientific_progress,max_force_ev_per_ang:9}};
+  await pane.refresh();
+  assert.match(pane.detail.textContent,/历史采样.*原始最大力 3/);
+  assert.doesNotMatch(pane.detail.textContent,/原始最大力 9/);
+  assert.equal(pane.listConfirmed,false);
+  current={...current,project_root:"/one"}; await pane.refresh();
+  assert.match(pane.detail.textContent,/原始最大力 9/);
+  assert.doesNotMatch(pane.detail.textContent,/历史采样/);
+});
+
+test("an assessed local snapshot is neither a planned job nor a live monitor", async () => {
+  const task = {task_id:"archived",action:"assess",phase:"planned",endpoint_review:{
+    source_scope:"local_snapshot",stage:"relax",classification:"not_evaluated",
+    assessment_force:{max_force_ev_per_ang:3,active_max_force_ev_per_ang:0,force_threshold_ev_per_ang:.01,
+      force_to_threshold_ratio:0}}};
+  const pane = new TasksPane(new Element("section"),{get:async()=>({tasks:[task]})},()=>{},()=>false,()=>{});
+  await pane.selectTask("archived");
+  pane.comparison.open=true; pane.comparison.ontoggle();
+  assert.match(pane.compareTable.textContent,/archivedVASP文件快照.*0（评估）/);
+  assert.doesNotMatch(pane.compareTable.textContent,/后台受力|已规划/);
+  assert.match(pane.detail.textContent,/文件快照.*末态评估.*0 倍/);
+});
+
 test("local filtering, paged comparison and lazy numerical playback retain zero, gaps and task identity", async () => {
   const tasks = Array.from({length:101}, (_, i) => ({ task_id:"test-" + i, engine:"vasp", review: {
     labels:{group:i === 2 ? "beta" : "alpha"}, findings:["distance_excursion"],

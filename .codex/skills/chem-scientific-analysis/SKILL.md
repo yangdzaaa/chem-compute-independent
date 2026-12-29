@@ -47,6 +47,16 @@ For ELF, Hirshfeld, orbitals, wavefunctions, vibrations, NEB and phonons discove
 
 原子索引从 0 开始，各 `frozen` 必须无重叠地覆盖复合物，并保持对应坐标。本例只有未校正的相互作用能，约 −0.001 Eh。需要 CP 校正时，每个碎片都要提供含其余原子基组的 `ghost`，或核对 Gaussian CP 输出。求形变能和结合能需逐个补同电子态的 `relaxed` 优化结果。部分缺失时先核查原始文件，不能将缺项补零。ORCA 输出仅核对复合物单点，碎片数据仍须自行核对。参见 [ORCA 碎片参照](../chem-orca/SKILL.md)。
 
+#### 核对弛豫受力
+
+将项目路径和 `traj` 替换为本次任务及同一计算的本地输出目录，保留原始 POSCAR、INCAR 和 OUTCAR。以下调用登记本地解析结果，不提交计算。
+
+```json mcp=chem_compute_project_analyze case=relax_force_review
+{"project_root":"/path/to/project","task_id":"traj","engine":"vasp","backend":"local","analysis_kind":"output","vasp_output_dir":"traj","task_family":"relax","execute":true}
+```
+
+将已解析轨迹与同一作业、目录的后台采样分开读。核实最近完整力块、采样时间、活动方向最大力与原子编号，再比较适用的力阈值（eV/Å）。倍数用活动力除以正阈值。末步截断时只能回看此前的完整块。旧采样或刷新失败后，先重新获取快照。约束失效时保留含固定原子的原始力，活动力未知，核对同一作业的 POSCAR 再解析。力低于阈值仍要独立核对电子与离子收敛及末态。
+
 #### 先核对弛豫末态
 
 在工作台按同一计算与分析记录比较 `endpoint_review`。它反映已登记文件的评估，未实时重读目录。独立目录的“文件快照”未绑定回收记录。将结构复用、数值收敛与原物种指标分开判读。评估力阈值可能严于运行时的 EDIFFG，核对两个阈值各自对应的来源。若显示证据不匹配，刷新后核对任务版本、POSCAR、CONTCAR 和 OUTCAR 的摘要再评估。迁氢或脱附候选仍需用轨迹和位点映射确认。

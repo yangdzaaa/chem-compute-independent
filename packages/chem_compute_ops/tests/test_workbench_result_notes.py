@@ -24,6 +24,32 @@ def note(payload):
     return payload["tasks"][0]["stages"][0]["result_note"]
 
 
+def test_selected_force_is_not_a_raw_maximum_or_a_constraint_check(tmp_path):
+    forces = {"selected_max_force_ev_per_ang": .01, "active_max_force_ev_per_ang": .01}
+    summary = {"force_mask_warning": "unverified", "latest_force_block_complete": False}
+    data = {"outcar_summary": summary, "force_summary": forces}
+    text = " ".join(note(record(tmp_path, analysis=data))["findings"])
+    assert "全原子最大力" not in text and "活动自由度最大力" not in text
+    forces["max_force_ev_per_ang"] = 3
+    text = " ".join(note(record(tmp_path, analysis=data))["findings"])
+    assert "末步未完整" in text and "3 eV/Å" in text and "活动自由度最大力" not in text
+    summary.update(force_mask_warning=None, latest_force_block_complete=True, source_sha256="a" * 64)
+    wrong = record(tmp_path, analysis=data, output_identity={"OUTCAR": {"sha256": "b" * 64}})
+    text = " ".join(note(wrong)["findings"])
+    assert "来源不一致" in text and "全原子最大力" not in text
+
+
+def test_vasp_force_row_checks_the_same_source_as_the_curve(tmp_path):
+    summary = {"source_sha256": "a" * 64, "source_bytes": 100, "max_force_ev_per_ang": 3}
+    data = {"outcar_summary": summary, "max_force_ev_per_ang": 3, "energy_ev": -12}
+    for size, force, valid in ((101, 3, False), (100, -1, False), (100, .1, False), (100, 3, True)):
+        current = record(tmp_path, analysis={**data, "max_force_ev_per_ang": force},
+                         output_identity={"OUTCAR": {"sha256": "a" * 64, "bytes": size}})
+        types = {r["type"] for r in current["raw_results"]}
+        assert "energy_ev" in types
+        assert ("max_force_ev_per_ang" in types) is valid
+
+
 def test_md_unknown_statistics_is_information_with_explicit_use_limit(tmp_path):
     payload = record(
         tmp_path,

@@ -6,6 +6,7 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from chem_compute_ops.workbench_force import active_magnitude, magnitude, mask_warning, same_outcar
 from chem_compute_ops.workbench_projection_models import (
     WorkbenchFigure,
     WorkbenchFigurePoint,
@@ -37,6 +38,8 @@ def _vasp_force_figures(
     history = (
         history
         if identity
+        and same_outcar(summary, identity)
+        and summary.get("force_scope") != "finite_difference_series"
         and summary.get("force_history_schema_version")
         == "chem.compute.vasp.outcar-force-history.v1"
         and isinstance(history, list)
@@ -66,7 +69,7 @@ def _vasp_force_figures(
             previous = None
             continue
         step = row["ionic_iteration"] if use_iterations else ordinal
-        if previous is not None and (step != previous + 1 or ordinal <= current[-1][2]["step"]):
+        if previous is not None and (step != previous + 1 or ordinal != current[-1][2]["step"] + 1):
             segments.append(current)
             current = []
         current.append((index, step, row))
@@ -74,13 +77,8 @@ def _vasp_force_figures(
     if current:
         segments.append(current)
 
-    def finite(value: Any) -> float | None:
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return None
-        try:
-            return float(value) if math.isfinite(value) else None
-        except OverflowError:
-            return None
+    # Availability at the last step alone cannot invalidate valid earlier frames.
+    invalid_mask = mask_warning({**summary, "active_force_available": True})
 
     note = (
         "OUTCAR完整TOTAL-FORCE块的逐步力观察（解析版本 chem.compute.vasp.outcar-force-history.v1）；"
@@ -90,13 +88,24 @@ def _vasp_force_figures(
     )
     if segments and not use_iterations:
         note += "未能逐块核实离子步号，横轴按完整力块顺序显示。"
+    if segments and summary.get("latest_force_block_complete") is False:
+        note += "末步未完整，仅展示此前的完整力块。"
     if not segments:
         note += "本次快照未获得已绑定来源的有效完整力块\uff0c不能沿用旧曲线。"
     figures = []
-    for key, title, label, field in (
-        ("cartesian", "逐离子步最大笛卡尔力", "最大笛卡尔力", "max_force_ev_per_ang"),
-        ("active", "逐离子步最大活动力", "最大活动力", "active_max_force_ev_per_ang"),
+    for key, title, label in (
+        ("cartesian", "逐离子步最大笛卡尔力", "最大笛卡尔力"),
+        ("active", "逐离子步最大活动力", "最大活动力"),
     ):
+        values = {}
+        for segment in segments:
+            for index, _, row in segment:
+                raw = magnitude(row.get("max_force_ev_per_ang"))
+                values[index] = raw if key == "cartesian" else (
+                    None if invalid_mask else active_magnitude(row, raw)
+                )
+        available = any(v is not None for v in values.values())
+        reason = "活动方向或约束未核实。" if key == "active" else "最大力缺测。"
         figures.append(
             WorkbenchFigure(
                 task_ids=[task_key],
@@ -107,9 +116,9 @@ def _vasp_force_figures(
                 x_axis_label="离子步号" if use_iterations else "完整力块顺序号",
                 y_axis_label=label,
                 y_axis_unit="eV/Å",
-                data_note=note,
+                data_note=note + (reason if segments and not available else ""),
                 source_ref=source,
-                data_status="preliminary" if segments else "unavailable",
+                data_status="preliminary" if available else "unavailable",
                 point_update="replace",
                 series=[
                     WorkbenchFigureSeries(
@@ -121,7 +130,7 @@ def _vasp_force_figures(
                                 task_ids=[task_key],
                                 point_id=_stable_id(f"force:{task_id}:{key}:{index}"),
                                 x=step,
-                                y=finite(row.get(field)),
+                                y=values[index],
                                 label=(f"完整力块 {row['step']} · 离子步 {step}" if use_iterations
                                        else f"完整力块 {index + 1} · 序号 {step}"),
                                 source_ref=source,

@@ -237,3 +237,104 @@ def test_progress_only_for_exact_workdir_job_and_project(bench):
         bench.component("state.json", {**state, **mismatch})
         row, = service.task_overview()["tasks"]
         assert not row.get("scientific_progress")
+
+
+def _sample(bench, point, *, status="completed", stamp=None, **state):
+    stamp = stamp if stamp is not None else datetime.now(UTC).isoformat()
+    bench.component("state.json", {
+        "monitor_id": "m1", "project_root": str(bench.root),
+        "settings": {"monitor_kind": "vasp", "target": "fixture", "job_ids": ["41"],
+                     "workdirs": ["/jobs/a"], "poll_seconds": 60},
+        "last_summary": {"status": status, "observed_at": stamp, "scientific_progress": [{
+            "job_id": "41", "workdir": "/jobs/a", "max_force_ev_per_ang": 3,
+            "active_max_force_ev_per_ang": .3, "active_max_force_atom_1based": 2,
+            "force_threshold_ev_per_ang": .01, "force_to_threshold_ratio": .02,
+            "force_criterion_status": "met", "latest_force_block_complete": True, **point}]},
+        **state,
+    })
+    prefix = hashlib.sha256(str(bench.root).encode()).hexdigest()
+    bench.save(DurableStateKey(scope=TASK_SCOPE, entity_id=prefix + ":relax"), {"record": bench.task})
+    service = bench.start()
+    hub, = service.task_overview()["tasks"]
+    listed, = service.call(bench.project, "tasks", {"view": "full"})["tasks"]
+    assert listed.get("scientific_progress") == hub.get("scientific_progress")
+    return hub.get("scientific_progress", {})
+
+
+def test_unavailable_constraint_never_carries_active_reading_or_pass(bench):
+    missing = _sample(bench, {"max_force_ev_per_ang": None, "force_mask_warning": "unavailable",
+                              "latest_force_block_complete": False})
+    assert missing["force_scope"] == "unavailable"
+    assert missing["force_criterion_status"] == "unknown" and missing["force_threshold_ev_per_ang"] == .01
+    assert not missing.keys() & {"active_max_force_ev_per_ang", "max_force_ev_per_ang", "force_to_threshold_ratio"}
+    result = _sample(bench, {"force_mask_warning": "unavailable", "latest_force_block_complete": False,
+                             "active_force_trend": {"label": "down", "recent_ev_per_ang": [.7, .3]}})
+    assert result["max_force_ev_per_ang"] == 3 and result["force_threshold_ev_per_ang"] == .01
+    assert result["force_criterion_status"] == "last_complete_step_only"
+    assert not result.keys() & {"active_max_force_ev_per_ang", "active_max_force_atom_1based",
+                               "force_to_threshold_ratio", "active_force_trend"}
+    fresh = _sample(bench, {})
+    assert fresh["force_to_threshold_ratio"] == 30
+    assert fresh["force_criterion_status"] == "at_or_above_threshold"
+    restored = _sample(bench, {"active_max_force_ev_per_ang": 0})
+    assert restored["force_to_threshold_ratio"] == 0
+    assert restored["force_criterion_status"] == "below_threshold"
+
+
+def test_old_failed_and_unclocked_force_windows_are_not_current(bench):
+    old = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
+    for options in ({"stamp": old}, {"stamp":"garbage"}, {"stamp": "2026-01-01"},
+                    {"status":"failed"}, {"status":"partial"}, {"stop_requested":True},
+                    {"stamp":(datetime.now(UTC) + timedelta(minutes=1)).isoformat()}):
+        observed = _sample(bench, {}, **options)
+        assert observed["stale"] and observed["force_criterion_status"] == "unknown"
+        assert observed["max_force_ev_per_ang"] == 3 and "force_to_threshold_ratio" not in observed
+    assert _sample(bench, {}, stamp=old, last_sampled_at=datetime.now(UTC).isoformat())["sampled_at"] == old
+    assert not _sample(bench, {})["stale"]
+
+
+def test_job_reallocation_requires_matching_epoch_even_after_projection_loss(bench):
+    bench.task["last_observation"] = {"scheduler": {"jobs": {"lookup_by_job": {"41": {"StartTime": "new"}}}}}
+    assert not _sample(bench, {})
+    assert not _sample(bench, {"allocation_epoch": "old"})
+    assert _sample(bench, {"allocation_epoch":"new"})["active_max_force_ev_per_ang"] == .3
+
+
+def test_monitor_uses_strict_threshold_and_latest_complete_window(bench):
+    equal = _sample(bench, {"active_max_force_ev_per_ang": .01})
+    assert equal["force_to_threshold_ratio"] == 1
+    assert equal["force_criterion_status"] == "at_or_above_threshold"
+    for point in ({"force_threshold_ev_per_ang": False}, {"active_force_available": False},
+                  {"active_max_force_ev_per_ang": 3.1}, {"active_max_force_atom_1based": -2},
+                  {"active_degrees_of_freedom": 0}, {"latest_force_block_complete": False},
+                  {"latest_force_block_complete": None}, {"force_criterion_status": "not_applicable"}):
+        observation = _sample(bench, point)
+        assert observation["max_force_ev_per_ang"] == 3
+        assert "force_to_threshold_ratio" not in observation
+        assert observation["force_criterion_status"] not in {"below_threshold", "at_or_above_threshold"}
+    scalar = _sample(bench, {"latest_force_block_complete": None, "active_max_force_ev_per_ang": None})
+    assert scalar["force_scope"] == "summary_only"
+    assert _sample(bench, {}, stamp="no timezone")["sampled_at"] is None
+
+
+def test_monitor_rejects_unverified_pending_or_stale_project_rows(bench):
+    from chem_compute_ops.workbench_monitor import with_scientific_progress
+
+    _sample(bench, {})
+    for observation in ({"scheduler_identity_verified": False},
+                        {"scheduler": {"jobs": {"lookup_by_job": {"41": {"JobState": "PENDING"}}}}}):
+        task = dict(bench.task, last_observation=observation)
+        row = {"scientific_progress": {"private": True}, "task_id": "relax"}
+        assert with_scientific_progress(bench.project, bench.store, task, row) == {"task_id": "relax"}
+        assert "scientific_progress" in row
+    assert not _sample(bench, {"target": "elsewhere"})
+    assert not _sample(bench, {"scheduler_state": "CONFIGURING"})
+    assert _sample(bench, {})["force_to_threshold_ratio"] == 30
+    for mismatch in ({"project_root": str(bench.root.parent / "another")},
+                     {"scheduler": {"identity_verified": False}},
+                     {"scheduler": {"workdir": "/other"}},
+                     {"scheduler": {"job_id": "42"}},
+                     {"scheduler": {"state": "PENDING"}},
+                     {"scheduler": {"allocation_epoch": "new"}},
+                     {"last_observation": {"scheduler": {"jobs": {"lookup_by_job": {"41": {"JobId": 42}}}}}}):
+        assert not with_scientific_progress(bench.project, bench.store, dict(bench.task, **mismatch), {})

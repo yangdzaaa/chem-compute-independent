@@ -176,3 +176,34 @@ def test_review_uses_assessment_threshold_and_never_promotes_raw_to_active_force
     assert "active_max_force_ev_per_ang" not in reviewed and "force_to_threshold_ratio" not in reviewed
     summary["force_scope"] = "finite_difference_series"
     assert "assessment_force" not in _hub(record)
+
+
+def test_explicit_local_assessment_without_calculation_id_needs_an_intact_snapshot(tmp_path):
+    record = _record(tmp_path)
+    record.update(context={"scientific_spec": {"force_threshold_ev_per_ang": .01}},
+                  project_root_sha256=sha256(str(tmp_path).encode()).hexdigest(),
+                  job_ids=[], calculation_id=None, input_identity={}, output_identity={}, output_origin=None,
+                  assessment=None, scientific_qualification_passed=False)
+    folder = tmp_path / "archive"
+    op = record["operation_results"]["assess"]
+    op.update(input_dir=str(folder), source_dir=str(folder), force_threshold_ev_per_ang=.01,
+              input_sha256={str(folder / "POSCAR"): "c" * 64, str(folder / "INCAR"): "e" * 64,
+                            str(folder / "CONTCAR"): "b" * 64})
+    op["summary"].update(force_scope="final_complete_block", latest_force_block_complete=True,
+                         source_unchanged=True, source_bytes=400, max_force_ev_per_ang=.1,
+                         active_force_available=True, active_max_force_ev_per_ang=.005,
+                         active_max_force_atom_1based=2)
+    snapshot = _hub(record)
+    assert snapshot["assessment_force"]["force_to_threshold_ratio"] == .5
+    assert snapshot["source_scope"] == "local_snapshot" and snapshot["energy_sigma0_ev"] == 0
+    assert not snapshot["original_species_metric_eligible"] and "original_species_energy_ev" not in snapshot
+    for mismatch in ({"project_root_sha256": "0" * 64}, {"job_ids": ["41"]}, {"event_id": ""},
+                     {"input_identity": {"POSCAR": {"sha256": "c" * 64}}}, {"analysis_id": "other"}):
+        assert "assessment_force" not in _hub({**record, **mismatch})
+    for key in ("POSCAR", "CONTCAR", "INCAR"):
+        hashes = op["input_sha256"]
+        digest = hashes.pop(str(folder / key))
+        assert "assessment_force" not in _hub(record)
+        hashes[str(folder / key)] = digest
+    op["endpoint_identity"]["reference_sha256"] = "f" * 64
+    assert "assessment_force" not in _hub(record)
