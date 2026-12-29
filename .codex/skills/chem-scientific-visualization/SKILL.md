@@ -23,6 +23,10 @@ Use the selected physical page dimensions. Keep physical margins and font/stroke
 
 复用工作台曲线时，用项目当前的图 ID 替换示例值。GROMACS 三维原子组 MSD 使用 ps 与 nm²，`analysis_result.plot_data` 内的 `raw_axis_labels` 和 `raw_legend` 保留 XVG 原标注。若 `plot_error` 为 `xvg_msd_unit_conflict` 或 `xvg_msd_group_conflict`，按 `output_identity` 核对文件、单位与原子组后重新分析。数字组号和名称的对应关系需查原始索引。回收成功不能证明扩散系数或统计收敛。
 
+从工作台保存图稿前核对当前项目与图 ID。`projection_workspace_mismatch` 或 `project_figure_ambiguous` 时回到对应项目按原任务重新读取。`project_figure_unavailable` 或 `project_figure_no_data` 时检查来源与原解析记录，补齐有效数据后重试。上述情况均不写图稿。其他可用图仍可保存，零值和缺测断点分别保留。
+
+旧空稿仍可用 `load` 打开。预览或导出提示 `plot_has_no_visible_data` 时先检查系列可见性、曲线和谱线数据，再恢复图稿。
+
 ```json mcp=visualization_scientific_plot case=analysis_figure
 {"server":"visualization","tool":"visualization_scientific_plot","arguments":{"project_root":"/path/to/project","operation":"from_figure","figure_id":"<项目图ID>","path":"msd.plot.json"}}
 ```

@@ -27,6 +27,10 @@ from chem_compute_ops.workbench_projection_models import WorkbenchFigure
 
 def plot_from_figure(figure: WorkbenchFigure) -> ScientificPlot:
     """Reuse already analyzed figure data without reopening scientific outputs."""
+    if figure.data_status == "unavailable":
+        raise ValueError("project_figure_unavailable")
+    if not any(point.y is not None for series in figure.series for point in series.points):
+        raise ValueError("project_figure_no_data")
     categories = {}
     datasets = []
     x_unit, y_unit = figure.x_axis_unit, figure.y_axis_unit
@@ -267,6 +271,16 @@ class ProjectPlotService:
         formats: list[str] | None = None) -> dict[str, Any]:
         if PurePosixPath(output_stem).name in {"", ".", ".."}:
             raise ValueError("plot_export_stem_required")
+        if not any(
+            series.style.visible and (
+                ((series.style.display != "sticks" or document.kind == "bar")
+                 and any(p.y is not None for p in series.points))
+                or (series.style.display in {"sticks", "curve_and_sticks"}
+                    and any(p.y is not None for p in series.sticks or series.points))
+            )
+            for series in document.datasets
+        ):
+            raise ValueError("plot_has_no_visible_data")
         artifacts = []
         for format in dict.fromkeys(("png",) if preview else formats or ("png", "pdf")):
             data = render_plot(document, format=format, dpi=120 if preview else 600)

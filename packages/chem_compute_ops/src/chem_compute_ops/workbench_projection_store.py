@@ -43,12 +43,12 @@ def _workspace_id(project_root: str | Path) -> str:
     return "workspace." + hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:20]
 
 
-def validate_projection_workspace(path: Path, workspace_id: str) -> None:
+def validate_projection_workspace(path: Path, workspace_id: str, *, require_bound: bool = False) -> None:
     """A project cache cannot move between roots. Standalone reports remain portable."""
     relative = WORKBENCH_PROJECTION_RELATIVE_PATH
     if (
         path.parts[-len(relative.parts):] == relative.parts
-        and re.fullmatch(r"workspace\.[a-f0-9]{20}", workspace_id)
+        and (require_bound or re.fullmatch(r"workspace\.[a-f0-9]{20}", workspace_id))
         and workspace_id != _workspace_id(path.parents[len(relative.parts) - 1])
     ):
         raise ValueError("projection_workspace_mismatch")

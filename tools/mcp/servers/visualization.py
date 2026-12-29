@@ -71,7 +71,9 @@ def tools() -> list[ToolSpec]:
             }, required=["operation", "project_root"]), handler=visualization_molecular_analysis),
         ToolSpec(name="visualization_scientific_plot",
             description=("Create, edit, overlay, reopen and export a portable scientific figure document. "
-                "from_result reuses an existing Gaussian/ORCA IR analysis; from_figure reuses a workbench figure. "
+                "from_result reuses an existing Gaussian/ORCA IR analysis. "
+                "from_figure requires one available figure with data in this project's workbench. "
+                "Preview and export require at least one visible curve or stick with data. "
                 "save uses base_sha256 for existing files; process uses the existing IR kernel. "
                 "preview exports a PNG; export writes 600 DPI PNG and vector PDF with physical styles and source references."),
             input_schema=plot_schema, handler=visualization_scientific_plot),
@@ -162,7 +164,10 @@ def visualization_scientific_plot(arguments: JsonDict) -> JsonDict:
     from chem_compute_ops.project_file_store import ProjectFileStore
     from chem_compute_ops.project_plots import ProjectPlotService, plot_from_figure
     from chem_compute_ops.workbench_projection_models import WorkbenchFigure
-    from chem_compute_ops.workbench_projection_store import workbench_projection_path
+    from chem_compute_ops.workbench_projection_store import (
+        validate_projection_workspace,
+        workbench_projection_path,
+    )
 
     try:
         operation = arguments["operation"]
@@ -181,12 +186,19 @@ def visualization_scientific_plot(arguments: JsonDict) -> JsonDict:
                 "calculation_id": record.get("calculation_id")}, task_id=arguments["task_id"],
                 engine=(record.get("context") or {}).get("engine", "unknown"))
         elif operation == "from_figure":
-            projection_path = workbench_projection_path(application.project_root).relative_to(application.project_root).as_posix()
-            projection = files.get(projection_path, format="json")["content"]
-            raw = next((item for item in projection.get("figures", []) if item["figure_id"] == arguments["figure_id"]), None)
-            if raw is None:
+            projection_path = workbench_projection_path(application.project_root)
+            relative = projection_path.relative_to(application.project_root).as_posix()
+            projection = files.get(relative, format="json")["content"]
+            if not isinstance(projection, dict) or not isinstance(projection.get("figures"), list):
+                raise ValueError("invalid_project_projection")
+            validate_projection_workspace(projection_path, projection.get("workspace_id", ""), require_bound=True)
+            matches = [item for item in projection["figures"] if isinstance(item, dict)
+                       and item.get("figure_id") == arguments["figure_id"]]
+            if not matches:
                 raise ValueError("project_figure_not_found")
-            document = plot_from_figure(WorkbenchFigure.model_validate(raw))
+            if len(matches) != 1:
+                raise ValueError("project_figure_ambiguous")
+            document = plot_from_figure(WorkbenchFigure.model_validate(matches[0]))
         elif operation in {"load", "process", "preview", "export"}:
             document, revision = plots.load(path)
             if operation == "load":

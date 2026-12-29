@@ -242,6 +242,63 @@ def test_verified_xvg_fit_and_workbench_plot_keep_explicit_units(router):
     assert invoke(PLOT, operation="validate", document=document)["figure_identity"] == saved["figure_identity"]
 
 
+def test_project_figure_requires_one_readable_source_in_its_workspace(router):
+    from chem_compute_ops.workbench_projection_store import _workspace_id, workbench_projection_path
+
+    project, invoke = router
+    source = workbench_projection_path(project)
+    source.parent.mkdir(parents=True, exist_ok=True)
+    local = _workspace_id(project)
+    foreign = _workspace_id(project.parent / "other")
+    args = example(PLOT, "analysis_figure", "from_figure")
+    args.update(figure_id="curve.a", path="curve.plot.json")
+    dest = project / args["path"]
+    series = dict(series_id="s", label="Energy", points=[
+        dict(point_id="zero", x=1, y=0), dict(point_id="gap", x=2, y=None, status="missing"),
+    ])
+    good = dict(figure_id="curve.a", figure_type="comparison", title="Energy", chart_type="line",
+                x_axis_label="Step", y_axis_label="Energy", y_axis_unit="eV", series=[series])
+    conflict = dict(good, figure_type="dos", task_ids=["vasp:test"],
+                    output_identity={"DOSCAR": {"sha256": "a" * 64}},
+                    source_ref={"ref_id": "sha256:" + "b" * 64, "ref_type": "output"})
+
+    def view(workspace, figures):
+        source.write_text(json.dumps(dict(workspace_id=workspace, figures=figures)))
+        original = source.read_bytes()
+        response = invoke(PLOT, **args)
+        assert source.read_bytes() == original
+        return response
+
+    for workspace, figures, code in (
+        (foreign, [good], "projection_workspace_mismatch"),
+        ("", [good], "projection_workspace_mismatch"),
+        (local, [good, good], "project_figure_ambiguous"),
+        (local, [dict(good, data_status="unavailable")], "project_figure_unavailable"),
+        (local, [conflict], "project_figure_unavailable"),
+        (local, [dict(good, series=[])], "project_figure_no_data"),
+        (local, [dict(good, series=[dict(series, points=series["points"][1:])])], "project_figure_no_data"),
+    ):
+        rejected = view(workspace, figures)
+        assert rejected["status"] == "blocked" and code in rejected["blockers"], rejected
+        assert not dest.exists()
+    saved = view(local, [dict(conflict, figure_id="another"), good])
+    assert saved["status"] == "saved"
+    original = dest.read_bytes()
+    assert [p["y"] for p in json.loads(original)["datasets"][0]["points"]] == [0, None]
+    args["base_sha256"] = hashlib.sha256(original).hexdigest()
+    assert view(foreign, [good])["status"] == "blocked"
+    assert dest.read_bytes() == original
+    # An old empty document can still be opened for repair, not published as a result.
+    draft = dict(json.loads(original), datasets=[])
+    (project / "empty.plot.json").write_text(json.dumps(draft))
+    assert invoke(PLOT, operation="load", path="empty.plot.json")["document"]["datasets"] == []
+    for operation in ("preview", "export"):
+        blocked = invoke(PLOT, operation=operation, path="empty.plot.json",
+                         output_stem="empty-output", formats=["svg"])
+        assert blocked["status"] == "blocked" and "plot_has_no_visible_data" in blocked["blockers"]
+    assert not list(project.glob("empty-output.*"))
+
+
 def test_magnetic_overlay_requires_matching_references(router):
     from test_molecular_spectra import GAUSS, ORCA
 
