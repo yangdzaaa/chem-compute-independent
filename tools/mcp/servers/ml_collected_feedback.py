@@ -44,6 +44,9 @@ class _CollectedReaction(BaseModel):
     energy_receipts: tuple[VaspCollectedEnergyReceipt, ...] = Field(min_length=2, max_length=256)
 
 
+_LabelHash = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
 class _FeedbackRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -54,7 +57,7 @@ class _FeedbackRequest(BaseModel):
     campaign_id: str = Field(min_length=1)
     graph_id: str = Field(min_length=1)
     dataset_update: MlDatasetUpdateReceipt
-    label_task_bindings: dict[str, Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]] = Field(
+    label_task_bindings: dict[str, _LabelHash | Annotated[list[_LabelHash], Field(min_length=2, max_length=256)]] = Field(
         min_length=1, max_length=1000
     )
     collected_reactions: tuple[_CollectedReaction, ...] = Field(min_length=1, max_length=1000)
@@ -77,6 +80,7 @@ def tools() -> list[ToolSpec]:
                 "queue observation, bind each state to its completed VASP task/run and four "
                 "original artifact refs, or seven when prepared input_binding is selected. "
                 "All bound input contents are rechecked. The candidate task must participate in those sources. "
+                "Bind a single input digest or a list of distinct same-split digests per selected task. "
                 "Prepared state tasks additionally require their fixed input receipt and one shared candidate plan. "
                 "Return a deterministic next-round preparation plan; no label writes, training, "
                 "dispatch or scientific qualification. Assist and reproducible modes only; all paths checked first. "
@@ -100,10 +104,20 @@ def _derive_collected_reactions(raw_reactions):
     """Reparse sources once and share the exact label rows and trusted projection."""
     rows, projections = [], []
     artifact_contexts = {}
+    observations: set[str] = set()
     for raw in raw_reactions:
         checked = _CollectedReaction.model_validate_json(json.dumps(raw, allow_nan=False))
         if checked.request.decision_context is not None:
             raise ValueError("project collected feedback cannot contain decision_context")
+        inputs = checked.request.model_dump(
+            mode="json", exclude={"request_id", "decision_context", "edge_ref"}
+        )
+        inputs["states"].sort(key=lambda state: state["state_ref"])
+        inputs["reference_state_refs"].sort()
+        observation = durable_state_payload_sha256(inputs)
+        if observation in observations:
+            raise ValueError("duplicate collected observation under a different request or edge")
+        observations.add(observation)
         label = derive_collected_electrochemical_reaction_label(
             checked.request, energy_receipts=checked.energy_receipts
         )
@@ -158,10 +172,10 @@ def _derive_collected_reactions(raw_reactions):
     return tuple(rows), tuple(projections)
 
 
-def _validate_collected_reactions(dataset_update, raw_reactions):
+def _validate_collected_reactions(dataset_update, raw_reactions, *, label_groups=None):
     """Trusted adapter, supplied as a callable rather than a JSON success flag."""
     rows, projections = _derive_collected_reactions(raw_reactions)
-    validate_ml_dataset_update_labels(dataset_update, label_rows=rows)
+    validate_ml_dataset_update_labels(dataset_update, label_rows=rows, label_groups=label_groups)
     return projections
 
 
@@ -206,6 +220,18 @@ def ml_train_plan_collected_next_round(arguments: JsonDict) -> JsonDict:
             raise ValueError("collected feedback requires at most 1000 explicit task identities")
         # Only after EVERY path is admitted may domain models or readers run.
         _FeedbackRequest.model_validate_json(json.dumps(payload, allow_nan=False))
+        groups = {
+            digest: task
+            for task, hashes in payload["label_task_bindings"].items()
+            if isinstance(hashes, list)
+            for digest in hashes
+        }
+        validator = _validate_collected_reactions
+        if groups:
+            def validate_grouped(update, reactions):
+                return _validate_collected_reactions(update, reactions, label_groups=groups)
+
+            validator = validate_grouped
         observed = _ObservedTasks(database, tuple(sorted(task_ids)))
         attempted = True
         plan = plan_ml_campaign_next_round(
@@ -217,7 +243,7 @@ def ml_train_plan_collected_next_round(arguments: JsonDict) -> JsonDict:
             label_task_bindings=payload["label_task_bindings"],
             dataset_update_validator=validate_ml_dataset_update_receipt,
             collected_reactions=tuple(payload["collected_reactions"]),
-            collected_reaction_validator=_validate_collected_reactions,
+            collected_reaction_validator=validator,
         )
         serialized = plan.model_dump(mode="json")
         records = [record.model_dump(mode="json") for record in observed.records]

@@ -1,0 +1,206 @@
+"""Plan one bounded round from a verified ranking. Never submit or spend resources."""
+from __future__ import annotations
+
+import math
+from typing import Annotated, Any, Literal
+
+from chem_compute_core.durable_state import durable_state_payload_sha256
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
+
+Ref = Annotated[str, Field(min_length=1, max_length=512, pattern=r"^\S(?:[^\n\r]*\S)?$")]
+Units = Annotated[StrictInt, Field(ge=0)]
+
+
+class _Model(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
+
+
+class _CandidateCost(_Model):
+    parent_ref: Ref
+    cost: StrictInt = Field(gt=0)
+
+
+class _Baseline(_Model):
+    """Reported benchmark on the same target, unit and split as the ranking."""
+    metric: Ref
+    direction: Literal["minimize", "maximize"]
+    value: float
+    evidence_ref: Ref
+
+
+class _Stability(_Model):
+    """Ordered leading candidates on prior rounds and a separate verification."""
+    previous_top: tuple[tuple[Ref, ...], ...] = Field(min_length=2)
+    independent_top: tuple[Ref, ...] = Field(min_length=1)
+    evidence_ref: Ref
+
+    @model_validator(mode="after")
+    def validate_windows(self) -> _Stability:
+        size = len(self.independent_top)
+        for row in (*self.previous_top, self.independent_top):
+            if len(row) != size or len(set(row)) != size:
+                raise ValueError("ranking windows must contain equally many distinct candidates")
+        return self
+
+
+class _Objective(_Model):
+    """Compare like-unit predictions, using acquisition order to break ties."""
+    target_column: Ref
+    unit: Ref
+    mode: Literal["minimize", "maximize", "target", "interval"]
+    value: float | None = None
+    lower: float | None = None
+    upper: float | None = None
+    lower_limit: float | None = None
+    upper_limit: float | None = None
+    max_uncertainty: float | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> _Objective:
+        if (self.value is not None) != (self.mode == "target"):
+            raise ValueError("only target mode requires a value")
+        if self.mode == "interval":
+            if self.lower is None or self.upper is None or self.upper < self.lower:
+                raise ValueError("interval requires ordered lower and upper bounds")
+        elif self.lower is not None or self.upper is not None:
+            raise ValueError("lower and upper are interval-only")
+        if self.lower_limit is not None and self.upper_limit is not None and self.lower_limit > self.upper_limit:
+            raise ValueError("inverted prediction limits")
+        return self
+
+    def priority(self, row: dict[str, Any], uncertainty_field: str) -> float | None:
+        x = row.get("prediction")
+        if isinstance(x, bool) or not isinstance(x, (float, int)) or not math.isfinite(x):
+            raise ValueError("objective ranking requires finite predictions")
+        if self.max_uncertainty is not None:
+            if uncertainty_field not in row:
+                raise ValueError("uncertainty constraint requires uncertainty")
+            if row[uncertainty_field] > self.max_uncertainty:
+                return None
+        if (self.lower_limit is not None and x < self.lower_limit) or (
+            self.upper_limit is not None and x > self.upper_limit
+        ):
+            return None
+        if self.value is not None:
+            distance = abs(x - self.value)
+        elif self.lower is not None and self.upper is not None:
+            distance = max(0.0, self.lower - x, x - self.upper)
+        else:
+            return x if self.mode == "minimize" else -x
+        if not math.isfinite(distance):
+            raise ValueError("nonfinite target distance")
+        return distance
+
+
+class RoundBudget(_Model):
+    """All charges use the same explicit integer unit. This is a plan, not a reservation."""
+    unit: Ref
+    total: Units
+    spent: Units
+    reserved: Units
+    max_new_parents: Units
+    candidates: dict[Ref, _CandidateCost] = Field(min_length=1)
+    known_parent_refs: tuple[Ref, ...] = ()
+    held_out_parent_refs: tuple[Ref, ...] = ()
+    exclude_candidates: tuple[Ref, ...] = ()
+    baseline: _Baseline | None = None
+    stability: _Stability | None = None
+    objective: _Objective | None = None
+
+
+class RoundDecision(_Model):
+    budget_sha256: str
+    unit: Ref
+    remaining_before_plan: Units
+    planned_cost: Units
+    remaining_after_plan: Units
+    new_parent_refs: tuple[Ref, ...]
+    skipped: dict[str, int]
+    stop_reason: str | None
+    evidence_origin: Literal["caller_reported"] = "caller_reported"
+
+
+def select_round(
+    budget: RoundBudget, ranked: list[dict[str, Any]], top_k: int, metrics: dict[str, float],
+    *, target_column: str, metric_directions: dict[str, str], uncertainty_field: str,
+) -> tuple[list[dict[str, Any]], RoundDecision]:
+    """Greedy in the requested acquisition order, skipping unavailable or unaffordable rows."""
+    refs = {item["candidate_ref"] for item in ranked}
+    costs = budget.candidates
+    if refs != costs.keys() or not set(budget.exclude_candidates) <= refs:
+        raise ValueError("costs must cover the exact candidate pool and exclusions must belong to it")
+    available = max(0, budget.total - budget.spent - budget.reserved)
+    known = set(budget.known_parent_refs)
+    held_out = set(budget.held_out_parent_refs)
+    excluded = set(budget.exclude_candidates)
+    skipped: dict[str, int] = {}
+    eligible = []
+    for row in ranked:
+        ref = row["candidate_ref"]
+        if costs[ref].parent_ref in held_out:
+            skipped["held_out"] = skipped.get("held_out", 0) + 1
+        elif ref in excluded:
+            skipped["excluded"] = skipped.get("excluded", 0) + 1
+        else:
+            eligible.append(row)
+
+    if budget.objective:
+        if budget.objective.target_column != target_column:
+            raise ValueError("round objective must match the model output target")
+        priorities = []
+        for row in eligible:
+            priority = budget.objective.priority(row, uncertainty_field)
+            if priority is None:
+                skipped["constraint"] = skipped.get("constraint", 0) + 1
+            else:
+                priorities.append((priority, row))
+        eligible = [row for _, row in sorted(priorities, key=lambda pair: pair[0])]
+
+    reason = None
+    if budget.baseline:
+        baseline = budget.baseline
+        expected = "lower_is_better" if baseline.direction == "minimize" else "higher_is_better"
+        if metric_directions.get(baseline.metric, expected) != expected:
+            raise ValueError("baseline direction contradicts the evaluation")
+        score = metrics.get(baseline.metric)
+        if score is None or not math.isfinite(score):
+            raise ValueError("baseline metric must be present in the evaluation")
+        if not (score < baseline.value if baseline.direction == "minimize" else score > baseline.value):
+            reason = "baseline_not_improved"
+    if budget.stability:
+        history = budget.stability
+        leading = tuple(row["candidate_ref"] for row in eligible[:len(history.independent_top)])
+        if leading == history.independent_top and all(row == leading for row in history.previous_top):
+            reason = reason or "ranking_confirmed"
+    if not available:
+        reason = "budget_exhausted"
+
+    selected: list[dict[str, Any]] = []
+    new: set[str] = set()
+    remaining = available
+    if reason is None:
+        for row in eligible:
+            entry = costs[row["candidate_ref"]]
+            parent = entry.parent_ref
+            is_new = parent not in known and parent not in new
+            if is_new and len(new) >= budget.max_new_parents:
+                skipped["new_parent_limit"] = skipped.get("new_parent_limit", 0) + 1
+                continue
+            if entry.cost > remaining:
+                skipped["insufficient_budget"] = skipped.get("insufficient_budget", 0) + 1
+                continue
+            selected.append(row)
+            if is_new:
+                new.add(parent)
+            remaining -= entry.cost
+            if len(selected) >= top_k:
+                break
+        if not selected:
+            reason = ("no_eligible_candidates" if not eligible else
+                      "insufficient_budget" if "insufficient_budget" in skipped else "new_parent_limit")
+    return selected, RoundDecision(
+        budget_sha256=durable_state_payload_sha256(budget.model_dump(mode="json")),
+        unit=budget.unit, remaining_before_plan=available, planned_cost=available - remaining,
+        remaining_after_plan=remaining, new_parent_refs=tuple(sorted(new)), skipped=skipped,
+        stop_reason=reason,
+    )

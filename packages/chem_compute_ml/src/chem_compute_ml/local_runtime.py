@@ -22,6 +22,7 @@ from chem_compute_ml.json_records import parse_json_record
 from chem_compute_ml.local_catalog import read_catalog, select_local_model, verify_recipe
 from chem_compute_ml.local_worker import (
     artifact_stats,
+    evaluated_thread_counts,
     finite_json_number,
     optimizer_constraints,
     ordered_geometry,
@@ -971,11 +972,7 @@ def _local_inference(
                 weights_sha256=identity["weights_sha256"],
             )
         result["height_scan"] = reviewed
-    from collections import Counter
-
-    result["evaluated_thread_counts"] = dict(sorted(Counter(
-        str(row["evaluated_threads"]) for row in rows if row.get("evaluated_threads") is not None
-    ).items()))
+    result["evaluated_thread_counts"] = evaluated_thread_counts(rows)
     if relax and "initial_equivalence" in result:
         result["final_equivalence"] = equivalence(frames, policy)
         if result["initial_equivalence"]["status"] == result["final_equivalence"]["status"] == "ok":
@@ -1082,8 +1079,16 @@ def _adsorption_summary(row):
                 "parallel": part["parallel"],
                 "torque_eV": part["torque_eV"],
                 "internal_max": part["internal_max"],
+                "net": part["net"],
+                "all_max": part["all"]["max"],
+                "all_max_atom": part["all"]["atom"],
                 "adsorbate_max": part["adsorbate"]["max"],
+                "adsorbate_max_atom": part["adsorbate"]["atom"],
+                "adsorbate_mean": part["adsorbate"]["mean"],
+                "adsorbate_rms": part["adsorbate"]["rms"],
+                "adsorbate_std": part["adsorbate"]["std"],
                 "slab_max": part["slab"]["max"],
+                "slab_max_atom": part["slab"]["atom"],
             }
         return {**values, "force_unit": metrics["force_unit"], "advice": metrics["advice"]}
 

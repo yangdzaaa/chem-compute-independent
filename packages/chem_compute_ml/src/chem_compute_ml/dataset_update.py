@@ -92,6 +92,7 @@ def validate_ml_dataset_update_labels(
     receipt: Mapping[str, Any] | BaseModel,
     *,
     label_rows: tuple[Mapping[str, Any], ...],
+    label_groups: Mapping[str, str] | None = None,
 ) -> MlDatasetUpdateReceipt:
     """Match freshly derived label content to every added row, without engine imports.
 
@@ -127,7 +128,13 @@ def validate_ml_dataset_update_labels(
     if hashlib.sha256(content).hexdigest() != snapshot.content_hash:
         raise ValueError("updated dataset drift after label validation")
     rows, _ = _read_csv_rows(content)
+    group_splits: dict[str, str] = {}
     for row in rows:
+        if label_groups and row["input_sha256"] in label_groups:
+            group = label_groups[row["input_sha256"]]
+            split = row[snapshot.split_strategy.split_column].strip()
+            if group_splits.setdefault(group, split) != split:
+                raise ValueError("one selected task cannot supply labels across dataset splits")
         if row["input_sha256"] in expected and row["label_sha256"] != expected[row["input_sha256"]]:
             raise ValueError("updated dataset label differs from freshly derived content")
     return checked

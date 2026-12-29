@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import traceback
+from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -647,6 +648,13 @@ def ordered_geometry(atoms: Atoms) -> dict[str, object]:
     }
 
 
+def evaluated_thread_counts(records: list[dict[str, Any]]) -> dict[str, int]:
+    counts = Counter(
+        str(row["evaluated_threads"]) for row in records if row.get("evaluated_threads") is not None
+    )
+    return dict(sorted(counts.items()))
+
+
 def _read_checkpoint(checkpoint, key, *, record_stress=False, geometry_sha256=None):
     envelope = json.loads(checkpoint.read_text())
     data = envelope["record"]
@@ -660,6 +668,9 @@ def _read_checkpoint(checkpoint, key, *, record_stress=False, geometry_sha256=No
         "wall_seconds", "geometry", "energy_ev", "forces_ev_per_angstrom"
     } <= previous.keys():
         raise ValueError("checkpoint_record_incomplete")
+    threads = previous.get("evaluated_threads")
+    if threads is not None and (type(threads) is not int or threads < 1):
+        raise ValueError("checkpoint_thread_count_invalid")
     # A valid envelope can still contain an incomplete native result. Check
     # before counting a hit so that a bounded retry can repair just that frame.
     geometry = previous["geometry"]
@@ -880,6 +891,7 @@ def _evaluate(payload: Any) -> Any:
             return dict(
                 status="budget_exhausted",
                 completed_frames=len(records),
+                evaluated_thread_counts=evaluated_thread_counts(records),
                 new_frames=fresh,
                 reused_frames=len(records) - fresh,
                 model_loaded=calculator is not None,

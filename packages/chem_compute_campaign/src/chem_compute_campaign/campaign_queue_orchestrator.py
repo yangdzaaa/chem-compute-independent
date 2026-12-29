@@ -324,6 +324,8 @@ def _validate_ml_prediction_provenance(payload: Mapping[str, Any]) -> None:
         "training_determinism_key",
         "benchmark_payload_sha256",
     )
+    if "round_budget_sha256" in payload:
+        hashes += ("round_budget_sha256",)
     if payload.get("contract_version") != "chem_compute_ml.prediction_provenance.v1":
         raise ValueError("ML prediction provenance contract mismatch")
     for name in references:

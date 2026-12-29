@@ -93,7 +93,8 @@ def tools() -> list[ToolSpec]:
                     else "Reparse reviewed collected energy receipts, derive label rows with explicit label_splits, "
                     "prepare the existing ML dataset update in memory, and validate completed queue/run/"
                     "artifact/candidate bindings before any write. reaction_task_bindings maps each exact "
-                    "reaction request_id to one participating completed task. Return a pinned full preparation "
+                    "reaction request_id to one participating completed task. Distinct labels can reuse a "
+                    "completed task within one split. Return a pinned full preparation "
                     "and replay_request for materialization; no destination CSV is read or created. "
                 )
                 + "Use an explicit project, parent snapshot, new dataset/destination, campaign/graph/round. "
@@ -188,12 +189,18 @@ def _derive(project, request, mode, *, collected_read_root=None):
             raise ValueError("prospective collected validation content drift")
         return projections
 
+    grouped: dict[str, list[str]] = {}
+    splits: dict[str, str] = {}
+    for rid, row in zip(ids, rows, strict=True):
+        task = checked.reaction_task_bindings[rid]
+        split = checked.label_splits[rid]
+        if splits.setdefault(task, split) != split:
+            raise ValueError("one selected task cannot supply labels across dataset splits")
+        grouped.setdefault(task, []).append(row["input_sha256"])
     bindings = {
-        checked.reaction_task_bindings[rid]: row["input_sha256"]
-        for rid, row in zip(ids, rows, strict=True)
+        task: hashes[0] if len(hashes) == 1 else sorted(hashes)
+        for task, hashes in grouped.items()
     }
-    if len(bindings) != len(ids):
-        raise ValueError("each updated reaction requires a distinct selected task")
     observed = _ObservedTasks(database, tuple(sorted(task_ids)))
     next_plan = plan_ml_campaign_next_round(
         round_id=checked.round_id,

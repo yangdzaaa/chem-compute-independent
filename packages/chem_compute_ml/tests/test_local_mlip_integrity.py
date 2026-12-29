@@ -141,9 +141,20 @@ def test_upet_unconditioned_molecule_rejects_charge_and_open_shell():
             )
 
 
+def test_partial_budget_reports_only_completed_frame_threads(batch, monkeypatch):
+    monkeypatch.setattr(local_worker, "runtime_resources", lambda: {"torch_num_threads": 1})
+    shifted = Atoms("Cu2", positions=[[0, 0, 0], [0, 0, 2.4]], cell=[8, 8, 8], pbc=True)
+    batch["candidates"].append(dict(candidate_id="frame-1", encoded_frame=encode(shifted)))
+    first = local_worker._run_payload(dict(batch, max_new_frames=1))
+    assert first["status"] == "budget_exhausted"
+    assert first["evaluated_thread_counts"] == {"1": 1}
+    cached = local_worker._run_payload(dict(batch, max_new_frames=0))
+    assert not cached["model_loaded"] and cached["evaluated_thread_counts"] == {"1": 1}
+
+
 @pytest.mark.parametrize("bad", [
     "nan", "shape", "missing_stress", "free_energy", "missing_pbc",
-    "boolean_energy", "boolean_force", "boolean_stress", "invalid_time",
+    "boolean_energy", "boolean_force", "boolean_stress", "invalid_time", "boolean_threads",
 ])
 def test_bad_checkpoint_rejected_then_repaired_without_violating_budget(batch, tmp_path, bad):
     batch["record_stress"] = True
@@ -159,6 +170,8 @@ def test_bad_checkpoint_rejected_then_repaired_without_violating_budget(batch, t
         record["forces_ev_per_angstrom"][1][2] = True
     elif bad == "boolean_stress":
         record["stress_tensile_ev_per_angstrom3"][0] = False
+    elif bad == "boolean_threads":
+        record["evaluated_threads"] = True
     elif bad == "invalid_time":
         record["wall_seconds"] = np.inf
     elif bad == "shape":

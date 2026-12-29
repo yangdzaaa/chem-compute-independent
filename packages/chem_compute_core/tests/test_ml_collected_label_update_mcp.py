@@ -44,6 +44,61 @@ def collected_update(tmp_path, prepared_feedback):
     return {"request": request}
 
 
+def _two_conditions(arguments):
+    request = arguments["request"]
+    second = copy.deepcopy(request["collected_reactions"][0])
+    second["request"].update(request_id="reaction.second", ph=2.0)
+    request["collected_reactions"].append(second)
+    task = next(iter(request["reaction_task_bindings"].values()))
+    request["reaction_task_bindings"]["reaction.second"] = task
+    request["label_splits"]["reaction.second"] = "train"
+    return task
+
+
+def test_single_completed_task_can_supply_two_conditions(tmp_path, collected_update):
+    from test_ml_collected_feedback_mcp import _call as feedback
+
+    task = _two_conditions(collected_update)
+    before = _files(tmp_path)
+    response = _call(tmp_path, PREPARE, collected_update, "assist")
+    assert response["result_status"] == "ok", response["result"].get("message")
+    assert _files(tmp_path) == before
+    response = _call(tmp_path, APPLY, response["result"]["replay_request"], "assist")
+    assert response["result_status"] == "ok", response["result"]
+    result = response["result"]
+    assert result["feedback_verified"] and not result["queue_mutation_performed"]
+    additional = result["dataset_update"]["added_label_input_sha256"]
+    assert len(set(additional)) == 2
+    bindings = result["plan"]["result_bindings"]
+    assert len(bindings) == 2 and {item["task_id"] for item in bindings} == {task}
+    request = result["feedback_request"]
+    assert request["label_task_bindings"] == {task: sorted(additional)}
+    assert feedback(tmp_path, request)["result"]["plan"] == result["plan"]
+    for invalid in (additional[0], [additional[0]] * 2, [additional[0], "0" * 64]):
+        request["label_task_bindings"][task] = invalid
+        assert feedback(tmp_path, request)["result_status"] != "ok"
+
+
+@pytest.mark.parametrize("change", ["cross_split", "duplicate", "reordered"])
+def test_one_task_cannot_leak_or_duplicate_a_label(tmp_path, collected_update, change):
+    _two_conditions(collected_update)
+    request = collected_update["request"]
+    if change == "cross_split":
+        request["label_splits"]["reaction.second"] = "test"
+        request["collected_reactions"][1]["request"]["edge_ref"] = "edge.second"
+    else:
+        first, second = request["collected_reactions"]
+        second["request"]["ph"] = first["request"]["ph"]
+        if change == "reordered":
+            second["request"]["edge_ref"] = "edge.second"
+            second["request"]["states"].reverse()
+    response = _call(tmp_path, PREPARE, collected_update, "assist")
+    assert response["result_status"] != "ok"
+    if change != "cross_split":
+        assert "duplicate collected observation" in response["result"]["message"]
+    assert not Path(request["destination"]).exists()
+
+
 def _next_round(project, result, mode):
     from test_ml_round_preparation_mcp import _call as prepare_round
 
@@ -397,13 +452,15 @@ def test_no_training_queue_mutation_or_automatic_reviews(tmp_path, collected_upd
         assert module.ml_data_materialize_collected_label_update({})["status"] == "BLOCK"
 
 
-@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("partial", [False, True, "two_conditions"])
 def test_new_source_process_recovers_verified_update(
     tmp_path, collected_update, monkeypatch, partial
 ):
     import chem_compute_ml.dataset_update as domain
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
 
+    if partial == "two_conditions":
+        _two_conditions(collected_update)
     replay = _prepared(tmp_path, collected_update)
     if partial:
         original = domain.publish_new_bytes

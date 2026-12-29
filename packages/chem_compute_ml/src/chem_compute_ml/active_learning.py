@@ -21,6 +21,7 @@ from chem_compute_ml.candidate_predictions import (
     _candidate_binding,
     validate_ml_candidate_prediction_receipt,
 )
+from chem_compute_ml.round_budget import RoundBudget, RoundDecision, select_round
 from chem_compute_ml.task_families import (
     MlForbiddenSideEffectError,
     MlQualificationBoundaryError,
@@ -145,6 +146,9 @@ class MlPredictionProvenance(BaseModel):
     training_evidence_ref: str = Field(min_length=1)
     benchmark_id: str = Field(min_length=1)
     benchmark_payload_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    round_budget_sha256: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
+    )
     candidate_pool_ref: str = Field(min_length=1)
     source_refs: tuple[str, ...] = Field(min_length=1)
     candidate_prediction_binding_required: bool | None = Field(
@@ -244,7 +248,8 @@ class MlActiveLearningBridgeRequest(BaseModel):
     benchmark_payload: dict[str, Any] = Field(min_length=1)
     acquisition_function: str
     selection_criteria: tuple[MlActiveLearningSelectionCriterion, ...] = Field(min_length=1)
-    top_k: int = Field(gt=0)
+    top_k: int = Field(gt=0, strict=True)
+    round_budget: RoundBudget | None = Field(default=None, exclude_if=lambda value: value is None)
     source_refs: list[str] = Field(default_factory=list)
     candidate_predictions: MlCandidatePredictionReceipt | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -300,6 +305,7 @@ class MlActiveLearningBridge(BaseModel):
     selection_criteria: tuple[MlActiveLearningSelectionCriterion, ...]
     campaign_task_proposals: tuple[MlCampaignTaskProposal, ...] = Field(default_factory=tuple)
     ranked_candidate_refs: list[str]
+    round_decision: RoundDecision | None = Field(default=None, exclude_if=lambda value: value is None)
     benchmark_metrics: dict[str, Any] = Field(default_factory=dict)
     external_evaluation_request_preview: dict[str, Any] = Field(default_factory=dict)
     external_evaluation_request: ExternalEvaluationRequest | None = None
@@ -373,15 +379,24 @@ def build_ml_active_learning_bridge(
         raise ValueError("candidate ranking requires exactly one explicit selection criterion")
     criterion = request.selection_criteria[0]
     _validate_candidates(request.benchmark_payload, criterion)
-    ranked_records = _ranked_candidate_records(
-        request.benchmark_payload, request.top_k, criterion.score_field
-    )
+    limit = (len(request.benchmark_payload.get("candidate_scores", []))
+             if request.round_budget else request.top_k)
+    ranked_records = _ranked_candidate_records(request.benchmark_payload, limit, criterion.score_field)
+    decision = None
+    if request.round_budget:
+        ranked_records, decision = select_round(
+            request.round_budget, ranked_records, request.top_k, request.training_preview.metric_results,
+            target_column=request.training_preview.model_output_contract.target_column,
+            metric_directions=request.training_preview.metric_directions,
+            uncertainty_field=criterion.uncertainty_field,
+        )
     ranked = [str(item["candidate_ref"]) for item in ranked_records if item.get("candidate_ref")]
-    gate = _bridge_quality_gate(request, ranked, ranked_records)
+    stopped = decision.stop_reason if decision else None
+    gate = _bridge_quality_gate(request, ranked, ranked_records, stopped)
     evidence = _bridge_evidence_record(request, gate, ranked)
     model_registry_candidate = _model_registry_candidate(request)
     campaign_task_proposals = (
-        tuple(_campaign_task_proposals(request, ranked_records, evidence))
+        tuple(_campaign_task_proposals(request, ranked_records, evidence, decision))
         if gate.status == GateStatus.PASS
         else tuple()
     )
@@ -415,12 +430,13 @@ def build_ml_active_learning_bridge(
         selection_criteria=tuple(request.selection_criteria),
         campaign_task_proposals=campaign_task_proposals,
         ranked_candidate_refs=ranked,
+        round_decision=decision,
         benchmark_metrics=dict(request.benchmark_payload.get("metrics", {})),
         external_evaluation_request_preview={
             "proposal_kind": "external_evaluation_request",
             "subject_ref": request.candidate_pool_ref,
             "candidate_refs": ranked,
-            "reason": "top-ranked candidates require external validation",
+            "reason": stopped or "top-ranked candidates require external validation",
             "request_performed": False,
         },
         external_evaluation_request=external_evaluation_request,
@@ -428,7 +444,7 @@ def build_ml_active_learning_bridge(
         evidence_record=evidence,
         blockers=blockers,
         warnings=list(request.benchmark_payload.get("limitations", [])),
-        next_actions=[
+        next_actions=["review_round_decision_before_any_new_work"] if stopped else [
             "bind_model_prediction_evidence_before_external_evaluation",
             "create_authorized_evaluation_request_before_resource_use",
             "keep_registry_promotion_blocked_until_review",
@@ -503,13 +519,16 @@ def _bridge_quality_gate(
     request: MlActiveLearningBridgeRequest,
     ranked_candidate_refs: list[str],
     ranked_candidate_records: list[dict[str, Any]],
+    stopped: str | None = None,
 ) -> GateResult:
     blockers: list[str] = []
     if not request.benchmark_payload.get("benchmark_id"):
         blockers.append("benchmark_id_required")
     if not request.benchmark_payload.get("metrics"):
         blockers.append("benchmark_metrics_required")
-    if not ranked_candidate_refs:
+    if stopped:
+        blockers.append("active_learning_stopped:" + stopped)
+    elif not ranked_candidate_refs:
         blockers.append("ranked_candidate_refs_required")
     if not request.selection_criteria:
         blockers.append("selection_criteria_required")
@@ -522,7 +541,7 @@ def _bridge_quality_gate(
         gate_id=f"ml.active_learning_bridge.{request.request_id}",
         status=status,
         severity=Severity.INFO if status == GateStatus.PASS else Severity.HIGH,
-        message=(
+        message=f"No new proposals: {stopped}." if stopped else (
             "ML active learning fixture produced a ranked candidate preview."
             if status == GateStatus.PASS
             else "ML active learning fixture is missing ranking prerequisites."
@@ -614,6 +633,7 @@ def _campaign_task_proposals(
     request: MlActiveLearningBridgeRequest,
     ranked_candidate_records: list[dict[str, Any]],
     evidence: EvidenceRecord,
+    decision: RoundDecision | None,
 ) -> list[MlCampaignTaskProposal]:
     criterion = request.selection_criteria[0]
     training = request.training_preview
@@ -638,6 +658,7 @@ def _campaign_task_proposals(
         training_evidence_ref=training.metric_evidence_record.evidence_id,
         benchmark_id=str(request.benchmark_payload["benchmark_id"]),
         benchmark_payload_sha256=durable_state_payload_sha256(request.benchmark_payload),
+        round_budget_sha256=decision.budget_sha256 if decision else None,
         candidate_pool_ref=request.candidate_pool_ref,
         source_refs=tuple(sorted(set(request.source_refs + training.source_refs))),
     )

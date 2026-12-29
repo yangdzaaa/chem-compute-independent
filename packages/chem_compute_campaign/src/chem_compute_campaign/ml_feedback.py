@@ -302,7 +302,7 @@ def plan_ml_campaign_next_round(
     graph_id: str,
     queue_consumer: QueueTaskReaderPort,
     dataset_update: Mapping[str, Any] | BaseModel,
-    label_task_bindings: Mapping[str, str],
+    label_task_bindings: Mapping[str, str | list[str]],
     dataset_update_validator: Callable[[Mapping[str, Any]], Mapping[str, Any] | BaseModel]
     | None = None,
     collected_reactions: tuple[Mapping[str, Any] | BaseModel, ...] | None = None,
@@ -406,7 +406,20 @@ def plan_ml_campaign_next_round(
         or after.get("electrochemical_policy") is None
     ):
         raise ValueError("dataset feedback requires the validated local electrochemical boundary")
-    if len(label_task_bindings) != len(added) or set(label_task_bindings.values()) != added:
+    pairs: list[tuple[str, str]] = []
+    for task_id, value in label_task_bindings.items():
+        if isinstance(value, str):
+            pairs.append((task_id, value))
+        elif (
+            collected_reactions is not None
+            and isinstance(value, list)
+            and 2 <= len(value) <= 256
+            and all(isinstance(digest, str) for digest in value)
+        ):
+            pairs.extend((task_id, digest) for digest in value)
+        else:
+            raise ValueError("multiple labels per task require revalidated collected reactions")
+    if len(pairs) != len(added) or {digest for _, digest in pairs} != added:
         raise ValueError("completed task bindings must cover each added label exactly once")
     collected: dict[str, _CollectedLabelEvidence] = {}
     if collected_reactions is not None:
@@ -443,7 +456,7 @@ def plan_ml_campaign_next_round(
         if set(collected) != added:
             raise ValueError("collected reactions must cover exactly the added labels")
     bindings: list[dict[str, Any]] = []
-    for task_id, label_hash in sorted(label_task_bindings.items()):
+    for task_id, label_hash in sorted(pairs):
         task = queue_consumer.get_task(task_id)
         if task is None or task.state != QueueTaskState.COMPLETED or not task.run_id:
             raise ValueError("label feedback requires a completed task with a run identity")
