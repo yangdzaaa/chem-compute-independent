@@ -33,6 +33,13 @@ Check the task, allocation and working directory in `chem_compute_project_status
 ```
 
 - For `scheduler_out_of_memory`, compare allocated memory and peak usage. SIGKILL alone cannot identify an OOM. Keep the first signal and per-signal counts. If the main loop started before the first printed electronic step, inspect the matched OUTCAR for iterations. A stack change is a separate controlled test.
+- For remote diagnostics, audits and restart previews, continue with the returned `target`, `workdir` and the same authorized root. `snapshot_workdir` and local parser paths are temporary. Use `evidence[].source_path` for the remote failure logs. An observed WAVECAR or CHGCAR still requires compatibility checks.
+
+```json mcp=prepare_vasp_restart case=remote_preview
+{"server":"vasp","tool":"prepare_vasp_restart","arguments":{"backend":"remote","target":"my-cluster","remote_root":"/scratch/project","workdir":"/scratch/project/calculations/relax_01","mode":"continue","dry_run":true}}
+```
+
+- `dry_run=true` always previews, even with `write=true`. Remote fixtures cannot write. If a write returns `retry_permitted=false`, verify the remote inputs and original allocation before planning another attempt. Preserve earlier outputs.
 - A partial output cannot establish that a job is running. If the snapshot is incomplete, restore read access within the same root and retry diagnosis. After confirmed failure, check the restart geometry and checkpoint before choosing a restart. When these are missing, use `project_recover` with `recovery_mode=original` and a fresh destination, compare all prepared hashes and change only the intended resource. Recovery alone submits nothing.
 
 - In `chem_compute_real_run_status` and `chem_compute_project_status`, [Slurm StartTime](https://slurm.schedmd.com/squeue.html) for a pending job is an estimate. Read `estimated_start_time` when available. A changing forecast does not establish a restart. Wait for an actual allocation before attributing node, elapsed time or calculation output to the new attempt. Check the pending reason and dependency status independently.
@@ -43,6 +50,14 @@ Check the task, allocation and working directory in `chem_compute_project_status
 
 - Use `vasp.vasp_compute_task_audit` for one calculation or supply `task_directories` for explicit local or collected directories under `workdir`. A single remote task audit can include `vib/OUTCAR` or `vib/OUTCAR-`. A tail-only frequency observation is partial evidence. Read `output_trends` and `iteration_limits` from `vasp.vasp_diagnose_convergence` or project analysis when investigating force, energy, timing and NELM contacts.
 - Use `chem_compute_project_adjust_queue` for a registered pending Slurm job in the current project task. Preview the requested `priority`, `nice` or `partition` change. Supply the applicable project authorization before `execute=true`. Priority and Nice are mutually exclusive.
+
+For a fixed-geometry single point, check the inputs before making any claim about relaxation.
+
+```json mcp=vasp_compute_task_audit case=independent_static_inputs
+{"server":"vasp","tool":"vasp_compute_task_audit","arguments":{"backend":"remote","target":"my-cluster","remote_root":"/scratch/project","workdir":"/scratch/project/calculations/static_01","task_family":"static","stage":"preflight"}}
+```
+
+The dependency check returns `REVIEW` when no parent was declared for this input check. A declared but unverified relaxation still blocks the handoff. Acceptance of a relaxed-source result requires its accepted parent. Empty WAVECAR and CHGCAR files appear under `directory.empty_restart_artifacts` and provide no restart evidence.
 
 ## Magnetism and vibration
 

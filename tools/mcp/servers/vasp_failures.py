@@ -39,11 +39,16 @@ def _scheduler_failure(state: str, failure: JsonDict) -> JsonDict:
     }
 
 
-def diagnose_vasp_stage_failure(arguments: JsonDict) -> JsonDict:
+def diagnose_vasp_stage_failure(arguments: JsonDict, *, remote_files: JsonDict | None = None) -> JsonDict:
     from servers.vasp_campaign_classification import infer_campaign_task_family
     from servers.vasp_campaign_paths import snapshot_remote_single_vasp_workdir
     from servers.vasp_recovery import vasp_recovery_advice
-    from servers.vasp_remote_audit import incomplete_snapshot, snapshot_gap
+    from servers.vasp_remote_audit import (
+        bind_remote_workdir,
+        incomplete_snapshot,
+        remote_join,
+        snapshot_gap,
+    )
     from servers.vasp_values import is_remote_backend, resolve_vasp_backend
 
     backend = resolve_vasp_backend(arguments)
@@ -68,12 +73,13 @@ def diagnose_vasp_stage_failure(arguments: JsonDict) -> JsonDict:
                 "can_promote_to_success": False,
             })
         result = diagnose_vasp_stage_failure(
-            {**arguments, "backend": "local", "workdir": str(snapshot["local_workdir"])}
+            {**arguments, "backend": "local", "workdir": str(snapshot["local_workdir"])},
+            remote_files={row["name"]: row for row in snapshot.get("files", [])},
         )
-        result["backend"] = "remote"
-        result["target"] = target
-        result["source_workdir"] = workdir
-        result["snapshot_workdir"] = str(snapshot["local_workdir"])
+        bind_remote_workdir(result, snapshot, workdir, target)
+        for record in result["evidence"]:
+            record["source_path"] = (workdir if record["role"] == "workdir"
+                                     else remote_join(workdir, Path(record["path"]).name))
         return result
     path = Path(workdir).resolve()
     failure = _scheduler_failure(state, fatal_vasp_stage_failure(path))
@@ -89,7 +95,7 @@ def diagnose_vasp_stage_failure(arguments: JsonDict) -> JsonDict:
     elif failure["failure_family"] == "none":
         failure.update(failure_family="missing_outputs", severity="REVIEW",
                        recommended_action="check_output_location_and_collection")
-    advice = vasp_recovery_advice(path)
+    advice = vasp_recovery_advice(path, remote_file_metadata=remote_files)
     summary = advice["diagnosis"].get("outcar_summary") or {}
     if (
         failure["failure_family"] == "unknown"

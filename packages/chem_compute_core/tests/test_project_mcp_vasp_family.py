@@ -2502,9 +2502,11 @@ def test_remote_checkpoint_probe_binds_digest_and_target(tmp_path, monkeypatch):
     }
     calls = []
 
+    probe = {"status": "completed", "exit_code": 0, "stdout": json.dumps(observed)}
+
     def run(**kwargs):
         calls.append(kwargs)
-        return {"status": "completed", "stdout": json.dumps(observed)}
+        return probe.copy()
 
     monkeypatch.setattr(recovery, "run_remote_process", run)
     snapshot = {
@@ -2524,6 +2526,12 @@ def test_remote_checkpoint_probe_binds_digest_and_target(tmp_path, monkeypatch):
     assert not recovery.probe_snapshot_checkpoints(snapshot, "other", "/root/work")
     assert not calls
     assert recovery.probe_snapshot_checkpoints(snapshot, "test", "/root/work") == observed
+    for key, value in (("timed_out", True), ("exit_code", 1), ("exit_code", False), ("stdout_truncated", True)):
+        before = probe.copy()
+        probe[key] = value
+        blocked = recovery.probe_snapshot_checkpoints(snapshot, "test", "/root/work")
+        assert blocked["CHGCAR"] == {"failure": "checkpoint_probe_failed"}
+        probe = before
     write_minimal_vasp_input_set(tmp_path)
     (tmp_path / "CONTCAR").write_bytes((tmp_path / "POSCAR").read_bytes())
     status = recovery.inspect_checkpoints(

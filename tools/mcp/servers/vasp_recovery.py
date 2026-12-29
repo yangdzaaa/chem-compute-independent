@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 from chem_compute_core.text_hygiene import write_text_lf
+from chem_compute_ops.remote_observation import complete_remote_receipt
 from chem_compute_vasp.input_validation import existing_names as existing_names
 from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
 from chem_mcp_shared import (
@@ -62,14 +63,18 @@ def probe_snapshot_checkpoints(snapshot: JsonDict, target: str, workdir: str) ->
             tool_id="checkpoint_integrity",
             side_effect_level="P3_remote_probe",
         )
-        if observed.get("status") != "completed":
+        if not isinstance(observed, dict):
+            results[name] = {"failure": "checkpoint_probe_failed"}
+            continue
+        if not complete_remote_receipt(observed):
             results[name] = {"failure": observed.get("failure_class") or "checkpoint_probe_failed"}
             continue
         try:
             data = json.loads(observed["stdout"])[name]
             if data.get("failure"):
                 results[name] = {"failure": data["failure"]}
-            elif data["sha256"] != row["sha256"] or data["bytes"] != row["size"]:
+            elif (data["sha256"] != row["sha256"] or type(data["bytes"]) is not int
+                  or data["bytes"] != row["size"]):
                 results[name] = {"failure": "checkpoint_changed_since_snapshot"}
             else:
                 results[name] = data
@@ -124,11 +129,7 @@ def vasp_restart_plan(arguments: JsonDict) -> JsonDict:
                 },
             }
         )
-        result["backend"] = "remote"
-        result["target"] = target
-        result["workdir"] = raw_workdir
-        result["source_workdir"] = raw_workdir
-        result["snapshot_workdir"] = str(snapshot["local_workdir"])
+        vasp_remote_audit.bind_remote_workdir(result, snapshot, raw_workdir, target)
         result["remote"] = {
             "status": snapshot.get("status"),
             "target": target,
@@ -240,14 +241,21 @@ def vasp_task_dependency_dag_check(arguments: JsonDict) -> JsonDict:
             dependency for dependency in relax_parents if dependency_accepted(dependency)
         ]
         if not accepted_relax:
+            # An input-only check of an independent fixed geometry makes no claim
+            # about relaxation. Never defer a declared or rejected dependency.
+            independent_preflight = stage == "preflight" and not dependencies and not any(
+                (key.startswith("parent_") and value is not None) or (key == "dependencies" and bool(value))
+                for source in (arguments, metadata)
+                for key, value in source.items()
+            )
             add_audit_finding(
                 findings,
                 "dependency_dag",
                 "dag.static_relax_parent_missing",
-                "BLOCK",
+                "REVIEW" if independent_preflight else "BLOCK",
                 path_display(raw_workdir, workdir),
                 [compact_dependency(dependency) for dependency in dependencies],
-                "static tasks must reference an accepted relax/slab/adsorption parent",
+                "using a relaxed source requires an accepted relax/slab/adsorption parent",
                 "Static energy cannot be treated as downstream-ready without a relaxed source.",
             )
     if family in {"dos_band", "charge_post", "soc_magnetism", "hybrid"}:
@@ -493,7 +501,7 @@ def prepare_vasp_restart_remote(arguments: JsonDict) -> JsonDict:
     temp_dir = tempfile.mkdtemp(prefix="chem_compute_vasp_restart_")
     snapshot = vasp_remote_audit.snapshot_remote_vasp_workdir(
         source_workdir=source_workdir,
-        snapshot_root=Path(temp_dir) / safe_snapshot_dir_name(remote_path_name(source_workdir)),
+        snapshot_root=Path(temp_dir).resolve() / safe_snapshot_dir_name(remote_path_name(source_workdir)),
         target=target,
         fixture_mode=optional_string(arguments.get("remote_fixture_mode")),
         max_file_bytes=int(arguments.get("remote_max_file_bytes") or 2_000_000),
@@ -510,10 +518,7 @@ def prepare_vasp_restart_remote(arguments: JsonDict) -> JsonDict:
     local_arguments["write"] = False
     local_arguments["dry_run"] = True
     result = prepare_vasp_restart_local(local_arguments)
-    result["backend"] = "remote"
-    result["target"] = target
-    result["source_workdir"] = source_workdir
-    result["snapshot_workdir"] = str(snapshot["local_workdir"])
+    vasp_remote_audit.bind_remote_workdir(result, snapshot, source_workdir, target)
     result["remote"] = {
         "status": snapshot["status"],
         "files": snapshot.get("files", []),
@@ -532,8 +537,12 @@ def prepare_vasp_restart_remote(arguments: JsonDict) -> JsonDict:
             op["path"] = replace_snapshot_prefix(
                 str(op["path"]), str(snapshot["local_workdir"]), source_workdir
             )
-    result["write_supported"] = True
-    if arguments.get("write") and not result.get("blockers"):
+    result["write_supported"] = not bool(arguments.get("remote_fixture_mode"))
+    if not arguments.get("write") or arguments.get("dry_run"):
+        return result
+    if not result["write_supported"]:
+        result["blockers"].append("remote_fixture_read_only")
+    if not result.get("blockers"):
         authorization = validate_vasp_mutation_authorization(
             arguments,
             action="prepare_vasp_restart",
@@ -556,9 +565,12 @@ def prepare_vasp_restart_remote(arguments: JsonDict) -> JsonDict:
             planned_incar_updates=result.get("planned_incar_updates", {}),
             timeout_seconds=int(arguments.get("timeout_seconds") or 120),
         )
-        result["execution"] = execution
-        result["status"] = "applied" if execution.get("status") == "completed" else "failed"
-    elif arguments.get("write"):
+        result.update(write=True, dry_run=False, execution=execution)
+        if isinstance(execution, dict) and complete_remote_receipt(execution):
+            result["status"] = "applied"
+        else:
+            result.update(status="failed", retry_permitted=False, next_action="verify_remote_files")
+    else:
         result["status"] = "blocked"
     return result
 

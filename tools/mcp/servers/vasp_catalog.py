@@ -2228,7 +2228,7 @@ def execution_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_task_dependency_dag_check",
-            description="Check VASP task lineage including relax->static, static->postprocess and two distinct accepted NEB endpoints. A parent receipt must identify one dependency.",
+            description="Check VASP task lineage including relax->static, static->postprocess and two distinct accepted NEB endpoints. Static preflight with no declared parent returns REVIEW. Acceptance still requires a verified parent.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
@@ -2294,7 +2294,7 @@ def execution_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_compute_task_audit",
-            description="Merge structure, VASP, remote, postprocess, provenance, dependency DAG, cost, and canonical directory checks. Report task_family_source from request, metadata, INCAR or unspecified. Explicit stage takes priority over mode=preflight. Preflight PASS applies to inputs only. Read handling_notices for POTCAR restrictions.",
+            description="Merge structure, VASP, remote, postprocess, provenance, dependency DAG, cost, and canonical directory checks. Report task_family_source from request, metadata, INCAR or unspecified. Explicit stage takes priority over mode=preflight. Preflight applies to inputs only. Read handling_notices for POTCAR restrictions. Remote workdir identifies the original task.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
@@ -2405,7 +2405,7 @@ def execution_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="diagnose_vasp_stage_failure",
-            description="Classify one VASP stage failure. Pass the matched scheduler state and remote_root for a remote run. Incomplete snapshots are blocked, not evidence of successful completion.",
+            description="Classify one VASP stage failure. Pass the matched scheduler state and remote_root for a remote run. Use workdir for the source and snapshot_workdir for local parser evidence. Incomplete snapshots are blocked.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
@@ -2477,7 +2477,7 @@ def execution_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="prepare_vasp_restart",
-            description="Prepare or dry-run a VASP continuation/restart from CONTCAR/POSCAR, stderr class, INCAR overrides, and scheduler target.",
+            description="Prepare a VASP restart from CONTCAR/POSCAR, stderr class and INCAR overrides. dry_run=true takes priority over write. Remote fixtures are read-only. After an incomplete write receipt verify the source files before retrying.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},

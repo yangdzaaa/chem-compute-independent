@@ -852,6 +852,7 @@ def test_remote_parent_snapshot_keeps_same_basename_directories_distinct(tmp_pat
     rows = result["dependency_dag"]["dependencies"]
     assert result["task_family"] == "static"
     assert len({row["workdir"] for row in rows}) == 2
+    assert {row["workdir"] for row in rows} == {str(left), str(right)}
     assert [(row["task_id"], row["accepted"]) for row in rows] == [("left", False), ("right", True)]
     assert args["parent_acceptance_json"]["workdir"] == str(right)
     args["parent_acceptance_json"]["workdir"] = str(tmp_path / "unrelated" / "same")
@@ -879,6 +880,67 @@ def test_remote_parent_fetch_uses_the_requested_root_and_distinct_directories(tm
     assert {row["remote_root"] for row in calls} == {"/experiment"}
     assert len({row["destination"] for row in calls}) == 2
     assert all(row["destination"].is_relative_to(tmp_path) for row in calls)
+
+
+def test_static_preflight_only_defers_an_undeclared_parent(tmp_path: Path) -> None:
+    vasp = import_vasp_server()
+    write_minimal_vasp_input_set(tmp_path)
+    args = dict(workdir=str(tmp_path), task_family="static", backend="local", stage="preflight")
+    result = vasp.vasp_task_dependency_dag_check(args)
+    assert result["status"] == "REVIEW" and not result["can_promote_to_success"]
+    assert result["findings"][0]["check_id"] == "dag.static_relax_parent_missing"
+    for extra in ({"stage": "acceptance"}, {"parent_workdir": str(tmp_path / "missing")},
+                  {"dependencies": [{"task_id": "parent", "task_family": "relax", "status": "failed"}]},
+                  {"parent_acceptance_json": {"task_id": "other", "status": "accepted"}}):
+        assert vasp.vasp_task_dependency_dag_check({**args, **extra})["status"] == "BLOCK"
+    (tmp_path / "metadata.json").write_text(json.dumps({"parent_task_id": "declared"}))
+    assert vasp.vasp_task_dependency_dag_check(args)["status"] == "BLOCK"
+
+
+@pytest.mark.parametrize("backend", ["local", "remote"])
+def test_preflight_distinguishes_empty_checkpoints_from_observed_files(tmp_path: Path, backend: str):
+    vasp = import_vasp_server()
+    write_minimal_vasp_input_set(tmp_path)
+    (tmp_path / "INCAR").write_text("NSW = 0\nIBRION = -1\n")
+    for name in ("WAVECAR", "CHGCAR"):
+        (tmp_path / name).write_bytes(b"")
+    args = dict(backend=backend, workdir=str(tmp_path), task_family="static", stage="preflight")
+    if backend == "remote":
+        args.update(target="fixture", remote_fixture_mode="local_snapshot")
+
+    def check():
+        result = vasp.vasp_compute_task_audit(args)
+        return {r["check_id"]: r for r in result["findings"]}
+
+    empty = check()
+    assert "directory.restart_artifacts_present" not in empty
+    assert empty["directory.empty_restart_artifacts"]["actual_value"] == ["WAVECAR", "CHGCAR"]
+    assert empty["dag.static_relax_parent_missing"]["risk"] == "REVIEW"
+    assert empty["dag.static_relax_parent_missing"]["evidence_file"] == str(tmp_path)
+    (tmp_path / "CHGCAR").write_text("unverified charge")
+    observed = check()
+    assert observed["directory.restart_artifacts_present"]["actual_value"] == ["CHGCAR"]
+    assert observed["directory.empty_restart_artifacts"]["actual_value"] == ["WAVECAR"]
+
+
+def test_empty_charge_and_wavefunction_files_do_not_satisfy_postprocessing(tmp_path: Path):
+    vasp = import_vasp_server()
+    write_minimal_vasp_input_set(tmp_path)
+    for name in ("WAVECAR", "CHGCAR", "AECCAR0", "AECCAR2"):
+        (tmp_path / name).write_bytes(b"")
+
+    def issues(family):
+        result = vasp.vasp_task_readiness_audit(
+            dict(workdir=str(tmp_path), backend="local", task_family=family, stage="preflight")
+        )
+        return {row["check_id"] for row in result["findings"]}
+
+    assert "dos_band.chgcar_missing" in issues("dos_band")
+    assert "hybrid.preconverged_artifacts_missing" in issues("hybrid")
+    (tmp_path / "CHGCAR").write_text("nonempty, requires header validation")
+    assert "dos_band.chgcar_missing" not in issues("dos_band")
+    assert "hybrid.preconverged_artifacts_missing" not in issues("hybrid")
+    assert "postprocess.bader_aeccar_pair_missing" in issues("charge_post")
 
 
 def test_vasp_dependency_dag_blocks_static_without_relax_parent(tmp_path: Path) -> None:
@@ -1452,7 +1514,11 @@ def test_vasp_compute_task_audit_supports_ssh_backend_snapshot(tmp_path: Path) -
         assert payload["remote"]["target"] == "yzw-cluster"
         assert payload["remote"]["source_workdir"] == str(current)
         assert payload["remote"]["status"] == "ok"
-        assert payload["workdir"] == payload["snapshot_workdir"]
+        assert payload["workdir"] == payload["source_workdir"] == str(current)
+        assert payload["snapshot_workdir"] == payload["remote"]["snapshot_workdir"]
+        assert payload["snapshot_workdir"] != payload["workdir"]
+        assert not Path(payload["snapshot_workdir"]).exists()
+        assert payload["dependency_dag"]["dependencies"][0]["workdir"] == str(parent)
         assert payload["dependency_dag"]["status"] == "PASS"
         assert payload["canonical_directory"]["status"] == "PASS"
     finally:

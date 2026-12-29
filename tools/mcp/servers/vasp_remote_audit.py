@@ -104,6 +104,44 @@ def snapshot_gap(snapshot: JsonDict, source: str, target: str | None) -> JsonDic
     }
 
 
+def bind_remote_workdir(
+    result: JsonDict, snapshot: JsonDict, source: str, target: str | None,
+) -> None:
+    """Keep the matched task actionable while retaining local parser provenance."""
+    local = str(snapshot["local_workdir"])
+    sources = {
+        row["snapshot_workdir"]: row["source_workdir"]
+        for row in snapshot.get("execution", {}).get("dependency_fetches", [])
+        if row.get("snapshot_workdir") and row.get("source_workdir")
+    }
+    sources[local] = source
+
+    def bind(node: object) -> None:
+        if isinstance(node, dict):
+            directory = node.get("workdir")
+            if isinstance(directory, str) and directory in sources:
+                node["workdir"] = sources[directory]
+                if node.get("backend") == "local":
+                    node.update(backend="remote", target=target)
+            evidence = node.get("evidence_file")
+            if isinstance(evidence, str):
+                path = Path(evidence)
+                if evidence in sources:
+                    node["evidence_file"] = sources[evidence]
+                elif str(path.parent) in sources:
+                    node["evidence_file"] = remote_join(sources[str(path.parent)], path.name)
+            for key, child in node.items():
+                if key not in {"transport_receipt", "execution", "metadata", "remote"}:
+                    bind(child)
+        elif isinstance(node, list):
+            for child in node:
+                bind(child)
+
+    bind(result)
+    result.update(backend="remote", target=target, workdir=source, source_workdir=source,
+                  snapshot_workdir=local)
+
+
 def run_remote_compute_task_audit(
     arguments: JsonDict,
     *,
@@ -157,9 +195,7 @@ def run_remote_compute_task_audit(
             result["scientific_qualification_status"] = "not_evaluated"
             if result["status"] == "PASS":
                 result["status"] = "REVIEW"
-        result["backend"] = "remote"
-        result["source_workdir"] = source_workdir
-        result["snapshot_workdir"] = str(snapshot["local_workdir"])
+        bind_remote_workdir(result, snapshot, source_workdir, target)
         result["remote_audit_section"] = result["remote"]
         result["remote"] = {
             "status": snapshot["status"],

@@ -441,7 +441,14 @@ def check_directory_integrity(context: JsonDict, findings: list[JsonDict]) -> No
                 f"{name} is non-empty",
                 "Output is empty or truncated",
             )
-    restart_seen = [name for name in ["WAVECAR", "CHGCAR", "STOPCAR"] if files[name]["exists"]]
+    empty = [name for name in ("WAVECAR", "CHGCAR") if files[name]["exists"] and files[name]["size"] == 0]
+    restart_seen = [name for name in ("WAVECAR", "CHGCAR", "STOPCAR") if files[name]["exists"] and name not in empty]
+    if empty and stage == "preflight":
+        add(
+            findings, "directory_integrity", "directory.empty_restart_artifacts", "WARN",
+            str(workdir), empty, "electronic restart requires a nonempty compatible file",
+            "Exclude empty checkpoints from reuse and check requested electronic restart settings.",
+        )
     if restart_seen and stage == "preflight":
         add(
             findings,
@@ -1148,7 +1155,7 @@ def check_dos_band(context: JsonDict, findings: list[JsonDict]) -> None:
     if context["family"] != "dos_band":
         return
     files = context["files"]
-    if not files["CHGCAR"]["exists"]:
+    if not files["CHGCAR"]["size"]:
         add(
             findings,
             "dos_band",
@@ -1261,7 +1268,7 @@ def check_hybrid_high_cost(context: JsonDict, findings: list[JsonDict]) -> None:
             "LHFCALC=.TRUE. for hybrid",
             "Hybrid/HSE route is not declared",
         )
-    if not context["files"]["WAVECAR"]["exists"] and not context["files"]["CHGCAR"]["exists"]:
+    if not any(context["files"][name]["size"] for name in ("WAVECAR", "CHGCAR")):
         add(
             findings,
             "hybrid_high_cost",
@@ -1293,8 +1300,8 @@ def check_postprocess_readiness(context: JsonDict, findings: list[JsonDict]) -> 
     family = context["family"]
     if (
         family in {"charge_post", "adsorption"}
-        and files["CHGCAR"]["exists"]
-        and (not files["AECCAR0"]["exists"] or not files["AECCAR2"]["exists"])
+        and files["CHGCAR"]["size"] > 0
+        and (not files["AECCAR0"]["size"] or not files["AECCAR2"]["size"])
     ):
         add(
             findings,

@@ -197,6 +197,47 @@ def test_unavailable_remote_snapshot_cannot_be_a_successful_stage_diagnosis(tmp_
     assert empty["severity"] != "PASS" and empty["failure_family"] == "missing_outputs"
 
 
+def test_remote_stage_reuses_source_directory_and_observed_checkpoint_metadata(tmp_path):
+    from _mcp_test_helpers import import_vasp_server
+
+    vasp = import_vasp_server()
+    task = tmp_path / "run"
+    write_completed_vasp_task(task, task_family="relax", logical_task_id="run")
+    (task / "WAVECAR").write_bytes(b"metadata only")
+    (task / "CHGCAR").write_bytes(b"")
+    args = dict(workdir=str(task), backend="remote", target="fixture", remote_fixture_mode="local_snapshot")
+    diagnosis = vasp.diagnose_vasp_stage_failure(args)
+    advice = diagnosis["recovery_advice"]
+    assert diagnosis["workdir"] == advice["workdir"] == diagnosis["source_workdir"] == str(task)
+    assert all(Path(r["source_path"]).parent == task for r in diagnosis["evidence"])
+    assert not (Path(diagnosis["snapshot_workdir"]) / "WAVECAR").exists()
+    assert "WAVECAR" not in advice["missing_restart_artifacts"]
+    checks = advice["recovery_evidence"]["electronic_checkpoints"]
+    assert checks["WAVECAR"]["status"] == "not_evaluated"
+    assert checks["CHGCAR"]["reason"] == "checkpoint_empty"
+    assert advice["restart_mode"] == "geometry_only"
+    plan = vasp.vasp_restart_plan(args)
+    assert plan["missing_restart_artifacts"] == advice["missing_restart_artifacts"]
+    assert not {"WAVECAR", "CHGCAR"}.intersection(plan["copy_files"])
+
+
+def test_remote_audit_reuses_source_after_temporary_snapshot_expires(tmp_path):
+    from _mcp_test_helpers import import_vasp_server
+
+    task = tmp_path / "run"
+    write_completed_vasp_task(task, task_family="relax", logical_task_id="run")
+    result = import_vasp_server().vasp_compute_task_audit(dict(
+        workdir=str(task), backend="remote", target="fixture", remote_fixture_mode="local_snapshot",
+        task_family="relax",
+    ))
+    assert not Path(result["snapshot_workdir"]).exists()
+    assert result["target"] == "fixture"
+    assert result["workdir"] == result["source_workdir"] == str(task)
+    for part in (result["vasp"]["family_check"]["input_summary"], result["dependency_dag"], result["cost_queue"]):
+        assert part["workdir"] == str(task) and part["backend"] == "remote"
+    assert result["postprocess"]["workdir"] == str(task)
+
+
 def test_stage_diagnosis_requires_real_failure_markers_and_positive_output(tmp_path):
     from _mcp_test_helpers import import_vasp_server
 
@@ -1711,10 +1752,48 @@ def test_prepare_vasp_restart_supports_remote_snapshot_dry_run(tmp_path: Path) -
         assert payload["target"] == "yzw-cluster"
         assert payload["source_workdir"] == str(workdir)
         assert payload["snapshot_workdir"] != payload["source_workdir"]
+        assert payload["workdir"] == payload["classification"]["workdir"] == str(workdir)
         assert payload["restart_action"] == "continue_from_contcar"
-        assert payload["planned_file_ops"][0]["source"].endswith("CONTCAR")
+        assert payload["planned_file_ops"][0]["source"] == str(workdir / "CONTCAR")
     finally:
         process.kill()
+
+
+def test_remote_restart_dry_run_and_receipt_integrity(tmp_path, monkeypatch):
+    from _mcp_test_helpers import import_vasp_server
+
+    vasp = import_vasp_server()
+    from servers import vasp_recovery, vasp_submit_authorization
+
+    task = tmp_path / "run"
+    write_completed_vasp_task(task, task_family="relax", logical_task_id="run")
+    calls = []
+    result = {"status": "completed", "exit_code": 0}
+
+    def capture(**kwargs):
+        calls.append(kwargs)
+        return result.copy()
+
+    monkeypatch.setattr(vasp_submit_authorization, "validate_vasp_mutation_authorization",
+                        lambda *a, **k: {"status": "authorized"})
+    monkeypatch.setattr(vasp_recovery, "execute_remote_restart_plan", capture)
+    monkeypatch.setattr(vasp_recovery.vasp_remote_audit, "snapshot_remote_vasp_workdir",
+                        lambda **k: dict(status="ok", local_workdir=task, files=[]))
+    args = dict(workdir="/remote/run", target="fixture", backend="remote", write=True)
+    preview = vasp.prepare_vasp_restart(dict(args, dry_run=True))
+    assert calls == [] and preview["dry_run"] and not preview["write"]
+    assert preview["status"] == "ready"
+    fixture = vasp.prepare_vasp_restart(dict(args, remote_fixture_mode="local_snapshot"))
+    assert calls == [] and "remote_fixture_read_only" in fixture["blockers"]
+    executed = vasp.prepare_vasp_restart(args)
+    assert len(calls) == 1 and calls[0]["source_workdir"] == args["workdir"]
+    assert executed["status"] == "applied" and executed["write"] and not executed["dry_run"]
+    for change in ({"exit_code": 1}, {"timed_out": True}, {"stderr_truncated": True}, {"exit_code": False}):
+        result = {"status": "completed", "exit_code": 0, **change}
+        failed = vasp.prepare_vasp_restart(args)
+        assert failed["status"] != "applied" and failed["retry_permitted"] is False
+        assert failed["execution"] == result
+    assert len(calls) == 5
 
 
 def test_prepare_vasp_restart_remote_write_script_is_bounded() -> None:
