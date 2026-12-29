@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from time import monotonic
 from typing import Any
 
+from chem_compute_core.recovery_receipts import submission_requires_reconciliation
 from chem_compute_core.runtime_support import (
     JsonDict,
     is_transient_ssh_disconnect,
@@ -17,7 +18,11 @@ from chem_compute_core.runtime_support import (
     run_remote_process,
     run_remote_snapshot_process,
 )
-from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES, normalize_scheduler_workdir
+from chem_compute_core.slurm_queue import (
+    SLURM_JOB_NUMBER,
+    SLURM_TERMINAL_STATES,
+    normalize_scheduler_workdir,
+)
 
 SLURM_ACCOUNTING_UNAVAILABLE = "scheduler_accounting_unavailable"
 SLURM_ALLOCATION_MISMATCH = "scheduler_allocation_identity_mismatch"
@@ -200,14 +205,173 @@ def complete_remote_receipt(receipt: JsonDict, *, allow_fixture: bool = False,
     return type(receipt.get("exit_code")) is int and receipt["exit_code"] == 0
 
 
-def run_observation(runner: Callable[..., JsonDict], **call: Any) -> JsonDict:
+def record_scheduler_event(recorder: Callable, entry: JsonDict) -> JsonDict:
+    """Check the echoed event if available. Older stores only acknowledge status."""
+    from chem_compute_ops.project_authorization_records import record_scheduler_outcome
+
+    result = record_scheduler_outcome(recorder, entry)
+    if not isinstance(result, dict):
+        return {"status": "failed", "blockers": ["execution_record_missing"]}
+    if result.get("status") != "ok":
+        return result
+    if (result.get("recording_error") or result.get("blockers") or result.get("failure_class")
+            or str(result.get("persistence_status")).strip().lower() == "failed"):
+        return {"status": "failed", "blockers": ["execution_record_not_saved"]}
+    if any(k in result and result[k] != entry.get(k) for k in ("job_id", "run_id", "target")):
+        return {"status": "failed", "blockers": ["execution_record_identity_mismatch"]}
+    if "record" not in result:
+        return result
+    record = result["record"]
+    if isinstance(record, dict) and all(
+        record.get(key) == entry.get(key) for key in (
+            "run_id", "event", "status", "target", "engine", "operation", "action", "task_path",
+            "remote_paths", "resources", "job_id"
+        )
+    ) and (not entry.get("lease_id") or record.get("lease_id") == entry["lease_id"]) and (
+        record.get("job_ids", []) == entry.get("job_ids", [])
+    ):
+        return result
+    return {"status": "failed", "blockers": ["execution_record_identity_mismatch"]}
+
+
+def scheduler_transport_matches(receipt: JsonDict, target: str | None = None) -> bool:
+    """Legacy executors may omit the transport envelope, but cannot contradict it."""
+    if "transport_receipt" not in receipt and "target" not in receipt:
+        return True
+    transport = receipt.get("transport_receipt", {})
+    if not isinstance(transport, dict):
+        return False
+    if "transport_receipt" in receipt and (
+        transport.get("status") != receipt.get("status")
+        or any(transport.get(k) for k in ("stdout_truncated", "stderr_truncated", "timed_out"))
+    ):
+        return False
+    observed = [item["target"] for item in (receipt, transport) if "target" in item]
+    if not observed:
+        return True
+    if any(not isinstance(site, str) or not site.strip() for site in observed):
+        return False
+    if target:
+        observed.append(target)
+    return len({normalize_remote_target(site) for site in observed}) == 1
+
+
+def dispatch_may_have_started(result: JsonDict) -> bool:
+    """Do not turn contradictory acceptance or lost persistence into capacity deferral."""
+    return (
+        submission_requires_reconciliation(result, "blocked")
+        or str(result.get("persistence_status")).strip().lower() == "failed"
+        or any(result.get(k) for k in (
+            "job_id", "scheduler_job_id", "job_ids", "unconfirmed_job_ids", "scheduler_accepted",
+            "scheduler_request_sent", "submission_performed", "recording_error", "submission_attempted",
+            "scheduler_submit_attempted", "scheduler_submission_confirmed",
+        ))
+    )
+
+
+def submission_guard_rejection(result: JsonDict, target: str | None = None) -> str | None:
+    """Only the guard before scheduler dispatch reserves code 69 and this exact marker."""
+    if (
+        type(result.get("exit_code")) is int and result["exit_code"] == 69 and result.get("status") == "failed"
+        and not str(result.get("stdout") or "").strip()
+        and not any(result.get(k) for k in ("timed_out", "stderr_truncated", "stdout_truncated",
+                                           "blockers", "failure_class"))
+        and not dispatch_may_have_started(result)
+        and scheduler_transport_matches(result, target)
+        and (match := re.fullmatch(
+            r"(?:(EXISTING_OUTPUT|UNSAFE_SYMLINK|REMOTE_PATH_OUTSIDE_ROOT)\r?\n)?"
+            r"CHEM_COMPUTE_SUBMIT_BLOCKED:([a-z_]+)\r?\n?", str(result.get("stderr") or ""),
+        ))
+    ):
+        # The project script emits one of these diagnostics before the EXIT trap.
+        diagnostic, reason = match.groups()
+        if diagnostic is None or reason == (
+            "remote_submit_workdir_invalid" if diagnostic == "REMOTE_PATH_OUTSIDE_ROOT"
+            else "submit_input_or_output_guard_failed"
+        ):
+            return reason
+    return None
+
+
+def scheduler_receipt_conflict(receipt: JsonDict, job_id: str | None, target: str | None = None) -> bool:
+    """Check corroboration of one job. Never promote a metadata-only ID."""
+    if not job_id or submission_requires_reconciliation(receipt, "submitted"):
+        return True
+    if not scheduler_transport_matches(receipt, target):
+        return True
+    if str(receipt.get("persistence_status")).strip().lower() == "failed":
+        return True
+    if "exit_code" in receipt and (type(receipt["exit_code"]) is not int or receipt["exit_code"] != 0):
+        return True
+    if any(receipt.get(k) for k in (
+        "timed_out", "stdout_truncated", "stderr_truncated", "retry_permitted", "resubmission_permitted",
+    )):
+        return True
+    if any(receipt.get(key) is not True for key in (
+        "scheduler_request_sent", "scheduler_accepted", "submission_attempted", "submission_performed",
+        "scheduler_submit_outcome_known", "scheduler_submission_confirmed", "scheduler_submit_attempted",
+    ) if key in receipt):
+        return True
+    if any(receipt.get(k) for k in ("recording_error", "blockers", "failure_class", "unconfirmed_job_ids")):
+        return True
+    for key in ("job_id", "scheduler_job_id", "job_ids"):
+        if key not in receipt:
+            continue
+        values = receipt[key] if key == "job_ids" else [receipt[key]]
+        if (not isinstance(values, (list, tuple)) or len(values) != 1
+                or type(values[0]) not in (str, int) or str(values[0]) != job_id):
+            return True
+    # A login shell or a site wrapper can print warnings alongside a valid
+    # receipt. Explicit scheduler failures or a second acknowledgement differ.
+    stderr = str(receipt.get("stderr") or "")
+    return "Submitted batch job" in stderr or bool(re.search(
+        r"^\s*(?:CHEM_COMPUTE_SUBMIT_BLOCKED:|(?:sbatch|qsub):\s*(?:error|fatal|"
+        r"batch job submission failed|submit error|job rejected|unknown queue|unauthorized|permission denied)\b)",
+        str(receipt.get("stdout") or "") + "\n" + stderr, re.I | re.M,
+    ))
+
+
+def valid_scheduler_job_id(value: object, *, pbs: bool = False) -> bool:
+    pattern = SLURM_JOB_NUMBER + (r"(?:\.[A-Za-z0-9_-]+)*" if pbs else "")
+    return (type(value) in (str, int) and len(str(value)) <= 255
+            and re.fullmatch(pattern, str(value)) is not None)
+
+
+def unconfirmed_job_ids(receipt: JsonDict, *observed: object, pbs: bool = False) -> list[str]:
+    """Bounded lookup hints only. Do not use these IDs for cancellation or billing."""
+    candidates = [*observed, receipt.get("job_id"), receipt.get("scheduler_job_id")]
+    for key in ("job_ids", "unconfirmed_job_ids"):
+        if isinstance(receipt.get(key), (list, tuple)):
+            candidates.extend(receipt[key][:16])
+    return list(dict.fromkeys(
+        str(value) for value in candidates if valid_scheduler_job_id(value, pbs=pbs)
+    ))[:16]
+
+
+def run_observation(
+    runner: Callable[..., JsonDict], *, job_id_parser: Callable[[str], str | None] | None = None, **call: Any,
+) -> JsonDict:
     """Keep a failed probe local so an earlier independent read remains usable."""
     try:
         result = runner(**call)
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, UnicodeError, RuntimeError) as exc:
+        if job_id_parser is None and isinstance(exc, (UnicodeError, RuntimeError)):
+            raise
         timed_out = isinstance(exc, (TimeoutError, subprocess.TimeoutExpired))
-        return {"status": "failed", "tool_id": call["tool_id"], "timed_out": timed_out,
-                "failure_class": "timeout" if timed_out else type(exc).__name__}
+        failure: JsonDict = {"status": "failed", "tool_id": call["tool_id"], "timed_out": timed_out,
+                             "failure_class": "timeout" if timed_out else type(exc).__name__}
+        if job_id_parser and isinstance(exc, (subprocess.TimeoutExpired, subprocess.CalledProcessError)):
+            # A timeout may cut the last number mid-digit. Never echo the command,
+            # arbitrary partial output or the tail fragment as a scheduler ID.
+            output = exc.stdout or ""
+            if isinstance(output, bytes):
+                output = output[:8192].decode("utf-8", errors="replace")
+            if isinstance(output, str):
+                lines = output[:8192].split("\n")[:-1]
+                failure["unconfirmed_job_ids"] = [
+                    job for line in lines if (job := job_id_parser(line))
+                ][:16]
+        return failure
     if not isinstance(result, dict):
         return {"status": "failed", "tool_id": call["tool_id"], "failure_class": "probe_receipt_missing"}
     return result

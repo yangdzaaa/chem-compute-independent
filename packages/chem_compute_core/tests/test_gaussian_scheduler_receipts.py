@@ -26,7 +26,7 @@ def test_receipt_requires_one_scheduler_record(monkeypatch, scheduler, text, exp
     monkeypatch.setattr(module, "resolve_remote_shell_path",
                         lambda *a, **k: {"status": "completed", "path": "/project/run"})
     monkeypatch.setattr(module, "run_remote_process",
-                        lambda **k: {"status": "completed", "stdout": text})
+                        lambda **k: {"status": "completed", "exit_code": 0, "stdout": text})
     result = module.remote_submit_gaussian_job(
         {"workdir": "/project/run", "input_file": "water.gjf"}, scheduler=scheduler,
     )
