@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable
 from pathlib import Path
 
+from chem_compute_vasp.calculation_analysis import check_executed_method, incar_values
 from chem_compute_vasp.diagnostic_trends import summarize_output_trends
+from chem_compute_vasp.execution_settings import OutcarSettings
 from chem_compute_vasp.input_validation import int_or_none as int_or_none
 from chem_compute_vasp.text_output import (
     ionic_stop_check,
@@ -105,7 +108,9 @@ def vasp_parse_vasprun(arguments: JsonDict) -> JsonDict:
         return blocker
     assert path is not None
     steps = arguments.get("ionic_steps", [] if compare else None)
-    sibling_inputs = tuple(path.parent / name for name in ("OUTCAR", "OSZICAR", "POSCAR", "CONTCAR")) if compare else ()
+    sibling_inputs = tuple(
+        path.parent / name for name in ("OUTCAR", "OSZICAR", "POSCAR", "CONTCAR", "INCAR")
+    ) if compare else ()
     before = {item: _xml_source_stamp(item) for item in (path, *sibling_inputs)} if compare else {}
     payload = stream_vasprun_summary(path, int(arguments.get("max_bytes") or 2_000_000), ionic_steps=steps)
     if steps is not None:
@@ -117,6 +122,7 @@ def vasp_parse_vasprun(arguments: JsonDict) -> JsonDict:
             {"status": "incomplete", "issues": ["sibling_artifacts_changed_during_crosscheck"], "changed_files": changed}
             if changed else crosscheck
         )
+    payload.pop("method_settings", None)
     return project_local_vasp_parser_result(
         {"path": str(path), **payload},
         raw_path=raw_path,
@@ -194,11 +200,34 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
     oszicar_steps = None
     active_force = None
     force_groups = {}
+    method_check = None
     try:
+        log = OutcarSettings()
         source = stream_outcar_summary(directory / "OUTCAR", capture_relaxation_step=True, history_limit=1,
-                                       project_lattice_forces=True, include_final_force_vectors=True)
+                                       project_lattice_forces=True, include_final_force_vectors=True,
+                                       observe=log.consume)
         digests["OUTCAR"] = source["source_sha256"]
+        incar_path = directory / "INCAR"
+        declared = None
+        duplicate_keys: set[str] = set()
+        if incar_path.is_symlink():
+            issues.append("incar_unavailable")
+        elif incar_path.is_file():
+            try:
+                with incar_path.open("rb") as handle:
+                    raw = handle.read(2_000_001)
+                if len(raw) > 2_000_000:
+                    raise ValueError("incar_too_large")
+                digests["INCAR"] = hashlib.sha256(raw).hexdigest()
+                declared = incar_values(raw.decode("utf-8"), conflicts=duplicate_keys)
+            except (OSError, ValueError):
+                issues.append("incar_unavailable")
+        method_check = check_executed_method(declared, log, source["ionic_settings"], xml, duplicate_keys=duplicate_keys)
+        for tag in sorted({item["tag"] for item in method_check["conflicts"]}):
+            issues.append("method_setting_mismatch:" + tag)
         for key in ("NSW", "IBRION"):
+            if key == "NSW" and "finite_difference_steps" in method_check:
+                continue
             actual = source["ionic_settings"].get(key)
             if actual is not None and key in settings and actual != settings[key]:
                 issues.append("xml_outcar_setting_mismatch:" + key)
@@ -348,6 +377,7 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
     if electronic["status"] != "converged" and ionic and "blockers" in ionic:
         ionic["blockers"].append("final_electronic_or_artifact_alignment_unverified")
     return {"status": "attention" if issues else "consistent", "issues": issues, "source_sha256": digests,
+            "method_check": method_check,
             "electronic_cycles": source.get("electronic_cycles"), "ionic_stop": source.get("ionic_stop"),
             "ionic_stop_review": ionic, "final_electronic_review": electronic, "force_groups": force_groups,
             "outcar_last_reported_total_moment_mu_b": None if issues else source.get("last_reported_total_moment_mu_b"),
@@ -357,7 +387,6 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
 def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[str], None] | None = None) -> JsonDict:
     from chem_compute_vasp.calculation_analysis import variable_cell
 
-    from servers.vasp_family_checks import parse_incar, parse_incar_text
     from servers.vasp_incar_profiles import normalize_incar_value, normalize_profile
     from servers.vasp_parser_snapshots import vasp_parse_oszicar
 
@@ -378,9 +407,20 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
         str(arguments.get("runbook") or (Path(workdir) / "runbook.md" if workdir else ""))
     )
     oszicar = vasp_parse_oszicar({"path": str(oszicar_path)}) if oszicar_path.is_file() else None
-    incar = parse_incar(Path(workdir) / "INCAR") if workdir else {}
+    duplicate_keys: set[str] = set()
+    input_path = Path(workdir) / "INCAR" if workdir else None
+    incar = incar_values(
+        input_path.read_text(encoding="utf-8", errors="replace"), conflicts=duplicate_keys,
+    ) if input_path and input_path.is_file() else {}
     if not incar and arguments.get("incar_text"):
-        incar = parse_incar_text(str(arguments["incar_text"]))
+        incar = incar_values(str(arguments["incar_text"]), conflicts=duplicate_keys)
+    log = OutcarSettings()
+
+    def collect_settings(block: str) -> None:
+        log.consume(block)
+        if observe_outcar:
+            observe_outcar(block)
+
     try:
         outcar = vasp_parse_outcar_summary(
             {
@@ -391,7 +431,7 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
                 "_require_observed_lattice": variable_cell(incar),
                 "_poscar_path": Path(arguments["poscar"]) if arguments.get("poscar") else None,
             },
-            observe=observe_outcar,
+            observe=collect_settings,
         ) if outcar_path.is_file() else None
     except ValueError as exc:
         if str(exc) not in {"bond_atom_index_invalid", "adsorbate_index_out_of_range",
@@ -420,6 +460,20 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
         oszicar_summary=oszicar or {},
         outcar_summary=outcar or {},
     )
+    check = check_executed_method(
+        incar or None, log, (outcar or {}).get("ionic_settings") or {}, duplicate_keys=duplicate_keys,
+    )
+    if check["conflicts"] and incar and incar.get("IBRION") != "0":
+        reasons = sorted({"effective_setting_mismatch:" + item["tag"] for item in check["conflicts"]})
+        if convergence["mode"] == "output_alignment":
+            convergence["evidence"]["blockers"].extend(reasons)
+        else:
+            convergence = {
+                "status": "unknown", "mode": "output_alignment",
+                "evidence": {"blockers": reasons, "outcar_completed": bool((outcar or {}).get("completed"))},
+                "before_method_check": convergence,
+            }
+        convergence["reason"] = ", ".join(convergence["evidence"]["blockers"])
     normalized_task_type = normalize_profile(optional_string(arguments.get("task_type")) or "")
     inferred_frequency = (
         normalize_incar_value(incar["IBRION"])
@@ -467,6 +521,8 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
     elif convergence["mode"] == "output_alignment":
         failure_class = "output_alignment_unverified"
         action = "separate concatenated runs or recollect matching OUTCAR and OSZICAR before comparison"
+        if check["conflicts"]:
+            action = "recover the submitted INCAR and matching run outputs before method or restart qualification"
     elif outcar and outcar["nelm_reached"]:
         failure_class = "electronic_nonconvergence"
         action = "inspect NELM/ALGO/MIXING/EDIFF settings and restart policy"
@@ -508,6 +564,7 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
     return {
         "status": "ok",
         "failure_class": failure_class,
+        "method_check": check,
         "trajectory_health": health,
         "convergence": convergence,
         "suggested_next_action": action,
@@ -634,7 +691,7 @@ def classify_vasp_convergence(
         "7",
         "8",
     }
-    ediff = float_or_none(incar.get("EDIFF"))
+    ediff = float_or_none(incar.get("EDIFF", "").upper().replace("D", "E"))
     ionic_marker = bool(outcar_summary.get("reached_required_accuracy"))
     completed = bool(outcar_summary.get("completed"))
     if outcar_summary.get("truncated"):
@@ -658,7 +715,7 @@ def classify_vasp_convergence(
             "reason": ", ".join(issues),
         }
     if ionic_marker and not is_static and completed and not outcar_summary.get("nelm_reached"):
-        ediffg = float_or_none(incar.get("EDIFFG"))
+        ediffg = float_or_none(incar.get("EDIFFG", "").upper().replace("D", "E"))
         if not is_frequency and ediffg is not None:
             check = ionic_stop_check(ediffg, outcar_summary.get("ionic_stop", {}), outcar_summary)
             cycles = outcar_summary.get("electronic_cycles") or {}
@@ -690,7 +747,7 @@ def classify_vasp_convergence(
             "status": "converged",
             "mode": "ionic_and_electronic",
             "criterion": "OUTCAR reached required accuracy marker",
-            "thresholds": {"EDIFF": ediff, "EDIFFG": float_or_none(incar.get("EDIFFG"))},
+            "thresholds": {"EDIFF": ediff, "EDIFFG": ediffg},
             "evidence": {"outcar_completed": True, "reached_required_accuracy": True},
             "reason": "VASP emitted its required-accuracy completion marker.",
         }

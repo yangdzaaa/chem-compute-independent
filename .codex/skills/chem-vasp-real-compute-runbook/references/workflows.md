@@ -140,6 +140,8 @@ Use `configuration_statistics` for distinct configurations of the same cell with
 {"server":"vasp","tool":"vasp_parse_vasprun","arguments":{"path":"/path/to/vasprun.xml","ionic_steps":[1],"compare_local_outputs":true,"force_groups":{"active_region":[1]}}}
 ```
 
+核对 `output_crosscheck.method_check`。若同目录有原 INCAR，查看 `source_sha256.INCAR` 与实际提交是否一致。出现 `method_setting_mismatch` 时先核对来源、位点顺序和参数，再用同次回收的完整文件重评。只读到 XML 帧、未核实输入时保留观测，暂缓阶段继承。
+
 ## 缺陷与收敛序列
 
 Use `method_readback` to compare explicit reviewed tags to INCAR at preflight and OUTCAR at acceptance. A missing echo remains a blocker for a requested tag. Recover the matching input and output of the specific attempt. Review each restart directory separately if the log contains more than one run.

@@ -9,6 +9,8 @@ description: Design, prepare, run, diagnose, and assess VASP calculations, with 
 
 判断 VASP 是否收敛、能否入吸附能表时，核对[输出验收 VR01–05](../chem-vasp-real-compute-runbook/references/decisions.md)。EDIFFG 正值须查相邻离子步汇总能量。QE 和 CP2K 停止判据见同篇 VR12–15。
 
+在弛豫交给静态或频率前，按[实算手册](../chem-vasp-real-compute-runbook/SKILL.md)核对 `method_check`。按原子的实际顺序比较 MAGMOM，非共线初值按每个原子的三个分量核对。自旋通道、展宽或截断能冲突时保留可读结果，找回原输入和输出，重新评估后再作比较。计划主动改变方法时单列新阶段的参数依据。
+
 先按问题查[判断与复算](references/decisions.md)。VB01–05 选择截断、占据与采样，VB06–09 核对磁态、U 与重启，VB10–14 比较界面模型和泛函，VB15–17 判断路径、软模和机器学习力场。VB18–19 逐篇比较文献中的参数、磁态与约束。[审阅笔记索引](references/expert.md)另列入门示例。
 
 按需查[实测案例](references/knowledge-protocol.md)或[历史审阅笔记](references/cases.md)。在[项目知识库](../chem-knowledge/SKILL.md)目录用 `python3 -B guide.py --skill vasp-calculation-brain`定位题号，按记录和版本复核。历史案例不代表当前计算。

@@ -199,6 +199,7 @@ class VaspEngine:
                 value = stream_outcar_summary(path)
             elif path.name == "vasprun.xml":
                 value = stream_vasprun_summary(path)
+                value.pop("method_settings", None)
             elif path.name == "OSZICAR":
                 value = {"ionic_step_count": 0, "last_energy_ev": None}
 

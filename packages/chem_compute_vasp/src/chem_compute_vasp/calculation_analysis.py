@@ -10,7 +10,7 @@ import re
 from collections.abc import Callable, Iterable
 from fractions import Fraction
 from importlib.resources import files
-from itertools import pairwise
+from itertools import chain, pairwise
 from pathlib import Path
 from typing import Any
 
@@ -25,11 +25,17 @@ from chem_compute_vasp.endpoint_identity import (
     parent_geometry,
     surface_contacts,
 )
+from chem_compute_vasp.execution_settings import (
+    METHOD_TAGS,
+    OutcarSettings,
+    within_print_resolution,
+)
 from chem_compute_vasp.force_metrics import (
     check_hessian_subspace,
     poscar_free_mask,
     poscar_mask_text,
 )
+from chem_compute_vasp.input_validation import int_or_none
 from chem_compute_vasp.text_output import (
     ElectronicCycleTracker,
     _finite_outcar_energy_number,
@@ -45,7 +51,8 @@ _SIGMA_ENERGY_RECORD = re.compile(r"energy\(sigma->0\)[ \t]*=[ \t]*")
 
 def outcar_scalar_setting_matches(requested: str, actual: str) -> bool:
     try:
-        return math.isclose(float(requested), float(actual), rel_tol=1e-6, abs_tol=1e-8)
+        left_number, right_number = (float(s.upper().replace("D", "E")) for s in (requested, actual))
+        return math.isfinite(left_number) and math.isclose(left_number, right_number, rel_tol=1e-6)
     except ValueError:
         flags = {"TRUE": "T", "FALSE": "F"}
         left, right = requested.strip(".").upper(), actual.strip(".").upper()
@@ -61,7 +68,10 @@ OUTCAR_METHOD_ARRAYS = frozenset({"LDAUL", "LDAUU", "LDAUJ", "DIPOL", "SAXIS"})
 
 
 def outcar_method_setting_matches(key: str, requested: str, actual: str) -> bool:
-    if key not in OUTCAR_METHOD_ARRAYS:
+    if key == "PREC":
+        names = {"accura": "accurate"}
+        return names.get(requested.lower(), requested.lower()) == names.get(actual.lower(), actual.lower())
+    if key not in OUTCAR_METHOD_ARRAYS and key != "MAGMOM":
         return outcar_scalar_setting_matches(requested, actual)
 
     def numeric_array(value: str) -> list[float]:
@@ -69,9 +79,9 @@ def outcar_method_setting_matches(key: str, requested: str, actual: str) -> bool
         for token in value.split():
             count, separator, raw_number = token.partition("*")
             repeat = int(count) if separator else 1
-            if not 0 < repeat <= 4096 - len(result):
+            if not 0 < repeat <= (32768 if key == "MAGMOM" else 4096) - len(result):
                 raise ValueError("unsupported_method_array_size")
-            number = float(raw_number if separator else token)
+            number = float((raw_number if separator else token).upper().replace("D", "E"))
             if not math.isfinite(number):
                 raise ValueError("nonfinite_method_array")
             result.extend([number] * repeat)
@@ -82,7 +92,8 @@ def outcar_method_setting_matches(key: str, requested: str, actual: str) -> bool
     except ValueError:
         return False
     return bool(left) and len(left) == len(right) and all(
-        math.isclose(a, b, rel_tol=1e-6, abs_tol=1e-6) for a, b in zip(left, right, strict=True)
+        math.isclose(a, b, rel_tol=1e-6, abs_tol=5e-9 if key == "MAGMOM" else 1e-6)
+        for a, b in zip(left, right, strict=True)
     )
 
 
@@ -104,13 +115,10 @@ def collect_outcar_method(
                 if key in keys:
                     observed[key] = raw
 
-def review_outcar_method(
-    observed: dict[str, str], incar: dict[str, str], result: JsonDict,
-    *, ionic_settings: JsonDict | None = None,
-) -> None:
-    keys = OUTCAR_METHOD_SCALARS | OUTCAR_METHOD_ARRAYS
-    result["details"]["effective_settings"] = observed
-    settings = ionic_settings or {}
+
+def _finite_difference_steps(
+    observed: dict[str, str], incar: dict[str, str], settings: JsonDict,
+) -> dict[str, int] | None:
     requested = settings.get("requested_nsw")
     internal = settings.get("NSW")
     # The OUTCAR IOM schedule may expand a finite-difference calculation.
@@ -121,10 +129,19 @@ def review_outcar_method(
         and isinstance(requested, int) and isinstance(internal, int) and 0 < requested < internal
         and str(requested) == incar.get("NSW") and str(internal) == observed.get("NSW")
     ):
-        result["details"]["finite_difference_steps"] = {
-            "requested_nsw": requested, "internal_nsw": internal,
-        }
-        incar = {**incar, "NSW": str(internal)}
+        return {"requested_nsw": requested, "internal_nsw": internal}
+    return None
+
+
+def review_outcar_method(
+    observed: dict[str, str], incar: dict[str, str], result: JsonDict,
+    *, ionic_settings: JsonDict | None = None,
+) -> None:
+    keys = OUTCAR_METHOD_SCALARS | OUTCAR_METHOD_ARRAYS
+    result["details"]["effective_settings"] = observed
+    if steps := _finite_difference_steps(observed, incar, ionic_settings or {}):
+        result["details"]["finite_difference_steps"] = steps
+        incar = {**incar, "NSW": str(steps["internal_nsw"])}
     for key in sorted(keys.intersection(incar, observed)):
         if not outcar_method_setting_matches(key, incar[key], observed[key]):
             result["blockers"].append("effective_setting_mismatch:" + key)
@@ -138,6 +155,81 @@ def compare_outcar_method(handle: Iterable[str], incar: dict[str, str], result: 
     ionic_settings: dict[str, int] | None = {} if incar.get("IBRION") in ("5", "6") else None
     collect_outcar_method(handle, observed, ionic_settings=ionic_settings)
     review_outcar_method(observed, incar, result, ionic_settings=ionic_settings)
+
+
+def check_executed_method(
+    incar: dict[str, str] | None, log: OutcarSettings, settings: JsonDict, xml: JsonDict | None = None,
+    *, duplicate_keys: set[str] | None = None,
+) -> JsonDict:
+    """Compare independent observations without merging defaults into the request."""
+    parsed = (xml or {}).get("method_settings", {})
+    prior = parsed.get("prior", {})
+    declared = incar if incar is not None else log.echo
+    steps = _finite_difference_steps(log.parameters, declared, settings)
+    checked: set[str] = set()
+    output_agreement: set[str] = set()
+    echoed: set[str] = set()
+    rounded: set[str] = set()
+    conflicts: list[JsonDict] = [
+        {"tag": key, "source": "incar", "reason": "conflicting_assignments"}
+        for key in sorted(duplicate_keys or ())
+    ]
+    for source, evidence, previous in (
+        ("outcar.incar", log.echo, log.prior_echo),
+        ("outcar.parameters", log.parameters, log.prior_parameters),
+        ("vasprun.incar", parsed.get("incar", {}), prior.get("incar", {})),
+        ("vasprun.parameters", parsed.get("parameters", {}), prior.get("parameters", {})),
+    ):
+        echo = source.endswith(".incar")
+        alternatives = ((k, v) for k, versions in previous.items() for v in versions)
+        for tag, actual in chain(evidence.items(), alternatives):
+            # ENMAX is the effective cutoff only under vasprun.xml/parameters.
+            key = "ENCUT" if source == "vasprun.parameters" and tag == "ENMAX" else tag
+            if key not in METHOD_TAGS:
+                continue
+            expected = declared.get(key)
+            reference = "INCAR" if incar is not None else "outcar.incar"
+            if expected is None and (not echo or incar is None):
+                # Defaults aren't input claims. Independent outputs can still
+                # contradict each other about the spin channel or Hamiltonian.
+                if (source != "vasprun.parameters" or key not in log.parameters
+                        or key not in {"ISPIN", "LSORBIT", "LNONCOLLINEAR", "ENCUT", "IBRION", "ISMEAR", "ISIF"}):
+                    continue
+                expected = log.parameters[key]
+                reference = "outcar.parameters"
+            if steps and key == "NSW" and not echo and outcar_scalar_setting_matches(
+                str(steps["internal_nsw"]), actual,
+            ):
+                checked.add(key)
+                continue
+            if (key == "LREAL" and (expected or "").upper() in {"A", "AUTO", "ON", "O"}
+                    and outcar_scalar_setting_matches("T", actual)):
+                # A real-space projection flag alone doesn't encode the optimizer.
+                continue
+            if expected is not None and outcar_method_setting_matches(key, expected, actual):
+                if reference == "outcar.parameters":
+                    output_agreement.add(key)
+                else:
+                    (echoed if echo else checked).add(key)
+                continue
+            if expected is not None and within_print_resolution(key, expected, actual, source):
+                rounded.add(key)
+                continue
+            conflicts.append({
+                "tag": key, "source": source, "reference": reference,
+                "declared": expected if expected is None else expected[:128],
+                "observed": actual[:128],
+            })
+    failed = {entry["tag"] for entry in conflicts}
+    unverified = sorted(METHOD_TAGS.intersection(declared) - checked - failed)
+    return {
+        "status": "mismatch" if conflicts else "partial" if unverified or not checked or incar is None else "matched",
+        "checked": sorted(checked - failed), "echo_only": sorted(echoed - checked - failed),
+        "output_agreement": sorted(output_agreement - failed),
+        "precision_limited": sorted(rounded),
+        "unverified": unverified, "conflicts": conflicts,
+        **({"finite_difference_steps": steps} if steps else {}),
+    }
 
 
 def parse_slow_growth_report(
@@ -602,13 +694,17 @@ def align_endpoint(final: str, spec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def incar_values(text: str) -> dict[str, str]:
+def incar_values(text: str, *, conflicts: set[str] | None = None) -> dict[str, str]:
     result: dict[str, str] = {}
     for line in text.splitlines():
         for entry in re.split(";", re.split(r"[#!]", line, maxsplit=1)[0]):
             if "=" in entry:
                 key, value = entry.split("=", 1)
-                result[key.strip().upper()] = value.strip()
+                tag = key.strip().upper()
+                if (conflicts is not None and tag in METHOD_TAGS and tag in result
+                        and not outcar_method_setting_matches(tag, result[tag], value.strip())):
+                    conflicts.add(tag)
+                result[tag] = value.strip()
     return result
 
 
@@ -869,7 +965,7 @@ def _collected_static_scf(path: Path, values: dict[str, str], electronic: JsonDi
     if not identity["source_unchanged"] or history.segment != 1 or not data["ionic_steps"] or not last:
         blockers.append("static_oszicar_cycle_unverified")
     else:
-        ediff = _finite_outcar_energy_number(values.get("EDIFF", ""))
+        ediff = _finite_outcar_energy_number(values.get("EDIFF", "").upper().replace("D", "E"))
         if last["iteration"] != history.last_completed_cycle_electronic_steps:
             blockers.append("static_oszicar_electronic_step_mismatch")
         if ediff and ediff > 0 and max(abs(last["delta_energy_ev"]), abs(last["delta_eigenvalue_ev"])) >= ediff:
@@ -878,8 +974,8 @@ def _collected_static_scf(path: Path, values: dict[str, str], electronic: JsonDi
 
 
 def _check_static_execution(
-    poscar: str, values: dict[str, str], geometry: JsonDict, summary: JsonDict,
-    observed: dict[str, str], xml: JsonDict | None,
+    poscar: str, geometry: JsonDict, summary: JsonDict,
+    xml: JsonDict | None,
 ) -> list[str]:
     """Bind a single-point energy to the input structure, even for nearly degenerate runs."""
     import numpy as np
@@ -889,15 +985,6 @@ def _check_static_execution(
     settings = summary["ionic_settings"]
     parameters = (xml or {}).get("executed_ionic_settings", {})
     blockers.extend(static_mode_blockers(parameters, "vasprun"))
-    # VASP 6.2.1 reports the effective cutoff under parameters.ENMAX.
-    if "ENCUT" in values:
-        for source, evidence in (("outcar", observed), ("vasprun", parameters)):
-            if any(tag in evidence and not outcar_scalar_setting_matches(values["ENCUT"], str(evidence[tag]))
-                   for tag in ("ENCUT", "ENMAX")):
-                blockers.append(f"static_{source}_setting_mismatch:ENCUT")
-    for tag in ("ISMEAR", "SIGMA"):
-        if tag in values and tag in parameters and not outcar_scalar_setting_matches(values[tag], str(parameters[tag])):
-            blockers.append("static_vasprun_setting_mismatch:" + tag)
     # Older summaries can lack both an effective mode and the original structure.
     # Never use a companion CONTCAR as a replacement for the actual static input.
     geometry["static_outcar_max_position_delta_ang"] = None
@@ -1006,7 +1093,7 @@ def assess_directory(
     if not missing_endpoint:
         inputs.append(current)
     kpoints = inputs_directory / "KPOINTS"
-    if stage == "static" and (kpoints.exists() or kpoints.is_symlink()):
+    if kpoints.exists() or kpoints.is_symlink():
         if kpoints.is_symlink() or not kpoints.is_file():
             raise ValueError("scientific_input_missing_or_symlink:KPOINTS")
         inputs.append(kpoints)
@@ -1017,7 +1104,8 @@ def assess_directory(
     final = "" if missing_endpoint else current.read_text()
     if stage == "relax" and not missing_endpoint and not final.strip():
         raise ValueError("scientific_output_empty:CONTCAR")
-    values = incar_values((inputs_directory / "INCAR").read_text())
+    duplicate_keys: set[str] = set()
+    values = incar_values((inputs_directory / "INCAR").read_text(), conflicts=duplicate_keys)
     thresholds = {}
     allow_cell_change = stage == "relax" and variable_cell(values)
     bind_transfer = "parent_structure_identity" in spec
@@ -1066,15 +1154,8 @@ def assess_directory(
             parent_verified = False
             geometry["blockers"].append(str(exc))
     # Both observers see exactly the same stable byte stream and source digest.
-    observed: dict[str, str] = {}
-
-    tracked_tag = "EDIFFG" if stage == "relax" else "ENCUT"
-
-    def executed_settings(block: str) -> None:
-        if tracked_tag in block:
-            collect_outcar_method((line for line in block.splitlines() if tracked_tag in line), observed)
-
-    consume, electronic_snapshot = _electronic_collector(executed_settings)
+    log = OutcarSettings()
+    consume, electronic_snapshot = _electronic_collector(log.consume)
     identity: JsonDict = {}
     outcar = directory / "OUTCAR"
     initial_stat = outcar.stat()
@@ -1083,7 +1164,7 @@ def assess_directory(
         capture_initial_geometry=stage == "frequency",
         require_observed_lattice=allow_cell_change,
         history_limit=1 if stage == "static" else None,
-        health_options=spec if stage == "relax" else {} if stage == "static" and kpoints in inputs else None,
+        health_options=spec if stage == "relax" else {} if kpoints in inputs else None,
         observe=consume, source_out=identity,
     )
     electronic = electronic_snapshot(identity)
@@ -1096,8 +1177,8 @@ def assess_directory(
     if summary["run_header_count"] > 1:
         blockers.append("outcar_multiple_run_headers")
     health = summary.get("trajectory_health") or {}
-    if stage == "static" and health:
-        summary["static_kpoints"] = summary.pop("trajectory_health")["kpoints"]
+    if stage != "relax" and health:
+        summary[f"{stage}_kpoints"] = summary.pop("trajectory_health")["kpoints"]
     if (health.get("kpoints") or {}).get("status") == "mismatch":
         blockers.append("outcar_kpoints_mismatch")
     if stage == "relax" and any(segment["nonconverged_steps"] for segment in health.get("segments", [])):
@@ -1149,11 +1230,27 @@ def assess_directory(
                 blockers.append("static_final_vasprun_energy_mismatch")
     elif require_xml:
         blockers.append("vasprun_xml_required")
+    complete_xml = parsed_xml if xml["status"] == "complete" else None
+    method_check = check_executed_method(
+        values, log, summary["ionic_settings"], complete_xml, duplicate_keys=duplicate_keys,
+    )
+    for conflict in method_check["conflicts"]:
+        tag = conflict["tag"]
+        origin = conflict["source"].split(".")[0]
+        prefix = "relaxation" if stage == "relax" else stage
+        if origin == "incar":
+            blockers.append("conflicting_incar_setting:" + tag)
+        elif stage == "relax" and origin == "outcar" and tag == "EDIFFG":
+            blockers.append("relaxation_ediffg_mismatch")
+        else:
+            blockers.append(f"{prefix}_{origin}_setting_mismatch:{tag}")
+    if method_check["unverified"]:
+        warnings.append("settings_not_verified:" + ",".join(method_check["unverified"]))
     if stage == "static":
         oszicar = _collected_static_scf(directory / "OSZICAR", values, electronic, blockers) if verify_oszicar else {}
         blockers.extend(static_output_alignment(summary, oszicar))
         blockers.extend(_check_static_execution(
-            final, values, geometry, summary, observed, parsed_xml if xml["status"] == "complete" else None,
+            final, geometry, summary, complete_xml,
         ))
         frame_matches = geometry["static_outcar_max_position_delta_ang"] is not None and not any(
             b.startswith(("static_final_force_", "static_outcar_input_", "static_vasprun_cell_mismatch",
@@ -1177,6 +1274,11 @@ def assess_directory(
     ):
         blockers.append("final_static_energy_missing_or_nonfinite")
     if stage == "relax":
+        xml_parameters = (complete_xml or {}).get("method_settings", {}).get("parameters", {})
+        if "IBRION" in xml_parameters and int_or_none(xml_parameters["IBRION"]) not in {1, 2, 3}:
+            blockers.append("relaxation_vasprun_setting_mismatch:IBRION")
+        if int_or_none(xml_parameters.get("NSW")) == 0:
+            blockers.append("relaxation_vasprun_setting_mismatch:NSW")
         settings = summary["ionic_settings"]
         if "IBRION" in settings and (
             settings["IBRION"] not in {1, 2, 3}
@@ -1185,13 +1287,17 @@ def assess_directory(
             blockers.append("relaxation_outcar_setting_mismatch:IBRION")
         if settings.get("NSW") == 0:
             blockers.append("relaxation_outcar_setting_mismatch:NSW")
-        if "EDIFFG" in observed and "EDIFFG" in values and not outcar_scalar_setting_matches(
-            values["EDIFFG"], observed["EDIFFG"]
-        ):
-            blockers.append("relaxation_ediffg_mismatch")
+        observed = {**log.echo, **log.parameters}
         effective = observed.get("EDIFFG", values.get("EDIFFG"))
-        ediffg = _finite_outcar_energy_number(effective or "")
         source = "OUTCAR.EDIFFG" if "EDIFFG" in observed else "INCAR.EDIFFG"
+        if ("EDIFFG" in method_check["precision_limited"] and "EDIFFG" in values
+                and effective is not None and not outcar_scalar_setting_matches(values["EDIFFG"], effective)
+                and within_print_resolution("EDIFFG", values["EDIFFG"], effective, "outcar.parameters")):
+            # A one-digit stopping criterion cannot replace a more precise
+            # threshold, e.g. -0.046 printed as -.5E-01.
+            effective = values["EDIFFG"]
+            source = "INCAR.EDIFFG"
+        ediffg = _finite_outcar_energy_number((effective or "").upper().replace("D", "E"))
         threshold, source = _relaxation_threshold(spec, ediffg, source)
         thresholds = {"force_threshold_ev_per_ang": threshold, "force_threshold_source": source}
         if summary["complete_force_blocks"] > electronic["cycles"]:
@@ -1226,9 +1332,10 @@ def assess_directory(
                 step, original_poscar.read_text(), final, allow_cell_change=allow_cell_change
             )
             blockers.extend(frame_errors)
-            frame_matches = not frame_errors and not any(
-                b.startswith("relaxation_outcar_setting_mismatch:") for b in blockers
-            )
+            frame_matches = not frame_errors and not {
+                "relaxation_outcar_setting_mismatch:IBRION", "relaxation_outcar_setting_mismatch:NSW",
+                "relaxation_vasprun_setting_mismatch:IBRION", "relaxation_vasprun_setting_mismatch:NSW",
+            }.intersection(blockers)
             energies = step["energies_ev"]
             energy = energies.get("free_energy_ev")
             if step["energy_footer_count"] != 1 or energy is None:
@@ -1248,8 +1355,6 @@ def assess_directory(
                     blockers.append("relaxation_final_vasprun_energy_mismatch")
     thermochemistry = None
     if stage == "frequency":
-        from chem_compute_vasp.input_validation import int_or_none
-
         initial = summary.pop("initial_geometry")
         geometry_errors = frequency_reference_blockers(initial, final)
         blockers.extend(geometry_errors)
@@ -1261,10 +1366,6 @@ def assess_directory(
             blockers.append("frequency_parent_geometry_unverified")
         if not geometry_errors and not geometry["frequency_reference_verified"]:
             warnings.append("frequency_reference_geometry_unverified")
-        settings = {**observed, **summary["ionic_settings"]}
-        for tag in ("IBRION", "ENCUT", "POTIM"):
-            if tag in values and tag in settings and not outcar_scalar_setting_matches(values[tag], str(settings[tag])):
-                blockers.append("frequency_outcar_setting_mismatch:" + tag)
         blockers.extend(summary["frequency_mode_blockers"])
         if values.get("IBRION") != "5":
             blockers.append("local_frequency_requires_ibrion_5")
@@ -1373,6 +1474,7 @@ def assess_directory(
         "original_species_energy_source": "OUTCAR.energy_sigma0_ev" if eligible else None,
         "complete_free_energy_available": False,
         "method_profile_source": "registered" if method else "caller_declared",
+        "method_check": method_check,
         **thresholds,
         "input_sha256": hashes,
         "stage": stage,

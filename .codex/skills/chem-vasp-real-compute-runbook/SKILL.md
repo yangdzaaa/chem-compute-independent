@@ -342,6 +342,12 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 
 在已回收的同一弛豫中执行 `chem_compute_project_vasp_assess` 可按新容差复核。保留提交时的 `scientific_spec` 和计算 ID。完成复核后，后续复核与 `chem_compute_project_advance` 默认沿用最近一次实际计算过的标准，包括未通过的标准。替换条件时给出完整 `scientific_spec`。新输入或重提后重新回收，不能沿用上一作业的资格。
 
+按 [VASP 的 INCAR 说明](https://vasp.at/wiki/index.php/INCAR)复核实际设置。上面的诊断用 OUTCAR，下面的弛豫评估及静态、频率评估还会核对同次回收的完整 XML。查看 `method_check.conflicts` 的参数、参考来源和观测值。OUTCAR 的 INCAR 回显、运行参数和 XML 的两组记录分别比较。XML 的 `parameters.ENMAX` 可核对 ENCUT，OUTCAR 中的赝势 ENMAX 不能替代它。只在同段日志能核实原始 NSW 和 IBRION=5/6 时区分差分展开的内部步数。
+
+若输入副本写 750 eV，实际 ENCUT 为 360 eV，即使活动力达标，诊断仍要检查 `output_alignment`，评估会阻断继承。找回原提交输入及同次输出后重评，保留可读的能量与独立结构信息。核对 `checked` 的范围，`echo_only` 只见输入回显，`precision_limited` 表示部分输出受打印精度限制，`unverified` 列出没有精确执行证据的声明项。缺证据时补查原档，不能把 `partial` 当作已核实全部参数。自旋初值一致也不能证明末态磁序。
+
+`output_agreement` 只记录两份输出间相符的未声明项。打印舍入影响 EDIFFG 时，查 `force_threshold_source`。例如 INCAR 的 -0.046 被输出为 -.5E-01，仍按更精确的 0.046 eV/Å 核对，0.048 eV/Å 不达标。项目解析给出的 `frequency_child_source` 还须通过位移方向审查后才能使用。
+
 方法名与版本必须非空，`method_profile_source=caller_declared` 只表示用户声明。省略活动力阈值时从有限负 EDIFFG 派生，优先取 OUTCAR，缺失时查 INCAR，核对 `force_threshold_source`。两者冲突须查实际输入。弛豫时可选 XML 稳定但截断或缺末能，检查 warnings 和独立 OUTCAR 证据。必需 XML、读时改变、与末态能量冲突仍阻断。结果可读性见 `result_readable`，原物种资格另看 `original_species_status`。未声明键或氢归属时 `retain_original_label` 为 null，发生已声明断键或迁氢则为 false，须按实际物种重新审查。
 
 ```json mcp=chem_compute_project_vasp_assess case=tilted_relax

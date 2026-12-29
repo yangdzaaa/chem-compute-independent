@@ -17,6 +17,7 @@ from chem_compute_core.runtime_support import quote_linux
 
 from chem_compute_vasp.endpoint_identity import classify_endpoint
 from chem_compute_vasp.endpoint_identity import parent_geometry as check_parent_geometry
+from chem_compute_vasp.execution_settings import OutcarSettings, XmlSettings
 from chem_compute_vasp.input_validation import (
     check_relax,
     check_static,
@@ -254,10 +255,22 @@ def _electronic_inputs(contents: dict[str, bytes], arguments: Any, incar: Any, s
     return observed
 
 
+def _setting_text(value: object) -> str:
+    # Pymatgen represents noncollinear MAGMOM as one xyz list per atom.
+    if isinstance(value, (list, tuple)):
+        return " ".join(_setting_text(item) for item in value)
+    return str(value)
+
+
+def _method_conflicts(summary: dict[str, Any]) -> list[str]:
+    conflicts = summary.get("method_check", {}).get("conflicts", ())
+    return sorted({"effective_setting_mismatch:" + item["tag"] for item in conflicts})
+
+
 def _native_method_observation(workdir: Path, family: str, prepared: dict[str, Any], summary: dict[str, Any],
                                contents: dict[str, bytes], *, scientific_spec: dict[str, Any] | None = None) -> dict[str, Any]:
     """Report evidence for a single run without assigning series or scientific qualification."""
-    blockers: list[str] = []
+    blockers = _method_conflicts(summary)
     result: dict[str, Any] = {
         "task_family": family, "blockers": blockers, "qualification_ceiling": "not_qualified",
     }
@@ -284,13 +297,12 @@ def _native_method_observation(workdir: Path, family: str, prepared: dict[str, A
     elif contents.get("OUTCAR"):
         from chem_compute_vasp.calculation_analysis import compare_outcar_method
 
-        tags = {key: " ".join(map(str, value)) if isinstance(value, list) else str(value)
-                for key, value in incar.items()}
+        tags = {key: _setting_text(value) for key, value in incar.items()}
         readback: dict[str, Any] = {"details": {}, "blockers": [], "warnings": []}
         with TextIOWrapper(BytesIO(contents["OUTCAR"]), errors="replace") as lines:
             compare_outcar_method(lines, tags, readback)
         result.update(readback["details"], method_readback_warnings=readback["warnings"])
-        blockers.extend(readback["blockers"])
+        blockers.extend(item for item in readback["blockers"] if item not in blockers)
         if charge := prepared.get("defect_charge_evidence"):
             nelect = result["effective_settings"].get("NELECT")
             if nelect is None or not math.isclose(float(nelect), charge["expected_nelect"], abs_tol=1e-6):
@@ -408,7 +420,7 @@ def _static_parent_observation(prepared: dict[str, Any], contents: dict[str, byt
     )
 
     parent = prepared["parent_geometry"]
-    blockers = []
+    blockers = _method_conflicts(summary)
     step = dict(summary.get("final_ionic_step") or {})
     if not contents.get("OUTCAR") or not contents.get("POSCAR") or not step.get("force_table_is_final"):
         blockers.append("static_parent_final_force_geometry_unavailable")
@@ -423,8 +435,7 @@ def _static_parent_observation(prepared: dict[str, Any], contents: dict[str, byt
             blockers.extend(_check_relaxation_geometry(
                 dict(summary["final_ionic_step"]), initial, final.decode("utf-8"), allow_cell_change=False))
         readback: dict[str, Any] = {"details": {}, "blockers": [], "warnings": []}
-        tags = {key: " ".join(map(str, value)) if isinstance(value, list) else str(value)
-                for key, value in prepared["incar_tags"].items()}
+        tags = {key: _setting_text(value) for key, value in prepared["incar_tags"].items()}
         with TextIOWrapper(BytesIO(contents["OUTCAR"]), errors="replace") as lines:
             compare_outcar_method(lines, tags, readback)
         blockers.extend(readback["blockers"])
@@ -700,16 +711,27 @@ class VaspProjectEngine(NativeProjectEngine):
 
     def parse(self, workdir: Path, arguments: Any) -> Any:
         contents = arguments.get("_analysis_bytes") or {}
-        package = parse_vasp_real_output_directory(VaspRealOutputDirectoryRequest(
-            task_id=arguments["task_id"], run_label=workdir.name, output_directory=str(workdir)), contents=contents)
-        payload = package.model_dump(mode="json")
         family = _project_family(arguments)
         prepared = (arguments.get("_project_preparation_plan") or {}).get("check", {})
         bound_static = family == "static" and bool(prepared.get("parent_geometry"))
+        log = OutcarSettings()
+        review = (
+            family in _RELAXATION_FAMILIES | _FREQUENCY_FAMILIES | {"static", "dos", "band"}
+            and bool(contents.get("OUTCAR")) and bool(prepared.get("incar_tags"))
+        )
+        xml = XmlSettings()
+        package = parse_vasp_real_output_directory(
+            VaspRealOutputDirectoryRequest(
+                task_id=arguments["task_id"], run_label=workdir.name, output_directory=str(workdir),
+            ),
+            contents=contents, method_out=xml if review else None,
+        )
+        payload = package.model_dump(mode="json")
         summary = stream_outcar_summary(
             workdir / "OUTCAR", poscar_path=workdir / "POSCAR", contents=contents.get("OUTCAR"),
             capture_relaxation_step=(family in _RELAXATION_FAMILIES or bound_static) and bool(contents.get("OUTCAR")),
             capture_initial_geometry=family in _FREQUENCY_FAMILIES and bool(prepared.get("parent_geometry")),
+            observe=log.consume if review else None,
         )
         scalars = project_endpoint_scalars(
             summary, prepared_settings=prepared.get("incar_tags") if family in _FREQUENCY_FAMILIES else None,
@@ -718,6 +740,12 @@ class VaspProjectEngine(NativeProjectEngine):
             "convergence": payload["parsed_result"]["data"].get("convergence_summary"),
             "scientific_warnings": list(payload.get("parser_quality_gate", {}).get("blockers") or []),
             "qualification_ceiling": "not_qualified"}
+        if review:
+            from chem_compute_vasp.calculation_analysis import check_executed_method
+
+            tags = {key: _setting_text(value) for key, value in prepared["incar_tags"].items()}
+            summary["method_check"] = check_executed_method(tags, log, summary["ionic_settings"], xml.snapshot())
+            analysis["scientific_warnings"].extend(_method_conflicts(summary))
         if analysis.get("scalar_scope") == "finite_difference_series":
             analysis["scientific_warnings"].append("vasp_finite_difference_no_endpoint")
         if family not in {"static", "band", "dos", "charge_post", "bader", "elf", "locpot"}:
@@ -732,6 +760,8 @@ class VaspProjectEngine(NativeProjectEngine):
                 )
         if bound_static:
             analysis["parent_geometry_observation"] = _static_parent_observation(prepared, contents, summary)
+        if review:
+            analysis["method_check"] = summary.pop("method_check")
         summary.pop("initial_geometry", None)
         if step := summary.get("final_ionic_step"):
             step.pop("positions_ang", None)
