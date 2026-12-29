@@ -101,6 +101,14 @@ def compare_spin_seeds(
     workdirs: Sequence[Path], indices: Sequence[int], tolerance_ev: float
 ) -> dict[str, Any]:
     """Compare fixed-geometry collinear spin starts. Keep all solutions and failures."""
+    return _compare_spin_seeds(workdirs, indices, tolerance_ev, retained=None)
+
+
+def _compare_spin_seeds(
+    workdirs: Sequence[Path], indices: Sequence[int], tolerance_ev: float, *,
+    retained: Mapping[Path, Mapping[str, str]] | None,
+) -> dict[str, Any]:
+    """The project adapter alone supplies current, independently verified file identities."""
     from pymatgen.io.vasp.inputs import Incar
 
     from chem_compute_vasp.calculation_analysis import (
@@ -127,8 +135,12 @@ def compare_spin_seeds(
         rows.append(entry)
         fingerprints.append({})
         try:
-            poscar = (directory / "POSCAR").read_text()
-            raw = (directory / "INCAR").read_text()
+            bound = retained[directory] if retained is not None else None
+            structure = (directory / "POSCAR").read_bytes()
+            incar = (directory / "INCAR").read_bytes()
+            poscar, raw = structure.decode(), incar.decode()
+            if bound is not None and hashlib.sha256(incar).hexdigest() != bound["INCAR"]:
+                raise ValueError("project_spin_input_mismatch")
             duplicates: set[str] = set()
             declared = incar_values(raw, conflicts=duplicates)
             if issue := magmom_blocker(declared, len(poscar_mask_text(poscar))):
@@ -137,16 +149,24 @@ def compare_spin_seeds(
             entry["seed_mu_b"] = settings.pop("MAGMOM", None)
             settings.pop("SYSTEM", None)
             fingerprints[-1] = dict(settings)
-            hashes: dict[str, str] = {}
+            hashes = {"POSCAR": hashlib.sha256(structure).hexdigest()}
             entry["input_sha256"] = hashes
-            for name in ("POSCAR", "KPOINTS", "POTCAR"):
+            for name in ("KPOINTS", "POTCAR"):
                 path = directory / name
+                if bound is not None and name == "POTCAR" and not path.is_symlink() and not path.exists():
+                    hashes[name] = bound[name]
+                    entry["potential_source"] = "retained_remote_preparation"
+                    continue
                 if not path.is_file() or path.stat().st_size == 0:
                     entry.setdefault("unavailable_inputs", []).append(name)
                     blocked.append("input_identity_incomplete")
                     continue
                 with path.open("rb") as source:
                     hashes[name] = hashlib.file_digest(source, "sha256").hexdigest()
+            if bound is not None:
+                if any(hashes.get(name) != bound[name] for name in ("POSCAR", "KPOINTS", "POTCAR")):
+                    raise ValueError("project_spin_input_mismatch")
+                entry.setdefault("potential_source", "verified_local_file")
             if (
                 settings.get("ISPIN") != 2
                 or settings.get("LSORBIT")
@@ -184,10 +204,29 @@ def compare_spin_seeds(
             )
             review, xml = local_comparison_records(directory, summary)
             entry["terminal_energy_review"] = review
+            if bound is not None and (
+                summary.get("source_sha256") != bound["OUTCAR"]
+                or review.get("oszicar_sha256") != bound["OSZICAR"]
+                or review.get("vasprun_sha256") != bound["vasprun.xml"]
+                or xml is None
+                or xml.get("energy_sigma0_ev") is None
+                or xml.get("free_energy_ev") is None
+            ):
+                raise ValueError("project_spin_output_incomplete_or_mismatched")
             method = check_executed_method(declared, log, summary["ionic_settings"], xml, duplicate_keys=duplicates)
             entry["method_check"] = method
             if review["blockers"] or method["conflicts"]:
                 raise ValueError("inconsistent_static_output_evidence")
+            if bound is not None:
+                entry["kpoints"] = health["kpoints"]
+                if health["kpoints"]["status"] != "consistent":
+                    raise ValueError("project_spin_mesh_not_verified")
+                # Matching files cannot establish a MAGMOM control if the state
+                # was initialized from a previous wavefunction or charge density.
+                if settings.get("ISTART") != 0 or settings.get("ICHARG") != 2:
+                    raise ValueError("project_spin_fresh_start_required")
+                if method["status"] != "matched":
+                    raise ValueError("project_spin_method_not_verified")
             step = summary["final_ionic_step"]
             if len(entry["seed_mu_b"]) != summary["force_row_count"] or _check_relaxation_geometry(
                 step, poscar, poscar, allow_cell_change=False
@@ -229,6 +268,17 @@ def compare_spin_seeds(
         "scope": "static collinear runs, identical POSCAR/KPOINTS/POTCAR and settings except SYSTEM and MAGMOM",
         "near_degeneracy_ev": tolerance_ev,
         "indices_1based": list(indices),
+        "wavefunction_stability": "not_evaluated",
+        "sites_in_run_order": {
+            str(i): {
+                "seed_mu_b": [
+                    row["seed_mu_b"][i - 1] if 0 < i <= len(row.get("seed_mu_b") or []) else None
+                    for row in rows
+                ],
+                "final_projected_mu_b": [(row.get("sites_mu_b") or {}).get(str(i)) for row in rows],
+            }
+            for i in indices
+        },
         "differences_in_run_order": differences,
         "attribution": "mixed_or_incomplete" if blocked else "fixed_geometry_seed_control",
         "runs": rows,

@@ -135,6 +135,14 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 {"server":"vasp","tool":"vasp_soc_magnetism_check","arguments":{"workdir":"/path/to/up","spin_comparison":{"other_workdirs":["/path/to/down"],"fragment_indices_1based":[2],"near_degeneracy_ev":0.002}}}
 ```
 
+本地模式需要各目录的 POTCAR。远端静态任务未下载许可文件时，在同一项目中按 `workdir`、`other_workdirs` 的顺序显式绑定任务。使用准备回执的 `task_card.input_revision`、提交作业号和**回收后**的 `calculation_id`，替换下例占位值。用实际绝对目录。项目记录必须确认作业终态，且准备的 INCAR、POSCAR、KPOINTS 和远端 POTCAR 摘要与该次任务一致。需有同次校验回收的 OUTCAR、OSZICAR、vasprun.xml 及目录中存在的 CONTCAR。工具不接收自填摘要，已有本地 POTCAR 也必须匹配。
+
+```json mcp=vasp_soc_magnetism_check case=project_seeds
+{"server":"vasp","tool":"vasp_soc_magnetism_check","arguments":{"workdir":"/path/to/project/up","spin_comparison":{"other_workdirs":["/path/to/project/down"],"fragment_indices_1based":[1,2],"near_degeneracy_ev":0.001,"project_binding":{"project_root":"/path/to/project","tasks":[{"task_id":"seed-up","job_id":"101","input_revision":1,"calculation_id":"calculation.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},{"task_id":"seed-down","job_id":"102","input_revision":1,"calculation_id":"calculation.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}}}}
+```
+
+项目绑定模式用于明确从原子电荷启动的共线静态对照（`ISTART=0`、`ICHARG=2`）。要求输出能核对规则网格、磁矩初猜和方法参数。续读既有波函数或电荷密度时还需另核初态来源。只在 `status=compared` 时比较各解相对最低值的 `delta_energy_ev`。按 `sites_in_run_order` 对照初猜与末态逐原子投影，近简并或投影相近均不能证明波函数稳定或唯一。遇到 `not_evaluated` 先核对最新任务版本与目录，必要时重收同一作业的配套输出。若网格、几何、势或其余参数不同，分组复查，不能将差别归因于初猜。
+
 For static SOC comparisons, provide a common parent and subdirectories with the same structure, k mesh, potentials and method. Only SAXIS may vary. Inspect `retry_labels` and each row's blocker. Recover a single complete, stable OUTCAR per direction and correct any method mismatch before repeating. The relative TOTEN values in meV/cell describe the requested axes. Confirm final moment directions independently before interpreting magnetic anisotropy.
 
 ```json mcp=vasp_soc_magnetism_check case=static_axes
