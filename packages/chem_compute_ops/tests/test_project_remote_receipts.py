@@ -31,6 +31,8 @@ from .test_project_application import prepare_gaussian
     {"status": "completed", "stdout": "123", "exit_code": 0, "stderr": "sbatch: error: failed"},
     {"status": "failed", "stdout": "", "exit_code": 69, "scheduler_request_sent": True,
      "stderr": "CHEM_COMPUTE_SUBMIT_BLOCKED:project_concurrency_limit_reached"},
+    {"status": "failed", "stdout": "", "exit_code": 69, "failure_class": "timeout",
+     "stderr": "CHEM_COMPUTE_SUBMIT_BLOCKED:project_concurrency_limit_reached"},
     {"status": "failed", "stdout": "", "exit_code": 69,
      "stderr": "sbatch: error: failed\nCHEM_COMPUTE_SUBMIT_BLOCKED:project_concurrency_limit_reached"},
     {"status": "completed", "stdout": "123", "exit_code": 1},

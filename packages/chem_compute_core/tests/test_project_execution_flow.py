@@ -937,7 +937,10 @@ def test_project_status_includes_observed_job_progress(project, monkeypatch):
     assert result["details"]["progress"]["electronic_steps"] == 7
 
 
-@pytest.mark.parametrize("fault", ["timeout", "id_mismatch", "not_accepted", "receipt_missing"])
+@pytest.mark.parametrize("fault", [
+    "timeout", "id_mismatch", "not_accepted", "receipt_missing", "wrong_target", "transport_exit",
+    "transport_job", "rejected_stderr", "transport_refused", "status_conflict", "wrong_stdout",
+])
 def test_engine_submit_exception_is_recorded_and_cannot_be_blindly_retried(project, monkeypatch, fault):
     server, args, evidence = project
     from servers import authorization, vasp_submission
@@ -961,7 +964,25 @@ def test_engine_submit_exception_is_recorded_and_cannot_be_blindly_retried(proje
             raise TimeoutError("no response")
         if fault == "receipt_missing":
             return None
-        conflict = {"scheduler_job_id": "124"} if fault == "id_mismatch" else {"scheduler_accepted": False}
+        transport = {"status": "completed"}
+        process = {"status": "completed", "exit_code": 0, "transport_receipt": transport}
+        conflict = {"execution": process}
+        if fault == "wrong_target":
+            transport["target"] = "unrelated.invalid"
+        elif fault == "transport_exit":
+            transport["exit_code"] = 1
+        elif fault == "transport_job":
+            transport["job_id"] = "124"
+        elif fault == "transport_refused":
+            transport["scheduler_accepted"] = False
+        elif fault == "rejected_stderr":
+            process["stderr"] = "sbatch: error: request rejected"
+        elif fault == "wrong_stdout":
+            process["stdout"] = "124\n"
+        elif fault == "status_conflict":
+            conflict["status"] = "failed"
+        else:
+            conflict = {"scheduler_job_id": "124"} if fault == "id_mismatch" else {"scheduler_accepted": False}
         return {"status": "submitted", "job_id": "123", "submission_attempted": True,
                 "submission_performed": True, **conflict}
 
@@ -985,3 +1006,36 @@ def test_engine_submit_exception_is_recorded_and_cannot_be_blindly_retried(proje
         assert set(result["details"]["submission"]["unconfirmed_job_ids"]) == {"123", "124"}
     retry = server.chem_compute_project_submit({**args, "execute": True})
     assert retry["next_action"] == "reconcile" and len(attempts) == 1
+
+
+@pytest.mark.parametrize("handle", [{"scheduler_job_id": "123"}, {"job_ids": ["123"]}])
+@pytest.mark.parametrize("persistence", ["saved", "unknown", "failed"])
+def test_single_scheduler_alias_survives_audit_and_reopen(project, monkeypatch, handle, persistence):
+    server, args, evidence = project
+    from servers import authorization, vasp_submission
+
+    authorization.authorization_create_project_lease({
+        **args, "resource_budget": "nodes<=1; ntasks<=2", "walltime_budget": "00:02:00",
+        "ttl_seconds": 600, "engines": ["vasp"], "allowed_operations": ["submit"],
+    })
+    attempts = []
+
+    def submit(_):
+        attempts.append(True)
+        return {"status": "submitted", **handle, "submission_performed": True,
+                "submission_attempted": True, "persistence_status": persistence}
+
+    monkeypatch.setattr(vasp_submission, "submit_vasp_job", submit)
+    request = {**args, "execute": True, "background_monitor": False}
+    result = server.chem_compute_project_submit(request)
+    assert result["scheduler_accepted"] is True and result["job_id"] == "123"
+    records = [json.loads(line) for path in evidence.rglob("*.jsonl") for line in path.read_text().splitlines()]
+    assert [r.get("job_id") for r in records if r["status"] == "submitted"] == ["123"]
+    assert result["persistence_status"] == persistence
+    retry = server.chem_compute_project_submit(request)
+    assert len(attempts) == 1
+    if persistence == "saved":
+        assert retry["next_action"] == "monitor"
+    else:
+        assert result["retry_permitted"] is False
+        assert result["next_action"] == retry["next_action"] == "reconcile"

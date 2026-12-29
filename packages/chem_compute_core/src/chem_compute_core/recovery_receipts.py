@@ -16,7 +16,7 @@ def submission_requires_reconciliation(reply: Mapping[str, object], status: str)
     """Interpret ambiguous submission receipts consistently for retries and batches."""
     blockers = reply.get("blockers")
     return (
-        reply.get("persistence_status") == "failed" or reply.get("next_action") == "reconcile"
+        reply.get("persistence_status") in ("failed", "unknown") or reply.get("next_action") == "reconcile"
         or bool(reply.get("submission_uncertain"))
         or status in {"unknown", "uncertain", "submission_uncertain", "submission_result_unknown"}
         or reply.get("scheduler_submit_outcome_known") is False

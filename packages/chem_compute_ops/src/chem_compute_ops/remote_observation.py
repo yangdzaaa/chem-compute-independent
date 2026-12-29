@@ -244,6 +244,9 @@ def scheduler_transport_matches(receipt: JsonDict, target: str | None = None) ->
         return False
     if "transport_receipt" in receipt and (
         transport.get("status") != receipt.get("status")
+        or ("exit_code" in transport and (
+            type(transport["exit_code"]) is not int or transport["exit_code"] != receipt.get("exit_code")
+        ))
         or any(transport.get(k) for k in ("stdout_truncated", "stderr_truncated", "timed_out"))
     ):
         return False
@@ -275,8 +278,9 @@ def submission_guard_rejection(result: JsonDict, target: str | None = None) -> s
     if (
         type(result.get("exit_code")) is int and result["exit_code"] == 69 and result.get("status") == "failed"
         and not str(result.get("stdout") or "").strip()
-        and not any(result.get(k) for k in ("timed_out", "stderr_truncated", "stdout_truncated",
-                                           "blockers", "failure_class"))
+        # The SSH wrapper classifies the guard's intentional exit 69 as nonzero_exit.
+        and result.get("failure_class") in (None, "", "nonzero_exit")
+        and not any(result.get(k) for k in ("timed_out", "stderr_truncated", "stdout_truncated", "blockers"))
         and not dispatch_may_have_started(result)
         and scheduler_transport_matches(result, target)
         and (match := re.fullmatch(
@@ -322,28 +326,60 @@ def submission_identity_conflict(receipt: JsonDict, job_id: str, *, reused: bool
     return False
 
 
-def submission_acknowledged(job_id: str, *receipts: JsonDict, reused: bool = False) -> bool:
+def _scheduler_output_conflict(receipt: JsonDict, job_id: str) -> bool:
+    stdout = str(receipt.get("stdout") or "").strip()
+    stderr = str(receipt.get("stderr") or "")
+    seen = False
+    for line in stdout.splitlines():
+        text = line.strip()
+        match = re.fullmatch(
+            rf"(?:(?:sbatch:[ \t]+)?Submitted batch job[ \t]+)?({SLURM_JOB_NUMBER}){SLURM_CLUSTER_SUFFIX}",
+            text,
+        )
+        if match:
+            if seen or match.group(1) != job_id:
+                return True
+            seen = True
+        elif "Submitted batch job" in text:
+            return True
+        elif re.fullmatch(r"[0-9]+(?:\.[A-Za-z0-9_-]+)+", text):
+            if seen or text != job_id:
+                return True
+            seen = True
+    # Shell banners and scheduler warnings are allowed, explicit rejections are not.
+    return "Submitted batch job" in stderr or bool(re.search(
+        r"^\s*(?:CHEM_COMPUTE_SUBMIT_BLOCKED:|(?:sbatch|qsub):\s*(?:error|fatal|"
+        r"batch job submission failed|submit error|job rejected|unknown queue|unauthorized|permission denied)\b)",
+        stdout + "\n" + stderr, re.I | re.M,
+    ))
+
+
+def submission_acknowledged(
+    job_id: str, *receipts: JsonDict, reused: bool = False, target: str | None = None,
+) -> bool:
     """Check envelope and transport identities before recording a job or attaching its monitor."""
     for receipt in receipts:
-        if submission_identity_conflict(receipt, job_id, reused=reused):
-            return False
         if receipt.get("call_status") == "error" or receipt.get("target_call_status") == "error":
             return False
         reasons = receipt.get("blockers")
         if isinstance(reasons, (tuple, list)) and "scheduler_receipt_unconfirmed" in reasons:
             return False
-        for key in ("execution", "execution_summary"):
-            process = receipt.get(key)
+        for process in (receipt, receipt.get("execution"), receipt.get("execution_summary")):
             if not isinstance(process, dict):
                 continue
-            if (submission_identity_conflict(process, job_id, reused=reused)
-                    or process.get("status") in ("failed", "timeout", "unknown", "blocked")
-                    or process.get("failure_class")):
+            if not scheduler_transport_matches(process, target):
                 return False
-            stdout = str(process.get("stdout") or "").strip()
-            match = re.fullmatch(rf"(?:Submitted batch job )?({SLURM_JOB_NUMBER}){SLURM_CLUSTER_SUFFIX}", stdout)
-            if (match and match.group(1) != job_id) or (not match and "Submitted batch job" in stdout):
-                return False
+            transport = process.get("transport_receipt") or {}
+            target = target or process.get("target") or transport.get("target")
+            for part in (process, transport):
+                if not part:
+                    continue
+                if (submission_identity_conflict(part, job_id, reused=reused)
+                        or (not reused and str(part.get("status", "")).strip().lower() in {
+                            "failed", "timeout", "unknown", "error", "blocked", "block", "denied",
+                        })
+                        or part.get("failure_class") or _scheduler_output_conflict(part, job_id)):
+                    return False
     return True
 
 
@@ -351,23 +387,11 @@ def scheduler_receipt_conflict(receipt: JsonDict, job_id: str | None, target: st
     """Check corroboration of one job. Never promote a metadata-only ID."""
     if not job_id or submission_requires_reconciliation(receipt, "submitted"):
         return True
-    if not scheduler_transport_matches(receipt, target):
+    if str(receipt.get("persistence_status")).strip().lower() in {"failed", "unknown"}:
         return True
-    if str(receipt.get("persistence_status")).strip().lower() == "failed":
-        return True
-    if submission_identity_conflict(receipt, job_id):
-        return True
-    if any(receipt.get(k) for k in ("retry_permitted", "resubmission_permitted",
-                                    "recording_error", "blockers", "failure_class")):
-        return True
-    # A login shell or a site wrapper can print warnings alongside a valid
-    # receipt. Explicit scheduler failures or a second acknowledgement differ.
-    stderr = str(receipt.get("stderr") or "")
-    return "Submitted batch job" in stderr or bool(re.search(
-        r"^\s*(?:CHEM_COMPUTE_SUBMIT_BLOCKED:|(?:sbatch|qsub):\s*(?:error|fatal|"
-        r"batch job submission failed|submit error|job rejected|unknown queue|unauthorized|permission denied)\b)",
-        str(receipt.get("stdout") or "") + "\n" + stderr, re.I | re.M,
-    ))
+    return not submission_acknowledged(job_id, receipt, target=target) or any(
+        receipt.get(k) for k in ("retry_permitted", "resubmission_permitted", "recording_error", "blockers")
+    )
 
 
 def valid_scheduler_job_id(value: object, *, pbs: bool = False) -> bool:

@@ -268,9 +268,9 @@ def test_effective_memory_reaches_authorization_before_dispatch(submission_case,
     monkeypatch.setattr(gaussian, "validate_gaussian_authorization", deny)
     resources = dict(ntasks=1, slurm_allocated_cpus=4, gaussian_nprocshared=2, mem_per_cpu="256M")
     result = gaussian.remote_submit_canonical_gaussian_task(
-        dict(workdir="/isolated", project_lease_path="fixture", resources=resources)
+        dict(workdir="/isolated", project_lease_path="fixture", project_operation="submit", resources=resources)
     )
-    assert result["status"] == "BLOCK"
+    assert result["status"] == "BLOCK" and result["authorization"]["blockers"] == ["test-stop"]
     assert observed[1]["ntasks"] == 4 and float(observed[1]["mem"].removesuffix("M")) == 1024
     assert resources["ntasks"] == 1 and "mem" not in resources
 

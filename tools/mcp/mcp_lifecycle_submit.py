@@ -202,7 +202,9 @@ def chem_compute_real_run_submit(arguments: JsonDict) -> JsonDict:
     if simulated:
         scheduler_submit_attempted = scheduler_submitted = False
     elif scheduler_submitted and job_id is not None:
-        scheduler_submitted = submission_acknowledged(job_id, result, submitted)
+        scheduler_submitted = submission_acknowledged(
+            job_id, result, submitted, target=optional_string(target_args.get("target")),
+        )
     submission_result_unknown = scheduler_submit_attempted and not scheduler_submitted
     blocked = lifecycle_target_result_is_blocking(
         call_status=delegated.get("call_status"),

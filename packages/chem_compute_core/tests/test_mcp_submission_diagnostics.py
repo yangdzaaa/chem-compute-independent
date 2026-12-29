@@ -39,6 +39,13 @@ from test_mcp_router_receipt_integrity import _facade
     ({"status": "submitted", "job_id": "72", "scheduler_job_id": "73"}, "partial"),
     ({"status": "completed", "job_id": "72", "stdout": "Submitted batch job 73\n"}, "partial"),
     ({"status": "completed", "job_id": "72", "stdout": "Submitted batch job 72\n"}, "ok"),
+    ({"status": "submitted", "job_id": "72", "persistence_status": "unknown"}, "partial"),
+    ({"status": "submitted", "job_id": "72", "execution": {"stderr": "sbatch: error: rejected"}}, "partial"),
+    ({"status": "submitted", "job_id": "72", "execution": {"stdout": "73\n"}}, "partial"),
+    ({"status": "submitted", "job_id": "72", "execution": {"stderr": "sbatch: warning: test"}}, "ok"),
+    ({"status": "submitted", "job_id": "72", "target": "one.invalid", "execution": {
+        "status": "completed", "transport_receipt": {"target": "two.invalid", "status": "completed"},
+    }}, "partial"),
     ({"status": "submitted", "submission": {"execution_summary": {"exit_code": 1}}}, "failed"),
     ({"status": "submitted", "submission": {"execution": {"status": "failed"}}}, "failed"),
     ({"status": "submitted", "execution": {"status": "completed", "exit_code": 0}}, "ok"),

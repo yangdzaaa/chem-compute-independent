@@ -305,7 +305,7 @@ def test_prepared_bundle_reuses_snapshot_and_blocks_changed_script_at_submit(
         scheduler_calls.append(values)
         return {
             "status": "submitted", "job_id": str(12344 + len(scheduler_calls)),
-            "submission_performed": True,
+            "submission_attempted": True, "submission_performed": True,
         }
 
     monkeypatch.setattr(vasp_submission, "submit_job_script", submit)

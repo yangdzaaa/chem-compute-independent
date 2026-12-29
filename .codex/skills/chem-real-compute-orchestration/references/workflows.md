@@ -420,7 +420,7 @@ Acknowledgement is idempotent and removes handled events from pending delivery.
 If the worker exited unexpectedly, use `action="recover"` with the original
 monitor ID. A failed worker launch does not invalidate a submission receipt.
 
-提交时同时检查 `call_status`、`result_status` 和 `submission_diagnostics`。模拟回执不登记真实作业。作业号冲突、传输不完整或调度受理未确认时，`reported_job_ids` 和 `unconfirmed_job_ids` 仅供查询。遇到 `next_action=reconcile` 或 `retry_permitted=false`，先按目标、目录、用户和提交时间核对队列与计费，禁止盲目重投。已明确受理但附属记录写入失败时，保留作业号并补核记录。读取缓存还需检查 `source_status`、`source_result_status` 和 `source_diagnostics`。
+提交时同时检查 `call_status`、`result_status` 和 `submission_diagnostics`。模拟回执不登记真实作业。作业号、集群或退出码冲突，传输不完整或调度受理未确认时，`reported_job_ids` 和 `unconfirmed_job_ids` 仅供查询。遇到 `next_action=reconcile` 或 `retry_permitted=false`，先按目标、目录、用户和提交时间核对队列与计费，禁止盲目重投。已明确受理但 `persistence_status` 为 `failed` 或 `unknown` 时，保留作业号并补核记录，重新打开任务后仍需对账。读取缓存还需检查 `source_status`、`source_result_status` 和 `source_diagnostics`。
 
 For one bounded observation across a non-VASP project task, use
 `chem_compute_project_monitor`. It performs one scheduler or local-process

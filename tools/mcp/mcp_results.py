@@ -9,6 +9,7 @@ import uuid
 
 from chem_compute_core.recovery_receipts import submission_requires_reconciliation
 from chem_compute_core.stage_response import stage_response_from_payload
+from chem_compute_ops.remote_observation import submission_acknowledged
 from chem_mcp_shared import JsonDict
 from mcp_profiles import PROJECT_FACADE_CONTRACT_VERSION as PROJECT_FACADE_CONTRACT_VERSION
 
@@ -254,7 +255,9 @@ def _submit_evidence(sources: list[JsonDict]) -> JsonDict:
             "target_call_status", "target_result_status", "target_status", "next_action", "failure_reason",
         ):
             value = row.get(key)
-            if key == "persistence_status" and evidence.get(key) == "failed":
+            if key == "persistence_status" and (
+                evidence.get(key) == "failed" or (evidence.get(key) == "unknown" and value != "failed")
+            ):
                 continue
             if key in ("job_id", "scheduler_job_id") and type(value) is int:
                 value = str(value)
@@ -289,7 +292,8 @@ def submission_diagnostics(payload: JsonDict) -> JsonDict:
             sources.append({"execution_record_status": _domain_status(record),
                             "blockers": record.get("blockers"), "next_action": "reconcile"})
 
-    ids, conflict = _submit_ids(sources)
+    transports = [r["transport_receipt"] for r in sources if isinstance(r.get("transport_receipt"), dict)]
+    ids, conflict = _submit_ids(sources + transports)
 
     def issue(outcome: str, reason: str) -> JsonDict:
         evidence = dict(_submit_evidence(sources), result_status=outcome, reason=reason)
@@ -369,6 +373,17 @@ def submission_diagnostics(payload: JsonDict) -> JsonDict:
                 return issue("failed", "submit_nonzero_exit")
         if row.get("scheduler_accepted") is False and row.get("execution_site") != "local" and not reused:
             return issue("failed", "scheduler_not_accepted")
+    if len(ids) == 1 and not conflict and not any(r.get("batch_is_native_slurm_array") for r in rows):
+        job_id = next(iter(ids))
+        # A combined project display may repeat the same handle. Keep strict
+        # single-allocation checks for the underlying command and transport.
+        display_ids = payload.get("job_ids")
+        checked = sources
+        if (payload.get("action") == "submit" and isinstance(display_ids, list) and len(display_ids) > 1
+                and all(type(item) in (str, int) and str(item) == job_id for item in display_ids)):
+            checked = [{**payload, "job_ids": [job_id]}, *sources[1:]]
+        if not submission_acknowledged(job_id, *checked, reused=reused):
+            conflict = "unconfirmed_scheduler_receipt"
     if conflict:
         return issue("partial", conflict)
     return issue("partial", "submit_review") if pending else {}

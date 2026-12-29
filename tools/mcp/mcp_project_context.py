@@ -739,7 +739,7 @@ def _project_facade_projection(
                     status = raw_status
             extra_payload["scheduler_accepted"] = True
             extra_payload["submit_executed"] = not reused
-            if (job_context.get("persistence_status") == "failed" or job_context.get("recording_error")
+            if (job_context.get("persistence_status") in ("failed", "unknown") or job_context.get("recording_error")
                     or job_context.get("next_action") == "reconcile" or delegated.get("next_action") == "reconcile"):
                 extra_payload.update(next_action="reconcile", retry_permitted=False)
         else:

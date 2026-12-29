@@ -486,11 +486,23 @@ def _commit_execution_result(action: Any, hydrated: Any, result: dict[str, Any],
         outcome.update(output_identity={}, output_origin=None, parser_contract=None)
     if action == "submit":
         submission = (result.get("details") or {}).get("submission") or {}
+        persistence = "saved"
+        if hydrated.get("backend") != "local":
+            # Saving the task event does not repair a failed engine or lease receipt.
+            for layer in (result, submission):
+                audit = layer.get("execution_record")
+                if (layer.get("recording_error") or layer.get("persistence_status") == "failed"
+                        or (audit and (not isinstance(audit, dict) or audit.get("status") != "ok"))):
+                    persistence = "failed"
+                    break
+                if layer.get("persistence_status") == "unknown":
+                    persistence = "unknown"
         if submission.get("input_identity"):
             outcome["input_identity"] = submission["input_identity"]
         outcome["submission_uncertain"] = bool(
             result.get("submission_uncertain")
             or result.get("status") == "uncertain"
+            or (result.get("job_id") and persistence != "saved")
             or (submission.get("submission_attempted") and not result.get("job_id"))
         )
         if outcome["submission_uncertain"] and not result.get("job_id"):
@@ -579,14 +591,11 @@ def _commit_execution_result(action: Any, hydrated: Any, result: dict[str, Any],
             )
             result["blockers"] = [*(result.get("blockers") or []), str(exc)]
     if action == "submit" and hydrated.get("backend") != "local":
-        receipt = result.get("execution_record") or submission.get("execution_record") or {}
-        failed = bool(result.get("recording_error") or submission.get("recording_error")
-                      or receipt.get("status", "ok") != "ok")
-        result["persistence_status"] = "failed" if failed else "saved"
+        result["persistence_status"] = "failed" if result.get("recording_error") else persistence
         result["scheduler_request_sent"] = True if result.get("job_id") else (
             None if outcome["submission_uncertain"] else False
         )
-        if failed or outcome["submission_uncertain"]:
+        if result["persistence_status"] != "saved" or outcome["submission_uncertain"]:
             result.update(next_action="reconcile", retry_permitted=False)
     if result.get("local_run_id") and action in {"submit", "status", "monitor", "collect"}:
         if result.get("recording_error"):

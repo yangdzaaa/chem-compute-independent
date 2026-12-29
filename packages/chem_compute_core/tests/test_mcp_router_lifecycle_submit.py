@@ -40,7 +40,9 @@ def test_lifecycle_preflight_requires_explicit_success(monkeypatch, result):
     *[({"status": "submitted", "job_id": "381", **conflict}, "REVIEW", False, False)
       for conflict in ({"scheduler_accepted": False}, {"submission_uncertain": True},
                        {"job_ids": ["381", "382"]}, {"scheduler_job_id": "382"},
-                       {"scheduler_request_sent": False}, {"scheduler_submit_outcome_known": False})],
+                       {"scheduler_request_sent": False}, {"scheduler_submit_outcome_known": False},
+                       {"execution": {"status": "completed", "exit_code": 0,
+                                      "transport_receipt": {"status": "completed", "exit_code": 1}}})],
     ({"status": "REVIEW", "job_id": "381", "blockers": ["post_submit_verification_failed"]},
      "REVIEW", True, True),
     ({"status": "REVIEW", "blockers": ["scheduler_receipt_unconfirmed"],

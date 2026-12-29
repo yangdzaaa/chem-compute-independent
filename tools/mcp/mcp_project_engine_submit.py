@@ -168,13 +168,16 @@ def _project_facade_engine_submit(
         job_id = _project_submission_job_id(result)
         if (result.get("submission_performed") is True or result.get("status") == "submitted"
                 or result.get("job_id") or result.get("scheduler_job_id")) and (
-            not job_id or not submission_acknowledged(job_id, result)
+            not job_id or not submission_acknowledged(job_id, result, target=optional_string(arguments.get("target")))
         ):
             hints = unconfirmed_job_ids(result)
             result = {k: v for k, v in result.items() if k not in ("job_id", "scheduler_job_id", "job_ids")}
             result.update(status="uncertain", submission_attempted=True, submission_performed=False,
                           submission_uncertain=True, scheduler_accepted=None, retry_permitted=False,
                           next_action="reconcile", unconfirmed_job_ids=hints, can_submit=False)
+        elif job_id and (result.get("status") == "submitted" or result.get("submission_performed") is True):
+            # Write the same verified handle to both the lease and the task record.
+            result = {**result, "job_id": job_id, "submission_performed": True}
     if project_authorization is not None and not result.get("execution_record"):
         try:
             result["execution_record"] = record_project_execution(
