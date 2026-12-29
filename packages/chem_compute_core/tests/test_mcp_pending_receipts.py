@@ -97,6 +97,29 @@ def test_local_profile_requires_configuration_but_not_a_live_site_probe(tmp_path
         assert read["result"]["evidence"] == "unverified" and not read["result"]["live_probe_performed"]
 
 
+@pytest.mark.parametrize("executable", [True, False])
+def test_profile_reports_unusable_transport_without_running_the_client(tmp_path, executable):
+    case = skill_example(SKILL, "remote_cluster_profile", case="offline-site-binding", reference="methods.md")
+    case["arguments"]["remote_root"] = "/fixture/offline"
+    fake = tmp_path / "private-client"
+    fake.write_text("not an OpenSSH client")
+    if executable:
+        fake.chmod(0o700)
+    env = {
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_COMMAND_SSH": str(fake), "CHEM_REMOTE_PROJECT_ROOTS": "", "CHEM_REMOTE_PROJECT_ROOT": "",
+    }
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server, client_name="codex")
+        read = call_mcp_tool(server, CALL, case, 2)
+        assert read["call_status"] == "ok" and read["result_status"] == "blocked", read.get("error")
+        outcome = read["result"]
+        assert outcome["status"] == "needs_configuration" and outcome["configuration_error"] == "invalid_transport_profile"
+        assert "CHEM_COMPUTE_COMMAND_SSH" in str(outcome["required_configuration"])
+        assert not outcome["live_probe_performed"] and "runner_transport_profile" not in outcome
+        assert "private-client" not in json.dumps(outcome)
+
+
 def test_unavailable_phonon_input_keeps_reason_and_qualification(client, tmp_path):
     case = skill_example("chem-vasp-real-compute-runbook", "vasp_parse_phonon",
                          case="phonon_qha", reference="workflows.md")

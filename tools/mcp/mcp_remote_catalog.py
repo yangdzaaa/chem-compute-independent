@@ -94,7 +94,7 @@ def cluster_and_command_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_cluster_profile",
-            description="Return the selected transport profile with scheduler, module, and command hints from a matching historical audit only. No live probe.",
+            description="Check local configuration and return historical hints if available. Missing scope or an invalid transport profile returns needs_configuration. No live probe.",
             input_schema=object_schema(
                 {
                     "target": {"type": "string"},

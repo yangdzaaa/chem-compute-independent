@@ -136,7 +136,7 @@ def _status_diagnostics(value: object) -> tuple[str, ...]:
         return ()
     if _evidence_gap(value):
         return (
-            "reason", "failure_reason", "required_configuration", "configuration_error",
+            "reason", "failure_reason", "required_configuration", "configuration_error", "live_probe_performed",
             "missing", "missing_inputs", "missing_evidence",
             "unverified_evidence", "node_inventory", "mechanism", "mechanism_evidence",
             "gate_status", "scientific_gate_status", "publication_ready", "scientific_qualification_status",

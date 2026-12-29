@@ -40,6 +40,32 @@ def remote_cluster_profile(arguments: JsonDict | None = None) -> JsonDict:
                 "CHEM_REMOTE_PROJECT_ROOTS or CHEM_REMOTE_PROJECT_ROOT",
             ],
             "configuration_error": root_error,
+            "live_probe_performed": False,
+            "can_promote_to_success": False,
+        }
+    try:
+        runner_transport_profile = SshSlurmTransportProfile(
+            profile_id=f"{REMOTE_PROFILE_ID}.slurm",
+            ssh_target=effective_target,
+            remote_root=effective_root,
+            ssh_executable=local_command_path("ssh"),
+            allowed_commands=("sbatch", "squeue", "sstat", "sacct", "tail", "sha256sum", "scancel"),
+            connect_timeout_seconds=15,
+            command_timeout_seconds=120,
+            source_profile_ref=f"mcp.remote_cluster_profile:{REMOTE_PROFILE_ID}",
+        )
+    except ValueError:
+        # The explicit client can fail resolution before profile validation.
+        return {
+            "status": "needs_configuration",
+            "profile_id": REMOTE_PROFILE_ID,
+            "configuration_error": "invalid_transport_profile",
+            "required_configuration": [
+                "CHEM_COMPUTE_COMMAND_SSH must name an OpenSSH client (ssh or ssh.exe)",
+                "Use a valid SSH target and a bounded absolute remote_root",
+            ],
+            "remote_root": effective_root,
+            "live_probe_performed": False,
             "can_promote_to_success": False,
         }
     target_aliases = dict(REMOTE_TARGET_ALIASES)
@@ -95,24 +121,6 @@ def remote_cluster_profile(arguments: JsonDict | None = None) -> JsonDict:
         ]
         if command in audit_text
     ]
-    runner_transport_profile = SshSlurmTransportProfile(
-        profile_id=f"{REMOTE_PROFILE_ID}.slurm",
-        ssh_target=effective_target,
-        remote_root=effective_root,
-        ssh_executable=local_command_path("ssh"),
-        allowed_commands=(
-            "sbatch",
-            "squeue",
-            "sstat",
-            "sacct",
-            "tail",
-            "sha256sum",
-            "scancel",
-        ),
-        connect_timeout_seconds=15,
-        command_timeout_seconds=120,
-        source_profile_ref=f"mcp.remote_cluster_profile:{REMOTE_PROFILE_ID}",
-    )
     return {
         "status": "ok",
         "profile_id": REMOTE_PROFILE_ID,

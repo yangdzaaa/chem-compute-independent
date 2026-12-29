@@ -162,7 +162,7 @@ Expect `result_status="partial"`, `result.status="REVIEW"` and `required_refs_un
 
 When the requested operation reports `review`, `unavailable` or `needs_attention`, the business result is partial. Read the cause in `structuredContent` or follow the supplied cache call. On a successful cache read, check `result.source_status` for the original outcome. A missing optional observation, such as unavailable accounting, does not establish job failure. Reconcile `cancel_requested` and `cancel_unconfirmed` with the scheduler for the exact job before retrying. Neither confirms termination.
 
-The following local profile read checks a synthetic alias in an isolated environment without a default project root. It never opens an SSH connection.
+The following local profile read checks a synthetic alias in an isolated environment without a default project root. It never opens an SSH connection. For `invalid_transport_profile`, check the SSH target, absolute project root and the configured OpenSSH client before retrying the profile read. This result gives no information about running jobs.
 
 ```json mcp=remote_cluster_profile case=offline-site-binding
 {"server":"remote-cluster","tool":"remote_cluster_profile","arguments":{"target":"offline-fixture"},"fields":["remote_root","evidence","live_probe_performed"]}
