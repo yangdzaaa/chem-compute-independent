@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 
+from chem_compute_core.recovery_receipts import submission_requires_reconciliation
 from chem_compute_core.stage_response import stage_response_from_payload
 from chem_mcp_shared import JsonDict
 from mcp_profiles import PROJECT_FACADE_CONTRACT_VERSION as PROJECT_FACADE_CONTRACT_VERSION
@@ -29,17 +31,6 @@ def canonical_mcp_error(
         "details": dict(details or {}),
         "expected_fields": list(expected_fields or []),
     }
-
-
-def _submission_result(payload: JsonDict) -> JsonDict:
-    """Find the delegated receipt in a lifecycle or project submit response."""
-    if payload.get("action") != "submit":
-        return payload
-    details = payload.get("details")
-    if isinstance(details, dict) and isinstance(details.get("submission"), dict):
-        return details["submission"]
-    result = payload.get("result")
-    return result if isinstance(result, dict) else payload
 
 
 # These report a pending judgment or missing observation, not a handler
@@ -89,22 +80,18 @@ def pending_result(payload: object) -> bool:
 
 
 def mcp_business_result_status(payload: JsonDict) -> str:
+    issue = submission_diagnostics(payload)
+    return issue["result_status"] if issue else _domain_outcome(payload)
+
+
+def _domain_outcome(payload: JsonDict) -> str:
     raw_status = _domain_status(payload)
     if raw_status in _BLOCKED_EVALUATIONS or raw_status in {
         "block", "blocked", "denied", "needs_configuration", "retrieval_gate_empty",
         "retrieval_gate_blocked_unknown_slice", "ambiguous_frequency_source",
     }:
         return "blocked"
-    # A lifecycle REVIEW can wrap an unconfirmed submission or a failed
-    # readback of a job already accepted by the scheduler.
-    submission = _submission_result(payload)
-    target = ""
-    if payload.get("action") == "submit":
-        if raw_status in {"cancelled", "canceled"}:
-            return "failed"
-        nested_status = submission.get("status") if submission is not payload else None
-        target = str(nested_status or payload.get("target_result_status") or "").strip().lower()
-    blockers = submission.get("blockers")
+    blockers = payload.get("blockers")
     if raw_status in {
         "error",
         "fail",
@@ -126,11 +113,10 @@ def mcp_business_result_status(payload: JsonDict) -> str:
         "remote_unreachable",
         "permission_denied",
         "scheduler_mismatch",
-    } or target == "failed_after_submit":
+    }:
         return "failed"
     if (
         raw_status in _PENDING_RESULTS
-        or target in _PENDING_RESULTS
         or raw_status in {
             "timeout",
             "interrupted",
@@ -150,9 +136,6 @@ def mcp_business_result_status(payload: JsonDict) -> str:
         or payload.get("reconciliation_required_job_ids")
         or payload.get("submission_uncertain") is True
         or payload.get("scheduler_submit_outcome_known") is False
-        or target in {"submission_result_unknown", "uncertain"}
-        or submission.get("submission_uncertain") is True
-        or submission.get("scheduler_submit_outcome_known") is False
         or (isinstance(blockers, (list, tuple)) and "scheduler_receipt_unconfirmed" in blockers)
     ):
         return "partial"
@@ -175,6 +158,220 @@ def mcp_business_result_status(payload: JsonDict) -> str:
     if raw_status and raw_status != "unknown":
         return "ok"
     return "unknown"
+
+
+def _submit_receipts(payload: JsonDict) -> list[JsonDict]:
+    """Follow known submit contracts only. A monitor, job observation or preflight is independent."""
+    action = payload.get("action")
+    if action and action != "submit":
+        return []
+    status = _domain_status(payload)
+    if (status in {"planned", "preview", "dry_run", "dry-run", "prepared"}
+            or payload.get("source_mode") in ("preview", "dry_run", "dry-run")):
+        return []
+    if not (action == "submit" or status in {"submitted", "failed_after_submit", "submission_result_unknown"}
+            or payload.get("submission_performed") is True or payload.get("submission_attempted") is True
+            or payload.get("scheduler_submit_attempted") is True or payload.get("submission_uncertain") is True
+            or ("scheduler_request_sent" in payload and ("submission" in payload or "execution" in payload))):
+        return []
+    rows = [payload]
+    if action == "submit":
+        details = payload.get("details")
+        target = payload.get("result")
+        if isinstance(details, dict):
+            metadata = {key: details[key] for key in (
+                "target_status", "target_call_status", "target_result_status",
+            ) if key in details}
+            if metadata:
+                rows.append(metadata)
+            if isinstance(details.get("submission"), dict):
+                target = details["submission"]
+        if isinstance(target, dict):
+            rows.append(target)
+    target = rows[-1]
+    if target.get("submission_performed") is True and isinstance(target.get("result"), dict):
+        rows.append(target["result"])
+    return rows
+
+
+def _submit_processes(target: JsonDict) -> list[JsonDict]:
+    """A failed SSH process alone does not settle a missing scheduler acknowledgment."""
+    processes = []
+    for source in (target, target.get("submission")):
+        if isinstance(source, dict):
+            for key in ("execution", "execution_summary"):
+                if isinstance(source.get(key), dict):
+                    processes.append(source[key])
+    return processes
+
+
+def _submit_ids(rows: list[JsonDict]) -> tuple[set[str], str]:
+    from mcp_project_context import _project_submission_job_id
+
+    array = any(row.get("batch_is_native_slurm_array") is True for row in rows)
+    single = rows[0].get("action") == "submit" and any(
+        row.get("job_id") or row.get("scheduler_job_id") for row in rows
+    )
+    ids: set[str] = set()
+    for row in rows:
+        candidates = [row.get("job_id"), row.get("scheduler_job_id")]
+        job_ids = row.get("job_ids")
+        if not array and isinstance(job_ids, list) and (len(job_ids) == 1 or single):
+            candidates.extend(job_ids)
+        for value in candidates:
+            if value is None or value == "":
+                continue
+            job_id = _project_submission_job_id({"job_id": value})
+            if not job_id:
+                return ids, "invalid_submission_job_id"
+            ids.add(job_id)
+            if len(ids) > 1:
+                return ids, "submission_job_id_mismatch"
+        stdout = row.get("stdout")
+        if isinstance(stdout, str) and "Submitted batch job" in stdout:
+            from mcp_gaussian_contracts import parse_scheduler_submit_job_id
+
+            job = parse_scheduler_submit_job_id(stdout)
+            if not job or len(job) > 256:
+                return ids, "ambiguous_scheduler_receipt"
+            ids.add(job)
+    return ids, "submission_job_id_mismatch" if len(ids) > 1 else ""
+
+
+def _submit_evidence(sources: list[JsonDict]) -> JsonDict:
+    """Retain adverse facts even when a different layer reports its own success."""
+    evidence: JsonDict = {}
+    for row in sources:
+        blockers = row.get("blockers")
+        if isinstance(blockers, (tuple, list)) and blockers:
+            # Only machine-readable reasons; never include stderr, paths or the raw execution record.
+            evidence["blockers"] = [
+                b for b in blockers[:4] if isinstance(b, str) and re.fullmatch(r"[A-Za-z][\w.-]{0,63}", b)
+            ]
+            evidence["blockers_count"] = len(blockers)
+        for key in (
+            "job_id", "scheduler_job_id", "persistence_status", "execution_record_status",
+            "target_call_status", "target_result_status", "target_status", "next_action", "failure_reason",
+        ):
+            value = row.get(key)
+            if key == "persistence_status" and evidence.get(key) == "failed":
+                continue
+            if key in ("job_id", "scheduler_job_id") and type(value) is int:
+                value = str(value)
+            if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:+-]{0,95}", value):
+                evidence[key] = value
+        for key in (
+            "scheduler_request_sent", "scheduler_accepted", "scheduler_submit_outcome_known",
+            "scheduler_submission_confirmed", "retry_permitted", "resubmission_permitted",
+        ):
+            if isinstance(row.get(key), bool) and evidence.get(key) is not False:
+                evidence[key] = row[key]
+        for key in ("submission_uncertain", "timed_out", "stdout_truncated", "stderr_truncated"):
+            if isinstance(row.get(key), bool) and evidence.get(key) is not True:
+                evidence[key] = row[key]
+        if type(row.get("exit_code")) is int and not evidence.get("exit_code"):
+            evidence["exit_code"] = row["exit_code"]
+    return evidence
+
+
+def submission_diagnostics(payload: JsonDict) -> JsonDict:
+    """Separate a failed request from an accepted job whose receipt needs reconciliation."""
+    rows = _submit_receipts(payload)
+    if not rows:
+        return {}
+    processes = [process for row in rows for process in _submit_processes(row)]
+    sources = rows + processes
+    for row in rows:
+        # record_scheduler_outcome may return a failed or denied log write
+        # alongside a genuine scheduler ID. Keep the two outcomes separate.
+        record = row.get("execution_record")
+        if isinstance(record, dict) and _domain_outcome(record) in {"failed", "blocked"}:
+            sources.append({"execution_record_status": _domain_status(record),
+                            "blockers": record.get("blockers"), "next_action": "reconcile"})
+
+    ids, conflict = _submit_ids(sources)
+
+    def issue(outcome: str, reason: str) -> JsonDict:
+        evidence = dict(_submit_evidence(sources), result_status=outcome, reason=reason)
+        if len(rows) > 1 and rows[-1].get("status"):
+            evidence.setdefault("target_status", _domain_status(rows[-1])[:64])
+        # A rejection can coexist with apparent job output. Do not promote
+        # those IDs to confirmed handles or suggest a blind second dispatch.
+        conflicting_receipt = bool(conflict or (ids and outcome in {"failed", "blocked"}))
+        if ids and (conflicting_receipt or not (evidence.get("job_id") or evidence.get("scheduler_job_id"))):
+            evidence["reported_job_ids"] = sorted(ids)[:4]
+        if conflicting_receipt or (outcome == "partial" and reason != "submit_review"):
+            evidence.update(next_action="reconcile", retry_permitted=False)
+            if "resubmission_permitted" in evidence:
+                evidence["resubmission_permitted"] = False
+        return evidence
+
+    # Compact project receipts intentionally drop raw command output. Preserve
+    # a diagnosis derived from that output across previews and cache reads.
+    prior = payload.get("submission_diagnostics")
+    if (payload.get("contract_version") == PROJECT_FACADE_CONTRACT_VERSION and isinstance(prior, dict)
+            and prior.get("result_status") == payload.get("result_status") in ("failed", "partial", "blocked")
+            and isinstance(prior.get("reason"), str) and re.fullmatch(r"[a-z_]{1,64}", prior["reason"])):
+        sources.append(prior)
+        diagnostic = issue(prior["result_status"], prior["reason"])
+        if type(prior.get("blockers_count")) is int:
+            diagnostic["blockers_count"] = prior["blockers_count"]
+        reported = prior.get("reported_job_ids")
+        if isinstance(reported, list) and all(
+            isinstance(i, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:+-]{0,255}", i) for i in reported[:4]
+        ):
+            diagnostic["reported_job_ids"] = reported[:4]
+        return diagnostic
+
+    pending = False
+    uncertain = False
+    for row in rows:
+        status = _domain_status(row)
+        outcome = _domain_outcome(row)
+        if outcome in {"blocked", "failed"}:
+            return issue(outcome, "submission_status")
+        if (status in {"canceled", "cancelled"} or row.get("target_call_status") == "error"
+                or row.get("call_status") == "error"):
+            return issue("failed", "submission_call_failed")
+        for key in ("target_result_status", "target_status"):
+            if row.get(key):
+                target = _domain_outcome({"status": row[key]})
+                if str(row[key]).strip().lower() in {"canceled", "cancelled"}:
+                    return issue("failed", key)
+                if target in {"failed", "blocked"}:
+                    return issue(target, key)
+                uncertain |= submission_requires_reconciliation({}, str(row[key]).strip().lower())
+                pending |= target in {"partial", "unknown"}
+        pending |= outcome == "partial"
+
+    reused = payload.get("submission_reused") is True or _domain_status(payload) == "already_running"
+    if not reused and any(row.get("scheduler_request_sent") is False for row in sources):
+        return issue("blocked", "scheduler_request_not_sent")
+    for row in sources:
+        status = _domain_status(row)
+        if (uncertain or status in {"timeout", "interrupted"} or submission_requires_reconciliation({}, status)
+                or row.get("timed_out") or row.get("stdout_truncated") or row.get("stderr_truncated")
+                or (row.get("scheduler_submission_confirmed") is False
+                    and (row.get("scheduler_submit_attempted") is True or status == "submitted"))):
+            return issue("partial", "unconfirmed_scheduler_receipt")
+    if any(submission_requires_reconciliation(row, _domain_status(row)) or row.get("recording_error")
+           for row in sources):
+        return issue("partial", "submission_requires_reconciliation")
+    for process in processes:
+        outcome = _domain_outcome(process)
+        if outcome in {"blocked", "failed"}:
+            return issue(outcome, "submit_process_status")
+    for row in sources:
+        if "exit_code" in row:
+            if type(row["exit_code"]) is not int:
+                return issue("partial", "unverified_submit_exit")
+            if row["exit_code"] != 0:
+                return issue("failed", "submit_nonzero_exit")
+        if row.get("scheduler_accepted") is False and row.get("execution_site") != "local" and not reused:
+            return issue("failed", "scheduler_not_accepted")
+    if conflict:
+        return issue("partial", conflict)
+    return issue("partial", "submit_review") if pending else {}
 
 
 def mcp_invocation_envelope(
@@ -268,6 +465,13 @@ def _compact_vasp_submission_receipt(submission: JsonDict) -> JsonDict:
             "submission_attempted",
             "submission_performed",
             "submission_uncertain",
+            "scheduler_accepted",
+            "scheduler_request_sent",
+            "scheduler_submission_confirmed",
+            "scheduler_submit_attempted",
+            "exit_code",
+            "timed_out",
+            "persistence_status",
             "scheduler_job_id",
             "scheduler_submit_outcome_known",
             "resubmission_permitted",
@@ -292,6 +496,11 @@ def _compact_vasp_submission_receipt(submission: JsonDict) -> JsonDict:
         if key in submission
     }
     request = submission.get("request")
+    for process in _submit_processes(submission):
+        receipt["execution_summary"] = {key: process[key] for key in (
+            "status", "exit_code", "timed_out", "stdout_truncated", "stderr_truncated", "scheduler_accepted",
+            "scheduler_request_sent", "persistence_status", "scheduler_job_id", "submission_uncertain",
+        ) if key in process}
     if isinstance(request, dict) and "submission_locator" in request:
         receipt["request"] = {
             key: request[key] for key in ("request_id", "submission_locator", "submission_ref") if key in request
@@ -454,11 +663,12 @@ def _compact_project_receipt(payload: JsonDict) -> JsonDict:
     if payload.get("action") == "submit":
         # A reused job ID also occurs on failed terminal jobs and uncertain
         # submissions. Keep the recovery instructions in those receipts.
-        if mcp_business_result_status(payload) != "ok":
-            return dict(payload)
+        keep_evidence = mcp_business_result_status(payload) != "ok"
         reused = payload.get("submission_reused") is True
         if payload.get("job_id") and (status in {"submitted", "already_running"} or reused):
-            receipt = {key: payload[key] for key in ("status", "task_id", "job_id")}
+            receipt = dict(payload) if keep_evidence else {
+                key: payload[key] for key in ("status", "task_id", "job_id")
+            }
             submission = (payload.get("details") or {}).get("submission") or {}
             if payload.get("engine") == "vasp":
                 receipt.update({key: submission[key] for key in _VASP_NODE_SELECTION if key in submission})
@@ -466,24 +676,8 @@ def _compact_project_receipt(payload: JsonDict) -> JsonDict:
                 receipt.update({k: submission[k] for k in (
                     "submitted_script_sha256", "script_sha256", "input_sha256",
                 ) if k in submission})
-            if payload.get("persistence_status") == "failed" or payload.get("recording_error"):
-                receipt.update(
-                    {
-                        key: payload[key]
-                        for key in (
-                            "persistence_status",
-                            "recording_error",
-                            "scheduler_accepted",
-                            "scheduler_request_sent",
-                            "retry_permitted",
-                            "next_action",
-                            "run_id",
-                            "scheduler_terminal_confirmed",
-                            "task_record_ref",
-                        )
-                        if key in payload
-                    }
-                )
+            if keep_evidence:
+                return receipt
             if reused and status != "already_running":
                 receipt["submission_reused"] = True
             monitor = payload.get("background_monitor")
@@ -495,6 +689,8 @@ def _compact_project_receipt(payload: JsonDict) -> JsonDict:
                 if monitor.get("status") in {"failed", "skipped"} and isinstance(reason, str):
                     receipt["background_monitor"]["reason"] = reason.split("\n", 1)[0][:160]
             return receipt
+        if keep_evidence:
+            return dict(payload)
         if payload.get("engine") == "ml" and (
             (payload.get("execution_performed") and status in {"ok", "completed"})
             or (
@@ -523,6 +719,9 @@ def mcp_success_call_result(
 ) -> mcp_types.CallToolResult:
     project_receipt = _full_project_receipt if full_receipt else _compact_project_receipt
     structured_content = project_receipt(payload)
+    if diagnostics := submission_diagnostics(payload):
+        structured_content["result_status"] = diagnostics["result_status"]
+        structured_content["submission_diagnostics"] = diagnostics
     if payload.get("contract_version") == "chem.mcp.invocation.v1":
         result = payload.get("result")
         if isinstance(result, dict):
@@ -806,8 +1005,34 @@ def _compact_vasp_status_receipt(details: JsonDict) -> JsonDict:
     return summary
 
 
+def _acceptance_conflict(payload: JsonDict) -> bool:
+    # A durable-record failure or a failed post-submit readback does not
+    # retract a confirmed acceptance. A contradictory submit receipt does.
+    issue = submission_diagnostics(payload)
+    reused = payload.get("submission_reused") is True or _domain_status(payload) == "already_running"
+    return (
+        issue.get("scheduler_accepted") is False or issue.get("scheduler_submit_outcome_known") is False
+        or issue.get("submission_uncertain") is True or "scheduler_receipt_unconfirmed" in issue.get("blockers", ())
+        or (issue.get("scheduler_request_sent") is False and not reused)
+        or issue.get("scheduler_submission_confirmed") is False
+        or (bool(issue.get("exit_code")) and issue.get("target_status") != "failed_after_submit")
+        or issue.get("reason") in {
+            "scheduler_request_not_sent", "submission_job_id_mismatch", "unconfirmed_scheduler_receipt",
+            "invalid_submission_job_id", "ambiguous_scheduler_receipt",
+        }
+    )
+
+
 def stage_response_projection(payload: object) -> JsonDict:
     """Attach the shared conservative stage fields to an MCP payload."""
+    if isinstance(payload, dict):
+        source = payload.get("stage_response")
+        source = source if isinstance(source, dict) else payload
+        if source.get("scheduler_accepted") is True and _acceptance_conflict(payload):
+            projected = dict(source, scheduler_accepted=False)
+            if projected.get("stage") == "scheduler_accepted":
+                projected.pop("stage")
+            return stage_response_from_payload(projected)
     return stage_response_from_payload(payload)
 
 
