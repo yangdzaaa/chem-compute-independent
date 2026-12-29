@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 from chem_compute_ops.workbench_gaussian_geometry import GEOMETRY_LABELS, geometry_tables
+from chem_compute_ops.workbench_msd import finite_metric, verified_msd_fit
 from chem_compute_ops.workbench_projection_models import (
     ResearchWorkbenchProjection,
     WorkbenchEnergyPoint,
@@ -122,6 +123,43 @@ def _molecular_energy_label(engine: str, analysis: Mapping[str, Any]) -> str:
     return "SCF 总能量"
 
 
+def _diffusion_candidate(analysis: Mapping[str, Any]) -> tuple[float, str] | None:
+    """Read only explicitly unit-bound observations, without guessing a conversion."""
+    named = "diffusion_coefficient_candidate_cm2_s"
+    legacy = "diffusion_coefficient"
+    fields = [key for key in (named, legacy) if analysis.get(key) is not None]
+    if not fields or analysis.get("analysis_status") in ("invalid", "failed", "blocked"):
+        return None
+    units = []
+    if named in fields:
+        units.append("cm²/s")
+    for section in ("units", "unit_bindings"):
+        mapping = analysis.get(section, {})
+        if not isinstance(mapping, Mapping):
+            return None
+        units.extend(mapping[k] for k in (named, legacy) if k in mapping)
+    units.extend(analysis[k + "_unit"] for k in (named, legacy) if k + "_unit" in analysis)
+    if not units or any(not isinstance(v, str) for v in units):
+        return None
+    normalized = {re.sub(r"\s+", "", u).replace("^2", "²") for u in units}
+    if len(normalized) != 1:
+        return None
+    unit = normalized.pop()
+    if unit not in {"cm²/s", "m²/s", "nm²/ps", "nm²/ns", "Å²/ps", "Å²/fs"}:
+        return None
+    for key in fields:
+        v = analysis[key]
+        if not finite_metric(v) or v < 0 or v != analysis[fields[0]]:
+            return None
+    value = float(analysis[fields[0]])
+    if "msd_fit_diagnostics" in analysis:
+        fit = verified_msd_fit(analysis)
+        if (not fit or fit.get("status") != "estimated" or unit != "cm²/s"
+                or not math.isclose(fit["candidate_diffusion_cm2_s"], value, rel_tol=1e-12)):
+            return None
+    return value, unit
+
+
 def _numeric_result_rows(
     *,
     analysis: Any,
@@ -136,9 +174,20 @@ def _numeric_result_rows(
         "energy_ev": ("计算能量", "eV"),
         "last_scf_energy_hartree": (_molecular_energy_label(engine, analysis), "Hartree"),
         "max_force_ev_per_ang": ("最大受力", "eV/Å"),
-        "diffusion_coefficient": ("扩散系数", ""),
     }
     rows: list[dict[str, Any]] = []
+    if "diffusion_coefficient" in analysis or "diffusion_coefficient_candidate_cm2_s" in analysis:
+        candidate = _diffusion_candidate(analysis)
+        rows.append({
+            "result_id": _stable_id(f"metric:{engine}:{task_id}:{action}:diffusion_coefficient"),
+            "label": f"{task_id} · {'中途观察 · ' if action == 'status' else ''}候选扩散系数 · " + (
+                "科学资格未评估" if candidate else "数值或单位未核实"
+            ),
+            "type": "diffusion_coefficient",
+            "status": "preliminary" if candidate else "pending",
+            "value": f"{candidate[0]:.8g} {candidate[1]}" if candidate else None,
+            "source": source_id,
+        })
     for key, (label, unit) in values.items():
         value = analysis.get(key)
         if (

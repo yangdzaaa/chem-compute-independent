@@ -196,7 +196,7 @@ function renderResultNotes() {
   host.dataset.scope = state.selectedTask || "";
   const tasks = state.projection.tasks.filter(task => !state.selectedTask || task.task_id === state.selectedTask);
   host.innerHTML = tasks.map(task => {
-    const { note, bound, historical } = WorkbenchTaskScope.resultNote(task, state.resultVersion);
+    const { note, bound, historical } = WorkbenchTaskScope.resultNote(task, state.resultVersion, state.view.figures);
     const summary = historical ? (state.resultVersion === "history" ? `历史检查：${note.summary}` : "新一轮计算尚未分析；下方保留上次结果") : note?.summary || "尚无结果检查记录";
     const findings = note?.findings || ["操作状态只说明当前进度；结果到达并完成解析后显示检查证据。"];
     const described = new Set((note?.diagnostics || []).map(item => item.code));
@@ -340,7 +340,7 @@ const figureTypeLabels = {
 };
 
 function axisTitle(label, unit) {
-  return unit ? `${label} (${unit})` : label;
+  return unit && !String(label).endsWith(`(${unit})`) ? `${label} (${unit})` : label;
 }
 
 function scientificSeriesStyle(figureType, series, index) {
@@ -511,13 +511,22 @@ function renderScientificFigures() {
     card.classList.toggle("scientific-figure-wide", figure.figure_type === "dos" && figure.series.length > 6);
     card.querySelector(".figure-kicker").textContent = figureTypeLabels[figure.figure_type] || "计算结果";
     card.querySelector("h3").textContent = figure.title;
-    const reason = /来源不一致/.test(figure.data_note) ? "来源不一致"
+    const reason = /XVG .*未核实/.test(figure.data_note) ? "图源未核实"
+      : /拟合或统计证据未核实/.test(figure.data_note) ? "诊断未核实"
+      : /来源不一致/.test(figure.data_note) ? "来源不一致"
       : /来源未核实/.test(figure.data_note) ? "来源未核实" : /文件缺失/.test(figure.data_note) ? "文件缺失" : "数据缺失";
     card.querySelector(".badge").textContent = missing.has(figure) ? reason : `${figure.series.length} 组数据`;
     card.classList.toggle("figure-missing", missing.has(figure));
     card.querySelector(".figure-chart").setAttribute("aria-label", figure.title);
     const title = String(figure.title || "");
-    const shortNote = /E\(sigma|E\(σ/.test(title) ? "E(sigma→0) · 单独列示"
+    const fit = figure.figure_type === "md_timeseries" && figure.series.find(
+      s => s.series_id?.startsWith(figure.figure_id.split(".history.")[0] + ":fit:")
+    );
+    const lag = fit && fit.points.length === 2 && fit.points.every(p => Number.isFinite(p.x) && Number.isFinite(p.y))
+      ? fit.points.map(p => Number(p.x.toPrecision(6))).join("–") : "";
+    const shortNote = lag ? `候选拟合 · 实际滞后 ${lag} ps · 科学资格未评估`
+      : figure.figure_type === "md_timeseries" && /拟合证据未核实/.test(figure.data_note) ? "仅原始曲线 · 拟合证据未核实"
+      : /E\(sigma|E\(σ/.test(title) ? "E(sigma→0) · 单独列示"
       : /^VASP .*计算能量/i.test(title) ? "TOTEN（计算能量）· 结果观察"
       : /电子自由能/.test(title) ? "离子步 F · 电子自由能观察"
       : /汇总 d E/.test(title) ? "离子步汇总 dE · 原始汇总值"

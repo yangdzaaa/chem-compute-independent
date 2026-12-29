@@ -9,6 +9,23 @@ const source = fs.readFileSync(path.join(__dirname, "../src/task-presentation.ts
 const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
 const exportsObject = {};
 vm.runInNewContext(compiled, { exports: exportsObject, Intl, Date });
+
+test("MSD reviews distinguish compact summaries and verified lag windows", () => {
+  const read = exportsObject.resultValues;
+  const fit = {status:"estimated", candidate_diffusion_cm2_s:1e-5, slope:.006, slope_unit:"nm^2/ps",
+    sample_count:8, fit_count:5, actual_fit_window:[1,5], source_sha256:"a".repeat(64), r_squared:1};
+  const view = {energy_ev:-2, analysis_kind:"msd", msd_fit_status:"estimated", candidate_diffusion_cm2_s:1e-5};
+  assert.match(read(view), /拟合.*未核实/);
+  const display = d => read({...view,msd_fit_diagnostics:d});
+  assert.match(display(fit), /候选 D .*cm²\/s.*1.*5 ps.*5\/8.*aaaaaa.*未评估/);
+  for (const change of [{slope:9}, {r_squared:2}, {candidate_diffusion_cm2_s:999},
+    {fit_count:3.5}, {actual_fit_window:[1,1]}, {status:"unavailable"}, {source_sha256:null}]) {
+    const text = display({...fit,...change});
+    assert.doesNotMatch(text,/候选 D /);
+    assert.match(text,/-2 eV/);
+  }
+  assert.doesNotMatch(read({...view,msd_fit_status:"failed"}), /候选 D /);
+});
 const { formatStatus, formatLocalTime, formatResource, formatDuration, formatDiagnostic, operationFeedback, rawValue, taskActionReason } = exportsObject;
 
 test("verified NEB directory samples keep image counters separate from convergence", () => {

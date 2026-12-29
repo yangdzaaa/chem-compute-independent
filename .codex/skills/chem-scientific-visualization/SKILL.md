@@ -31,6 +31,18 @@ Use the selected physical page dimensions. Keep physical margins and font/stroke
 {"server":"visualization","tool":"visualization_scientific_plot","arguments":{"project_root":"/path/to/project","operation":"from_figure","figure_id":"<项目图ID>","path":"msd.plot.json"}}
 ```
 
+保存后在同一项目回读图稿。逐条核对 `datasets[].source` 中的任务、计算版本、文件 SHA-256 与 `data_note`，以及点数和坐标单位。跨任务比较还要确认原子组、采样时钟、参考起点、周期边界、漂移处理和拟合区间可比。任务摘要若缺区间、计数或来源，回到原分析核实，不能把缺项填成零。
+
+```json mcp=visualization_scientific_plot case=msd_readback
+{"server":"visualization","tool":"visualization_scientific_plot","arguments":{"project_root":"/path/to/project","operation":"load","path":"msd.plot.json"}}
+```
+
+对三维原子组的 MSD，按请求范围内实际首末滞后时间和入选点数报告。斜率以 nm²/ps 计时，候选 D 为斜率除以 6 再乘 0.01，单位 cm²/s。分块统计、拟合和报告使用的样本数分别核对。残差和双对数图最多展示 512 个代表点，不能据显示点数反推完整拟合样本量。双对数坐标是相对所标单位的无量纲值。高 R²、单窗口斜率或幂指数均不足以确认扩散区间。
+
+原曲线可核实但拟合矛盾时，仅用原始曲线并重新分析。XVG 来源、组或单位冲突时先核对原文件与同一分析的输出清单。恢复后重读实际区间、候选值和图源，避免继续使用旧残差。缺失或相互矛盾的扩散单位不参与数值对照。
+
+回读旧的单文件 XVG 图稿时，若 `source.point_sources` 中某点的文件引用或任务与整条序列冲突，停止使用该图稿，从一致的原文件重新生成。保存回执只说明文件已写入。
+
 先用同一路径执行 `preview` 检查图例、坐标与缺失值。图稿中 `y:null` 保留断点，孤立值以点显示，零值保留。叠加光谱按顺序交替线型，保持曲线原有采样。用 `load` 取得当前版本和文档，修改样式、标注或单位换算后的数据时用 `save` 配合 `base_sha256`。单位或参照不一致先回到原始分析。核对导出返回的 `figure_identity` 与所选图稿相同，按 `artifacts` 校验文件哈希与 `page_mm`。同名文件内容冲突时保留已有文件，使用默认带图稿身份的文件名或新 `output_stem`。
 
 For MACE training, use `mace_validation_curve` and the returned source-bound plot. Keep the recorded epoch indices and distinguish energy per atom, force components and stress components. Overlay up to eight comparable runs from the active learning dialog. Preserve the legend-to-task mapping and selected checkpoint epochs with the exported plot. The native training dataset dialog shares the same PNG/PDF/SVG export controls. See `repo:docs/mace-training.md`.
