@@ -20,7 +20,12 @@ from chem_compute_core.project_scientific import (
     checked_constraints,
     checked_geometry,
 )
-from chem_compute_core.project_structure_surface import site_centroid, surface_frame
+from chem_compute_core.project_structure_surface import (
+    local_displacements,
+    local_site_frame,
+    site_centroid,
+    surface_frame,
+)
 
 PROTOCOL_VERSION = "chem_compute.structure.candidate.v1"
 _MAX_ATOMS = 20000
@@ -314,6 +319,36 @@ def orient_adsorbate(
     }
 
 
+def _orient_local_pose(
+    molecule: Any, index: int, parameters: Mapping[str, Any], placement: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Fix tilt and twist independently with two ordered vectors in each frame."""
+    import numpy as np
+
+    if parameters.get("direction") != "surface_normal":
+        raise ScientificEditError("local_site_requires_surface_normal_direction")
+    axis = _vector(parameters.get("molecule_axis"), "adsorbate_molecule_axis")
+    second = _vector(parameters.get("molecule_tangent"), "adsorbate_molecule_tangent")
+    angle = _number(parameters.get("azimuth_degrees", 0.), "adsorbate_azimuth")
+    z = np.asarray(axis)
+    if math.hypot(*axis) <= 1e-14 or not math.isfinite(math.hypot(*axis)):
+        raise ScientificEditError("adsorbate_molecule_axis_invalid")
+    z /= math.hypot(*axis)
+    x = np.asarray(second) - np.dot(second, z) * z
+    if not np.isfinite(x).all() or math.hypot(*x) <= 1e-12 * max(1., math.hypot(*second)):
+        raise ScientificEditError("adsorbate_molecule_tangent_parallel_to_axis")
+    x /= math.hypot(*x)
+    source = np.stack((x, np.cross(z, x), z))
+    target = np.asarray([placement[key] for key in ("tangent", "bitangent", "surface_normal")])
+    center = molecule.positions[index].copy()
+    molecule.positions[:] = (molecule.positions - center) @ source.T @ target + center
+    molecule.rotate(angle % 360., target[2], center=center, rotate_cell=False)
+    return {
+        "mode": "local_site.v1", "molecule_index": index, "molecule_axis": axis,
+        "molecule_tangent": second, "direction": target[2].tolist(), "azimuth_degrees": angle,
+    }
+
+
 def _place_adsorbate_candidate(
     atoms: Any, parameters: Any, proposed: Any, *, warnings: Any, regeneration: Any
 ) -> Any:
@@ -322,8 +357,11 @@ def _place_adsorbate_candidate(
     from ase.build import add_adsorbate
 
     reference = parameters.get("height_reference", "surface_top")
-    if reference not in ("surface_top", "site_centroid"):
+    if reference not in ("surface_top", "site_centroid", "local_site"):
         raise ScientificEditError("adsorbate_height_reference_not_supported")
+    local_keys = {"frame_site_ids", "outward_hint", "molecule_tangent", "azimuth_degrees"}
+    if reference != "local_site" and local_keys.intersection(parameters):
+        raise ScientificEditError("local_frame_parameters_require_local_site")
     if np.linalg.matrix_rank(atoms.cell.array) != 3:
         raise ScientificEditError("periodic_candidate_requires_full_rank_cell")
     new_adsorbate = checked_geometry(parameters.get("adsorbate_geometry", {}))
@@ -341,7 +379,23 @@ def _place_adsorbate_candidate(
         maximum=len(new_adsorbate["symbols"]) - 1,
     )
     height = _number(parameters.get("height"), "adsorbate_height", positive=True)
-    if reference == "site_centroid":
+    if reference == "local_site":
+        if "position_xy" in parameters or "binding_site_id" in parameters:
+            raise ScientificEditError("local_site_requires_binding_site_ids_only")
+        selected = _selection(parameters.get("binding_site_ids"), proposed["site_ids"])
+        frame = _selection(parameters.get("frame_site_ids"), proposed["site_ids"])
+        placement = local_site_frame(
+            atoms.positions, atoms.cell.array, atoms.pbc, frame, selected,
+            _vector(parameters.get("outward_hint"), "outward_hint"),
+        )
+        anchor = placement.pop("site_centroid")
+        placement["site_centroid_angstrom"] = anchor
+        normal = placement["surface_normal"]
+        displacement = height * np.asarray(normal)
+        nearest = local_displacements([displacement], atoms.cell.array, atoms.pbc)[0]
+        if not np.allclose(nearest, displacement, rtol=1e-10, atol=1e-10):
+            raise ScientificEditError("local_site_height_crosses_periodic_boundary")
+    elif reference == "site_centroid":
         if "position_xy" in parameters or "binding_site_id" in parameters or not all(atoms.pbc[:2]):
             raise ScientificEditError("site_centroid_requires_in_plane_pbc_and_binding_site_ids")
         selected = _selection(parameters.get("binding_site_ids"), proposed["site_ids"])
@@ -365,13 +419,21 @@ def _place_adsorbate_candidate(
         placement = {"position_xy": position}
     adsorbate = Atoms(new_adsorbate["symbols"], positions=new_adsorbate["positions"])
     molecule_axis, direction = parameters.get("molecule_axis"), parameters.get("direction")
+    if reference == "local_site" and molecule_axis is None and (
+        "azimuth_degrees" in parameters or "molecule_tangent" in parameters
+    ):
+        raise ScientificEditError("local_site_requires_molecule_axis_and_tangent")
     if reference == "site_centroid" and direction == "surface_normal":
         direction = normal
     if (molecule_axis is None) != (direction is None):
         raise ScientificEditError("adsorbate_orientation_requires_both_molecule_axis_and_direction")
     orientation: dict[str, Any] = {"mode": "preserve_supplied_geometry"}
     if molecule_axis is not None:
-        orientation = orient_adsorbate(adsorbate, index, molecule_axis, direction)
+        orientation = (
+            _orient_local_pose(adsorbate, index, parameters, placement)
+            if reference == "local_site"
+            else orient_adsorbate(adsorbate, index, molecule_axis, direction)
+        )
         if any(not all(item["mask"]) for item in new_adsorbate.get("constraints", [])):
             warnings.append("rotated_adsorbate_retains_declared_global_constraint_components")
     minimum_distance = _number(
@@ -386,7 +448,7 @@ def _place_adsorbate_candidate(
     cast(Any, adsorbate.new_array)(
         "candidate_parent_index", -np.arange(1, len(adsorbate) + 1, dtype=int)
     )
-    if reference == "site_centroid":
+    if reference in ("local_site", "site_centroid"):
         target = np.asarray(anchor) + height * np.asarray(normal)
         cast(Any, adsorbate.translate)(target - adsorbate.positions[index])
         atoms.extend(adsorbate)
@@ -445,6 +507,17 @@ def _finish_candidate_preview(source: Any, proposed: Any, operation: Any, effect
         if inherited:
             mapped_constraints.append({**inherited, "site_id": identifier})
     mapped_properties = _mapped_properties(properties, parents, new_adsorbate)
+    if operation == "adsorbate" and effective["height_reference"] == "local_site":
+        # An exported particle identifier must survive a trajectory readback.
+        # Do not renumber either source without an explicit mapping.
+        for name in ("id", "atom_id"):
+            values = mapped_properties.get(name)
+            if values is not None and (
+                not (all(type(v) is int for v in values)
+                     or all(isinstance(v, str) and v.strip() for v in values))
+                or len(set(values)) != len(values)
+            ):
+                raise ScientificEditError(f"local_site_requires_unique_{name}_values")
     result_geometry = {
         "symbols": atoms.get_chemical_symbols(),
         "positions": atoms.positions.tolist(),
@@ -466,6 +539,8 @@ def _finish_candidate_preview(source: Any, proposed: Any, operation: Any, effect
         )
         if contact_report["too_close_count"]:
             warnings.append("adsorbate_substrate_contacts_below_display_screening_threshold")
+        if contact_report["periodic_image"]["too_close_count"]:
+            warnings.append("adsorbate_periodic_image_contacts_below_display_screening_threshold")
     if (source.get("metadata") or {}).get("has_calculation_labels"):
         warnings.append("source_calculation_labels_are_invalid_for_candidate")
         regeneration.append("reference_calculation_labels")
@@ -496,6 +571,26 @@ def _finish_candidate_preview(source: Any, proposed: Any, operation: Any, effect
     }
     if molecule_mapping:
         lineage["adsorbate_site_mapping"] = molecule_mapping
+        start = len(proposed["symbols"])
+        bare = _digest(proposed)
+        # Geometry-only equivalence within this bare state. Atom provenance
+        # remains ordered in the two mappings even for a symmetric ligand.
+        points = sorted(
+            (symbol, [round(x, 8) or 0.0 for x in xyz])
+            for symbol, xyz in zip(
+                result_geometry["symbols"][start:], result_geometry["positions"][start:], strict=True
+            )
+        )
+        binding_index = start + effective["molecule_index"]
+        lineage["interface_pair"] = {
+            "bare_geometry_sha256": bare,
+            "adsorbate_geometry_sha256": _digest(new_adsorbate),
+            "index_base": 0,
+            "substrate_atom_count": start,
+            "binding_index": binding_index,
+            "binding_site_id": identifiers[binding_index],
+            "pose_sha256": _digest([bare, points]),
+        }
     return {
         "geometry": result_geometry,
         "lineage": lineage,
@@ -535,6 +630,12 @@ def _adsorbate_contacts(
         }
 
     nearest = int(selected[np.argmin(distances[selected])]) if len(selected) else None
+    # Keep one of (i, j, S) and (j, i, -S), including self images.
+    images = np.flatnonzero((i >= substrate_count) & (j >= i))
+    image_shifts = shifts[images]
+    signs = image_shifts[np.arange(len(images)), np.argmax(image_shifts != 0, axis=1)]
+    images = images[(signs != 0) & ((i[images] < j[images]) | (signs > 0))]
+    image_nearest = int(images[np.argmin(distances[images])]) if len(images) else None
     # Bound serialized contacts while retaining the full observed/close count.
     order = sorted(
         close.tolist(),
@@ -556,6 +657,12 @@ def _adsorbate_contacts(
         "screening_cutoff": cutoff,
         "minimum_observed_distance": float(distances[nearest]) if nearest is not None else None,
         "nearest_pair": pair(nearest) if nearest is not None else None,
+        "periodic_image": {
+            "scope": "new_adsorbate_to_its_periodic_images",
+            "observed_pair_count": len(images),
+            "too_close_count": int(np.count_nonzero(distances[images] < minimum_distance)),
+            "nearest_pair": pair(image_nearest) if image_nearest is not None else None,
+        },
         "observed_pair_count": len(selected),
         "too_close_count": len(close),
         "reported_too_close_count": len(contacts),

@@ -28,6 +28,24 @@ MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
 def tools() -> list[ToolSpec]:
     indices = {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1}
     edges = {"type": "array", "items": {"type": "number"}, "minItems": 2}
+    site_tracking = object_schema({
+        "binding_index": indices["items"],
+        "axis_index": indices["items"],
+        "expected_atom_names": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+        "expected_ids": {
+            "type": "array", "minItems": 1, "uniqueItems": True,
+            "items": {"oneOf": [{"type": "integer"}, {"type": "string", "minLength": 1}]},
+        },
+        "sites": {
+            "type": "array", "minItems": 1, "maxItems": 32,
+            "items": object_schema({
+                "site_id": {"type": "string", "minLength": 1},
+                "binding_indices": {**indices, "maxItems": 4, "uniqueItems": True},
+                "frame_indices": {**indices, "minItems": 3, "maxItems": 3, "uniqueItems": True},
+                "outward_hint": {**edges, "minItems": 3, "maxItems": 3},
+            }, required=["site_id", "binding_indices"]),
+        },
+    }, required=["binding_index", "expected_atom_names", "sites"])
     refs={k:{"type":"string"} for k in ("topology_ref","force_field_ref","method_profile_ref","sampling_ref")}
     samples={**edges,"minItems":1}
     transport_signal = {"type": "array", "items": samples}
@@ -250,6 +268,10 @@ def tools() -> list[ToolSpec]:
                     "nitrogen": indices,
                     "alignment": indices,
                     "extract": {**indices, "description": "Zero-based selected frame indices. Density returns indexed raw frames without reconstructing continuous coordinates."},
+                    "site_tracking": {
+                        **site_tracking,
+                        "description": "Full extract only, up to 4096 frame-site observations. Zero-based topology indices. Ordered names and optional LAMMPS IDs or atom serials. Use three ordered surface atoms and an outward hint for local coordinates in nm. No kinetic inference.",
+                    },
                     "rebuild_changed":{"type":"boolean","description":"For density only. After checking revised sources, reuse the latest checkpoint within the unchanged prefix and replay the suffix. Requires unchanged analysis settings."},
                     "elapsed_window_ps": {
                         "type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"},

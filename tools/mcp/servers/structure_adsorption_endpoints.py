@@ -59,6 +59,124 @@ def _check_candidate_lineage(candidate: JsonDict, digest: str, masks: list[list[
         raise ValueError("candidate_constraint_summary_mismatch")
 
 
+def _directed_site(candidate: JsonDict, source: JsonDict, mapping: list[int]) -> JsonDict | None:
+    """Reconstruct the original anchor in source order, before any endpoint motion."""
+    import numpy as np
+    from chem_compute_core.project_structure_surface import site_centroid, surface_frame
+
+    receipt = candidate["builder_receipt"]
+    params = receipt["operation_parameters"]
+    placement = params.get("placement")
+    pose = candidate.get("placement")
+    if placement is None and pose is None:
+        return None
+    if not isinstance(placement, dict) or not isinstance(pose, dict):
+        raise ValueError("candidate_placement_missing")
+    rows = candidate["atom_identity_map"]
+    substrate, adsorbate = (
+        [
+            r["poscar_index"]
+            for r in sorted(
+                (r for r in rows if r["role"] == role), key=lambda r: r["source_atom_index"]
+            )
+        ]
+        for role in ("substrate", "adsorbate")
+    )
+    sites = placement["site_indices"]
+    index = placement["molecule_index"]
+    if (
+        params != candidate["lineage"]["operation_parameters"]
+        or type(index) is not int
+        or not 0 <= index < len(adsorbate)
+        or not 1 <= len(sites) <= 4
+        or len(set(sites)) != len(sites)
+        or any(type(i) is not int or not 0 <= i < len(substrate) for i in sites)
+        or params["site_type"] != {1: "top", 2: "bridge", 3: "hollow", 4: "hollow"}[len(sites)]
+        or candidate["site_type"] != params["site_type"]
+        or pose["height_reference"] != "binding_atom_above_site_centroid"
+        or type(pose["index_base"]) is not int
+        or pose["index_base"] != 0
+        or pose["source_site_indices"] != sites
+        or any(type(i) is not int for i in pose["source_site_indices"])
+        or type(pose["binding_poscar_index"]) is not int
+        or pose["binding_poscar_index"] != adsorbate[index]
+        or type(pose["orientation"]["molecule_index"]) is not int
+        or pose["orientation"]["molecule_index"] != index
+        or pose["orientation"]["molecule_axis"] != placement["molecule_axis"]
+        or pose["height_angstrom"] != params["height"]
+    ):
+        raise ValueError("candidate_placement_mapping_mismatch")
+    normal, _ = surface_frame(source["lattice"])
+    anchor = site_centroid(
+        [source["cartesian"][i] for i in substrate],
+        source["lattice"],
+        sites,
+        origin=candidate["surface_layer_analysis"]["slab_projection_origin_angstrom"],
+    )
+    target = np.asarray(anchor) + np.asarray(normal) * params["height"]
+    direction = placement["direction"]
+    for field, reported, expected in (
+        (
+            "direction",
+            pose["orientation"]["direction"],
+            normal if direction == "surface_normal" else direction,
+        ),
+        ("centroid", pose["site_centroid_angstrom"], anchor),
+        ("binding", pose["binding_position_angstrom"], target),
+        ("geometry", source["cartesian"][adsorbate[index]], target),
+    ):
+        if np.shape(reported) != (3,) or not np.allclose(reported, expected, atol=1e-7, rtol=0):
+            raise ValueError("candidate_placement_mismatch:" + field)
+    return {
+        "bare_sha256": receipt["parent_refs"][0],
+        "adsorbate_sha256": receipt["parent_refs"][1],
+        "site_type": params["site_type"],
+        "index_base": 0,
+        "binding_index": mapping[adsorbate[index]],
+        "substrate_indices": [mapping[substrate[i]] for i in sites],
+        "reference_site_centroid_angstrom": anchor,
+        "reference_binding_position_angstrom": target.tolist(),
+    }
+
+
+def _site_motion(
+    source: JsonDict, structure: JsonDict, mapping: list[int], site: JsonDict
+) -> JsonDict:
+    """Separate site drift from binding-atom slip in a common periodic cell."""
+    import numpy as np
+    from chem_compute_core.project_structure_surface import local_displacements, surface_frame
+
+    cell = source["lattice"]
+    if not np.allclose(cell, structure["lattice"], atol=1e-7, rtol=0):
+        return {"status": "unavailable", "reason": "cell_changed"}
+    indices = site["substrate_indices"] + [site["binding_index"]]
+    reference = np.asarray(source["cartesian"])[np.argsort(mapping)]
+    shifts = np.asarray(structure["cartesian"])[indices] - reference[indices]
+    periodic = [True] * 3
+    try:
+        # Choose a common image around the first site atom. Wrapped
+        # translations of a whole bridge must not look like deformation.
+        drift = local_displacements(shifts[:1], cell, periodic)[0]
+        relative = local_displacements(shifts - shifts[0], cell, periodic)
+        center = relative[:-1].mean(axis=0)
+        slip = local_displacements([relative[-1] - center], cell, periodic)[0]
+    except ValueError as exc:
+        return {"status": "unavailable", "reason": str(exc)}
+    normal = np.asarray(surface_frame(cell)[0])
+    height = float(slip @ normal)
+    return {
+        "status": "measured",
+        "scope": "endpoint_displacement_only",
+        "anchor_displacement_angstrom": (drift + center).tolist(),
+        "anchor_max_motion_about_center_angstrom": float(
+            np.max(np.linalg.norm(relative[:-1] - center, axis=1))
+        ),
+        "binding_relative_displacement_angstrom": slip.tolist(),
+        "height_change_angstrom": height,
+        "tangential_slip_angstrom": float(np.linalg.norm(slip - height * normal)),
+    }
+
+
 def bind_candidate(arguments: JsonDict, structure: JsonDict, reference: bytes | None) -> JsonDict:
     """Resolve roles by source digest, never by guessing from element names."""
     source = _parse_poscar_bytes(reference) if reference is not None else structure
@@ -117,6 +235,10 @@ def bind_candidate(arguments: JsonDict, structure: JsonDict, reference: bytes | 
         if not any(masks[i]):
             fixed.append(j)
     result = dict(arguments, _candidate_map_sha256=checksum)
+    site = _directed_site(candidate, source, mapping)
+    if site and reference is not None:
+        site["motion"] = _site_motion(source, structure, mapping, site)
+    result["_directed_site"] = site
     for key, expected in (
         ("adsorbate_indices", roles["adsorbate"]),
         ("slab_indices", roles["substrate"]),

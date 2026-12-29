@@ -4,6 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
+from chem_compute_core.runtime_support import JsonDict
 
 
 def _mic(d, box):
@@ -736,7 +737,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         raise ValueError("replica_workers must be 1-4; parallel reads require density detail")
     if "step_clock" in options and ("native" in options or "aimd" in options):
         raise ValueError("step_clock is only supported for classical XTC/TRR")
-    analyzed_sources = ()
+    analyzed_sources: tuple[str | Path, ...] = ()
     if "aimd" in options:
         # AIMD embeds topology in the coordinate source itself.
         if not replicas:
@@ -747,7 +748,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             analyzed_sources = (topology, *paths)
     expected_sources = [_identity(path) for path in analyzed_sources]
 
-    def verify_sources():
+    def verify_sources() -> None:
         if expected_sources != [_identity(path) for path in analyzed_sources]:
             raise ValueError("topology or trajectory source changed during analysis")
 
@@ -985,6 +986,18 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         )
     if not paths or stride < 1:
         raise ValueError("require trajectories and positive stride")
+    tracking = options.pop("site_tracking", None)
+    if tracking is not None and (options.get("detail") == "density" or not options.get("extract")):
+        raise ValueError("site_tracking requires full analysis with explicit extract frames")
+
+    def finish_full(run: JsonDict) -> JsonDict:
+        if tracking is not None:
+            from chem_compute_md.site_tracking import track_sites
+
+            track_sites(run, tracking, options["surface"])
+        verify_sources()
+        return run
+
     if "native" in options:
         from chem_compute_md.trajectory_sources import native_frames
 
@@ -1000,8 +1013,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             options,
             analyze_frames,
         )
-        verify_sources()
-        return result
+        return finish_full(result)
     if "aimd" in options:
         from chem_compute_md.trajectory_sources import aimd_frames
 
@@ -1014,8 +1026,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         result = aimd_frames(
             paths[0], options.pop("aimd"), discard_ps, stride, seed, options, analyze_frames
         )
-        verify_sources()
-        return result
+        return finish_full(result)
     import mdtraj as md
 
     from chem_compute_md.joint_blocks import bind_block_sources, observe_block_sources
@@ -1109,5 +1120,4 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             atom_names=[top.atom(i).name for i in snapshot["atom_indices"]],
             seed=seed,
         )
-    verify_sources()
-    return dict(duplicates_removed=removed, seed=seed, **result)
+    return finish_full(dict(duplicates_removed=removed, seed=seed, **result))

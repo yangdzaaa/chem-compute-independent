@@ -953,17 +953,35 @@ def _interface_aimd_records(source, fmt):
         try:
             segment = Segment(path=source, format="vasp_xdatcar")
             for row in xdatcar_frames(segment, opener=open_with_compression):
-                yield row.symbols, row.positions, row.cell, {}, row.native_step
+                yield row.symbols, row.positions, row.cell, {}, row.native_step, None
         except (EOFError, IndexError, ValueError) as exc:
             raise ValueError(f"incomplete or invalid XDATCAR: {exc}") from exc
         return
 
     from ase.io import iread
 
-    for frame in iread(source, index=":", format=fmt, do_not_split_by_at_sign=True):
+    identity = None
+    frames = iread(source, index=":", format=fmt, do_not_split_by_at_sign=True)
+    for index, frame in enumerate(frames):
         if not frame.pbc.all():
             raise ValueError("need consistent atom order and periodic boundary conditions")
-        yield frame.get_chemical_symbols(), frame.positions, frame.cell.array, frame.info, None
+        current = {}
+        for name in ("id", "atom_id"):
+            ids = frame.arrays.get(name)
+            if ids is None:
+                continue
+            if (
+                ids.shape != (len(frame),) or ids.dtype.kind not in "iuOU"
+                or len(set(ids)) != len(frame)
+                or (ids.dtype.kind in "OU" and not all(isinstance(i, str) and i.strip() for i in ids))
+            ):
+                raise ValueError(f"invalid or duplicate extxyz {name} at frame {index}")
+            current[name] = ids.tolist()
+        if index and current != identity:
+            raise ValueError(f"inconsistent extxyz atom id order at frame {index}")
+        identity = current
+        serials = current.get("id", current.get("atom_id"))
+        yield frame.get_chemical_symbols(), frame.positions, frame.cell.array, frame.info, None, serials
 
 
 def aimd_frames(path, spec, discard, stride, seed, options, analyze):
@@ -985,7 +1003,10 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze):
     symbols = None
     clock_fields = None
     markers = {}
-    for labels, positions, cell, info, marker in _interface_aimd_records(source, fmt):
+    serials = None
+    for labels, positions, cell, info, marker, frame_serials in _interface_aimd_records(source, fmt):
+        if not xyz:
+            serials = frame_serials
         if marker is None:
             clock_fields = _check_frame_clock(info, clock_fields, len(xyz), spec)
         elif not markers:
@@ -1029,7 +1050,7 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze):
             source_path=str(path),
             topology=str(path),
             atom_names=[symbols[j] for j in snap["atom_indices"]],
-            atom_serials=[None] * len(snap["atom_indices"]),
+            atom_serials=[serials[j] if serials is not None else None for j in snap["atom_indices"]],
             step=first + i * step,
             seed=seed,
         )

@@ -51,6 +51,24 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 }
 ```
 
+同一条轨迹经过重启时，先验证重叠帧，再检查结合原子相对指定基底位点的位置。下例两段在第 30 步重叠，第二段第 1 帧对应第 40 步。核对 `duplicates_removed=1`、每帧的 `step`、`source_path`、`source_frame` 和 `site_tracking`。两个 C 按原始粒子 ID 区分。拓扑名取自实际读入的 `atom_names`，区分大小写。
+
+```json mcp=md_analysis_interface case=restart_site
+{
+  "paths":["left/trace.lammpstrj","right/trace.lammpstrj"],
+  "topology":"top.gro", "detail":"full", "surface":[0], "carbon":[1], "nitrogen":[2],
+  "discard_ps":0, "stride":1, "block_frames":2, "edges_nm":[0,0.5],
+  "expected_last_step":70, "extract":[0,3,4,7],
+  "native":{"engine":"lammps_real","first_step":0,"step_interval":10,"dt":1,"type_symbols":["Au","C","N","C"]},
+  "site_tracking":{"binding_index":1,"expected_atom_names":["AU","C","N","C"],"expected_ids":[1,2,3,4],
+    "sites":[{"site_id":"anchor","binding_indices":[0]}]}
+}
+```
+
+`site_tracking` 仅用于 full 模式，必须指定 `extract`，每个副本最多 32 个位点、4096 个帧与位点组合。索引从 0 开始。单原子锚点返回最短镜像位移和距离。多原子位点需要同属 `surface` 的三个有序 `frame_indices` 和笛卡尔向外提示 `outward_hint`。第一个原子必须在 1–4 个 `binding_indices` 中。参考[局部位姿](../../chem-scientific-modeling/references/interface-poses.md)把**导出后**的原子索引对应到轨迹拓扑。`local_nm` 依次为切向、次切向和有符号法向分量，单位 nm。可用 `axis_index` 指定从结合原子指向另一分子原子的最短镜像向量，查看其与局部法向的 `axis_cosine`。并列最近位点列在 `tied_sites`，离散抽帧不能证明跳跃、停留时间或吸附稳定性。
+
+LAMMPS 使用按 ID 排序的原子。其他格式的 `expected_ids` 对应拓扑序号或扩展 XYZ 的 `id`（缺省时取 `atom_id`）。两列若同时存在都会检查。文件未提供稳定 ID 时省略 `expected_ids`，同元素身份仍须核对原始映射。扩展 XYZ 的 ID 改序、丢失、重复或时钟冲突会阻断该副本，即使坏帧未被抽取。核对源文件后修复继承关系，禁止通过跳帧或重编号消除矛盾。独立副本可用 `isolate_failures=true` 检查 `failed_replicas`。
+
 OpenMM DCD 需要原始拓扑和来自运行日志的真实首步、输出步距、时间步长与预期末步。以下三原子示例从第 22 步起，保存到第 32 步，共 6 帧。
 
 ```json mcp=md_analysis_interface case=openmm_dcd
