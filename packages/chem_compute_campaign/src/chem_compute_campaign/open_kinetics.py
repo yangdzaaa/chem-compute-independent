@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 
 import numpy as np
 from ase.formula import Formula
+from numpy.typing import NDArray
 from pydantic import Field, field_validator
 from scipy.constants import Boltzmann, elementary_charge
 from scipy.integrate import solve_ivp
@@ -1093,10 +1094,23 @@ def open_transient(data, *, integrate_flux=False, linearize=False):
     if "md_analysis" in data or "local_activity" in data:
         return _profile_transient(data)
     net = OpenNetwork.model_validate(data)
+    return _integrate_open_network(net, integrate_flux=integrate_flux, linearize=linearize)
+
+
+def _integrate_open_network(
+    net: OpenNetwork,
+    compiled: tuple[
+        NDArray[np.int64], dict[str, float], NDArray[np.int64], NDArray[np.int64], list[dict[str, object]],
+    ] | None = None,
+    *, integrate_flux: bool = False, linearize: bool = False,
+) -> dict[str, object]:
+    """Integrate the same checked rate table used for the pointwise residual."""
     times = net.sample_times_s
     if times and (times != sorted(set(times)) or times[-1] > net.time_s):
         raise ValueError("ordered_sample_times_within_horizon_required")
-    weights, external, left, right, rates = _compile(net, allow_dynamic=True)
+    if compiled is None:
+        compiled = _compile(net, allow_dynamic=True)
+    weights, external, left, right, rates = compiled
     x0 = np.array(list(net.initial.values()))
     capacity = np.array(list(net.pools.values()))
     # The absolute floor must not hide an entire small, positive site pool.
