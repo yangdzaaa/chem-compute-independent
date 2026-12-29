@@ -17,6 +17,7 @@ from chem_compute_core.runtime_support import (
     run_remote_process,
     run_remote_snapshot_process,
 )
+from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES, normalize_scheduler_workdir
 
 SLURM_ACCOUNTING_UNAVAILABLE = "scheduler_accounting_unavailable"
 SLURM_ALLOCATION_MISMATCH = "scheduler_allocation_identity_mismatch"
@@ -50,11 +51,93 @@ def matches_submission_window(received_at: object, submit_time: object) -> bool:
         return False
 
 
+def controller_job_evicted(receipt: JsonDict) -> bool:
+    """An explicit lookup miss may be reconciled, never a failed transport."""
+    return (
+        receipt.get("status") == "failed"
+        and receipt.get("failure_class") in {None, "nonzero_exit", "scheduler_job_lookup_failed"}
+        and receipt.get("exit_code") in {None, 1}
+        and not any(receipt.get(key) for key in (
+            "timed_out", "stdout_truncated", "stderr_truncated", "blockers", "transport_incomplete",
+        ))
+        and bool(re.fullmatch(
+            r"(?:slurm_load_jobs error: )?Invalid job id specified", str(receipt.get("stderr") or "").strip(), re.I
+        ))
+    )
+
+
+def slurm_timestamp(value: object) -> datetime | None:
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-]\d\d:\d\d)?", value
+    ):
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def terminal_accounting(row: JsonDict) -> bool:
+    """A controller miss can be filled only by a dated, scoped terminal allocation."""
+    start, submit = (slurm_timestamp(row.get(key)) for key in ("StartTime", "SubmitTime"))
+    if start is None or submit is None or (start.tzinfo is None) != (submit.tzinfo is None) or start < submit:
+        return False
+    if not normalize_scheduler_workdir(str(row.get("WorkDir") or "")).startswith("/"):
+        return False
+    state = str(row.get("JobState") or "")
+    code = str(row.get("ExitCode") or "")
+    return bool(
+        (state == "COMPLETED" and code == "0:0")
+        or (re.fullmatch(r"CANCELLED( by [0-9]+)?|FAILED|TIMEOUT|OUT_OF_MEMORY|NODE_FAIL|BOOT_FAIL|DEADLINE", state)
+            and re.fullmatch(r"[0-9]+:[0-9]+", code))
+    )
+
+
+def annotate_slurm_exits(controller: JsonDict | None, accounting: JsonDict | None) -> None:
+    """Preserve allocation exits independently of signals on an individual step."""
+    selected = controller or accounting
+    if not selected:
+        return
+    sources = {key: row for key, row in (("scontrol", controller), ("sacct", accounting)) if row}
+    codes = {key: row["ExitCode"] for key, row in sources.items() if row.get("ExitCode")}
+    states = {key: str(row.get("JobState") or "").partition(" by ")[0] for key, row in sources.items()}
+    conflicts = []
+    if len(set(codes.values())) > 1:
+        conflicts.append({"field": "exit_code", "values": dict(codes)})
+    elif any(states[key] == "COMPLETED" and code != "0:0" for key, code in codes.items()):
+        conflicts.append({"field": "exit_code", "values": dict(codes), "reason": "completed_exit_not_zero"})
+    if len(set(states.values())) > 1 and all(states.values()) and set(states.values()) & SLURM_TERMINAL_STATES:
+        conflicts.append({"field": "state", "values": states})
+    if accounting:
+        # An array task can be queried by its numeric SchedulerJobId.
+        allocation = accounting.get("JobIdRaw") or accounting["JobId"]
+        batch = [
+            step for step in accounting.get("steps", ())
+            if step.get("JobId") == f"{step.get('allocation_job_id') or accounting['JobId']}.batch"
+        ]
+        if len(batch) == 1 and batch[0].get("JobIDRaw") in (None, f"{allocation}.batch"):
+            code = batch[0].get("ExitCode")
+            if code and re.fullmatch(r"[0-9]+:[0-9]+", code):
+                accounting["BatchExitCode"] = code
+                selected.setdefault("BatchExitCode", code)
+                codes["sacct_batch"] = code
+            elif code:
+                conflicts.append({"field": "batch_exit_code", "reason": "invalid_exit_code"})
+        elif batch:
+            conflicts.append({"field": "batch_exit_code", "reason": "ambiguous_or_invalid_step"})
+    if codes:
+        selected["exit_code_sources"] = codes
+    if conflicts:
+        selected["exit_conflicts"] = conflicts
+        # A caller requesting only jobs.ExitCode still needs the warning.
+        selected["warnings"] = ["scheduler_observations_conflict"]
+
+
 def allocation_conflicts(controller: JsonDict, accounting: JsonDict) -> bool:
     """Compare explicit evidence for one Slurm ID in the same clock domain."""
     primary_id = str(controller.get("SchedulerJobId") or controller.get("JobId") or "")
     raw_id = str(accounting.get("JobIdRaw") or "")
-    if primary_id.isdecimal() and raw_id.isdecimal() and primary_id != raw_id:
+    if primary_id.isdecimal() and "JobIdRaw" in accounting and primary_id != raw_id:
         return True
     # A numeric allocation can alias an array element. Compare any concrete
     # element and retry evidence before attaching usage to that allocation.
@@ -76,8 +159,9 @@ def allocation_conflicts(controller: JsonDict, accounting: JsonDict) -> bool:
               for row in (controller, accounting)]
     if all(owners) and owners[0] != owners[1]:
         return True
-    directories = [str(row.get("WorkDir") or "").strip() for row in (controller, accounting)]
-    if all(path.startswith("/") for path in directories) and directories[0].rstrip("/") != directories[1].rstrip("/"):
+    directories = [normalize_scheduler_workdir(str(row["WorkDir"]))
+                   for row in (controller, accounting) if row.get("WorkDir")]
+    if any(not path.startswith("/") for path in directories) or len(set(directories)) > 1:
         return True
     for field in ("SubmitTime", "StartTime"):
         # A queued job's start time can be a prediction, not an allocation.
@@ -86,8 +170,16 @@ def allocation_conflicts(controller: JsonDict, accounting: JsonDict) -> bool:
             for row in (controller, accounting)
         ):
             continue
-        left, right = (str(row.get(field) or "") for row in (controller, accounting))
-        if left != right and all(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", t) for t in (left, right)):
+        stamps = [row.get(field) for row in (controller, accounting)]
+        left, right = map(slurm_timestamp, stamps)
+        # Preserve older sites' absent/Unknown times. A clipped or impossible
+        # ISO time must not silently bypass the identity comparison.
+        if all(stamps) and any(
+            parsed is None and re.match(r"[0-9]{4}-", str(raw))
+            for raw, parsed in zip(stamps, (left, right), strict=True)
+        ):
+            return True
+        if left and right and left != right:
             return True
     return False
 
@@ -276,7 +368,7 @@ def parse_sacct_jobs(stdout: str) -> list[JsonDict]:
                 "WorkDir": raw.get("WorkDir", ""),
                 "SubmitLine": raw.get("SubmitLine", ""),
                 "detail_source": "sacct",
-                **({"JobIdRaw": raw["JobIDRaw"]} if raw.get("JobIDRaw") else {}),
+                **({"JobIdRaw": raw["JobIDRaw"]} if "JobIDRaw" in raw else {}),
                 **({"StartTime": raw["Start"]} if "Start" in raw else {}),
                 **({"SubmitTime": raw["Submit"]} if "Submit" in raw else {}),
                 **{

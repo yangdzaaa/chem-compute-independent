@@ -28,6 +28,7 @@ from chem_compute_core.monitor_snapshot import (
     MonitorSourceStatus,
     MonitorWarningClass,
 )
+from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES
 from chem_compute_core.transport_observation import (
     TransportExecutionLocation,
     TransportKind,
@@ -45,9 +46,12 @@ from chem_compute_ops.remote_observation import (
     SLURM_ALLOCATION_MISMATCH,
     SLURM_DETAIL_COLUMNS,
     allocation_conflicts,
+    annotate_slurm_exits,
     complete_remote_receipt,
+    controller_job_evicted,
     run_observation,
     slurm_accounting_unavailable,
+    terminal_accounting,
 )
 from chem_compute_vasp.custodian_vasp_signatures import CUSTODIAN_VASP_ERROR_PATTERNS
 from chem_compute_vasp.text_output import OUTCAR_ERROR_PATTERNS, STDERR_ERROR_PATTERNS
@@ -695,11 +699,9 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
             elif deadline_exceeded:
                 frame["failure_class"] = "monitor_deadline_exceeded"
     for frame in frames:
-        if (
-            frame["source"] == "scontrol"
-            and frame["status"] == "failed"
-            and str(frame["payload"]).strip() == "slurm_load_jobs error: Invalid job id specified"
-        ):
+        if frame["source"] == "scontrol" and controller_job_evicted({
+            "status": frame["status"], "failure_class": frame.get("failure_class"), "stderr": frame["payload"],
+        }):
             # Slurm may purge the live record while sacct retains the allocation.
             frame.update(status="missing", failure_class=None)
         if frame["source"] == "sacct" and frame["status"] == "failed" and slurm_accounting_unavailable(frame["payload"]):
@@ -750,7 +752,8 @@ def _remote_vasp_monitor_snapshot(arguments: JsonDict) -> JsonDict:
             "BatchHost", "NumNodes", "NNodes", "NumCPUs", "AllocCPUS", "NumTasks", "NTasks", "CPUs/Task",
             "SubmitTime", "StartTime", "EndTime", "RunTime", "ElapsedRaw", "TimeLimit", "Restarts",
             "RestartCnt", "detail_source", "allocation_epoch", "AllocTRES", "TotalCPU", "MaxRSS",
-            "BatchExitCode", "User", "JobIdRaw",
+            "BatchExitCode", "User", "JobIdRaw", "SchedulerJobId", "exit_code_sources", "exit_conflicts",
+            "reconciliation_required", "warnings",
         }
         for field in ("lookup_by_job", "accounting_by_job"):
             for job, row in result["jobs"][field].items():
@@ -969,11 +972,14 @@ def _project_monitor_snapshot(*, cluster, target, observed_at, frames, execution
         receipt_status=receipt_status,
         limitations=("bounded_monitor_batches",),
     )["transport_receipt"]
+    snapshot_status = _snapshot_status(receipt_status, sources, path_observations)
+    if jobs.errors_by_job and snapshot_status == MonitorSnapshotStatus.COMPLETED:
+        snapshot_status = MonitorSnapshotStatus.PARTIAL
     snapshot = MonitorSnapshotReceipt(
         snapshot_id=f"monitor-snapshot:{observed_at.isoformat()}",
         observed_at=observed_at,
         target=target,
-        status=_snapshot_status(receipt_status, sources, path_observations),
+        status=snapshot_status,
         transport_receipt=transport,
         sources=sources,
         queue={
@@ -1283,7 +1289,7 @@ def _status_frames(frames: list[JsonDict], job_ids: list[str]) -> list[JsonDict]
         by_job: dict[str, list[str]] = {}
         if frame["status"] == "observed":
             for row in lines:
-                owner = row.partition("|")[0].partition(".")[0]
+                owner = row.partition("|")[0].strip().partition(".")[0]
                 if owner in requested:
                     by_job.setdefault(owner, []).append(row)
         for job in frame["key"].split(","):
@@ -2138,20 +2144,25 @@ def _job_observations(
         if account and allocation_conflicts(primary_matches[0] if primary_matches else {"JobId": job_id}, account):
             sacct.update(status="failed", failure_class=SLURM_ALLOCATION_MISMATCH)
             account = None
-        if account:
-            # A cancelled allocation can report 0:0 while its .batch step
-            # records the signal. Never replace the allocation's exit code.
-            batch = [
-                step.get("ExitCode") for step in account.get("steps", ())
-                if step.get("JobId") == f"{job_id}.batch"
-            ]
-            if len(batch) == 1 and re.fullmatch(r"[0-9]+:[0-9]+", batch[0] or ""):
-                account["BatchExitCode"] = batch[0]
         # A single controller observation survives ambiguous accounting.
         # Conflicting controllers cannot be resolved using older accounting.
-        found = primary_matches[0] if len(primary_matches) == 1 else account
+        controller = primary_matches[0] if len(primary_matches) == 1 else None
+        annotate_slurm_exits(controller, account)
+        found = controller or account
         lookup[job_id] = found
         accounting[job_id] = account
+        if not controller and account and account["JobState"].partition(" by ")[0] in SLURM_TERMINAL_STATES:
+            # A deliberate queue-based skip differs from a lost control read.
+            missing = scontrol and (scontrol["status"] in {"missing", "not_applicable"}
+                                    or (scontrol["status"] == "observed" and not scontrol["payload"].strip()))
+            if not missing or not terminal_accounting(account):
+                account["reconciliation_required"] = True
+                lookup[job_id] = None
+                errors[job_id] = TransportObservationError(
+                    failure_class=(scontrol or {}).get("failure_class") or "scheduler_terminal_state_unconfirmed",
+                    message="unconfirmed accounting allocation after controller lookup",
+                    retryable=False,
+                )
         if found is None:
             failure = (
                 "scheduler_job_duplicate"
