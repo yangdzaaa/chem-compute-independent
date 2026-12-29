@@ -1,6 +1,6 @@
 # 分块筛选文件候选库
 
-在 `ml-data` 的 `ml_data_stream_candidates` 上运行。使用 `chem_compute_call_tool`，仅限 assist 或 reproducible。先从 `ml_train_evaluate_predictions` 的 `grouped_regression_v1` 保存 `export_model=true` 返回的 `receipt.artifact` 为 JSON，取同一回执的 `artifact_sha256`。替换下例的项目绝对路径、文件行数、源文件字节 SHA-256 和模型摘要。新建专用空目录存放断点。
+在 `ml-data` 的 `ml_data_stream_candidates` 上运行。使用 `chem_compute_call_tool`，仅限 assist 或 reproducible。先用 `ml_train_evaluate_predictions` 的 `grouped_regression_v1` 和 `export_model=true` 得到模型。保存 `receipt.artifact` 为 JSON。从原始训练回执独立保存 `receipt.artifact_sha256` 和 `receipt.dataset_version.group_scope_sha256`，分别填入下例的两个模型摘要字段。替换项目绝对路径、文件行数和源文件字节 SHA-256。新建专用空目录存放断点。
 
 ```json mcp=ml_data_stream_candidates
 {
@@ -14,7 +14,11 @@
       "expected_source_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "expected_rows": 6,
       "checkpoint_dir": "/project/scores",
-      "models": [{"path": "/project/forest.json", "expected_sha256": "1111111111111111111111111111111111111111111111111111111111111111"}],
+      "models": [{
+        "path": "/project/forest.json",
+        "expected_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "expected_group_scope_sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+      }],
       "features": [{"name": "volume", "unit": "A^3", "source": "cell:v1"}],
       "direction": "maximize",
       "outside": "explore",
@@ -25,6 +29,12 @@
   }
 }
 ```
+
+## 小样本先核对验证回执
+
+- 查看训练回执的 `group_validation`。按材料、父系和旋转组连通关系拆分，验证折不包含同一主体的训练样本。逐行误差见 `metrics.mae`。先在主体内平均绝对误差，再对主体等权平均，得到 `group_mae`。与每折训练标签中位数的 `baseline_group_mae` 对比。出现 `model_driven_expansion=stop_baseline_not_improved` 时停止按该模型扩算。仍可检查预测和排序。其他状态也不授予执行权限。
+- 每条折外预测的 `nearest_train_distance` 是在该折入选列上按训练极差缩放的最近欧氏距离，常量列分母取 1。`nearest_train_similarity` 为 `1/(1+距离)`，只用于描述输入空间的接近程度。训练请求带至少两个小池候选时，`candidate_stability` 分别给出最小化和最大化时最常独占首位的 ID、其独占首位的折数占全部折的比例及同分折数。首位同分的折不投票，全部同分时标记 `all_tied`，比例为空。仅衡量同一小池的折间稳定性，不校准大库误差。
+- 只有一个独立主体时不能拆分验证，不要拆开旋转副本凑折数。单个校准组仅可用于可支持的残差校准，`insufficient_calibration_groups` 时无区间。独立测试另见 `test_group_validation`，`single_group_descriptive_only` 不支持推广判断。
 
 ## 文件和身份
 
@@ -38,6 +48,8 @@
 - 仅支持项目内无链接的常规文件、独立非隐藏断点目录和支持目录描述符及硬链接的本地文件系统。模型为 1 至 4 个不同的数值型 `grouped_rf_json_v1` 原始导出，每个不超过 32 MiB。不接受 pickle 或依赖电子特征矩阵预处理的模型。训练记录须提供以上身份，确保源和任务唯一。导出中的 `seen` 为各字段的集合，无法证明原始元数据真实或完整。
 - 模型须使用相同特征、目标、标签上下文、数据版本和留出规则。每行按模型列表保留预测，以目标单位计算算术平均值。已有校准摘要只描述原模型，不能推断本池或均值的区间覆盖。检查单模型分歧、适用域及独立标签，再决定后续实算。
 
+分组摘要绑定训练、校准、测试或分组交叉验证的分区摘要、六类身份集合、身份完整性、留出轴及留出类别。每次读取模型都复核。可选的 `expected_group_scope_sha256` 还能与独立保存的原始回执核对。不可用待核文件自行重算的摘要替代可信回执。若数据与所有摘要均被一同改写，内部一致性无法鉴别来源。身份或类别中不得混入零宽格式字符或变体选择符。无效留出类别连同关联分量一起隔离，必填身份无效会阻断筛选。
+
 ## 接续和核对
 
 `batch_size` 为每批行数上限，最大 8192，大行会提前分块。示例的 `max_batches=1` 只计算一个新块。收到 `partial` 或进程中断时，对同一文件、模型与目录重发请求，按需调整块大小或去掉 `max_batches` 完成余下批次。每次均复查全文件摘要和行数，用 `reused_rows`、`new_batches`、`processed_rows` 核对进度。重复限批调用有额外扫描开销。只有完整扫描才能给出全局排名。
@@ -49,5 +61,6 @@
 - `outside=exclude` 仅保留各模型都在域内的候选，`explore` 保留并标明最不利的域状态。在 `eligible_count` 内按预测值和指定方向精确全局排序，同分按样本 ID 字典升序，每页最多取 1000 项。`boundary_ties_omitted` 表示阈值同分但未入选的数量。零入选时检查隔离和域计数。该结果不执行多样性采集，也不保证真实标签的召回率。
 - `complete=true` 后检查 `ranking_path` 文件字节的 `ranking_file_sha256`，用 `top[].line` 从原文件按 1 起始行号取回候选，复核源摘要和样本 ID 后交下游。换行序时源摘要和行号会变，用新目录重跑并比较无序全库 `pool_sha256` 和排除行号的 `ranking_sha256`。改变排名方向、域策略或 K 可复用原分数。
 - 需要复核下一页或同分候选时，保持输入、方向和域策略不变，把 `next_rank_offset` 作为下一次的 `rank_offset`，直到返回 null。偏移从 0 开始，`top[].rank` 为从 1 开始的全局名次。每页最多 1000 条。每页仍完整校验源文件字节、模型和所有评分块。超过 1000 行的库按方向和域策略保存独占的二进制顺序索引，每个可选候选占 24 字节，另有少量校验信息。第二页及以后可跨进程复用索引，只解析所需行，不重新预测或重建候选表。改变块大小、页大小或偏移不影响该索引。按需取页，核对 `binding_sha256`、`pool_sha256` 与排序参数，避免混用不同快照。页末同分计数包括页外的所有同分候选。
-- 断点升级后先从 `rank_offset=0` 重新取页。确认 `eligibility_policy=group_consistency_v2`。原输入、模型和依赖版本不变时，复核并复用原评分块，首次按新规则重建顺序。保留旧索引和旧排名文件，使用返回的 `ranking_path`，不要混用新旧页码。`binding_sha256` 绑定预测输入，不单独证明筛选规则一致。
+- 确认 `eligibility_policy=group_consistency_v3` 并核对 `group_scope_sha256`。缺少分组摘要的旧模型仍可用 `predict_grouped_v1` 回放数值，标记为 `legacy_unverified`。遇到 `group_scope_unverified_reexport_from_training`、`group_scope_mismatch` 或 `group_scope_pin_mismatch` 时回查原回执和分组数据。重新导出改变模型摘要后，换新目录从偏移 0 开始。保留旧证据，勿混用新旧排名。
+- 同一断点目录的本机 POSIX 请求按序接续。若返回 `stream_checkpoint_busy`，等待正在运行的请求完成后用原目录重试。不同候选库使用独立目录。
 - 目录绑定输入与模型摘要。丢回执时同参续做，已有结果仅按原内容复核。遇到 `BLOCK` 先核对输入、版本、行数、路径和块完整性。索引提交前中断可直接续做。当前索引、评分块或排名文件损坏时，恢复原始精确字节或在新的专用空目录重算。旧模型若有缺失或非法的留出类别，回到原训练记录核实分组并重新导出，换用新目录。仅凭导出的集合无法还原每条训练记录的类别。校验和不能鉴别恶意伪造的来源。预测只供筛选，不构成收敛、科学资格或提交授权。

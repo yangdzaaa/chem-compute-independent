@@ -3,7 +3,9 @@
 import hashlib
 import json
 import platform
-from collections.abc import Iterable
+import re
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Sequence
 from datetime import datetime
 from itertools import islice
 from time import monotonic
@@ -146,6 +148,48 @@ def timestamp(value):
     raise ValueError("reference_timestamp_requires_timezone")
 
 
+_IDENTITY_FIELDS = (
+    "sample_id", "source_sha256", "task_id", "material_id", "rotation_group", "parent_id",
+)
+
+
+def training_scope(batch: GroupedRegression) -> JsonDict:
+    """Project exclusions from all partitions, before any train-only filtering."""
+    axis = batch.leave_out_by
+    return dict(
+        seen={
+            field: sorted({
+                value.lower() if field == "source_sha256" else value
+                for row in batch.rows if (value := getattr(row, field))
+            })
+            for field in _IDENTITY_FIELDS
+        },
+        group_identity_complete=all(
+            not missing_group_label(getattr(row, field))
+            for row in batch.rows for field in _IDENTITY_FIELDS
+        ),
+        leave_out_by=axis,
+        held_out_categories=sorted({
+            getattr(row, axis)
+            for row in batch.rows if axis and row.split in ("calibration", "test")
+        }),
+    )
+
+
+def group_scope_digest(partitions: object, scope: JsonDict) -> str:
+    """Commit the derived exclusion sets without changing existing dataset and fold IDs."""
+    from chem_compute_ml.matrix_regression import digest
+
+    return digest({
+        "schema": "group_scope_v1",
+        "partitions": partitions,
+        "seen": scope["seen"],
+        "complete": scope["group_identity_complete"],
+        "axis": scope["leave_out_by"],
+        "held": scope["held_out_categories"],
+    })
+
+
 def _dataset_version(batch):
     partitions = {}
     times = {}
@@ -178,6 +222,7 @@ def _dataset_version(batch):
     return dict(
         sha256=hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest(),
         partitions=parts,
+        group_scope_sha256=group_scope_digest(parts, training_scope(batch)),
         timing=status,
         training_and_calibration_latest=cutoff.isoformat() if cutoff else None,
         test_earliest=first_test.isoformat() if first_test else None,
@@ -218,6 +263,40 @@ def _metrics(rows: list[JsonDict]) -> JsonDict:
     )
 
 
+def _group_error(rows: list[JsonDict]) -> JsonDict:
+    """Compare with the same training-median baseline, giving each component one vote."""
+    from statistics import fmean
+
+    errors: dict[int, list[float]] = defaultdict(list)
+    baseline: dict[int, list[float]] = defaultdict(list)
+    for row in rows:
+        group, label = row["group"], row["label"]
+        errors[group].append(abs(row["prediction"] - label))
+        baseline[group].append(abs(row["baseline_prediction"] - label))
+    if not errors:
+        return {"groups": 0, "status": "unavailable"}
+    return dict(
+        groups=len(errors),
+        group_mae=fmean(fmean(values) for values in errors.values()),
+        baseline_group_mae=fmean(fmean(values) for values in baseline.values()),
+        status="single_group_descriptive_only" if len(errors) == 1 else "descriptive",
+    )
+
+
+def _candidate_stability(winners: list[tuple[str, bool]]) -> JsonDict:
+    if not winners:
+        return {"status": "not_evaluated"}
+    # An ID tie-break orders a page, but supplies no evidence for model stability.
+    counts = Counter(key for key, tied in winners if not tied)
+    most = min(counts, key=lambda key: (-counts[key], key)) if counts else None
+    return dict(
+        status="descriptive" if counts else "all_tied",
+        folds=len(winners), modal_sample_id=most,
+        modal_fraction=counts[most] / len(winners) if most is not None else None,
+        tied_folds=sum(tie for _, tie in winners),
+    )
+
+
 def _strata(records):
     bins = {}
     for r in records:
@@ -253,11 +332,17 @@ def _strata(records):
 
 GROUP_KEYS = ("material_id", "parent_id", "rotation_group")
 MISSING_GROUP_LABELS = frozenset({"", "?", "unknown", "n/a", "none", "nan", "null", "<na>"})
+_INVISIBLE_MARKS = re.compile("[\u034f\u180b-\u180f\ufe00-\ufe0f\U000e0100-\U000e01ef]")
 
 
 def missing_group_label(value: str | None) -> bool:
     """Only placeholders ignore case. Keep actual labels (including Na) exact."""
-    return value is None or value.strip().casefold() in MISSING_GROUP_LABELS
+    return (
+        value is None
+        or not value.isprintable()
+        or (not value.isascii() and _INVISIBLE_MARKS.search(value) is not None)
+        or value.strip().casefold() in MISSING_GROUP_LABELS
+    )
 
 
 class _GroupRow(Protocol):
@@ -286,6 +371,10 @@ def _check_groups(rows: Iterable[_GroupRow], field: str | None) -> None:
                 raise ValueError(f"duplicate_source: {sources[source]} and {row.sample_id}")
             sources[source] = row.sample_id
         if not field:
+            for key in GROUP_KEYS:
+                value = getattr(row, key)
+                if value is not None and missing_group_label(value):
+                    raise ValueError(f"{row.sample_id}: invalid_group_identity:{key}")
             continue
         category = getattr(row, field)
         if (
@@ -747,6 +836,8 @@ def grouped_regression(
 ):
     import numpy as np
     import sklearn
+    from numpy.typing import NDArray
+    from scipy.spatial import cKDTree
 
     batch = GroupedRegression.model_validate(raw)
     forest = batch.model_family == "random_forest"
@@ -853,7 +944,7 @@ def grouped_regression(
             fit_numeric_regressor(model, batch.model_family, x[train][:, selected], y[train])
         return model, selected
 
-    def predict(train, samples):
+    def predict(train: NDArray[np.intp], samples: Sequence[Candidate]) -> list[JsonDict]:
         low, high = x[train].min(axis=0), x[train].max(axis=0)
         values = np.array([r.values for r in samples])
         if forest:
@@ -876,10 +967,27 @@ def grouped_regression(
 
     predictions = []
     folds = []
+    winners: dict[str, list[tuple[str, bool]]] = {"minimize": [], "maximize": []}
     for fold, (train, test) in enumerate(splits):
         held = [rows[i] for i in test]
         model, selected = fit(train, f"fold:{fold}")
         results = predict(train, held)
+        # Same range scaling as feature_domain, fitted only on this fold.
+        reference = x[train][:, selected]
+        center = np.median(reference, axis=0)
+        scale = np.ptp(reference, axis=0)
+        scale[scale == 0] = 1
+        tree = cKDTree((reference - center) / scale)
+        distances, _ = tree.query((x[test][:, selected] - center) / scale)
+        for record, distance in zip(results, distances, strict=True):
+            record["nearest_train_distance"] = float(distance)
+            record["nearest_train_similarity"] = 1 / (1 + float(distance))
+        if len(batch.candidates) > 1:
+            estimates = predict(train, batch.candidates)
+            for direction, sign in (("minimize", 1), ("maximize", -1)):
+                best = min(estimates, key=lambda r: (sign * r["prediction"], r["sample_id"]))
+                tied = sum(r["prediction"] == best["prediction"] for r in estimates) > 1
+                winners[direction].append((best["sample_id"], tied))
         median = float(np.median(y[train]))
         for r, i in zip(results, test, strict=True):
             r.update(
@@ -932,6 +1040,17 @@ def grouped_regression(
         folds.append(summary)
         predictions.extend(results)
     by_id = {r["sample_id"]: r for r in predictions}
+    comparison = _group_error(predictions)
+    comparison.update(
+        nearest_method="fold_train_range_scaled_euclidean_selected_features_v1",
+        similarity_transform="1/(1+distance)",
+        candidate_stability={key: _candidate_stability(items) for key, items in winners.items()},
+        model_driven_expansion=(
+            "stop_baseline_not_improved"
+            if comparison["group_mae"] >= comparison["baseline_group_mae"]
+            else "requires_independent_evidence"
+        ),
+    )
     request = fit_request(batch)
     if shared_groups is not None:
         request["shared_groups"] = {row.sample_id: shared_groups[row.sample_id] for row in rows}
@@ -956,6 +1075,7 @@ def grouped_regression(
         ),
         folds=folds,
         generalization_verified=False,
+        group_validation=comparison,
         baseline=_metrics([dict(r, prediction=r["baseline_prediction"]) for r in predictions]),
         oof_strata=_strata(predictions),
         label_context=dict(settings_hash=rows[0].settings_hash, reference=rows[0].reference)
@@ -1034,6 +1154,7 @@ def grouped_regression(
                 )
         result.update(
             calibration=calibration,
+            test_group_validation=_group_error([r for r in predictions if r["split"] == "test"]),
             test_strata=_strata([r for r in predictions if r["split"] == "test"]),
             test_metrics=_metrics([r for r in predictions if r["split"] == "test"]),
             split="Explicit train/calibration/test with material, parent and rotation isolation",
