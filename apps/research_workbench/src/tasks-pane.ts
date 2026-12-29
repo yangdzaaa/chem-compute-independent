@@ -1,6 +1,6 @@
 import { InputDialog } from "@jupyterlab/apputils";
 import { WorkbenchApi, errorText } from "./api";
-import { formatDiagnostic, formatDuration, formatForceProgress, formatLocalTime, formatMonitor, formatResource, formatSource, formatStatus, formatText, frameFlagged, frameReading, measurement, operationFeedback, rawValue, resultValues, reviewNotes, taskActionReason } from "./task-presentation";
+import { formatDiagnostic, formatDuration, formatEndpointReview, formatForceProgress, formatLocalTime, formatMonitor, formatResource, formatSource, formatStatus, formatText, frameFlagged, frameReading, measurement, operationFeedback, rawValue, resultValues, reviewNotes, taskActionReason } from "./task-presentation";
 
 type Task = Record<string, any>;
 const actions = [
@@ -25,7 +25,9 @@ export class TasksPane {
   private readonly compareTable = document.createElement("div");
   private readonly count = document.createElement("span");
   private page = 0;
-  private playback?: { id: string; analysis: string; segments: Task[] };
+  private playback?: { key: string; view: HTMLDetailsElement };
+  private selectionRevision = 0;
+  private listConfirmed = false;
   private readonly detail = document.createElement("div");
   private readonly operation = document.createElement("pre");
   private readonly operationPanel = document.createElement("section");
@@ -96,11 +98,14 @@ export class TasksPane {
   }
   get taskId(): string | null { return this.selectedId; }
   async selectTask(id: string): Promise<void> {
+    const revision = ++this.selectionRevision;
     this.filter.value = "";
     this.page = 0;
-    this.selectedId = id;
     await this.refresh();
-    if (this.selectedId === id) this.selectResult(id);
+    if (this.closed || revision !== this.selectionRevision || !this.listConfirmed) return;
+    const selected = this.tasks.find(t => this.id(t) === id);
+    if (selected) this.choose(selected);
+    else this.notify("当前项目未找到指定任务，请刷新总览核对。", true);
   }
 
   refresh(): Promise<void> {
@@ -118,6 +123,7 @@ export class TasksPane {
 
   private async loadTasks(): Promise<void> {
     const requested = this.selectedId;
+    this.listConfirmed = false;
     try {
       const result = await this.api.get<{ tasks: Task[], status?: string, has_more?: boolean } | Task[]>("tasks");
       if (this.closed) return;
@@ -132,6 +138,7 @@ export class TasksPane {
         if (this.tasks.length || !rows.length) return;
       }
       this.tasks = rows;
+      this.listConfirmed = !partial;
       if (!partial && this.selectedId && requested === this.selectedId && !this.refreshRequested &&
           !this.tasks.some(task => this.id(task) === this.selectedId)) {
         this.selectedId = null;
@@ -149,12 +156,13 @@ export class TasksPane {
     return this.tasks.filter(t => {
       const fields = [this.id(t), t.title, t.engine, t.target, t.job_id, t.scheduler?.job_id, ...(t.job_ids || []),
         t.phase, t.status, t.stage, t.scheduler?.state, formatStatus(t.scheduler?.state || t.phase || t.status),
-        t.review?.task_family, ...(t.review?.findings || []), reviewNotes(t.review)].join(" ").toLowerCase();
+        t.review?.task_family, ...(t.review?.findings || []), reviewNotes(t.review), formatEndpointReview(t)].join(" ").toLowerCase();
       return words.every(word => fields.includes(word));
     });
   }
 
   private choose(task: Task): void {
+    this.selectionRevision++;
     this.selectedId = this.id(task);
     this.selectResult(this.selectedId);
     this.render();
@@ -178,11 +186,19 @@ export class TasksPane {
       button.onclick = () => { this.comparison.open = false; this.choose(t); };
       row.insertCell().append(button);
       const obs = t.review?.observations || {};
-      for (const value of [t.engine || "—", formatStatus(t.phase || t.stage || t.status), resultValues(obs) || "—",
+      const endpoint = t.endpoint_review;
+      const recorded = [resultValues(obs)];
+      if (Number.isFinite(endpoint?.energy_sigma0_ev) && endpoint.stage !== "frequency")
+        recorded.push("评估 E(σ→0) " + endpoint.energy_sigma0_ev + " eV");
+      const active = endpoint?.assessment_force?.active_max_force_ev_per_ang;
+      const activeLabel = Number.isFinite(obs.active_max_force_ev_per_ang) || !Number.isFinite(active)
+        ? measurement(obs.active_max_force_ev_per_ang) : measurement(active) + "（评估）";
+      for (const value of [t.engine || "—", formatStatus(t.phase || t.stage || t.status), recorded.filter(Boolean).join(" · ") || "—",
         measurement(obs.nonconverged_steps) + " / " + measurement(obs.complete_steps),
         measurement(obs.unknown_scf_steps), measurement(obs.longest_scf_failure_streak),
-        measurement(obs.active_max_force_ev_per_ang), measurement(obs.pairs_outside_at_last_frame),
-        measurement(obs.projected_x_sign_change_frames), reviewNotes(t.review) || "—"]) row.insertCell().textContent = value;
+        activeLabel, measurement(obs.pairs_outside_at_last_frame),
+        measurement(obs.projected_x_sign_change_frames), [reviewNotes(t.review), formatEndpointReview(t, true)].filter(Boolean).join(" · ") || "—"])
+        row.insertCell().textContent = value;
     }
     const note = document.createElement("p");
     note.textContent = "已记录的分析 · 未重读源文件 · — 表示缺测或不适用。请按相同方法和约束比较。";
@@ -198,32 +214,41 @@ export class TasksPane {
     this.compareTable.append(table);
   }
 
+  private replayKey(task: Task): string {
+    return JSON.stringify([task.project_root, this.id(task), task.calculation_id, task.review?.analysis_id,
+      task.review?.observations?.complete_steps]);
+  }
+
   private addReplay(task: Task): void {
-    const id = this.id(task), analysis = task.review.analysis_id;
+    const id = this.id(task), key = this.replayKey(task);
+    if (this.playback?.key === key) {
+      this.detail.append(this.playback.view);
+      return;
+    }
     const view = document.createElement("details"), heading = document.createElement("summary");
     heading.textContent = "轨迹回放 · 逐帧诊断";
     const content = document.createElement("div");
     view.append(heading, content); this.detail.append(view);
+    this.playback = { key, view };
     let loading = false;
     view.ontoggle = async () => {
       if (!view.open || loading || content.childElementCount) return;
       loading = true;
       content.textContent = "正在读取已保存的帧…";
       try {
-        if (!this.playback) {
-          const response = await this.api.get<{task?: Task}>("tasks", id);
-          if (this.closed || this.selectedId !== id || !this.tasks.includes(task)) return;
-          const detail = response.task;
-          if (!detail || this.id(detail) !== id || detail.review?.analysis_id !== analysis)
-            throw new Error("分析版本或任务已变化，请刷新任务。");
-          const segments = detail.review.segments;
-          if (!Array.isArray(segments) || !segments.every(s => Array.isArray(s?.frames)) ||
-              segments.reduce((sum, s) => sum + s.frames.length, 0) !== task.review.observations.complete_steps)
-            throw new Error("已保存的帧与摘要不完整，请核对解析记录。");
-          this.playback = { id, analysis, segments };
-        }
-        if (this.playback.id === id && this.playback.analysis === analysis)
-          this.renderReplay(content, this.playback.segments);
+        const response = await this.api.get<{task?: Task}>("tasks", id);
+        if (this.closed || this.selectedId !== id || this.playback?.view !== view) return;
+        const detail = response.task;
+        if (!detail || this.replayKey(detail) !== key)
+          throw new Error("分析版本或任务已变化，请刷新任务。");
+        const segments = detail.review.segments;
+        const object = (item: unknown) => item !== null && typeof item === "object" && !Array.isArray(item);
+        if (!Array.isArray(segments) || !segments.every(s => Array.isArray(s?.frames) &&
+            s.frames.every(object) && (s.bond_history == null ||
+              (Array.isArray(s.bond_history) && s.bond_history.every(object)))) ||
+            segments.reduce((sum, s) => sum + s.frames.length, 0) !== task.review.observations.complete_steps)
+          throw new Error("已保存的帧与摘要不完整，请核对解析记录。");
+        this.renderReplay(content, segments);
       } catch (error) {
         content.textContent = errorText(error);
       } finally { loading = false; }
@@ -231,8 +256,10 @@ export class TasksPane {
   }
 
   private renderReplay(content: HTMLElement, segments: Task[]): void {
-    const frames = segments.flatMap((s, index) => s.frames.map((frame: Task) => ({
-      frame, segment: index + 1, rules: s.bond_history || []
+    const frames = segments.flatMap((s, index) => s.frames.map((frame: Task, i: number) => ({
+      frame, segment: index + 1, rules: s.bond_history || [],
+      gap: i > 0 && Number.isInteger(frame.ionic_iteration) && Number.isInteger(s.frames[i-1].ionic_iteration) &&
+        frame.ionic_iteration !== s.frames[i-1].ionic_iteration + 1
     })));
     const slider = document.createElement("input"), prev = document.createElement("button"), next = document.createElement("button");
     const jump = document.createElement("button"), reading = document.createElement("pre"), controls = document.createElement("div");
@@ -242,16 +269,17 @@ export class TasksPane {
     reading.setAttribute("aria-live", "polite");
     prev.textContent = "上一帧"; next.textContent = "下一帧"; jump.textContent = "下一处异常";
     const flagged: number[] = [];
-    frames.forEach(({frame, rules}, i) => {
-      if (frameFlagged(frame, rules)) flagged.push(i);
+    frames.forEach(({frame, rules, gap}, i) => {
+      if (gap || frameFlagged(frame, rules)) flagged.push(i);
     });
     jump.disabled = !flagged.length;
     const show = (index: number) => {
-      const {frame, segment, rules} = frames[index];
+      const {frame, segment, rules, gap} = frames[index];
       const label = "段 " + segment + " · 帧 " + (index + 1) + " / " + frames.length;
       slider.value = String(index + 1); slider.setAttribute("aria-valuetext", label);
       prev.disabled = index === 0; next.disabled = index === frames.length - 1;
-      reading.textContent = label + (frameFlagged(frame, rules) ? " · 待复核" : "") + "\n" + frameReading(frame, rules);
+      reading.textContent = label + (gap ? " · 离子步不连续" : "") +
+        (gap || frameFlagged(frame, rules) ? " · 待复核" : "") + "\n" + frameReading(frame, rules);
     };
     slider.oninput = () => show(Number(slider.value) - 1);
     prev.onclick = () => show(Number(slider.value) - 2);
@@ -289,7 +317,7 @@ export class TasksPane {
     }
     this.detail.replaceChildren();
     const task = this.tasks.find(item => this.id(item) === this.selectedId);
-    if (this.playback && (this.playback.id !== this.selectedId || this.playback.analysis !== task?.review?.analysis_id))
+    if (this.playback && (!task || this.playback.key !== this.replayKey(task)))
       this.playback = undefined;
     if (!task) { const note = document.createElement("p"); note.textContent = "选择一项任务查看输入版本、调度器证据、日志、回收和分析。"; this.detail.append(note, this.operationPanel); this.renderOperation(); return; }
     const heading = document.createElement("h2"); heading.textContent = task.title || this.id(task);
@@ -394,6 +422,8 @@ export class TasksPane {
     const provenance = document.createElement("details"), provenanceSummary = document.createElement("summary"); provenanceSummary.textContent = "计算标识与输入版本详情";
     const provenanceText = document.createElement("pre"); provenanceText.textContent = JSON.stringify({ calculation_id: task.calculation_id || task.run_id, input_revision: task.input_revision, input_files: task.input_files || task.input_hashes }, null, 2); provenance.append(provenanceSummary, provenanceText);
     this.detail.append(heading, headline);
+    const endpoint = formatEndpointReview(task);
+    if (endpoint) { const p = document.createElement("p"); p.textContent = endpoint; this.detail.append(p); }
     if (task.review) {
       const notes = document.createElement("p"); notes.textContent = reviewNotes(task.review);
       this.detail.append(notes);

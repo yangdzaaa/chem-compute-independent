@@ -2,3 +2,9 @@
 :is(.fields input,.fields select){min-width:0;max-width:100%}
 .fields label{min-width:0}
 #binding{overflow-wrap:anywhere}
+#energies{overflow-wrap:anywhere;overflow-x:auto}
+#energies table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+#energies th,#energies td{padding:6px 10px;border-bottom:1px solid #ccd3db;text-align:right}
+#energies tr:first-child{background:#edf4fa}
+#energies th:first-child{text-align:left}
+#energies td{white-space:nowrap}

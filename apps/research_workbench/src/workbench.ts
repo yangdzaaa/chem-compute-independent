@@ -79,6 +79,11 @@ class Workbench {
     this.content.className = "wb-content";
     this.results.title = "Chem Compute 现有结果与图表工作区"; this.results.className = "wb-results"; this.results.hidden = true;
     this.hub = new HubPane((project, taskId) => {
+      if (this.catalog.find(item => item.id === project.id)?.root !== project.root ||
+          (this.workspaces.has(project.id) && this.workspaces.get(project.id)?.api.project.root !== project.root)) {
+        this.notify("任务项目目录已变化，请刷新总览后核对。已保留原工作区和草稿。", true);
+        return;
+      }
       this.switchProject(project.id);
       if (taskId && this.active?.api.project.id === project.id) { this.show("tasks"); void this.active.tasks.selectTask(taskId); }
     }, () => this.refreshHub(), async () => { await this.refreshHub(); });
@@ -142,7 +147,7 @@ class Workbench {
     workspace.parameters = new ParametersPane(views.parameters, api, this.notify, async () => workspace.files.chooseProjectFile("parameters"));
     workspace.tasks = new TasksPane(views.tasks, api, this.notify, () => this.dirty(workspace), () => {
       if (this.active === workspace) {
-        const url = new URL(location.href); workspace.tasks.taskId ? url.searchParams.set("task", workspace.tasks.taskId) : url.searchParams.delete("task"); history.replaceState(null, "", url);
+        this.syncLocation();
         if (this.view === "results") this.updateResults();
       }
     });
@@ -185,8 +190,21 @@ class Workbench {
     if (!this.workspaces.has(id)) this.workspaces.set(id, this.create(project));
     this.active = this.workspaces.get(id)!; this.projects.value = id;
     for (const workspace of this.workspaces.values()) workspace.root.hidden = workspace !== this.active;
-    const url = new URL(location.href); url.searchParams.set("project", id); url.searchParams.delete("task"); history.replaceState(null, "", url);
     this.message.hidden = true; this.show(this.view === "hub" ? "files" : this.view);
+  }
+
+  private syncLocation(): void {
+    const workspace = this.view === "hub" ? undefined : this.active;
+    const current = new URL(location.href);
+    const analysis = new URL("./analysis.html", location.href);
+    for (const url of [current, analysis]) {
+      if (workspace) url.searchParams.set("project", workspace.api.project.id);
+      else url.searchParams.delete("project");
+      if (workspace?.tasks.taskId) url.searchParams.set("task", workspace.tasks.taskId);
+      else url.searchParams.delete("task");
+    }
+    if (current.href !== location.href) history.replaceState(null, "", current);
+    this.analysis.href = analysis.href;
   }
 
   private show(view: View): void {
@@ -194,10 +212,7 @@ class Workbench {
     for (const [id, button] of this.tabs) button.setAttribute("aria-pressed", String(id === view || id === "files" && isFileView(view)));
     this.hub.node.hidden = view !== "hub"; this.content.hidden = view === "hub" || view === "results"; this.results.hidden = view !== "results";
     this.projects.value = view === "hub" ? "" : this.active?.api.project.id || "";
-    const analysisUrl = new URL("./analysis.html", location.href);
-    if (this.projects.value) analysisUrl.searchParams.set("project", this.projects.value);
-    this.analysis.href = analysisUrl.href;
-    if (view === "hub") { const url = new URL(location.href); url.searchParams.delete("project"); url.searchParams.delete("task"); history.replaceState(null, "", url); }
+    this.syncLocation();
     this.updateAvailability();
     if (!this.active || view === "hub") { this.updateFileStatus(); return; }
     this.active.views.files.hidden = !isFileView(view);

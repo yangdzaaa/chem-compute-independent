@@ -167,6 +167,61 @@ const sha = data => crypto.createHash("sha256").update(data).digest("hex");
     assert.equal(await page.locator("#artifacts a").count(), 0);
     assert.equal(await page.inputValue("#document"), draft);
     assert.equal(new URL(await page.locator("#workbench").getAttribute("href"), origin).searchParams.get("project"), first.id);
+    // Synthetic references exercise the actual analysis endpoint without locating user jobs.
+    const helium = (source, energy, atom_indices) => ({
+      source, energy, unit:"hartree", method:"HF", basis:"def2-SVP", environment:"gas", charge:0,
+      multiplicity:1, atom_indices, atomnos:atom_indices.map(()=>2), xyz_angstrom:atom_indices.map(i=>[3*i,0,0])
+    });
+    const parameters = {complex_energy_kind:"uncorrected_electronic", complex:helium("cluster", -8.401, [0,1,2]),
+      fragments:["A", "B", "C"].map((label, i)=>({label, frozen:helium(label,-2.8,[i])}))};
+    await page.fill("#options", "{}");
+    for (const field of ["source", "stem", "path", "output"]) await page.fill("#" + field, "");
+    await page.selectOption("#engine", "orca");
+    await page.selectOption("#operation", "fragment_energies");
+    const analyze = async (data, expected) => {
+      await page.fill("#parameters", JSON.stringify(data));
+      const pending = page.waitForResponse(r=>r.url().endsWith("/analysis") && r.request().method()==="POST");
+      await page.click("#run");
+      const response = await pending;
+      assert.equal(response.status(), expected);
+      await page.waitForFunction(() => !document.getElementById("run").disabled);
+    };
+    await analyze(parameters, 200);
+    const summary = page.locator("#energies");
+    assert.match(await summary.textContent(), /3 个碎片.*未核对原始输出.*EhkJ\/mol.*-0.001.*-2.625.*BSSE 修正量——/);
+    await page.selectOption("#project", other.id);
+    assert.equal(await summary.textContent(), "");
+    await page.selectOption("#project", first.id);
+    assert.equal(await summary.textContent(), "");
+    assert.match(await page.innerText("#hint"), /ghost/);
+    assert.equal(await page.inputValue("#parameters"), JSON.stringify(parameters));
+    parameters.fragments[0].ghost = {...helium("A-ghost",-2.8001,[0]), ghost_indices:[1,2]};
+    await analyze(parameters, 400);
+    assert.equal(await summary.textContent(), "");
+    assert.match(await page.innerText("#result"), /partial_ghost_set/);
+    for (const [i,f] of parameters.fragments.entries()) {
+      f.ghost = {...helium(f.label+"-ghost",-2.8001,[i]), ghost_indices:[0,1,2].filter(n=>n!==i)};
+      f.relaxed = {...helium(f.label+"-optimized",-2.8,[i]), optimized:true};
+    }
+    await analyze(parameters, 200);
+    assert.match(await summary.textContent(), /BSSE 修正量0.0003.*总形变能00.*结合能（CP）-0.0007/);
+    const energiesPath = id + ".fragments.json";
+    await page.fill("#output", energiesPath);
+    await analyze(parameters, 200);
+    assert.match(await page.innerText("#status"), /电子能已保存/);
+    assert.equal(JSON.parse(await page.innerText("#result")).sha256, sha(read(energiesPath)));
+    const viewer = await context.newPage();
+    await viewer.goto(page.url());
+    await viewer.waitForFunction(() => !document.getElementById("run").disabled);
+    await viewer.fill("#path", energiesPath);
+    const loaded = await run(viewer, "load");
+    assert.equal(loaded.sha256, sha(read(energiesPath)));
+    assert.match(await viewer.locator("#energies").textContent(), /历史文件.*结合能（CP）-0.0007/);
+    assert.match(await viewer.innerText("#status"), /未重新计算/);
+    await viewer.close();
+    assert.equal(await page.inputValue("#document"), draft);
+    await page.selectOption("#operation","tables");
+    assert.equal(await summary.textContent(), "");
     assert.deepEqual(errors, []);
     const report = { status: "passed", project: first.id, other: other.id, writes: writes.length, conflict: 409, outside: outside.result.plot, exported };
     fs.writeFileSync(path.join(evidence, "analysis-result.json"), JSON.stringify(report, null, 2));

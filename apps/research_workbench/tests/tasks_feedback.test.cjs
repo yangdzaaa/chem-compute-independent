@@ -80,6 +80,74 @@ const { TasksPane } = compile("tasks-pane", name => {
 });
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
+test("unconfirmed frames are reviewable without inventing a distance violation or force", () => {
+  const rule = {i_1based:1, j_1based:2, min_ang:1, max_ang:null};
+  const frame = {scf_converged:true, bond_distances_ang:[1.2]};
+  assert.doesNotMatch(presentation.frameReading(frame, [rule]), /越界/);
+  assert.match(presentation.frameReading(frame, [rule]), /范围未确认/);
+  assert.equal(presentation.frameFlagged({scf_converged:true}, [{...rule,max_ang:2}]), true);
+  assert.equal(presentation.frameFlagged({}, []), true);
+  assert.equal(presentation.frameFlagged(frame, [{...rule,max_ang:2}]), false);
+  assert.match(presentation.frameReading({scf_converged:true}, [rule]), /缺测/);
+  const groups = presentation.frameReading({...frame, adsorbate_active_max_ev_per_ang:0,
+    substrate_active_max_ev_per_ang:null, adsorbate_normal_force_ev_per_ang:-.1, fixed_raw_max_ev_per_ang:3,
+    adsorbate_max_displacement_ang:0, substrate_max_displacement_ang:.1, free_energy_ev:-17.01}, []);
+  assert.match(groups,/固定原子原始最大力 3 eV\/Å.*\n.*吸附物 \/ 基底） 0 \/ — eV\/Å/);
+  assert.match(groups,/最大位移（吸附物 \/ 基底） 0 \/ 0.1 Å\n吸附物法向合力 -0.1 eV\/Å\n本帧 TOTEN -17.01 eV/);
+  const row = {job_id:"1", workdir:"/one", max_force_ev_per_ang:3, active_max_force_ev_per_ang:.01,
+    force_threshold_ev_per_ang:.02, force_to_threshold_ratio:150,
+    active_force_trend:{recent_ev_per_ang:[2,3],label:"up"}};
+  const force = () => presentation.formatForceProgress({job_id:"1",scientific_progress:row});
+  assert.doesNotMatch(force(), /150 倍|上升/);
+  row.force_to_threshold_ratio = .5;
+  row.active_force_trend = {recent_ev_per_ang:[.03,.01],label:"down"};
+  assert.match(force(), /0.5 倍.*0.03 → 0.01.*下降/);
+});
+
+test("comparison and replay use the selected calculation and discard stale or incomplete frames", async () => {
+  const task = {task_id:"water", engine:"vasp", calculation_id:"c1", review:{
+    analysis_id:"a",observations:{complete_steps:2}}, endpoint_review:{classification:"hydrogen_transfer",
+    electronic:true, ionic:true, reusable_as_new_structure:true, original_species_metric_eligible:false,
+    energy_sigma0_ev:-12.345, assessment_force:{active_max_force_ev_per_ang:.04, max_force_ev_per_ang:3,
+      force_threshold_ev_per_ang:.01,force_to_threshold_ratio:4}}};
+  let detail = "c1", reads = 0, broken = false, fail = false;
+  const selected = [];
+  const get = async (_, id) => {
+    if (fail) throw new Error("offline");
+    if (!id) return {tasks:[structuredClone(task)]};
+    reads++;
+    const frames = [broken ? null : {ionic_iteration:1,scf_converged:true}, {ionic_iteration:2,scf_converged:true}];
+    return {task:{...task,calculation_id:detail, review:{...task.review,segments:[{frames}]}}};
+  };
+  const pane = new TasksPane(new Element("section"),{get},()=>{},()=>false,id=>selected.push(id));
+  await pane.selectTask(task.task_id);
+  pane.comparison.open = true; pane.comparison.ontoggle();
+  assert.match(pane.compareTable.textContent,/迁氢.*原物种指标不可用/);
+  assert.match(pane.compareTable.textContent,/评估 E\(σ→0\) -12.345 eV.*0.04（评估）/);
+  assert.match(pane.detail.textContent,/末态评估.*活动方向最大力 0.04.*4 倍/);
+  assert.match(pane.detail.textContent,/迁氢.*电子已收敛.*离子已收敛.*-12.345 eV.*可复用/);
+  const replay = () => all(pane.detail).find(e => e.tagName === "details" && e.textContent.includes("轨迹回放"));
+  const open = async () => { const v = replay(); v.open = true; await v.ontoggle(); return v.textContent; };
+  assert.match(await open(),/离子步 2/);
+  all(replay()).find(e=>e.textContent === "上一帧").onclick();
+  await pane.refresh();
+  assert.ok(replay().open);
+  assert.match(replay().textContent,/离子步 1/);
+  assert.equal(reads,1);
+  task.calculation_id = "c2";
+  await pane.refresh();
+  assert.match(await open(),/版本或任务已变化/);
+  detail = "c2"; broken = true;
+  assert.match(await open(),/帧与摘要不完整/);
+  broken = false;
+  assert.match(await open(),/离子步 2/);
+  fail = true;
+  await pane.selectTask("missing");
+  assert.ok(!selected.includes("missing"));
+  assert.equal(pane.taskId,"water");
+  assert.match(replay().textContent,/离子步 2/);
+});
+
 test("a burst of status changes refreshes once more after the active read without racing", async () => {
   let reads = 0, release;
   const pane = new TasksPane(new Element("section"), { get: async () => {

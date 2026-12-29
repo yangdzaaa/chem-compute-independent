@@ -1,6 +1,7 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const labels = {
+  fragment_energies:"多碎片相互作用与结合能",
   import:"导入完整结果",from_task:"复用已有任务分析",tables:"科学量与张量表",orbitals:"轨道与能隙",trajectory:"轨迹与反应坐标",
   uv_vis:"UV-Vis 光谱",raman:"Raman 光谱",vibration:"生成振动动画场景",scene:"生成分子场景",
   load:"读取共享文档",save:"保存共享文档",revisions:"文件历史",restore:"恢复文件版本",
@@ -18,14 +19,61 @@ const examples = {
 };
 // Revisions belong to one file in one project. Drafts live in this tab only.
 const drafts = new Map();
+const entry = new URLSearchParams(location.search);
 const fields = ["operation", "engine", "source", "path", "output", "stem", "parameters", "options", "document"];
 let active = "", revision = null, savedText = "", pending = false;
 for (const [value,label] of Object.entries(labels)) $("operation").add(new Option(label,value));
 function chooseOperation(){
   $("parameters").value = JSON.stringify(examples[$("operation").value] || {},null,2);
+  showHint();
+}
+function showHint(){
+  if ($("operation").value === "fragment_energies") {
+    $("hint").textContent = "按分析 Skill 填写 complex_energy_kind、complex 和 fragments。原子从 0 编号。每个碎片需有 frozen，ghost 和 relaxed 分别成套提供。选填原始路径核对 ORCA 复合物单点或 Gaussian CP 摘要。留空“保存到”可直接比较数值。";
+    return;
+  }
   $("hint").textContent = "路径相对于当前项目。原子、振动模式和结构帧编号从 0 开始；图形和场景保存后可以继续编辑。";
 }
 $("operation").addEventListener("change",chooseOperation);
+function clearResults(){
+  $("energies").replaceChildren();
+  $("artifacts").replaceChildren();
+  $("result").textContent = "";
+  $("status").textContent = "";
+}
+for (const id of fields) $(id).addEventListener(id === "operation" ? "change" : "input", () => {
+  if (!pending && id !== "document") clearResults();
+});
+function showEnergies(data, snapshot){
+  const target = $("energies");
+  const scope = {orca_complex_single_point_only:"仅核对 ORCA 复合物单点",
+    gaussian_counterpoise_summary:"已核对 Gaussian CP 摘要", none:"未核对原始输出"};
+  const info = document.createElement("p");
+  const source = snapshot ? "历史文件，尚未复核来源" : scope[data.native_check] || "来源待核对";
+  info.textContent = `${data.components.fragments.length} 个碎片 · ${source}。碎片数据由调用方提供。下表为电子能，未计热修正。— 表示缺测。`;
+  const table = document.createElement("table");
+  const header = table.insertRow();
+  for (const label of ["能量项","Eh","kJ/mol"]) {
+    const cell = document.createElement("th"); cell.scope = "col"; cell.textContent = label; header.append(cell);
+  }
+  const add = (label, energy) => {
+    const row = table.insertRow(), name = document.createElement("th");
+    name.scope = "row"; name.textContent = label; row.append(name);
+    for (const number of [energy?.hartree, energy?.kj_mol])
+      row.insertCell().textContent = Number.isFinite(number) ? String(Number(number.toPrecision(9))) : "—";
+  };
+  add("相互作用能（未校正）", data.interaction_raw);
+  add("BSSE 修正量", data.bsse);
+  add("相互作用能（CP）", data.interaction_cp);
+  for (const fragment of data.components.fragments)
+    add(fragment.label + " · 形变能", data.fragment_deformation?.[fragment.label]);
+  add("总形变能", data.deformation);
+  add("结合能（未校正）", data.binding_raw);
+  add("结合能（CP）", data.binding_cp);
+  const notes = document.createElement("p");
+  notes.textContent = Array.isArray(data.warnings) ? data.warnings.filter(w=>typeof w === "string").join(" · ") : "";
+  target.replaceChildren(info,table,notes);
+}
 function updateControls(){
   const path = $("path").value.trim();
   $("project").disabled = pending;
@@ -47,11 +95,13 @@ function changeProject(){
   savedText = draft?.savedText || "";
   for (const id of fields) $(id).value = draft?.values[id] ?? ({operation:"import", engine:"gaussian"}[id] || "");
   if (!draft) chooseOperation();
-  $("artifacts").replaceChildren();
+  else showHint();
+  clearResults();
   $("status").textContent = draft ? "已恢复本项目草稿" : "";
   $("result").textContent = active ? "请选择操作。" : "请选择项目和操作。";
   const url = new URL(location.href);
-  if (url.searchParams.get("project") !== active) url.searchParams.delete("task");
+  if (active && entry.get("project") === active && entry.get("task")) url.searchParams.set("task", entry.get("task"));
+  else url.searchParams.delete("task");
   if (active) url.searchParams.set("project",active);
   else url.searchParams.delete("project");
   history.replaceState(null,"",url);
@@ -119,7 +169,7 @@ async function execute(body){
   const project = active;
   pending=true;
   updateControls();
-  $("artifacts").replaceChildren();
+  clearResults();
   $("status").textContent="处理中…";
   try{
     const response=await fetch(`/api/projects/${encodeURIComponent(project)}/analysis`,{
@@ -151,7 +201,16 @@ async function execute(body){
       if(/\.(png|gif)$/i.test(artifact.path)){const img=document.createElement("img");img.src=url;img.alt=artifact.path;$("artifacts").append(img);}
     }
     const plot = result.plot || result.result?.plot;
-    if (plot?.status === "blocked") {
+    const snapshot = body.operation === "load";
+    const energies = snapshot ? result.document : body.operation === "fragment_energies" ? result.result : null;
+    if (result.status === "ok" && energies?.quantity === "electronic_energy" &&
+        Number.isFinite(energies.interaction_raw?.hartree) && Array.isArray(energies.components?.fragments) &&
+        energies.components.fragments.length >= 2 && energies.components.fragments.every(f=>typeof f?.label === "string")) {
+      showEnergies(energies, snapshot);
+      $("status").textContent = snapshot ? "已读取历史电子能，未重新计算" : "已计算电子能，参考态待复核";
+    } else if (body.operation === "fragment_energies" && result.status === "saved") {
+      $("status").textContent = "电子能已保存，可用“读取共享文档”复查结果。";
+    } else if (plot?.status === "blocked") {
       $("status").textContent = plot.reason === "profile_outside_field"
         ? "剖面采样点均在场数据范围外，未生成图形。请核对起点、终点和坐标单位。"
         : "未生成图形，请查看结果中的原因。";
@@ -171,7 +230,7 @@ async function execute(body){
 }
 function submit(build){
   try{void execute(build());}
-  catch(error){$("artifacts").replaceChildren();$("status").textContent="操作未完成";$("result").textContent=String(error);}
+  catch(error){clearResults();$("status").textContent="操作未完成";$("result").textContent=String(error);}
 }
 $("analysis-form").addEventListener("submit",event=>{event.preventDefault();submit(requestBody);});
 $("save").addEventListener("click",()=>submit(saveRequest));
