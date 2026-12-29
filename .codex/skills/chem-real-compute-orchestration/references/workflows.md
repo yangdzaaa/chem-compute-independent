@@ -1762,9 +1762,13 @@ task, ledger and active jobs before considering a replacement. A clear result
 covers only that input snapshot and grants no authority. This example must
 block even though the ledger still says prepared.
 
+已有作业编号时同时传入任务的 `target`、`job_id` 或 `job_ids` 以及调度状态。任务自身仍在运行、状态冲突或作业去向不明时不要重投。只给出编号而没有终态时，补充同一目标、同一编号的账务记录。数组父号下仍有运行子任务时，先逐项对账。
+
 ```json mcp=chem_compute_campaign_idempotency_check case=budget-pending
 {"task":{"task_id":"calc-A","workdir":"/batch/A"},"ledger_tasks":[{"task_id":"calc-A","state":"PREPARED","submission_uncertain":true}]}
 ```
+
+核对批次时，`chem_compute_campaign_validate_ledger` 和 `chem_compute_campaign_plan_dag` 都会检查任务和父任务的调度证据。依赖项 `deps` 填任务 ID 数组。冲突项从就绪列表移出，独立任务可继续。查看依赖图的 `task_blockers` 和 `dependency_blockers` 定位需对账的任务。
 
 Use `chem_compute_project_reconcile` first if a dispatch reply was lost. A
 different owner, start time for an established allocation, or conflicting

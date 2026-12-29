@@ -65,7 +65,10 @@ def chem_compute_campaign_validate_ledger(arguments: JsonDict) -> JsonDict:
                     "fields": missing_fields,
                 }
             )
-        deps = [str(dep).strip() for dep in task.get("deps") or []]
+        deps = _dependencies(task)
+        if deps is None:
+            blocked_tasks.append({"task_id": task_id, "blockers": ["invalid_dependencies"]})
+            continue
         missing_deps = [dep for dep in deps if dep not in task_by_id and dep not in duplicates]
         incomplete_deps = [
             dep
@@ -94,7 +97,10 @@ def chem_compute_campaign_validate_ledger(arguments: JsonDict) -> JsonDict:
             continue
         state = str(task.get("state") or "").upper()
         if state in ready_states and not missing_fields:
-            ready_task_ids.append(task_id)
+            if _submission_observation(task) == "unsubmitted":
+                ready_task_ids.append(task_id)
+            else:
+                blocked_tasks.append({"task_id": task_id, "blockers": ["existing_job_state_unconfirmed"]})
         elif state and state not in known_states:
             blocked_tasks.append(
                 {
@@ -252,38 +258,88 @@ def nodes_with_matching_jobs(
     return matched
 
 
-def chem_compute_campaign_idempotency_check(arguments: JsonDict) -> JsonDict:
-    from chem_compute_campaign.result_cost import INPUT_ONLY_STATES
+def _allocation_ids(row: JsonDict) -> set[str]:
+    values = [row.get(key) for key in ("JobId", "JobID", "job_id", "SchedulerJobId", "JobIdRaw", "JobIDRaw")]
+    if isinstance(row.get("job_ids"), list):
+        values.extend(row["job_ids"])
+    return {str(v).strip() for v in values if type(v) in (int, str) and str(v).strip()}
+
+
+def _same_scheduler_scope(job: JsonDict, task: JsonDict) -> bool:
+    """A job number is only local to its scheduler. Missing scope cannot rule out a match."""
+    target = optional_string(task.get("target"))
+    observed = optional_string(job.get("target"))
+    return not target or not observed or target == observed
+
+
+def _dependencies(task: JsonDict) -> list[str] | None:
+    deps = task.get("deps", [])
+    if not isinstance(deps, list) or not all(isinstance(dep, str) and dep.strip() for dep in deps):
+        return None
+    return [dep.strip() for dep in deps]
+
+
+def _submission_observation(job: JsonDict) -> str:
+    """Interpret the ledger and scheduler together before release or retry."""
+    from chem_compute_campaign.result_cost import ACTIVE_STATES, INPUT_ONLY_STATES
     from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES
     from chem_compute_ops.remote_slurm_monitor import confirmed_slurm_state
 
+    snapshot = job.get("monitor_snapshot")
+    sources = (job, snapshot) if isinstance(snapshot, dict) else (job,)
+    states: set[str] = set()
+    for source in sources:
+        status = str(source.get("status") or "").strip().upper()
+        if (source.get("submission_uncertain") or source.get("scheduler_identity_verified", True) is not True
+                or source.get("snapshot_stale") is True
+                or str(source.get("freshness_status")).strip().lower() in {"stale", "expired"}
+                or status in {"SUBMISSION_UNCERTAIN", "SUBMISSION_RESULT_UNKNOWN", "UNCERTAIN"}):
+            return "unknown"
+        states.update(str(source[k]).strip().upper() for k in ("JobState", "State", "state", "scheduler_state")
+                      if source.get(k))
+        if status in ACTIVE_STATES or status in SLURM_TERMINAL_STATES:
+            states.add(status)
+    if not states:
+        return "identity_only"
+    if states <= INPUT_ONLY_STATES | {"READY"}:
+        return "unknown" if any(_allocation_ids(row) for row in sources) else "unsubmitted"
+    if states <= {"DONE", "CLOSED"}:
+        return "closed"
+    observed = {confirmed_slurm_state({"state": raw, "Requeue": job.get("Requeue")})
+                for raw in states - {"DONE", "CLOSED"}}
+    terminal = SLURM_TERMINAL_STATES | {"PREEMPTED"}
+    if states & {"DONE", "CLOSED"} and observed != {"COMPLETED"}:
+        return "unknown"
+    if len(observed) == 1 and observed <= terminal:
+        return "terminal"
+    if states == {"SUBMITTED"}:
+        return "active"
+    if observed & terminal or "UNKNOWN" in observed:
+        return "unknown"
+    return "active"
+
+
+def chem_compute_campaign_idempotency_check(arguments: JsonDict) -> JsonDict:
     task = dict(arguments.get("task") or {})
-    unknown = task if task.get("submission_uncertain") or task.get("scheduler_identity_verified") is False else None
-    for source in ("active_jobs", "ledger_tasks"):
-        for job in arguments.get(source) or []:
-            if not campaign_job_matches_task(job, task):
+    pending = _allocation_ids(task)
+    unknown = None
+    for source, records in (("task", [task]), ("active_jobs", arguments.get("active_jobs") or []),
+                            ("ledger_tasks", arguments.get("ledger_tasks") or [])):
+        for job in records:
+            if source != "task" and not campaign_job_matches_task(job, task):
                 continue
-            if job.get("submission_uncertain") or job.get("scheduler_identity_verified") is False:
+            observation = _submission_observation(job)
+            if observation == "identity_only" and source == "task":
+                continue
+            if observation in {"unsubmitted", "closed"} and source != "active_jobs":
+                continue
+            if observation == "terminal":
+                if source == "task" or not task.get("target") or job.get("target") == task["target"]:
+                    pending.difference_update(_allocation_ids(job))
+                continue
+            if observation != "active":
                 unknown = unknown or job
                 continue
-            state = confirmed_slurm_state(job)
-            if state in SLURM_TERMINAL_STATES or state == "PREEMPTED":
-                # A stale terminal field cannot clear a separate active observation.
-                if any(
-                    confirmed_slurm_state({"state": job[key], "Requeue": job.get("Requeue")}) != state
-                    for key in ("JobState", "State", "state") if job.get(key)
-                ):
-                    unknown = unknown or job
-                continue
-            if state == "UNKNOWN":
-                raw = str(job.get("JobState") or job.get("State") or job.get("state") or "").strip().upper()
-                if source == "ledger_tasks" and (
-                    raw in INPUT_ONLY_STATES or raw in {"READY", "DONE", "CLOSED"}
-                ):
-                    continue
-                if raw != "SUBMITTED":
-                    unknown = unknown or job
-                    continue
             return {
                 "status": "existing_active_job",
                 "can_submit": False,
@@ -292,6 +348,8 @@ def chem_compute_campaign_idempotency_check(arguments: JsonDict) -> JsonDict:
                 "safe_replacement_required": True,
                 "can_promote_to_success": False,
             }
+    if pending and unknown is None:
+        unknown = task
     if unknown is not None:
         return {
             "status": "blocked",
@@ -312,6 +370,11 @@ def chem_compute_campaign_idempotency_check(arguments: JsonDict) -> JsonDict:
 
 
 def campaign_job_matches_task(job: JsonDict, task: JsonDict) -> bool:
+    if _same_scheduler_scope(job, task):
+        ids = _allocation_ids(task)
+        for observed in _allocation_ids(job):
+            if observed in ids or ("_" in observed and observed.partition("_")[0] in ids):
+                return True
     for key in ("task_id", "input_hash"):
         value = optional_string(task.get(key))
         if value and value == optional_string(job.get(key)):
@@ -634,6 +697,7 @@ def chem_compute_campaign_plan_dag(arguments: JsonDict) -> JsonDict:
     ready: list[str] = []
     blocked: list[str] = []
     dependency_blockers: dict[str, dict[str, list[str]]] = {}
+    task_blockers: dict[str, list[str]] = {}
     active_ids: list[str] = []
     closed: list[str] = []
     for index, task in enumerate(tasks):
@@ -642,7 +706,11 @@ def chem_compute_campaign_plan_dag(arguments: JsonDict) -> JsonDict:
             blocked.append(task_id or f"row-{index}")
             continue
         state = str(task.get("state") or "").upper()
-        deps = [str(dep).strip() for dep in task.get("deps") or []]
+        deps = _dependencies(task)
+        if deps is None:
+            task_blockers[task_id] = ["invalid_dependencies"]
+            blocked.append(task_id)
+            continue
         blockers_by_dependency = {
             dep: list(_campaign_completion_receipt_blockers(task_by_id[dep], dep))
             for dep in deps
@@ -656,7 +724,10 @@ def chem_compute_campaign_plan_dag(arguments: JsonDict) -> JsonDict:
         deps_satisfied = len(deps) == len([dep for dep in deps if dep in task_by_id]) and not any(
             blockers_by_dependency.values()
         )
-        if state in terminal:
+        if state in terminal | ready_states and _submission_observation(task) == "unknown":
+            task_blockers[task_id] = ["existing_job_state_unconfirmed"]
+            blocked.append(task_id)
+        elif state in terminal:
             closed.append(task_id)
         elif state in active:
             active_ids.append(task_id)
@@ -669,6 +740,7 @@ def chem_compute_campaign_plan_dag(arguments: JsonDict) -> JsonDict:
         "duplicate_task_ids": sorted(duplicates),
         "ready_task_ids": ready,
         "blocked_task_ids": list(dict.fromkeys(blocked)),
+        "task_blockers": task_blockers,
         "active_task_ids": active_ids,
         "closed_task_ids": closed,
         "dependency_blockers": {
@@ -692,7 +764,10 @@ def _campaign_completion_receipt_blockers(
             checked_parent["snapshot_stale"] = True
         elif snapshot.get("freshness_status") is not None:
             checked_parent.setdefault("freshness_status", snapshot.get("freshness_status"))
-    return completion_receipt_blockers(checked_parent, dependency_task_id=dependency_task_id)
+    blockers = completion_receipt_blockers(checked_parent, dependency_task_id=dependency_task_id)
+    if not blockers and _submission_observation(checked_parent) not in {"terminal", "closed"}:
+        return ("dependency_job_state_unconfirmed",)
+    return blockers
 
 
 def chem_compute_campaign_evaluate_triggers(arguments: JsonDict) -> JsonDict:

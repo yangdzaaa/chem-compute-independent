@@ -127,6 +127,36 @@ def test_campaign_ambiguous_parent_never_releases_child_or_runs_twice(name):
             assert payload["duplicate_task_ids"] == (["parent"] if i == 1 else ["child"])
 
 
+@pytest.mark.parametrize("name", ["plan_dag", "validate_ledger"])
+def test_campaign_readiness_honors_scheduler_conflicts_and_keeps_independent_tasks(name):
+    ready = dict(task_id="sibling", engine="vasp", state="PREPARED", workdir="/sibling")
+    parent = dict(ready, task_id="parent", workdir="/parent", state="COMPLETED",
+                  run_id="run-parent", attempt_id="attempt-parent")
+    parent["completion_receipt"] = build_completion_output_receipt(
+        task_id="parent", run_id="run-parent", attempt_id="attempt-parent", output_refs=["/parent/OUTCAR"],
+    ).model_dump(mode="json")
+    child = dict(ready, task_id="child", workdir="/child", deps=["parent"])
+    with start_mcp_server("compute") as proc:
+        initialize_mcp(proc)
+        for index, (upstream, downstream) in enumerate((
+            ({"submission_uncertain": True}, {}),
+            ({"scheduler_identity_verified": False}, {}),
+            ({"JobState": "RUNNING"}, {}),
+            ({"state": "DONE", "JobState": "FAILED"}, {}),
+            ({"monitor_snapshot": {"JobState": "PENDING"}}, {}),
+            ({}, {"submission_uncertain": True}),
+            ({}, {"job_id": "101"}),
+            ({}, {"deps": {"parent": False}}),
+            ({}, {"monitor_snapshot": {"snapshot_stale": True}}),
+            ({}, {}),
+        ), 2):
+            args = {"tasks": [{**parent, **upstream}, {**child, **downstream}, ready]}
+            reply = call_mcp_tool(proc, f"chem_compute_campaign_{name}",
+                                  {"ledger": args} if name == "validate_ledger" else args, index)
+            expected = ["sibling"] if upstream or downstream else ["child", "sibling"]
+            assert reply["ready_task_ids"] == expected, (upstream, downstream)
+
+
 def test_candidate_ids_distinguish_sites_and_isolate_repeated_candidates():
     with start_mcp_server("compute") as process:
         initialize_mcp(process)
@@ -363,6 +393,37 @@ def test_campaign_checks_transitions_before_considering_a_retry(tmp_path):
                 "params": {"name": name, "arguments": {"task": invalid}},
             })
             assert reply["result"]["isError"]
+
+
+def test_retry_checks_task_state_and_job_identity_before_clearing(tmp_path):
+    name = "chem_compute_campaign_idempotency_check"
+    task = {"task_id": "old", "target": "alpha"}
+    failed = dict(task, job_id="44", state="FAILED")
+    with start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}) as proc:
+        initialize_mcp(proc)
+        for index, args in enumerate((
+            dict(task=dict(task, job_id="44", state="RUNNING")),
+            dict(task=dict(task, state="SUBMISSION_UNCERTAIN")),
+            dict(task=dict(task, status="submission_result_unknown")),
+            dict(task=dict(task, job_id="44")),
+            dict(task=failed, active_jobs=[{"JobId": 44, "target": "alpha", "state": "RUNNING"}]),
+            dict(task=failed, active_jobs=[{"JobID": "44_2", "state": "PENDING"}]),
+            dict(task=task, ledger_tasks=[dict(task, State="READY", state="RUNNING")]),
+            dict(task=task, ledger_tasks=[dict(task, state="PREPARED", job_id="44")]),
+            dict(task=task, active_jobs=[dict(task, JobState="COMPLETED", scheduler_identity_verified=None)]),
+            dict(task=dict(task, job_ids=["45", "44"]), active_jobs=[{"JobID": "44", "state": "RUNNING"}]),
+        ), 2):
+            result = call_mcp_tool(proc, name, args, index)
+            assert not result["can_submit"] and result["existing_job"], args
+        for index, args in enumerate((
+            dict(task=task),
+            dict(task=dict(task, state="PREPARED")),
+            dict(task=failed, active_jobs=[{"JobId": "44", "target": "beta", "state": "RUNNING"}]),
+            dict(task=failed, active_jobs=[{"JobId": "440", "target": "alpha", "state": "RUNNING"}]),
+            dict(task=dict(task, job_id="44"), ledger_tasks=[dict(task, job_id="44", state="FAILED")]),
+        ), 20):
+            result = call_mcp_tool(proc, name, args, index)
+            assert result["status"] == "clear" and result["can_submit"], args
 
 
 def test_compute_campaign_idempotency_check_detects_existing_active_job() -> None:

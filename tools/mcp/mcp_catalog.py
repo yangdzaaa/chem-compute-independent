@@ -1433,7 +1433,7 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="chem_compute_campaign_idempotency_check",
-            description="Check whether a campaign task already has an active equivalent job before submit/rehome.",
+            description="Check the task itself, active jobs and ledger before retry. Provide target, job_id or job_ids and scheduler state when known. Unresolved allocations cannot clear a retry.",
             input_schema=object_schema(
                 {
                     "task": {
@@ -1501,7 +1501,7 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="chem_compute_campaign_plan_dag",
-            description="Classify ready, blocked, active, and closed tasks from an engine-neutral DAG.",
+            description="Classify tasks in a dependency graph. Check task_blockers for unresolved scheduler evidence or invalid dependency lists, and dependency_blockers for parent receipts.",
             input_schema=object_schema({"tasks": {"type": "array", "items": {"type": "object"}}}),
             handler=_handlers['chem_compute_campaign_plan_dag'],
         ),
