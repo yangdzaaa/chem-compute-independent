@@ -149,6 +149,18 @@ def _early_failure(action: Any, arguments: dict[str, Any], execute: Any, error: 
 def _finish(action: Any, call_arguments: Any, result: dict[str, Any]) -> Any:
     if result.get("recording_error"):
         return {**result, "workbench_projection_error": "task_record_not_committed"}
+    # A proposal (including a failed preflight) is not a task observation.
+    # Keep real status and monitor reads visible even when they have no side effects.
+    # Legacy read-only analyzers can return a real series without executing a job.
+    read_result = (
+        action == "analyze" and result.get("status") in {"ok", "analyzed"}
+        and bool(result.get("analysis_result"))
+    )
+    if (result.get("source_mode") == "preview" or result.get("status") == "planned"
+            or call_arguments.get("dry_run") is True
+            or (action in {"prepare", "submit", "recover", "collect", "analyze", "cancel"}
+                and call_arguments.get("execute") is not True and not read_result)):
+        return result
     return _record_workbench_projection(
         call_arguments,
         action=action,
