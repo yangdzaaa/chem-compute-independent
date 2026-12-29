@@ -63,6 +63,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from .toolkit import (
     frequency_consistency_blocker,
     thermal_condition_blockers,
+    thermal_reference_issue,
     thermal_totals_complete,
 )
 
@@ -783,6 +784,8 @@ def _check_parser_science_chain(
             _add_blocker(blockers, "gaussian_rotational_temperature_overflow")
         if data.get("invalid_thermal_fields"):
             _add_blocker(blockers, "gaussian_invalid_thermal_record")
+        elif reason := thermal_reference_issue(data):
+            _add_blocker(blockers, reason)
         failure = data.get("failure_class")
         if failure not in (None, "none"):
             _add_blocker(blockers, f"gaussian_failure_marker:{failure}")

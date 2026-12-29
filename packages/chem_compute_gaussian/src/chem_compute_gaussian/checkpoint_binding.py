@@ -31,6 +31,7 @@ def _compare(
     wave: dict[str, Any], fchk: dict[str, Any], record: dict[str, Any],
     expected: dict[str, Any], result: dict[str, Any], issues: list[str],
 ) -> None:
+    import numpy as np
     from ase.units import Bohr
     from chem_compute_core.molecular_irc import _rmsd, check_spin
 
@@ -48,6 +49,7 @@ def _compare(
         issues.append("checkpoint_electron_count_mismatch")
     if wave["invalid"]:
         issues.append("checkpoint_wavefunction_invalid")
+    issues.extend(wave["issues"])
     if not fchk["coordinate_count_matches_atoms"]:
         issues.append("checkpoint_geometry_invalid")
     if fchk["orbital_error"] or not wave["mo_coefficients_complete"]:
@@ -65,15 +67,20 @@ def _compare(
             coords = [[value * Bohr for value in xyz[i:i + 3]] for i in range(0, len(xyz), 3)]
             align: Callable[[list[int], list[list[float]], list[list[float]]], float] = _rmsd
             last, evaluated = record["frames"][-1][1], record["evaluated_frame"][1]
-            residuals = [align(numbers, coords, last)]
-            if last != evaluated:
-                residuals.extend((align(numbers, coords, evaluated), align(numbers, last, evaluated)))
-            if not all(map(math.isfinite, residuals)):
-                raise ValueError("checkpoint_geometry_invalid")
-            result["max_observed_rmsd_angstrom"] = max(residuals)
-            fchk["_positions_angstrom"] = coords
-            if expected and max(residuals) > expected["max_rmsd_angstrom"]:
-                issues.append("checkpoint_geometry_mismatch")
+            try:
+                with np.errstate(over="raise", invalid="raise"):
+                    residuals = [align(numbers, coords, last)]
+                    if last != evaluated:
+                        residuals.extend((align(numbers, coords, evaluated), align(numbers, last, evaluated)))
+            except (np.linalg.LinAlgError, ArithmeticError):
+                residuals = []
+            if not residuals or not all(map(math.isfinite, residuals)):
+                issues.append("checkpoint_geometry_invalid")
+            else:
+                result["max_observed_rmsd_angstrom"] = max(residuals)
+                fchk["_positions_angstrom"] = coords
+                if expected and max(residuals) > expected["max_rmsd_angstrom"]:
+                    issues.append("checkpoint_geometry_mismatch")
     if wave["scf_energy_hartree"] is None:
         issues.append("checkpoint_scf_energy_missing")
     else:
@@ -83,6 +90,14 @@ def _compare(
         result["energy_residual_hartree"] = residual
         if expected and residual > expected["energy_tolerance_hartree"]:
             issues.append("checkpoint_scf_energy_mismatch")
+        # Only the plain HF model has this identity here. Post-HF totals,
+        # composite methods and additional energy terms have different scope.
+        if (expected and wave["total_energy_hartree"] is not None
+                and wave["method"].upper() == ref and ref in {"HF", "RHF", "ROHF", "UHF"}
+                and not re.search(r"(?i)\b(?:scrf|empiricaldispersion|counterpoise|oniom|td|cis)\b", record["route"])
+                and abs(wave["total_energy_hartree"] - wave["scf_energy_hartree"])
+                > expected["energy_tolerance_hartree"]):
+            issues.append("checkpoint_hf_total_energy_mismatch")
     if not expected:
         return
     if (expected["charge"] != charge or expected["multiplicity"] != mult

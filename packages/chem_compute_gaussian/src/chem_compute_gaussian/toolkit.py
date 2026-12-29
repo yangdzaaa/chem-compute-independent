@@ -7,7 +7,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from chem_compute_core.file_output import write_new_text
 from chem_compute_core.log_stream import scan_text_log
@@ -1228,7 +1228,7 @@ def summarize_cclib_data(data: JsonDict) -> JsonDict:
     return summary
 
 
-def _finite_value(value: object) -> bool:
+def _finite_value(value: object) -> TypeGuard[int | float]:
     # Parsed JSON can also carry arbitrary-precision integers.
     return (type(value) is int or type(value) is float) and abs(value) <= sys.float_info.max
 
@@ -1255,6 +1255,39 @@ def thermal_totals_complete(thermal: object) -> bool:
     return isinstance(thermal, dict) and all(_finite_value(thermal.get(key)) for key in (
         "sum_electronic_thermal_gibbs_hartree", "sum_electronic_thermal_enthalpy_hartree",
     ))
+
+
+def thermal_reference_issue(parsed: JsonDict) -> str | None:
+    """Require a common reference at molecular_reactions' printed precision."""
+    thermal = parsed.get("thermochemistry")
+    if not isinstance(thermal, dict):
+        return None
+    electronic = parsed.get("printed_electronic")
+    electronic = electronic if isinstance(electronic, dict) else {}
+    family = parsed.get("family_evidence")
+    if electronic.get("composite_totals") or (
+        isinstance(family, dict) and (family.get("counterpoise_detected") or "oniom_gridpoints" in family)
+    ):
+        return None
+    references = [parsed.get("last_scf_energy_hartree")]
+    correlated = electronic.get("correlated_total_hartree")
+    if isinstance(correlated, dict):
+        references.extend(correlated.values())
+    energies = [float(e) for e in references if _finite_value(e)]
+    if not energies:
+        return None
+    for name in ("gibbs", "enthalpy"):
+        total = thermal.get(f"sum_electronic_thermal_{name}_hartree")
+        correction = thermal.get(f"thermal_correction_{name}_hartree")
+        if correction is None:
+            continue
+        if not _finite_value(correction):
+            return "gaussian_invalid_thermal_record"
+        if _finite_value(total):
+            energies = [e for e in energies if abs(float(total) - float(correction) - e) <= 2e-6]
+            if not energies:
+                return "gaussian_thermal_electronic_reference_mismatch"
+    return None
 
 
 def thermal_condition_blockers(conditions: object) -> list[str]:
@@ -1368,6 +1401,8 @@ def gate_gaussian_result(gate_kind: str, arguments: JsonDict) -> JsonDict:
     if expectation.get("require_thermochemistry"):
         if parsed.get("invalid_thermal_fields"):
             blockers.append("gaussian_invalid_thermal_record")
+        elif reason := thermal_reference_issue(parsed):
+            blockers.append(reason)
         if parsed.get("thermochemistry_available") is not True:
             blockers.append("thermochemistry_data_missing")
         elif not thermal_totals_complete(parsed.get("thermochemistry")):

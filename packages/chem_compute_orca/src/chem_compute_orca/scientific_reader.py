@@ -28,6 +28,7 @@ from chem_compute_orca.results import (
     OPTIMIZATION_FAILURE,
     THERMAL_FIELDS,
     _cclib,
+    _last_energy,
     bind_printed_ir,
     contains_gaussian_output,
     current_segment,
@@ -40,13 +41,14 @@ from chem_compute_orca.results import (
     printed_vibrations,
     termination_evidence,
     thermal_records,
+    thermal_reference_issue,
     without_credits,
 )
 
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "orca.scientific-reader.v42"
+VERSION = "orca.scientific-reader.v43"
 
 
 def _summary_thermochemistry(segment: str) -> dict[str, Any]:
@@ -89,6 +91,10 @@ def _summary_thermochemistry(segment: str) -> dict[str, Any]:
             values["rotational_symmetry_number"] = symmetry
     except ValueError as exc:
         return dict(status="partial", reason=str(exc), **values)
+    if (("electronic energy" in printed or "g-e(el)" in printed)
+            and (energy := _last_energy(segment)) is not None
+            and (reason := thermal_reference_issue(printed, energy))):
+        return dict(status="partial", reason=reason, **values)
     return dict(
         status="available" if complete else "partial" if values else "unavailable",
         **values,

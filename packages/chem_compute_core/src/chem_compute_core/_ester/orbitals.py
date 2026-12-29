@@ -136,9 +136,126 @@ class _FileLines:
     def close(self):self.stream.close()
 
 
+class FchkOrbitalAudit:
+    """Bounded MO-major checks for both the native and Gaussian readers.
+
+    cclib FChk reshapes each spin into (nmo, nbasis). An AO basis is not
+    orthonormal: only use an explicit AO overlap for the MO Gram matrix.
+    """
+
+    dense_limit = 256
+
+    def __init__(self, basis: int) -> None:
+        self.basis = basis
+        self._blocks: dict[str, array[float]] = {}
+        self._counts: dict[str, int] = {}
+        self._nonzero: dict[str, bool] = {}
+        self.issues: list[str] = []
+
+    def consume(self, name: str, values: list[float]) -> None:
+        if self.basis <= 0:
+            return
+        count = self._counts.get(name, 0)
+        present = self._nonzero.get(name, False)
+        if name.endswith("MO coefficients"):
+            for value in values:
+                count += 1
+                present = present or value != 0
+                if count % self.basis == 0:
+                    if not present and "fchk_zero_mo_vector" not in self.issues:
+                        self.issues.append("fchk_zero_mo_vector")
+                    present = False
+        else:
+            count += len(values)
+            present = present or any(values)
+        self._nonzero[name] = present
+        self._counts[name] = count
+        if self.basis <= self.dense_limit and count <= self.basis**2:
+            if name not in self._blocks:
+                self._blocks[name] = array("d")
+            self._blocks[name].extend(values)
+
+    def _unpack(self, name: str) -> np.ndarray:
+        matrix = np.empty((self.basis, self.basis))
+        lower = np.tril_indices(self.basis)
+        matrix[lower] = self._blocks[name]
+        matrix[lower[::-1]] = self._blocks[name]
+        return matrix
+
+    def review(self, nmo: int, alpha: int, beta: int, *, scf: bool) -> dict[str, str]:
+        checks = {"overlap": "not_present", "scf_density": "not_present", "spin_metric": "not_checked",
+                  "spin_density": "not_present", "rank": "not_checked"}
+        for field, key in (("Overlap Matrix", "overlap"), ("Total SCF Density", "scf_density"),
+                           ("Spin SCF Density", "spin_density")):
+            if field in self._counts:
+                checks[key] = "not_checked"
+                if self._counts[field] != self.basis * (self.basis + 1) // 2:
+                    self.issues.append("fchk_matrix_size_mismatch")
+        if scf and self._nonzero.get("Total SCF Density") is False and alpha + beta > 0:
+            self.issues.append("fchk_scf_density_mismatch")
+        channels = [name for name in self._counts if name.endswith("MO coefficients")]
+        if (not channels or self.issues or not 0 < nmo <= self.basis <= self.dense_limit
+                or any(self._counts[k] != nmo * self.basis for k in channels)):
+            return checks
+        try:
+            with np.errstate(over="raise", invalid="raise", divide="raise"):
+                matrices = {k: np.frombuffer(self._blocks[k], dtype=np.float64).reshape(nmo, self.basis)
+                            for k in channels}
+                if any(np.linalg.matrix_rank(c) < nmo for c in matrices.values()):
+                    self.issues.append("fchk_dependent_mo_vectors")
+                    checks["rank"] = "deficient"
+                    return checks
+                checks["rank"] = "full_row_rank"
+                if scf and nmo == self.basis and len(matrices) == 2:
+                    # Complete real alpha and beta sets both obey C S C.T = I,
+                    # so each C.T C must equal the same S^-1. This necessary
+                    # condition cannot establish normalization without S.
+                    x, y = matrices.values()
+                    bound = 1e-7 * np.maximum(1, abs(x.T) @ abs(x) + abs(y.T) @ abs(y))
+                    conflict = np.any(abs(x.T @ x - y.T @ y) > bound)
+                    checks["spin_metric"] = "mismatch" if conflict else "compatible"
+                    if conflict:
+                        self.issues.append("fchk_inconsistent_spin_metric")
+                if "Overlap Matrix" in self._counts:
+                    overlap = self._unpack("Overlap Matrix")
+                    if np.linalg.eigvalsh(overlap)[0] < -1e-7:
+                        self.issues.append("fchk_overlap_invalid")
+                        checks["overlap"] = "invalid"
+                    else:
+                        checks["overlap"] = "consistent"
+                        for c in matrices.values():
+                            # E16.8 fields carry nine significant digits. Scale
+                            # the rounding allowance by absolute contractions.
+                            bound = 1e-7 * np.maximum(1, abs(c) @ abs(overlap) @ abs(c.T))
+                            if np.any(abs(c @ overlap @ c.T - np.eye(nmo)) > bound):
+                                self.issues.append("fchk_mo_overlap_mismatch")
+                                checks["overlap"] = "mismatch"
+                                break
+                if (not scf or "Alpha MO coefficients" not in matrices or not 0 <= beta <= alpha <= nmo
+                        or not self._counts.keys() & {"Total SCF Density", "Spin SCF Density"}):
+                    return checks
+                # cclib Density.calculate, with separate occupations also
+                # when ROHF shares a single spatial orbital axis.
+                a = matrices["Alpha MO coefficients"][:alpha]
+                b = matrices.get("Beta MO coefficients", matrices["Alpha MO coefficients"])[:beta]
+                bound = 1e-7 * np.maximum(1, abs(a.T) @ abs(a) + abs(b.T) @ abs(b))
+                pa, pb = a.T @ a, b.T @ b
+                for name, key, sign in (("Total SCF Density", "scf_density", 1),
+                                        ("Spin SCF Density", "spin_density", -1)):
+                    if name in self._counts:
+                        bad = np.any(abs(pa + sign * pb - self._unpack(name)) > bound)
+                        checks[key] = "mismatch" if bad else "consistent"
+                        if bad:
+                            self.issues.append(f"fchk_{key}_mismatch")
+        except (FloatingPointError, np.linalg.LinAlgError):
+            self.issues.append("fchk_orbital_numerics_invalid")
+        return checks
+
+
 def _fchk_metadata(text, *, excitation_evidence=False):
     lines = text.splitlines()
-    # Coefficient blocks retain only a count. Other arrays keep their values.
+    # Larger coefficient blocks retain only vector state and a count.
+    audit = None
     fields: dict[str, float] = {}
     arrays: dict[str, list[float]] = {}
     provenance, evidence = {}, {}
@@ -147,15 +264,19 @@ def _fchk_metadata(text, *, excitation_evidence=False):
     scalars = {'Charge', 'Multiplicity', 'Number of atoms', 'Number of basis functions',
                'Number of independent functions', 'Number of independant functions',
                'Number of electrons', 'Number of alpha electrons', 'Number of beta electrons'}
-    wanted = scalars | {'Atomic numbers', 'Current cartesian coordinates',
+    wanted = scalars | {'Atomic numbers', 'Current cartesian coordinates', 'Nuclear charges', 'ECP-RNFroz',
               'Shell types', 'Number of primitives per shell', 'Shell to atom map',
               'Primitive exponents', 'Contraction coefficients', 'P(S=P) Contraction coefficients',
               'Alpha Orbital Energies', 'Beta Orbital Energies', 'Alpha MO coefficients', 'Beta MO coefficients',
-              'Alpha Orbital Occupation Numbers', 'Beta Orbital Occupation Numbers'}
+              'Alpha Orbital Occupation Numbers', 'Beta Orbital Occupation Numbers', 'Overlap Matrix',
+              'Total SCF Density', 'Spin SCF Density'}
+    declaration = re.compile(r'^(?:' + '|'.join(map(re.escape, wanted)) + r')(?:\s+[A-Z](?:\s|$)|\s*$)')
     i = 2
     while i < len(lines):
         m = pattern.match(lines[i]); line = i + 1; i += 1
         if not m:
+            if lines[i - 1][:1].isalpha() and declaration.match(lines[i - 1]):
+                raise OrbitalError('field-shape', 'Malformed FCHK wavefunction field at line ' + str(line))
             continue
         label, kind, count, scalar = m.groups(); label = label.strip()
         if excitation_evidence and label == 'SCF Energy':
@@ -168,6 +289,12 @@ def _fchk_metadata(text, *, excitation_evidence=False):
             continue
         if label in provenance:
             raise OrbitalError('duplicate-field', 'Duplicate FCHK wavefunction field: ' + label)
+        matrix = label.endswith(('MO coefficients', 'SCF Density')) or label == 'Overlap Matrix'
+        if matrix:
+            if kind != 'R' or 'Number of basis functions' not in fields:
+                raise OrbitalError('field-shape', 'Expected real coefficients after FCHK basis declaration.')
+            if audit is None:
+                audit = FchkOrbitalAudit(_integer(fields['Number of basis functions'], 1))
         if (label in scalars) != (count is None):
             raise OrbitalError('field-shape', 'Unexpected scalar/array declaration in FCHK field: ' + label)
         provenance[label] = line
@@ -175,7 +302,7 @@ def _fchk_metadata(text, *, excitation_evidence=False):
             fields[label] = _number(scalar)
             continue
         count = _integer(int(count))
-        values = []; seen = 0; coefficient_count_only = label.endswith('MO coefficients')
+        values = []; seen = 0
         while seen < count and i < len(lines):
             if pattern.match(lines[i]):
                 break
@@ -183,13 +310,20 @@ def _fchk_metadata(text, *, excitation_evidence=False):
             row = [_number(v) for v in tokens]; seen += len(row)
             if excitation_evidence and label == 'Current cartesian coordinates':
                 evidence.setdefault('coordinateTokens', []).extend(tokens)
-            if not coefficient_count_only: values.extend(row)
+            if matrix and audit is not None:
+                audit.consume(label, row)
+            else:
+                values.extend(row)
             i += 1
         if seen != count:
             raise OrbitalError('truncated-field', 'Incomplete FCHK wavefunction field: ' + label)
+        if matrix and i < len(lines) and re.match(
+            r'(?i)^\s*[+-]?(?:[0-9.]|nan\b|inf(?:inity)?\b)', lines[i]
+        ):
+            raise OrbitalError('excess-field', 'Undeclared FCHK coefficient values after ' + label)
         if kind == 'I' and any(v != int(v) for v in values):
             raise OrbitalError('source-integer', 'Non-integer FCHK integer field.')
-        if coefficient_count_only:
+        if matrix:
             fields[label] = count
         else:
             arrays[label] = values
@@ -208,8 +342,8 @@ def _fchk_metadata(text, *, excitation_evidence=False):
     basis = _integer(required('Number of basis functions'), 1)
     # Gaussian writers use both spellings. A reduced independent subspace is
     # legitimate, but cannot exceed the AO dimension or have two ranks.
-    ranks = {_integer(fields[key], 1) for key in ('Number of independent functions', 'Number of independant functions')
-             if key in fields}
+    ranks = [_integer(fields[key], 1) for key in ('Number of independent functions', 'Number of independant functions')
+             if key in fields]
     if len(ranks) > 1 or any(rank > basis for rank in ranks):
         raise OrbitalError('basis-count', 'Inconsistent FCHK independent basis function count.')
     shells = required('Shell types'); counts = required('Number of primitives per shell'); mapping = required('Shell to atom map')
@@ -236,7 +370,24 @@ def _fchk_metadata(text, *, excitation_evidence=False):
     if -1 in shells and len(required('P(S=P) Contraction coefficients')) != nprimitive:
         raise OrbitalError('primitive-count', 'FCHK SP coefficient array disagrees.')
     unrestricted = 'Beta MO coefficients' in fields or 'Beta Orbital Energies' in arrays
+    header = lines[1].split()
+    method = header[1].upper() if len(header) > 1 else ""
+    generated = lines[0].strip().casefold() == 'generated by multiwfn'
+    if method.startswith("U") and not unrestricted:
+        raise OrbitalError('spin-count', 'Unrestricted FCHK is missing its beta orbital channel.')
     na = _integer(required('Number of alpha electrons')); nb = _integer(required('Number of beta electrons'))
+    nmo = len(arrays.get('Alpha Orbital Energies', []))
+    if unrestricted and nmo != len(arrays.get('Beta Orbital Energies', [])):
+        raise OrbitalError('spin-count', 'FCHK alpha and beta orbital counts disagree.')
+    if audit is not None:
+        # Exported natural orbitals and nonstandard occupations need not
+        # reconstruct the SCF density with the first na/nb orbitals.
+        canonical = (not generated and method in {"HF", "RHF", "UHF", "ROHF"}
+                     and unrestricted == (method == "UHF")
+                     and not any(key.endswith("Occupation Numbers") for key in arrays))
+        audit.review(nmo, na, nb, scf=canonical)
+        if audit.issues:
+            raise OrbitalError(audit.issues[0], 'Invalid FCHK coefficient or overlap evidence.')
     if fields.get('Number of electrons', na + nb) != na + nb:
         raise OrbitalError('spin-count', 'FCHK total and spin-resolved electron counts disagree.')
     if not unrestricted and 'Beta Orbital Occupation Numbers' in arrays:
@@ -244,7 +395,8 @@ def _fchk_metadata(text, *, excitation_evidence=False):
     orbitals = []
     for channel, prefix in ([('alpha', 'Alpha'), ('beta', 'Beta')] if unrestricted else [('restricted', 'Alpha')]):
         energies = required(prefix + ' Orbital Energies'); coeff = required(prefix + ' MO coefficients')
-        if coeff != basis * len(energies) or not energies or len(energies)>basis:
+        if (coeff != basis * len(energies) or not energies or len(energies)>basis
+                or (ranks and len(energies) not in ranks)):
             raise OrbitalError('coefficient-count', 'FCHK MO coefficient count disagrees with the declared basis and orbitals.')
         explicit = arrays.get(prefix + ' Orbital Occupation Numbers')
         if explicit is not None and (len(explicit) != len(energies) or any(v < 0 or v > (2 if channel == 'restricted' else 1) for v in explicit)):
@@ -262,13 +414,26 @@ def _fchk_metadata(text, *, excitation_evidence=False):
                                  occupationSource=prefix + ' Orbital Occupation Numbers' if explicit is not None else 'Number of alpha/beta electrons'))
     charge=fields.get('Charge'); multiplicity=fields.get('Multiplicity')
     if charge is not None and int(charge)!=charge: raise OrbitalError('charge','FCHK charge must be an integer.')
+    if (nuclei := arrays.get('Nuclear charges')) is not None:
+        if len(nuclei) != natoms or any(not 0 <= q <= z for q, z in zip(nuclei, numbers)):
+            raise OrbitalError('nuclear-charge', 'FCHK nuclear charges disagree with the ordered atoms.')
+        # Count the electrons represented in this file. Do not subtract
+        # a frozen ECP core twice when supplied charges are already effective.
+        if (frozen := arrays.get('ECP-RNFroz')) is not None:
+            if len(frozen) != natoms or any(not 0 <= n <= z for n, z in zip(frozen, numbers)):
+                raise OrbitalError('nuclear-charge', 'FCHK frozen core counts disagree with the ordered atoms.')
+            effective = [z - n for z, n in zip(numbers, frozen)]
+            if nuclei != numbers and nuclei != effective:
+                raise OrbitalError('nuclear-charge', 'FCHK effective nuclear charges conflict with frozen cores.')
+            nuclei = effective
+        if charge is not None and abs(math.fsum(nuclei) - charge - na - nb) > 1e-8:
+            raise OrbitalError('nuclear-charge', 'FCHK nuclear charges and represented electron counts disagree.')
     if multiplicity is not None:
         multiplicity = _integer(multiplicity, 1)
         if (multiplicity - 1 - na - nb) % 2 or not abs(na - nb) <= multiplicity - 1 <= na + nb:
             raise OrbitalError('multiplicity', 'FCHK multiplicity is incompatible with the electron counts.')
     # Multiwfn main-18 also exports NTO weights in the orbital-energy slots.
     # Keep raw values for inspection but do not infer SCF identity from this header.
-    generated = lines[0].strip().casefold() == 'generated by multiwfn'
     return dict(format='fchk', charge=int(charge) if charge is not None else None, multiplicity=multiplicity,
                 atoms=[dict(atomicNumber=_integer(z, 1), positionBohr=positions[3*i:3*i+3]) for i,z in enumerate(numbers)],
                 basisCount=basis, shellTypes=sorted(set(map(int, shells))), orbitals=orbitals,

@@ -19,6 +19,7 @@ from .results import (
     current_segment,
     electronic_route,
     final_energy_records,
+    observe_scan_coordinate,
     printed_electronic,
     printed_vibrations,
     termination_evidence,
@@ -147,13 +148,20 @@ def read_state(
                   optimization_converged=False if "optimization_unconverged" in issues else True if optimized else None,
                   blockers=issues)
     if steps:
-        contiguous = all(int(step[1]) == n for n, step in enumerate(steps, 1))
+        contiguous = all(step[1] is not None and int(step[1]) == n for n, step in enumerate(steps, 1))
         prefix = 0
         atoms = None
         for n, step in enumerate(steps, 1):
             stop = steps[n].start() if n < len(steps) else len(segment)
-            ordered = _scan_point_atoms(segment[step.end():stop])
-            if int(step[1]) != n or not ordered:
+            block = segment[step.end():stop]
+            coordinate_evidence: dict[str, Any] = {}
+            for line in block.splitlines():
+                observe_scan_coordinate(coordinate_evidence, line)
+            if issue := coordinate_evidence.get("coordinate_error"):
+                issues.append(issue)
+                break
+            ordered = _scan_point_atoms(block)
+            if step[1] is None or int(step[1]) != n or not ordered:
                 break
             if atoms is not None and atoms != ordered:
                 # With no atom map there is no defensible choice of which
@@ -164,7 +172,8 @@ def read_state(
             atoms = ordered
             prefix = n
         result["scan_progress"] = {
-            "current_point": int(steps[-1][1]), "completed_prefix": prefix, "sequence_consistent": contiguous,
+            "current_point": int(steps[-1][1]) if steps[-1][1] else None,
+            "completed_prefix": prefix, "sequence_consistent": contiguous,
         }
         if len(steps) < 2 or not contiguous:
             issues.append("scan_sequence_incomplete")

@@ -62,7 +62,9 @@ description: Use for Gaussian molecular inputs, job execution, monitoring, scans
 {"server":"gaussian","tool":"gaussian_check_chk","arguments":{"chk_path":"/path/to/project/oh2.chk","fchk_path":"/path/to/project/oh2.fchk","log_path":"/path/to/project/oh.log","segment_index":0,"expected":{"chk_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","fchk_sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","log_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","charge":0,"multiplicity":2,"reference":"UHF","basis":"STO-3G","max_rmsd_angstrom":0.00001,"energy_tolerance_hartree":1e-8,"spin_tolerance":0.01}}}
 ```
 
-只给 CHK 或缺少 `expected` 时是摘要，`status=ok` 不保证可复用。独立调用本地 `gaussian_check_chk` 时，三份文件的相对路径均基于 `workdir`。带凭据的检查要求可读的单参考全电子日志（至多 64 MiB），核对文件摘要、名称、原子顺序、末次求能和最后打印坐标、电子占据、MO 矩阵维数与有限性、SCF 能量和开壳层自旋。它不解码 CHK，不能独立证明转换来源、SCF 稳定性或极小值。核实两自旋通道时再用 `gaussian_parse_fchk_with_cclib`。
+只给 CHK 或缺少 `expected` 时是摘要，`status=ok` 不保证可复用。独立调用本地 `gaussian_check_chk` 时，三份文件的相对路径均基于 `workdir`。带凭据的检查要求可读的单参考全电子日志（至多 64 MiB），核对文件摘要、名称、原子顺序、末次求能和最后打印坐标、电子占据、MO 系数、SCF 能量和开壳层自旋。它不解码 CHK，不能独立证明转换来源、SCF 稳定性或极小值。核实两自旋通道时再用 `gaussian_parse_fchk_with_cclib`。
+
+`mo_coefficients_complete` 只记录维数。检查 `formatted_state` 的 `issues` 和 `orbital_checks`。全零向量、重复声明、截断或电子数冲突会阻断态比较及绑定续算。最多 256 个 AO 时另查行秩，有 AO 重叠矩阵 S 才查每个自旋的 C S Cᵀ。两套完整方阵的 SCF 轨道还须给出一致的 Cᵀ C，`spin_metric=compatible` 仅表示两者相容。有适用的打印密度时再与占据轨道对照。缺项 `not_present` 或未查 `not_checked` 不能证明归一性。普通 HF 的总能与 SCF 能冲突时先核实能量定义，后 HF 两种能量分别读取。损坏时保留可独立核实的坐标和能量，从原 CHK 重新转换并核实来源，仅更新摘要不能修复轨道。
 
 将同一套检查参数传给 `gaussian_freq_from_chk` 或 `gaussian_pop_from_chk`。生成器将旧 CHK 所在目录作为 `checkpoint_workdir` 核对新 CHK 名是否已占用。保留父计算的模型、溶剂、对称性和精度设置。核对 `parent_binding` 及生成的输入。Gaussian 按启动目录读取相对路径，输入文件的发布位置不能证明实际启动位置。启动前须在目标计算目录再次检查路径、摘要和文件冲突。单点几何的频率不能直接用于平衡热化学。
 
@@ -446,6 +448,18 @@ Gaussian 16 输入按[关键词手册](https://gaussian.com/irc/)使用 `IRC=Cal
 For isotopic free energies in `reaction_free_energies`, supply each species' `isotope_masses_amu` in its atom order. Match printed masses across the frequency calculation, saddle and both IRC directions after mapping. On `printed_isotope_masses_required` or `mapped_isotope_masses_mismatch`, inspect the selected output segment and mapping. Withhold the affected reaction and rate until the evidence agrees. Keep the electronic single-point correction separate from thermal contributions and apply it only once. The same check applies to ORCA.
 
 Use `gaussian_parse_scan` and `gaussian_gate_scan` on the same log. Report each scan segment separately, with point numbers, raw Hartree values, offset, reconstructed energies and per-point convergence. Check the last absolute energy against the corresponding electronic method and printed precision. An orbital eigenvalue table or a normal termination line cannot establish a complete relaxed scan.
+
+以下用小缓冲区验证分块读取。若 `scan_table_incomplete`，保留已读点供排查，回到原件核对表头偏置、点号、能量和坐标列宽，再用完整日志复查。
+
+```json mcp=gaussian_parse_scan case=offset_scan
+{"server":"gaussian","tool":"gaussian_parse_scan","arguments":{"path":"/path/to/project/scan.log","max_bytes":128,"use_cclib":false}}
+```
+
+```json mcp=gaussian_gate_scan case=offset_check
+{"server":"gaussian","tool":"gaussian_gate_scan","arguments":{"path":"/path/to/project/scan.log","max_bytes":128,"use_cclib":false}}
+```
+
+热化学校正与对应 G、H 总量齐备时，两组差值须能对应同一段同一个打印电子能，容差 0.000002 Ha。若出现 `gaussian_thermal_electronic_reference_mismatch`，保留可读的量，复查方法、温压和作业段，暂不据此取反应自由能。复合方法和片段或分层模型另行核对。
 
 For a local FCHK, inspect `electronic_post_profile` and the live `electronic_run_tool` schema. Use Multiwfn in an isolated work directory with an explicit menu sequence. For the supported Mulliken sequence starting with 7, 5, 1, supply named `mulliken_fragments` using one-based indices. Require a complete atom table and a consistent spin sum before quoting alpha minus beta populations. Preserve the method, basis and fragment mapping. A population alone cannot assign an oxidation state.
 

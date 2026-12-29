@@ -32,6 +32,16 @@ def test_log_source_and_totals_match(product):
     assert not result.blockers and result.provenance_graph is not None
 
 
+def test_wrong_reference_cannot_enter_product_evidence(product):
+    product.parsed_result.data.update(
+        last_scf_energy_hartree=-74.965901,
+        thermochemistry=dict(TOTALS, thermal_correction_gibbs_hartree=0.055994),
+    )
+    result = assemble_gaussian_product_evidence(product)
+    assert "gaussian_thermal_electronic_reference_mismatch" in result.blockers
+    assert result.provenance_graph is None
+
+
 @pytest.mark.parametrize(("changes", "reason"), [
     ({"integrity_verified": "false"}, "artifact_readback_not_verified_log_file"),
     ({"content": b"other"}, "artifact_content_hash_mismatch:log_file"),

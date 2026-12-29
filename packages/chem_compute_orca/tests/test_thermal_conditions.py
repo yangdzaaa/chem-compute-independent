@@ -52,3 +52,18 @@ def test_printed_water_symmetry_and_rounded_header():
 ])
 def test_malformed_thermal_condition_does_not_qualify(old, new):
     assert evidence(WATER.replace(old, new))["status"] == "unavailable"
+
+
+@pytest.mark.parametrize("electronic", ["-73.9659012 Eh", "***** Eh", "-74.9659012 eV"])
+def test_thermal_reference_must_match_the_printed_final_energy(electronic):
+    result = evidence(WATER.replace("Pressure", f"Electronic energy ... {electronic}\nPressure"))
+    assert result["status"] != "available"
+    assert result["reason"] in {"orca_thermal_electronic_reference_mismatch", "orca_invalid_thermal_record"}
+
+
+def test_inconsistent_printed_gibbs_correction_is_not_qualified():
+    assert evidence(WATER.replace("Pressure", "Electronic energy ... -74.965901 Eh\nPressure"))["status"] == "available"
+    result = evidence(WATER.replace("0.00663832", "0.05663832"))
+    assert result["status"] == "partial"
+    assert result["reason"] == "printed_gibbs_correction_mismatch"
+    assert result["sum_electronic_thermal_gibbs_hartree"] == -74.95926288

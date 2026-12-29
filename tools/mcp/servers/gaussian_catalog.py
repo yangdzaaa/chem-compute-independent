@@ -507,7 +507,7 @@ def recovery_and_checkpoint_tools() -> list[ToolSpec]:
             ),
             ToolSpec(
                 name="gaussian_check_chk",
-                description="Inspect CHK or run remote chkchk. Local expected pins bind files to one Gaussian segment and spin state. Inspect binding.verified before reuse.",
+                description="Inspect CHK or run remote chkchk. Local expected pins bind files to one Gaussian segment and spin state. Inspect binding.verified and formatted_state.orbital_checks before reuse. Digests alone do not validate MO coefficients.",
                 input_schema=checkpoint_schema(
                     _checkpoint_sources(),
                     ["chk_path"],
@@ -534,7 +534,7 @@ def recovery_and_checkpoint_tools() -> list[ToolSpec]:
             ),
             ToolSpec(
                 name="gaussian_parse_fchk_with_cclib",
-                description="Read formatted checkpoint coordinates (angstrom) and frontier energies (eV) with cclib. Does not verify log termination.",
+                description="Read formatted checkpoint coordinates (angstrom) and frontier energies (eV) with cclib. Inconsistent orbital data blocks frontier use but preserves independent geometry and energy observations. Does not verify log termination.",
                 input_schema=object_schema({
                     key: field for key, field in parse_schema()["properties"].items()
                     if key in {"path", "max_bytes", "use_cclib", "python", "timeout_seconds"}

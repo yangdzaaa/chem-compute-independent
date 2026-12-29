@@ -34,7 +34,11 @@ def contains_gaussian_output(segment: str) -> bool:
     return ("termination of Gaussian" in segment or "SCF Done:" in segment) and bool(_GAUSSIAN_MARKERS.search(segment))
 
 
-SCAN_STEP = re.compile(r"^[ \t*=-]*RELAXED SURFACE SCAN\s+(?:STEP|POINT)\s*[:#]?\s*(\d+)\b", re.I)
+# A damaged header still starts another step. Never append its energy and
+# convergence markers to the last recognizable step.
+SCAN_STEP = re.compile(
+    r"^[ \t*=-]*RELAXED SURFACE SCAN[ \t]+(?:STEP|POINT)\b[ \t]*[:#]?[ \t]*(?:(\d{1,9})\b(?!\.\d))?", re.I
+)
 IRC_POINT = re.compile(r"^[ \t*=\-]*IRC[ \t]+(?:STEP|POINT)[ \t]*[:#]?[ \t]*(\d+)\b", re.I | re.M)
 IRC_CONVERGED = re.compile(r"(?im)^[ \t*-]*(?:THE )?IRC (?:HAS )?CONVERGED\b")
 ROTATIONAL_ENTROPY = re.compile(
@@ -47,7 +51,8 @@ THERMAL_FIELDS = {
     "sum_electronic_thermal_gibbs_hartree": ("Final Gibbs free energy", "Eh"),
 }
 _THERMAL_LABEL = re.compile(
-    rf"(?im)^[ \t]*({'|'.join(label for label, _ in THERMAL_FIELDS.values())}|Final Gibbs free enthalpy|G-E\(el\))"
+    rf"(?im)^[ \t]*({'|'.join(label for label, _ in THERMAL_FIELDS.values())}|Final Gibbs free enthalpy|"
+    r"Electronic energy|G-E\(el\))"
     r"[ \t]*\.+[ \t]*([^\r\n]*)"
 )
 _THERMAL_VALUE = re.compile(rf"({NUMBER})[ \t]+(\S+)[ \t]*")
@@ -85,6 +90,8 @@ def thermal_records(segment: str) -> Iterator[tuple[str, float | None, str | Non
         pattern = _GIBBS_CORRECTION if key == "g-e(el)" else _THERMAL_VALUE
         match = pattern.fullmatch(raw)
         if match and math.isfinite(number := printed_number(match[1])):
+            if key == "electronic energy" and match[2].casefold() != "eh":
+                raise ValueError("orca_invalid_thermal_record")
             if key in {"temperature", "pressure"} and number <= 0:
                 raise ValueError("orca_invalid_thermal_record")
             if key == "temperature" and heading:
@@ -105,10 +112,29 @@ def thermal_records(segment: str) -> Iterator[tuple[str, float | None, str | Non
             raise ValueError("orca_invalid_thermal_record")
 
 
+def thermal_reference_issue(
+    printed: dict[str, list[tuple[float | None, str | None]]], energy: float,
+) -> str | None:
+    """Compare the thermal block to the final electronic energy in the same job."""
+    references = printed.get("electronic energy", [])
+    if references and (len(set(references)) != 1 or any(
+        value is None or abs(value - energy) > 2e-6 for value, _ in references
+    )):
+        return "orca_thermal_electronic_reference_mismatch"
+    totals = printed.get("final gibbs free energy", [])
+    corrections = printed.get("g-e(el)", [])
+    if len(totals) == len(corrections) == 1:
+        total, correction = totals[0][0], corrections[0][0]
+        if total is not None and correction is not None and abs(total - correction - energy) > 2e-6:
+            return "printed_gibbs_correction_mismatch"
+    return None
+
+
 SCAN_COORDINATE = re.compile(
     rf"^[ \t*]*(Bond|Angle|Dihedral)\s*\(\s*([0-9, \t]+)\)\s*:\s*({NUMBER})[ \t*]*$",
     re.I,
 )
+_SCAN_COORDINATE_LABEL = re.compile(r"^[ \t*]*(?:Bond|Angle|Dihedral)\s*\(", re.I)
 # ORCA 6.1 may terminate normally at MaxIter. Do not match the intermediate
 # "has not yet converged" line from ordinary optimization cycles.
 OPTIMIZATION_CONVERGED = "THE OPTIMIZATION HAS CONVERGED"
@@ -165,15 +191,29 @@ def scan_coordinate(line: str) -> dict[str, Any] | None:
         return None
     kind = match[1].lower()
     indices = [part.strip() for part in match[2].split(",")]
-    if len(indices) != {"bond": 2, "angle": 3, "dihedral": 4}[kind] or not all(
-        index.isdecimal() for index in indices
-    ):
+    if (len(indices) != {"bond": 2, "angle": 3, "dihedral": 4}[kind]
+            or not all(index.isdecimal() and len(index) <= 9 for index in indices)
+            or len(set(map(int, indices))) != len(indices)):
         return None
-    value = float(re.sub("[Dd]", "E", match[3]))
-    if math.isfinite(value):
-        return dict(kind=kind, printed_atom_indices=list(map(int, indices)),
-                    value=value, unit="angstrom" if kind == "bond" else "degree")
-    return None
+    value = printed_number(match[3])
+    if (not math.isfinite(value) or (kind == "bond" and value <= 0)
+            or (value == 0 and re.search("[1-9]", re.split("[EeDd]", match[3])[0]))):
+        return None
+    return dict(kind=kind, printed_atom_indices=list(map(int, indices)),
+                value=value, unit="angstrom" if kind == "bond" else "degree")
+
+
+def observe_scan_coordinate(point: dict[str, Any], line: str) -> None:
+    if not _SCAN_COORDINATE_LABEL.match(line):
+        return
+    coordinate = scan_coordinate(line)
+    if coordinate is None or any(
+        row["kind"] == coordinate["kind"] and row["printed_atom_indices"] == coordinate["printed_atom_indices"]
+        for row in point.get("coordinates", [])
+    ):
+        point["coordinate_error"] = "orca_scan_coordinate_unverified"
+    else:
+        point.setdefault("coordinates", []).append(coordinate)
 
 
 def starts_job(line: str, state: dict[str, bool]) -> bool:
@@ -599,13 +639,12 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
     for i, step in enumerate(steps):
         block = segment[step.end() : steps[i + 1].start() if i + 1 < len(steps) else None]
         row: dict[str, Any] = {
-            "point": int(step[1]),
+            "point": int(step[1]) if step[1] else None,
             "converged": OPTIMIZATION_CONVERGED in block and not SCAN_FAILURE.search(block),
             "energy_hartree": _last_energy(block),
         }
-        coordinates = [coordinate for line in block.splitlines() if (coordinate := scan_coordinate(line))]
-        if coordinates:
-            row["coordinates"] = coordinates
+        for line in block.splitlines():
+            observe_scan_coordinate(row, line)
         scan_points.append(row)
     # Missing first-step gradients/energy changes are NaN in cclib arrays.
     # Retain their positions as null for strict JSON clients and cached results.
@@ -717,7 +756,7 @@ def assess_output(parsed: dict[str, Any], expected: dict[str, Any]) -> dict[str,
             len(points) < 2
             or len(points) != expected.get("scan_point_count")
             or any(
-                p["point"] != i or not p["converged"] or p["energy_hartree"] is None
+                p["point"] != i or not p["converged"] or p["energy_hartree"] is None or p.get("coordinate_error")
                 for i, p in enumerate(points, 1)
             )
         ):

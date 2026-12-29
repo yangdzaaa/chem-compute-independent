@@ -23,6 +23,12 @@ H₂ 双态例用单帧有序的普通 XYZ 作公共参照，单重态另给扩�
 
 逐项核对电子数、`HFTyp`、SCF 和优化终态、打印的 ⟨S²⟩ 及末态振动表。开壳层和非限制解必须有自旋证据与明确容差。需要局域分布时指定零基 `local_spins` 和 `local_spin_threshold`。缺数据保持未知，局域符号变化只提示可能的态重排。扫描用 `role=scan_endpoint` 和总点数 `scan_points`。用 `MOREAD` 续算时附上相同结构的 `parent`，另核 GBW 来源。只比较同电荷、同引擎、同方法、同参考和介质的可区分态，`delta_e_hartree` 为右侧减左侧的电子能。自定义溶剂块、相关方法和多参考态需另查。详见 [固定几何的候选电子态](../chem-gaussian-real-compute-runbook/SKILL.md)。
 
+下例复查 H₂ 两点松弛扫描的末点和同构型三重态。先按输入核对扫描变量和总点数。点号破损时 `current_point` 可为空，已打印的键长或角度行损坏、重复时检查 `orca_scan_coordinate_unverified`。核对 `scan_progress.completed_prefix`，回收完整日志后再比对。没有打印坐标行时，不能从点数推断实际扫描网格。
+
+```json mcp=gaussian_compare_electronic_states case=orca_scan_state
+{"server":"gaussian","tool":"gaussian_compare_electronic_states","arguments":{"project_root":"/path/to/project","geometry_path":"h2.xyz","model":{"method":"UHF","basis":"STO-3G","environment":"gas"},"max_rmsd_angstrom":0.0001,"spin_tolerance":0.05,"candidates":[{"id":"m1","charge":0,"multiplicity":1,"source":{"engine":"orca","path":"state0.log","role":"scan_endpoint","scan_points":2}},{"id":"m3","charge":0,"multiplicity":3,"source":{"engine":"orca","path":"state1.log","role":"single_point"}}]}}
+```
+
 导入输出时，`vibirs` 只配给与原文顺序和频率一致的振动模式。若见 `ir_intensity_unavailable_reason`，核查模式编号、频率和 km/mol 列，缺失强度不能补零。仍可查看独立的结构与频率。
 
 项目结果的兼容字段 \`last_scf_energy_hartree\` 取自 \`FINAL SINGLE POINT ENERGY\`。核对 \`energy_selection\` 和 \`energy_scope\`，尤其留意相关方法及 QM/MM。任务卡的 \`frequency_count\` 和 \`imaginary_frequency_count\` 统计单一可读的末态频率表。仅有优化前频率或存在多套末态频率时请查看完整输出，缺值不能按零处理。
@@ -148,6 +154,8 @@ ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准�
 ```json mcp=visualization_molecular_analysis case=native_charges
 {"project_root":"/path/to/project","operation":"multiwfn","family":"wavefunction","native_operation":"run","source_path":"water.fchk","resources":{"threads":1,"memoryBudgetBytes":536870912},"parameters":{"kind":"charges","method":"hirshfeld"}}
 ```
+
+读取 Gaussian FCHK 时，`nuclear-charge` 表示打印核电荷与有序原子、有效芯或电子数不一致。回查 ECP 和原始波函数。全零轨道或不相容的 HF 密度也会阻断分析。即使原子电荷总和符合预期，仍须独立核实轨道能，尤其是自然轨道或外部转换文件。
 
 把 Multiwfn 电荷作为 NMR 归属旁证时，先保留 `multiwfn` 分析报告。加入 `native_assignments`，用光谱输出、波函数与报告的摘要锁定三份材料。零基 `index` 选谱线，一基 `source_index` 选 Multiwfn 原子。元素和原子序号须与 NMR 位点对应，报告会记录原有荷电定义和 e 值。坐标映射仍须由使用者核对，标签按手工归属保留。文件修订发生变化时先复核对应关系。NMR 回包同时保留打印的屏蔽各向异性 ppm。EPR 各向主值与各向同性迹有冲突时，先回查本段张量，即使只请求了各向同性线。[ORCA EPR 输出](https://www.faccts.de/docs/orca/6.1/tutorials/spec/EPR.html)
 
@@ -294,6 +302,8 @@ ORCA 4.2 的 Raman 表可按打印模式号回读 `Activity`（Å⁴/Da）和 `D
 遇到 `orca_log_contains_gaussian_output` 时检查文件归属，分别用对应引擎读取独立日志。若热化学打印齐全但 `qualification_blockers` 含 `vibrations_unavailable`，保留电子能，打印的自由能仅供回查，继续核实同一驻点的频率证据。
 
 `poll` 示例中的 `evidence.thermochemistry.rotational_symmetry_number` 读取热化学段 `Point Group` 行的无量纲对称数。后续 `sn=` 表列出不同假设下的转动熵，不能据此选值。若出现 `orca_invalid_rotational_symmetry_number`，保留已打印的 G，检查原始输出中冲突或损坏的行。跨引擎比较先核实对称数和准谐振子设置。
+
+若热化学块的 `Electronic energy` 或由 G 和 `G-E(el)` 还原的电子能与同段最终能量相差超过 0.000002 Ha，会报告 `orca_thermal_electronic_reference_mismatch` 或 `printed_gibbs_correction_mismatch`。可继续查看独立电子能，核实优化后的热化学段、单位及更正来源后再用于自由能或 IRC 端点分析。接收 xTB 构象前也要核实[物种与排除帧](../chem-gaussian-real-compute-runbook/references/workflows.md)，原生帧的 `spin` 在此工作流中表示多重度。
 
 [ORCA 4.0 HF 算例](https://github.com/cclib/cclib-data/blob/fe0f0f7fa4a36e3693a6ec36c5ce6250627bd7cf/ORCA/ORCA4.0/hydrogen_fluoride_usesym_anfreq.out)的 `Final Gibbs free enthalpy` 与新版 `Final Gibbs free energy` 都表示 G。`G-E(el)` 取 Eh 列。两者冲突时检查原始温压块。导入后沿用[热校正示例](../chem-gaussian-real-compute-runbook/SKILL.md#末段失败与逐步复核)复核参考电子能。缺少可核实的相关方法参考时保留打印总量，勿用 SCF 能反推校正。单份 `.hess` 只能省略段号或指定 0，驻点及反应资格另用对应 `.out` 核实。
 
