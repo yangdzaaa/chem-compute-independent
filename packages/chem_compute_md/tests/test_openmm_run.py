@@ -1267,6 +1267,9 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
                     revised = dict(
                         stream, paths=[a["paths"][0], str(revised_middle), a["paths"][2]]
                     )
+                    # This is a derived trajectory. Its bytes no longer match
+                    # the producer's checkpoint-verified OpenMM manifest.
+                    revised.pop("openmm_binding")
                     replayed = await call(
                         "md-analysis",
                         "md_analysis_interface",

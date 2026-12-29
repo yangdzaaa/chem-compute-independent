@@ -65,7 +65,7 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 }
 ```
 
-`site_tracking` 仅用于 full 模式，必须指定 `extract`，每个副本最多 32 个位点、4096 个帧与位点组合。索引从 0 开始。单原子锚点返回最短镜像位移和距离。多原子位点需要同属 `surface` 的三个有序 `frame_indices` 和笛卡尔向外提示 `outward_hint`。第一个原子必须在 1–4 个 `binding_indices` 中。参考[局部位姿](../../chem-scientific-modeling/references/interface-poses.md)把**导出后**的原子索引对应到轨迹拓扑。`local_nm` 依次为切向、次切向和有符号法向分量，单位 nm。可用 `axis_index` 指定从结合原子指向另一分子原子的最短镜像向量，查看其与局部法向的 `axis_cosine`。并列最近位点列在 `tied_sites`，离散抽帧不能证明跳跃、停留时间或吸附稳定性。
+`site_tracking` 仅用于 full 模式，必须指定 `extract`，每个副本最多 32 个位点、4096 个帧与位点组合。索引从 0 开始。单原子锚点返回最短镜像位移和距离。多原子位点需要同属 `surface` 的三个有序 `frame_indices` 和笛卡尔向外提示 `outward_hint`。第一个原子必须在 1–4 个 `binding_indices` 中。参考[局部位姿](../../chem-scientific-modeling/references/interface-poses.md)把**导出后**的原子索引对应到轨迹拓扑。`local_nm` 依次为切向、次切向和有符号法向分量，单位 nm。用 `axis_index` 指定从结合原子指向另一原子的向量，查看它与局部法向的 `axis_cosine`。若两端属于同一份显式连通的 `molecules` 键图，`axis_source=bonded_path` 沿键重建端到端方向，允许全长跨过半盒。单键的最短镜像必须唯一。缺少同分子键图时 `axis_source=minimum_image` 采用两端最短镜像，不能据此判断跨半盒长链的取向。并列最近位点列在 `tied_sites`，离散抽帧不能证明跳跃、停留时间或吸附稳定性。
 
 LAMMPS 使用按 ID 排序的原子。其他格式的 `expected_ids` 对应拓扑序号或扩展 XYZ 的 `id`（缺省时取 `atom_id`）。两列若同时存在都会检查。文件未提供稳定 ID 时省略 `expected_ids`，同元素身份仍须核对原始映射。扩展 XYZ 的 ID 改序、丢失、重复或时钟冲突会阻断该副本，即使坏帧未被抽取。核对源文件后修复继承关系，禁止通过跳帧或重编号消除矛盾。独立副本可用 `isolate_failures=true` 检查 `failed_replicas`。
 
@@ -362,6 +362,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 `status` 优先提示超差或缺少副本支持。即使跨度达标，仍可能返回 `insufficient_common_bins`、`unobserved_bins` 或 `missing_block_support`。`within_tolerance` 仅说明指定网格在已检查的层次上都有观测且跨度达标。判断收敛仍需核对各窗的有效样本、块长和独立重复。
 
 `consistency.supported_bin_ranges` 给出副本跨度达标且各副本和已请求时间块都有观测的连续箱号闭区间，从零计数，周期首尾分列。`reference_interval.edges` 给出含参考箱的连续区间边界，仅剩参考箱时 `reference_interval` 为空。按不同块长、分箱及时间段复查。MBAR 合并求解前按总帧数乘以单套窗数加一所得的因子检查两百万项上限。
+
+副本整段的 PMF 可以相互吻合，同时各自仍在漂移。对 WHAM 和 MBAR 的重复窗网格，指定 `blocks` 后查看 `replica_uncertainty.replicas[i].time_blocks`。每块先减该块参考箱的 PMF，再用 `span_kj_mol` 检查最大值减最小值，用 `last_minus_first_kj_mol` 看末块减首块的方向。若中间块变化后返回起点，后者可以为零。任一块缺箱时两项都留空。`replica_uncertainty.max_within_replica_block_span_kj_mol` 取各副本内跨度的最大值，要求每个副本的所有块都有观测。上面的 `replica_counts` 例中首末块相同，最大跨度应为 `[0, 0]`。参考箱的相对差恒为零。副本容差只约束整段副本间跨度，不能用 `reference_interval` 或 `within_tolerance` 宣称时间收敛。
 
 `estimator=mbar` 使用各样本实际 CV 构建谐和偏置的约化能量，再将无偏权重归入指定 PMF 网格。要求同一温度、相同 CV 单位、共同的无偏 Hamiltonian 及连通采样支持。周期 CV 使用最短周期距离。检查 `weight_ess` 和时间序列诊断，权重 ESS 只衡量权重集中程度。该入口使用提供的样本，样本去相关与块长依据仍需独立提供。单次求解约化能量矩阵上限为 200 万项。`overlap_only` 可定位直方图缺口。MBAR 另报告 `state_overlap`，包括采样态重叠矩阵的谱隙及相邻窗双向重叠的几何均值，周期体系最后一项对应跨缝相邻窗。若谱隙在数值精度内为零，即使样本落入同一箱也拒绝报告 PMF。核对报错中重叠最弱的窗及其偏置强度，补充过渡区采样后重试。`contrast_bootstrap` 适用于 WHAM。以下两状态例的样本离箱中心 15°，MBAR 使用实际样本位置。[PyMBAR MBAR](https://pymbar.readthedocs.io/en/latest/mbar.html)
 
@@ -682,6 +684,8 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 以下两种子参数用于微型氩夹具。先用 `execute=false` 检查 `topology.topology_sources`，其中包含 OpenMM 实际展开的各级 include 及其 SHA-256。使用隔离目录的绝对路径后执行，并重复调用续跑。若报告某个种子正在运行，待该进程结束后再续算同一副本。若 include 的参数变化影响了系统指纹，恢复原文件后可继续原检查点。确认使用修订参数时，应在独立输出目录起算。注释变化会更新来源哈希，受力参数相同仍可继续。
 
+多组分界面需保留每个种子的 `interface_inputs.openmm_binding`。见[续算、位点跟踪及裸态与吸附态配对示例](interface-pairs.md)。`site_tracking.representative_pair` 用显式分子图和原子身份从抽取帧中选择一个实际构型。
+
 ```json mcp=md_engine_openmm_run case=local_checkpoint
 {
   "coordinate": "input.gro",
@@ -868,7 +872,7 @@ AIMD 分析按实际路径读取带 `@` 的 ExtXYZ 或 XDATCAR，使用内嵌拓
 
 流水线的 `production_artifacts` 列出每个种子的轨迹、可选偏置和自由能输出、最终 GRO。`resume={"17":"complete"}` 会逐项核对生产结束时的 `r17_production.trajectory.sha256`，回收时也核对本次请求的这些文件。遇到 `PRODUCTION_ARTIFACT_MISMATCH` 或 `gromacs_production_artifact_mismatch`，核对种子、原始目录与末步，从可信备份恢复匹配的清单和文件。旧清单可能没有 GRO，可用 `artifact_names` 单独回收仍能核实的轨迹。不要用当前文件重制清单来证明其历史身份。末步未按轨迹步距写出时，单独核验 GRO 与检查点。
 
-OpenMM 原生生产回执的 `interface_inputs.step_clock.first_step` 是首个应保存的步号，在 `discard_ps` 前核对。从生产起点分析时随同有序 `paths` 传给分析入口，首段缺失时按原段清单恢复。明确只读生产的后半段时，用已核验的实际首步调整该字段，保留原始时间轴。
+OpenMM 原生生产回执的 `interface_inputs.step_clock.first_step` 是首个应保存的步号，在 `discard_ps` 前核对。从生产起点分析时随同有序 `paths` 和 `openmm_binding` 传给分析入口，首段缺失时按原段清单恢复。若只分析后半程，优先保留完整回执并使用 `discard_ps`。有意截取、改写或重新包装的独立衍生轨迹须另记来源，按实际首步和末步填写时钟，保留原始时间轴，不能沿用原生产回执的绑定。遇到意外不匹配应先恢复正确文件和种子。
 
 GROMACS 恢复时按当前种子和阶段核对输入与检查点清单。遇到 `INPUT_MISMATCH` 或 `RESTART_MISMATCH`，恢复同一副本对应的完整文件。平衡末段还需时间严格递增且观测值有效，退出码 70 时先排查重复拼接、时间回退和单位。分析输出为空或摘要不唯一时不要继续交接，核对分析命令、组选择和源轨迹后重新导出。
 

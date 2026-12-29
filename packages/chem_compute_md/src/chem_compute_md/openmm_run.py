@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal
 
+from chem_compute_core.runtime_support import JsonDict
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from chem_compute_md.plumed_input import RestraintWindow
@@ -502,6 +503,57 @@ def _export_final_frame(seed_dir, numbers, run, sim, protocol):
     )
 
 
+def _bind_interface(
+    run: JsonDict, topology_info: JsonDict, analysis_topology: Path, numbers: list[int] | None
+) -> None:
+    from chem_compute_md.trajectory_sources import interface_trajectory_digest
+
+    inputs = run["interface_inputs"]
+    identity = run["input_identity"]
+    # The serialized System includes the barostat seed. Compare the physical
+    # inputs instead, including force field includes and any applied restraint.
+    protocol = identity["protocol"]
+    ensemble = hashlib.sha256(
+        json.dumps(
+            [
+                [item["sha256"] for item in topology_info["topology_sources"]],
+                {
+                    k: protocol[k]
+                    for k in (
+                        "temperature_k",
+                        "pressure_bar",
+                        "cutoff_nm",
+                        "dt_ps",
+                        "friction_per_ps",
+                        "barostat_interval",
+                    )
+                },
+                identity.get("distance_umbrella"),
+            ],
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+    key = "coordinate_sha256" if analysis_topology.suffix.lower() == ".gro" else "topology_sha256"
+    elements = hashlib.sha256(bytes(numbers)).hexdigest() if numbers is not None else None
+    segments = [segment["files"]["trajectory.trr"] for segment in run["segments"]]
+    inputs["openmm_binding"] = {
+        "ensemble_sha256": ensemble,
+        "last_step": run["last_step"],
+        "segments_sha256": segments,
+        **({"atomic_numbers_sha256": elements} if elements is not None else {}),
+        "trajectory_sha256": interface_trajectory_digest(
+            run["seed"],
+            inputs["step_clock"],
+            inputs["step_interval"],
+            run["last_step"],
+            topology_info[key],
+            segments,
+            ensemble,
+            elements,
+        ),
+    }
+
+
 def _advance(
     seed_dir,
     analysis_topology,
@@ -637,6 +689,7 @@ def _advance(
         equilibration=warmup_record["equilibration"],
         input_identity=identity,
     )
+    _bind_interface(run, topology_info, analysis_topology, numbers)
     if umbrella is not None:
         _umbrella_evidence(sim, run, umbrella, protocol, topology_info)
     if numbers is not None and run["complete"]:

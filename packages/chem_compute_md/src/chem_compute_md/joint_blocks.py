@@ -1,6 +1,7 @@
 """Contiguous per-replica C/N block statistics for downstream analysis."""
 
 import hashlib
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
@@ -133,17 +134,69 @@ def exposure_blocks(t, edges, area, counts, width, *, elapsed=False):
     return result
 
 
-def _stamp(path):
+_Stamp = tuple[int, int, int, int, int]
+
+
+def _stamp(path: Path) -> _Stamp:
     stat = path.stat()
     return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
-def observe_block_sources(topology, paths):
-    return [(path, _stamp(path)) for name in (topology, *paths) for path in (Path(name),)]
+def observe_block_sources(
+    topology: str | Path, paths: Sequence[str | Path]
+) -> list[tuple[Path, _Stamp]]:
+    return observe_segments((topology, *paths))
 
 
-def bind_block_sources(result, sources, steps, seed):
-    identities = []
+def observe_segments(paths: Sequence[str | Path]) -> list[tuple[Path, _Stamp]]:
+    return [(path, _stamp(path)) for path in map(Path, paths)]
+
+
+def replica_hashes(
+    sources: list[list[tuple[Path, _Stamp]]], known: list[list[str] | None]
+) -> list[set[str]]:
+    """Compare copies across seeds without rehashing every archived trajectory.
+
+    The boundary samples are a rejection filter only. An actual match requires
+    the full file digest. Reuse any hashes already verified during analysis.
+    """
+    if all(row is not None for row in known):
+        return [set(row or []) for row in known]
+    sizes: dict[int, list[tuple[int, int]]] = {}
+    for i, group in enumerate(sources):
+        for j, (_, before) in enumerate(group):
+            sizes.setdefault(before[2], []).append((i, j))
+    hashes: list[set[str]] = [set() for _ in sources]
+    for size, members in sizes.items():
+        if not size or len({i for i, _ in members}) < 2:
+            continue
+        candidates: dict[bytes, list[tuple[int, int]]] = {}
+        for i, j in members:
+            path, before = sources[i][j]
+            with path.open("rb") as stream:
+                sample = stream.read(4096)
+                if size > 4096:
+                    stream.seek(max(4096, size - 4096))
+                    sample += stream.read(4096)
+            if _stamp(path) != before:
+                raise ValueError(f"replica source changed during analysis: {path}")
+            candidates.setdefault(hashlib.sha256(sample).digest(), []).append((i, j))
+        for fingerprint, matches in candidates.items():
+            if len({i for i, _ in matches}) < 2:
+                continue
+            for i, j in matches:
+                verified = known[i]
+                if size <= 8192:
+                    hashes[i].add(fingerprint.hex())
+                elif verified is None:
+                    hashes[i].add(str(hash_block_sources([sources[i][j]])[0]["sha256"]))
+                else:
+                    hashes[i].add(verified[j])
+    return hashes
+
+
+def hash_block_sources(sources: list[tuple[Path, _Stamp]]) -> list[dict[str, str | int]]:
+    identities: list[dict[str, str | int]] = []
     digests = {}
     for path, before in sources:
         if _stamp(path) != before:
@@ -156,6 +209,11 @@ def bind_block_sources(result, sources, steps, seed):
         if _stamp(path) != before:
             raise ValueError(f"joint block source changed during hashing: {path}")
         identities.append({"path": str(path.resolve()), "sha256": digest, "bytes": before[2]})
+    return identities
+
+
+def bind_block_sources(result, sources, steps, seed):
+    identities = hash_block_sources(sources)
     evidence = result["joint_blocks"]
     evidence.update(seed=seed, topology=identities[0], segments=identities[1:])
     for row in evidence["blocks"]:

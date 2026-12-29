@@ -752,8 +752,18 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         if expected_sources != [_identity(path) for path in analyzed_sources]:
             raise ValueError("topology or trajectory source changed during analysis")
 
+    binding = options.pop("openmm_binding", None)
+    if binding is not None and ("native" in options or "aimd" in options):
+        raise ValueError("OpenMM interface binding requires production TRR files")
     if replicas:
-        groups = [dict(paths=paths, seed=seed, thermo=options.pop("thermo", None)), *replicas]
+        from chem_compute_md.joint_blocks import observe_segments, replica_hashes
+
+        primary = dict(paths=paths, seed=seed, thermo=options.pop("thermo", None))
+        if binding is not None:
+            primary["openmm_binding"] = binding
+        groups = [primary, *replicas]
+        has_binding = any(g.get("openmm_binding") is not None for g in groups)
+        selecting_pair = "representative_pair" in options.get("site_tracking", {})
         if any(g.get("thermo") for g in groups) and not all(g.get("thermo") for g in groups):
             raise ValueError("provide a separate thermodynamic trace for each seed")
         seeds = [g["seed"] for g in groups]
@@ -775,10 +785,19 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
         def analyze_group(g):
             try:
-                overrides = {key: g[key] for key in ("expected_last_step", "extract") if key in g}
+                if has_binding and selecting_pair and g.get("openmm_binding") is None:
+                    raise ValueError(
+                        "representative_pair requires OpenMM binding for every bound replica"
+                    )
+                observed = observe_segments(g["paths"])
+                overrides = {
+                    key: g[key]
+                    for key in ("expected_last_step", "extract", "openmm_binding")
+                    if key in g
+                }
                 if g.get("thermo"):
                     overrides["thermo"] = g["thermo"]
-                return analyze_segments(
+                run = analyze_segments(
                     g["paths"],
                     topology,
                     discard_ps,
@@ -787,26 +806,54 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     resume_state=states.get(str(g["seed"])),
                     **(options | g.get("time_grid", {}) | overrides),
                 )
+                if run.get("pending_bytes") and run["pending_bytes"] == observed[-1][1][2]:
+                    # A header on its own is not a trajectory sample.
+                    observed.pop()
+                return run, observed
             except (OSError, ValueError, EOFError, RuntimeError) as error:
                 if not isolate:
                     raise
-                return dict(seed=g["seed"], error=str(error))
+                return dict(seed=g["seed"], error=str(error)), []
 
         active_workers = min(workers, len(groups))
         if active_workers > 1:
             from concurrent.futures import ThreadPoolExecutor
 
             with ThreadPoolExecutor(max_workers=active_workers) as pool:
-                outcomes = list(pool.map(analyze_group, groups))
+                analyzed = list(pool.map(analyze_group, groups))
         else:
-            outcomes = [analyze_group(g) for g in groups]
+            analyzed = [analyze_group(g) for g in groups]
+        outcomes = [run for run, _ in analyzed]
+        known = []
+        for run in outcomes:
+            if pin := run.get("openmm_binding"):
+                known.append(pin["segments_sha256"][: pin["verified_segments"]])
+            elif rows := run.get("joint_blocks", {}).get("segments"):
+                known.append([row["sha256"] for row in rows])
+            else:
+                known.append(None)
+        hashes = replica_hashes([sources for _, sources in analyzed], known)
         # Each trajectory may be internally consistent but refer to a different
         # element or type at the same selected index. Never average such runs.
         orders = {}
-        for i, run in enumerate(outcomes):
+        # A copy has a new inode. Reserve verified files before examining legacy
+        # inputs, so isolation never drops the verified source in favour of a copy.
+        used: set[str] = set()
+        for i in sorted(range(len(groups)), key=lambda j: "openmm_binding" not in outcomes[j]):
+            run = outcomes[i]
+            if used.intersection(hashes[i]):
+                error = f"trajectory reused between replicas at seed {run['seed']}"
+                if not isolate:
+                    raise ValueError(error)
+                outcomes[i] = dict(seed=run["seed"], error=error)
+                continue
             for label, identity in (
                 ("AIMD element order", run.get("ordered_symbols_sha256")),
-                ("LAMMPS atom types", run.get("lammps_type_evidence", {}).get("ordered_types_sha256")),
+                ("OpenMM ensemble", run.get("openmm_binding", {}).get("ensemble_sha256")),
+                (
+                    "LAMMPS atom types",
+                    run.get("lammps_type_evidence", {}).get("ordered_types_sha256"),
+                ),
             ):
                 if identity is None or orders.setdefault(label, identity) == identity:
                     continue
@@ -815,6 +862,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     raise ValueError(error)
                 outcomes[i] = dict(seed=run["seed"], error=error)
                 break
+            else:
+                used.update(hashes[i])
         runs = [run for run in outcomes if "error" not in run]
         failures = [run for run in outcomes if "error" in run]
         if failures:
@@ -863,7 +912,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 frame["concentration_replica_sem_mol_L"] = {
                     key: value["replica_sem_mol_L"] for key, value in ensemble.items()
                 }
-        extra = {}
+        extra: JsonDict = {}
+        if has_binding and any("openmm_binding" not in run for run in runs):
+            extra["unverified_openmm_seeds"] = [
+                run["seed"] for run in runs if "openmm_binding" not in run
+            ]
         from chem_compute_md.layer_pairs import combine as combine_values
 
         if all("observed_time_range_ps" in run for run in runs):
@@ -994,7 +1047,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         if tracking is not None:
             from chem_compute_md.site_tracking import track_sites
 
-            track_sites(run, tracking, options["surface"])
+            track_sites(run, tracking, options["surface"], options.get("molecules", []))
+            if "representative_pair" in tracking:
+                from chem_compute_md.site_tracking import representative_pair
+
+                run["representative_pair"] = representative_pair(run, tracking, options["surface"])
         verify_sources()
         return run
 
@@ -1012,6 +1069,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             seed,
             options,
             analyze_frames,
+            paired=tracking is not None and "representative_pair" in tracking,
         )
         return finish_full(result)
     if "aimd" in options:
@@ -1031,6 +1089,56 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
     from chem_compute_md.joint_blocks import bind_block_sources, observe_block_sources
 
+    if binding is not None:
+        bound_sources = observe_block_sources(topology, paths)
+        bound_clock = options.get("step_clock")
+        interval = options.get("step_interval")
+        final_step = options.get("expected_last_step")
+        prefix_allowed = options.get("growing", False) and final_step is None
+
+    def verify_binding(run: JsonDict) -> None:
+        if binding is None:
+            return
+        if not isinstance(bound_clock, dict) or type(interval) is not int:
+            raise ValueError("OpenMM interface binding requires the complete sampling clock")
+        from chem_compute_md.joint_blocks import hash_block_sources
+        from chem_compute_md.trajectory_sources import interface_trajectory_digest
+
+        evidence = run.get("joint_blocks", {})
+        if detail == "full" and "topology" in evidence and "segments" in evidence:
+            rows = [evidence["topology"], *evidence["segments"]]
+        else:
+            rows = hash_block_sources(bound_sources)
+        # Validate the entire manifest, then compare only the observed files.
+        # A changed or partially written last TRR never counts as a prefix.
+        segments = binding["segments_sha256"]
+        observed = interface_trajectory_digest(
+            seed,
+            bound_clock,
+            interval,
+            binding["last_step"],
+            str(rows[0]["sha256"]),
+            segments,
+            binding["ensemble_sha256"],
+            binding.get("atomic_numbers_sha256"),
+        )
+        count = len(rows) - 1
+        if (
+            observed != binding["trajectory_sha256"]
+            or [r["sha256"] for r in rows[1:]] != segments[:count]
+            or (
+                not prefix_allowed
+                and (count != len(segments) or final_step != binding["last_step"])
+            )
+        ):
+            raise ValueError(
+                "OpenMM interface binding mismatch: check seed, topology, clock and segments"
+            )
+        run["openmm_binding"] = dict(
+            binding, status="verified" if count == len(segments) else "verified_prefix",
+            verified_segments=count, seed=seed,
+        )
+
     top = md.load_topology(str(topology))
 
     detail = options.pop("detail", "full")
@@ -1046,13 +1154,16 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         result = density(
             paths, topology, top.n_atoms, discard_ps, stride, seed, state, options, _projection
         )
+        verify_binding(result)
         verify_sources()
         return result
     if options.pop("growing", False):
         raise ValueError("growing requires density detail")
     if state:
         raise ValueError("resume_state requires density detail")
-    sources = observe_block_sources(topology, paths) if options.get("joint_blocks") else None
+    sources = None
+    if options.get("joint_blocks"):
+        sources = bound_sources if binding is not None else observe_block_sources(topology, paths)
     history = []
     step_clock = options.pop("step_clock", None)
     reader = blocks(
@@ -1120,4 +1231,5 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             atom_names=[top.atom(i).name for i in snapshot["atom_indices"]],
             seed=seed,
         )
+    verify_binding(result)
     return finish_full(dict(duplicates_removed=removed, seed=seed, **result))
