@@ -131,6 +131,46 @@ def compare_runtime_files(source_root: Path, installed_root: Path, *, managed: b
     }
 
 
+def _active_release(state_path: Path, *, max_bytes: int | None = None) -> dict[str, Any]:
+    if state_path.is_symlink() or state_path.is_junction() or not state_path.is_file():
+        raise ValueError("invalid manager state")
+    with state_path.open("rb") as stream:
+        raw = stream.read(max_bytes + 1 if max_bytes else -1)
+    if max_bytes and len(raw) > max_bytes:
+        raise ValueError("manager state exceeds discovery budget")
+    state = json.loads(raw)
+    current = state["current"]
+    if state["version"] != "chem.compute.active-release.v1" or not isinstance(current, dict) or not all(
+        Path(current[field]).is_absolute() for field in ("release", "python")
+    ):
+        raise ValueError("invalid manager binding")
+    return current
+
+
+def managed_session_binding(release: Path) -> dict[str, str]:
+    """Read the local manager pointer only. A path match is not a fresh handshake."""
+    manager = release.parent.parent / "manager"
+    try:
+        if manager.is_symlink() or manager.is_junction():
+            raise ValueError("linked manager")
+        current = _active_release(manager / "active-release.json", max_bytes=1024 * 1024)
+        if (not re.fullmatch(r"[0-9a-f]{32}", current["release_id"])
+                or not re.fullmatch(r"[0-9a-f]{64}", current["manifest_sha256"])):
+            raise ValueError("invalid active release identity")
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return {"status": "unverified", "next_action": "Verify the registered launcher before reconnecting."}
+    if Path(current["release"]) == release:
+        return {"status": "current_release", "compared": "release_path"}
+    return {
+        "status": "different_release",
+        "compared": "release_path",
+        "next_action": (
+            "Keep in-flight calls on this connection. Reconnect through the registered launcher, "
+            "check server_version and refresh the needed schemas. Reconcile uncertain writes before retrying."
+        ),
+    }
+
+
 def _inspect_active_binding(launcher: Path, payload: dict[str, Any]) -> None:
     """Compare the current pointer with the release actually opened by the probe."""
     try:
@@ -142,15 +182,7 @@ def _inspect_active_binding(launcher: Path, payload: dict[str, Any]) -> None:
                 manager = Path(json.loads(stream.readline().removeprefix("# ")))
         if manager.name != "launch_active.py" or not manager.is_absolute():
             return
-        state_path = manager.with_name("active-release.json")
-        if state_path.is_symlink() or state_path.is_junction():
-            raise ValueError("linked manager state")
-        state = json.loads(state_path.read_bytes())
-        current = state["current"]
-        if state["version"] != "chem.compute.active-release.v1" or not all(
-            Path(current[field]).is_absolute() for field in ("release", "python")
-        ):
-            raise ValueError("invalid manager binding")
+        current = _active_release(manager.with_name("active-release.json"))
         payload["active_binding"] = {
             "manager_root": str(manager.parent),
             "release": current["release"],
@@ -368,17 +400,25 @@ def session_transition(session_version: str, fresh_process: dict[str, Any]) -> d
             **report, "status": "fresh_launch_unverified",
             "next_action": "Verify the registered entrypoint and active release before switching sessions.",
         }
-    if session_version == fresh_version:
+    discover = {"tool": "chem_compute_list_servers", "arguments": {"compact": True}}
+    if not session_version.strip():
+        return {
+            **report, "status": "session_version_unverified",
+            "next_action": "Read server_version on the existing connection and compare again.",
+            "discovery_calls": [discover],
+        }
+    if session_version.strip() == fresh_version:
         return {**report, "status": "same_runtime_version"}
     return {
         **report, "status": "session_version_differs",
         "next_action": (
             "Open a fresh MCP connection through the same binding. "
-            "Let in-flight calls finish on the original connection."
+            "Let in-flight calls finish on the original connection. "
+            "Request full schemas by tool name and reconcile uncertain writes before retrying."
         ),
         "discovery_calls": [
-            {"tool": "chem_compute_list_servers", "arguments": {"compact": True}},
-            {"tool": DISCOVERY_TOOL, "arguments": {"server": "compute", "detail": "full"}},
+            discover,
+            {"tool": DISCOVERY_TOOL, "arguments": {"server": "compute", "detail": "names", "limit": 16}},
         ],
     }
 

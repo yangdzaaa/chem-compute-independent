@@ -113,6 +113,19 @@ def chem_compute_list_servers(arguments: JsonDict) -> JsonDict:
         "recommended_entrypoint": "chem-compute",
         "separate_mcp_registration": False,
     }
+    if arguments.get("compact") is True:
+        binding = _skill_binding()
+        details: JsonDict = {"shared_metadata": metadata, "skill_binding": binding}
+        release = RUNTIME_ROOT.parents[1]
+        if (
+            binding["kind"] == "shared" and release.parent.name == "releases"
+            and os.environ.get("CHEM_COMPUTE_INSTALL_ROOT") == str(release)
+        ):
+            from runtime_parity import managed_session_binding
+
+            details["session_binding"] = managed_session_binding(release)
+    else:
+        details = {"server_metadata": {server: metadata.copy() for server in servers}}
     return {
         "contract_version": "chem.mcp.router.v1",
         "server_version": runtime_server_version(),
@@ -121,11 +134,7 @@ def chem_compute_list_servers(arguments: JsonDict) -> JsonDict:
         "server_count": len(servers),
         "router_server": "chem-compute",
         "router_only": True,
-        **(
-            {"shared_metadata": metadata, "skill_binding": _skill_binding()}
-            if arguments.get("compact") is True
-            else {"server_metadata": {server: metadata.copy() for server in servers}}
-        ),
+        **details,
         "boundary": (
             "register only chem-compute; these are internal engine/domain routes discovered and invoked "
             "through the same MCP session"
@@ -268,7 +277,7 @@ def _schema_directory(mode: ExecutionMode, catalog: Callable) -> Path | None:
 
 def _schema_slot(
     directory: Path, server: str, name: str, mode: ExecutionMode, detail: str, scope: str
-):
+) -> tuple[Path, str]:
     # A bounded set of slots allows atomic replacement across runtime versions.
     address = _digest([scope, server, name, mode.value, detail])
     # A search can span every server. Keep its indexes from evicting one

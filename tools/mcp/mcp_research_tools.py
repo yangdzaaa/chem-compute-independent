@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import nullcontext
 
 from chem_mcp_shared import JsonDict
 from mcp_profiles import REGISTERED_RECIPE_IDS as REGISTERED_RECIPE_IDS
@@ -16,6 +17,7 @@ from mcp_research_context import (
     _research_plan_view,
     _research_project_root,
     _research_validate_step_scope,
+    _revised_research_scope,
 )
 from mcp_research_execution import _run_persisted_research, _run_queued_research
 
@@ -48,19 +50,23 @@ def chem_compute_research_orchestrate(arguments: JsonDict) -> JsonDict:
             result = {"status": "saved", "objective": objective, "side_effects_executed": False}
         else:
             result = _orchestrate_captured_research({**arguments, "_objective": objective})
-        objective = store.read_objective(objective["objective_ref"])
-        result.update(
-            {
-                "objective_ref": objective["objective_ref"],
-                "objective_context": objective_card(objective),
-            }
-        )
+        # A refresh failure after dispatch cannot turn a real receipt into a
+        # no-execution block or discard the token needed for reconciliation.
+        result["objective_ref"] = objective["objective_ref"]
+        try:
+            refreshed = store.read_objective(objective["objective_ref"])
+            if refreshed is None:
+                raise ValueError("research_objective_missing")
+            result["objective_context"] = objective_card(refreshed)
+        except (ValueError, OSError, TypeError, KeyError):
+            result.setdefault("warnings", []).append("research_objective_refresh_failed")
+            return result
         # This is a rebuildable projection, not execution authority.
         try:
             from chem_compute_ops.project_layout import update_overview
 
-            update_overview({"project_root": root})
-        except (ValueError, OSError, KeyError):
+            update_overview({"project_root": str(store.project_root)})
+        except (ValueError, OSError, KeyError, TypeError):
             result.setdefault("warnings", []).append("research_overview_projection_pending")
         return result
     except (ValueError, OSError, TypeError) as exc:
@@ -182,34 +188,38 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
         plan_payload.pop("recipe_id", None)
         plan_payload.pop("recipe_inputs", None)
     execute = request.execute_requested and not plan.blockers and not plan.needs_information
-    workflow_preview = None
+    preview_fields = {}
     try:
         _research_validate_step_scope(plan.steps, project_root)
     except (ValueError, OSError, TypeError) as exc:
         return _research_blocked(str(exc), plan=plan_payload)
+    if not execute and request.recipe_id is not None:
+        preview = orchestrate_autonomous_research(
+            request.model_copy(update={"execute_requested": False}),
+            lambda *_: (_ for _ in ()).throw(AssertionError("preview dispatched an adapter")),
+            plan_id=plan.plan_id,
+            recipe_registry=recipe_registry,
+        )
+        if preview.workflow_plan is not None:
+            preview_fields = {
+                "workflow_plan": preview.workflow_plan.model_dump(mode="json"),
+                "stage_receipts": [item.model_dump(mode="json") for item in preview.stage_receipts],
+            }
     try:
-        store = ResearchPlanStore(project_root)
         if not execute:
             store.write(plan_payload)
             store.bind_plan(objective["objective_ref"], plan_payload["plan_id"])
             persistence = {"status": "saved", "recoverable": True}
-            if request.recipe_id is not None:
-                workflow_preview = orchestrate_autonomous_research(
-                    request,
-                    lambda *_: (_ for _ in ()).throw(
-                        AssertionError("preview dispatched an adapter")
-                    ),
-                    plan_id=plan.plan_id,
-                    recipe_registry=recipe_registry,
-                )
         else:
             with store.execution_lock(plan.plan_id):
                 store.write(plan_payload)
-                store.bind_plan(objective["objective_ref"], plan_payload["plan_id"])
                 saved = store.read(plan.plan_id)
+                if saved is None:
+                    raise ValueError("research_plan_missing")
                 latest = saved.get("latest_receipt")
+                reuse_screening = False
                 execution_request = request.model_copy(update={"steps": plan.steps})
-                if latest and not request.steps and not recipe_id and len(plan.steps) == 1:
+                if latest and not recipe_id and len(plan.steps) == 1:
                     step = plan.steps[0]
                     if step.tool_name == "chem_compute_project_status" or (
                         step.tool_name in {"chem_compute_project_prepare", "chem_compute_project_recover"}
@@ -217,7 +227,7 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
                     ):
                         # A live observation or input preview has no submission to replay.
                         latest = None
-                    elif (step.step_id == "ml_dft_prescreen"
+                    elif (not request.steps and step.step_id == "ml_dft_prescreen"
                           and step.tool_name == "chem_compute_project_structure_screen"
                           and latest.get("status") == "needs_information"):
                         from datetime import UTC, datetime
@@ -228,14 +238,16 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
                             expires_at = datetime.fromisoformat(saved_result["dft_handoff"]["expires_at"])
                         except (IndexError, KeyError, TypeError, ValueError):
                             return _research_blocked("ml_dft_selection_unverified", plan=plan_payload)
-                        if expires_at.tzinfo and expires_at > datetime.now(UTC):
-                            return {**latest, "plan": _research_plan_view(saved), "screening_reused": True,
-                                    "side_effects_executed": False}
-                        latest = None
+                        reuse_screening = expires_at.tzinfo is not None and expires_at > datetime.now(UTC)
+                        if not reuse_screening:
+                            latest = None
                     elif (
                         step.tool_name == "chem_compute_project_analyze"
                         and step.arguments.get("backend") == "local"
                         and step.arguments.get("engine") in {"gaussian", "orca", "vasp"}
+                        and (not request.steps or step.arguments.get(
+                            "vasp_output_dir" if step.arguments["engine"] == "vasp" else "log_path"
+                        ))
                     ):
                         try:
                             identity = _research_local_output_identity(step.arguments, store.project_root)
@@ -255,12 +267,21 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
                                 **plan_payload, "plan_id": child_id, "parent_plan_id": plan.plan_id,
                             }
                             store.write(plan_payload)
-                            store.bind_plan(objective["objective_ref"], child_id)
                             saved = store.read(child_id)
+                            if saved is None:
+                                raise ValueError("research_plan_missing")
                             latest = saved.get("latest_receipt")
                             if latest and not _same_analysis(latest, identity, engine):
                                 latest = None
+                # Only bind the resolved revision. A cache hit or an unavailable
+                # input must not roll the active analysis back to its parent.
+                if (not latest or objective.get("active_plan_id") != plan_payload["plan_id"]
+                        or plan_payload["plan_id"] not in objective.get("plan_refs", [])):
+                    store.bind_plan(objective["objective_ref"], plan_payload["plan_id"])
                 if latest:
+                    if reuse_screening:
+                        return {**latest, "plan": _research_plan_view(saved), "screening_reused": True,
+                                "side_effects_executed": False}
                     if latest.get("status") in {"waiting", "completed", "partial_failed"}:
                         return {
                             **latest,
@@ -304,16 +325,7 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
         "information_requests": plan.needs_information,
         "plan_persistence": persistence,
         "side_effects_executed": False,
-        **(
-            {
-                "workflow_plan": workflow_preview.workflow_plan.model_dump(mode="json"),
-                "stage_receipts": [
-                    receipt.model_dump(mode="json") for receipt in workflow_preview.stage_receipts
-                ],
-            }
-            if request.recipe_id is not None
-            else {}
-        ),
+        **preview_fields,
     }
 
 
@@ -328,7 +340,7 @@ def _same_analysis(receipt: JsonDict, identity: JsonDict, engine: str) -> bool:
     if engine == "orca":
         from chem_compute_orca.scientific_reader import VERSION
 
-        return result.get("parser_contract") == VERSION
+        return bool(result.get("parser_contract") == VERSION)
     return True
 
 
@@ -356,18 +368,21 @@ def chem_compute_research_replan(arguments: JsonDict) -> JsonDict:
             parent_record = store.read(parent_plan_id)
             if parent_record is None:
                 return _research_blocked("research_plan_missing")
+            if revision := _revised_research_scope(store, parent_record, require_same_goal=True):
+                return revision
             parent_payload = _research_plan_view(parent_record)
             parent = AutonomousResearchPlan.model_validate(parent_payload)
             child = replan_autonomous_research(parent, raw_answers)
             child_payload = child.model_dump(mode="json")
             if parent_record.get("objective_ref"):
-                objective = store.read_objective(parent_record["objective_ref"])
+                # Keep the revision we checked. Do not attach old answers to
+                # a newer goal if a concurrent update arrives during planning.
                 child_payload.update(
                     {
-                        "objective_ref": objective["objective_ref"],
-                        "goal_revision": objective["goal_revision"],
-                        "scope_manifest": objective["scope_manifest"],
-                        "uncovered_scope": objective["scope_manifest"].get("uncovered_scope", []),
+                        "objective_ref": parent_record["objective_ref"],
+                        "goal_revision": parent_record["goal_revision"],
+                        "scope_manifest": parent_record["scope_manifest"],
+                        "uncovered_scope": parent_record["scope_manifest"].get("uncovered_scope", []),
                     }
                 )
             _research_validate_step_scope(child.steps, project_root)
@@ -416,31 +431,46 @@ def chem_compute_research_list_plans(arguments: JsonDict) -> JsonDict:
         result = store.list_summaries(
             status=status, limit=limit, objective_ref=arguments.get("objective_ref")
         )
+        objective_ref = arguments.get("objective_ref")
+        if objective_ref:
+            objective = store.read_objective(objective_ref)
+            if objective is None:
+                raise ValueError("research_objective_missing")
+            result["objective"] = objective
+            objectives = [objective]
+        else:
+            objectives = store.list_objectives()
         result["objectives"] = [
             {
                 **objective_card(item),
                 "details": {
                     "tool": "chem_compute_research_list_plans",
-                    "project_root": project_root,
+                    "project_root": str(store.project_root),
                     "objective_ref": item["objective_ref"],
                 },
             }
-            for item in store.list_objectives()
-            if not arguments.get("objective_ref")
-            or item["objective_ref"] == arguments["objective_ref"]
+            for item in objectives
         ]
-        if arguments.get("objective_ref"):
-            result["objective"] = store.read_objective(arguments["objective_ref"])
-            if result["objective"] is None:
-                raise ValueError("research_objective_missing")
-            result["plan_details"] = [store.read(ref) for ref in result["objective"]["plan_refs"]]
+        if objective_ref:
+            # Never expand excluded statuses or unreadable records skipped by
+            # list_summaries. Match the selected page's order and scope.
+            linked = set(result["objective"]["plan_refs"])
+            details = []
+            for row in result["plans"]:
+                if row["plan_id"] not in linked:
+                    continue
+                record = store.read(row["plan_id"])
+                if record is None or record.get("objective_ref") != objective_ref:
+                    raise ValueError("research_plan_objective_mismatch")
+                details.append(record)
+            result["plan_details"] = details
             from chem_compute_ops.project_task_store import (
                 read_task_authority_scope,
                 task_recovery_card,
             )
 
             try:
-                entries = read_task_authority_scope({"project_root": project_root}, read_only=True)
+                entries = read_task_authority_scope({"project_root": str(store.project_root)}, read_only=True)
                 result["tasks"] = [
                     task_recovery_card(entry["payload"].get("record") or entry["payload"])
                     for entry in entries
@@ -464,8 +494,8 @@ def chem_compute_research_list_plans(arguments: JsonDict) -> JsonDict:
         }
     waiting = sum(1 for plan in result["plans"] if plan["status"] == "waiting")
     next_action = (
-        "使用返回的 plan_id 和 waiting 计划已有 resume_token 显式调用 chem_compute_research_continue;"
-        "observe_existing_jobs: 先观察已有作业, 对不确定提交先 reconcile, 禁止重复提交。"
+        "只读查看请用 waiting 计划的 plan_id 和 resume_token 调用 chem_compute_research_continue 并显式传 execute=false。"
+        "先观察已有作业 (observe_existing_jobs)。提交不确定时先 reconcile。禁止重复提交。"
         if waiting
         else "observe_existing_jobs: 先观察已有任务和不确定提交; 没有可直接继续的 waiting 计划时读取完整目标与计划。"
     )
@@ -499,8 +529,15 @@ def chem_compute_research_continue(arguments: JsonDict, *, observe_only: bool = 
         store = ResearchPlanStore(project_root)
         plan_id = str(arguments.get("plan_id") or "")
         supplied_token = str(arguments.get("resume_token") or "")
-        with store.execution_lock(plan_id):
-            plan = store.read(plan_id)
+        # Reading an atomic snapshot must not create execution locks, including
+        # for missing plans. Direct continuations historically default to run;
+        # queued continuations require explicit execute=true.
+        snapshot = store.read(plan_id) if arguments.get("execute") is not True else None
+        read_only = arguments.get("execute") is False or (
+            arguments.get("execute") is None and (not snapshot or snapshot.get("execution_backend") == "queue")
+        )
+        with nullcontext() if read_only else store.execution_lock(plan_id):
+            plan = snapshot if read_only else store.read(plan_id)
             if plan is None:
                 return _research_blocked("research_plan_missing")
             latest = plan.get("latest_receipt")
@@ -588,13 +625,17 @@ def chem_compute_research_continue(arguments: JsonDict, *, observe_only: bool = 
                     ),
                     "side_effects_executed": False,
                 }
-            if arguments.get("execute") is False:
+            if read_only or observe_only:
                 return {
                     **checked.model_dump(mode="json"),
                     "plan": _research_plan_view(plan),
                     "side_effects_executed": False,
                     "plan_persistence": {"status": "saved", "recoverable": True},
                 }
+            # Check legacy intent before replacing the last waiting receipt
+            # with an executing marker. A rejected continuation is not a run.
+            if conflict := research_execution_conflict(request.research_question):
+                return _research_blocked(conflict, plan=_research_plan_view(plan))
             waiting_ids = previous.waiting_stages or (
                 [previous.current_stage] if previous.current_stage else []
             )
