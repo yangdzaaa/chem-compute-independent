@@ -25,6 +25,7 @@ from .workbench_projection import (
     coerce_workbench_projection,
     figure_capability_registry,
 )
+from .workbench_projection_store import validate_projection_workspace
 
 
 class ProjectionReadError(RuntimeError):
@@ -78,6 +79,10 @@ class ProjectionFileStore:
             if isinstance(exc, ProjectionReadError):
                 raise
             raise ProjectionReadError("projection_file_invalid") from exc
+        try:
+            validate_projection_workspace(self.path, projection.workspace_id)
+        except ValueError as exc:
+            raise ProjectionReadError(str(exc)) from exc
         if fingerprint is None:
             raise ProjectionReadError("projection_file_missing")
         return ProjectionSnapshot(projection=projection, fingerprint=fingerprint)

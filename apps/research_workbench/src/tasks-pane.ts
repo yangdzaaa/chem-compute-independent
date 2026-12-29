@@ -1,6 +1,6 @@
 import { InputDialog } from "@jupyterlab/apputils";
 import { WorkbenchApi, errorText } from "./api";
-import { activeReading, formatDiagnostic, formatDuration, formatEndpointReview, formatForceProgress, formatLocalTime, formatMonitor, formatResource, formatSource, formatStatus, formatText, frameFlagged, frameReading, measurement, operationFeedback, rawValue, resultValues, reviewNotes, snapshotOnly, taskActionReason, taskEngine } from "./task-presentation";
+import { activeReading, formatDiagnostic, formatDuration, formatEndpointReview, formatLocalTime, formatMonitor, formatResource, formatSource, formatStatus, formatText, frameFlagged, frameReading, measurement, operationFeedback, progressReading, rawValue, regionalForceCounts, resultValues, reviewNotes, snapshotOnly, taskActionReason, taskEngine } from "./task-presentation";
 
 type Task = Record<string, any>;
 
@@ -201,11 +201,12 @@ export class TasksPane {
     const table = document.createElement("table");
     const header = table.createTHead().insertRow();
     const page = rows.slice(this.page * pageSize, (this.page + 1) * pageSize);
-    const progress = page.map(formatForceProgress);
+    const progress = page.map(progressReading);
     const showProgress = progress.some(Boolean);
     if (showProgress) table.className = "wb-compare-monitor";
-    for (const label of ["任务", "引擎", "运行阶段", "记录值", ...(showProgress ? ["后台受力"] : []),
-      "SCF 失败 / 完整帧", "SCF 未确认", "最长连续失败", "活动最大力 (eV/Å)", "末帧越界对", "变号帧", "标签与复核项"]) {
+    const progressLabel = progress.some(item => item?.images) ? "后台观察" : "后台受力";
+    for (const label of ["任务", "引擎", "运行阶段", "记录值", ...(showProgress ? [progressLabel] : []),
+      "SCF 失败 / 完整帧", "SCF 未确认", "NELM 触限", "最长连续失败", "活动最大力 (eV/Å)", "末帧越界对", "变号帧", "标签与复核项"]) {
       const cell = document.createElement("th"); cell.scope = "col"; cell.textContent = label; header.append(cell);
     }
     const body = table.createTBody();
@@ -224,9 +225,10 @@ export class TasksPane {
       const activeLabel = observed !== undefined || active === undefined
         ? measurement(observed) : measurement(active) + "（评估）";
       for (const value of [taskEngine(t) || "—", taskStage(t), recorded.filter(Boolean).join(" · ") || "—",
-        ...(showProgress ? [progress[index] || "—"] : []),
-        measurement(obs.nonconverged_steps) + " / " + measurement(obs.complete_steps),
-        measurement(obs.unknown_scf_steps), measurement(obs.longest_scf_failure_streak),
+        ...(showProgress ? [progress[index]?.text || "—"] : []),
+        Number.isSafeInteger(obs.complete_steps) && obs.complete_steps > 0
+          ? measurement(obs.nonconverged_steps) + " / " + measurement(obs.complete_steps) : "—",
+        measurement(obs.unknown_scf_steps), measurement(obs.nelm_limit_contacts), measurement(obs.longest_scf_failure_streak),
         activeLabel, measurement(obs.pairs_outside_at_last_frame),
         measurement(obs.projected_x_sign_change_frames), [reviewNotes(t.review), formatEndpointReview(t, true)].filter(Boolean).join(" · ") || "—"])
         row.insertCell().textContent = value;
@@ -247,7 +249,8 @@ export class TasksPane {
 
   private replayKey(task: Task): string {
     return JSON.stringify([task.project_root, this.id(task), task.calculation_id, task.review?.analysis_id,
-      task.review?.observations?.complete_steps]);
+      task.review?.observations?.complete_steps, task.review?.observations?.force_threshold_ev_per_ang,
+      task.output_identity?.OUTCAR?.sha256, task.output_identity?.OUTCAR?.bytes]);
   }
 
   private addReplay(task: Task): void {
@@ -272,21 +275,33 @@ export class TasksPane {
         const detail = response.task;
         if (!detail || this.replayKey(detail) !== key)
           throw new Error("分析版本或任务已变化，请刷新任务。");
-        const segments = detail.review.segments;
+        const stored = detail.review.segments;
+        // An explicitly unfinished tail is optional. Never infer missing
+        // frames, drop an interior gap or count a partial force block.
+        const tail = Array.isArray(stored) ? stored[stored.length - 1]?.frames : undefined;
+        const incomplete = Array.isArray(tail) && tail[tail.length - 1]?.complete === false;
+        const segments: Task[] = incomplete
+          ? [...stored.slice(0, -1), {...stored[stored.length - 1], frames: tail.slice(0, -1)}]
+          : stored;
         const object = (item: unknown) => item !== null && typeof item === "object" && !Array.isArray(item);
         if (!Array.isArray(segments) || !segments.every(s => Array.isArray(s?.frames) &&
-            s.frames.every(object) && (s.bond_history == null ||
+            s.frames.every((frame: Task) => object(frame) && frame.complete !== false) && (s.bond_history == null ||
               (Array.isArray(s.bond_history) && s.bond_history.every(object)))) ||
             segments.reduce((sum, s) => sum + s.frames.length, 0) !== task.review.observations.complete_steps)
           throw new Error("已保存的帧与摘要不完整，请核对解析记录。");
-        this.renderReplay(content, segments);
+        this.renderReplay(content, segments, detail.review.observations.force_threshold_ev_per_ang);
+        if (incomplete) {
+          const note = document.createElement("p");
+          note.textContent = "末帧未完整，回放和计数仅使用此前的完整帧。";
+          content.append(note);
+        }
       } catch (error) {
         content.textContent = errorText(error);
       } finally { loading = false; }
     };
   }
 
-  private renderReplay(content: HTMLElement, segments: Task[]): void {
+  private renderReplay(content: HTMLElement, segments: Task[], threshold: number): void {
     const frames = segments.flatMap((s, index) => s.frames.map((frame: Task, i: number) => ({
       frame, segment: index + 1, rules: s.bond_history || [],
       gap: i > 0 && Number.isInteger(frame.ionic_iteration) && Number.isInteger(s.frames[i-1].ionic_iteration) &&
@@ -318,6 +333,12 @@ export class TasksPane {
     jump.onclick = () => show(flagged.find(index => index >= Number(slider.value)) ?? flagged[0]);
     controls.append(prev, slider, next, jump);
     content.replaceChildren(controls, reading);
+    const regional = regionalForceCounts(frames.map(item => item.frame), threshold);
+    if (regional) {
+      const summary = document.createElement("p");
+      summary.textContent = regional;
+      content.append(summary);
+    }
     show(frames.length - 1);
   }
 
@@ -409,13 +430,20 @@ export class TasksPane {
       ["退出码", observation.exit_code], ["程序进度及来源", task.progress || observation.progress],
       ["查询 / 失败诊断", formatDiagnostic(task.failure || task.diagnostics || observation.error || queryDiagnostics), task.failure || task.diagnostics || observation.error || queryDiagnostics]
     ];
-    const force = formatForceProgress(task);
-    if (force) schedulerFields.push(["OUTCAR 受力", force, task.scientific_progress ?? task.progress]);
+    const progress = progressReading(task);
+    if (progress) schedulerFields.push([progress.images ? "逐图像进度" : "OUTCAR 受力", progress.text, task.scientific_progress ?? task.progress]);
     const absentField = ([label, value]: [string, unknown, unknown?]) => {
       const displayed = /资源|用量/.test(label) ? formatResource(value) : missing(value);
       return /^未提供(?:\s*\/\s*未提供)*$/.test(displayed);
     };
     this.addFields(scheduler, schedulerFields.filter(field => !absentField(field)));
+    if (progress?.images) {
+      const band = document.createElement("details"), title = document.createElement("summary");
+      title.textContent = "查看各中间图像的步数和异常";
+      band.append(title);
+      this.addFields(band, progress.images);
+      scheduler.append(band);
+    }
     const unavailableFields = schedulerFields.filter(absentField);
     if (unavailableFields.length) {
       const unavailableDetails = document.createElement("details"), unavailableSummary = document.createElement("summary");

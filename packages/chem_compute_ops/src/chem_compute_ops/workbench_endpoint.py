@@ -17,6 +17,7 @@ from chem_compute_ops.project_task_store import (
 )
 from chem_compute_ops.project_task_tracking import _project_endpoint_eligible
 from chem_compute_ops.task_record_storage import TASK_SCOPE
+from chem_compute_ops.workbench_vasp_sources import source_problem
 
 Row = dict[str, Any]
 
@@ -146,14 +147,48 @@ def endpoint_fields(record: Row) -> Row:
         return {"endpoint_review": _unverified()}
 
 
+def review_fields(task: Row, record: Row) -> Row:
+    """Check compact comparisons and replay frames against the same stored parse."""
+    review = _mapping(task.get("review"))
+    if (task.get("engine") != "vasp" or not review.get("analysis_id")
+            or not review.get("observations")):
+        return {}
+    op = _mapping(_mapping(record.get("operation_results")).get("analyze"))
+    analysis = _mapping(op.get("analysis_result"))
+    issue: str | None
+    if (not analysis or review["analysis_id"] != record.get("analysis_id")
+            or op.get("output_identity") != record.get("output_identity")):
+        issue = "分析来源未核实。"
+    else:
+        issue = source_problem(op, "OUTCAR")
+    if issue:
+        # Keep manual labels and independent assessments. Suppress the unverified
+        # OUTCAR observations, including prior replay frames and derived flags.
+        safe_review = {k: v for k, v in review.items() if k in ("labels", "task_family", "source_rechecked")}
+        return {"review": {**safe_review, "source_issue": issue}}
+    updated = dict(review)
+    if problem := source_problem(op, "OSZICAR"):
+        updated["source_issue"] = problem
+    observations = _mapping(review.get("observations"))
+    contacts = _mapping(analysis.get("diagnostic_summary")).get("nelm_limit_contacts")
+    total = observations.get("complete_steps")
+    if type(total) is int and total > 0 and type(contacts) is int and 0 <= contacts <= total:
+        updated["observations"] = {**observations, "nelm_limit_contacts": contacts}
+    return {"review": updated}
+
+
 def with_endpoints(root: Path, store: DurableStateStorePort, rows: list[Row]) -> list[Row]:
-    """The project listing strips operation_results. Read only assessed rows, once per page."""
+    """The listing strips operation_results. Recheck assessed and analyzed rows in one page."""
     pending = {r["task_id"]: r for r in rows if r.get("task_id")
                and (_mapping(r.get("context")).get("engine") or r.get("engine")) in ("vasp", None)
-               and (r.get("action") == "assess" or r.get("assessment") or r.get("species_change"))}
+               and (r.get("action") == "assess" or r.get("assessment") or r.get("species_change")
+                    or (r.get("engine") == "vasp" and _mapping(r.get("review")).get("analysis_id")))}
     if not pending:
         return rows
-    fields = {task_id: {"endpoint_review": _unverified()} for task_id in pending}
+    fields = {task_id: review_fields(row, {}) for task_id, row in pending.items()}
+    for task_id, row in pending.items():
+        if row.get("action") == "assess" or row.get("assessment") or row.get("species_change"):
+            fields[task_id]["endpoint_review"] = _unverified()
     prefix = hashlib.sha256(str(root).encode()).hexdigest() + ":"
     reader = getattr(store, "read_scope_recent_page", None)
     try:
@@ -176,5 +211,5 @@ def with_endpoints(root: Path, store: DurableStateStorePort, rows: list[Row]) ->
                     "event_id", "project_root", "analysis_id", "calculation_id", "input_identity", "output_identity"
                 ))):
             continue
-        fields[task["task_id"]] = endpoint_fields(record)
+        fields[task["task_id"]] = {**endpoint_fields(record), **review_fields(task, record)}
     return [{**r, **fields.get(r.get("task_id"), {})} for r in rows]

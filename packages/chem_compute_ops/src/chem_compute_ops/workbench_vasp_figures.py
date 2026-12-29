@@ -6,7 +6,7 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from chem_compute_ops.workbench_force import active_magnitude, magnitude, mask_warning, same_outcar
+from chem_compute_ops.workbench_force import active_magnitude, magnitude, mask_warning
 from chem_compute_ops.workbench_projection_models import (
     WorkbenchFigure,
     WorkbenchFigurePoint,
@@ -14,7 +14,7 @@ from chem_compute_ops.workbench_projection_models import (
     WorkbenchReference,
 )
 from chem_compute_ops.workbench_projection_text import _identifier, _stable_id
-from chem_compute_ops.workbench_result_values import _output_binding
+from chem_compute_ops.workbench_vasp_sources import source_identity, source_problem
 
 
 def _vasp_force_figures(
@@ -26,7 +26,7 @@ def _vasp_force_figures(
     """Plot complete OUTCAR force-block maxima as source-bound observations."""
     analysis = result.get("analysis_result")
     summary = analysis.get("outcar_summary") if isinstance(analysis, Mapping) else None
-    identity = _output_binding(result)["output_identity"].get("OUTCAR")
+    identity = source_identity(result.get("output_identity"), "OUTCAR")
     figure_ids = {
         _stable_id(f"figure:vasp:{task_id}:force:{key}") for key in ("cartesian", "active")
     }
@@ -34,11 +34,13 @@ def _vasp_force_figures(
         if not any(figure.figure_id in figure_ids for figure in previous_figures):
             return []
         summary = {}
+    problem = source_problem(result, "OUTCAR")
+    if problem:
+        identity = None
     history = summary.get("force_history")
     history = (
         history
         if identity
-        and same_outcar(summary, identity)
         and summary.get("force_scope") != "finite_difference_series"
         and summary.get("force_history_schema_version")
         == "chem.compute.vasp.outcar-force-history.v1"
@@ -110,13 +112,14 @@ def _vasp_force_figures(
             WorkbenchFigure(
                 task_ids=[task_key],
                 figure_id=_stable_id(f"figure:vasp:{task_id}:force:{key}"),
+                output_identity={"OUTCAR": identity} if identity else {},
                 figure_type="convergence_curve",
                 chart_type="line",
                 title=f"VASP · {task_id} · {title}",
                 x_axis_label="离子步号" if use_iterations else "完整力块顺序号",
                 y_axis_label=label,
                 y_axis_unit="eV/Å",
-                data_note=note + (reason if segments and not available else ""),
+                data_note=(problem or "") + note + (reason if segments and not available else ""),
                 source_ref=source,
                 data_status="preliminary" if available else "unavailable",
                 point_update="replace",
@@ -154,16 +157,19 @@ def _vasp_temperature_figures(
     """Plot explicit OUTCAR AIMD temperature observations bound to OUTCAR."""
     analysis = result.get("analysis_result")
     summary = analysis.get("outcar_summary") if isinstance(analysis, Mapping) else None
-    identity = _output_binding(result)["output_identity"].get("OUTCAR")
+    identity = source_identity(result.get("output_identity"), "OUTCAR")
     figure_id = _stable_id(f"figure:vasp:{task_id}:aimd_temperature")
     if not isinstance(summary, Mapping):
         if not any(figure.figure_id == figure_id for figure in previous_figures):
             return []
         summary = {}
+    problem = source_problem(result, "OUTCAR")
+    if problem:
+        identity = None
     history = summary.get("aimd_temperature_history")
     bound = (
         identity
-        and summary.get("source_sha256") == identity["sha256"]
+        and isinstance(summary.get("source_sha256"), str)
         and summary.get("aimd_temperature_history_schema_version")
         == "chem.compute.vasp.outcar-aimd-temperature.v1"
         and isinstance(history, list)
@@ -185,20 +191,27 @@ def _vasp_temperature_figures(
             return None
         return value if math.isfinite(value) and value >= 0 else None
 
-    points = []
+    segments: list[list[WorkbenchFigurePoint]] = []
+    previous = None
     for index, row in enumerate(history):
         if not isinstance(row, Mapping):
+            previous = None
             continue
         value = finite_kelvin(row.get("temperature_k"))
-        if value is None:
+        ordinal = row.get("observation", index + 1)
+        if value is None or type(ordinal) is not int or ordinal <= 0:
+            previous = None
             continue
-        points.append(
+        if previous is None or ordinal != previous + 1:
+            segments.append([])
+        previous = ordinal
+        segments[-1].append(
             WorkbenchFigurePoint(
                 task_ids=[task_key],
                 point_id=_stable_id(f"aimd-temperature:{task_id}:{index}"),
-                x=index + 1,
+                x=ordinal,
                 y=value,
-                label=f"温度观察 {index + 1}",
+                label=f"温度观察 {ordinal}",
                 source_ref=source,
             )
         )
@@ -208,48 +221,55 @@ def _vasp_temperature_figures(
         "仅保留已绑定来源的有限非负Kelvin值\uff0c不从动能、目标温度或平均值反推。"
         "本曲线属于preliminary观察\uff0c不代表AIMD结果或论文结论。"
     )
-    if not points:
+    if len(segments) > 1:
+        note += "温度记录缺测或序号不连续处断段。"
+    if not segments:
         note += "本次快照未获得已绑定来源的有效温度观察\uff0c不能沿用旧曲线。"
     return [
         WorkbenchFigure(
             task_ids=[task_key],
             figure_id=figure_id,
+            output_identity={"OUTCAR": identity} if identity else {},
             figure_type="convergence_curve",
             chart_type="line",
             title=f"VASP · {task_id} · AIMD瞬时温度观察",
             x_axis_label="温度记录出现顺序",
             y_axis_label="瞬时温度",
             y_axis_unit="K",
-            data_note=note,
+            data_note=(problem or "") + note,
             source_ref=source,
-            data_status="preliminary" if points else "unavailable",
+            data_status="preliminary" if segments else "unavailable",
             point_update="replace",
-            series=(
-                [
-                    WorkbenchFigureSeries(
-                        task_ids=[task_key],
-                        series_id=_stable_id(f"aimd-temperature:{task_id}:series"),
-                        label="OUTCAR · 温度观察",
-                        points=points,
-                    )
-                ]
-                if points
-                else []
-            ),
+            series=[
+                WorkbenchFigureSeries(
+                    task_ids=[task_key],
+                    series_id=_stable_id(f"aimd-temperature:{task_id}:series:{order}"),
+                    label=f"OUTCAR · 温度观察段 {order + 1}",
+                    points=segment,
+                )
+                for order, segment in enumerate(segments)
+            ],
         )
     ]
 
 
-def _vasp_ionic_figures(result: Mapping[str, Any], *, task_id: str) -> list[WorkbenchFigure]:
+def _vasp_ionic_figures(
+    result: Mapping[str, Any], *, task_id: str, previous_figures: Sequence[WorkbenchFigure] = ()
+) -> list[WorkbenchFigure]:
     """Plot observed OSZICAR ionic values, without inferring convergence."""
     analysis = result.get("analysis_result")
     summary = analysis.get("oszicar_summary") if isinstance(analysis, Mapping) else None
     rows = summary.get("ionic_steps") if isinstance(summary, Mapping) else None
-    identity = _output_binding(result)["output_identity"].get("OSZICAR")
+    identity = source_identity(result.get("output_identity"), "OSZICAR")
     files = analysis.get("files") if isinstance(analysis, Mapping) else None
     observed_files = isinstance(files, Mapping) and "OSZICAR" in files
     if not isinstance(summary, Mapping) or (not identity and not observed_files):
-        return []
+        prior_id = _stable_id(f"figure:vasp:{task_id}:ionic:free_energy")
+        if not any(f.figure_id == prior_id for f in previous_figures):
+            return []
+    problem = source_problem(result, "OSZICAR")
+    if problem:
+        identity = None
     rows = rows if isinstance(rows, list) and identity else []
     source = (
         WorkbenchReference(ref_id="sha256:" + identity["sha256"], ref_type="artifact")
@@ -268,7 +288,7 @@ def _vasp_ionic_figures(result: Mapping[str, Any], *, task_id: str) -> list[Work
                 current = []
             previous = None
             continue
-        if previous is not None and step <= previous:
+        if previous is not None and step != previous + 1:
             segments.append(current)
             current = []
         current.append((index, step, row))
@@ -287,7 +307,7 @@ def _vasp_ionic_figures(result: Mapping[str, Any], *, task_id: str) -> list[Work
     note = (
         "OSZICAR离子步观察；F是电子自由能，不是热化学自由能；"
         "汇总行d E保留原值、含义依计算模式\uff0c不能一概作为相邻离子能量差\uff0c"
-        "也不是电子步dE或几何力阈值。缺失值留空\uff0c步号不递增或无效处断段\uff1b"
+        "也不是电子步dE或几何力阈值。缺失值留空，步号不连续或无效处断段。"
         "曲线非单调不自动判失败。离子步观察不代表收敛合格、科学资格或论文结论。"
     )
     if not segments:
@@ -303,15 +323,18 @@ def _vasp_ionic_figures(result: Mapping[str, Any], *, task_id: str) -> list[Work
             WorkbenchFigure(
                 task_ids=[task_key],
                 figure_id=_stable_id(f"figure:vasp:{task_id}:ionic:{field}"),
+                output_identity={"OSZICAR": identity} if identity else {},
                 figure_type="convergence_curve",
                 chart_type="line",
                 title=f"VASP · {task_id} · {title}",
                 x_axis_label="原始离子步序号",
                 y_axis_label=label,
                 y_axis_unit="eV",
-                data_note=note,
+                data_note=(problem or "") + note,
                 source_ref=source,
-                data_status="preliminary" if segments else "unavailable",
+                data_status="preliminary" if any(
+                    finite(row.get(field)) is not None for segment in segments for _, _, row in segment
+                ) else "unavailable",
                 point_update="replace",
                 series=[
                     WorkbenchFigureSeries(
@@ -353,10 +376,13 @@ def _vasp_electronic_figures(
         if not any(figure.figure_id in ids for figure in previous_figures):
             return []
         history = {}
-    identity = _output_binding(result)["output_identity"].get("OSZICAR")
+    identity = source_identity(result.get("output_identity"), "OSZICAR")
+    problem = source_problem(result, "OSZICAR")
+    if problem:
+        identity = None
     bound = (
         identity
-        and history.get("source_sha256") == identity["sha256"]
+        and isinstance(history.get("source_sha256"), str)
         and history.get("schema_version") == "chem.compute.vasp.oszicar-electronic.v1"
         and history.get("status") == "available"
     )
@@ -375,7 +401,7 @@ def _vasp_electronic_figures(
         previous = None
         for index, row in enumerate(rows[-128:], start=max(0, len(rows) - 128)):
             step = row.get("N") if isinstance(row, Mapping) else None
-            if type(step) is not int or step <= 0 or (previous is not None and step <= previous):
+            if type(step) is not int or step <= 0 or (previous is not None and step != previous + 1):
                 if current:
                     segments.append((cycle["record_index"], current))
                     current = []
@@ -406,7 +432,7 @@ def _vasp_electronic_figures(
     note = (
         "OSZICAR电子自洽观察, 不代表收敛合格; E/dE/d eps均保留带符号原值, "
         "不是离子步汇总d E或热化学自由能。循环记录按解析顺序编号, 不推断真实离子步; "
-        "缺失值留空, 循环边界及无效或非递增N处断段, 不平滑/补值或自动判定失败。"
+        "缺失值留空, 循环边界及无效或不连续N处断段, 不平滑/补值或自动判定失败。"
     )
     if truncated:
         note += "已截断: 最近8个循环内至多显示末8个连续段, 每循环末128条; 保留原电子N。"
@@ -430,13 +456,14 @@ def _vasp_electronic_figures(
         return WorkbenchFigure(
             task_ids=[task_key],
             figure_id=_stable_id(f"figure:vasp:{task_id}:electronic:{key}"),
+            output_identity={"OSZICAR": identity} if identity else {},
             figure_type="convergence_curve",
             chart_type="line",
             title=f"VASP · {task_id} · 电子自洽{title}",
             x_axis_label="原始电子迭代 N",
             y_axis_label=label,
             y_axis_unit="eV",
-            data_note=note if field_valid else note + "本图缺少有效值, 不能沿用旧曲线。",
+            data_note=(problem or "") + note + ("" if field_valid else "本图缺少有效值, 不能沿用旧曲线。"),
             source_ref=source,
             data_status="preliminary" if field_valid else "unavailable",
             point_update="replace",

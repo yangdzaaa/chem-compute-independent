@@ -2,6 +2,50 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const scope = require("../task_scope.js");
 
+test("repeated figure IDs count once and contradictions cannot win by arrival order", () => {
+  const data = {figure_id:"f", task_ids:["vasp:x"], series:[{points:[{point_id:"1", y:3}]}]};
+  const conflict = {...data, analysis_id:"other"};
+  const read = (...figures) => scope.selectResultVersion({figures}).figures;
+  assert.equal(read(data, data).length, 1);
+  assert.equal(read(data, data)[0].series[0].points[0].y, 3);
+  for (const order of [[data, conflict], [conflict, data]]) {
+    const figures = read(...order);
+    assert.equal(figures.length, 1);
+    assert.deepEqual(figures[0].series, []);
+    assert.match(figures[0].data_note, /来源不一致/);
+  }
+});
+
+test("project responses reject foreign root identities and preserve portable workspaces", () => {
+  const id = "project." + "a".repeat(24);
+  assert.equal(scope.projectMatches(id, "workspace." + "a".repeat(20)), true);
+  assert.equal(scope.projectMatches(id, "workspace." + "b".repeat(20)), false);
+  assert.equal(scope.projectMatches(id, "project." + "b".repeat(24)), false);
+  assert.equal(scope.projectMatches(id, "legacy"), true);
+  assert.equal(scope.projectMatches(null, "workspace." + "a".repeat(20)), true);
+});
+
+test("old unavailable series and mixed archived references never revive plotted points", () => {
+  const ref = {ref_id: "sha256:" + "a".repeat(64)};
+  const bound = {
+    task_ids: ["vasp:x"], figure_type: "convergence_curve", source_ref: ref,
+    output_identity: { OSZICAR: {sha256: "a".repeat(64)} },
+    series: [{ points: [{ point_id: "p", source_ref: ref, x: 1, y: 0 }] }]
+  };
+  const stale = {...bound, data_status: "unavailable", data_note: "来源未核实"};
+  const bad = {...bound, output_identity: { OSZICAR: {sha256: "b".repeat(64)} }};
+  const wrongPoint = {...bound, series: [{ points: [{ point_id: "x", source_ref: {ref_id: "sha256:" + "c".repeat(64)}, y: 1 }] }]};
+  const result = scope.selectResultVersion({figures: [bound, stale, bad, wrongPoint]});
+  assert.equal(result.figures[0].series[0].points[0].y, 0);
+  assert.equal(result.figures.length, 4);
+  assert.equal(result.figures[1].data_note, stale.data_note);
+  for (const item of result.figures.slice(1)) {
+    assert.deepEqual(item.series, []);
+    assert.match(item.data_note, /来源/);
+  }
+  assert.deepEqual(stale.series, bound.series);
+});
+
 test("output sources preserve exact hashes and reject paths or arbitrary payloads", () => {
   const files = scope.outputSources({ output_identity: {
     "OUTCAR": { sha256: "A".repeat(64), bytes: 19, local_path: "/secret" },

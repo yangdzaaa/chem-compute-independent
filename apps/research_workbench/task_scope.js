@@ -1,5 +1,22 @@
 /* Task ownership is display scope, not evidence of scientific comparability. */
 const WorkbenchTaskScope = (() => {
+  function projectMatches(projectId, workspaceId) {
+    if (!/^project\.[a-f0-9]{24}$/.test(projectId)) return true;
+    if (/^project\.[a-f0-9]{24}$/.test(workspaceId)) return projectId === workspaceId;
+    return !/^workspace\.[a-f0-9]{20}$/.test(workspaceId) || workspaceId.slice(10) === projectId.slice(8, 28);
+  }
+
+  function conflictingSnapshot(figure) {
+    const ref = figure.source_ref?.ref_id;
+    if (figure.task_ids?.length !== 1 || typeof figure.task_ids[0] !== "string" ||
+        !figure.task_ids[0].startsWith("vasp:") || typeof ref !== "string" || !ref.startsWith("sha256:")) return false;
+    if (Object.keys(figure.output_identity || {}).length && !outputSources(figure).some(file => "sha256:" + file.sha256 === ref)) return true;
+    return figure.series?.some(series => series.points?.some(point => {
+      const source = point.source_ref?.ref_id;
+      return source?.startsWith("sha256:") && source !== ref;
+    }));
+  }
+
   function outputSources(item) {
     const raw = item?.output_identity;
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
@@ -87,6 +104,20 @@ const WorkbenchTaskScope = (() => {
     return ({ current: "当前计算", historical: "历史结果", unknown: "来源待核查" })[version] || "来源待核查";
   }
 
+  function distinctFigures(figures) {
+    const unique = new Map();
+    for (const figure of figures || []) {
+      const key = figure.figure_id || figure;
+      const prior = unique.get(key);
+      if (!prior) unique.set(key, figure);
+      else if (JSON.stringify(prior) !== JSON.stringify(figure)) {
+        unique.set(key, {...prior, series: [], source_ref: null, output_identity: {}, analysis_id: null,
+          data_status: "unavailable", data_note: "同一图表的重复记录来源不一致，请重新解析。"});
+      }
+    }
+    return [...unique.values()];
+  }
+
   function selectResultVersion(projection, mode = "current") {
     const tasks = new Map((projection.tasks || []).map(task => [task.task_id, task]));
     const allowed = version => mode === "history" ? version === "historical" : version !== "historical";
@@ -117,7 +148,15 @@ const WorkbenchTaskScope = (() => {
     }
     const energy_path = rows(projection.energy_path);
     const energy_series = (projection.energy_series?.length ? projection.energy_series : [{ series_id: "default", label: "反应路径", points: projection.energy_path || [] }]).flatMap(series => seriesVersions(series));
-    const figures = (projection.figures || []).flatMap(figure => {
+    const figures = distinctFigures(projection.figures).flatMap(figure => {
+      if (figure.data_status === "unavailable" || conflictingSnapshot(figure)) {
+        const version = currentness(figure, projection, {}, tasks);
+        return allowed(version) ? [{
+          ...figure, series: [], data_status: "unavailable", version_note: versionLabel(version),
+          source_ref: figure.data_status === "unavailable" ? figure.source_ref : null,
+          data_note: figure.data_status === "unavailable" ? figure.data_note : "缓存来源不一致，请重新解析。",
+        }] : [];
+      }
       if (!figure.series?.length && figure.data_note) {
         const version = currentness(figure, projection, {}, tasks);
         return allowed(version) ? [{ ...figure, series: [], version_note: versionLabel(version) }] : [];
@@ -204,7 +243,7 @@ const WorkbenchTaskScope = (() => {
     };
   }
 
-  return { outputSources, selectProjection, selectResultVersion, currentness, versionLabel, reconcileSelection, unassignedCount, resultNote, resultRows, structureSelection, structureChoices, unavailableProjection };
+  return { projectMatches, outputSources, selectProjection, selectResultVersion, currentness, versionLabel, reconcileSelection, unassignedCount, resultNote, resultRows, structureSelection, structureChoices, unavailableProjection };
 })();
 
 if (typeof module !== "undefined" && module.exports) module.exports = WorkbenchTaskScope;

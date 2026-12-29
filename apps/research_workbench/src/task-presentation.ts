@@ -21,7 +21,7 @@ const findings: Record<string, string> = {
 export function reviewNotes(review?: Record<string, any>): string {
   const labels = Object.entries(review?.labels || {}).map(([key, value]) => key + "=" + value);
   const flags = (review?.findings || []).map((key: string) => Object.hasOwnProperty.call(findings, key) ? findings[key] : key);
-  return [...labels, ...flags, ...(review?.blocked_checks || [])].join(" · ");
+  return [...labels, ...flags, ...(review?.blocked_checks || []), review?.source_issue].filter(Boolean).join(" · ");
 }
 
 const endpointLabels = new Map(Object.entries({
@@ -136,6 +136,25 @@ export function frameFlagged(frame: Record<string, any>, rules: Record<string, a
     rules.some((rule, i) => distanceIssue(rule, frame.bond_distances_ang?.[i]));
 }
 
+function regionalForce(frame: Record<string, any>, region: string): number | undefined {
+  if (!validMask(frame) || frame.complete === false) return;
+  const value = frame[region + "_active_max_ev_per_ang"];
+  const maximum = activeReading(frame);
+  if (!magnitude(value) || (frame.active_max_force_ev_per_ang != null && maximum == null)) return;
+  const limit = maximum ?? frame.max_force_ev_per_ang;
+  if (limit != null && (!magnitude(limit) || (value > limit && !agrees(value, limit)))) return;
+  return value;
+}
+
+export function regionalForceCounts(frames: Record<string, any>[], threshold: number): string {
+  if (!magnitude(threshold) || !threshold) return "";
+  const counts = [["adsorbate", "吸附物"], ["substrate", "基底"]].flatMap(([region, label]) => {
+    const values = frames.map(frame => regionalForce(frame, region)).filter((value): value is number => value !== undefined);
+    return values.length ? [label + " " + values.filter(value => value < threshold).length + "/" + values.length] : [];
+  });
+  return counts.length ? "活动力 < " + measurement(threshold) + " eV/Å（达标 / 有读数的完整帧） · " + counts.join(" · ") : "";
+}
+
 export function frameReading(frame: Record<string, any>, rules: Record<string, any>[]): string {
   const scf = frame.scf_converged === false ? "失败" : frame.scf_converged === true ? "收敛" : "未确认";
   const force = (key: string) => {
@@ -157,8 +176,8 @@ export function frameReading(frame: Record<string, any>, rules: Record<string, a
   if (Number.isFinite(frame.fixed_raw_max_ev_per_ang))
     lines.push("固定原子原始最大力 " + measurement(frame.fixed_raw_max_ev_per_ang) + " eV/Å");
   if ("adsorbate_active_max_ev_per_ang" in frame || "substrate_active_max_ev_per_ang" in frame)
-    lines.push("活动最大力（吸附物 / 基底） " + measurement(frame.adsorbate_active_max_ev_per_ang) +
-      " / " + measurement(frame.substrate_active_max_ev_per_ang) + " eV/Å");
+    lines.push("活动最大力（吸附物 / 基底） " + measurement(regionalForce(frame, "adsorbate")) +
+      " / " + measurement(regionalForce(frame, "substrate")) + " eV/Å");
   if ("adsorbate_max_displacement_ang" in frame || "substrate_max_displacement_ang" in frame)
     lines.push("最大位移（吸附物 / 基底） " + measurement(frame.adsorbate_max_displacement_ang) +
       " / " + measurement(frame.substrate_max_displacement_ang) + " Å");
@@ -415,8 +434,35 @@ export function formatLocalTime(value: unknown): string {
   }
 }
 
-/** Use only a row bound by the task service, never the first job of a monitor. */
+function nebReading(band: Record<string, any> | undefined, historical: boolean): string | undefined {
+  const images = band?.images;
+  if (band?.scope !== "directory_snapshot" || band.image_sequence_verified !== true ||
+      !Array.isArray(images) || !images.length || images.length > 32 ||
+      images.some((image, i) => image?.image_id !== String(i + 1).padStart(2, "0"))) return;
+  const count = (key: string) => {
+    const known = images.filter(image => typeof image[key] === "boolean");
+    const unknown = images.length - known.length;
+    const measured = known.length ? String(known.filter(image => image[key]).length) : "—";
+    return measured + (key === "started" ? "/" + images.length : "") + (unknown ? "（未核实 " + unknown + "）" : "");
+  };
+  const range = (key: string) => {
+    const values = images.filter(image => image.started === true).map(image => image[key])
+      .filter(value => Number.isSafeInteger(value) && value >= (key === "completed_ionic_steps" ? 0 : 1));
+    if (!values.length) return "—";
+    const low = Math.min(...values), high = Math.max(...values);
+    const absent = images.length - values.length;
+    return String(low) + (high > low ? "–" + high : "") + (absent ? "（缺测 " + absent + "）" : "");
+  };
+  return [historical ? "NEB 历史目录快照" : "NEB 目录快照", "启动 " + count("started"), "异常 " + count("abnormal"),
+    "离子步 " + range("ionic_step"), "已完成离子步 " + range("completed_ionic_steps"), "电子步 " + range("electronic_step")].join(" · ");
+}
+
 export function formatForceProgress(task: Record<string, any>): string | undefined {
+  return progressReading(task)?.text;
+}
+
+/** Use only a row bound by the task service, never the first job of a monitor. */
+export function progressReading(task: Record<string, any>): {text: string; images?: [string, string][]} | undefined {
   const row = task.scientific_progress ?? task.progress?.scientific_progress ?? task.progress;
   if (!row || typeof row !== "object" || Array.isArray(row) || !row.job_id || !row.workdir) return;
   const scheduler = task.scheduler || task.scheduler_observation || task.observation || {};
@@ -430,9 +476,20 @@ export function formatForceProgress(task: Record<string, any>): string | undefin
     && Number.isFinite(Date.parse(row.sampled_at));
   const stale = row.stale || task.stale || scheduler.stale || task.monitor?.stale ||
     ("sampled_at" in row && !clock);
-  const reading = forceReading(row, stale);
+  const band = nebReading(row.neb_progress, stale);
+  const reading = [band, forceReading(row, stale)].filter(Boolean).join(" · ");
   if (!reading) return;
-  return reading + (clock ? " · 采样于 " + formatLocalTime(row.sampled_at) : " · 采样时间未知");
+  const text = reading + (clock ? " · 采样于 " + formatLocalTime(row.sampled_at) : " · 采样时间未知");
+  if (!band) return {text};
+  const step = (value: number, min = 1) => Number.isSafeInteger(value) && value >= min ? String(value) : "—";
+  const images = row.neb_progress.images.map((image: Record<string, any>): [string, string] => {
+    const status = image.abnormal === true ? "有异常" : image.abnormal === false ? "未见异常" : "异常未核实";
+    const progress = image.started === true
+      ? "离子步 " + step(image.ionic_step) + " · 已完成 " + step(image.completed_ionic_steps, 0) + " · 电子步 " + step(image.electronic_step)
+      : image.started === false ? "未启动" : "启动未核实";
+    return ["图像 " + image.image_id, progress + " · " + status];
+  });
+  return {text, images};
 }
 
 function forceReading(row: Record<string, any>, historical = false): string | undefined {

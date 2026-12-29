@@ -3,9 +3,11 @@
 import hashlib
 import json
 import os
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from chem_compute_core.durable_state import DurableStateKey, DurableStateWriteRequest
@@ -239,7 +241,10 @@ def test_progress_only_for_exact_workdir_job_and_project(bench):
         assert not row.get("scientific_progress")
 
 
-def _sample(bench, point, *, status="completed", stamp=None, **state):
+def _sample(
+    bench: SimpleNamespace, point: Mapping[str, object], *, status: str = "completed",
+    stamp: str | None = None, **state: object,
+) -> dict[str, Any]:
     stamp = stamp if stamp is not None else datetime.now(UTC).isoformat()
     bench.component("state.json", {
         "monitor_id": "m1", "project_root": str(bench.root),
@@ -258,7 +263,31 @@ def _sample(bench, point, *, status="completed", stamp=None, **state):
     hub, = service.task_overview()["tasks"]
     listed, = service.call(bench.project, "tasks", {"view": "full"})["tasks"]
     assert listed.get("scientific_progress") == hub.get("scientific_progress")
-    return hub.get("scientific_progress", {})
+    progress: dict[str, Any] = hub.get("scientific_progress", {})
+    return progress
+
+
+def test_band_progress_requires_ordered_bound_images_and_preserves_unknowns(bench: SimpleNamespace) -> None:
+    rows: list[dict[str, object]] = [
+        {"image_id": f"{i:02d}", "started": True, "errors": [], "ionic_step": 1,
+         "electronic_step": 3 + i % 2, "completed_ionic_steps": 0, "local_path": "/private"}
+        for i in range(1, 9)
+    ]
+    band = {"scope": "directory_snapshot", "image_sequence_verified": True, "images": rows,
+            "intermediate_count": 8, "started_count": 90}
+    item: dict[str, object] = {"neb_progress": band}
+    sample = _sample(bench, item)["neb_progress"]
+    assert len(sample["images"]) == 8 and "local_path" not in str(sample)
+    assert sample["images"][0]["completed_ionic_steps"] == 0
+    assert not sample["images"][0]["abnormal"]
+    rows[-1] = {"image_id": "08", "started": None, "errors": []}
+    latest = _sample(bench, item)["neb_progress"]["images"][-1]
+    assert latest.get("started") is latest.get("abnormal") is latest.get("completed_ionic_steps") is None
+    for broken in ({"images": [*rows[:-1], rows[0]]}, {"intermediate_count": 7},
+                   {"image_sequence_verified": False}):
+        partial = _sample(bench, {"neb_progress": {**band, **broken}})
+        assert "neb_progress" not in partial and partial["max_force_ev_per_ang"] == 3
+    assert not _sample(bench, {**item, "workdir": "/jobs/other"})
 
 
 def test_unavailable_constraint_never_carries_active_reading_or_pass(bench):

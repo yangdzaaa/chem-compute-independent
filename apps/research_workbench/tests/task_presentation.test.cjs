@@ -11,6 +11,37 @@ const exportsObject = {};
 vm.runInNewContext(compiled, { exports: exportsObject, Intl, Date });
 const { formatStatus, formatLocalTime, formatResource, formatDuration, formatDiagnostic, operationFeedback, rawValue, taskActionReason } = exportsObject;
 
+test("verified NEB directory samples keep image counters separate from convergence", () => {
+  for (const spread of [false, true]) {
+    const images = Array.from({length:8}, (_, index) => ({
+      image_id: String(index + 1).padStart(2, "0"), started:true, abnormal:false,
+      ionic_step:1, completed_ionic_steps:0, electronic_step:spread ? 3 + index % 2 : 2,
+    }));
+    const row = {job_id:"1",workdir:"/work",sampled_at:"2026-12-23T10:26:00+08:00",
+      neb_progress:{scope:"directory_snapshot",image_sequence_verified:true,images}};
+    const read = () => exportsObject.formatForceProgress({job_id:"1",scientific_progress:row});
+    assert.match(read(), /NEB.*启动 8\/8.*异常 0.*离子步 1.*已完成离子步 0.*电子步/);
+    assert.ok(read().includes(spread ? "电子步 3–4" : "电子步 2"));
+    assert.doesNotMatch(read(), /收敛|达标|能垒/);
+    images[7] = {image_id:"08",started:null,abnormal:null};
+    row.stale = true;
+    assert.match(read(), /历史.*启动 7\/8.*未核实 1.*电子步.*缺测 1/);
+    assert.equal(exportsObject.formatForceProgress({job_id:"2",scientific_progress:row}), undefined);
+  }
+});
+
+test("regional counts use measured active forces and strict threshold on complete frames", () => {
+  const row = (ads, slab) => ({max_force_ev_per_ang: 3, active_max_force_ev_per_ang: .03,
+    adsorbate_active_max_ev_per_ang: ads, substrate_active_max_ev_per_ang: slab});
+  const frames = [row(0, .02), row(.01, .009), row(.04, .001), row(null, null),
+    {...row(0, 0), force_mask_warning: "unverified"}, {...row(0, 0), complete: false}];
+  assert.match(exportsObject.regionalForceCounts(frames, .01), /吸附物 1\/2.*基底 2\/3/);
+  assert.doesNotMatch(exportsObject.regionalForceCounts([row(null, .01)], .01), /\/0/);
+  assert.equal(exportsObject.regionalForceCounts(frames, 0), "");
+  assert.equal(exportsObject.regionalForceCounts([{}], .01), "");
+  assert.doesNotMatch(exportsObject.frameReading(row(.04, .01), []), /0\.04/);
+});
+
 test("incomplete or uncertain domain replies never show a successful operation", () => {
   for (const result of [{ status: "BLOCK" }, { status: "partial" }, { status: "uncertain" },
     { status: "denied" }, { status: "submitted", submission_uncertain: true },

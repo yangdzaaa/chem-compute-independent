@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -35,6 +36,22 @@ from chem_compute_ops.workbench_projection_values import (
     coerce_workbench_projection,
     merge_workbench_projection,
 )
+
+
+def _workspace_id(project_root: str | Path) -> str:
+    root = Path(project_root).expanduser().resolve()
+    return "workspace." + hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:20]
+
+
+def validate_projection_workspace(path: Path, workspace_id: str) -> None:
+    """A project cache cannot move between roots. Standalone reports remain portable."""
+    relative = WORKBENCH_PROJECTION_RELATIVE_PATH
+    if (
+        path.parts[-len(relative.parts):] == relative.parts
+        and re.fullmatch(r"workspace\.[a-f0-9]{20}", workspace_id)
+        and workspace_id != _workspace_id(path.parents[len(relative.parts) - 1])
+    ):
+        raise ValueError("projection_workspace_mismatch")
 
 
 def workbench_projection_path(project_root: str | Path) -> Path:
@@ -106,12 +123,7 @@ def rebuild_project_projection_from_authority(
     path = workbench_projection_path(project_root)
     _ensure_projection_parent(path)
     _validate_projection_location(path)
-    workspace_id = (
-        "workspace."
-        + hashlib.sha256(
-            str(Path(project_root).expanduser().resolve()).encode("utf-8")
-        ).hexdigest()[:20]
-    )
+    workspace_id = _workspace_id(project_root)
     with _projection_lock(path):
         current = _read_projection_or_default(path, project_root=project_root)
         rebuilt = ResearchWorkbenchProjection(
@@ -317,24 +329,20 @@ def _read_projection_or_default(
     path: Path, *, project_root: str | Path
 ) -> ResearchWorkbenchProjection:
     if not path.exists():
-        workspace_id = (
-            "workspace."
-            + hashlib.sha256(
-                str(Path(project_root).expanduser().resolve()).encode("utf-8")
-            ).hexdigest()[:20]
-        )
         return ResearchWorkbenchProjection(
-            workspace_id=workspace_id,
+            workspace_id=_workspace_id(project_root),
             title="科研工作区",
             projection_state="unspecified",
         )
     _validate_projection_location(path)
     try:
-        return coerce_workbench_projection(
+        projection = coerce_workbench_projection(
             ResearchWorkbenchProjection.model_validate_json(path.read_text(encoding="utf-8"))
         )
     except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
         raise ValueError("existing_projection_invalid") from exc
+    validate_projection_workspace(path, projection.workspace_id)
+    return projection
 
 
 def _validate_projection_location(path: Path) -> None:
