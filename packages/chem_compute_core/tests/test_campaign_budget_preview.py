@@ -200,6 +200,25 @@ def test_cost_retry_follows_effective_identity_stdio(tmp_path):
         recovery["parent_task"]["multiplicity"] = 1
         recovery["recovery_task"]["multiplicity"] = 3
         assert call_mcp_tool(server, lineage, recovery, 10)["scientific_system_changed"]
+        parent = {"task_id": "A", "remote_workdir": "/p/", "target": "s", "settings": {"charge": 0}}
+        child = {"task_id": "B", "workdir": "/p", "target": "s", "settings": {"charge": 0}}
+        args = {"parent_task": parent, "recovery_task": child}
+        for index, patch in enumerate((
+            {"settings": {"method": "PBE0", "solvent": "water"}},
+            {"incar": {"ISPIN": 2, "MAGMOM": [1, 0]}},
+            {"method_profile": "new"}, {"settings.kpoints": [2, 2, 1]},
+        ), 11):
+            update = call_mcp_tool(server, lineage, dict(args, changed_parameters=patch), index)
+            assert update["scientific_system_changed"] and update["lineage"]["same_workdir"]
+        child.update(target="t", settings={"charge": 1})
+        update = call_mcp_tool(server, lineage, args, 20)
+        assert update["scientific_system_changed"] and not update["lineage"]["same_workdir"]
+        child["settings"] = {"charge": 0}
+        assert not call_mcp_tool(server, lineage, dict(args, changed_parameters={"resources": {"ntasks": 4}}),
+                                 21)["scientific_system_changed"]
+        for index, invalid in enumerate(({}, {"task_id": " "}, {"task_id": "A"}), 22):
+            reply = call_mcp_tool(server, lineage, dict(args, recovery_task=invalid), index)
+            assert reply["status"] == "BLOCK" and not reply.get("lineage")
 
 
 def test_cost_node_units_and_active_ranges_stdio(tmp_path):

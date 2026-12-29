@@ -656,21 +656,46 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
     }
 
 
+_SCIENTIFIC_FIELDS = {
+    "charge", "multiplicity", "spin", "geometry", "coordinates", "structure_sha256",
+    "functional", "basis", "basis_set", "method", "environment", "solvent", "constraints",
+    "engine", "version", "cell", "pseudopotential", "method_profile", "method_version",
+    "spin_multiplicity", "kpoints", "encut", "ispin", "magmom", "nelect", "ldauu", "ldauj",
+    "ldautype", "lsorbit", "xc", "potential", "force_field", "model_ref", "weight_ref",
+}
+
+
+def _scientific_inputs(record: JsonDict, prefix: str = "") -> JsonDict:
+    """Compare declared scientific settings, not unrelated scheduler or event metadata."""
+    fields: JsonDict = {}
+    for key, value in record.items():
+        path = prefix + key.strip().lower()
+        if path.split(".", 1)[0] in {"resources", "scheduler", "monitor_snapshot", "metadata"}:
+            continue
+        if path.rsplit(".", 1)[-1] in _SCIENTIFIC_FIELDS:
+            fields[path] = value
+        elif isinstance(value, dict):
+            fields.update(_scientific_inputs(value, path + "."))
+    return fields
+
+
 def chem_compute_campaign_record_recovery_lineage(arguments: JsonDict) -> JsonDict:
     parent = dict(arguments.get("parent_task") or {})
     recovery = dict(arguments.get("recovery_task") or {})
     changed = dict(arguments.get("changed_parameters") or {})
-    chemistry_keys = {
-        "charge", "multiplicity", "spin", "geometry", "coordinates", "structure_sha256",
-        "functional", "basis", "method", "environment", "solvent", "constraints",
-        "engine", "version", "cell", "pseudopotential",
-    }
-    scientific_changed = any(
-        key.rsplit(".", 1)[-1].lower() in chemistry_keys for key in changed
-    ) or any(
-        key in parent and key in recovery and parent[key] != recovery[key]
-        for key in chemistry_keys
+    ids = [task.get("task_id") for task in (parent, recovery)]
+    if not all(isinstance(value, str) and value.strip() for value in ids) or ids[0].strip() == ids[1].strip():
+        return {"status": "BLOCK", "blockers": ["distinct_recovery_task_ids_required"],
+                "can_promote_to_success": False}
+    old, new = _scientific_inputs(parent), _scientific_inputs(recovery)
+    scientific_changed = bool(_scientific_inputs(changed)) or any(
+        old[path] != new[path] for path in old.keys() & new.keys()
     )
+    def directory(task: JsonDict) -> str | None:
+        path = optional_string(task.get("remote_workdir")) or optional_string(task.get("workdir"))
+        return (path.rstrip("/") or "/") if path else None
+
+    origin = directory(parent)
     return {
         "status": "ok",
         "parent_task_id": parent.get("task_id"),
@@ -681,8 +706,8 @@ def chem_compute_campaign_record_recovery_lineage(arguments: JsonDict) -> JsonDi
         "lineage": {
             "supersedes": parent.get("task_id"),
             "recovery": recovery.get("task_id"),
-            "same_workdir": bool(optional_string(parent.get("workdir")))
-            and parent["workdir"] == recovery.get("workdir"),
+            "same_workdir": bool(origin and origin == directory(recovery)
+                                 and optional_string(parent.get("target")) == optional_string(recovery.get("target"))),
         },
         "can_promote_to_success": False,
     }

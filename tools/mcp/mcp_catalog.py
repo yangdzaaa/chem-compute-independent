@@ -1487,7 +1487,7 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="chem_compute_campaign_record_recovery_lineage",
-            description="Record a generic recovery lineage entry and whether the scientific system changed.",
+            description="Link distinct parent and recovery task IDs. Check declared scientific changes, including nested settings, and compare work directories within the same target.",
             input_schema=object_schema(
                 {
                     "parent_task": {"type": "object"},

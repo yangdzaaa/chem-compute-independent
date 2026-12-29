@@ -1797,6 +1797,8 @@ the medium or spin changes the scientific comparison. Replan with the
 replacement settings even if the job count stays constant. A false change
 flag alone never establishes reuse.
 
+记录替代任务时分别传原任务和新任务的 `task_id`、`target` 与工作目录。原任务原地续算沿用原历史，不生成指向自身的替代关系。`changed_parameters` 可按层级填写方法、环境、约束和自旋等变化，调度核数或时限调整单独放在 `resources` 下。
+
 ```json mcp=chem_compute_campaign_record_recovery_lineage case=budget-medium
 {"parent_task":{"task_id":"A"},"recovery_task":{"task_id":"B"},"changed_parameters":{"environment":"CPCM(water)"}}
 ```
