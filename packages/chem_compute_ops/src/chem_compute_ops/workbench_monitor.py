@@ -8,7 +8,7 @@ import math
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeGuard
+from typing import TYPE_CHECKING, Any
 
 from chem_compute_core.durable_state import (
     DurableStateKey,
@@ -19,7 +19,8 @@ from chem_compute_core.durable_state import (
 from chem_compute_core.local_process import process_is_alive
 
 from ._file_lock import project_file_lock
-from .workbench_service import list_project_tasks, monitor_run, utc_now
+from .workbench_force import active_magnitude, finite, magnitude, mask_warning
+from .workbench_service import list_project_tasks, monitor_run, observation_is_stale, utc_now
 
 if TYPE_CHECKING:
     from .workbench_service import WorkbenchProject, WorkbenchService
@@ -168,50 +169,79 @@ def _worker_state(store: DurableStateStorePort, directory: Path, project: Workbe
     return state
 
 
-def _finite(value: object) -> TypeGuard[float | int]:
-    return isinstance(value, (float, int)) and not isinstance(value, bool) and math.isfinite(value)
-
-
 def _force_fields(point: dict[str, Any]) -> dict[str, Any]:
-    """Keep only finite force observations, never raw solver/worker output."""
+    """Preserve the last readable block. Never trust a transported verdict or ratio."""
     fields: dict[str, Any] = {}
-    for key in ("max_force_ev_per_ang", "active_max_force_ev_per_ang",
-                "force_threshold_ev_per_ang", "force_to_threshold_ratio"):
-        if _finite(value := point.get(key)) and value >= 0:
-            fields[key] = value
-    for key in ("max_force_atom_1based", "active_max_force_atom_1based"):
-        if type(value := point.get(key)) is int and value > 0:
-            fields[key] = value
-    for key in ("force_criterion_status", "force_mask_warning"):
-        if isinstance(value := point.get(key), str):
-            fields[key] = value[:256]
+    raw = magnitude(point.get("max_force_ev_per_ang"))
+    if raw is None and not any(key in point for key in (
+        "max_force_ev_per_ang", "active_max_force_ev_per_ang", "force_mask_warning", "latest_force_block_complete"
+    )):
+        return {}
+    active = active_magnitude(point, raw)
+    warning = mask_warning(point)
+    atom = point.get("active_max_force_atom_1based")
+    if active is not None and (type(atom) is not int or atom < 1):
+        active, warning = None, "active_atom_unknown"
+    if warning:
+        fields["force_mask_warning"] = warning
+    for prefix, value in (("", raw), ("active_", active)):
+        if value is None:
+            continue
+        fields[prefix + "max_force_ev_per_ang"] = value
+        atom = point.get(prefix + "max_force_atom_1based")
+        if type(atom) is int and atom > 0:
+            fields[prefix + "max_force_atom_1based"] = atom
     if type(complete := point.get("latest_force_block_complete")) is bool:
         fields["latest_force_block_complete"] = complete
-    for name in ("active_force_trend", "raw_force_trend"):
+    if raw is None:
+        fields["force_scope"] = "unavailable"
+    elif complete is None and "max_force_atom_1based" not in fields and active is None:
+        fields["force_scope"] = "summary_only"
+    status = "unknown"
+    threshold = magnitude(point.get("force_threshold_ev_per_ang"))
+    if point.get("force_criterion_status") == "not_applicable":
+        status = "not_applicable"
+    elif threshold:
+        fields["force_threshold_ev_per_ang"] = threshold
+        if complete is True and active is not None and math.isfinite(active / threshold):
+            fields["force_to_threshold_ratio"] = active / threshold
+            status = "below_threshold" if active < threshold else "at_or_above_threshold"
+    fields["force_criterion_status"] = "last_complete_step_only" if complete is False and raw is not None else status
+    for name, measured in (("active_force_trend", active), ("raw_force_trend", raw)):
         trend = point.get(name)
-        if not isinstance(trend, dict) or not isinstance(trend.get("label"), str):
+        if measured is None or not isinstance(trend, dict):
             continue
         values = trend.get("recent_ev_per_ang")
-        if isinstance(values, list) and all(_finite(v) and v >= 0 for v in values[-5:]):
-            fields[name] = {"label": trend["label"][:64], "recent_ev_per_ang": values[-5:]}
+        if isinstance(values, list) and values and all(magnitude(v) is not None for v in values[-5:]):
+            label = trend.get("label")
+            aligned = math.isclose(measured, values[-1], rel_tol=1e-12)
+            fields[name] = {"label": label if aligned and label in ("up", "down", "flat") else "unknown",
+                            "recent_ev_per_ang": values[-5:], "aligned": aligned}
     return fields
 
 
 def with_scientific_progress(project: WorkbenchProject, store: DurableStateStorePort, task: dict[str, Any],
                              row: dict[str, Any]) -> dict[str, Any]:
     """Join a compact observation by project, target, job and exact working directory."""
+    if "scientific_progress" in row:
+        row = {key: value for key, value in row.items() if key != "scientific_progress"}
     try:
         monitor_id = (task.get("background_monitor") or {}).get("monitor_id")
         context = task.get("context") or task
         jobs = task.get("job_ids") or []
-        if not monitor_id or not jobs or context.get("engine") != "vasp":
+        if (not monitor_id or not isinstance(jobs, list) or not jobs or context.get("engine") != "vasp"
+                or task.get("project_root", str(project.root)) != str(project.root)):
             return row
         job = str(jobs[0])
         observed = task.get("last_observation") or {}
         scheduler = (observed.get("scheduler") or {}).get("jobs") or {}
         raw = (scheduler.get("lookup_by_job") or {}).get(job) or {}
+        display = task.get("scheduler") or {}
         workdir = context.get("remote_workdir") or raw.get("WorkDir")
-        if not workdir or raw.get("WorkDir", workdir) != workdir:
+        if (not workdir or raw.get("WorkDir", workdir) != workdir
+                or any(value and value != workdir for value in (display.get("workdir"), task.get("remote_workdir")))
+                or any(value is not None and str(value) != job
+                       for value in (raw.get("JobId"), display.get("job_id"), task.get("job_id")))):
             return row
         directory = _directory(project, monitor_id)
         if directory is None:
@@ -230,15 +260,38 @@ def with_scientific_progress(project: WorkbenchProject, store: DurableStateStore
                   and p.get("job_id") == job and p.get("workdir") == workdir]
         if len(points) != 1:
             return row
-        epoch = raw.get("allocation_epoch") or raw.get("StartTime")
-        if epoch and points[0].get("allocation_epoch", epoch) != epoch:
+        epochs = (raw.get("allocation_epoch") or raw.get("StartTime"), display.get("allocation_epoch"))
+        point = points[0]
+        states = (raw.get("JobState"), display.get("state"), (summary.get("job_states") or {}).get(job),
+                  point.get("scheduler_state"))
+        if (any(epoch and point.get("allocation_epoch") != epoch for epoch in epochs)
+                or point.get("target", target) != target or raw.get("identity_verified") is False
+                or display.get("identity_verified") is False
+                or observed.get("scheduler_identity_verified") is False
+                or any(str(label).upper() in ("PENDING", "CONFIGURING") for label in states)):
             return row
-        fields = _force_fields(points[0])
+        fields = _force_fields(point)
         if fields:
-            stamp = summary.get("observed_at") or state.get("last_sampled_at")
+            stamp = summary.get("observed_at")
+            try:
+                if not isinstance(stamp, str) or datetime.fromisoformat(stamp).tzinfo is None:
+                    stamp = None
+            except ValueError:
+                stamp = None
+            poll = settings.get("poll_seconds")
+            interval = poll if type(poll) is int and 15 <= poll <= 3600 else 180
+            stale = (observation_is_stale(stamp, interval) or _stopped(state)
+                     or summary.get("status") != "completed"
+                     or summary.get("transport_status", "completed") != "completed"
+                     or state.get("last_sampled_at", stamp) != stamp
+                     or state.get("last_snapshot_status", "completed") != "completed"
+                     or state.get("status") in {"failed", "completed", "expired"})
+            if stale:
+                fields.pop("force_to_threshold_ratio", None)
+                fields["force_criterion_status"] = "unknown"
             return {**row, "scientific_progress": {
-                "job_id": job, "workdir": workdir, **fields,
-                "sampled_at": stamp if isinstance(stamp, str) else None,
+                "job_id": job, "workdir": workdir, **fields, "stale": stale,
+                "sampled_at": stamp,
             }}
     except (AttributeError, OSError, ValueError, TypeError, RuntimeError, OverflowError):
         # Optional observations must not hide the authority task if unavailable.
@@ -323,7 +376,7 @@ def _observe(service: WorkbenchService, project: WorkbenchProject, task_id: str,
                 return
             settings = state.get("settings") or {}
             if state.get("deadline") is not None:
-                if not _finite(state["deadline"]):
+                if not finite(state["deadline"]):
                     raise ValueError("monitor_deadline_invalid")
                 expired = expired or now.timestamp() >= state["deadline"]
             if not expired and _legacy_worker_is_live(project, monitor_id, store, poll=settings.get("poll_seconds", 45)):

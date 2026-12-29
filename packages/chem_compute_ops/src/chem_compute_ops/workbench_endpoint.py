@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import math
 import re
 from pathlib import Path
 from typing import Any
@@ -33,20 +32,23 @@ def _unverified() -> Row:
 
 def _project(record: Row, op: Row) -> Row:
     """Recheck the persisted event. A readable sigma→0 value is not a species metric."""
-    from .workbench_monitor import _finite, _force_fields
+    from .workbench_force import finite
+    from .workbench_monitor import _force_fields
 
     assessment = _mapping(record.get("assessment"))
     change = _mapping(record.get("species_change"))
     current = record.get("action") == "assess"
     pinned = _assessment_matches_record(record, assessment)
+    local = current and not record.get("output_identity") and not record.get("output_origin")
+    calculation = record.get("calculation_id")
+    snapshot_only = local and calculation is None
     if ((not current and not pinned and not _assessment_matches_record(record, change))
-            or not record.get("calculation_id") or op.get("calculation_id", record["calculation_id"]) != record["calculation_id"]):
+            or (not calculation and not snapshot_only) or op.get("calculation_id", calculation) != calculation):
         return _unverified()
     inputs = _safe_input_identity(record)
     outputs = safe_file_identity(record.get("output_identity"))
     summary = _mapping(op.get("summary"))
     source = summary.get("source_sha256")
-    local = current and not record.get("output_identity") and not record.get("output_origin")
     if (not re.fullmatch(r"[a-f0-9]{64}", str(source))
             or (not local and source != outputs.get("OUTCAR", {}).get("sha256"))
             or summary.get("source_unchanged") is False):
@@ -62,6 +64,19 @@ def _project(record: Row, op: Row) -> Row:
         # inside the operation only. It cannot qualify a collected project metric.
         folder = Path(op.get("source_dir", ""))
         hashes = _mapping(op.get("input_sha256"))
+        if snapshot_only:
+            # A first action on a local archive has no prepared inputs or job.
+            # Only the current event can bind its recorded snapshot.
+            root = record["project_root"]
+            poscar = hashes.get(str(folder / "POSCAR"))
+            incar = hashes.get(str(folder / "INCAR"))
+            if (not record.get("task_id") or not record.get("event_id")
+                    or not isinstance(root, str) or not Path(root).is_absolute()
+                    or hashlib.sha256(root.encode()).hexdigest() != record.get("project_root_sha256")
+                    or record.get("input_identity") or record.get("job_ids") or record.get("analysis_id")
+                    or type(summary.get("source_bytes")) is not int or summary["source_bytes"] <= 0
+                    or not all(isinstance(h, str) and re.fullmatch("[a-f0-9]{64}", h) for h in (poscar, incar))):
+                return _unverified()
         if (not folder.is_absolute() or ".." in folder.parts or not folder.is_relative_to(record["project_root"])
                 or op.get("input_dir") != str(folder) or hashes.get(str(folder / "POSCAR")) != poscar
                 or summary.get("source_unchanged") is not True):
@@ -74,6 +89,8 @@ def _project(record: Row, op: Row) -> Row:
         and identity.get("source_poscar_sha256") == digest
         and (stage != "relax" or identity.get("reference_sha256") == poscar)
     )
+    if snapshot_only and not bound:
+        return _unverified()
     convergence = _mapping(op.get("numerical_convergence"))
     row = _unverified()
     row["stage"] = stage
@@ -83,7 +100,7 @@ def _project(record: Row, op: Row) -> Row:
         if type(convergence.get(key)) is bool:
             row[key] = convergence[key]
     energy = _mapping(op.get("electronic")).get("energy_sigma0_ev")
-    if op.get("result_readable") is True and _finite(energy):
+    if op.get("result_readable") is True and finite(energy):
         row["energy_sigma0_ev"] = energy
     if not bound or not isinstance(identity.get("classification"), str):
         return row
@@ -95,20 +112,10 @@ def _project(record: Row, op: Row) -> Row:
     row.update(classification=identity["classification"],
                reusable_as_new_structure=endpoint.get("reusable_as_new_structure") is True)
     if stage == "relax" and summary.get("force_scope") == "final_complete_block":
-        force = _force_fields({k: summary.get(k) for k in (
-            "max_force_ev_per_ang", "max_force_atom_1based", "active_max_force_ev_per_ang",
-            "active_max_force_atom_1based", "force_mask_warning", "latest_force_block_complete",
-        )})
-        if summary.get("active_force_available") is not True or force.get("force_mask_warning"):
-            force.pop("active_max_force_ev_per_ang", None)
-            force.pop("active_max_force_atom_1based", None)
         # The assessment threshold can be stricter than the run's EDIFFG.
-        threshold = op.get("force_threshold_ev_per_ang")
-        if _finite(threshold) and threshold > 0:
-            force["force_threshold_ev_per_ang"] = threshold
-            active = force.get("active_max_force_ev_per_ang")
-            if active is not None and math.isfinite(active / threshold):
-                force["force_to_threshold_ratio"] = active / threshold
+        force = _force_fields({**summary, "active_force_available": summary.get("active_force_available"),
+                               "force_threshold_ev_per_ang": op.get("force_threshold_ev_per_ang"),
+                               "force_criterion_status": None})
         if "max_force_ev_per_ang" in force:
             row["assessment_force"] = force
     if (
@@ -120,7 +127,7 @@ def _project(record: Row, op: Row) -> Row:
         and not change and row["classification"] == "intact" and not row["changes"] and not row["evidence_gaps"]
         and identity.get("retain_original_label") is True and identity.get("original_species_status") == "declared_checks_passed"
         and row.get("electronic") is True and (stage == "static" or row.get("ionic") is True)
-        and "energy_sigma0_ev" in row and _finite(op.get("original_species_energy_ev"))
+        and "energy_sigma0_ev" in row and finite(op.get("original_species_energy_ev"))
         and op["original_species_energy_ev"] == energy
         and op.get("project_original_species_metric_eligible") is True and _project_endpoint_eligible(op, assessment)
     ):

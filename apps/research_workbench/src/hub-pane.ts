@@ -1,5 +1,5 @@
 import { errorText, HubTask, Project, requestJson, TaskOverview } from "./api";
-import { formatDuration, formatEndpointReview, formatForceProgress, formatLocalTime, formatResource, formatSource, formatStatus, formatText, rawValue } from "./task-presentation";
+import { formatDuration, formatEndpointReview, formatForceProgress, formatLocalTime, formatResource, formatSource, formatStatus, formatText, rawValue, snapshotOnly, taskEngine } from "./task-presentation";
 
 type Filter = "all" | "running" | "pending" | "failed" | "attention";
 const filterLabels: [Filter, string][] = [["all", "全部任务"], ["running", "记录为运行中"], ["pending", "记录为排队 / 待运行"], ["failed", "记录为失败"], ["attention", "需处理"]];
@@ -125,7 +125,7 @@ export class HubPane {
       return priority(a) - priority(b) || taskTime(b).localeCompare(taskTime(a));
     });
     const matches = sorted.filter(task => (this.filter === "all" || filters.get(task)?.includes(this.filter)) &&
-      contains([task.project_name, task.project_root, task.title, taskId(task), task.engine, formatEndpointReview(task)].join(" ")));
+      contains([task.project_name, task.project_root, task.title, taskId(task), taskEngine(task), formatEndpointReview(task)].join(" ")));
     for (const task of matches.filter(available)) this.tasksNode.append(this.taskCard(task, source.get(task)));
     if (!this.tasksNode.childElementCount) { const note = document.createElement("p"); note.className = "wb-hub-empty"; note.textContent = this.readError ? "本次读取未完成，尚不能确定项目或任务是否为空。可刷新重试，已打开的草稿继续保留。" : this.projects.length ? this.overview.project_errors?.length ? "可读取项目中暂无匹配任务；上方列出了未完成的项目读取。" : "暂无匹配任务。进入项目可查看文件或准备新计算。" : "尚未发现项目。添加本机已有目录后即可使用，Agent 的新项目也会自动出现。"; this.tasksNode.append(note); }
     const historical = matches.filter(task => !available(task));
@@ -141,7 +141,14 @@ export class HubPane {
       if (project.availability === "unavailable") { const error = document.createElement("p"); error.className = "wb-hub-unavailable"; error.textContent = `目录不可用：${project.error || project.blockers?.join(" · ") || "Not provided"}`; card.append(error); }
       const latest = recent.get(project) || [];
       if (!latest.length) { const note = document.createElement("p"); note.textContent = this.readError || project.availability === "unavailable" || this.overview.project_errors?.some(error => error.project_id === project.id) ? "任务历史本次未能读取。" : "暂无已登记任务"; card.append(note); }
-      for (const task of latest) { const link = document.createElement("button"); link.className = "wb-hub-recent-task"; link.textContent = `${task.title || taskId(task)} · ${missing(task.engine)} · ${formatStatus(task.status || task.stage || task.phase)}`; link.title = rawValue(task.status || task.stage || task.phase) || ""; link.dataset.hubKey = `recent:${taskKey(task)}`; link.onclick = () => this.open(project, taskId(task)); link.disabled = project.availability === "unavailable"; card.append(link); }
+      for (const task of latest) {
+        const link = document.createElement("button"); link.className = "wb-hub-recent-task";
+        const status = task.status || task.stage || task.phase;
+        link.textContent = `${task.title || taskId(task)} · ${missing(taskEngine(task))} · ${snapshotOnly(task) ? "文件快照" : formatStatus(status)}`;
+        link.title = rawValue(status) || ""; link.dataset.hubKey = `recent:${taskKey(task)}`;
+        link.onclick = () => this.open(project, taskId(task)); link.disabled = project.availability === "unavailable";
+        card.append(link);
+      }
       (project.availability === "unavailable" ? unavailable : this.projectsNode).append(card);
     }
     if (unavailable.childElementCount > 1) this.projectsNode.append(unavailable);
@@ -149,7 +156,7 @@ export class HubPane {
   }
   private taskCard(task: HubTask, project?: Project): HTMLElement {
     const card = document.createElement("article"); card.className = "wb-hub-task"; card.dataset.projectId = task.project_id; card.dataset.projectRoot = task.project_root; card.dataset.taskId = taskId(task);
-    const title = document.createElement("button"); title.className = "wb-hub-task-open"; title.textContent = `${task.title || taskId(task)} · ${missing(task.engine)}`; title.dataset.hubKey = taskKey(task);
+    const title = document.createElement("button"); title.className = "wb-hub-task-open"; title.textContent = `${task.title || taskId(task)} · ${missing(taskEngine(task))}`; title.dataset.hubKey = taskKey(task);
     title.onclick = () => { if (project) this.open(project, taskId(task)); }; title.disabled = !project || project.availability === "unavailable";
     const source = document.createElement("p"); source.className = "wb-hub-root"; source.textContent = `${task.project_name || project?.name || task.project_id} · ${task.project_root}`; source.title = task.project_root;
     const record = observation(task), schedulerEvidence = hasSchedulerEvidence(task), unsubmitted = !schedulerEvidence && !task.submission_uncertain && ["prepared", "preparing", "draft", "checked"].includes(String(task.stage || task.phase || task.status));
@@ -158,7 +165,7 @@ export class HubPane {
     const qualification = task.scientific_qualification || task.qualification_ceiling || task.qualification;
     const local = task.backend === "local";
     const values: [string, unknown, unknown?][] = [
-      ["状态", formatStatus(stage), stage],
+      ["状态", snapshotOnly(task) ? "文件快照" : formatStatus(stage), stage],
       local ? ["本机运行", unsubmitted && !task.local_run_id && !task.local_process_status
         ? "尚无本机运行记录" : [formatStatus(task.local_process_status), task.local_run_id].map(missing).join(" / "), task.local_run_id] :
         ["调度器 / 作业", unsubmitted ? "尚未提交 / 尚无调度器采样" : schedulerEvidence ? [formatStatus(record.state || record.scheduler_state || task.scheduler_state), record.job_id || task.job_id || task.job_ids].map(missing).join(" / ") : "尚无已记录作业 / 尚无调度器采样", { state: record.state || record.scheduler_state || task.scheduler_state, job_id: record.job_id || task.job_id || task.job_ids }],

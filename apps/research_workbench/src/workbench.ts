@@ -145,11 +145,16 @@ class Workbench {
       })();
     });
     workspace.parameters = new ParametersPane(views.parameters, api, this.notify, async () => workspace.files.chooseProjectFile("parameters"));
-    workspace.tasks = new TasksPane(views.tasks, api, this.notify, () => this.dirty(workspace), () => {
+    const taskNotice = (text: string, error?: boolean) => {
+      if (this.active === workspace && this.view !== "hub") this.notify(text, error);
+    };
+    workspace.tasks = new TasksPane(views.tasks, api, taskNotice, () => this.dirty(workspace), () => {
       if (this.active === workspace) {
         this.syncLocation();
         if (this.view === "results") this.updateResults();
       }
+    }, text => {
+      if (this.active === workspace && this.message.textContent === text) this.message.hidden = true;
     });
     workspace.files = new FilePane(fileHost, api, this.notify,
       path => { workspace.path = path; workspace.tasks.selectInput(path); if (this.active === workspace) this.updateFileStatus(); },
@@ -379,7 +384,10 @@ class Workbench {
         }
         this.overview = { ...tasks.value, tasks: rows };
       }
-      else failures.push(`跨项目任务：${tasks.status === "rejected" ? errorText(tasks.reason) : "响应缺少任务列表"}`);
+      else {
+        this.overview = { ...this.overview, tasks: this.overview.tasks.map(task => ({ ...task, stale: true })) };
+        failures.push(`跨项目任务：${tasks.status === "rejected" ? errorText(tasks.reason) : "响应缺少任务列表"}`);
+      }
       this.hub.update(this.catalog, this.overview); this.hub.connection(failures.join(" · ") || undefined);
   }
 

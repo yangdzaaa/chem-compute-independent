@@ -3,13 +3,13 @@
 # ruff: noqa: RUF001 -- preserve existing Chinese result notes.
 from __future__ import annotations
 
-import math
 import re
 from collections.abc import Mapping
 from typing import Any
 
 from chem_compute_core.stage_response import stage_response_from_payload
 
+from chem_compute_ops.workbench_force import active_magnitude, magnitude, mask_warning, same_outcar
 from chem_compute_ops.workbench_gaussian_geometry import gaussian_geometry_findings
 from chem_compute_ops.workbench_projection_values import (
     _IDENTITY_DRIFT_REASON,
@@ -149,21 +149,19 @@ def _operation_note(
                 )
             forces = analysis.get("force_summary")
             forces = forces if isinstance(forces, Mapping) else outcar
-            all_atom = forces.get(
-                "max_force_ev_per_ang", forces.get("selected_max_force_ev_per_ang")
-            )
-            active = forces.get("active_max_force_ev_per_ang")
-            if (
-                isinstance(all_atom, (int, float))
-                and not isinstance(all_atom, bool)
-                and math.isfinite(all_atom)
-            ):
+            source = _output_binding(result)["output_identity"].get("OUTCAR", {})
+            if not same_outcar(outcar, source) or not same_outcar(forces, source):
+                result_note.findings.append("力数据与 OUTCAR 来源不一致，无法核实力值。")
+                return result_note
+            if any(s.get("force_scope") == "finite_difference_series" for s in (forces, outcar)):
+                return result_note
+            all_atom = magnitude(forces.get("max_force_ev_per_ang"))
+            active = None if mask_warning(outcar) else active_magnitude(forces, all_atom)
+            if all_atom is not None:
+                if any(s.get("latest_force_block_complete") is False for s in (forces, outcar)):
+                    result_note.findings.append("末步未完整，以下仅列最近完整力块。")
                 result_note.findings.append(f"全原子最大力（含固定原子）：{all_atom:.8g} eV/Å。")
-            if (
-                isinstance(active, (int, float))
-                and not isinstance(active, bool)
-                and math.isfinite(active)
-            ):
+            if active is not None:
                 result_note.findings.append(
                     f"活动自由度最大力（几何收敛核查用）：{active:.8g} eV/Å。"
                 )
@@ -340,9 +338,21 @@ def _operation_rows(
         for blocker in blockers
     )
     raw_results.extend(scheduler_rows)
+    analysis = result.get("analysis_result")
+    if safe_engine == "vasp" and isinstance(analysis, Mapping) and "max_force_ev_per_ang" in analysis:
+        source = _output_binding(result)["output_identity"].get("OUTCAR", {})
+        raw = magnitude(analysis["max_force_ev_per_ang"])
+        if raw is None or any(
+            not same_outcar(summary, source)
+            or summary.get("force_scope") == "finite_difference_series"
+            or magnitude(summary.get("max_force_ev_per_ang", raw)) != raw
+            for summary in (analysis.get("outcar_summary"), analysis.get("force_summary"))
+            if isinstance(summary, Mapping)
+        ):
+            analysis = {k: v for k, v in analysis.items() if k != "max_force_ev_per_ang"}
     raw_results.extend(
         _numeric_result_rows(
-            analysis=result.get("analysis_result"),
+            analysis=analysis,
             source_id=source_id,
             engine=safe_engine,
             task_id=safe_task,

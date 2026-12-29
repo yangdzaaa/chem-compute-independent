@@ -1,8 +1,12 @@
 import { InputDialog } from "@jupyterlab/apputils";
 import { WorkbenchApi, errorText } from "./api";
-import { formatDiagnostic, formatDuration, formatEndpointReview, formatForceProgress, formatLocalTime, formatMonitor, formatResource, formatSource, formatStatus, formatText, frameFlagged, frameReading, measurement, operationFeedback, rawValue, resultValues, reviewNotes, taskActionReason } from "./task-presentation";
+import { activeReading, formatDiagnostic, formatDuration, formatEndpointReview, formatForceProgress, formatLocalTime, formatMonitor, formatResource, formatSource, formatStatus, formatText, frameFlagged, frameReading, measurement, operationFeedback, rawValue, resultValues, reviewNotes, snapshotOnly, taskActionReason, taskEngine } from "./task-presentation";
 
 type Task = Record<string, any>;
+
+function taskStage(task: Task): string {
+  return snapshotOnly(task) ? "文件快照" : formatStatus(task.phase || task.stage || task.status);
+}
 const actions = [
   ["check", "检查已保存输入"], ["prepare", "准备新运行"], ["submit", "提交"],
   ["status", "查询状态"], ["logs", "读取日志"], ["reconcile", "核对提交"],
@@ -28,6 +32,7 @@ export class TasksPane {
   private playback?: { key: string; view: HTMLDetailsElement };
   private selectionRevision = 0;
   private listConfirmed = false;
+  private listError?: string;
   private readonly detail = document.createElement("div");
   private readonly operation = document.createElement("pre");
   private readonly operationPanel = document.createElement("section");
@@ -42,7 +47,8 @@ export class TasksPane {
   constructor(
     readonly host: HTMLElement, readonly api: WorkbenchApi,
     readonly notify: (text: string, error?: boolean) => void,
-    readonly dirty: () => boolean, readonly selectResult: (taskId: string | null) => void
+    readonly dirty: () => boolean, readonly selectResult: (taskId: string | null) => void,
+    readonly clearNotice?: (text: string) => void
   ) {
     host.classList.add("wb-tasks-pane"); this.list.className = "wb-task-list";
     this.list.setAttribute("aria-label", "项目任务");
@@ -129,13 +135,21 @@ export class TasksPane {
       if (this.closed) return;
       const rows = Array.isArray(result) ? result : result.tasks;
       if (!Array.isArray(rows)) throw new Error("未取得任务列表");
+      const project = this.api.project;
+      if (project && rows.some(t => (t.project_id != null && t.project_id !== project.id) ||
+          (t.project_root != null && t.project_root !== project.root)))
+        throw new Error("任务来源与当前项目不一致");
       if (!Array.isArray(result) && result.status && ["blocked", "error", "failed"].includes(result.status)) {
         throw new Error(`任务来源不可用 (${result.status})`);
       }
       const partial = !Array.isArray(result) && (result.has_more || result.status === "partial");
       if (partial) {
-        this.notify("任务列表读取不完整，请刷新。", true);
-        if (this.tasks.length || !rows.length) return;
+        this.listError = "任务列表读取不完整，请刷新。";
+        this.notify(this.listError, true);
+        if (this.tasks.length || !rows.length) return this.markHistorical();
+      } else if (this.listError) {
+        this.clearNotice?.(this.listError);
+        this.listError = undefined;
       }
       this.tasks = rows;
       this.listConfirmed = !partial;
@@ -145,7 +159,17 @@ export class TasksPane {
         this.selectResult(null);
       }
       this.render();
-    } catch (error) { if (!this.closed) this.notify(`任务读取失败（保留已显示记录）：${errorText(error)}`, true); }
+    } catch (error) {
+      if (this.closed) return;
+      this.markHistorical();
+      this.listError = `任务读取失败（保留已显示记录）：${errorText(error)}`;
+      this.notify(this.listError, true);
+    }
+  }
+
+  private markHistorical(): void {
+    this.tasks = this.tasks.map(task => ({...task, stale: true}));
+    this.render();
   }
 
   private id(task: Task): string { return task.task_id || task.id || task.logical_task_id; }
@@ -154,7 +178,7 @@ export class TasksPane {
     const words = this.filter.value.trim().toLowerCase().split(/\s+/);
     if (!words[0]) return this.tasks;
     return this.tasks.filter(t => {
-      const fields = [this.id(t), t.title, t.engine, t.target, t.job_id, t.scheduler?.job_id, ...(t.job_ids || []),
+      const fields = [this.id(t), t.title, taskEngine(t), t.target, t.job_id, t.scheduler?.job_id, ...(t.job_ids || []),
         t.phase, t.status, t.stage, t.scheduler?.state, formatStatus(t.scheduler?.state || t.phase || t.status),
         t.review?.task_family, ...(t.review?.findings || []), reviewNotes(t.review), formatEndpointReview(t)].join(" ").toLowerCase();
       return words.every(word => fields.includes(word));
@@ -176,11 +200,16 @@ export class TasksPane {
     this.page = Math.min(this.page, pages - 1);
     const table = document.createElement("table");
     const header = table.createTHead().insertRow();
-    for (const label of ["任务", "引擎", "运行阶段", "记录值", "SCF 失败 / 完整帧", "SCF 未确认", "最长连续失败", "活动最大力 (eV/Å)", "末帧越界对", "变号帧", "标签与复核项"]) {
+    const page = rows.slice(this.page * pageSize, (this.page + 1) * pageSize);
+    const progress = page.map(formatForceProgress);
+    const showProgress = progress.some(Boolean);
+    if (showProgress) table.className = "wb-compare-monitor";
+    for (const label of ["任务", "引擎", "运行阶段", "记录值", ...(showProgress ? ["后台受力"] : []),
+      "SCF 失败 / 完整帧", "SCF 未确认", "最长连续失败", "活动最大力 (eV/Å)", "末帧越界对", "变号帧", "标签与复核项"]) {
       const cell = document.createElement("th"); cell.scope = "col"; cell.textContent = label; header.append(cell);
     }
     const body = table.createTBody();
-    for (const t of rows.slice(this.page * pageSize, (this.page + 1) * pageSize)) {
+    for (const [index, t] of page.entries()) {
       const row = body.insertRow(), button = document.createElement("button");
       button.textContent = this.id(t);
       button.onclick = () => { this.comparison.open = false; this.choose(t); };
@@ -190,10 +219,12 @@ export class TasksPane {
       const recorded = [resultValues(obs)];
       if (Number.isFinite(endpoint?.energy_sigma0_ev) && endpoint.stage !== "frequency")
         recorded.push("评估 E(σ→0) " + endpoint.energy_sigma0_ev + " eV");
-      const active = endpoint?.assessment_force?.active_max_force_ev_per_ang;
-      const activeLabel = Number.isFinite(obs.active_max_force_ev_per_ang) || !Number.isFinite(active)
-        ? measurement(obs.active_max_force_ev_per_ang) : measurement(active) + "（评估）";
-      for (const value of [t.engine || "—", formatStatus(t.phase || t.stage || t.status), recorded.filter(Boolean).join(" · ") || "—",
+      const active = activeReading(endpoint?.assessment_force ?? {});
+      const observed = activeReading(obs);
+      const activeLabel = observed !== undefined || active === undefined
+        ? measurement(observed) : measurement(active) + "（评估）";
+      for (const value of [taskEngine(t) || "—", taskStage(t), recorded.filter(Boolean).join(" · ") || "—",
+        ...(showProgress ? [progress[index] || "—"] : []),
         measurement(obs.nonconverged_steps) + " / " + measurement(obs.complete_steps),
         measurement(obs.unknown_scf_steps), measurement(obs.longest_scf_failure_streak),
         activeLabel, measurement(obs.pairs_outside_at_last_frame),
@@ -309,7 +340,7 @@ export class TasksPane {
       const schedulerState = task.scheduler?.state || task.scheduler_observation?.state || task.scheduler_state;
       const listedState = task.backend === "local" ? task.phase || task.local_process_status || task.status :
         schedulerState && !["unknown", "not provided", "n/a", ""].includes(String(schedulerState).trim().toLowerCase()) ? schedulerState : task.status || task.phase;
-      button.textContent = `${task.title || this.id(task)} · ${task.engine || "未提供"} · ${formatStatus(listedState)}`;
+      button.textContent = `${task.title || this.id(task)} · ${taskEngine(task) || "未提供"} · ${snapshotOnly(task) ? taskStage(task) : formatStatus(listedState)}`;
       button.title = rawValue(listedState) || "";
       button.setAttribute("aria-pressed", String(this.id(task) === this.selectedId));
       button.onclick = () => this.choose(task);
@@ -324,7 +355,7 @@ export class TasksPane {
     const stages = document.createElement("div"); stages.className = "wb-task-stages";
     this.addFields(stages, [
       ["输入版本", task.input_revision], ["检查", task.check_stale ? "已过期 · 待检查" : formatStatus(task.check?.status || task.check_status), task.check?.status || task.check_status],
-      ["运行阶段", formatStatus(task.phase || task.status), task.phase || task.status], ["解析状态", formatStatus(task.analysis?.status || task.parse_status), task.analysis?.status || task.parse_status],
+      ["运行阶段", taskStage(task), task.phase || task.status], ["解析状态", formatStatus(task.analysis?.status || task.parse_status), task.analysis?.status || task.parse_status],
       ["科学资格", formatStatus(task.scientific_qualification || task.qualification_ceiling || task.qualification), task.scientific_qualification || task.qualification_ceiling || task.qualification]
     ]);
     const toolbar = document.createElement("div"); toolbar.className = "wb-toolbar";
@@ -415,7 +446,8 @@ export class TasksPane {
     const blockers = document.createElement("pre"); blockers.textContent = [...(task.blockers || []), ...(task.configuration_blockers || [])].join("\n"); blockers.hidden = !blockers.textContent;
     const headline = document.createElement("p"); headline.className = "wb-task-headline";
     const jobId = observation.job_id || task.job_id;
-    headline.textContent = local ? `本机运行 · ${formatStatus(task.phase || task.local_process_status || task.status)}` :
+    headline.textContent = snapshotOnly(task) ? "VASP · 文件快照" :
+      local ? `本机运行 · ${formatStatus(task.phase || task.local_process_status || task.status)}` :
       !jobId ? formatStatus(task.phase || task.status) :
       `${formatStatus(observation.state || observation.scheduler_state || task.scheduler_state || task.phase || task.status)} · 作业 ${missing(jobId)} · ${formatLocalTime(observation.observed_at || observation.updated_at)}${observation.query_status === "unverified" ? " · 记录身份待核对" : ""}`;
     const stageDetails = document.createElement("details"), stageSummary = document.createElement("summary"); stageSummary.textContent = "输入、运行阶段与科学资格"; stageDetails.append(stageSummary, stages, blockers);

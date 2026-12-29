@@ -37,6 +37,15 @@ const endpointLabels = new Map(Object.entries({
 }));
 
 /** Project-bound endpoint checks describe geometry, not a reaction path or a Gibbs energy. */
+export function snapshotOnly(task: Record<string, any>): boolean {
+  return task.endpoint_review?.source_scope === "local_snapshot" &&
+    !task.job_id && !task.job_ids?.length && !task.local_run_id;
+}
+
+export function taskEngine(task: Record<string, any>): string {
+  return task.engine || (snapshotOnly(task) ? "VASP" : "");
+}
+
 export function formatEndpointReview(task: Record<string, any>, compact = false): string {
   const row = task.endpoint_review;
   if (!row) return "";
@@ -55,14 +64,38 @@ export function formatEndpointReview(task: Record<string, any>, compact = false)
   return parts.join(" · ");
 }
 
+function magnitude(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function validMask(row: Record<string, any>): boolean {
+  return !row.force_mask_warning && row.force_scope !== "summary_only" && row.active_force_available !== false &&
+    [row.active_degrees_of_freedom, row.active_atom_count].every(n => n == null || (Number.isInteger(n) && n > 0));
+}
+
+export function activeReading(row: Record<string, any> = {}): number | undefined {
+  const raw = row.max_force_ev_per_ang, active = row.active_max_force_ev_per_ang;
+  if (!validMask(row) || !magnitude(active)) return;
+  if (raw != null && (!magnitude(raw) || active - raw > Math.max(1e-14, raw * 1e-12))) return;
+  return active;
+}
+
+function agrees(a: number, b: number): boolean {
+  return magnitude(a) && magnitude(b) && Math.abs(a - b) <= Math.max(a, b) * 1e-12;
+}
+
 export function resultValues(obs: Record<string, any>): string {
   const parts: string[] = [];
   if (Number.isFinite(obs.energy_ev)) parts.push("记录能量 " + obs.energy_ev + " eV");
-  if (Number.isFinite(obs.max_force_ev_per_ang)) parts.push("全部最大力 " + measurement(obs.max_force_ev_per_ang) + " eV/Å");
-  if (Number.isFinite(obs.force_threshold_ev_per_ang))
+  if (magnitude(obs.max_force_ev_per_ang)) parts.push("全部最大力 " + measurement(obs.max_force_ev_per_ang) + " eV/Å");
+  const target = obs.force_threshold_ev_per_ang, ratio = obs.active_force_to_target_ratio, active = activeReading(obs);
+  if (active !== undefined) parts.push("活动最大力 " + measurement(active) + " eV/Å");
+  if (magnitude(target) && target > 0 && obs.force_criterion_status !== "not_applicable") {
     parts.push("力阈值 " + measurement(obs.force_threshold_ev_per_ang) + " eV/Å");
-  if (Number.isFinite(obs.active_force_to_target_ratio))
-    parts.push("活动力为阈值的 " + measurement(obs.active_force_to_target_ratio) + " 倍");
+    if (magnitude(ratio) && validMask(obs) && (!("active_max_force_ev_per_ang" in obs) ||
+        (active !== undefined && agrees(active / target, ratio))))
+      parts.push("活动力为阈值的 " + measurement(ratio) + " 倍");
+  }
   const states: Record<string, string> = {converged:"已收敛", not_converged:"未收敛", unknown:"未确认",
     partial:"部分可用", unavailable:"不可用", estimated:"已估计", insufficient:"数据不足"};
   for (const [prefix, label] of [["convergence", "收敛"], ["sampling", "采样"], ["msd_fit", "MSD 拟合"]]) {
@@ -105,8 +138,12 @@ export function frameFlagged(frame: Record<string, any>, rules: Record<string, a
 
 export function frameReading(frame: Record<string, any>, rules: Record<string, any>[]): string {
   const scf = frame.scf_converged === false ? "失败" : frame.scf_converged === true ? "收敛" : "未确认";
-  const force = (key: string) => measurement(frame[key + "max_force_ev_per_ang"]) + " eV/Å（原子 " +
-    measurement(frame[key + "max_force_atom_1based"]) + "）";
+  const force = (key: string) => {
+    const value = key ? activeReading(frame) : frame.max_force_ev_per_ang;
+    const atom = frame[key + "max_force_atom_1based"];
+    return magnitude(value) ? measurement(value) + " eV/Å（原子 " +
+      (Number.isInteger(atom) && atom > 0 ? atom : "—") + "）" : "—";
+  };
   const lines = [
     "离子步 " + measurement(frame.ionic_iteration) + " · SCF " + scf + " · 迭代 " + measurement(frame.scf_iterations) + " 次",
     "活动最大力 " + force("active_") + " · 全部最大力 " + force(""),
@@ -353,6 +390,10 @@ export function formatText(value: unknown): string {
   return String(value);
 }
 
+// Reuse the locale lookup for a synchronous batch only. Subsequent renders
+// must still pick up a laptop's current time zone.
+let batchClock: Intl.DateTimeFormat | undefined;
+
 /**
  * Format an ISO timestamp in the browser's local timezone.  Seconds and the
  * original offset are intentionally omitted from the normal card; callers can
@@ -364,10 +405,11 @@ export function formatLocalTime(value: unknown): string {
   const date = new Date(source);
   if (Number.isNaN(date.valueOf())) return source;
   try {
-    return new Intl.DateTimeFormat(undefined, {
-      dateStyle: "short",
-      timeStyle: "short",
-    }).format(date);
+    if (!batchClock) {
+      batchClock = new Intl.DateTimeFormat(undefined, {dateStyle: "short", timeStyle: "short"});
+      void Promise.resolve().then(() => { batchClock = undefined; });
+    }
+    return batchClock.format(date);
   } catch {
     return date.toLocaleString(undefined, { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
   }
@@ -384,40 +426,48 @@ export function formatForceProgress(task: Record<string, any>): string | undefin
       (assigned.length && !assigned.includes(String(row.job_id))) ||
       [task.remote_workdir, scheduler.workdir].some(path => path && path !== row.workdir) ||
       scheduler.identity_verified === false || /^(PENDING|CONFIGURING)$/i.test(scheduler.state || task.scheduler_state)) return;
-  return forceReading(row, task.stale || scheduler.stale || task.monitor?.stale);
+  const clock = typeof row.sampled_at === "string" && /T.*(?:Z|[+-]\d{2}:?\d{2})$/i.test(row.sampled_at)
+    && Number.isFinite(Date.parse(row.sampled_at));
+  const stale = row.stale || task.stale || scheduler.stale || task.monitor?.stale ||
+    ("sampled_at" in row && !clock);
+  const reading = forceReading(row, stale);
+  if (!reading) return;
+  return reading + (clock ? " · 采样于 " + formatLocalTime(row.sampled_at) : " · 采样时间未知");
 }
 
 function forceReading(row: Record<string, any>, historical = false): string | undefined {
-  const valid = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
+  const valid = magnitude;
   const display = (value: number) => Number(value.toPrecision(4)).toString();
   const atom = (id: unknown) => valid(id) && Number.isInteger(id) && id > 0 ? `原子 ${id}` : "原子编号未知";
-  const raw = row.max_force_ev_per_ang, active = row.active_max_force_ev_per_ang;
-  if (!valid(raw)) return;
+  const raw = row.max_force_ev_per_ang, active = activeReading(row);
+  if (!valid(raw) && row.force_scope !== "unavailable") return;
   const parts: string[] = [];
   if (historical) parts.push("历史采样");
-  if (row.latest_force_block_complete === false) parts.push("末步未完整，仅列最近可用值");
-  const known = valid(active) && !row.force_mask_warning;
+  if (row.latest_force_block_complete === false) parts.push(valid(raw) ? "末步未完整，仅列最近可用值" : "末步未完整");
+  const known = valid(raw) && valid(active);
   if (known) {
     parts.push(`活动方向最大力 ${display(active)} eV/Å（${atom(row.active_max_force_atom_1based)}）`);
+  } else if (!valid(raw)) {
+    parts.push("受力缺测");
   } else {
     parts.push(row.force_mask_warning === "no_active_directions" ? "无活动方向" : "活动方向最大力未知（约束或力表未核实）");
   }
-  if (valid(row.force_threshold_ev_per_ang) && row.force_threshold_ev_per_ang > 0) {
-    const ratio = known && valid(row.force_to_threshold_ratio) &&
-      display(active / row.force_threshold_ev_per_ang) === display(row.force_to_threshold_ratio)
+  if (row.force_criterion_status === "not_applicable") parts.push("力阈值不适用");
+  else if (valid(row.force_threshold_ev_per_ang) && row.force_threshold_ev_per_ang > 0) {
+    const ratio = !historical && known && agrees(active / row.force_threshold_ev_per_ang, row.force_to_threshold_ratio)
       ? `（${display(row.force_to_threshold_ratio)} 倍）` : "";
     parts.push(`力阈值 ${display(row.force_threshold_ev_per_ang)} eV/Å${ratio}`);
-  } else if (row.force_criterion_status === "not_applicable") parts.push("力阈值不适用");
-  else parts.push("力阈值未知");
+  } else parts.push("力阈值未知");
+  if (!valid(raw)) return parts.join(" · ");
   const trend = known ? row.active_force_trend : row.raw_force_trend;
   const recent = trend?.recent_ev_per_ang;
   if (Array.isArray(recent) && recent.length > 1 && recent.length <= 5 && recent.every(valid) &&
-      display(recent[recent.length - 1]) === display(known ? active : raw)) {
+      trend.aligned !== false && agrees(recent[recent.length - 1], known ? active : raw)) {
     const labels: Record<string, string> = { up: "上升", down: "下降", flat: "平稳" };
     parts.push(`${known ? "活动方向" : "原始力"}近 ${recent.length} 步 ${recent.map(display).join(" → ")} eV/Å（窗口趋势${labels[trend.label] || "未知"}）`);
   }
-  parts.push(`原始最大力 ${display(raw)} eV/Å（${atom(row.max_force_atom_1based)}，含固定原子）`);
-  if (row.sampled_at) parts.push(`采样于 ${formatLocalTime(row.sampled_at)}`);
+  if (row.force_scope === "summary_only") parts.push(`力摘要 ${display(raw)} eV/Å（未核实完整力表）`);
+  else parts.push(`原始最大力 ${display(raw)} eV/Å（${atom(row.max_force_atom_1based)}，含固定原子）`);
   return parts.join(" · ");
 }
 
