@@ -1702,6 +1702,53 @@ def test_diagnostics_bounds_and_repair_followup():
     assert report["scientific_success"]["bounds"] == [0, 1]
 
 
+def test_receipt_types_and_repair_followup_replay_stdio(tmp_path):
+    tool = "chem_compute_campaign_evidence_matrix"
+    with start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
+    }) as process:
+        initialize_mcp(process)
+        assert call_mcp_tool(process, "chem_compute_list_servers", {}, 1)["status"] == "ok"
+        schema = call_mcp_tool(process, "chem_compute_list_tools",
+                               dict(server="compute", tool=tool, detail="full"), 2)
+        fields = schema["tools"][0]["inputSchema"]["properties"]["efficiency"]["properties"]
+        assert {"repairs", "events", "workflows", "reuse"} <= set(fields)
+        ids = iter(range(3, 40))
+
+        def report(**options):
+            args = dict(tasks=[], efficiency=dict(closed=True, **options))
+            return call_mcp_tool(process, tool, args, next(ids))
+
+        event = dict(event_id="m", kind="timeout", prediction=True, review=True, human_s=3)
+        repair = dict(fault_id="f", attempt=1, followup_complete=True, accepted=True, recurred=False,
+                      observed_s=120, followup_until_s=200, core_hours=4)
+        reuse = dict(demand_id="g", eligible=True, verified=True, replaced=True)
+        flow = dict(id="test", currency="CNY", stages=["g"])
+        for field, good, bad in (
+            ("events", event, dict(event, review=1)),
+            ("repairs", repair, dict(repair, attempt=True)),
+            ("repairs", repair, dict(repair, accepted=1)),
+            ("repairs", repair, dict(repair, observed_s=-1)),
+            ("reuse", reuse, dict(reuse, result_id=" ")),
+        ):
+            for rows in ([good, bad], [bad, good]):
+                result = report(**{field: rows})
+                assert result["status"] == "BLOCK" and "efficiency" not in result
+                assert result["can_promote_to_success"] is False
+        early = report(repairs=[repair], reuse=[reuse], workflows=[flow])["efficiency"]
+        assert early["repairs"]["scientific_success"]["final_rate"] is None
+        assert early["reuse"]["yes"] == 1 and early["verified_reuse_with_result_id"] == 0
+        assert early["workflows"][0]["incomplete"] == ["g"]
+        last = dict(repair, attempt=2, observed_s=125, followup_until_s=125, core_hours=2)
+        complete = report(events=[event, event], repairs=[last, repair, last],
+                          reuse=[dict(reuse, result_id="checked")], workflows=[flow])["efficiency"]
+        assert complete["diagnostics"]["timeout"]["intervention_seconds_bounds"] == [3, 3]
+        assert complete["repairs"]["scientific_success"]["final_rate"] == 1
+        assert complete["repairs"]["core_hours"]["sum"] == 6
+        assert complete["workflows"][0]["reused"] == ["g"]
+
+
 def test_diagnostic_bounds_match_all_label_completions():
     from itertools import product
 
