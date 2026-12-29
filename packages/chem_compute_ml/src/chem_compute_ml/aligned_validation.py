@@ -5,7 +5,10 @@ import json
 from collections import defaultdict
 from math import isfinite
 
+import numpy as np
+
 from chem_compute_ml.dft_validation import (
+    check_panel_constraints,
     compare_frame,
     descriptive_comparison,
     frame_state_issue,
@@ -13,6 +16,7 @@ from chem_compute_ml.dft_validation import (
     screening,
     withhold_endpoint_scores,
 )
+from chem_compute_ml.force_conventions import raw_prediction
 from chem_compute_ml.grouped_regression import missing_group_label
 
 
@@ -21,10 +25,9 @@ def digest(value):
 
 
 def _scan_receipts(item, start, geo, mask, atoms, conflicts):
-    import numpy as np
-
     from chem_compute_ml.adsorption_scan import scan_positions
 
+    partial = any(len(set(flags)) > 1 for flags in mask)
     names, fingerprints = set(), set()
     for receipt in item["scored_scans"]:
         if receipt.get("status") != "ok":
@@ -88,6 +91,7 @@ def _scan_receipts(item, start, geo, mask, atoms, conflicts):
                 row["weight_ref"] != weight or row["weights_sha256"] != fingerprint
                 or digest(geometry) != row["geometry_sha256"]
                 or row["active_mask"] != mask
+                or (partial and row.get("mask_basis") != "direct")
                 or any(geometry[k] != geo[k] for k in ("species", "cell_angstrom", "pbc"))
                 or not np.allclose(geometry["positions_angstrom"], expected, rtol=0, atol=1e-8)
                 or type(energy) not in (int, float) or not isfinite(energy)
@@ -112,7 +116,7 @@ def _scan_receipts(item, start, geo, mask, atoms, conflicts):
                     **({"origin_force_sha256": digest(row["forces_ev_per_angstrom"])}
                        if np.array_equal(geometry["positions_angstrom"], geo["positions_angstrom"])
                        and row.get("force_basis") == "raw"
-                       and row.get("forces_ev_per_angstrom") is not None else {}),
+                       and raw_prediction(row, len(atoms)) else {}),
                     evidence_scope="model_observation",
                 ),
             )
@@ -120,7 +124,6 @@ def _scan_receipts(item, start, geo, mask, atoms, conflicts):
 
 def plan_branches(plan):
     """Retain every proposed structure. Do not fabricate task outcomes."""
-    import numpy as np
     from ase import Atoms
 
     from chem_compute_ml.adsorption_scan import (
@@ -518,6 +521,8 @@ def _shared_initial_observation(relaxed, scan_proposals, start):
     forces = observation.get("forces_ev_per_angstrom")
     if energy is None or forces is None:
         return {"status": "unknown", "reason": "missing_relaxation_first_frame_values"}
+    if not raw_prediction(observation) or type(energy) not in (float, int) or not isfinite(energy):
+        return {"status": "conflict", "reason": "invalid_relaxation_first_frame_values"}
     delta = energy - screening["energy_ev"]
     same_force = digest(forces) == screening["origin_force_sha256"]
     return dict(
@@ -608,6 +613,20 @@ def align(rows, *, allow_pending_references=False):
                     or not ml.get("geometry", {}).get("species")
                 ):
                     raise ValueError("invalid_prediction_for_pending_reference")
+                if ml.get("force_basis", "raw") != "raw" or row.get("force_basis", "raw") != "raw":
+                    raise ValueError("ranking_requires_raw_vectors")
+                if "forces_ev_per_angstrom" in ml:
+                    if not raw_prediction(ml, len(ml["geometry"]["species"])):
+                        raise ValueError("invalid_raw_force_vectors")
+                    basis = row.get("mask_basis")
+                    if ml.get("mask_basis", basis) != basis and any(
+                        len(set(flags)) > 1 for flags in ml["active_mask"]
+                    ):
+                        raise ValueError("constraint_basis_conflict")
+                    check_panel_constraints(
+                        [dict(ml, mask_basis=basis)],
+                        [np.asarray(ml["forces_ev_per_angstrom"], dtype=float)],
+                    )
                 seen.add((name, key, model))
                 grouped[name].append(dict(
                     comparison_group=name, candidate_id=key, status="ok", model=model,
@@ -637,6 +656,10 @@ def align(rows, *, allow_pending_references=False):
             if row.get("endpoint"):
                 report.update(metrics, status="endpoint_only")
                 continue
+            if not metrics["raw_forces_available"]:
+                report.update(metrics, status="not_evaluated", reason="ranking_requires_raw_vectors")
+                failed.add(name)
+                continue
             if (name, key, model) in seen:
                 raise ValueError("duplicate_mapped_frame")
             seen.add((name, key, model))
@@ -645,8 +668,6 @@ def align(rows, *, allow_pending_references=False):
                 for f in (ml, dft)
             ):
                 raise ValueError("missing_finite_energy")
-            if ml["force_basis"] != "raw":
-                raise ValueError("ranking_requires_raw_vectors")
             mask = dft["active_mask"]
             constraints = (
                 {"active_mask": mask, "mask_basis": row["mask_basis"]}
@@ -663,6 +684,8 @@ def align(rows, *, allow_pending_references=False):
             )
             metadata = {k: row[k] for k in ("parent_id", "metal", "adsorbate", "facet") if k in row}
             ref = {**dft, **common, **metadata}
+            if isinstance(constraints, dict):
+                ref["mask_basis"] = constraints["mask_basis"]
             if references[name].setdefault(key, ref) != ref:
                 raise ValueError("inconsistent_reference_across_weights")
             grouped[name].append(
@@ -677,7 +700,8 @@ def align(rows, *, allow_pending_references=False):
                 )
             )
             report.update(metrics, status="aligned")
-        except (KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
+        except (KeyError, ValueError, TypeError, IndexError, ArithmeticError, AttributeError,
+                np.linalg.LinAlgError) as exc:
             report.update(status="not_evaluated", reason=str(exc))
             failed.add(str(name))
     accepted = []
@@ -849,7 +873,8 @@ def summarize(aligned, rows, compact):
         ):
             strata[(row.get("metal"), row.get("adsorbate"), r["weight_ref"])].add(row["parent_id"])
         for label, part in r.get("groups", {}).items():
-            for basis, v in (("raw", part), ("active", part["active"])):
+            for basis in (("raw", "active") if r["force_basis"] == "raw" else ("active",)):
+                v = part if basis == "raw" else part["active"]
                 if v["net_normal_sign_correct"] is False:
                     conflicts.append(
                         dict(
@@ -979,7 +1004,8 @@ def summarize(aligned, rows, compact):
                     (r["comparison_group"], r["candidate_id"])
                     for r in reports
                     if r.get("height_review")
-                    in ("state_unverified", "retain_alternatives", "near_zero_or_constrained")
+                    in ("state_unverified", "retain_alternatives", "near_zero_or_constrained",
+                        "raw_forces_unavailable")
                 }
             )
         ],
@@ -1039,6 +1065,8 @@ def _paired_branch(index, row, arm, settings):
     if len(matches) != 1:
         raise ValueError("paired_abc_branch_missing_or_ambiguous")
     branch = matches[0]
+    if "mask_basis" in branch and branch["mask_basis"] != row.get("mask_basis"):
+        raise ValueError("paired_abc_constraint_basis_mismatch")
     fingerprint = branch.get("weights_sha256")
     if fingerprint is None or fingerprint != ml.get("weights_sha256"):
         raise ValueError("paired_abc_weight_mismatch")
@@ -1161,6 +1189,9 @@ def paired_export(args, comparisons, aligned, abc=None):
                         source_sha256=digest([
                             r["initial_hash"], r.get("source_sha256"), r["ml"]["geometry"],
                             r["ml"]["active_mask"], r["ml"].get("weights_sha256"),
+                            *([r["mask_basis"]] if any(
+                                len(set(flags)) > 1 for flags in r["ml"]["active_mask"]
+                            ) else []),
                             *([links[key]["branch_sha256"]] if key in links else []),
                         ]),
                         **(

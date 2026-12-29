@@ -153,7 +153,7 @@ def test_partial_budget_reports_only_completed_frame_threads(batch, monkeypatch)
 
 
 @pytest.mark.parametrize("bad", [
-    "nan", "shape", "missing_stress", "free_energy", "missing_pbc",
+    "nan", "shape", "missing_stress", "free_energy", "missing_pbc", "active", "units",
     "boolean_energy", "boolean_force", "boolean_stress", "invalid_time", "boolean_threads",
 ])
 def test_bad_checkpoint_rejected_then_repaired_without_violating_budget(batch, tmp_path, bad):
@@ -162,7 +162,11 @@ def test_bad_checkpoint_rejected_then_repaired_without_violating_budget(batch, t
     path, = tmp_path.glob("?" * 64)
     envelope = json.loads(path.read_text())
     record = json.loads(envelope["record"])
-    if bad == "nan":
+    if bad == "active":
+        record["force_basis"] = "active"
+    elif bad == "units":
+        record["force_unit"] = "Ha/bohr"
+    elif bad == "nan":
         record["energy_ev"] = np.nan
     elif bad == "boolean_energy":
         record["energy_ev"] = False

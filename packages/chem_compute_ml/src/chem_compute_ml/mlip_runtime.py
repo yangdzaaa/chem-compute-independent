@@ -342,7 +342,10 @@ def tools() -> list[ToolSpec]:
                 "comparison_group, including polymorphs. Optional result_rows supported_elements checks "
                 "declared coverage. For DFT supply model_ref (including head), geometry.species, ordered "
                 "geometry_sha256 and constraints_sha256 on model rows. Optional forces_ev_per_angstrom "
-                "requires force_basis=raw on both sides. Conflicting source or SCF flags prevent a DFT "
+                "requires force_basis=raw on both sides for DFT ranking. In aligned_frames set "
+                "mask_basis=cartesian or direct for partial constraints. Active-only pairs are "
+                "checked against the allowed subspace and excluded from raw comparisons. "
+                "Conflicting source or SCF flags prevent a DFT "
                 "comparison. For screens they leave the label unverified. Use real family IDs for calibration."
             ),
             input_schema=object_schema(

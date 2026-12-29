@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from itertools import combinations
+from typing import TypedDict, cast
 
 import ase
 import numpy as np
 from ase.data import covalent_radii
-from ase.geometry import find_mic
+from ase.geometry import find_mic, get_distances
 from ase.neighborlist import neighbor_list
+from numpy.typing import NDArray
 from scipy.sparse.csgraph import breadth_first_order, connected_components, minimum_spanning_tree
 
 from chem_compute_ml.local_worker import optimizer_constraints
@@ -45,19 +48,21 @@ def groups(a, p):
     return ads, slab, top, _unit(p.get("normal", np.cross(*a.cell[:2])))
 
 
-def unwrap(a, ads):
+def unwrap(a: ase.Atoms, ads: list[int]) -> NDArray[np.float64]:
     """Connect nearest images along a spanning tree rather than wrapping to the COM."""
     xyz = a.positions[ads].copy()
     if len(ads) > 1:
-        vectors = a[ads].get_all_distances(mic=True, vector=True)
-        distances = np.linalg.norm(vectors, axis=-1)
+        # Same minimum-image routine as Atoms.get_all_distances, without
+        # copying constraints or calculating pair norms a second time.
+        pairwise = cast(Callable[..., tuple[NDArray[np.float64], NDArray[np.float64]]], get_distances)
+        vectors, distances = pairwise(xyz, cell=a.cell, pbc=a.pbc)
         if not np.all(distances[np.triu_indices(len(ads), 1)]):
             raise ValueError("coincident_adsorbate_atoms")
         tree = minimum_spanning_tree(distances)
         order, parents = breadth_first_order(tree, 0, directed=False)
         for i in order[1:]:
             xyz[i] = xyz[parents[i]] + vectors[parents[i], i]
-    return xyz
+    return np.asarray(xyz, dtype=float)
 
 
 def _image(a, ads, xyz):
@@ -394,31 +399,32 @@ def _stats(f, ids):
     }
 
 
-def force_metrics(a, p, forces, *, active_forces=None):
-    ads, slab, top, n = groups(a, p)
-    masses = a.get_masses()
-    raw = np.asarray(forces, float)
-    if raw.shape != (len(a), 3) or not np.isfinite(raw).all():
-        raise ValueError("invalid_atomic_forces")
-    if active_forces is None:
-        active = raw.copy()
-        for constraint in optimizer_constraints(a):
-            constraint.adjust_forces(a, active)
-    else:
-        active = np.asarray(active_forces, float)
-        if active.shape != raw.shape or not np.isfinite(active).all():
-            raise ValueError("invalid_active_atomic_forces")
+class RigidForces(TypedDict):
+    net: list[float]
+    normal: float
+    parallel: list[float]
+    torque_eV: list[float]
+    internal: list[list[float]]
+    translation: list[list[float]]
+    rotation: list[list[float]]
+    internal_max: float
+    residual_force: float
+    residual_torque: float
+    reconstruction_max: float
 
-    def decomposition(ids):
-        m = masses[ids, None]
-        xyz = unwrap(a, ids)
-        rho = xyz - np.sum(m * xyz, axis=0) / m.sum()
-        inertia = (m * rho).T @ rho
-        inverse_inertia = np.linalg.pinv(np.eye(3) * np.trace(inertia) - inertia, hermitian=True)
-        return rho, m, inverse_inertia
 
-    def split(vectors, geometry):
-        rho, m, inverse_inertia = geometry
+def rigid_splitter(
+    a: ase.Atoms, ids: list[int], n: NDArray[np.float64],
+) -> Callable[[NDArray[np.float64]], RigidForces]:
+    """Reuse one unwrapped mass frame for each available set of Cartesian vectors."""
+    m = a.get_masses()[ids, None]
+    xyz = unwrap(a, ids)
+    rho = xyz - np.sum(m * xyz, axis=0) / m.sum()
+    inertia = (m * rho).T @ rho
+    inverse_inertia = np.linalg.pinv(np.eye(3) * np.trace(inertia) - inertia, hermitian=True)
+
+    def split(forces: NDArray[np.float64]) -> RigidForces:
+        vectors = forces[ids]
         net = vectors.sum(axis=0)
         torque = np.cross(rho, vectors).sum(axis=0)
         alpha = inverse_inertia @ torque
@@ -440,11 +446,44 @@ def force_metrics(a, p, forces, *, active_forces=None):
             "reconstruction_max": float(abs(internal + rotation + translation - vectors).max()),
         }
 
-    geometry = decomposition(ads)
+    return split
+
+
+def rigid_fragments(
+    a: ase.Atoms, ads: list[int], n: NDArray[np.float64], fragments: list[list[int]],
+    raw: NDArray[np.float64], active: NDArray[np.float64],
+) -> list[dict[str, object]]:
+    if (
+        any(not ids or any(type(i) is not int for i in ids) for ids in fragments)
+        or sorted(i for ids in fragments for i in ids) != sorted(ads)
+    ):
+        raise ValueError("fragments_must_partition_adsorbate_indices")
+    parts: list[dict[str, object]] = []
+    for ids in fragments:
+        fragment = rigid_splitter(a, list(ids), n)
+        parts.append(dict(indices=list(ids), raw=fragment(raw), active=fragment(active)))
+    return parts
+
+
+def force_metrics(a, p, forces, *, active_forces=None):
+    ads, slab, top, n = groups(a, p)
+    raw = np.asarray(forces, float)
+    if raw.shape != (len(a), 3) or not np.isfinite(raw).all():
+        raise ValueError("invalid_atomic_forces")
+    if active_forces is None:
+        active = raw.copy()
+        for constraint in optimizer_constraints(a):
+            constraint.adjust_forces(a, active)
+    else:
+        active = np.asarray(active_forces, float)
+        if active.shape != raw.shape or not np.isfinite(active).all():
+            raise ValueError("invalid_active_atomic_forces")
+
+    split = rigid_splitter(a, ads, n)
 
     def summarize(f):
         return dict(
-            **split(f[ads], geometry),
+            **split(f),
             forces=f.tolist(),
             all=_stats(f, list(range(len(a)))),
             adsorbate=_stats(f, ads),
@@ -481,14 +520,7 @@ def force_metrics(a, p, forces, *, active_forces=None):
         "advice": actions,
     }
     if "fragments" in p:
-        fragments = [_group(ids, len(a)) for ids in p["fragments"]]
-        if sorted(i for ids in fragments for i in ids) != sorted(ads):
-            raise ValueError("fragments_must_partition_adsorbate_indices")
-        result["fragments"] = []
-        for ids in fragments:
-            frame = decomposition(ids)
-            result["fragments"].append(dict(indices=ids, raw=split(raw[ids], frame),
-                                           active=split(active[ids], frame)))
+        result["fragments"] = rigid_fragments(a, ads, n, p["fragments"], raw, active)
     return result
 
 

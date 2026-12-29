@@ -13,6 +13,7 @@ import tempfile
 import time
 import traceback
 from collections import Counter
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -655,6 +656,18 @@ def evaluated_thread_counts(records: list[dict[str, Any]]) -> dict[str, int]:
     return dict(sorted(counts.items()))
 
 
+def compatible_force_units(row: Mapping[str, object]) -> bool:
+    """Check explicit units before reading a forces_ev_per_angstrom array."""
+    for key in ("force_unit", "force_units"):
+        if key in row:
+            unit = row[key]
+            if not isinstance(unit, str) or unit.strip().replace(" ", "").replace("Å", "angstrom") not in (
+                "eV/angstrom", "eV/A", "eV/ang", "eVangstrom^-1",
+            ):
+                return False
+    return True
+
+
 def _read_checkpoint(checkpoint, key, *, record_stress=False, geometry_sha256=None):
     envelope = json.loads(checkpoint.read_text())
     data = envelope["record"]
@@ -679,6 +692,8 @@ def _read_checkpoint(checkpoint, key, *, record_stress=False, geometry_sha256=No
     n = len(geometry["species"])
     if (
         not n or not finite_json_number(previous["energy_ev"])
+        or previous.get("force_basis", "raw") != "raw"
+        or not compatible_force_units(previous)
         or not finite_json_number(previous.get("free_energy_ev", 0))
         or not finite_json_number(previous["wall_seconds"]) or previous["wall_seconds"] < 0
         or len(geometry["pbc"]) != 3 or not all(type(value) is bool for value in geometry["pbc"])
