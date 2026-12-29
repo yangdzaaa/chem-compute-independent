@@ -210,13 +210,18 @@ def _route_text(segment):
     return " ".join(routes)
 
 
+def before_internal_link(previous: str) -> str:
+    """Drop only the Link 1 executable line preceding a verified Link1 banner."""
+    return re.sub(r"(?im)^[ \t]*\(Enter[ \t]+(?:[^()\r\n]*[/\\])?l1\.exe\)\s*\Z", "", previous)
+
+
 def _internal_optimization(previous, route, record):
     """Attribute a generated AllCheck frequency to its immediately preceding Opt/Freq."""
     if not previous:
         raise ValueError("gaussian_internal_frequency_parent_missing")
     # G16 prints the entry to Link 1 just before the generated frequency
     # banner. Only in that verified context does it belong to the next job.
-    previous = re.sub(r"(?im)^[ \t]*\(Enter[ \t]+(?:[^()\r\n]*[/\\])?l1\.exe\)\s*\Z", "", previous)
+    previous = before_internal_link(previous)
     opt = endpoint_record(previous, "optimization")
     before = _route_metadata(opt["route"])
     after = _route_metadata(route)
@@ -256,6 +261,14 @@ def endpoint_record(segment, role, *, family_evidence=None, previous=None, therm
     headers = list(re.finditer(r"(?im)^[ \t]*(?:Standard|Input) orientation:[ \t\r]*$", segment))
     if role == "observation":
         headers = headers[-1:]
+    elif role == "boundary_observation" and headers:
+        # A later orientation may have been printed without a fresh SCF.
+        last_scf = segment.rfind("SCF Done:")
+        evaluated = next((h for h in reversed(headers) if h.start() < last_scf), None)
+        if evaluated is None:
+            raise ValueError("scf_geometry_missing")
+        headers = list(dict.fromkeys((headers[0], evaluated, headers[-1])))
+        evaluated_index = headers.index(evaluated)
     frames = []
     for i, header in enumerate(headers):
         stop = headers[i + 1].start() if i + 1 < len(headers) else len(segment)
@@ -281,7 +294,9 @@ def endpoint_record(segment, role, *, family_evidence=None, previous=None, therm
     record = {"frames": frames, "state": list(map(int, states.pop()))}
     if frames and frames[-1][0] and (masses := _printed_masses(segment, frames[-1][0])) is not None:
         record["isotope_masses_amu"] = masses
-    if role == "observation":
+    if role in {"observation", "boundary_observation"}:
+        if role == "boundary_observation" and frames:
+            record["evaluated_frame"] = frames[evaluated_index]
         return record
     layer_output = re.search(r"ONIOM:|ONIOM\s*\(", segment, re.I)
     evidence = family_evidence

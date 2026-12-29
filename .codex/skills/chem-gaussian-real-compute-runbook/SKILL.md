@@ -11,6 +11,27 @@ description: Use for Gaussian molecular inputs, job execution, monitoring, scans
 {"server":"gaussian","tool":"gaussian_profile","arguments":{}}
 ```
 
+## 固定几何的候选电子态
+
+组装后先用一个有序 XYZ 或单帧、四列的 extxyz 做参照。将同一结构的 2–24 个候选写入 `candidates`，逐个指定唯一 `id`、电荷和多重度。没有结果时省略 `source`，只检查总核电荷减分子电荷得到的电子数及多重度奇偶性。xTB 预优化几何可以作参照，不能混入目标方法的能差。
+
+以下 OH 例用气相 UHF/STO-3G 日志的末段频率和第 0 段优化核对二重态。另两个候选没有输出，预期 `status=review`。项目内文件可用 `geometry_sha256` 和各来源的 `sha256` 绑定。原子顺序固定，几何比较仅允许平移和旋转。示例容差只适用于本次核对。
+
+```json mcp=gaussian_compare_electronic_states case=oh_state_review
+{"server":"gaussian","tool":"gaussian_compare_electronic_states","arguments":{"project_root":"/path/to/project","geometry_path":"oh.log.xyz","model":{"method":"UHF","basis":"STO-3G","environment":"gas"},"max_rmsd_angstrom":0.0001,"spin_tolerance":0.01,"local_spin_threshold":0.1,"candidates":[{"id":"doublet","charge":0,"multiplicity":2,"source":{"engine":"gaussian","path":"oh.log","role":"frequency"},"parent":{"engine":"gaussian","path":"oh.log","role":"optimization","segment_index":0},"local_spins":[{"atom":0,"sign":1}]},{"id":"quartet","charge":0,"multiplicity":4},{"id":"cation","charge":1,"multiplicity":1}]}}
+```
+
+- `source.role` 按输出选 `single_point`、`optimization`、`frequency` 或 `scan_endpoint`。默认末段，单独审查前段才传零基 `segment_index`。扫描指定总点数 `scan_points`，逐点核查收敛。末点摘要能量与 SCF 默认要求相等，按原表打印精度可显式给出 `scan_energy_tolerance_hartree`。不要因不符而任意放宽。
+- 在同一几何读取轨道或检查点时将前一输出放入 `parent`，例如填入扫描末点，再用 `source` 检查重启频率。父子必须同态、同方法与同参考，核查打印几何不证明二进制检查点来源。G16 自动分出的频率段会核对紧邻的优化。检查 `imaginary_count`，有虚频也可以读电子能，不能自动当作极小值。
+- 开壳层或非限制解需提供 `spin_tolerance`，分别核对消去前后 ⟨S²⟩ 与 S(S+1)。对局域态，按零基原子号设置 `local_spins` 的符号 −1、0 或 1，另填正的 `local_spin_threshold`。先确认 Mulliken 表完整且自旋和符合多重度。疑似塌缩、局域重排、整体翻转与未收敛分开标识，缺证据时保持未知。布居依赖基组，不能据此指派氧化态或证明波函数稳定。参见 [GQ03](references/decisions.md)。
+- 同电荷、相同引擎与电子模型、同参考、几何和证据相符时才读 `pairs[].delta_e_hartree`（右减左，Eh）。同多重度还需相同原子集合上有可区分的自旋图样。溶液要明确 `environment` 中的溶剂名及 `solvation_model`。不同电荷需要电子库参考，禁止用裸能量排序。若有 `blockers`，先复核原始段、几何与参考态。结果不给出基态或自由能结论。
+
+独立优化过的候选还可在各自条目中传 `geometry_path` 和可选的 `geometry_sha256`。例如，同一起点的 CuCl₂ 二重态与四重态经 xTB 各自优化后，先查 `geometry_rmsd_angstrom`。若超出所选容差，固定其中一套几何，再准备两份相同方法与基组的单点。下例只检查几何和电子数，`model` 描述下一步的示例目标，`reference` 可选填所需的打印参考名。`expected_alpha_beta` 是按多重度推算的占据数，尚需输出核实。
+
+```json mcp=gaussian_compare_electronic_states case=xtb_fixed_state
+{"server":"gaussian","tool":"gaussian_compare_electronic_states","arguments":{"project_root":"/path/to/project","geometry_path":"copper/candidates.extxyz","model":{"method":"UHF","basis":"STO-3G","environment":"gas","reference":"UHF"},"max_rmsd_angstrom":0.0001,"candidates":[{"id":"doublet","charge":0,"multiplicity":2},{"id":"quartet","charge":0,"multiplicity":4,"geometry_path":"copper-quartet/candidates.extxyz"}]}}
+```
+
 ## 读取已有日志或只检查输入
 
 每个 Link1 步只从首个路由段读取方法和 `Geom`。标题中的 `#` 不会切换检查点模式。末条 MP2、MP3、MP4 或 CCSD 系列总能损坏时，`printed_electronic.correlated_total_hartree` 会移除该级别的旧值。复合方法重复打印的热化学块不完整时，先核查完整日志。可独立读取有效 SCF 能量，不能用它补齐缺失的相关能或自由能。

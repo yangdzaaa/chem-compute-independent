@@ -5,6 +5,18 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 
 # ORCA 计算核对
 
+## 同一几何上的 ORCA 电子态
+
+分别准备过候选坐标时，在候选内另给 `geometry_path`，与外层参照对齐后再读结果。需要指定参考时用 `model.reference` 核对打印的 `HFTyp`。例如，用 UKS 进行 DFT 时，`method` 填泛函名称，保留原输出中的参考标签。
+
+在 `gaussian` 域调用共用的分子态比较工具，选 `engine=orca`。以下用水的 HF/STO-3G 末段和有序 XYZ 验证闭壳层，未提供三重态结果，预期返回 `review`。缺少文件先核对项目路径，不能用早一段补齐末段。需要回查时显式选零基 `segment_index`。
+
+```json mcp=gaussian_compare_electronic_states case=orca_water_state_review
+{"server":"gaussian","tool":"gaussian_compare_electronic_states","arguments":{"project_root":"/path/to/project","geometry_path":"water.out.xyz","model":{"method":"HF","basis":"STO-3G","environment":"gas"},"max_rmsd_angstrom":0.0001,"spin_tolerance":0.01,"candidates":[{"id":"singlet","charge":0,"multiplicity":1,"source":{"engine":"orca","path":"water.out","role":"frequency"}},{"id":"triplet","charge":0,"multiplicity":3}]}}
+```
+
+逐项核对电子数、`HFTyp`、SCF 和优化终态、打印的 ⟨S²⟩ 及末态振动表。开壳层和非限制解必须有自旋证据与明确容差。需要局域分布时指定零基 `local_spins` 和 `local_spin_threshold`。缺数据保持未知，局域符号变化只提示可能的态重排。扫描用 `role=scan_endpoint` 和总点数 `scan_points`。用 `MOREAD` 续算时附上相同结构的 `parent`，另核 GBW 来源。只比较同电荷、同引擎、同方法、同参考和介质的可区分态，`delta_e_hartree` 为右侧减左侧的电子能。自定义溶剂块、相关方法和多参考态需另查。详见 [固定几何的候选电子态](../chem-gaussian-real-compute-runbook/SKILL.md)。
+
 导入输出时，`vibirs` 只配给与原文顺序和频率一致的振动模式。若见 `ir_intensity_unavailable_reason`，核查模式编号、频率和 km/mol 列，缺失强度不能补零。仍可查看独立的结构与频率。
 
 项目结果的兼容字段 \`last_scf_energy_hartree\` 取自 \`FINAL SINGLE POINT ENERGY\`。核对 \`energy_selection\` 和 \`energy_scope\`，尤其留意相关方法及 QM/MM。任务卡的 \`frequency_count\` 和 \`imaginary_frequency_count\` 统计单一可读的末态频率表。仅有优化前频率或存在多套末态频率时请查看完整输出，缺值不能按零处理。
