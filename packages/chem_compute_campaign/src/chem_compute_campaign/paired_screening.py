@@ -8,6 +8,8 @@ from math import fsum, isclose, isfinite, sqrt
 from random import Random
 from statistics import mean, variance
 
+from chem_compute_core.energy_evidence import same_evidence_value
+
 from .result_cost import (
     _OPEN_ACCOUNTING_STATES,
     FAILED_STATES,
@@ -15,9 +17,14 @@ from .result_cost import (
     _cost_bounds,
     _cost_lower_bound,
     _decision,
+    _is_preview,
+    _number,
     _outcomes,
+    _state_label,
     _stats,
+    _text,
     _unique,
+    _validate_outcome,
     check_distinct_allocations,
     execution_wall_time,
     observed_attempt,
@@ -57,6 +64,7 @@ _RETRY_COSTS = (
     "ionic_steps",
     "human_interventions",
 )
+_TASK_COST_FIELDS = (*_RETRY_COSTS, *(key + "_lower" for key in _RETRY_COSTS), "observed_core_hours")
 _BINARY_METRICS = ("accepted", "identity_retained")
 _OPTIONAL_MATCH = ("clean_reference_sha256", "dft_resource_profile")
 _DECISION_METRICS = (*_BINARY_METRICS, "dft_core_hours")
@@ -190,7 +198,7 @@ def _arm_summary(rows, closed, population, attempt_groups):
     identified = {value for value in results if value}
     unidentified = sum(not value for value in results)
     maximum_unique = len(identified) + unidentified + accepted["pending"] + population - len(rows)
-    minimum_unique = max(len(identified), bool(results))
+    minimum_unique = max(len(identified), int(bool(results)))
     summary = {
         "acceptance": accepted,
         "screened_out": sum(r.get("state") == "SCREENED_OUT" for r in rows),
@@ -283,7 +291,7 @@ def _overhead_index(plan):
         if (
             not isinstance(ids, list)
             or not ids
-            or any(not isinstance(i, str) or not i for i in ids)
+            or not all(map(_text, ids))
         ):
             raise ValueError("invalid_paired_overhead_systems")
         for identifier in ids:
@@ -466,6 +474,7 @@ def _join_tasks(plan, tasks):
     overhead_index = _overhead_index(plan)
     metadata = {}
     for run in plan.get("runs", []):
+        _validate_outcome(run)
         key = run["pair_id"], run["arm"]
         if key in metadata:
             raise ValueError("duplicate_screen_observation")
@@ -474,19 +483,13 @@ def _join_tasks(plan, tasks):
         (
             observed_attempt(r)
             for r in tasks
-            if not r.get("preview") and (r.get("pair_id") or r.get("system_id") in overhead_index)
+            if not _is_preview(r) and (r.get("pair_id") is not None or r.get("system_id") in overhead_index)
         ),
         ("system_id", "attempt"),
     )
     check_distinct_allocations(attempts)
     for row in attempts:
         _screened_out_attempt(row)
-        if (
-            row.get("dft_core_hours") is None
-            and row.get("dft_core_hours_lower") is None
-            and row.get("observed_core_hours") is not None
-        ):
-            row["dft_core_hours_lower"] = row["observed_core_hours"]
         if row["system_id"] in overhead_index:
             if row.get("pair_id"):
                 raise ValueError("paired_overhead_cannot_include_arm_attempt")
@@ -511,7 +514,16 @@ def _join_tasks(plan, tasks):
             ):
                 raise ValueError("unmatched_or_incomplete_attempt_history")
         screen = metadata.pop(key, {})
-        if any(k in last and last[k] != v for k, v in screen.items()):
+        if screen.get("observed_core_hours") is not None:
+            observed = screen["observed_core_hours"]
+            if not _number(observed) or observed != last.get("dft_core_hours_lower"):
+                raise ValueError("unbound_paired_task_evidence")
+            screen = {k: v for k, v in screen.items() if k != "observed_core_hours"}
+        # Screen metadata cannot establish measured spending on a task
+        # that has no corresponding receipt for that resource.
+        if any(screen.get(k) is not None and last.get(k) is None for k in _TASK_COST_FIELDS):
+            raise ValueError("unbound_paired_task_evidence")
+        if any(k in last and not same_evidence_value(last[k], v) for k, v in screen.items()):
             raise ValueError("conflicting_screen_and_task")
         accepted, evidence = _outcome_for_attempts(group)
         result = {
@@ -675,7 +687,7 @@ def _screen_receipts(runs):
                 "false_elimination_interval",
             )
         }
-        if screens.setdefault(screen, summary) != summary:
+        if not same_evidence_value(screens.setdefault(screen, summary), summary):
             raise ValueError("conflicting_paired_screen_summary")
         members[screen].add(run["pair_id"])
     for summary in screens.values():
@@ -831,6 +843,8 @@ def evaluate_pairs(plan, tasks=()):
                 if k in plan
             },
         }
+    if any(type(plan.get(key, False)) is not bool for key in ("closed", "from_tasks")):
+        raise ValueError("invalid_paired_window")
     screening, screen_members = _screen_receipts(plan.get("runs", []))
     overhead = {}
     overhead_sensitivity = {}
@@ -846,7 +860,7 @@ def evaluate_pairs(plan, tasks=()):
         if "overhead_allocation" in plan:
             raise ValueError("paired_overhead_requires_from_tasks")
     limits = plan.get("limits", {})
-    if any(not 0 <= v <= 1 for v in limits.values()):
+    if any(not _number(v) or not 0 <= v <= 1 for v in limits.values()):
         raise ValueError("invalid_reliability_limits")
     held = set(plan["holdout_metals"])
     splits = {}
@@ -875,7 +889,7 @@ def evaluate_pairs(plan, tasks=()):
     dimensions = tuple(dict.fromkeys((*dimensions, *_BASE_STRATA)))
     stratum_by_pair = {}
     for row in plan["origins"]:
-        if not all(row.get(k) for k in (*MATCH, "pair_id")):
+        if not all(_text(row.get(k)) for k in (*MATCH, "pair_id")):
             raise ValueError("incomplete_matching_fields")
         if any(not isinstance(row.get(key), str) or not row[key].strip() for key in dimensions):
             raise ValueError("missing_pair_stratum")
@@ -936,7 +950,7 @@ def evaluate_pairs(plan, tasks=()):
                     "result_id",
                     "job_id",
                     "scheduler_receipt",
-                    *_RETRY_COSTS,
+                    *_TASK_COST_FIELDS,
                 )
             )
         ):
@@ -957,7 +971,7 @@ def evaluate_pairs(plan, tasks=()):
                 value = run.get(field)
                 if profiles.setdefault((pid, field), origin.get(field, value)) != value:
                     raise ValueError(reason)
-        state = str(run.get("state") or "").strip().upper()
+        state = _state_label(run.get("state"))
         if not joined_attempt and state in OPEN_STATES and run.get("accepted") is not None:
             raise ValueError("unresolved_pair_outcome")
         if not joined_attempt and run.get("accepted") is True and state in FAILED_STATES:
@@ -966,10 +980,10 @@ def evaluate_pairs(plan, tasks=()):
             if run.get(field) is not None and type(run[field]) is not bool:
                 raise ValueError("expected_boolean_outcome")
         for field in ("top_k_recall", "false_elimination_rate"):
-            if run.get(field) is not None and not 0 <= run[field] <= 1:
+            if run.get(field) is not None and (not _number(run[field]) or not 0 <= run[field] <= 1):
                 raise ValueError("invalid_screening_fraction")
-        if not joined_attempt and (state or run.get("acceptance_withdrawn")):
-            run["accepted"] = _decision(run)
+        if not joined_attempt:
+            run["accepted"] = _decision(run, default_state="done")
             if run.get("acceptance_withdrawn") is True:
                 run["identity_retained"] = None
                 run["result_id"] = None

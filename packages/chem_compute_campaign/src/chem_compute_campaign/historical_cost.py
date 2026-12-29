@@ -9,6 +9,8 @@ from itertools import batched
 from pathlib import PurePosixPath
 from typing import Protocol
 
+from chem_compute_core.energy_evidence import same_evidence_value
+
 from .bridge_snapshot import Snapshot, _digest, _encode
 from .result_cost import (
     ACTIVE_STATES,
@@ -501,7 +503,8 @@ def _index(rows, key):
         name = str(identity)
         if type(identity) is int:
             row = {**row, key: name}
-        if indexed.setdefault(name, row) != row:
+        existing = indexed.setdefault(name, row)
+        if existing is not row and not same_evidence_value(existing, row):
             raise ValueError(f"conflicting_receipts: {name}")
     return indexed
 
@@ -885,37 +888,49 @@ def recoveries(rows):
     index = {(r["system_id"], r["attempt"]): r for r in rows}
     results = []
     for child in rows:
-        lin = child.get("lineage") or {}
+        lin = child.get("lineage")
+        if lin is None:
+            continue
+        if not isinstance(lin, dict):
+            raise ValueError("recovery_lineage_mismatch")
         report = lin.get("recovery_report")
-        if not report:
+        if report is None:
             continue
         parent = index.get((child["system_id"], child["attempt"] - 1))
-        source = lin["source_artifact"]
+        source = lin.get("source_artifact")
         if (
-            not parent
+            not isinstance(report, dict) or not report or not isinstance(source, dict)
+            or not parent
             or not parent.get("task_id")
             or not child.get("task_id")
             or child["task_id"] == parent["task_id"]
-            or lin["parent_task_id"] != parent["task_id"]
-            or report["parent_task_id"] != parent["task_id"]
-            or lin["recovery_mode"] != "final_geometry"
-            or source["name"] != "CONTCAR"
-            or source["sha256"] != report["source_contcar_sha256"]
-            or not re.fullmatch("[0-9a-f]{64}", source["sha256"])
-            or report["geometry_checked"] is not True
-            or report["submission_performed"] is not False
-            or child.get("recovery_report", report) != report
+            or lin.get("parent_task_id") != parent["task_id"]
+            or report.get("parent_task_id") != parent["task_id"]
+            or lin.get("recovery_mode") != "final_geometry"
+            or source.get("name") != "CONTCAR"
+            or not isinstance(source.get("sha256"), str) or not _SHA256.fullmatch(source["sha256"])
+            or source["sha256"] != report.get("source_contcar_sha256")
+            or report.get("geometry_checked") is not True
+            or report.get("submission_performed") is not False
+            or not isinstance(report.get("incar_changes"), dict)
+            or any(not isinstance(change, dict) for change in report["incar_changes"].values())
+            or not same_evidence_value(report, child.get("recovery_report", report))
+            or type(report.get("readback_verified")) is not bool
         ):
             raise ValueError("recovery_lineage_mismatch")
         for side, task in (("parent", parent), ("child", child)):
-            hashes = {k: v["sha256"] for k, v in lin[side + "_input_identity"].items()}
+            identity = lin.get(side + "_input_identity")
+            observed = task.get("input_identity", {})
+            if not isinstance(identity, dict) or not isinstance(observed, dict):
+                raise ValueError("recovery_input_mismatch")
+            hashes = {k: v.get("sha256") for k, v in identity.items() if isinstance(v, dict)}
             if (
-                "POSCAR" not in hashes
-                or hashes != report[side + "_sha256"]
-                or any(not re.fullmatch("[0-9a-f]{64}", v) for v in hashes.values())
+                len(hashes) != len(identity) or "POSCAR" not in hashes
+                or hashes != report.get(side + "_sha256")
+                or any(not isinstance(v, str) or not _SHA256.fullmatch(v) for v in hashes.values())
                 or any(
-                    task.get("input_identity", {}).get(k, {}).get("sha256", v) != v
-                    for k, v in hashes.items()
+                    not isinstance(observed[k], dict) or observed[k].get("sha256") != v
+                    for k, v in hashes.items() if k in observed
                 )
             ):
                 raise ValueError("recovery_input_mismatch")
