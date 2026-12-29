@@ -33,7 +33,8 @@ def test_unconfirmed_submission_over_stdio(router, scheduler, original, fault, h
                   resource_budget="max_nodes=1 max_ntasks=1 max_walltime=00:10:00", walltime_budget="00:10:00",
                   allowed_commands=["submit_slurm", "submit_pbs"], expected_artifacts=[],
                   stop_condition=f"Stop outside {work}")
-    args = dict(workdir=str(work), backend="remote", input_file="water.gjf", resources={"ntasks": 1},
+    args = dict(workdir=str(work), backend="remote", input_file="water.gjf",
+                resources={"ntasks": 1, "walltime": "00:10:00"},
                 authorization_ticket_path=ticket["ticket_path"])
     first = call(CLUSTER, f"remote_submit_gaussian_{scheduler}", **args)
     assert first["status"] == "REVIEW" and first.get("job_id") is None
@@ -58,7 +59,51 @@ def test_pbs_preview_from_skill(router):
     result = call(request["server"], request["tool"], **args)
     assert result["status"] == "dry_run" and result["scheduler_completed"] is False
     assert result["submission"]["command_preview"].startswith("qsub ")
+    assert "#PBS -l walltime=00:03:00" in result["submission"]["script_text"]
+    args["resources"].update(cpus_per_task=2, nprocshared=2, mem_per_cpu="1.5GB", walltime="1-02:03:04")
+    result = call(request["server"], request["tool"], **args)
+    assert result["status"] == "dry_run" and result["runtime"]["cpus_per_task"] == 2
+    lines = result["submission"]["script_text"].splitlines()
+    assert "#PBS -l nodes=1:ppn=2" in lines and "#PBS -q compute" in lines
+    assert "#PBS -l walltime=26:03:04" in lines and result["runtime"]["walltime"] == "26:03:04"
+    assert "#PBS -l mem=3072mb" in lines
+    for changes in ({"time": "00:03:00"}, {"walltime": "00:60:00"}, {"dependency": "afterok:5"},
+                    {"partition": "other\n#PBS -q compute"}, {"walltime": "00:00:00"}):
+        rejected = call(request["server"], request["tool"],
+                        **{**args, "resources": {**args["resources"], **changes}})
+        assert rejected["status"] == "BLOCK" and not rejected.get("scheduler_request_sent")
     assert not (local / "gaussian.pbs").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="isolated POSIX client fixture")
+@pytest.mark.parametrize("scheduler", ["slurm", "pbs"])
+def test_dispatch_checks_actual_script_against_ticket_before_writing(router, scheduler):
+    call, _, remote = router
+    work = remote / "test" / "water"
+    work.mkdir(parents=True)
+    (work / "water.gjf").write_text("%nprocshared=2\n# HF/STO-3G\n\nwater\n\n0 1\nO 0 0 0\nH 0 0 1\nH 1 0 0\n\n")
+    ticket = call("authorization", "authorization_create_ticket", target=TARGET,
+                  purpose=f"Isolated Gaussian validation in {work}", operator="fixture",
+                  resource_budget="max_nodes=1 max_ntasks=2 max_walltime=00:04:00", walltime_budget="00:04:00",
+                  allowed_commands=["submit_" + scheduler], expected_artifacts=[], stop_condition=f"Stop outside {work}")
+    args = dict(workdir=str(work), backend="remote", input_file="water.gjf",
+                authorization_ticket_path=ticket["ticket_path"])
+    script = work / ("gaussian.pbs" if scheduler == "pbs" else "gaussian.sbatch")
+    tool = "remote_submit_gaussian_" + scheduler
+    for resource in ({}, {"time": "00:05:00"}, {"cpus_per_task": 3, "time": "00:03:00"}):
+        refused = call(CLUSTER, tool, **args, resources=resource)
+        assert refused["status"] == "BLOCK" and not refused.get("scheduler_request_sent")
+        assert not script.exists() and not (work.parent / "dispatches").exists()
+    submitted = call(CLUSTER, tool, **args, resources={
+        "cpus": 2, "ntasks": 1, "nprocshared": 2, "time": "00:03:00", "node": "cpu5",
+    })
+    assert submitted["status"] == "submitted", submitted
+    lines = script.read_text().splitlines()
+    if scheduler == "pbs":
+        assert "#PBS -l nodes=cpu5:ppn=2" in lines and "#PBS -l walltime=00:03:00" in lines
+    else:
+        assert "#SBATCH --cpus-per-task=2" in lines and "#SBATCH --time=00:03:00" in lines
+    assert (work.parent / "dispatches").read_text().splitlines() == [scheduler]
 
 
 def test_canonical_compact_receipt_does_not_mix_jobs(tmp_path, monkeypatch):

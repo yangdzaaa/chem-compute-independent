@@ -1,8 +1,11 @@
 """Gaussian scripts over existing execution ports."""
 from __future__ import annotations
 
+import math
+import re
 from pathlib import Path
 
+from chem_compute_core.project_engine import clock_duration_seconds
 from chem_compute_ops.job_execution import active_queue_guard, submission_reservation_guard
 from chem_mcp_shared import JsonDict
 from mcp_gaussian_contracts import gaussian_submission_names_valid
@@ -11,6 +14,7 @@ from mcp_operation_values import optional_string as optional_string
 from mcp_operation_values import positive_int as positive_int
 from mcp_operation_values import quote_linux as quote_linux
 from mcp_operation_values import quote_linux_args as quote_linux_args
+from servers.slurm_node_memory import node_memory_request
 
 
 def build_gaussian_submit_runtime(
@@ -292,6 +296,39 @@ def guarded_gaussian_submission(
     return "\n".join(commands)
 
 
+def gaussian_pbs_runtime(arguments: JsonDict, runtime: JsonDict, job_name: str) -> JsonDict:
+    """Use the same single shared-memory host and duration for qsub and the ticket."""
+    resources = arguments.get("resources") or {}
+    for key in ("exclusive", "qos", "constraint", "reservation", "dependency", "gres", "licenses",
+                "mail_user", "mail_type", "export", "nice", "comment", "output", "error"):
+        if resources.get(key):
+            raise ValueError("unsupported_gaussian_pbs_resource:" + key)
+    for key in ("nodes", "ntasks", "cpus_per_task", "cpus", "slurm_allocated_cpus",
+                "nprocshared", "gaussian_nprocshared"):
+        if key in resources and (type(resources[key]) is not int or resources[key] < 1):
+            raise ValueError("invalid_gaussian_pbs_cpu_count")
+    for value in (job_name, runtime["partition"], runtime["account"], runtime["nodelist"]):
+        if value is not None and not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]*", value):
+            raise ValueError("invalid_gaussian_pbs_directive")
+    # Preserve the old PBS fallback rather than inheriting a Slurm family default.
+    durations = [clock_duration_seconds(resources[k]) for k in ("walltime", "time") if k in resources]
+    seconds = durations[0] if durations else 600
+    if not seconds or any(value != seconds for value in durations):
+        raise ValueError("invalid_gaussian_pbs_walltime")
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    total = node_memory_request(resources).total(runtime["cpus_per_task"])
+    memory = ""
+    if total is not None:
+        kb = total * 1024
+        if not math.isfinite(kb) or not kb.is_integer():
+            raise ValueError("invalid_gaussian_pbs_memory")
+        memory = f"{int(total)}mb" if total.is_integer() else f"{int(kb)}kb"
+    return {**runtime, "walltime": f"{hours:02d}:{minutes:02d}:{seconds:02d}",
+            "resource_policy": {"family": runtime["resource_policy"]["family"], "default_walltime": "00:10:00"},
+            "memory": memory, "mem_per_cpu": "", "output": None, "error": None}
+
+
 def gaussian_scheduler_script(
     *,
     scheduler: str,
@@ -327,12 +364,18 @@ def gaussian_scheduler_script(
             executable=executable,
             scratch_root=scratch_root,
         )
+    if scheduler != "pbs":
+        raise ValueError("unknown_gaussian_scheduler")
+    runtime = runtime or {"cpus_per_task": 1, "walltime": "00:10:00"}
     return "\n".join(
         [
             "#!/usr/bin/env bash",
             f"#PBS -N {job_name}",
-            "#PBS -l nodes=1:ppn=1",
-            "#PBS -l walltime=00:10:00",
+            *([f"#PBS -q {runtime['partition']}"] if runtime.get("partition") else []),
+            *([f"#PBS -A {runtime['account']}"] if runtime.get("account") else []),
+            f"#PBS -l nodes={runtime.get('nodelist') or 1}:ppn={runtime['cpus_per_task']}",
+            f"#PBS -l walltime={runtime['walltime']}",
+            *([f"#PBS -l mem={runtime['memory']}"] if runtime.get("memory") else []),
             "set -euo pipefail",
             'cd "$PBS_O_WORKDIR"',
             f"test -s {quote_linux(input_file)}",

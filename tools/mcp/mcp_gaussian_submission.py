@@ -56,6 +56,7 @@ from mcp_gaussian_resources import (
 from mcp_gaussian_scripts import (
     build_gaussian_sbatch_command,
     build_gaussian_submit_runtime,
+    gaussian_pbs_runtime,
     gaussian_scheduler_script,
     guarded_gaussian_submission,
     render_gaussian_slurm_script,
@@ -143,18 +144,6 @@ def remote_submit_gaussian_pbs(arguments: JsonDict) -> JsonDict:
 
 
 def remote_submit_gaussian_job(arguments: JsonDict, *, scheduler: str) -> JsonDict:
-    ticket = validate_gaussian_authorization(_submission_scope(arguments, default_cpus=1), action=f"submit_{scheduler}")
-    if ticket.get("status") != "authorized":
-        return gaussian_remote_boundary(
-            {
-                "blockers": ["authorization_ticket_required"],
-                "authorization": ticket,
-                "scheduler": scheduler,
-                "side_effect_level": "P5_remote_scheduler_write",
-            },
-            status="BLOCK",
-            side_effect_level="P5_remote_scheduler_write",
-        )
     backend = normalize_remote_submit_backend(arguments.get("backend", "remote"))
     if backend is None:
         return gaussian_remote_boundary(
@@ -182,7 +171,7 @@ def remote_submit_gaussian_job(arguments: JsonDict, *, scheduler: str) -> JsonDi
             {
                 "blockers": ["resource_contract_failed", *resource_contract.get("blockers", [])],
                 "resource_contract": resource_contract,
-                "authorization": ticket,
+                "scheduler_request_sent": False,
                 "scheduler": scheduler,
             },
             status="BLOCK",
@@ -193,6 +182,28 @@ def remote_submit_gaussian_job(arguments: JsonDict, *, scheduler: str) -> JsonDi
         {"candidates": [{"cpus": 1}]},
         family=normalize_gaussian_task_family(str(arguments.get("task_family") or "sp")),
     )
+    if scheduler == "pbs":
+        try:
+            runtime = gaussian_pbs_runtime(arguments, runtime, job_name)
+        except ValueError as exc:
+            return gaussian_remote_boundary(
+                {"blockers": ["resource_contract_failed", str(exc)], "scheduler_request_sent": False,
+                 "scheduler": scheduler},
+                status="BLOCK", side_effect_level="P0_readonly",
+            )
+    # Both wrappers launch one shared-memory task. Check its *effective*
+    # CPU count and duration, even when a caller omitted or aliased them.
+    scoped = _submission_scope(arguments, runtime=runtime)
+    scoped["resources"].update(nodes=1, ntasks=runtime["cpus_per_task"], walltime=runtime["walltime"])
+    if runtime["memory"]:
+        scoped["resources"]["mem"] = runtime["memory"]
+    ticket = validate_gaussian_authorization(scoped, action=f"submit_{scheduler}")
+    if ticket.get("status") != "authorized":
+        return gaussian_remote_boundary(
+            {"blockers": ["authorization_ticket_required"], "authorization": ticket,
+             "scheduler": scheduler, "scheduler_request_sent": False},
+            status="BLOCK", side_effect_level="P5_remote_scheduler_write",
+        )
     normalized_resources = dict(resource_contract.get("resources") or {})
     partition = str(
         normalized_resources.get("partition") or arguments.get("partition") or "compute"

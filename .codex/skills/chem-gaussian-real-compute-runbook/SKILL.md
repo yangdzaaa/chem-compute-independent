@@ -160,6 +160,8 @@ Keep the MCP `task_id` and `task_record_ref`; query existing receipts through `c
 
 PBS 站点用下例校验本机输入、授权票据和资源。设置 `dry_run=true` 只做校验，不发起调度，也不生成 `gaussian.pbs`。核对 `status=dry_run`、`scheduler_completed=false` 和 `submission.command_preview` 的首项 `qsub`。未通过时先修正提示的输入或资源。
 
+单项 Slurm 和 PBS 在写入前按实际申请的核数、时限和内存核对授权。显式指定 `walltime`，避免默认时限超出预算。PBS 限单机单任务，沿用 `nodes=1:ppn=N` 语法，`cpus_per_task` 决定 N，`partition` 指定队列，`node` 可指定单台主机。默认时限 10 分钟，天数折合成小时，`mem_per_cpu` 按申请核数换算总内存。核对 `runtime` 与 `submission.script_text`。若队列要求其他资源语法，先核对站点规则。模拟回执不登记真实监控。已有调度确认、后续记录失败时，保留原作业号，只补核记录。
+
 ```json mcp=remote_submit_gaussian_pbs case=unbound_node
 {"server":"remote-cluster","tool":"remote_submit_gaussian_pbs","arguments":{"backend":"local","target":"cluster","workdir":"/path/to/project","input_file":"water.gjf","job_name":"water","module":"Gaussian/16.A03","resources":{"nodes":1,"ntasks":1,"cpus_per_task":1,"nprocshared":1,"walltime":"00:03:00","partition":"compute"},"authorization_ticket_path":"/path/to/ticket.yaml","dry_run":true}}
 ```

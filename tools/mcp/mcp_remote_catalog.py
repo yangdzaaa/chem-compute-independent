@@ -568,7 +568,7 @@ def gaussian_execution_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_submit_gaussian_pbs",
-            description="Preview a Gaussian PBS job with dry_run or submit once in an authorized, reserved task directory. Reconcile missing qsub receipts before retrying.",
+            description="Preview with dry_run or submit one Gaussian PBS job. One shared-memory host, cpus_per_task sets ppn, partition sets the queue. Walltime defaults to 00:10:00. Reconcile missing qsub receipts before retrying.",
             input_schema=object_schema(
                 {
                     "backend": {"type": "string"},

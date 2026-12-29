@@ -343,7 +343,8 @@ def test_gaussian_submission_once_across_scheduler_entries(router, scheduler):
                   resource_budget="max_nodes=1 max_ntasks=1 max_walltime=00:10:00", walltime_budget="00:10:00",
                   allowed_commands=["submit_slurm", "submit_pbs"], expected_artifacts=[],
                   stop_condition=f"Stop outside {task}")
-    args = dict(workdir=str(task), backend="remote", input_file="water.gjf", resources={"ntasks": 1},
+    args = dict(workdir=str(task), backend="remote", input_file="water.gjf",
+                resources={"ntasks": 1, "walltime": "00:10:00"},
                 authorization_ticket_path=ticket["ticket_path"])
     route = f"remote_submit_gaussian_{scheduler}"
     no_input = call(CLUSTER, route, **args)
