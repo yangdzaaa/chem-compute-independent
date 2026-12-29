@@ -1668,7 +1668,122 @@ For VASP live parsing, batches can resume with `incremental=true` and `persisten
 }
 ```
 
+## Preview a fixed-frame batch before submission
+
+Call `chem_compute_campaign_evidence_matrix` on `compute` with `tasks=[]` and
+`efficiency.budget`. This local preview neither submits work nor modifies a lease.
+Supply one demand ID per consumer. Use the SHA-256 of the exact input frame
+(atom order, coordinates and cell), the engine and version, full method including
+basis, potentials and numerical settings, environment including solvent and
+boundary conditions, constraints, charge and spin multiplicity. For more complex
+spin initialization include the settings in the method identity. Use explicit
+“none” or “gas” only when established. Separate methods or frames need separate
+items. A stage list requests independent counts on that frame. When a downstream
+stage needs optimized coordinates, replan using the actual final frame before
+considering reuse. Do not claim chemical equivalence from a formula or filename.
+
+```json mcp=chem_compute_campaign_evidence_matrix case=budget-shared
+{
+  "tasks": [],
+  "efficiency": {
+    "budget": {
+      "defaults": {"engine":"orca","version":"6.0","method":"PBE0/def2-SVP TightSCF","environment":"gas","constraints":"none","charge":0,"multiplicity":1},
+      "items": [
+        {"id":"A","structure_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","stages":["optimization","single_point","vibration"]},
+        {"id":"ref-A","role":"reference","structure_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","stages":["single_point"]},
+        {"id":"ref-B","role":"reference","structure_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","stages":["single_point"]}
+      ],
+      "rates": {"currency":"CNY","source_ref":"illustrative quote","minor_per_stage":{"optimization":100,"single_point":20,"vibration":300}}
+    }
+  }
+}
+```
+
+This synthetic quote gives five demands and four unique jobs, including one
+shared reference. The estimate is 440 fen. Use documented per-stage prices in
+the currency's minor unit. An absent price leaves the affected total unknown.
+Put the previous `items` and their own `defaults` in `previous` to see added,
+removed and retained jobs at the same rates. A solvent replacement can leave
+`net_change` at zero while all changed jobs incur a new cost. Use `added`
+for the new work relative to that plan and `required` for all work still
+without verified results. A retained plan never counts as a completed job.
+
+Review `details` with `offset` and `detail_limit` (default 20, maximum 200).
+New jobs appear first with `unit_fee_minor` and `required_fee_minor`. Review
+`removed_details` using `next_removed_offset` separately. Use `detail_limit=0`
+for counts and prices alone. Each job lists up to ten consumer IDs.
+To estimate savings, supply one current
+review per key in `receipts` with `key`, `structure_sha256`, `result_id`,
+`source_ref`, `accepted`, `integrity_passed`, `artifact_sha256` and independently
+rechecked `observed_sha256`. Only a matching accepted result with verified
+integrity and no withdrawal reduces the count. The preview checks supplied
+evidence and does not open artifacts. For `partial`, inspect `errors` and
+`next_error_offset`, repair ambiguous IDs or evidence and rerun. Counts for
+valid items alone do not establish a full budget. Before actual execution,
+reconcile pending jobs separately against the project and scheduler.
+
+Before estimating a run from a node snapshot, distinguish the nominal
+`node_class` from `effective_cpus` after reservations and
+`schedulable_idle_cpus` at observation time. Null values remain unverified.
+Never subtract reservations twice. In this fixture the first node has no
+available CPU, the middle two match running work, and only the last has 20
+available CPUs. Recheck the current queue and lease before acting.
+
+```json mcp=chem_compute_campaign_evaluate_resource_policy case=budget-capacity
+{
+  "policy":{"only_idle_nodes":true,"avoid_nodes_with_running_jobs":true},
+  "nodes":[
+    {"node":"cpu01","state":"idle","cpus":24,"effective_cpus":20,"schedulable_idle_cpus":0},
+    {"node":"cpu02","state":"idle","cpus":24},
+    {"node":"cpu03","state":"idle","cpus":24},
+    {"node":"cpu04","state":"idle","cpus":24,"effective_cpus":20,"schedulable_idle_cpus":20}
+  ],
+  "active_jobs":[{"JobState":"RUNNING","NodeList":"cpu[02-03]"}]
+}
+```
+
 ## Reconcile interrupted work and count costs
+
+An uncertain submission takes precedence over a prepared stage or a monitor
+hint. Check `chem_compute_campaign_idempotency_check` against the supplied
+task, ledger and active jobs before considering a replacement. A clear result
+covers only that input snapshot and grants no authority. This example must
+block even though the ledger still says prepared.
+
+```json mcp=chem_compute_campaign_idempotency_check case=budget-pending
+{"task":{"task_id":"calc-A","workdir":"/batch/A"},"ledger_tasks":[{"task_id":"calc-A","state":"PREPARED","submission_uncertain":true}]}
+```
+
+Use `chem_compute_project_reconcile` first if a dispatch reply was lost. A
+different owner, start time for an established allocation, or conflicting
+numeric raw job ID requires independent verification before using the cost,
+reading that job's logs or retrying. The raw scheduler observation remains
+available for investigation. A verified new allocation must have its own
+cost evidence. A new lease never changes earlier execution records.
+For an offline history binding conflict, the matrix blocks the aggregate.
+Inspect `history_diagnostics.unaffected` separately and correct the conflicting
+receipts (first 20 IDs shown) before publishing a historical snapshot.
+Clipped states do not close a cost window. An explicit nonzero exit status
+or signal contradicts a successful result even on a completed allocation.
+Keep its measured cost and investigate the exit before claiming success.
+
+For remote project collection, request full receipts. After a partial copy,
+repeat collection for the original file set. Verified local files are reused.
+Supply the full native receipts in one attempt's `collection_receipt` array
+to `chem_compute_campaign_evidence_matrix` with `efficiency={}`. Use only
+events with the same calculation, job, target and directory. Duplicate event
+IDs count once. `transfer_bytes_bounds` and `transfer_s_bounds` cover verified
+payload bytes and copy time, with unknown upper bounds for per-call evidence.
+Discarded fragments, protocol overhead and missing calls remain unmeasured.
+
+When recording recovery, state the modified inputs explicitly. A change to
+the medium or spin changes the scientific comparison. Replan with the
+replacement settings even if the job count stays constant. A false change
+flag alone never establishes reuse.
+
+```json mcp=chem_compute_campaign_record_recovery_lineage case=budget-medium
+{"parent_task":{"task_id":"A"},"recovery_task":{"task_id":"B"},"changed_parameters":{"environment":"CPCM(water)"}}
+```
 
 When a worker exits, check its heartbeat, the recorded job and the scheduler separately. Resume monitoring through the existing monitor. Reconcile unknown dispatches against the recorded work directory, input hashes and job ID before dispatching any remaining batch items. Preserve accepted receipts on local record failures and never replay uncertain mutations.
 

@@ -933,8 +933,6 @@ def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
     terminal = record.get("scheduler_terminal_confirmed") or record.get("local_terminal_confirmed")
     if pending and terminal and stage in {"submitted", "running", "completed"} and next_action != "done":
         next_action = "collect"
-    if record.get("submission_uncertain"):
-        next_action = "reconcile"
     context = record.get("context") or {}
     if context.get("aimd_run_id") and next_action != "done":
         observation = record.get("last_observation") or {}
@@ -943,6 +941,8 @@ def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
                        else observation.get("next_action") or "monitor")
     if context.get("openmm_seeds") and next_action != "done":
         next_action = "monitor"
+    if record.get("submission_uncertain"):
+        next_action = "reconcile"
     preparation = record.get("preparation_plan") or {}
     native_check = preparation.get("check")
     observations = preparation.get("source_input_observations") or {}
@@ -2089,6 +2089,8 @@ def _same_submission_request(arguments: JsonDict, record: JsonDict) -> bool:
         if key in requested and requested[key] is not None and requested[key] != context.get(key):
             return False
     jobs = {str(job) for job in record.get("job_ids") or []}
+    if requested.get("job_id") is not None and {str(requested["job_id"])} != jobs:
+        return False
     requested_jobs = requested.get("job_ids") or (
         [requested["job_id"]] if requested.get("job_id") else []
     )

@@ -1,5 +1,6 @@
 """Observed attempt costs, with explicit open cohorts and independent labels."""
 
+import re
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from fractions import Fraction
@@ -562,6 +563,16 @@ def _accounting_epoch(row: Mapping[str, object]) -> str | None:
     return native or normalized
 
 
+def _accounting_state(job):
+    """Only complete Slurm states close a billing window."""
+    raw = str(job.get("JobState") or "").strip().upper()
+    if re.fullmatch(r"CANCELLED BY [0-9]+", raw):
+        return "CANCELLED"
+    if raw == "OOM":
+        return "OUT_OF_MEMORY"
+    return raw if raw in ACTIVE_STATES or raw in FAILED_STATES or raw == "COMPLETED" else "UNKNOWN"
+
+
 def _scheduler_observation(job):
     """Resolve cumulative accounting snapshots to one as-of receipt for an allocation."""
     if not isinstance(job, dict) or "accounting_observations" not in job:
@@ -610,34 +621,87 @@ def _scheduler_observation(job):
 
 def _identity_mismatch(row: Mapping[str, object], *receipts: Mapping[str, object]) -> bool:
     """An embedded result may omit outer bindings but cannot contradict them."""
-    for keys in (("task_id",), ("target",), ("job_id", "JobId"), ("remote_workdir", "WorkDir")):
+    records = (row, *receipts)
+    job_ids = [str(r[k]) for r in records for k in ("job_id", "JobId", "JobID") if r.get(k) is not None]
+    # An array element has a separate numeric allocation number. Ordinary
+    # numeric jobs must agree with sacct's raw ID, including in older exports.
+    raw_ids = [str(r[k]) for r in records for k in ("JobIdRaw", "JobIDRaw") if r.get(k) is not None]
+    if job_ids and job_ids[0].isdecimal():
+        raw_ids.extend(job_ids)
+    owners = [str(r[k]).split("(", 1)[0] for r in records for k in ("User", "UserId", "owner") if r.get(k)]
+    if any(len(set(values)) > 1 for values in (job_ids, raw_ids, owners)):
+        return True
+    for keys in (
+        ("task_id",), ("target",), ("calculation_id",), ("remote_workdir", "WorkDir"),
+        ("Cluster", "cluster"), ("SLUID", "sluid"), ("OriginalSLUID", "original_sluid"),
+    ):
         values = [
-            record[key] for record in (row, *receipts) for key in keys if record.get(key) is not None
+            record[key] for record in records for key in keys if record.get(key) is not None
         ]
-        if "job_id" in keys:
-            values = [str(value) for value in values]
         if any(value != values[0] for value in values[1:]):
             return True
     return False
 
 
-def _resource_receipts(row, bind):
-    transfer = row.pop("collection_receipt", None)
-    if transfer is not None:
+def _collection_cost(row, scheduler, receipt, bind):
+    sequence = isinstance(receipt, list)
+    calls = receipt if sequence else [receipt]
+    evidence = [row, scheduler]
+    summaries = []
+    if not calls:
+        raise ValueError("collection_receipt_cost_identity_mismatch")
+    for transfer in calls:
         if not isinstance(transfer, dict):
             raise ValueError("collection_receipt_cost_identity_mismatch")
         result = transfer.get("result", transfer)
+        native = transfer.get("status") in {"collected", "partial"}
         if (
             not row.get("task_id")
             or transfer.get("task_id") != row["task_id"]
-            or transfer.get("status") not in {"ok", "completed"}
+            or (not native and transfer.get("status") not in {"ok", "completed"})
             or not isinstance(result, dict)
             or not isinstance(result.get("transfer_summary"), dict)
-            or _identity_mismatch(row, transfer, result, result["transfer_summary"])
+            or (native and (
+                result.get("collect_executed") is not True
+                or result.get("integrity_passed") is not True
+                or result["transfer_summary"].get("scope") != "verified_payload_this_call"
+            ))
         ):
             raise ValueError("collection_receipt_cost_identity_mismatch")
-        bind("remote_workdir", result.get("remote_workdir"))
-        _transfer_cost(result["transfer_summary"], bind)
+        summary = result["transfer_summary"]
+        evidence.extend((transfer, result, summary))
+        if sequence:
+            if (
+                not native
+                or any(not isinstance(transfer.get(k), str) or not transfer[k].strip()
+                       for k in ("event_id", "calculation_id"))
+                or any(not summary.get(k) for k in ("target", "remote_workdir", "job_id"))
+                or type(summary.get("transferred_bytes")) is not int or summary["transferred_bytes"] < 0
+                or not _number(summary.get("transfer_seconds")) or summary["transfer_seconds"] < 0
+            ):
+                raise ValueError("collection_receipt_cost_identity_mismatch")
+            summaries.append(dict(
+                event_id=transfer["event_id"], status=transfer["status"], output_identity=result.get("output_identity"),
+                transferred_bytes=summary["transferred_bytes"], transfer_seconds=summary["transfer_seconds"],
+            ))
+    if _identity_mismatch(*evidence) or len({
+        epoch for record in evidence if (epoch := _accounting_epoch(record)) is not None
+    }) > 1:
+        raise ValueError("collection_receipt_cost_identity_mismatch")
+    for record in evidence:
+        bind("remote_workdir", record.get("remote_workdir"))
+    if sequence:
+        unique = _unique(summaries, ("event_id",))
+        bind("transfer_s_lower", _stats(unique, "transfer_seconds")["sum"])
+        bind("transfer_bytes_lower", _stats(unique, "transferred_bytes")["sum"])
+    else:
+        _transfer_cost(summary, bind)
+
+
+def _resource_receipts(row, bind, scheduler):
+    transfer = row.pop("collection_receipt", None)
+    if transfer is not None:
+        _collection_cost(row, scheduler, transfer, bind)
     mlip = row.pop("mlip_receipt", None)
     if mlip is not None:
         if not isinstance(mlip, dict):
@@ -686,6 +750,7 @@ def _resource_receipts(row, bind):
 
 
 def _transfer_cost(summary, bind):
+    lower_bound = summary.get("scope") == "verified_payload_this_call"
     for metric, field in (
         ("transfer_s", "transfer_seconds"),
         ("transfer_bytes", "transferred_bytes"),
@@ -693,7 +758,7 @@ def _transfer_cost(summary, bind):
         ("repeated_bytes", "repeated_bytes"),
         ("transfer_retries", "transfer_retries"),
     ):
-        bind(metric, summary.get(field))
+        bind(metric + "_lower" if lower_bound else metric, summary.get(field))
 
 
 def observed_attempt(task):
@@ -702,6 +767,7 @@ def observed_attempt(task):
     if "cost_only" in row and type(row["cost_only"]) is not bool:
         raise ValueError("cost_only_must_be_boolean")
     row.pop("_verified_allocation_epoch", None)
+    row.pop("_exit_conflict", None)
     row.pop("_allocation_share_basis", None)
     if row.get("acceptance_withdrawn") is True and (
         not isinstance(row.get("withdrawal_source_ref"), str)
@@ -721,13 +787,35 @@ def observed_attempt(task):
             raise ValueError(f"receipt_conflict:{key}")
         row[key] = value
 
+    scheduler = _scheduler_observation(row.get("scheduler_receipt"))
+    if "scheduler_receipt" in row and not isinstance(scheduler, dict):
+        raise ValueError("scheduler_receipt_mismatch")
     if "task_record" in row:
         record = row.pop("task_record")
         if not isinstance(record, dict) or not record.get("task_id"):
             raise ValueError("invalid_task_record")
-        for key in ("task_id", "job_id", "remote_workdir", "target", "engine", "state"):
+        for key in ("task_id", "job_id", "remote_workdir", "target", "engine", "state", "calculation_id"):
             bind(key, record.get(key))
-    _resource_receipts(row, bind)
+        identity = record.get("scheduler_identity") or record.get("historical_job") or {}
+        context = record.get("context") or {}
+        if not isinstance(identity, dict) or not isinstance(context, dict):
+            raise ValueError("invalid_task_record")
+        if scheduler:
+            jobs = record.get("job_ids")
+            if jobs and (not isinstance(jobs, list) or str(scheduler.get("JobId")) not in map(str, jobs)):
+                raise ValueError("scheduler_receipt_mismatch")
+            # Only the scheduler identity's workdir is remote. The task context
+            # can independently record a local workdir for retrieved files.
+            remote = {**identity, "WorkDir": identity.get("workdir", identity.get("WorkDir"))}
+            if _identity_mismatch(row, scheduler, context, identity, remote):
+                raise ValueError("scheduler_receipt_mismatch")
+            for key in ("remote_workdir", "target", "engine"):
+                bind(key, context.get(key))
+            bind("remote_workdir", remote.get("WorkDir"))
+            bind("target", remote.get("target"))
+            if not row.get("job_id") and isinstance(jobs, list) and len(jobs) == 1:
+                bind("job_id", str(jobs[0]))
+    _resource_receipts(row, bind, scheduler or {})
     if "analysis_receipt" in row:
         receipt = row.pop("analysis_receipt")
         if (
@@ -749,7 +837,7 @@ def observed_attempt(task):
             or not isinstance(analysis, dict)
             or not isinstance(nested.get("transfer_summary", {}), dict)
             or _identity_mismatch(
-                row, receipt, analysis, collection, nested, nested.get("transfer_summary", {})
+                row, scheduler or {}, receipt, analysis, collection, nested, nested.get("transfer_summary", {})
             )
         ):
             raise ValueError("analysis_receipt_mismatch")
@@ -778,7 +866,8 @@ def observed_attempt(task):
                 bind("scf_iterations", sum(totals))
     segmented = False
     if "scheduler_receipt" in row:
-        job = _scheduler_observation(row.pop("scheduler_receipt"))
+        row.pop("scheduler_receipt")
+        job = scheduler
         if (
             not isinstance(job, dict)
             or job.get("record_scope") == "step"
@@ -791,7 +880,15 @@ def observed_attempt(task):
             or job.get("WorkDir") != row["remote_workdir"]
         ):
             raise ValueError("scheduler_receipt_mismatch")
-        state = (str(job.get("JobState") or "").strip().upper() or "UNKNOWN").split()[0].rstrip("+")
+        state = _accounting_state(job)
+        # Preserve terminal accounting independently of a nonzero exit status
+        # or terminating signal. Old exports may omit exit fields altogether.
+        exit_conflict = any(
+            job.get(field) is not None and str(job[field]).strip() not in {"0", "0:0"}
+            for field in ("ExitCode", "DerivedExitCode")
+        )
+        if exit_conflict:
+            row["_exit_conflict"] = True
         bind("target", job.get("target"))
         bind("hardware", job.get("hardware"))
         bind("accounting_source_ref", job.get("source_ref"))
@@ -808,7 +905,7 @@ def observed_attempt(task):
         bind("scheduler_accepted", True)
         accepted = row.get("accepted") if row.get("acceptance_withdrawn") is not True else None
         local_failed = str(row.get("state") or "").strip().upper() in FAILED_STATES
-        if ((state != "COMPLETED" or local_failed) and accepted is True) or (
+        if ((state != "COMPLETED" or local_failed or exit_conflict) and accepted is True) or (
             state in OPEN_STATES and accepted is not None
         ):
             raise ValueError("receipt_outcome_conflict")
@@ -1443,7 +1540,12 @@ def _is_preview(task: dict[str, object]) -> bool:
 
 
 def evaluate_efficiency(tasks, options):
+    from .budget import preview_budget
     from .historical_cost import history, recoveries
+
+    planned = {"budget": preview_budget(options["budget"])} if "budget" in options else {}
+    if not tasks and planned and len(options) == 1:
+        return planned
 
     rows = _unique(
         (observed_attempt(t) for t in tasks if not _is_preview(t)), ("system_id", "attempt")
@@ -1562,6 +1664,7 @@ def evaluate_efficiency(tasks, options):
         selected["focused_attempts"] = focused
     return {
         "version": "observed-cost.v2",
+        **planned,
         "report_boundary": {
             "scope": "supplied task attempts and explicit receipts",
             "summary_rows": len(rows),
@@ -1598,6 +1701,8 @@ def evaluate_efficiency(tasks, options):
         ],
         "queue_per_system": {k: _stats(queue_totals, k) for k in ("queue_count", "queue_s")},
         "queue_s_bounds": queue_bounds,
+        "transfer_bytes_bounds": _cost_bounds(rows, "transfer_bytes", closed and not gaps),
+        "transfer_s_bounds": _cost_bounds(rows, "transfer_s", closed and not gaps),
         "queue_history": [
             {"system_id": r["system_id"], "attempt": r["attempt"], "episodes": r["queue_episodes"]}
             for r in rows

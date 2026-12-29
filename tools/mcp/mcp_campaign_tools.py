@@ -139,20 +139,41 @@ def chem_compute_campaign_evaluate_resource_policy(arguments: JsonDict) -> JsonD
     nodes = [dict(node) for node in arguments.get("nodes") or []]
     active_jobs = [dict(job) for job in arguments.get("active_jobs") or []]
     policy = dict(arguments.get("policy") or {})
-    allowed_classes = {
-        int(value)
-        for value in policy.get("allowed_node_classes") or []
-        if str(value).strip().isdigit()
-    }
-    avoid_regex = optional_string(policy.get("avoid_job_name_regex"))
-    avoid_pattern = re.compile(avoid_regex, flags=re.I) if avoid_regex else None
-    avoided_nodes = nodes_with_matching_jobs(active_jobs, avoid_pattern)
+    def cpu_class(value):
+        text = str(value).strip()
+        return int(text) if text.isascii() and text.isdecimal() and len(text) <= 9 else 0
+
+    classes = policy.get("allowed_node_classes", [])
+    try:
+        if not isinstance(classes, list) or not all(map(cpu_class, classes)):
+            raise ValueError("invalid_node_classes")
+        allowed_classes = set(map(cpu_class, classes))
+        avoid_regex = optional_string(policy.get("avoid_job_name_regex"))
+        avoid_pattern = re.compile(avoid_regex, flags=re.I) if avoid_regex else None
+        avoided_nodes = nodes_with_matching_jobs(
+            active_jobs, avoid_pattern, require_location=bool(policy.get("avoid_nodes_with_running_jobs"))
+        )
+    except (ValueError, re.error) as exc:
+        return {"status": "BLOCK", "eligible_nodes": [], "rejected_nodes": [],
+                "blockers": [str(exc)], "can_promote_to_success": False}
     eligible: list[JsonDict] = []
     rejected: list[JsonDict] = []
     for node in nodes:
         reasons: list[str] = []
-        node_name = str(node.get("node") or "")
-        node_class = int(node.get("node_class") or node.get("cpus") or 0)
+        node_name = str(node.get("node") or "").strip()
+        node_class = cpu_class(node.get("cpus") if node.get("node_class") is None else node["node_class"])
+        if not node_name or not node_class:
+            reasons.append("invalid_node_identity_or_class")
+        effective = node.get("effective_cpus")
+        idle = node.get("schedulable_idle_cpus")
+        capacity = node_class if effective is None else effective
+        if type(capacity) is not int or not 0 < capacity <= node_class:
+            reasons.append("invalid_effective_cpus")
+        elif idle is not None:
+            if type(idle) is not int or not 0 < idle <= capacity:
+                reasons.append("no_verified_idle_cpus")
+            elif policy.get("require_full_node_eligible", True) and idle < capacity:
+                reasons.append("not_fully_schedulable")
         if allowed_classes and node_class not in allowed_classes:
             reasons.append("node_class_not_allowed")
         if policy.get("only_idle_nodes") and str(node.get("state") or "").strip().lower() != "idle":
@@ -167,6 +188,8 @@ def chem_compute_campaign_evaluate_resource_policy(arguments: JsonDict) -> JsonD
         row = {
             "node": node_name,
             "node_class": node_class or None,
+            "effective_cpus": effective,
+            "schedulable_idle_cpus": idle,
             "eligible_partitions": node.get("eligible_partitions") or node.get("partitions") or [],
             "evidence": {
                 "source_node": node,
@@ -187,15 +210,35 @@ def chem_compute_campaign_evaluate_resource_policy(arguments: JsonDict) -> JsonD
 
 
 def nodes_with_matching_jobs(
-    jobs: list[JsonDict], pattern: re.Pattern[str] | None
+    jobs: list[JsonDict], pattern: re.Pattern[str] | None, *, require_location: bool = False
 ) -> dict[str, list[JsonDict]]:
+    from servers.remote_cluster import expand_sinfo_nodelist, split_slurm_nodelist
+
     matched: dict[str, list[JsonDict]] = {}
     for job in jobs:
-        if str(job.get("state") or "").upper() not in {"RUNNING", "CONFIGURING"}:
+        state = str(job.get("state") or job.get("JobState") or job.get("State") or "").strip().upper()
+        if state not in {"RUNNING", "CONFIGURING", "COMPLETING", "SUSPENDED", "R", "CF", "CG", "S"}:
             continue
-        if pattern is not None and not pattern.search(str(job.get("name") or "")):
+        name = str(job.get("name") or job.get("JobName") or "")
+        if pattern is not None and not pattern.search(name):
             continue
-        for node in re.findall(r"[A-Za-z]+[0-9]+|master", str(job.get("reason") or "")):
+        hosts = str(job.get("NodeList") or job.get("nodelist") or job.get("reason") or "").strip()
+        nodes: set[str] = set()
+        for part in split_slurm_nodelist(hosts):
+            # Bound expansion of caller-supplied ranges before allocating the host list.
+            if "[" in part and re.search(r"\d{10}", part):
+                raise ValueError("node_range_too_large")
+            ranges = re.findall(r"(\d+)-(\d+)", part) if "[" in part else []
+            if sum(
+                abs(int(end) - int(start)) + 1 for start, end in ranges
+            ) > 65536:
+                raise ValueError("node_range_too_large")
+            nodes.update(expand_sinfo_nodelist(part))
+        if not nodes or any(not re.fullmatch(r"[a-zA-Z0-9_.-]+", host) for host in nodes):
+            if require_location:
+                raise ValueError("active_job_location_unknown")
+            continue
+        for node in nodes:
             matched.setdefault(node, []).append(job)
     return matched
 
@@ -206,13 +249,22 @@ def chem_compute_campaign_idempotency_check(arguments: JsonDict) -> JsonDict:
     from chem_compute_ops.remote_slurm_monitor import confirmed_slurm_state
 
     task = dict(arguments.get("task") or {})
-    unknown = None
+    unknown = task if task.get("submission_uncertain") or task.get("scheduler_identity_verified") is False else None
     for source in ("active_jobs", "ledger_tasks"):
         for job in arguments.get(source) or []:
             if not campaign_job_matches_task(job, task):
                 continue
+            if job.get("submission_uncertain") or job.get("scheduler_identity_verified") is False:
+                unknown = unknown or job
+                continue
             state = confirmed_slurm_state(job)
             if state in SLURM_TERMINAL_STATES or state == "PREEMPTED":
+                # A stale terminal field cannot clear a separate active observation.
+                if any(
+                    confirmed_slurm_state({"state": job[key], "Requeue": job.get("Requeue")}) != state
+                    for key in ("JobState", "State", "state") if job.get(key)
+                ):
+                    unknown = unknown or job
                 continue
             if state == "UNKNOWN":
                 raw = str(job.get("JobState") or job.get("State") or job.get("state") or "").strip().upper()
@@ -251,12 +303,18 @@ def chem_compute_campaign_idempotency_check(arguments: JsonDict) -> JsonDict:
 
 
 def campaign_job_matches_task(job: JsonDict, task: JsonDict) -> bool:
-    for key in ("task_id", "workdir", "input_hash"):
+    for key in ("task_id", "input_hash"):
         value = optional_string(task.get(key))
         if value and value == optional_string(job.get(key)):
             return True
-    workdir = optional_string(task.get("workdir"))
-    if workdir and workdir == optional_string(job.get("WorkDir")):
+    def directories(row: JsonDict) -> set[str]:
+        return {
+            path.rstrip("/") or "/"
+            for key in ("remote_workdir", "workdir", "WorkDir")
+            if (path := optional_string(row.get(key)))
+        }
+
+    if directories(task) & directories(job):
         return True
     job_name = optional_string(task.get("job_name")) or optional_string(task.get("task_id"))
     return bool(job_name and any(
@@ -530,8 +588,17 @@ def chem_compute_campaign_record_recovery_lineage(arguments: JsonDict) -> JsonDi
     parent = dict(arguments.get("parent_task") or {})
     recovery = dict(arguments.get("recovery_task") or {})
     changed = dict(arguments.get("changed_parameters") or {})
-    chemistry_keys = {"charge", "multiplicity", "geometry", "coordinates", "functional", "basis"}
-    scientific_changed = any(key.lower() in chemistry_keys for key in changed)
+    chemistry_keys = {
+        "charge", "multiplicity", "spin", "geometry", "coordinates", "structure_sha256",
+        "functional", "basis", "method", "environment", "solvent", "constraints",
+        "engine", "version", "cell", "pseudopotential",
+    }
+    scientific_changed = any(
+        key.rsplit(".", 1)[-1].lower() in chemistry_keys for key in changed
+    ) or any(
+        key in parent and key in recovery and parent[key] != recovery[key]
+        for key in chemistry_keys
+    )
     return {
         "status": "ok",
         "parent_task_id": parent.get("task_id"),
@@ -542,7 +609,8 @@ def chem_compute_campaign_record_recovery_lineage(arguments: JsonDict) -> JsonDi
         "lineage": {
             "supersedes": parent.get("task_id"),
             "recovery": recovery.get("task_id"),
-            "same_workdir": parent.get("workdir") == recovery.get("workdir"),
+            "same_workdir": bool(optional_string(parent.get("workdir")))
+            and parent["workdir"] == recovery.get("workdir"),
         },
         "can_promote_to_success": False,
     }
@@ -666,7 +734,15 @@ def compare_trigger(actual: Any, trigger: JsonDict) -> bool:
     return False
 
 
+def campaign_budget_schema() -> JsonDict:
+    from chem_compute_campaign.budget import budget_schema
+
+    return budget_schema()
+
+
 def chem_compute_campaign_evidence_matrix(arguments: JsonDict) -> JsonDict:
+    from chem_compute_campaign.historical_cost import HistoricalBindingError
+
     rows: list[JsonDict] = []
     for task in [dict(item) for item in arguments.get("tasks") or []]:
         gate = dict(task.get("gate") or {})
@@ -685,6 +761,8 @@ def chem_compute_campaign_evidence_matrix(arguments: JsonDict) -> JsonDict:
             from chem_compute_campaign.result_cost import evaluate_efficiency
 
             result["efficiency"] = evaluate_efficiency(arguments.get("tasks", []), arguments["efficiency"])
+            if result["efficiency"].get("budget", {}).get("status") == "partial":
+                result["status"] = "partial"
         if "paired" in arguments:
             from chem_compute_campaign.paired_screening import evaluate_pairs
 
@@ -699,6 +777,8 @@ def chem_compute_campaign_evidence_matrix(arguments: JsonDict) -> JsonDict:
             result["validation"] = validate_predictions(arguments["validation"])
     except (KeyError, ValueError, TypeError) as exc:
         result.update(status="BLOCK", blockers=["invalid_evaluation_input"], reason=str(exc))
+        if isinstance(exc, HistoricalBindingError):
+            result["history_diagnostics"] = exc.diagnostics
     return result
 
 
