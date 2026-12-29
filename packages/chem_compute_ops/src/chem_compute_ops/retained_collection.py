@@ -15,7 +15,7 @@ from chem_compute_core.execution_mode import (
     normalize_execution_mode,
 )
 
-from chem_compute_ops.output_identity import collected_file_identity
+from chem_compute_ops.output_identity import collected_file_identity, verify_collection_file_claims
 from chem_compute_ops.project_authorization import (
     AuthorizationTicketRootPolicyError,
     assert_no_reparse_path,
@@ -83,6 +83,13 @@ def _relative_path(project: Any, value: Any, *, allow_root: bool=False, check_fi
 
 
 def _canonical_collection(project: Any, binding: Any) -> Any:
+    # The private v1 schema stores exactly one representation of each fact.
+    # Never silently discard conflicting aliases while reconstructing a receipt.
+    if set(binding) != {
+        "version", "project_root_sha256", "task_id", "calculation_id", "target",
+        "remote_workdir", "directory_relative", "expected", "artifacts",
+    }:
+        raise ValueError("retained_vasp_collection_manifest_invalid")
     directory = _relative_path(project, binding.get("directory_relative"), allow_root=True)
     if not directory.is_dir():
         raise ValueError("retained_vasp_collection_directory_missing")
@@ -99,7 +106,9 @@ def _canonical_collection(project: Any, binding: Any) -> Any:
         raise ValueError("retained_vasp_collection_manifest_invalid")
     artifacts = []
     for item in entries:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or set(item) != {
+            "name", "relative_path", "sha256", "remote_sha256", "bytes",
+        }:
             raise ValueError("retained_vasp_collection_manifest_invalid")
         name = item.get("name")
         digest = item.get("sha256")
@@ -140,8 +149,25 @@ def _canonical_collection(project: Any, binding: Any) -> Any:
         "remote_workdir": binding.get("remote_workdir"),
         "hash_verification": "sha256",
     }
-    collected_file_identity(collection, project_root=project)
     return directory, collection
+
+
+def _check_output_version(
+    claimed: object, identity: dict[str, dict[str, Any]], *, project: Path,
+    directory: Path, remote_workdir: str, complete: bool,
+) -> None:
+    if not isinstance(claimed, dict) or (complete and claimed.keys() != identity.keys()):
+        raise ValueError("output_collection_incomplete")
+    for name, item in claimed.items():
+        if name not in identity or not isinstance(item, dict) or item.get("name", name) != name:
+            raise ValueError("output_manifest_name_invalid")
+        if not item.get("sha256"):
+            raise ValueError("output_manifest_hash_mismatch")
+        verify_collection_file_claims(
+            {"name": name, "local_path": str(directory / name), **item},
+            project_root=project, local_dir=directory, remote_workdir=remote_workdir,
+            sha256=identity[name]["sha256"], size=identity[name]["bytes"],
+        )
 
 
 def retain_vasp_collection(
@@ -178,45 +204,72 @@ def retain_vasp_collection(
     context = record.get("context", {})
     if not isinstance(context.get("target"), str) or not context["target"].strip():
         return old
+    scope = {
+        "project_root_sha256": hashlib.sha256(str(project).encode()).hexdigest(),
+        "task_id": record["task_id"],
+        "calculation_id": record["calculation_id"],
+        "target": context["target"],
+    }
+    if any(key in collection and collection[key] != value for key, value in scope.items()):
+        raise ValueError("retained_vasp_collection_binding_mismatch")
     expected = collection.get("expected")
     entries = collection.get("artifacts")
-    if collection.get("missing") != [] or not isinstance(entries, list):
+    if (collection.get("missing") != [] or not isinstance(entries, list)
+            or not entries or len(entries) > 1024 or not isinstance(expected, list)
+            or len(entries) != len(expected)):
         raise ValueError("retained_vasp_collection_incomplete")
+    if any(not isinstance(item, dict) or not item.get("remote_sha256") for item in entries):
+        raise ValueError("retained_vasp_collection_manifest_invalid")
     if (
         not isinstance(context.get("remote_workdir"), str)
         or not context["remote_workdir"].startswith("/")
+        or ".." in PurePosixPath(context["remote_workdir"]).parts
         or collection.get("remote_workdir") != context.get("remote_workdir")
     ):
         raise ValueError("retained_vasp_collection_remote_mismatch")
     raw_directory = Path(str(collection.get("local_dir") or ""))
+    if not raw_directory.is_absolute():
+        raw_directory = project / raw_directory
+    if not collection.get("local_dir") or ".." in raw_directory.parts:
+        raise ValueError("retained_vasp_collection_path_invalid")
     assert_no_reparse_path(project, raw_directory)
     directory = raw_directory.resolve()
-    if not raw_directory.is_absolute() or not directory.is_relative_to(project):
+    if not directory.is_relative_to(project):
         raise ValueError("retained_vasp_collection_path_invalid")
     identity = collected_file_identity(collection, project_root=project)
     binding = {
         "version": _VERSION,
-        "project_root_sha256": hashlib.sha256(str(project).encode()).hexdigest(),
-        "task_id": record["task_id"],
-        "calculation_id": record["calculation_id"],
-        "target": context.get("target"),
+        **scope,
         "remote_workdir": context.get("remote_workdir"),
         "directory_relative": directory.relative_to(project).as_posix(),
-        "expected": expected,
+        "expected": list(expected),
         "artifacts": [
             {
                 "name": item["name"],
-                "relative_path": Path(item.get("local_path") or item.get("path"))
-                .relative_to(project)
-                .as_posix(),
+                "relative_path": (directory / item["name"]).relative_to(project).as_posix(),
                 "sha256": identity[item["name"]]["sha256"],
-                "remote_sha256": item.get("remote_sha256"),
+                "remote_sha256": str(item.get("remote_sha256") or "").lower(),
                 "bytes": identity[item["name"]]["bytes"],
             }
             for item in entries
         ],
     }
     _canonical_collection(project, binding)
+    if "output_identity" in result:
+        try:
+            _check_output_version(
+                result["output_identity"], identity, project=project, directory=directory,
+                remote_workdir=context["remote_workdir"], complete=action == "collect",
+            )
+        except ValueError as exc:
+            if action != "collect":
+                raise
+            # Preserve independently verified files for recovery. Never use a
+            # conflicting active output version to rank or inherit an analysis.
+            result.update(output_identity={}, analysis_id=None, output_origin=None)
+            for target in (record, result):
+                target["status"] = "blocked"
+                target["blockers"] = [*(target.get("blockers") or []), str(exc)]
     return binding
 
 
@@ -238,11 +291,16 @@ def load_retained_vasp_collection(arguments: dict[str, Any]) -> Any:
         or context.get("engine") != "vasp"
         or binding.get("project_root_sha256") != hashlib.sha256(str(project).encode()).hexdigest()
         or binding.get("task_id") != record.get("task_id")
+        or binding.get("task_id") != (arguments.get("task_id") or arguments.get("task"))
+        or binding.get("calculation_id") != record.get("calculation_id")
         or binding.get("calculation_id") != _calculation_id(record)
         or not re.fullmatch(r"calculation\.[0-9a-f]{64}", str(binding.get("calculation_id")))
         or not isinstance(binding.get("target"), str)
         or not binding["target"].strip()
         or binding.get("target") != context.get("target")
+        or not isinstance(binding.get("remote_workdir"), str)
+        or not binding["remote_workdir"].startswith("/")
+        or ".." in PurePosixPath(binding["remote_workdir"]).parts
         or binding.get("remote_workdir") != context.get("remote_workdir")
         or any(
             arguments.get(key) is not None and arguments[key] != context.get(key)
@@ -280,6 +338,9 @@ def load_retained_vasp_collection(arguments: dict[str, Any]) -> Any:
         ):
             raise ValueError("retained_vasp_collection_scope_mismatch")
     directory, collection = _canonical_collection(project, binding)
+    # A reopen or a locked commit is a fresh trust boundary. Only creation
+    # already verified the same bytes while deriving the private binding.
+    collected_file_identity(collection, project_root=project)
     return directory, collection, binding
 
 
