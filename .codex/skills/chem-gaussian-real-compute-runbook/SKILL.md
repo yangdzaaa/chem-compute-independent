@@ -158,6 +158,8 @@ PBS 站点用下例校验本机输入、授权票据和资源。设置 `dry_run=
 
 以下仅用于本地预演，目录名与任务 ID 一致。准备含 `%nprocshared=1` 和 `%mem=512MB` 的水分子输入和有效预览票据。旧格式的 `%C` 提供空闲上限，无法确认保留核时，`node_strategy.cpu_availability` 显示 `unverified`。本例只保留 b。正式作业去掉所有 fixture，核对现场节点、分区、资源与授权。优先使用 `sufficient`，其含义仅为观测时可调度 CPU 足够。需要排队时显式传 `queue_allowed=true` 并核对 `queue_only`，仍不能超过单节点有效容量。
 
+选点时查看 `node_strategy.candidates[].partition_evidence`。明确没有可用分区的节点会被排除，允许排队也不例外。`unknown` 表示旧快照缺分区信息，提交前应重新探测。遇到 `scheduler_observation_failed` 先核对完整节点快照。项目单任务用 `ntasks` 表示总核数，避免传入无法写入脚本的节点绑定或冲突的核数和内存。同目录有未结束的任务或队列不完整时先对账。
+
 ```json mcp=remote_submit_canonical_gaussian_task case=cpu_preview
 {"server":"remote-cluster","tool":"remote_submit_canonical_gaussian_task","arguments":{"backend":"local","target":"cluster","workdir":"/path/to/water_opt_freq","input_file":"water.gjf","logical_task_id":"water_opt_freq","task_family":"opt_freq","authorization_ticket_path":"/path/to/ticket.yaml","authorized_nodes":["a","b"],"fixture_sinfo_stdout":"a|mixed|24|24/0/0/24|compute|none\nb|idle|24|0/24/0/24|compute|none\n","resources":{"cpus_per_task":1,"nprocshared":1,"mem":"1G","walltime":"00:03:00"},"dry_run":true,"background_monitor":false}}
 ```

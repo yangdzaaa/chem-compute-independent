@@ -38,6 +38,26 @@ def choose(engine, rows, **resources):
     )
 
 
+def test_gaussian_partition_evidence_and_snapshot_completeness():
+    legacy = host("a", 10000)
+    for key in ("eligible_partitions", "partitions", "partition_evidence"):
+        legacy.pop(key, None)
+    empty = dict(legacy, partitions=["compute"], eligible_partitions=[])
+    known = dict(legacy, node="z", eligible_partitions=["compute"])
+    assert choose("gaussian", [empty], partition="compute")["status"] == "blocked"
+    assert choose("gaussian", [legacy, empty])["status"] == "blocked"
+    assert choose("gaussian", [legacy], partition="compute")["node"] == "a"
+    result = choose("gaussian", [legacy, known], partition="compute")
+    assert result["node"] == "z"
+    assert [r["partition_evidence"] for r in result["candidates"]] == ["observed", "unknown"]
+    result = load_mcp_module("mcp_gaussian_resources").select_gaussian_submit_node(
+        dict(authorized_nodes=["z"], resources={"cpus_per_task": 8}, queue_allowed=True),
+        backend="remote", family="sp", target="test",
+        scheduler_snapshot=([known], [], {"node_complete": False}),
+    )
+    assert result["blockers"] == ["scheduler_observation_failed"]
+
+
 @pytest.mark.parametrize("engine", ["vasp", "gaussian"])
 @pytest.mark.parametrize("resources", [{"mem": "1024M"}, {"mem_per_cpu": "128M"}])
 def test_rejects_oversize_with_spare_cpus(engine, resources):

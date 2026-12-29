@@ -156,11 +156,11 @@ def select_gaussian_submit_node(
         arguments, backend, target
     )
     authorized = set(authorized_nodes)
-    if "node_status" in execution and not complete_remote_receipt(
+    if execution.get("node_complete") is False or ("node_status" in execution and not complete_remote_receipt(
         execution.get("node_status") or {}, allow_fixture=True, require_exit_code=False
-    ):
+    )):
         return {"status": "blocked", "blockers": ["scheduler_observation_failed"], "execution": execution}
-    from servers.remote_cluster import active_jobs_by_node
+    from servers.remote_cluster import active_jobs_by_node, node_partitions, submission_node_rows
 
     active_by_node = active_jobs_by_node(queue_rows, authorized)
     requested = resources.get("partition")
@@ -169,7 +169,7 @@ def select_gaussian_submit_node(
     candidates = []
     rejected_memory = {}
     queue_allowed = arguments.get("queue_allowed") is True or arguments.get("allow_pending") is True
-    for row in node_rows:
+    for row in submission_node_rows(node_rows):
         node = str(row.get("node") or "")
         if node not in authorized or (pinned and node != pinned):
             continue
@@ -188,12 +188,10 @@ def select_gaussian_submit_node(
             state_score = 3
         queue_penalty = active_by_node.get(node, 0)
         cpu_shortfall = max(0, int(resource_policy["min_cpus"]) - cpus)
-        eligible_partitions = [
-            str(partition)
-            for partition in (row.get("eligible_partitions") or row.get("partitions") or [])
-            if str(partition).strip()
-        ]
-        if partitions and eligible_partitions and partitions.isdisjoint(eligible_partitions):
+        eligible_partitions = node_partitions(row)
+        if eligible_partitions is not None and (
+            not eligible_partitions or (partitions and partitions.isdisjoint(eligible_partitions))
+        ):
             continue
         check = memory.check(row, requested_cpus or cpus)
         if check["memory_capacity"] == "insufficient":
@@ -212,7 +210,8 @@ def select_gaussian_submit_node(
                 "schedulable_idle_cpus": idle,
                 "cpu_availability": "queue_only" if pending else "unverified" if idle is None else "sufficient",
                 "pending_submission": pending,
-                "eligible_partitions": eligible_partitions,
+                "eligible_partitions": eligible_partitions or [],
+                "partition_evidence": "unknown" if eligible_partitions is None else "observed",
                 "active_jobs": queue_penalty,
                 "cpu_shortfall": cpu_shortfall,
                 "score": state_score * 10000 + queue_penalty * 1000 + cpu_shortfall * 500 - cpus,
@@ -263,7 +262,8 @@ def select_gaussian_submit_node(
     # Runtime defaults come from the first candidate, so order the returned list too.
     candidates.sort(key=lambda row: (
         row["pending_submission"], row["memory_capacity"] == "unknown",
-        row["cpu_availability"] == "unverified", row["score"], str(row["node"]),
+        row["cpu_availability"] == "unverified", row["partition_evidence"] == "unknown",
+        row["score"], str(row["node"]),
     ))
     selected = candidates[0]
     partition = select_gaussian_partition(arguments, selected, resource_policy)
@@ -296,12 +296,15 @@ def collect_gaussian_scheduler_snapshot(
         return handlers.submission_scheduler_fixture(arguments)
     if backend != "remote":
         return [], [], {"status": "missing_fixture"}
+    from servers.remote_cluster import submission_node_snapshot_complete
+
     node_payload = handlers.remote_node_status({"target": target})
     queue_payload = handlers.remote_slurm_queue({"target": target})
     return (
         list(node_payload.get("nodes") or []),
         list(queue_payload.get("jobs") or []),
         {"node_status": node_payload.get("execution"), "queue": queue_payload.get("execution"),
+         "node_complete": submission_node_snapshot_complete(node_payload),
          "queue_complete": queue_payload.get("status") in {"ok", "no_jobs"}
          and queue_payload.get("completeness") == "complete"},
     )

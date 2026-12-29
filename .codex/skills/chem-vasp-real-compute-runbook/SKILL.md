@@ -438,6 +438,8 @@ For remote VASP preparation, a local licensed `POTCAR` is not always required. I
 
 用以下只读样例核对节点策略。示例回放只有 sinfo 字段，缺少有效核数时空闲资格应为 `unknown`。实际查询删除两个 fixture 字段，改用已核实的远端工作目录、目标与授权节点。
 
+预检时查看 `node_strategy.partition_rejections`。明确为空的 `eligible_partitions` 不可用原始分区列表补回。`partition_evidence=unknown` 仅支持旧快照下的单节点建议。多节点须共用可用分区，核对 `recommended_nodes`、`allocation_cpu_availability` 和 `allocation_memory_capacity`。授权节点缺失时重查完整快照。
+
 ```json mcp=preflight_vasp_submission_strategy case=cpu_availability
 {"server":"vasp","tool":"preflight_vasp_submission_strategy","arguments":{"backend":"local","workdir":"/path/to/relax","task_family":"relax","authorized_nodes":["node-a"],"resources":{"nodes":1,"ntasks":2,"partition":"short"},"fixture_sinfo_stdout":"node-a|mix|16|14/2/0/16|short|none\n","fixture_squeue_stdout":""}}
 ```
