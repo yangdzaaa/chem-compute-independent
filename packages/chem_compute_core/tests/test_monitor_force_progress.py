@@ -143,6 +143,20 @@ def test_raw_summary_without_table_is_not_an_active_force(tmp_path):
     assert row["latest_force_block_complete"] is row["force_to_threshold_ratio"] is None
 
 
+@pytest.mark.parametrize("flags", ["F T F", "T T F"])
+def test_remote_background_projects_partial_constraints_like_local(tmp_path, flags):
+    from chem_compute_vasp.monitor_convergence import remote_convergence_program
+
+    root = _files(tmp_path, POSCAR.replace("0 5 0", "0 4 3").replace("T T T", flags))
+    remote = json.loads(subprocess.check_output(
+        [sys.executable, "-I", "-c", remote_convergence_program(), root, "background"]))
+    row = _row(root, _snapshot(root, remote))
+    assert row["active_max_force_ev_per_ang"] == pytest.approx(.006)
+    assert row["max_force_ev_per_ang"] == 3
+    local = _row(root, _snapshot(root, _read_convergence(root, [], background=True)))
+    assert row["active_force_trend"] == local["active_force_trend"]
+
+
 def test_live_trajectory_with_new_lattice_and_orphaned_header(tmp_path):
     lattice = " direct lattice vectors   reciprocal lattice vectors\n5 0 0\n0 4 3\n0 0 5\n"
     root = _files(tmp_path, POSCAR.replace("T T T", "F T F"),
@@ -151,6 +165,41 @@ def test_live_trajectory_with_new_lattice_and_orphaned_header(tmp_path):
     assert row["active_max_force_ev_per_ang"] == pytest.approx(.006)
     assert row["active_force_trend"] is None
     assert row["raw_force_trend"]["label"] == "flat"
+
+
+@pytest.mark.parametrize("live", [True, False])
+@pytest.mark.parametrize("change", [
+    "valid", "input_replaced", "size_changed", "different_file", "all_fixed", "static", "frequency",
+])
+def test_project_and_background_agree_on_force_scope(tmp_path, live, change):
+    from project_status_overview_evidence import _vasp_evidence
+
+    incar = {"static": "IBRION=-1; NSW=0", "frequency": "IBRION=5; NSW=3"}.get(
+        change, "IBRION=2; NSW=30")
+    poscar = POSCAR.replace("T T T", "F F F") if change == "all_fixed" else POSCAR
+    root = _files(tmp_path, poscar, incar + "; EDIFFG=-.03",
+                  "" if live else "General timing and accounting\n")
+    evidence = _read_convergence(root, [], background=True)
+    assert evidence["status"] == ("window" if live else "observed")
+    snap = _snapshot(root, evidence)
+    task = snap["progress"][0]
+    if change == "input_replaced":
+        evidence["file_mtime"]["POSCAR"] = 121
+    elif change == "size_changed":
+        task["files"]["OUTCAR"]["size"] += 1
+    elif change == "different_file":
+        task["files"]["OUTCAR"]["resolved_path"] += ".old"
+    job = snap["jobs"]["lookup_by_job"]["123"]
+    view = _vasp_evidence({"workdir": root}, task, evidence, job)
+    observed = _row(root, snap)
+    for key in ("active_max_force_ev_per_ang", "force_threshold_ev_per_ang", "force_to_threshold_ratio"):
+        assert view[key] == observed[key], key
+    if change == "valid":
+        assert view["force_to_threshold_ratio"] == pytest.approx(1 / 3)
+        if live:
+            assert view["electronic_status"] == "unknown" and view["outcar_sha256"] is None
+    else:
+        assert view["force_to_threshold_ratio"] is None
 
 
 def test_adaptive_batch_keeps_matching_job_windows_within_budget():

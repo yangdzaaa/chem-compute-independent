@@ -73,7 +73,11 @@ def _finite(value: object) -> bool:
 
 def _force_observation(job: JsonDict, item: JsonDict, outcar: str, evidence: JsonDict) -> JsonDict:
     """Use a mask only for the same allocation, directory and observed OUTCAR version."""
-    from project_status_overview_evidence import _allocation_started
+    from project_status_overview_evidence import (
+        _allocation_started,
+        _native_evidence,
+        _original_inputs,
+    )
 
     path = item["workdir"]
     meta = (item.get("files") or {}).get("OUTCAR") or {}
@@ -81,22 +85,15 @@ def _force_observation(job: JsonDict, item: JsonDict, outcar: str, evidence: Jso
             or evidence.get("schema") != EVIDENCE_SCHEMA):
         evidence = {}
     started = _allocation_started(job, evidence)
-    stamp = evidence.get("outcar_mtime")
     seen = meta.get("mtime_epoch_seconds")
     if (meta.get("path_status") not in {None, "observed"} or meta.get("exists") is False
             or "OUTCAR" in (item.get("excluded_outputs") or ())
             or (started is not None and _finite(seen) and seen < int(started))):
         return _force_summary({}, {})
-    mtimes = evidence.get("file_mtime") or {}
     if (
-        evidence.get("status") in {"window", "observed"}
+        _native_evidence(evidence, path, job, item, window=evidence.get("status") == "window")
         and evidence.get("run_headers") in (0, 1)
-        and meta.get("path_status") == "observed"
-        and meta.get("resolved_path") == str(PurePosixPath(path) / "OUTCAR")
-        and type(meta.get("size")) is int and meta["size"] == evidence.get("outcar_size")
-        and started is not None and _finite(stamp) and stamp >= started and int(stamp) == seen
-        and isinstance(mtimes, dict)
-        and all(_finite(mtimes.get(name)) and mtimes[name] <= started for name in ("INCAR", "POSCAR"))
+        and meta and "file_mtime" in evidence and _original_inputs(evidence, job)
         and isinstance(evidence.get("forces"), dict)
     ):
         values = evidence.get("force_parameters") or incar_values((evidence.get("input_texts") or {}).get("INCAR", ""))

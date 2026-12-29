@@ -327,6 +327,12 @@ For negative EDIFFG include `force_threshold_ev_per_ang` and
 `max_force_atom_1based` include fixed atoms. When the constraint mask or cell
 cannot be verified, leave active force unknown and recheck POSCAR, INCAR and
 OUTCAR. Flag an incomplete last block and date the last complete observation.
+The project overview reports the same bound force under `numerical_evidence`.
+A live force window does not confirm final convergence. Static, frequency and
+MD steps can report forces without an optimization threshold. If multiple
+allocations share a directory, use the individual job receipts to identify
+the output before interpreting it. A job leaving the live queue is not a
+reason to resubmit. Check accounting and the matching terminal observation.
 Slurm accounting can show a cancelled allocation with `exit_code="0:0"`.
 When available, `batch_exit_code` reports the separate, uniquely matched
 `.batch` step. A zero allocation code cannot override cancellation.

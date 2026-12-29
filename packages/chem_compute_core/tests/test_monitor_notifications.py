@@ -857,6 +857,31 @@ def test_completed_scheduler_alone_and_stale_allocation_cannot_prove_convergence
     assert all(e["event_type"] != "scientific_converged" for e in background._load_events(tmp_path))
 
 
+@pytest.mark.parametrize("conflict", ["two_jobs", "different_job", "scheduler_error", "new_input", "truncated"])
+def test_monitor_never_promotes_ambiguous_completion(tmp_path, queue_calls, conflict):
+    state = quiet_state()
+    path = state["settings"]["workdirs"][0]
+    value = convergence_snapshot(tmp_path, state, job_state="COMPLETED")
+    jobs = value["jobs"]["lookup_by_job"]
+    evidence = value["convergence_evidence"][path]
+    if conflict == "two_jobs":
+        jobs["41545"] = dict(jobs["41544"], JobId="41545")
+    elif conflict == "different_job":
+        jobs["41544"]["JobId"] = "41545"
+    elif conflict == "scheduler_error":
+        value["jobs"]["errors_by_job"] = {"41544": "allocation_mismatch"}
+    elif conflict == "new_input":
+        evidence["file_mtime"] = {"INCAR": time.time(), "POSCAR": 1}
+    else:
+        evidence["outcar_size"] = 5000
+        value["progress"] = [dict(workdir=path, resolved_workdir=path, path_status="observed",
+                                  files={"OUTCAR": dict(path_status="observed", resolved_path=path + "/OUTCAR",
+                                                        size=100, mtime_epoch_seconds=int(evidence["outcar_mtime"]))})]
+    background.monitor_tick(tmp_path, state, lambda _: value)
+    assert state["scientific_convergence"]["41544"]["status"] == "unknown"
+    assert all(e["event_type"] != "scientific_converged" for e in background._load_events(tmp_path))
+
+
 def test_failed_delivery_remains_retryable_under_notification_policy(tmp_path, monkeypatch):
     state = quiet_state(abnormal_min_consecutive=1)
     codes = iter([1, 0])

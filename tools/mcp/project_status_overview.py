@@ -751,14 +751,23 @@ def _load_recent_monitor(state, target, project, monitor_id, window):
 
 
 def _recent_monitor_evidence(row, snapshot, digest):
-    current_missing = (row.get("numerical_evidence") or {}).get("missing") or {}
-    if current_missing.get("active_force") == "latest_outcar_segment_complete_force_unavailable":
+    current = row.get("numerical_evidence") or {}
+    current_missing = current.get("missing") or {}
+    if (
+        current.get("active_max_force_ev_per_ang") is not None
+        or current.get("electronic_status") not in (None, "unknown")
+        or current_missing.get("active_force") == "latest_outcar_segment_complete_force_unavailable"
+        or "ambiguous_progress_workdir" in (row.get("warnings") or ())
+    ):
         return
     saved = snapshot.summary(_summary, row["job_id"], row["workdir"])
     evidence = saved.get("numerical_evidence") or {}
     if (
         saved["identity"] == "matched"
         and allocation_matches(row, saved)
+        and all(current.get(k) in (None, evidence.get(k)) for k in (
+            "outcar_sha256", "outcar_mtime_epoch_seconds", "force_threshold_ev_per_ang",
+        ))
         and evidence.get("active_max_force_ev_per_ang") is not None
     ):
         row["numerical_evidence"] = dict(

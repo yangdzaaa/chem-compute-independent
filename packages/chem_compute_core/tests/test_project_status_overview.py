@@ -1095,6 +1095,49 @@ def test_bad_snapshot_row_does_not_hide_other_jobs(overview, monkeypatch):
     assert report["jobs"][0]["warnings"] == ["invalid_job_snapshot_evidence"]
 
 
+def test_same_directory_cannot_assign_one_force_to_two_allocations(overview):
+    from project_status_overview_evidence import SnapshotRows
+
+    path = "/calc/restart"
+    jobs = {job: dict(JobId=job, WorkDir=path, StartTime="2026-11-01T00:00:00Z")
+            for job in ("101", "102")}
+    evidence = dict(schema="chem.compute.vasp.monitor-convergence.v1", status="observed",
+                    workdir=path, outcar_mtime=1_800_000_000, input_texts={"INCAR": "EDIFFG=-0.03"},
+                    forces=dict(complete_force_blocks=1, latest_force_block_complete=True,
+                                active_max_force_ev_per_ang=0.01))
+
+    def summary(snapshot, job, workdir):
+        return dict(job_id=job, workdir=workdir, identity="matched", status="running")
+
+    for ids in [("101", "102"), ("102",)]:
+        index = SnapshotRows(dict(jobs={"lookup_by_job": {i: jobs[i] for i in ids}},
+                                  convergence_evidence={path: evidence}))
+        for job in ids:
+            row = index.summary(summary, job, path)
+            assert row["status"] == "running"
+            assert row["numerical_evidence"]["active_max_force_ev_per_ang"] == (
+                None if len(ids) == 2 else .01)
+
+
+@pytest.mark.parametrize("present", [
+    {"active_max_force_ev_per_ang": .13},
+    {"outcar_sha256": "b" * 64},
+    {"electronic_status": "criterion_observed_in_tail"},
+])
+def test_cached_force_does_not_replace_newer_direct_observation(overview, present):
+    from types import SimpleNamespace
+
+    mod, _ = overview
+    row = dict(job_id="123", identity="matched", allocation_epoch="2026-12-18T10:00:00Z",
+               workdir="/calc/x", numerical_evidence=dict(missing={"active_force": "unknown"}, **present))
+    old = dict(row, observed_at="2026-12-18T10:00:01Z",
+               numerical_evidence=dict(active_max_force_ev_per_ang=.01, outcar_sha256="a" * 64,
+                                       electronic_status="unknown"))
+    mod._recent_monitor_evidence(row, SimpleNamespace(summary=lambda *_: old), "c" * 64)
+    for field, value in present.items():
+        assert row["numerical_evidence"].get(field) == value
+
+
 def test_vasp_status_keeps_restarted_scf_and_aimd_evidence_separate(overview):
     from project_status_overview_evidence import _vasp_evidence
 

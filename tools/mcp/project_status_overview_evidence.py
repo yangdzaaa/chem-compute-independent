@@ -30,6 +30,7 @@ class SnapshotRows:
         self.snapshot = snapshot
         self.queue = snapshot.get("queue") or {}
         self.jobs = snapshot.get("jobs") or {}
+        self.allocations = _index((self.jobs.get("lookup_by_job") or {}).values(), "WorkDir")
         self.queue_rows = _index(self.queue.get("jobs") or [], "job_id")
         self.progress = _index(snapshot.get("progress") or [], "workdir")
         self.sources = defaultdict(list)
@@ -63,11 +64,12 @@ class SnapshotRows:
             for key in ("lookup_by_job", "errors_by_job", "accounting_by_job")
         }
         allocation = local["jobs"]["lookup_by_job"].get(job) or {}
-        candidate = (self.snapshot.get("convergence_evidence") or {}).get(path)
+        ambiguous = len(self.allocations.get(path, ())) > 1 or len(self.progress.get(path, ())) > 1
+        candidate = None if ambiguous else (self.snapshot.get("convergence_evidence") or {}).get(path)
         if self.snapshot.get("scheduler_timezone") == "UTC":
             allocation = dict(allocation, scheduler_utc_offset_seconds=0)
         pending = _state(allocation) in _PENDING
-        progress = self.progress.get(path, []) if include_progress and not pending else []
+        progress = self.progress.get(path, []) if include_progress and not pending and not ambiguous else []
         outdated = []
         if len(progress) == 1:
             task, outdated = _exclude_stale_progress(progress[0], allocation, candidate or {})
@@ -76,12 +78,14 @@ class SnapshotRows:
         if progress and not outdated and (band := (self.snapshot.get("neb_progress") or {}).get(path)):
             local["neb_progress"] = {path: band}
         for field, index in self.events.items():
-            local[field] = index.get(path, [])
+            local[field] = [] if ambiguous else index.get(path, [])
         try:
             row = reducer(local, job, path)
         except (ArithmeticError, KeyError, TypeError, ValueError):
             row = dict(job_id=job, status="unknown", warnings=["invalid_job_snapshot_evidence"])
         row.setdefault("workdir", path)
+        if ambiguous and include_progress:
+            row.setdefault("warnings", []).append("ambiguous_progress_workdir")
         row["observed_at"] = self.snapshot.get("observed_at")
         row["scheduler_source"] = "slurm_snapshot"
         not_started = pending or row.get("status") == "pending" or row.get("allocation_status") == "cancelled_before_start"
@@ -245,27 +249,49 @@ def _exclude_stale_progress(task, allocation, evidence):
     return (dict(task, files=updated), stale) if stale else (task, stale)
 
 
-def _native_evidence(evidence, path, allocation):
-    if not evidence:
+def _native_evidence(evidence, path, allocation, task, *, window=False):
+    """Bind a native read to its allocation and any independently sampled file version."""
+    if not isinstance(evidence, dict):
         return None
     from chem_compute_vasp.monitor_convergence import EVIDENCE_SCHEMA
 
     if (evidence.get("schema"), evidence.get("status"), evidence.get("workdir")) != (
         EVIDENCE_SCHEMA,
-        "observed",
+        "window" if window else "observed",
         path,
     ):
         return None
     started = _allocation_started(allocation, evidence)
     mtime = evidence.get("outcar_mtime")
-    if (
-        started is not None
-        and type(mtime) in {float, int}
-        and math.isfinite(mtime)
-        and mtime >= started
+    if started is None or type(mtime) not in {float, int} or not math.isfinite(mtime) or mtime < started:
+        return None
+    meta = (task.get("files") or {}).get("OUTCAR")
+    # Historical completed scans may only have a verified tail path. Compare
+    # every recorded identity field, requiring full versions for current samples.
+    versioned = window or "file_mtime" in evidence or "outcar_size" in evidence
+    if (window or meta is not None) and (
+        not isinstance(meta, dict) or task.get("path_status") != "observed"
+        or task.get("workdir", path) != path or task.get("resolved_workdir") != path
+        or meta.get("path_status") != "observed" or meta.get("exists") is False
+        or "OUTCAR" in (task.get("excluded_outputs") or ())
+        or meta.get("resolved_path") != posixpath.join(path, "OUTCAR")
+        or (versioned and (type(meta.get("size")) is not int or meta["size"] != evidence.get("outcar_size")))
+        or ((versioned or "mtime_epoch_seconds" in meta) and int(mtime) != meta.get("mtime_epoch_seconds"))
     ):
-        return evidence
-    return None
+        return None
+    return evidence
+
+
+def _original_inputs(evidence, allocation):
+    """A legacy terminal receipt may predate input stamps. A live window never may."""
+    if "file_mtime" not in evidence:
+        return evidence.get("status") == "observed"
+    started = _allocation_started(allocation, evidence)
+    times = evidence["file_mtime"]
+    return isinstance(times, dict) and started is not None and all(
+        type(times.get(name)) in {int, float} and math.isfinite(times[name]) and times[name] <= started
+        for name in ("INCAR", "POSCAR")
+    )
 
 
 def _vasp_evidence(row, task, candidate, allocation):
@@ -274,12 +300,26 @@ def _vasp_evidence(row, task, candidate, allocation):
     from chem_compute_vasp.text_output import ElectronicCycleTracker
 
     path = row.get("workdir")
-    evidence = _native_evidence(candidate, path, allocation)
-    inputs = (evidence or {}).get("input_texts") or {}
-    values = incar_values(inputs.get("INCAR", ""))
-    forces = (evidence.get("forces") or {}) if evidence else {}
+    evidence = _native_evidence(candidate, path, allocation, task)
+    sample = evidence or {}
+    if isinstance(candidate, dict) and candidate.get("status") == "window":
+        # A bounded window can establish a recent force, never a final SCF result.
+        sample = _native_evidence(candidate, path, allocation, task, window=True) or {}
+    if sample and (not _original_inputs(sample, allocation) or sample.get("run_headers", 0) not in (0, 1)):
+        sample = {}
+    inputs = sample.get("input_texts") or {}
+    values = {**(sample.get("force_parameters") or incar_values(inputs.get("INCAR", ""))),
+              **(sample.get("ionic_settings") or {})}
+    forces = sample.get("forces") or {}
     _, lines, header = _verified_outcar_tail(task, path)
-    if header and evidence:
+    # Current remote readers report the exact OUTCAR version and input timestamps.
+    # Apply the same binding as the background worker, including partial-axis masks.
+    bound = None
+    if sample.get("status") == "window" or "file_mtime" in sample:
+        from project_monitor_events import _force_summary
+
+        bound = _force_summary(forces, values)
+    elif header and sample:
         # Older appended invocations may have supplied the native aggregate's last force.
         # With a visible run header, require a complete table in the current segment.
         forces = {}
@@ -288,11 +328,12 @@ def _vasp_evidence(row, task, candidate, allocation):
             for line in lines:
                 tracker.consume_line(line)
             forces = tracker.result()
-    force = forces.get("active_max_force_ev_per_ang")
+    force = (bound if bound is not None else forces).get("active_max_force_ev_per_ang")
     force = (
         force
         if (
-            forces.get("complete_force_blocks")
+            type(forces.get("complete_force_blocks")) is int and forces["complete_force_blocks"] > 0
+            and not forces.get("force_mask_warning") and forces.get("active_degrees_of_freedom") != 0
             and type(force) in {int, float}
             and math.isfinite(force)
             and force >= 0
@@ -300,13 +341,17 @@ def _vasp_evidence(row, task, candidate, allocation):
         else None
     )
     threshold = ediffg = None
-    aimd = values.get("IBRION") == "0"
+    mode = str(values.get("IBRION", "2"))
+    aimd = mode == "0"
+    inactive = mode not in {"1", "2", "3"} or str(values.get("NSW")) == "0"
     try:
-        ediffg = float(values["EDIFFG"])
-        if not aimd and math.isfinite(ediffg) and ediffg < 0:
+        ediffg = float(str(values["EDIFFG"]).upper().replace("D", "E"))
+        if not inactive and math.isfinite(ediffg) and ediffg < 0:
             threshold = -ediffg
     except (KeyError, ValueError):
         pass
+    if bound is not None:
+        threshold = bound.get("force_threshold_ev_per_ang")
     ratio = force / threshold if force is not None and threshold else None
     ratio = ratio if ratio is not None and math.isfinite(ratio) else None
     reasons = {}
@@ -316,14 +361,16 @@ def _vasp_evidence(row, task, candidate, allocation):
             if header
             else "allocation_bound_complete_force_and_constraints_unavailable"
         )
-    if threshold is None and not aimd:
+    if threshold is None and not inactive:
         reasons["force_threshold"] = "force_criterion_not_observed"
         if ediffg is not None and math.isfinite(ediffg) and ediffg > 0:
             reasons["force_threshold"] = "ediffg_uses_energy"
     electronic = (evidence.get("electronic") or {}) if evidence else {}
     electronic_status = "unknown"
     electronic_source = None
-    if electronic.get("cycles") and not header:
+    if (type(electronic.get("cycles")) is int and electronic["cycles"] > 0 and not header
+            and evidence.get("run_headers", 0) in (0, 1)
+            and type(electronic.get("last_cycle_converged")) is bool):
         electronic_status = (
             "converged" if electronic.get("last_cycle_converged") else "criterion_not_confirmed"
         )
@@ -346,13 +393,15 @@ def _vasp_evidence(row, task, candidate, allocation):
     force_complete = forces.get("latest_force_block_complete")
     if aimd:
         force_criterion = "not_applicable_to_aimd"
+    elif inactive:
+        force_criterion = "not_applicable"
     elif ratio is None:
         force_criterion = "unknown"
     elif not force_complete:
         force_criterion = "last_complete_step_only"
     elif ratio < 1:
         force_criterion = "below_threshold"
-    elif evidence.get("normal_termination") and (
+    elif evidence and evidence.get("normal_termination") and (
         not header or any("General timing and accounting" in line for line in lines)
     ):
         force_criterion = "criterion_not_met_at_terminal_output"
@@ -375,7 +424,7 @@ def _vasp_evidence(row, task, candidate, allocation):
             forces.get("complete_force_blocks") and not forces.get("latest_force_block_complete")
         ),
         outcar_sha256=evidence.get("outcar_sha256") if evidence else None,
-        outcar_mtime_epoch_seconds=evidence.get("outcar_mtime") if evidence else None,
+        outcar_mtime_epoch_seconds=evidence.get("outcar_mtime") if evidence else sample.get("outcar_mtime"),
         observed_at=row.get("observed_at"),
         electronic_status=electronic_status,
         electronic_source=electronic_source,

@@ -1,9 +1,8 @@
 """Read-only snapshot acquisition and existing engine scientific monitoring ports."""
 from __future__ import annotations
 
-import contextlib
 import hashlib
-from datetime import datetime, timedelta, timezone
+from collections import Counter, defaultdict
 from pathlib import PurePosixPath
 
 from chem_compute_vasp.scientific_monitor import PROFILE_ID as ADSORBATE_IDENTITY_PROFILE_ID
@@ -16,17 +15,25 @@ from chem_compute_vasp.scientific_monitor import (
 )
 from chem_mcp_shared import JsonDict
 from project_monitor_values import _json_bytes, _state_name
-from quantum_job_status import _PENDING
+from quantum_job_status import _PENDING, allocation_job_id
 from servers.remote_slurm_monitor import cancelled_before_start
 
 
 def _apply_convergence_evidence(state: JsonDict, snapshot: JsonDict) -> None:
     from chem_compute_vasp.monitor_convergence import assess_monitor_convergence
+    from project_status_overview_evidence import _native_evidence, _original_inputs
 
     settings = state["settings"]
+    scheduler = snapshot.get("jobs") or {}
+    jobs = scheduler.get("lookup_by_job") or {}
+    owners = Counter(job.get("WorkDir") for job in jobs.values() if isinstance(job, dict))
+    progress = defaultdict(list)
+    for item in snapshot.get("progress") or ():
+        if isinstance(item, dict):
+            progress[item.get("workdir")].append(item)
     results = {}
     for job_id in settings["job_ids"]:
-        job = ((snapshot.get("jobs") or {}).get("lookup_by_job") or {}).get(job_id) or {}
+        job = jobs.get(job_id) or {}
         if _state_name(job) in _PENDING or cancelled_before_start(job):
             reason = "pending_allocation" if _state_name(job) in _PENDING else "cancelled_before_start"
             results[job_id] = {"status": "unknown", "blockers": [reason], "allocation_epoch": None}
@@ -34,17 +41,13 @@ def _apply_convergence_evidence(state: JsonDict, snapshot: JsonDict) -> None:
         workdir = job.get("WorkDir")
         evidence = (snapshot.get("convergence_evidence") or {}).get(workdir) or {}
         result = {"status": "unknown", "blockers": ["exact_allocation_evidence_unavailable"]}
-        started = None
-        with contextlib.suppress(ValueError, TypeError):
-            started = datetime.fromisoformat(str(job.get("StartTime") or "").replace("Z", "+00:00"))
-            if started.tzinfo is None:
-                offset = evidence.get("timezone_offset_seconds")
-                started = started.replace(tzinfo=timezone(timedelta(seconds=offset))) if type(offset) is int else None
-        mtime = evidence.get("outcar_mtime")
+        rows = progress.get(workdir) or []
         if (
-            workdir in settings.get("workdirs", []) and started is not None
-            and isinstance(mtime, (float, int)) and mtime >= started.timestamp()
-            and evidence.get("workdir") == workdir
+            workdir in settings.get("workdirs", []) and owners[workdir] == 1 and len(rows) <= 1
+            and job_id not in (scheduler.get("errors_by_job") or {})
+            and (not (job.get("JobId") or job.get("JobID")) or allocation_job_id(job) == job_id)
+            and _native_evidence(evidence, workdir, job, rows[0] if rows else {})
+            and _original_inputs(evidence, job)
         ):
             result = assess_monitor_convergence(
                 evidence, identity=snapshot.get("scientific_classification"),
