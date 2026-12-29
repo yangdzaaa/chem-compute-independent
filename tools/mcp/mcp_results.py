@@ -116,6 +116,12 @@ def mcp_business_result_status(payload: JsonDict) -> str:
         or (isinstance(blockers, (list, tuple)) and "scheduler_receipt_unconfirmed" in blockers)
     ):
         return "partial"
+    if payload.get("contract_version") == "molecular.electronic_state_review.v1":
+        # A state report remains useful when a comparison fails. Keep per-state
+        # blockers and pair reasons even if the caller requested a short reply.
+        pairs = payload.get("pairs")
+        if isinstance(pairs, list) and pairs and payload.get("comparable_pairs") != len(pairs):
+            return "partial"
     if raw_status in {"ok", "saved"}:
         summary = payload.get("result") if raw_status == "ok" else payload
         if isinstance(summary, dict) and summary.get("schema_version") == "molecular.summary.v1":

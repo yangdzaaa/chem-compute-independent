@@ -91,6 +91,19 @@ def test_molecular_summary_uses_current_page_even_when_rows_are_filtered_or_save
     assert classify(dict(status="ok", result=dict(summary, schema_version="different"))) == "ok"
 
 
+def test_state_review_preserves_failed_pair_diagnostics_in_short_receipts():
+    results = load_mcp_module("mcp_results")
+    summary = dict(contract_version="molecular.electronic_state_review.v1",
+                   candidates=[{"blockers": ["checkpoint_state_mismatch"]}], status="review",
+                   pairs=[{"reason": "incompatible"}], comparable_pairs=0)
+    assert results.mcp_business_result_status(summary) == "partial"
+    pair = {"delta_e_hartree": 0.001}
+    mixed = dict(summary, status="ok", comparable_pairs=1, pairs=[pair, *summary["pairs"]])
+    assert results.mcp_business_result_status(mixed) == "partial"
+    assert results.mcp_business_result_status(dict(mixed, pairs=[pair])) == "ok"
+    assert results.mcp_business_result_status(dict(summary, status="BLOCK")) == "blocked"
+
+
 def _facade(action, **kwargs):
     return dict(
         contract_version=load_mcp_module("mcp_results").PROJECT_FACADE_CONTRACT_VERSION,
