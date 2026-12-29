@@ -109,7 +109,7 @@ def compare_spin_seeds(
     if not math.isfinite(tolerance_ev) or tolerance_ev < 0 or len(set(workdirs)) != len(workdirs):
         raise ValueError("unique_spin_runs_and_nonnegative_tolerance_required")
     rows = []
-    fingerprints = []
+    fingerprints: list[dict[str, object]] = []
     blocked = []
     for directory in workdirs:
         entry: dict[str, Any] = {
@@ -124,7 +124,7 @@ def compare_spin_seeds(
             entry["seed_mu_b"] = settings.pop("MAGMOM", None)
             settings.pop("SYSTEM", None)
             fingerprints[-1] = dict(settings)
-            hashes = {}
+            hashes: dict[str, str] = {}
             entry["input_sha256"] = hashes
             for name in ("POSCAR", "KPOINTS", "POTCAR"):
                 path = directory / name
@@ -319,7 +319,9 @@ def read_collinear_site_moments(workdir: Path, *, observation: dict[str, Any] | 
     """Return the final per-site OUTCAR magnetization with its ordered species."""
     from pymatgen.io.vasp.inputs import Incar, Poscar
 
+    from chem_compute_vasp.calculation_analysis import _check_relaxation_geometry
     from chem_compute_vasp.magnetic_observation import magnetization_collector
+    from chem_compute_vasp.parse import collected_structure_issues
     from chem_compute_vasp.text_output import stream_outcar_summary
 
     structure_path = next(
@@ -333,20 +335,50 @@ def read_collinear_site_moments(workdir: Path, *, observation: dict[str, Any] | 
     settings = Incar.from_file(workdir / "INCAR") if (workdir / "INCAR").is_file() else {}
     if settings.get("LSORBIT") or settings.get("LNONCOLLINEAR") or settings.get("ISPIN") == 1:
         raise ValueError("collinear_site_moments_required")
-    structure = Poscar.from_file(structure_path, check_for_potcar=False).structure
+    raw = structure_path.read_bytes()
+    final = raw.decode("utf-8")
+    structure = Poscar.from_str(final, read_velocities=False).structure
     if observation is None:
         consume, finish = magnetization_collector(collinear=True)
         observation = finish(stream_outcar_summary(
-            outcar_path, poscar_path=structure_path, observe=consume, history_limit=1
+            outcar_path, poscar_path=structure_path, observe=consume, history_limit=1,
+            capture_relaxation_step=True,
         ))
+    observation = dict(observation)
+    step = observation.pop("final_ionic_step", {})
     if len(observation["moments_mu_b"]) != len(structure):
         raise ValueError("complete_site_magnetization_table_required")
+    symbols = [site.species_string for site in structure]
+    executed = observation.pop("outcar_species", None)
+    if executed is not None and executed != symbols:
+        raise ValueError("magnetic_source_species_mismatch")
+    # Atom counts do not establish site order. A final CONTCAR needs the
+    # matching last force frame, including when identical species swap sites.
+    original = final
+    if structure_path.name != "POSCAR":
+        source = workdir / "POSCAR"
+        if source.is_file():
+            original = source.read_text(encoding="utf-8")
+            if collected_structure_issues(final, original):
+                raise ValueError("magnetic_source_species_or_structure_mismatch")
+        if not step.get("force_table_is_final"):
+            raise ValueError("magnetic_source_final_frame_unavailable")
+    geometry_check = "not_observed"
+    if step:
+        if not step.get("force_table_is_final") or _check_relaxation_geometry(
+            dict(step), original, final, allow_cell_change=False,
+        ):
+            raise ValueError("magnetic_source_geometry_mismatch")
+        geometry_check = "matched"
     initial = settings.get("MAGMOM")
     return {
         "outcar": str(outcar_path),
         "structure": str(structure_path),
+        "structure_sha256": hashlib.sha256(raw).hexdigest(),
+        "geometry_check": geometry_check,
         "initial_magmom": initial if isinstance(initial, list) and len(initial) == len(structure) else None,
-        "species": [site.species_string for site in structure],
+        "species": symbols,
+        "species_check": "matched" if executed is not None else "not_observed",
         **observation,
         "index_base": 0,
     }
@@ -388,6 +420,9 @@ def inherit_collinear_moments(
         "source_outcar": bulk["outcar"],
         "source_outcar_sha256": bulk["outcar_sha256"],
         "source_structure": bulk["structure"],
+        "source_structure_sha256": bulk["structure_sha256"],
+        "geometry_check": bulk["geometry_check"],
+        "species_check": bulk["species_check"],
         "scale": scale,
         "index_base": 0,
         "bulk_site_map": bulk_site_map,
@@ -411,7 +446,10 @@ def propagate_bulk_afm_candidate(
         raise ValueError("positive_finite_afm_tolerance_and_scale_required")
     target = Poscar.from_file(structure_path, check_for_potcar=False).structure
     state = read_collinear_site_moments(bulk_workdir)
-    bulk = Poscar.from_file(state["structure"], check_for_potcar=False).structure
+    raw = Path(state["structure"]).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != state["structure_sha256"]:
+        raise ValueError("magnetic_source_structure_changed")
+    bulk = Poscar.from_str(raw.decode("utf-8"), read_velocities=False).structure
     reference_moments = state["moments_mu_b"]
     excluded = set(excluded_indices)
     if not anchors or any(index < 0 or index >= len(target) for index in excluded):
@@ -468,6 +506,10 @@ def propagate_bulk_afm_candidate(
         "method": "magmom_auto.distance_afm_collinear.v1",
         "source_outcar": state["outcar"],
         "source_outcar_sha256": state["outcar_sha256"],
+        "source_structure": state["structure"],
+        "source_structure_sha256": state["structure_sha256"],
+        "geometry_check": state["geometry_check"],
+        "species_check": state["species_check"],
         "index_base": 0,
         "elements": diagnostics,
         "candidates": [] if unresolved else [magnetic_candidate("distance_afm", moments)],

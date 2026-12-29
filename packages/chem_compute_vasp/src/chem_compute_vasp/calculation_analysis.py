@@ -957,6 +957,24 @@ def _relaxation_threshold(spec: JsonDict, ediffg: float | None, source: str) -> 
     return value, "scientific_spec"
 
 
+def _check_parent_transfer(
+    identity: object, reference: Path, child: Path, hashes: dict[str, str], stage: str,
+) -> list[str]:
+    """Bind both sides of the compiler's transfer, not a freshly rehashed child."""
+    if stage not in {"static", "frequency"} or reference.samefile(child):
+        return ["parent_structure_source_required"]
+    if (not isinstance(identity, dict) or set(identity) != {"source_sha256", "planned_sha256"}
+            or not all(isinstance(value, str) and re.fullmatch("[a-f0-9]{64}", value)
+                       for value in identity.values())):
+        return ["parent_structure_identity_invalid"]
+    blockers = []
+    if hashes[str(reference)] != identity["source_sha256"]:
+        blockers.append("parent_source_sha256_mismatch")
+    if hashes[str(child)] != identity["planned_sha256"]:
+        blockers.append("child_poscar_sha256_mismatch")
+    return blockers
+
+
 def assess_directory(
     directory: Path,
     spec: dict[str, Any],
@@ -1002,9 +1020,21 @@ def assess_directory(
     values = incar_values((inputs_directory / "INCAR").read_text())
     thresholds = {}
     allow_cell_change = stage == "relax" and variable_cell(values)
+    bind_transfer = "parent_structure_identity" in spec
     geometry = compare_geometry_text(
-        reference.read_text(), final, spec, allow_cell_change=allow_cell_change
+        reference.read_text(), final, spec, allow_cell_change=allow_cell_change,
+        fixed_geometry=bind_transfer and stage != "relax",
     )
+    if bind_transfer:
+        # A site comparison alone permits mobile atoms to move. An inherited
+        # single point must reproduce the reviewed endpoint at every site.
+        geometry["blockers"] = [
+            "parent_input_geometry_mismatch" if item == "static_input_geometry_mismatch" else item
+            for item in geometry["blockers"]
+        ]
+        geometry["blockers"].extend(_check_parent_transfer(
+            spec["parent_structure_identity"], reference, original_poscar, hashes, stage,
+        ))
     if stage == "relax" and reference != original_poscar:
         # A second reference can add constraints, never replace those in the actual POSCAR.
         actual = compare_geometry_text(original_poscar.read_text(), final, spec,
@@ -1017,7 +1047,9 @@ def assess_directory(
         geometry["blockers"].append("scientific_output_missing:CONTCAR")
     # A child POSCAR compared to itself cannot establish that the intended
     # adsorption site survived the parent relaxation, even with an exact digest.
-    endpoint = classify_endpoint(geometry, spec, has_site_reference=stage == "relax" or reference != current)
+    endpoint = classify_endpoint(
+        geometry, spec, has_site_reference=stage == "relax" or (reference != current and not bind_transfer),
+    )
     if "additional_reference" in geometry:
         extra = classify_endpoint(geometry["additional_reference"], spec)
         if endpoint["retain_original_label"] is True and extra["retain_original_label"] is not True:
@@ -1025,11 +1057,13 @@ def assess_directory(
             endpoint["comparison_reference"] = "parent_path"
     comparison_source = original_poscar if stage == "relax" and "comparison_reference" not in endpoint else reference
     endpoint.update(reference_sha256=hashes[str(comparison_source)], source_poscar_sha256=hashes.get(str(current)))
-    parent = {}
+    parent_verified = bind_transfer and not geometry["blockers"]
     if spec.get("vasp_parent_geometry") is not None:
         try:
-            parent = parent_geometry(original_poscar.read_bytes(), spec["vasp_parent_geometry"])
+            parent_geometry(original_poscar.read_bytes(), spec["vasp_parent_geometry"])
+            parent_verified = parent_verified or not bind_transfer
         except ValueError as exc:
+            parent_verified = False
             geometry["blockers"].append(str(exc))
     # Both observers see exactly the same stable byte stream and source digest.
     observed: dict[str, str] = {}
@@ -1125,7 +1159,7 @@ def assess_directory(
             b.startswith(("static_final_force_", "static_outcar_input_", "static_vasprun_cell_mismatch",
                           "static_vasprun_geometry_mismatch", "static_vasprun_species_mismatch")) for b in blockers
         )
-        if parent and not frame_matches:
+        if parent_verified and not frame_matches:
             blockers.append("static_parent_geometry_unverified")
     # A companion XML scan can outlast the completed OUTCAR scan.
     final_stat = outcar.stat()
@@ -1223,7 +1257,7 @@ def assess_directory(
             not geometry_errors and initial["cell_ang"] is not None and initial["positions_direct"] is not None
         )
         frame_matches = geometry["frequency_reference_verified"]
-        if parent and not frame_matches:
+        if parent_verified and not frame_matches:
             blockers.append("frequency_parent_geometry_unverified")
         if not geometry_errors and not geometry["frequency_reference_verified"]:
             warnings.append("frequency_reference_geometry_unverified")
@@ -1328,8 +1362,8 @@ def assess_directory(
             "name": current.name, "sha256": hashes.get(str(current)),
             "matches_output_frame": frame_matches, "reusable_as_new_structure": frame_matches,
             "parent_geometry_verified": (
-                bool(parent and frame_matches)
-                if stage != "relax" and spec.get("vasp_parent_geometry") is not None else None
+                bool(parent_verified and frame_matches)
+                if stage != "relax" and (bind_transfer or spec.get("vasp_parent_geometry") is not None) else None
             ),
         },
         "numerical_convergence": {"electronic": electronic_converged, "ionic": ionic_converged},

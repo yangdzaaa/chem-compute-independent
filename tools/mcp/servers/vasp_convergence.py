@@ -59,6 +59,7 @@ def vasp_parse_outcar_summary(arguments: JsonDict, *, observe: Callable[[str], N
                 path,
                 int(arguments.get("max_bytes") or 2_000_000),
                 health_options=arguments.get("_health_options"),
+                capture_relaxation_step=bool(arguments.get("_capture_site_geometry")),
                 poscar_path=arguments.get("_poscar_path"),
                 require_observed_lattice=arguments.get("_require_observed_lattice"),
                 observe=observe,
@@ -386,6 +387,7 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
                 "path": str(outcar_path),
                 "max_bytes": 2_000_000,
                 "_health_options": {**arguments, "_all_imaginary_modes": True},
+                "_capture_site_geometry": arguments.get("_capture_site_geometry"),
                 "_require_observed_lattice": variable_cell(incar),
                 "_poscar_path": Path(arguments["poscar"]) if arguments.get("poscar") else None,
             },
@@ -435,6 +437,16 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
         outcar or {},
         is_frequency=normalized_task_type in {"phonon", "frequency", "freq"} or inferred_frequency,
     )
+    if frequency_review is not None:
+        from chem_compute_vasp.force_metrics import observed_displacements
+
+        structure = Path(arguments["poscar"]) if arguments.get("poscar") else outcar_path.parent / "POSCAR"
+        review = observed_displacements(structure, outcar or {}, requested_ibrion=incar.get("IBRION"))
+        if review:
+            frequency_review["displacement_review"] = review
+            if review["blockers"]:
+                frequency_review["status"] = "needs_review"
+                frequency_review["blockers"].extend(review["blockers"])
     # The public preview is bounded. Threshold counts above use the entire spectrum.
     if outcar and outcar.get("frequency_imaginary_modes_cm1"):
         outcar["frequency_imaginary_modes_cm1"] = outcar["frequency_imaginary_modes_cm1"][:20]

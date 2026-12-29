@@ -769,6 +769,8 @@ def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
                 )
         if "temperature_k" not in arguments:
             return result
+        if conflicts := (observation.get("displacement_review") or {}).get("blockers"):
+            raise ValueError(conflicts[0])
         result["harmonic_thermochemistry"] = evaluate_outcar_spectrum(
             spectrum,
             temperature=arguments["temperature_k"],

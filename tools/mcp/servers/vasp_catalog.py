@@ -251,6 +251,10 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                 {
                     "workdir": {"type": "string"},
                     "compact": {"type": "boolean", "default": True, "description": "Omit per-atom POSCAR arrays after validation. Set false for full arrays."},
+                    "expected_poscar_sha256": {
+                        "type": "string", "pattern": "^[0-9a-f]{64}$",
+                        "description": "Match the published POSCAR to structure_identity.planned_sha256 before assigning the selected moments to sites.",
+                    },
                     "periodic_boundary_flags": _periodic_boundary_schema(),
                     "expected_collinear_moments_mu_b": _expected_moments_schema(),
                     "expected_kpoints": {
@@ -1113,7 +1117,7 @@ def family_gate_tools(_handlers) -> list[ToolSpec]:
                     "workdir": {"type": "string"},
                     "include_site_moments": {
                         "type": "boolean",
-                        "description": "Read the last completed, electronically converged collinear table with its OUTCAR hash. Check site_magnetization.status independently.",
+                        "description": "Read final converged collinear moments with OUTCAR and structure hashes. Check site_magnetization.status and geometry_check independently.",
                     },
                     "anisotropy_directories": {
                         "type": "array", "minItems": 2, "maxItems": 128, "uniqueItems": True,
@@ -1781,7 +1785,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_recommend_task_settings",
-            description="Return read-only, research-backed VASP task setting recommendations with evidence, assumptions, and review boundaries.",
+            description="Recommend settings with evidence and review boundaries. For phonon, inspect displacement_review before reusing relaxation constraints.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
@@ -1838,6 +1842,14 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                             "bulk_workdir": {
                                 "type": "string",
                                 "description": "Local bulk calculation or collected copy with matching structure and complete, electronically converged final collinear OUTCAR table.",
+                            },
+                            "expected_source_structure_sha256": {
+                                "type": "string", "pattern": "^[0-9a-f]{64}$",
+                                "description": "For inherit_bulk or distance_afm, bind the structure_sha256 from site_magnetization.",
+                            },
+                            "expected_source_outcar_sha256": {
+                                "type": "string", "pattern": "^[0-9a-f]{64}$",
+                                "description": "For inherit_bulk or distance_afm, bind the outcar_sha256 from site_magnetization.",
                             },
                             "bulk_site_map": {
                                 "type": "array",
@@ -1915,7 +1927,8 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
             description=(
                 "Compile or preview a VASP input bundle for a task family: INCAR, KPOINTS, "
                 "POSCAR, POTCAR, runbook, and checks. Preview reports source and planned "
-                "structure hashes, never a submission handoff. "
+                "structure hashes, never a submission handoff. Without explicit method controls, "
+                "phonon uses finite differences and dos uses a regular grid. Inspect displacement_review. "
                 "An explicit role-grouped selective_dynamics_policy maps VASPKIT task 402 "
                 "modes for selected atoms, layers, or heights, then verifies POSCAR flags. "
                 "Writes publish complete new files exclusively, reuse identical bytes on retry, and reject conflicts. "

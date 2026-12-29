@@ -200,6 +200,12 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
                 problems.extend(policy_audit.get("blockers") or [])
             except (OSError, TypeError, ValueError):
                 problems.append("selective_dynamics_policy_poscar_invalid")
+    expected_poscar = arguments.get("expected_poscar_sha256")
+    poscar_matches = None
+    if expected_poscar is not None:
+        poscar_matches = "POSCAR" in raw and hashlib.sha256(raw["POSCAR"]).hexdigest() == expected_poscar
+        if not poscar_matches:
+            problems.append("poscar_hash_mismatch" if "POSCAR" in raw else "poscar_hash_unavailable")
     expected_moments = arguments.get("expected_collinear_moments_mu_b")
     moment_issue = None
     if poscar and incar:
@@ -264,7 +270,7 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
         for key in ("cartesian", "fractional", "selective_flags", "atom_symbols"):
             structure_summary.pop(key, None)
     controls = {
-        "MAGMOM", "LDIPOL", "IDIPOL",
+        "MAGMOM", "LDIPOL", "IDIPOL", "NFREE", "NEDOS", "LORBIT",
         "ENCUT", "EDIFF", "EDIFFG", "NELM", "NSW", "IBRION", "ISIF", "ISMEAR", "SIGMA",
         "ISPIN", "LNONCOLLINEAR", "LSORBIT", "LDAU", "GGA", "METAGGA", "IVDW", "NELECT",
         "ALGO", "PREC", "POTIM", "KPAR", "NCORE", "ISTART", "ICHARG", "LCHARG", "LWAVE",
@@ -279,7 +285,10 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
         "structure": structure_summary,
         "input_settings": {
             "periodic_boundary_flags": flags,
-            "collinear_seed_matches": None if expected_moments is None else moment_issue is None,
+            "poscar_matches": poscar_matches,
+            "collinear_seed_matches": (
+                None if expected_moments is None or poscar_matches is False else moment_issue is None
+            ),
             "incar": {k: v for k, v in incar.items() if k in controls} if incar is not None else None,
             "kpoints": grid,
             "kpoints_check": comparison,

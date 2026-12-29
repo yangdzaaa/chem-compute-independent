@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 
 from chem_compute_core.file_output import publish_new_bytes, write_new_bytes
 from chem_compute_vasp.calculation_analysis import incar_values
+from chem_compute_vasp.force_metrics import displacement_review
 from chem_compute_vasp.incar_annotations import (
     TEACHER_INCAR_TEMPLATE_VERSION,
     missing_task_parameter_reasons,
@@ -42,6 +43,7 @@ from servers.authorization import AuthorizationTicketRootPolicyError, assert_no_
 from servers.structure_poscar import strip_poscar_velocity_block
 from servers.vasp_incar_profiles import (
     DEFAULT_BAND_LINE_PATH,
+    FINITE_DIFFERENCE_PROFILE,
     INCAR_PROFILE_DEFAULTS,
     VASP_TASK_FAMILY_MATRIX,
 )
@@ -239,8 +241,10 @@ def _plan_input_providers(arguments, matrix, workdir, family):
     )
     strategy_id = kpoints_strategy.strip().lower().replace("_", "-")
     flags = periodic_flags(arguments.get("periodic_boundary_flags"))
-    auto_dos = (flags is not None and not arguments.get("kpoints_strategy")
+    auto_dos = (not arguments.get("kpoints_strategy") and "line_path" not in arguments
                 and str(arguments.get("task_family")).strip().lower() == "dos")
+    if auto_dos:
+        kpoints_strategy = strategy_id = "gamma"
     if (flags is not None and not arguments.get("kpoints_strategy")
             and (auto_dos or strategy_id in {"gamma", "slab-2d"})):
         kpoints_strategy = strategy_id = ("gamma-only", "wire-1d", "slab-2d", "gamma")[sum(flags)]
@@ -387,6 +391,7 @@ def _read_input_sources(
 ):
     copied_files = []
     source_sha256 = None
+    transfer_structure = inline_poscar is not None
     if inline_poscar is not None:
         if not isinstance(inline_poscar, str) or len(inline_poscar.encode("utf-8")) > 8_000_000:
             raise _InputCompilationBlocked(
@@ -482,14 +487,11 @@ def _read_input_sources(
             content = source_path.read_bytes()
             if name == "POSCAR":
                 source_sha256 = hashlib.sha256(content).hexdigest()
-            if (
-                name == "POSCAR"
-                and family not in {"aimd", "restart"}
-                and source_path != workdir / name
-            ):
-                content = strip_poscar_velocity_block(content)
+                transfer_structure = source_path != workdir / name
             planned[name] = content
             copied_files.append(name)
+    if transfer_structure and family not in {"aimd", "restart"}:
+        planned["POSCAR"] = strip_poscar_velocity_block(planned["POSCAR"])
     return copied_files, source_sha256
 
 
@@ -858,6 +860,12 @@ def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
         str(key).upper(): str(value)
         for key, value in (arguments.get("incar_overrides") or {}).items()
     }
+    # Do not inject NFREE/POTIM into an explicit method such as DFPT.
+    use_fd_profile = profile == "phonon" and not (
+        "IBRION" in overrides or arguments.get("vaspkit_incar_template")
+    )
+    if profile == "phonon" and not use_fd_profile:
+        defaults.clear()
     defaults.update(overrides)
     parameter_reasons = arguments.get("parameter_reasons")
     vasp_version = optional_string(arguments.get("vasp_version"))
@@ -900,12 +908,14 @@ def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
                 return {"status": "BLOCK", "blockers": ["local_vaspkit_not_found"]}
             native_potcar = True
     inline_poscar = arguments.get("poscar_content")
+    native_frequency = profile == "phonon" and defaults.get("IBRION") in {"5", "6", "7", "8"}
     runbook_text = (
         "\n".join(
             [
                 f"method_profile: {profile}",
                 f"task_family: {family}",
-                "acceptance_tool: vasp_acceptance_by_family",
+                *([f"method_defaults: {FINITE_DIFFERENCE_PROFILE}"] if use_fd_profile else []),
+                "acceptance_tool: vasp_acceptance_check" if native_frequency else "acceptance_tool: vasp_acceptance_by_family",
                 "postprocess_route_tool: vasp_postprocess_route",
             ]
         )
@@ -1006,6 +1016,11 @@ def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
         incar_annotation_warnings.append(
             "有活跃 INCAR 设置缺少本任务的选值依据。可通过 parameter_reasons 补充。"
         )
+    review = None
+    if profile == "phonon" and "POSCAR" in planned and "INCAR" in planned:
+        ibrion = incar_values(planned["INCAR"].decode("utf-8", "replace")).get("IBRION")
+        if ibrion in {"5", "6"}:
+            review = displacement_review(planned["POSCAR"].decode("utf-8", "replace"), ibrion)
     publication = _validate_and_publish_inputs(
         arguments,
         workdir_path,
@@ -1040,8 +1055,10 @@ def _compile_input_bundle(arguments: JsonDict) -> JsonDict:
         "workdir": str(workdir),
         "task_family": family,
         "profile": profile,
+        **({"method_defaults": FINITE_DIFFERENCE_PROFILE} if use_fd_profile else {}),
+        **({"displacement_review": review} if review else {}),
         "required_inputs": matrix["required_inputs"],
-        "expected_outputs": matrix["expected_outputs"],
+        "expected_outputs": ["OUTCAR", "OSZICAR"] if native_frequency else matrix["expected_outputs"],
         "files": {
             name: {
                 "path": str(workdir / name),
