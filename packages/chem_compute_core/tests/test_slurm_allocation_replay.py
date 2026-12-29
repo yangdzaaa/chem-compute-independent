@@ -56,7 +56,7 @@ def test_mpi_allocation_consistency_and_failed_stack_setup(submission_case, tmp_
     assert (directory / "OUTCAR").read_text().strip() == "running 64 mpi-ranks"
 
 
-def diagnose(directory, job_id, **faults):
+def diagnose(directory, job_id, *, state="FAILED", **faults):
     reader = load_mcp_module("quantum_failure_diagnosis")
 
     def local(**kw):
@@ -66,10 +66,45 @@ def diagnose(directory, job_id, **faults):
 
     return reader.quantum_failure_diagnosis(
         engine="vasp", remote_root=str(directory.parent), arguments={"remote_workdir": str(directory)},
-        observation={"jobs": [dict(status="failed", job_id=job_id, terminal_confirmed=True,
+        observation={"jobs": [dict(status="failed", job_id=job_id, terminal_confirmed=True, raw_state=state,
                                    source_kind="remote", exit_code="127:0", workdir=str(directory))]},
         run_remote=local,
     )
+
+
+@pytest.mark.parametrize("first", [9, 11])
+def test_scheduler_oom_preserves_signals_and_does_not_offer_segv_retry(tmp_path, first):
+    from chem_compute_ops.workbench_result_notes import safe_failure_diagnosis
+
+    (tmp_path / "slurm-13.out").write_text(
+        f"vasp.6.2\n entering main loop\nKILLED BY SIGNAL: {first}\nKILLED BY SIGNAL: 9\n"
+    )
+    issue = diagnose(tmp_path, "13", state="OUT_OF_MEMORY")
+    assert issue["failure_class"] == "scheduler_out_of_memory"
+    assert issue["first_observed_signal"] == first and issue["failure_domain"] == "resource"
+    assert issue["phase"] == "unknown" and "recovery" not in issue
+    saved = safe_failure_diagnosis(issue, job_ids=["13"])
+    assert saved["failure_class"] == "scheduler_out_of_memory" and "9" in saved["signal_counts"]
+    assert not issue["root_cause_confirmed"] and not issue["retry_performed"]
+
+
+def test_exit_after_main_loop_keeps_bound_outcar_iteration(tmp_path):
+    reader = load_mcp_module("quantum_failure_diagnosis")
+    (tmp_path / "slurm-13.out").write_text("vasp.6.2\n entering main loop\nKILLED BY SIGNAL: 11\n")
+    issue = diagnose(tmp_path, "13")
+    assert issue["failure_class"] == "vasp_segmentation_fault" and issue["phase"] == "unknown"
+    workdir = str(tmp_path)
+    task = dict(workdir=workdir, resolved_workdir=workdir, path_status="observed",
+                outcar_tail="vasp.6.2\n--- Iteration    1(  1) ---\n")
+    job = dict(WorkDir=workdir, JobId="13", JobState="FAILED")
+    snapshot = dict(jobs={"lookup_by_job": {"13": job}}, progress=[task])
+    delegated = dict(scheduler_observation={"jobs": [dict(job_id="13", status="failed", workdir=workdir)]},
+                     monitor_snapshot=dict(result=snapshot), failure_diagnosis=issue)
+    row, = reader.vasp_launch_evidence(delegated)
+    assert row["electronic_step_observed"] is True and row["phase"] == "failed_after_iterations"
+    task["resolved_workdir"] = "/other"
+    row, = reader.vasp_launch_evidence(delegated)
+    assert row["electronic_step_observed"] is None and row["phase"] == "failure_phase_unknown"
 
 
 def test_job_log_does_not_inherit_segv_from_old_generic_stderr(tmp_path):

@@ -6,9 +6,11 @@ import posixpath
 import re
 from typing import Any
 
+from chem_compute_ops.remote_observation import complete_remote_receipt
+
 SCHEMA = "chem.compute.scheduler-observation.v1"
 _ID = re.compile(r"[0-9]+(?:_[0-9]+)?")
-_FAILED = {"FAILED", "TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL", "BOOT_FAIL", "DEADLINE", "PREEMPTED"}
+_FAILED = {"FAILED", "TIMEOUT", "OUT_OF_MEMORY", "OOM", "NODE_FAIL", "BOOT_FAIL", "DEADLINE", "PREEMPTED"}
 _RUNNING = {"RUNNING", "COMPLETING", "CONFIGURING", "RESIZING", "SIGNALING", "STAGE_OUT"}
 _PENDING = {"PENDING", "REQUEUED", "REQUEUE_HOLD", "REQUEUE_FED"}
 
@@ -32,10 +34,10 @@ def allocation_job_id(row: dict[str, Any]) -> str:
 
 
 def _successful(execution: Any) -> bool:
-    return isinstance(execution, dict) and (
-        (execution.get("status") == "completed" and execution.get("exit_code") == 0)
-        or (execution.get("status") == "fixture" and execution.get("exit_code") in {None, 0})
-    )
+    if not isinstance(execution, dict) or not complete_remote_receipt(execution, allow_fixture=True):
+        return False
+    code = execution.get("exit_code")
+    return code is None or (type(code) is int and code == 0)
 
 
 def scheduler_observation(scheduler: dict[str, Any], job_ids: list[str]) -> dict[str, Any]:
@@ -160,11 +162,19 @@ def scheduler_observation(scheduler: dict[str, Any], job_ids: list[str]) -> dict
                 item["reason"] = "scheduler_job_missing_or_duplicate"
                 continue
             primary = matches[0]
-            evidence = (data.get("failed_by_job") or {}).get(job) or {}
+            # Older receipts put successful reads under failed_by_job as well.
+            by_job = data.get("observations_by_job", data.get("failed_by_job"))
+            evidence = by_job.get(job) if isinstance(by_job, dict) else None
+            if not isinstance(evidence, dict):
+                continue
             source = "fallback" if primary.get("detail_source") == "sacct" else "primary"
             if not _successful(evidence.get(source)):
                 continue
             source_kind = "fixture" if evidence[source].get("status") == "fixture" else "remote"
+        if primary.get("exit_conflicts"):
+            item["reason"] = "scheduler_observations_conflict"
+            item["conflicts"] = primary["exit_conflicts"]
+            continue
         queue_rows = data.get("queue")
         if isinstance(queue_rows, dict):
             queue_rows = queue_rows.get("jobs")

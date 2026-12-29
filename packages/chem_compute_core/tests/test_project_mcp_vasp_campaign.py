@@ -156,6 +156,70 @@ def test_vasp_campaign_dag_classifies_derived_stages(tmp_path: Path) -> None:
         process.kill()
 
 
+@pytest.mark.parametrize(("state", "expected"), [
+    ("OUT_OF_MEMORY", "scheduler_out_of_memory"), ("OOM", "scheduler_out_of_memory"),
+    ("TIMEOUT", "scheduler_time_limit"), ("FAILED", "scheduler_failed"),
+    ("CANCELLED by 23", "scheduler_cancelled"),
+])
+def test_terminal_scheduler_failure_beats_incomplete_running_output(tmp_path, state, expected):
+    from _mcp_test_helpers import import_vasp_server
+
+    vasp = import_vasp_server()
+    (tmp_path / "OUTCAR").write_text("vasp.6.2\n--- Iteration    1(  1) ---\n")
+    result = vasp.diagnose_vasp_stage_failure(dict(workdir=str(tmp_path), task_family="static",
+                                                  scheduler_state=state, stage="monitor"))
+    assert result["failure_family"] == expected
+    assert result["severity"] == "BLOCK" and not result["auto_recoverable"]
+    assert result["recommended_action"] != "no_failure_detected"
+
+
+def test_unavailable_remote_snapshot_cannot_be_a_successful_stage_diagnosis(tmp_path, monkeypatch):
+    from _mcp_test_helpers import import_vasp_server
+
+    vasp = import_vasp_server()
+    from servers import vasp_campaign_paths
+
+    seen = []
+
+    def unavailable(**kwargs):
+        seen.append(kwargs.get("remote_root"))
+        return {"status": "failed", "files": [], "local_workdir": tmp_path,
+                "execution": {"status": "failed", "failure_class": "timeout"}}
+
+    monkeypatch.setattr(vasp_campaign_paths, "snapshot_remote_single_vasp_workdir", unavailable)
+    args = dict(backend="remote", workdir="/scratch/run", remote_root="/scratch", task_family="static")
+    result = vasp.diagnose_vasp_stage_failure(args)
+    assert result["status"] == "BLOCK" and result["severity"] != "PASS"
+    assert result["failure_family"] == "remote_snapshot_incomplete" and seen == ["/scratch"]
+    result = vasp.diagnose_vasp_stage_failure(dict(args, job_state="OUT_OF_MEMORY"))
+    assert result["status"] == "BLOCK" and result["failure_family"] == "scheduler_out_of_memory"
+    empty = vasp.diagnose_vasp_stage_failure(dict(workdir=str(tmp_path), task_family="static"))
+    assert empty["severity"] != "PASS" and empty["failure_family"] == "missing_outputs"
+
+
+def test_stage_diagnosis_requires_real_failure_markers_and_positive_output(tmp_path):
+    from _mcp_test_helpers import import_vasp_server
+
+    vasp = import_vasp_server()
+    write_completed_vasp_task(tmp_path, task_family="static", logical_task_id="control")
+    (tmp_path / "vasp.err").write_text("room temperature control\nZBRENT: bracketing minimum\n")
+    (tmp_path / "OSZICAR").write_text(
+        "DAV:  1 -1.0 -1.0E-08 -1.0E-08 10 1E-8\n 1 F= -1.0 E0= -1.0 d E =-.1\n"
+    )
+    args = dict(workdir=str(tmp_path), task_family="static", scheduler_state="COMPLETED")
+    result = vasp.diagnose_vasp_stage_failure(args)
+    assert result["failure_family"] == "none" and result["severity"] == "PASS"
+    assert not result["can_promote_to_success"]
+    (tmp_path / "OUTCAR").write_text("vasp.6.2\n--- Iteration 1( 1) ---\n")
+    assert vasp.diagnose_vasp_stage_failure(args)["severity"] == "REVIEW"
+    args.pop("scheduler_state")
+    assert vasp.diagnose_vasp_stage_failure(args)["severity"] == "REVIEW"
+    (tmp_path / "vasp.err").write_text("ZBRENT: fatal error in bracketing\n")
+    assert vasp.diagnose_vasp_stage_failure(args)["failure_family"] == "runtime_zbrent"
+    (tmp_path / "vasp.err").write_text("cannot allocate memory\n")
+    assert vasp.diagnose_vasp_stage_failure(args)["failure_family"] == "resource_oom"
+
+
 def test_diagnose_vasp_stage_failure_returns_recovery_strategy(tmp_path: Path) -> None:
     workdir = tmp_path / "campaign" / "failed_aimd"
     write_minimal_vasp_input_set(workdir)

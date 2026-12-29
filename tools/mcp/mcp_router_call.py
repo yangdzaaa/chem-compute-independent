@@ -72,7 +72,7 @@ def _select_fields(response: JsonDict, fields: list[str]) -> None:
         "resubmission_permitted", "scheduler_submit_outcome_known", "submission_uncertain",
     }
     if response["status"] == "partial":
-        keep.update({"failed_by_job", "execution"})
+        keep.update({"failed_by_job", "observations_by_job", "execution"})
     if response.get("canonical_tool") == "remote_node_status":
         keep.update({"node", "query", "parse_status", "execution_status", "eligible_reason"})
     if response.get("canonical_tool") in {"remote_vasp_monitor_snapshot", "remote_vasp_progress"}:

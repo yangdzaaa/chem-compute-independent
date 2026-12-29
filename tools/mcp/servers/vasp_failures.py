@@ -6,19 +6,49 @@ import re
 from itertools import pairwise
 from pathlib import Path
 
+from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES
+from chem_compute_ops.remote_slurm_monitor import confirmed_slurm_state
 from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
-from chem_compute_vasp.text_output import detect_nelm_reached, read_bounded
+from chem_compute_vasp.text_output import (
+    collect_outcar_error_markers,
+    detect_nelm_reached,
+    read_bounded,
+)
 from chem_mcp_shared import JsonDict, normalize_remote_target, optional_string
+
+
+def _scheduler_failure(state: str, failure: JsonDict) -> JsonDict:
+    """Keep the scheduler's terminal observation independent of log completeness."""
+    if state not in SLURM_TERMINAL_STATES or state == "COMPLETED":
+        return failure
+    if state == "FAILED" and failure["failure_family"] not in {
+        "none", "unknown", "remote_snapshot_incomplete",
+    }:
+        return failure
+    code, action = {
+        "OUT_OF_MEMORY": ("out_of_memory", "review_memory_allocation_and_peak_usage"),
+        "OOM": ("out_of_memory", "review_memory_allocation_and_peak_usage"),
+        "TIMEOUT": ("time_limit", "review_walltime_and_checkpoint_integrity"),
+        "CANCELLED": ("cancelled", "reconcile_cancellation_before_retry"),
+        "NODE_FAIL": ("node_failure", "review_node_and_checkpoint_integrity"),
+        "BOOT_FAIL": ("boot_failure", "verify_environment_before_followups"),
+    }.get(state, (state.lower(), "inspect_scheduler_exit_and_logs"))
+    return {
+        **failure, "failure_family": "scheduler_" + code, "severity": "BLOCK",
+        "recommended_action": action, "auto_recoverable": False, "required_human_review": True,
+    }
 
 
 def diagnose_vasp_stage_failure(arguments: JsonDict) -> JsonDict:
     from servers.vasp_campaign_classification import infer_campaign_task_family
     from servers.vasp_campaign_paths import snapshot_remote_single_vasp_workdir
     from servers.vasp_recovery import vasp_recovery_advice
+    from servers.vasp_remote_audit import incomplete_snapshot, snapshot_gap
     from servers.vasp_values import is_remote_backend, resolve_vasp_backend
 
     backend = resolve_vasp_backend(arguments)
     workdir = str(arguments["workdir"])
+    state = confirmed_slurm_state({"JobState": arguments.get("scheduler_state") or arguments.get("job_state")})
     if is_remote_backend(backend):
         target = normalize_remote_target(optional_string(arguments.get("target")))
         snapshot = snapshot_remote_single_vasp_workdir(
@@ -27,7 +57,16 @@ def diagnose_vasp_stage_failure(arguments: JsonDict) -> JsonDict:
             fixture_mode=optional_string(arguments.get("remote_fixture_mode")),
             max_file_bytes=int(arguments.get("remote_max_file_bytes") or 2_000_000),
             prefix="chem_compute_vasp_failure_",
+            remote_root=optional_string(arguments.get("remote_root")),
         )
+        if incomplete_snapshot(snapshot, outputs=True) or not snapshot.get("local_workdir"):
+            return _scheduler_failure(state, {
+                **snapshot_gap(snapshot, workdir, target), "severity": "BLOCK",
+                "failure_family": "remote_snapshot_incomplete",
+                "recommended_action": "verify_remote_root_and_retry_snapshot",
+                "auto_recoverable": False, "required_human_review": False,
+                "can_promote_to_success": False,
+            })
         result = diagnose_vasp_stage_failure(
             {**arguments, "backend": "local", "workdir": str(snapshot["local_workdir"])}
         )
@@ -37,8 +76,8 @@ def diagnose_vasp_stage_failure(arguments: JsonDict) -> JsonDict:
         result["snapshot_workdir"] = str(snapshot["local_workdir"])
         return result
     path = Path(workdir).resolve()
-    failure = fatal_vasp_stage_failure(path)
-    if vasp_failure_is_running_monitor_state(arguments, path, failure):
+    failure = _scheduler_failure(state, fatal_vasp_stage_failure(path))
+    if state not in SLURM_TERMINAL_STATES and vasp_failure_is_running_monitor_state(arguments, path, failure):
         failure = {
             "failure_family": "running",
             "severity": "RUNNING",
@@ -47,7 +86,21 @@ def diagnose_vasp_stage_failure(arguments: JsonDict) -> JsonDict:
             "required_human_review": False,
             "numeric_anomalies": failure.get("numeric_anomalies", {}),
         }
+    elif failure["failure_family"] == "none":
+        failure.update(failure_family="missing_outputs", severity="REVIEW",
+                       recommended_action="check_output_location_and_collection")
     advice = vasp_recovery_advice(path)
+    summary = advice["diagnosis"].get("outcar_summary") or {}
+    if (
+        failure["failure_family"] == "unknown"
+        and advice["failure_class"] == "converged"
+        and not advice["markers"]
+        and summary.get("completed")
+        and summary.get("source_unchanged")
+        and summary.get("run_header_count") == 1
+    ):
+        failure.update(failure_family="none", severity="PASS", required_human_review=False,
+                       recommended_action="no_failure_detected")
     evidence = vasp_failure_evidence(path, failure)
     return {
         "status": "ok",
@@ -80,7 +133,8 @@ def fatal_vasp_stage_failure(workdir: Path) -> JsonDict:
         outcar_text=outcar_text,
         oszicar_text=oszicar_text,
     )
-    if "out of memory" in lower or "oom" in lower or "oom-kill" in lower:
+    markers = collect_outcar_error_markers(lower)
+    if "out_of_memory" in markers:
         return {
             "failure_family": "resource_oom",
             "severity": "BLOCK",
@@ -89,7 +143,7 @@ def fatal_vasp_stage_failure(workdir: Path) -> JsonDict:
             "required_human_review": not contcar_ok,
             "numeric_anomalies": numeric_anomalies,
         }
-    if "zbrent" in lower:
+    if "zbrent_fatal_error" in markers:
         return {
             "failure_family": "runtime_zbrent",
             "severity": "BLOCK",
@@ -136,9 +190,9 @@ def fatal_vasp_stage_failure(workdir: Path) -> JsonDict:
         }
     return {
         "failure_family": "none" if not lower.strip() else "unknown",
-        "severity": "PASS" if not lower.strip() else "REVIEW",
+        "severity": "REVIEW",
         "auto_recoverable": False,
-        "recommended_action": "no_failure_detected"
+        "recommended_action": "check_output_location_and_collection"
         if not lower.strip()
         else "inspect_outputs_manually",
         "required_human_review": bool(lower.strip()),
@@ -165,17 +219,16 @@ def has_vasp_runtime_crash_marker(lower_text: str) -> bool:
 def vasp_failure_is_running_monitor_state(
     arguments: JsonDict, workdir: Path, failure: JsonDict
 ) -> bool:
-    from servers.vasp_compute_audit import vasp_relax_has_incomplete_progress
-
-    scheduler_state = str(arguments.get("scheduler_state") or arguments.get("job_state") or "")
+    # A partial output also survives a killed job. It cannot prove liveness.
+    scheduler_state = str(arguments.get("scheduler_state") or arguments.get("job_state") or "").strip()
     scheduler_running = scheduler_state.upper() in {
         "RUNNING",
         "PENDING",
         "CONFIGURING",
         "COMPLETING",
     }
-    stage_running = str(arguments.get("stage") or "").lower() in {"running", "pending", "monitor"}
-    if not (scheduler_running or stage_running or vasp_relax_has_incomplete_progress(workdir)):
+    stage_running = not scheduler_state and str(arguments.get("stage") or "").lower() in {"running", "pending"}
+    if not (scheduler_running or stage_running):
         return False
     if failure.get("has_numeric_anomaly") or failure.get("numeric_anomalies", {}).get(
         "has_numeric_anomaly"

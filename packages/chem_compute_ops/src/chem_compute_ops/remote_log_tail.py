@@ -74,6 +74,9 @@ try:
                                 phase = "ionic"
                             elif phase != "ionic" and re.match(rb"^\\s*(DAV|RMM|CGA):\\s*\\d+", line):
                                 phase = "electronic"
+                            elif phase == "startup" and line.strip().lower() == b"entering main loop":
+                                # Startup ended. The first solver line may never have been flushed.
+                                phase = None
                             elif not phase and re.match(rb"^\\s*(CHEM_START|vasp\\.\\d)", line):
                                 phase = "startup"
                             match = re.search(rb"KILLED BY SIGNAL:\\s*(\\d{1,2})\\b", line)

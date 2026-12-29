@@ -148,6 +148,8 @@ def safe_failure_diagnosis(value: Any, *, job_ids: Sequence[Any] = ()) -> dict[s
                 output["failure_class"] = "vasp_segmentation_fault"
             if value.get("phase") in ("startup", "electronic", "ionic", "unknown"):
                 output["phase"] = value["phase"]
+        if {"code": "scheduler_out_of_memory"} in observations:
+            output["failure_class"] = "scheduler_out_of_memory"
     failure_domain = value.get("failure_domain")
     if failure_domain in {"cluster_environment", "input", "software", "resource", "scheduler"}:
         output["failure_domain"] = failure_domain

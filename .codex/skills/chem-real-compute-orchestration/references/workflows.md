@@ -12,6 +12,11 @@ require scheduler reconciliation. Never repeat the request on that evidence.
 The same applies to `queue_update_unconfirmed`. A truncated error, a timeout,
 or a log quoting a guard message cannot establish that a request was skipped.
 Use `only_pending=true` to skip a running job and check each batch row.
+Read per-job evidence from `observations_by_job` when present. Older
+receipts recorded all reads in `failed_by_job`. A timeout, truncated
+response or unresolved exit-code conflict requires another read of the
+same allocation before inferring its outcome. Retain the original
+scheduler readings and any available scientific output.
 PBS requires the full server-qualified job ID, the original
 `Jobs[job_id].ctime` from JSON qstat as `pbs_ctime`, a matching physical
 working directory and authorization. Check the terminal state before any

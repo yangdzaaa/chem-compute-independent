@@ -47,6 +47,31 @@ def vasp(primary, account=None):
     }
 
 
+@pytest.mark.parametrize("accounting", [True, False])
+def test_current_and_legacy_scheduler_evidence_have_same_success_boundary(accounting):
+    job = row(detail_source="sacct" if accounting else "scontrol")
+    receipt = gaussian(job, primary="failed", fallback="completed") if accounting else gaussian(job)
+    payload = receipt["result"]
+    legacy = scheduler_observation(receipt, ["123"])
+    payload["observations_by_job"] = payload.pop("failed_by_job")
+    assert scheduler_observation(receipt, ["123"]) == legacy
+    assert legacy["jobs"][0]["terminal_confirmed"] is True
+    payload["failed_by_job"] = gaussian(job)["result"]["failed_by_job"]
+    source = payload["observations_by_job"]["123"]["fallback" if accounting else "primary"]
+    for problem in ({"stdout_truncated": True}, {"timed_out": True}, {"exit_code": False}):
+        saved = source.copy()
+        source.update(problem)
+        assert not scheduler_observation(receipt, ["123"])["jobs"][0]["terminal_confirmed"]
+        source.clear()
+        source.update(saved)
+    conflict = [{"field": "exit_code", "values": {"job_detail": "0:0", "accounting": "1:0"}}]
+    job["exit_conflicts"] = conflict
+    observed, = scheduler_observation(receipt, ["123"])["jobs"]
+    assert observed["status"] == "unknown" and not observed["terminal_confirmed"]
+    assert observed["reason"] == "scheduler_observations_conflict"
+    assert observed["conflicts"] == conflict
+
+
 @pytest.mark.parametrize(
     "state,exit_code,expected,terminal",
     [

@@ -2375,13 +2375,14 @@ def execution_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="diagnose_vasp_stage_failure",
-            description="Classify one VASP stage failure and return severity, auto-recovery eligibility, recommended action, human review flag, and evidence.",
+            description="Classify one VASP stage failure. Pass the matched scheduler state and remote_root for a remote run. Incomplete snapshots are blocked, not evidence of successful completion.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
                     "task_family": {"type": "string"},
                     "backend": {"type": "string"},
                     "target": {"type": "string"},
+                    "remote_root": {"type": "string", "minLength": 1},
                     "remote_fixture_mode": {"type": "string"},
                     "remote_max_file_bytes": {"type": "integer"},
                     "scheduler_state": {"type": "string"},

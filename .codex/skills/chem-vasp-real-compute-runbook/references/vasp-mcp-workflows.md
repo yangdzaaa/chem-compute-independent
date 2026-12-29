@@ -4,6 +4,15 @@ Use `chem_compute_list_tools` with the named domain and tool to read the current
 
 ## Audit and queue
 
+Check the task, allocation and working directory in `chem_compute_project_status` before passing the observed [Slurm state](https://slurm.schedmd.com/job_state_codes.html) to the stage diagnosis. The example uses a confirmed memory termination. Bind the actual project root and task path for remote reads.
+
+```json mcp=diagnose_vasp_stage_failure case=remote_memory
+{"server":"vasp","tool":"diagnose_vasp_stage_failure","arguments":{"backend":"remote","target":"my-cluster","remote_root":"/scratch/project","workdir":"/scratch/project/calculations/static_01","task_family":"static","scheduler_state":"OUT_OF_MEMORY"}}
+```
+
+- For `scheduler_out_of_memory`, compare allocated memory and peak usage. SIGKILL alone cannot identify an OOM. Keep the first signal and per-signal counts. If the main loop started before the first printed electronic step, inspect the matched OUTCAR for iterations. A stack change is a separate controlled test.
+- A partial output cannot establish that a job is running. If the snapshot is incomplete, restore read access within the same root and retry diagnosis. After confirmed failure, check the restart geometry and checkpoint before choosing a restart. When these are missing, use `project_recover` with `recovery_mode=original` and a fresh destination, compare all prepared hashes and change only the intended resource. Recovery alone submits nothing.
+
 - In `chem_compute_real_run_status` and `chem_compute_project_status`, [Slurm StartTime](https://slurm.schedmd.com/squeue.html) for a pending job is an estimate. Read `estimated_start_time` when available. A changing forecast does not establish a restart. Wait for an actual allocation before attributing node, elapsed time or calculation output to the new attempt. Check the pending reason and dependency status independently.
 - Check `scheduler_timezone` before comparing Slurm timestamps. Project status probes and native follow-ups use UTC. A full monitor snapshot can use `site_local`. Convert timestamps to the same time zone before assessing a restart. An unknown site offset leaves the comparison unresolved.
 - For `allocation_status="cancelled_before_start"`, `inspection.scheduler.unallocated_receipt` keeps the accounting values. Slurm recorded cancellation with no assigned nodes and zero elapsed time. Do not attribute old files or an exit code to a VASP process. A short job with an actual node or a batch step may have run even when elapsed time rounds to zero.

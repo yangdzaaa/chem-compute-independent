@@ -144,6 +144,7 @@ def quantum_failure_diagnosis(
     scheduler_code = {
         "TIMEOUT": "scheduler_time_limit",
         "OUT_OF_MEMORY": "scheduler_out_of_memory",
+        "OOM": "scheduler_out_of_memory",
         "NODE_FAIL": "scheduler_node_failure",
         "BOOT_FAIL": "scheduler_boot_failure",
         "CANCELLED": "scheduler_cancelled",
@@ -221,7 +222,12 @@ def quantum_failure_diagnosis(
             {"code": f"{engine}_{code}", "source": row["name"], "certainty": "symptom"}
             for code in markers
         )
-    if engine == "vasp" and any(o["code"] == "vasp_segmentation_fault" for o in observations):
+    if engine == "vasp" and scheduler_code == "scheduler_out_of_memory":
+        # A job-specific memory termination and the MPI process signals are
+        # separate observations. Never prescribe a stack retry from the latter.
+        details.update(failure_class=scheduler_code, failure_domain="resource",
+                       next_action="review_memory_allocation_and_peak_usage")
+    elif engine == "vasp" and any(o["code"] == "vasp_segmentation_fault" for o in observations):
         details["failure_class"] = "vasp_segmentation_fault"
         details.setdefault("phase", "unknown")
         details["recovery"] = {
@@ -235,7 +241,8 @@ def quantum_failure_diagnosis(
         }
     failure_domain = (
         "cluster_environment"
-        if any(item["code"] in _CLUSTER_ENVIRONMENT_FAILURES for item in observations)
+        if not details.get("failure_domain")
+        and any(item["code"] in _CLUSTER_ENVIRONMENT_FAILURES for item in observations)
         else None
     )
     return {
