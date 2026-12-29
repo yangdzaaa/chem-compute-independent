@@ -35,10 +35,10 @@ class ForceMetrics:
         self.capture_final_step = capture_final_step
         self.lattice = lattice
         self.observed_lattice = False
-        self.cell_rows = None
+        self.cell_rows: list[list[float]] | None = None
         self.last_lattice = None
         self.last_active: list[float] = []
-        self.mask_warning = None
+        self.mask_warning: str | None = None
         self.track_positions = capture_final_step
         self.positions: list[tuple[float, ...]] = []
         self.last_positions: list[tuple[float, ...]] = []
@@ -229,17 +229,22 @@ def max_mobile_force(forces: Any, mask: Any, cell: Any) -> float:
     return max(_mobile_force_norms(forces, mask, cell))
 
 
+def _cross(a: Sequence[float], b: Sequence[float]) -> tuple[float, float, float]:
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def _check_projection_cell(cell: Sequence[Sequence[float]]) -> None:
+    if len(cell) != 3 or any(len(row) != 3 or not all(map(math.isfinite, row)) for row in cell):
+        raise ValueError("force_projection_cell_invalid")
+    volume = sum(a * b for a, b in zip(cell[0], _cross(cell[1], cell[2]), strict=True))
+    if not math.isfinite(volume) or not volume:
+        raise ValueError("force_projection_cell_invalid")
+
+
 def _mobile_force_norms(forces: Any, mask: Any, cell: Any) -> list[float]:
     # At most six mixed flag combinations per cell. Reuse the allowed line
     # or the normal of the allowed plane instead of factoring per atom.
-    def cross(a, b):
-        return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
-
-    if len(cell) != 3 or any(len(row) != 3 or not all(map(math.isfinite, row)) for row in cell):
-        raise ValueError("force_projection_cell_invalid")
-    volume = sum(a * b for a, b in zip(cell[0], cross(cell[1], cell[2]), strict=True))
-    if not math.isfinite(volume) or not volume:
-        raise ValueError("force_projection_cell_invalid")
+    _check_projection_cell(cell)
     axes = {}
     result = []
     for row, flags in zip(forces, mask, strict=True):
@@ -251,14 +256,14 @@ def _mobile_force_norms(forces: Any, mask: Any, cell: Any) -> list[float]:
         else:
             if key not in axes:
                 vectors = [axis for axis, free in zip(cell, key, strict=True) if free]
-                axis = vectors[0] if len(vectors) == 1 else cross(*vectors)
+                axis = vectors[0] if len(vectors) == 1 else _cross(*vectors)
                 norm = math.hypot(*axis)
                 axes[key] = tuple(v / norm for v in axis)
             unit = axes[key]
             if sum(key) == 1:
                 result.append(abs(sum(v * u for v, u in zip(row, unit, strict=True))))
             else:
-                result.append(math.hypot(*cross(row, unit)))
+                result.append(math.hypot(*_cross(row, unit)))
     return result
 
 
@@ -274,10 +279,67 @@ def check_hessian_subspace(mask: Sequence[Sequence[bool]], cell: Any, ibrion: st
             continue
         if ibrion == "6":
             raise ValueError("selective_displacements_require_ibrion5")
+        if not any(flags):
+            continue
         for axis, movable in zip(cell, flags, strict=True):
             if movable and any(abs(value) > 1e-10 * math.hypot(*axis)
                                for value, free in zip(axis, flags, strict=True) if not free):
                 raise ValueError("cartesian_hessian_differs_from_relaxation_subspace")
+
+
+def displacement_review(poscar: str, ibrion: str, *, observed_modes: int | None = None) -> dict[str, Any]:
+    """Compare the selective finite differences with the relaxation's allowed span."""
+    blockers = []
+    active = None
+    try:
+        geometry = ForceMetrics.from_poscar(poscar)
+        if not geometry.mask:
+            raise ValueError("poscar_force_mask_incomplete")
+        active = sum(sum(flags) for flags in geometry.mask)
+        if not active:
+            blockers.append("no_active_displacements")
+        elif ibrion == "5" and active < 3 * len(geometry.mask) and observed_modes and active != observed_modes:
+            blockers.append("frequency_expected_modes_do_not_match_active_dof")
+        if geometry.lattice is not None:
+            _check_projection_cell(geometry.lattice)
+        # Only mixed flags need a cell. Fully fixed atoms still require IBRION=5.
+        check_hessian_subspace(geometry.mask, geometry.lattice or (), ibrion)
+    except (ValueError, IndexError, TypeError) as exc:
+        blockers.append(str(exc) if str(exc) in {
+            "selective_displacements_require_ibrion5",
+            "cartesian_hessian_differs_from_relaxation_subspace",
+        } else "displacement_mask_unavailable")
+    return {
+        "status": "review" if blockers else "compatible",
+        "requested_components": active,
+        "ibrion": ibrion,
+        "relaxation_basis": "direct",
+        "displacement_basis": "cartesian",
+        "blockers": blockers,
+    }
+
+
+def observed_displacements(
+    poscar: Path, summary: dict[str, Any], *, requested_ibrion: str | None = None,
+) -> dict[str, Any] | None:
+    """Keep standalone spectra readable. Review known selective displacement evidence."""
+    ibrion = str((summary.get("ionic_settings") or {}).get("IBRION", requested_ibrion))
+    if ibrion not in {"5", "6"} and requested_ibrion in {"5", "6"}:
+        return {"status": "review", "blockers": ["frequency_executed_ibrion_mismatch"]}
+    if ibrion not in {"5", "6"} or not poscar.is_file():
+        return None
+    if poscar.is_symlink():
+        return {"status": "review", "blockers": ["displacement_mask_unavailable"]}
+    try:
+        review = displacement_review(
+            poscar.read_text(encoding="utf-8"), ibrion, observed_modes=summary.get("frequency_mode_count"),
+        )
+    except (OSError, UnicodeError):
+        return {"status": "review", "blockers": ["displacement_mask_unavailable"]}
+    if requested_ibrion and requested_ibrion != ibrion:
+        review["blockers"].append("frequency_executed_ibrion_mismatch")
+        review["status"] = "review"
+    return review
 
 
 def poscar_free_mask(path: Path, *, project_lattice: bool = False) -> tuple[tuple[bool, bool, bool], ...]:

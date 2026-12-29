@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+from contextlib import suppress
 from functools import partial
 from pathlib import Path
 from types import ModuleType
@@ -405,12 +406,24 @@ def find_frequency_outcar(workdir: Path, names: tuple[str, ...]) -> Path | None:
 
 
 def observe_frequency_outcar(outcar: Path, *, summary: JsonDict | None = None) -> JsonDict:
+    from chem_compute_vasp.force_metrics import observed_displacements
+
     if summary is None:
         summary = stream_outcar_summary(outcar, 2_000_000)
     count = summary.get("frequency_mode_count", 0)
     imaginary = summary.get("frequency_imaginary_mode_count", 0)
     zero = summary.get("frequency_zero_mode_count", 0)
-    issues = summary.get("frequency_mode_blockers", [])
+    issues = list(summary.get("frequency_mode_blockers", []))
+    incar = outcar.with_name("INCAR")
+    requested = None
+    if count and incar.is_file() and not incar.is_symlink():
+        from servers.vasp_family_checks import parse_incar
+
+        with suppress(OSError):
+            requested = parse_incar(incar).get("IBRION")
+    displacements = observed_displacements(outcar.with_name("POSCAR"), summary, requested_ibrion=requested)
+    if displacements:
+        issues.extend(displacements["blockers"])
     tail_only = outcar.name.endswith(".tail")
     complete = bool(summary.get("completed") and not summary.get("truncated") and not tail_only)
     verified = bool(
@@ -423,6 +436,7 @@ def observe_frequency_outcar(outcar: Path, *, summary: JsonDict | None = None) -
         "execution_verified": verified,
         "zero_mode_count": zero,
         "mode_blockers": issues,
+        **({"displacement_review": displacements} if displacements else {}),
         "observation": (
             "imaginary_modes_observed"
             if imaginary

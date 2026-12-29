@@ -6,6 +6,7 @@ import hashlib
 import math
 from pathlib import Path, PurePosixPath
 
+from chem_compute_vasp.force_metrics import displacement_review
 from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
 from chem_compute_vasp.magnetic_seeds import (
     element_table_magmom,
@@ -18,7 +19,11 @@ from chem_compute_vasp.modeling.adsorbate_vibration import adsorbate_vibration_p
 from chem_compute_vasp.periodic_sampling import boundary_geometry, periodic_flags, sampling_mesh
 from chem_mcp_shared import JsonDict, normalize_remote_target, optional_string
 
-from servers.vasp_incar_profiles import INCAR_PROFILE_DEFAULTS, VASP_TASK_FAMILY_MATRIX
+from servers.vasp_incar_profiles import (
+    FINITE_DIFFERENCE_PROFILE,
+    INCAR_PROFILE_DEFAULTS,
+    VASP_TASK_FAMILY_MATRIX,
+)
 
 
 def vasp_task_family_matrix(arguments: JsonDict) -> JsonDict:
@@ -228,6 +233,10 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
             family, system_type, dos_mesh=requested_family.strip().lower() == "dos",
         ),
     }
+    if family == "phonon" and content is not None:
+        review = displacement_review(content.decode("utf-8", "replace"), "5")
+        recommendation["displacement_review"] = review
+        warnings.extend(review["blockers"])
     if legacy_axis and flags is None:
         warnings.append("surface_normal_requires_lattice_review")
         structure_summary["vacuum_thickness"] = None
@@ -254,6 +263,12 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
             recommendation["element_magmom"] = seed
     if isinstance(magnetic_order := arguments.get("magnetic_order"), dict):
         order = _recommend_magnetic_order(structure_path, magnetic_order, poscar)
+        if order.get("status") != "unavailable":
+            for source in ("structure", "outcar"):
+                key = f"source_{source}_sha256"
+                if f"expected_{key}" in magnetic_order and magnetic_order[f"expected_{key}"] != order.get(key):
+                    order = {"status": "unavailable", "reason": f"magnetic_source_{source}_changed"}
+                    break
         if order.get("status") == "unavailable":
             warnings.append("magnetic_order_unavailable_review_site_mapping")
         if family == "soc_magnetism" and order.get("candidates"):
@@ -378,7 +393,7 @@ def _recommend_magnetic_order(structure_path: Path, settings: JsonDict, poscar: 
                 excluded_indices=settings.get("excluded_indices", ()),
             )
         raise ValueError("unsupported_magnetic_order_mode")
-    except (ImportError, OSError, TypeError, ValueError, KeyError) as exc:
+    except (ImportError, OSError, TypeError, ValueError, KeyError, IndexError) as exc:
         return {"status": "unavailable", "reason": str(exc)}
 
 
@@ -490,6 +505,8 @@ def _apply_sampling(
 
 
 def _sampling_preview(recommendation: JsonDict, family: str, digest: str | None) -> JsonDict | None:
+    if (recommendation.get("displacement_review") or {}).get("blockers"):
+        return None
     order = recommendation.get("magnetic_order")
     if order and order.get("status") in {"unavailable", "collinear_candidate_only"}:
         return None
@@ -564,7 +581,10 @@ def vasp_recommend_selective_dynamics(
                     str(i): " ".join("T" if v else "F" for v in row)
                     for i, row in enumerate(existing, 1)
                 },
-                "reason": "Keep input selective flags in lattice coordinates.",
+                "reason": (
+                    "Check Cartesian Hessian components against the allowed lattice directions."
+                    if family == "phonon" else "Keep input selective flags in lattice coordinates."
+                ),
                 "requires_user_review": True,
             },
             "warnings": [] if any(map(any, existing)) else ["existing_structure_fully_fixed"],
@@ -725,7 +745,9 @@ def vasp_recommend_selective_dynamics(
 def vasp_recommend_incar_settings(family: str, method_profile: str, system_type: str) -> JsonDict:
     from servers.vasp_incar_profiles import normalize_profile
 
-    profile = "relax" if "relax" in method_profile.lower() else normalize_profile(family)
+    profile = normalize_profile(family)
+    if "relax" in method_profile.lower() and family in {"relax", "slab", "adsorption"}:
+        profile = "relax"
     defaults = dict(INCAR_PROFILE_DEFAULTS.get(profile, INCAR_PROFILE_DEFAULTS["relax"]))
     if family in {"slab", "adsorption"} or system_type.startswith("slab"):
         defaults.setdefault("LDIPOL", ".TRUE.")
@@ -743,10 +765,14 @@ def vasp_recommend_incar_settings(family: str, method_profile: str, system_type:
         "LDIPOL",
         "IDIPOL",
     ]
+    if profile == "phonon":
+        ordered_keys.extend(("NFREE", "POTIM"))
+    elif profile == "dos":
+        ordered_keys.extend(("NEDOS", "ICHARG", "LORBIT"))
     return {
         key: {
             "recommended": defaults[key],
-            "source": "method_profile_defaults",
+            "source": FINITE_DIFFERENCE_PROFILE if profile == "phonon" else "method_profile_defaults",
             "requires_review": True,
         }
         for key in ordered_keys
@@ -807,6 +833,14 @@ def vasp_recommendation_evidence_refs(family: str, system_type: str) -> list[Jso
             "supports": [family, system_type],
         },
     ]
+    if family == "phonon":
+        refs.append({
+            "id": "vasp-wiki-finite-differences",
+            "source_type": "official_documentation",
+            "title": "VASP Wiki Phonons from finite differences",
+            "url": "https://www.vasp.at/wiki/index.php/Phonons_from_finite_differences",
+            "supports": ["IBRION", "POTIM", "NFREE", "selective_dynamics"],
+        })
     if system_type.startswith("slab"):
         refs.append(
             {

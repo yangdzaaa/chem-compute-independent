@@ -364,7 +364,23 @@ DEFAULT_BAND_LINE_PATH = ["G 0.0 0.0 0.0", "X 0.5 0.0 0.0", "M 0.5 0.5 0.0", "G 
 _GROUP_RELAXATION_SCF_DEFAULTS = {"NELMIN": "5", "NELM": "200"}
 
 
+FINITE_DIFFERENCE_PROFILE = "vasp.gamma_finite_difference.v1"
+
+
 INCAR_PROFILE_DEFAULTS: dict[str, dict[str, str]] = {
+    # VASP Wiki Phonons_from_finite_differences. A local Gamma Hessian,
+    # distinct from phonopy displacements and DFPT.
+    "phonon": {
+        "ENCUT": "400",
+        "EDIFF": "1E-7",
+        "IBRION": "5",
+        "NSW": "1",
+        "NFREE": "2",
+        "POTIM": "0.015",
+        "ISIF": "2",
+        "ISMEAR": "0",
+        "SIGMA": "0.05",
+    },
     "static": {
         "ENCUT": "400",
         "EDIFF": "1E-5",

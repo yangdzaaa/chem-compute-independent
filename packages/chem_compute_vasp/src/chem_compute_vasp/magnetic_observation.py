@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Callable, Sequence
 
 from chem_compute_core.runtime_support import JsonDict
 
 
-def review_spinor_axis(moment: JsonDict, axis, policy: JsonDict, label: str) -> JsonDict:
+def review_spinor_axis(moment: JsonDict, axis: Sequence[float], policy: JsonDict, label: str) -> JsonDict:
     """VASP SAXIS convention: M_cartesian = R_z(alpha) R_y(beta) M_spinor."""
     sx, sy, sz = axis
     alpha = math.atan2(sy, sx)
@@ -48,11 +49,15 @@ def soc_energy_resolution(energies: dict[str, float], resolutions: dict[str, flo
     return {"lowest_printed_label": minimum, "relative_resolution": rows}
 
 
-def magnetization_collector(*, collinear: bool = False):
+def magnetization_collector(
+    *, collinear: bool = False,
+) -> tuple[Callable[[str], None], Callable[[JsonDict], JsonDict]]:
     """Attach table parsing to the caller's OUTCAR scan, retaining only the final iteration."""
     totals: dict[str, tuple[int, float, float]] = {}
     counts: dict[str, int] = {}
     moments: list[float] = []
+    elements: list[str] = []
+    ion_counts: list[int] = []
     spin_conflict = False
     columns = None
     axis = None
@@ -66,6 +71,13 @@ def magnetization_collector(*, collinear: bool = False):
             header = re.match(r"\s*vasp\.\d", line)
             if header:
                 spin_conflict = False
+                elements.clear()
+                ion_counts.clear()
+            if collinear and "VRHFIN" in line and (species := re.match(r"\s*VRHFIN\s*=\s*([A-Z][a-z]?)\s*:", line)):
+                elements.append(species[1])
+            if collinear and "ions per type" in line:
+                values = line.partition("=")[2].split()
+                ion_counts[:] = [int(x) if x.isdecimal() and len(x) < 12 else -1 for x in values] or [-1]
             if header or re.search(r"\bIteration\s+\d+\(\s*\d+\)", line):
                 totals.clear()
                 counts.clear()
@@ -128,7 +140,19 @@ def magnetization_collector(*, collinear: bool = False):
             if (not valid or not ions or len(moments) != ions or ("x" not in totals and ions != 1)
                     or ("x" in totals and abs(totals["x"][1] - summed) > 0.00051 * (ions + 1))):
                 raise ValueError("complete_site_magnetization_table_required")
-            return {"moments_mu_b": moments, "outcar_sha256": summary["source_sha256"]}
+            if ion_counts and (min(ion_counts) < 0 or sum(ion_counts) != ions):
+                raise ValueError("magnetic_source_species_count_mismatch")
+            if elements and ion_counts and len(elements) != len(ion_counts):
+                raise ValueError("magnetic_source_species_table_incomplete")
+            return {
+                "moments_mu_b": moments,
+                "outcar_species": (
+                    [el for el, count in zip(elements, ion_counts, strict=True) for _ in range(count)]
+                    if elements and ion_counts else None
+                ),
+                "outcar_sha256": summary["source_sha256"],
+                "final_ionic_step": summary.get("final_ionic_step") or {},
+            }
         if (ions < 1 or set(totals) != {"x", "y", "z"} or set(counts.values()) != {1}
                 or any(rows != ions or abs(value - summed) > 0.00051 * (ions + 1)
                        for rows, value, summed in totals.values())):

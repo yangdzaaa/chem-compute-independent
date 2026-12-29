@@ -735,13 +735,17 @@ def vasp_family_result(
 
     incar = parse_incar(workdir / "INCAR")
     diagnosis = vasp_diagnose_convergence(
-        {"workdir": str(workdir), **({"task_type": "static"} if family == "static" else {})},
+        {"workdir": str(workdir), "_capture_site_geometry": site_moments,
+         **({"task_type": "static"} if family == "static" else {})},
         observe_outcar=collect_method if review_method else None,
     )
     observed_outcar = diagnosis.get("outcar_summary") or {}
     files = {path.name: path for path in workdir.iterdir()} if workdir.exists() else {}
     if requested in SPECIAL_METHODS:
-        result = method_evidence(requested, incar, files, mode, options or {}, observed_outcar)
+        result = method_evidence(
+            requested, incar, files, mode, options or {}, observed_outcar,
+            displacements=(diagnosis.get("frequency_review") or {}).get("displacement_review"),
+        )
     elif family == "neb":
         result = check_neb(workdir, incar, files, diagnosis, mode, options=options)
     else:
@@ -928,6 +932,7 @@ def vasp_family_result(
             )}
         except (ImportError, OSError, ValueError, KeyError, IndexError) as exc:
             extra["site_magnetization"] = {"status": "unavailable", "reason": str(exc)}
+        observed_outcar.pop("final_ionic_step", None)
     return {
         **extra,
         "status": status,
@@ -1896,6 +1901,7 @@ def positive_number(value: str) -> bool:
 
 def method_evidence(
     family: str, incar: dict[str, str], files: dict[str, Path], mode: str, options: JsonDict, summary: JsonDict,
+    *, displacements: JsonDict | None = None,
 ) -> JsonDict:
     from servers.vasp_output_routes import truthy
 
@@ -2037,6 +2043,9 @@ def method_evidence(
             blockers.append("unexpected_imaginary_mode_count")
         details["zero_mode_count"] = summary.get("frequency_zero_mode_count", 0)
         blockers.extend(summary.get("frequency_mode_blockers", []))
+        if displacements:
+            details["displacement_review"] = displacements
+            blockers.extend(displacements["blockers"])
         grid = options.get("harmonic_grid")
         if not blockers and ("temperature_k" in options or grid):
             try:

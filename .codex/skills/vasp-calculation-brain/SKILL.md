@@ -207,7 +207,7 @@ observed reaction endpoint remains useful under its correct branch and label.
 {"server":"vasp","tool":"vasp_recommend_task_settings","arguments":{"workdir":"/path/to/Fe","task_family":"static","magnetic_order":{"mode":"inherit_bulk","bulk_workdir":"/path/to/bulk","bulk_site_map":[0,1],"scale":1}}}
 ```
 
-核对 `magnetic_order.source_outcar_sha256` 和审阅时的哈希相同。若结果为 `unavailable` 或 `unresolved`，检查末轮电子收敛、输出完整性、位点对应与锚点。不要用上一轮磁矩替代缺失的末轮磁矩。
+把 `site_magnetization` 的 `structure_sha256` 和 `outcar_sha256` 分别填入 `magnetic_order.expected_source_structure_sha256` 和 `expected_source_outcar_sha256`。核对返回的来源哈希、`species_check` 和 `geometry_check`。使用 CONTCAR 时须匹配末轮力表的同序坐标，允许晶格平移。缺少执行物种或坐标证据时，相应项为 `not_observed`，仅供检查候选。若为 `unavailable` 或 `unresolved`，检查末轮电子收敛、结构、输出完整性、位点对应与锚点。不要用上一轮磁矩替代缺失的末轮磁矩。
 
 Use explicit fragment and anchor maps. In `structure_adsorption_batch_preflight` a `fit_recheck` compares rigid and fitted coordinates in matching atom order. Retain rigid duplicates that separate after fitting. In `structure_build_reaction_complex` use `periodic_search` with project-specific fragment, image, surface and vacuum limits. Check coverage and fixed layers again after expansion. Geometric survival alone cannot establish binding.
 

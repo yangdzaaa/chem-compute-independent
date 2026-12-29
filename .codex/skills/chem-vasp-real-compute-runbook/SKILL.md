@@ -63,7 +63,13 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 
 表面法向 `surface_axis` 使用笛卡尔 x、y 或 z。按面内晶格矢量确定真空层和 [k 点网格](https://vasp.at/wiki/KPOINTS)，按晶格编号核对 [IDIPOL](https://vasp.at/wiki/IDIPOL)。真空方向晶格矢量倾斜时不自动推荐偶极修正。若无法按指定法向确定两个面内矢量，先核对模型取向。净带电模型还要检查 [LDIPOL 的适用条件](https://vasp.at/wiki/LDIPOL)。
 
-将已核对的 `structure_sha256` 作为 `expected_structure_sha256` 传给预览和写入。核对 `structure_identity.source_sha256` 与 `planned_sha256`。后者对应实际拟写的 POSCAR，去掉静态计算不需要的速度行或应用约束时两者可不同。遇到 `structure_identity_changed` 时先检查来源并重新预览。预览不沿用目标目录的旧验证或提交凭据。写入后检查本次生成的文件及交接结果。
+将已核对的 `structure_sha256` 作为 `expected_structure_sha256` 传给预览和写入。核对 `structure_identity.source_sha256` 与 `planned_sha256`。前者绑定原始来源，后者绑定实际拟写的 POSCAR。从文件或文本转入新静态、DOS 或频率目录时会去除标准离子速度块，AIMD 和重启保留。应用约束也可能改变字节。遇到 `structure_identity_changed` 时检查来源并重新预览。
+
+将预览的 `planned_sha256` 传给 `vasp_validate_input_set.expected_poscar_sha256`，同时传 `expected_kpoints` 和选定的 `expected_collinear_moments_mu_b`。核对 `input_settings.poscar_matches`、`collinear_seed_matches` 和实际 INCAR。出现 `poscar_hash_mismatch` 时，即使磁矩数值相同也无法确认位点绑定。重新核对结构、原子顺序与固定轴。预览不能代替本次写入和提交凭据。
+
+在 `chem_compute_project_vasp_assess` 评估静态或约束频率时，若子任务应保持上游几何，将同一项目内已核实的 CONTCAR 路径填入 `scientific_spec.parent_path`，把原编译回执中的 `structure_identity` 整体传给 `scientific_spec.parent_structure_identity`。核对 `endpoint_structure.parent_geometry_verified`、数值收敛和资格。发生来源或目标哈希变化时，找回原文件和回执，不能用当前文件重算哈希自证。即使两个摘要都匹配，改变活动原子坐标、晶胞、顺序或约束也不能作为同一结构续用。
+
+单独的 `parent_path` 仍可用于比较松弛前后的位点变化。双哈希交接只核对末态传递，无法证明吸附物保留了原位点。另给 `vasp_parent_geometry` 时仍须逐字节匹配，其约束不会被双哈希替代。离线副本的本地核验也不会补出原执行凭据。
 
 ### 周期边界与网格
 
@@ -562,7 +568,17 @@ Read `spectrum_source_issues` for failed optional sources in the search order `p
 
 For [finite differences](https://www.vasp.at/wiki/index.php/Phonons_from_finite_differences), use `IBRION=5` for a selective Hessian. Selective flags refer to Cartesian displacements there and lattice directions in relaxation. For a skew cell compare the two spans. If they differ, recompute in a compatible subspace before applying vibrational corrections. [NFREE](https://www.vasp.at/wiki/index.php/NFREE) defaults to 2 for `IBRION=5,6`. Set it explicitly for a reproducible displacement plan. DFPT profiles with `IBRION=7,8` need no displacement count.
 
+从松弛末态准备局域频率时，用下例核查 `recommendation.displacement_review`。默认 `vasp.gamma_finite_difference.v1` 采用 `IBRION=5`、`NSW=1`、`NFREE=2`、`POTIM=0.015` Å 和 `EDIFF=1E-7` eV。沿用经过收敛检验的截断能、网格与电子方法，复核步长。显式指定其他方法时给齐相应参数。
+
+```json mcp=vasp_recommend_task_settings case=selective_frequency
+{"server":"vasp","tool":"vasp_recommend_task_settings","arguments":{"workdir":"/path/to/relax","task_family":"phonon","structure_path":"CONTCAR","periodic_boundary_flags":[true,true,true]}}
+```
+
+若 `cartesian_hessian_differs_from_relaxation_subspace`，即使模式数相同，热校正也不能沿用。检查换轴和旋转，重新建立物理等效的允许位移子空间。若全部固定，先选定活动原子。推荐入口会暂停传递预览参数，直接编译的 `displacement_review` 也需复核。原生有限差分回收 OUTCAR、OSZICAR，用 `vasp_acceptance_check` 指定 `task_type=frequency`、期望模数和允许虚频数。计算声子色散还需独立的超胞、力常数和网格证据。
+
 ## Native electronic summaries
+
+编译 `task_family=dos` 时默认使用规则 Γ 中心网格。没有周期声明时使用模板起点 6×6×6，请先核对真空方向与采样收敛。低维模型显式给出 `periodic_boundary_flags`，真空向一个零偏移点。核实 `ICHARG=11` 所需的静态 CHGCAR 来源和投影设置。能带路径使用 `band` 单独准备。
 
 - [电子结构与谱线来源](references/workflows.md#电子结构与谱线来源)。区分自洽和非自洽输入，核对费米能、占据、自旋、投影及回收文件身份。
 
