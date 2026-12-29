@@ -113,6 +113,25 @@ For a downloaded VASP or Gaussian text log, select `backend=local` explicitly. T
 {"engine":"vasp","backend":"local","path":"/project/calculations/Si/OUTCAR","lines":2,"execute":true}
 ```
 
+### 复核监控误报和漏报
+
+先从同一监控的 `action=events`（含已处理事件）取告警 ID，用独立原件判断异常是否真实。以一次观测为样本，相同事件的重复投递只列一次。没有告警的窗口也要抽样，明确用 `no_alert_ref` 指向核对过的完整观测记录；断线、日志缺失或未知不能充当正常样本。用 `confirmed` 表示独立复核确认异常存在与否。未复核就省略它和 `review_ref`。
+
+```json mcp=chem_compute_background_monitor case=assess-events
+{
+  "action":"assess_events","project_root":"/project","monitor_id":"monitor.test",
+  "review_samples":[
+    {"event_type":"abnormal","event_id":"alert1","confirmed":true,"review_ref":"log1"},
+    {"event_type":"abnormal","event_id":"alert2","confirmed":false,"review_ref":"log2"},
+    {"event_type":"abnormal","no_alert_ref":"window3","confirmed":true,"review_ref":"log3"},
+    {"event_type":"abnormal","no_alert_ref":"window4","confirmed":false,"review_ref":"log4"},
+    {"event_type":"stalled","event_id":"alert5"}
+  ]
+}
+```
+
+按事件类型读取命中、误报、漏报和真阴性。误报率为 FP/(FP+TN)，漏报率为 FN/(FN+TP)，分母为零返回 `null`。口径参照 [scikit-learn 混淆矩阵](https://scikit-learn.org/stable/modules/generated/sklearn.metrics.confusion_matrix.html)。监控和通信故障单列。结果限于所给样本，复核引用与无告警记录由调用者提供。该动作不启动监控或发送通知。
+
 ### VASP submission and monitoring
 
 `submit_canonical_vasp_task` and its alias `remote_submit_canonical_vasp_task` take an existing request ID, locator and sealed reference. The MCP layer uses `project_root`, `background_monitor`, `monitor_max_seconds`, `monitor_poll_seconds` and `monitor_options` for follow-up only. They cannot change the sealed inputs or confer permission to submit. If registration fails after submission, reconcile the returned job ID and repair monitoring without submitting again.

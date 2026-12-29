@@ -5,6 +5,7 @@ from chem_mcp_shared import JsonDict, ToolSpec, object_schema
 from monitor_notifications import notification_schema
 from project_monitor_config import _scientific_profile_schema
 from project_monitor_control import _guarded
+from project_monitor_review import REVIEW_SCHEMA
 from project_monitor_values import (
     MAX_JOB_IDS,
     MAX_POLL_SECONDS,
@@ -32,6 +33,8 @@ def background_monitor_tools() -> list[ToolSpec]:
                 "Chinese wake messages put readable progress and next steps first and tool references below. status "
                 "returns trend_sample_counts and latest_snapshot_ref for direct action=snapshot use. "
                 "Event snapshot_refs are SHA-256 verified. "
+                "Use assess_events for read-only per-type rates from explicit event IDs, "
+                "no-alert windows and independent labels. It never sends notifications. "
                 "Sampling is silent; the worker never submits, cancels, restarts, "
                 "or writes to remote calculation directories. Scheduler completion does not establish "
                 "scientific success."
@@ -39,7 +42,8 @@ def background_monitor_tools() -> list[ToolSpec]:
             input_schema={
                 **object_schema(
                     {
-                    "action": {"type": "string", "enum": ["start", "update", "status", "events", "snapshot", "acknowledge", "stop", "recover", "recover_all"]},
+                    "action": {"type": "string", "enum": ["start", "update", "status", "events", "snapshot", "acknowledge", "stop", "recover", "recover_all", "assess_events"]},
+                    "review_samples": REVIEW_SCHEMA,
                     "monitor_id": {"type": "string"},
                     "event_id": {"type": "string"},
                     "snapshot_ref": {
@@ -105,6 +109,11 @@ def background_monitor_tools() -> list[ToolSpec]:
                     required=["action"],
                 ),
                 "allOf": [
+                    {
+                        "if": {"properties": {"action": {"const": "assess_events"}}},
+                        "then": {"required": ["project_root", "monitor_id", "review_samples"]},
+                        "else": {"not": {"required": ["review_samples"]}},
+                    },
                     {
                         "if": {
                             "properties": {

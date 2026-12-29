@@ -24,6 +24,7 @@ from project_monitor_registration import (
     _start,
     recover_background_monitors,
 )
+from project_monitor_review import assess_events
 from project_monitor_store import (
     _append_registry_event,
     _atomic_json,
@@ -142,7 +143,9 @@ def _explicit_renewal(state: JsonDict, arguments: JsonDict) -> bool:
 
 def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) -> JsonDict:
     action = str(arguments.get("action") or "").strip().lower()
-    if read_only and action not in {"status", "snapshot"}:
+    if "review_samples" in arguments and action != "assess_events":
+        raise ValueError("monitor_review_action_required")
+    if read_only and action not in {"status", "snapshot", "assess_events"}:
         raise ValueError("read_only_monitor_action_required")
     if action == "start":
         return _start(arguments)
@@ -151,6 +154,8 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
     monitor_id = str(arguments.get("monitor_id") or "")
     directory = _monitor_directory(arguments, monitor_id)
     state = _read_state(directory)
+    if action == "assess_events":
+        return assess_events(directory, state, arguments)
     if action == "update":
         return _update_monitor(directory, arguments)
     # Detecting a dead worker can dispatch pending wakeups. Acknowledge
