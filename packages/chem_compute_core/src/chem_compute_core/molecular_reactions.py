@@ -59,6 +59,7 @@ class _Product(TypedDict):
     candidate_id: str
     frame: int
     canonical_smiles: str
+    component_indices: list[list[int]]
     output_to_source: list[list[int] | None]
     equivalent_mappings: list[list[list[int] | None]]
     formal_charge: int
@@ -267,6 +268,7 @@ def assemble_sd_records(contents: list[bytes], options: _Assembly) -> tuple[str,
                 candidate_id=graph_id,
                 frame=len(candidates),
                 canonical_smiles=smiles,
+                component_indices=[list(indices) for indices in Chem.GetMolFrags(mol)],
                 unassigned_stereo_count=sum(
                     str(s.specified) == "Unspecified" for s in Chem.FindPotentialStereo(mol)
                 ),

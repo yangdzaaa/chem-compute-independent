@@ -63,7 +63,9 @@ ASE 默认生成原胞。此例应得到四个 Cu、三条 3.60 Å 的正交基�
 
 确认 `constraint_verification.status=verified`，核对 `placement.binding_poscar_index`、`atom_identity_map` 和 POSCAR 哈希。按输出编号把 `adsorbate_indices`、`substrate_indices`（对应 `slab_indices`）、全冻结原子和键对交给 `structure_adsorption_preflight`。示例 C、O 分别是 5、4，冻结 0、3。高度和真空沿法向检查，面内重复长度是同一原子到自身镜像的距离。出现跨层、太近、真空不明或键长异常时先检查晶胞、单帧分子、方向及源索引，修正后另用空目录生成。部分冻结要逐分量检查，POSCAR 的 F 表示冻结晶格分量。转 ExtXYZ 时仅等价的活动子空间可无损转换，有损项须复核后显式确认。候选可交给本机 MLIP 打分，结果不能证明 VASP 收敛或位点稳定。
 
-自动模式查看 `automatic_placement.height_reference`。倾斜晶胞和按层冻结的表面均以分子最低原子距顶层的法向高度放置。水平表面保留原约束且未指定结合原子时，沿用 XYZ 原点距最高 z 的定义。自动位点名称不能证明配位数或区分 fcc 与 hcp，需要指定相关原子时使用 `placement`。
+自动模式查看 `automatic_placement.height_reference`。普通 XYZ 和 POSCAR 吸附物沿用 v3，倾斜晶胞或按层冻结时按最低原子距顶层的法向高度放置，水平表面保留原约束时按原点距最高 z 放置。有限 ExtXYZ（包括带 Properties 的 .xyz）和显式氢的三维 SDF/MOL 使用 v4，首原子投影对准位点，最低原子距顶层 `height` Å。多帧用 `adsorbate_frame` 选一条记录，索引从 0 开始，-1 表示末帧。多组分先按[成环示例](references/workflows.md#成环产物选取与表面交接)分离。自动名称不能证明配位数或区分 fcc 与 hcp，需要指定结合原子时使用 `placement`。
+
+同一调用的重复位点请求共用候选，按 `selection_policy.request_to_candidate` 查对应行。生成中途出错时先核实输出目录，清单最后生成。若文件名已被占用，换新目录重试，不覆盖原件。核对 `potcar_order`、`species_counts`、赝势及逐元素参数。原生 POSCAR 含同元素多块或零计数时，先核实各块用途，不能直接按元素合并。用 `mapped_adsorbate.source_to_target` 将分子行映射到末态，不能把按 POSCAR 排列的 `adsorbate_indices` 当成分子原顺序。
 
 `fixed_atom_indices` 含任何分量受限的原子，只有 `fully_fixed_atom_indices` 全冻结。若 `partially_fixed_atom_indices` 非空，单列全冻结编号不能证明约束完全一致，需按原子映射复查 Direct 分量。
 
@@ -92,6 +94,14 @@ ASE 默认生成原胞。此例应得到四个 Cu、三条 3.60 Å 的正交基�
 ```
 
 VASP 的选择性动力学始终按 Direct 分量解释，包括 Cartesian 坐标行。ExtXYZ 的 `move_mask` 表示允许移动的笛卡尔分量。例如斜晶胞中仅允许沿 a 移动的 T F F，若 a 指向 [0,1,1]，就不能用独立 x、y、z 开关表示。此时 `constraint_basis_not_representable_in_target` 表示未写出，改用原件或同时切换 `output_format` 为 `traj`、输出名为 `snapshot.traj`。对于带约束的输入，核对 `status=completed` 和 `constraint_round_trip=verified`，表明各帧几何、晶胞、周期性及约束已再读。它不证明能量、力标签或重启状态完整。
+
+从 ASE `.traj` 选一帧转 POSCAR 时默认保留行序。若已确认同元素可共享赝势，可显式分组。XYZ/ExtXYZ 转 POSCAR 默认按首次出现顺序分组，要保留行序时给 `group_by_element=false`。该参数不能用于原生 VASP 输入、追加轨迹或其他输出格式。多帧缺少 `frame` 会阻止导出。若收到 `trajectory_changed_during_read`，待文件稳定后对同一版本重试。
+
+```json mcp=structure_convert_with_ase case=grouped_trajectory
+{"server":"structure","tool":"structure_convert_with_ase","arguments":{"input_path":"/project/relax.traj","input_format":"traj","frame":-1,"group_by_element":true,"output_path":"/project/POSCAR.grouped","output_format":"vasp"}}
+```
+
+保存选帧及 `atom_mapping`，按 `source_to_output` 更新原子索引，按 `output_to_source` 重排逐原子数组。核对 `potcar_order`、`counts` 和每行 Direct 掩码。原轨迹未记录的标识不推断。几何文件不含能量时可作下一步结构输入，单独保存已核实的计算记录。
 
 ## Local scientific references
 

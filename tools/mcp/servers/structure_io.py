@@ -92,6 +92,10 @@ def structure_convert_with_ase(arguments: JsonDict, *, process_executor) -> Json
 def _convert(arguments: JsonDict, process_executor, receipt: Path) -> JsonDict:
     if arguments.get("append_input_paths") and "frame" in arguments:
         raise ValueError("trajectory_append_and_single_frame_are_mutually_exclusive")
+    if "group_by_element" in arguments and (
+        arguments.get("append_input_paths") or type(arguments["group_by_element"]) is not bool
+    ):
+        raise ValueError("element_grouping_requires_single_frame_and_boolean")
     # Source and portable MCP workers can have different import roots. Reuse
     # the standalone raw parser without loading the VASP plugin in ASE.
     vasp_spec = importlib.util.find_spec("chem_compute_vasp")
@@ -99,12 +103,13 @@ def _convert(arguments: JsonDict, process_executor, receipt: Path) -> JsonDict:
     code = (
         ase_with_core()
         + f"vasp_parser_root = {parser_root!r}\n"
+        + f"group_by_element = {arguments.get('group_by_element')!r}\n"
         + """
 from ase.io import iread, read
 from ase.io.formats import filetype, get_compression, open_with_compression
 import json
-from hashlib import sha256
-from chem_compute_core.project_structure_io import bound_sd_record, read_xyz_record, sd_atoms, xyz_frame_offsets
+from hashlib import file_digest, sha256
+from chem_compute_core.project_structure_io import bound_sd_record, read_xyz_record, sd_atoms, selected_frame, xyz_frame_offsets
 input_path, output_path, input_format, output_format, frame, receipt = sys.argv[1:7]
 append_paths = sys.argv[7:]
 report = {}
@@ -174,9 +179,21 @@ else:
                           sd_source=atoms.info["cc_sd_source"], sd_frame=int(atoms.info["cc_sd_frame"]),
                           donor_idx0=metadata["donor_idx0"], bond_count=len(metadata["declared_bonds"]),
                           atom_count=len(atoms), atom_order="selected_record_unchanged")
-        if output_type == "vasp":
-            from chem_compute_core.project_structure_conversion import order_for_poscar
-            atoms, report["atom_mapping"] = order_for_poscar(atoms)
+    elif fmt == "traj":
+        from ase.io.trajectory import Trajectory
+        with open_with_compression(input_path,"rb") as stream:
+            before = os.fstat(stream.fileno())
+            digest = file_digest(stream,"sha256").hexdigest()
+            stream.seek(0)
+            with Trajectory(stream) as trajectory:
+                count = len(trajectory)
+                index = selected_frame(count,selected,"multiple_structure_frames_require_explicit_frame_selection")
+                atoms = trajectory[index]
+                after = os.stat(input_path)
+                if (not os.path.samestat(before,after) or before.st_size != after.st_size
+                        or before.st_mtime_ns != after.st_mtime_ns):
+                    raise ValueError("trajectory_changed_during_read")
+        report.update(source_sha256=digest,frame_index=index,frame_count=count)
     else:
         if selected is None:
             iterator = iread(input_path, format=fmt, index=":")
@@ -186,6 +203,13 @@ else:
         else:
             atoms = read(input_path, format=fmt, index=selected)
     require_ordered_ase_sites(atoms)
+    coordinate_export = output_type == "vasp" and fmt in {"xyz","extxyz","traj"}
+    if group_by_element is not None and not coordinate_export:
+        raise ValueError("element_grouping_requires_xyz_or_traj_to_vasp")
+    if coordinate_export:
+        from chem_compute_core.project_structure_conversion import order_for_poscar
+        regroup = fmt != "traj" if group_by_element is None else group_by_element
+        atoms, report["atom_mapping"] = order_for_poscar(atoms, group_by_element=regroup)
 if output_type in {"sdf","mol"}:
     if not source_sd or output_type != "sdf" or get_compression(output_path)[1]:
         raise ValueError("sdf_requires_bound_molecular_graph")
@@ -269,6 +293,9 @@ print(f"converted {len(atoms)} frames" if append_paths else f"converted {len(ato
             "single_molecule_input_required",
             "select a single XYZ frame with frame",
             "multiple_structure_frames_require_explicit_frame_selection",
+            "trajectory_changed_during_read",
+            "element_grouping_requires_xyz_or_traj_to_vasp",
+            "invalid_conformer_parent_mapping",
             "structure_frame_out_of_range",
             "sd_graph_requires_extxyz_or_sdf",
             "sdf_requires_bound_molecular_graph",

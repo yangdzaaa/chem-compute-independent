@@ -74,6 +74,12 @@
 
 ## 含表面 O 的 OH 末态复核
 
+如果分子来自多记录轨迹，先核对所选帧的坐标、元素顺序和键表。以下例子要求末条记录是 H、O 顺序的显式氢三维 OH，结合原子是 O，方向为 O→H 沿 +z。底物使用下文的 Cu、Cu、O。周期、带冻结的 ExtXYZ 吸附物必须先明确如何截取有限分子和处理约束。
+
+```json mcp=structure_build_adsorption_sites case=selected_oh
+{"server":"structure","tool":"structure_build_adsorption_sites","arguments":{"slab_path":"/project/POSCAR.slab","adsorbate_path":"/project/trajectory.sdf","adsorbate_frame":-1,"output_dir":"/project/poses","height":1.8,"placement":{"site_indices":[0],"molecule_index":1,"molecule_axis":[0,0,1],"direction":"surface_normal"}}}
+```
+
 使用 `structure_build_adsorption_sites` 生成的原始 POSCAR 及同批 `adsorption_candidates.json`。示例顺序是 Cu、Cu、表面 O、吸附 O、H。传入清单后按原文件摘要及原子映射提取分组与全冻结行，`selective_dynamics.frozen_direct_axes` 给出零基 Direct 轴。全弛豫时冻结行为空。若没有可核实的映射，请先确认分组，不能按元素猜测。
 
 ```json mcp=structure_adsorption_batch_preflight case=oh_endpoints
@@ -83,6 +89,8 @@
 `target_indices` 按参考行依次列出目标零基行号，批内需用同一映射。范围为距离与 ASE 共价半径和之比，仅供此小胞演示，应按研究模型指定。仅在参考键图可判定时从参考构型提取内部键。O–H 从 1.0 拉至 2.2 Å 时，检查 `endpoint_identity.events` 中的解离及原 H 归属变化，带冒号的 VASP 事件行号从 1 开始。迁移或失去接触时分子图可能保持，`reference_comparison.retain_original_label` 只反映分子图。使用 `endpoint_identity.retain_original_label` 判断原吸附态是否仍可沿用，false 或 null 时另存新标签和原始路径、摘要、能量及力表，不以原吸附态进入能量差。失去接触需复核是否脱附。预检只读，`geometry_ready_paths` 可独立进入下一步，仍需另验收敛及能量参考。
 
 单个末态用 `structure_adsorption_preflight` 或 `structure_scientific_preflight_by_task_family` 的 `adsorption` 族，将 `structure_paths` 换为 `structure_path`。已有清单或参考映射时按原始坐标核对固定轴，不进行平移居中。若确需居中请保留原件，在新文件同步转换参考和目标，重新绑定清单。没有原始结构也没有父任务记录的空批次不能通过。
+
+提供清单时检查 `mapped_adsorbate` 的供体编号、键方向和源行到目标行的映射。SD 声明图与参考几何的距离判据不符或缺少判据时，`declared_graph_check` 要求复核。这里比较连接关系，不能确认键级或电子态。批内如需参考几何分组，在 `adsorption` 下设置正数 `symprec_A`，可另给正数 `slab_symprec_A`（Å）。`equivalence.groups` 和 `skipped` 按原批次从 0 编号。跳过无效项，按角色、冻结分量及记录分开比较，`duplicate_fraction` 仅以实际比较项为分母。保留每个结构和已有的原始结果，不能凭几何等价转用能量。
 
 省略 `fixed_layer_indices` 时从已核对的清单读取，缺清单时不推断预期固定层。显式 `[]` 表示要求无固定行。部分固定另核对 `frozen_direct_axes`，斜胞中 Direct 轴沿晶格方向。约束分组须与载体和吸附物行号一致。映射失败时回查父结构、元素顺序、零基源行号和约束，重新生成匹配的清单，不能只更新校验和。
 
@@ -294,3 +302,31 @@ XYZ 或 ExtXYZ 转 VASP 按元素首次出现的顺序稳定分组。保存 `ato
 ```
 
 成环示例输入为 `[O-]CCBr`，输出包含环氧乙烷与溴离子。模板两侧每个原子都要有唯一且守恒的映射号，反应物顺序与 `fragment_paths` 一致。逐条检查元素、同位素、总氢数和总电荷，变更质子数或电子数时需重新配平。每个候选对应一条二维 SD 记录，`output_to_source` 给出片段号及行号，新增金属为空值。`candidate_id` 标识忽略映射号后的异构分子图，不区分同图不同构象。核对 `equivalent_mappings`、`unassigned_stereo_count` 和 `rejected_matches`。若 `enumeration_complete=false`，仅检查了部分匹配。未指明的立体中心需要另行指定，不能声称已经遍历全部异构体。
+
+## 成环产物选取与表面交接
+
+保留上例完整反应物和含 Br⁻ 的产物文件，按 `component_indices` 选择环氧乙烷。先选帧，再按该帧首原子出现顺序从 0 选择连通分量。三维输入可在 `structure_mmff_optimize` 使用同一参数。分离后按片段重新核对电荷、供体和自旋，不能沿用整体多重度、能量或力。
+
+```json mcp=structure_conformer_search case=ring_component
+{"server":"structure","tool":"structure_conformer_search","arguments":{"input_path":"/project/rings.sdf","frame":0,"component_index":0,"num_conformers":2,"output_path":"/project/product.sdf"}}
+```
+
+```json mcp=structure_build_adsorption_sites case=ring_surface
+{"server":"structure","tool":"structure_build_adsorption_sites","arguments":{"slab_path":"/project/POSCAR.slab","adsorbate_path":"/project/product.sdf","output_dir":"/project/ring_surface","site_types":["top"],"height":1.8}}
+```
+
+环上三行映回所选产物记录，补加的四个 H 对应 `null`。传候选文件与清单给吸附预检，按 `mapped_adsorbate.declared_parent.target_rows` 找回产物行，再通过成环记录的 `output_to_source` 回查反应物。父文件信息是 SD 声明，需独立核对文件摘要。三维构象只用于生成初猜，预检和局部预优化均不代表吸附计算收敛。
+
+## 双片段周期搜索
+
+以下用同一个 O、H 顺序的有限双帧 ExtXYZ，分别取首帧和末帧。也可用显式氢三维 SDF/MOL。每个 `axes` 从对应分子原始行号取锚点和方向原子。两个单帧文件可省略 `frames`，只有一侧需要选帧时，另一侧可填 `null`。
+
+```json mcp=structure_build_reaction_complex case=two_selected_fragments
+{"server":"structure","tool":"structure_build_reaction_complex","arguments":{"fragment_paths":["/project/OH.extxyz","/project/OH.extxyz"],"output_path":"/project/POSCAR.pair","periodic_search":{"slab_path":"/project/POSCAR.slab","frames":[0,-1],"site_depth_A":0.1,"budget":12,"seed":343,"axes":[[0,1],[0,1]],"heights_A":[2,2],"tilt_deg":0,"repeat":[2,1,1],"minimum_A":{"fragment":0.8,"image":2.1,"surface":1.9,"vacuum":3}}}}
+```
+
+示例阈值用于小胞交接测试，实际应按体系和目标覆盖度给定。使用右手晶胞，沿 c 展开跨界薄片，核对 `slab_c_image_shifts`。输出的 `slab_indices` 与 `slab_source_indices` 一一对应，`fragments` 逐片段保留源行顺序。按输出编号复核 `move_mask_direct`，按 `atom_mapping.potcar_order` 另核赝势。扩胞后另算洁净参考并检查 k 网格。没有通过的样本只说明本轮采样未找到解。
+
+`best.site_rows` 只在筛出的表层子集内编号。将 `site_source_indices` 用于原底物，输出 POSCAR 中按 `site_output_indices` 查候选位点，按 `fragment_anchor_indices` 查对应分子锚点。存在横向扰动时，还需实测锚点到位点的偏移。
+
+在 `structure_adsorption_batch_preflight` 中复核拟合前后的重复候选时，只传一个模板，明确给出 `adsorption.symprec_A`。每条 `fit_recheck` 记录需有唯一 `candidate_id`，`rigid_A` 和 `fitted_A` 均为按同一 `adsorbate_indices` 顺序排列的笛卡尔坐标（Å）。未显式指定时先查模板预检返回的行序。保留 `retain_split_groups` 中拟合后分开的构型。匹配区分同元素上不同的 Direct 标记，几何分组不证明旋转后的约束子空间等价、吸附物手性相同或能量可复用。

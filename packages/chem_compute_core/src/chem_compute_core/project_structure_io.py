@@ -70,6 +70,36 @@ def read_sd_record(content: bytes, frame: int | None = None) -> tuple[Mol, bytes
     return mol, block, index, len(ends)
 
 
+def _conformer_parent(mol: Mol) -> dict[str, Any]:
+    """Read the RDKit preparation receipt as a declaration, not proof of the parent."""
+    if not all(mol.HasProp(k) for k in ("source_sha256", "source_frame", "output_to_source")):
+        return {}
+    digest = mol.GetProp("source_sha256")
+    frame = int(mol.GetProp("source_frame"))
+    rows = json.loads(mol.GetProp("output_to_source"))
+    if (
+        not re.fullmatch("[0-9a-f]{64}", digest)
+        or frame < 0
+        or not isinstance(rows, list)
+        or len(rows) != mol.GetNumAtoms()
+    ):
+        raise ValueError("invalid_conformer_parent_mapping")
+    assigned: set[int] = set()
+    for atom, row in zip(mol.GetAtoms(), rows, strict=True):
+        if row is None and atom.GetAtomicNum() == 1:
+            continue
+        if type(row) is not int or row < 0 or row in assigned:
+            raise ValueError("invalid_conformer_parent_mapping")
+        assigned.add(row)
+    parent = {"source_sha256": digest, "frame": frame, "output_to_source": rows}
+    if mol.HasProp("source_component_index"):
+        component = int(mol.GetProp("source_component_index"))
+        if component < 0:
+            raise ValueError("invalid_conformer_parent_mapping")
+        parent["component_index"] = component
+    return {"declared_parent": parent}
+
+
 def sd_identity(mol: Mol) -> dict[str, Any]:
     """Keep CTAB bond direction, explicit atoms and SD declarations distinct."""
     from rdkit import Chem
@@ -86,7 +116,10 @@ def sd_identity(mol: Mol) -> dict[str, Any]:
         if len(set(donors)) != len(donors) or any(i < 0 or i >= mol.GetNumAtoms() for i in donors):
             raise ValueError("invalid_donor_idx0")
     return {
+        **_conformer_parent(mol),
         "coordinate_dimension": 3 if mol.GetConformer().Is3D() else 2,
+        "component_count": len(Chem.GetMolFrags(mol)),
+        "unrepresented_hydrogen_count": sum(a.GetTotalNumHs() for a in mol.GetAtoms()),
         "canonical_smiles": Chem.MolToSmiles(mol, isomericSmiles=True),
         "donor_idx0": donors,
         "charge": {"value": charge, "presence": "formal_charge_sum"},
@@ -206,12 +239,13 @@ def _xyz_block(content: bytes, frame: int | None) -> tuple[bytes, int, int]:
     return content[start:end], index, len(offsets)
 
 
-def _check_xyz_columns(lines: list[str]) -> None:
+def _check_xyz_columns(lines: list[str]) -> bool:
     """ASE can supply zero positions or discard trailing fields. Require the actual geometry."""
     from ase.io.extxyz import key_val_str_to_dict
 
     parse_header: Callable[[str], dict[str, object]] = key_val_str_to_dict
-    properties = parse_header(lines[1]).get("Properties", "species:S:1:pos:R:3")
+    header = parse_header(lines[1])
+    properties = header.get("Properties", "species:S:1:pos:R:3")
     columns = str(properties).split(":")
     if len(columns) % 3:
         raise ValueError("invalid_extxyz_properties")
@@ -242,6 +276,7 @@ def _check_xyz_columns(lines: list[str]) -> None:
                 values[offsets["numbers"]]
             ):
                 raise ValueError("extxyz_species_number_mismatch")
+    return "Properties" in header
 
 
 def read_xyz_record(content: bytes, frame: int | None) -> tuple[Atoms, dict[str, Any]]:
@@ -251,7 +286,7 @@ def read_xyz_record(content: bytes, frame: int | None) -> tuple[Atoms, dict[str,
     try:
         block, index, count = _xyz_block(content, frame)
         text = block.decode()
-        _check_xyz_columns(text.splitlines())
+        extended = _check_xyz_columns(text.splitlines())
         atoms = read(io.StringIO(text), format="extxyz")
         if isinstance(atoms, list):
             raise ValueError("select a single XYZ frame with frame")
@@ -267,6 +302,8 @@ def read_xyz_record(content: bytes, frame: int | None) -> tuple[Atoms, dict[str,
         ):
             raise ValueError("periodic_axes_require_independent_lattice_vectors")
         metadata: dict[str, Any] = {"frame_index": index, "frame_count": count}
+        if extended:
+            metadata["extended_properties"] = True
         for key, name in (("charge", "charge"), ("multiplicity", "spin_multiplicity")):
             if key in atoms.info:
                 value = atoms.info[key]
@@ -293,6 +330,37 @@ def read_xyz_record(content: bytes, frame: int | None) -> tuple[Atoms, dict[str,
         return atoms, metadata
     except (IndexError, KeyError, TypeError, RuntimeError, StopIteration, OSError) as exc:
         raise ValueError("xyz_structure_parse_failed") from exc
+
+
+def molecular_adsorbate(
+    content: bytes, fmt: str, frame: int | None
+) -> tuple[list[tuple[str, list[float]]], dict[str, Any]]:
+    """Read one finite molecule, preserving the source rows used by placement."""
+    from ase.data import chemical_symbols
+
+    if fmt in {"sdf", "mol"}:
+        atoms, info = sd_atoms(content, frame)
+    elif fmt in {"xyz", "extxyz"}:
+        atoms, info = read_xyz_record(content, frame)
+        if atoms.pbc.any():
+            raise ValueError("periodic_adsorbate_requires_explicit_finite_molecule")
+        if atoms.constraints:
+            raise ValueError("constrained adsorbate requires explicit constraint mapping")
+        if fmt == "xyz" and (atoms.cell.any() or info.get("extended_properties")):
+            fmt = "extxyz"
+    else:
+        raise ValueError("unsupported_molecular_adsorbate_format")
+    if info.get("component_count", 1) != 1:
+        raise ValueError("select_one_adsorbate_component_before_placement")
+    if info.get("coordinate_dimension", 3) != 3:
+        raise ValueError("three_dimensional_adsorbate_required")
+    if info.get("unrepresented_hydrogen_count", 0):
+        raise ValueError("adsorbate_requires_explicit_hydrogen_coordinates")
+    if (atoms.numbers <= 0).any():
+        raise ValueError("adsorbate_requires_real_elements")
+    info.update(input_format=fmt, source_sha256="sha256:" + sha256(content).hexdigest())
+    symbols = [chemical_symbols[z] for z in atoms.numbers]
+    return list(zip(symbols, atoms.positions.tolist(), strict=True)), info
 
 
 def read_xyz_structure(engine: str, path: str, content: bytes) -> dict[str, Any]:
