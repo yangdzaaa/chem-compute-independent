@@ -14,6 +14,9 @@ from functools import wraps
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from chem_compute_core.recovery_receipts import (
+    submission_requires_reconciliation as _requires_reconciliation,
+)
 from chem_compute_ops.project_task_actions import (
     SLURM_ACCOUNTING_IDENTITY,
     SLURM_ALLOCATION_ID,
@@ -901,17 +904,6 @@ def _with_shared_inputs(arguments, task, shared):
             bundle[key] = {k.upper(): v for source in (shared, individual)
                            for k, v in source.get(key, {}).items()}
     return {**task, "input_bundle_arguments": bundle}
-
-
-def _requires_reconciliation(reply: dict[str, Any], status: str) -> bool:
-    blockers = reply.get("blockers")
-    return (
-        reply.get("persistence_status") == "failed" or reply.get("next_action") == "reconcile"
-        or bool(reply.get("submission_uncertain")) or status in {"unknown", "uncertain", "submission_result_unknown"}
-        or reply.get("scheduler_submit_outcome_known") is False
-        or (status == "submitted" and reply.get("scheduler_accepted") is False)
-        or (isinstance(blockers, (list, tuple)) and "scheduler_receipt_unconfirmed" in blockers)
-    )
 
 
 def _frequency_axis_warning(poscar: bytes) -> str | None:

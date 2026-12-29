@@ -1762,7 +1762,7 @@ task, ledger and active jobs before considering a replacement. A clear result
 covers only that input snapshot and grants no authority. This example must
 block even though the ledger still says prepared.
 
-已有作业编号时同时传入任务的 `target`、`job_id` 或 `job_ids` 以及调度状态。任务自身仍在运行、状态冲突或作业去向不明时不要重投。只给出编号而没有终态时，补充同一目标、同一编号的账务记录。数组父号下仍有运行子任务时，先逐项对账。
+已有作业编号时同时传入任务的 `target`、`job_id` 或 `job_ids` 以及调度状态。保留当前提交回执和监控快照。提交结果未知、回执持久化失败、快照与任务目标或编号不一致时，重试和下游推进都要先对账。只给出编号而没有终态时，补充同一目标、同一编号的账务记录。数组父号下仍有运行子任务时，先逐项对账。
 
 ```json mcp=chem_compute_campaign_idempotency_check case=budget-pending
 {"task":{"task_id":"calc-A","workdir":"/batch/A"},"ledger_tasks":[{"task_id":"calc-A","state":"PREPARED","submission_uncertain":true}]}

@@ -9,7 +9,10 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from chem_compute_core.recovery_receipts import completion_receipt_blockers
+from chem_compute_core.recovery_receipts import (
+    completion_receipt_blockers,
+    submission_requires_reconciliation,
+)
 from chem_mcp_shared import JsonDict
 from mcp_operation_values import optional_string as optional_string
 from mcp_text_input_hygiene import relative_path_or_name, sha256_file
@@ -258,11 +261,29 @@ def nodes_with_matching_jobs(
     return matched
 
 
-def _allocation_ids(row: JsonDict) -> set[str]:
+def _submission_sources(row: JsonDict) -> Iterable[JsonDict]:
+    """Read only the current scheduler observation and known submit envelopes."""
+    yield row
+    for key in ("monitor_snapshot", "submission"):
+        if isinstance(row.get(key), dict):
+            yield row[key]
+    if row.get("action") == "submit":
+        details = row.get("details")
+        if isinstance(details, dict) and isinstance(details.get("submission"), dict):
+            yield details["submission"]
+        if isinstance(row.get("result"), dict):
+            yield row["result"]
+
+
+def _direct_allocation_ids(row: JsonDict) -> set[str]:
     values = [row.get(key) for key in ("JobId", "JobID", "job_id", "SchedulerJobId", "JobIdRaw", "JobIDRaw")]
     if isinstance(row.get("job_ids"), list):
         values.extend(row["job_ids"])
     return {str(v).strip() for v in values if type(v) in (int, str) and str(v).strip()}
+
+
+def _allocation_ids(row: JsonDict) -> set[str]:
+    return {value for source in _submission_sources(row) for value in _direct_allocation_ids(source)}
 
 
 def _same_scheduler_scope(job: JsonDict, task: JsonDict) -> bool:
@@ -285,15 +306,22 @@ def _submission_observation(job: JsonDict) -> str:
     from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES
     from chem_compute_ops.remote_slurm_monitor import confirmed_slurm_state
 
-    snapshot = job.get("monitor_snapshot")
-    sources = (job, snapshot) if isinstance(snapshot, dict) else (job,)
     states: set[str] = set()
-    for source in sources:
+    identity: set[str] = set()
+    target = None
+    for source in _submission_sources(job):
+        observed = _direct_allocation_ids(source)
+        scope = optional_string(source.get("target"))
+        if (target and scope and target != scope) or (identity and observed and identity.isdisjoint(observed)):
+            return "unknown"
+        target = target or scope
+        if observed:
+            identity = identity & observed if identity else observed
         status = str(source.get("status") or "").strip().upper()
-        if (source.get("submission_uncertain") or source.get("scheduler_identity_verified", True) is not True
+        if (submission_requires_reconciliation(source, status.lower())
+                or source.get("scheduler_identity_verified", True) is not True
                 or source.get("snapshot_stale") is True
-                or str(source.get("freshness_status")).strip().lower() in {"stale", "expired"}
-                or status in {"SUBMISSION_UNCERTAIN", "SUBMISSION_RESULT_UNKNOWN", "UNCERTAIN"}):
+                or str(source.get("freshness_status")).strip().lower() in {"stale", "expired"}):
             return "unknown"
         states.update(str(source[k]).strip().upper() for k in ("JobState", "State", "state", "scheduler_state")
                       if source.get(k))
@@ -302,7 +330,7 @@ def _submission_observation(job: JsonDict) -> str:
     if not states:
         return "identity_only"
     if states <= INPUT_ONLY_STATES | {"READY"}:
-        return "unknown" if any(_allocation_ids(row) for row in sources) else "unsubmitted"
+        return "unknown" if identity else "unsubmitted"
     if states <= {"DONE", "CLOSED"}:
         return "closed"
     observed = {confirmed_slurm_state({"state": raw, "Requeue": job.get("Requeue")})

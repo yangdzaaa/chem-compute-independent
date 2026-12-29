@@ -426,6 +426,31 @@ def test_retry_checks_task_state_and_job_identity_before_clearing(tmp_path):
             assert result["status"] == "clear" and result["can_submit"], args
 
 
+def test_submission_receipts_guard_both_retry_and_batch_release(tmp_path):
+    task = dict(task_id="trial", target="alpha")
+    flags = [
+        dict(scheduler_submit_outcome_known=False),
+        dict(next_action="reconcile"),
+        dict(blockers=["scheduler_receipt_unconfirmed"]),
+        dict(status="partial", submission=dict(status="submission_result_unknown")),
+        dict(action="submit", details=dict(submission=dict(job_id="12", status="submitted"))),
+        dict(persistence_status="failed"),
+        dict(job_id="12", monitor_snapshot=dict(job_id="13", state="COMPLETED")),
+        dict(job_id="12", monitor_snapshot=dict(job_id="12", state="COMPLETED", target="beta")),
+    ]
+    name = "chem_compute_campaign_idempotency_check"
+    with start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}) as proc:
+        initialize_mcp(proc)
+        for index, row in enumerate(flags, 2):
+            assert not call_mcp_tool(proc, name, {"task": dict(task, **row)}, index)["can_submit"], row
+        jobs = [dict(task, task_id=f"bad{i}", state="READY", **row) for i, row in enumerate(flags)]
+        result = call_mcp_tool(proc, "chem_compute_campaign_plan_dag",
+                               {"tasks": [*jobs, dict(task, state="READY")]}, 21)
+        assert result["ready_task_ids"] == ["trial"]
+        confirmed = dict(task, job_id="12", monitor_snapshot=dict(job_id="12", target="alpha", state="FAILED"))
+        assert call_mcp_tool(proc, name, {"task": confirmed}, 22)["can_submit"]
+
+
 def test_compute_campaign_idempotency_check_detects_existing_active_job() -> None:
     process = start_mcp_server("compute")
     try:
