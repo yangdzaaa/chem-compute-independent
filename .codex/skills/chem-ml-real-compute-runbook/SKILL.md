@@ -53,7 +53,7 @@ For a prepared batch, supplied model, weight, operation, steps and force thresho
 ## Ordinary Work: assist and reproducible
 
 - For a large numerical JSONL candidate pool, [screen in resumable blocks](references/streaming.md) and verify the final global ranks before selection.
-- For partial scoring, multiple labels per completed task, or a cost-limited next round, see [force summaries, label checks and stopping rules](references/feedback.md).
+- For partial scoring, multiple labels per completed task, or a cost-limited next round, see [eligibility, label checks and stopping rules](references/feedback.md). Preserve failed candidates’ flags when transferring scores. Check `snapshot.bridge.eligibility_exclusions` before linking proposals to label tasks.
 
 用 `ml_train_inspect_metrics` 读单个 JSON 对象或其 `metrics` 对象。例如将 `{"metrics":{"rmse":0.02,"mae":0.01}}` 保存为项目中的 metrics.json。零值有效。布尔值、非有限值、重名键、空对象或缺少指定指标时返回 `invalid`，需从训练输出核实原始数值。通过检查只说明格式和必需字段可用，比较模型前再对照单位、划分和样本编号。
 

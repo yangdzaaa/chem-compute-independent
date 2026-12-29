@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 from chem_compute_core.durable_state import durable_state_payload_sha256
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
+from chem_compute_ml.candidate_eligibility import candidate_exclusion
 from chem_compute_ml.target_units import validate_prediction_pool
 
 Ref = Annotated[str, Field(min_length=1, max_length=512, pattern=r"^\S(?:[^\n\r]*\S)?$")]
@@ -125,12 +126,17 @@ class RoundDecision(_Model):
 def select_round(
     budget: RoundBudget, ranked: list[dict[str, Any]], top_k: int, metrics: dict[str, float],
     *, target_column: str, metric_directions: dict[str, str], uncertainty_field: str,
+    eligibility_exclusions: dict[str, str] | None = None,
     model_unit: str | None = None,
 ) -> tuple[list[dict[str, Any]], RoundDecision]:
     """Greedy in the requested acquisition order, skipping unavailable or unaffordable rows."""
     refs = {item["candidate_ref"] for item in ranked}
     costs = budget.candidates
-    if refs != costs.keys() or not set(budget.exclude_candidates) <= refs:
+    withheld = dict(eligibility_exclusions or {})
+    # Imported benchmarks can omit disqualified rows. Either a full cost
+    # manifest or one restricted to the remaining pool is sufficient.
+    pool = refs | withheld.keys()
+    if costs.keys() not in (refs, pool) or not set(budget.exclude_candidates) <= pool:
         raise ValueError("costs must cover the exact candidate pool and exclusions must belong to it")
     if budget.objective:
         if budget.objective.target_column != target_column:
@@ -147,6 +153,9 @@ def select_round(
     eligible = []
     for row in ranked:
         ref = row["candidate_ref"]
+        if cause := withheld.get(ref) or candidate_exclusion(row):
+            withheld[ref] = cause
+            continue
         parent = costs[ref].parent_ref
         # Imported pools keep their declared identities under identity_refs.
         # A budget must not rename a protected family to make it eligible.
@@ -159,9 +168,15 @@ def select_round(
             skipped["held_out"] = skipped.get("held_out", 0) + 1
         elif ref in excluded:
             skipped["excluded"] = skipped.get("excluded", 0) + 1
+        elif uncertainty_field not in row:
+            # A proposal needs an uncertainty even without an upper bound.
+            # Never consume the slot or charge a row the bridge cannot emit.
+            skipped["missing_uncertainty"] = skipped.get("missing_uncertainty", 0) + 1
         else:
             eligible.append(row)
 
+    for cause in withheld.values():
+        skipped[cause] = skipped.get(cause, 0) + 1
     if budget.objective:
         priorities = []
         for row in eligible:

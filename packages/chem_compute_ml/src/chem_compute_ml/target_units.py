@@ -31,15 +31,23 @@ def prediction_unit(data: Mapping[str, object], expected: str | None = None) -> 
 def validate_prediction_pool(
     rows: Iterable[Mapping[str, object]], *, target_column: str, model_unit: str | None,
     metrics: Mapping[str, float], objective_unit: str | None = None,
+    excluded_attempts: bool = False,
 ) -> None:
     # Legacy previews named their target-scale error metric explicitly in eV.
     if metrics.keys() & {"mae_ev", "rmse_ev"}:
         model_unit = target_unit("eV", model_unit)
+    if objective_unit is not None and model_unit is not None:
+        target_unit(model_unit, objective_unit)
     scale = objective_unit
     missing = False
     for row in rows:
         if row.get("target_column", target_column) != target_column:
             raise ValueError("candidate target differs from model output target")
+        if excluded_attempts and row.get("prediction") is None:
+            # A failed row need not have a prediction. It still cannot
+            # declare a conflicting scale. Ranking requires a finite value.
+            prediction_unit(row, objective_unit)
+            continue
         # A neighbouring row cannot supply missing evidence for this prediction.
         declared = prediction_unit(row, model_unit)
         if declared is not None:

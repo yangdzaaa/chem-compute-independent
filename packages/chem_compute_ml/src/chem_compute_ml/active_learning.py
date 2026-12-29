@@ -15,6 +15,7 @@ from chem_compute_core.contracts import (
 from chem_compute_core.durable_state import durable_state_payload_sha256
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from chem_compute_ml.candidate_eligibility import benchmark_filter
 from chem_compute_ml.candidate_predictions import (
     MlCandidatePredictionBinding,
     MlCandidatePredictionReceipt,
@@ -292,6 +293,8 @@ class MlActiveLearningBridgeRequest(BaseModel):
                 raise ValueError(
                     "candidate prediction receipt differs from ranking context or scores"
                 )
+        elif "eligibility_exclusions" in self.benchmark_payload:
+            raise ValueError("imported eligibility exclusions require their candidate prediction receipt")
         return self
 
 
@@ -306,6 +309,7 @@ class MlActiveLearningBridge(BaseModel):
     selection_criteria: tuple[MlActiveLearningSelectionCriterion, ...]
     campaign_task_proposals: tuple[MlCampaignTaskProposal, ...] = Field(default_factory=tuple)
     ranked_candidate_refs: list[str]
+    eligibility_exclusions: dict[str, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
     round_decision: RoundDecision | None = Field(default=None, exclude_if=lambda value: value is None)
     benchmark_metrics: dict[str, Any] = Field(default_factory=dict)
     external_evaluation_request_preview: dict[str, Any] = Field(default_factory=dict)
@@ -379,10 +383,14 @@ def build_ml_active_learning_bridge(
     if len(request.selection_criteria) != 1:
         raise ValueError("candidate ranking requires exactly one explicit selection criterion")
     criterion = request.selection_criteria[0]
-    _validate_candidates(request.benchmark_payload, criterion)
-    limit = (len(request.benchmark_payload.get("candidate_scores", []))
-             if request.round_budget else request.top_k)
-    ranked_records = _ranked_candidate_records(request.benchmark_payload, limit, criterion.score_field)
+    withheld = _validate_candidates(request.benchmark_payload, criterion)
+    scores = request.benchmark_payload.get("candidate_scores", [])
+    if request.candidate_predictions:
+        withheld.update(request.candidate_predictions.eligibility_exclusions)
+    limit = len(scores) if request.round_budget else request.top_k
+    ranked_records = _ranked_candidate_records(
+        request.benchmark_payload, limit, criterion.score_field, withheld=withheld
+    )
     decision = None
     preview = request.training_preview
     unit = preview.model_output_contract.target_unit
@@ -392,7 +400,6 @@ def build_ml_active_learning_bridge(
         unit = target_unit(request.candidate_predictions.request.target_unit, unit)
     objective = request.round_budget.objective if request.round_budget else None
     target = preview.model_output_contract.target_column
-    scores = request.benchmark_payload.get("candidate_scores", [])
     if objective or any("prediction" in row for row in scores):
         if request.benchmark_payload.get("target_column", target) != target:
             raise ValueError("benchmark target differs from model output target")
@@ -401,17 +408,24 @@ def build_ml_active_learning_bridge(
             for metadata in (preview.model_output_contract.prediction_schema, request.benchmark_payload):
                 if "uncertainty_unit" in metadata:
                     target_unit(metadata["uncertainty_unit"], objective.unit)
+            # select_round checks the ranked predictions. Check excluded
+            # rows here, including units declared on failed attempts.
+            unchecked = (row for row in scores if row["candidate_ref"] in withheld)
         else:
+            unchecked = (row for row in scores if "prediction" in row)
+        if not objective or withheld:
             validate_prediction_pool(
-                (row for row in scores if "prediction" in row), target_column=target,
+                unchecked, target_column=target,
                 model_unit=unit, metrics=preview.metric_results,
+                objective_unit=objective.unit if objective else None,
+                excluded_attempts=objective is not None,
             )
     if request.round_budget:
         ranked_records, decision = select_round(
             request.round_budget, ranked_records, request.top_k, preview.metric_results,
             target_column=target, metric_directions=preview.metric_directions,
             uncertainty_field=criterion.uncertainty_field,
-            model_unit=unit,
+            eligibility_exclusions=withheld, model_unit=unit,
         )
     ranked = [str(item["candidate_ref"]) for item in ranked_records if item.get("candidate_ref")]
     stopped = decision.stop_reason if decision else None
@@ -453,6 +467,7 @@ def build_ml_active_learning_bridge(
         selection_criteria=tuple(request.selection_criteria),
         campaign_task_proposals=campaign_task_proposals,
         ranked_candidate_refs=ranked,
+        eligibility_exclusions=withheld,
         round_decision=decision,
         benchmark_metrics=dict(request.benchmark_payload.get("metrics", {})),
         external_evaluation_request_preview={
@@ -499,9 +514,15 @@ def _ranked_candidates(payload: dict[str, Any], top_k: int) -> list[str]:
 
 
 def _ranked_candidate_records(
-    payload: dict[str, Any], top_k: int, score_field: str = "score"
+    payload: dict[str, Any], top_k: int, score_field: str = "score",
+    *, withheld: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    candidates = list(payload.get("candidate_scores", []))
+    rows = payload.get("candidate_scores", [])
+    if withheld is None:
+        reason = benchmark_filter(payload)
+        candidates = (row for row in rows if not reason(row))
+    else:
+        candidates = (row for row in rows if row["candidate_ref"] not in withheld)
     ranked = sorted(
         candidates,
         key=lambda item: (-float(item[score_field]), str(item["candidate_ref"])),
@@ -511,20 +532,27 @@ def _ranked_candidate_records(
 
 def _validate_candidates(
     payload: dict[str, Any], criterion: MlActiveLearningSelectionCriterion
-) -> None:
+) -> dict[str, str]:
     candidates = payload.get("candidate_scores", [])
     if not isinstance(candidates, list):
         raise ValueError("candidate_scores must be a list")
     seen: set[str] = set()
+    rejection = benchmark_filter(payload)
+    withheld = {}
     for item in candidates:
         if not isinstance(item, dict):
             raise ValueError("candidate score must be an object")
         candidate = item.get("candidate_ref")
-        if not isinstance(candidate, str) or not candidate.strip() or candidate in seen:
-            raise ValueError("candidate_ref must be non-empty and unique")
+        if not isinstance(candidate, str) or not candidate or candidate != candidate.strip() or candidate in seen:
+            raise ValueError("candidate_ref must be non-empty and unique with no surrounding whitespace")
         seen.add(candidate)
+        reason = rejection(item)
+        if reason:
+            withheld[candidate] = reason
         for field in (criterion.score_field, criterion.uncertainty_field):
             # Missing uncertainty is an explainable blocked bridge, as before.
+            if reason and item.get(field) is None:
+                continue
             if field == criterion.uncertainty_field and field not in item:
                 continue
             value = item.get(field)
@@ -536,6 +564,7 @@ def _validate_candidates(
                 raise ValueError(f"candidate {field} must be finite numeric data")
             if field == criterion.uncertainty_field and value < 0:
                 raise ValueError("candidate uncertainty must be non-negative")
+    return withheld
 
 
 def _bridge_quality_gate(
@@ -687,7 +716,7 @@ def _campaign_task_proposals(
     )
     proposals: list[MlCampaignTaskProposal] = []
     imported_records = (
-        {item.candidate_ref: item for item in request.candidate_predictions.candidate_scores}
+        {item.candidate_ref: item for item in request.candidate_predictions.eligible_candidate_scores}
         if request.candidate_predictions
         else {}
     )
