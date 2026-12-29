@@ -12,11 +12,13 @@ from typing import Literal, Protocol
 from chem_compute_core.runtime_support import JsonDict
 from pydantic import Field
 
+from chem_compute_ml.candidate_eligibility import ExactIdentifier, GroupKey
 from chem_compute_ml.grouped_regression import (
     Column,
     LabelEvidence,
     _metrics,
     _Record,
+    group_scope_digest,
     grouped_regression,
     missing_group_label,
 )
@@ -26,11 +28,11 @@ from chem_compute_ml.split_calibration import components
 
 
 class SparseSubject(_Record):
-    sample_id: str
-    material_id: str
-    parent_id: str
-    rotation_group: str
-    task_id: str
+    sample_id: ExactIdentifier
+    material_id: GroupKey
+    parent_id: GroupKey
+    rotation_group: GroupKey
+    task_id: GroupKey
     source_sha256: str = Field(pattern="^[a-f0-9]{64}$")
     split: Literal["train", "calibration", "test"]
     element: str | None = None
@@ -39,7 +41,7 @@ class SparseSubject(_Record):
 
 
 class SparseObservation(_Record):
-    sample_id: str
+    sample_id: ExactIdentifier
     label: float
     label_evidence: LabelEvidence
 
@@ -390,6 +392,10 @@ def _evaluate(
             artifact["seen"][field] = sorted(set(seen) | {
                 getattr(s, field) for s in subjects if s.split != "train" or groups[s.sample_id] in train_groups
             })
+        # Keep the fitted partitions unchanged, but bind the final exclusions.
+        # They also cover relatives not observed at this fidelity.
+        version = artifact["dataset_version"]
+        version["group_scope_sha256"] = group_scope_digest(version["partitions"], artifact)
         # Even without calibration, a test reference cannot be presented again
         # as a fresh screening observation under a new geometry ID.
         artifact["label_observation_sha256"] = sorted(

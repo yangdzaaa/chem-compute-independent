@@ -20,7 +20,11 @@ from ase.geometry import find_mic
 from numpy.typing import NDArray
 from scipy.stats import spearmanr
 
-from chem_compute_ml.candidate_eligibility import candidate_parent, reference_exclusion
+from chem_compute_ml.candidate_eligibility import (
+    candidate_parent,
+    is_identifier,
+    reference_exclusion,
+)
 from chem_compute_ml.force_conventions import compatible_force_units
 from chem_compute_ml.grouped_regression import missing_group_label
 from chem_compute_ml.split_calibration import components
@@ -630,6 +634,7 @@ def screening(data):
         or type(tol) not in (int, float)
         or tol < 0
         or not isfinite(tol)
+        or any(not is_identifier(r.get("candidate_id")) for r in rows)
         or len({r["candidate_id"] for r in rows}) != len(rows)
     ):
         raise ValueError("invalid_screening_design")
@@ -668,7 +673,6 @@ def screening(data):
     for r in rows:
         if (
             type(r["kept"]) is not bool
-            or not r["candidate_id"]
             or any(
                 r.get(key) is not None and (type(r[key]) not in (int, float) or not isfinite(r[key]))
                 for key in ("ml_ev", "dft_ev")

@@ -80,6 +80,7 @@ def analyze_ml_benchmark_preview(
     if not bridge.benchmark_metrics:
         blockers.append("benchmark_metrics_required")
 
+    blockers.extend(reason for reason in bridge.blockers if reason not in blockers)
     gate = GateResult(
         gate_id="ml.analysis.model_prediction_readiness",
         status=GateStatus.BLOCKED,
@@ -102,7 +103,8 @@ def analyze_ml_benchmark_preview(
         summary={
             "benchmark_id": bridge.benchmark_id,
             "best_candidate_ref": (
-                bridge.ranked_candidate_refs[0] if bridge.ranked_candidate_refs else None
+                bridge.ranked_candidate_refs[0]
+                if bridge.active_learning_rank_ready and bridge.ranked_candidate_refs else None
             ),
             "ranked_candidate_count": len(bridge.ranked_candidate_refs),
             "benchmark_metrics": dict(bridge.benchmark_metrics),

@@ -10,6 +10,7 @@ from urllib.parse import quote
 from chem_compute_core.runtime_support import JsonDict
 from pydantic import Field, model_validator
 
+from chem_compute_ml.candidate_eligibility import ExactIdentifier, GroupKey
 from chem_compute_ml.grouped_regression import (
     Column,
     GroupedRegression,
@@ -27,14 +28,14 @@ from chem_compute_ml.regression_acquisition import AcquisitionFeedback, bind_fee
 class MatrixLabel(_Record):
     reference: str | None = None
     settings_hash: str | None = None
-    task_id: str | None = None
+    task_id: ExactIdentifier | None = None
     material_class: str | None = None
-    sample_id: str
+    sample_id: ExactIdentifier
     source_sha256: str = Field(pattern="^[a-fA-F0-9]{64}$")
     label: float
-    material_id: str
-    parent_id: str
-    rotation_group: str
+    material_id: GroupKey
+    parent_id: GroupKey
+    rotation_group: GroupKey
     split: Literal["train", "calibration", "test"] | None = None
     species: str | None = None
     element: str | None = None
@@ -46,7 +47,7 @@ class DescriptorMatrix(_Record):
     compatibility: dict | None = None
     training_ready: bool | None = None
     ml_export: dict | None = None
-    samples: list[str] = Field(min_length=1)
+    samples: list[ExactIdentifier] = Field(min_length=1)
     columns: list[dict[str, str]] = Field(min_length=1)
     values: list[list[float | None]]
     provenance: list[dict]

@@ -8,7 +8,11 @@ from itertools import combinations
 
 from chem_compute_core.runtime_support import JsonDict
 
-from chem_compute_ml.candidate_eligibility import reference_exclusion
+from chem_compute_ml.candidate_eligibility import (
+    is_identifier,
+    reference_exclusion,
+    verified_identifier,
+)
 from chem_compute_ml.force_conventions import compatible_force_units, raw_prediction
 from chem_compute_ml.grouped_regression import missing_group_label
 from chem_compute_ml.mlip_model_selection import EVIDENCE_BOUNDARY
@@ -133,21 +137,20 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
     issues: list[JsonDict] = []
     conflicted_results: set[tuple[str, str, str]] = set()
     for index, row in enumerate(rows):
-        group = str(row.get("comparison_group") or "").strip()
-        candidate = str(
-            row.get("candidate_id") or row.get("structure") or row.get("input_structure_hash") or ""
-        ).strip()
-        model = str(row.get("model") or "").strip()
-        if not group:
+        group = row.get("comparison_group")
+        # Older scores may omit candidate_id. Never replace an explicitly invalid key.
+        candidate = row.get("candidate_id", row.get("structure") or row.get("input_structure_hash"))
+        model = row.get("model")
+        if not is_identifier(group):
             unassigned_rows.append(
                 {
                     "row_index": index,
-                    "candidate_id": candidate or None,
+                    "candidate_id": candidate if is_identifier(candidate) else None,
                     "reason": "comparison_group_missing",
                 }
             )
             continue
-        if not candidate or not model:
+        if not is_identifier(candidate) or not is_identifier(model):
             issues.append(
                 {
                     "row_index": index,
@@ -380,7 +383,10 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
     if "dft_rows" in arguments:
         references = {}
         for ref in arguments["dft_rows"]:
-            key = str(ref.get("comparison_group", ""))
+            key = ref.get("comparison_group")
+            if not is_identifier(key):
+                issues.append(dict(comparison_group=None, reason="invalid_dft_group"))
+                continue
             references.setdefault(key, []).append(ref)
         for key in references.keys() - grouped.keys():
             issues.append(dict(comparison_group=key, reason="unmatched_dft_group"))
@@ -546,7 +552,7 @@ def _check_reference(comparison, candidates, rows, tolerance):
         top_k_with_ties,
     )
 
-    refs = {str(row.get("candidate_id", "")): row for row in rows}
+    refs = {verified_identifier(row.get("candidate_id")): row for row in rows}
     if len(refs) != len(rows) or refs.keys() != candidates.keys():
         raise ValueError("dft_candidate_coverage_mismatch")
     settings = rows[0].get("settings_hash")

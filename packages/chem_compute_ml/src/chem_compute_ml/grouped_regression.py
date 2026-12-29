@@ -3,7 +3,6 @@
 import hashlib
 import json
 import platform
-import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
 from datetime import datetime
@@ -14,6 +13,11 @@ from typing import Literal, Protocol
 from chem_compute_core.runtime_support import JsonDict
 from pydantic import BaseModel, ConfigDict, Field
 
+from chem_compute_ml.candidate_eligibility import (
+    MISSING_GROUP_LABELS as MISSING_GROUP_LABELS,
+)
+from chem_compute_ml.candidate_eligibility import ExactIdentifier, GroupKey
+from chem_compute_ml.candidate_eligibility import missing_group_label as missing_group_label
 from chem_compute_ml.split_calibration import components, intervals
 
 ModelFamily = Literal["random_forest", "xgboost", "lightgbm", "catboost", "sisso", "sissopp", "pysr"]
@@ -38,7 +42,7 @@ class Column(_Record):
 
 
 class Candidate(_Record):
-    sample_id: str
+    sample_id: GroupKey
     values: list[float]
 
 
@@ -47,19 +51,20 @@ class LabelEvidence(_Record):
     method: str
     unit: str
     artifact_sha256: str = Field(pattern="^[0-9a-f]{64}$")
-    observation_id: str
+    observation_id: GroupKey
 
 
 class Sample(Candidate):
+    sample_id: ExactIdentifier
     reference: str | None = None
     settings_hash: str | None = None
-    task_id: str | None = None
+    task_id: ExactIdentifier | None = None
     source_sha256: str | None = Field(default=None, pattern="^[a-fA-F0-9]{64}$")
     material_class: str | None = None
-    material_id: str
-    parent_id: str
+    material_id: GroupKey
+    parent_id: GroupKey
     label: float
-    rotation_group: str | None = None
+    rotation_group: GroupKey | None = None
     split: Literal["train", "calibration", "test"] | None = None
     element: str | None = None
     species: str | None = None
@@ -331,18 +336,6 @@ def _strata(records):
 
 
 GROUP_KEYS = ("material_id", "parent_id", "rotation_group")
-MISSING_GROUP_LABELS = frozenset({"", "?", "unknown", "n/a", "none", "nan", "null", "<na>"})
-_INVISIBLE_MARKS = re.compile("[\u034f\u180b-\u180f\ufe00-\ufe0f\U000e0100-\U000e01ef]")
-
-
-def missing_group_label(value: str | None) -> bool:
-    """Only placeholders ignore case. Keep actual labels (including Na) exact."""
-    return (
-        value is None
-        or not value.isprintable()
-        or (not value.isascii() and _INVISIBLE_MARKS.search(value) is not None)
-        or value.strip().casefold() in MISSING_GROUP_LABELS
-    )
 
 
 class _GroupRow(Protocol):

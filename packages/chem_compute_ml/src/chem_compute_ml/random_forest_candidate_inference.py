@@ -19,6 +19,7 @@ from chem_compute_core.contracts import ArtifactReceipt
 from pydantic import Field, model_validator
 
 from chem_compute_core import ArtifactStore
+from chem_compute_ml.candidate_eligibility import verified_identifier
 from chem_compute_ml.candidate_predictions import (
     MlCandidateLabelIdentitySpec,
     MlCandidatePredictionReceipt,
@@ -88,6 +89,8 @@ class MlRandomForestCandidateInferenceRequest(_RestorationModel):
         )
         if any(not ref.strip() or ref != ref.strip() for ref in refs):
             raise ValueError("candidate inference references must be nonempty and trimmed")
+        for ref in refs:
+            verified_identifier(ref)
         evaluation = self.restoration_request.handoff_receipt.request.validation_receipt.evaluation
         snapshot = evaluation.request.dataset_snapshot
         recipe = snapshot.feature_recipe
@@ -177,8 +180,6 @@ def _prepare_pool(
     for row in pool.values():
         if request.label_identity_spec is not None:
             request.label_identity_spec.structures_for(row)
-        if any(row[col] != row[col].strip() for col in request.identity_columns):
-            raise ValueError("candidate inference identity values must be trimmed")
         values: list[float] = []
         for column in recipe.feature_columns:
             value = float(row[column])

@@ -34,9 +34,13 @@
 
 ## 预算示例
 
-预算排序会跳过缺少不确定度的候选，记作 `missing_uncertainty`，即使没有设置上限也不计费。已给出的不确定度必须为非负有限数。未使用预算时沿用原规则，入围候选缺少不确定度会阻止生成提案。修复时补足同单位的实际不确定度，不能补零代替未知。
+候选池、预测行、预算和回填须逐字匹配 `candidate_ref`。保留 `Na`、中文、大小写及前导零。占位符（如 `N/A`）、首尾空白、换行或与 `identity_refs.candidate_ref` 冲突会阻止排名。其他身份线索缺失或不可信时查看 `eligibility_exclusions`。修正源文件后重新导入并生成快照，重放也会复核来源。`top_k` 上限是过滤前的原始候选数。已冻结标签对应的精确重复项记作 `known_frozen_label_key`，不占本轮成本。可用全池成本清单或仅覆盖过滤后候选的清单。
+
+分别指定 `score_field` 与 `uncertainty_field`，后者不能指向 `prediction`。两列数值可以相同。已给出的不确定度须为非负有限数，显式 `uncertainty_unit` 须与目标单位一致。未知时省略该字段，不能用 null 或零占位。预算排序会跳过缺少不确定度的候选，记作 `missing_uncertainty`，即使没有设置上限也不计费。未使用预算时，入围候选缺少不确定度会阻止生成提案。修复时补足同单位的实际不确定度，并保留准则的 `evidence_refs`。
 
 在 `ml-train/ml_train_rank_candidates` 输入中，用同一数据版本、目标、单位和分组划分的评估请求替换 `evaluation_request`。例中候选分数为演示值，实际使用时一并换成可追溯预测。省略 `request.round_budget` 沿用原有排序。
+
+在 `evaluation_request` 中保留真实的 `model_family`、`training_profile_ref`、`source_refs` 和 `model_output_contract` 的 `contract_id` 与 `model_artifact_ref`。占位符或换行不能用于绑定模型。仅凭候选提案无法确认模型已执行、登记或获准晋级。
 
 ```json mcp=ml_train_rank_candidates case=budgeted-round
 {
@@ -127,7 +131,8 @@
 ```
 
 - 成本按同一种整数单位输入，先扣除已消耗和已预留量。每个候选单独计费，同一新母体只占一个新增名额。填写已有母体 `known_parent_refs`、留出母体 `held_out_parent_refs`、已排队或失败待核对候选 `exclude_candidates`。每轮最多两个新母体时设 `max_new_parents=2`。核对 `new_parent_refs`、`planned_cost` 和 `stop_reason`。
-- 在下例中单独给 b 添加 `"identity_refs":{"parent_id":"b","holdout":"true"}`。母体 b 的两个候选均不应入选，只选 a，计划成本 2。改为仅给 b 添加 `"source_status":"failed"` 后，同母体 c 仍可入选，计划成本 3。
+- 在上例中单独给 b 添加 `"identity_refs":{"parent_id":"b","holdout":"true"}`。母体 b 的两个候选均不应入选，只选 a，计划成本 2。改为仅给 b 添加 `"source_status":"failed"` 后，同母体 c 仍可入选，计划成本 3。
+- 将 b 的 `acquisition` 和 `uncertainty` 都设为 0，给 `objective` 添加 `"max_uncertainty":0`，仅 b 入选，成本 4。恢复原例后仅删除 b 的 `uncertainty`，应仅选 c，成本 3。若将原例的 `score_field` 改为 `uncertainty`，须先恢复独立的分数列才能排名。
 - 例中 b、c、a 距目标 1.2 eV 分别为 0.8、1.2、2.2 eV。选 b 和 c 共 7 核分钟，二者同属母体 b。母体名额已用完，a 不入选。只产生建议，不锁定预算或提交。
 - 单独给 b 增加 `"eligible": false`、`"status": "failed"` 或 `"blockers": ["failed"]`，只选 c，计划成本为 3。查看 `snapshot.bridge.eligibility_exclusions` 的逐项原因和 `round_decision.skipped` 的分类计数。排除项不占成本或母体名额。全部不合格时本例停止，成本为 0。修复原始输入后重新导入和排序，不能沿用已失效的回执。
 - 可选 `baseline` 含同口径的 `metric`、`value`、`direction`（`minimize` 或 `maximize`）及 `evidence_ref`。评估指标未优于基线，或至少两轮有序前列与当前及独立复核完全一致时，读取 `snapshot.bridge.round_decision.stop_reason`，停止派发。成本、基线和独立复核由调用方提供，需自行核实证据可比性。没有复核时省略 `stability`。

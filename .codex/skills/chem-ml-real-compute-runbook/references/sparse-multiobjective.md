@@ -64,4 +64,6 @@
 - `expansion` 是本操作的保守筛查建议。各关键层须事先给出 `max_group_mae`，各组不超限，测试特征均在训练范围内，分组和测试等权 MAE 都优于两条简单基线。指定配对层时还需测试配对齐全，按组等权优于配对基线。请求区间时还需上下文有支持且测试组覆盖达到要求。任何缺口均为 hold。满足时仅提示 review，仍需独立核验域外误差和计算成本。本例没有测试组，不支持扩算。
 - 需要复测新主体时，设置 `export_model=true`，将可拟合层的 `artifact` 及独立保存的 `artifact_sha256` 传给 `predict_grouped_v1` 的 `artifact` 和 `expected_sha256`，沿用特征顺序、名称和单位。预测不能替代实测排名。使用 DOS 矩阵做独立筛选时，已见主体、同组近亲及留出集旧观测不能作为新证据。已对齐多目标训练和联合预测继续使用原有 `multiobjective_matrix_v1` 与 `predict_multiobjective_v1`。
 
+各层保留未在该层观测到的同组成员和留出主体的身份，用于阻止再次入选，训练仍仅使用该层实测标签。保持 `sample_id`、`task_id`、`observation_id`、`material_id`、`parent_id` 和 `rotation_group` 逐字匹配，不接受首尾空格或换行。若旧导出在重读时出现 `group_scope_mismatch`，从可信的成员表和原始观测重新导出，核对划分及新摘要，不要手改摘要。
+
 分组原则和训练内拟合见[判断与复算](decisions.md) ML05–07。留组划分复用 scikit-learn 的 [LeaveOneGroupOut](https://scikit-learn.org/stable/modules/generated/sklearn.model_selection.LeaveOneGroupOut.html)。

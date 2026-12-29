@@ -9,6 +9,8 @@ from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from chem_compute_ml.candidate_eligibility import ExactIdentifier
+
 
 class DeltaRow(BaseModel):
     model_config = ConfigDict(
@@ -18,16 +20,16 @@ class DeltaRow(BaseModel):
         str_strip_whitespace=True,
         str_min_length=1,
     )
-    sample_id: str
-    model_ref: str
+    sample_id: ExactIdentifier
+    model_ref: ExactIdentifier
     element: str
     species: str
     predicted_delta_ev: float
     dft_delta_ev: float | None = None
     split: Literal["train", "calibration", "test", "historical"]
-    material_id: str | None = None
-    parent_id: str | None = None
-    rotation_group: str | None = None
+    material_id: ExactIdentifier | None = None
+    parent_id: ExactIdentifier | None = None
+    rotation_group: ExactIdentifier | None = None
     settings_hash: str | None = None
     domain_ref: str | None = None
     facet: str | None = None

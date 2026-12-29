@@ -11,7 +11,13 @@ from chem_compute_core.contracts import ArtifactReceipt
 from chem_compute_core.local_engine_files import local_reference_path, verify_artifact_file
 from pydantic import Field, model_validator
 
-from chem_compute_ml.candidate_eligibility import PARENT_KEYS, candidate_parent, protect_siblings
+from chem_compute_ml.candidate_eligibility import (
+    PARENT_KEYS,
+    candidate_parent,
+    candidate_reference,
+    protect_siblings,
+    verified_identifier,
+)
 from chem_compute_ml.dataset_ops import DatasetSnapshot, _read_csv_rows, _stable_hash
 from chem_compute_ml.electrochemical_dataset import TARGET_COLUMN
 from chem_compute_ml.prediction_evaluation import (
@@ -121,6 +127,8 @@ class MlCandidatePredictionRequest(_EvaluationModel):
         )
         if any(not item.strip() or item != item.strip() for item in refs):
             raise ValueError("candidate prediction references must be nonempty and trimmed")
+        for ref in refs:
+            verified_identifier(ref)
         recipe = self.evaluation_receipt.request.dataset_snapshot.feature_recipe
         unit = target_unit(self.target_unit)
         if recipe.target_column == TARGET_COLUMN:
@@ -381,17 +389,24 @@ def _candidate_pool(request: Any, snapshot: DatasetSnapshot) -> dict[str, dict[s
             "candidate pool needs identity/features and must be unlabeled without split"
         )
     pool: dict[str, dict[str, str]] = {}
+    # Keep parent/eligibility exceptions local to the affected family or
+    # attempt. Exact label and queue identities must be usable before inference.
+    identity_keys = set(request.identity_columns).difference(PARENT_KEYS, QUALIFICATION_FIELDS)
     for row in rows:
-        candidate = row["candidate_ref"]
-        if (
-            not candidate.strip()
-            or candidate != candidate.strip()
-            or candidate in pool
-            or any(not row[column].strip() for column in required)
-        ):
+        candidate = candidate_reference(row)
+        if candidate in pool or any(not row[column].strip() for column in required):
             raise ValueError(
                 "candidate pool requires unique nonempty candidates and identity/features"
             )
+        if any(row[col] != row[col].strip() for col in request.identity_columns):
+            raise ValueError("candidate identities require trimmed exact CSV text")
+        for key in identity_keys:
+            try:
+                verified_identifier(row[key])
+            except ValueError as exc:
+                raise ValueError(
+                    "candidate identities require trimmed exact CSV text without placeholders"
+                ) from exc
         pool[candidate] = row
     return pool
 

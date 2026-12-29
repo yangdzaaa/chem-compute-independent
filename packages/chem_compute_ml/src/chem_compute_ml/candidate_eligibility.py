@@ -2,21 +2,90 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping
+from sys import float_info
+from typing import Annotated, TypeGuard
 
 from chem_compute_core.candidate_eligibility import QUALIFICATION_FIELDS, candidate_exclusion
+from pydantic import BeforeValidator
 
-from chem_compute_ml.grouped_regression import missing_group_label
-
+MISSING_GROUP_LABELS = frozenset({"", "?", "unknown", "n/a", "none", "nan", "null", "<na>"})
+_INVISIBLE_MARKS = re.compile("[\u034f\u180b-\u180f\ufe00-\ufe0f\U000e0100-\U000e01ef]")
 PARENT_KEYS = ("parent_ref", "parent_id")
 _REFERENCE_FLAGS = (QUALIFICATION_FIELDS - {"valid", "eligible"}) | {"identity_refs"}
 
 
-def verified_identifier(value: str) -> str:
-    """Use the same missing-value convention as grouped training (Na is a valid ID)."""
-    if missing_group_label(value) or not value.isprintable():
-        raise ValueError("identifier must not be a placeholder or contain control characters")
+def _literal_key(value: object) -> TypeGuard[str]:
+    return (
+        isinstance(value, str) and value == value.strip() and value.isprintable()
+        and (value.isascii() or _INVISIBLE_MARKS.search(value) is None)
+    )
+
+
+def missing_group_label(value: str | None) -> bool:
+    """Only placeholders ignore case. Keep actual labels (including Na) exact."""
+    return not is_identifier(value)
+
+
+def is_identifier(value: object) -> TypeGuard[str]:
+    return _literal_key(value) and value.casefold() not in MISSING_GROUP_LABELS
+
+
+def _preserve_group_key(value: object) -> str:
+    if not _literal_key(value):
+        raise ValueError("invalid_group_identity: expected a trimmed, printable key")
     return value
+
+
+def verified_identifier(value: object) -> str:
+    if not is_identifier(value):
+        raise ValueError("identifier must be trimmed and not a placeholder or contain control characters")
+    return value
+
+
+# The regression models otherwise strip whitespace before matching labels.
+ExactIdentifier = Annotated[str, BeforeValidator(verified_identifier)]
+# Preserve explicit missing markers until the group-aware checks can protect
+# linked holdouts, exclude individual rows or report a missing observation.
+GroupKey = Annotated[str, BeforeValidator(_preserve_group_key)]
+
+
+def candidate_reference(row: Mapping[str, object]) -> str:
+    """Never normalize a key shared by a score, a price and a later label."""
+    try:
+        ref = verified_identifier(row.get("candidate_ref"))
+    except ValueError as exc:
+        raise ValueError("candidate_ref must be a trimmed, printable, non-placeholder identifier") from exc
+    identities = row.get("identity_refs")
+    if isinstance(identities, dict) and identities.get("candidate_ref", ref) != ref:
+        raise ValueError("candidate_ref disagrees with identity_refs")
+    return ref
+
+
+def selection_exclusion(row: Mapping[str, object]) -> str | None:
+    """Keep qualification flags and exact identity fields distinct in transferred rows."""
+    if reason := candidate_exclusion(row):
+        return reason
+    identities = row.get("identity_refs")
+    if isinstance(identities, dict):
+        for field, value in identities.items():
+            if field not in QUALIFICATION_FIELDS and not is_identifier(value):
+                return "unverified"
+    return None
+
+
+def finite_number(value: object) -> TypeGuard[int | float]:
+    """Check JSON numbers, including integers too large for a float conversion."""
+    return (
+        isinstance(value, (int, float)) and not isinstance(value, bool)
+        and -float_info.max <= value <= float_info.max
+    )
+
+
+def validate_uncertainty(value: object) -> None:
+    if not finite_number(value) or value < 0:
+        raise ValueError("candidate uncertainty must be non-negative finite numeric data")
 
 
 def reference_exclusion(row: Mapping[str, object]) -> str | None:
@@ -46,10 +115,7 @@ def candidate_parent(*records: Mapping[str, object]) -> str | None:
                 if key not in obj:
                     continue
                 text = obj[key]
-                if (
-                    not isinstance(text, str) or text != text.strip()
-                    or not text.isprintable() or missing_group_label(text)
-                ):
+                if not is_identifier(text):
                     missing = True
                 else:
                     parents.add(text)
@@ -74,7 +140,7 @@ def benchmark_filter(payload: Mapping[str, object]) -> Callable[[Mapping[str, ob
     batch = candidate_exclusion({k: v for k, v in payload.items() if k != "status"} if partial else payload)
 
     def reason(row: Mapping[str, object]) -> str | None:
-        if rejection := batch or candidate_exclusion(row):
+        if rejection := batch or selection_exclusion(row):
             return rejection
         return "unverified" if partial and "status" not in row else None
 

@@ -6,6 +6,7 @@ from typing import ClassVar, Literal
 
 from pydantic import Field, model_validator
 
+from chem_compute_ml.candidate_eligibility import ExactIdentifier
 from chem_compute_ml.grouped_regression import (
     GroupedRegression,
     TuningInterrupted,
@@ -89,7 +90,7 @@ class MultiobjectiveSelection(_Record):
     rows: list[AcquisitionRow] = Field(min_length=1, max_length=10000)
     count: int = Field(ge=1, le=128)
     budget: int = Field(ge=1)
-    cost_unit: str
+    cost_unit: ExactIdentifier
     diversity_weight: float = Field(ge=0, le=1)
     outside: Literal["explore", "exclude"]
     predicted_at: str | None = None

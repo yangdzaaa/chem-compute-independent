@@ -353,6 +353,8 @@ def tools() -> list[ToolSpec]:
                     "result_rows": {
                         "type": "array", "items": {"type": "object"},
                         "description": "Group by composition, charge, multiplicity and external_field. "
+                        "Keep exact, trimmed, printable non-placeholder comparison_group, model and "
+                        "candidate_id strings. Match DFT and screen IDs without numeric conversion. "
                         "Keep one weight digest, head, model_modal and config_sha256 per model within each group.",
                     },
                     "atomic_delta_page": object_schema(
