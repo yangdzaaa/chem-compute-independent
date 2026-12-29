@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from decimal import Decimal
 from typing import Any, ClassVar
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -31,10 +32,12 @@ class GromacsMsdParameters(BaseModel):
 
     @model_validator(mode="after")
     def validate_windows(self) -> GromacsMsdParameters:
-        duration = self.analysis_end_ps - self.analysis_start_ps
+        # gromacs_commands emits decimal strings. Compare their actual span
+        # without losing a boundary to binary subtraction (e.g. 0.3 - 0.1).
+        duration = Decimal(str(self.analysis_end_ps)) - Decimal(str(self.analysis_start_ps))
         if duration <= 0:
             raise ValueError("msd_analysis_window_must_increase")
-        if self.msd_restart_ps > duration or self.msd_max_lag_ps > duration:
+        if Decimal(str(max(self.msd_restart_ps, self.msd_max_lag_ps))) > duration:
             raise ValueError("msd_restart_and_max_lag_must_fit_analysis_window")
         if not self.msd_fit_start_ps < self.msd_fit_end_ps <= self.msd_max_lag_ps:
             raise ValueError("msd_fit_window_must_increase_within_max_lag")

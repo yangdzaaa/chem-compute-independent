@@ -13,8 +13,7 @@ from chem_compute_core.log_stream import scan_text_log
 
 from chem_compute_md.msd_fit import MsdFitParameters, xvg_msd_fit
 from chem_compute_md.sampling_diagnostics import MAX_ROWS, MAX_SCALARS, sampling_diagnostics
-
-_XVG_HEADER = re.compile(r'^@\s*(title|xaxis\s+label|yaxis\s+label|s(\d+)\s+legend)\s+"(.*)"\s*$')
+from chem_compute_md.xvg_headers import XvgHeaders
 
 _MAX_PLOT_POINTS = 10_000
 _MAX_SAMPLING_ROWS = MAX_ROWS
@@ -37,7 +36,12 @@ def parse_md_artifacts(
     include_sampling_diagnostics: bool = False,
     energy_column: str | None = None,
     msd_fit_parameters: MsdFitParameters | None = None,
+    msd_series_index: int | None = None,
 ) -> ParsedResult:
+    if msd_series_index is not None and (
+        msd_fit_parameters is None or type(msd_series_index) is not int or msd_series_index < 0
+    ):
+        raise ValueError("invalid_msd_series_index")
     files = []
     refs = []
     if len(bundle.artifacts) > 128:
@@ -55,8 +59,7 @@ def parse_md_artifacts(
             "axis_labels": [],
             "mdrun_finished": False,
         }
-        metadata: dict[str, str] = {}
-        legends: dict[int, str] = {}
+        headers = XvgHeaders()
         plot_series: list[list[list[float]]] = []
         raw_rows: list[list[float]] = []
         sampling_state: dict[str, Any] = {"exceeded": False, "scalars": 0}
@@ -65,8 +68,7 @@ def parse_md_artifacts(
             text: str,
             summary: dict[str, Any] = summary,
             path: Path = path,
-            metadata: dict[str, str] = metadata,
-            legends: dict[int, str] = legends,
+            headers: XvgHeaders = headers,
             plot_series: list[list[list[float]]] = plot_series,
             raw_rows: list[list[float]] = raw_rows,
             sampling_state: dict[str, Any] = sampling_state,
@@ -74,24 +76,19 @@ def parse_md_artifacts(
             for line in text.splitlines():
                 line = line.strip()
                 if line.startswith("@"):
-                    if "axis" in line and "label" in line:
+                    if "axis" in line.lower() and "label" in line.lower():
                         summary["axis_labels"] = (summary["axis_labels"] + [line])[-4:]
                     if (
                         include_plot_data
                         or include_sampling_diagnostics
                         or msd_fit_parameters is not None
                     ) and path.suffix.lower() == ".xvg":
-                        match = _XVG_HEADER.fullmatch(line)
-                        if match:
-                            key, index, label = match.groups()
-                            if index is not None:
-                                if int(index) >= 32:
-                                    raise ValueError("xvg_plot_series_limit_exceeded")
-                                legends[int(index)] = label[:160]
-                            else:
-                                metadata[key.split()[0]] = label[:160]
-                        type_match = re.fullmatch(r"@\s*TYPE\s+(\S+)", line, re.IGNORECASE)
-                        if type_match and type_match[1].lower() not in {"xy", "nxy"}:
+                        headers.observe(line)
+                        type_match = re.match(r"@\s*TYPE\b(.*)", line, re.IGNORECASE)
+                        if type_match and type_match[1].partition("#")[0].strip().lower() not in {
+                            "xy",
+                            "nxy",
+                        }:
                             raise ValueError("xvg_plot_type_unsupported")
                 elif line and not line.startswith("#") and path.suffix.lower() == ".xvg":
                     if line.startswith("&"):
@@ -138,25 +135,36 @@ def parse_md_artifacts(
             raise ValueError("artifact_changed_during_parsing")
         if path.suffix.lower() == ".xvg" and not summary["row_count"]:
             raise ValueError("xvg_numeric_rows_missing")
+        metadata = {k: v for k, v in headers.values.items() if k not in headers.conflicts}
+        legends = {int(k[1:]): v for k, v in metadata.items() if k.startswith("s")}
+        if headers.conflicts:
+            summary["header_conflicts"] = headers.conflicts
         if include_plot_data and path.suffix.lower() == ".xvg":
             summary["plot_data"] = {
                 "schema_version": "chem.compute.md.xvg-plot.v1",
                 "source_sha256": receipt["source_sha256"],
-                "title": metadata.get("title", path.stem),
-                "x_axis_label": metadata.get("xaxis", "X (单位未标注)"),
-                "y_axis_label": metadata.get("yaxis", "Y (单位未标注)"),
-                "warnings": []
-                if metadata.get("xaxis") and metadata.get("yaxis")
-                else ["units_not_declared"],
+                "title": headers.plot_label("title", path.stem),
+                "x_axis_label": headers.plot_label("xaxis", "X (单位未标注)"),
+                "y_axis_label": headers.plot_label("yaxis", "Y (单位未标注)"),
+                "warnings": (
+                    (
+                        []
+                        if metadata.get("xaxis") and metadata.get("yaxis")
+                        else ["units_not_declared"]
+                    )
+                    + (["xvg_metadata_conflict"] if headers.conflicts else [])
+                ),
                 "row_count": summary["row_count"],
                 "sampled": any(len(points) < summary["row_count"] for points in plot_series),
                 "series": [
-                    {"label": legends.get(i, f"数据列 {i + 2}"), "points": points}
+                    {"label": headers.plot_label(f"s{i}", f"数据列 {i + 2}"), "points": points}
                     for i, points in enumerate(plot_series)
                 ],
             }
         if include_sampling_diagnostics and path.suffix.lower() == ".xvg":
             if energy_column is not None:
+                if headers.conflicts.keys() & {"title", "yaxis"}:
+                    raise ValueError("xvg_metadata_conflict")
                 indices = [i + 1 for i, label in legends.items() if label == energy_column]
                 if len(indices) != 1 or indices[0] >= summary["column_count"]:
                     raise ValueError("energy_table_column_missing")
@@ -164,9 +172,14 @@ def parse_md_artifacts(
                     raise ValueError("raw_statistics_limit_exceeded")
                 data = [row[indices[0]] for row in raw_rows]
                 summary["energy_table"] = {
-                    "value_count": len(data), "min": min(data), "max": max(data),
-                    "mean": math.fsum(data) / len(data), "last": data[-1],
-                    "time_window": [raw_rows[0][0], raw_rows[-1][0]],
+                    "value_count": len(data),
+                    "min": min(data),
+                    "max": max(data),
+                    "mean": math.fsum(data) / len(data),
+                    "last": data[-1],
+                    "time_window": None
+                    if "xaxis" in headers.conflicts
+                    else [raw_rows[0][0], raw_rows[-1][0]],
                 }
             summary["sampling_diagnostics"] = sampling_diagnostics(
                 raw_rows,
@@ -175,6 +188,8 @@ def parse_md_artifacts(
                 metadata=metadata,
                 legends=legends,
                 limit_exceeded=sampling_state["exceeded"],
+                header_conflicts=headers.conflicts,
+                lag_axis=msd_fit_parameters is not None,
             )
         if msd_fit_parameters is not None and path.suffix.lower() == ".xvg":
             summary["msd_fit_diagnostics"] = xvg_msd_fit(
@@ -184,7 +199,19 @@ def parse_md_artifacts(
                 sample_count=summary["row_count"],
                 legends=legends,
                 limit_exceeded=sampling_state["exceeded"],
+                headers=headers,
+                series_index=msd_series_index,
             )
+            diagnostic = summary["msd_fit_diagnostics"]
+            sources = diagnostic.get("header_evidence", {}).get("unit_source", {})
+            if (
+                include_plot_data
+                and diagnostic["status"] == "estimated"
+                and "caller" in sources.values()
+            ):
+                warnings = summary["plot_data"]["warnings"]
+                if "units_not_declared" not in warnings:
+                    warnings.append("units_not_declared")
         files.append({**summary, **receipt})
         refs.append(artifact.artifact_id)
     if not files:

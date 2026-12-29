@@ -310,6 +310,26 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 `residence_survival` 对已观测进入的事件估计驻留。左删失事件排除，右删失随访截止末帧。把 `restricted_mean_ps` 连同 `horizon_ps`、事件数和状态读取。只有共同截断时间才可比较不同副本的受限均值。`survival_at_horizon_ci95` 是截断点生存概率的 Greenwood 点区间，条件为事件独立，估计落在 0 或 1 时留空。读取 `initially_occupied_origins`、`reentered_origins` 和 `retained_origin_fraction` 检查离层偏差。两种拟合都有支持时，`survivor_minus_cohort_cm2_s` 给出同块配对差及其区间。记录间的瞬时退出与重入需要更密采样。
 
+**保留原始表头的 MSD。** 调用 `md_analysis_diffusion_from_msd`，二选一传入完整的 `xvg_text`（最多一百万字符）或同长度的滞后时间与均方位移数组。多列用 `xvg_series_index` 指定从零开始的 Grace 序号，时间列不计入。例中 s1 是 xy 平面两维之和，拟合区间与原始横轴均用 ns，候选值约为 1e-8 cm²/s。
+
+```json mcp=md_analysis_diffusion_from_msd case=xvg_series
+{
+  "xvg_text": "@ xaxis label \"Time (ns)\"\n@ yaxis label \"MSD (nm\\S2\\N)\"\n@ s0 legend \"MSD (x)\"\n@ s1 legend \"MSD (xy)\"\n0 0 0\n1 .002 .004\n2 .004 .008\n3 .006 .012\n",
+  "xvg_series_index": 1,
+  "time_unit": "ns",
+  "msd_unit": "nm^2",
+  "dimensions": 2,
+  "fit_start": 0,
+  "fit_end": 3
+}
+```
+
+核对 `plot_data` 和 `msd_fit_diagnostics.header_evidence`。单位必须由调用者声明，缺表头时从生成命令或来源记录核实。标签与声明冲突、混入 RMSD、时间回退或多列未指定时，工具返回 `blocked`，保留可读曲线，拟合为 `unavailable`。先查原始文件、来源与续算段，按同一参考时刻和单位重新导出。遇到 `&` 分隔的独立数据集时分开处理，不要拼接副本。只用原始点回归，图形抽样点不可重拟合。拟合窗包含两端，允许相邻浮点数带来的端点舍入。时间精度不足时用原始步号和经过核对的时钟重建。四点仅演示换算。
+
+完整轨迹与流式续算用同一个 `step_clock` 核对滞后点。改拟合窗或旧状态记录的滞后点与当前时钟不符时，从第一段重读。只存有低精度时间戳时，区间边缘的帧归属可能仍然不明。
+
+`md_analysis_energy_table` 遇到 `xvg_metadata_conflict` 时，先按原始数据段拆分和核对表头。只有横轴冲突时，仍可查看所选列的数值摘要，`time_window` 留空。MSD 各滞后点共享时间原点，不能当作平稳能量样本估计有效样本量。
+
 对均匀体相、三维周期边界和固定立方胞，在 `md_analysis_diffusion_from_msd` 增加 `finite_size` 可比较 Yeh–Hummer 流体力学项与候选 D 的量级。提交三根盒矢量（nm）、同态温度和有来源的切变黏度（mPa s）。返回 `additive_term_cm2_s` 和 `term_over_candidate`，候选 D 仍使用显式区间的原始 MSD 拟合。界面、变胞、非立方胞和分方向 MSD 需要相应的有限尺寸模型。轨迹太短或拟合区间超出时间支持时，先补数据，不外推修正后的扩散系数。[Yeh–Hummer](https://doi.org/10.1021/jp0477147)
 
 ```json mcp=md_analysis_diffusion_from_msd case=cubic_finite_size

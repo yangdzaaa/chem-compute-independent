@@ -5,7 +5,7 @@ from itertools import pairwise
 import numpy as np
 
 from chem_compute_md.hbond_dynamics import _summary
-from chem_compute_md.msd_fit import MsdFitParameters, fit_msd
+from chem_compute_md.msd_fit import MsdFitParameters, fit_msd, inclusive_lag_bounds
 from chem_compute_md.time_statistics import residence_bounds, residence_error, residence_survival
 
 
@@ -116,12 +116,19 @@ def transport(z, edges, t, disp, normal, selections, window, block, tick=None, *
         dimensions=2, time_unit="ps", msd_unit="nm^2", fit_start=window[0], fit_end=window[1]
     )
     dt = tick or (t[-1] - t[0]) / (len(t) - 1)
-    limit = int(np.floor(params.fit_end / dt + 1e-6))
+    if step_lags and tick is None:
+        low, high = inclusive_lag_bounds(*window)
+        if params.fit_end > inclusive_lag_bounds(0, t[-1])[1]:
+            raise ValueError("transport fit end exceeds verified lag grid")
+        limit = int(np.searchsorted(t, high, side="right")) - 1
+    else:
+        low, high = window[0] - dt * 1e-6, window[1] + dt * 1e-6
+        limit = int(np.floor(params.fit_end / dt + 1e-6))
     if (limit >= block and tick is None) or limit < 2 or len(edges) * limit * z.size > 200000000:
         raise ValueError("require 3+ lags within each block and bounded region count")
     lags = (t[: limit + 1] if step_lags and tick is None else dt * np.arange(limit + 1)).tolist()
     # Fit the actual sample grid when the requested endpoints fall between samples.
-    selected = [v for v in lags if window[0] - dt * 1e-6 <= v <= window[1] + dt * 1e-6]
+    selected = [v for v in lags if low <= v <= high]
     if len(selected) < 3:
         raise ValueError("need at least three fit points")
     params = params.model_copy(update=dict(fit_start=selected[0], fit_end=selected[-1]))

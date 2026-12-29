@@ -7,6 +7,7 @@ import math
 import re
 import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from chem_compute_core.execution_mode import (
     ExecutionMode,
@@ -21,6 +22,9 @@ from chem_mcp_shared import (
     optional_string,
     run_process,
 )
+
+if TYPE_CHECKING:
+    from chem_compute_md.msd_fit import MsdFitParameters
 
 MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
 
@@ -464,11 +468,19 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_diffusion_from_msd",
-            description="Fit an explicit lag window with declared units/dimensions; descriptive MSD diagnostics and candidate D only, no diffusion or sampling qualification.",
+            description="Fit declared lag and MSD arrays or an inline Grace XVG series. Check labels against units and dimensions. Descriptive candidate D only, no diffusion or sampling qualification.",
             input_schema=object_schema(
                 {
                     "time": {"type": "array", "items": {"type": "number"}},
                     "msd": {"type": "array", "items": {"type": "number"}},
+                    "xvg_text": {
+                        "type": "string", "minLength": 1, "maxLength": 1_000_000,
+                        "description": "Complete XY/NXY text including original headers. Numeric rows must already be in the supplied lag and MSD units.",
+                    },
+                    "xvg_series_index": {
+                        "type": "integer", "minimum": 0, "maximum": 31,
+                        "description": "Zero-based Grace sN, excluding the lag column. Required for multiple series.",
+                    },
                     "dimensions": {"type": "integer", "minimum": 1, "maximum": 3},
                     "time_unit": {"type": "string", "enum": ["fs", "ps", "ns", "s"]},
                     "msd_unit": {"type": "string", "enum": ["nm^2", "angstrom^2", "m^2"]},
@@ -492,15 +504,20 @@ def tools() -> list[ToolSpec]:
                     "sampling_ref": {"type": "string"},
                 },
                 required=[
-                    "time",
-                    "msd",
                     "dimensions",
                     "time_unit",
                     "msd_unit",
                     "fit_start",
                     "fit_end",
                 ],
-            ),
+            ) | {"oneOf": [
+                {"required": ["time", "msd"], "not": {"anyOf": [
+                    {"required": ["xvg_text"]}, {"required": ["xvg_series_index"]},
+                ]}},
+                {"required": ["xvg_text"], "not": {"anyOf": [
+                    {"required": ["time"]}, {"required": ["msd"]},
+                ]}},
+            ]},
             handler=md_analysis_diffusion_from_msd,
         ),
         ToolSpec(
@@ -1096,6 +1113,27 @@ def md_analysis_rdf_from_distances(arguments: JsonDict) -> JsonDict:
     )
 
 
+def _inline_msd_xvg(text: str, parameters: MsdFitParameters, index: int | None) -> JsonDict:
+    """Use the same verified artifact parser as collected GROMACS output."""
+    from chem_compute_core.contracts import ArtifactBundle, ArtifactReceipt
+    from chem_compute_md.local_output import parse_md_artifacts
+
+    if not 0 < len(text) <= 1_000_000:
+        raise ValueError("invalid_xvg_text_length")
+    contents = text.encode("utf-8")
+    with tempfile.TemporaryDirectory(prefix="msd-") as root:
+        path = Path(root) / "msd.xvg"
+        path.write_bytes(contents)
+        receipt = ArtifactReceipt(
+            artifact_id="xvg.msd", uri=str(path), sha256=hashlib.sha256(contents).hexdigest(),
+            byte_size=len(contents), media_type="text/plain", role="analysis",
+        )
+        return parse_md_artifacts(
+            ArtifactBundle(run_id="run.msd", artifacts=[receipt]),
+            include_plot_data=True, msd_fit_parameters=parameters, msd_series_index=index,
+        ).data["files"][0]
+
+
 def md_analysis_diffusion_from_msd(arguments: JsonDict) -> JsonDict:
     readiness = md_analysis_readiness_gate(arguments)
     if readiness["status"] != "PASS":
@@ -1106,11 +1144,30 @@ def md_analysis_diffusion_from_msd(arguments: JsonDict) -> JsonDict:
     parameters = MsdFitParameters.model_validate(
         {k: arguments[k] for k in fields if k in arguments}
     )
-    if max(len(arguments["time"]), len(arguments["msd"])) > 100_000:
-        raise ValueError("MSD point count exceeds local analysis limit of 100000")
-    diagnostic = fit_msd(arguments["time"], arguments["msd"], parameters)
-    if diagnostic["status"] != "estimated":
-        raise ValueError(diagnostic["reason"])
+    source: JsonDict = {}
+    if "xvg_text" in arguments:
+        if {"time", "msd"}.intersection(arguments):
+            raise ValueError("ambiguous_msd_input")
+        parsed = _inline_msd_xvg(
+            arguments["xvg_text"], parameters, arguments.get("xvg_series_index")
+        )
+        diagnostic = parsed["msd_fit_diagnostics"]
+        source["plot_data"] = parsed["plot_data"]
+        if diagnostic["status"] != "estimated":
+            return md_boundary_payload({
+                **source, "status": "BLOCK", "blockers": [diagnostic["reason"]],
+                "analysis_kind": "msd_fit_diagnostics", "msd_fit_diagnostics": diagnostic,
+                "units_validated": False, "declared_unit_conversion_validated": False,
+                "readiness": readiness,
+            })
+    else:
+        if "xvg_series_index" in arguments or not {"time", "msd"}.issubset(arguments):
+            raise ValueError("invalid_msd_input")
+        if max(len(arguments["time"]), len(arguments["msd"])) > 100_000:
+            raise ValueError("MSD point count exceeds local analysis limit of 100000")
+        diagnostic = fit_msd(arguments["time"], arguments["msd"], parameters)
+        if diagnostic["status"] != "estimated":
+            raise ValueError(diagnostic["reason"])
     if "finite_size" in arguments:
         diagnostic["finite_size_sensitivity"] = cubic_size_sensitivity(
             arguments["finite_size"], parameters, diagnostic,
@@ -1118,6 +1175,7 @@ def md_analysis_diffusion_from_msd(arguments: JsonDict) -> JsonDict:
     return md_boundary_payload(
         {
             "status": "ok",
+            **source,
             "analysis_kind": "msd_fit_diagnostics",
             "estimate_only": True,
             "units_validated": False,
