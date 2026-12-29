@@ -499,7 +499,12 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
 
     root = Path(__file__).resolve().parents[3]
     monkeypatch.syspath_prepend(str(root / "packages" / "chem_compute_core" / "tests"))
-    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from packages.chem_compute_core.tests._mcp_test_helpers import (
+        call_mcp_tool,
+        initialize_mcp,
+        skill_example,
+        start_mcp_server,
+    )
 
     inputs = inputs_for(tmp_path, "convergence")
     volumes = [140, 145, 150, 160, 170, 175, 180]
@@ -1064,7 +1069,12 @@ def test_eos_volume_series_via_router_with_cache_and_mixed_settings(tmp_path, mo
 def test_phonon_force_series_stdio(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[3]
     monkeypatch.syspath_prepend(str(root / "packages" / "chem_compute_core" / "tests"))
-    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+    from packages.chem_compute_core.tests._mcp_test_helpers import (
+        call_mcp_tool,
+        initialize_mcp,
+        skill_example,
+        start_mcp_server,
+    )
 
     example = skill_example("chem-vasp-real-compute-runbook", "vasp_task_family_check", case="phonon_force_series")
     args = example["arguments"]

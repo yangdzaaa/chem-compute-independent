@@ -148,6 +148,10 @@ def test_actual_engine_file_materialization_requires_matching_task_and_new_direc
         method_profile_id="explicit-test-profile",
         input_refs=refs,
     )
+    if family == "gaussian":
+        # The original neutral single H singlet cannot pass the electron parity check.
+        assert "charge_multiplicity_electron_parity_mismatch" in engine.validate_task(task).blockers
+        Path(refs[0]).write_text("# UHF/STO-3G sp\n\nTitle\n\n0 2\nH 0 0 0\n\n")
     assert engine.validate_task(task).status == GateStatus.PASS
     output = tmp_path / "rendered"
     bundle = engine.render_inputs(task, output)

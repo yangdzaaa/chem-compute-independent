@@ -62,6 +62,8 @@ def _receipt(report):
             raise ValueError("molecular_analysis_blocked")
         _check_source(report)
         report = report["result"]
+    if report.get("schema_version") == "molecular.reaction.v1" and report.get("status") == "partial":
+        raise ValueError("complete_molecular_analysis_required")
     # A cycle collection may contain other, unsuccessful cases. Only the
     # explicitly selected, complete run supplies energies.
     if report.get("schema_version") == "molecular.cycles.v1" and report.get("status") == "partial":

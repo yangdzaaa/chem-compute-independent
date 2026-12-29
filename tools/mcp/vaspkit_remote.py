@@ -15,10 +15,18 @@ import time
 from pathlib import Path
 
 from chem_compute_vasp.calculation_analysis import (
+    OUTCAR_METHOD_ARRAYS,
+    _atom_index,
+    _distance_bounds,
+    _geometry_tolerance,
+    _pair_indices,
+    _read_endpoint,
     _read_single_vasp,
     adjust_relaxation_incar,
     compare_geometry_text,
     incar_values,
+    outcar_method_setting_matches,
+    outcar_scalar_setting_matches,
     relaxation_overrides,
 )
 from chem_compute_vasp.electronic_native import (
@@ -28,6 +36,16 @@ from chem_compute_vasp.electronic_native import (
     parse_eigenval,
     spectral_lines,
 )
+from chem_compute_vasp.endpoint_identity import (
+    _components,
+    _distance_rows,
+    _hydrogen_assignment,
+    _indices,
+    hydrogen_assignments,
+    image_distances,
+    surface_contacts,
+)
+from chem_compute_vasp.execution_settings import METHOD_TAGS
 from chem_compute_vasp.force_metrics import poscar_mask_text
 from chem_compute_vasp.structure_tail import is_ionic_velocity_block
 from chem_compute_vasp.text_output import observe_outcar_completion
@@ -380,6 +398,21 @@ def analyze_on_cluster(config):
             shutil.rmtree(str(scratch), ignore_errors=True)
 
 
+def _recovery_zip(*iterables, strict=False):
+    """Retain equal-length checks in helpers deployed on Python before 3.10."""
+    import builtins
+    from itertools import zip_longest
+
+    if not strict:
+        yield from builtins.zip(*iterables)  # noqa: B905 - also deployed to Python 3.6
+        return
+    marker = object()
+    for row in zip_longest(*iterables, fillvalue=marker):
+        if any(value is marker for value in row):
+            raise ValueError("recovery_geometry_length_mismatch")
+        yield row
+
+
 def recovery_script(source, arguments, record, *, old, new):
     spec = dict(source.get("scientific_spec") or {})
     if spec.get("frozen_parent_path"):
@@ -424,9 +457,24 @@ def recovery_script(source, arguments, record, *, old, new):
         "incar_overrides": relaxation_overrides(arguments),
     }
     helpers = remote_python_functions(
+        _recovery_zip,
         _read_single_vasp,
+        _read_endpoint,
+        _atom_index,
+        _pair_indices,
+        _geometry_tolerance,
+        _distance_bounds,
+        image_distances,
+        _distance_rows,
+        _hydrogen_assignment,
+        hydrogen_assignments,
+        _indices,
+        _components,
+        surface_contacts,
         poscar_mask_text,
         compare_geometry_text,
+        outcar_scalar_setting_matches,
+        outcar_method_setting_matches,
         incar_values,
         adjust_relaxation_incar,
         structure.invert_3x3,
@@ -455,9 +503,13 @@ def recovery_script(source, arguments, record, *, old, new):
         "set -euo pipefail",
         "python3 - " + quote_linux(json.dumps(config, ensure_ascii=True)) + " <<'PY'",
         "import hashlib, io, json, math, re, shutil, subprocess, sys, tempfile",
+        "from collections import Counter",
         "from pathlib import Path",
         f"VASPKIT_FIXED_STRUCTURE = {VASPKIT_FIXED_STRUCTURE!r}",
+        f"METHOD_TAGS = {tuple(sorted(METHOD_TAGS))!r}",
+        f"OUTCAR_METHOD_ARRAYS = {tuple(sorted(OUTCAR_METHOD_ARRAYS))!r}",
         helpers,
+        "if sys.version_info < (3, 10): zip = _recovery_zip",
         "print(json.dumps(recover_on_cluster(json.loads(sys.argv[1])), allow_nan=False))",
         "PY",
     ])

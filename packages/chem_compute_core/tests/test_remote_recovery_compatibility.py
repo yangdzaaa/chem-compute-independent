@@ -32,6 +32,22 @@ def test_generated_recovery_program_has_complete_python36_helpers(tmp_path):
         b"TITEL = PAW_PBE Cu 01Jan2000\nEnd of Dataset\n",
     )
     assert metadata["symbols"] == ["Cu"]
+    # A legacy interpreter must use the same distance rules and never truncate pairs.
+    namespace["zip"] = namespace["_recovery_zip"]
+    with pytest.raises(ValueError, match="recovery_geometry_length_mismatch"):
+        list(namespace["zip"]([0, 1], [0], strict=True))
+    reference = "CuOH\n1\n8 0 0\n0 8 0\n0 0 8\nCu O H\n1 1 1\nCartesian\n0 0 0\n0 0 2\n0 0 3\n"
+    final = reference.replace("0 0 3\n", "0 0 3.01\n")
+    spec = {
+        "bonds": [{"i_1based": 2, "j_1based": 3, "min_ang": 0.8, "max_ang": 1.2}],
+        "hydrogen_owners": [{"h_1based": 3, "owner_1based": 2, "max_ang": 1.2}],
+        "adsorbate_indices_1based": [2, 3], "surface_contact": {"max_distance_angstrom": 2.2},
+    }
+    from chem_compute_vasp.calculation_analysis import compare_geometry_text
+
+    check = namespace["compare_geometry_text"](reference, final, spec)
+    assert check == compare_geometry_text(reference, final, spec)
+    assert check["surface_contact"]["state"] == "retained" and not check["blockers"]
     assert shlex.split(script.splitlines()[1])[0] == "python3"
 
 

@@ -80,15 +80,20 @@ def test_unbound_parser_receipt_is_stable_for_complete_force_fixture(collected_c
     package = parse_vasp_real_output_directory(request)
     assert package.parser_quality_gate.status is GateStatus.PASS
     assert "outcar_active_max_force_ev_per_ang" in package.parsed_result.data["force_summary"]
-    digest = sha256(
-        json.dumps(
-            package.parsed_result.model_dump(mode="json"), sort_keys=True, separators=(",", ":")
-        ).encode()
-    ).hexdigest()
-    assert digest == "1a6224499cfe2853652aedc70becba3ea0cf25df33129edae6d58f2bbcfe5005"
+    parsed = package.parsed_result.model_dump(mode="json")
+
+    def digest():
+        return sha256(json.dumps(parsed, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    assert digest() == "894f50cb2af6c2459e730502c030a8e1acb413a28633aadea536f95d6b255f13"
     assert package.parser_receipt.ref().ref_id == (
-        "parser-receipt.e1932c996c18d8b30c61f2f4a6c65e6bd65c3c7bb1c7fcf1accb79682599c5d2"
+        "parser-receipt.0af31d603703a647ec6aad16733034dbe7bfe07dfac28f20c26283d16c6636b8"
     )
+    # Only the three new source fields differ from the original receipt's payload.
+    assert parsed["data"]["outcar_summary"].pop("ionic_energy_records") == {}
+    assert parsed["data"]["vasprun_summary"].pop("calculation_count") == 1
+    assert parsed["data"]["vasprun_summary"].pop("generator_version") is None
+    assert digest() == "1a6224499cfe2853652aedc70becba3ea0cf25df33129edae6d58f2bbcfe5005"
 
 
 def test_source_identity_changes_parser_digest_without_changing_numeric_results(collected_case):

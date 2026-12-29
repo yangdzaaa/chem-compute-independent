@@ -4,9 +4,14 @@ from itertools import count
 from math import exp
 
 import pytest
-from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 from chem_compute_campaign.free_energy_checks import support_ratio
 from chem_compute_campaign.free_energy_profile import che_profile, site_comparison
+from packages.chem_compute_core.tests._mcp_test_helpers import (
+    call_mcp_tool,
+    initialize_mcp,
+    skill_example,
+    start_mcp_server,
+)
 from scipy.constants import Boltzmann, elementary_charge
 
 FREE = "chem_compute_project_free_energy"

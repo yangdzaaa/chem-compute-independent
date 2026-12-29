@@ -218,7 +218,7 @@ def check_step_clock(
     observed = steps if previous_step is None else np.r_[previous_step, steps]
     spacing = np.diff(observed)
     if np.any((spacing <= 0) | (spacing > clock["max_step_gap"])):
-        raise ValueError("invalid or missing integrator step on variable save cadence")
+        raise ValueError("XDR integrator step clock: invalid or missing integrator step on variable save cadence")
     expected = analysis_times(steps, clock)
     # Compare against the actual stored value. A tolerance of several XDR
     # ULPs can otherwise admit an entirely different step at large origins.
