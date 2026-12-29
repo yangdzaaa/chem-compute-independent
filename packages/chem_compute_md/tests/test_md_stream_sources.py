@@ -52,6 +52,31 @@ def test_stream_binds_sources_including_omission_and_recovery(key):
         )
 
 
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
+        ("signature", None),
+        ("signature.version", True),
+        ("samples", 16.5),
+        ("dt_ps", -1),
+        ("last_values", []),
+        ("last_values", [0.75]),
+        ("products", [[False]] * 5),
+        ("cadence.previous", 16),
+        ("cadence.count", 12),
+        ("cadence.lower", 2.0),
+    ],
+)
+def test_reencoded_damaged_state_cannot_contaminate_later_samples(field, invalid):
+    state = green_kubo(spec() | dict(gk_stream_state={}))["gk_stream_state"]
+    state.pop("sha256")
+    parent, _, key = field.rpartition(".")
+    (state[parent] if parent else state)[key] = invalid
+    state["sha256"] = _gk_digest(state)
+    with pytest.raises(ValueError, match="Green-Kubo stream state"):
+        green_kubo(spec(16) | dict(gk_stream_state=state))
+
+
 def test_legacy_stream_cannot_retroactively_acquire_sources():
     state = green_kubo(spec() | dict(gk_stream_state={}, sampling_ref="s"))["gk_stream_state"]
     # Reproduce the version 1 receipt. It had no topology/force field signature.

@@ -6,6 +6,7 @@ from http.client import IncompleteRead
 from ssl import SSLCertVerificationError, SSLEOFError
 from urllib.error import HTTPError, URLError
 
+from chem_compute_core.contracts import ContinuationMismatch
 from chem_compute_core.execution_mode import (
     ExecutionMode,
     configured_execution_mode,
@@ -428,6 +429,11 @@ def _invocation_failure(request, exc, lifecycle_state):
     lifecycle_error = _record_failed_invocation(lifecycle_state, exc)
     if isinstance(exc, AuthorizationTicketRootPolicyError):
         error = authorization_root_error_payload(exc)
+    elif isinstance(exc, ContinuationMismatch):
+        error = canonical_mcp_error(
+            code="continuation_mismatch", message=str(exc), expected_fields=list(exc.fields),
+            details={"next_action": "restore_or_rebuild"},
+        )
     elif request.server == "literature-source" and isinstance(exc, HTTPError):
         error = canonical_mcp_error(
             code="literature_http_error", message="The metadata provider returned an HTTP error.",

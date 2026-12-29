@@ -1025,6 +1025,10 @@ def test_source_stdio_exposes_alchemical_and_transport_tools(tmp_path):
                 )
                 assert failed.structuredContent["status"] == "error"
                 assert message in str(failed.structuredContent["error"])
+                error = failed.structuredContent["error"]
+                assert error["code"] == "continuation_mismatch" and not error["retryable"]
+                assert "gk_stream_state" in error["expected_fields"]
+                assert error["details"]["next_action"] == "restore_or_rebuild"
             continued = await call(tool, suffix | {"gk_stream_state": saved})
             refs = dict(
                 topology_ref="top", force_field_ref="ff", method_profile_ref="nvt",
@@ -1039,6 +1043,10 @@ def test_source_stdio_exposes_alchemical_and_transport_tools(tmp_path):
                 )
                 assert failed.structuredContent["status"] == "error"
                 assert key in str(failed.structuredContent["error"])
+                error = failed.structuredContent["error"]
+                assert error["code"] == "continuation_mismatch"
+                assert error["expected_fields"] == ["gk_stream_state", key]
+                assert key in error["message"] and "other" not in error["message"]
             recovered = await call(tool, append)
             assert recovered["stream_samples"] == continued["stream_samples"]
             assert recovered["estimate"] == continued["estimate"]

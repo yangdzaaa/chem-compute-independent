@@ -531,6 +531,8 @@ Green–Kubo 可以用 `gk_stream_state={}` 从第一段开始。明确固定的
 
 等间隔的 Green–Kubo 和 Einstein–Helfand 用完整时段估计采样间隔，按存储精度检查相邻间隔、累计时间和拟合端点。不能分辨相邻时刻时从原始步号和时间步恢复，避免直接平移或插值掩盖失帧。COLVAR 的 `time_unit` 对整个续段列表生效，fs、ns 在转为 ps 时保留原文本精度。程序在裁剪和统计前检查完整拼接时钟，包含复用的缓存行。时钟转换和采样判据更新后，旧分段缓存首次会重新读取。
 
+续段报 `continuation_mismatch` 时按 `error.expected_fields` 核对回执、来源和边界样本。`error.details.next_action=restore_or_rebuild` 表示应恢复上次成功的回执及其配套输入，确实要更换力场、轨迹或副本时从第一段重建。不要重算摘要后强行拼接。
+
 ```json mcp=md_analysis_transport_properties case=gk_stream
 {
   "method": "green_kubo",

@@ -12,6 +12,14 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from chem_compute_core.recovery_receipts import RecoveryProposalReceipt
 
 
+class ContinuationMismatch(ValueError):
+    """An incompatible saved state. Only include public messages and input keys."""
+
+    def __init__(self, message: str, *fields: str) -> None:
+        super().__init__(message)
+        self.fields = fields
+
+
 class EngineFamily(StrEnum):
     VASP = "vasp"
     GAUSSIAN = "gaussian"

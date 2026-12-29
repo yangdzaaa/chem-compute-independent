@@ -631,7 +631,7 @@ def tools() -> list[ToolSpec]:
                 "max_lag": {"type":"integer","minimum":1},
                 "gk_stream_state": {
                     "type": "object",
-                    "description": "Green-Kubo single-trajectory stream. Pass {} initially, then the original receipt with adjacent new rows or one identical boundary row. Preserve all source references, replica identity, sampling interval, units and ensemble settings.",
+                    "description": "Green-Kubo single-trajectory stream. Pass {} initially, then the original receipt with adjacent new rows or one identical boundary row. Preserve all source references, replica identity, sampling interval, units and ensemble settings. For continuation_mismatch check error.expected_fields and restore the previous state or rebuild from the first sample.",
                 },
                 "trajectory_ref": {"type":"string","minLength":1,"pattern":r"\S","description":"Optional stable source trajectory ID for one Green-Kubo stream, shared across its ordered segments."},
                 "replica_id": {"type":"string","minLength":1,"maxLength":96,"pattern":r"\S","description":"Optional immutable ID of the replica feeding this Green-Kubo stream."},

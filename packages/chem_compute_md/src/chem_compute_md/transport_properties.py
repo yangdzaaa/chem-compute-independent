@@ -7,6 +7,7 @@ import json
 import math
 
 import numpy as np
+from chem_compute_core.contracts import ContinuationMismatch
 from numpy.typing import ArrayLike, NDArray
 from scipy.constants import Boltzmann, elementary_charge
 
@@ -207,7 +208,55 @@ def _gk_digest(state):
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _restore_gk_moments(prior, checksum):
+    """Check clock and moment invariants even for a re-encoded receipt."""
+    try:
+        if not checksum or checksum != _gk_digest(prior):
+            raise ContinuationMismatch("Invalid Green-Kubo stream state digest", "gk_stream_state")
+        signature = prior["signature"]
+        version = signature["version"]
+        total = prior["samples"]
+        dt = prior["dt_ps"]
+        last = prior["last_time_ps"]
+        if (
+            type(version) is not int or version not in (1, 2)
+            or type(total) is not int or total < 2
+            or type(dt) not in (int, float) or dt <= 0
+            or type(last) not in (int, float)
+            or any(type(value) is bool for value in signature.values())
+        ):
+            raise ValueError
+        if version == 2:
+            clock = prior["cadence"]
+            count = clock["count"]
+            # A v1 stream upgraded at a seam has fewer clock points than samples.
+            if (
+                type(count) is not int or not 2 <= count <= total
+                or any(type(clock[k]) not in (int, float) for k in (
+                    "first", "previous", "lower", "upper", "first_ulp"
+                ))
+                or clock["previous"] != last
+                or clock["first_ulp"] != math.ulp(clock["first"])
+                or clock["lower"] > clock["upper"]
+                or (float(last) - float(clock["first"])) / (count - 1) != dt
+            ):
+                raise ValueError
+        moments = {}
+        for name in ("head", "tail", "reference", "sum", "products", "last_values"):
+            data = np.asarray(prior[name])
+            if data.dtype.kind not in "iuf" or not np.isfinite(data).all():
+                raise ValueError
+            moments[name] = data.astype(float, copy=False)
+        return moments
+    except ContinuationMismatch:
+        raise
+    except (TypeError, ValueError, KeyError, OverflowError) as exc:
+        raise ContinuationMismatch("Invalid Green-Kubo stream state", "gk_stream_state") from exc
+
+
 def _gk_stream_correlation(spec, values, time, max_lag):
+    if not isinstance(spec["gk_stream_state"], dict):
+        raise ContinuationMismatch("Invalid Green-Kubo stream state", "gk_stream_state")
     prior = dict(spec["gk_stream_state"])
     signature = dict(
         version=2,
@@ -223,8 +272,7 @@ def _gk_stream_correlation(spec, values, time, max_lag):
     cadence = {}
     if prior:
         checksum = prior.pop("sha256", None)
-        if checksum != _gk_digest(prior):
-            raise ValueError("Invalid Green-Kubo stream state digest; restore the state or rebuild")
+        moments = _restore_gk_moments(prior, checksum)
         previous = prior["signature"]
         legacy = previous.get("version") == 1
         # V1 only recorded sampling_ref. Never backfill a new attribution
@@ -234,9 +282,10 @@ def _gk_stream_correlation(spec, values, time, max_lag):
             if not (legacy and key == "version") and previous.get(key) != value
         ]
         if changed:
-            raise ValueError(
-                f"Green-Kubo stream settings changed ({', '.join(changed)}); "
-                "restore the original source and state or rebuild from the first sample"
+            raise ContinuationMismatch(
+                f"Green-Kubo stream settings changed ({', '.join(changed)}). "
+                "Restore the original source and state or rebuild from the first sample.",
+                "gk_stream_state", *("observable" if k == "components" else k for k in changed),
             )
         dt = prior["dt_ps"]
         last_time = prior["last_time_ps"]
@@ -245,11 +294,12 @@ def _gk_stream_correlation(spec, values, time, max_lag):
             if legacy else dict(prior["cadence"])
         )
         repeat = abs(time[0] - last_time) <= 1e-8 * dt
-        reference = np.asarray(prior["reference"], dtype=float)
-        head = np.asarray(prior["head"], dtype=float)
-        tail = np.asarray(prior["tail"], dtype=float)
-        sums = np.asarray(prior["sum"], dtype=float)
-        products = np.asarray(prior["products"], dtype=float)
+        reference = moments["reference"]
+        head = moments["head"]
+        tail = moments["tail"]
+        sums = moments["sum"]
+        products = moments["products"]
+        last_values = moments["last_values"]
         total = prior["samples"]
         if (
             tail.shape != (max_lag, values.shape[1])
@@ -257,12 +307,19 @@ def _gk_stream_correlation(spec, values, time, max_lag):
             or products.shape != (max_lag + 1, values.shape[1])
             or sums.shape != reference.shape
             or reference.shape != values.shape[1:]
+            or last_values.shape != reference.shape
+            or not np.array_equal(last_values - reference, tail[-1])
             or total < max_lag + 2
         ):
-            raise ValueError("Invalid Green-Kubo stream state dimensions")
+            raise ContinuationMismatch(
+                "Invalid Green-Kubo stream state dimensions or boundary", "gk_stream_state"
+            )
         if repeat:
-            if not np.array_equal(values[0], np.asarray(prior["last_values"], dtype=float)):
-                raise ValueError("Green-Kubo stream duplicate boundary sample has changed")
+            if not np.array_equal(values[0], last_values):
+                raise ContinuationMismatch(
+                    "Green-Kubo stream duplicate boundary sample has changed",
+                    "gk_stream_state", "observable",
+                )
             values = values[1:]
             time = time[1:]
         if len(time):
@@ -275,12 +332,16 @@ def _gk_stream_correlation(spec, values, time, max_lag):
                 slack = min(dt / 4, 1e-8 * dt + rounding)
                 cadence.update(lower=dt - slack, upper=dt + slack, initial_gap=dt)
             if abs(gap - dt) > dt / 4:
-                raise ValueError(
-                    "Green-Kubo stream requires an adjacent sample or one identical boundary row"
+                raise ContinuationMismatch(
+                    "Green-Kubo stream requires an adjacent sample or one identical boundary row",
+                    "gk_stream_state", "time_ps",
                 )
-            if "max_sample_gap_ps" in spec:
-                _check_gap_limit(np.asarray([last_time, time[0]]), spec["max_sample_gap_ps"])
-            dt = _uniform_period(time, cadence)
+            try:
+                if "max_sample_gap_ps" in spec:
+                    _check_gap_limit(np.asarray([last_time, time[0]]), spec["max_sample_gap_ps"])
+                dt = _uniform_period(time, cadence)
+            except ValueError as exc:
+                raise ContinuationMismatch(str(exc), "gk_stream_state", "time_ps") from exc
         centered = values - reference
         if len(values):
             combined = np.concatenate((tail, centered))
