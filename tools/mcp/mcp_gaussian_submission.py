@@ -9,6 +9,7 @@ from pathlib import Path
 
 from chem_compute_core.recovery_receipts import RecoveryActionDecision, RecoveryProposalReceipt
 from chem_compute_core.text_hygiene import write_text_lf
+from chem_compute_ops.remote_observation import complete_remote_receipt, run_observation
 from chem_mcp_shared import JsonDict
 from mcp_execution_ports import resolve_remote_shell_path, run_remote_process
 from mcp_gaussian_contracts import (
@@ -37,6 +38,7 @@ from mcp_gaussian_recovery import (
 from mcp_gaussian_resources import (
     collect_gaussian_scheduler_snapshot,
     gaussian_active_workdir_conflict,
+    gaussian_allocated_cpus,
     select_gaussian_submit_node,
     validate_gaussian_resource_contract,
 )
@@ -52,10 +54,11 @@ from mcp_operation_values import path_basename as path_basename
 from mcp_operation_values import quote_linux as quote_linux
 from mcp_process import run_process
 from servers.authorization import record_project_execution
+from servers.slurm_node_memory import node_memory_request
 
 
 def _confirmed_job_id(result: JsonDict, scheduler: str = "slurm") -> str | None:
-    if result.get("status") != "completed" or result.get("stdout_truncated") or result.get("exit_code", 0) != 0:
+    if not complete_remote_receipt(result, require_exit_code=False):
         return None
     return parse_scheduler_submit_job_id(str(result.get("stdout") or ""), scheduler=scheduler)
 
@@ -63,9 +66,30 @@ def _confirmed_job_id(result: JsonDict, scheduler: str = "slurm") -> str | None:
 def _unconfirmed_receipt() -> JsonDict:
     return {
         "blockers": ["scheduler_receipt_unconfirmed"],
+        "submission_uncertain": True,
         "resubmission_permitted": False,
         "next_step": "Reconcile the scheduler queue and accounting by workdir before resubmitting.",
     }
+
+
+def _submission_scope(arguments: JsonDict, *, default_cpus: int = 0) -> JsonDict:
+    """Project leases budget CPUs. Legacy Gaussian tickets specify Slurm task counts."""
+    if not isinstance(arguments.get("resources", {}), dict):
+        return arguments
+    resources = dict(arguments.get("resources", {}))
+    cpus = gaussian_allocated_cpus(resources, default=default_cpus)
+    if arguments.get("project_lease_path") and cpus:
+        resources["ntasks"] = cpus
+    if "memory" in resources:
+        resources.setdefault("mem", resources["memory"])
+    if "mem_per_cpu" in resources and cpus:
+        try:
+            total = node_memory_request(resources).total(cpus)
+        except ValueError:
+            pass  # Invalid requests are blocked by the resource contract.
+        else:
+            resources["mem"] = f"{total}M"
+    return {**arguments, "resources": resources}
 
 
 def remote_submit_gaussian_slurm(arguments: JsonDict) -> JsonDict:
@@ -77,7 +101,7 @@ def remote_submit_gaussian_pbs(arguments: JsonDict) -> JsonDict:
 
 
 def remote_submit_gaussian_job(arguments: JsonDict, *, scheduler: str) -> JsonDict:
-    ticket = validate_gaussian_authorization(arguments, action=f"submit_{scheduler}")
+    ticket = validate_gaussian_authorization(_submission_scope(arguments, default_cpus=1), action=f"submit_{scheduler}")
     if ticket.get("status") != "authorized":
         return gaussian_remote_boundary(
             {
@@ -285,7 +309,8 @@ def remote_submit_gaussian_job(arguments: JsonDict, *, scheduler: str) -> JsonDi
             submit_line,
         ]
     )
-    result = run_remote_process(
+    result = run_observation(
+        run_remote_process,
         target=optional_string(arguments.get("target")),
         remote_command="bash -lc " + quote_linux(command),
         timeout_seconds=int(arguments.get("timeout_seconds") or 120),
@@ -388,7 +413,7 @@ def _admit_canonical_gaussian_submit(arguments: JsonDict):
     family = normalize_gaussian_task_family(optional_string(arguments.get("task_family")) or "sp")
     script_name = optional_string(arguments.get("script_name")) or "chem_compute_gaussian_submit.sbatch"
     provenance_name = optional_string(arguments.get("provenance_name")) or "chem_compute_gaussian_provenance.json"
-    authorization = validate_gaussian_authorization(arguments, action="submit_canonical_slurm")
+    authorization = validate_gaussian_authorization(_submission_scope(arguments), action="submit_canonical_slurm")
     if backend != "local" and authorization.get("status") != "authorized":
         return gaussian_remote_boundary(
             {
@@ -534,9 +559,12 @@ def _check_canonical_gaussian_submit(arguments, admission):
         blockers.append("preflight_failed")
     if node_strategy["status"] != "ok":
         blockers.append("node_selection_failed")
+        blockers.extend(node_strategy.get("blockers") or [])
     if admission.authorization.get("status") != "authorized":
         blockers.append("authorization_ticket_required")
     resource_contract = validate_gaussian_resource_contract(arguments.get("resources"))
+    if node_strategy.get("memory_capacity") == "unknown":
+        resource_contract.setdefault("warnings", []).append("node_real_memory_unknown")
     if resource_contract["status"] != "PASS":
         blockers.append("resource_contract_failed")
     active_conflict = gaussian_active_workdir_conflict(
@@ -553,6 +581,16 @@ def _check_canonical_gaussian_submit(arguments, admission):
         if node_strategy.get("status") == "ok"
         else {}
     )
+    link0_runtime = runtime
+    if runtime:
+        effective = _submission_scope(arguments, default_cpus=runtime["cpus_per_task"])
+        if runtime.get("mem_per_cpu"):
+            link0_runtime = {**runtime, "memory": effective["resources"]["mem"]}
+        if effective != _submission_scope(arguments):
+            checked_scope = validate_gaussian_authorization(effective, action="submit_canonical_slurm")
+            admission.authorization.update(checked_scope)
+            if checked_scope.get("status") != "authorized":
+                blockers.append("authorization_ticket_required")
     link0_check = (
         gaussian_link0_resource_check(
             arguments,
@@ -560,7 +598,7 @@ def _check_canonical_gaussian_submit(arguments, admission):
             target=admission.target,
             workdir=str(preflight.get("resolved_workdir") or admission.raw_workdir),
             input_file=optional_string(preflight.get("input_file")),
-            runtime=runtime,
+            runtime=link0_runtime,
         )
         if preflight.get("status") == "PASS" and runtime
         else {
@@ -569,7 +607,7 @@ def _check_canonical_gaussian_submit(arguments, admission):
             "blockers": [],
         }
     )
-    if link0_check["status"] != "PASS":
+    if preflight["status"] == "PASS" and runtime and link0_check.get("status") != "PASS":
         blockers.append("link0_resource_mismatch")
     module = optional_string(arguments.get("module")) or "Gaussian/16.A03"
     executable = optional_string(arguments.get("executable")) or "g16"
@@ -907,7 +945,8 @@ def _submit_remote_canonical_gaussian(arguments, admission, checks, package):
             "command_preview": "bash -lc " + quote_linux(command),
         }
     else:
-        result = run_remote_process(
+        result = run_observation(
+            run_remote_process,
             target=admission.target,
             remote_command="bash -lc " + quote_linux(command),
             timeout_seconds=int(arguments.get("timeout_seconds") or 120),

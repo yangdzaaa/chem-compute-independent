@@ -18,6 +18,7 @@ from chem_compute_gaussian.input_validation import (
     slurm_memory,
 )
 from chem_compute_ops.job_execution import submit_job_script
+from chem_compute_ops.remote_observation import complete_remote_receipt, run_observation
 from chem_mcp_shared import (
     REMOTE_PROJECT_ROOT,
     JsonDict,
@@ -29,6 +30,7 @@ from chem_mcp_shared import (
 from servers.gaussian_progress_tools import gaussian_index_workfiles
 from servers.gaussian_remote_authorization import remote_validate_compute_authorization
 from servers.gaussian_toolkit_runtime import _gaussian_remote_path_blocker, toolkit
+from servers.slurm_node_memory import MEMORY_EXCEEDED, node_memory_request
 
 
 def _manifest_input(directory: Path, task: JsonDict, blockers: list[str]) -> Path | None:
@@ -54,6 +56,45 @@ def _manifest_input(directory: Path, task: JsonDict, blockers: list[str]) -> Pat
         blockers.append("invalid_gaussian_input")
         return None
     return path
+
+
+def _manifest_resources(task: JsonDict) -> tuple[JsonDict, list[str]]:
+    """Resolve the pinned host before authorization. Never merge paths or identities."""
+    nested = task.get("resources", {})
+    blockers = []
+    allowed = {
+        "nodes", "ntasks", "cpus", "cpus_per_task", "slurm_allocated_cpus", "nprocshared",
+        "gaussian_nprocshared", "mem", "memory", "mem_per_cpu", "exclusive", "walltime",
+        "node", "nodelist", "req_node_list", "partition",
+    }
+    if not isinstance(nested, dict) or nested.keys() - allowed:
+        blockers.append("unsupported_manifest_resources")
+        nested = {}
+    if any(nested[key] != task[key] for key in nested.keys() & task.keys()):
+        blockers.append("conflicting_manifest_resources")
+    resolved = {**nested, **task}
+    names = [optional_string(resolved.get(key)) for key in ("node", "nodelist", "req_node_list")]
+    if len(set(filter(None, names))) > 1:
+        blockers.append("conflicting_node_aliases")
+    resolved["node"] = next(filter(None, names), None)
+    resolved["remote_dir"] = optional_string(task.get("remote_dir"))
+    return resolved, blockers
+
+
+def _manifest_memory(task, cpus, fallback, blockers):
+    try:
+        request = node_memory_request(task)
+        if request.per_cpu:
+            total = request.total(cpus)
+            if total.is_integer():
+                return f"{int(total)}M"
+            if (total * 1024).is_integer():
+                return f"{int(total * 1024)}K"
+            raise ValueError("invalid_memory")
+    except ValueError as exc:
+        blockers.append(str(exc))
+        return None
+    return optional_string(task.get("mem")) or optional_string(task.get("memory")) or fallback
 
 
 def remote_submit_gaussian_batch_from_manifest(arguments: JsonDict) -> JsonDict:
@@ -82,10 +123,8 @@ def remote_submit_gaussian_batch_from_manifest(arguments: JsonDict) -> JsonDict:
             scientific_gate_status="not_evaluated", side_effect_level="P0_readonly",
         )
     # Compare the same paths that will be authorized, staged and submitted.
-    selected_tasks = [
-        {**task, "remote_dir": optional_string(task.get("remote_dir")), "node": optional_string(task.get("node"))}
-        for task in selected_tasks
-    ]
+    normalized = [_manifest_resources(task) for task in selected_tasks]
+    selected_tasks = [task for task, _ in normalized]
     destinations = Counter(
         str(PurePosixPath(task["remote_dir"])) for task in selected_tasks if task["remote_dir"]
     )
@@ -104,28 +143,37 @@ def remote_submit_gaussian_batch_from_manifest(arguments: JsonDict) -> JsonDict:
         }
     )
     eligible_nodes = None
+    only_idle = bool(arguments.get("only_idle_nodes"))
     avoided_nodes: set[str] = set()
     snapshot_blockers: list[str] = []
     if auth.get("authorized"):
         probe = {**arguments, "target": target or auth.get("target")}
         try:
-            if arguments.get("only_idle_nodes"):
-                eligible_nodes = _eligible_node_rows(probe)
+            if only_idle or arguments.get("fixture_node_stdout") is not None:
+                eligible_nodes = _eligible_node_rows(probe, only_idle=only_idle)
             if arguments.get("avoid_nodes_with_running_jobs"):
                 avoided_nodes = discover_avoided_gaussian_nodes(probe)
         except ValueError as exc:
             snapshot_blockers.append(str(exc))
     submissions: list[JsonDict] = []
     blockers: list[str] = []
-    for task in selected_tasks:
-        task_blockers = snapshot_blockers.copy()
+    for task, conflicts in normalized:
+        task_blockers = [*snapshot_blockers, *conflicts]
         task_name = str(task.get("name") or task.get("id") or "task")
         review = optional_string(task.get("pre_submit_review"))
         local_dir = (manifest_path.parent / str(task.get("local_dir") or "")).resolve()
         source = _manifest_input(local_dir, task, task_blockers)
         node = task["node"]
-        cpus = positive_int(task.get("cpus", task.get("nprocshared", 1)))
-        mem = optional_string(task.get("mem")) or optional_string(task.get("memory"))
+        cpu_fields = ("slurm_allocated_cpus", "cpus_per_task", "cpus")
+        counts = [positive_int(task[key]) for key in cpu_fields if key in task]
+        threads = [positive_int(task[key]) for key in ("nprocshared", "gaussian_nprocshared") if key in task]
+        cpus = (counts or threads or [1])[0]
+        nproc = threads[0] if threads else cpus
+        if len(set(counts)) > 1 or len(set(threads)) > 1 or not 0 < nproc <= cpus:
+            task_blockers.append("link0_cpu_mismatch")
+        if any(task.get(key, 1) != 1 for key in ("nodes", "ntasks")):
+            task_blockers.append("gaussian_requires_single_node_single_task")
+        mem = None
         partition = optional_string(task.get("partition"))
         remote_dir = task["remote_dir"]
         scratch_root = optional_string(arguments.get("scratch_root")) or (
@@ -177,13 +225,12 @@ def remote_submit_gaussian_batch_from_manifest(arguments: JsonDict) -> JsonDict:
                 link0 = {k.lower(): v for k, v in re.findall(
                     r"(?im)^[ \t]*%(nprocshared|mem)[ \t]*=[ \t]*(\S+)", text,
                 )}
-                if not {"cpus", "nprocshared"}.intersection(task) and "nprocshared" in link0:
-                    cpus = positive_int(link0["nprocshared"])
-                if mem is None:
-                    mem = link0.get("mem")
+                if not counts and not threads and "nprocshared" in link0:
+                    nproc = cpus = positive_int(link0["nprocshared"])
+                mem = _manifest_memory(task, cpus, link0.get("mem"), task_blockers)
                 if link0 or not dry_run:
                     _, issues, _ = _input_checks(
-                        text, {"ntasks": cpus, "mem": mem or ""}, allow_checkpoint_input=True
+                        text, {"ntasks": nproc, "mem": mem or ""}, allow_checkpoint_input=True
                     )
                     task_blockers.extend(issues)
                     if not issues:
@@ -202,34 +249,53 @@ def remote_submit_gaussian_batch_from_manifest(arguments: JsonDict) -> JsonDict:
         if mem is not None and not _memory_mb(mem):
             task_blockers.append("invalid_memory")
             validation = "blocked"
-        if "cpus" in task and "nprocshared" in task and cpus != positive_int(task["nprocshared"]):
-            task_blockers.append("link0_cpu_mismatch")
+        if "link0_cpu_mismatch" in task_blockers:
             validation = "blocked"
         if not remote_dir:
             task_blockers.append("missing_remote_dir")
-        idle = effective = real_memory = None
-        availability = "not_requested"
-        if eligible_nodes is not None:
-            availability = "unverified"
-            if node not in eligible_nodes:
-                task_blockers.append("node_not_idle_full_node")
-            else:
-                snapshot = eligible_nodes[node]
-                real_memory = snapshot.get("slurm_real_memory_mib")
-                if type(real_memory) is int and real_memory > 0 and mem and _memory_mb(mem) > real_memory:
-                    task_blockers.append("node_memory_request_exceeds_real_memory")
-                idle = snapshot.get("schedulable_idle_cpus")
-                effective = snapshot.get("effective_cpus")
-                limits = (idle, effective, snapshot.get("cpus"))
-                if any(type(value) is int and cpus > value for value in limits):
-                    task_blockers.append("node_insufficient_schedulable_cpus")
-                    availability = "insufficient"
-                elif type(idle) is int:
-                    availability = "sufficient_at_snapshot"
         if arguments.get("avoid_nodes_with_running_jobs") and not node:
             task_blockers.append("avoid_running_jobs_requires_explicit_node")
         if node in avoided_nodes:
             task_blockers.append("node_has_avoided_running_job")
+        # Unfiltered previews stay offline. For pinned submissions take one
+        # shared snapshot only after local checks and authorization succeed.
+        if (node and not dry_run and eligible_nodes is None and not task_blockers
+                and auth.get("authorized") and source):
+            try:
+                eligible_nodes = _eligible_node_rows(probe, only_idle=False)
+            except ValueError as exc:
+                snapshot_blockers.append(str(exc))
+                task_blockers.append(str(exc))
+        idle = effective = None
+        snapshot = {}
+        availability = "not_requested"
+        if eligible_nodes is not None and (only_idle or node):
+            availability = "unverified"
+            if node not in eligible_nodes:
+                task_blockers.append("node_not_idle_full_node" if only_idle else "node_missing_from_snapshot")
+            else:
+                snapshot = eligible_nodes[node]
+                state = str(snapshot.get("state") or "").lower()
+                if state and state not in {"idle", "mix", "mixed", "alloc", "allocated"}:
+                    task_blockers.append("node_not_schedulable")
+                idle = snapshot.get("schedulable_idle_cpus")
+                effective = snapshot.get("effective_cpus")
+                limits = (effective, positive_int(snapshot.get("cpus")) or None, idle if only_idle else None)
+                if any(type(value) is int and cpus > value for value in limits):
+                    task_blockers.append("node_insufficient_schedulable_cpus")
+                    availability = "insufficient"
+                elif (type(idle) is int and cpus > idle) or (
+                    exclusive and state in {"mix", "mixed", "alloc", "allocated"}
+                ):
+                    availability = "queue_required"
+                elif type(idle) is int:
+                    availability = "sufficient_at_snapshot"
+                partitions = snapshot.get("eligible_partitions") or snapshot.get("partitions")
+                if partition and partitions and partition not in partitions:
+                    task_blockers.append("node_partition_mismatch")
+        memory_check = node_memory_request({"mem": mem} if mem and _memory_mb(mem) else {}).check(snapshot, cpus)
+        if memory_check["memory_capacity"] == "insufficient":
+            task_blockers.append(MEMORY_EXCEEDED)
         script_text = "" if task_blockers or not source else render_gaussian_batch_sbatch(
             task_name=task_name,
             input_file=source.name,
@@ -279,7 +345,7 @@ def remote_submit_gaussian_batch_from_manifest(arguments: JsonDict) -> JsonDict:
                 "slurm_script": script_text,
                 "resource_contract": {
                     "cpus_per_task": cpus,
-                    "nprocshared": cpus,
+                    "nprocshared": nproc,
                     "mem": mem,
                     "partition": partition,
                     "exclusive": exclusive,
@@ -289,7 +355,8 @@ def remote_submit_gaussian_batch_from_manifest(arguments: JsonDict) -> JsonDict:
                     "effective_cpus": effective,
                     "schedulable_idle_cpus": idle,
                     "cpu_availability": availability,
-                    "slurm_real_memory_mib": real_memory,
+                    "snapshot_warning": snapshot.get("snapshot_warning"),
+                    **memory_check,
                 },
                 "status": status_value,
                 "job_id": job_id,
@@ -550,21 +617,34 @@ def discover_eligible_gaussian_nodes(arguments: JsonDict) -> set[str]:
     return set(_eligible_node_rows(arguments))
 
 
-def _eligible_node_rows(arguments: JsonDict) -> dict[str, JsonDict]:
+def _eligible_node_rows(arguments: JsonDict, *, only_idle: bool = True) -> dict[str, JsonDict]:
     from servers import remote_cluster
 
     payload = remote_cluster.remote_node_status(
         {
             "target": arguments.get("target"),
             "dedupe": True,
-            "full_node_only": True,
+            "full_node_only": only_idle,
             "timeout_seconds": arguments.get("timeout_seconds", 60),
             "fixture_stdout": arguments.get("fixture_node_stdout"),
         }
     )
-    if payload.get("status") not in {"ok", "no_nodes"} or payload.get("parse_status") != "valid":
+    warnings = [line for item in payload.get("warnings") or [] for line in str(item).splitlines() if line.strip()]
+    if "execution" in payload and not complete_remote_receipt(payload.get("execution") or {}, allow_fixture=True):
         raise ValueError("gaussian_node_snapshot_incomplete")
-    return {str(node["node"]): node for node in payload["nodes"] if node.get("node")}
+    # A login-shell locale diagnostic can accompany an otherwise complete
+    # Slurm snapshot. Do not extend that exception to scheduler warnings.
+    locale_only = (
+        payload.get("status") == "warning" and bool(warnings)
+        and all(remote_cluster.is_shell_locale_warning(line.strip()) for line in warnings)
+        and (payload.get("execution") or {}).get("status") == "completed"
+    )
+    if (payload.get("status") not in {"ok", "no_nodes"} and not locale_only) or payload.get("parse_status") != "valid":
+        raise ValueError("gaussian_node_snapshot_incomplete")
+    return {
+        str(node["node"]): (dict(node, snapshot_warning="locale") if locale_only else node)
+        for node in payload["nodes"] if node.get("node")
+    }
 
 
 def discover_avoided_gaussian_nodes(arguments: JsonDict) -> set[str]:
@@ -653,18 +733,16 @@ def stage_and_submit_gaussian_manifest_task(
         f"test -f {name}",
         f"printf '%s  %s\\n' {digest} {name} | sha256sum --status -c -",
     ])
-    try:
-        staged = run_remote_process(
-            target=target,
-            remote_command="bash -lc " + quote_linux(guard),
-            stdin_text=base64.b64encode(raw).decode("ascii"),
-            timeout_seconds=timeout_seconds,
-            tool_id="gaussian-stage-input",
-            side_effect_level="P4_remote_file_write",
-        )
-    except (OSError, TimeoutError):
-        return blocked("gaussian_staging_failed_check_existing_workdir")
-    if staged.get("status") != "completed" or staged.get("exit_code") != 0:
+    staged = run_observation(
+        run_remote_process,
+        target=target,
+        remote_command="bash -lc " + quote_linux(guard),
+        stdin_text=base64.b64encode(raw).decode("ascii"),
+        timeout_seconds=timeout_seconds,
+        tool_id="gaussian-stage-input",
+        side_effect_level="P4_remote_file_write",
+    )
+    if not complete_remote_receipt(staged):
         return blocked("gaussian_staging_failed_check_existing_workdir")
     outputs = [input_file.stem + ".log"]
     outputs.extend(re.findall(r"(?im)^[ \t]*%chk[ \t]*=[ \t]*(\S+)", raw.decode("utf-8")))

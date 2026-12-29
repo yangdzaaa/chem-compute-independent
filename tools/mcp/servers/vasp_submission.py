@@ -20,6 +20,7 @@ from chem_compute_ops.job_execution import (
     submit_job_script,
 )
 from chem_compute_ops.project_authorization_scope import is_unlimited_slurm_time
+from chem_compute_ops.remote_observation import complete_remote_receipt
 from chem_compute_vasp.input_validation import launch_limits, valid_stack_limit
 from chem_mcp_shared import (
     JsonDict,
@@ -41,6 +42,8 @@ from servers.authorization import (
     record_project_execution,
     validate_project_lease_scope,
 )
+from servers.slurm_node_memory import MEMORY_EXCEEDED, node_memory_request
+from servers.vasp_submission_nodes import required_node_cpus
 
 _INPUTS = ("INCAR", "POSCAR", "KPOINTS", "POTCAR")
 _OUTPUTS = ("OUTCAR", "OSZICAR", "vasprun.xml", "CONTCAR")
@@ -249,7 +252,7 @@ def validate_reviewed_slurm_script(
         "job-name": job_name,
         "partition": resources["partition"],
         "nodes": str(resources["nodes"]),
-        "cpus-per-task": "1",
+        "cpus-per-task": str(resources.get("cpus_per_task", 1)),
     }.items():
         if options.pop(name, "1" if name == "cpus-per-task" else None) != expected:
             raise ValueError(f"reviewed_slurm_script_resource_mismatch:{name}")
@@ -458,12 +461,25 @@ def _normalize_submission_request(arguments, result, *, render_only, plan_only):
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             field = "max_ntasks" if whole_node and key == "ntasks" else key
             blockers.append(f"explicit_{field}_required")
-    if "mem" in resources:
-        memory_mb = parse_resource_memory_mb(resources["mem"])
-        if memory_mb is None or not memory_mb.is_integer():
-            blockers.append("memory_must_be_positive_whole_megabytes")
-        else:
-            resources["mem"] = f"{int(memory_mb)}M"
+    threads = resources.get("cpus_per_task", 1)
+    if type(threads) is not int or threads < 1 or (whole_node and threads != 1):
+        blockers.append("cpus_per_task_invalid")
+    if not blockers:
+        try:
+            memory = node_memory_request(resources)
+            # The reviewed script and ticket both use --mem. Only a fixed
+            # single-host allocation can be converted without changing scope.
+            if memory.per_cpu and (whole_node or resources["nodes"] != 1 or jobsub_profile):
+                raise ValueError("explicit_node_memory_required")
+            memory_mb = memory.total(resources["ntasks"] * threads)
+            if memory_mb is not None:
+                if not memory_mb.is_integer():
+                    raise ValueError("invalid_memory")
+                resources.pop("mem_per_cpu", None)
+                resources.pop("memory", None)
+                resources["mem"] = f"{int(memory_mb)}M"
+        except ValueError as exc:
+            blockers.append("memory_must_be_positive_whole_megabytes" if str(exc) == "invalid_memory" else str(exc))
     if not blockers and resources["ntasks"] < resources["nodes"]:
         blockers.append("ntasks_must_cover_requested_nodes")
     partition = str(resources.get("partition") or "")
@@ -581,6 +597,7 @@ def _normalize_submission_request(arguments, result, *, render_only, plan_only):
         "resources": dict(resources),
     }
     has_lease = bool(checked.get("project_lease_path") or checked.get("lease_id"))
+    budget = _allocation_budget(resources)
     if has_lease:
         authorization = validate_project_lease_scope(
             checked,
@@ -588,14 +605,14 @@ def _normalize_submission_request(arguments, result, *, render_only, plan_only):
             engine="vasp",
             operation="prepare" if plan_only else "submit",
             remote_paths=[workdir],
-            resources=resources,
+            resources=budget,
         )
     else:
         authorization = (
             vasp.validate_vasp_mutation_authorization(
                 # Legacy tickets check a declared memory cap only when
                 # the key is present. Keep that probe out of the receipt.
-                {**checked, "resources": {**resources, "mem": resources.get("mem")}},
+                {**checked, "resources": {**budget, "mem": resources.get("mem")}},
                 action="submit_canonical_vasp_task",
                 expected_artifacts=list(_OUTPUTS),
             )
@@ -655,12 +672,16 @@ def _normalize_submission_request(arguments, result, *, render_only, plan_only):
 
 
 
+def _allocation_budget(resources: JsonDict) -> JsonDict:
+    return {**resources, "ntasks": resources["ntasks"] * resources.get("cpus_per_task", 1)}
+
+
 def _render_resource_plan(nodes, request, result, arguments, *, plan_only, expected_plan=None):
     from servers.vasp_submission_nodes import (
         CPU_AVAILABILITY_RANK,
+        mpi_partition_hosts,
         node_cpu_availability,
         node_cpu_capacity,
-        required_node_cpus,
     )
 
     blockers = result["blockers"]
@@ -722,12 +743,21 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only, expec
             scheduler_options=jobsub_plan["sbatch_options"],
         )
         checked["resources"] = resources
+        effective_authorization = None
         if has_lease:
             effective_authorization = validate_project_lease_scope(
                 checked, target=target, engine="vasp",
                 operation="prepare" if plan_only else "submit", remote_paths=[workdir],
-                resources={**resources, "ntasks": resources["ntasks"] * resources["cpus_per_task"]},
+                resources=_allocation_budget(resources),
             )
+        elif not request.dry_run:
+            effective_authorization = vasp.validate_vasp_mutation_authorization(
+                {**checked, "resources": {**_allocation_budget(resources), "mem": resources.get("mem")}},
+                action="submit_canonical_vasp_task",
+                expected_artifacts=list(_OUTPUTS),
+            )
+        if effective_authorization is not None:
+            result["authorization"] = effective_authorization
             if effective_authorization.get("status") != "authorized":
                 blockers.extend(effective_authorization.get("blockers") or ["project_lease_required"])
                 return ""
@@ -752,8 +782,24 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only, expec
             and set(partition.split(",")) & set(node.get("eligible_partitions") or node.get("partitions") or [])
         )
     ]
+    try:
+        memory = node_memory_request(resources)
+    except ValueError as exc:
+        blockers.append(str(exc))
+        return ""
+    memory_checks = {str(row["node"]): memory.check(row, per_node) for row in candidates}
+    rejected = {name: check for name, check in memory_checks.items() if check["memory_capacity"] == "insufficient"}
+    if rejected:
+        result["memory_rejections"] = rejected
+        candidates = [row for row in candidates if str(row["node"]) not in rejected]
     candidate_names = {str(node["node"]) for node in candidates}
-    if reviewed_nodes is not None and not set(reviewed_nodes).issubset(candidate_names):
+    groups = [candidate_names]
+    if resources["nodes"] > 1:
+        groups = list(mpi_partition_hosts(candidates, set(partition.split(",")), resources["nodes"]).values())
+        candidate_names = set().union(*groups)
+    if rejected and len(candidate_names) < resources["nodes"]:
+        blockers.append(MEMORY_EXCEEDED)
+    if reviewed_nodes is not None and not any(set(reviewed_nodes).issubset(group) for group in groups):
         blockers.append("reviewed_slurm_script_nodes_outside_eligible_scope")
     selected = reviewed_nodes or []
     availability = {
@@ -767,7 +813,8 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only, expec
             if (
                 not isinstance(pinned, list)
                 or len(pinned) != resources["nodes"]
-                or not all(isinstance(name, str) and name in candidate_names for name in pinned)
+                or not all(isinstance(name, str) for name in pinned)
+                or not any(set(pinned).issubset(group) for group in groups)
                 or len(set(pinned)) != len(pinned)
             ):
                 blockers.append("prepared_nodes_no_longer_eligible")
@@ -777,10 +824,16 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only, expec
             # Older bound plans used name order. Their hashes still have to match.
             selected = sorted(candidate_names)[: resources["nodes"]]
         else:
-            selected = sorted(candidate_names, key=lambda name: (
-                CPU_AVAILABILITY_RANK[availability[name]], name
-            ))[: resources["nodes"]]
+            def rank(name):
+                return CPU_AVAILABILITY_RANK[availability[name]], memory_checks[name]["memory_capacity"] == "unknown", name
+
+            selected = min(
+                (sorted(group, key=rank)[:resources["nodes"]] for group in groups),
+                key=lambda names: [rank(name) for name in names],
+                default=[],
+            )
     if selected and not whole_node:
+        result["selected_node_memory"] = {name: memory_checks[name] for name in selected if name in memory_checks}
         result["selected_node_cpu_availability"] = {name: availability[name] for name in selected if name in availability}
     if len(candidate_names) < resources["nodes"] or (not whole_node and len(selected) < resources["nodes"]):
         blockers.append("no_nodes_satisfy_explicit_resources")
@@ -807,6 +860,10 @@ def _render_resource_plan(nodes, request, result, arguments, *, plan_only, expec
         )
         if whole_node:
             script = script.replace(f"#SBATCH --ntasks={resources['ntasks']}\n", "#SBATCH --ntasks-per-node=1\n")
+        elif resources.get("cpus_per_task", 1) > 1:
+            script = script.replace(
+                "set -euo pipefail\n", f"#SBATCH --cpus-per-task={resources['cpus_per_task']}\nset -euo pipefail\n", 1
+            )
         if excluded:
             script = script.replace(
                 "set -euo pipefail\n", f"#SBATCH --exclude={','.join(excluded)}\nset -euo pipefail\n", 1
@@ -1149,7 +1206,7 @@ def _observe_job_submission(request, result):
         blockers.extend(conflict.get("blockers") or ["active_job_conflict"])
     result["scheduler"] = scheduler
     if not dry_run and any(
-        (observation.get(key) or {}).get("status") != "completed"
+        not complete_remote_receipt(observation.get(key) or {}, require_exit_code=False)
         for observation in (scheduler, conflict.get("execution") or {})
         for key in ("node_status", "queue")
     ):
@@ -1176,7 +1233,7 @@ def _execute_job_submission(request, result, arguments, script, hashes, protecte
             engine="vasp",
             operation="submit",
             remote_paths=[workdir],
-            resources=resources,
+            resources=_allocation_budget(resources),
         )
         result["authorization"] = authorization
         if authorization.get("status") != "authorized":
@@ -1342,6 +1399,10 @@ def submit_vasp_job(
         nodes, _, scheduler = vasp.collect_vasp_scheduler_snapshot(request.checked, "remote", request.target)
         result["scheduler"] = scheduler
         previous = expected_plan or {}
+        if "node_status" in scheduler and not complete_remote_receipt(
+            scheduler.get("node_status") or {}, allow_fixture=True, require_exit_code=False
+        ):
+            blockers.append("scheduler_observation_failed")
         same_scope = (
             request.resources == previous.get("resources")
             and sorted(request.authorized_nodes) == previous.get("authorized_nodes")

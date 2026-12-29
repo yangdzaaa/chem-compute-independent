@@ -5,12 +5,16 @@ import re
 import time
 from pathlib import Path
 
+from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES
+from chem_compute_ops.project_authorization_scope import parse_resource_memory_mb
+from chem_compute_ops.remote_observation import complete_remote_receipt
 from chem_mcp_shared import JsonDict
 from mcp_loader import get_remote_cluster_handlers as get_remote_cluster_handlers
 from mcp_operation_values import execution_status_ok as execution_status_ok
 from mcp_operation_values import normalize_remote_path_text as normalize_remote_path_text
 from mcp_operation_values import optional_string as optional_string
 from mcp_operation_values import positive_int as positive_int
+from servers.slurm_node_memory import MEMORY_EXCEEDED, node_memory_request
 
 
 def gaussian_allocated_cpus(resources: JsonDict, *, default: int = 0) -> int:
@@ -78,21 +82,24 @@ def validate_gaussian_resource_contract(resources_value: object, *, default_cpus
     unknown = sorted(str(key) for key in resources_value if str(key) not in allowed)
     blockers = ["unknown_resource_fields"] if unknown else []
     warnings: list[str] = []
-    if resources_value.get("mem") and resources_value.get("memory"):
-        mem_a = str(resources_value["mem"]).strip()
-        mem_b = str(resources_value["memory"]).strip()
-        mem_a_mb = parse_memory_to_mb(mem_a)
-        mem_b_mb = parse_memory_to_mb(mem_b)
-        if mem_a_mb is not None and mem_b_mb is not None and mem_a_mb == mem_b_mb:
-            normalized_resources["memory"] = mem_b
-            normalized_resources["mem"] = mem_a
+    if any(any(char.isspace() for char in str(resources_value.get(key, "")))
+           for key in ("mem", "memory", "mem_per_cpu")):
+        blockers.append("invalid_memory")
+    try:
+        node_memory_request(resources_value)
+    except ValueError as exc:
+        blockers.append(str(exc))
+    else:
+        if "mem" in resources_value and "memory" in resources_value:
             warnings.append("equivalent_memory_aliases_normalized")
-        elif mem_a != mem_b:
-            blockers.append("conflicting_memory_aliases")
-    if (resources_value.get("mem") or resources_value.get("memory")) and resources_value.get(
-        "mem_per_cpu"
-    ):
-        blockers.append("conflicting_memory_modes")
+    if any(resources_value.get(key, 1) != 1 for key in ("nodes", "ntasks")):
+        blockers.append("gaussian_requires_single_node_single_task")
+    if len({str(resources_value[key]) for key in ("cpus_per_task", "slurm_allocated_cpus", "cpus")
+            if key in resources_value}) > 1:
+        blockers.append("conflicting_allocated_cpu_aliases")
+    if len({str(resources_value[key]).strip() for key in ("node", "nodelist", "req_node_list")
+            if resources_value.get(key)}) > 1:
+        blockers.append("conflicting_node_aliases")
     cpus = gaussian_allocated_cpus(resources_value, default=default_cpus)
     nproc = positive_int(resources_value.get("nprocshared"), default=0)
     gaussian_nproc = positive_int(resources_value.get("gaussian_nprocshared"), default=0)
@@ -141,22 +148,34 @@ def select_gaussian_submit_node(
             "reason": "Gaussian submission requires an explicit authorized node whitelist",
             "resource_policy": resource_policy,
         }
+    contract = validate_gaussian_resource_contract(arguments.get("resources"))
+    if contract["blockers"]:
+        return {"status": "blocked", "blockers": contract["blockers"], "resource_policy": resource_policy}
+    resources = contract["resources"]
+    pinned = resources.get("nodelist")
+    if pinned and pinned not in authorized_nodes:
+        return {"status": "blocked", "blockers": ["requested_node_not_authorized"]}
+    memory = node_memory_request(resources)
     node_rows, queue_rows, execution = scheduler_snapshot or collect_gaussian_scheduler_snapshot(
         arguments, backend, target
     )
     authorized = set(authorized_nodes)
+    if "node_status" in execution and not complete_remote_receipt(
+        execution.get("node_status") or {}, allow_fixture=True, require_exit_code=False
+    ):
+        return {"status": "blocked", "blockers": ["scheduler_observation_failed"], "execution": execution}
     from servers.remote_cluster import active_jobs_by_node
 
     active_by_node = active_jobs_by_node(queue_rows, authorized)
-    resources = arguments.get("resources") or {}
     requested = resources.get("partition")
     requested_cpus = gaussian_allocated_cpus(resources)
     partitions = set(str(requested).split(",") if requested else arguments.get("partition_candidates") or [])
     candidates = []
-    queue_allowed = bool(arguments.get("queue_allowed") or arguments.get("allow_pending"))
+    rejected_memory = {}
+    queue_allowed = arguments.get("queue_allowed") is True or arguments.get("allow_pending") is True
     for row in node_rows:
         node = str(row.get("node") or "")
-        if node not in authorized:
+        if node not in authorized or (pinned and node != pinned):
             continue
         state = str(row.get("state") or "").lower()
         if state not in {"idle", "mix", "mixed"} and not (queue_allowed and state in {"alloc", "allocated"}):
@@ -168,8 +187,6 @@ def select_gaussian_submit_node(
             "alloc" in state or upper_bound is None or upper_bound < (requested_cpus or cpus)
             or (bool(resources.get("exclusive")) and state != "idle")
         )
-        if pending and not queue_allowed:
-            continue
         state_score = 0 if "idle" in state else 1 if "mix" in state else 2
         if "alloc" in state:
             state_score = 3
@@ -182,8 +199,15 @@ def select_gaussian_submit_node(
         ]
         if partitions and eligible_partitions and partitions.isdisjoint(eligible_partitions):
             continue
+        check = memory.check(row, requested_cpus or cpus)
+        if check["memory_capacity"] == "insufficient":
+            rejected_memory[node] = check
+            continue
+        if pending and not queue_allowed:
+            continue
         candidates.append(
             {
+                **check,
                 "node": node,
                 "state": state,
                 "cpus": cpus,
@@ -200,13 +224,14 @@ def select_gaussian_submit_node(
         )
     if not candidates:
         if queue_allowed and not node_rows and execution.get("status") in {"fixture", "missing_fixture"}:
-            fallback_node = authorized_nodes[0]
-            resources = dict(arguments.get("resources") or {})
+            fallback_node = pinned or authorized_nodes[0]
             cpus = gaussian_allocated_cpus(
                 resources,
-                default=positive_int(resources.get("gaussian_nprocshared"), default=0),
+                default=positive_int(resources.get("gaussian_nprocshared"), default=32),
             )
+            check = memory.check({}, cpus)
             selected = {
+                **check,
                 "node": fallback_node,
                 "state": "queue_allowed",
                 "cpus": cpus,
@@ -226,11 +251,13 @@ def select_gaussian_submit_node(
                 "execution": execution,
                 "queue_allowed": True,
                 "pending_submission": True,
+                **check,
                 "reason": "selected authorized node for explicit Slurm queue submission",
             }
         return {
             "status": "blocked",
-            "blockers": ["no_authorized_idle_or_mixed_node"],
+            "blockers": [MEMORY_EXCEEDED] if rejected_memory else ["no_authorized_idle_or_mixed_node"],
+            "memory_rejections": rejected_memory,
             "authorized_nodes": authorized_nodes,
             "nodes": node_rows,
             "queue": queue_rows,
@@ -239,7 +266,8 @@ def select_gaussian_submit_node(
         }
     # Runtime defaults come from the first candidate, so order the returned list too.
     candidates.sort(key=lambda row: (
-        row["pending_submission"], row["cpu_availability"] == "unverified", row["score"], str(row["node"]),
+        row["pending_submission"], row["memory_capacity"] == "unknown",
+        row["cpu_availability"] == "unverified", row["score"], str(row["node"]),
     ))
     selected = candidates[0]
     partition = select_gaussian_partition(arguments, selected, resource_policy)
@@ -253,6 +281,8 @@ def select_gaussian_submit_node(
         "queue_allowed": queue_allowed,
         "pending_submission": selected["pending_submission"],
         "cpu_availability": selected["cpu_availability"],
+        **memory.check(selected, requested_cpus or selected["cpus"]),
+        "memory_rejections": rejected_memory,
         "execution": execution,
         "reason": (
             f"selected {selected['node']} because it is {selected['state']} within the "
@@ -267,9 +297,7 @@ def collect_gaussian_scheduler_snapshot(
 ) -> tuple[list[JsonDict], list[JsonDict], JsonDict]:
     handlers = get_remote_cluster_handlers()
     if arguments.get("fixture_sinfo_stdout") is not None:
-        nodes = handlers.parse_sinfo_rows(str(arguments.get("fixture_sinfo_stdout") or ""))
-        jobs = handlers.parse_squeue_rows(str(arguments.get("fixture_squeue_stdout") or ""))
-        return nodes, jobs, {"status": "fixture"}
+        return handlers.submission_scheduler_fixture(arguments)
     if backend != "remote":
         return [], [], {"status": "missing_fixture"}
     node_payload = handlers.remote_node_status({"target": target})
@@ -348,12 +376,11 @@ def gaussian_active_workdir_conflict(
     _, queue_rows, execution = scheduler_snapshot or collect_gaussian_scheduler_snapshot(arguments, backend, target)
     if execution.get("status") == "missing_fixture":
         return {"status": "PASS", "blockers": [], "execution": execution}
-    active_states = {"RUNNING", "PENDING", "CONFIGURING", "COMPLETING"}
     normalized = normalize_remote_path_text(resolved_workdir)
     conflicts = [
         job
         for job in queue_rows
-        if str(job.get("state") or "").upper() in active_states
+        if str(job.get("state") or "").upper() not in SLURM_TERMINAL_STATES
         and normalize_remote_path_text(str(job.get("workdir") or "")) == normalized
     ]
     status_ok = not conflicts and execution_status_ok(execution)
@@ -371,15 +398,8 @@ def gaussian_active_workdir_conflict(
     }
 
 
-def parse_memory_to_mb(value: str) -> int | None:
-    text = value.strip().replace(" ", "")
-    match = re.fullmatch(r"(?i)(\d+(?:\.\d+)?)([KMGT]?)(?:I?B)?", text)
-    if not match:
-        return None
-    amount = float(match.group(1))
-    unit = match.group(2).upper() or "M"
-    multipliers = {"K": 1 / 1024, "M": 1, "G": 1024, "T": 1024 * 1024}
-    return int(amount * multipliers[unit])
+def parse_memory_to_mb(value: str) -> float | None:
+    return parse_resource_memory_mb(value)
 
 
 def gaussian_node_resource_catalog(overrides: object) -> dict[str, JsonDict]:
@@ -418,6 +438,10 @@ def gaussian_node_resource_catalog(overrides: object) -> dict[str, JsonDict]:
             normalized = str(key).replace("cores", "").strip()
             if isinstance(value, dict):
                 base = dict(catalog.get(normalized, {}))
+                if "mem" in value and "memory" not in value:
+                    base.pop("memory", None)
+                if "cpus" in value and "cpus_per_task" not in value:
+                    base.pop("cpus_per_task", None)
                 base.update(value)
                 catalog[normalized] = normalize_gaussian_resource_block(base)
     return {key: normalize_gaussian_resource_block(value) for key, value in catalog.items()}
@@ -446,13 +470,17 @@ def adapt_gaussian_resource_payload(payload: object, resources: JsonDict) -> obj
             lower = str(key).lower()
             if lower in {"partition", "queue"}:
                 adapted[key] = resources["partition"]
-            elif lower in {"cpus_per_task", "cpus", "ntasks"}:
+            elif lower in {"cpus_per_task", "cpus", "slurm_allocated_cpus"}:
                 adapted[key] = resources["cpus_per_task"]
+            elif lower == "ntasks":
+                adapted[key] = 1
             elif lower in {"exclusive"}:
                 adapted[key] = resources["exclusive"]
             elif lower in {"memory", "mem"}:
                 adapted[key] = resources["memory"]
-            elif lower in {"nprocshared", "nproc", "%nprocshared"}:
+            elif lower == "mem_per_cpu":
+                adapted["mem"] = resources["memory"]
+            elif lower in {"nprocshared", "gaussian_nprocshared", "nproc", "%nprocshared"}:
                 adapted[key] = resources["nprocshared"]
             elif lower in {
                 "resources",
@@ -474,29 +502,20 @@ def adapt_gaussian_resource_payload(payload: object, resources: JsonDict) -> obj
 
 
 def adapt_gaussian_resource_text(text: str, resources: JsonDict) -> str:
-    updated = re.sub(r"(?m)^#SBATCH\s+-p\s+\S+", f"#SBATCH -p {resources['partition']}", text)
-    updated = re.sub(
-        r"(?m)^#SBATCH\s+--partition=\S+",
-        f"#SBATCH --partition={resources['partition']}",
-        updated,
-    )
-    updated = re.sub(
-        r"(?m)^#SBATCH\s+--cpus-per-task=\d+",
-        f"#SBATCH --cpus-per-task={resources['cpus_per_task']}",
-        updated,
-    )
-    updated = re.sub(
-        r"(?m)^#SBATCH\s+--mem=\S+",
-        f"#SBATCH --mem={resources['memory']}",
-        updated,
-    )
-    updated = re.sub(
-        r"(?mi)^%nprocshared=\d+",
-        f"%nprocshared={resources['nprocshared']}",
-        updated,
-    )
-    updated = re.sub(r"104cores|64cores|52cores|48cores", str(resources["partition"]), updated)
-    return updated
+    # Partition-like text also occurs in filenames, paths and provenance.
+    # Restrict edits to resource directives in the generated variant.
+    directives = {
+        r"#SBATCH[ \t]+-p[ \t]+\S+": f"#SBATCH -p {resources['partition']}",
+        r"#SBATCH[ \t]+--partition[= \t]+\S+": f"#SBATCH --partition={resources['partition']}",
+        r"#SBATCH[ \t]+(?:--cpus-per-task|-c)[= \t]+\d+": f"#SBATCH --cpus-per-task={resources['cpus_per_task']}",
+        r"#SBATCH[ \t]+(?:--ntasks|-n)[= \t]+\d+": "#SBATCH --ntasks=1",
+        r"#SBATCH[ \t]+--mem(?:-per-cpu)?[= \t]+\S+": f"#SBATCH --mem={resources['memory']}",
+        r"(?i:%nprocshared)[ \t]*=[ \t]*\d+": f"%nprocshared={resources['nprocshared']}",
+        r"(?i:%mem)[ \t]*=[ \t]*\S+": f"%mem={resources['memory']}",
+    }
+    for pattern, replacement in directives.items():
+        text = re.sub(r"(?m)^[ \t]*" + pattern, lambda _, value=replacement: value, text)
+    return text
 
 
 def inject_gaussian_resource_provenance(
