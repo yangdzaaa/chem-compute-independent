@@ -33,8 +33,11 @@ def test_sinfo_only_does_not_claim_immediate_fit_through_stdio(tmp_path):
 
 
 def node(name, effective, idle, state="mix"):
+    # Reserved cores can count as idle in %C. Match the allocated CPUs to
+    # effective capacity whenever this fixture provides both measured counts.
+    allocated = effective - idle if effective is not None and idle is not None else 2
     return {
-        "node": name, "state": state, "cpus": 64, "cpu_state": "2/62/0/64",
+        "node": name, "state": state, "cpus": 64, "cpu_state": f"{allocated}/{64 - allocated}/0/64",
         "effective_cpus": effective, "schedulable_idle_cpus": idle,
         "eligible_partitions": ["short"],
     }
@@ -85,6 +88,27 @@ def test_reserved_cores_survive_engine_planning_and_compact_project_receipts(
         )
         assert result.get("cpu_availability") == expected
         assert (result["status"] == "blocked") == (expected is None)
+
+
+def test_old_scheduler_idle_is_only_an_upper_bound(tmp_path):
+    full = dict(node("full", None, None, state="alloc"), cpu_state="64/0/0/64")
+    nearly = dict(node("nearly", None, None), cpu_state="60/4/0/64")
+    unknown = node("unknown", None, None)
+    assert strategy([nearly])["cpu_availability"] == "queue_required"
+    conflicting = dict(node("conflicting", 8, 8), cpu_state="2/62/0/64")
+    assert strategy([conflicting])["cpu_availability"] == "queue_required"
+    assert strategy([conflicting], ntasks=4)["cpu_availability"] == "unknown"
+    assert strategy([unknown])["cpu_availability"] == "unknown"
+    with start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}) as proc:
+        initialize_mcp(proc)
+        name = "chem_compute_campaign_evaluate_resource_policy"
+        args = dict(nodes=[full, dict(full, state="mix", node="zero"), nearly, unknown],
+                    policy={"require_full_node_eligible": False})
+        result = call_mcp_tool(proc, name, args, 2)
+        assert [r["node"] for r in result["eligible_nodes"]] == ["nearly", "unknown"]
+        assert all(r["schedulable_idle_cpus"] is None for r in result["eligible_nodes"])
+        assert [r["idle_cpu_upper_bound"] for r in result["eligible_nodes"]] == [4, 62]
+        assert all("no_verified_idle_cpus" in r["reasons"] for r in result["rejected_nodes"])
 
 
 def test_schedulable_idle_before_queue_or_unknown():

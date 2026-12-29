@@ -5,7 +5,7 @@ import re
 import time
 from pathlib import Path
 
-from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES
+from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES, idle_cpu_upper_bound
 from chem_compute_ops.project_authorization_scope import parse_resource_memory_mb
 from chem_compute_ops.remote_observation import complete_remote_receipt
 from chem_mcp_shared import JsonDict
@@ -125,14 +125,10 @@ def _gaussian_cpu_availability(row: JsonDict) -> tuple[int, int | None, int | No
     effective = row.get("effective_cpus")
     capacity = min(nominal, effective) if type(effective) is int else nominal
     idle = row.get("schedulable_idle_cpus")
-    if type(idle) is int and 0 <= idle <= capacity:
+    ceiling = idle_cpu_upper_bound(row.get("cpu_state"), nominal, capacity)
+    if type(idle) is int and 0 <= idle <= capacity and (ceiling is None or idle <= ceiling):
         return capacity, idle, idle
-    fields = str(row.get("cpu_state") or "").split("/")
-    if len(fields) == 4 and all(field.isdecimal() for field in fields):
-        allocated, free, other, total = map(int, fields)
-        if allocated + free + other == total == nominal:
-            return capacity, None, max(0, min(free, capacity - allocated))
-    return capacity, None, None
+    return capacity, None, ceiling
 
 
 def select_gaussian_submit_node(

@@ -1757,6 +1757,11 @@ available CPUs. Recheck the current queue and lease before acting.
 
 旧版调度器没有可调度核数时，资源策略仍从 Slurm `%C` 读取空闲核上限 `idle_cpu_upper_bound`。上限为零或节点已分配完时不列入当前可用候选。上限大于零可能包含保留核，不能据此认定立即可运行。核数和内存分别核对。
 
+- VASP 和 Gaussian 的 `node_strategy.memory_capacity` 中，`within_capacity` 只表示请求未超过配置上限，`unknown` 表示缺少可靠上限，`not_requested` 表示未显式申请内存。查 `memory_rejections` 逐节点核对。空闲内存、空闲核和允许排队都不能豁免容量限制。
+- VASP 固定单节点时，`mem_per_cpu` 按 `ntasks × cpus_per_task` 折算到每节点。多节点、整节点或显式覆盖 jobsub 使用 `mem`。原生模板已有 `--mem-per-cpu` 时保留它，不叠加 `--mem`。
+- Gaussian 批量清单按分配核数计算内存总量并核对 Link0。指定节点执行前复用一次只读快照，显式 `only_idle_nodes` 的预览也会查询。查看单项 `resource_contract` 和 `blockers` 排查冲突。
+- 作业号相同但数组、重启或集群标识冲突时，保留控制器状态，先对账再计费。回收不全时只补传缺项，核实完整性后再分析。
+
 ```json mcp=chem_compute_campaign_evaluate_resource_policy case=memory-capacity
 {"nodes":[{"node":"small","cpus":4,"slurm_real_memory_mib":1},{"node":"big","cpus":4,"slurm_real_memory_mib":1024},{"node":"unknown","cpus":4}],"policy":{"minimum_real_memory_mib":1024}}
 ```

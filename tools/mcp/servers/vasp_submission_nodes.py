@@ -8,7 +8,7 @@ import re
 from datetime import UTC, datetime
 from pathlib import Path
 
-from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES
+from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES, idle_cpu_upper_bound
 from chem_compute_ops.remote_observation import complete_remote_receipt
 from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
 from chem_compute_vasp.input_validation import positive_int as positive_int
@@ -266,10 +266,16 @@ def node_cpu_capacity(row: JsonDict) -> int:
 def node_cpu_availability(row: JsonDict, required: int, exclusive: bool) -> str:
     """CPU fit at observation time only. A fit is not a scheduler start promise."""
     idle = row.get("schedulable_idle_cpus")
-    if type(idle) is not int or not 0 <= idle <= node_cpu_capacity(row) or not required:
+    capacity = node_cpu_capacity(row)
+    nominal = positive_int(row.get("cpus"), default=0)
+    ceiling = idle_cpu_upper_bound(row.get("cpu_state"), nominal, capacity)
+    if required and ceiling is not None and ceiling < (capacity if exclusive else required):
+        return "queue_required"
+    if (type(idle) is not int or not 0 <= idle <= capacity or not required
+            or (ceiling is not None and idle > ceiling)):
         return "unknown"
     if idle < required or (exclusive and (
-        str(row.get("state") or "").lower() != "idle" or idle < node_cpu_capacity(row)
+        str(row.get("state") or "").lower() != "idle" or idle < capacity
     )):
         return "queue_required"
     return "fits_idle_cpus"
