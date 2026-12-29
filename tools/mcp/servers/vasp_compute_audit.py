@@ -579,6 +579,8 @@ def vasp_running_family_status(workdir: Path, family: str, readiness: JsonDict) 
 
     diagnosis = vasp_diagnose_convergence({"workdir": str(workdir)})
     blockers = running_readiness_blockers(readiness)
+    if (diagnosis.get("convergence") or {}).get("mode") == "output_alignment":
+        blockers.extend(diagnosis["convergence"]["evidence"]["blockers"])
     status = "running"
     if diagnosis.get("failure_class") in {"stderr_runtime_error", "runtime_error_marker"}:
         status = "failed"

@@ -34,6 +34,7 @@ from chem_compute_core.contracts import (
 from pydantic import BaseModel, Field
 
 from chem_compute_vasp.checkpoint_probe import scaled_lattice
+from chem_compute_vasp.execution_settings import XmlSettings
 from chem_compute_vasp.fixture_replay import replay_oszicar_fixture
 from chem_compute_vasp.force_metrics import ForceMetrics
 from chem_compute_vasp.text_output import (
@@ -336,6 +337,7 @@ def parse_vasp_real_output_directory(
     run_handle: RunHandle | None = None,
     collected_artifacts: Mapping[str, ArtifactReceipt] | None = None,
     contents: Mapping[str, bytes] | None = None,
+    method_out: XmlSettings | None = None,
 ) -> VaspRealOutputPackage:
     """Parse one collected VASP directory without starting or modifying a run.
 
@@ -428,6 +430,7 @@ def parse_vasp_real_output_directory(
     vasprun = _parse_vasprun_text(
         payloads.get("vasprun.xml", b"").decode("utf-8", errors="replace"),
         mode_parameters=xml_modes,
+        method_out=method_out if contents and "vasprun.xml" in contents else None,
     )
     _bind_static_observations(outcar_text, outcar, xml_modes)
     contcar = _parse_contcar_text(payloads.get("CONTCAR", b"").decode("utf-8", errors="replace"))
@@ -714,7 +717,7 @@ def _active_outcar_force(forces: ForceMetrics, constraints: ForceMetrics) -> flo
 
 
 def _parse_vasprun_text(
-    text: str, *, mode_parameters: dict[str, list[str]] | None = None
+    text: str, *, mode_parameters: dict[str, list[str]] | None = None, method_out: XmlSettings | None = None,
 ) -> dict[str, Any]:
     energy_fields = {
         "e_fr_energy": "free_energy_ev",
@@ -736,6 +739,12 @@ def _parse_vasprun_text(
             "force_row_count": 0,
         }
     calculations = root.findall(".//calculation")
+    if method_out is not None and root.tag == "modeling" and root.find("calculation") is not None:
+        for section in root:
+            if section.tag in method_out.values:
+                for node in section.iter():
+                    if node.tag in {"i", "v"}:
+                        method_out.record(section.tag, node.attrib.get("name", ""), node.text or "")
     if mode_parameters is not None:
         mode_parameters.update(
             {

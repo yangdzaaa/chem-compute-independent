@@ -14,6 +14,7 @@ from xml.parsers import expat
 
 from chem_compute_core.log_stream import scan_text_log
 
+from chem_compute_vasp.execution_settings import MAX_SETTING_LENGTH, METHOD_TAGS, XmlSettings
 from chem_compute_vasp.force_metrics import ForceMetrics, poscar_free_mask
 from chem_compute_vasp.walltime_monitor import parse_outcar_loop_seconds
 
@@ -682,6 +683,7 @@ def stream_vasprun_summary(
     recent_forces: deque[JsonDict] = deque(maxlen=20)
     recent_free_energies: deque[float | None] = deque(maxlen=2)
     executed_settings: JsonDict = {}
+    method_settings = XmlSettings()
     ordered_species: list[str] = []
     reading_atoms = False
     species_cell = False
@@ -695,10 +697,12 @@ def stream_vasprun_summary(
     read_vector = False
     setting_key: str | None = None
     setting_parts: list[str] = []
+    setting_length = 0
     spectral_table: str | None = None
     spectral_parts: list[str] = []
 
     def start(name: str, attributes: dict[str, str]) -> None:
+        nonlocal setting_length
         nonlocal spectral_table
         nonlocal reading_version, energy_key, frame, active_array, read_vector, setting_key
         nonlocal reading_atoms, species_cell, species_taken
@@ -737,11 +741,12 @@ def stream_vasprun_summary(
             if name == "v" and active_array is not None:
                 vector_parts.clear()
                 read_vector = True
-        if ionic_steps is not None and name == "i" and stack[:2] == ["modeling", "parameters"]:
+        if name in {"i", "v"} and len(stack) >= 3 and stack[0] == "modeling" and stack[1] in method_settings.values:
             key = attributes.get("name")
-            if key in {"NELM", "NSW", "IBRION", "ISIF", "EDIFFG", "ISMEAR", "SIGMA", "LEPSILON", "ENCUT", "ENMAX"}:
+            if key in METHOD_TAGS or key in {"LEPSILON", "ENMAX"}:
                 setting_key = key
                 setting_parts.clear()
+                setting_length = 0
         if ionic_steps is not None:
             if stack == ["modeling", "atominfo", "array"] and attributes.get("name") == "atoms":
                 reading_atoms = True
@@ -811,16 +816,21 @@ def stream_vasprun_summary(
         if name == "i" and reading_version:
             result["generator_version"] = "".join(version_parts).strip()
             reading_version = False
-        if name == "i" and setting_key is not None:
+        if name in {"i", "v"} and setting_key is not None:
             setting = "".join(setting_parts).strip()
-            executed_settings[setting_key] = (
-                {"T": True, "TRUE": True, "F": False, "FALSE": False}.get(setting.strip(".").upper())
-                if setting_key == "LEPSILON" else _finite_outcar_energy_number(setting)
-            )
+            method_settings.record(stack[1], setting_key, setting)
+            if stack[1] == "parameters" and setting_key in {
+                "NELM", "NSW", "IBRION", "ISIF", "EDIFFG", "ISMEAR", "SIGMA", "LEPSILON", "ENCUT", "ENMAX",
+            }:
+                executed_settings[setting_key] = (
+                    {"T": True, "TRUE": True, "F": False, "FALSE": False}.get(setting.strip(".").upper())
+                    if setting_key == "LEPSILON" else _finite_outcar_energy_number(setting)
+                )
             setting_key = None
         stack.pop()
 
     def characters(text: str) -> None:
+        nonlocal setting_key, setting_length
         if spectral_table is not None:
             if sum(map(len, spectral_parts)) + len(text) > 1024:
                 result["invalid_spectral_row"] = True
@@ -831,9 +841,13 @@ def stream_vasprun_summary(
                 raise ValueError("vasprun_atom_species_exceeds_limit")
             species_parts.append(text)
         if setting_key is not None:
-            if sum(map(len, setting_parts)) + len(text) > 1024:
-                raise ValueError("vasprun_setting_exceeds_limit")
-            setting_parts.append(text)
+            setting_length += len(text)
+            if setting_length > MAX_SETTING_LENGTH:
+                # Never compare a vector prefix, nor discard independent energies.
+                setting_key = None
+                setting_parts.clear()
+            else:
+                setting_parts.append(text)
         if read_vector:
             if sum(map(len, vector_parts)) + len(text) > 1024:
                 raise ValueError("vasprun_vector_exceeds_limit")
@@ -893,6 +907,8 @@ def stream_vasprun_summary(
         except expat.ExpatError:
             parse_error = True
     result["xml_well_formed"] = not parse_error
+    if not parse_error:
+        result.update(method_settings.snapshot())
     result["status"] = "ok" if not parse_error and not result["truncated"] else "BLOCK"
     if ionic_steps is not None:
         from chem_compute_vasp.diagnostic_trends import _force_trend
