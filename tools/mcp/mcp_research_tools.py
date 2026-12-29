@@ -47,7 +47,7 @@ def chem_compute_research_orchestrate(arguments: JsonDict) -> JsonDict:
                 complete=arguments.get("complete_objective") is True,
             )
         if arguments.get("objective_update_only") is True:
-            result = {"status": "saved", "objective": objective, "side_effects_executed": False}
+            result: JsonDict = {"status": "saved", "objective": objective, "side_effects_executed": False}
         else:
             result = _orchestrate_captured_research({**arguments, "_objective": objective})
         # A refresh failure after dispatch cannot turn a real receipt into a
@@ -80,7 +80,7 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
         build_autonomous_research_plan,
         orchestrate_autonomous_research,
     )
-    from chem_compute_campaign.research_goal_classification import preview_only
+    from chem_compute_campaign.research_goal_classification import launch_restricted, preview_only
     from chem_compute_campaign.workflow_recipe_registry import get_default_workflow_recipe_registry
     from chem_compute_ops.research_plan_store import ResearchPlanStore
 
@@ -117,12 +117,13 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
             raise ValueError("available_resources must describe the allowed resource scope")
         resources.setdefault("project_root", project_root)
         question = str(arguments.get("research_question") or "")
+        explicit_preview = preview_only(question)
         request = AutonomousResearchRequest(
             research_question=question,
             characterization=arguments.get("characterization") or "",
             materials=[str(item) for item in arguments.get("materials") or []],
             available_resources=resources,
-            execute_requested=arguments.get("execute") is True and not preview_only(question),
+            execute_requested=arguments.get("execute") is True and not explicit_preview,
             recipe_id=recipe_id,
             recipe_inputs=recipe_inputs,
             planning_context={
@@ -172,7 +173,30 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
         plan = plan.model_copy(update={"plan_id": plan_payload["plan_id"]})
     store = ResearchPlanStore(project_root)
     saved_plan = store.read(plan_payload["plan_id"])
-    if saved_plan and saved_plan.get("parent_plan_id"):
+    # A held workflow still describes creation for the preview. Even
+    # invoking its adapter could register it in the project.
+    workflow_preview = (
+        not request.steps and not recipe_id and len(plan.steps) == 1
+        and plan.steps[0].tool_name == "chem_compute_project_workflow"
+        and plan.steps[0].arguments.get("execute") is False
+    )
+    execute = request.execute_requested and not workflow_preview and not plan.blockers and not plan.needs_information
+    preserve_history = saved_plan and not execute and (
+        saved_plan.get("latest_receipt") or (saved_plan.get("steps") and not plan.steps)
+    )
+    if preserve_history and (
+        explicit_preview
+        or "read_only_request_excludes_execution" in plan.needs_information
+        or "vasp_workflow_stage_conflict" in plan.needs_information
+        or (workflow_preview and launch_restricted(question, plan.steps))
+    ):
+        # Logical IDs omit execute. A newly recognized restriction must not
+        # return an old executable plan as the persisted preview or erase its
+        # receipt. Derive one stable, non-executing child for that parent.
+        digest = hashlib.sha256((plan.plan_id + ":restricted-preview").encode()).hexdigest()[:24]
+        plan_payload.update(parent_plan_id=plan.plan_id, plan_id="research-plan." + digest)
+        plan = plan.model_copy(update={"plan_id": plan_payload["plan_id"]})
+    elif saved_plan and saved_plan.get("parent_plan_id"):
         plan_payload["parent_plan_id"] = saved_plan["parent_plan_id"]
     elif not saved_plan:
         branch_ref = arguments.get("branch_ref")
@@ -187,7 +211,6 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
     if request.recipe_id is None:
         plan_payload.pop("recipe_id", None)
         plan_payload.pop("recipe_inputs", None)
-    execute = request.execute_requested and not plan.blockers and not plan.needs_information
     preview_fields = {}
     try:
         _research_validate_step_scope(plan.steps, project_root)
@@ -208,7 +231,9 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
     try:
         if not execute:
             store.write(plan_payload)
-            store.bind_plan(objective["objective_ref"], plan_payload["plan_id"])
+            if (not saved_plan or objective.get("active_plan_id") != plan.plan_id
+                    or plan.plan_id not in objective.get("plan_refs", [])):
+                store.bind_plan(objective["objective_ref"], plan.plan_id)
             persistence = {"status": "saved", "recoverable": True}
         else:
             with store.execution_lock(plan.plan_id):
@@ -616,7 +641,9 @@ def chem_compute_research_continue(arguments: JsonDict, *, observe_only: bool = 
                 }
             # Check legacy intent before replacing the last waiting receipt
             # with an executing marker. A rejected continuation is not a run.
-            if conflict := research_execution_conflict(request.research_question):
+            if conflict := research_execution_conflict(
+                request.research_question, steps=steps if recipe_id is None else None,
+            ):
                 return _research_blocked(conflict, plan=_research_plan_view(plan))
             waiting_ids = previous.waiting_stages or (
                 [previous.current_stage] if previous.current_stage else []

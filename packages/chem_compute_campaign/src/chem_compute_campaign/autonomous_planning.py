@@ -46,7 +46,11 @@ from chem_compute_campaign.research_decision import (
     build_research_question_from_mission,
     route_specs_for_question,
 )
-from chem_compute_campaign.research_goal_classification import preview_only, submission_conflict
+from chem_compute_campaign.research_goal_classification import (
+    launch_restricted,
+    preview_only,
+    submission_conflict,
+)
 from chem_compute_campaign.workflow_recipe_registry import (
     WorkflowRecipeRegistry,
     get_default_workflow_recipe_registry,
@@ -61,6 +65,16 @@ def build_autonomous_research_plan(
 ) -> AutonomousResearchPlan:
     """Translate a user request into an internal, deterministic project-tool chain."""
     preview = preview_only(request.research_question)
+    automatic = not request.steps and request.recipe_id is None
+    hold = preview or launch_restricted(
+        request.research_question, None if request.recipe_id else request.steps,
+    )
+    if hold and request.available_resources.get("start_on_create") is True:
+        # A stored launch preference is not part of this restricted plan.
+        # Derive identity from the effective scope without mutating the caller.
+        request = request.model_copy(update={
+            "available_resources": {**request.available_resources, "start_on_create": False},
+        })
     if preview and request.execute_requested:
         request = request.model_copy(update={"execute_requested": False})
     registry = recipe_registry or get_default_workflow_recipe_registry()
@@ -90,7 +104,9 @@ def build_autonomous_research_plan(
     # target_system is untrusted JSON-shaped data; keep the original duck-typed access.
     requested_task_kinds: Any = question.target_system.get("requested_task_kinds")
     task_kinds = list(requested_task_kinds or [research_task_kind])
-    automatic = not request.steps and recipe is None
+    if automatic and hold and research_task_kind == "vasp_relax_static_frequency":
+        preview = True
+        request = request.model_copy(update={"execute_requested": False})
     explicit_engine, engine_errors = _requested_engine(request)
     sweep = _wants_selectivity(request, research_task_kind)
     operation = automatic and (research_task_kind in _PROJECT_OPERATIONS or sweep)
@@ -295,8 +311,10 @@ def build_autonomous_research_plan(
     if "vasp_workflow_stage_conflict" in question.ambiguity_flags:
         steps = []
         needs_information = ["vasp_workflow_stage_conflict"]
+    # An explicit step may predate the execution flag. Only accept an
+    # explicitly disabled operation in a caller-provided preview.
     if preview and request.steps and any(
-        step.arguments.get("execute") is True or step.arguments.get("start_on_create") is True
+        step.arguments.get("execute") is not False or step.arguments.get("start_on_create") is True
         for step in steps
     ):
         steps = []
@@ -307,6 +325,11 @@ def build_autonomous_research_plan(
     ):
         steps = []
         needs_information.append("read_only_request_excludes_execution")
+    if (research_task_kind == "vasp_relax_static_frequency"
+            and "read_only_request_excludes_execution" in needs_information):
+        # A continuation binds the original relaxation. Asking for a new
+        # structure here would conflict with that binding on replanning.
+        needs_information = [item for item in needs_information if item != "materials_or_structure_source"]
     if preconditions or preview or {"vasp_workflow_stage_conflict", "read_only_request_excludes_execution"}.intersection(
         needs_information
     ):
@@ -680,6 +703,13 @@ def _clarification_requests_for_information(
             )
             answer_type = "selection"
             required_for = ["identify-question", "route-selection"]
+        elif reason_code == "read_only_request_excludes_execution":
+            question = (
+                "当前指令限制执行。请保留预览或改用只读查询。"
+                "如需启动任务,请明确新的执行范围并重新规划。"
+            )
+            answer_type = "text"
+            required_for = route_stage_ids or ["route-selection"]
         elif reason_code == "vasp_workflow_stage_conflict":
             question = (
                 "当前工作流按弛豫、静态单点、频率的顺序接续。请求已排除阶段或改变顺序。"
