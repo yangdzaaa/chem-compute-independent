@@ -81,6 +81,16 @@ def test_submission_state_is_not_a_transport_success_flag(receipt, expected):
     assert load_mcp_module("mcp_results").mcp_business_result_status(receipt) == expected
 
 
+@pytest.mark.parametrize("available,blocked,expected", [(0, 2, "blocked"), (1, 1, "partial"), (2, 0, "ok")])
+def test_molecular_summary_uses_current_page_even_when_rows_are_filtered_or_saved(available, blocked, expected):
+    classify = load_mcp_module("mcp_results").mcp_business_result_status
+    summary = dict(schema_version="molecular.summary.v1", source_counts=dict(available=available, blocked=blocked))
+    assert classify(dict(status="ok", result=dict(summary, rows=[]))) == expected
+    assert classify(dict(status="saved", **summary)) == expected
+    assert classify(dict(status="error", result=summary)) == "failed"
+    assert classify(dict(status="ok", result=dict(summary, schema_version="different"))) == "ok"
+
+
 def _facade(action, **kwargs):
     return dict(
         contract_version=load_mcp_module("mcp_results").PROJECT_FACADE_CONTRACT_VERSION,

@@ -155,7 +155,17 @@ def test_batch_cache_failure_and_replacement(application):
     def rows():
         return service.execute(req)["result"]["rows"]
 
-    r = rows()
+    mixed = service.execute(req)["result"]
+    r = mixed["rows"]
+    assert mixed["source_counts"] == {"available": 4, "blocked": 2}
+    page = dict(req["parameters"], page={"limit": 5})
+    first = service.execute(dict(req, parameters=page))["result"]
+    revisions = {row["row_id"]: row["row_revision"] for row in first["rows"]}
+    delta = service.execute(dict(req, parameters=dict(page, previous_revisions=revisions, changed_only=True)))
+    assert delta["result"]["rows"] == []
+    assert delta["result"]["source_counts"] == {"available": 4, "blocked": 1}
+    saved = service.execute(dict(req, output_path="summary.json"))
+    assert saved["status"] == "saved" and saved["source_counts"] == mixed["source_counts"]
     assert [v["energy_hartree"] for v in r[:4]] == [-1.075, -1.076, -1.075, -1.05]
     assert r[0]["printed_electronic"]["wiberg"][0]["order"] == 0.98
     assert r[0]["printed_electronic"]["npa"][1]["charge_e"] == -0.05

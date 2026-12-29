@@ -117,6 +117,9 @@ def summaries(service, request):
         parsed = dict(zip(operations, pool.map(parse, operations.values()), strict=True))
     records = {key: projection(spec, parsed[operation_keys[key]]) for key, spec in unique.items()}
     rows = [records[key] for key in source_keys]
+    # Count requested entries on this page, before changed_only hides unchanged failures.
+    available = sum(row["status"] == "available" for row in rows)
+    source_counts = {"available": available, "blocked": len(rows) - available}
     science = [{k: v for k, v in row.items() if k not in ("parser_reused", "io", "delta")} for row in rows]
     analysis_id = identity(science)
     if page is not None or prior is not None:
@@ -153,6 +156,7 @@ def summaries(service, request):
                 }
     result = {
         "schema_version": "molecular.summary.v1",
+        "source_counts": source_counts,
         "rows": rows,
         "unique_count": len(unique),
         "parsed_source_count": len(operations),

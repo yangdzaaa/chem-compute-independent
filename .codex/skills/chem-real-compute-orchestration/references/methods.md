@@ -150,6 +150,8 @@ This example is for an isolated adapter test with the submission factory disable
 
 For a tool returning `needs_attention`, the router preserves its diagnostics and reports `result_status="partial"` even when the call itself succeeded. Resolve each affected item before using its result downstream. Do not resubmit a job based on this status alone.
 
+For `visualization_molecular_analysis` with `operation="output_summaries"`, inspect `source_counts` on the summary or save receipt. Counts cover the requested page before `changed_only` filtering. The router returns `result_status="partial"` for mixed availability and `"blocked"` when no source is usable. Keep available rows. Inspect the affected rows without the change filter for causes. A saved file can contain blocked rows.
+
 ### Check for an existing job before a retry
 
 For routed calls inspect `call_status`, `result_status` and the original scheduler receipt separately. A completed request can return `partial` for `submission_result_unknown` or `scheduler_receipt_unconfirmed`. A failed readback (`failed_after_submit`) returns `failed` even if the scheduler accepted a job. An explicit block stays blocked. A reused job ID can identify an earlier failed or cancelled run.

@@ -116,6 +116,12 @@ def mcp_business_result_status(payload: JsonDict) -> str:
         or (isinstance(blockers, (list, tuple)) and "scheduler_receipt_unconfirmed" in blockers)
     ):
         return "partial"
+    if raw_status in {"ok", "saved"}:
+        summary = payload.get("result") if raw_status == "ok" else payload
+        if isinstance(summary, dict) and summary.get("schema_version") == "molecular.summary.v1":
+            counts = summary.get("source_counts")
+            if isinstance(counts, dict) and counts.get("blocked"):
+                return "partial" if counts.get("available") else "blocked"
     if raw_status and raw_status != "unknown":
         return "ok"
     return "unknown"

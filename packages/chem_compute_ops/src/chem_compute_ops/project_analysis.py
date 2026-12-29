@@ -234,7 +234,11 @@ class ProjectAnalysisService:
         if operation == "output_summaries":
             from chem_compute_ops.molecular_summaries import summaries
 
-            return self._finish(request, summaries(self,request))
+            summary = summaries(self, request)
+            receipt = self._finish(request, summary)
+            if receipt["status"] == "saved":
+                receipt["source_counts"] = summary["source_counts"]
+            return receipt
         if operation == "reaction_free_energies":
             if "cases" in request["parameters"]:
                 from chem_compute_core.molecular_cycles import evaluate
