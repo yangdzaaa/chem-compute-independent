@@ -14,7 +14,7 @@ from chem_compute_core.molecular_analysis import scientific_json
 
 from chem_compute_gaussian.electronic_summary import COMPOSITE_METHODS, route_methods
 from chem_compute_gaussian.log_metadata import CCLIB_MAXMEM
-from chem_compute_gaussian.log_segments import RESULT_LINE
+from chem_compute_gaussian.log_segments import RESULT_LINE, GaussianLogBoundary
 from chem_compute_gaussian.toolkit import (
     contains_orca_output,
     parse_gaussian_text,
@@ -186,6 +186,36 @@ class _SummaryStream:
                         parsed["log_scope"], self.observations is not None, self.observations)
 
 
+def selected_segment(
+    text: str, segment_index: int | None, *, include_previous: bool, trim_next_entry: bool = False,
+) -> tuple[str, str | None, dict[str, int | str]]:
+    """Select a single printed job, retaining its predecessor for internal frequencies."""
+    previous = None
+    boundary = GaussianLogBoundary()
+    starts = [(0, 0)]
+    for line in _LOG_LINE.finditer(text):
+        if boundary.consume_line(line[0]):
+            starts.append((line.start(), boundary.line_number - 1))
+    selected = len(starts) - 1 if segment_index is None else segment_index
+    if type(selected) is not int or not 0 <= selected < len(starts):
+        raise ValueError("gaussian_segment_index_out_of_range")
+    start, first_line = starts[selected]
+    stop, end_line = starts[selected + 1] if selected + 1 < len(starts) else (len(text), boundary.line_number)
+    segment = text[start:stop]
+    if trim_next_entry and re.match(r"[ \t]*Link1:\s+Proceeding to internal job step", text[stop:stop + 160], re.I):
+        from .irc import before_internal_link
+
+        segment = before_internal_link(segment)
+        end_line = first_line + len(segment.splitlines())
+    if selected and include_previous and segment.lstrip().startswith("Link1:"):
+        previous = text[starts[selected - 1][0]:start]
+    source: dict[str, int | str] = {
+        "policy": "current_segment_only", "segment_index": selected,
+        "segment_count": len(starts), "start_line": first_line + 1, "end_line": end_line,
+    }
+    return segment, previous, source
+
+
 def read_scientific(
     path: str, raw: bytes, *, segment_index: int | None = None,
     irc_role: str | None = None, irc_prepare: dict[str, Any] | None = None,
@@ -221,23 +251,9 @@ def read_scientific(
         if source["segment_count"] != 1:
             raise ValueError("multiple_jobs_in_review_window")
     else:
-        from chem_compute_gaussian.log_segments import GaussianLogBoundary
-
-        boundary = GaussianLogBoundary()
-        starts = [(0, 0)]
-        for line in _LOG_LINE.finditer(text):
-            if boundary.consume_line(line[0]):
-                starts.append((line.start(), boundary.line_number - 1))
-        selected = len(starts) - 1 if segment_index is None else segment_index
-        if type(selected) is not int or not 0 <= selected < len(starts):
-            raise ValueError("gaussian_segment_index_out_of_range")
-        start, first_line = starts[selected]
-        stop, end_line = starts[selected + 1] if selected + 1 < len(starts) else (len(text), boundary.line_number)
-        segment = text[start:stop]
-        if selected and irc_role and segment.lstrip().startswith("Link1:"):
-            previous = text[starts[selected - 1][0]:start]
-        source = {"policy": "current_segment_only", "segment_index": selected,
-            "segment_count": len(starts), "start_line": first_line + 1, "end_line": end_line}
+        segment, previous, scope = selected_segment(text, segment_index, include_previous=bool(irc_role))
+        selected = int(scope["segment_index"])
+        source = {**scope}
         parser = Gaussian
     if parser is Gaussian and contains_orca_output(segment):
         raise ValueError("gaussian_log_contains_orca_output")

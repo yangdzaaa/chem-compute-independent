@@ -37,6 +37,7 @@ from servers.gaussian_smoke_tools import (
     gaussian_remote_slurm_smoke,
     gaussian_remote_version_smoke,
 )
+from servers.gaussian_state_tools import state_tool
 from servers.gaussian_toolkit_runtime import gaussian_product, toolkit
 
 RENDER_TOOLS = {
@@ -131,6 +132,7 @@ def tools() -> list[ToolSpec]:
 
 def basic_tools() -> list[ToolSpec]:
     return [
+        state_tool(),
         ToolSpec(
             name="gaussian_profile",
             description="List local Gaussian utilities and matching historical hints for the configured default target. No live remote probe.",

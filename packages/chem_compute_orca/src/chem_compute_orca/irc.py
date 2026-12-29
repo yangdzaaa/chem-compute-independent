@@ -229,7 +229,7 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
     if termination is None or RUN_ERROR.search(segment) or re.search(r"NOT CONVERGED", segment, re.I):
         raise ValueError(role + "_orca_termination_or_layer_invalid")
     directions = list(_DIRECTION.finditer(segment, 0, termination.start()))
-    if role != "observation" and (
+    if role not in {"observation", "boundary_observation"} and (
         RESULT_LINE.search(segment, termination.end())
         or re.search(r"(?im)^[ \t*-]*(?:IRC\b|ORCA TERMINATED NORMALLY|THERMOCHEMISTRY\b)",
                      segment[termination.end():])
@@ -253,6 +253,14 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
         headers = [header for header in headers if start <= header.start() < completion]
     if role == "observation":
         headers = headers[-1:]
+    elif role == "boundary_observation" and headers:
+        # A later orientation may have been printed without a fresh SCF.
+        last_scf = segment.rfind("SCF CONVERGED AFTER")
+        evaluated = next((h for h in reversed(headers) if h.start() < last_scf), None)
+        if evaluated is None:
+            raise ValueError("scf_geometry_missing")
+        headers = list(dict.fromkeys((headers[0], evaluated, headers[-1])))
+        evaluated_index = headers.index(evaluated)
     for i, header in enumerate(headers):
         nums, xyz = [], []
         stop = headers[i + 1].start() if i + 1 < len(headers) else len(segment)
@@ -274,7 +282,9 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
     record = {"frames": frames, "state": state}
     if frames and (masses := _printed_masses(segment, frames[-1][0])) is not None:
         record["isotope_masses_amu"] = masses
-    if role == "observation":
+    if role in {"observation", "boundary_observation"}:
+        if role == "boundary_observation" and frames:
+            record["evaluated_frame"] = frames[evaluated_index]
         return record
     route = electronic_route(segment)
     if role == "single_point":

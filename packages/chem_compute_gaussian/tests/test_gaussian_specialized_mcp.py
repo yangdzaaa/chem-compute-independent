@@ -68,6 +68,24 @@ def gaussian(tmp_path_factory):
         process.wait(timeout=20)
 
 
+@pytest.mark.parametrize(("skill", "case", "geometry", "expected"), [
+    ("chem-gaussian-real-compute-runbook", "oh_state_review", "2\nOH\nO 0 0 0\nH 0 0 1\n", [9, 9, 8]),
+    ("chem-orca", "orca_water_state_review", "3\nwater\nO 0 0 0\nH 0 0 1\nH 0 1 0\n", [10, 10]),
+])
+def test_state_skill_missing_output_still_checks_charge(gaussian, tmp_path, skill, case, geometry, expected):
+    name = "gaussian_compare_electronic_states"
+    sample = skill_example(skill, name, case=case)
+    assert (sample["server"], sample["tool"]) == ("gaussian", name)
+    args = sample["arguments"]
+    args["project_root"] = str(tmp_path)
+    (tmp_path / args["geometry_path"]).write_text(geometry)
+    result = gaussian("compare_electronic_states", **args)
+    assert result["status"] == "review" and result["comparable_pairs"] == 0
+    assert [row["electron_count"] for row in result["candidates"]] == expected
+    assert all(row["status"] == "unknown" for row in result["candidates"])
+    assert "state_source_unreadable" in result["candidates"][0]["blockers"]
+
+
 def test_fchk_reads_coordinates_and_frontier_without_log_claim(gaussian, tmp_path):
     path = tmp_path / "h2.fchk"
     path.write_text(FCHK)
