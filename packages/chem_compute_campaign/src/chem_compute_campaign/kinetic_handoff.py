@@ -23,7 +23,7 @@ class Input(BaseModel):
     @field_validator(
         "initial", "pools", "species", "sites", "site_types", "reactants", "products",
         "coverage", "surface_coverages", "gas_mole_fractions", "gas_partial_pressures_bar",
-        "net_gas_flux_per_site_s", "reservoir_change", "inventory", "reservoir_activities",
+        "net_gas_flux_per_site_s", "native_rates_s_inv", "reservoir_change", "inventory", "reservoir_activities",
         "activities", "transfer_coefficients", "state_checks", "reference_stoichiometry",
         "reference_formulas", "film_boundary", "site_type_pools", "initial_overrides",
         "surface", "reservoirs",
@@ -178,11 +178,16 @@ def kinetics_backend_probe():
             "coverage_interactions": "external_model_must_report_in_result",
             "non_equilibrium": "caller_supplied_signed_net_gas_flux",
             "selectivity": "derive_from_signed_net_gas_fluxes_only",
+            "rate_reference": "default_si_or_opt_in_catmap_0.3.1_eyring_at_barrier_reference",
             "rate_control": "unavailable_in_data_replay",
         },
         recovery={
             "sequence": ["catmap_export", "run_reviewed_external_model", "catmap_readback"],
             "readback_requires": ["payload", "payload_sha256", "result"],
+            "native_rate_mismatch": [
+                "use_fresh_model_per_temperature", "match_directional_rate_constant_map_by_step_and_descriptor",
+                "compare_with_same_standard_state_and_barriers",
+            ],
             "potential_dependent_model": "use_internal_open_kinetics",
         },
     )
@@ -292,16 +297,21 @@ def _check_observed_site_balance(values, size):
         raise ValueError("invalid_observed_site_balance")
 
 
-def eyring_pair(thermal, forward_barrier, reverse_barrier):
+def eyring_pair(
+    thermal: float, forward_barrier: float, reverse_barrier: float, *, planck_j_s: float = Planck,
+) -> tuple[float, float]:
+    """Eyring rates from thermal energy in J and barriers in eV."""
     if thermal <= 0 or not math.isfinite(thermal):
         raise ValueError("thermal_energy_out_of_range")
+    if planck_j_s <= 0 or not math.isfinite(planck_j_s):
+        raise ValueError("planck_constant_out_of_range")
     if min(forward_barrier, reverse_barrier) < 0:
         raise ValueError("negative_free_energy_barrier")
     forward, reverse = (
-        thermal / Planck * math.exp(-barrier * elementary_charge / thermal)
+        thermal / planck_j_s * math.exp(-barrier * elementary_charge / thermal)
         for barrier in (forward_barrier, reverse_barrier)
     )
-    if not 0 < min(forward, reverse) <= max(forward, reverse) < math.inf:
+    if not (0 < forward < math.inf and 0 < reverse < math.inf):
         raise ValueError("rate_out_of_range")
     return forward, reverse
 

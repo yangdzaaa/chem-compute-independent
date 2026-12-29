@@ -134,6 +134,26 @@ description: Use for electrocatalysis, electrode potentials, adsorption energies
 
 有已声明路径时，缺能量行的物种标为 `missing_state`。已知能量但缺累计计数的物种标为 `che_counts_missing`，保留基准态能量，列入 `unshifted_states`。按 `state_order` 读取各条件下的能量，不能按原始行号猜测。无关的计数标签仍须纠正。
 
+## 双位点解离的无电荷转移对照
+
+用下面的合成 H₂ + 2* ⇌ 2H* 算例核对位点数和储库。采用冻结自由能，H₂ 参考压强为 1 bar。这里人为令振动和参考修正为零。没有电子和质子交换，改变电位或 pH 不改变反应自由能。
+
+```json mcp=chem_compute_project_free_energy case=h2-pair-thermodynamics
+{"method_profile":"frozen_fixture","temperature_k":300,
+ "reference_stoichiometry":{"H2_g":{"H2":-1},"s":{"Pt":-1},"H_s":{"Pt":-1,"H2":-0.5}},
+ "states":[
+  {"state_id":"H2_g","method_profile":"frozen_fixture","temperature_k":300,"unit":"eV","reference_state":"1 bar","net_formula":"H2","sites":{},"charge":0,"converged":true,"imaginary_modes":0,"delta_static_ev":0,"delta_frequency_ev":0,"delta_reference_ev":0,"evidence":["synthetic frozen H2"]},
+  {"state_id":"s","method_profile":"frozen_fixture","temperature_k":300,"unit":"eV","reference_state":"1 bar","net_formula":"Pt","sites":{"M":1},"charge":0,"converged":true,"imaginary_modes":0,"delta_static_ev":0,"delta_frequency_ev":0,"delta_reference_ev":0,"evidence":["synthetic bare Pt"]},
+  {"state_id":"H_s","method_profile":"frozen_fixture","temperature_k":300,"unit":"eV","reference_state":"1 bar","net_formula":"PtH","sites":{"M":1},"charge":0,"converged":true,"imaginary_modes":0,"delta_static_ev":-0.015,"delta_frequency_ev":0,"delta_reference_ev":0,"evidence":["synthetic adsorbed H"]}],
+ "che_profile":{"basis":"cumulative_from_common_reference","reference_ref":"1 bar",
+  "reference":{"scale":"SHE","ph":0,"potential_v":0},
+  "conditions":[{"scale":"SHE","ph":0,"potential_v":0},{"scale":"RHE","ph":7,"potential_v":0.3}],
+  "counts":{"H2_g":{"electrons":0,"protons":0},"s":{"electrons":0,"protons":0},"H_s":{"electrons":0,"protons":0}},
+  "pathways":[{"path_id":"split","steps":[{"step_id":"dissociation","stoichiometry":{"H2_g":-1,"s":-2,"H_s":2}}]}]}}
+```
+
+两种条件均应返回 −0.030 eV 和空限制电位。只有本例的 Pt 是位点标记，转为动力学输入时用 `sites` 记账，气相、空位、吸附氢的分子式分别为 H₂、空字符串、H。逐行取 `delta_g_ev` 作为基准能量。独立给定正垒 0.76 eV 时逆垒为 0.79 eV。气相压强只在速率中通过活度计入一次。继续执行[动力学对照](../chem-reaction-kinetics/SKILL.md#frozen-hydrogen-dissociation)，跨温测试同时更新各行和网络温度。
+
 ## 分步质子和电子转移
 
 先用 `chem_compute_list_tools` 核对 `compute` 下的 `chem_compute_campaign_plan_followups`。以下教学模型从 pH 2、0.10 V vs RHE 切换到 pH 1、0.05 V vs SHE。质子转移使吸附态带一个正电荷，电子转移恢复电中性。固定储库活度为 1，已知条件下的位移由 `che` 统一施加。各步共享参考温度、能量和标准态。

@@ -3,14 +3,20 @@
 import json
 import math
 from hashlib import sha256
+from typing import Literal
 
 import numpy as np
 from pydantic import Field, model_validator
+from scipy.constants import elementary_charge
 
-from .kinetic_handoff import Input, Name
-from .open_kinetics import Amount, Count, OpenNetwork, Positive, _compile, open_transient
+from .kinetic_handoff import Input, Name, eyring_pair
+from .open_kinetics import Amount, Count, OpenNetwork, Positive, _compile, _integrate_open_network
 
 _FORMAT = "chem.compute.catmap-data.v1"
+# CatMAP ed04f914, catmap/model.py:53-54 and 180-181. Only for declared
+# 0.3.1 default kBT/h rates independently checked against rate_constant_map.
+_CATMAP_031_KB_EV_K = 8.617332478e-5
+_CATMAP_031_H_EV_S = 4.135667516e-15
 
 
 def _payload_digest(payload):
@@ -27,6 +33,14 @@ class CatMapStep(Input):
     evidence: Name
 
 
+class CatMapRateReference(Input):
+    """Opt in before the external calculation. Omitting this preserves SI replay."""
+
+    convention: Literal["catmap_0.3.1_eyring"]
+    method_profile: Name
+    reference_state: Name
+
+
 class CatMapExportInput(Input):
     model_profile: Name
     temperature_k: Positive
@@ -41,6 +55,7 @@ class CatMapExportInput(Input):
     selectivity_products: list[Name] = Field(default_factory=list, max_length=32)
     steps: list[CatMapStep] = Field(min_length=1, max_length=256)
     source: Name
+    rate_reference: CatMapRateReference | None = None
 
     @model_validator(mode="after")
     def validate_grid(self):
@@ -55,6 +70,12 @@ class CatMapExportInput(Input):
             raise ValueError("catmap_descriptor_points_must_be_distinct")
         if self.barrier_reference_descriptor not in self.descriptor_values:
             raise ValueError("catmap_barrier_reference_requires_exported_descriptor_point")
+        if self.rate_reference:
+            for index, name in enumerate(self.descriptor_names):
+                if name in ("temperature", "temperature_k") and any(
+                    row[index] != self.temperature_k for row in self.descriptor_values
+                ):
+                    raise ValueError("catmap_native_rates_require_one_temperature_per_export")
         if len({step.id for step in self.steps}) != len(self.steps):
             raise ValueError("catmap_step_ids_must_be_distinct")
         declared = set(self.species_names)
@@ -106,6 +127,8 @@ def catmap_export(data):
         "source": config.source,
         "execution_policy": "data_only_no_python_or_input_execution",
     }
+    if config.rate_reference is not None:
+        payload["rate_reference"] = config.rate_reference.model_dump(mode="json")
     return {
         "type": "catmap_data_export",
         "format": payload["format"],
@@ -119,10 +142,19 @@ def catmap_export(data):
     }
 
 
+class CatMapRatePair(Input):
+    forward: Positive
+    reverse: Positive
+
+
 class CatMapCoveragePoint(Input):
     descriptor: list[float] = Field(min_length=1, max_length=32)
     coverage: dict[Name, float] = Field(min_length=1, max_length=128)
     net_gas_flux_per_site_s: dict[Name, float] | None = None
+    native_rates_s_inv: dict[Name, CatMapRatePair] | None = Field(
+        default=None, min_length=1, max_length=256,
+        description="Directional rate_constant_map entries by exported step id at this descriptor.",
+    )
 
 
 class CatMapCoverageResult(Input):
@@ -158,8 +190,10 @@ def catmap_readback(data):
         raise ValueError("catmap_readback_requires_canonical_export")
     if _payload_digest(root) != receipt.payload_sha256:
         raise ValueError("catmap_readback_payload_digest_mismatch")
-    conditions = root.get("conditions") or {}
-    descriptors = root.get("descriptors") or {}
+    conditions = root.get("conditions")
+    descriptors = root.get("descriptors")
+    if not isinstance(conditions, dict) or not isinstance(descriptors, dict):
+        raise ValueError("catmap_readback_requires_canonical_export")
     checked = CatMapExportInput.model_validate(
         {
             "model_profile": root.get("model_profile"),
@@ -175,18 +209,20 @@ def catmap_readback(data):
             "selectivity_products": root.get("selectivity_products", []),
             "steps": root.get("steps"),
             "source": root.get("source"),
+            "rate_reference": root.get("rate_reference"),
         }
     )
     canonical = catmap_export(checked.model_dump(mode="json"))
     if canonical["payload"] != root or canonical["payload_sha256"] != receipt.payload_sha256:
         raise ValueError("catmap_readback_payload_digest_mismatch")
-    if receipt.comparison is not None:
+    if receipt.comparison is not None or checked.rate_reference is not None:
         canonical["comparison"] = dict(status="reference_descriptor_result_missing")
     if receipt.result is not None:
         expected = {tuple(row) for row in checked.descriptor_values}
         seen = set()
         unresolved_reference = None
-        reference_floor = {}
+        unverified_rates: set[tuple[float, ...]] = set()
+        reference_floor: dict[str, float] = {}
         for row in receipt.result.points:
             descriptor = tuple(row.descriptor)
             if descriptor not in expected or descriptor in seen:
@@ -201,13 +237,25 @@ def catmap_readback(data):
                 or row.net_gas_flux_per_site_s.keys() != checked.gas_partial_pressures_bar.keys()
             ):
                 raise ValueError("catmap_result_requires_fluxes_for_declared_gas_species")
-            if receipt.comparison is not None and row.descriptor == checked.barrier_reference_descriptor:
-                try:
-                    compared = _compare_reference(checked, row, receipt.comparison)
-                except (ValueError, ArithmeticError) as exc:
-                    compared = dict(status="comparison_failed", reason=str(exc))
+            if row.native_rates_s_inv is not None and checked.rate_reference is None:
+                raise ValueError("catmap_native_rates_require_exported_rate_reference")
+            # Only one descriptor is bound to this export's barriers and network.
+            # Do not extend its native rate qualification to other grid points.
+            if checked.rate_reference and row.descriptor != checked.barrier_reference_descriptor:
+                unverified_rates.add(descriptor)
+            if "comparison" in canonical and row.descriptor == checked.barrier_reference_descriptor:
+                compared: dict[str, object]
+                if receipt.comparison is None:
+                    compared = dict(status="native_rate_network_required")
+                else:
+                    try:
+                        compared = _compare_reference(checked, row, receipt.comparison, receipt.result.source_version)
+                    except (ValueError, ArithmeticError) as exc:
+                        compared = dict(status="comparison_failed", reason=str(exc))
                 canonical["comparison"] = compared
-                reference_floor = compared.get("flux_discrepancy_floor_per_site_s", {})
+                floor_by_species = compared.get("flux_discrepancy_floor_per_site_s")
+                if isinstance(floor_by_species, dict):
+                    reference_floor = floor_by_species
                 if row.net_gas_flux_per_site_s is not None and compared.get("flow_status") != "within_tolerance":
                     unresolved_reference = row.descriptor
         canonical["result"] = receipt.result.model_dump(mode="json", exclude_none=True)
@@ -224,6 +272,7 @@ def catmap_readback(data):
             value
             for row in receipt.result.points
             if row.net_gas_flux_per_site_s is not None and row.descriptor != unresolved_reference
+            and tuple(row.descriptor) not in unverified_rates
             for name, value in row.net_gas_flux_per_site_s.items()
             if row.descriptor != checked.barrier_reference_descriptor or abs(value) > reference_floor.get(name, 0)
         ]
@@ -235,7 +284,7 @@ def catmap_readback(data):
                     status = "missing_flux"
                     denominator = None
                     values = None
-                elif row.descriptor == unresolved_reference:
+                elif row.descriptor == unresolved_reference or tuple(row.descriptor) in unverified_rates:
                     status = "comparison_unresolved"
                     denominator = None
                     values = None
@@ -279,14 +328,56 @@ def catmap_readback(data):
         }
         if unresolved_reference is not None:
             canonical["readback"]["non_equilibrium"]["excluded_descriptor"] = unresolved_reference
+        if unverified_rates:
+            canonical["readback"]["non_equilibrium"]["non_reference_replay_only"] = [
+                list(pt) for pt in sorted(unverified_rates)
+            ]
     return dict(
         canonical,
         type="catmap_data_readback",
     )
 
 
-def _compare_reference(export, point, comparison):
+def _reference_conditions_match(export: CatMapExportInput) -> bool:
+    """ThermodynamicScaler treats logPressure as log10(total pressure)."""
+    targets = {
+        "temperature": export.temperature_k, "temperature_k": export.temperature_k,
+        "pressure": export.pressure_bar, "pressure_bar": export.pressure_bar,
+        "logPressure": math.log10(export.pressure_bar),
+    }
+    return all(
+        name not in targets or math.isclose(
+            value, targets[name], rel_tol=1e-12, abs_tol=1e-12 if name == "logPressure" else 0.0
+        )
+        for name, value in zip(export.descriptor_names, export.barrier_reference_descriptor, strict=True)
+    )
+
+
+def _native_rate_pair(temperature_k: float, forward_ev: float, reverse_ev: float) -> tuple[float, float]:
+    return eyring_pair(
+        _CATMAP_031_KB_EV_K * temperature_k * elementary_charge, forward_ev, reverse_ev,
+        planck_j_s=_CATMAP_031_H_EV_S * elementary_charge,
+    )
+
+
+def _compare_reference(
+    export: CatMapExportInput, point: CatMapCoveragePoint, comparison: CatMapComparison, source_version: str,
+) -> dict[str, object]:
     net = comparison.network
+    if any(
+        name.casefold() in {"voltage", "potential", "potential_v", "ph", "electrochemical_potential"}
+        for name in export.descriptor_names
+    ):
+        return dict(status="unsupported_network", reason="electrochemical_descriptor_requires_conditioned_network")
+    if not _reference_conditions_match(export):
+        return dict(status="condition_mismatch", reason="reference_descriptor_temperature_or_pressure")
+    reference = export.rate_reference
+    if reference and (
+        source_version != "0.3.1"
+        or net.steps[0].method_profile != reference.method_profile
+        or net.steps[0].reference_state != reference.reference_state
+    ):
+        return dict(status="condition_mismatch", reason="catmap_rate_version_method_or_reference_state")
     if not export.gas_partial_pressures_bar:
         return dict(status="gas_pressure_context_missing")
     if (
@@ -300,7 +391,7 @@ def _compare_reference(export, point, comparison):
         )
     ):
         return dict(status="unsupported_network", reason="requires_neutral_fixed_monodentate_pool")
-    _, reservoir, left, right, rates = _compile(net)
+    weights, reservoir, left, right, rates = _compile(net)
     if (
         set(net.species) != set(export.species_names)
         or net.steps[0].temperature_k != export.temperature_k
@@ -336,15 +427,42 @@ def _compare_reference(export, point, comparison):
         return dict(status="external_site_inventory_unresolved", declared_coverage_sum=total)
     external_state = point.coverage | dict.fromkeys(missing, max(1.0 - total, 0.0))
     activity = np.array([*(external_state[name] for name in net.initial), *reservoir.values()])
+    diagnostics = {}
     with np.errstate(over="raise", invalid="raise"):
-        forward = np.array([row["forward_s_inv"] for row in rates]) * np.prod(
-            activity**left, axis=1
-        )
-        reverse = np.array([row["reverse_s_inv"] for row in rates]) * np.prod(
-            activity**right, axis=1
-        )
+        reactants = np.prod(activity**left, axis=1)
+        products = np.prod(activity**right, axis=1)
+        forward = np.array([row["forward_s_inv"] for row in rates]) * reactants
+        reverse = np.array([row["reverse_s_inv"] for row in rates]) * products
         stoich = (right - left).T
         surface_stoich = stoich[: len(net.initial)]
+        if reference:
+            # Keep the SI residual visible. Never fit a temperature or adjust
+            # activation energies to make a caller-supplied coverage stationary.
+            diagnostics = dict(
+                rate_convention=reference.convention,
+                boltzmann_ev_per_k=_CATMAP_031_KB_EV_K,
+                planck_ev_s=_CATMAP_031_H_EV_S,
+                si_external_residual_s_inv=float(np.max(np.abs(surface_stoich @ (forward - reverse)))),
+                residual_tolerance_s_inv=net.residual_tolerance_s_inv,
+            )
+            observed = point.native_rates_s_inv
+            if observed is None or observed.keys() != reference_steps.keys():
+                return dict(status="native_rate_evidence_incomplete", **diagnostics)
+            for index, rate in enumerate(rates):
+                pair = observed[rate["ts"]]
+                kf, kr = _native_rate_pair(
+                    export.temperature_k, rate["forward_barrier_ev"], rate["reverse_barrier_ev"]
+                )
+                if (not math.isclose(pair.forward, kf, rel_tol=1e-9, abs_tol=0)
+                        or not math.isclose(pair.reverse, kr, rel_tol=1e-9, abs_tol=0)):
+                    return dict(
+                        status="native_rate_mismatch", step=rate["ts"],
+                        expected_s_inv=dict(forward=kf, reverse=kr), **diagnostics,
+                    )
+                # Integrate reconstructed rates, never the submitted measurements.
+                rate.update(forward_s_inv=kf, reverse_s_inv=kr)
+                forward[index] = kf * reactants[index]
+                reverse[index] = kr * products[index]
         external_residual = float(np.max(np.abs(surface_stoich @ (forward - reverse))))
         resolution = float(np.max(np.spacing(np.abs(surface_stoich) @ (forward + reverse)))) * len(
             rates
@@ -357,13 +475,19 @@ def _compare_reference(export, point, comparison):
             status="external_steady_state_unresolved",
             residual_s_inv=external_residual,
             residual_resolution_s_inv=resolution,
+            **diagnostics,
         )
-    solved = open_transient(net.model_dump(mode="json", exclude_none=True))
+    solved = _integrate_open_network(net, (weights, reservoir, left, right, rates))
     if solved["steady_window"] != "within_tolerance":
         return dict(
-            status="internal_steady_window_unresolved", residual_s_inv=solved["residual_s_inv"]
+            status="internal_steady_window_unresolved", residual_s_inv=solved["residual_s_inv"], **diagnostics
         )
-    coverage_delta = {n: value - solved["coverage"][n] for n, value in point.coverage.items()}
+    coverage = solved["coverage"]
+    production = solved["reservoir_production_per_site_s"]
+    gas_resolution = solved["flux_resolution_per_site_s"]
+    if not isinstance(coverage, dict) or not isinstance(production, dict) or not isinstance(gas_resolution, dict):
+        raise ValueError("catmap_comparison_requires_open_coverage_and_resolved_gas_rates")
+    coverage_delta = {n: value - coverage[n] for n, value in point.coverage.items()}
     # An inert population or a second stationary branch can change turnover
     # while leaving both surface residuals below tolerance. Check the signed
     # gas flux at the supplied state as well as at the integrated endpoint.
@@ -376,11 +500,11 @@ def _compare_reference(export, point, comparison):
         flow_status = "within_tolerance"
         for name, flux, floor in zip(reservoir, gas_flux.tolist(), gas_floor.tolist(), strict=True):
             value = point.net_gas_flux_per_site_s[name]
-            flux_delta[name] = value - solved["reservoir_production_per_site_s"][name]
+            flux_delta[name] = value - production[name]
             state_delta[name] = value - flux
             discrepancy[name] = max(
                 abs(flux_delta[name]), abs(state_delta[name]), floor,
-                solved["flux_resolution_per_site_s"][name],
+                gas_resolution[name],
             )
             if discrepancy[name] > comparison.flux_tolerance_per_site_s:
                 flow_status = "unresolved_or_disagrees"
@@ -397,4 +521,5 @@ def _compare_reference(export, point, comparison):
         internal_residual_s_inv=solved["residual_s_inv"],
         external_residual_s_inv=external_residual,
         external_residual_resolution_s_inv=resolution,
+        **diagnostics,
     )
