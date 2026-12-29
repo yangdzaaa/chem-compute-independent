@@ -1,7 +1,27 @@
 """Block estimates for observations sampled on an irregular time grid."""
 
+from decimal import Decimal, DecimalException
+
 import numpy as np
 from numpy.typing import NDArray
+
+
+def decimal_time_ps(token: str, unit: str) -> float:
+    """Scale the original text before rounding once to a binary64 timestamp."""
+    exponent = {"fs": -3, "ps": 0, "ns": 3}[unit]
+    try:
+        return float(Decimal(token).scaleb(exponent)) if exponent else float(token)
+    except DecimalException as exc:
+        raise ValueError(f"invalid {unit} timestamp") from exc
+
+
+def within_gap_limit(times: NDArray[np.float64], limit: float) -> bool:
+    """Apply the declared limit with only bounded endpoint storage error."""
+    if not np.isfinite(limit) or limit <= 0:
+        return False
+    ulps = _ulp(times, False)
+    slack = np.minimum((ulps[:-1] + ulps[1:]) / 2, limit / 4)
+    return bool(np.all(np.diff(times) <= limit * (1 + 1e-10) + slack))
 
 
 def _ulp(times: NDArray[np.float64], single: bool) -> NDArray[np.float64]:
@@ -23,7 +43,11 @@ def aligned_times(
 
 
 def check_cadence(
-    times: NDArray[np.float64], state: dict[str, float], *, single: bool = False
+    times: NDArray[np.float64],
+    state: dict[str, float],
+    *,
+    single: bool = False,
+    interval_tolerance: float | None = None,
 ) -> None:
     """Intersect feasible periods from one fixed origin, also across resumed reads.
 
@@ -45,13 +69,18 @@ def check_cadence(
     pair_ulp = (ulps[:-1] + ulps[1:]) / 2
     if not np.isfinite(ulps).all() or np.any(pair_ulp >= gaps / 2):
         raise ValueError(
-            "time precision cannot distinguish saved frames; supply a verified step_clock"
+            "time precision cannot distinguish saved frames; restore higher-precision "
+            "times or use a verified step_clock where supported"
         )
     delta = state.setdefault("initial_gap", float(gaps[0]))
     elapsed = joined[1:] - first
     index = np.arange(max(1, count), count + len(times), dtype=float)
     rounding = (ulps[1:] + state.setdefault("first_ulp", float(ulps[0]))) / 2
-    allowance = min(1e-7, delta * 1e-5)
+    allowance = (
+        min(1e-7, delta * 1e-5)
+        if interval_tolerance is None
+        else min(delta / 8, interval_tolerance)
+    )
     tolerance = rounding + allowance + np.spacing(elapsed)
     # A local jump can be inconsistent even when both endpoints separately
     # look consistent with the first record. Intersect both sets of bounds.

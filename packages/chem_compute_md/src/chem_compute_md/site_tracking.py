@@ -1,9 +1,11 @@
 """Binding-site coordinates on explicitly extracted, identity-checked frames."""
 
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
 from chem_compute_core.project_structure_surface import local_displacements, local_site_frame
+from numpy.typing import NDArray
 
 
 def track_sites(
@@ -157,6 +159,71 @@ def _observe(
     return row
 
 
+def _pose_contact(
+    frame: dict[str, Any],
+    fixed: list[int],
+    guest_groups: dict[int, int],
+    ids: list[int | str],
+    cutoff: float,
+) -> dict[str, Any] | None:
+    """Find a witness in the retained system. Shifts refer to the raw snapshot."""
+    from itertools import product
+
+    from ase.geometry import minkowski_reduce
+    from scipy.spatial import cKDTree
+
+    cell = np.asarray(frame["cell_nm"])
+    xyz = np.asarray(frame["xyz_nm"])
+    whole = np.asarray(frame["whole_xyz_nm"])
+    reduce_cell: Callable[
+        [NDArray[np.float64]], tuple[NDArray[np.float64], NDArray[np.int64]]
+    ] = minkowski_reduce
+    reduced, transform = reduce_cell(cell)
+    guests = list(guest_groups)
+
+    def witness(i: int, j: int, shift: np.ndarray, distance: float) -> dict[str, Any]:
+        return dict(
+            source_indices=[i, j], source_ids=[ids[i], ids[j]],
+            periodic_shift=shift.tolist(), distance_nm=float(distance),
+        )
+
+    # Bound even an oversized cutoff by a guest's own image.
+    contact = None
+    shortest = float(np.linalg.norm(reduced[0]))
+    if shortest < cutoff:
+        contact = witness(guests[0], guests[0], transform[0], shortest)
+        cutoff = shortest
+    # Wrap in a reduced cell to bound the image search on skew boxes. A
+    # separation below cutoff projects to at most cutoff / face_height
+    # fractional units along each axis. Query one image at a time to avoid
+    # building a full substrate-substrate neighbour list.
+    inverse = np.linalg.inv(reduced)
+    shells = np.ceil(cutoff * np.linalg.norm(inverse, axis=0)).astype(int)
+    wraps = np.floor(xyz @ inverse).astype(int)
+    wrapped = xyz - wraps @ reduced
+    indices = fixed + guests
+    tree = cKDTree(wrapped[indices])
+    # Whole-molecule offsets distinguish a bond crossing a box boundary
+    # from an actual contact with a neighbouring copy of the same molecule.
+    images = np.rint((whole - xyz) @ np.linalg.inv(cell)).astype(int)
+    for offset in product(*(range(-n, n + 1) for n in shells)):
+        displacement = np.asarray(offset) @ reduced
+        for i in guests:
+            hits = tree.query_ball_point(wrapped[i] - displacement, cutoff, return_sorted=True)
+            for index in hits:
+                j = indices[index]
+                shift = (wraps[i] - wraps[j] + offset) @ transform
+                if guest_groups[i] == guest_groups.get(j) and np.array_equal(
+                    shift, images[j] - images[i]
+                ):
+                    continue
+                distance = float(np.linalg.norm(xyz[j] - xyz[i] + shift @ cell))
+                if distance < cutoff:
+                    contact = witness(i, j, shift, distance)
+                    cutoff = distance
+    return contact
+
+
 def representative_pair(
     run: dict[str, Any], request: dict[str, Any], surface: list[int]
 ) -> dict[str, Any]:
@@ -228,18 +295,34 @@ def representative_pair(
         raise ValueError("binding and axis atoms must belong to the same adsorbate molecule")
     if not np.isfinite(spec["max_distance_nm"]) or not spec["max_distance_nm"] > 0:
         raise ValueError("representative_pair requires positive max_distance_nm")
+    cutoff = spec.get("min_contact_nm")
+    tolerance = spec.get("duplicate_rmsd_nm")
+    for field in ("min_contact_nm", "duplicate_rmsd_nm"):
+        if field in spec and (not np.isfinite(spec[field]) or spec[field] <= 0):
+            raise ValueError(f"representative_pair requires positive {field}")
 
-    observations = []
-    features = []
-    guest_atoms = [i for g in guests for i in groups[g]]
+    observations: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    guest_groups = {i: g for g in guests for i in groups[g]}
+    guest_atoms = list(guest_groups)
+    features = np.empty((len(frames), len(guest_atoms), 3), dtype=float)
+    fixed = substrate + [i for g in environment for i in groups[g]]
     roots = [binding if g == bound else groups[g][0] for g in guests]
     for snapshot in sorted(frames, key=lambda f: f["joined_frame"]):
         tracking = snapshot["site_tracking"]
+        screen: dict[str, Any] = {"eligible": False}
+        tracking["pair_screen"] = screen
         if tracking["nearest_site"] != site["site_id"]:
+            screen["reason"] = "tied_sites" if tracking["tied_sites"] else "wrong_site"
             continue
         row = next(r for r in tracking["sites"] if r["site_id"] == site["site_id"])
         if row["distance_nm"] > spec["max_distance_nm"]:
+            screen["reason"] = "outside_distance"
             continue
+        if cutoff is not None:
+            contact = _pose_contact(snapshot, fixed, guest_groups, ids, cutoff)
+            if contact:
+                screen.update(reason="contact", **contact)
+                continue
         anchor = np.asarray(row["anchor_nm"])
         basis = np.asarray(row["local_axes"])
         # The bonded graph already reconstructed each molecule. Translate
@@ -247,13 +330,24 @@ def representative_pair(
         whole = snapshot["whole_xyz_nm"]
         anchors = np.asarray([snapshot["xyz_nm"][i] for i in roots])
         offsets = local_displacements(anchors - anchor, snapshot["cell_nm"], [True] * 3)
-        features.append(
-            [
-                basis @ (np.subtract(whole[i], whole[root]) + offset)
-                for g, root, offset in zip(guests, roots, offsets, strict=True)
-                for i in groups[g]
-            ]
-        )
+        local = np.asarray([
+            basis @ (np.subtract(whole[i], whole[root]) + offset)
+            for g, root, offset in zip(guests, roots, offsets, strict=True)
+            for i in groups[g]
+        ])
+        if tolerance is not None and observations:
+            delta = features[:len(observations)] - local
+            distances = np.sqrt(np.einsum("ijk,ijk->i", delta, delta) / len(guest_atoms))
+            matches = np.flatnonzero(distances <= tolerance)
+            if len(matches):
+                first = int(matches[0])
+                screen.update(
+                    reason="duplicate_pose", duplicate_of=observations[first][0]["joined_frame"],
+                    rmsd_nm=float(distances[first]),
+                )
+                continue
+        screen["eligible"] = True
+        features[len(observations)] = local
         observations.append((snapshot, row))
     report = {
         "method": "local_guest_cartesian_mean_nearest.v1",
@@ -261,17 +355,18 @@ def representative_pair(
         "selected_frame_count": len(frames),
         "eligible_frame_count": len(observations),
         "max_distance_nm": spec["max_distance_nm"],
+        **({"min_contact_nm": cutoff} if cutoff is not None else {}),
+        **({"duplicate_rmsd_nm": tolerance} if tolerance is not None else {}),
         "scientific_qualification_passed": False,
         "scope": "observed geometry only; same-frame guest removal, no substrate relaxation",
     }
     if not observations:
         return dict(report, status="no_matching_frame")
-    matrix = np.asarray(features)
+    matrix = features[:len(observations)]
     errors = np.mean(np.sum((matrix - matrix.mean(axis=0)) ** 2, axis=2), axis=1)
     # Candidates are already sorted by source order, so exact ties take the earlier one.
     best = int(np.argmin(errors))
     frame, pose = observations[best]
-    fixed = substrate + [i for g in environment for i in groups[g]]
     combined = fixed + guest_atoms
     anchor = np.asarray(pose["anchor_nm"])
     positions = np.array(frame["xyz_nm"], dtype=float)

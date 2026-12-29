@@ -8,6 +8,7 @@ import json
 import zlib
 
 ENCODING = "gzip_base64"
+ANALYSIS_REFS = ("topology_ref", "force_field_ref", "method_profile_ref", "sampling_ref")
 MAX_RAW_BYTES = 32 * 1024**2
 MAX_ENCODED_BYTES = 4 * ((MAX_RAW_BYTES + 2) // 3) + 32_768
 

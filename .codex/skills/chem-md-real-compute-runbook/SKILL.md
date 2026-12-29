@@ -107,6 +107,7 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 
 - [轨迹、界面与输运](references/workflows.md#界面轨迹与自由能调用)涵盖 TRR、XTC、LAMMPS、RDF、MSD、扩散拟合、偏置和自由能。核对坐标帧、周期边界与拟合区间，短轨迹只作诊断。
 - [界面复验和恢复](references/workflows.md#界面复验和恢复)涵盖 OpenMM 伞窗、解析分布对照、AMBER 和 GROMACS 末帧。检查窗口重叠、统计误差和采样范围，保留未收敛区间。
+- [代表帧和派生结构](references/interface-pairs.md)说明按副本续读、定位位点偏离与周期镜像冲突、按有序客体局部坐标选取不同构型，并导出同帧裸态与吸附态。先核对回执和原子身份，避免混用副本。
 
 ## Recover trajectories and hand off labels
 
@@ -118,7 +119,7 @@ For an uncertain GROMACS submission, discover `md_engine_gromacs_run` on `md-eng
 
 Standalone TPR submissions record `deffnm` in the workspace lock and set the OpenMP thread count from `resources.cpus_per_task`. Use the original prefix for reconciliation. Truncated, malformed, conflicting or wrong-prefix receipts leave the launch uncertain. Match the Slurm user, work directory and job name before acting. Older standalone receipts may lack the prefix record.
 
-For XVG energy data give `md_analysis_energy_table` the file path and explicit column. Inspect `sampling_diagnostics`, the time span, unit labels, gaps and correlation. A 21-sample readback establishes readability only. For `md_analysis_diffusion_from_msd` supply dimensions, time and MSD units and the explicit lag interval. Verify unwrapping, drift and stability across fit windows before using an estimate. Keep thermodynamic and transport conclusions pending when uncertainty or equilibration is unresolved.
+For XVG energy data give `md_analysis_energy_table` the file path and explicit column. Inspect `sampling_diagnostics`, the time span, unit labels, gaps and correlation. A 21-sample readback establishes readability only (`too_few_samples`). With at least 32 points the clock must support one sampling interval across the entire trace. If `time_grid_not_uniform_increasing` is reported, check lost steps, resets and timestamp precision before estimating effective samples. For `md_analysis_diffusion_from_msd` supply dimensions, time and MSD units and the explicit lag interval. Verify unwrapping, drift and stability across fit windows before using an estimate. Keep thermodynamic and transport conclusions pending when uncertainty or equilibration is unresolved.
 
 ## Controlled Work Only
 

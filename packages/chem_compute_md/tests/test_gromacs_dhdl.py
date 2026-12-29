@@ -190,6 +190,53 @@ def test_native_ti_uses_signed_state_order_and_verifies_derivative(tmp_path):
         ))
 
 
+def test_dhdl_restart_keeps_lag_support_and_checks_last_saved_record(tmp_path):
+    pytest.importorskip("pymbar")
+    states = [[0], [0.5], [1]]
+    entries = []
+    for state in range(len(states)):
+        entries.append(dict(
+            path=str(tmp_path / f"{state}.xvg"), state_index=state,
+            max_sample_gap_ps=0.001,
+        ))
+    args = dict(
+        method="mbar", temperature_k=300, gromacs_lambda_states=states,
+        gromacs_dhdl_windows=entries, gromacs_decorrelate=True,
+    )
+
+    def records(times):
+        for state, row in enumerate(entries):
+            values = np.random.default_rng(state).normal(size=(3, len(times)))
+            _write(Path(row["path"]), state, states, values, times=times)
+
+    times = np.arange(32) * 0.001
+    records(times)
+    direct = estimate_gromacs_dhdl(args)
+    records(1e9 + times)
+    shifted = estimate_gromacs_dhdl(args)
+    for result in (direct, shifted):
+        assert all(w["sampling"]["retained_sample_count"] >= 2
+                   for w in result["gromacs_dhdl"]["windows"])
+    np.testing.assert_allclose(
+        shifted["free_energy_differences_kj_mol"], direct["free_energy_differences_kj_mol"]
+    )
+    ti = estimate_gromacs_dhdl(args | dict(method="ti", gromacs_decorrelate=False))
+    assert ti["delta_kj_mol"] == pytest.approx(2.0)
+    records(1e9 + np.delete(times, 16))
+    with pytest.raises(ValueError, match="max_sample_gap_ps"):
+        estimate_gromacs_dhdl(args)
+    records(times / 100)
+    entries[0]["expected_last_time_ps"] = 0.00032
+    with pytest.raises(ValueError, match="XVG last time differs"):
+        estimate_gromacs_dhdl(args)
+    del entries[0]["expected_last_time_ps"]
+    for row in entries:
+        del row["max_sample_gap_ps"]
+    records(2.**52 + np.arange(32))
+    with pytest.raises(ValueError, match="precision"):
+        estimate_gromacs_dhdl(args)
+
+
 def test_native_replicas_unsampled_target_and_restart_failure(tmp_path):
     pytest.importorskip("pymbar")
     states = [[0, 0], [0.5, 0.5], [1, 1]]

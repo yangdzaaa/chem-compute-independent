@@ -782,6 +782,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         ):
             raise ValueError("trajectory reused between replicas")
         states = options.pop("resume_state", {}) or {}
+        if states and not any(str(s) in states for s in seeds):
+            raise ValueError(
+                "replica resume_state requires a map keyed by the requested seeds; "
+                "use the correct replica receipts or start a new analysis"
+            )
         if any("time_grid" in g for g in groups) and not options.get("sampling_tick_ps"):
             raise ValueError(
                 "declare a time grid for the primary replica before overriding replica time grids"
@@ -1148,6 +1153,10 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     detail = options.pop("detail", "full")
     state = options.pop("resume_state", None)
     if detail == "density":
+        # A seed map is a valid receipt, not a corrupt single state. A
+        # silent cold replay would discard its per-replica source bindings.
+        if state and all(str(k).isdecimal() and isinstance(v, dict) for k, v in state.items()):
+            raise ValueError("single trajectory requires the resume_state for its own seed")
         options.update(_vectors=_vectors, _bins=_bins, _unwrap=_unwrap)
         if "shell" in options:
             options["_shell_groups"] = [
@@ -1156,7 +1165,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         from chem_compute_md.trajectory_stream import density
 
         result = density(
-            paths, topology, top.n_atoms, discard_ps, stride, seed, state, options, _projection
+            paths, topology, top.n_atoms, discard_ps, stride, seed, state, options, _projection,
+            openmm_ensemble=binding["ensemble_sha256"] if binding is not None else None,
         )
         verify_binding(result)
         verify_sources()

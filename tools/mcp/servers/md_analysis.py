@@ -36,7 +36,7 @@ def tools() -> list[ToolSpec]:
             },
             required=["ensemble_sha256", "trajectory_sha256", "last_step", "segments_sha256"],
         ),
-        "description": "Copy from this seed's OpenMM interface_inputs. Verify seed, topology bytes, clock and ordered TRR files. Only growing density without expected_last_step accepts a committed prefix. Never shared implicitly across replicas.",
+        "description": "Copy from this seed's OpenMM interface_inputs. Verify seed, topology bytes, clock and ordered TRR files. Only growing density without expected_last_step accepts a committed prefix. Keep the ensemble binding on resume and update each seed from its own manifest.",
     }
     atom_index = {"type": "integer", "minimum": 0}
     indices = {"type": "array", "items": atom_index, "minItems": 1}
@@ -51,6 +51,14 @@ def tools() -> list[ToolSpec]:
             **object_schema({
                 "site_id": {"type": "string", "minLength": 1},
                 "max_distance_nm": {"type": "number", "exclusiveMinimum": 0},
+                "min_contact_nm": {
+                    "type": "number", "exclusiveMinimum": 0,
+                    "description": "Reject a guest contact below this distance to the retained substrate, environment, other guests or periodic copies. See snapshots[].site_tracking.pair_screen for a witness.",
+                },
+                "duplicate_rmsd_nm": {
+                    "type": "number", "exclusiveMinimum": 0,
+                    "description": "Optional geometry selection only. Keep the earliest eligible local guest pose within this ordered-atom RMSD, without permutation or guest rotation. Omit to preserve repeated observations.",
+                },
                 "substrate_indices": {**indices, "uniqueItems": True},
                 "adsorbate_molecules": {**indices, "uniqueItems": True},
                 "environment_molecules": {**indices, "uniqueItems": True},
@@ -181,7 +189,7 @@ def tools() -> list[ToolSpec]:
                 },required=["path","cv","time_unit","center","k"])},
                 "colvar_segment_state": {
                     "type": "object",
-                    "description": "Opt-in reuse of closed COLVAR segments, sampling diagnostics and compatible WHAM histograms. Pass {} initially.",
+                    "description": "Opt-in reuse of closed COLVAR segments, sampling diagnostics and compatible WHAM histograms. Pass {} initially. Time units apply to the entire series. The complete clock must be uniform across continuations, including cached rows.",
                 },
                 "colvar_state_encoding": {
                     "enum": ["json", "gzip_base64"],
@@ -247,12 +255,12 @@ def tools() -> list[ToolSpec]:
                     "isolate_failures":{"type":"boolean","description":"Retain valid per-seed results after input errors. Keep earlier retry state separately marked for failed replicas; incomplete ensembles have no aggregate."},
                     "native":object_schema({"check_header":{"type":"boolean","description":"Check DCD header frame spacing against dt times step_interval."},"engine":{"enum":["openmm","lammps_real","lammps_metal"]},"dt":{"type":"number","exclusiveMinimum":0,"description":"Integrator timestep in ps for OpenMM DCD or LAMMPS metal, fs for LAMMPS real."},"topology_symbols":{"type":"array","items":{"type":"string"},"description":"LAMMPS only. Explicit element sequence in topology order when GRO names are ambiguous."},"type_symbols":{"type":"array","items":{"type":"string"},"description":"LAMMPS elements in type order starting with type 1. Distinct types with the same element retain their own identity."},"step_interval":{"type":"integer","minimum":1},"first_step":{"type":"integer"}},required=["engine","dt","step_interval","first_step"]),
                     "sampling_diagnostics":{"type":"boolean","description":"Full mode only. Estimate per-bin autocorrelation, effective samples, correlated SEM and block-size sensitivity."},
-                    "aimd":object_schema({"frame_interval_fs":{"type":"number","exclusiveMinimum":0,"description":"One ASE periodic extxyz or XDATCAR per replica, embedded topology, Angstrom. Declare physical frame spacing."},"step_interval":{"type":"integer","minimum":1},"first_step":{"type":"integer"},"first_time_ps":{"type":"number"}},required=["frame_interval_fs","first_step","step_interval"]),
+                    "aimd":object_schema({"frame_interval_fs":{"type":"number","exclusiveMinimum":0,"description":"One ASE periodic extxyz or XDATCAR per replica, embedded topology, Angstrom. Declare physical frame spacing. Check embedded aimd_step/aimd_time_fs and md_step/md_time_ps against it, including any MD seed before cropping."},"step_interval":{"type":"integer","minimum":1},"first_step":{"type":"integer"},"first_time_ps":{"type":"number"}},required=["frame_interval_fs","first_step","step_interval"]),
                     "growing":{"type":"boolean","description":"For density, append ordered XTC/TRR segments per replica. Only the last may grow. Its consumed prefix is verified by SHA-256. Omit missing state to rebuild."},
                     "precision":object_schema({"min_blocks":{"type":"integer","minimum":2},"max_sem_mol_L":{"type":"number","minimum":0},"max_half_drift_mol_L":{"type":"number","minimum":0}},required=["min_blocks","max_sem_mol_L","max_half_drift_mol_L"]),
                     "transport_fit_ps":{**edges,"maxItems":2,"description":"Start/end lag ps for continuous residence and descriptive survivor-conditioned lateral MSD slopes. Paired slope differences require matching observed lag support. Uses saved frames before stride."},
                     "detail":{"type":"string","enum":["full","density"],"description":"Default full. Use full for native LAMMPS, OpenMM or AIMD. Density streams XTC/TRR with complete-block SEM, pending counts and resume_state."},
-                    "resume_state":{"type":"object","description":"Density only. Pass the prior state with ordered paths, unpacked or packed. States without cadence evidence require one replay. recovery.replayed_time_ps covers newly processed complete frames before discard and stride, or null if none."},
+                    "resume_state":{"type":"object","description":"Density only. Pass the prior state with ordered paths and unchanged declared references, unpacked or packed. Multiple replicas require a state map keyed by seed. States without cadence evidence require one replay. recovery.replayed_time_ps covers newly processed complete frames before discard and stride, or null if none."},
                     "resume_encoding":{"enum":["json","gzip_base64"],"description":"Density only. Set to gzip_base64 to pack the outgoing resume state for transport. Default json."},
                     "resume_response": {
                         "enum": ["full", "delta"],
@@ -526,7 +534,10 @@ def tools() -> list[ToolSpec]:
                         "state_index": {"type": "integer", "minimum": 0},
                         "replica_id": {"type": "string", "minLength": 1, "maxLength": 96},
                         "expected_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-                        "expected_last_time_ps": {"type": "number"},
+                        "expected_last_time_ps": {
+                            "type": "number",
+                            "description": "Check against the last native XVG time. Printing precision cannot excuse a difference of half the final recording interval or more.",
+                        },
                         "time_range_ps": {**samples, "minItems": 2, "maxItems": 2},
                         "max_sample_gap_ps": {"type": "number", "exclusiveMinimum": 0},
                     }, required=["path"]) | {"oneOf": [
@@ -547,7 +558,10 @@ def tools() -> list[ToolSpec]:
                     "items": {"type": "integer", "minimum": 0},
                     "description": "MBAR-only states evaluated in every supplied window but never sampled.",
                 },
-                "gromacs_decorrelate": {"type": "boolean"},
+                "gromacs_decorrelate": {
+                    "type": "boolean",
+                    "description": "Thin native BAR/MBAR windows on a resolvable uniform clock, checked separately for each replica.",
+                },
                 "blocks": {"type":"integer","minimum":2,"maximum":64},
                 "decorrelate_work": {"type": "boolean"},
                 "reduced_potentials": {"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":1}},
@@ -617,8 +631,10 @@ def tools() -> list[ToolSpec]:
                 "max_lag": {"type":"integer","minimum":1},
                 "gk_stream_state": {
                     "type": "object",
-                    "description": "Green-Kubo single-trajectory stream. Pass {} initially, then the returned state with only adjacent new rows or one identical boundary row.",
+                    "description": "Green-Kubo single-trajectory stream. Pass {} initially, then the original receipt with adjacent new rows or one identical boundary row. Preserve all source references, replica identity, sampling interval, units and ensemble settings.",
                 },
+                "trajectory_ref": {"type":"string","minLength":1,"pattern":r"\S","description":"Optional stable source trajectory ID for one Green-Kubo stream, shared across its ordered segments."},
+                "replica_id": {"type":"string","minLength":1,"maxLength":96,"pattern":r"\S","description":"Optional immutable ID of the replica feeding this Green-Kubo stream."},
                 "max_sample_gap_ps": {"type": "number", "exclusiveMinimum": 0},
                 "lags_ps": {**samples, "minItems": 3, "maxItems": 512},
                 "curve_page": object_schema({
@@ -784,7 +800,11 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         return md_analysis_blocked_payload(readiness)
     from chem_compute_md.interface import analyze_segments
 
-    options={k: v for k, v in arguments.items() if not k.endswith("_ref")}
+    # Resumable moments must not acquire different source declarations.
+    options = {
+        k: v for k, v in arguments.items()
+        if arguments.get("detail") == "density" or not k.endswith("_ref")
+    }
     if "aimd" in options:
         options.setdefault("topology", options["paths"][0])
     response=options.pop("response_detail","auto")
@@ -1159,9 +1179,7 @@ def md_analysis_transport_properties(arguments: JsonDict) -> JsonDict:
     if readiness["status"] != "PASS":
         return md_analysis_blocked_payload(readiness)
     from chem_compute_md.transport_properties import analyze_transport
-    options = {key: value for key, value in arguments.items() if not key.endswith("_ref")}
-    if "gk_stream_state" in options:
-        options["sampling_ref"] = arguments.get("sampling_ref")
+    options = dict(arguments)
     method = options.pop("method")
     result = analyze_transport(method, options)
     return md_boundary_payload({"status":"ok", "readiness":readiness, **result})

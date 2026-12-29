@@ -6,10 +6,11 @@ import hashlib
 import os
 import re
 from dataclasses import dataclass
-from decimal import Decimal, DecimalException
 from pathlib import Path
 
 import numpy as np
+
+from chem_compute_md.time_statistics import decimal_time_ps, within_gap_limit
 
 _NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 _SUBTITLE = re.compile(
@@ -51,10 +52,7 @@ def _lambda_vector(value: str) -> tuple[float, ...]:
 
 def femtoseconds_to_ps(token: str) -> float:
     """Scale decimal XVG time before rounding once to the comparison precision."""
-    try:
-        return float(Decimal(token).scaleb(-3))
-    except DecimalException as exc:
-        raise ValueError("invalid femtosecond timestamp") from exc
+    return decimal_time_ps(token, "fs")
 
 
 def _read_rows(path: Path, *, width_budget: int, time_unit: str):
@@ -172,11 +170,14 @@ def read_dhdl_window(window, states, temperature, *, width_budget=_MAX_MATRIX_CE
             raise ValueError("XVG timestamps repeat or roll back. Recover a continuous restart export.")
         # GROMACS 2022 writes time to four decimal places.
         time_rounding = 0.00005 * (0.001 if unit == "fs" else 1)
-        if "expected_last_time_ps" in window and not np.isclose(
-            times[-1], window["expected_last_time_ps"], rtol=0,
-            atol=time_rounding + 4 * np.spacing(abs(times[-1])),
-        ):
-            raise ValueError("XVG last time differs from expected_last_time_ps")
+        if "expected_last_time_ps" in window:
+            # A nominal print precision must never match a neighbouring sample.
+            error = abs(times[-1] - window["expected_last_time_ps"])
+            if not (
+                error <= time_rounding + 4 * np.spacing(abs(times[-1]))
+                and error < (times[-1] - times[-2]) / 2
+            ):
+                raise ValueError("XVG last time differs from expected_last_time_ps")
         timespan = window.get("time_range_ps", times[[0, -1]])
         start, stop = timespan
         if not times[0] <= start < stop <= times[-1]:
@@ -189,7 +190,7 @@ def read_dhdl_window(window, states, temperature, *, width_budget=_MAX_MATRIX_CE
         if len(origin_rows) < 2:
             raise ValueError("time_range_ps needs at least two recorded XVG samples")
         maximum_gap = window.get("max_sample_gap_ps")
-        if maximum_gap is not None and max(np.diff(times)) > maximum_gap * (1 + 1e-10):
+        if maximum_gap is not None and not within_gap_limit(times, maximum_gap):
             raise ValueError("selected XVG range exceeds max_sample_gap_ps")
         diffs = {}
         for column, label in labels.items():

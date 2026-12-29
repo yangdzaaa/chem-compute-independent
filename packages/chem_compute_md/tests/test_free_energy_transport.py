@@ -1026,6 +1026,22 @@ def test_source_stdio_exposes_alchemical_and_transport_tools(tmp_path):
                 assert failed.structuredContent["status"] == "error"
                 assert message in str(failed.structuredContent["error"])
             continued = await call(tool, suffix | {"gk_stream_state": saved})
+            refs = dict(
+                topology_ref="top", force_field_ref="ff", method_profile_ref="nvt",
+                sampling_ref="one-series", trajectory_ref="production", replica_id="11",
+            )
+            bound = (await call(tool, prefix | refs))["gk_stream_state"]
+            append = suffix | refs | {"gk_stream_state": bound}
+            for key in refs:
+                failed = await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(server="md-analysis", tool=tool, arguments=append | {key: "other"}),
+                )
+                assert failed.structuredContent["status"] == "error"
+                assert key in str(failed.structuredContent["error"])
+            recovered = await call(tool, append)
+            assert recovered["stream_samples"] == continued["stream_samples"]
+            assert recovered["estimate"] == continued["estimate"]
             all_samples = dict(
                 prefix,
                 time_ps=[*prefix["time_ps"], 16, 17],

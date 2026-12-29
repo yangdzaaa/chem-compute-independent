@@ -106,6 +106,76 @@ def test_no_qualifying_site_does_not_substitute_a_frame(tmp_path):
     assert len(result["snapshots"]) == 6
 
 
+def test_pose_screen_distinguishes_image_clashes_from_intact_bonds(tmp_path):
+    from ase.io import read
+
+    args = example(tmp_path)
+    path = args["paths"][0]
+    frames = read(path, index=":")
+    for atoms in frames:
+        # C is near the right edge. An environment atom in its next image
+        # is closer than even the wrapped C-N bond (which must be excluded).
+        atoms.positions[7] = atoms.positions[3] - [9.8, 0, 0]
+    write(path, frames)
+    assert analyze_segments(**args)["representative_pair"]["status"] == "selected"
+    spec = args["site_tracking"]["representative_pair"]
+    spec["min_contact_nm"] = 0.11
+    screened = analyze_segments(**args)
+    assert screened["representative_pair"]["status"] == "no_matching_frame"
+    screen = next(s for s in screened["snapshots"] if s["joined_frame"] == 3)
+    clash = screen["site_tracking"]["pair_screen"]
+    assert clash["reason"] == "contact"
+    assert clash["source_indices"] == [3, 7] and clash["source_ids"] == [104, 108]
+    assert clash["periodic_shift"] == [1, 0, 0]
+    assert clash["distance_nm"] == pytest.approx(0.02)
+    spec["environment_molecules"] = []
+    clean = analyze_segments(**args)["representative_pair"]
+    assert clean["eligible_frame_count"] == 4 and clean["omitted_source_indices"] == [7]
+
+
+def test_contact_uses_original_cell_shift_in_skew_boxes_including_self_images():
+    from chem_compute_md.site_tracking import _pose_contact
+
+    cell = np.array([[1.0, 0, 0], [3.0, 0.6, 0], [0, 0, 1.0]])
+    xyz = np.array([[0.0, 0.58, 0.0], [0.0, 0.01, 0.0]])
+    frame = dict(cell_nm=cell, xyz_nm=xyz, whole_xyz_nm=xyz)
+    witness = _pose_contact(frame, [0], {1: 0}, [7, 11], 0.1)
+    assert witness["periodic_shift"] == [3, -1, 0]
+    assert witness["distance_nm"] == pytest.approx(0.03)
+    assert _pose_contact(frame, [], {1: 0}, [7, 11], 0.58) is None
+    image = _pose_contact(frame, [], {1: 0}, [7, 11], 0.62)
+    assert image["source_ids"] == [11, 11]
+    assert np.linalg.norm(image["periodic_shift"] @ cell) == pytest.approx(0.6)
+
+
+def test_pose_screen_localizes_wrong_site_tie_and_repeated_local_pose(tmp_path):
+    from ase.io import read
+
+    args = example(tmp_path)
+    path = args["paths"][0]
+    frames = read(path, index=":")
+    frames[1].positions[:] = frames[0].positions
+    frames[1].translate([2.0, 1.0, 0])
+    frames[1].rotate(50, "z", rotate_cell=True)
+    frames[2].positions[3, 0] = 0.5
+    frames[3].positions[3, 0] = 0.25
+    write(path, frames)
+    request = args["site_tracking"]
+    request["sites"].append(dict(site_id="other", binding_indices=[1]))
+    request["representative_pair"]["duplicate_rmsd_nm"] = 1e-6
+    run = analyze_segments(**args)
+    pair = run["representative_pair"]
+    assert pair["eligible_frame_count"] == 1 and pair["joined_frame"] == 0
+    rows = {s["joined_frame"]: s["site_tracking"]["pair_screen"] for s in run["snapshots"]}
+    assert rows[1]["reason"] == "duplicate_pose" and rows[1]["duplicate_of"] == 0
+    assert rows[2]["reason"] == "wrong_site"
+    assert rows[3]["reason"] == "tied_sites"
+    assert rows[4]["reason"] == "outside_distance"
+    assert rows[0]["eligible"] is True
+    del request["representative_pair"]["duplicate_rmsd_nm"]
+    assert analyze_segments(**args)["representative_pair"]["eligible_frame_count"] == 2
+
+
 def test_long_axis_follows_bonded_path_and_ambiguous_bond_is_rejected(tmp_path):
     from ase.io import read
 
@@ -431,6 +501,42 @@ def test_openmm_paired_snapshot_skill_and_replica_isolation(tmp_path):
             growing = clocked.copy()
             del growing["expected_last_step"]
             prefix = await call(analysis, growing | dict(paths=args["paths"][:1]))
+            # Dropping the binding used to let the other replica's tail
+            # pass the same time and step checks as a valid continuation.
+            mixed = growing | dict(
+                paths=[args["paths"][0], bad["paths"][1]],
+                resume_state=prefix["resume_state"],
+            )
+            del mixed["openmm_binding"]
+            for rebuild in (False, True):
+                await call(
+                    analysis, mixed | dict(rebuild_changed=rebuild), error="restore openmm_binding"
+                )
+            await call(
+                analysis,
+                clocked | dict(replicas=[other], resume_state=prefix["resume_state"]),
+                error="map keyed",
+            )
+            two_states = (await call(analysis, clocked | dict(replicas=[other])))["resume_state"]
+            await call(analysis, mixed | dict(resume_state=two_states), error="its own seed")
+            verified = await call(analysis, clocked | dict(resume_state=two_states["11"]))
+            assert verified["new_frames"] == 0
+            assert verified["openmm_binding"]["status"] == "verified"
+            refs = dict(
+                topology_ref="mixture", force_field_ref="example",
+                method_profile_ref="npt", sampling_ref="production",
+            )
+            packed = await call(
+                analysis, growing | refs | dict(
+                    paths=args["paths"][:1], resume_encoding="gzip_base64"
+                )
+            )
+            follow = clocked | refs | dict(resume_state=packed["resume_state"])
+            for key in refs:
+                await call(analysis, follow | {key: "other"}, error="analysis settings")
+            resumed = await call(analysis, follow)
+            assert resumed["new_frames"] == 100
+            assert resumed["openmm_binding"]["status"] == "verified"
             assert (
                 prefix["frames"] == 100 and prefix["openmm_binding"]["status"] == "verified_prefix"
             )
