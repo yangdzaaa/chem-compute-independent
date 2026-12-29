@@ -1909,7 +1909,10 @@ def _project_vasp_action_tools(actions):
             "execute": {"type": "boolean"},
             "remote_input_sources": {"type": "object"},
             "scientific_spec": {"type": "object", "description":
-                "Assessment and advance patch this attempt's last criteria. Relaxation-only endpoint_alignment: "
+                "Assessment and advance patch this attempt's last criteria. For surface contact, provide "
+                "adsorbate_indices_1based and surface_contact.max_distance_angstrom, optionally "
+                "surface_contact.equivalent_sites_1based. Review endpoint_identity before reusing species labels. "
+                "Relaxation-only endpoint_alignment: "
                 "candidate_poscar, candidate_indices_in_dft_order_1based, "
                 "stable_substrate_1based, adsorbate_indices_1based, surface_normal and max_stable_residual_ang."},
             "resources": {"type": "object"},

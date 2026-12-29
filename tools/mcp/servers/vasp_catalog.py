@@ -35,6 +35,20 @@ def _periodic_boundary_schema() -> JsonDict:
     }
 
 
+def periodic_sampling_properties() -> JsonDict:
+    return {
+        "periodic_boundary_flags": _periodic_boundary_schema(),
+        "maximum_reciprocal_spacing_inv_angstrom": {
+            "oneOf": [
+                {"type": "number", "exclusiveMinimum": 0},
+                {"type": "array", "minItems": 3, "maxItems": 3,
+                 "items": {"type": ["number", "null"], "exclusiveMinimum": 0}},
+            ],
+            "description": "Periodic spacing in inverse angstrom including 2*pi. Scalar or [a,b,c] limits with null on vacuum axes.",
+        },
+    }
+
+
 def _magnetic_axis_review_schema() -> JsonDict:
     return {
         "type": "object", "additionalProperties": False,
@@ -1775,15 +1789,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     "target": {"type": "string"},
                     "task_family": {"type": "string"},
                     "system_type": {"type": "string"},
-                    "periodic_boundary_flags": _periodic_boundary_schema(),
-                    "maximum_reciprocal_spacing_inv_angstrom": {
-                        "oneOf": [
-                            {"type": "number", "exclusiveMinimum": 0},
-                            {"type": "array", "minItems": 3, "maxItems": 3,
-                             "items": {"type": ["number", "null"], "exclusiveMinimum": 0}},
-                        ],
-                        "description": "Periodic spacing in inverse angstrom including 2*pi. Scalar or [a,b,c] limits with null on vacuum axes.",
-                    },
+                    **periodic_sampling_properties(),
                     "structure_path": {
                         "type": "string",
                         "description": "Relative to workdir. Remote selection must be POSCAR, CONTCAR, *.vasp or *.poscar in workdir. Omit for POSCAR.",

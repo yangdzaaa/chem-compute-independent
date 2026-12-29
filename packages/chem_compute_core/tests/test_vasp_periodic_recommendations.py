@@ -348,6 +348,49 @@ def test_physical_model_skill_examples_over_stdio(tmp_path):
         assert rec["recommendation"]["magnetic_order"]["candidates"][1]["moments_mu_b"] == [4, -4, 0, 0]
 
 
+def test_general_recommendation_preserves_axis_order_and_spacing(tmp_path):
+    model(tmp_path, (1, 2, 0), 1)
+    tool = "chem_compute_recommend_engine_settings"
+    req = skill_example("chem-vasp-real-compute-runbook", tool, case="wire_c")
+    req["workdir"] = str(tmp_path)
+    args = {k: v for k, v in req.items() if k != "engine"}
+    with start_mcp_server("compute") as process:
+        initialize_mcp(process)
+        direct = call_mcp_tool(process, "chem_compute_call_tool", {
+            "server": "vasp", "tool": "vasp_recommend_task_settings", "arguments": args,
+        }, 7)["result"]
+        routed = call_mcp_tool(process, tool, req, 8)
+        assert routed["recommendation_result"]["recommendation"] == direct["recommendation"]
+        mesh = direct["recommendation"]["kpoints"]["mesh"]
+        assert mesh[:2] == [1, 1] and mesh[2] > 1
+
+
+def test_preflight_to_compiler_preserves_explicit_physical_checks(tmp_path):
+    from _mcp_router_helpers import load_mcp_module
+
+    read = load_mcp_module("mcp_vasp_input_intent")._read_preparation_intent
+    options = {"kpoints_strategy": "wire-1d", "kpoints": [1, 1, 11],
+               "shift": [0, 0, .5], "periodic_boundary_flags": [False, False, True],
+               "expected_collinear_moments_mu_b": [4, -4, 0, 0]}
+    workdir = tmp_path / "03_计算" / "wire_01"
+    workdir.mkdir(parents=True)
+    intent, error = read(
+        {"preflight_arguments": options}, project_root=tmp_path, workdir=workdir, backend="local",
+    )
+    assert error is None
+    assert intent.input_bundle_arguments == options
+    domain = {"periodic_boundary_flags": [True, True, False]}
+    check, error = read({"preflight_arguments": domain}, project_root=tmp_path,
+                        workdir=workdir, backend="local")
+    assert error is None and check.input_bundle_arguments == {}
+    conflicting, error = read(
+        {"input_bundle_arguments": options, "preflight_arguments": domain},
+        project_root=tmp_path, workdir=workdir, backend="local",
+    )
+    assert conflicting is None and error[0]["blockers"] == ["vasp_compiler_preflight_conflict"]
+    assert error[0]["conflicting_field"] == "periodic_boundary_flags"
+
+
 def test_explicit_receipt_binds_physical_boundary_without_changing_3d_bytes():
     from chem_compute_vasp import (
         restore_explicit_vasp_input_bundle,

@@ -229,6 +229,8 @@ def vasp_recommendation_delegate_arguments(arguments: JsonDict) -> JsonDict:
         "task_family",
         "system_type",
         "structure_path",
+        "periodic_boundary_flags",
+        "maximum_reciprocal_spacing_inv_angstrom",
         "method_profile",
         "surface_axis",
         "adsorbate_indices",

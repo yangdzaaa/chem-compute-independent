@@ -82,6 +82,19 @@ def _read_preparation_intent(arguments, *, project_root, workdir, backend):
         input_bundle_arguments = {
             key: nested_preflight[key] for key in compile_fields if key in nested_preflight
         }
+    # A preflight of existing files must not by itself trigger recompilation.
+    # When compiling, preserve the same physical model through both paths.
+    if input_bundle_arguments:
+        for key in ("periodic_boundary_flags", "shift", "expected_collinear_moments_mu_b"):
+            if key not in nested_preflight:
+                continue
+            if key in input_bundle_arguments and input_bundle_arguments[key] != nested_preflight[key]:
+                return None, (
+                    {"status": "blocked", "blockers": ["vasp_compiler_preflight_conflict"],
+                     "conflicting_field": key},
+                    {"execution_order": []}, None,
+                )
+            input_bundle_arguments[key] = nested_preflight[key]
     if input_bundle_arguments.get("selective_dynamics_policy") is not None:
         nested_preflight["selective_dynamics_policy"] = input_bundle_arguments[
             "selective_dynamics_policy"

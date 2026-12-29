@@ -67,6 +67,14 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 
 ### 周期边界与网格
 
+通用推荐入口与 VASP 专用入口使用相同的周期和倒空间间距。通用入口读取 `recommendation_result.recommendation`。已有输入只做检查时，无需再编译。编译时若预检和输入包同时声明周期、网格偏移或共线初始磁矩，数值须一致。遇到 `vasp_compiler_preflight_conflict` 时按 `conflicting_field` 核对两处来源。
+
+```json mcp=chem_compute_recommend_engine_settings case=wire_c
+{"engine":"vasp","workdir":"/path/to/wire","task_family":"adsorption","periodic_boundary_flags":[false,false,true],"maximum_reciprocal_spacing_inv_angstrom":[null,null,0.18]}
+```
+
+弛豫后评估物种时，在 `scientific_spec` 中按原子映射提供 `adsorbate_indices_1based` 和有依据的 `surface_contact.max_distance_angstrom`，等价位点可用 `surface_contact.equivalent_sites_1based` 分组。先读 `endpoint_identity` 和 `project_original_species_metric_eligible`，再决定能否沿用原物种标签及能量。解离、迁移、脱附仍保留末态和原始能量。
+
 从结构来源核对物理周期，按晶格 **a、b、c** 顺序传 `periodic_boundary_flags`。换轴时同步置换这三个布尔值。仅旋转整个模型不改变顺序。POSCAR 没有物理周期标记，缺省时检查 `structure_summary.boundary`。其中 `candidate_flags` 用各晶面法向的最大周期核间空隙与 8 Å 比较，孔道、缺陷、大晶胞和小真空都可能误判。标为 `provisional` 时先确认周期再生成输入。显式标记优先于 `surface_axis`，二者避免混用。
 
 ```json mcp=vasp_recommend_task_settings case=wire_c
