@@ -1914,7 +1914,13 @@ For A/B/C, keep `rotation_group` in the same metal split even when rotated files
 
 `paired-dft.v2` retains the latest scheduler state, the first still-supported `acceptance_attempt`, first-force evidence and per-arm retry cost bounds. A withdrawn acceptance requires `withdrawal_source_ref` and removes the result from scientific counts while retaining its resource use. `decision_reasons` explains why a trial remains observational or cannot be prioritized. `roster_bounds` on binary outcomes bounds acceptance or identity differences over the full supplied roster when only a sample is labelled. A cost comparison with mixed hardware, resource profile or shared-clean-reference evidence remains unqualified.
 
+Give each attempt a positive integer starting at one. Keep system, demand and result IDs as nonblank text. Keep event and fault IDs in a single encoding, either nonblank text or integers. Count a task event once across attempts. Give a fresh collection its own event ID. Use JSON booleans or `null` for predictions, reviews, acceptance, verification, replacement, recurrence and follow-up flags.
+
+For each fault, check the latest attempt and its continuous history. When a follow-up deadline is supplied, use finite nonnegative seconds on one clock and require `observed_s >= followup_until_s`. A later success preserves an earlier recurrence. An empty denominator gives `final_rate=null`. A reported replacement without a `result_id` cannot complete a workflow. With `paired.from_tasks`, record costs on the corresponding task. `observed_core_hours` is a lower bound before allocation. Screening metadata cannot fill missing cost observations.
+
 ### Independent endpoint checks
+
+Read each comparison's `status` and `reason` in a partial reply. A frame marked `not_evaluated` contributes no score. When `raw_forces_available=false`, use only `groups.<name>.active` and `rigid.active` where supplied. Recover the original raw vectors before calibration, training-label export or ranking. See the [ML runbook](../../chem-ml-real-compute-runbook/SKILL.md) for an active-only projection example.
 
 Evaluate independent endpoints with `validation.frames` on `chem_compute_campaign_evidence_matrix`. The synthetic example tracks an OH group on a single Cu site. Expect one site match, one dissociation match and a 0.1 eV drop. Change only `dft.converged` to `false` to check recovery. The response becomes `partial`, retains the geometry with `geometry_only`, removes the energy difference and excludes the observation from both accuracy denominators. Restore verified evidence before recomputing. A confirmed change of species can still supply an independent dissociation label.
 

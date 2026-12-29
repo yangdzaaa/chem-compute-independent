@@ -1561,7 +1561,10 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                         "and remote_workdir). Queue episodes use episode_id, queued_s and one of "
                         "started_s, cancelled_s or observed_s. Resized allocations use "
                         "scheduler_receipt.allocation_segments and allocation_segments_complete. "
-                        "Withdraw a review with acceptance_withdrawn and withdrawal_source_ref."
+                        "Withdraw a review with acceptance_withdrawn and withdrawal_source_ref. "
+                        "Use positive integer attempts, nonblank text system, demand and result IDs, "
+                        "and consistent nonblank text or integer event and fault IDs. Outcome flags "
+                        "such as accepted, prediction, review, verified and replaced take booleans or null."
                     ),
                     "properties": {
                         "budget": campaign_budget_schema(),
@@ -1572,7 +1575,9 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                             "type": "array", "items": {"type": "object"},
                             "description": (
                                 "fault_id, attempt, core_hours, accepted, recurred, "
-                                "followup_complete and optional followup_until_s and observed_s."
+                                "followup_complete and optional followup_until_s and observed_s. "
+                                "Use booleans or null for recurred and followup_complete, finite "
+                                "nonnegative times and a contiguous attempt history per fault."
                             ),
                         },
                         "reuse": {"type": "array", "items": {"type": "object"}},
@@ -1688,7 +1693,9 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                     "description": (
                         "For frames give candidate_id, ml, dft, zero-based atom_map and numeric "
                         "geometry_tolerance_angstrom. Force checks use numeric normal, "
-                        "near_zero_ev_per_angstrom and optional groups. For endpoint=true give "
+                        "near_zero_ev_per_angstrom and optional groups. Match force_basis on both sides. "
+                        "For partial constraints specify mask_basis as direct or cartesian. "
+                        "When raw_forces_available=false use only active metrics. For endpoint=true give "
                         "stable_substrate indices and dft.independent_label=true to score typed "
                         "labels. Incompatible evidence leaves geometry only and a partial receipt. "
                         "Calibration uses edges, holdout_metals, group, optional rule_id, "
@@ -1734,7 +1741,11 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                         "seed": {"type": "integer"},
                         "from_tasks": {
                             "type": "boolean",
-                            "description": "Join attempts from tasks by pair_id and arm, including retries.",
+                            "description": (
+                                "Join attempts from tasks by pair_id and arm, including retries. "
+                                "Record resource observations on the task. observed_core_hours "
+                                "is a pre-allocation lower bound."
+                            ),
                         },
                         "overhead_system_ids": {
                             "type": "object",
