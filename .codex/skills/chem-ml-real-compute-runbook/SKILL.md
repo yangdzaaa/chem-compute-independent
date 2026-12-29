@@ -1124,6 +1124,8 @@ Check the live schema for each operation. A source checkout can support options 
 
 - Use `multiobjective_matrix_v1` for two to four measured responses, such as an energy and a charge transfer. Supply a `targets` list of matrix regression requests with distinct target names. For the initial fit, keep the same descriptors, sample identities, split and holdout axis in all targets. GroupKFold requires equal ordered rows across targets. Use a common `leave_out_by` axis for staggered label arrival so the same category remains held out even when target membership differs. Each target retains its own label method, reference, unit and residual calibration. Declare `blind_objectives` with each target's direction to compare the predicted and measured point fronts on the shared test pool. Inspect the independent group count, precision and recall alongside the training-median baseline.
 
+- When targets or fidelity levels have different initial memberships, use the [sparse 8/4/2 example](references/sparse-multiobjective.md). It keeps the original labels, shares subject groups and ranks only complete measured objectives.
+
 ```json mcp=ml_train_evaluate_predictions case=multiobjective-fit
 {
   "project_root": "<project_root>",

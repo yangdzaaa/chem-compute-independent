@@ -1,0 +1,63 @@
+# 多保真稀疏观测
+
+用 `ml-train/ml_train_evaluate_predictions` 的 `sparse_multiobjective_v1` 处理同一批主体的不同观测子集。一层对应一个目标和一个保真层。先核对主体、描述符来源和标签来源。每层必须保持单位、参考态和计算口径一致。低成本结果要单独成层，不能补进高成本标签。没有观测时传空数组，实测零值照常传入。
+
+下例是可运行的合成数据，哈希为夹具标识。替换项目路径。实用时按来源填写哈希、任务号、主体分组和标签证据。仅检查声明与关联，不读取原始电子结构输出。若使用已有 DOS 导出，传完整 `feature_matrix` 并移除 `features` 和每行的 `values`，保持样本、任务、来源哈希与矩阵一致。
+
+```json mcp=ml_train_evaluate_predictions case=sparse-layers
+{
+  "project_root":"<project_root>",
+  "request":{
+    "operation":"sparse_multiobjective_v1",
+    "seed":7,"trees":8,"export_model":true,
+    "features":[{"name":"distance","unit":"angstrom","source":"fixture geometry"}],
+    "subjects":[
+      {"sample_id":"s0","task_id":"desc-0","source_sha256":"1111111111111111111111111111111111111111111111111111111111111111","material_id":"m0","parent_id":"p0","rotation_group":"r0","split":"train","values":[0.5]},
+      {"sample_id":"s1","task_id":"desc-1","source_sha256":"2222222222222222222222222222222222222222222222222222222222222222","material_id":"m1","parent_id":"p1","rotation_group":"r1","split":"train","values":[0.75]},
+      {"sample_id":"s2","task_id":"desc-2","source_sha256":"3333333333333333333333333333333333333333333333333333333333333333","material_id":"m2","parent_id":"p2","rotation_group":"r2","split":"train","values":[1]},
+      {"sample_id":"s3","task_id":"desc-3","source_sha256":"4444444444444444444444444444444444444444444444444444444444444444","material_id":"m3","parent_id":"p3","rotation_group":"r3","split":"train","values":[1.25]},
+      {"sample_id":"s4","task_id":"desc-4","source_sha256":"5555555555555555555555555555555555555555555555555555555555555555","material_id":"m4","parent_id":"p4","rotation_group":"r4","split":"train","values":[1.5]},
+      {"sample_id":"s5","task_id":"desc-5","source_sha256":"6666666666666666666666666666666666666666666666666666666666666666","material_id":"m5","parent_id":"p5","rotation_group":"r5","split":"train","values":[1.75]},
+      {"sample_id":"s6","task_id":"desc-6","source_sha256":"7777777777777777777777777777777777777777777777777777777777777777","material_id":"m6","parent_id":"p6","rotation_group":"r6","split":"train","values":[2]},
+      {"sample_id":"s7","task_id":"desc-7","source_sha256":"8888888888888888888888888888888888888888888888888888888888888888","material_id":"m7","parent_id":"p7","rotation_group":"r7","split":"train","values":[2.25]}
+    ],
+    "layers":[
+      {"key":"low","fidelity":"screen","target":{"name":"binding","unit":"eV","source":"fixture potential"},
+       "reference":"clean+O","settings_hash":"fixture-screen","observations":[
+        {"sample_id":"s0","label":0,"label_evidence":{"kind":"mlp","method":"fixture-screen","unit":"eV","artifact_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observation_id":"row-0"}},
+        {"sample_id":"s1","label":-0.2,"label_evidence":{"kind":"mlp","method":"fixture-screen","unit":"eV","artifact_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observation_id":"row-1"}},
+        {"sample_id":"s2","label":-0.7,"label_evidence":{"kind":"mlp","method":"fixture-screen","unit":"eV","artifact_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observation_id":"row-2"}},
+        {"sample_id":"s3","label":-0.8,"label_evidence":{"kind":"mlp","method":"fixture-screen","unit":"eV","artifact_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observation_id":"row-3"}},
+        {"sample_id":"s4","label":-1.1,"label_evidence":{"kind":"mlp","method":"fixture-screen","unit":"eV","artifact_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observation_id":"row-4"}},
+        {"sample_id":"s5","label":-0.9,"label_evidence":{"kind":"mlp","method":"fixture-screen","unit":"eV","artifact_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observation_id":"row-5"}},
+        {"sample_id":"s6","label":-0.6,"label_evidence":{"kind":"mlp","method":"fixture-screen","unit":"eV","artifact_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observation_id":"row-6"}},
+        {"sample_id":"s7","label":-0.4,"label_evidence":{"kind":"mlp","method":"fixture-screen","unit":"eV","artifact_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observation_id":"row-7"}}
+      ]},
+      {"key":"high","fidelity":"refined","target":{"name":"binding","unit":"eV","source":"fixture single point"},
+       "reference":"clean+O","settings_hash":"fixture-refined","paired_baseline":"low","observations":[
+        {"sample_id":"s0","label":0.1,"label_evidence":{"kind":"dft","method":"fixture-refined","unit":"eV","artifact_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","observation_id":"row-0"}},
+        {"sample_id":"s1","label":-0.15,"label_evidence":{"kind":"dft","method":"fixture-refined","unit":"eV","artifact_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","observation_id":"row-1"}},
+        {"sample_id":"s4","label":-0.93,"label_evidence":{"kind":"dft","method":"fixture-refined","unit":"eV","artifact_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","observation_id":"row-4"}},
+        {"sample_id":"s6","label":-0.51,"label_evidence":{"kind":"dft","method":"fixture-refined","unit":"eV","artifact_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","observation_id":"row-6"}}
+      ]},
+      {"key":"saddle","fidelity":"refined","target":{"name":"barrier","unit":"eV","source":"fixture path"},
+       "reference":"initial","settings_hash":"fixture-path","observations":[
+        {"sample_id":"s1","label":0.4,"label_evidence":{"kind":"dft","method":"fixture-path","unit":"eV","artifact_sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","observation_id":"row-1"}},
+        {"sample_id":"s4","label":0.22,"label_evidence":{"kind":"dft","method":"fixture-path","unit":"eV","artifact_sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","observation_id":"row-4"}}
+      ]}
+    ],
+    "objectives":{"high":"minimize","saddle":"minimize"}
+  }
+}
+```
+
+- 核对 `observation_count=14`、各层的 8/4/2 条记录和 `folds`。按材料、母结构、旋转组三类关系的传递闭包留组，未观测主体也可连接两组。同源主体共同划入 train、calibration 或 test 中的一个分区。遇到泄漏，从源记录恢复身份并重划整组。新增观测时只添加新测值，按原 ID 完整重放请求。
+- 沿用分组回归的三组下限，每次留一组时至少保留两个训练组。组数不足的层返回 `not_evaluable`，仍保留原观测与配对差。只有 s1 和 s4 同时实测两个排序目标，s4 为第 0 层 Pareto 前沿。其余训练主体只进 `needs_labels`。校准和测试主体均不参加排序。实测排序不代表预测资格。
+- 查看 `oof.groups`、逐组等权 MAE 和测试集。每折重算训练中位数与标准化 Ridge（α=1），与相同留出组的随机森林比较。用 `paired_baseline` 声明同名、同单位和同参考态的另一层，按同一主体报告低成本值减目标值。`paired` 同时列出逐行和各组等权的匹配误差。比较预优化结果前先核实物种和初末态对应。
+- 若为某层预设了目标单位下的 `max_group_mae`，查看 `agreement.both_above_tolerance`。这里列出森林与 Ridge 预测的平均绝对差在容差内、两者 MAE 却都超限的组。模型一致或树间分散度小不能证明误差小。
+- 需要区间时给相应层设置 `coverage`，例如 0.9，并给该层实测主体提供 `element`、`species` 和独立的三个分区。按校准组最大绝对残差定半径，用测试组检查整组覆盖。校准组不足时不生成区间，查看 `calibration.status`。测试中缺少训练或校准支持的元素和物种组合列入 `unsupported_test_subjects`，此时区间仅作诊断。单层覆盖不保证多个目标同时覆盖。
+- 查看 `joint_test`。即使各层都有独立测试组，也可能测的是不同主体。联合判断至少要有两个独立测试组各含一个全目标实测主体，且训练集内至少有一个主体实测所有关键层。
+- `expansion` 是本操作的保守筛查建议。各关键层须事先给出 `max_group_mae`，各组不超限，测试特征均在训练范围内，分组和测试等权 MAE 都优于两条简单基线。指定配对层时还需测试配对齐全，按组等权优于配对基线。请求区间时还需上下文有支持且测试组覆盖达到要求。任何缺口均为 hold。满足时仅提示 review，仍需独立核验域外误差和计算成本。本例没有测试组，不支持扩算。
+- 需要复测新主体时，设置 `export_model=true`，将可拟合层的 `artifact` 及独立保存的 `artifact_sha256` 传给 `predict_grouped_v1` 的 `artifact` 和 `expected_sha256`，沿用特征顺序、名称和单位。预测不能替代实测排名。使用 DOS 矩阵做独立筛选时，已见主体、同组近亲及留出集旧观测不能作为新证据。已对齐多目标训练和联合预测继续使用原有 `multiobjective_matrix_v1` 与 `predict_multiobjective_v1`。
+
+分组原则和训练内拟合见[判断与复算](decisions.md) ML05–07。留组划分复用 scikit-learn 的 [LeaveOneGroupOut](https://scikit-learn.org/stable/modules/generated/sklearn.model_selection.LeaveOneGroupOut.html)。

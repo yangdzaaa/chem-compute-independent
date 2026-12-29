@@ -8,6 +8,7 @@ from itertools import islice
 from time import monotonic
 from typing import Literal
 
+from chem_compute_core.runtime_support import JsonDict
 from pydantic import BaseModel, ConfigDict, Field
 
 from chem_compute_ml.split_calibration import components, intervals
@@ -204,7 +205,7 @@ def _roundtrip(model, features, samples, selected):
     )
 
 
-def _metrics(rows):
+def _metrics(rows: list[JsonDict]) -> JsonDict:
     from sklearn.metrics import mean_absolute_error, root_mean_squared_error
 
     if not rows:
@@ -713,7 +714,10 @@ def _permutation(model, x, y, groups, names, repeats, seed):
     return dict(zip(names, deltas.mean(axis=0).tolist(), strict=True))
 
 
-def grouped_regression(raw, *, matrix_spec=None, _symbolic_worker=False, include_test_predictions=False):
+def grouped_regression(
+    raw, *, matrix_spec=None, _symbolic_worker=False, include_test_predictions=False,
+    shared_groups=None,
+):
     import numpy as np
     import sklearn
 
@@ -754,6 +758,18 @@ def grouped_regression(raw, *, matrix_spec=None, _symbolic_worker=False, include
     lineage = label_provenance(batch)
     dataset_version = _dataset_version(batch)
     ids = components(rows)
+    if shared_groups is not None:
+        # An unobserved bridge may merge components, never separate relatives
+        # or put a calibration/test relative back into a training fold.
+        assigned: dict[int, int] = {}
+        family_splits: dict[int, str | None] = {}
+        for local, row in zip(ids, rows, strict=True):
+            family = shared_groups.get(row.sample_id)
+            if family is None or assigned.setdefault(local, family) != family:
+                raise ValueError("inconsistent_shared_component")
+            if family_splits.setdefault(family, row.split) != row.split:
+                raise ValueError("material_parent_or_rotation_leakage")
+        ids = [assigned[local] for local in ids]
     independent = batch.coverage is not None
     if independent:
         if {r.split for r in rows} != {"train", "calibration", "test"} or any(
@@ -763,12 +779,20 @@ def grouped_regression(raw, *, matrix_spec=None, _symbolic_worker=False, include
         rows = [r for r in rows if r.split == "train"]
     elif any(r.split for r in rows):
         raise ValueError("explicit_splits_require_coverage")
-    groups = components(rows)
+    groups = components(rows) if shared_groups is None else [shared_groups[row.sample_id] for row in rows]
     x = np.array([r.values for r in rows])
     y = np.array([r.label for r in rows])
     if np.unique(y).size > 1 and np.any(np.all(x == y[:, None], axis=0)):
         raise ValueError("label_copy_in_training_features")
-    splits = _cv_splits(batch, rows, groups)
+    if shared_groups is None:
+        splits = _cv_splits(batch, rows, groups)
+    else:
+        # Sparse targets must keep links through subjects without this label.
+        from sklearn.model_selection import LeaveOneGroupOut
+
+        if len(set(groups)) < 3:
+            raise ValueError("insufficient_training_groups")
+        splits = LeaveOneGroupOut().split(rows, groups=groups)
     if symbolic:
         if len(batch.rows) > 4096 or len(names) > 12:
             raise ValueError("symbolic_fit_exceeds_local_budget")
@@ -882,6 +906,8 @@ def grouped_regression(raw, *, matrix_spec=None, _symbolic_worker=False, include
         predictions.extend(results)
     by_id = {r["sample_id"]: r for r in predictions}
     request = fit_request(batch)
+    if shared_groups is not None:
+        request["shared_groups"] = {row.sample_id: shared_groups[row.sample_id] for row in rows}
     if final_fit:
         model, selected = fit(np.arange(len(rows)), "final")
     parameters = model.get_params()
@@ -897,7 +923,10 @@ def grouped_regression(raw, *, matrix_spec=None, _symbolic_worker=False, include
         sklearn=sklearn.__version__,
         estimator=type(model).__name__,
         parameters=parameters,
-        split="GroupKFold on connected material_id or parent_id",
+        split=(
+            "LeaveOneGroupOut on shared components" if shared_groups is not None
+            else "GroupKFold on connected material_id or parent_id"
+        ),
         folds=folds,
         generalization_verified=False,
         baseline=_metrics([dict(r, prediction=r["baseline_prediction"]) for r in predictions]),

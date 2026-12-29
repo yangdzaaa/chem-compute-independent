@@ -1,0 +1,462 @@
+"""Small, incomplete response panels on one predeclared subject partition."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Callable
+from math import sqrt
+from statistics import fmean, median
+from sys import float_info
+from typing import Literal, Protocol
+
+from chem_compute_core.runtime_support import JsonDict
+from pydantic import Field
+
+from chem_compute_ml.grouped_regression import (
+    Column,
+    LabelEvidence,
+    _metrics,
+    _Record,
+    grouped_regression,
+)
+from chem_compute_ml.matrix_regression import DescriptorMatrix, digest, unpack
+from chem_compute_ml.regression_acquisition import _pareto_ranks
+from chem_compute_ml.split_calibration import components
+
+_UNKNOWN = {"?", "unknown", "none", "n/a"}
+
+
+class SparseSubject(_Record):
+    sample_id: str
+    material_id: str
+    parent_id: str
+    rotation_group: str
+    task_id: str
+    source_sha256: str = Field(pattern="^[a-f0-9]{64}$")
+    split: Literal["train", "calibration", "test"]
+    element: str | None = None
+    species: str | None = None
+    values: list[float] | None = Field(default=None, min_length=1, max_length=128)
+
+
+class SparseObservation(_Record):
+    sample_id: str
+    label: float
+    label_evidence: LabelEvidence
+
+
+class SparseLayer(_Record):
+    key: str
+    target: Column
+    fidelity: str
+    settings_hash: str
+    reference: str
+    observations: list[SparseObservation] = Field(max_length=128)
+    paired_baseline: str | None = None
+    max_group_mae: float | None = Field(default=None, ge=0)
+    coverage: float | None = Field(default=None, gt=0, lt=1)
+
+
+class SparseMultiobjective(_Record):
+    operation: Literal["sparse_multiobjective_v1"]
+    subjects: list[SparseSubject] = Field(min_length=1, max_length=128)
+    features: list[Column] | None = Field(default=None, min_length=1, max_length=128)
+    feature_matrix: DescriptorMatrix | None = None
+    layers: list[SparseLayer] = Field(min_length=2, max_length=8)
+    objectives: dict[str, Literal["minimize", "maximize"]] = Field(min_length=2)
+    seed: int = Field(ge=0, le=4294967295)
+    trees: int = Field(default=16, ge=2, le=64)
+    export_model: bool = False
+
+
+def _partition(subjects: list[SparseSubject]) -> dict[str, str]:
+    for column in ("sample_id", "task_id", "source_sha256"):
+        if len({getattr(s, column) for s in subjects}) != len(subjects):
+            raise ValueError("duplicate_subject_" + column)
+    for s in subjects:
+        if any(v.lower() in _UNKNOWN for v in (
+            s.sample_id, s.task_id, s.parent_id, s.material_id, s.rotation_group
+        )):
+            raise ValueError("incomplete_subject_identity:" + s.sample_id)
+    first: dict[int, str] = {}
+    return {
+        s.sample_id: first.setdefault(group, s.sample_id)
+        for s, group in zip(subjects, components(subjects), strict=True)
+    }
+
+
+def _descriptors(
+    panel: SparseMultiobjective, subjects: list[SparseSubject],
+) -> tuple[list[JsonDict], dict[str, list[float]], JsonDict | None]:
+    import numpy as np
+
+    matrix = panel.feature_matrix
+    if matrix is None:
+        if not panel.features or any(
+            s.values is None or len(s.values) != len(panel.features) for s in subjects
+        ):
+            raise ValueError("sparse_feature_width_or_missing")
+        features = [c.model_dump() for c in panel.features]
+        vectors = {s.sample_id: s.values for s in subjects if s.values is not None}
+        spec = None
+    else:
+        if panel.features or any(s.values is not None for s in subjects):
+            raise ValueError("sparse_choose_one_feature_source")
+        features, spec = unpack(matrix)
+        if not spec.get("compatibility_policy") or set(matrix.samples) != {s.sample_id for s in subjects}:
+            raise ValueError("sparse_matrix_identity_required")
+        provenance = {row["id"]: row for row in matrix.provenance}
+        for s in subjects:
+            source = provenance[s.sample_id]
+            if source["source_sha256"].lower() != s.source_sha256 or source.get("task_id") != s.task_id:
+                raise ValueError("sparse_matrix_source_mismatch:" + s.sample_id)
+        vectors = {
+            k: [float(x) for x in row if x is not None]
+            for k, row in zip(matrix.samples, matrix.values, strict=True)
+        }
+        if any(len(v) != len(features) for v in vectors.values()):
+            raise ValueError("missing_sparse_descriptor")
+    names = {c["name"].casefold() for c in features}
+    reserved = set(SparseSubject.model_fields) | {"label", "target", "group", "fold"}
+    reserved.update(layer.target.name.casefold() for layer in panel.layers)
+    reserved.update(layer.key.casefold() for layer in panel.layers)
+    if len(names) != len(features) or names & reserved:
+        raise ValueError("sparse_identity_or_target_in_features")
+    limit = float(np.finfo(np.float32).max)
+    if any(abs(v) > limit for row in vectors.values() for v in row):
+        raise ValueError("sparse_descriptor_exceeds_forest_range")
+    return features, vectors, spec
+
+
+def _observations(
+    panel: SparseMultiobjective, groups: dict[str, str],
+) -> dict[str, dict[str, SparseObservation]]:
+    layers = {layer.key: layer for layer in panel.layers}
+    pairs = {(v.target.name.casefold(), v.fidelity.casefold()) for v in layers.values()}
+    if len(pairs) != len(panel.layers) or len({k.casefold() for k in layers}) != len(layers):
+        raise ValueError("duplicate_layer_or_target_fidelity")
+    if not panel.objectives.keys() <= layers.keys():
+        raise ValueError("sparse_unknown_objective")
+    labels: dict[str, dict[str, SparseObservation]] = {}
+    owners: dict[tuple[str, str], str] = {}
+    seen = set()
+    for key, layer in layers.items():
+        if any(value.lower() in _UNKNOWN for value in (
+            layer.key, layer.fidelity, layer.settings_hash, layer.reference,
+            layer.target.name, layer.target.unit, layer.target.source,
+        )):
+            raise ValueError("sparse_missing_layer_context:" + key)
+        if layer.paired_baseline is not None:
+            low = layers.get(layer.paired_baseline)
+            if (
+                not low or low.key == key or low.target.name != layer.target.name
+                or low.target.unit != layer.target.unit or low.reference != layer.reference
+            ):
+                raise ValueError("incompatible_paired_baseline:" + key)
+        rows = {r.sample_id: r for r in layer.observations}
+        if len(rows) != len(layer.observations) or not rows.keys() <= groups.keys():
+            raise ValueError("sparse_duplicate_or_unknown_sample:" + key)
+        methods = set()
+        # Forest leaves and RMSE accumulate squared deviations in double precision.
+        bound = sqrt(float_info.max / (4 * max(1, len(rows))))
+        for sid, row in rows.items():
+            if abs(row.label) > bound:
+                raise ValueError("sparse_label_exceeds_metric_range:" + key)
+            evidence = row.label_evidence
+            if evidence.observation_id.lower() in _UNKNOWN or evidence.method.lower() in _UNKNOWN:
+                raise ValueError("sparse_missing_observation_identity:" + sid)
+            token = (evidence.artifact_sha256, evidence.observation_id)
+            identity = (layer.target.name.casefold(), token)
+            if owners.setdefault(token, sid) != sid or identity in seen:
+                raise ValueError("sparse_reused_observation:" + sid)
+            seen.add(identity)
+            methods.add((evidence.kind, evidence.method))
+            if evidence.unit != layer.target.unit or len(methods) > 1:
+                raise ValueError("sparse_inconsistent_label_method_or_unit:" + key)
+        labels[key] = rows
+    return labels
+
+
+def _errors(records: list[JsonDict], layer: SparseLayer) -> JsonDict:
+    """Weight each subject family equally. Pair only matching measured rows."""
+    grouped = defaultdict(list)
+    for r in records:
+        grouped[r["group"]].append(r)
+    errors = {}
+    for group, rows in sorted(grouped.items()):
+        errors[group] = dict(
+            **_metrics(rows),
+            median_mae=fmean(abs(r["baseline_prediction"] - r["label"]) for r in rows),
+            ridge_mae=fmean(abs(r["ridge_prediction"] - r["label"]) for r in rows),
+            forest_ridge_gap=fmean(abs(r["prediction"] - r["ridge_prediction"]) for r in rows),
+        )
+    if not records:
+        return {"count": 0, "groups": {}, "reason": "no_observations"}
+    result: JsonDict = dict(
+        **_metrics(records), groups=errors,
+        macro_mae=fmean(g["mae"] for g in errors.values()),
+        macro_median_mae=fmean(g["median_mae"] for g in errors.values()),
+        macro_ridge_mae=fmean(g["ridge_mae"] for g in errors.values()),
+        outside_count=sum(bool(r["outside_features"]) for r in records),
+    )
+    if layer.max_group_mae is not None:
+        agreeing = [k for k, g in errors.items() if g["forest_ridge_gap"] <= layer.max_group_mae]
+        result["agreement"] = dict(
+            tolerance=layer.max_group_mae, groups=agreeing,
+            both_above_tolerance=[
+                k for k in agreeing
+                if min(errors[k]["mae"], errors[k]["ridge_mae"]) > layer.max_group_mae
+            ],
+        )
+    if layer.paired_baseline:
+        pairs = [r for r in records if "paired_label" in r]
+        matched = defaultdict(list)
+        for row in pairs:
+            matched[row["group"]].append(row)
+
+        def macro_error(field: str) -> float | None:
+            if not matched:
+                return None
+            return fmean(
+                fmean(abs(r[field] - r["label"]) for r in rows) for rows in matched.values()
+            )
+
+        result["paired"] = dict(
+            count=len(pairs), group_count=len(matched),
+            sample_ids=[r["sample_id"] for r in pairs],
+            baseline_mae=fmean(abs(r["paired_label"] - r["label"]) for r in pairs) if pairs else None,
+            model_mae=_metrics(pairs).get("mae"),
+            macro_baseline_mae=macro_error("paired_label"), macro_model_mae=macro_error("prediction"),
+        )
+    return result
+
+
+def _assess(layer: SparseLayer, oof: JsonDict, test: JsonDict) -> list[str]:
+    reasons = []
+    if oof["macro_mae"] >= min(oof["macro_median_mae"], oof["macro_ridge_mae"]):
+        reasons.append("no_grouped_gain_over_simple_baselines")
+    if layer.max_group_mae is None:
+        reasons.append("missing_group_error_tolerance")
+    if len(test["groups"]) < 2:
+        reasons.append("insufficient_independent_test_groups")
+    if test["count"]:
+        if test["outside_count"]:
+            reasons.append("test_outside_training_range")
+        if test["macro_mae"] >= min(test["macro_median_mae"], test["macro_ridge_mae"]):
+            reasons.append("no_test_gain_over_simple_baselines")
+        if layer.paired_baseline:
+            pair = test["paired"]
+            if pair["count"] != test["count"]:
+                reasons.append("incomplete_test_pairs")
+            elif pair["macro_model_mae"] >= pair["macro_baseline_mae"]:
+                reasons.append("no_gain_over_paired_baseline")
+    if layer.max_group_mae is not None and any(
+        row["mae"] > layer.max_group_mae for part in (oof, test) for row in part["groups"].values()
+    ):
+        reasons.append("group_error_above_tolerance")
+    return reasons
+
+
+class _PanelFit(Protocol):
+    def __call__(
+        self, raw: JsonDict, *, matrix_spec: JsonDict | None, shared_groups: dict[str, int],
+        include_test_predictions: bool,
+    ) -> JsonDict: ...
+
+
+def _evaluate(
+    panel: SparseMultiobjective, layer: SparseLayer, subjects: list[SparseSubject],
+    features: list[JsonDict], vectors: dict[str, list[float]], spec: JsonDict | None,
+    labels: dict[str, dict[str, SparseObservation]], groups: dict[str, str],
+    folds: dict[str, int],
+) -> JsonDict:
+    obs = labels[layer.key]
+    train = [s for s in subjects if s.split == "train" and s.sample_id in obs]
+    test = [s for s in subjects if s.split == "test" and s.sample_id in obs]
+    calibration = [s for s in subjects if s.split == "calibration" and s.sample_id in obs]
+    train_groups = {groups[s.sample_id] for s in train}
+    report: JsonDict = dict(
+        **layer.model_dump(exclude={"observations"}),
+        observations=[obs[k].model_dump() for k in sorted(obs)],
+        count=len(obs), train_count=len(train), test_count=len(test),
+        calibration_count=len(calibration),
+        training_groups=len(train_groups), status="not_evaluable",
+    )
+    low = labels.get(layer.paired_baseline or "", {})
+    if layer.paired_baseline:
+        report["observed_pairs"] = {}
+        for split, part in (("train", train), ("calibration", calibration), ("test", test)):
+            ids = [s.sample_id for s in part if s.sample_id in low]
+            deltas = {k: low[k].label - obs[k].label for k in ids}
+            report["observed_pairs"][split] = dict(
+                count=len(ids), baseline_minus_target=deltas,
+                mae=fmean(map(abs, deltas.values())) if ids else None,
+            )
+    if len(train_groups) < 3:
+        reason = "insufficient_training_groups" if train else "no_training_labels"
+        return dict(report, reasons=[reason])
+    import numpy as np
+    from sklearn.linear_model import Ridge
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+
+    support: JsonDict = {"status": "not_requested"}
+    if layer.coverage is not None:
+        if not calibration or not test:
+            support = {"status": "missing_calibration_labels" if not calibration else "missing_test_labels"}
+        elif any(
+            not value or value.lower() in _UNKNOWN
+            for s in train + calibration + test for value in (s.element, s.species)
+        ):
+            support = {"status": "missing_interval_context"}
+        else:
+            support = {"status": "requested"}
+    calibrate = support["status"] == "requested"
+    rows = [
+        dict(
+            **s.model_dump(exclude={"values", "split"}), values=vectors[s.sample_id],
+            split=s.split if calibrate else None,
+            reference=layer.reference, settings_hash=layer.settings_hash,
+            label=obs[s.sample_id].label, label_evidence=obs[s.sample_id].label_evidence.model_dump(),
+        )
+        for s in (train + calibration + test if calibrate else train)
+    ]
+    batch = dict(
+        operation="grouped_regression_v1", rows=rows, features=features,
+        target=layer.target.model_dump(), seed=panel.seed, trees=panel.trees,
+        coverage=layer.coverage if calibrate else None,
+        candidates=[] if calibrate else [
+            dict(sample_id=s.sample_id, values=vectors[s.sample_id]) for s in test
+        ],
+        export_model=panel.export_model,
+    )
+    fit: _PanelFit = grouped_regression
+    fitted = fit(batch, matrix_spec=spec, shared_groups=folds, include_test_predictions=calibrate)
+    # Reuse the forest's exact partitions; no fitting on a held-out descriptor.
+    predictions = fitted["predictions"]
+    held = fitted["test_predictions"] if calibrate else fitted["candidates"]
+    x = np.asarray([vectors[s.sample_id] for s in train])
+    y = np.asarray([obs[s.sample_id].label for s in train])
+    by_group = defaultdict(list)
+    for index, pred in enumerate(predictions):
+        pred.update(group=groups[pred["sample_id"]], fold=folds[pred["sample_id"]])
+        by_group[pred["group"]].append(index)
+    for indices in by_group.values():
+        mask = np.ones(len(train), dtype=bool)
+        mask[indices] = False
+        model = make_pipeline(StandardScaler(), Ridge(alpha=1.0)).fit(x[mask], y[mask])
+        for i, value in zip(indices, model.predict(x[indices]), strict=True):
+            predictions[i]["ridge_prediction"] = float(value)
+    if held:
+        model = make_pipeline(StandardScaler(), Ridge(alpha=1.0)).fit(x, y)
+        values = model.predict([vectors[s.sample_id] for s in test])
+        for r, value in zip(held, values, strict=True):
+            sid = r["sample_id"]
+            r.update(
+                group=groups[sid], label=obs[sid].label, baseline_prediction=median(y),
+                ridge_prediction=float(value),
+            )
+    for r in predictions + held:
+        sid = r["sample_id"]
+        if sid in low:
+            r["paired_label"] = low[sid].label
+    oof = _errors(predictions, layer)
+    independent = _errors(held, layer)
+    reasons = _assess(layer, oof, independent)
+    if calibrate:
+        support = {k: v for k, v in fitted["calibration"].items() if k != "tests"}
+        contexts = {(s.element, s.species) for s in train} & {
+            (s.element, s.species) for s in calibration
+        }
+        unsupported = [s.sample_id for s in test if (s.element, s.species) not in contexts]
+        support["unsupported_test_subjects"] = unsupported
+        if unsupported:
+            reasons.append("unsupported_test_context")
+    if layer.coverage is not None:
+        if support["status"] != "empirical":
+            reasons.append(support["status"])
+        elif fitted["calibration"]["group_coverage"] < layer.coverage:
+            reasons.append("test_coverage_below_requested")
+    report.update(
+        status="evaluated", oof=oof, test=independent, reasons=reasons,
+        calibration=support,
+        oof_predictions=predictions, test_predictions=held,
+        fold_comparison=fitted["fold_comparison"], estimator=fitted["estimator"],
+        sklearn=fitted["sklearn"], request_sha256=fitted["request_sha256"],
+    )
+    if panel.export_model:
+        artifact = fitted["artifact"]
+        # Exclude test families and connected, unlabelled relatives during later acquisition.
+        for field, seen in artifact["seen"].items():
+            artifact["seen"][field] = sorted(set(seen) | {
+                getattr(s, field) for s in subjects if s.split != "train" or groups[s.sample_id] in train_groups
+            })
+        # Even without calibration, a test reference cannot be presented again
+        # as a fresh screening observation under a new geometry ID.
+        artifact["label_observation_sha256"] = sorted(
+            digest([r.label_evidence.artifact_sha256, r.label_evidence.observation_id])
+            for r in obs.values()
+        )
+        report.update(artifact=artifact, artifact_sha256=digest(artifact))
+    return report
+
+
+def fit_sparse_multiobjective(raw: JsonDict) -> JsonDict:
+    panel = SparseMultiobjective.model_validate(raw)
+    subjects = sorted(panel.subjects, key=lambda s: s.sample_id)
+    groups = _partition(subjects)
+    training = [s.sample_id for s in subjects if s.split == "train"]
+    order = {key: i for i, key in enumerate(sorted({groups[k] for k in training}))}
+    for key in sorted(set(groups.values()) - order.keys()):
+        order[key] = len(order)
+    folds = {sid: order[group] for sid, group in groups.items()}
+    features, vectors, spec = _descriptors(panel, subjects)
+    labels = _observations(panel, groups)
+    layers = {
+        layer.key: _evaluate(panel, layer, subjects, features, vectors, spec, labels, groups, folds)
+        for layer in sorted(panel.layers, key=lambda x: x.key)
+    }
+    keys = sorted(panel.objectives)
+    complete, missing, held, calibration = [], [], [], []
+    for s in subjects:
+        sid = s.sample_id
+        absent = [key for key in keys if sid not in labels[key]]
+        if s.split == "calibration":
+            calibration.append(sid)
+        elif s.split == "test":
+            held.append(sid)
+        elif absent:
+            missing.append(dict(sample_id=sid, missing_layers=absent))
+        else:
+            complete.append(sid)
+    scores = [
+        [labels[k][sid].label * (1 if panel.objectives[k] == "minimize" else -1) for k in keys]
+        for sid in complete
+    ]
+    blocked = {k: layers[k]["reasons"] for k in keys if layers[k]["reasons"]}
+    panel_reasons = [] if complete else ["no_complete_measured_subject"]
+    # Two tests per layer can still refer to entirely different subjects.
+    joint_test = [sid for sid in held if all(sid in labels[k] for k in keys)]
+    joint_groups = len({groups[sid] for sid in joint_test})
+    if joint_groups < 2:
+        panel_reasons.append("insufficient_joint_test_groups")
+    rank: Callable[[list[str], list[list[float]]], dict[str, int]] = _pareto_ranks
+    result = dict(
+        method="sparse_multiobjective_v1", seed=panel.seed, trees=panel.trees,
+        features=features, groups=groups, folds={k: folds[k] for k in training},
+        test_subjects=held, calibration_subjects=calibration, layers=layers,
+        joint_test=dict(complete_subjects=joint_test, independent_groups=joint_groups),
+        subject_sha256=digest([dict(s.model_dump(), values=vectors[s.sample_id]) for s in subjects]),
+        fitted_layers=[k for k, layer in layers.items() if layer["status"] == "evaluated"],
+        observation_count=sum(len(v) for v in labels.values()),
+        objectives=panel.objectives, observed_pareto_ranks=rank(complete, scores),
+        needs_labels=missing, expansion=dict(
+            decision="hold" if blocked or panel_reasons else "review",
+            reasons=blocked, panel_reasons=panel_reasons,
+            calibration={k: layers[k].get("calibration", {}).get("status", "not_evaluable") for k in keys},
+            generalization_verified=False,
+        ),
+        scope="Shared family leave-one-out. Only measured training labels enter ranks. "
+              "Fold-local median and standardized ridge (alpha=1). Sources declared, not reread.",
+    )
+    return dict(result, receipt_sha256=digest(result))
