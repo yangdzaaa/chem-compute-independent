@@ -365,7 +365,7 @@ def _rolling(
         raise ValueError("incomplete production or pending tail")
 
 
-def _identity(path):
+def _identity(path: str | Path) -> list[str | int]:
     p = Path(path).resolve()
     stat = p.stat()
     return [

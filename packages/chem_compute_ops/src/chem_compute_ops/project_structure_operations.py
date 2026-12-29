@@ -57,6 +57,27 @@ def conversion(files: Any, path: str, request: Mapping[str, Any], engine: str | 
         "target_format": request.get("target_format"),
     }
     if lineage:
+        last = lineage["steps"][-1]
+        pair = last.get("interface_pair")
+        if pair and result["target_format"] in {"extxyz", "xyz", "vasp"}:
+            mapping = result["structure"]["metadata"]["site_id_mapping"]
+            params = last["parameters"]
+            anchors = params.get("binding_site_ids", [])
+            if params.get("binding_site_id") is not None:
+                anchors = [params["binding_site_id"]]
+            # Candidate IDs precede serialization. A reopened file derives
+            # new IDs from its bytes, so persist both ends of the join.
+            lineage["interface_export"] = {
+                "output_sha256": hashlib.sha256(result["content"]).hexdigest(),
+                "binding_site_id": mapping[pair["binding_site_id"]],
+                "substrate_site_ids": [mapping[site] for site in anchors],
+                "adsorbate_site_ids": [
+                    mapping[row["target_site_ids"][0]] for row in last["adsorbate_site_mapping"]
+                ],
+                "placement_replayed_without_edits": "final_edit" not in lineage,
+            }
+            if "final_edit" in lineage:
+                lineage["warnings"].append("interface_pose_requires_recheck_after_edit")
         result["requires_regeneration"] = sorted(set(
             result.get("requires_regeneration", []) + lineage.get("requires_regeneration", [])
         ))

@@ -375,6 +375,8 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
         result["status"] = "invalid"
     if "candidate_manifest_path" in arguments:
         result["atom_identity_map_sha256"] = arguments["_candidate_map_sha256"]
+        if arguments.get("_directed_site"):
+            result["directed_site"] = arguments["_directed_site"]
     return result
 
 

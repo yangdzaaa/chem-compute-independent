@@ -1,0 +1,333 @@
+"""Local coordinates are independent of global slab axes and chemical labels."""
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+from _mcp_test_helpers import import_structure_server
+from chem_compute_core.project_scientific import ScientificEditError, structure_dto
+from chem_compute_core.project_structure_candidates import (
+    geometry_from_source,
+    preview_structure_candidate,
+)
+
+
+def example():
+    def dto(symbols, xyz, periodic):
+        return structure_dto(
+            engine="structure",
+            path="example.extxyz",
+            content=str(xyz).encode(),
+            format="extxyz",
+            symbols=symbols,
+            positions=xyz,
+            cell=(np.diag([10.0, 12.0, 15.0]) if periodic else np.zeros((3, 3))).tolist(),
+            pbc=[periodic, False, False],
+        )
+
+    parent = dto(
+        ["C", "C", "C", "N"],
+        [[9.5, 6.0, 4.0], [0.5, 6.0, 4.0], [9.5, 6.0, 5.0], [9.5, 5.0, 4.0]],
+        True,
+    )
+    ids = parent["site_ids"]
+    parent["constraints"] = [{"site_id": ids[-1], "basis": "fractional", "mask": [True] * 3}]
+    ads = dto(["C", "N", "N"], [[0.0, 0.0, 0.0], [1.0, 0.0, 1.0], [-1.0, 0.0, 1.0]], False)
+    return parent, dict(
+        height_reference="local_site",
+        height=2.0,
+        molecule_index=0,
+        binding_site_ids=ids[:2],
+        frame_site_ids=ids[:3],
+        outward_hint=[0, 1, 0],
+        molecule_axis=[0, 0, 1],
+        molecule_tangent=[1, 0, 0],
+        direction="surface_normal",
+        adsorbate_geometry=geometry_from_source(ads),
+    )
+
+
+def test_rigid_tube_sidewall_and_duplicate_pose():
+    parent, opts = example()
+
+    def pose(angle):
+        return preview_structure_candidate(
+            parent, None, "adsorbate", dict(opts, azimuth_degrees=angle)
+        )
+
+    a = pose(0)
+    b = pose(90)
+    np.testing.assert_allclose(a["geometry"]["positions"][4:], [[10, 8, 4], [11, 9, 4], [9, 9, 4]])
+    np.testing.assert_allclose(b["geometry"]["positions"][4:], [[10, 8, 4], [10, 9, 3], [10, 9, 5]])
+    assert b["geometry"]["constraints"] == parent["constraints"]
+    assert b["geometry"]["site_ids"][:4] == parent["site_ids"]
+    assert set(b["geometry"]["site_ids"][4:]).isdisjoint(parent["site_ids"])
+    pair = a["lineage"]["interface_pair"]
+    assert pair["binding_site_id"] == a["geometry"]["site_ids"][4]
+    assert pair["pose_sha256"] == pose(180)["lineage"]["interface_pair"]["pose_sha256"]
+    assert pair["pose_sha256"] != b["lineage"]["interface_pair"]["pose_sha256"]
+    assert pair["bare_geometry_sha256"] == b["lineage"]["interface_pair"]["bare_geometry_sha256"]
+
+
+def test_image_clash_keeps_shift_and_excludes_intramolecular_contacts():
+    parent, opts = example()
+    opts["adsorbate_geometry"]["positions"][1] = [9.9, 0.0, 0.0]
+    opts["adsorbate_geometry"]["positions"][2] = [0.3, 0.0, 0.0]
+    a = preview_structure_candidate(parent, None, "adsorbate", opts)
+    images = a["contact_report"]["periodic_image"]
+    assert images["too_close_count"] == 2
+    assert images["nearest_pair"]["distance"] == pytest.approx(0.1)
+    assert images["nearest_pair"]["periodic_shift"] == [-1, 0, 0]
+    assert "adsorbate_periodic_image_contacts_below_display_screening_threshold" in a["warnings"]
+
+
+@pytest.mark.parametrize(
+    "changes,reason",
+    [
+        ({"outward_hint": [1, 0, 0]}, "outward_hint"),
+        ({"molecule_tangent": [0, 0, 2]}, "tangent"),
+        ({"height_reference": "site_centroid"}, "require_local"),
+        ({"position_xy": [0, 0]}, "local_site"),
+    ],
+)
+def test_ambiguous_input_rejected(changes, reason):
+    parent, opts = example()
+    with pytest.raises(ScientificEditError, match=reason):
+        preview_structure_candidate(parent, None, "adsorbate", opts | changes)
+
+
+@pytest.mark.parametrize(
+    "field,wrong",
+    [
+        ("binding_poscar_index", 2),
+        ("source_site_indices", [1]),
+        ("site_centroid_angstrom", [6, 3, 4]),
+        ("binding_position_angstrom", [6, 3, 5.8]),
+        ("height_angstrom", 4.0),
+        ("source_site_indices", [False]),
+        ("site_type", "bridge"),
+        ("height_reference", "xyz_origin_above_max_z"),
+    ],
+)
+def test_wrong_directed_site_metadata_cannot_relabel_same_element(tmp_path, field, wrong):
+    from test_structure_endpoint_mapping import _inputs
+
+    server = import_structure_server()
+    model = server.structure_build_adsorption_sites(_inputs(tmp_path))
+    manifest = Path(model["manifest_path"])
+    data = json.loads(manifest.read_text())
+    args = dict(
+        structure_path=model["candidates"][0]["path"], candidate_manifest_path=str(manifest)
+    )
+    candidate = data["candidates"][0]
+    if field == "site_type":
+        candidate[field] = wrong
+    else:
+        candidate["placement"][field] = wrong
+    manifest.write_text(json.dumps(data))
+    rejected = server.structure_adsorption_preflight(args)
+    assert rejected["status"] == "invalid"
+    assert "candidate_placement" in str(rejected["problems"])
+    manifest.write_text(json.dumps(model))
+    good = server.structure_adsorption_preflight(args)
+    assert good["directed_site"]["binding_index"] == 3
+    assert good["directed_site"]["substrate_indices"] == [0]
+    assert (
+        good["directed_site"]["bare_sha256"] == model["candidates"][0]["lineage"]["parent_refs"][0]
+    )
+
+
+def test_directed_identity_skill_mcp(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, skill_example
+    from jsonschema import validate
+    from test_structure_directed_adsorption import directed_inputs, structure_stdio
+
+    request = directed_inputs(tmp_path)
+    tool = "structure_adsorption_preflight"
+    params = skill_example(
+        "chem-scientific-modeling", tool, case="directed_identity", reference="interface-poses.md"
+    )
+    params = {key: str(tmp_path / path) for key, path in params.items()}
+    with structure_stdio(tmp_path, request["tool"], tool) as (server, schemas):
+        built = call_mcp_tool(server, "chem_compute_call_tool", request, 4)["result"]
+        assert built["candidates"][0]["path"] == params["structure_path"]
+        validate(params, schemas[tool])
+        check = dict(server="structure", tool=tool, arguments=params)
+        result = call_mcp_tool(server, "chem_compute_call_tool", check, 5)["result"]
+        assert result["directed_site"]["binding_index"] == 5
+        assert result["directed_site"]["substrate_indices"] == [1, 2]
+        assert not built["can_promote_to_success"]
+        assert result["status"] == "review"
+        assert "adsorbate_bond_pairs_not_provided" in result["review_reasons"]
+        manifest = Path(params["candidate_manifest_path"])
+        data = json.loads(manifest.read_bytes())
+        data["candidates"][0]["placement"]["source_site_indices"] = [0, 2]
+        manifest.write_text(json.dumps(data))
+        invalid = call_mcp_tool(server, "chem_compute_call_tool", check, 6)["result"]
+        assert invalid["status"] == "invalid"
+        assert "candidate_placement_mapping_mismatch" in str(invalid["problems"])
+
+
+@pytest.mark.parametrize("col,reason", [(4.5, "ambiguous"), (9.5, "collinear")])
+def test_facet_rejects_half_cell_and_coincident_neighbor(col, reason):
+    parent, opts = example()
+    parent["positions"][1][0] = col
+    with pytest.raises(ScientificEditError, match=reason):
+        preview_structure_candidate(parent, None, "adsorbate", opts)
+
+
+def test_very_skew_and_partial_cell_use_shortest_periodic_vector():
+    from chem_compute_core.project_structure_surface import local_displacements
+
+    cell = [[3, 0, 0], [300, 4, 0], [500, 100, 15]]
+    raw = np.array([[299.75, 4.1, 3.0]])
+    expected = [[-0.25, 0.1, 3.0]]
+    np.testing.assert_allclose(local_displacements(raw, cell, [True, True, False]), expected)
+    np.testing.assert_allclose(local_displacements(raw, cell, [True, True, True]), expected)
+    np.testing.assert_allclose(
+        local_displacements(raw, cell, [True, False, False]), [[-0.25, 4.1, 3.0]]
+    )
+
+
+def test_height_must_not_wrap_to_opposite_side():
+    parent, opts = example()
+    parent["pbc"] = [True, True, False]
+    with pytest.raises(ScientificEditError, match="height_crosses"):
+        preview_structure_candidate(parent, None, "adsorbate", dict(opts, height=7.0))
+
+
+def test_local_site_atom_needs_no_artificial_molecular_axes():
+    parent, opts = example()
+    opts["adsorbate_geometry"] = geometry_from_source(
+        structure_dto(
+            engine="structure",
+            path="atom.xyz",
+            format="xyz",
+            content=b"atom",
+            symbols=["N"],
+            positions=[[5.0, 4.0, 3.0]],
+            cell=[[0.0, 0.0, 0.0]] * 3,
+            pbc=[False] * 3,
+        )
+    )
+    for field in ("molecule_tangent", "molecule_axis", "direction"):
+        del opts[field]
+    atom = preview_structure_candidate(parent, None, "adsorbate", opts)
+    assert atom["geometry"]["positions"][-1] == pytest.approx([10, 8, 4])
+    assert atom["lineage"]["parameters"]["orientation"]["mode"] == "preserve_supplied_geometry"
+    with pytest.raises(ScientificEditError, match="molecule_axis"):
+        preview_structure_candidate(parent, None, "adsorbate", opts | dict(azimuth_degrees=90))
+
+
+def test_distinct_local_sources_cannot_create_ambiguous_trajectory_ids():
+    parent, opts = example()
+    parent["metadata"]["site_properties"] = {"atom_id": [0, 1, 2, 3]}
+    opts["adsorbate_geometry"]["site_properties"] = {"atom_id": [0, 1, 2]}
+    with pytest.raises(ScientificEditError, match="atom_id"):
+        preview_structure_candidate(parent, None, "adsorbate", opts)
+    opts["adsorbate_geometry"]["site_properties"] = {"atom_id": [4, 5, 6]}
+    restored = preview_structure_candidate(parent, None, "adsorbate", opts)
+    assert restored["geometry"]["site_properties"]["atom_id"] == list(range(7))
+
+
+def test_mapped_endpoint_resolves_site_slip_with_common_drift_and_reordering(tmp_path):
+    from ase.io import read, write
+    from test_modeling_offline_handoffs import _example
+    from test_structure_endpoint_mapping import _inputs
+
+    server = import_structure_server()
+    model = server.structure_build_adsorption_sites(_inputs(tmp_path, free=True))
+    path = model["candidates"][0]["path"]
+    target = read(path, format="vasp")[[0, 1, 3, 2, 4]]
+    target.positions += [11.9, 0.0, 0.1]
+    target.positions[[2, 4]] += [3.0, 0.0, 0.2]
+    target.wrap()
+    current = tmp_path / "CONTCAR"
+    write(current, target, format="vasp")
+    check = server.structure_adsorption_preflight(
+        dict(
+            structure_path=str(current),
+            candidate_manifest_path=model["manifest_path"],
+            reference={"path": path, "target_indices": [0, 1, 3, 2, 4]},
+            adsorption=_example("structure_adsorption_batch_preflight", "oh_endpoints", tmp_path)[
+                "adsorption"
+            ],
+        )
+    )
+    assert check["status"] == "review" and not check["problems"]
+    assert check["endpoint_identity"]["retain_original_label"] is False
+    site = check["directed_site"]
+    assert site["binding_index"] == 2
+    assert site["substrate_indices"] == [0]
+    motion = site["motion"]
+    assert motion["tangential_slip_angstrom"] == pytest.approx(3.0)
+    assert motion["height_change_angstrom"] == pytest.approx(0.2)
+    assert motion["anchor_displacement_angstrom"] == pytest.approx([-0.1, 0, 0.1])
+    assert motion["scope"] == "endpoint_displacement_only"
+
+
+@pytest.mark.parametrize(
+    ("cell_changed", "reason"),
+    [(True, "cell_changed"), (False, "local_site_periodic_image_ambiguous")],
+)
+def test_ambiguous_endpoint_must_not_report_zero_motion(tmp_path, cell_changed, reason):
+    from ase.io import read, write
+    from test_modeling_offline_handoffs import _example
+    from test_structure_endpoint_mapping import _inputs
+
+    server = import_structure_server()
+    model = server.structure_build_adsorption_sites(_inputs(tmp_path, free=True))
+    path = model["candidates"][0]["path"]
+    target = read(path, format="vasp")
+    if cell_changed:
+        target.cell[0, 0] += 0.1
+    else:
+        target.positions[3:] += 0.5 * target.cell[0]
+    current = tmp_path / "CONTCAR"
+    write(current, target, format="vasp")
+    checked = server.structure_adsorption_preflight(
+        {
+            "structure_path": str(current),
+            "candidate_manifest_path": model["manifest_path"],
+            "reference": {"path": path, "target_indices": list(range(5))},
+            "adsorption": _example(
+                "structure_adsorption_batch_preflight", "oh_endpoints", tmp_path
+            )["adsorption"],
+        }
+    )
+    assert checked["directed_site"]["motion"] == {"status": "unavailable", "reason": reason}
+
+
+def test_second_placement_retains_first_adsorbate_and_localizes_cross_coverage_overlap():
+    parent, opts = example()
+    first = preview_structure_candidate(parent, None, "adsorbate", opts)
+    covered = preview_structure_candidate(parent, first["geometry"], "adsorbate", opts)
+    pair = covered["lineage"]["interface_pair"]
+    assert pair["bare_geometry_sha256"] == first["lineage"]["candidate_sha256"]
+    assert pair["binding_index"] == 7
+    assert covered["geometry"]["site_ids"][:7] == first["geometry"]["site_ids"]
+    assert len(set(covered["geometry"]["site_ids"])) == 10
+    clashes = covered["contact_report"]["too_close_contacts"]
+    assert len(clashes) == 3
+    assert {r["source_site_id"] for r in clashes} == set(first["geometry"]["site_ids"][4:])
+    assert not covered["contact_report"]["scientific_qualification_passed"]
+
+
+def test_normal_and_azimuth_are_covariant_under_rigid_rotation():
+    from scipy.spatial.transform import Rotation
+
+    parent, opts = example()
+    opts["azimuth_degrees"] = -73.0
+    original = preview_structure_candidate(parent, None, "adsorbate", opts)
+    rotation = Rotation.from_rotvec([0.83, -1.4, 0.72])
+    for field in ("positions", "cell"):
+        parent[field] = rotation.apply(parent[field]).tolist()
+    opts["outward_hint"] = rotation.apply(opts["outward_hint"]).tolist()
+    rotated = preview_structure_candidate(parent, None, "adsorbate", opts)
+    np.testing.assert_allclose(
+        rotated["geometry"]["positions"],
+        rotation.apply(original["geometry"]["positions"]),
+        rtol=0,
+        atol=1e-11,
+    )
