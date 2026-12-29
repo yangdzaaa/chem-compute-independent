@@ -10,6 +10,7 @@ from chem_compute_core.contracts import ArtifactReceipt
 from chem_compute_core.local_engine_files import local_reference_path, verify_artifact_file
 from pydantic import Field, model_validator
 
+from chem_compute_ml.candidate_eligibility import QUALIFICATION_FIELDS, candidate_exclusion
 from chem_compute_ml.dataset_ops import DatasetSnapshot, _read_csv_rows, _stable_hash
 from chem_compute_ml.electrochemical_dataset import TARGET_COLUMN
 from chem_compute_ml.prediction_evaluation import (
@@ -178,6 +179,12 @@ class _CandidatePredictionRow(_EvaluationModel):
 
 class MlCandidatePredictionRecord(_CandidatePredictionRow):
     identity_refs: dict[str, str] = Field(min_length=1)
+    # A grouping column need not be a queue identity column. Keep the
+    # declared identity key exact for later duplicate checks.
+    parent_ref: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    # Carry the veto even when raw scores are copied without the receipt.
+    # Absence is not a verified-positive scientific claim.
+    eligible: Literal[False] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class MlKnownLabelExclusion(_EvaluationModel):
@@ -197,6 +204,7 @@ class MlCandidatePredictionReceipt(_EvaluationModel):
     ] = "chem_compute_ml.candidate_prediction_import.v1"
     request: MlCandidatePredictionRequest
     candidate_scores: tuple[MlCandidatePredictionRecord, ...]
+    eligibility_exclusions: dict[str, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
     source_refs: tuple[str, ...]
     receipt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     model_execution_verified: Literal[False] = False
@@ -215,17 +223,24 @@ class MlCandidatePredictionReceipt(_EvaluationModel):
             or (self.exclusions is not None) != selected
         ):
             raise ValueError("candidate receipt version and known-label exclusion mismatch")
+        if self.eligibility_exclusions.keys() != {
+            item.candidate_ref for item in self.candidate_scores if item.eligible is False
+        }:
+            raise ValueError("candidate eligibility exclusions must match raw prediction rows")
         return self
 
     @property
     def eligible_candidate_scores(self) -> tuple[MlCandidatePredictionRecord, ...]:
         excluded = {item.candidate_ref for item in self.exclusions or ()}
+        excluded.update(self.eligibility_exclusions)
         return tuple(item for item in self.candidate_scores if item.candidate_ref not in excluded)
 
     @property
     def benchmark_payload(self) -> dict[str, Any]:
         return {
             "benchmark_id": self.request.benchmark_id,
+            **({"eligibility_exclusions": dict(self.eligibility_exclusions)}
+               if self.eligibility_exclusions else {}),
             "metrics": dict(self.request.evaluation_receipt.metric_results),
             "candidate_scores": [
                 item.model_dump(mode="json") for item in self.eligible_candidate_scores
@@ -272,6 +287,12 @@ class MlCandidatePredictionBinding(_EvaluationModel):
     )
     model_execution_verified: Literal[False] = False
     uncertainty_calibrated: Literal[False] = False
+
+    @model_validator(mode="after")
+    def validate_eligibility(self) -> MlCandidatePredictionBinding:
+        if self.candidate.eligible is False or candidate_exclusion(self.candidate.identity_refs, csv=True):
+            raise ValueError("ineligible predictions cannot be bound to proposed tasks")
+        return self
 
 
 def _artifact_bytes(artifact: ArtifactReceipt, limit: int) -> bytes:
@@ -437,8 +458,15 @@ def import_ml_candidate_predictions(
     ):
         raise ValueError("candidate predictions must cover complete pool within budget")
     imported = {}
+    withheld: dict[str, str] = {}
     for raw in predictions:
-        item = _CandidatePredictionRow.model_validate(raw)
+        # Keep the strict numeric schema and the digest of the entire file.
+        # Qualification annotations cannot relax complete-pool validation.
+        if not isinstance(raw, dict):
+            raise ValueError("candidate prediction row must be an object")
+        item = _CandidatePredictionRow.model_validate(
+            {k: v for k, v in raw.items() if k not in QUALIFICATION_FIELDS}
+        )
         if item.candidate_ref not in pool or item.candidate_ref in imported:
             raise ValueError("candidate predictions must match unique pool candidates")
         row = pool[item.candidate_ref]
@@ -446,8 +474,16 @@ def import_ml_candidate_predictions(
             raise ValueError("candidate prediction input row hash mismatch")
         if request.label_identity_spec is not None:
             request.label_identity_spec.structures_for(row)
+        reason = candidate_exclusion(row, csv=True) or candidate_exclusion(raw)
+        identities = {key: row[key] for key in request.identity_columns}
+        parent = row.get("parent_ref")
+        if parent is not None and (not parent or parent != parent.strip()):
+            reason = reason or "unverified"
+        if reason:
+            withheld[item.candidate_ref] = reason
         imported[item.candidate_ref] = MlCandidatePredictionRecord(
-            **item.model_dump(), identity_refs={key: row[key] for key in request.identity_columns}
+            **item.model_dump(), identity_refs=identities, eligible=False if reason else None,
+            parent_ref=parent if "parent_ref" not in identities else None,
         )
     exclusions = (
         _known_label_exclusions(request, snapshot, pool, imported)
@@ -482,6 +518,7 @@ def import_ml_candidate_predictions(
         else "chem_compute_ml.candidate_prediction_import.v1",
         "request": request.model_dump(mode="json"),
         "candidate_scores": [imported[key].model_dump(mode="json") for key in sorted(imported)],
+        **({"eligibility_exclusions": withheld} if withheld else {}),
         "source_refs": refs,
         "model_execution_verified": False,
         "uncertainty_calibrated": False,
