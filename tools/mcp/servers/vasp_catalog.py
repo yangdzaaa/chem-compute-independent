@@ -18,6 +18,23 @@ from servers.vasp_submission_materialization import tools as vasp_submission_mat
 from servers.vasp_submission_outputs import tools as vasp_submission_output_tools
 
 
+def _expected_moments_schema() -> JsonDict:
+    return {
+        "type": "array", "items": {"type": "number"}, "minItems": 1,
+        "description": "Selected candidate moments_mu_b in POSCAR order. Check collinear ISPIN=2 and the initial MAGMOM values, not final magnetization.",
+    }
+
+
+def _periodic_boundary_schema() -> JsonDict:
+    return {
+        "type": "array",
+        "items": {"type": "boolean"},
+        "minItems": 3,
+        "maxItems": 3,
+        "description": "Physical periodicity along lattice vectors a,b,c. False requires one unshifted point. POSCAR alone does not declare this.",
+    }
+
+
 def _magnetic_axis_review_schema() -> JsonDict:
     return {
         "type": "object", "additionalProperties": False,
@@ -220,6 +237,8 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                 {
                     "workdir": {"type": "string"},
                     "compact": {"type": "boolean", "default": True, "description": "Omit per-atom POSCAR arrays after validation. Set false for full arrays."},
+                    "periodic_boundary_flags": _periodic_boundary_schema(),
+                    "expected_collinear_moments_mu_b": _expected_moments_schema(),
                     "expected_kpoints": {
                         "type": "object",
                         "description": "Verify an automatic Gamma or Monkhorst mesh, centering and shift using the same expectation as vasp_input_bundle_compile.",
@@ -1756,6 +1775,15 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     "target": {"type": "string"},
                     "task_family": {"type": "string"},
                     "system_type": {"type": "string"},
+                    "periodic_boundary_flags": _periodic_boundary_schema(),
+                    "maximum_reciprocal_spacing_inv_angstrom": {
+                        "oneOf": [
+                            {"type": "number", "exclusiveMinimum": 0},
+                            {"type": "array", "minItems": 3, "maxItems": 3,
+                             "items": {"type": ["number", "null"], "exclusiveMinimum": 0}},
+                        ],
+                        "description": "Periodic spacing in inverse angstrom including 2*pi. Scalar or [a,b,c] limits with null on vacuum axes.",
+                    },
                     "structure_path": {
                         "type": "string",
                         "description": "Relative to workdir. Remote selection must be POSCAR, CONTCAR, *.vasp or *.poscar in workdir. Omit for POSCAR.",
@@ -1773,11 +1801,28 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     },
                     "magnetic_order": {
                         "type": "object",
-                        "description": "Enumerate Wyckoff candidates, inherit bulk moments by site mapping, or propagate AFM from bulk pair distances. These are collinear seeds. SOC candidates omit INCAR overrides and require explicit vectors.",
+                        "description": "Specify site_groups, enumerate Wyckoff candidates, inherit mapped bulk moments or propagate AFM from bulk distances. These are collinear seeds. SOC candidates omit INCAR overrides and require explicit vectors.",
                         "properties": {
                             "mode": {
                                 "type": "string",
-                                "enum": ["wyckoff", "inherit_bulk", "distance_afm"],
+                                "enum": ["wyckoff", "inherit_bulk", "distance_afm", "site_groups"],
+                            },
+                            "site_groups": {
+                                "type": "array", "minItems": 1, "maxItems": 16,
+                                "description": "Disjoint collinear spin groups in zero-based POSCAR order. Other sites start at zero.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "symbol": {"type": "string", "minLength": 1},
+                                        "indices": {
+                                            "type": "array", "minItems": 1, "uniqueItems": True,
+                                            "items": {"type": "integer", "minimum": 0},
+                                        },
+                                        "moment_mu_b": {"type": "number", "exclusiveMinimum": 0},
+                                    },
+                                    "required": ["symbol", "indices", "moment_mu_b"],
+                                    "additionalProperties": False,
+                                },
                             },
                             "group_moments": {
                                 "type": "object",
@@ -1892,6 +1937,8 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                         "description": "Local library of <potential>/POTCAR files. Assemble in POSCAR order using the declared potential_family and optional potential_mapping.",
                     },
                     "kpoints_strategy": {"type": "string"},
+                    "periodic_boundary_flags": _periodic_boundary_schema(),
+                    "expected_collinear_moments_mu_b": _expected_moments_schema(),
                     "shift": {
                         "type": "array",
                         "items": {"type": "number"},
@@ -1994,9 +2041,10 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_kpoints_plan",
-            description="Render a VASP KPOINTS plan for gamma, Monkhorst, line-mode band path, or slab 2D mesh.",
+            description="Render a VASP KPOINTS plan for gamma, Monkhorst, line-mode, slab-2d, or wire-1d (requires periodic_boundary_flags).",
             input_schema=object_schema(
                 {
+                    "periodic_boundary_flags": _periodic_boundary_schema(),
                     "strategy": {"type": "string"},
                     "mesh": {"type": "array", "items": {"type": "integer"}},
                     "shift": {"type": "array", "items": {"type": "number"}},

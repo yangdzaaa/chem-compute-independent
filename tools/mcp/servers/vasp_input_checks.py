@@ -12,6 +12,7 @@ from chem_compute_vasp.calculation_analysis import incar_values
 from chem_compute_vasp.input_validation import parse_potcar_metadata as parse_potcar_metadata
 from chem_compute_vasp.input_validation import parse_potcar_metadata_bytes
 from chem_compute_vasp.magnetic_seeds import magmom_blocker
+from chem_compute_vasp.periodic_sampling import boundary_geometry, grid_problems, periodic_flags
 from chem_compute_vasp.text_output import parse_poscar_summary_text
 from chem_mcp_shared import JsonDict, normalize_remote_target, optional_string
 
@@ -151,14 +152,38 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
                 grid = observed_kpoints_mesh(kpoints)
             except (IndexError, TypeError, ValueError):
                 problems.append("kpoints_mesh_invalid")
+    flags = periodic_flags(arguments.get("periodic_boundary_flags"))
+    if flags is not None and not all(flags):
+        if grid is None or not grid.get("mesh") or not grid.get("shift"):
+            problems.append("periodic_boundary_requires_verifiable_mesh")
+        else:
+            problems.extend(grid_problems(flags, grid["mesh"], grid["shift"]))
     structure_summary = None
     poscar = None
     if "POSCAR" in raw:
         text = raw["POSCAR"].decode("utf-8", errors="replace")
         poscar = parse_poscar_summary_text(text)
         structure_summary = parse_poscar(files["POSCAR"], text=text)
-        if poscar and incar and (blocker := magmom_blocker(incar, poscar["atom_count"])):
-            problems.append(blocker)
+        if flags is not None and structure_summary.get("parseable"):
+            structure_summary["vacuum_thickness"] = None
+            try:
+                geometry = boundary_geometry(
+                    structure_summary["lattice"], structure_summary["fractional"], flags,
+                )
+                structure_summary["boundary"] = geometry
+                if sum(flags) == 2:
+                    normal = flags.index(False)
+                    structure_summary["surface_lattice_index_1based"] = normal + 1
+                    structure_summary["vacuum_thickness"] = geometry["largest_gap_angstrom"][normal]
+                    if not geometry["unique_largest_gap"][normal]:
+                        warnings.append("ambiguous_periodic_gap_review_layer_origin")
+                    if incar and incar.get("IDIPOL"):
+                        if incar["IDIPOL"] != str(normal + 1):
+                            warnings.append("idipol_differs_from_declared_slab_normal")
+                        if not geometry["normal_aligned"][normal]:
+                            warnings.append("tilted_vacuum_vector_requires_dipole_review")
+            except ValueError as exc:
+                problems.append(str(exc))
         problems.extend(str(problem) for problem in structure_summary.get("problems") or [])
         selective_policy = arguments.get("selective_dynamics_policy")
         if selective_policy is not None:
@@ -175,6 +200,16 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
                 problems.extend(policy_audit.get("blockers") or [])
             except (OSError, TypeError, ValueError):
                 problems.append("selective_dynamics_policy_poscar_invalid")
+    expected_moments = arguments.get("expected_collinear_moments_mu_b")
+    moment_issue = None
+    if poscar and incar:
+        moment_issue = magmom_blocker(
+            incar, poscar["atom_count"], expected_collinear=expected_moments,
+        )
+    elif expected_moments is not None:
+        moment_issue = "expected_magmom_requires_structure_and_incar"
+    if moment_issue:
+        problems.append(moment_issue)
     remote_file_metadata = arguments.get("remote_file_metadata")
     if missing and isinstance(remote_file_metadata, dict):
         missing = [
@@ -229,6 +264,7 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
         for key in ("cartesian", "fractional", "selective_flags", "atom_symbols"):
             structure_summary.pop(key, None)
     controls = {
+        "MAGMOM", "LDIPOL", "IDIPOL",
         "ENCUT", "EDIFF", "EDIFFG", "NELM", "NSW", "IBRION", "ISIF", "ISMEAR", "SIGMA",
         "ISPIN", "LNONCOLLINEAR", "LSORBIT", "LDAU", "GGA", "METAGGA", "IVDW", "NELECT",
         "ALGO", "PREC", "POTIM", "KPAR", "NCORE", "ISTART", "ICHARG", "LCHARG", "LWAVE",
@@ -242,6 +278,8 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
         },
         "structure": structure_summary,
         "input_settings": {
+            "periodic_boundary_flags": flags,
+            "collinear_seed_matches": None if expected_moments is None else moment_issue is None,
             "incar": {k: v for k, v in incar.items() if k in controls} if incar is not None else None,
             "kpoints": grid,
             "kpoints_check": comparison,
@@ -303,6 +341,7 @@ def vasp_kpoints_plan(arguments: JsonDict) -> JsonDict:
         "monkhorst",
         "monkhorst-pack",
         "mp",
+        "wire-1d",
         "slab-2d",
         "slab",
         "2d",
@@ -310,9 +349,21 @@ def vasp_kpoints_plan(arguments: JsonDict) -> JsonDict:
         problems.append("unsupported_kpoints_strategy")
     if strategy == "gamma-only" and (mesh != [1, 1, 1] or any(shift)):
         problems.append("gamma_only_requires_1x1x1_zero_shift_use_gamma_for_mesh")
-    if strategy in {"slab-2d", "slab", "2d"} and mesh and shift and (mesh[2] != 1 or shift[2] != 0):
+    flags = periodic_flags(arguments.get("periodic_boundary_flags"))
+    if strategy == "wire-1d" and (flags is None or sum(flags) != 1):
+        problems.append("wire_requires_one_declared_periodic_axis")
+    if flags is not None:
+        if strategy in {"slab-2d", "slab", "2d"} and sum(flags) != 2:
+            problems.append("slab_requires_two_periodic_axes")
+        if strategy in {"line", "line-mode", "band"} and not all(flags):
+            problems.append("low_dimensional_line_path_requires_periodic_axis_review")
+        elif mesh and shift:
+            problems.extend(grid_problems(flags, mesh, shift))
+    elif strategy in {"slab-2d", "slab", "2d"} and mesh and shift and (mesh[2] != 1 or shift[2] != 0):
         problems.append("slab_requires_nz_1_and_zero_z_shift")
     requested = {"requested_mesh": arguments.get("mesh"), "requested_shift": arguments.get("shift")}
+    if flags is not None:
+        requested["periodic_boundary_flags"] = flags
     if problems:
         return {
             **requested,

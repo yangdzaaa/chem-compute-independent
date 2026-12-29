@@ -6,15 +6,16 @@ import hashlib
 import math
 from pathlib import Path, PurePosixPath
 
-from chem_compute_vasp.input_compile import slab_vacuum_gap_angstrom
 from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
 from chem_compute_vasp.magnetic_seeds import (
     element_table_magmom,
     inherit_collinear_moments,
     propagate_bulk_afm_candidate,
+    site_group_candidates,
     wyckoff_magnetic_candidates,
 )
 from chem_compute_vasp.modeling.adsorbate_vibration import adsorbate_vibration_policy
+from chem_compute_vasp.periodic_sampling import boundary_geometry, periodic_flags, sampling_mesh
 from chem_mcp_shared import JsonDict, normalize_remote_target, optional_string
 
 from servers.vasp_incar_profiles import INCAR_PROFILE_DEFAULTS, VASP_TASK_FAMILY_MATRIX
@@ -126,7 +127,8 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         return result
 
     workdir = Path(source_workdir).resolve()
-    family = normalize_task_family(str(arguments.get("task_family") or "relax"))
+    requested_family = str(arguments.get("task_family") or "relax")
+    family = normalize_task_family(requested_family)
     if family not in VASP_TASK_FAMILY_MATRIX:
         return {
             "status": "BLOCK",
@@ -144,7 +146,7 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         content = structure_path.read_bytes()
     except OSError:
         content = None
-    poscar = {"parseable": False}
+    poscar: JsonDict = {"parseable": False}
     if content is not None:
         poscar = load_vasp_audit_utils_module().parse_poscar(
             structure_path, text=content.decode("utf-8", errors="replace")
@@ -155,15 +157,53 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
     if not poscar.get("parseable"):
         blockers.append("structure_not_parseable")
     surface_axis = (optional_string(arguments.get("surface_axis")) or "z").lower()
-    if surface_axis not in {"x", "y", "z"}:
+    axis_valid = surface_axis in {"x", "y", "z"}
+    if not axis_valid:
         warnings.append(f"unsupported_surface_axis:{surface_axis}")
         surface_axis = "z"
-    assumptions.append("structure_axis_inferred_from_poscar")
     system_type = optional_string(arguments.get("system_type")) or infer_vasp_recommend_system_type(
         family
     )
     method_profile = optional_string(arguments.get("method_profile")) or normalize_profile(family)
     structure_summary = vasp_recommend_structure_summary(poscar, surface_axis)
+    boundary: JsonDict = {}
+    flags = periodic_flags(arguments.get("periodic_boundary_flags"))
+    if poscar.get("parseable"):
+        try:
+            boundary = boundary_geometry(poscar["lattice"], poscar["fractional"], flags)
+        except ValueError as exc:
+            blockers.append(str(exc))
+    if flags is None:
+        assumptions.append("structure_axis_inferred_from_poscar")
+        warnings.append("poscar_does_not_declare_physical_periodicity")
+    legacy_axis = flags is None and bool(arguments.get("surface_axis")) and (
+        family in {"slab", "adsorption"} or system_type.startswith("slab")
+    )
+    if legacy_axis and axis_valid and boundary:
+        flags = _cartesian_slab_flags(poscar["lattice"], surface_axis)
+    if boundary and not legacy_axis:
+        candidate_flags: list[bool] = boundary["candidate_flags"]
+        if flags is not None and flags != candidate_flags:
+            warnings.append("declared_periodicity_differs_from_gap_hint_check_vacuum_and_model")
+        if flags is None:
+            kind = system_type.lower()
+            if kind in {"bulk", "crystal", "3d"}:
+                candidate_flags = [True] * 3
+            elif kind in {"isolated", "molecule", "0d"}:
+                candidate_flags = [False] * 3
+            flags = candidate_flags
+            assumptions.append("provisional_sampling_only_confirm_lattice_periodicity")
+        if not arguments.get("system_type") and boundary["source"] == "explicit":
+            system_type = ("molecule", "wire-1d", "slab_adsorbate" if family == "adsorption"
+                           else "slab", "bulk")[sum(flags)]
+        elif not arguments.get("system_type"):
+            system_type = "unconfirmed"
+        if arguments.get("surface_axis") and boundary["source"] == "explicit":
+            warnings.append("periodic_boundary_flags_take_precedence_over_cartesian_surface_axis")
+        # Legacy extrema refer to a Cartesian projection, not to a lattice direction.
+        structure_summary["cartesian_projection_axis"] = surface_axis
+        structure_summary["surface_axis"] = None
+    structure_summary["boundary"] = boundary
     atom_indices_index_base = arguments.get("atom_indices_index_base")
     selective = vasp_recommend_selective_dynamics(
         poscar,
@@ -176,16 +216,34 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
             1 if atom_indices_index_base is None else int(atom_indices_index_base)
         ),
         fixed_layer_count=int(arguments.get("fixed_layer_count") or 1),
+        boundary=boundary,
+        legacy_axis=legacy_axis and flags is not None,
     )
     warnings.extend(selective["warnings"])
     assumptions.extend(selective["assumptions"])
     recommendation = {
         "selective_dynamics": selective["recommendation"],
         "incar": vasp_recommend_incar_settings(family, method_profile, system_type),
-        "kpoints": vasp_recommend_kpoints_settings(family, system_type),
+        "kpoints": vasp_recommend_kpoints_settings(
+            family, system_type, dos_mesh=requested_family.strip().lower() == "dos",
+        ),
     }
-    if recommendation["kpoints"]["strategy"] == "slab-2d":
-        _align_surface_settings(poscar, structure_summary, recommendation, warnings)
+    if legacy_axis and flags is None:
+        warnings.append("surface_normal_requires_lattice_review")
+        structure_summary["vacuum_thickness"] = None
+        recommendation["kpoints"].update(
+            mesh=None, reason="Identify the two surface lattice vectors before choosing the mesh.",
+        )
+        recommendation["incar"].pop("IDIPOL", None)
+        recommendation["incar"].pop("LDIPOL", None)
+    if boundary and flags is not None:
+        try:
+            _apply_sampling(
+                structure_summary, recommendation, flags, warnings,
+                arguments.get("maximum_reciprocal_spacing_inv_angstrom"),
+            )
+        except ValueError as exc:
+            blockers.append(str(exc))
     if arguments.get("include_element_magmom") is True and poscar.get("parseable"):
         seed = element_table_magmom(structure_summary["symbols"], structure_summary["counts"])
         if seed["status"] == "candidate" and family != "soc_magnetism":
@@ -195,7 +253,9 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
                 seed = {**seed, "status": "collinear_candidate_only"}
             recommendation["element_magmom"] = seed
     if isinstance(magnetic_order := arguments.get("magnetic_order"), dict):
-        order = _recommend_magnetic_order(structure_path, magnetic_order)
+        order = _recommend_magnetic_order(structure_path, magnetic_order, poscar)
+        if order.get("status") == "unavailable":
+            warnings.append("magnetic_order_unavailable_review_site_mapping")
         if family == "soc_magnetism" and order.get("candidates"):
             for candidate in order["candidates"]:
                 candidate.pop("incar_overrides", None)
@@ -213,6 +273,10 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
             max_distance=float(arguments.get("slab_match_distance_angstrom") or 0.5),
         )
     status = "BLOCK" if blockers else "REVIEW"
+    digest = hashlib.sha256(content).hexdigest() if content is not None else None
+    preview = None
+    if not blockers and boundary.get("periodic_boundary_flags") is not None:
+        preview = _sampling_preview(recommendation, family, digest)
     return {
         "status": status,
         "tool": "vasp_recommend_task_settings",
@@ -222,7 +286,7 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         "system_type": system_type,
         "method_profile": method_profile,
         "structure_path": str(structure_path),
-        "structure_sha256": hashlib.sha256(content).hexdigest() if content is not None else None,
+        "structure_sha256": digest,
         "structure_summary": structure_summary,
         "recommendation": recommendation,
         "evidence_mode": optional_string(arguments.get("evidence_mode"))
@@ -234,6 +298,7 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         "application_plan": {
             "writes_files": False,
             "preview_tool": "vasp_input_bundle_compile" if not blockers else None,
+            "preview_parameters": preview,
             "requires_explicit_user_confirmation": True,
             "provenance_required": True,
         },
@@ -285,8 +350,10 @@ def recommend_aimd_temperature_schedule(settings: JsonDict) -> JsonDict:
     }
 
 
-def _recommend_magnetic_order(structure_path: Path, settings: JsonDict) -> JsonDict:
+def _recommend_magnetic_order(structure_path: Path, settings: JsonDict, poscar: JsonDict) -> JsonDict:
     try:
+        if settings["mode"] == "site_groups":
+            return site_group_candidates(poscar.get("atom_symbols", []), settings.get("site_groups", []))
         if settings["mode"] == "wyckoff":
             return wyckoff_magnetic_candidates(
                 structure_path,
@@ -361,35 +428,109 @@ def vasp_recommend_structure_summary(poscar: JsonDict, surface_axis: str) -> Jso
     }
 
 
-def _align_surface_settings(
-    poscar: JsonDict, summary: JsonDict, recommendation: JsonDict, warnings: list[str],
+def _apply_sampling(
+    summary: JsonDict, recommendation: JsonDict, flags: list[bool],
+    warnings: list[str], spacing: float | list[float | None] | None,
 ) -> None:
+    boundary = summary["boundary"]
+    incar, grid = recommendation["incar"], recommendation["kpoints"]
+    dimension = sum(flags)
+    declared = boundary["periodic_boundary_flags"] is not None
+    summary["vacuum_thickness"] = None
+    boundary["sampling_flags"] = flags
+    suggest_dipole = False
+    if dimension == 2:
+        normal = flags.index(False)
+        if declared or summary["surface_axis"] is not None:
+            summary["surface_lattice_index_1based"] = normal + 1
+            summary["vacuum_thickness"] = boundary["largest_gap_angstrom"][normal]
+        if not boundary["unique_largest_gap"][normal]:
+            warnings.append("ambiguous_periodic_gap_review_layer_origin")
+        elif not boundary["normal_aligned"][normal]:
+            warnings.append("tilted_vacuum_vector_requires_dipole_review")
+        elif "IDIPOL" in incar and summary["vacuum_thickness"] is not None:
+            incar["IDIPOL"].update(recommended=str(normal + 1), source="surface_lattice_direction")
+            suggest_dipole = True
+    if not suggest_dipole:
+        incar.pop("LDIPOL", None)
+        incar.pop("IDIPOL", None)
+    if grid["strategy"] in {"line", "line-mode", "band"}:
+        if dimension < 3:
+            warnings.append("low_dimensional_line_path_requires_periodic_axis_review")
+            grid.update(mesh=None, reason="Specify a band path in the periodic subspace, not a DOS mesh.")
+        return
+    lengths = boundary["reciprocal_lengths_inv_angstrom"]
+    mesh, limits = sampling_mesh(flags, grid["mesh"], lengths, spacing)
+    if dimension < 3:
+        grid["strategy"] = ("gamma-only", "wire-1d", "slab-2d")[dimension]
+    elif grid["strategy"] == "slab-2d":
+        grid["strategy"] = "gamma"
+        warnings.append("three_periodic_axes_review_slab_profile")
+    grid.update(
+        mesh=mesh,
+        provisional=not declared,
+        maximum_reciprocal_spacing_inv_angstrom=limits,
+        periodic_spacing_inv_angstrom=[
+            lengths[i] / mesh[i] if active else None for i, active in enumerate(flags)
+        ],
+        reason=("Ceil reciprocal length (including 2*pi) / requested spacing where specified."
+                if limits else "Profile starting counts. Test periodic mesh convergence.")
+        + " One unshifted point per vacuum axis.",
+    )
+    if dimension == 1:
+        axis = flags.index(True)
+        grid["convergence_meshes"] = [
+            [n + step if i == axis else 1 for i, n in enumerate(mesh)] for step in (0, 2, 4)
+        ]
+    if declared:
+        grid["plan_arguments"] = {
+            "strategy": grid["strategy"], "mesh": mesh, "shift": [0, 0, 0],
+            "periodic_boundary_flags": flags,
+        }
+
+
+def _sampling_preview(recommendation: JsonDict, family: str, digest: str | None) -> JsonDict | None:
+    order = recommendation.get("magnetic_order")
+    if order and order.get("status") in {"unavailable", "collinear_candidate_only"}:
+        return None
+    plan = recommendation["kpoints"].get("plan_arguments")
+    if not plan or not digest:
+        return None
+    preview: JsonDict = {
+        "task_family": family, "expected_structure_sha256": digest,
+        "kpoints_strategy": plan["strategy"], "kpoints": plan["mesh"], "shift": plan["shift"],
+        "periodic_boundary_flags": plan["periodic_boundary_flags"],
+        "expected_kpoints": {"mesh": plan["mesh"], "shift": plan["shift"], "centering": "Gamma"},
+        "prefer_vaspkit": False, "defer_potcar": True, "write": False,
+        "incar_overrides": {
+            key: entry["recommended"] for key, entry in recommendation["incar"].items()
+            if key in {"LDIPOL", "IDIPOL"}
+        },
+    }
+    selective = recommendation["selective_dynamics"]
+    if selective["strategy"] == "fix_bottom_slab_layers" and selective["fixed_atom_indices"]:
+        mobile = set(selective["mobile_atom_indices"])
+        adsorbate = set(selective["adsorbate_indices"])
+        surface = mobile.intersection(selective["slab_indices_considered"])
+        preview["selective_dynamics_policy"] = {"groups": [
+            {"name": name, "role": role, "constraint": constraint,
+             "indices": sorted(i - 1 for i in indices)}
+            for name, role, constraint, indices in (
+                ("base", "support", "fixed", selective["fixed_atom_indices"]),
+                ("surface", "support", "mobile", surface),
+                ("adsorbate", "adsorbate", "mobile", adsorbate),
+                ("mobile", "other", "mobile", mobile - surface - adsorbate),
+            ) if indices
+        ]}
+    return preview
+
+
+def _cartesian_slab_flags(lattice: list[list[float]], surface_axis: str) -> list[bool] | None:
     """surface_axis is Cartesian. VASP indexes the lattice, including permuted cells."""
-    axis = "xyz".index(summary["surface_axis"])
-    lattice = poscar.get("lattice") if poscar.get("parseable") else None
-    incar, kpoints = recommendation["incar"], recommendation["kpoints"]
+    axis = "xyz".index(surface_axis)
     # Two in-plane vectors have vanishing projection on the indicated normal.
-    normal = [i for i, row in enumerate(lattice or []) if abs(row[axis]) > 1e-10 * math.hypot(*row)]
-    if len(normal) != 1:
-        warnings.append("surface_normal_requires_lattice_review")
-        summary["vacuum_thickness"] = None
-        kpoints.update(mesh=None, reason="Identify the two surface lattice vectors before choosing the mesh.")
-    else:
-        index = normal[0]
-        summary["surface_lattice_index_1based"] = index + 1
-        basis = [row for i, row in enumerate(lattice) if i != index]
-        summary["vacuum_thickness"] = slab_vacuum_gap_angstrom(
-            [*basis, lattice[index]], poscar["cartesian"], direct=False,
-        )
-        mesh = kpoints["mesh"]
-        mesh.insert(index, mesh.pop(2))
-        row = lattice[index]
-        if all(i == axis or abs(x) <= 1e-10 * math.hypot(*row) for i, x in enumerate(row)):
-            incar["IDIPOL"].update(recommended=str(index + 1), source="surface_lattice_direction")
-            return
-        warnings.append("tilted_vacuum_vector_requires_dipole_review")
-    incar.pop("IDIPOL", None)
-    incar.pop("LDIPOL", None)
+    normal = [i for i, row in enumerate(lattice) if abs(row[axis]) > 1e-10 * math.hypot(*row)]
+    return [i != normal[0] for i in range(3)] if len(normal) == 1 else None
 
 
 def vasp_recommend_selective_dynamics(
@@ -402,6 +543,8 @@ def vasp_recommend_selective_dynamics(
     slab_indices: list[int],
     atom_indices_index_base: int,
     fixed_layer_count: int,
+    boundary: JsonDict | None = None,
+    legacy_axis: bool = False,
 ) -> JsonDict:
     warnings: list[str] = []
     assumptions: list[str] = []
@@ -409,6 +552,24 @@ def vasp_recommend_selective_dynamics(
     all_indices = list(range(1, atom_count + 1))
     coordinates = poscar.get("cartesian") if isinstance(poscar.get("cartesian"), list) else []
     axis_index = {"x": 0, "y": 1, "z": 2}[surface_axis]
+    if poscar.get("selective_dynamics") and poscar.get("selective_flags_ok"):
+        existing = poscar["selective_flags"]
+        return {
+            "recommendation": {
+                "strategy": "preserve_existing",
+                "fixed_atom_indices": [i for i, row in enumerate(existing, 1) if not any(row)],
+                "mobile_atom_indices": [i for i, row in enumerate(existing, 1) if all(row)],
+                "partial_atom_indices": [i for i, row in enumerate(existing, 1) if 0 < sum(row) < 3],
+                "selective_flags_preview": {
+                    str(i): " ".join("T" if v else "F" for v in row)
+                    for i, row in enumerate(existing, 1)
+                },
+                "reason": "Keep input selective flags in lattice coordinates.",
+                "requires_user_review": True,
+            },
+            "warnings": [] if any(map(any, existing)) else ["existing_structure_fully_fixed"],
+            "assumptions": [],
+        }
     if family not in {"relax", "slab", "adsorption"}:
         return {
             "recommendation": {
@@ -454,6 +615,18 @@ def vasp_recommend_selective_dynamics(
 
     normalized_adsorbate_indices = normalize_indices(adsorbate_indices)
     normalized_slab_indices = normalize_indices(slab_indices)
+    declared = (boundary or {}).get("periodic_boundary_flags")
+    if not legacy_axis and (declared is None or sum(declared) != 2):
+        return {
+            "recommendation": {
+                "strategy": "no_automatic_layer_constraints",
+                "fixed_atom_indices": [], "mobile_atom_indices": all_indices,
+                "requires_user_review": True,
+                "reason": "Bottom layers require an identified slab normal and support.",
+            },
+            "warnings": ["layer_constraints_require_confirmed_slab"] if slab_indices else [],
+            "assumptions": [],
+        }
     valid_adsorbate = sorted(
         {idx for idx in normalized_adsorbate_indices if 1 <= idx <= atom_count}
     )
@@ -464,39 +637,58 @@ def vasp_recommend_selective_dynamics(
     if not valid_adsorbate and system_type == "slab_adsorbate":
         warnings.append("adsorbate_indices_missing_selective_dynamics_requires_review")
         assumptions.append("adsorbate_identity_not_inferred")
+    excluded = set(valid_adsorbate)
     slab_candidates = sorted(
         {
             idx
             for idx in (normalized_slab_indices or all_indices)
-            if 1 <= idx <= atom_count and idx not in set(valid_adsorbate)
+            if 1 <= idx <= atom_count and idx not in excluded
         }
     )
     axis_rows = []
-    for idx in slab_candidates:
-        coord = coordinates[idx - 1]
-        if isinstance(coord, list) and len(coord) >= 3:
-            axis_rows.append((idx, float(coord[axis_index])))
+    if declared is not None and boundary:
+        axis_index = declared.index(False)
+        start = boundary["start_after_gap_fractional"][axis_index]
+        height = boundary["height_angstrom"][axis_index]
+        for idx in slab_candidates:
+            value = poscar["fractional"][idx - 1][axis_index]
+            axis_rows.append((idx, ((value % 1.0 - start) % 1.0) * height))
+        surface_axis = "abc"[axis_index]
+        assumptions.append("project_from_largest_periodic_gap_along_positive_reciprocal_normal")
+    else:
+        for idx in slab_candidates:
+            coord = coordinates[idx - 1]
+            if isinstance(coord, list) and len(coord) >= 3:
+                axis_rows.append((idx, float(coord[axis_index])))
+        assumptions.append("bottom_slab_layer_selected_by_lowest_surface_axis_coordinate")
     axis_rows.sort(key=lambda item: item[1])
     unique_levels: list[float] = []
-    for _idx, value in axis_rows:
+    fixed = []
+    for idx, value in axis_rows:
         if not unique_levels or abs(value - unique_levels[-1]) > 0.35:
             unique_levels.append(value)
-        if len(unique_levels) >= fixed_layer_count:
-            break
-    if not unique_levels and axis_rows:
-        unique_levels = [axis_rows[0][1]]
-    fixed = [
-        idx
-        for idx, value in axis_rows
-        if any(abs(value - level) <= 0.35 for level in unique_levels)
-    ]
-    if not fixed and slab_candidates:
-        fixed = [slab_candidates[0]]
-        warnings.append("fixed_layer_fallback_used")
-    mobile = [idx for idx in all_indices if idx not in set(fixed)]
+        if len(unique_levels) <= fixed_layer_count:
+            fixed.append(idx)
+    if declared and boundary and not boundary["unique_largest_gap"][axis_index]:
+        warnings.append("ambiguous_periodic_gap_review_layer_origin")
+        fixed = []
+    if declared and (family == "adsorption" or system_type == "slab_adsorbate") and not (
+        valid_adsorbate or slab_indices
+    ):
+        warnings.append("identify_support_before_fixing_adsorption_layers")
+        fixed = []
+    if not slab_candidates or (len(fixed) == len(slab_candidates)
+                               and not (legacy_axis and valid_adsorbate)):
+        warnings.append("no_mobile_support_layer_review_constraints")
+        fixed = []
+    if ("adsorbate_indices_out_of_range_ignored" in warnings
+            or any(i in excluded or not 1 <= i <= atom_count for i in normalized_slab_indices)):
+        warnings.append("invalid_site_groups_review_constraints")
+        fixed = []
+    fixed_set = set(fixed)
+    mobile = [idx for idx in all_indices if idx not in fixed_set]
     assumptions.extend(
         [
-            "bottom_slab_layer_selected_by_lowest_surface_axis_coordinate",
             (
                 "input_atom_indices_are_zero_based_and_converted_to_one_based"
                 if atom_indices_index_base == 0
@@ -507,20 +699,23 @@ def vasp_recommend_selective_dynamics(
     confidence = "medium" if fixed and valid_adsorbate else "low"
     return {
         "recommendation": {
-            "strategy": "fix_bottom_slab_layers",
+            "strategy": "fix_bottom_slab_layers" if fixed else "no_automatic_layer_constraints",
             "surface_axis": surface_axis,
-            "fixed_layer_count": fixed_layer_count,
+            "layer_tolerance_angstrom": 0.35,
+            "layer_count": len(unique_levels),
+            "fixed_layer_count": fixed_layer_count if fixed else 0,
             "fixed_atom_indices": fixed,
             "mobile_atom_indices": mobile,
             "adsorbate_indices": valid_adsorbate,
             "input_atom_indices_index_base": atom_indices_index_base,
             "slab_indices_considered": slab_candidates,
             "selective_flags_preview": {
-                str(idx): ("F F F" if idx in set(fixed) else "T T T") for idx in all_indices
+                str(idx): ("F F F" if idx in fixed_set else "T T T") for idx in all_indices
             },
             "requires_user_review": True,
             "confidence": confidence,
-            "reason": "For slab/adsorbate relaxations, keep the bottom slab layer fixed and relax adsorbate plus exposed slab atoms.",
+            "reason": ("Review the bottom support layers and mobile surface before applying."
+                       if fixed else "No safe automatic bottom-layer selection."),
         },
         "warnings": warnings,
         "assumptions": assumptions,
@@ -559,12 +754,16 @@ def vasp_recommend_incar_settings(family: str, method_profile: str, system_type:
     }
 
 
-def vasp_recommend_kpoints_settings(family: str, system_type: str) -> JsonDict:
+def vasp_recommend_kpoints_settings(
+    family: str, system_type: str, *, dos_mesh: bool = False,
+) -> JsonDict:
     matrix = VASP_TASK_FAMILY_MATRIX.get(family, {})
     mesh = list(matrix.get("default_kpoints") or [1, 1, 1])
-    strategy = str(matrix.get("kpoints_strategy") or "gamma")
+    strategy = "gamma" if dos_mesh else str(matrix.get("kpoints_strategy") or "gamma")
     reason = "Starting mesh from the task profile. Check convergence for this cell."
-    if family in {"slab", "adsorption"} or system_type.startswith("slab"):
+    if strategy == "line":
+        reason = "Select the band path separately from a regular DOS mesh."
+    elif family in {"slab", "adsorption"} or system_type.startswith("slab"):
         strategy = "slab-2d"
         reason = "Use one k-point along the slab/vacuum direction for 2D slab models."
         if len(mesh) >= 3:

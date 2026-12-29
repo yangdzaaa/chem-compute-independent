@@ -1,0 +1,105 @@
+"""Physical periodicity of a model, distinct from its VASP supercell."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from typing import Any
+
+# Review heuristic on gaps between nuclei. Not a vacuum convergence criterion.
+_GAP_HINT_ANGSTROM = 8.0
+
+
+def periodic_flags(value: object) -> list[bool] | None:
+    if value is None:
+        return None
+    if not isinstance(value, list) or len(value) != 3 or not all(type(v) is bool for v in value):
+        raise ValueError("periodic_boundary_flags_require_three_booleans")
+    return value
+
+
+def grid_problems(flags: Sequence[bool], mesh: Sequence[int], shift: Sequence[float]) -> list[str]:
+    return [
+        f"vacuum_axis_{'abc'[i]}_requires_one_point_zero_shift"
+        for i, periodic in enumerate(flags)
+        if not periodic and (mesh[i] != 1 or shift[i] != 0)
+    ]
+
+
+def boundary_geometry(
+    lattice: list[list[float]], fractional: list[list[float]], flags: list[bool] | None,
+) -> dict[str, Any]:
+    """Measure periodic largest gaps perpendicular to each opposing cell face."""
+    import numpy as np
+
+    cell = np.asarray(lattice, dtype=float)
+    points = np.asarray(fractional, dtype=float)
+    if (cell.shape != (3, 3) or points.ndim != 2 or points.shape[1] != 3 or not len(points)
+            or not np.isfinite(cell).all() or not np.isfinite(points).all()):
+        raise ValueError("boundary_requires_finite_structure")
+    try:
+        dual = np.linalg.inv(cell).T
+    except np.linalg.LinAlgError as exc:
+        raise ValueError("boundary_requires_nonsingular_lattice") from exc
+    norms = np.linalg.norm(dual, axis=1)
+    if not np.isfinite(norms).all() or (norms <= 0).any():
+        raise ValueError("invalid_reciprocal_lengths")
+    heights = 1.0 / norms
+    ordered = np.sort(points % 1.0, axis=0)
+    gaps = np.diff(ordered, axis=0, append=ordered[:1] + 1.0)
+    largest = gaps.max(axis=0) * heights
+    starts = ordered[(gaps.argmax(axis=0) + 1) % len(points), np.arange(3)]
+    return {
+        "method": "periodic_face_gap.v1",
+        "periodic_boundary_flags": flags,
+        "source": "explicit" if flags is not None else "unknown",
+        "axis_order": ["a", "b", "c"],
+        "candidate_flags": (largest < _GAP_HINT_ANGSTROM).tolist(),
+        "candidate_gap_threshold_angstrom": _GAP_HINT_ANGSTROM,
+        "largest_gap_angstrom": largest.tolist(),
+        "unique_largest_gap": (
+            np.isclose(gaps * heights, largest, rtol=1e-10, atol=1e-8).sum(axis=0) == 1
+        ).tolist(),
+        "vacuum_gap_angstrom_by_axis": (
+            [None if active else float(largest[i]) for i, active in enumerate(flags)]
+            if flags is not None else None
+        ),
+        "height_angstrom": heights.tolist(),
+        "start_after_gap_fractional": starts.tolist(),
+        "reciprocal_lengths_inv_angstrom": (math.tau * norms).tolist(),
+        "normal_aligned": (
+            np.linalg.norm(np.cross(cell, dual), axis=1) <= 1e-10
+        ).tolist(),
+    }
+
+
+def sampling_mesh(
+    flags: list[bool], profile: list[int], lengths: list[float],
+    spacing: float | list[float | None] | None,
+) -> tuple[list[int], list[float | None] | None]:
+    """Use reciprocal lengths including 2π. Never refine a vacuum direction."""
+    mesh = profile.copy() if all(flags) else [max(profile) if active else 1 for active in flags]
+    if spacing is None:
+        return mesh, None
+    if isinstance(spacing, list):
+        if len(spacing) != 3 or all(value is None for value in spacing):
+            raise ValueError("invalid_convergence_reciprocal_spacing_limit")
+        limits = spacing
+    else:
+        limits = [spacing if active else None for active in flags]
+    for i, limit in enumerate(limits):
+        if limit is None:
+            continue
+        if not flags[i]:
+            raise ValueError("vacuum_axis_spacing_limit_must_be_null")
+        if type(limit) not in (int, float) or not math.isfinite(limit) or limit <= 0:
+            raise ValueError("reciprocal_spacing_must_be_positive_finite")
+        count = lengths[i] / limit
+        if not math.isfinite(count) or count > 2**31 - 1:
+            raise ValueError("reciprocal_spacing_exceeds_mesh_integer_range")
+        nearest = round(count)
+        # Avoid a whole extra division from roundoff after a rigid rotation.
+        if math.isclose(count, nearest, rel_tol=1e-14):
+            count = nearest
+        mesh[i] = max(1, math.ceil(count))
+    return mesh, limits if any(flags) else None
