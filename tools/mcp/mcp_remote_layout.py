@@ -12,6 +12,7 @@ from chem_mcp_shared import (
     remote_project_root_for_target,
 )
 from mcp_operation_values import (
+    checked_remote_root,
     normalize_remote_path_text,
     normalize_remote_target,
     optional_string,
@@ -25,27 +26,40 @@ from mcp_remote_admission import (
 )
 
 
-def remote_task_layout_profile(arguments: JsonDict) -> JsonDict:
-    engine = normalize_task_layout_engine(optional_string(arguments.get("engine")) or "all")
+def _layout_scope(arguments: JsonDict) -> JsonDict:
     target = optional_string(arguments.get("target"))
-    explicit_root = optional_string(arguments.get("remote_root"))
-    configured_root, root_error = remote_project_root_for_target(
-        target, fallback_root=REMOTE_PROJECT_ROOT
-    )
-    remote_root = explicit_root or configured_root or ""
-    if root_error and not explicit_root:
+    configured, error = None, None
+    if str(arguments.get("backend") or "remote").lower() != "local":
+        configured, error = remote_project_root_for_target(target, fallback_root=REMOTE_PROJECT_ROOT)
+    root, blocker = checked_remote_root(arguments.get("remote_root", configured), configured)
+    if error == "remote_target_not_configured" and arguments.get("fixture_stdout") is not None:
+        error = None
+    error = error or blocker
+    if error:
+        missing = error in {"remote_root_not_configured", "remote_target_not_configured"}
         return {
-            "status": "needs_configuration",
+            "status": "needs_configuration" if missing else "BLOCK",
             "target": target or REMOTE_DEFAULT_TARGET or None,
             "remote_root": None,
-            "blockers": [root_error],
+            "blockers": [error],
+            "side_effects_executed": False,
+            "next_step": "Supply the verified target and an authorized absolute project root within its scope.",
             "can_promote_to_success": False,
         }
+    return {"status": "ok", "remote_root": root}
+
+
+def remote_task_layout_profile(arguments: JsonDict) -> JsonDict:
+    engine = normalize_task_layout_engine(optional_string(arguments.get("engine")) or "all")
+    scope = _layout_scope(arguments)
+    if scope["status"] != "ok":
+        return scope
+    remote_root = scope["remote_root"]
     profiles = remote_task_engine_profiles()
     selected = profiles if engine == "all" else {engine: profiles[engine]}
     return {
         "status": "ok",
-        "target": normalize_remote_target(target),
+        "target": normalize_remote_target(optional_string(arguments.get("target"))),
         "remote_root": remote_root,
         "shared_layout": shared_remote_task_layout(remote_root),
         "engine_profiles": selected,
@@ -56,20 +70,10 @@ def remote_task_layout_profile(arguments: JsonDict) -> JsonDict:
 
 def remote_task_path_plan(arguments: JsonDict) -> JsonDict:
     engine = normalize_task_layout_engine(str(arguments["engine"]))
-    target = optional_string(arguments.get("target"))
-    explicit_root = optional_string(arguments.get("remote_root"))
-    configured_root, root_error = remote_project_root_for_target(
-        target, fallback_root=REMOTE_PROJECT_ROOT
-    )
-    remote_root = explicit_root or configured_root or ""
-    if root_error and not explicit_root:
-        return {
-            "status": "needs_configuration",
-            "target": target or REMOTE_DEFAULT_TARGET or None,
-            "remote_root": None,
-            "blockers": [root_error],
-            "can_promote_to_success": False,
-        }
+    scope = _layout_scope(arguments)
+    if scope["status"] != "ok":
+        return scope
+    remote_root = scope["remote_root"]
     project_id = optional_string(arguments.get("project_id")) or "default_project"
     campaign_id = optional_string(arguments.get("campaign_id")) or "default_campaign"
     logical_task_id = str(arguments["logical_task_id"])
@@ -105,15 +109,9 @@ def remote_task_path_audit(arguments: JsonDict, *, process_executor, remote_exec
                         "execution": {"status": "not_run"}, "can_promote_to_success": False}
             target = "fixture"
     verify_name = bool(optional_string(arguments.get("logical_task_id")))
-    explicit_root = optional_string(arguments.get("remote_root"))
-    if verify_name:
-        plan_payload = remote_task_path_plan(arguments)
-    elif explicit_root:
-        plan_payload = {"status": "ok", "remote_root": explicit_root}
-    else:
-        plan_payload = remote_task_layout_profile(arguments)
+    plan_payload = remote_task_path_plan(arguments) if verify_name else _layout_scope(arguments)
     if plan_payload.get("status") != "ok":
-        return plan_payload
+        return {**plan_payload, "execution": {"status": "not_run"}}
     workdir = str(arguments["workdir"]).rstrip("/")
     findings = []
     from project_layout import REMOTE_DIRECTORIES, run_path
@@ -237,30 +235,22 @@ def remote_task_materialize_dirs(
             "side_effects_executed": False,
             "can_promote_to_success": False,
         }
-    target = normalize_remote_target(optional_string(arguments.get("target")))
-    configured_root, root_error = (
-        remote_project_root_for_target(
-            target,
-            fallback_root=REMOTE_PROJECT_ROOT,
-        )
-        if backend == "remote"
-        else (None, None)
-    )
-    remote_root = optional_string(arguments.get("remote_root")) or configured_root
-    if backend == "remote" and not remote_root:
-        return {
-            "status": "BLOCK",
-            "failure_class": "remote_namespace_required",
-            "blockers": [root_error or "remote_root_required_for_remote_materialization"],
-            "side_effects_executed": False,
-            "can_promote_to_success": False,
-        }
     layout = remote_task_path_plan(arguments)
     if layout.get("status") != "ok":
-        return layout
+        blockers = layout["blockers"]
+        if backend == "remote" and blockers == ["remote_root_not_configured"]:
+            blockers = ["remote_root_required_for_remote_materialization"]
+        return {
+            **layout,
+            "status": "BLOCK",
+            "failure_class": "remote_namespace_required",
+            "blockers": blockers,
+        }
+    target = optional_string(arguments.get("target"))
+    target = normalize_remote_target(target) if backend == "remote" or target or REMOTE_DEFAULT_TARGET else "local"
     plan = layout["plan"]
     directories = [*plan["directories"].values(), plan["workdir"]]
-    remote_root = str(remote_root or "")
+    remote_root = layout["remote_root"]
     timeout_seconds = int(arguments.get("timeout_seconds") or 120)
     resources = dict(arguments.get("resources") or {})
     expected_artifacts = []

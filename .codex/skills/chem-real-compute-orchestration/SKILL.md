@@ -73,6 +73,16 @@ For remote operations use the configured target or specify it explicitly. Replac
 
 When a remote audit reports `remote_target_not_configured`, supply the verified site alias and repeat the read. An unsupported backend stops before any inventory probe.
 
+站点没有默认根目录时，在布局和任务路径预览中传已核对的绝对 `remote_root`。已有站点范围时只能沿用或缩小。遇到 `needs_configuration` 先补齐目标和目录，拒绝相对路径、系统根和上跳路径。预览不建目录，也不代替写入授权。
+
+```json mcp=remote_task_layout_profile case=bounded_project
+{"server":"remote-cluster","tool":"remote_task_layout_profile","arguments":{"target":"cluster-alias","remote_root":"/private/work/case","engine":"gaussian"}}
+```
+
+```json mcp=remote_task_path_plan case=bounded_project
+{"server":"remote-cluster","tool":"remote_task_path_plan","arguments":{"target":"cluster-alias","remote_root":"/private/work/case","engine":"gaussian","logical_task_id":"water"}}
+```
+
 ```json mcp=remote_task_path_audit
 {"server":"remote-cluster","tool":"remote_task_path_audit","arguments":{"engine":"md","remote_root":"/project","workdir":"/project/calculations/water_01"}}
 ```

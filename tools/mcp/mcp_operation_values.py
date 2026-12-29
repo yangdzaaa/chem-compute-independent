@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import posixpath
 import re
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -11,7 +12,7 @@ from pathlib import Path
 from threading import BoundedSemaphore, Event
 from typing import Any
 
-from chem_mcp_shared import JsonDict
+from chem_mcp_shared import JsonDict, remote_read_path_blocker
 from chem_mcp_shared import local_command_path as resolve_local_command
 from chem_mcp_shared import normalize_remote_target as resolve_remote_target
 
@@ -104,6 +105,21 @@ def parse_marker(stdout: str, marker: str) -> str | None:
 
 def normalize_remote_path_text(value: str) -> str:
     return value.strip().rstrip("/")
+
+
+def checked_remote_root(root: object, configured: str | None) -> tuple[str | None, str | None]:
+    """Resolve a project namespace without broadening the selected target's scope."""
+    if root is None:
+        return None, "remote_root_not_configured"
+    if (
+        not isinstance(root, str) or not root.startswith("/") or root.startswith("//")
+        or posixpath.normpath(root) == "/" or root.strip() != root
+        or ".." in root.split("/") or any(c in root for c in ("\x00", "\n", "\r"))
+    ):
+        return None, "invalid_remote_root"
+    if configured and (error := remote_read_path_blocker(root, remote_root=configured)):
+        return None, error
+    return posixpath.normpath(root), None
 
 
 def execution_status_ok(execution: JsonDict) -> bool:

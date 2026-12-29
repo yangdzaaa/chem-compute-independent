@@ -1,4 +1,85 @@
 from _mcp_router_helpers import load_mcp_module
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+
+def test_layout_rejects_empty_roots_and_preserves_site_scope_in_stdio(tmp_path):
+    env = {
+        "CHEM_REMOTE_PROJECT_ROOTS": '{"bounded":"/private/work"}',
+        "CHEM_REMOTE_PROJECT_ROOT": "",
+        "CHEM_REMOTE_PROFILE_ID": "bounded",
+        "CHEM_REMOTE_SSH_TARGET": "",
+        "CHEM_REMOTE_YZW_SSH_TARGET": "",
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+        "CHEM_COMPUTE_COMMAND_SSH": "/usr/bin/false",
+    }
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server)
+        ids = iter(range(2, 100))
+
+        def call(request):
+            return call_mcp_tool(server, "chem_compute_call_tool", request, next(ids))
+
+        missing = call({
+            "server": "remote-cluster", "tool": "remote_task_layout_profile",
+            "arguments": {"target": "default", "remote_root": "/private/work"},
+        })
+        assert missing["result"]["blockers"] == ["remote_target_not_configured"]
+        profile = call({
+            "server": "remote-cluster", "tool": "remote_cluster_profile",
+            "arguments": {"target": "bounded", "remote_root": "/private/other"},
+        })
+        assert profile["result_status"] == "blocked"
+        assert profile["result"]["configuration_error"] == "remote_path_outside_configured_root"
+        assert not profile["result"].get("remote_root")
+
+        for tool, case in (("remote_task_layout_profile", "bounded_project"),
+                           ("remote_task_path_plan", "bounded_project")):
+            request = skill_example("chem-real-compute-orchestration", tool, case=case)
+            args = request["arguments"]
+            for target, root in (
+                ("unconfigured", None), ("bounded", "/"), ("bounded", "relative"),
+                ("bounded", "/private/work/../other"), ("bounded", "/private/work-other"),
+                ("bounded", "//private/work"), ("bounded", "/private/work/ "),
+            ):
+                args["target"] = target
+                args.pop("remote_root", None)
+                if root is not None:
+                    args["remote_root"] = root
+                reply = call(request)
+                assert reply["result_status"] != "ok"
+                blocked = reply["result"]
+                assert blocked["blockers"] and not blocked["side_effects_executed"]
+                assert not ({"shared_layout", "plan"} & blocked.keys())
+            args.update(target="bounded", remote_root="/private/work/./case/")
+            plan = call(request)["result"]
+            assert plan["remote_root"] == "/private/work/case"
+            if tool.endswith("plan"):
+                assert plan["plan"]["workdir"] == "/private/work/case/calculations/water_01"
+            else:
+                assert plan["shared_layout"]["remote_root"] == "/private/work/case"
+            args.pop("remote_root")
+            assert call(request)["result"]["remote_root"] == "/private/work"
+
+
+def test_bad_layout_scope_never_reaches_inventory_or_admission(monkeypatch):
+    layout = load_mcp_module("mcp_remote_layout")
+    monkeypatch.setenv("CHEM_REMOTE_PROJECT_ROOTS", '{"bounded":"/private/work"}')
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("an invalid namespace must stop before any probe or mutation")
+
+    monkeypatch.setattr(layout, "admit_remote_mutation", unexpected)
+    calls = dict(process_executor=unexpected, remote_executor=unexpected)
+    for root in ("/", "/private/other", "/private/work/../other"):
+        args = dict(target="bounded", engine="vasp", remote_root=root)
+        audit = layout.remote_task_path_audit(
+            dict(args, workdir=root + "/calculations/si_01"), **calls,
+        )
+        write = layout.remote_task_materialize_dirs(dict(args, logical_task_id="si"), **calls)
+        for result in (audit, write):
+            assert result["status"] == "BLOCK" and result["blockers"]
+            assert not result["side_effects_executed"]
 
 
 def test_scoped_contract(monkeypatch):

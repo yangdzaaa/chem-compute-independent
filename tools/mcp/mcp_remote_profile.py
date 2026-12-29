@@ -10,6 +10,7 @@ from chem_mcp_shared import (
     JsonDict,
     remote_project_root_for_target,
 )
+from mcp_operation_values import checked_remote_root
 from mcp_operation_values import local_command_path as local_command_path
 from mcp_operation_values import optional_string as optional_string
 from mcp_runtime_inventory import DEFAULT_AUDIT_ROOT, local_tool_registry, read_cluster_audit
@@ -22,11 +23,10 @@ def remote_cluster_profile(arguments: JsonDict | None = None) -> JsonDict:
         effective_target = REMOTE_DEFAULT_TARGET
     else:
         effective_target = requested_target or REMOTE_DEFAULT_TARGET
-    explicit_root = optional_string(arguments.get("remote_root"))
     configured_root, root_error = remote_project_root_for_target(effective_target, fallback_root=REMOTE_PROJECT_ROOT)
-    effective_root = explicit_root or configured_root or ""
-    if explicit_root:
-        root_error = None
+    effective_root, blocker = checked_remote_root(arguments.get("remote_root", configured_root), configured_root)
+    if blocker != "remote_root_not_configured":
+        root_error = root_error or blocker
     if root_error:
         effective_root = ""
     if not effective_target or not effective_root:

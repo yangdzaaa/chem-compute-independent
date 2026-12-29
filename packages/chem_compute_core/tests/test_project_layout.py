@@ -21,8 +21,9 @@ def clean_arguments(arguments, **extra):
             if k not in {"workdir", "remote_workdir", "local_bundle_dir"}}
 
 
-def test_fixed_layout_and_native_remote_paths(project):
+def test_fixed_layout_and_native_remote_paths(project, monkeypatch):
     server, arguments, _ = project
+    monkeypatch.setenv("CHEM_REMOTE_PROJECT_ROOTS", json.dumps({arguments["target"]: arguments["remote_root"]}))
     from project_layout import LOCAL_DIRECTORIES, bind_project_paths
 
     args = clean_arguments(arguments, display_name="Cu111_纯Cu_四层_结构优化",
@@ -33,7 +34,8 @@ def test_fixed_layout_and_native_remote_paths(project):
     assert Path(bound["workdir"]).relative_to(root).as_posix() == "03_计算/Cu111_纯Cu_四层_结构优化_01"
     assert bound["remote_workdir"] == "/scratch/project/calculations/Cu111_clean_4L_relax_01"
     assert bind_project_paths(args, action="prepare") == bound
-    planned = server.remote_task_path_plan({"engine": "gaussian", "remote_root": "/scratch/project",
+    planned = server.remote_task_path_plan({"engine": "gaussian", "target": arguments["target"],
+        "remote_root": "/scratch/project",
         "logical_task_id": "h2_opt_freq", "stage_id": "opt_freq", "run_id": "run_003"})
     assert planned["plan"]["workdir"] == "/scratch/project/calculations/h2_opt_freq_03"
     assert set(planned["plan"]["directories"]) == {"calculations", "analyses", "exports"}

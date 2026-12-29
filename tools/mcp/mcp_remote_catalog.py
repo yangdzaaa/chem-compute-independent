@@ -1,13 +1,13 @@
 """Remote command and transfer tool declarations with explicit host bindings."""
 from __future__ import annotations
 
-import posixpath
 from dataclasses import replace
 from typing import Any
 
 from chem_compute_core.monitor_snapshot import MonitorSnapshotReceipt
 from chem_mcp_shared import ToolSpec, remote_project_root_for_target, remote_read_path_blocker
 from cluster_jobsub import JOBSUB_TOOL_PROPERTIES, remote_jobsub
+from mcp_operation_values import checked_remote_root
 from mcp_schemas import gaussian_submit_resources_schema as gaussian_submit_resources_schema
 from mcp_schemas import object_schema as object_schema
 from servers.remote_monitor_snapshot import MONITOR_MAX_JOB_IDS, MONITOR_MAX_WORKDIRS
@@ -58,14 +58,8 @@ def scoped_remote_tool(spec: ToolSpec) -> ToolSpec:
         if root is None and error != "remote_project_roots_invalid":
             # Lease-bound collectors and host-only probes resolve their own scope.
             return spec.handler(arguments)
-        if not error and (
-            not isinstance(root, str) or not root.startswith("/") or root.startswith("//")
-            or posixpath.normpath(root) == "/" or root.strip() != root
-            or ".." in root.split("/") or "\x00" in root
-        ):
-            error = "invalid_remote_root"
-        if not error and configured:
-            error = remote_read_path_blocker(root, remote_root=configured)
+        if not error:
+            root, error = checked_remote_root(root, configured)
         if not error and path and not batch:
             error = remote_read_path_blocker(path, remote_root=root)
         if error:
@@ -75,7 +69,7 @@ def scoped_remote_tool(spec: ToolSpec) -> ToolSpec:
                 "next_step": f"Pass target and authorized absolute remote_root containing {field}.",
                 "can_promote_to_success": False,
             }
-        return spec.handler({**arguments, "remote_root": posixpath.normpath(root)})
+        return spec.handler({**arguments, "remote_root": root})
 
     return replace(spec, handler=scoped, input_schema={**spec.input_schema, "properties": properties})
 
@@ -391,7 +385,7 @@ def scheduler_observation_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_task_layout_profile",
-            description="Return the shared remote task layout policy plus engine-specific file roles for VASP, Gaussian, MD, and ML.",
+            description="Preview engine file roles and the shared layout under the configured target root or an authorized absolute remote_root within its scope. No directory creation.",
             input_schema=object_schema(
                 {
                     "target": {"type": "string"},
@@ -403,7 +397,7 @@ def scheduler_observation_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_task_path_plan",
-            description="Plan canonical remote project/task/run directories from the shared yzw layout and an engine-specific profile.",
+            description="Plan canonical remote task directories under the target's configured root or an authorized absolute remote_root within its scope. Missing roots require configuration.",
             input_schema=object_schema(
                 {
                     "target": {"type": "string"},

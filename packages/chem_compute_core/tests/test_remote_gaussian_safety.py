@@ -1,5 +1,6 @@
 """Cancellation, private staging and recovery over a synthetic scheduler."""
 
+import json
 import os
 import shlex
 import subprocess
@@ -19,9 +20,12 @@ def gaussian():
 @pytest.mark.parametrize("fault", ["normal", "timeout", "truncated", "nonzero", "missing", "bool"])
 def test_layout_writes_are_private_and_need_complete_results(tmp_path, monkeypatch, fault):
     layout = load_mcp_module("mcp_remote_layout")
+    monkeypatch.setenv("CHEM_REMOTE_PROJECT_ROOTS", json.dumps({"fixture.invalid": str(tmp_path)}))
     monkeypatch.setattr(layout, "admit_remote_mutation", lambda *a, **kw: (None, {}))
+    calls = []
 
     def run(**kw):
+        calls.append(kw["target"])
         if fault == "missing":
             return None
         assert "umask 077" in kw["remote_command"]
@@ -33,6 +37,7 @@ def test_layout_writes_are_private_and_need_complete_results(tmp_path, monkeypat
         process_executor=None, remote_executor=run,
     )
     assert r["status"] == ("ok" if fault == "normal" else "BLOCK")
+    assert calls == ["fixture.invalid"]
 
 
 @pytest.mark.parametrize("fault", ["ok", "timeout", "nonzero", "truncated", "unset", "missing"])
