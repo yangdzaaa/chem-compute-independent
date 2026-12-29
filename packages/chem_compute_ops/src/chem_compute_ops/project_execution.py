@@ -171,6 +171,17 @@ def _blocked(code: str, **values: Any) -> JsonDict:
             "can_submit": False, **values}
 
 
+def _interrupted_collection(failure: JsonDict, names: list[str], **details: Any) -> JsonDict:
+    """Retain the verified manifest even when no file could be published."""
+    return {
+        **failure, **details, "next_action": "collect", "files_written": False,
+        "output_collected": False, "output_parsed": False,
+        "collection_status": "interrupted",
+        "collect_executed": (details.get("transfer") or {}).get("status") not in {None, "not_required"},
+        "collection": {"collection_status": "interrupted", "expected_names": sorted(names)},
+    }
+
+
 def _signature(value: object) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
                                      ensure_ascii=True).encode()).hexdigest()
@@ -766,7 +777,7 @@ class ProjectExecutionRuntime:
             return _blocked("collection_byte_budget_invalid")
         manifest = self._manifest(arguments, names, maximum, allow_missing=True, deadline=deadline)
         if isinstance(manifest, dict) and manifest.get("status") == "blocked":
-            return manifest
+            return {**manifest, "next_action": "collect"}
         # Engine allowlists include optional files. Once a file appeared in
         # an interrupted transfer, absence on retry is no longer optional.
         prior = latest_task(arguments) if arguments.get("task_id") else None
@@ -803,10 +814,10 @@ class ProjectExecutionRuntime:
                 try:
                     scp = local_command_path("scp")
                 except ValueError:
-                    return _blocked("artifact_transfer_client_unavailable")
+                    return _interrupted_collection(_blocked("artifact_transfer_client_unavailable"), present)
                 remaining = deadline - monotonic() if deadline is not None else 300
                 if remaining <= 0:
-                    return _blocked("collection_timeout", timed_out=True, next_action="collect")
+                    return _interrupted_collection(_blocked("collection_timeout", timed_out=True), present)
                 copy_started = monotonic()
                 try:
                     receipt = self.transfer(command=[scp, "--",
@@ -836,14 +847,21 @@ class ProjectExecutionRuntime:
                         failures.append("artifact_transfer_hash_mismatch:" + name)
                         identity.pop(name)
             if not identity:
-                return _blocked("artifact_transfer_failed", failures=failures, transfer=transfer)
+                return _interrupted_collection(_blocked("artifact_transfer_failed"), present,
+                                               failures=failures, transfer=transfer)
             verified_manifest = {name: manifest[name] for name in identity}
             if pending:
                 second = self._manifest(arguments, list(identity), maximum, deadline=deadline)
                 if second.get("status") == "blocked":
-                    return {**second, "transfer": transfer}
+                    return _interrupted_collection(second, present, transfer=transfer)
                 if second != verified_manifest:
-                    return _blocked("remote_outputs_changed_during_collection", transfer=transfer)
+                    return _interrupted_collection(_blocked("remote_outputs_changed_during_collection"),
+                                                   present, transfer=transfer)
+            # A client can finish after its allotted timeout and still report
+            # success. Do not publish staging bytes after the shared deadline.
+            if deadline is not None and monotonic() > deadline:
+                return _interrupted_collection(_blocked("collection_timeout", timed_out=True),
+                                               present, transfer=transfer)
             # Verify the exact bytes published, after the second remote observation.
             # A failed client can still have delivered a complete subset.
             for item in artifacts:
@@ -871,7 +889,8 @@ class ProjectExecutionRuntime:
                     identity.pop(name)
             artifacts = [item for item in artifacts if item["name"] in identity]
             if not identity:
-                return _blocked("artifact_transfer_failed", failures=failures, transfer=transfer)
+                return _interrupted_collection(_blocked("artifact_transfer_failed"), present,
+                                               failures=failures, transfer=transfer)
         collection_status = "partial" if failures else "completed"
         # A failed scp can leave unverified fragments. Report published payload
         # only, not network traffic or the cost of earlier attempts.

@@ -439,8 +439,9 @@ class ProjectApplication:
         ))
         collected = bool(not invalidated_outputs and record.get("output_identity") and record.get("output_origin"))
         collection = "collected" if collected else "ready" if terminal and lifecycle == "completed" else "not_ready"
-        if collected and incomplete_collection_names(record):
-            collection = "partial"
+        incomplete = incomplete_collection_names(record) if not invalidated_outputs else set()
+        if incomplete and (collected or collection == "ready"):
+            collection = "partial" if collected else "interrupted"
         progress = observed.get("progress")
         convergence = self._convergence_summary(progress)
         failure = {
@@ -457,7 +458,7 @@ class ProjectApplication:
             next_action = "reconcile"
         elif lifecycle in {"running", "pending", "submitted"}:
             next_action = "monitor"
-        elif lifecycle == "completed" and collection in {"ready", "partial"}:
+        elif lifecycle == "completed" and collection in {"ready", "partial", "interrupted"}:
             next_action = "collect"
         elif lifecycle in {"failed", "cancelled", "timeout"}:
             next_action = "recover"
@@ -526,7 +527,8 @@ class ProjectApplication:
                                "terminal_confirmed": bool(observed.get("scheduler_terminal_confirmed"))},
                 "process": {"status": local_status or None,
                              "terminal_confirmed": bool(observed.get("local_terminal_confirmed"))},
-                "collection": {"status": collection, "output_identity_bound": collected},
+                "collection": {"status": collection, "output_identity_bound": collected,
+                               **({"expected_count": len(incomplete)} if collection == "interrupted" else {})},
                 "failure": failure,
                 "convergence": convergence,
                 "latest_valid_step": self._latest_valid_step(progress),

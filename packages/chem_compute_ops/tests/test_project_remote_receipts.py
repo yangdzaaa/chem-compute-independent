@@ -219,6 +219,64 @@ def test_explicit_missing_transfer_client_never_falls_back_to_path(application, 
     monkeypatch.setattr(runtime, "transfer", lambda **_: pytest.fail("unexpected fallback to PATH"))
     reply = runtime.collect(args, ["water.log"], require_terminal=False)
     assert reply["blockers"] == ["artifact_transfer_client_unavailable"]
+    assert reply["next_action"] == "collect" and not reply.get("files_written")
+
+
+@pytest.mark.parametrize("operation", ["collect", "analyze"])
+@pytest.mark.parametrize("fault", ["client", "empty", "second_probe"])
+def test_failed_first_collection_retains_manifest_across_fresh_attempts(
+    application, monkeypatch, tmp_path, operation, fault,
+):
+    app, _, _, _ = application
+    runtime, args, data = _collection(application, monkeypatch)
+    save_task_event(args, action="submit", result={"status": "submitted", "job_id": "123"})
+    observed = {"water.log": (hashlib.sha256(data).hexdigest(), len(data)),
+                "stdout": (hashlib.sha256(b"sidecar").hexdigest(), 7)}
+    names = list(observed)
+    reads = []
+
+    def manifest(*_args, **_kwargs):
+        reads.append(1)
+        if fault == "second_probe" and len(reads) == 2:
+            return {"status": "blocked", "blockers": ["artifact_manifest_unavailable"]}
+        return dict(observed)
+
+    def transfer(**kw):
+        if fault == "empty":
+            return {"status": "failed", "exit_code": 255}
+        for output in kw["expected_outputs"]:
+            Path(output).write_bytes(data if Path(output).name == "water.log" else b"sidecar")
+        return {"status": "completed", "exit_code": 0}
+
+    monkeypatch.setattr(runtime, "_manifest", manifest)
+    monkeypatch.setattr(runtime, "transfer", transfer)
+    with monkeypatch.context() as patch:
+        if fault == "client":
+            patch.setenv("CHEM_COMPUTE_COMMAND_SCP", str(tmp_path / "no-client"))
+        first = runtime.collect(args, names, require_terminal=False)
+    assert first["status"] == "blocked" and not first.get("output_identity")
+    assert not (Path(args["workdir"]) / "water.log").exists()
+    save_task_event(args, action=operation, result=first)
+    with monkeypatch.context() as patch:
+        patch.setattr(app, "_engine_action", lambda *_: {
+            "status": "completed", "scheduler_terminal_confirmed": True, "scheduler_states": ["COMPLETED"],
+        })
+        snapshot = app._monitor_action(args)
+    assert snapshot["monitor"]["collection"] == {
+        "status": "interrupted", "output_identity_bound": False, "expected_count": 2,
+    }
+    assert snapshot["next_action"] == "collect"
+    sidecar = observed.pop("stdout")
+    retry = runtime.collect(args, names, require_terminal=False)
+    assert retry.get("blockers") == ["artifact_missing_on_retry"]
+    assert retry["missing_artifacts"] == ["stdout"] and retry["next_action"] == "collect"
+    assert sorted(app.task("water")["incomplete_collection"]) == ["stdout", "water.log"]
+    observed["stdout"] = sidecar
+    fault = None
+    recovered = runtime.collect(args, names, require_terminal=False)
+    assert recovered["status"] == "collected"
+    save_task_event(args, action=operation, result=recovered)
+    assert not app.task("water").get("incomplete_collection")
 
 
 @pytest.mark.parametrize("mode", ["legacy", "collect", "analyze"])
@@ -299,7 +357,7 @@ def test_narrow_retry_does_not_turn_terminal_failure_into_completion(application
     assert "analyze" not in row["available_actions"]
 
 
-@pytest.mark.parametrize("expire_after", ["scheduler", "manifest", "scp", None])
+@pytest.mark.parametrize("expire_after", ["scheduler", "manifest", "scp", "recheck", None])
 def test_collection_shares_remote_deadline(application, monkeypatch, expire_after):
     runtime, args, data = _collection(application, monkeypatch)
     manifest = runtime.executor
@@ -317,7 +375,7 @@ def test_collection_shares_remote_deadline(application, monkeypatch, expire_afte
 
     def read(**kwargs):
         assert kwargs["timeout_seconds"] == 1 - clock
-        spend("manifest")
+        spend("recheck" if "manifest" in calls else "manifest")
         return manifest(**kwargs)
 
     def transfer(**kwargs):
@@ -331,7 +389,7 @@ def test_collection_shares_remote_deadline(application, monkeypatch, expire_afte
     monkeypatch.setattr(runtime, "executor", read)
     monkeypatch.setattr(runtime, "transfer", transfer)
     result = runtime.collect(dict(args, timeout_seconds=1), ["water.log"])
-    steps = ["scheduler", "manifest", "scp", "manifest"]
+    steps = ["scheduler", "manifest", "scp", "recheck"]
     if expire_after:
         assert calls == steps[:steps.index(expire_after) + 1]
         assert result["status"] == "blocked" and result["timed_out"]

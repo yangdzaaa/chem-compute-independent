@@ -333,7 +333,11 @@ def _analysis_values(record: Any, previous: Any, result: dict[str, Any], *, acti
     # the last operation receipt, and clear it on a new allocation.
     pending = incomplete_collection_names(previous) if same_calculation else set()
     collecting = action == "collect" or (action == "analyze" and result.get("collect_executed") is True)
-    if collecting and result.get("collection_status") == "partial":
+    if action in {"collect", "analyze"} and result.get("collection_status") == "interrupted":
+        # Even a failed transfer with no published output saw the manifest.
+        # A combined collect/parse request is persisted as an analyze event.
+        pending.update(interrupted_artifact_names(result))
+    elif collecting and result.get("collection_status") == "partial":
         pending.update(record["output_identity"])
         pending.update(interrupted_artifact_names(result))
     elif (pending and collecting and (result.get("collection_status") == "completed"
