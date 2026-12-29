@@ -147,6 +147,13 @@ the new instruction to replan and reconcile existing jobs before dispatch.
 If a stage was
 excluded or the order changed, resolve `vasp_workflow_stage_conflict`
 by selecting the intended stages separately. Do not replay the old chain.
+For “先不跑，等我的确认后再执行” or “no jobs should be launched”, use
+`execute=false` and `start_on_create=false`. These instructions override saved
+launch flags. A held preview creates no workflow or resume token. Inspect the
+original receipt with `chem_compute_research_list_plans` or inspect a waiting
+plan with its token and `chem_compute_research_continue(execute=false)`. After
+an explicit change, reconcile existing jobs and replan from the updated request.
+
 With `execute=true` the default saves a workflow. A `created` receipt only
 confirms registration. Use `chem_compute_project_workflow` with the same
 `workflow_id`, `action=start` and `execute=true` to start it. Alternatively,

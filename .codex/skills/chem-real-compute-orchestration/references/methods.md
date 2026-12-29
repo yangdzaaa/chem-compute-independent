@@ -69,6 +69,8 @@
 
 只使用同一参考、方法和温度下已有的能量分项。下列教学数据按反应进行顺序给出每个状态相对共同起点的累计能量和累计消耗数。不要输入逐步差值、已校正到目标条件的能量或混合标尺的电位。分别给出基准和各目标的电位标尺。等数质子、电子在固定 RHE 下的 pH 项抵消。不同 pH 下的显式溶剂或带电界面响应不包含在此[固定电荷近似](https://doi.org/10.1021/jp047349j)中。
 
+Check each energy source's own `status` and `completed_steps[].result.status` with its blockers. An incomplete source can block the energy profile while independent named paths remain available in a partial response. Preserve a valid prior result separately from a replacement job's scheduler state. Retry only the affected paths with the verified source.
+
 ```json mcp=chem_compute_research_orchestrate case=che-profile
 {
   "project_root": "/path/to/project",
