@@ -35,6 +35,7 @@ from chem_compute_vasp.incar_annotations import (
     missing_task_parameter_reasons,
     render_annotated_incar,
 )
+from chem_compute_vasp.neb_band_reader import declared_image_count, image_count
 from chem_mcp_shared import ToolSpec, object_schema, quote_linux
 from project_host import project_task_call
 from project_remote_inputs import mutation, scoped_paths
@@ -72,10 +73,15 @@ def stage_remote_inputs(arguments, executor):
         raise ValueError("vasp_poscar_source_conflict")
     input_names = tuple(name for name in INPUTS if not (generate_potcar and name == "POTCAR"))
     neb_count = arguments.get("neb_image_count")
-    if neb_count is not None and (
-        isinstance(neb_count, bool) or not isinstance(neb_count, int) or not 1 <= neb_count <= 99
-    ):
-        raise ValueError("neb_image_count_invalid")
+    if neb_count is not None:
+        if type(neb_count) is not int:
+            raise ValueError("neb_image_count_invalid")
+        try:
+            image_count(neb_count)
+        except ValueError as exc:
+            raise ValueError("neb_image_count_invalid") from exc
+        if "INCAR" in sources:
+            raise ValueError("neb_candidate_input_source_conflict")
     neb_names = (
         tuple(f"{index:02d}/POSCAR" for index in range(neb_count + 2))
         if neb_count is not None
@@ -160,6 +166,13 @@ def stage_remote_inputs(arguments, executor):
             ):
                 raise ValueError("local_input_missing_or_unsafe:" + name)
             data = path.read_bytes()
+            if name == "INCAR" and neb_count is not None:
+                try:
+                    declared = declared_image_count(data.decode("utf-8"))
+                except ValueError as exc:
+                    raise ValueError("neb_image_count_invalid") from exc
+                if declared != neb_count:
+                    raise ValueError("neb_images_incar_mismatch")
             digest = hashlib.sha256(data).hexdigest()
             if name == "POSCAR" and selected is not None and (
                 selected["sha256"] != digest or selected["bytes"] != len(data)
@@ -174,7 +187,7 @@ def stage_remote_inputs(arguments, executor):
             writes.extend(
                 [
                     f"printf %s {quote_linux(encoded)} | base64 --decode > {quote_linux(workdir + '/' + name)}",
-                    f"printf '%s  %s\\n' {hashlib.sha256(data).hexdigest()} {quote_linux(workdir + '/' + name)} | sha256sum --status -c -",
+                    f"printf '%s  %s\\n' {digest} {quote_linux(workdir + '/' + name)} | sha256sum --status -c -",
                 ]
             )
     from project_layout import remote_directory_commands, reuse_only_remote_bundle

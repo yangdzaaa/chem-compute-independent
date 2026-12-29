@@ -11,6 +11,7 @@ from pathlib import Path
 
 from chem_compute_core.file_output import publish_new_bytes
 from chem_compute_vasp.modeling import NebCandidatePath, review_neb_candidate_path
+from chem_compute_vasp.neb_band_reader import image_count
 from servers.authorization import assert_no_reparse_path
 
 
@@ -27,6 +28,7 @@ def safe_neb_artifact_name(name: str) -> bool:
 def neb_candidate_inputs(arguments, bundle_arguments, *, project_root: Path, directory: Path):
     """Check the complete path before the input compiler or remote writer runs."""
     path = NebCandidatePath.model_validate(arguments["neb_path"])
+    image_count(path.intermediate_image_count)
     review = review_neb_candidate_path(path)
     if review["status"] != "ok":
         raise ValueError("neb_candidate_review_blocked:" + ",".join(review["blockers"]))
@@ -41,8 +43,10 @@ def neb_candidate_inputs(arguments, bundle_arguments, *, project_root: Path, dir
     if any(key in bundle_arguments for key in ("poscar_path", "poscar_content")):
         raise ValueError("neb_candidate_poscar_source_conflict")
     overrides = dict(bundle_arguments.get("incar_overrides") or {})
-    image_setting = next((value for key, value in overrides.items() if key.upper() == "IMAGES"), None)
-    if image_setting is not None and str(image_setting).strip() != str(path.intermediate_image_count):
+    image_keys = [key for key in overrides if str(key).strip().upper() == "IMAGES"]
+    if len(image_keys) > 1:
+        raise ValueError("neb_images_invalid")
+    if image_keys and image_count(overrides.pop(image_keys[0])) != path.intermediate_image_count:
         raise ValueError("neb_images_incar_mismatch")
     # IMAGES follows the explicitly chosen path length; every other method
     # setting retains the existing compiler's versioned behavior.

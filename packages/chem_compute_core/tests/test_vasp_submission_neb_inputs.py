@@ -30,7 +30,7 @@ def neb_inputs(tmp_path, monkeypatch, request):
     write_minimal_vasp_input_set(local)
     coords = tuple((x / 5 + 0.1, y / 5 + 0.1, z / 5 + 0.1)
                    for x in range(5) for y in range(5) for z in range(5))
-    coords = coords[:{1: 1, 8: 125, 16: 72, 32: 40}[count]]
+    coords = coords[:{1: 1, 8: 125, 16: 72, 32: 40, 33: 1}[count]]
     initial = LocalStructureSnapshot.from_payload(
         structure_id="neb.initial",
         species=("Si",) * len(coords),
@@ -501,6 +501,92 @@ def test_staging_retry_preserves_existing_tree_on_conflict(neb_inputs, damage):
     assert before == {str(p.relative_to(remote)): p.read_bytes() for p in remote.rglob("*") if p.is_file()}
     if damage.endswith("symlink"):
         assert (remote if damage == "path_symlink" else remote / ("01" if damage == "image_symlink" else "INCAR")).is_symlink()
+
+
+@pytest.mark.parametrize("neb_inputs", [1, 33], indirect=True)
+def test_submission_band_bound_applies_before_write_and_probe(neb_inputs):
+    import project_neb
+
+    module, stage, args, local, _, execute, calls = neb_inputs
+    path = json.loads((local / "neb-path.json").read_text())
+    count = path["request"]["intermediate_image_count"]
+    candidate = {**args, "neb_path": path}
+    if count == 1:
+        (_, _, bundle, _) = project_neb.neb_candidate_inputs(
+            candidate, {"incar_overrides": {"images": "1"}}, project_root=local.parent, directory=local,
+        )
+        assert bundle["incar_overrides"] == {"IMAGES": 1}
+        (local / "INCAR").write_text("IMAGES = 2; images=1 ! duplicate\nISIF=2\n")
+    with pytest.raises(ValueError, match="neb_images_invalid"):
+        project_neb.neb_candidate_inputs(
+            candidate, {"incar_overrides": {"IMAGES": count, " images ": count}} if count == 1 else {},
+            project_root=local.parent, directory=local,
+        )
+    remote = local.parent / "calculations" / "candidate_01"
+    with pytest.raises(ValueError, match="neb_image_count_invalid"):
+        stage.stage_remote_inputs({
+            **args, "project_root": str(local.parent), "local_bundle_dir": str(local),
+            "remote_workdir": str(remote), "neb_image_count": count, "execute": True,
+        }, execute)
+    assert not remote.exists()
+    assert module.inspect_neb_input_tree(args, local)["blockers"] == ["neb_image_count_invalid"]
+    assert not calls
+
+
+@pytest.mark.parametrize("setting", ["IMAGES=2", "! IMAGES=1"])
+def test_neb_stage_checks_the_incar_bytes_being_sent(neb_inputs, setting):
+    _, stage, args, local, _, execute, calls = neb_inputs
+    (local / "INCAR").write_text(setting + "\n")
+    with pytest.raises(ValueError, match="neb_images_incar_mismatch"):
+        stage.stage_remote_inputs({
+            **args, "project_root": str(local.parent), "local_bundle_dir": str(local),
+            "remote_workdir": str(local.parent / "calculations" / "candidate_01"),
+            "neb_image_count": 1, "execute": True,
+        }, execute)
+    assert not calls
+
+
+def test_neb_overrides_cannot_bypass_bound_images(neb_inputs):
+    import project_neb
+
+    _, stage, args, local, _, execute, calls = neb_inputs
+    path = json.loads((local / "neb-path.json").read_text())
+    for value, code in [(None, "neb_images_invalid"), (False, "neb_images_invalid"),
+                        (2, "neb_images_incar_mismatch")]:
+        with pytest.raises(ValueError, match=code):
+            project_neb.neb_candidate_inputs(
+                {**args, "neb_path": path}, {"incar_overrides": {" IMAGES ": value}},
+                project_root=local.parent, directory=local,
+            )
+    with pytest.raises(ValueError, match="neb_candidate_input_source_conflict"):
+        stage.stage_remote_inputs({
+            **args, "project_root": str(local.parent), "local_bundle_dir": str(local),
+            "remote_workdir": str(local.parent / "calculations" / "candidate_01"),
+            "remote_input_sources": {"INCAR": str(local / "INCAR")}, "neb_image_count": 1,
+            "execute": True,
+        }, execute)
+    assert not calls
+
+
+@pytest.mark.parametrize("broken", ["{", "{}", "null"])
+def test_invalid_local_neb_path_never_falls_back_to_remote(neb_inputs, broken):
+    module, _, args, local, _, _, calls = neb_inputs
+    (local / "neb-path.json").write_text(broken)
+    result = module.inspect_neb_input_tree({**args, "local_bundle_dir": str(local)}, local)
+    assert result["blockers"] == ["neb_candidate_invalid"]
+    assert not calls
+
+
+@pytest.mark.parametrize("fault", [
+    {"exit_code": 7}, {"exit_code": None}, {"timed_out": True}, {"stderr_truncated": True}, None,
+])
+def test_neb_complete_tree_cannot_mask_failed_transport(neb_inputs, fault, monkeypatch):
+    module, _, args, local, _, execute, _ = neb_inputs
+    monkeypatch.setattr(module, "run_remote_snapshot_process",
+                        lambda **kw: None if fault is None else {**execute(**kw), **fault})
+    result = module.inspect_neb_input_tree(args, local)
+    assert result["blockers"] == ["neb_input_tree_read_failed"]
+    assert not result["input_identity"]
 
 
 @pytest.mark.parametrize("neb_inputs", [8, 16, 32], indirect=True)

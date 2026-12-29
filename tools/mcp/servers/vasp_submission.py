@@ -74,22 +74,41 @@ def inspect_neb_input_tree(arguments: JsonDict, snapshot: Path) -> JsonDict:
     """Re-read the exact candidate-bound image tree before the scheduler boundary."""
     from chem_compute_vasp.calculation_analysis import incar_values
     from chem_compute_vasp.modeling import NebCandidatePath, review_neb_candidate_path
+    from chem_compute_vasp.neb_band_reader import declared_image_count
 
     result: JsonDict = {"status": "blocked", "blockers": [], "input_identity": {}}
     blockers = result["blockers"]
-    incar = incar_values((snapshot / "INCAR").read_text(encoding="utf-8"))
-    count_text = incar.get("IMAGES", "")
-    if not re.fullmatch(r"[1-9][0-9]?", count_text):
+    try:
+        text = (snapshot / "INCAR").read_text(encoding="utf-8")
+        count = declared_image_count(text)
+    except (ValueError, OSError):
+        count = None
+    if count is None:
         blockers.append("neb_image_count_invalid")
         return result
-    count = int(count_text)
+    incar = incar_values(text)
     image_ids = [f"{index:02d}" for index in range(count + 2)]
-    local_path = arguments.get("neb_path")
-    if not local_path:
-        bundle = arguments.get("local_bundle_dir") or (arguments.get("_project_preparation_plan") or {}).get("local_bundle_dir")
-        if bundle and (Path(bundle) / "neb-path.json").is_file():
-            local_path = json.loads((Path(bundle) / "neb-path.json").read_text())
-    names = [*(["neb-path.json"] if not local_path else []), *(image + "/POSCAR" for image in image_ids)]
+    path = None
+    try:
+        if arguments.get("neb_path") is not None:
+            path = NebCandidatePath.model_validate(arguments["neb_path"])
+        else:
+            bundle = arguments.get("local_bundle_dir") or (arguments.get("_project_preparation_plan") or {}).get("local_bundle_dir")
+            if bundle:
+                candidate = Path(bundle) / "neb-path.json"
+                if candidate.is_symlink():
+                    raise ValueError("neb_candidate_invalid")
+                if candidate.exists():
+                    if not candidate.is_file():
+                        raise ValueError("neb_candidate_invalid")
+                    path = NebCandidatePath.model_validate_json(candidate.read_bytes())
+    except (OSError, ValueError, TypeError):
+        blockers.append("neb_candidate_invalid")
+        return result
+    if path is not None and path.intermediate_image_count != count:
+        blockers.append("neb_images_incar_mismatch")
+        return result
+    names = [*(["neb-path.json"] if path is None else []), *(image + "/POSCAR" for image in image_ids)]
     workdir = str(arguments["workdir"])
     command = [
         "set -euo pipefail",
@@ -123,11 +142,14 @@ def inspect_neb_input_tree(arguments: JsonDict, snapshot: Path) -> JsonDict:
         tool_id="vasp_neb_input_identity",
         side_effect_level="P3_remote_probe",
     )
+    if not isinstance(execution, dict):
+        blockers.append("neb_input_tree_read_failed")
+        return result
     result["execution_status"] = execution.get("status")
     if execution.get("stdout_truncated") or execution.get("failure_class") == "snapshot_output_limit_exceeded":
         blockers.append("neb_input_tree_truncated")
         return result
-    if execution.get("status") != "completed":
+    if not complete_remote_receipt(execution):
         blockers.append("neb_input_tree_read_failed")
         return result
     observed_dirs, files = [], {}
@@ -145,10 +167,11 @@ def inspect_neb_input_tree(arguments: JsonDict, snapshot: Path) -> JsonDict:
             files[match[1]] = data
         if sorted(observed_dirs, key=int) != image_ids or set(files) != set(names):
             raise ValueError("neb_image_count_mismatch")
-        path = NebCandidatePath.model_validate(local_path or json.loads(files["neb-path.json"]))
+        if path is None:
+            path = NebCandidatePath.model_validate_json(files["neb-path.json"])
+            if path.intermediate_image_count != count:
+                raise ValueError("neb_images_incar_mismatch")
         review = review_neb_candidate_path(path)
-        if path.intermediate_image_count != count:
-            raise ValueError("neb_images_incar_mismatch")
         if review.get("status") != "ok":
             blockers.extend(review.get("blockers") or ["neb_path_review_blocked"])
         for image in review["images"]:

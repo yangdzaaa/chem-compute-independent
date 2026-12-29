@@ -523,6 +523,8 @@ For NEB, require these before submit:
 
 The registered `vasp_neb_input_consistency_gate` checks the endpoint atom counts and species order. Supply one `IMAGES` integer from 1 through 32, excluding both endpoints. This is the supported Chem Compute path size. Duplicate keys after case normalization, invalid counts and disagreement with `neb_images` block the check. Match the directory sequence to the original input before retrying. Review warnings for non-`ISIF=2`, missing `LCLIMB`, and `IBRION=3` without `IOPT`.
 
+项目准备、暂存及提交复核均使用上述 1–32 张中间图像的范围。本地建模仍可保留更长路径。上传前核对路径中的图像数和最终 INCAR 唯一的 `IMAGES` 声明。遇到 `neb_candidate_invalid` 先核查所选路径与本地 `neb-path.json`。遇到 `neb_input_tree_read_failed` 或 `neb_input_tree_truncated` 时重新读取原目录，核对每张图像及回执，切勿凭残缺输出重投。
+
 ## 鞍点与能垒
 
 When `vasp_task_family_check` returns `needs_attention`, the router reports `call_status="ok"` and `result_status="partial"`. Inspect `blockers` and `details.retry_internal_images` before using a barrier. For a directory series keep the `ready` results and inspect the `retry` rows individually. A missing image may only need collection.
