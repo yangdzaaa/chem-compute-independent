@@ -150,7 +150,31 @@ def test_source_mcp_restart(tmp_path, monkeypatch):
                 origin = invoke("ml-data", tool, big)
                 assert origin["eligible_count"] == 1018 and origin["boundary_ties"] == 1018
                 assert origin["directly_protected_ids"] == 2
+                fit = by_class()
+                trained = invoke("ml-train", "ml_train_evaluate_predictions", fit)
+                grouped = project / "grouped"
+                grouped.mkdir()
+                pool = [
+                    candidate("A") | dict(rotation_group="shared", material_class="ox"),
+                    candidate("OK") | dict(material_class="ox"),
+                    candidate("C") | dict(parent_id="pA", material_class="ox"),
+                    candidate("missing") | dict(material_class="NaN"),
+                    candidate("held") | dict(material_class="metal"),
+                    candidate("B") | dict(rotation_group="shared", material_class="hyd"),
+                ]
+                by_group = {**spec, **write_pool(grouped, pool, trained["receipt"])}
+                paused = invoke("ml-data", tool, by_group)
+                assert paused["status"] == "partial" and "top" not in paused
+                fit["rows"][0]["material_class"] = "null"
+                bad = invoke("ml-train", "ml_train_evaluate_predictions", fit)
+                assert bad["status"] == "BLOCK" and "require material_class" in bad["message"]
             else:
+                by_group.pop("max_batches")
+                revised = invoke("ml-data", tool, dict(by_group, batch_size=3))
+                assert revised["status"] == "ok" and revised["reused_rows"] == 2
+                assert revised["conflicting_group_keys"] == 1
+                assert revised["excluded_component_ids"] == 5
+                assert [r["sample_id"] for r in revised["top"]] == ["OK"]
                 result = invoke("ml-data", tool, request)
                 assert result["status"] == "ok" and result["reused_rows"] == 2, result
                 assert [r["sample_id"] for r in result["top"]] == ["a", "b", "c"]
@@ -335,6 +359,209 @@ def test_held_element_spelling_must_not_evade_leakage_check(tmp_path):
     assert result["directly_protected_ids"] == 2
     assert not {"c1", "c2", "c3"}.intersection(r["sample_id"] for r in result["top"])
     assert screen(raw, rank_offset=10)["eligible_count"] == 1000
+
+
+def by_class():
+    fit = training()
+    fit["leave_out_by"] = "material_class"
+    for i, row in enumerate(fit["rows"]):
+        row["material_class"] = ("ox", "hyd", "metal", "carbide")[i // 4]
+    return fit
+
+
+@pytest.fixture(scope="module")
+def class_model():
+    from chem_compute_ml.grouped_regression import grouped_regression
+
+    return grouped_regression(by_class())
+
+
+@pytest.mark.parametrize("key", ["material_id", "parent_id", "rotation_group"])
+def test_cross_category_link_and_transitive_neighbors(tmp_path, class_model, key):
+    from chem_compute_ml.grouped_regression import grouped_regression
+
+    fit = by_class()
+    fit["rows"][0][key] = fit["rows"][4][key] = "shared"
+    with pytest.raises(ValueError, match=f"{key}=shared spans material_class"):
+        grouped_regression(fit)
+
+    other, third = [k for k in ("material_id", "parent_id", "rotation_group") if k != key]
+    rows = [
+        candidate("A") | {key: "shared", "material_class": "ox", other: "neighbor"},
+        candidate("OK") | {"material_class": "ox", other: "shared"},
+        candidate("C") | {"material_class": "ox", other: "neighbor", third: "more"},
+        candidate("D") | {"material_class": "ox", third: "more"},
+        candidate("OK2") | {"material_class": "ox", other: "shared"},
+        candidate("B", 300) | {key: "shared", "material_class": "hyd"},
+    ]
+    results = []
+    for size, pool in [(1, rows), (3, rows[::-1]), (10, rows[::2] + rows[1::2])]:
+        path = tmp_path / str(size)
+        path.mkdir()
+        raw = write_pool(path, pool, class_model)
+        if size == 1:
+            partial = screen(raw, batch_size=1, max_batches=5)
+            assert partial["status"] == "partial" and "top" not in partial
+        res = screen(raw, batch_size=size)
+        assert [r["sample_id"] for r in res["top"]] == ["OK", "OK2"]
+        assert res["excluded_component_ids"] == 4 and res["conflicting_group_keys"] == 1
+        assert res["directly_protected_ids"] == res["ambiguous_task_or_source_keys"] == 0
+        assert res["reused_rows"] == (5 if size == 1 else 0)
+        # Filtering out an extrapolated row must not hide its conflict.
+        inside = screen(raw, outside="exclude")
+        assert inside["excluded_component_ids"] == 4
+        assert inside["ranking_sha256"] == res["ranking_sha256"]
+        results.append((res["pool_sha256"], res["ranking_sha256"]))
+    assert len(set(results)) == 1
+
+
+def test_missing_categories_and_case_sensitive_labels(tmp_path, class_model):
+    missing = [None, " NaN ", "null", "nOnE", "?", "uNKnown", "N/A", "<NA>", "  "]
+    rows = [candidate(str(i)) | {"material_class": v} for i, v in enumerate(missing)]
+    rows += [
+        candidate("linked") | dict(material_class="ox", rotation_group="r1"),
+        candidate("a") | dict(material_class="OX", parent_id="both"),
+        candidate("b") | dict(material_class="ox", parent_id="both"),
+        candidate("c") | dict(material_class="Na"),
+        candidate("d") | dict(material_class="NA"),
+        candidate("e") | dict(material_class="Metal"),
+        candidate("held") | dict(material_class="metal"),
+    ]
+    res = screen(write_pool(tmp_path, rows, class_model))
+    assert [r["sample_id"] for r in res["top"]] == ["c", "d", "e"]
+    assert res["directly_protected_ids"] == len(missing) + 1
+    assert res["conflicting_group_keys"] == 1 and res["eligible_count"] == 3
+
+
+@pytest.mark.parametrize("axis", ["material_class", "element", "parent_id", "material_id"])
+def test_category_consistency_without_explicit_partitions(tmp_path, axis):
+    from chem_compute_ml.grouped_regression import grouped_regression
+
+    fit = by_class()
+    fit.update(leave_out_by=axis, folds=None)
+    fit.pop("coverage")
+    for i, row in enumerate(fit["rows"]):
+        row.pop("split")
+        row["element"] = ("Na", "Fe")[i // 8]
+    model = grouped_regression(fit)
+    assert model["artifact"]["held_out_categories"] == []
+    rows = [
+        candidate("a") | dict(rotation_group="shared", element="Na", material_class="ox"),
+        candidate("b") | dict(rotation_group="shared", element="Fe", material_class="hyd"),
+        candidate("c") | dict(element="Na", material_class="hyd"),
+    ]
+    if axis in ("element", "material_class"):
+        rows.append(candidate("bad") | {axis: None if axis == "material_class" else "na"})
+    res = screen(write_pool(tmp_path, rows, model))
+    assert [r["sample_id"] for r in res["top"]] == ["c"]
+    assert res["conflicting_group_keys"] == 1
+
+
+def test_no_axis_preserves_mixed_annotations(tmp_path, fitted):
+    rows = [
+        candidate("a") | dict(material_class="ox", rotation_group="shared"),
+        candidate("b") | dict(material_class="hyd", rotation_group="shared", element="Cu"),
+    ]
+    res = screen(write_pool(tmp_path, rows, fitted))
+    assert res["eligible_count"] == 2 and res["conflicting_group_keys"] == 0
+
+
+@pytest.mark.parametrize(
+    ("key", "placeholder"),
+    [
+        ("material_class", "NaN"),
+        ("material_class", "null"),
+        ("material_id", "?"),
+        ("parent_id", "<NA>"),
+        ("rotation_group", "unknown"),
+    ],
+)
+def test_training_group_placeholders_do_not_define_categories(key, placeholder):
+    from chem_compute_ml.grouped_regression import grouped_regression
+
+    fit = by_class()
+    # Replace a whole class so neither fold count nor split leakage masks the issue.
+    for row in fit["rows"][12:]:
+        row[key] = placeholder
+    with pytest.raises(ValueError, match="require"):
+        grouped_regression(fit)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(held_out_categories=["carbide", "null"]),
+        dict(held_out_categories=["carbide", " metal"]),
+        dict(held_out_categories=["metal", "metal"]),
+        dict(held_out_categories=["metal"]),
+        dict(leave_out_by="element", held_out_categories=["Fe", "na"]),
+        dict(leave_out_by="parent_id", held_out_categories=["pref9", "absent"]),
+    ],
+)
+def test_invalid_legacy_holdout_metadata_never_scores(tmp_path, class_model, change):
+    from chem_compute_ml.matrix_regression import digest
+
+    artifact = class_model["artifact"] | change
+    raw = write_pool(
+        tmp_path,
+        [candidate("ok") | dict(material_class="ox")],
+        dict(artifact=artifact, artifact_sha256=digest(artifact)),
+    )
+    with pytest.raises(ValueError, match="holdout_categories"):
+        screen(raw)
+    assert not list(Path(raw["checkpoint_dir"]).iterdir())
+
+
+def test_recheck_model_versions_and_binding_before_cached_page(tmp_path, class_model):
+    from chem_compute_ml.grouped_regression import grouped_regression
+    from chem_compute_ml.matrix_regression import digest
+
+    rows = [candidate(f"x{i}") | dict(material_class="ox") for i in range(1001)]
+    raw = write_pool(tmp_path, rows, class_model)
+    res = screen(raw, batch_size=257)
+    original = raw["models"][0]
+    model_path = Path(original["path"])
+    data = model_path.read_bytes()
+    changed = grouped_regression(dict(by_class(), seed=10))
+    for altered, reason in [
+        (class_model["artifact"] | dict(versions={}), "dependency_version_mismatch"),
+        (changed["artifact"], "stream_checkpoint_binding_mismatch"),
+    ]:
+        model_path.write_text(json.dumps(altered))
+        with pytest.raises(ValueError, match=reason):
+            screen(raw, models=[dict(original, expected_sha256=digest(altered))], rank_offset=3)
+    model_path.write_bytes(data)
+    replay = screen(raw)
+    assert replay["ranking_file_sha256"] == res["ranking_file_sha256"]
+    assert replay["reused_rows"] == len(rows)
+
+
+def test_legacy_rank_ignored_but_legacy_scores_reusable(tmp_path, class_model):
+    rows = [candidate(f"a{i:04d}") | dict(material_class="ox") for i in range(1002)]
+    rows[-1].update(material_class="hyd", rotation_group=rows[0]["rotation_group"])
+    raw = write_pool(tmp_path, rows, class_model)
+    folder = Path(raw["checkpoint_dir"])
+    assert screen(raw, batch_size=128, max_batches=2)["processed_rows"] == 256
+    old = [
+        folder / name
+        for name in (
+            "order-v1-maximize-explore.meta",
+            "order-v1-maximize-explore-0.bin",
+            "ranking-maximize-explore-0-3.json",
+        )
+    ]
+    for f in old:
+        f.write_bytes(b"obsolete")
+    res = screen(raw, batch_size=59)
+    assert res["reused_rows"] == 256 and res["eligible_count"] == 1000
+    assert res["top"][0]["sample_id"] == "a0001"
+    assert res["eligibility_policy"] == "group_consistency_v2"
+    assert all(f.read_bytes() == b"obsolete" for f in old)
+    replay = screen(raw, rank_offset=3)
+    assert replay["top"][0]["sample_id"] == "a0004" and replay["new_batches"] == 0
+    next(folder.glob("order-v2-*.meta")).write_bytes(b"bad")
+    with pytest.raises(ValueError, match="stream_index_invalid"):
+        screen(raw)
 
 
 def test_connected_exclusions_order_invariance_and_aliases(tmp_path, fitted):

@@ -3,10 +3,11 @@
 import hashlib
 import json
 import platform
+from collections.abc import Iterable
 from datetime import datetime
 from itertools import islice
 from time import monotonic
-from typing import Literal
+from typing import Literal, Protocol
 
 from chem_compute_core.runtime_support import JsonDict
 from pydantic import BaseModel, ConfigDict, Field
@@ -250,10 +251,34 @@ def _strata(records):
     return reports
 
 
-def _check_groups(rows, field):
-    sources = {}
-    owners = {}
-    partitions = {}
+GROUP_KEYS = ("material_id", "parent_id", "rotation_group")
+_MISSING_LABELS = frozenset({"", "?", "unknown", "n/a", "none", "nan", "null", "<na>"})
+
+
+def missing_group_label(value: str | None) -> bool:
+    """Only placeholders ignore case. Keep actual labels (including Na) exact."""
+    return value is None or value.strip().casefold() in _MISSING_LABELS
+
+
+class _GroupRow(Protocol):
+    """Identity fields shared by samples and multiobjective membership rows."""
+
+    sample_id: str
+    source_sha256: str | None
+    material_id: str
+    parent_id: str
+    rotation_group: str | None
+    element: str | None
+    material_class: str | None
+
+    @property
+    def split(self) -> str | None: ...
+
+
+def _check_groups(rows: Iterable[_GroupRow], field: str | None) -> None:
+    sources: dict[str, str] = {}
+    owners: dict[tuple[str, str], _GroupRow] = {}
+    partitions: dict[str, _GroupRow] = {}
     for row in rows:
         if row.source_sha256:
             source = row.source_sha256.lower()
@@ -264,18 +289,20 @@ def _check_groups(rows, field):
             continue
         category = getattr(row, field)
         if (
-            not category
-            or category.lower() in {"unknown", "?", "n/a", "none"}
-            or not row.rotation_group
+            missing_group_label(category)
+            or any(missing_group_label(getattr(row, key)) for key in GROUP_KEYS)
             or not row.source_sha256
         ):
-            raise ValueError(f"{row.sample_id}: require {field}, rotation_group and source_sha256")
+            raise ValueError(
+                f"{row.sample_id}: require {field}, rotation_group and source_sha256"
+                " with valid material_id and parent_id"
+            )
         if field == "element":
             from ase.data import atomic_numbers
 
             if not atomic_numbers.get(category):
                 raise ValueError(f"{row.sample_id}: invalid element {category}")
-        for key in ("material_id", "parent_id", "rotation_group"):
+        for key in GROUP_KEYS:
             value = getattr(row, key)
             previous = owners.setdefault((key, value), row)
             if getattr(previous, field) != category:
