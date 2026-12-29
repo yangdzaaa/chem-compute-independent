@@ -103,7 +103,8 @@ def _update_monitor(directory: Path, arguments: JsonDict) -> JsonDict:
         settings["max_seconds"] = original_max
         if state["settings"].get("submission_followup"):
             settings["submission_followup"] = True
-        if any(settings.get(k) != state["settings"].get(k) for k in ("job_ids", "workdirs", "remote_root")):
+        observation_changed = _observation_changed(state["settings"], settings)
+        if observation_changed:
             if state["status"] not in {"starting", "monitoring", "running", "event_ready"}:
                 raise ValueError("monitor_membership_inactive")
             if reason := _recovery_binding_error({**state, "settings": settings}):
@@ -112,7 +113,7 @@ def _update_monitor(directory: Path, arguments: JsonDict) -> JsonDict:
         _atomic_json(directory / "settings.json", {
             "revision": revision, "settings": settings, "updated_at": _utc_now(),
             "observation_revision": (
-                revision if _observation_changed(state["settings"], settings) else state.get("observation_revision", 0)
+                revision if observation_changed else state.get("observation_revision", 0)
             ),
         })
         _reload_monitor_settings(directory, state)

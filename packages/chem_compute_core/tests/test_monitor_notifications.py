@@ -661,6 +661,26 @@ def test_directory_rebind_invalidates_current_evidence_but_not_event_history(mon
     assert current["monitor"]["sampled_count"] == 1
 
 
+def test_completed_monitor_rejects_scope_change_but_keeps_receipt(monitor_context, monkeypatch):
+    project, evidence = monitor_context
+    monkeypatch.setattr(__import__("project_monitor_registration"), "_spawn_worker", lambda _: 99999)
+    control = background.background_monitor_control
+    request = start_arguments(project, wake_on=[])
+    started = control(request)
+    selector = {"project_root": str(project), "monitor_id": started["monitor_id"]}
+    directory = evidence / "background-monitors" / started["monitor_id"]
+    state = background._read_state(directory)
+    background.monitor_tick(directory, state, lambda _: snapshot(job_state="COMPLETED"))
+    assert state["status"] == "completed"
+    background._atomic_json(directory / "state.json", state)
+    with pytest.raises(ValueError, match="monitor_membership_inactive"):
+        control(dict(selector, action="update", queue_workdir_prefix=request["workdirs"][0]))
+    control(dict(selector, action="update", poll_seconds=20))
+    current = control(dict(selector, action="status"), read_only=True)
+    assert current["monitor"]["status"] == "completed"
+    assert current["monitor"]["last_snapshot_sha256"] == state["last_snapshot_sha256"]
+
+
 def test_poll_cannot_cross_two_membership_changes(monitor_context, monkeypatch):
     project, evidence = monitor_context
     monkeypatch.setattr(__import__("project_monitor_registration"), "_spawn_worker", lambda _: 99999)
