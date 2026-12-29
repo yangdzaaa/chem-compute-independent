@@ -111,11 +111,29 @@ import json
 from hashlib import file_digest, sha256
 from chem_compute_core.project_structure_io import bound_sd_record, read_xyz_record, sd_atoms, selected_frame, xyz_frame_offsets
 from chem_compute_core.project_structure_io import bind_trajectory_columns, declared_state, particle_columns, restore_trajectory_columns
+from chem_compute_core.project_structure_io import local_charge_columns, verify_local_charges
 input_path, output_path, input_format, output_format, frame, receipt = sys.argv[1:7]
 append_paths = sys.argv[7:]
 report = {}
 source_sd = None
 output_type = output_format or filetype(str(Path(output_path).absolute()), read=False)
+def native_frame(image):
+    if "native_ensemble_sha256" not in image.info:
+        return {}
+    return dict(native_ensemble_sha256=image.info["native_ensemble_sha256"],
+                native_frame_index=int(image.info["native_frame_index"]))
+
+def spin_annotation(image):
+    value = image.info.get("spin")
+    if hasattr(value, "tolist"):
+        value = value.tolist()
+    if value is not None:
+        try:
+            json.dumps(value, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid_spin_annotation") from exc
+    return value
+
 def checked_format(source):
     fmt = input_format or filetype(source)
     if fmt == "vasp":
@@ -161,7 +179,10 @@ if append_paths:
             for field, value in declared_state(snapshot).items():
                 if known_state.setdefault(field, value) != value:
                     raise ValueError("trajectory_declared_state_changed")
-            if output_type not in {"extxyz","traj"} and (known_state or signature[2]):
+            if output_type not in {"extxyz","traj"} and (
+                known_state or signature[2] or native_frame(snapshot)
+                or "spin" in snapshot.info or local_charge_columns(snapshot)
+            ):
                 raise ValueError("trajectory_identity_requires_extxyz_or_traj")
             identity = signature
             atoms.append(snapshot)
@@ -225,6 +246,23 @@ else:
                    "multiplicity":source_sd[1]["spin_multiplicity"]["value"]}
         if state:
             report["source_declared_state"]=state
+            if output_type not in {"traj","extxyz","sdf"} and (
+                output_type!="xyz" or atoms.pbc.any()
+            ):
+                report["state_transfer"]="source_only"
+        if native_frame(atoms):
+            report["source_native_frame"]=native_frame(atoms)
+            if output_type not in {"traj","extxyz"} and (
+                output_type!="xyz" or atoms.pbc.any()
+            ):
+                report["native_frame_transfer"]="source_only"
+        elif "spin" in atoms.info:
+            report["source_spin_annotation"]=spin_annotation(atoms)
+            if output_type not in {"traj","extxyz"}:
+                report["spin_annotation_transfer"]="source_only"
+        if local_charge_columns(atoms) and output_type not in {"traj","extxyz"}:
+            report.update(local_charge_columns=sorted(local_charge_columns(atoms)),
+                          local_charge_transfer="source_only")
         if output_type not in {"vasp","traj","extxyz"} and particle_columns(atoms):
             report["source_particle_columns"]=particle_columns(atoms)
     coordinate_export = output_type == "vasp" and fmt in {"xyz","extxyz","traj"}
@@ -250,45 +288,67 @@ if output_type == "vasp" and output_name.split(".", 1)[0] != "CONTCAR":
         image.set_momenta(None)
 verify = None
 write_options = {}
-plain_state = (output_type == "xyz" and not append_paths and not atoms.pbc.any()
-               and report.get("source_declared_state"))
-if plain_state:
-    write_options["comment"]=" ".join(f"{k}={v}" for k,v in plain_state.items())
+plain_header = {}
+if output_type == "xyz" and not append_paths and not atoms.pbc.any():
+    plain_header.update(report.get("source_declared_state",{}))
+    plain_header.update(report.get("source_native_frame",{}))
+    if "native_ensemble_sha256" in plain_header and "spin" in atoms.info:
+        plain_header["spin"] = atoms.info["spin"]
+    if plain_header:
+        write_options["comment"]=" ".join(f"{k}={v}" for k,v in plain_header.items())
 constrained = any(image.constraints for image in images)
 if output_type=="traj":
     for image in images:
         bind_trajectory_columns(image)
-check_identity = output_type in {"traj","extxyz"} and any(
-    particle_columns(image) or declared_state(image) for image in images)
-if constrained or "atom_mapping" in report or source_sd or check_identity or plain_state:
+typed = output_type in {"traj","extxyz"}
+charges = sorted({key for image in images for key in local_charge_columns(image)}) if typed else []
+check_identity = typed and any(
+    particle_columns(image) or declared_state(image) or native_frame(image)
+    or "spin" in image.info for image in images)
+if constrained or "atom_mapping" in report or source_sd or check_identity or plain_header or charges:
     from chem_compute_core.project_constraints import (
         prepare_constrained_export, verify_constrained_export,
     )
     for image in images:
         prepare_constrained_export(image, output_type)
     def verify(staged):
-        if plain_state:
+        if plain_header:
             with open_with_compression(staged,"rb") as stream:
                 exported,_ = read_xyz_record(stream.read(),0)
-            if declared_state(exported)!=plain_state:
+            if (declared_state(exported)!=report.get("source_declared_state",{})
+                    or native_frame(exported)!=native_frame(atoms)):
                 raise ValueError("identity_round_trip_mismatch")
-            report["state_round_trip"]="verified"
+            if "source_declared_state" in report:
+                report["state_round_trip"]="verified"
+            if native_frame(atoms):
+                report["native_frame_round_trip"]="verified"
             report["output_sha256"]=sha256(staged.read_bytes()).hexdigest()
             Path(receipt).write_text(json.dumps(report),encoding="utf-8")
             return
         frames = iread(staged, index=":", format=output_type)
         for before, after in zip(images, frames, strict=True):
             verify_constrained_export(before, after, output_type)
+            if output_type=="traj":
+                restore_trajectory_columns(after)
+            if charges:
+                verify_local_charges(before,after)
             if check_identity:
-                if output_type=="traj":
-                    restore_trajectory_columns(after)
-                if particle_columns(before)!=particle_columns(after) or declared_state(before)!=declared_state(after):
+                if (particle_columns(before)!=particle_columns(after)
+                        or declared_state(before)!=declared_state(after)
+                        or native_frame(before)!=native_frame(after)
+                        or spin_annotation(before)!=spin_annotation(after)):
                     raise ValueError("identity_round_trip_mismatch")
             if source_sd and source_sd != bound_sd_record(after):
                 raise ValueError("bound_sd_record_round_trip_mismatch")
         if check_identity:
             report["identity_round_trip"]="verified"
-        if source_sd or "atom_mapping" in report or check_identity:
+            if "source_native_frame" in report:
+                report["native_frame_round_trip"]="verified"
+            if "source_spin_annotation" in report:
+                report["spin_annotation_transfer"]="verified"
+        if charges:
+            report.update(local_charge_columns=charges,local_charge_transfer="verified")
+        if source_sd or "atom_mapping" in report or check_identity or charges:
             report["output_sha256"] = sha256(staged.read_bytes()).hexdigest()
             Path(receipt).write_text(json.dumps(report),encoding="utf-8")
 Path(receipt).write_text(json.dumps(report), encoding="utf-8")
@@ -341,6 +401,8 @@ print(f"converted {len(atoms)} frames" if append_paths else f"converted {len(ato
     else:
         for reason in (
             "single_molecule_input_required",
+            "invalid XYZ atom count or truncated frame",
+            "truncated XYZ frame",
             "select a single XYZ frame with frame",
             "multiple_structure_frames_require_explicit_frame_selection",
             "trajectory_changed_during_read",
@@ -372,6 +434,11 @@ print(f"converted {len(atoms)} frames" if append_paths else f"converted {len(ato
             "unsupported_coordinate_unit",
             "invalid_electronic_state",
             "invalid_declared_charge",
+            "conflicting_declared_charge",
+            "invalid_native_frame_identity",
+            "invalid_spin_annotation",
+            "invalid_local_charge_column",
+            "local_charge_round_trip_mismatch",
             "invalid_declared_multiplicity",
             "conflicting_native_multiplicity",
             "bound_sd_record_origin_changed",

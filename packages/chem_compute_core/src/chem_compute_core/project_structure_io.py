@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import re
+from collections import deque
 from collections.abc import Iterator, Mapping
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any
@@ -27,6 +28,7 @@ from chem_compute_core.project_scientific import (
 from chem_compute_core.project_structure_declarations import (
     SD_CHARGE_FIELDS,
     SD_PARENT_FIELDS,
+    ase_state_info,
     check_molecular_state,
     check_sd_fields,
     normalize_trajectory_info,
@@ -395,7 +397,7 @@ def _check_carrier_fields(header: Mapping[str, Any], identity: Mapping[str, Any]
     seen: set[str] = set()
     for name, value in header.items():
         key = name.casefold()
-        if key in SD_PARENT_FIELDS:
+        if key in SD_PARENT_FIELDS or key in {"native_ensemble_sha256", "native_frame_index"}:
             raise ValueError("bound_sd_record_parent_redeclared")
         if key not in (
             *SD_CHARGE_FIELDS,
@@ -437,9 +439,12 @@ def xyz_frame_offsets(content: bytes) -> Iterator[tuple[int, int]]:
         line = stream.readline()
         if not line:
             break
-        if not line.strip():
+        token = line.strip()
+        if not token:
             continue
-        count = int(line)
+        if not token.isdigit() and not token.removeprefix(b"+").isdigit():
+            raise ValueError("invalid XYZ atom count or truncated frame")
+        count = int(token)
         if count < 1 or count > len(content) or not stream.readline():
             raise ValueError("invalid XYZ atom count or truncated frame")
         for _ in range(count):
@@ -453,10 +458,18 @@ def xyz_frame_offsets(content: bytes) -> Iterator[tuple[int, int]]:
 
 
 def _xyz_block(content: bytes, frame: int | None) -> tuple[bytes, int, int]:
-    offsets = list(xyz_frame_offsets(content))
-    index = selected_frame(len(offsets), frame, "select a single XYZ frame with frame")
-    start, end = offsets[index]
-    return content[start:end], index, len(offsets)
+    # Still scan through EOF to detect truncation and return the physical count.
+    # Retain only the requested offset, or a rolling suffix for negative indices.
+    target = frame if type(frame) is int else 0
+    offsets: deque[tuple[int, int]] = deque(maxlen=min(-target, len(content)) if target < 0 else 1)
+    count = 0
+    for bounds in xyz_frame_offsets(content):
+        if target < 0 or target == count:
+            offsets.append(bounds)
+        count += 1
+    index = selected_frame(count, frame, "select a single XYZ frame with frame")
+    start, end = offsets[0]
+    return content[start:end], index, count
 
 
 def _check_xyz_columns(lines: list[str], header: dict[str, Any]) -> None:
@@ -466,6 +479,7 @@ def _check_xyz_columns(lines: list[str], header: dict[str, Any]) -> None:
     if len(columns) % 3:
         raise ValueError("invalid_extxyz_properties")
     offsets: dict[str, int] = {}
+    integer_ids: list[int] = []
     width = 0
     mask_slice = None
     for i in range(0, len(columns), 3):
@@ -483,7 +497,11 @@ def _check_xyz_columns(lines: list[str], header: dict[str, Any]) -> None:
             "numbers",
         }:
             name = columns[i] = lower
-        name = {"species": "symbols", "Z": "numbers", "pos": "positions"}.get(name, name)
+        # ASE maps the local column "charge" to the calculator array "charges".
+        # It shares no state with the scalar frame charge.
+        name = {"species": "symbols", "Z": "numbers", "pos": "positions", "charge": "charges"}.get(
+            name, name
+        )
         n = int(size)
         if (
             not name
@@ -491,6 +509,7 @@ def _check_xyz_columns(lines: list[str], header: dict[str, Any]) -> None:
             or n < 1
             or (name in {"symbols", "numbers"} and n != 1)
             or (name == "positions" and n != 3)
+            or (name == "charges" and (n != 1 or kind not in {"R", "I"}))
             or (name in {"source_index", "cc_source_index", "numbers"} and (n != 1 or kind != "I"))
             or (name in {"atom_id", "id"} and (n != 1 or kind not in {"I", "S"}))
             or (name == "move_mask" and (kind != "L" or n not in {1, 3}))
@@ -498,6 +517,8 @@ def _check_xyz_columns(lines: list[str], header: dict[str, Any]) -> None:
             raise ValueError("invalid_extxyz_properties")
         if name == "move_mask":
             mask_slice = slice(width, width + n)
+        if name in {"id", "atom_id", "source_index", "cc_source_index"} and kind == "I":
+            integer_ids.append(width)
         offsets[name] = width
         width += n
     if "positions" not in offsets or not {"numbers", "symbols"}.intersection(offsets):
@@ -507,6 +528,10 @@ def _check_xyz_columns(lines: list[str], header: dict[str, Any]) -> None:
         values = line.split()
         if len(values) != width:
             raise ValueError("xyz_column_count_mismatch")
+        for offset in integer_ids:
+            # Python int() silently turns string labels such as 0_1 into 1.
+            if not re.fullmatch(r"[+-]?[0-9]+", values[offset]):
+                raise ValueError("invalid_extxyz_properties")
         if mask_slice:
             values[mask_slice] = [
                 "T" if xyz_boolean(v, field="move_mask") else "F" for v in values[mask_slice]
@@ -554,6 +579,60 @@ def particle_properties(properties: Mapping[str, Any], count: int) -> dict[str, 
     return columns
 
 
+_SITE_CHARGE_FIELDS = frozenset(
+    (*SD_CHARGE_FIELDS, "charges", "partial_charge", "partial_charges", "initial_charges")
+)
+
+
+def is_site_charge_column(name: str) -> bool:
+    """A per-site column never acts as a header, even with an identical name."""
+    return name.casefold() in _SITE_CHARGE_FIELDS
+
+
+def _custom_charge_column(name: str) -> bool:
+    # ASE only interprets the exact lower-case names. Preserve other spellings
+    # verbatim rather than promoting a custom column to a calculator result.
+    return name not in {"charge", "charges", "initial_charges"} and is_site_charge_column(name)
+
+
+def local_charge_columns(atoms: Atoms) -> dict[str, Any]:
+    """Keep ASE results, initial guesses and user columns in distinct namespaces."""
+    import numpy as np
+
+    columns = {key: values for key, values in atoms.arrays.items() if is_site_charge_column(key)}
+    # Never call get_charges() on a live calculator to inspect an input file.
+    results = getattr(atoms.calc, "results", {})
+    if "charges" in results:
+        columns["charges"] = np.asarray(results["charges"])
+    for vector in columns.values():
+        if (
+            vector.shape != (len(atoms),)
+            or vector.dtype.kind not in "iuf"
+            or not np.isfinite(vector).all()
+        ):
+            raise ValueError("invalid_local_charge_column")
+    return columns
+
+
+def verify_local_charges(before: Atoms, after: Atoms) -> None:
+    import numpy as np
+
+    original, exported = local_charge_columns(before), local_charge_columns(after)
+    if original.keys() != exported.keys() or any(
+        not np.allclose(values, exported[key], rtol=0, atol=6e-9)
+        for key, values in original.items()
+    ):
+        raise ValueError("local_charge_round_trip_mismatch")
+
+
+def _trajectory_columns(atoms: Atoms) -> dict[str, object]:
+    columns: dict[str, object] = dict(particle_columns(atoms))
+    for key, values in local_charge_columns(atoms).items():
+        if _custom_charge_column(key):
+            columns[key] = values.tolist()
+    return columns
+
+
 def _particle_digest(atoms: Atoms, columns: Mapping[str, object]) -> str:
     """Detect stale row labels after an external edit or reordering of a trajectory."""
     source = [atoms.numbers.tolist(), atoms.positions.tolist(), columns]
@@ -564,7 +643,7 @@ def bind_trajectory_columns(atoms: Atoms) -> None:
     """ASE traj drops custom arrays. Bind a copy to this exact snapshot in its info."""
     if "cc_particle_mapping" in atoms.info:
         raise ValueError("unexpected_trajectory_mapping")
-    if columns := particle_columns(atoms):
+    if columns := _trajectory_columns(atoms):
         atoms.info["cc_particle_mapping"] = {
             "columns": columns,
             "digest": _particle_digest(atoms, columns),
@@ -582,7 +661,10 @@ def restore_trajectory_columns(atoms: Atoms) -> None:
     if (
         not isinstance(columns, dict)
         or not columns
-        or set(columns) - {"id", "atom_id", "source_index"}
+        or any(
+            key not in {"id", "atom_id", "source_index"} and not _custom_charge_column(key)
+            for key in columns
+        )
         or mapping.get("digest") != _particle_digest(atoms, columns)
     ):
         raise ValueError("trajectory_particle_mapping_changed")
@@ -590,26 +672,12 @@ def restore_trajectory_columns(atoms: Atoms) -> None:
         if key in atoms.arrays or not isinstance(values, list) or len(values) != len(atoms):
             raise ValueError("trajectory_particle_mapping_changed")
         atoms.arrays[key] = np.asarray(values)
-    if particle_columns(atoms) != columns:
+    if _trajectory_columns(atoms) != columns:
         raise ValueError("trajectory_particle_mapping_changed")
 
 
 def declared_state(atoms: Atoms) -> dict[str, int]:
-    import numpy as np
-
-    state = {}
-    for key in ("charge", "multiplicity"):
-        if key not in atoms.info:
-            continue
-        value = atoms.info[key]
-        if (
-            isinstance(value, (bool, np.bool_))
-            or not isinstance(value, (int, float, np.integer, np.floating))
-            or not float(value).is_integer()
-            or (key == "multiplicity" and value < 1)
-        ):
-            raise ValueError(f"invalid_declared_{key}")
-        state[key] = int(value)
+    state = ase_state_info(atoms.info)
     if (
         "cc_sd_record" not in atoms.info
         and not atoms.pbc.any()
@@ -669,6 +737,11 @@ def read_xyz_record(content: bytes, frame: int | None) -> tuple[Atoms, dict[str,
             metadata["declared_boundary"] = True
         if "Properties" in header:
             metadata["extended_properties"] = True
+        if "native_ensemble_sha256" in atoms.info:
+            metadata["declared_native_frame"] = {
+                "ensemble_sha256": atoms.info["native_ensemble_sha256"].removeprefix("sha256:"),
+                "frame_index": int(atoms.info["native_frame_index"]),
+            }
         for key, value in declared_state(atoms).items():
             name = "spin_multiplicity" if key == "multiplicity" else key
             metadata[name] = {"value": value, "presence": "declared"}
@@ -732,6 +805,17 @@ def molecular_adsorbate(
     return list(zip(symbols, atoms.positions.tolist(), strict=True)), info
 
 
+def _requires_fixed_xyz_sites(atoms: Atoms, plain: bool) -> bool:
+    # A native source can be declared without also declaring a charge or spin.
+    return bool(
+        atoms.constraints
+        or declared_state(atoms)
+        or "native_ensemble_sha256" in atoms.info
+        or (not plain and atoms.info)
+        or set(atoms.arrays) - {"numbers", "positions"}
+    )
+
+
 def read_xyz_structure(engine: str, path: str, content: bytes) -> dict[str, Any]:
     atoms, frames, plain = _read(content)
     blockers = []
@@ -748,12 +832,7 @@ def read_xyz_structure(engine: str, path: str, content: bytes) -> dict[str, Any]
     if labelled:
         blockers.append("labelled_structure_geometry_requires_explicit_label_removal")
     constraints = constraints_from_ase(atoms, source_site_ids(content, len(atoms)))
-    fixed = bool(
-        atoms.constraints
-        or declared_state(atoms)
-        or (not plain and atoms.info)
-        or set(atoms.arrays) - {"numbers", "positions"}
-    )
+    fixed = _requires_fixed_xyz_sites(atoms, plain)
     return structure_dto(
         engine=engine,
         path=path,
@@ -812,23 +891,23 @@ def write_xyz_structure(
 
     proposed = checked_geometry(geometry)
     original = read_xyz_structure(engine, path, content)
+    properties = original["metadata"]["site_properties"]
+    if properties:
+        # same_geometry ignores IDs. A changed row binding is not a no-op.
+        require_fixed_sites(original, proposed)
+    if "site_properties" in proposed and proposed["site_properties"] != properties:
+        raise ScientificEditError("xyz_site_properties_changed")
     if "constraints" not in proposed:
         retained = set(proposed["site_ids"])
         proposed["constraints"] = [
             item for item in original["constraints"] if item["site_id"] in retained
         ]
-    if same_geometry(original, proposed):
+    if original["site_ids"] == proposed["site_ids"] and same_geometry(original, proposed):
         return content
     if original["blockers"]:
         raise ScientificEditError("xyz_geometry_edit_blocked", blockers=original["blockers"])
     atoms, _, plain = _read(content)
-    fixed = bool(
-        original["metadata"]["site_properties"]
-        or atoms.constraints
-        or declared_state(atoms)
-        or (not plain and atoms.info)
-    )
-    if fixed:
+    if _requires_fixed_xyz_sites(atoms, plain):
         require_fixed_sites(original, proposed)
         edited = atoms.copy()
         edited.set_cell(proposed["cell"], scale_atoms=False)

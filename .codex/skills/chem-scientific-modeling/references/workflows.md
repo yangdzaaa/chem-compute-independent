@@ -317,6 +317,22 @@ ExtXYZ 头包含选中记录的完整 SD 内容，包括原有属性。只在可
 
 `sd_origin_check=consistent` 表明来源摘要、选帧、总帧数及记录摘要内部一致，不能证明签发身份。旧文件可能返回 `legacy_unverified`，应与原始 SD 文件及其选帧核对。
 
+### XYZ 总电荷与来源帧
+
+XYZ、ExtXYZ 和 ASE 轨迹的帧头可用 `charge`、`total_charge` 或 `net_charge` 声明总电荷。字段不分大小写，同名不能重复，异名并列时数值必须相同。遇到 `conflicting_declared_charge`，回查实际选帧的生成记录，统一声明再试。没有声明时保持未知，零电荷显式写 `charge=0`。多重度用 `multiplicity` 或 `spin_multiplicity`。普通 `spin` 仅作注释，不能推断多重度。原生构象导出的 `spin` 使用多重度约定，须同时核对 `native_ensemble_sha256` 与非负的 `native_frame_index`，二者指向原始集合。缺项或损坏时回原始集合重导。
+
+例中 `ions.extxyz` 的第二帧为 H₂⁺，头行含 `total_charge=1 multiplicity=2`。若还带原生集合摘要和来源行，核对 `source_native_frame`、`native_frame_round_trip`。输入文件的零基 `frame_index` 与原生帧序号可以不同。已绑定 SD 记录的载体不能再追加另一组原生帧标识。对普通 `spin`，核对 `source_spin_annotation` 和 `spin_annotation_transfer`。数值注释必须有限，收到 `invalid_spin_annotation` 时应回源核对，不能用零代替缺失值。`native_frame_transfer` 或 `spin_annotation_transfer` 为 `source_only` 时，对应字段只在源帧保留。
+
+ExtXYZ 的 `id:I:1` 和 `atom_id:I:1` 使用十进制整数，`01` 与 `1` 视为同一 ID。若前导零或下划线属于标签本身，使用 `id:S:1` 或 `atom_id:S:1`。即使没有电荷或多重度，带原生帧标识的 XYZ 也要保持位点身份。换元素时新建候选并复核来源及电子态。
+
+```json mcp=structure_convert_with_ase case=indexed_charge
+{"server":"structure","tool":"structure_convert_with_ase","arguments":{"input_path":"/project/ions.extxyz","output_path":"/project/selected.traj","output_format":"traj","frame":1}}
+```
+
+逐原子列与帧头分开处理。ASE 把列 `charge` 读为 `charges`，不要并列使用两者。`initial_charges`、`partial_charge`、`partial_charges` 保留各自含义。逐原子数值列即使叫 `net_charge`、`total_charge` 或 `formal_charge`，也不能用来推断帧头总电荷。大小写不同的自定义列如 `CHARGE` 按原名保存。转 ExtXYZ 或轨迹后核对 `local_charge_columns` 和 `local_charge_transfer=verified`。若 `state_transfer` 或 `local_charge_transfer` 为 `source_only`，相应数据未写入目标文件，保留源帧并核对下游输入。
+
+工作台另存 XYZ 或 ExtXYZ 时，只有位点、对应元素和周期边界均保留才会传递已声明的电荷和多重度。重排保留的位点时，逐原子电荷列必须与位点同步移动。含这些列、帧标识或自旋注释的轨迹合并请用 ExtXYZ 或 ASE 轨迹。
+
 有限 XYZ 或 ExtXYZ 通过 `structure_convert_with_ase` 显式指定 `output_format="xyz"` 时，会在第二行写回已知的电荷和多重度，核对 `state_round_trip=verified`。粒子属性另见回执 `source_particle_columns`。普通 XYZ 不承载固定轴、晶胞和 SD 图，需保留这些信息时选用对应的扩展或原生格式。工作台中保留的原子换序时要同时移动其 ID 及父行索引，绑定 SD 图的文件应先恢复到 SD 记录。
 
 用 `structure_conformer_search` 或 `structure_mmff_optimize` 处理多记录 SDF 也要选帧。普通 XYZ 要提供显式氢顺序匹配的 SMILES。收到 `candidate_connectivity_changed` 或 `candidate_stereochemistry_changed` 时核对行号、距离和手性，距离判据不适用时用含真实键表的 SDF。保存为 SDF，核对 `output_to_source`，补加的 H 没有原始行号。构象优化不会沿用原记录的能量。
