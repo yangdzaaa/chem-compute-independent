@@ -11,12 +11,12 @@ import stat
 import struct
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, BinaryIO, Literal
 
 from chem_compute_core.file_output import PinnedOutputDirectory, publish_new_bytes
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from chem_compute_ml.feature_domain import feature_support
 from chem_compute_ml.grouped_regression import Candidate, Column, _Record
@@ -38,6 +38,9 @@ _IDENTITIES = ("sample_id", *_LINKS)
 _UNKNOWN = {"?", "unknown", "n/a", "none"}
 _SUPPORT = ("inside", "unverified", "outside")
 _MAX_ROWS = 8192
+_MAX_PAGE = 1000
+_INDEX_ROWS = 32768
+_INDEX_ENTRY = struct.Struct(">QQQ")  # original line, byte offset, global tie count
 _LINE_BYTES = 128 * 1024
 _BATCH_BYTES = 4 * 1024 * 1024
 _digest: Callable[[object], str] = digest
@@ -62,13 +65,14 @@ class StreamingRequest(_Record):
     features: list[Column] = Field(min_length=1, max_length=512)
     direction: Literal["minimize", "maximize"]
     outside: Literal["explore", "exclude"]
-    top_k: int = Field(ge=1, le=1000)
+    top_k: int = Field(ge=1, le=_MAX_PAGE)
     rank_offset: int = Field(default=0, ge=0, le=2**63 - 1)
     batch_size: int = Field(default=1024, ge=1, le=_MAX_ROWS)
     max_batches: int | None = Field(default=None, ge=1)
 
 
 class _Row(Candidate):
+    _offset: int = PrivateAttr()
     sample_id: _ID
     task_id: _ID
     source_sha256: str = Field(pattern="^[0-9a-fA-F]{64}$")
@@ -112,6 +116,7 @@ class _Progress:
     reused_rows: int = 0
     processed_rows: int = 0
     checkpoint_sha256: str = ""
+    blocks_sha256: str = ""
 
 
 _Chunk = tuple[int, list[_Row], Iterator[tuple[int, *tuple[float, ...]]]]
@@ -257,7 +262,7 @@ def _batch(
 ) -> tuple[list[_Row], bytes]:
     rows = []
     content = hashlib.sha256()
-    start = handle.tell()
+    start = offset = handle.tell()
     for line in range(first, first + count):
         raw = handle.readline(_LINE_BYTES + 1)
         if not raw:
@@ -276,8 +281,10 @@ def _batch(
         except (ValueError, RecursionError, OverflowError) as exc:
             raise ValueError(f"invalid_stream_row:{line}") from exc
         row.source_sha256 = row.source_sha256.lower()
+        row._offset = offset
+        offset += len(raw)
         rows.append(row)
-        if handle.tell() - start >= _BATCH_BYTES:
+        if offset - start >= _BATCH_BYTES:
             break
     return rows, content.digest()
 
@@ -316,6 +323,7 @@ def _chunks(
     codec = struct.Struct(">B" + "d" * len(models))
     first = 1
     scanned = hashlib.sha256()
+    blocks = hashlib.sha256()
     while first <= request.expected_rows:
         name = f"rows-{first:012d}.bin"
         data = _cached(directory, name, 32 + _MAX_ROWS * codec.size)
@@ -348,6 +356,7 @@ def _chunks(
                 raise ValueError("stream_checkpoint_invalid")
             progress.reused_rows += count
         scanned.update(data[:32])
+        blocks.update(hashlib.sha256(data).digest())
         progress.processed_rows = first + count - 1
         progress.checkpoint_sha256 = scanned.hexdigest()
         if split_cached:
@@ -364,6 +373,7 @@ def _chunks(
         first += count
     if handle.read(1):
         raise ValueError("source_row_count_mismatch")
+    progress.blocks_sha256 = blocks.hexdigest()
 
 
 def _ingest(
@@ -376,6 +386,11 @@ def _ingest(
     first, rows, scores = chunk
     items = []
     edges = []
+    if held and category == "element":
+        # Match _check_groups in grouped_regression. Unknown symbols must
+        # not count as evidence that this row is outside a held-out category.
+        from ase.data import atomic_numbers
+
     for line, (row, (support, *votes)) in enumerate(zip(rows, scores, strict=True), first):
         if support >= len(_SUPPORT) or not all(math.isfinite(x) for x in votes):
             raise ValueError("invalid_stream_prediction")
@@ -384,16 +399,18 @@ def _ingest(
         if held and category:
             value = getattr(row, category)
             protected |= not value or value.lower() in _UNKNOWN or value in held
+            if category == "element" and not atomic_numbers.get(value):
+                protected = True
         prediction = math.fsum(votes) / len(votes)
         items.append(
             (
                 key,
-                _digest(row.model_dump()),
+                bytes.fromhex(_digest(row.model_dump())),
                 line,
                 prediction,
                 support,
-                struct.pack(">" + "d" * len(votes), *votes),
                 protected,
+                row._offset,
             )
         )
         for field, prefix in _LINKS.items():
@@ -402,17 +419,158 @@ def _ingest(
     db.executemany("INSERT INTO links VALUES (?,?)", edges)
 
 
-def _rank(db: sqlite3.Connection, request: StreamingRequest) -> dict[str, object]:
+class _Index(_Record):
+    """Only persisted for pools larger than a single maximum-size result."""
+
+    order_sha256: _SHA
+    blocks_sha256: _SHA
+    pool_sha256: _SHA
+    unique_ids: int
+    duplicate_rows: int
+    conflicting_ids: int
+    directly_protected_ids: int
+    ambiguous_task_or_source_keys: int
+    excluded_component_ids: int
+    outside_or_unverified_ids: int
+    eligible_count: int = Field(ge=0)
+    _small: bytes = PrivateAttr(default=b"")
+
+
+def _index_name(request: StreamingRequest, start: int | None = None) -> str:
+    prefix = f"order-v1-{request.direction}-{request.outside}"
+    return prefix + (".meta" if start is None else f"-{start}.bin")
+
+
+def _index_bytes(index: _Index, token: str, name: str) -> bytes:
+    body = index.model_dump_json().encode()
+    return hashlib.sha256(token.encode() + name.encode() + body).digest() + body
+
+
+def _restore_index(
+    directory: PinnedOutputDirectory, request: StreamingRequest, token: str
+) -> _Index | None:
+    if request.expected_rows <= _MAX_PAGE:
+        return None
+    name = _index_name(request)
+    raw = _cached(directory, name, 4096)
+    if raw is None:
+        return None
+    if hashlib.sha256(token.encode() + name.encode() + raw[32:]).digest() != raw[:32]:
+        raise ValueError("stream_index_invalid")
+    index = _Index.model_validate_json(raw[32:])
+    if index.eligible_count > request.expected_rows:
+        raise ValueError("stream_index_invalid")
+    return index
+
+
+def _page_positions(
+    index: _Index,
+    directory: PinnedOutputDirectory,
+    request: StreamingRequest,
+) -> list[tuple[int, int, int]]:
+    # Full binary integrity pass, but deserialize only the requested positions.
+    page: list[tuple[int, int, int]] = []
+    checksum = hashlib.sha256()
+    for start in range(0, index.eligible_count, _INDEX_ROWS):
+        size = min(_INDEX_ROWS, index.eligible_count - start) * _INDEX_ENTRY.size
+        data = index._small or _cached(directory, _index_name(request, start), size)
+        if data is None or len(data) != size:
+            raise ValueError("stream_index_incomplete")
+        checksum.update(data)
+        lo = max(0, request.rank_offset - start)
+        hi = min(_INDEX_ROWS, request.rank_offset + request.top_k - start)
+        if lo < hi:
+            page.extend(
+                _INDEX_ENTRY.iter_unpack(data[lo * _INDEX_ENTRY.size : hi * _INDEX_ENTRY.size])
+            )
+    if checksum.hexdigest() != index.order_sha256:
+        raise ValueError("stream_index_invalid")
+    return page
+
+
+def _page(
+    request: StreamingRequest,
+    directory: PinnedOutputDirectory,
+    index: _Index,
+    handle: BinaryIO,
+    progress: _Progress,
+) -> dict[str, object]:
+    page = _page_positions(index, directory, request)
+    # The source digest was verified independently. Bind all score blocks,
+    # including those absent from this page, to the original verified scan.
+    pending = sorted((line for line, _, _ in page), reverse=True)
+    predictions: dict[int, tuple[int, *tuple[float, ...]]] = {}
+    codec = struct.Struct(">B" + "d" * len(request.models))
+    blocks = hashlib.sha256()
+    headers = hashlib.sha256()
+    first = 1
+    while first <= request.expected_rows:
+        data = _cached(directory, f"rows-{first:012d}.bin", 32 + _MAX_ROWS * codec.size)
+        if data is None:
+            raise ValueError("stream_checkpoint_missing")
+        count, rest = divmod(len(data) - 32, codec.size)
+        if rest or not 1 <= count <= request.expected_rows - first + 1:
+            raise ValueError("stream_checkpoint_invalid")
+        blocks.update(hashlib.sha256(data).digest())
+        headers.update(data[:32])
+        while pending and pending[-1] < first + count:
+            line = pending.pop()
+            if line < first or line in predictions:
+                raise ValueError("stream_index_invalid")
+            predictions[line] = codec.unpack_from(data, 32 + (line - first) * codec.size)
+        first += count
+    if blocks.hexdigest() != index.blocks_sha256 or pending:
+        raise ValueError("stream_checkpoint_invalid")
+    progress.processed_rows = request.expected_rows
+    if not progress.new_batches:
+        progress.reused_rows = request.expected_rows
+    progress.checkpoint_sha256 = headers.hexdigest()
+    top: list[dict[str, object]] = []
+    boundary_ties = page[-1][2] if page else 0
+    for line, offset, _ in page:
+        handle.seek(offset)
+        rows, _ = _batch(handle, line, 1, len(request.features))
+        row = rows[0]
+        support, *votes = predictions[line]
+        top.append(
+            dict(
+                rank=request.rank_offset + len(top) + 1,
+                sample_id=row.sample_id,
+                row_sha256=_digest(row.model_dump()),
+                line=line,
+                prediction=math.fsum(votes) / len(votes),
+                model_predictions=votes,
+                domain=_SUPPORT[support],
+            )
+        )
+    end = request.rank_offset + len(top)
+    return dict(
+        **index.model_dump(exclude={"blocks_sha256", "order_sha256"}),
+        rank_offset=request.rank_offset,
+        next_rank_offset=end if end < index.eligible_count else None,
+        top=top,
+        boundary_ties=boundary_ties,
+        boundary_ties_omitted=boundary_ties
+        - sum(r["prediction"] == top[-1]["prediction"] for r in top),
+        ranking_sha256=_digest([{k: v for k, v in row.items() if k != "line"} for row in top]),
+    )
+
+
+def _rank(
+    db: sqlite3.Connection,
+    request: StreamingRequest,
+    directory: PinnedOutputDirectory,
+    progress: _Progress,
+) -> _Index:
     # Bipartite traversal visits a shared identity once, even when thousands of
     # rotations share a parent. Keep links from *every* conflicting row.
     db.executescript("""
         CREATE INDEX by_sample ON entries(id, sha);
-        CREATE INDEX by_owner ON links(id, tag);
+        CREATE INDEX by_owner ON links(id);
         CREATE INDEX by_tag ON links(tag, id);
         CREATE TABLE pool AS
           SELECT id, COUNT(DISTINCT sha) AS variants, MAX(protected) AS protected,
                  MIN(line) AS line FROM entries GROUP BY id;
-        CREATE UNIQUE INDEX by_id ON pool(id);
         CREATE TABLE aliases AS
           SELECT tag FROM links WHERE tag GLOB 'T*' OR tag GLOB 'S*'
           GROUP BY tag HAVING MIN(id) <> MAX(id);
@@ -425,7 +583,6 @@ def _rank(db: sqlite3.Connection, request: StreamingRequest) -> dict[str, object
           )
           SELECT key AS id FROM blocked WHERE kind = 0;
         CREATE UNIQUE INDEX excluded_ids ON excluded(id);
-        CREATE INDEX by_line ON entries(line);
     """)
     total, variants, conflicts, known = db.execute(
         "SELECT COUNT(*), SUM(variants), SUM(variants > 1), SUM(protected) FROM pool"
@@ -440,37 +597,27 @@ def _rank(db: sqlite3.Connection, request: StreamingRequest) -> dict[str, object
         eligible -= outside
     order = "ASC" if request.direction == "minimize" else "DESC"
     cursor = db.execute(
-        "SELECT e.id,e.sha,e.line,e.score,e.support,e.votes"
+        "SELECT e.line,e.offset,COUNT(*) OVER (PARTITION BY e.score)"
         + allowed
-        + f" ORDER BY e.score {order}, e.id ASC LIMIT ? OFFSET ?",
-        (request.top_k, request.rank_offset),
+        + f" ORDER BY e.score {order}, e.id ASC"
     )
-    top: list[dict[str, object]] = []
-    for key, sha, line, score, support, raw in cursor:
-        votes = list(struct.unpack(">" + "d" * len(request.models), raw))
-        top.append(
-            dict(
-                rank=request.rank_offset + len(top) + 1,
-                sample_id=key,
-                row_sha256=sha,
-                line=line,
-                prediction=score,
-                model_predictions=votes,
-                domain=_SUPPORT[support],
-            )
-        )
-    boundary_ties = 0
-    if top:
-        boundary_ties = db.execute(
-            "SELECT COUNT(*)" + allowed + " AND e.score=?", (top[-1]["prediction"],)
-        ).fetchone()[0]
+    checksum = hashlib.sha256()
+    small = b""
+    for start in range(0, eligible, _INDEX_ROWS):
+        data = b"".join(_INDEX_ENTRY.pack(*item) for item in cursor.fetchmany(_INDEX_ROWS))
+        if len(data) != min(_INDEX_ROWS, eligible - start) * _INDEX_ENTRY.size:
+            raise ValueError("stream_index_count_mismatch")
+        checksum.update(data)
+        if request.expected_rows > _MAX_PAGE:
+            _commit(directory, _index_name(request, start), data)
+        else:
+            small = data
     pool = hashlib.sha256()
     for (sha,) in db.execute("SELECT sha FROM entries ORDER BY id, sha"):
-        pool.update(bytes.fromhex(sha))
-    end = request.rank_offset + len(top)
-    return dict(
-        rank_offset=request.rank_offset,
-        next_rank_offset=end if end < eligible else None,
+        pool.update(sha)
+    index = _Index(
+        blocks_sha256=progress.blocks_sha256,
+        order_sha256=checksum.hexdigest(),
         pool_sha256=pool.hexdigest(),
         unique_ids=total,
         duplicate_rows=request.expected_rows - variants,
@@ -480,12 +627,48 @@ def _rank(db: sqlite3.Connection, request: StreamingRequest) -> dict[str, object
         excluded_component_ids=blocked,
         outside_or_unverified_ids=outside,
         eligible_count=eligible,
-        top=top,
-        boundary_ties=boundary_ties,
-        boundary_ties_omitted=boundary_ties
-        - sum(r["prediction"] == top[-1]["prediction"] for r in top),
-        ranking_sha256=_digest([{k: v for k, v in row.items() if k != "line"} for row in top]),
     )
+    index._small = small
+    return index
+
+
+def _build_index(
+    request: StreamingRequest,
+    directory: PinnedOutputDirectory,
+    models: list[_Forest],
+    seen: dict[str, set[str]],
+    handle: BinaryIO,
+    token: str,
+    progress: _Progress,
+) -> _Index | None:
+    model = models[0]
+    with closing(sqlite3.connect("")) as db:
+        db.executescript("""
+            PRAGMA temp_store=FILE;
+            PRAGMA cache_size=-4096;
+            CREATE TABLE entries(id TEXT,sha BLOB,line INTEGER PRIMARY KEY,score REAL,
+                                 support INTEGER,protected INTEGER,offset INTEGER);
+            CREATE TABLE links(id TEXT,tag TEXT);
+        """)
+        # Bounded calls verify earlier binary blocks without reparsing or
+        # indexing the whole prefix each time. Only a complete run can rank.
+        staged = request.max_batches is not None
+        if staged:
+            for _ in _chunks(request, models, directory, handle, token, progress, stage=True):
+                pass
+            handle.seek(0)
+        complete = not staged or progress.processed_rows == request.expected_rows
+        if complete:
+            held = set(model.held_out_categories)
+            verified = _Progress() if staged else progress
+            for chunk in _chunks(
+                request, models, directory, handle, token, verified, read_only=staged
+            ):
+                _ingest(db, chunk, seen, held, model.leave_out_by)
+            if verified.checkpoint_sha256 != progress.checkpoint_sha256:
+                raise ValueError("stream_checkpoint_changed")
+            return _rank(db, request, directory, progress)
+    return None
 
 
 def _screen(
@@ -523,7 +706,6 @@ def _screen(
         _source(
             Path(request.source_path), request.expected_source_sha256, request.expected_rows
         ) as handle,
-        closing(sqlite3.connect("")) as db,
     ):
         marker = "stream-v1.sha256"
         existing = _cached(directory, marker, 64)
@@ -534,37 +716,23 @@ def _screen(
             _commit(directory, marker, token.encode())
         elif existing != token.encode():
             raise ValueError("stream_checkpoint_binding_mismatch")
-        db.executescript("""
-            PRAGMA temp_store=FILE;
-            PRAGMA cache_size=-4096;
-            CREATE TABLE entries(id TEXT,sha TEXT,line INTEGER,score REAL,
-                                 support INTEGER,votes BLOB,protected INTEGER);
-            CREATE TABLE links(id TEXT,tag TEXT);
-        """)
-        # Bounded calls verify earlier binary blocks without reparsing or
-        # indexing the whole prefix each time. Only a complete run can rank.
-        staged = request.max_batches is not None
-        if staged:
-            for _ in _chunks(request, models, directory, handle, token, progress, stage=True):
-                pass
-            handle.seek(0)
-        complete = not staged or progress.processed_rows == request.expected_rows
-        if complete:
-            held = set(model.held_out_categories)
-            verified = _Progress() if staged else progress
-            for chunk in _chunks(
-                request, models, directory, handle, token, verified, read_only=staged
-            ):
-                _ingest(db, chunk, seen, held, model.leave_out_by)
-            if verified.checkpoint_sha256 != progress.checkpoint_sha256:
-                raise ValueError("stream_checkpoint_changed")
-            result.update(_rank(db, request))
+        index = _restore_index(directory, request, token)
+        build = index is None
+        if index is None:
+            index = _build_index(request, directory, models, seen, handle, token, progress)
+        complete = index is not None
+        if index is not None:
+            result.update(_page(request, directory, index, handle, progress))
         for path, identity in identities.items():
             if _fingerprint(path.lstat()) != identity[:2] + identity[3:]:
                 raise ValueError("stream_model_changed")
         if _cached(directory, marker, 64) != token.encode():
             raise ValueError("stream_checkpoint_binding_mismatch")
         directory.verify()
+    if build and index is not None and request.expected_rows > _MAX_PAGE:
+        # Publish the commit marker last, after checking every input again.
+        name = _index_name(request)
+        _commit(directory, name, _index_bytes(index, token, name))
     return dict(result, status="ok" if complete else "partial", complete=complete), progress
 
 
@@ -577,9 +745,20 @@ def screen_file(request: StreamingRequest) -> dict[str, object]:
             # Keep transient progress and machine-specific paths out of it.
             name = f"ranking-{request.direction}-{request.outside}-{request.rank_offset}-{request.top_k}.json"
             data = json.dumps(result, sort_keys=True, allow_nan=False).encode() + b"\n"
-            _commit(directory, name, data)
+            existing = _cached(directory, name, len(data))
+            if existing is None:
+                _commit(directory, name, data)
+            elif existing != data:
+                raise ValueError("stream_checkpoint_collision")
             result.update(
                 ranking_path=str(directory.path / name),
                 ranking_file_sha256=hashlib.sha256(data).hexdigest(),
             )
-        return dict(result, **asdict(progress), checkpoint_dir=request.checkpoint_dir)
+        return dict(
+            result,
+            processed_rows=progress.processed_rows,
+            reused_rows=progress.reused_rows,
+            new_batches=progress.new_batches,
+            checkpoint_sha256=progress.checkpoint_sha256,
+            checkpoint_dir=request.checkpoint_dir,
+        )
