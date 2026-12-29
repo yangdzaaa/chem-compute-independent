@@ -48,6 +48,44 @@ def test_static_assessment_revalidates_uncollected_mesh_input(science_source_cas
     assert science_cases._public(case, "vasp_assess", request)["scientific_qualification_passed"]
 
 
+@pytest.mark.parametrize("science_source_case", [("assist", "outputs")], indirect=True)
+@pytest.mark.parametrize("consistent", [True, False])
+def test_split_relaxation_checks_only_its_bound_terminal_log(science_source_case, monkeypatch, consistent):
+    case = science_source_case
+    case.collected_directory = case.original.parent / "collected"
+    log = b"DAV: 1 -11 1e-8 -1e-9\n1 F= -11 E0= -10.5\n"
+    case.payloads["OSZICAR"] = log if consistent else log.replace(b"-10.5", b"-20.5")
+    (case.original / "OSZICAR").write_bytes(log.replace(b"-11", b"-999"))
+    science_cases._collect(case, monkeypatch)
+    request = {key: case.arguments[key] for key in ("project_root", "task_id")}
+    result = science_cases._public(case, "vasp_assess", request)
+    assert result["source_dir"] != result["input_dir"]
+    assert result["electronic"].get("oszicar_sha256") == hashlib.sha256(case.payloads["OSZICAR"]).hexdigest()
+    if not consistent:
+        assert not result["scientific_qualification_passed"]
+        assert "oszicar_outcar_sigma0_mismatch" in result["blockers"]
+        return
+    assert result["status"] == "accepted"
+    mesh = case.original / "KPOINTS"
+    original = mesh.read_bytes()
+    mesh.write_bytes(b"changed\n")
+    rejected = science_cases._public(case, "vasp_assess", request)
+    assert "upstream_input_identity_changed:KPOINTS" in rejected["blockers"]
+    mesh.write_bytes(original)
+    assert science_cases._public(case, "vasp_assess", request)["status"] == "accepted"
+
+
+@pytest.mark.parametrize("science_source_case", [("assist", "full")], indirect=True)
+def test_uncollected_log_cannot_override_bound_outputs(science_source_case, monkeypatch):
+    case = science_source_case
+    science_cases._collect(case, monkeypatch)
+    (case.collected_directory / "OSZICAR").write_bytes(b"1 F= -433 E0= -999\n")
+    request = {key: case.arguments[key] for key in ("project_root", "task_id")}
+    result = science_cases._public(case, "vasp_assess", request)
+    assert result["status"] == "accepted" and "oszicar_sha256" not in result["electronic"]
+    assert "OSZICAR" not in result["terminal_energy_review"]["records"]
+
+
 def test_static_diagnosis_cannot_use_structural_marker_or_an_old_relaxation(tmp_path):
     diagnose = load_mcp_module("servers.vasp_convergence").vasp_diagnose_convergence
     (tmp_path / "INCAR").write_text("NSW=0\nIBRION=-1\nEDIFF=1e-6\n")

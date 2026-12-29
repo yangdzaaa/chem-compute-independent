@@ -362,6 +362,8 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 
 方法名与版本必须非空，`method_profile_source=caller_declared` 只表示用户声明。省略活动力阈值时从有限负 EDIFFG 派生，优先取 OUTCAR，缺失时查 INCAR，核对 `force_threshold_source`。两者冲突须查实际输入。弛豫时可选 XML 稳定但截断或缺末能，检查 warnings 和独立 OUTCAR 证据。必需 XML、读时改变、与末态能量冲突仍阻断。结果可读性见 `result_readable`，原物种资格另看 `original_species_status`。未声明键或氢归属时 `retain_original_label` 为 null，发生已声明断键或迁氢则为 false，须按实际物种重新审查。
 
+优化、静态及频率任务的输入与输出分目录时，沿用已登记的原始输入和回收目录。若原输入含 KPOINTS，须与同一任务的输入摘要一致。只用回收清单内的 OSZICAR 核对末步，频率任务对照最后一个位移。目录旁其他任务的同名文件不能补作证据。
+
 ```json mcp=chem_compute_project_vasp_assess case=tilted_relax
 {
   "project_root": "/path/to/project", "task_id": "h2-mpi", "stage": "relax", "execute": true,

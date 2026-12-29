@@ -1067,7 +1067,7 @@ def assess_directory(
     *,
     stage: str = "relax",
     input_directory: Path | None = None,
-    verify_oszicar: bool = False,
+    verify_oszicar: bool | None = None,
 ) -> dict[str, Any]:
     if stage not in {"relax", "static", "frequency"}:
         raise ValueError("scientific_stage_invalid")
@@ -1224,11 +1224,14 @@ def assess_directory(
     elif require_xml:
         blockers.append("vasprun_xml_required")
     complete_xml = parsed_xml if xml["status"] == "complete" else None
-    # A local project source identifies the full run directory. For split
-    # collections only inspect a log explicitly included by the caller.
+    # Only an unbound local assessment may discover a companion beside OUTCAR.
+    # A retained collection names its own files even if inputs are in the same directory.
     oszicar = {}
     log_path = directory / "OSZICAR"
-    if verify_oszicar or (input_directory == directory and (log_path.exists() or log_path.is_symlink())):
+    if verify_oszicar or (
+        verify_oszicar is None and input_directory == directory
+        and (log_path.exists() or log_path.is_symlink())
+    ):
         oszicar = read_terminal_oszicar(log_path)
         electronic["oszicar_sha256"] = oszicar["source_sha256"]
         if verify_oszicar and stage == "static":

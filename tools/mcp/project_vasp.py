@@ -1263,7 +1263,7 @@ class _ProjectVaspActions:
         requested_stage = values.get("stage")
         if requested_stage is not None and requested_stage != stage:
             raise ValueError("scientific_stage_identity_conflict")
-        if stage == "static" and binding and "KPOINTS" in (record.get("input_identity") or {}):
+        if binding and "KPOINTS" in (record.get("input_identity") or {}):
             required_inputs = tuple(dict.fromkeys((*required_inputs, "KPOINTS")))
         directory, input_directory, binding = resolve_science_directories(
             values, record, stage=stage, required_inputs=required_inputs
@@ -1280,9 +1280,9 @@ class _ProjectVaspActions:
                     raise ValueError("scientific_parent_outside_project")
         result = assess_directory(
             directory, spec, stage=stage, input_directory=input_directory,
-            verify_oszicar=bool(stage == "static" and binding and any(
+            verify_oszicar=None if binding is None else any(
                 item["name"] == "OSZICAR" for item in binding["artifacts"]
-            )),
+            ),
         )
         if model_identity is not None:
             result["model_identity"] = model_identity
@@ -1295,6 +1295,8 @@ class _ProjectVaspActions:
                 expected = model_identity["input_sha256"][name]
                 observed = result["input_sha256"].setdefault(path, expected)
                 if observed != expected:
+                    if binding is None:
+                        raise ValueError("assessed_scientific_input_changed")
                     raise ValueError("upstream_input_identity_changed:" + name)
             result["model_identity_locally_verified_inputs"] = verified
         revalidate_science_source(
