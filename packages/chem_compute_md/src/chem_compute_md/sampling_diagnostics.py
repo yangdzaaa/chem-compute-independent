@@ -50,6 +50,8 @@ def sampling_diagnostics(
             "maximum_scalars": MAX_SCALARS,
             "time_rtol": 1e-4,
             "time_atol": 1e-9,
+            "time_grid": "common_period_with_endpoint_precision.v1",
+            "max_tolerance_fraction": 0.125,
             "block_sizes": "powers_of_two",
             "minimum_blocks": 4,
             "confidence_level": 0.95,
@@ -67,6 +69,8 @@ def sampling_diagnostics(
         from pymbar.timeseries import statistical_inefficiency
         from scipy.stats import sem, t
         from statsmodels.tsa.stattools import acf  # noqa: F401 -- required by PyMBAR FFT
+
+        from chem_compute_md.time_statistics import check_cadence
     except ImportError:
         return {
             **result,
@@ -83,11 +87,18 @@ def sampling_diagnostics(
             if data.ndim != 2 or data.shape[1] < 2 or not np.isfinite(data).all():
                 return {**result, "reason": "invalid_raw_series"}
             times = data[:, 0]
-            dt = np.diff(times)
-            if not (dt > 0).all() or not np.allclose(dt, dt[0], rtol=1e-4, atol=1e-9):
+            params = result["parameters"]
+            tolerance = params["time_atol"] + params["time_rtol"] * abs(times[1] - times[0])
+            try:
+                # Half a binary64 ULP at zero underflows to zero.
+                with np.errstate(under="ignore"):
+                    check_cadence(times, {}, interval_tolerance=tolerance)
+            except ValueError:
                 return {**result, "reason": "time_grid_not_uniform_increasing"}
             result.update(
-                time_start=float(times[0]), time_end=float(times[-1]), time_step=float(dt[0])
+                time_start=float(times[0]),
+                time_end=float(times[-1]),
+                time_step=float((times[-1] - times[0]) / (sample_count - 1)),
             )
     except (ValueError, FloatingPointError, OverflowError):
         return {**result, "reason": "invalid_raw_series"}
@@ -125,7 +136,7 @@ def sampling_diagnostics(
                     blocks.append(
                         {
                             "block_size": size,
-                            "block_duration": float(size * dt[0]),
+                            "block_duration": size * result["time_step"],
                             "block_count": count,
                             "discarded_tail_count": sample_count - count * size,
                             "mean": block_mean,

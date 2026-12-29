@@ -67,6 +67,12 @@ MIX 1
 }
 ```
 
+## 短程重启对照
+
+在新目录沿用上例两个种子和 Reference 平台，设 `production_steps=210`、`segment_steps=70`，每个种子共 21 帧。比较一次运行三段（`max_segments=3`）与连续三次各运行一段。若保留 100 步调压间隔，后者每次重建上下文会中断调压计数。检查 `checkpoint_chain.barostat`，本例的生产调压计划分别为 2 次和 0 次。即使检查点父子关系完整、步号连续，两组坐标仍可能从第 250 步开始分离。
+
+另在两个新目录将 `npt_steps` 和 `barostat_interval` 都设为 70 步，重复上述比较。本机两种子的两组运行各有 3 次计划调压，逐段 TRR 摘要一致。计划次数不代表接受次数，这个短程对照也不保证长程自适应调压或其他平台的轨迹完全一致。读回时按实际回执更新起止步号，使用 `block_frames=7`、`extract` 取 0 至 20，方向 MSD 只作读回测试。
+
 ## 传入本副本的回执
 
 以完成的 `replicas[i].interface_inputs` 作为分析请求主体，再加入下例的选择、分块、分子和位点参数。下例给出相对路径以便查找文件。运行时用回执覆盖同名字段，**保留动态生成的 `openmm_binding`**。其中的摘要绑定种子、拓扑字节、采样时钟、末步和有序 TRR 内容。检查 `openmm_binding.status=verified`，它只表示与回执一致。缺少绑定的外部轨迹不能据此确认副本来源。若需输出 OpenMM 代表帧，生产或原目录回放时启用 `export_final_frame`，使声明的元素序列有明确的原子序数可核对。不能从 GRO 原子名推测元素。
@@ -94,6 +100,7 @@ MIX 1
     ],
     "representative_pair":{
       "site_id":"a","max_distance_nm":0.6,"substrate_indices":[0,1,2],
+      "min_contact_nm":0.08,"duplicate_rmsd_nm":0.000001,
       "adsorbate_molecules":[0,1],"environment_molecules":[2],
       "elements":["Au","Au","Au","C","N","C","O","Ar"]
     }
@@ -126,11 +133,15 @@ MIX 1
 
 第二次可加 `extract=[99,100]`。核对 `new_frames=100` 和 `indexed_snapshots`，应为步 1150、1160，时间 2.3、2.32 ps，与同一副本整读的 `snapshots` 一致。将任一时刻原样传给 `discard_ps` 后应保留该帧，注意调整分块长度。方向拟合用 6 个滞后点，检查 `block_msd.directional.fit_lag_ps`。短程斜率只用于核对时间和单位，不能证明达到扩散区间。
 
+用同一副本的新版 `interface_inputs` 接续时，复制更新后的完整 `openmm_binding`，保留原系综及已验证的前缀。不要删除回执后再追加另一副本的段。多副本的 `resume_state` 按种子字符串分开保存。复用时保持 `topology_ref`、`force_field_ref`、`method_profile_ref`、`sampling_ref` 等已提供的标识一致。若误用了回执，恢复对应的原始输入和状态。旧状态无法核对新增声明时从首段重建。刻意编辑过的派生文件可单独分析，按 `rebuild_changed` 规则重新读取变化段，不能沿用原生验证结论。
+
 ## 读取和复查
 
 续读时，`recovery.replayed_time_ps` 给出这次实际送入分析的完整原始帧时间范围，包含后续被裁剪或跳采的帧。只补齐一帧时两端相同。若文件只追加了半帧，该范围为空，待尾帧写完再传上次状态续读。原生 OpenMM 绑定要求完整段，半帧恢复只适用于单独分析的增长轨迹。
 
 - `extract` 为平衡段裁剪和采样后的零基帧号，不能重复。下游保留种子、原始路径、原文件帧号、拼接帧号、步号及时间。用唯一最近位点和结合原子距锚点的上限选择合格帧。阈值只约束声明的结合原子，不保证其他组分也在吸附。无匹配帧时返回 `no_matching_frame`，不自动改阈值。
+- 在每帧 `site_tracking.pair_screen` 查入选资格及排除原因。位点不符或等距时对照 `nearest_site`、`tied_sites`。可选 `min_contact_nm` 检查每个客体与保留的基底、环境、其他客体及自身周期镜像，排除低于阈值的帧。用原始 `xyz_nm[j] - xyz_nm[i] + periodic_shift @ cell_nm` 复算冲突距离，`i,j` 取 `source_indices`。同一完整分子内部和未导出的原子不参与检查。示例的 0.08 nm 只适用于此回归，实际筛选需按元素、键型和配位取值。
+- 可选 `duplicate_rmsd_nm` 在局部坐标下按全部客体的有序原子计算 RMSD，保留最早通过筛选的帧，重复帧以 `duplicate_of` 指向它的 `joined_frame`。只用于挑选几何，未考虑同种原子置换或位点对称性。研究驻留、占比或重复出现的构型时省略该项，保留全部观测。两个筛选项均默认关闭，不改变原始帧或时间序列。
 - `substrate_indices` 指原子，另外两组索引指 `molecules` 中的整分子，均从零开始。先按键图重建分子，再整分子移到局部锚点附近。结合分子以结合原子为准，其他分子以最小原子索引为准。把所有客体原子在各帧局部基底下的坐标等权平均，选与平均构型均方距离最小的实际帧，平局取早帧。该选择依赖抽样和位点定义。
 - `guest_local_nm` 按 `guest_source_indices` 排列。`local_axes` 的行依次为切向、第二切向和法向。用 `(guest_local_nm @ local_axes + anchor_nm) * 10` 还原客体笛卡尔坐标（Å）。复查 `binding_distance_nm` 及可选的 `axis_cosine`。差异较大的多种构型宜分别选帧，不能从一帧推断位点占比或平衡分布。
 - `representative_pair.bare` 包含原始基底和指定环境。`adsorbed` 在相同原子、坐标和晶胞之后追加客体。长度单位为 Å。导出时用 `source_indices` 和 `source_ids` 区分两个碳，核对 `omitted_source_indices`、`binding_output_index`、`molecule_roles` 及 `element_evidence`。只给出了瞬时几何。去除客体后重新检查电荷、约束、碰撞、磁态和参考态。

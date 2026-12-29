@@ -10,7 +10,8 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 from scipy.constants import Boltzmann, elementary_charge
 
-from chem_compute_md.trajectory_state import json_state_numbers
+from chem_compute_md.time_statistics import check_cadence, within_gap_limit
+from chem_compute_md.trajectory_state import ANALYSIS_REFS, json_state_numbers
 
 
 def _series(values: ArrayLike, name: str, minimum: int = 16) -> NDArray[np.float64]:
@@ -61,7 +62,7 @@ def _integral(time, acf):
     return np.vstack((np.zeros((1, acf.shape[1])), cumulative_trapezoid(acf, time, axis=0)))
 
 
-def _time_grid(spec, values, method, *, require_uniform=True, expected_step=None):
+def _time_grid(spec, values, method):
     time = np.asarray(spec["time_ps"], dtype=float)
     if (
         time.ndim != 1
@@ -70,18 +71,35 @@ def _time_grid(spec, values, method, *, require_uniform=True, expected_step=None
         or np.any(np.diff(time) <= 0)
     ):
         raise ValueError("time_ps must be strictly increasing and match the signal rows")
-    steps = np.diff(time)
-    if expected_step is None and len(steps):
-        expected_step = steps[0]
-    if require_uniform and len(steps) and not np.allclose(steps, expected_step, atol=0):
-        raise ValueError(f"{method} lag averaging requires uniform time spacing")
     if "max_sample_gap_ps" in spec:
         limit = spec["max_sample_gap_ps"]
-        if not math.isfinite(limit) or limit <= 0 or np.any(steps > limit * (1 + 1e-10)):
-            raise ValueError("The time grid exceeds max_sample_gap_ps or its limit is invalid")
+        _check_gap_limit(time, limit)
     if spec.get("variable_volume", False):
         raise ValueError(f"{method} requires a fixed-volume segment")
-    return time - time[0]
+    return time
+
+
+def _check_gap_limit(time: NDArray[np.float64], limit: float) -> None:
+    if not within_gap_limit(time, limit):
+        raise ValueError("The time grid exceeds max_sample_gap_ps or its limit is invalid")
+
+
+def _uniform_period(
+    time: NDArray[np.float64], cadence: dict[str, float], method: str = "Green-Kubo"
+) -> float:
+    try:
+        check_cadence(time, cadence)
+    except ValueError as exc:
+        raise ValueError(f"{method} requires uniform time spacing: {exc}") from exc
+    return (cadence["previous"] - cadence["first"]) / (cadence["count"] - 1)
+
+
+def _period_roundoff(cadence: dict[str, float]) -> float:
+    """Rounding of the two saved times used to estimate the mean interval."""
+    intervals = cadence.get("count", 0) - 1
+    if intervals < 1:
+        return 0.0
+    return (math.ulp(cadence["first"]) + math.ulp(cadence["previous"])) / (2 * intervals)
 
 
 def _components(kind, values, unit):
@@ -111,11 +129,14 @@ def _si_factor(spec):
     return (elementary_charge * 1e3) ** 2 * 1e-12 / (volume_nm3 * 1e-27 * Boltzmann * temperature)
 
 
-def _interval_mask(time, bounds, name):
+def _interval_mask(time, bounds, name, period_roundoff=0.0):
     start, end = bounds
-    if not (0 <= start < end <= time[-1] + 1e-10 * (time[1] - time[0])):
+    dt = time[1] - time[0]
+    # Each lag is k times the estimated period. Match a requested endpoint
+    # within storage precision, never as far as the next observation.
+    slack = np.minimum(dt / 4, 1e-10 * dt + np.arange(len(time)) * period_roundoff)
+    if not (0 <= start < end <= time[-1] + slack[-1]):
         raise ValueError(f"{name} interval is outside the evaluated lag range")
-    slack = 1e-10 * (time[1] - time[0])
     selection = (time >= start - slack) & (time <= end + slack)
     if np.count_nonzero(selection) < 3:
         raise ValueError(f"{name} needs at least three lag points")
@@ -189,7 +210,7 @@ def _gk_digest(state):
 def _gk_stream_correlation(spec, values, time, max_lag):
     prior = dict(spec["gk_stream_state"])
     signature = dict(
-        version=1,
+        version=2,
         property=spec["property"],
         observable_unit=spec["observable_unit"],
         volume_nm3=spec["volume_nm3"],
@@ -197,20 +218,33 @@ def _gk_stream_correlation(spec, values, time, max_lag):
         max_lag=max_lag,
         components=values.shape[1],
         max_sample_gap_ps=spec.get("max_sample_gap_ps"),
-        sampling_ref=spec.get("sampling_ref"),
+        **{key: spec.get(key) for key in (*ANALYSIS_REFS, "trajectory_ref", "replica_id")},
     )
+    cadence = {}
     if prior:
         checksum = prior.pop("sha256", None)
         if checksum != _gk_digest(prior):
             raise ValueError("Invalid Green-Kubo stream state digest; restore the state or rebuild")
-        if prior["signature"] != signature:
-            raise ValueError("Green-Kubo stream settings changed; start a new stream")
+        previous = prior["signature"]
+        legacy = previous.get("version") == 1
+        # V1 only recorded sampling_ref. Never backfill a new attribution
+        # for moments whose original source is not in the receipt.
+        changed = [
+            key for key, value in signature.items()
+            if not (legacy and key == "version") and previous.get(key) != value
+        ]
+        if changed:
+            raise ValueError(
+                f"Green-Kubo stream settings changed ({', '.join(changed)}); "
+                "restore the original source and state or rebuild from the first sample"
+            )
         dt = prior["dt_ps"]
-        _time_grid(spec, values, "Green-Kubo", expected_step=dt)
         last_time = prior["last_time_ps"]
-        expected_time = last_time + dt
-        slack = min(dt / 4, max(1e-8 * dt, 8 * np.spacing(abs(time[0]))))
-        repeat = abs(time[0] - last_time) <= slack
+        cadence = (
+            dict(first=last_time, previous=last_time, count=1)
+            if legacy else dict(prior["cadence"])
+        )
+        repeat = abs(time[0] - last_time) <= 1e-8 * dt
         reference = np.asarray(prior["reference"], dtype=float)
         head = np.asarray(prior["head"], dtype=float)
         tail = np.asarray(prior["tail"], dtype=float)
@@ -230,10 +264,23 @@ def _gk_stream_correlation(spec, values, time, max_lag):
             if not np.array_equal(values[0], np.asarray(prior["last_values"], dtype=float)):
                 raise ValueError("Green-Kubo stream duplicate boundary sample has changed")
             values = values[1:]
-        elif abs(time[0] - expected_time) > slack:
-            raise ValueError(
-                "Green-Kubo stream requires an adjacent sample or one identical boundary row"
-            )
+            time = time[1:]
+        if len(time):
+            gap = time[0] - last_time
+            # V2 carries the full clock intersection, so the seam gets
+            # exactly the same precision test as every interior sample.
+            # V1 only supplies its original dt and the last timestamp.
+            if legacy:
+                rounding = (math.ulp(last_time) + math.ulp(float(time[0]))) / 2
+                slack = min(dt / 4, 1e-8 * dt + rounding)
+                cadence.update(lower=dt - slack, upper=dt + slack, initial_gap=dt)
+            if abs(gap - dt) > dt / 4:
+                raise ValueError(
+                    "Green-Kubo stream requires an adjacent sample or one identical boundary row"
+                )
+            if "max_sample_gap_ps" in spec:
+                _check_gap_limit(np.asarray([last_time, time[0]]), spec["max_sample_gap_ps"])
+            dt = _uniform_period(time, cadence)
         centered = values - reference
         if len(values):
             combined = np.concatenate((tail, centered))
@@ -244,7 +291,7 @@ def _gk_stream_correlation(spec, values, time, max_lag):
     else:
         repeat = False
         total = 0
-        dt = time[1] - time[0]
+        dt = _uniform_period(time, cadence)
         reference = values[0]
         centered = values - reference
         head = centered[:max_lag]
@@ -264,6 +311,7 @@ def _gk_stream_correlation(spec, values, time, max_lag):
         return correlation, dt, prior | {"sha256": checksum}, 0, int(repeat)
     state = dict(
         signature=signature,
+        cadence=cadence,
         dt_ps=float(dt),
         last_time_ps=float(time[-1]),
         samples=int(total),
@@ -290,7 +338,7 @@ def green_kubo(spec):
             "Green-Kubo stream currently supports the total signal without block estimates"
         )
     values = _series(spec["observable"], "observable", 1 if prior else 16)
-    time = _time_grid(spec, values, "Green-Kubo")
+    raw_time = _time_grid(spec, values, "Green-Kubo")
     kind = spec["property"]
     labels = _components(kind, values, spec["observable_unit"])
     factor = _si_factor(spec)
@@ -302,14 +350,16 @@ def green_kubo(spec):
         raise ValueError("Green-Kubo stream requires an explicit max_lag in 1-1024")
     if type(max_lag) is not int or max_lag < 1 or (not prior and max_lag >= len(values) - 1):
         raise ValueError("max_lag must be a positive integer below the series length")
+    cadence = {}
     if streaming:
         acf, dt, state, new_samples, repeated = _gk_stream_correlation(
-            spec, values, np.asarray(spec["time_ps"], dtype=float), max_lag
+            spec, values, raw_time, max_lag
         )
-        lag_time = np.arange(max_lag + 1) * dt
+        cadence = state.get("cadence", {})
     else:
+        dt = _uniform_period(raw_time, cadence)
         acf = _acf(values, max_lag)
-        lag_time = time[: max_lag + 1]
+    lag_time = np.arange(max_lag + 1) * dt
     plateau_window = spec.get("plateau_window_ps")
     tolerance = spec.get("plateau_tolerance")
     if tolerance is not None and (
@@ -317,7 +367,7 @@ def green_kubo(spec):
     ):
         raise ValueError("plateau_tolerance requires plateau_window_ps and a positive tolerance")
     plateau = (
-        _interval_mask(lag_time, plateau_window, "Green-Kubo plateau")
+        _interval_mask(lag_time, plateau_window, "Green-Kubo plateau", _period_roundoff(cadence))
         if plateau_window is not None
         else None
     )
@@ -469,7 +519,13 @@ def einstein_helfand(spec):
     explicit_lags = "lags_ps" in spec
     if explicit_lags and "max_lag" in spec:
         raise ValueError("Specify lags_ps or max_lag")
-    time = _time_grid(spec, values, "Einstein-Helfand", require_uniform=not explicit_lags)
+    raw_time = _time_grid(spec, values, "Einstein-Helfand")
+    cadence: dict[str, float] = {}
+    if explicit_lags:
+        time = raw_time - raw_time[0]
+    else:
+        period = _uniform_period(raw_time, cadence, "Einstein-Helfand")
+        time = np.arange(len(raw_time)) * period
     kind = spec["property"]
     labels = _components(kind, values, spec["flux_unit"])
     contributors = _current_contributions(spec, values)
@@ -495,7 +551,7 @@ def einstein_helfand(spec):
         if type(max_lag) is not int or not 2 <= max_lag < len(time):
             raise ValueError("max_lag must be at least two and below the series length")
         lag_time = time[: max_lag + 1]
-    selection = _interval_mask(lag_time, fit_bounds, "Einstein-Helfand")
+    selection = _interval_mask(lag_time, fit_bounds, "Einstein-Helfand", _period_roundoff(cadence))
     blocks = _blocks(values, spec["blocks"]) if spec.get("blocks") is not None else []
     final_fit_lag = int(np.flatnonzero(selection)[-1])
     block_times = np.split(time, len(blocks)) if blocks else []
@@ -564,6 +620,8 @@ def einstein_helfand(spec):
 
 def analyze_transport(method, spec):
     """Evaluate one trajectory or summarize compatible independent replicate trajectories."""
+    if ("replica_id" in spec or "trajectory_ref" in spec) and "gk_stream_state" not in spec:
+        raise ValueError("replica_id and trajectory_ref require a single Green-Kubo stream")
     evaluate = green_kubo if method == "green_kubo" else einstein_helfand
     replicas = spec.get("replicas")
     if replicas is None:

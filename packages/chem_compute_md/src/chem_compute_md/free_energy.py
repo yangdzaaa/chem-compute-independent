@@ -12,6 +12,8 @@ from scipy.optimize import brentq
 from scipy.sparse.csgraph import connected_components
 from scipy.special import expit, logsumexp
 
+from chem_compute_md.time_statistics import check_cadence, within_gap_limit
+
 R_KJ_MOL_K = 0.00831446261815324
 
 
@@ -162,19 +164,19 @@ def _ti_window(window, blocks):
         boundaries = np.interp([start, stop], time, derivatives)
         source_start = max(0, np.searchsorted(time, start, side="right") - 1)
         source_stop = min(len(time) - 1, np.searchsorted(time, stop))
-        source_gaps = np.diff(time[source_start : source_stop + 1])
+        source_time = time[source_start : source_stop + 1]
         recorded = time[(time >= start) & (time <= stop)]
         derivatives = np.r_[boundaries[0], derivatives[selection], boundaries[1]]
         time = np.r_[start, time[selection], stop]
     else:
-        source_gaps = np.diff(time)
+        source_time = time
         recorded = time
     if len(recorded) < 2:
         raise ValueError("TI time_range_ps must contain at least two recorded samples")
-    largest_gap = float(max(source_gaps))
+    largest_gap = float(max(np.diff(source_time)))
     if "max_sample_gap_ps" in window:
         limit = window["max_sample_gap_ps"]
-        if not math.isfinite(limit) or limit <= 0 or largest_gap > limit * (1 + 1e-10):
+        if not within_gap_limit(source_time, limit):
             raise ValueError("TI window exceeds max_sample_gap_ps or its limit is invalid")
     bounds = time[[0, -1]].tolist()
     recorded = recorded - time[0]
@@ -366,9 +368,12 @@ def _native_dhdl_sampling(window, required, *, decorrelate, replica_samples=None
             replica_samples.add(identity)
     if not decorrelate:
         return indices, dict(status="not_decorrelated", retained_sample_count=len(indices))
-    steps = np.diff(selected_time)
-    if not np.allclose(steps, np.median(steps), rtol=1e-5, atol=0):
-        raise ValueError("DHDL decorrelation requires uniformly spaced samples in each replica")
+    try:
+        check_cadence(selected_time, {})
+    except ValueError as exc:
+        raise ValueError(
+            f"DHDL decorrelation requires uniformly spaced samples in each replica: {exc}"
+        ) from exc
     observables = {
         f"delta_h_to_state_{target}": window.differences_kj_mol[target][indices]
         for target in required

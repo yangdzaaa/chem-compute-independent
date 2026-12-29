@@ -12,7 +12,7 @@ import numpy as np
 
 from chem_compute_md.layer_pairs import layer_populations
 from chem_compute_md.online import grid_start, step_time
-from chem_compute_md.trajectory_state import json_state_numbers
+from chem_compute_md.trajectory_state import ANALYSIS_REFS, json_state_numbers
 
 CHECKPOINT_BYTES = 2 * 1024**2
 JOIN_TAIL_FRAMES = 8
@@ -850,7 +850,9 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
     )
 
 
-def density(paths, topology, atoms, discard, stride, seed, state, options, project):
+def density(
+    paths, topology, atoms, discard, stride, seed, state, options, project, *, openmm_ensemble=None
+):
     """Resume over closed segments. Welford moments require storage only per bin."""
     from copy import deepcopy
 
@@ -881,6 +883,7 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
     if not 1 <= chunk <= 65536 or (interval is not None and interval < 1):
         raise ValueError("invalid chunk size or step interval")
     if set(options) - {
+        *ANALYSIS_REFS,
         "surface",
         "carbon",
         "nitrogen",
@@ -1188,6 +1191,19 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
             grows_in_place = False
             prefix_digest = None
     changed = matching < done and not grows_in_place
+    # A growing manifest changes its length and final digest. The ensemble
+    # must remain constant, and verify_binding checks every supplied segment.
+    # Only an explicit rebuild of edited files may create an unbound derivative.
+    previous_ensemble = state.get("openmm_ensemble_sha256")
+    if (
+        previous_ensemble is not None
+        and previous_ensemble != openmm_ensemble
+        and not (changed and rebuild_changed and openmm_ensemble is None)
+    ):
+        raise ValueError(
+            "OpenMM binding mismatch on resume: restore openmm_binding for this ensemble "
+            "or start a new analysis"
+        )
     reason = "corrupt_state" if rebuilt else "cold"
     checkpoints = dict(state.get("checkpoints", {}))
     if changed and not rebuild_changed:
@@ -1555,6 +1571,8 @@ def density(paths, topology, atoms, discard, stride, seed, state, options, proje
         checkpoints=checkpoints,
         segments=[row[1:] for row in history],
     )
+    if openmm_ensemble is not None:
+        summary["openmm_ensemble_sha256"] = openmm_ensemble
     if step_clock:
         summary["segment_times_ps"] = spans
         history = [(*row[:3], *span) for row, span in zip(history, spans, strict=True)]

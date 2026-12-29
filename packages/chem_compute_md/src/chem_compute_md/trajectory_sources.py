@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 from numpy.typing import NDArray
 
+from chem_compute_md.time_statistics import check_cadence, decimal_time_ps
 from chem_compute_md.trajectory_state import json_state_numbers
 
 COLVAR_CACHE_ROWS = 100_000
@@ -21,6 +22,7 @@ def _colvar_segment(spec, path, columns):
     fields = None
     indices = []
     rows = []
+    unit = spec["time_unit"]
     for line in data.decode().splitlines():
         words = line.split()
         if words[:2] == ["#!", "FIELDS"]:
@@ -33,13 +35,13 @@ def _colvar_segment(spec, path, columns):
         elif words and not words[0].startswith("#"):
             if not fields or len(words) != len(fields):
                 raise ValueError("missing COLVAR header or incomplete record")
-            rows.append([float(words[i]) for i in indices])
+            time = decimal_time_ps(words[indices[0]], unit)
+            rows.append([time, *(float(words[i]) for i in indices[1:])])
     if len(rows) < 2 or not np.isfinite(rows).all():
         raise ValueError("invalid COLVAR values")
     data_matrix = np.array(rows)
     t = data_matrix[:, 0]
-    t *= dict(fs=0.001, ps=1.0, ns=1000.0)[spec["time_unit"]]
-    if np.any(np.diff(t) <= 0) or not np.allclose(np.diff(t), t[1] - t[0]):
+    if np.any(np.diff(t) <= 0):
         raise ValueError("time reset or uneven COLVAR sampling")
     return data_matrix, hashlib.sha256(data).hexdigest()
 
@@ -119,7 +121,7 @@ def _segment_identity(path):
 
 
 def _cached_colvar_segment(spec, path, columns, cache, identity):
-    key = json.dumps([identity[0], columns, spec["time_unit"]])
+    key = json.dumps([identity[0], columns, spec["time_unit"], "decimal_ps.v2"])
     entry = cache["previous"].get(key)
     reused = entry is not None and entry["identity"] == identity
     if reused:
@@ -171,8 +173,11 @@ def _colvar_series(spec, time_range_ps, bias=None, period=None, cache=None):
             raise ValueError(f"COLVAR changed during read: {path.name}")
     data = np.concatenate(parts)
     t = data[:, 0]
-    if not np.allclose(np.diff(t), t[1] - t[0], atol=0):
-        raise ValueError("gap in COLVAR restart")
+    # Check the pre-trim clock, including cached segments and every seam.
+    try:
+        check_cadence(t, {})
+    except ValueError as exc:
+        raise ValueError(f"gap in COLVAR restart or uneven COLVAR sampling: {exc}") from exc
     if time_range_ps is not None:
         # A decimal boundary converted from fs or ns can round to the
         # adjacent float in ps. Apply the same allowance to coverage and
@@ -262,7 +267,10 @@ def colvar_restraint_windows(specs, time_range_ps, cv_unit, period=None, cache=N
 
 
 def _attach_colvar_sampling(data, source, period, cache):
-    key = json.dumps([source[k] for k in ("sha256", "time_range_ps", "cv", "time_unit")] + [period])
+    key = json.dumps(
+        [source[k] for k in ("sha256", "time_range_ps", "cv", "time_unit")]
+        + [period, "common_period.v1"]
+    )
     diagnostic = cache["previous_sampling"].get(key) if cache is not None else None
     if cache is not None:
         source["sampling_reused"] = diagnostic is not None
@@ -969,20 +977,30 @@ def _lammps_identities(stream, n_atoms, types):
         raise ValueError("truncated LAMMPS frame header")
 
 
-def _check_frame_clock(info, fields, index, spec):
-    """Check the labels written by the AIMD window exporter before slicing."""
-    observed = [key for key in ("aimd_step", "aimd_time_fs") if key in info]
+def _check_frame_clock(info, fields, index, spec, seed):
+    """Check AIMD and classical MD export labels before slicing."""
+    observed = [
+        key for key in ("aimd_step", "aimd_time_fs", "md_step", "md_time_ps") if key in info
+    ]
+    # Only interpret a generic seed as a replica label with the MD clock.
+    if ("md_step" in info or "md_time_ps" in info) and "seed" in info:
+        observed.append("seed")
     if fields is not None and fields != observed:
         raise ValueError(f"inconsistent AIMD frame clock fields at frame {index}")
-    if "aimd_step" in observed:
-        step = info["aimd_step"]
+    for field in ("aimd_step", "md_step"):
+        if field not in observed:
+            continue
+        step = info[field]
         expected = spec["first_step"] + index * spec["step_interval"]
         if type(step) is bool or not isinstance(step, (int, np.integer)) or step != expected:
-            raise ValueError(f"aimd_step at frame {index} disagrees with declared step {expected}")
-    if "aimd_time_fs" in observed:
-        time = info["aimd_time_fs"]
-        interval = spec["frame_interval_fs"]
-        expected = spec.get("first_time_ps", 0) * 1000 + index * interval
+            raise ValueError(f"{field} at frame {index} disagrees with declared step {expected}")
+    for field, unit in (("aimd_time_fs", "fs"), ("md_time_ps", "ps")):
+        if field not in observed:
+            continue
+        time = info[field]
+        scale = 1000 if unit == "fs" else 1
+        interval = spec["frame_interval_fs"] * (scale / 1000)
+        expected = spec.get("first_time_ps", 0) * scale + index * interval
         # Match the exporter precision and reject an unresolved time grid.
         if (
             type(time) is bool
@@ -992,7 +1010,14 @@ def _check_frame_clock(info, fields, index, spec):
             or 8 * math.ulp(expected) > interval
             or abs(time - expected) > max(4 * math.ulp(expected), interval * 1e-5)
         ):
-            raise ValueError(f"aimd_time_fs at frame {index} disagrees with {expected:g} fs")
+            raise ValueError(f"{field} at frame {index} disagrees with {expected:g} {unit}")
+    if "seed" in observed:
+        value = info["seed"]
+        if (
+            type(value) is bool or not isinstance(value, (int, np.integer))
+            or value <= 0 or (seed is not None and value != seed)
+        ):
+            raise ValueError(f"invalid or inconsistent MD seed at frame {index}")
     return observed
 
 
@@ -1063,7 +1088,9 @@ def aimd_frames(path, spec, discard, stride, seed, options, analyze):
         if not xyz:
             serials = frame_serials
         if marker is None:
-            clock_fields = _check_frame_clock(info, clock_fields, len(xyz), spec)
+            clock_fields = _check_frame_clock(info, clock_fields, len(xyz), spec, seed)
+            if seed is None and "seed" in clock_fields:
+                seed = int(info["seed"])
         elif not markers:
             markers.update(first=marker, last=marker, interval=None)
             clock_fields = ["Direct configuration"]

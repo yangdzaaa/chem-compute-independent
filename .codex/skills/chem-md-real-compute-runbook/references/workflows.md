@@ -415,6 +415,8 @@ GROMACS `dhdl.xvg` 可用 `gromacs_dhdl_windows` 直接接入。对只有数值�
 
 以 `time_range_ps` 裁去平衡段。均匀采样可选 `gromacs_decorrelate`，按每个副本中相关性最强的已记录导数或能量差下采样。查看 `sampling`，有需要时启用 `include_sample_indices` 回查原始数值行。独立的 MBAR 重复窗须提供不同 `replica_id`。同一重复的续算应先合并为连续、单调的 XVG。回退、重复时间点或记录断档时，核对检查点与时间，重导后再试。可用回收清单的 `expected_sha256` 和已核实的 `expected_last_time_ps` 检出文件替换和截短。查看 `missing_state_indices` 补缺窗，查看 `missing_target_indices` 补外态回评。纯回评态可显式列入 `gromacs_unsampled_target_indices`，以 `gromacs_dhdl.result_state_indices` 映射矩阵行列。
 
+对原生 XVG 的 `expected_last_time_ps` 同时核对时间输出精度和末帧间隔，偏差达到最后一个间隔的一半时拒绝。按实际保存频率给出 `max_sample_gap_ps`。工具会计入相邻时间戳的存储舍入误差。若 `gromacs_decorrelate` 报时钟无法分辨或采样不均匀，回查各副本原始步号和完整记录，恢复精度或补齐断档后再分析。
+
 ```json mcp=md_analysis_free_energy case=gromacs_dhdl_native_mbar
 {
   "method": "mbar",
@@ -524,6 +526,10 @@ Green–Kubo 要求等时间隔。输入一个剪切分量、三个剪切分量 
 ```
 
 Green–Kubo 可以用 `gk_stream_state={}` 从第一段开始。明确固定的 `max_lag`，保留返回的状态，下次只传相邻新样本，可带一个值完全相同的边界重复行。用 `stream_samples` 查累计及新增行数。状态保留跨段配对所需的边界信号与有限滞后矩，同一观测量、单位、温度和体积应保持一致。各独立种子单独续算。流式状态当前用于总信号端点或平台的估计。块误差和离子分解使用整段输入。发现时间缺口、旧段重写或状态损坏时，先恢复对应源和原状态，必要时整读重建。
+
+建议从第一段起携带稳定的 `topology_ref`、`force_field_ref`、`method_profile_ref`、`sampling_ref`，并为每个流设置独立的 `trajectory_ref` 和字符串 `replica_id`。后两项只用于单条 Green–Kubo 流。以下示例可先原样运行，再从空状态加入这些标识重跑。续接时标识的值和是否提供都要保持一致。拒绝后改回原声明及对应信号，重用上一次成功的回执。版本 1 只记录了采样来源，可以按原有字段续读。需要补充其他来源时从首行重建。标识只核对调用方的声明，无法证明原始信号确实来自该组文件。
+
+等间隔的 Green–Kubo 和 Einstein–Helfand 用完整时段估计采样间隔，按存储精度检查相邻间隔、累计时间和拟合端点。不能分辨相邻时刻时从原始步号和时间步恢复，避免直接平移或插值掩盖失帧。COLVAR 的 `time_unit` 对整个续段列表生效，fs、ns 在转为 ps 时保留原文本精度。程序在裁剪和统计前检查完整拼接时钟，包含复用的缓存行。时钟转换和采样判据更新后，旧分段缓存首次会重新读取。
 
 ```json mcp=md_analysis_transport_properties case=gk_stream
 {
@@ -864,6 +870,8 @@ AIMD 分析按实际路径读取带 `@` 的 ExtXYZ 或 XDATCAR，使用内嵌拓
 独立副本合并前核对每个索引。AIMD 对照元素序列，含类型的 LAMMPS dump 按 ID 排序后对照类型序列，同时提供 element 与 type 时须与 `type_symbols` 一致。元素或类型相同的原子仍需另核对具体身份。若副本冲突，先按原始结构重建映射。可设 `isolate_failures=true` 保留与首份可用序列一致的结果，缺失副本时不计算总体均值。
 
 以下周期性 Au、C、N 三原子轨迹含四帧。单步 1 fs，每两步保存一帧。提取索引 2 应对应第 14 步，首末帧相距 0.006 ps。使用 ASE 读取内嵌拓扑时无需 MDTraj。设置 `joint_blocks=true` 且 `stride=1` 可按与浓度剖面相同的分层计数核对每块的原子观测次数。分层包含左边界，最后一层也包含右端点。同一 AIMD 文件兼作拓扑和轨迹时，两个来源字段共用一次内容校验结果。
+
+读取带经典 MD 标签的周期 ExtXYZ 时，工具也逐帧核对 `md_step` 和 `md_time_ps`。文件中的 `seed` 若与这些标签一起出现，应在所有帧一致，且与请求中的种子相同。未传种子时返回文件中的种子。注意 `frame_interval_fs` 仍用 fs，非零首帧时间用 `first_time_ps` 声明。检查匹配只覆盖已保存标签，不能替代原始轨迹与 OpenMM 回执的核验。多个独立运行的末帧不能拼成连续观测。
 
 ```json mcp=md_analysis_interface case=aimd_literal
 {

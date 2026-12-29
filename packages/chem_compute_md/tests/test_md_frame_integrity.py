@@ -324,6 +324,29 @@ def test_interface_and_metadynamics_frame_contract_stdio(tmp_path):
             assert result["snapshots"][0]["step"] == 14
             assert result["snapshots"][0]["time_ps"] == pytest.approx(0.004)
             assert result["snapshots"][0]["cell_nm"][1] == pytest.approx([1.8, 0.4, 0])
+            # Preserve OpenMM terminal-export labels through ExtXYZ joins.
+            # Four unrelated terminal frames must not acquire a new clock.
+            exported = _frames()
+            for i, frame in enumerate(exported):
+                frame.info = dict(md_step=10, md_time_ps=0.0, seed=11 if i % 2 == 0 else 19)
+            write(path, exported)
+            await call(interface, args, "md_step at frame 1")
+            for i, frame in enumerate(exported):
+                frame.info.update(md_step=10 + 2 * i, md_time_ps=0.002 * i)
+            write(path, exported)
+            await call(interface, args, "MD seed at frame 1")
+            for frame in exported:
+                frame.info["seed"] = 11
+            exported[1].info["md_time_ps"] = 2
+            write(path, exported)
+            await call(interface, args, "md_time_ps at frame 1")
+            exported[1].info["md_time_ps"] = 0.002
+            write(path, exported)
+            await call(interface, args | dict(seed=19), "MD seed at frame 0")
+            checked = await call(interface, args)
+            assert checked["frame_clock_fields"] == ["md_step", "md_time_ps", "seed"]
+            assert checked["seed"] == checked["snapshots"][0]["seed"] == 11
+            assert checked["mobile_msd_nm2"] == result["mobile_msd_nm2"]
             xdatcar = tmp_path / "XDATCAR.CN@Au"
             args["paths"] = [xdatcar.name]
             write(xdatcar, _frames(), format="vasp-xdatcar")
