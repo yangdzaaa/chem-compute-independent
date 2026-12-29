@@ -1755,6 +1755,8 @@ available CPUs. Recheck the current queue and lease before acting.
 
 核对节点内存时读取 `remote_node_status` 的 `slurm_real_memory_mib`。这是调度器配置的 [RealMemory](https://slurm.schedmd.com/slurm.conf.html#OPT_RealMemory)，单位 MiB。系统空闲内存不能替代它，分区限制、系统保留量和其他分配仍会压低可用值。声明 `minimum_real_memory_mib` 时，只保留有明确容量且不低于所需单节点内存的节点。缺省时保持原筛选条件。提交回执不明确时，先核对专用目录中的提交锁、队列和账务，不能据报错或空队列直接重投。
 
+旧版调度器没有可调度核数时，资源策略仍从 Slurm `%C` 读取空闲核上限 `idle_cpu_upper_bound`。上限为零或节点已分配完时不列入当前可用候选。上限大于零可能包含保留核，不能据此认定立即可运行。核数和内存分别核对。
+
 ```json mcp=chem_compute_campaign_evaluate_resource_policy case=memory-capacity
 {"nodes":[{"node":"small","cpus":4,"slurm_real_memory_mib":1},{"node":"big","cpus":4,"slurm_real_memory_mib":1024},{"node":"unknown","cpus":4}],"policy":{"minimum_real_memory_mib":1024}}
 ```

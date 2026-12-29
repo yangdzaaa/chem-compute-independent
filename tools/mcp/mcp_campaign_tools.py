@@ -13,6 +13,7 @@ from chem_compute_core.recovery_receipts import (
     completion_receipt_blockers,
     submission_requires_reconciliation,
 )
+from chem_compute_core.slurm_queue import idle_cpu_upper_bound
 from chem_mcp_shared import JsonDict
 from mcp_operation_values import optional_string as optional_string
 from mcp_text_input_hygiene import relative_path_or_name, sha256_file
@@ -203,6 +204,8 @@ def chem_compute_campaign_evaluate_resource_policy(arguments: JsonDict) -> JsonD
         effective = node.get("effective_cpus")
         idle = node.get("schedulable_idle_cpus")
         capacity = node_class if effective is None else effective
+        ceiling = None
+        state = str(node.get("state") or "").strip().lower()
         memory = node.get("slurm_real_memory_mib")
         if minimum_memory is not None:
             if type(memory) is not int or memory <= 0:
@@ -211,10 +214,16 @@ def chem_compute_campaign_evaluate_resource_policy(arguments: JsonDict) -> JsonD
                 reasons.append("node_memory_request_exceeds_real_memory")
         if type(capacity) is not int or not 0 < capacity <= node_class:
             reasons.append("invalid_effective_cpus")
-        elif idle is not None:
-            if type(idle) is not int or not 0 < idle <= capacity:
+        else:
+            ceiling = idle_cpu_upper_bound(node.get("cpu_state"), node_class, capacity)
+            invalid_idle = idle is not None and (
+                type(idle) is not int or not 0 < idle <= capacity or (ceiling is not None and idle > ceiling)
+            )
+            if (state and state not in {"idle", "mix", "mixed"}) or ceiling == 0 or invalid_idle:
                 reasons.append("no_verified_idle_cpus")
-            elif policy.get("require_full_node_eligible", True) and idle < capacity:
+            elif policy.get("require_full_node_eligible", True) and (
+                (idle is not None and idle < capacity) or (ceiling is not None and ceiling < capacity)
+            ):
                 reasons.append("not_fully_schedulable")
         if allowed_classes and node_class not in allowed_classes:
             reasons.append("node_class_not_allowed")
@@ -232,6 +241,7 @@ def chem_compute_campaign_evaluate_resource_policy(arguments: JsonDict) -> JsonD
             "node_class": node_class or None,
             "effective_cpus": effective,
             "schedulable_idle_cpus": idle,
+            "idle_cpu_upper_bound": ceiling,
             "eligible_partitions": node.get("eligible_partitions") or node.get("partitions") or [],
             "evidence": {
                 "source_node": node,

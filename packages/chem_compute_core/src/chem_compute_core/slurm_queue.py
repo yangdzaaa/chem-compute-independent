@@ -17,6 +17,16 @@ SLURM_TERMINAL_STATES = frozenset({
 })
 
 
+def idle_cpu_upper_bound(cpu_state: object, nominal: int, capacity: int) -> int | None:
+    """Derive a ceiling from Slurm %C. Idle CPUs can include reserved cores."""
+    if not isinstance(cpu_state, str) or not re.fullmatch(r"[0-9]{1,9}(?:/[0-9]{1,9}){3}", cpu_state):
+        return None
+    allocated, idle, other, total = map(int, cpu_state.split("/"))
+    if allocated + idle + other != total or total != nominal:
+        return None
+    return max(0, min(idle, capacity - allocated))
+
+
 def active_queue_command(*, count_nodes: bool) -> str:
     """Keep reservations for suspended jobs, requeues and unrecognized states.
 
