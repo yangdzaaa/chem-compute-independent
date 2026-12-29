@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
+import json
 import math
 from collections import Counter
 from copy import deepcopy
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 import numpy as np
 from scipy.constants import Avogadro, Boltzmann, R, atm
@@ -31,6 +35,291 @@ from .molecular_thermochemistry import (
 
 KJ = EH * Avogadro / 1000
 ERRORS = (ValueError, TypeError, KeyError, IndexError, OSError, OverflowError)
+
+
+if TYPE_CHECKING:
+    from rdkit.Chem.rdchem import Mol
+
+
+class _Coordination(TypedDict):
+    metal: str
+    formal_charge: int
+    position_angstrom: str | list[float]
+    donor_idx0: NotRequired[list[int]]
+
+
+class _Assembly(TypedDict, total=False):
+    frames: list[int]
+    reaction_smarts: str
+    coordination: _Coordination
+    max_matches: int
+
+
+class _Product(TypedDict):
+    candidate_id: str
+    frame: int
+    canonical_smiles: str
+    output_to_source: list[list[int] | None]
+    equivalent_mappings: list[list[list[int] | None]]
+    formal_charge: int
+    atom_count: int
+    bond_count: int
+    unassigned_stereo_count: int
+    metal_index: NotRequired[int]
+    donor_idx0: NotRequired[list[int]]
+
+
+def _graph_smiles(mol: Mol) -> str:
+    from rdkit import Chem
+
+    copy = Chem.Mol(mol)
+    for atom in copy.GetAtoms():
+        atom.SetAtomMapNum(0)
+    Chem.AssignStereochemistry(copy, cleanIt=True, force=True)
+    return str(Chem.MolToSmiles(copy, isomericSmiles=True))
+
+
+def _metal_complex(ligand: Mol, options: _Coordination) -> tuple[Mol, list[list[int] | None]]:
+    from pymatgen.core.periodic_table import Element
+    from rdkit import Chem
+
+    from .project_structure_io import sd_identity
+
+    donors = options.get("donor_idx0", sd_identity(ligand)["donor_idx0"])
+    if (
+        not donors
+        or any(type(i) is not int or not 0 <= i < ligand.GetNumAtoms() for i in donors)
+        or len(set(donors)) != len(donors)
+    ):
+        raise ValueError("explicit_unique_donor_indices_required")
+    if not Element(options["metal"]).is_metal or type(options["formal_charge"]) is not int:
+        raise ValueError("explicit_metal_and_formal_charge_required")
+    metal = Chem.Atom(options["metal"])
+    metal.SetFormalCharge(options["formal_charge"])
+    metal.SetNoImplicit(True)
+    if not ligand.GetConformer().Is3D():
+        raise ValueError("three_dimensional_ligand_required")
+    positions = ligand.GetConformer().GetPositions()
+    center = options["position_angstrom"]
+    point = (
+        positions[donors].mean(axis=0)
+        if center == "donor_centroid"
+        else np.asarray(center, dtype=float)
+    )
+    if (
+        point.shape != (3,)
+        or not np.isfinite(point).all()
+        or np.min(np.linalg.norm(positions - point, axis=1)) < 1e-6
+    ):
+        raise ValueError("invalid_or_coincident_metal_position")
+    mol = Chem.RWMol(ligand)
+    # No state, label or energy of a free ligand qualifies the new complex.
+    for key in mol.GetPropNames(includePrivate=True):
+        mol.ClearProp(key)
+    target = mol.AddAtom(metal)
+    mol.GetConformer().SetAtomPosition(target, point.tolist())
+    for idx in donors:
+        mol.AddBond(idx, target, Chem.BondType.DATIVE)
+    Chem.SanitizeMol(mol)
+    # Match RDKit's 3D CTAB reader, including square-planar stereochemistry.
+    Chem.AssignStereochemistryFrom3D(mol, replaceExistingTags=False)
+    Chem.AssignStereochemistry(mol, cleanIt=True, force=True)
+    if Chem.GetFormalCharge(mol) != Chem.GetFormalCharge(ligand) + metal.GetFormalCharge():
+        raise ValueError("coordination_charge_changed")
+    mol.SetProp("donor_idx0", ",".join(map(str, donors)))
+    origins: list[list[int] | None] = [[0, i] for i in range(target)]
+    origins.append(None)
+    return mol.GetMol(), origins
+
+
+def _mapped_product(
+    products: tuple[Mol, ...], parents: list[Mol]
+) -> tuple[Mol, list[list[int] | None]]:
+    from rdkit import Chem
+    from rdkit.Chem import rdDepictor
+
+    origins: list[list[int] | None] = []
+    expected = {(j, a.GetIdx()): a for j, parent in enumerate(parents) for a in parent.GetAtoms()}
+    for part in products:
+        for a in part.GetAtoms():
+            if not a.HasProp("react_idx") or not a.HasProp("react_atom_idx"):
+                raise ValueError("reaction_mapping_not_conserved")
+            pair = (a.GetIntProp("react_idx"), a.GetIntProp("react_atom_idx"))
+            src = expected.pop(pair, None)
+            if src is None:
+                raise ValueError("reaction_mapping_not_conserved")
+            if (src.GetAtomicNum(), src.GetIsotope()) != (a.GetAtomicNum(), a.GetIsotope()):
+                raise ValueError("reaction_element_or_isotope_changed")
+            a.SetAtomMapNum(src.GetAtomMapNum())
+            origins.append(list(pair))
+        part.RemoveAllConformers()
+        Chem.SanitizeMol(part)
+    if expected:
+        raise ValueError("reaction_mapping_not_conserved")
+    combined = products[0]
+    for part in products[1:]:
+        combined = Chem.CombineMols(combined, part)
+    Chem.SanitizeMol(combined)
+    if Chem.GetFormalCharge(combined) != sum(Chem.GetFormalCharge(m) for m in parents):
+        raise ValueError("reaction_charge_changed")
+    if Chem.AddHs(combined).GetNumAtoms() != sum(Chem.AddHs(m).GetNumAtoms() for m in parents):
+        raise ValueError("reaction_hydrogen_balance_changed")
+    Chem.AssignStereochemistry(combined, cleanIt=True, force=True)
+    rdDepictor.Compute2DCoords(combined)
+    return combined, origins
+
+
+def _reaction_products(
+    parents: list[Mol], smarts: str, limit: int
+) -> tuple[list[tuple[Mol, list[list[int] | None]]], list[dict[str, object]], bool]:
+    from rdkit.Chem import rdChemReactions
+
+    reaction = rdChemReactions.ReactionFromSmarts(smarts)
+    if reaction is not None and reaction.GetNumAgentTemplates():
+        raise ValueError("unmapped_reaction_agents_not_supported")
+    if (
+        reaction is None
+        or reaction.GetNumReactantTemplates() != len(parents)
+        or reaction.GetNumProductTemplates() == 0
+    ):
+        raise ValueError("reaction_template_fragment_count_mismatch")
+    maps = []
+    for side in (reaction.GetReactants(), reaction.GetProducts()):
+        labels = [a.GetAtomMapNum() for part in side for a in part.GetAtoms()]
+        if 0 in labels or len(set(labels)) != len(labels):
+            raise ValueError("reaction_mapping_not_conserved")
+        maps.append(set(labels))
+    if maps[0] != maps[1]:
+        raise ValueError("reaction_mapping_not_conserved")
+    matches = reaction.RunReactants(tuple(parents), maxProducts=limit + 1)
+    if not matches:
+        raise ValueError("reaction_template_no_match")
+    accepted = []
+    rejected: list[dict[str, object]] = []
+    for i, match in enumerate(matches[:limit]):
+        try:
+            accepted.append(_mapped_product(match, parents))
+        except (ValueError, RuntimeError) as exc:
+            rejected.append({"match_index": i, "reason": str(exc)})
+    if not accepted:
+        raise ValueError(rejected[0]["reason"])
+    return accepted, rejected, len(matches) <= limit
+
+
+def assemble_sd_records(contents: list[bytes], options: _Assembly) -> tuple[str, dict[str, object]]:
+    """Enumerate graph candidates only. Return one verified SD record per distinct graph."""
+    from rdkit import Chem
+
+    from .project_structure_io import read_sd_record, sd_identity
+
+    frames: list[int] | list[None] = (
+        options["frames"] if "frames" in options else [None] * len(contents)
+    )
+    if not contents or len(frames) != len(contents):
+        raise ValueError("one_frame_per_fragment_required")
+    parents, sources = [], []
+    for content, frame in zip(contents, frames, strict=True):
+        mol, block, index, _ = read_sd_record(content, frame)
+        sd_identity(mol)
+        parents.append(mol)
+        sources.append(
+            {
+                "frame": index,
+                "record_sha256": hashlib.sha256(block).hexdigest(),
+                "source_sha256": hashlib.sha256(content).hexdigest(),
+            }
+        )
+    coordination = "coordination" in options
+    if coordination == ("reaction_smarts" in options):
+        raise ValueError("select_one_assembly_mode")
+    if coordination:
+        if "max_matches" in options:
+            raise ValueError("match_limit_requires_reaction_template")
+        if len(parents) != 1:
+            raise ValueError("one_ligand_record_required")
+        matches = [_metal_complex(parents[0], options["coordination"])]
+        rejected: list[dict[str, object]] = []
+        complete = True
+    else:
+        limit = options.get("max_matches", 64)
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("invalid_match_limit")
+        matches, rejected, complete = _reaction_products(parents, options["reaction_smarts"], limit)
+    candidates: dict[str, _Product] = {}
+    representatives: dict[str, Mol] = {}
+    buffer = io.StringIO()
+    with Chem.SDWriter(buffer) as writer:
+        writer.SetForceV3000(coordination)
+        for mol, origins in matches:
+            smiles = _graph_smiles(mol)
+            graph_id = identity(["isomeric_graph_v1", smiles])
+            if graph_id in candidates:
+                # The same graph can be produced in a different atom order.
+                permutation = mol.GetSubstructMatch(representatives[graph_id], useChirality=True)
+                if len(permutation) != len(origins):
+                    raise ValueError("equivalent_product_mapping_unavailable")
+                candidates[graph_id]["equivalent_mappings"].append(
+                    [origins[i] for i in permutation]
+                )
+                continue
+            representatives[graph_id] = mol
+            row: _Product = dict(
+                candidate_id=graph_id,
+                frame=len(candidates),
+                canonical_smiles=smiles,
+                unassigned_stereo_count=sum(
+                    str(s.specified) == "Unspecified" for s in Chem.FindPotentialStereo(mol)
+                ),
+                output_to_source=origins,
+                equivalent_mappings=[],
+                formal_charge=Chem.GetFormalCharge(mol),
+                atom_count=mol.GetNumAtoms(),
+                bond_count=mol.GetNumBonds(),
+            )
+            if coordination:
+                row["metal_index"] = mol.GetNumAtoms() - 1
+                row["donor_idx0"] = sd_identity(mol)["donor_idx0"]
+            candidates[graph_id] = row
+            mol.SetProp("candidate_id", graph_id)
+            mol.SetProp("output_to_source", json.dumps(origins))
+            mol.SetProp("source_records", json.dumps(sources))
+            writer.write(mol)
+    text = buffer.getvalue()
+    supplier = Chem.ForwardSDMolSupplier(io.BytesIO(text.encode()), removeHs=False)
+    for check, row in zip(supplier, candidates.values(), strict=True):
+        expected = representatives[row["candidate_id"]]
+        if (
+            check is None
+            or _graph_smiles(check) != row["canonical_smiles"]
+            or json.loads(check.GetProp("output_to_source")) != row["output_to_source"]
+            or not np.allclose(
+                check.GetConformer().GetPositions(),
+                expected.GetConformer().GetPositions(),
+                atol=6e-5,
+                rtol=0,
+            )
+            or [a.GetAtomicNum() for a in check.GetAtoms()]
+            != [a.GetAtomicNum() for a in expected.GetAtoms()]
+            or check.GetNumAtoms() != row["atom_count"]
+            or check.GetNumBonds() != row["bond_count"]
+        ):
+            raise ValueError("assembly_readback_mismatch")
+    warnings = []
+    if rejected:
+        warnings.append("some_reaction_matches_rejected")
+    if not complete:
+        warnings.append("reaction_match_limit_reached")
+    if any(candidate["unassigned_stereo_count"] for candidate in candidates.values()):
+        warnings.append("unassigned_product_stereochemistry")
+    return text, dict(
+        warnings=warnings,
+        candidates=list(candidates.values()),
+        source_records=sources,
+        matches_examined=len(matches) + len(rejected),
+        rejected_matches=rejected,
+        enumeration_complete=complete,
+        geometry="unrelaxed_3d" if coordination else "depiction_2d",
+    )
 
 
 def _read_energy(row, record, spec, conf, p, shift, engine, summary):

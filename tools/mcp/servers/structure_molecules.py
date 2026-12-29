@@ -159,6 +159,45 @@ def structure_displace_along_imaginary_mode(arguments: JsonDict) -> JsonDict:
 
 def structure_build_reaction_complex(arguments: JsonDict) -> JsonDict:
     fragments = [Path(str(path)).resolve() for path in arguments.get("fragment_paths") or []]
+    if "assembly" in arguments:
+        try:
+            from chem_compute_core.file_output import publish_new_bytes
+            from chem_compute_core.molecular_reactions import assemble_sd_records
+
+            if "periodic_search" in arguments or "separation" in arguments:
+                raise ValueError("select_one_assembly_mode")
+            output = Path(arguments["output_path"]).absolute()
+            if output.suffix.lower() != ".sdf" or any(
+                p.suffix.lower() not in {".mol", ".sdf"} for p in fragments
+            ):
+                raise ValueError("assembly_requires_sd_records")
+            text, report = assemble_sd_records(
+                [p.read_bytes() for p in fragments], arguments["assembly"]
+            )
+            publish_new_bytes(output, text.encode())
+        except (
+            ImportError,
+            ValueError,
+            OSError,
+            RuntimeError,
+            KeyError,
+            TypeError,
+            OverflowError,
+        ) as exc:
+            reason = "local_output_exists" if isinstance(exc, FileExistsError) else str(exc)
+            return structure_boundary(
+                {"blockers": [reason]}, status="BLOCK", side_effect_level="P0_readonly"
+            )
+        return structure_boundary(
+            dict(
+                report,
+                output_path=str(output),
+                output_refs=[str(output)],
+                input_refs=[str(p) for p in fragments],
+            ),
+            status="ok",
+            side_effect_level="P2_local_file_write",
+        )
     if len(fragments) < 2:
         return structure_boundary(
             {"blockers": ["at_least_two_fragments_required"]},
@@ -324,19 +363,62 @@ def structure_build_surface_adsorbate(arguments: JsonDict) -> JsonDict:
     )
 
 
-def _bridge_structure(path: Path, input_format: str | None, action: str):
+def _bridge_structure(path: Path, input_format: str | None, action: str, frame: int | None = None):
+    from chem_compute_core.project_structure_io import read_xyz_record, sd_atoms, selected_frame
+
     fmt = (input_format or "").strip().lower()
     if not fmt:
-        fmt = "vasp" if path.name.lower() in {"poscar", "contcar"} else "xyz"
+        fmt = (
+            "vasp"
+            if path.name.lower().split(".")[0] in {"poscar", "contcar"}
+            else path.suffix[1:].lower() or "xyz"
+        )
+        if fmt not in {"poscar", "vasp", "contcar", "sdf", "sd", "mol", "xyz", "extxyz"}:
+            with path.open("rb") as stream:
+                if stream.readline(64).strip().isdigit():
+                    fmt = "xyz"
+    if fmt == "sd":
+        fmt = "sdf"
     if fmt in {"poscar", "vasp", "contcar"}:
         if action == "align_atom_order":
             raise ValueError("periodic_atom_order_requires_lattice_and_constraints")
+        selected_frame(1, frame, "single_poscar_required")
         parsed = parse_poscar(path)
         atoms = list(zip(parsed["atom_symbols"], parsed["cartesian"], strict=True))
-        return atoms, {"input_format": "poscar", "periodic": True, "lattice": parsed["lattice"]}
-    if fmt != "xyz":
+        return atoms, {
+            "input_format": "poscar",
+            "periodic": True,
+            "lattice": parsed["lattice"],
+            "frame_index": 0,
+            "frame_count": 1,
+            "source_sha256": parsed["source_poscar_sha256"],
+            "atom_properties": [{"move_mask_direct": mask} for mask in parsed["selective_flags"]],
+        }
+    if action == "align_atom_order" and fmt == "xyz":
+        return read_single_xyz(path), {"input_format": "xyz", "periodic": False, "lattice": None}
+    if action == "align_atom_order" or fmt not in {"sdf", "mol", "xyz", "extxyz"}:
         raise ValueError(f"unsupported_structure_format:{fmt}")
-    return read_single_xyz(path), {"input_format": "xyz", "periodic": False, "lattice": None}
+    content = path.read_bytes()
+    reader = sd_atoms if fmt in {"sdf", "mol"} else read_xyz_record
+    record, info = reader(content, frame)
+    if record.constraints:
+        from chem_compute_core.project_constraints import constraints_from_ase
+
+        props = info.setdefault("atom_properties", [{} for _ in record])
+        for constraint in constraints_from_ase(record, [str(i) for i in range(len(record))]):
+            props[int(constraint["site_id"])]["move_mask_cartesian"] = [
+                not frozen for frozen in constraint["mask"]
+            ]
+    if fmt == "xyz" and (record.pbc.any() or record.cell.any() or "atom_id" in record.arrays):
+        fmt = "extxyz"
+    info.update(
+        input_format=fmt,
+        periodic=bool(record.pbc.any()),
+        pbc=record.pbc.tolist(),
+        lattice=record.cell.tolist() if record.cell.any() else None,
+        source_sha256=hashlib.sha256(content).hexdigest(),
+    )
+    return list(zip(record.get_chemical_symbols(), record.positions.tolist(), strict=True)), info
 
 
 def run_rdkit_bridge(action: str, arguments: JsonDict, *, process_executor) -> JsonDict:
@@ -383,18 +465,37 @@ try:
         # Reduce a row at a time. Keep edges, not the dense N x N distances.
         min_distance = max_distance = None
         bond_pairs = []
+        declared = structure_info.get("declared_bonds")
+        properties = structure_info.get("atom_properties")
         radii = np.asarray(covalent_radii)
+        basis = None
+        if structure_info["periodic"]:
+            pbc = np.asarray(structure_info.get("pbc", [True]*3), dtype=bool)
+            cell = np.array(structure_info["lattice"], dtype=float)
+            # A tilted open axis must not affect periodic fractional offsets.
+            cell[~pbc] = 0
+            vectors = cell[pbc]
+            gram = vectors @ vectors.T
+            if np.array_equal(gram, np.diag(np.diag(gram))):
+                basis = vectors.T / np.diag(gram)
         for i in range(len(atoms) - 1):
             delta = positions[i+1:] - positions[i]
-            if structure_info["periodic"]:
-                _, distances = find_mic(delta, structure_info["lattice"], pbc=True)
+            if basis is not None:
+                distances = np.linalg.norm(delta - np.rint(delta @ basis) @ vectors, axis=1)
+            elif structure_info["periodic"]:
+                _, distances = find_mic(delta, cell, pbc=pbc)
             else:
                 distances = np.linalg.norm(delta, axis=1)
             low, high = float(distances.min()), float(distances.max())
             min_distance = low if min_distance is None else min(min_distance, low)
             max_distance = high if max_distance is None else max(max_distance, high)
-            for offset in np.flatnonzero(distances <= radii[i] + radii[i+1:] + 0.45):
-                bond_pairs.append((i, int(i + 1 + offset), float(distances[offset])))
+            if declared is None:
+                for offset in np.flatnonzero(distances <= radii[i] + radii[i+1:] + 0.45):
+                    bond_pairs.append((i, int(i + 1 + offset), float(distances[offset])))
+        if declared is not None:
+            for bond in declared:
+                i, j = bond["source_index_i"], bond["source_index_j"]
+                bond_pairs.append((i, j, float(np.linalg.norm(positions[j]-positions[i]))))
         adjacency = {index: set() for index in range(len(atoms))}
         for i, j, _d in bond_pairs:
             adjacency[i].add(j)
@@ -438,11 +539,16 @@ try:
                 "element": symbol,
                 "coordinates_angstrom": coord,
                 "component_id": component_by_index[source_index],
+                **(properties[source_index] if properties else {}),
             }
             for source_index, (symbol, coord) in enumerate(atoms)
         ]
         blockers = []
         warnings = []
+        if structure_info.get("coordinate_dimension") == 2:
+            warnings.append("two_dimensional_depiction_only")
+            if action != "check_connectivity":
+                blockers.append("three_dimensional_geometry_required")
         if structure_info["periodic"]:
             warnings.extend(
                 [
@@ -472,13 +578,15 @@ try:
             "component_count": len(component_indices),
             "identity_record": {
                 "record_version": "chem.structure.connectivity_identity.v1",
-                "scope": "all_input_atoms_distance_derived_connectivity_only",
+                "scope": "declared_molecular_graph" if declared is not None else "all_input_atoms_distance_derived_connectivity_only",
+                **{key:structure_info[key] for key in ("source_sha256","frame_index","frame_count","sd_source","sd_frame","canonical_smiles","coordinate_dimension","donor_idx0") if key in structure_info},
                 "structure_kind": (
                     "unclassified_periodic_cell"
                     if structure_info["periodic"]
                     else "finite_coordinate_structure"
                 ),
                 "chemical_identity_status": (
+                    "declared_graph_only" if declared is not None else
                     "not_assessed_for_periodic_cell"
                     if structure_info["periodic"]
                     else "connectivity_candidate_only"
@@ -495,25 +603,27 @@ try:
                         "source_index_i": i,
                         "source_index_j": j,
                         "distance_angstrom": round(distance, 8),
+                        **(declared[idx] if declared is not None else {}),
                     }
-                    for i, j, distance in bond_pairs
+                    for idx, (i, j, distance) in enumerate(bond_pairs)
                 ],
                 "periodic_boundary": {
                     "periodic": structure_info["periodic"],
                     "minimum_image_applied": structure_info["periodic"],
                     "cell_angstrom": structure_info.get("lattice"),
+                    "pbc": structure_info.get("pbc",[structure_info["periodic"]]*3),
                 },
-                "charge": {"value": None, "presence": "not_parsed_by_this_path"},
-                "spin_multiplicity": {
+                "charge": structure_info.get("charge", {"value": None, "presence": "not_parsed_by_this_path"}),
+                "spin_multiplicity": structure_info.get("spin_multiplicity", {
                     "value": None,
                     "presence": "not_parsed_by_this_path",
-                },
+                }),
                 "chemical_name": "not_assessed",
                 "protonation_state": "not_assessed",
                 "tautomer": "not_assessed",
                 "confidence": {
                     "level": "low",
-                    "basis": "element labels and distance-derived covalent-radius graph",
+                    "basis": "declared SD graph" if declared is not None else "element labels and distance-derived covalent-radius graph",
                 },
                 "human_review_required": True,
                 "review_ceiling": "connectivity_candidate_only_manual_chemical_review_required",
@@ -596,23 +706,32 @@ except Exception as exc:
     }
     external = action in molecular_actions
     if not external:
-        paths = ("reference_path", "target_path") if action == "align_atom_order" else ("structure_path",)
+        paths = (
+            ("reference_path", "target_path")
+            if action == "align_atom_order"
+            else ("structure_path",)
+        )
         try:
             structures = [
-                _bridge_structure(Path(arguments[key]), arguments.get("input_format"), action)
+                _bridge_structure(
+                    Path(arguments[key]),
+                    arguments.get("input_format"),
+                    action,
+                    arguments.get("frame"),
+                )
                 for key in paths
             ]
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, ImportError, RuntimeError) as exc:
             return structure_boundary(
                 {"blockers": [str(exc)]}, status="BLOCK", side_effect_level="P0_readonly"
             )
         payload = json.dumps({"action": action, "arguments": arguments, "structures": structures})
     # Process stdout is a bounded diagnostic tail. Keep structured results intact
-    # even when a large periodic connectivity graph exceeds that tail.
+    # even when a periodic graph or a full conformer ranking exceeds that tail.
     with tempfile.TemporaryDirectory(prefix="structure-bridge-") as scratch:
         response = Path(scratch) / "result.json"
         command = (
-            [MAIN_PYTHON, str(Path(__file__).with_name("rdkit_molecules.py")), payload]
+            [MAIN_PYTHON, str(Path(__file__).with_name("rdkit_molecules.py")), payload, str(response)]
             if external
             else [MAIN_PYTHON, "-c", code, str(response)]
         )
@@ -629,7 +748,7 @@ except Exception as exc:
             **({} if external else {"stdin_text": payload}),
         )
         stdout = str(result.get("stdout") or "").strip()
-        if not external and response.is_file():
+        if response.is_file():
             stdout = response.read_text(encoding="utf-8").strip()
     try:
         payload_out = json.loads(stdout.splitlines()[-1]) if stdout else {}

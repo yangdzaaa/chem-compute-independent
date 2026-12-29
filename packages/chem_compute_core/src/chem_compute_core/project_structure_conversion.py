@@ -26,6 +26,33 @@ from chem_compute_core.project_structure_candidates import _check_source, geomet
 from chem_compute_core.project_structure_io import XYZ_RESULT_KEYS
 
 
+def order_for_poscar(atoms: Any) -> tuple[Any, dict[str, Any]]:
+    """Group coordinate-only rows stably. Never merge native VASP potential blocks."""
+    import numpy as np
+
+    groups: dict[str, list[int]] = {}
+    for i, symbol in enumerate(atoms.get_chemical_symbols()):
+        groups.setdefault(symbol, []).append(i)
+    order = [index for indices in groups.values() for index in indices]
+    inverse = np.argsort(order).tolist()
+    mapping = {
+        "output_to_source": order,
+        "source_to_output": inverse,
+        "potcar_order": list(groups),
+        "counts": [len(rows) for rows in groups.values()],
+        "source_pbc": atoms.pbc.tolist(),
+        "output_pbc": [True] * 3,
+        "requires_potential_and_incar_review": True,
+    }
+    if "atom_id" in atoms.arrays:
+        mapping["output_atom_ids"] = atoms.arrays["atom_id"][order].tolist()
+    ordered = atoms[order]
+    if len(ordered.constraints) != len(atoms.constraints):
+        raise ValueError("constraint_mapping_changed")
+    ordered.set_pbc(True)
+    return ordered, mapping
+
+
 def serialize_structure_candidate(
     source: Mapping[str, Any],
     geometry: Mapping[str, Any],
@@ -79,6 +106,7 @@ def serialize_structure_candidate(
 
     losses, regeneration = _source_losses(source, proposed)
     expected = copy.deepcopy(proposed)
+    mapping = None
     if format == "xyz":
         if np.any(expected["cell"]) or any(expected["pbc"]):
             losses.append("cell_and_periodic_boundary_metadata_removed")
@@ -138,6 +166,15 @@ def serialize_structure_candidate(
             if format == "vasp":
                 from ase.io.vasp import write_vasp
 
+                if source["format"] in {"xyz", "extxyz"}:
+                    atoms, mapping = order_for_poscar(atoms)
+                    order = mapping["output_to_source"]
+                    mapping["source_pbc"] = proposed["pbc"]
+                    if "atom_id" in properties:
+                        mapping["output_atom_ids"] = [properties["atom_id"][i] for i in order]
+                    for field in ("symbols", "positions", "site_ids"):
+                        expected[field] = [expected[field][i] for i in order]
+                    regeneration.extend(["per_atom_parameters", "species_potentials_and_basis"])
                 write_vasp(buffer, atoms, direct=True, sort=False, vasp5=True)
             else:
                 write(buffer, atoms, format=format)
@@ -161,8 +198,10 @@ def serialize_structure_candidate(
             "candidate_conversion_loss_acknowledgement_required", blockers=missing
         )
     dto.setdefault("metadata", {})["site_id_mapping"] = dict(
-        zip(proposed["site_ids"], dto["site_ids"], strict=True)
+        zip(expected["site_ids"], dto["site_ids"], strict=True)
     )
+    if mapping is not None:
+        dto["metadata"]["atom_mapping"] = mapping
     dto["metadata"]["candidate_source_sha256"] = source["source_sha256"]
     return {
         "content": content,

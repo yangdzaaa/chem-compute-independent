@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
-from collections.abc import Mapping
-from typing import Any, cast
+import re
+from collections.abc import Callable, Iterator, Mapping
+from hashlib import sha256
+from typing import TYPE_CHECKING, Any, cast
 
 from chem_compute_core.project_constraints import (
     apply_geometry_constraints,
@@ -22,6 +25,10 @@ from chem_compute_core.project_scientific import (
     structure_dto,
 )
 
+if TYPE_CHECKING:
+    from ase import Atoms
+    from rdkit.Chem.rdchem import Mol
+
 # ASE moves standard results to SinglePointCalculator, but leaves the named
 # reference labels emitted by mace_label_extxyz in arrays and info.
 XYZ_RESULT_KEYS = frozenset({
@@ -29,9 +36,273 @@ XYZ_RESULT_KEYS = frozenset({
 })
 
 
+def selected_frame(count: int, frame: int | None, reason: str) -> int:
+    if not count:
+        raise ValueError("structure_has_no_frames")
+    if frame is None:
+        if count != 1:
+            raise ValueError(reason)
+        return 0
+    if type(frame) is not int or not -count <= frame < count:
+        raise ValueError("structure_frame_out_of_range")
+    return frame % count
+
+
+def read_sd_record(content: bytes, frame: int | None = None) -> tuple[Mol, bytes, int, int]:
+    """Select the physical record before parsing so invalid entries cannot shift indices."""
+    import numpy as np
+    from rdkit import Chem
+
+    ends = [m.end() for m in re.finditer(rb"(?m)^\$\$\$\$[ \t]*\r?(?:\n|$)", content)]
+    if content[ends[-1] if ends else 0 :].strip():
+        ends.append(len(content))
+    index = selected_frame(len(ends), frame, "single_molecule_input_required")
+    block = content[ends[index - 1] if index else 0 : ends[index]]
+    supplier = Chem.ForwardSDMolSupplier(io.BytesIO(block), removeHs=False, strictParsing=True)
+    mol = next(supplier, None)
+    if (
+        mol is None
+        or not mol.GetNumAtoms()
+        or mol.GetNumConformers() != 1
+        or not np.isfinite(mol.GetConformer().GetPositions()).all()
+    ):
+        raise ValueError("invalid_molecular_geometry")
+    return mol, block, index, len(ends)
+
+
+def sd_identity(mol: Mol) -> dict[str, Any]:
+    """Keep CTAB bond direction, explicit atoms and SD declarations distinct."""
+    from rdkit import Chem
+
+    charge = Chem.GetFormalCharge(mol)
+    if mol.HasProp("charge") and int(mol.GetProp("charge")) != charge:
+        raise ValueError("declared_charge_disagrees_with_graph")
+    spin = int(mol.GetProp("multiplicity")) if mol.HasProp("multiplicity") else None
+    if spin is not None and spin < 1:
+        raise ValueError("invalid_multiplicity")
+    donors = None
+    if mol.HasProp("donor_idx0"):
+        donors = [int(x) for x in mol.GetProp("donor_idx0").split(",")]
+        if len(set(donors)) != len(donors) or any(i < 0 or i >= mol.GetNumAtoms() for i in donors):
+            raise ValueError("invalid_donor_idx0")
+    return {
+        "coordinate_dimension": 3 if mol.GetConformer().Is3D() else 2,
+        "canonical_smiles": Chem.MolToSmiles(mol, isomericSmiles=True),
+        "donor_idx0": donors,
+        "charge": {"value": charge, "presence": "formal_charge_sum"},
+        "spin_multiplicity": {"value": spin, "presence": "declared" if spin else "unknown"},
+        "atom_properties": [
+            {
+                "isotope": a.GetIsotope(),
+                "formal_charge": a.GetFormalCharge(),
+                "atom_map_number": a.GetAtomMapNum(),
+                "chiral_tag": str(a.GetChiralTag()),
+                "radical_electrons": a.GetNumRadicalElectrons(),
+            }
+            for a in mol.GetAtoms()
+        ],
+        "declared_bonds": [
+            {
+                "source_index_i": b.GetBeginAtomIdx(),
+                "source_index_j": b.GetEndAtomIdx(),
+                "bond_type": str(b.GetBondType()),
+                "bond_order": b.GetBondTypeAsDouble(),
+                "stereo": str(b.GetStereo()),
+                "stereo_atoms": list(b.GetStereoAtoms()),
+            }
+            for b in mol.GetBonds()
+        ],
+    }
+
+
+def sd_atoms(content: bytes, frame: int | None) -> tuple[Atoms, dict[str, Any]]:
+    """Bind the selected record, not the entire library, to a lossless ExtXYZ carrier."""
+    import numpy as np
+    from ase import Atoms
+
+    mol, block, index, count = read_sd_record(content, frame)
+    identity = sd_identity(mol)
+    atoms = Atoms(
+        numbers=[a.GetAtomicNum() for a in mol.GetAtoms()],
+        positions=mol.GetConformer().GetPositions(),
+    )
+    atoms.arrays["cc_source_index"] = np.arange(len(atoms))
+    # A trailing '=' makes ASE join the next ExtXYZ key to this value.
+    atoms.info.update(
+        cc_sd_record="b64:" + base64.b64encode(block).decode("ascii").rstrip("="),
+        cc_sd_digest="sha256:" + sha256(block).hexdigest(),
+        cc_sd_frame=index,
+        cc_sd_count=count,
+        cc_sd_source="sha256:" + sha256(content).hexdigest(),
+    )
+    return atoms, dict(identity, frame_index=index, frame_count=count)
+
+
+def bound_sd_record(atoms: Atoms) -> tuple[bytes, dict[str, Any]] | None:
+    import numpy as np
+
+    if "cc_sd_record" not in atoms.info:
+        if any(key.startswith("cc_sd_") for key in atoms.info) or "cc_source_index" in atoms.arrays:
+            raise ValueError("missing_bound_sd_record")
+        return None
+    frame = atoms.info.get("cc_sd_frame")
+    count = atoms.info.get("cc_sd_count")
+    if (
+        not isinstance(frame, (int, np.integer))
+        or not isinstance(count, (int, np.integer))
+        or isinstance(frame, bool)
+        or isinstance(count, bool)
+        or not 0 <= frame < count
+        or not re.fullmatch("sha256:[a-f0-9]{64}", str(atoms.info.get("cc_sd_source")))
+    ):
+        raise ValueError("invalid_bound_sd_origin")
+    encoded = atoms.info["cc_sd_record"]
+    if not isinstance(encoded, str) or not encoded.startswith("b64:"):
+        raise ValueError("invalid_bound_sd_record")
+    block = base64.b64decode(encoded[4:] + "=" * (-len(encoded) % 4), validate=True)
+    mol, selected, _, _ = read_sd_record(block)
+    if (
+        selected != block
+        or "sha256:" + sha256(block).hexdigest() != atoms.info.get("cc_sd_digest")
+        or atoms.pbc.any()
+        or atoms.cell.any()
+        or atoms.constraints
+        or "cc_source_index" not in atoms.arrays
+        or not np.array_equal(atoms.arrays["cc_source_index"], np.arange(len(atoms)))
+        or atoms.numbers.tolist() != [a.GetAtomicNum() for a in mol.GetAtoms()]
+        or not np.allclose(atoms.positions, mol.GetConformer().GetPositions(), rtol=0, atol=6e-9)
+    ):
+        raise ValueError("bound_sd_record_geometry_or_mapping_changed")
+    return block, sd_identity(mol)
+
+
+def xyz_frame_offsets(content: bytes) -> Iterator[tuple[int, int]]:
+    """Index physical frames without interpreting unselected arrays or losing blank separators."""
+    stream = io.BytesIO(content)
+    while True:
+        start = stream.tell()
+        line = stream.readline()
+        if not line:
+            break
+        if not line.strip():
+            continue
+        count = int(line)
+        if count < 1 or count > len(content) or not stream.readline():
+            raise ValueError("invalid XYZ atom count or truncated frame")
+        for _ in range(count):
+            if not stream.readline().strip():
+                raise ValueError("truncated XYZ frame")
+        end = stream.tell()
+        while stream.readline().lstrip().startswith(b"VEC"):
+            end = stream.tell()
+        stream.seek(end)
+        yield start, end
+
+
+def _xyz_block(content: bytes, frame: int | None) -> tuple[bytes, int, int]:
+    offsets = list(xyz_frame_offsets(content))
+    index = selected_frame(len(offsets), frame, "select a single XYZ frame with frame")
+    start, end = offsets[index]
+    return content[start:end], index, len(offsets)
+
+
+def _check_xyz_columns(lines: list[str]) -> None:
+    """ASE can supply zero positions or discard trailing fields. Require the actual geometry."""
+    from ase.io.extxyz import key_val_str_to_dict
+
+    parse_header: Callable[[str], dict[str, object]] = key_val_str_to_dict
+    properties = parse_header(lines[1]).get("Properties", "species:S:1:pos:R:3")
+    columns = str(properties).split(":")
+    if len(columns) % 3:
+        raise ValueError("invalid_extxyz_properties")
+    offsets: dict[str, int] = {}
+    width = 0
+    for name, size in zip(columns[::3], columns[2::3], strict=True):
+        name = {"species": "symbols", "Z": "numbers", "pos": "positions"}.get(name, name)
+        n = int(size)
+        if (
+            name in offsets
+            or n < 1
+            or (name in {"symbols", "numbers"} and n != 1)
+            or (name == "positions" and n != 3)
+        ):
+            raise ValueError("invalid_extxyz_properties")
+        offsets[name] = width
+        width += n
+    if "positions" not in offsets or not {"numbers", "symbols"}.intersection(offsets):
+        raise ValueError("xyz_elements_and_positions_required")
+    for line in lines[2 : 2 + int(lines[0])]:
+        values = line.split()
+        if len(values) != width:
+            raise ValueError("xyz_column_count_mismatch")
+        if "numbers" in offsets and "symbols" in offsets:
+            from ase.data import atomic_numbers
+
+            if atomic_numbers.get(values[offsets["symbols"]].capitalize()) != int(
+                values[offsets["numbers"]]
+            ):
+                raise ValueError("extxyz_species_number_mismatch")
+
+
+def read_xyz_record(content: bytes, frame: int | None) -> tuple[Atoms, dict[str, Any]]:
+    import numpy as np
+    from ase.io import read
+
+    try:
+        block, index, count = _xyz_block(content, frame)
+        text = block.decode()
+        _check_xyz_columns(text.splitlines())
+        atoms = read(io.StringIO(text), format="extxyz")
+        if isinstance(atoms, list):
+            raise ValueError("select a single XYZ frame with frame")
+        if (
+            not len(atoms)
+            or not np.isfinite(atoms.positions).all()
+            or not np.isfinite(atoms.cell).all()
+        ):
+            raise ValueError("empty or non-finite structure")
+        if (
+            atoms.pbc.any()
+            and np.linalg.matrix_rank(atoms.cell.array[atoms.pbc]) != atoms.pbc.sum()
+        ):
+            raise ValueError("periodic_axes_require_independent_lattice_vectors")
+        metadata: dict[str, Any] = {"frame_index": index, "frame_count": count}
+        for key, name in (("charge", "charge"), ("multiplicity", "spin_multiplicity")):
+            if key in atoms.info:
+                value = atoms.info[key]
+                if (
+                    isinstance(value, (bool, np.bool_))
+                    or not isinstance(value, (int, float, np.integer, np.floating))
+                    or not float(value).is_integer()
+                    or (key == "multiplicity" and value < 1)
+                ):
+                    raise ValueError(f"invalid_declared_{key}")
+                metadata[name] = {"value": int(value), "presence": "declared"}
+        if "atom_id" in atoms.arrays:
+            ids = _plain(atoms.arrays["atom_id"])
+            if any(type(i) not in (int, str) for i in ids) or len(set(ids)) != len(ids):
+                raise ValueError("invalid_or_duplicate_atom_id")
+            metadata["atom_properties"] = [{"atom_id": i} for i in ids]
+        if bound := bound_sd_record(atoms):
+            for key in ("charge", "spin_multiplicity"):
+                if key in metadata and metadata[key]["value"] != bound[1][key]["value"]:
+                    raise ValueError("bound_sd_record_state_changed")
+            metadata.update(bound[1])
+            metadata["sd_source"] = atoms.info.get("cc_sd_source")
+            metadata["sd_frame"] = int(atoms.info["cc_sd_frame"])
+        return atoms, metadata
+    except (IndexError, KeyError, TypeError, RuntimeError, StopIteration, OSError) as exc:
+        raise ValueError("xyz_structure_parse_failed") from exc
+
+
 def read_xyz_structure(engine: str, path: str, content: bytes) -> dict[str, Any]:
     atoms, frames, plain = _read(content)
     blockers = []
+    try:
+        if bound_sd_record(atoms):
+            blockers.append("bound_sd_record_requires_graph_aware_export")
+    except ValueError as exc:
+        raise ScientificEditError("invalid_bound_sd_record") from exc
     if frames != 1:
         blockers.append("multiple_structure_frames_require_explicit_frame_selection")
     labelled = bool(getattr(atoms.calc, "results", {})) or any(
@@ -180,7 +451,9 @@ def _read(content: bytes) -> tuple[Any, int, bool]:
     from ase.io import read
 
     try:
-        text = content.decode("utf-8")
+        block, _, count = _xyz_block(content, 0)
+        text = block.decode("utf-8")
+        _check_xyz_columns(text.splitlines())
         frames = cast(list[Atoms], read(io.StringIO(text), index=":", format="extxyz"))
         if (
             not frames
@@ -203,7 +476,7 @@ def _read(content: bytes) -> tuple[Any, int, bool]:
         OSError,
     ) as exc:
         raise ScientificEditError("xyz_structure_parse_failed") from exc
-    return frames[0], len(frames), plain
+    return frames[0], count, plain
 
 
 def _plain(value: Any) -> Any:

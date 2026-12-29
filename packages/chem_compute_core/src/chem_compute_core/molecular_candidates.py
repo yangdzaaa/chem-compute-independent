@@ -1,25 +1,43 @@
 """Bind a SMILES graph to ordered XYZ candidates before rendering quantum inputs."""
 
-import io
+from __future__ import annotations
+
 import math
 import re
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from .molecular_analysis import identity
 from .molecular_irc import _rmsd
 
+if TYPE_CHECKING:
+    from ase import Atoms
+    from rdkit.Chem.rdchem import Mol
 
-def _bonds(molecule):
+
+def _bonds(molecule: Mol) -> set[tuple[int, int]]:
     return {
-        tuple(sorted((bond.GetBeginAtomIdx(), bond.GetEndAtomIdx())))
+        (
+            min(bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()),
+            max(bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()),
+        )
         for bond in molecule.GetBonds()
     }
 
 
-def _check_frame(atoms, order, molecule, canonical, numbers, charge, multiplicity):
+def _check_frame(
+    atoms: Atoms,
+    order: list[int],
+    molecule: Mol,
+    canonical: str,
+    numbers: list[int],
+    charge: int,
+    multiplicity: int,
+) -> Atoms:
     from rdkit import Chem
-    from rdkit.Chem import rdDetermineBonds
+
+    from .project_structure_io import bound_sd_record, read_sd_record
 
     if (
         len(atoms) != len(numbers)
@@ -27,18 +45,61 @@ def _check_frame(atoms, order, molecule, canonical, numbers, charge, multiplicit
         or sorted(order) != list(range(len(numbers)))
     ):
         raise ValueError("candidate_atom_mapping_invalid")
+    if bound := bound_sd_record(atoms):
+        block, info = bound
+        if info["coordinate_dimension"] != 3:
+            raise ValueError("candidate_requires_3d_geometry")
+        if info["charge"]["value"] != charge or info["spin_multiplicity"]["value"] not in (
+            None,
+            multiplicity,
+        ):
+            raise ValueError("candidate_electronic_state_mismatch")
+        # Same-element permutations can change bond order and isotope ownership
+        # while preserving the unlabelled distance graph.
+        source = Chem.RenumberAtoms(read_sd_record(block)[0], order)
+        expected_graph = Chem.Mol(molecule)
+        for mol in (source, expected_graph):
+            for atom in mol.GetAtoms():
+                atom.SetAtomMapNum(atom.GetIdx() + 1)
+        if Chem.MolToSmiles(source, isomericSmiles=True) != Chem.MolToSmiles(
+            expected_graph, isomericSmiles=True
+        ):
+            raise ValueError("candidate_declared_graph_mismatch")
     atoms = atoms[order]
-    if atoms.numbers.tolist() != numbers or any(atoms.pbc) or not np.isfinite(atoms.positions).all():
+    if (
+        atoms.numbers.tolist() != numbers
+        or any(atoms.pbc)
+        or not np.isfinite(atoms.positions).all()
+    ):
         raise ValueError("candidate_atom_mapping_invalid")
-    if atoms.info.get("charge", charge) != charge or atoms.info.get("spin", multiplicity) != multiplicity:
-        raise ValueError("candidate_electronic_state_mismatch")
+    for key, expected in (
+        ("charge", charge),
+        ("spin", multiplicity),
+        ("multiplicity", multiplicity),
+    ):
+        declared = atoms.info.get(key, expected)
+        if (
+            isinstance(declared, (bool, np.bool_))
+            or not isinstance(declared, (int, float, np.integer, np.floating))
+            or declared != expected
+        ):
+            raise ValueError("candidate_electronic_state_mismatch")
 
     test = Chem.Mol(molecule)
     conformer = Chem.Conformer(len(numbers))
     for atom_index, xyz in enumerate(atoms.positions):
         conformer.SetAtomPosition(atom_index, xyz.tolist())
     test.AddConformer(conformer)
-    measured = Chem.MolFromXYZBlock(Chem.MolToXYZBlock(test))
+    check_xyz_graph(test, canonical)
+    return atoms
+
+
+def check_xyz_graph(molecule: Mol, canonical: str | None = None) -> None:
+    """Check ordered connectivity and declared stereo before embedding can replace the input."""
+    from rdkit import Chem
+    from rdkit.Chem import rdDetermineBonds
+
+    measured = Chem.MolFromXYZBlock(Chem.MolToXYZBlock(molecule))
     if measured is None:
         raise ValueError("candidate_connectivity_unavailable")
     try:
@@ -48,15 +109,22 @@ def _check_frame(atoms, order, molecule, canonical, numbers, charge, multiplicit
     if _bonds(measured) != _bonds(molecule):
         raise ValueError("candidate_connectivity_changed")
 
+    test = Chem.Mol(molecule)
     Chem.AssignStereochemistryFrom3D(test, replaceExistingTags=True)
-    if Chem.MolToSmiles(Chem.RemoveHs(test), isomericSmiles=True) != canonical:
+    if canonical is not None:
+        consistent = Chem.MolToSmiles(Chem.RemoveHs(test), isomericSmiles=True) == canonical
+    else:
+        # Preparation permits an unspecified centre, but not its opposite
+        # when the supplied SMILES already fixes the stereochemistry.
+        consistent = test.HasSubstructMatch(molecule, useChirality=True)
+    if not consistent:
         raise ValueError("candidate_stereochemistry_changed")
-    return atoms
 
 
 def candidates(raw, parameters):
-    from ase.io import iread
     from rdkit import Chem
+
+    from .project_structure_io import read_xyz_record, xyz_frame_offsets
 
     mol = Chem.MolFromSmiles(parameters["smiles"])
     if mol is None or not mol.GetNumAtoms():
@@ -76,16 +144,16 @@ def candidates(raw, parameters):
     ):
         raise ValueError("smiles_charge_or_multiplicity_mismatch")
     threshold = parameters["rmsd_angstrom"]
-    if not isinstance(threshold, (int, float)) or not math.isfinite(threshold) or threshold <= 0:
+    if type(threshold) not in (int, float) or not math.isfinite(threshold) or threshold <= 0:
         raise ValueError("positive_rmsd_required")
-    kept = []
+    kept: list[tuple[str, int, list[list[float]]]] = []
     maps = parameters.get("atom_maps")
     degeneracies = parameters.get("degeneracies")
     skip_invalid = parameters.get("skip_invalid_frames", False)
     if type(skip_invalid) is not bool:
         raise ValueError("skip_invalid_frames_requires_boolean")
     count = 0
-    for i, atoms in enumerate(iread(io.StringIO(raw.decode()), format="extxyz", index=":")):
+    for i, (start, end) in enumerate(xyz_frame_offsets(raw)):
         count += 1
         if maps is not None and i >= len(maps):
             raise ValueError("per_frame_metadata_count_mismatch")
@@ -95,6 +163,7 @@ def candidates(raw, parameters):
             raise ValueError("positive_degeneracy_per_frame_required")
         order = list(range(len(z))) if maps is None else maps[i]
         try:
+            atoms, _ = read_xyz_record(raw[start:end], 0)
             atoms = _check_frame(atoms, order, mol, canonical, z, q, m)
         except (TypeError, ValueError) as exc:
             if not skip_invalid:
@@ -120,14 +189,15 @@ def candidates(raw, parameters):
             and isinstance(native_index, (int, np.integer)) and not isinstance(native_index, bool) and native_index >= 0
         ):
             row["declared_native_frame"] = {"ensemble_sha256": native_sha[7:], "frame_index": int(native_index)}
-        for previous, other in kept:
-            distance = _rmsd(z, coords, other)
+        for previous, previous_frame, other in kept:
+            distance = 0.0 if candidate_id == previous else _rmsd(z, coords, other)
             if distance < threshold:
                 row["rmsd_angstrom"] = distance
                 row["duplicate_of"] = previous
+                row["duplicate_of_frame_index"] = previous_frame
                 break
         else:
-            kept.append((candidate_id, coords))
+            kept.append((candidate_id, i, coords))
             row["coordinates"] = "\n".join(
                 f"{s} {x:.10f} {y:.10f} {v:.10f}"
                 for s, (x, y, v) in zip(atoms.symbols, coords, strict=True)
