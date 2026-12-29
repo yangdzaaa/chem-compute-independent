@@ -17,7 +17,7 @@ from pathlib import Path
 from threading import Lock
 
 import mcp.types as types
-from mcp_results import pending_result
+from mcp_results import mcp_business_result_status, pending_result, unevaluated_layers
 
 # The host truncated ~40 kB text outputs in long monitoring sessions. Leave space
 # for SDK envelopes, JSON escaping and combining a couple of short observations.
@@ -28,7 +28,8 @@ _MAX_DISK = 128 * 1024 * 1024
 _CHUNK_BYTES = 14 * 1024
 _MEMORY: OrderedDict[str, bytes] = OrderedDict()
 # Keep only immutable JSON text, never the full parsed graph of a large batch.
-_SELECTIONS: OrderedDict[tuple, tuple[str, str, str | None]] = OrderedDict()
+_Selection = tuple[str, str, str | None, str | None]
+_SELECTIONS: OrderedDict[tuple, _Selection] = OrderedDict()
 _MAX_SELECTION_MEMORY = 16 * 1024 * 1024
 _SUBMISSION_EVIDENCE = (
     "target_result_status", "scheduler_job_id", "scheduler_submit_attempted",
@@ -124,9 +125,13 @@ class _MissingPath(ValueError):
 
 
 def _evidence_gap(value: dict[str, object]) -> bool:
-    return pending_result(value) or value.get("status") == "needs_configuration" or (
-        value.get("status") in ("BLOCK", "blocked") and any(
-            key in value for key in ("missing", "missing_inputs", "missing_evidence", "unverified_evidence")
+    status = str(value.get("status") or "").strip().lower()
+    if pending_result(value) or status == "needs_configuration":
+        return True
+    return status in {"block", "blocked", "partial"} and any(
+        key in value for key in (
+            "blockers", "reason", "missing", "missing_roots", "missing_inputs",
+            "missing_evidence", "unverified_evidence", "retry_labels", "retry_permitted",
         )
     )
 
@@ -136,7 +141,11 @@ def _status_diagnostics(value: object) -> tuple[str, ...]:
         return ()
     if _evidence_gap(value):
         return (
-            "reason", "failure_reason", "required_configuration", "configuration_error", "live_probe_performed",
+            "reason", "reasons", "failure_reason", "error", "required_configuration", "configuration_error",
+            "live_probe_performed", "retry", "retry_labels", "missing_roots", "unavailable_inputs",
+            "attribution", "scope", "indices_1based", "differences_in_run_order", "near_degeneracy_ev",
+            "delta_energy_ev", "near_degenerate", "training_executed", "evaluation_executed",
+            "metric_origin", "fitted_layers", "qualification_ceiling",
             "missing", "missing_inputs", "missing_evidence",
             "unverified_evidence", "node_inventory", "mechanism", "mechanism_evidence",
             "gate_status", "scientific_gate_status", "publication_ready", "scientific_qualification_status",
@@ -151,10 +160,46 @@ def _status_diagnostics(value: object) -> tuple[str, ...]:
     return ()
 
 
-def _select(data: bytes, key: str, path: list, fields=None) -> tuple[str, str, str | None]:
+def _layer_gaps(data: dict[str, object], *, bounded: bool) -> dict[str, object]:
+    """Keep the failed layer names and causes without duplicating models or observations."""
+    gaps = unevaluated_layers(data)
+    receipt = data.get("receipt")
+    if not gaps or not isinstance(receipt, dict):
+        return {}
+    layers = {name: {k: row[k] for k in ("status", "reasons") if k in row} for name, row in gaps.items()}
+    details = {"fitted_layers": receipt.get("fitted_layers"), "layers": layers}
+    if bounded and len(_json(details).encode()) > 1024:
+        return {"unevaluated_layer_count": len(gaps)}
+    return {"receipt": details}
+
+
+def _source_evidence(document: dict[str, object]) -> str | None:
+    """Keep the invocation's diagnosis when the selected path starts below it."""
+    body = document.get("result")
+    if (document.get("contract_version") != "chem.mcp.invocation.v1"
+            or document.get("call_status") != "ok" or not isinstance(body, dict) or not _evidence_gap(body)):
+        return None
+    evidence: dict[str, object] = {}
+    # An old envelope may predate normalization. Report any disagreement
+    # separately so the original bytes, digest and source_status stay intact.
+    if document.get("status") == document.get("result_status") == "ok":
+        reviewed = mcp_business_result_status(body)
+        if reviewed != "ok":
+            evidence["source_result_status"] = reviewed
+    evidence["source_diagnostics"] = _pick(body, (
+        "status", "retry_permitted", "resubmission_permitted", "next_action", "blockers",
+        "reason", "failure_reason", "attribution", "retry_labels", "retry", "missing_roots",
+        "metric_origin", "training_executed", "evaluation_executed", "warnings",
+    ), 384, budget=768)
+    return _json(evidence)
+
+
+def _select(data: bytes, key: str, path: list, fields=None) -> _Selection:
     if len(data) > _MAX_DOCUMENT or _key(data) != key:
         raise ValueError("result_ref_integrity_failed")
     document = json.loads(data)
+    body = document.get("result")
+    status = document.get("status")
     value = document
     for index, part in enumerate(path):
         if not (
@@ -188,14 +233,22 @@ def _select(data: bytes, key: str, path: list, fields=None) -> tuple[str, str, s
             "scientific_warnings", "uncertainty", "quality_status", "newer_force_block_incomplete",
             "recording_error", "scheduler_accepted", "scheduler_request_sent", "submission_state",
             "submission_performed", "next_action", "next_step", *_SUBMISSION_EVIDENCE,
-            *_status_diagnostics(value), *_status_diagnostics(document.get("result")),
+            "source_result_status", "reason", "retry_labels", "unavailable_inputs", "missing_roots",
+            *_status_diagnostics(value), *_status_diagnostics(body),
         })
+        if isinstance(body, dict) and path in ([], ["result"]):
+            gaps = _layer_gaps(body, bounded=False).get("receipt")
+            if isinstance(gaps, dict):
+                target = selected if path else selected.setdefault("result", {})
+                receipt = target.setdefault("receipt", {})
+                receipt.setdefault("fitted_layers", gaps["fitted_layers"])
+                for name, layer in gaps["layers"].items():
+                    receipt.setdefault("layers", {}).setdefault(name, layer)
         value = {"data": selected, "selection": selection}
     raw = _json(value) if path or fields else data.decode()
-    status = document.get("status")
     return (
         raw, hashlib.sha256(raw.encode() if path or fields else data).hexdigest(),
-        status if isinstance(status, str) and len(status) <= 128 else None,
+        status if isinstance(status, str) and len(status) <= 128 else None, _source_evidence(document),
     )
 
 
@@ -204,7 +257,7 @@ def _version(stream):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _selection(key: str, path: list, fields=None) -> tuple[str, str, str | None]:
+def _selection(key: str, path: list, fields=None) -> _Selection:
     from mcp_discovery import _schema_scope
     from mcp_read_cache import _open_owned
 
@@ -261,12 +314,14 @@ def read_result(arguments: dict) -> dict:
             or len(set(fields)) != len(fields) or len(_json(fields).encode()) > 1024
         ):
             raise ValueError("invalid_result_fields")
-        raw, digest, status = _selection(key, path, fields)
+        raw, digest, status, evidence = _selection(key, path, fields)
         if offset >= len(raw):
             raise ValueError("result_offset_out_of_range")
         result = dict(status="ok", result_ref=key, result_path=path, can_promote_to_success=False)
         if status is not None:
             result["source_status"] = status
+        if evidence:
+            result.update(json.loads(evidence))
         if not offset and len(raw) <= 8192 and len(raw.encode()) <= 8192:
             return dict(result, value=json.loads(raw))
         chunk = raw[offset:offset + _CHUNK_BYTES]
@@ -369,6 +424,13 @@ def _pick(
     return picked
 
 
+def _count_omitted(data: dict[str, object], preview: dict[str, object]) -> None:
+    """An omitted repair list is different from an empty one."""
+    for name in ("retry_labels", "retry", "blockers", "missing_roots", "missing_inputs"):
+        if name not in preview and isinstance(items := data.get(name), list) and items:
+            preview[name + "_count"] = len(items)
+
+
 def _gap_summary(data: dict[str, object]) -> dict[str, object]:
     # Keep the identity and reconciliation rules even if the supporting evidence
     # is too long to duplicate in text. Larger values remain in the original.
@@ -380,20 +442,27 @@ def _gap_summary(data: dict[str, object]) -> dict[str, object]:
     ), 256, budget=1536)
     if "status" not in data and isinstance(gate := data.get("gate"), dict):
         summary["gate"] = _pick(gate, ("status", "blockers", "warnings"), 256)
+    summary.update(_layer_gaps(data, bounded=True))
+    _count_omitted(data, summary)
     return summary
 
 
 def _receipt_summary(data: dict[str, object]) -> dict[str, object]:
     """Keep a bounded reason beside a pending status in text-only clients."""
     summary = _pick(data, ("status", "call_status", "result_status", "action", "task_id", "job_id"), 128)
+    if data.get("call_status") == "error" and isinstance(error := data.get("error"), dict):
+        summary.update(_pick(data, ("handler_executed",), 8))
+        summary["error"] = _pick(error, ("code", "retryable"), 128)
     result = data.get("result")
     if isinstance(result, dict) and "result_ref" in result and "source_status" in result:
         # An intact cache read can still contain an incomplete or failed observation.
-        summary["result"] = _pick(result, ("status", "source_status", "can_promote_to_success"), 256)
-    elif isinstance(result, dict) and _evidence_gap(result):
-        summary["result"] = _gap_summary(result)
+        summary["result"] = _pick(result, (
+            "status", "source_status", "source_result_status", "source_diagnostics", "can_promote_to_success",
+        ), 800)
     elif isinstance(result, dict) and result.get("unsuccessful_ids"):
         summary["result"] = _batch_failures(result, budget=1024)
+    elif isinstance(result, dict) and _evidence_gap(result):
+        summary["result"] = _gap_summary(result)
     if _evidence_gap(data):
         summary.update(_gap_summary(data))
     return summary
@@ -404,6 +473,7 @@ def _essential_status(data: dict[str, object]) -> dict[str, object]:
     # The fallback must keep the flags and cache reference within the wire limit.
     essential = _pick(data, _CRITICAL, 66)
     essential.update(_pick(data, _status_diagnostics(data), 128 if _evidence_gap(data) else 1536))
+    _count_omitted(data, essential)
     return essential
 
 
@@ -500,11 +570,23 @@ def _batch_failures(data: dict[str, object], *, budget: int = 4096) -> dict[str,
         if isinstance(error, dict):
             if isinstance(code := error.get("code"), str):
                 row["error_code"] = code[:128]
+            if isinstance(error.get("retryable"), bool):
+                row["retryable"] = error["retryable"]
             details = error.get("details")
+            # Keep machine-readable fit diagnostics. Free-form exceptions may include paths or inputs.
+            reason = details.get("exception_message") if isinstance(details, dict) else None
+            if code == "handler_exception" and isinstance(reason, str) and re.fullmatch(r"[a-z][a-z0-9_]{2,95}", reason):
+                row["exception_message"] = reason
             if isinstance(details, dict) and isinstance(errors := details.get("schema_errors"), list):
                 row["schema_errors"] = [e[:256] for e in errors[:2] if isinstance(e, str)]
         if isinstance(result := item.get("result"), dict):
-            row.update(_pick(result, ("blockers", "warnings", "failure_class", "reason"), 512))
+            # A long warning must not displace the only failure from a text receipt.
+            remaining = budget - len(_json(row).encode()) - 1
+            row.update(_pick(result, (
+                "retry_permitted", "resubmission_permitted", "blockers", "failure_class", "reason",
+                "retry_labels", "retry", "missing_roots", "warnings",
+            ), 512, budget=remaining))
+            _count_omitted(result, row)
         budget -= len(_json(row).encode()) + 1
         if budget < 0:
             break
@@ -515,6 +597,8 @@ def _batch_failures(data: dict[str, object], *, budget: int = 4096) -> dict[str,
 def _preview(data: dict, *, snapshot=False) -> dict:
     preview = _pick(data, _CRITICAL, 1536)
     preview.update(_pick(data, _status_diagnostics(data), 1536))
+    preview.update(_layer_gaps(data, bounded=True))
+    _count_omitted(data, preview)
     if "error" not in preview and isinstance(data.get("error"), dict):
         preview["error"] = _error_preview(data["error"])
     if data.get("contract_version") == "chem.mcp.discovery.v1":

@@ -46,7 +46,9 @@ def _submission_result(payload: JsonDict) -> JsonDict:
 # error. A cancellation request is not evidence of a terminal job state.
 _PENDING_RESULTS = frozenset({
     "review", "unavailable", "cancel_requested", "cancel_unconfirmed", "cancellation_requested",
+    "needs_attention", "needs_review", "insufficient_evidence",
 })
+_BLOCKED_EVALUATIONS = frozenset({"not_evaluated", "not_evaluable", "not_ready"})
 
 
 def _domain_status(payload: JsonDict) -> str:
@@ -60,14 +62,31 @@ def _domain_status(payload: JsonDict) -> str:
     return str(gate_status or payload.get("gate_status") or call).strip().lower()
 
 
+def unevaluated_layers(payload: JsonDict) -> JsonDict:
+    """Only this operation requests an evaluation per layer. Calibration is optional."""
+    if (payload.get("schema_version") != "chem.compute.ml.preview-operation.v1"
+            or payload.get("operation") != "sparse_multiobjective_v1"):
+        return {}
+    receipt = payload.get("receipt")
+    layers = receipt.get("layers") if isinstance(receipt, dict) else None
+    if not isinstance(layers, dict):
+        return {}
+    return {name: layer for name, layer in layers.items()
+            if isinstance(layer, dict) and layer.get("status") == "not_evaluable"}
+
+
 def pending_result(payload: object) -> bool:
-    return isinstance(payload, dict) and _domain_status(payload) in _PENDING_RESULTS
+    if not isinstance(payload, dict):
+        return False
+    status = _domain_status(payload)
+    return (status in _PENDING_RESULTS or status in _BLOCKED_EVALUATIONS
+            or (status == "ok" and bool(unevaluated_layers(payload))))
 
 
 def mcp_business_result_status(payload: JsonDict) -> str:
     raw_status = _domain_status(payload)
-    if raw_status in {
-        "block", "blocked", "denied", "not_ready", "needs_configuration", "retrieval_gate_empty",
+    if raw_status in _BLOCKED_EVALUATIONS or raw_status in {
+        "block", "blocked", "denied", "needs_configuration", "retrieval_gate_empty",
         "retrieval_gate_blocked_unknown_slice", "ambiguous_frequency_source",
     }:
         return "blocked"
@@ -113,8 +132,6 @@ def mcp_business_result_status(payload: JsonDict) -> str:
             "in_progress",
             "incomplete",
             "degraded",
-            "needs_attention",
-            "needs_review",
             "uncertain",
             "submission_result_unknown",
             "partial",
@@ -139,6 +156,10 @@ def mcp_business_result_status(payload: JsonDict) -> str:
         pairs = payload.get("pairs")
         if isinstance(pairs, list) and pairs and payload.get("comparable_pairs") != len(pairs):
             return "partial"
+    # A successful preview can preserve measurements and observed ranks even
+    # when no requested model was fitted. Never infer this from optional gates.
+    if raw_status == "ok" and unevaluated_layers(payload):
+        return "partial" if payload["receipt"].get("fitted_layers") else "blocked"
     if raw_status in {"ok", "saved"}:
         summary = payload.get("result") if raw_status == "ok" else payload
         if isinstance(summary, dict) and summary.get("schema_version") == "molecular.summary.v1":
@@ -712,7 +733,7 @@ def project_local_batch_versions(
             and item.get("result_status", "ok") == "ok"
             and (item.get("handler_executed") or item.get("execution_reused"))
             and isinstance(body, dict)
-            and not pending_result(body)
+            and mcp_business_result_status(body) not in {"partial", "blocked", "failed"}
         ):
             try:
                 identity = [binding, project_roots.get(item["id"]), item["id"]]
