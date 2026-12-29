@@ -110,6 +110,53 @@ def test_retained_constraints_require_same_remote_run_and_exact_bytes(tmp_path, 
     assert restore("/scratch/h2") == {}
 
 
+@pytest.mark.parametrize("fault", [
+    None, "wrong_directory", "different_site", "different_task", "modified", "symlink", "outside", "size",
+])
+def test_reopened_vasp_run_rebuilds_only_matching_local_inputs(tmp_path, monkeypatch, fault):
+    import_vasp_server()
+    import mcp_vasp_parse
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "new-evidence"))
+    project = tmp_path / "project"
+    project.mkdir()
+    run = (tmp_path if fault == "outside" else project) / "run"
+    run.mkdir()
+    view = tmp_path / "snapshot"
+    view.mkdir()
+    data = b"originally prepared input"
+    digest = hashlib.sha256(data).hexdigest()
+    stored = {"sha256": digest, "bytes": len(data), "snapshot_unavailable": True}
+    args = {"project_root": str(project), "task_id": "sample"}
+    context = {"remote_workdir": "/scratch/run", "workdir": str(run), "engine": "vasp", "target": "one"}
+    task = {"task_id": "sample", "context": context, "input_identity": {}}
+    manifest = {"remote_workdir": "/scratch/run", "local_dir": str(run), "target": "one",
+                "collection_status": "completed"}
+    if fault == "wrong_directory":
+        manifest["local_dir"] = str(project / "other")
+    if fault == "different_site":
+        manifest["target"] = "two"
+    if fault == "different_task":
+        task["task_id"] = "other"
+    if fault == "size":
+        stored["bytes"] += 1
+    for name in ("POSCAR", "INCAR", "KPOINTS", "POTCAR"):
+        task["input_identity"][name] = dict(stored)
+        if fault == "symlink":
+            (tmp_path / name).write_bytes(data)
+            (run / name).symlink_to(tmp_path / name)
+        else:
+            (run / name).write_bytes(data.replace(b"original", b"modified") if fault == "modified" else data)
+    before = dict(stored)
+    restored = mcp_vasp_parse._restore_prepared_inputs(args, task, manifest, view)
+    expected = {} if fault else {
+        name: {"bytes": len(data), "sha256": digest} for name in ("POSCAR", "INCAR", "KPOINTS")
+    }
+    assert restored == expected
+    assert {path.name: path.read_bytes() for path in view.iterdir()} == {name: data for name in expected}
+    assert all(item == before for item in task["input_identity"].values())
+
+
 def test_output_structure_identity_and_cached_view_through_stdio(tmp_path):
     project = tmp_path / "project"
     run = project / "run"

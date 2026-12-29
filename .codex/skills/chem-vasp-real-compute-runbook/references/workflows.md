@@ -4,6 +4,8 @@
 
 ## 增量巡检与活动力
 
+重新打开已回收任务时，若原输入快照不可用，`chem_compute_project_analyze` 可在原项目的同一任务目录核对 POSCAR、KPOINTS 和 INCAR。仅将字节数与 SHA-256 都匹配的输入放入本次解析快照，记录在 `analysis_input_identity`。这不会改写原始文件或补发任务。约束无法核实时保留总受力，不能据此判定活动力已收敛。
+
 在 `force_history` 中，`step` 是完整受力块顺序号，`ionic_iteration` 是 OUTCAR 明示的离子步号。某一步可能只有电子迭代，没有完整力表。跨文件核对时先确认是同一次运行，再按离子步号匹配，缺步留空。步号未知时保留受力读数，勿按行号关联 SCF。力趋势只比较最近一段连续记录，不能用早期 SCF 异常直接决定取消。
 
 For monitoring a growing local OUTCAR or OSZICAR, use `vasp_parse_outcar_summary` or `vasp_parse_oszicar` with `incremental=true`. Check `read_strategy`, pending lines and the latest complete frame. Prefix checks are sampled on growth and history is bounded to 12 steps. Use full verified parsing for qualification. To collect a new snapshot via `remote_transfer_get`, set `incremental=true` and optionally pass `previous_local_path` under the allowed local root. Use a new destination with the same filename. Check `snapshot_current` and source changes before interpreting the result.

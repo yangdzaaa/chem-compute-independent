@@ -62,30 +62,48 @@ def _digest(value):
 
 def _restore_prepared_inputs(arguments, task, collection, directory):
     """Add pinned inputs to the private parser view, never to the output receipt."""
+    from chem_compute_core.file_output import PinnedOutputDirectory
     from project_tasks import task_directory
 
     remote = (collection or {}).get("remote_workdir")
-    if not remote or remote != (task.get("context") or {}).get("remote_workdir"):
+    context = task.get("context") or {}
+    if (not remote or remote != context.get("remote_workdir")
+            or (collection.get("target") and collection["target"] != context.get("target"))):
         return {}
-    root, _ = task_directory(arguments)
+    root, project = task_directory(arguments)
+    # A reopened project can have the same authoritative task but a different
+    # evidence root. Never follow an earlier session's snapshot pointer.
+    workdir = context.get("workdir")
+    matching_run = (
+        isinstance(workdir, str) and workdir == collection.get("local_dir")
+        and collection.get("collection_status") == "completed"
+        and context.get("engine") == "vasp" and context.get("target")
+        and task.get("task_id") == arguments.get("task_id")
+        and Path(workdir).is_relative_to(project) and Path(workdir) != project
+    )
     restored = {}
-    for name in ("POSCAR", "KPOINTS"):
+    for name in ("POSCAR", "KPOINTS", "INCAR"):
         item = (task.get("input_identity") or {}).get(name) or {}
         digest = item.get("sha256")
-        if (directory / name).exists() or not re.fullmatch(r"[0-9a-f]{64}", str(digest)):
+        if ((directory / name).exists() or (name == "INCAR" and item.get("text"))
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or type(item.get("bytes")) is not int or not 0 < item["bytes"] <= 2_000_000):
             continue
         source = root / "inputs" / digest / name
-        if item.get("snapshot_path") != str(source):
-            continue
         try:
-            if not source.is_file() or source.resolve() != source or source.stat().st_size > 2_000_000:
+            if item.get("snapshot_path") == str(source):
+                if not source.is_file() or source.resolve() != source or source.stat().st_size != item["bytes"]:
+                    continue
+                with source.open("rb") as stream:
+                    data = stream.read(item["bytes"] + 1)
+            elif matching_run and (item.get("snapshot_unavailable") is True or item.get("snapshot_path")):
+                with PinnedOutputDirectory(Path(workdir)) as folder:
+                    data, _ = folder.read_bytes(name, max_bytes=item["bytes"])
+            else:
                 continue
-            with source.open("rb") as stream:
-                data = stream.read(2_000_001)
-        except OSError:
+        except (OSError, ValueError, NotImplementedError):
             continue
-        if (len(data) <= 2_000_000 and len(data) == item.get("bytes")
-                and hashlib.sha256(data).hexdigest() == digest):
+        if len(data) == item["bytes"] and hashlib.sha256(data).hexdigest() == digest:
             with (directory / name).open("xb") as stream:
                 stream.write(data)
             restored[name] = {"sha256": digest, "bytes": len(data)}
