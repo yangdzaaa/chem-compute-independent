@@ -4,6 +4,7 @@ import json
 import math
 import tempfile
 from datetime import UTC, datetime
+from importlib.util import find_spec
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -51,6 +52,7 @@ from chem_compute_ml.prediction_evaluation import (
     evaluate_ml_prediction_artifact,
 )
 from chem_compute_ml.ranking_archive import MlRankingSnapshot, build_ml_ranking_snapshot
+from chem_compute_ml.sparse_multiobjective import SparseMultiobjective, fit_sparse_multiobjective
 from chem_compute_ml.training_preview import (
     MlTrainingEvaluationPreviewRequest,
     compile_ml_training_evaluation_preview,
@@ -264,6 +266,8 @@ def tools() -> list[ToolSpec]:
                 " For a subsequent fit supply feedback with the selected plan, its trusted digest,"
                 " and new labelled additional_batches. Preserve the original split and request."
                 " multiobjective_matrix_v1 binds several measured targets to the same matrix and held-out identities. "
+                " sparse_multiobjective_v1 fits observed target/fidelity layers on shared subject groups. "
+                " Reports unscorable layers, grouped errors, paired baselines and measured-only Pareto ranks. "
                 " predict_multiobjective_v1 scores one common pool and ranks target objectives with explicit thresholds, costs and optional supported interval endpoints. "
                 "Diversity uses joint training ranges. Set outside=exclude to require feature support for every target. "
                 " blind_objectives also reports observed all-target interval coverage by independent group. "
@@ -414,7 +418,7 @@ def _evaluation_schema() -> JsonDict:
     variants = [props["request"]]
     for model in (
         GroupedRegression, MatrixRegression, StudyRegression, PredictGrouped, FeatureExplanation,
-        MultiobjectiveFit, MultiobjectivePredict,
+        MultiobjectiveFit, MultiobjectivePredict, SparseMultiobjective,
     ):
         regression = _dataset_schema("request", model)
         schema["$defs"].update(regression["$defs"])
@@ -608,6 +612,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
             "predict_grouped_v1",
             "feature_explanation_v1",
             "multiobjective_matrix_v1",
+            "sparse_multiobjective_v1",
             "predict_multiobjective_v1",
         ):
             if scope is not None:
@@ -632,6 +637,16 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                     return _preview_result(
                         operation, mode, receipt=predict_multiobjective(raw),
                         prediction_executed=True, independent_validation=False,
+                    )
+                if operation == "sparse_multiobjective_v1":
+                    sparse_receipt = fit_sparse_multiobjective(raw)
+                    fitted = bool(sparse_receipt["fitted_layers"])
+                    return _preview_result(
+                        operation, mode, receipt=sparse_receipt, training_executed=fitted,
+                        evaluation_executed=fitted,
+                        training_backend_available=fitted or find_spec("sklearn") is not None,
+                        metric_origin="shared_group_holdout" if fitted else "not_evaluable",
+                        independent_validation=False,
                     )
                 if operation == "multiobjective_matrix_v1":
                     receipt = fit_multiobjective(raw)

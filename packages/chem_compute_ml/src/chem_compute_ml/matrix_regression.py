@@ -7,6 +7,7 @@ import json
 from typing import Literal
 from urllib.parse import quote
 
+from chem_compute_core.runtime_support import JsonDict
 from pydantic import Field, model_validator
 
 from chem_compute_ml.grouped_regression import (
@@ -114,7 +115,7 @@ class StudyRegression(MatrixRegression):
     target: Column | None = None
 
 
-def digest(data):
+def digest(data: object) -> str:
     return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
@@ -262,7 +263,7 @@ def _validate_method(src):
         raise ValueError("dos_invalid_kpoints")
 
 
-def unpack(matrix):
+def unpack(matrix: DescriptorMatrix) -> tuple[list[JsonDict], JsonDict]:
     import re
 
     names = []
@@ -285,6 +286,7 @@ def unpack(matrix):
     vectors = set()
     methods = set()
     combined = all(c["spin"] == "combined" for c in matrix.columns)
+    spin_channels: dict[object, str] = {1: "unpolarized", 2: "sum"}
     for key, src, values, reasons in zip(
         matrix.samples, matrix.provenance, matrix.values, matrix.missing_reasons, strict=True
     ):
@@ -311,7 +313,7 @@ def unpack(matrix):
         if src.get("reference", matrix.reference) != matrix.reference:
             raise ValueError("mixed_energy_reference")
         channel = src.get("matrix_channel")
-        if combined and channel != {1: "unpolarized", 2: "sum"}.get(method.get("ISPIN")):
+        if combined and channel != spin_channels.get(method.get("ISPIN")):
             raise ValueError("matrix_channel_mismatch")
         if not combined and channel != "resolved":
             raise ValueError("matrix_channel_mismatch")
@@ -329,7 +331,7 @@ def unpack(matrix):
         for name, value, reason in zip(names, values, reasons, strict=True):
             if value is None or reason is not None:
                 raise ValueError(f"missing_descriptor:{key}:{name}:{reason}")
-        identity = tuple(values)
+        identity: tuple[object, ...] = tuple(values)
         if matrix.ml_export:
             sites = src.get("resolved_sites")
             if (
@@ -357,6 +359,8 @@ def unpack(matrix):
     )
     spec["method_sha256"] = methods.pop()
     if matrix.ml_export:
+        if not matrix.compatibility:
+            raise ValueError("missing_dos_export_evidence")
         spec["compatibility_policy"] = matrix.compatibility["policy"]
     features = [
         dict(name=name, unit=col["unit"], source="DOS:" + digest(spec))
