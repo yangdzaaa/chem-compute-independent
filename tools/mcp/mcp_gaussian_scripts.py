@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from chem_compute_ops.job_execution import active_queue_guard, submission_reservation_guard
 from chem_mcp_shared import JsonDict
+from mcp_gaussian_contracts import gaussian_submission_names_valid
 from mcp_gaussian_resources import gaussian_allocated_cpus, gaussian_submit_resource_policy
 from mcp_operation_values import optional_string as optional_string
 from mcp_operation_values import positive_int as positive_int
@@ -78,6 +80,7 @@ def render_gaussian_slurm_script(
     executable: str,
     scratch_root: str | None,
     checkpoint_output_dir: str | None = None,
+    input_sha256: str | None = None,
 ) -> str:
     memory_line = [f"#SBATCH --mem={runtime['memory']}"] if runtime.get("memory") else []
     mem_per_cpu_line = (
@@ -151,6 +154,12 @@ def render_gaussian_slurm_script(
             "set -euo pipefail",
             'cd -- "$SLURM_SUBMIT_DIR"' if workdir == "$SLURM_SUBMIT_DIR" else f"cd {quote_linux(workdir)}",
             f"test -s {quote_linux(input_file)}",
+            f"test ! -L {quote_linux(input_file)}",
+            *([
+                f'digest=$(sha256sum -- {quote_linux(input_file)})',
+                f'test "${{digest%% *}}" = {quote_linux(input_sha256)} || '
+                '{ echo gaussian_input_changed_or_missing >&2; exit 1; }',
+            ] if input_sha256 else []),
             f"module load {quote_linux(module)}",
             *([
                 'GAUSS_SCRDIR=$(mktemp -d "$PWD/.g16-$SLURM_JOB_ID.XXXXXXXX")',
@@ -162,6 +171,8 @@ def render_gaussian_slurm_script(
                 'mkdir -m 700 -- "$GAUSS_SCRDIR"',
             ]),
             *finalize_lines,
+            "set -C",
+            f"test ! -L {quote_linux(log_file)}",
             f"{quote_linux(executable)} < {quote_linux(input_file)} > {quote_linux(log_file)}",
             "",
         ]
@@ -216,6 +227,71 @@ def build_gaussian_sbatch_command(
     return quote_linux_args(args)
 
 
+def guarded_gaussian_submission(
+    *, scheduler: str, workdir: str, input_file: str, script_name: str, script: str,
+    command: str, provenance: tuple[str, str] | None = None, input_sha256: str | None = None,
+) -> str:
+    """Reserve once across project, canonical and single-file scheduler adapters."""
+    files = [(script_name, script)]
+    if provenance is not None:
+        files.append(provenance)
+    log_name = f"{Path(input_file).stem}.log"
+    names = [input_file, log_name, *(name for name, _ in files)]
+    if not gaussian_submission_names_valid(*names):
+        raise ValueError("distinct_gaussian_submission_basenames_required")
+    path = workdir.rstrip("/")
+    if not path.startswith("/") or ".." in path.split("/") or any(c in path for c in "\n\r\x00"):
+        raise ValueError("invalid_gaussian_submission_workdir")
+    commands = [
+        *submission_reservation_guard(),
+        "umask 077",
+        f"path={quote_linux(path)}",
+        'cd -P -- "$path"',
+        'test "$PWD" = "$path"',
+        'root="$path"',
+        'submission_blocker=remote_submit_lock_failed',
+        'acquire_submit_lock "."',
+    ]
+    if scheduler == "slurm":
+        commands.extend((
+            "unset queue_conflict_rows",
+            *active_queue_guard(path),
+            'for name in "${!SBATCH_@}" SLURM_CLUSTERS; do unset "$name"; done',
+        ))
+    commands.extend((
+        "submission_blocker=remote_submit_workdir_invalid",
+        'test "$(pwd -P)" = "$path" && test . -ef "$path" || exit 1',
+        "submission_blocker=gaussian_input_changed_or_missing",
+        f"input={quote_linux(input_file)}",
+        'test -f "$input"; test -s "$input"; test ! -L "$input"',
+    ))
+    if input_sha256:
+        commands.extend((
+            'digest=$(sha256sum -- "$input")',
+            f'test "${{digest%% *}}" = {quote_linux(input_sha256)}',
+        ))
+    pattern, group = (
+        ("^(sbatch:[[:blank:]]+)?Submitted batch job[[:blank:]]+([1-9][0-9]*)$", 2)
+        if scheduler == "slurm" else ("^([0-9]+([.][a-zA-Z0-9_-]+)*)$", 1)
+    )
+    commands.extend((
+        "submission_blocker=existing_gaussian_submission_artifact",
+        *(f'test ! -e {quote_linux(name)}; test ! -L {quote_linux(name)}' for name in names[1:]),
+        "set -C",
+        "submission_blocker=submit_script_guard_failed",
+        *(f'printf %s {quote_linux(content)} > {quote_linux(name)}' for name, content in files),
+        "submission_started=1",
+        # Reserve exit 69 for a local guard rejection. A scheduler error may follow acceptance.
+        f'reply=$({command}) || {{ printf "%s\\n" "$reply"; exit 70; }}',
+        f"pattern={quote_linux(pattern)}",
+        'if [[ "$reply" =~ $pattern ]]; then',
+        f'    printf "%s\\n" "${{BASH_REMATCH[{group}]}}" > "$submit_lock_name/job-id"',
+        'fi',
+        'printf "%s\\n" "$reply"',
+    ))
+    return "\n".join(commands)
+
+
 def gaussian_scheduler_script(
     *,
     scheduler: str,
@@ -259,8 +335,12 @@ def gaussian_scheduler_script(
             "#PBS -l walltime=00:10:00",
             "set -euo pipefail",
             'cd "$PBS_O_WORKDIR"',
-            f"module load {module}",
-            f"g16 < {input_file} > {Path(input_file).stem}.log",
+            f"test -s {quote_linux(input_file)}",
+            f"test ! -L {quote_linux(input_file)}",
+            f"module load {quote_linux(module)}",
+            "set -C",
+            f"test ! -L {quote_linux(Path(input_file).stem + '.log')}",
+            f"{quote_linux(executable)} < {quote_linux(input_file)} > {quote_linux(Path(input_file).stem + '.log')}",
             "",
         ]
     )

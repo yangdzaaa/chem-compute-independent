@@ -543,7 +543,7 @@ def gaussian_execution_tools(_handlers) -> list[ToolSpec]:
     return [
         ToolSpec(
             name="remote_submit_gaussian_slurm",
-            description="Submit a Gaussian job through Slurm after authorization ticket validation.",
+            description="Preview or submit one authorized Gaussian input with Slurm. Recheck the queue while holding the task directory reservation. Reconcile an unknown job before retrying.",
             input_schema=object_schema(
                 {
                     "backend": {"type": "string"},
@@ -566,7 +566,7 @@ def gaussian_execution_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_submit_gaussian_pbs",
-            description="Preview a Gaussian PBS job with dry_run or submit after authorization ticket validation.",
+            description="Preview a Gaussian PBS job with dry_run or submit once in an authorized, reserved task directory. Reconcile missing qsub receipts before retrying.",
             input_schema=object_schema(
                 {
                     "backend": {"type": "string"},
@@ -588,7 +588,7 @@ def gaussian_execution_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="remote_submit_canonical_gaussian_task",
-            description="Preflight one canonical Gaussian task, select an authorized Slurm node, write provenance, and submit it.",
+            description="Preflight a Gaussian task and submit on authorized Slurm resources. Specify input_file if more than one .gjf or .com exists. Bind its digest and preserve any returned job ID, including on REVIEW.",
             input_schema=object_schema(
                 {
                     "backend": {"type": "string"},

@@ -59,6 +59,14 @@ def gaussian_log_name(input_file: str) -> str:
     return re.sub(r"\.(gjf|com)$", ".log", input_file, flags=re.IGNORECASE)
 
 
+def gaussian_submission_names_valid(*names: str) -> bool:
+    """Generated inputs, scripts, logs and receipts must name separate files in the task."""
+    return len(set(names)) == len(names) and all(
+        name and name == name.strip() and name not in {".", ".."} and not name.startswith("-")
+        and not any(c in name for c in ("/", "\\", "\n", "\r", "\x00")) for name in names
+    )
+
+
 def parse_scheduler_submit_job_id(stdout: str, *, scheduler: str = "slurm") -> str | None:
     """This adapter invokes plain sbatch (without --parsable) or single-job qsub."""
     if scheduler == "pbs":

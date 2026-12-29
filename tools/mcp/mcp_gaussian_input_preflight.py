@@ -4,8 +4,10 @@ from __future__ import annotations
 import re
 from pathlib import Path, PurePosixPath
 
+from chem_compute_ops.remote_observation import complete_remote_receipt, run_observation
 from chem_mcp_shared import JsonDict
 from mcp_execution_ports import run_remote_process
+from mcp_gaussian_contracts import gaussian_submission_names_valid
 from mcp_gaussian_resources import parse_memory_to_mb
 from mcp_operation_values import file_sha256 as file_sha256
 from mcp_operation_values import optional_string as optional_string
@@ -32,18 +34,23 @@ def build_gaussian_submit_preflight(
         stage_id=optional_string(arguments.get("stage_id")),
         run_id=optional_string(arguments.get("run_id")),
     )
+    input_file = optional_string(arguments.get("input_file"))
+    if input_file and not gaussian_submission_names_valid(input_file):
+        return {"status": "BLOCK", "blockers": ["gaussian_input_outside_workdir"], "input_file": input_file}
     if backend == "local":
         local_workdir = Path(workdir).resolve()
-        input_file = optional_string(arguments.get("input_file")) or discover_local_gaussian_input(
-            local_workdir
-        )
+        candidates = [] if input_file else _local_inputs(local_workdir)
+        if len(candidates) == 1:
+            input_file = candidates[0]
         blockers = []
         input_sha256 = None
         input_hash_source = None
-        if not local_workdir.exists():
+        if not local_workdir.is_dir():
             blockers.append("workdir_missing")
         if not input_file:
-            blockers.append("gaussian_input_missing")
+            blockers.append("gaussian_input_ambiguous" if candidates else "gaussian_input_missing")
+        elif not gaussian_submission_names_valid(input_file) or (local_workdir / input_file).is_symlink():
+            blockers.append("gaussian_input_outside_workdir")
         elif (
             not (local_workdir / input_file).is_file()
             or (local_workdir / input_file).stat().st_size <= 0
@@ -71,37 +78,30 @@ def build_gaussian_submit_preflight(
             "input_hash_source": input_hash_source,
             "checks": ["workdir_exists", "input_file_exists", "canonical_directory"],
         }
-    input_file = optional_string(arguments.get("input_file"))
-    if input_file:
-        probe_script = "\n".join(
-            [
-                f"workdir={quote_linux(workdir)}",
-                'workdir="${workdir/#\\$HOME/$HOME}"',
-                'workdir="${workdir/#\\~/$HOME}"',
-                'workdir="${workdir//\\$USER/$USER}"',
-                'printf "__WORKDIR__|%s\\n" "$workdir"',
-                f'test -d "$workdir" && test -s "$workdir"/{quote_linux(input_file)}',
-            ]
-        )
-        if require_input_sha256:
-            probe_script += "\n" + "\n".join(
-                [
-                    f'input_path="$workdir"/{quote_linux(input_file)}',
-                    'printf "__INPUT_SHA256__|%s\\n" "$(sha256sum -- "$input_path" | awk \'{print $1}\')"',
-                ]
-            )
-    else:
-        probe_script = "\n".join(
-            [
-                f"workdir={quote_linux(workdir)}",
-                'workdir="${workdir/#\\$HOME/$HOME}"',
-                'workdir="${workdir/#\\~/$HOME}"',
-                'workdir="${workdir//\\$USER/$USER}"',
-                'printf "__WORKDIR__|%s\\n" "$workdir"',
-                'test -d "$workdir"',
-                'find "$workdir" -maxdepth 1 -type f \\( -name "*.gjf" -o -name "*.com" \\) -printf "%f\\n" | sort | head -n 1',
-            ]
-        )
+    probe_script = "\n".join([
+        "set -euo pipefail",
+        f"workdir={quote_linux(workdir)}",
+        'workdir="${workdir/#\\$HOME/$HOME}"',
+        'workdir="${workdir/#\\~/$HOME}"',
+        'workdir="${workdir//\\$USER/$USER}"',
+        'cd -P -- "$workdir"',
+        'test "$PWD" = "${workdir%/}"',
+        'printf "__WORKDIR__|%s\\n" "$PWD"',
+        *([f"candidate={quote_linux(input_file)}"] if input_file else [
+            "shopt -s nullglob nocaseglob",
+            "candidates=()",
+            'for name in *.gjf *.com; do if test -f "$name"; then candidates+=("$name"); fi; done',
+            'if (( ${#candidates[@]} > 1 )); then echo "__AMBIGUOUS_INPUT__"; exit 1; fi',
+            'candidate=${candidates[0]:-}',
+        ]),
+        'test -f "$candidate"; test -s "$candidate"; test ! -L "$candidate"',
+        r"""[[ "$candidate" != *$'\n'* && "$candidate" != *$'\r'* ]]""",
+        'printf "__INPUT_NAME__|%s\\n" "$candidate"',
+        *([
+            'digest=$(sha256sum -- "$candidate")',
+            'printf "__INPUT_SHA256__|%s\\n" "${digest%% *}"',
+        ] if require_input_sha256 else []),
+    ])
     if arguments.get("fixture_preflight_stdout") is not None:
         fixture_stdout = str(arguments.get("fixture_preflight_stdout") or "")
         if require_input_sha256 and arguments.get("fixture_recovery_input_sha256"):
@@ -118,7 +118,8 @@ def build_gaussian_submit_preflight(
             "side_effect_level": "P3_remote_read",
         }
     else:
-        result = run_remote_process(
+        result = run_observation(
+            run_remote_process,
             target=target,
             remote_command="bash -lc " + quote_linux(probe_script),
             timeout_seconds=int(arguments.get("timeout_seconds") or 120),
@@ -127,18 +128,31 @@ def build_gaussian_submit_preflight(
             side_effect_level="P3_remote_read",
         )
     stdout = str(result.get("stdout") or "")
-    resolved = parse_marker(stdout, "__WORKDIR__") or workdir
-    discovered = input_file or first_gaussian_input_from_stdout(stdout)
+    fixture = arguments.get("fixture_preflight_stdout") is not None
+    lines = stdout.splitlines()
+    roots = [s.removeprefix("__WORKDIR__|") for s in lines if s.startswith("__WORKDIR__|")]
+    resolved = roots[0] if len(roots) == 1 else workdir
+    inputs = _input_names(stdout)
+    if fixture and not inputs and input_file:
+        inputs = [input_file]
+    discovered = inputs[0] if len(inputs) == 1 else None
     input_sha256 = parse_marker(stdout, "__INPUT_SHA256__") if require_input_sha256 else None
     blockers = []
-    if result.get("status") != "completed":
+    if not complete_remote_receipt(result, require_exit_code=not fixture) or len(roots) != 1:
         blockers.append("remote_input_probe_failed")
-    if not discovered:
+    if workdir.startswith("/") and "$USER" not in workdir and resolved.rstrip("/") != workdir.rstrip("/"):
+        blockers.append("gaussian_workdir_identity_mismatch")
+    if "__AMBIGUOUS_INPUT__" in lines or len(inputs) > 1:
+        blockers.append("gaussian_input_ambiguous")
+    elif not discovered:
         blockers.append("gaussian_input_missing")
+    elif not gaussian_submission_names_valid(discovered) or (input_file and discovered != input_file):
+        blockers.append("gaussian_input_identity_mismatch")
     if canonical["status"] != "PASS":
         blockers.append("canonical_directory_invalid")
     if require_input_sha256 and (
         not input_sha256 or re.fullmatch(r"[0-9a-fA-F]{64}", input_sha256) is None
+        or sum(s.startswith("__INPUT_SHA256__|") for s in lines) != 1
     ):
         blockers.append("gaussian_input_sha256_missing_or_invalid")
     return {
@@ -219,21 +233,28 @@ def gaussian_canonical_name(value: str, policy: str) -> str:
     return text or value
 
 
+def _local_inputs(workdir: Path) -> list[str]:
+    return [
+        path.name for path in workdir.iterdir()
+        if path.suffix.lower() in {".gjf", ".com"} and not path.name.startswith(".") and path.is_file()
+    ] if workdir.is_dir() else []
+
+
 def discover_local_gaussian_input(workdir: Path) -> str | None:
-    if not workdir.exists():
-        return None
-    candidates = sorted(
-        [path.name for path in workdir.iterdir() if path.suffix.lower() in {".gjf", ".com"}]
-    )
-    return candidates[0] if candidates else None
+    candidates = _local_inputs(workdir)
+    return candidates[0] if len(candidates) == 1 and not (workdir / candidates[0]).is_symlink() else None
+
+
+def _input_names(stdout: str) -> list[str]:
+    lines = stdout.splitlines()
+    return [s.removeprefix("__INPUT_NAME__|") for s in lines if s.startswith("__INPUT_NAME__|")] or [
+        s for s in lines if not s.startswith("__") and s.lower().endswith((".gjf", ".com"))
+    ]
 
 
 def first_gaussian_input_from_stdout(stdout: str) -> str | None:
-    for line in stdout.splitlines():
-        stripped = line.strip()
-        if stripped.lower().endswith((".gjf", ".com")):
-            return stripped
-    return None
+    candidates = _input_names(stdout)
+    return candidates[0] if len(candidates) == 1 and gaussian_submission_names_valid(candidates[0]) else None
 
 
 def gaussian_module_preflight_check(
@@ -289,7 +310,8 @@ def gaussian_module_preflight_check(
                 f"command -v {quote_linux(executable)}",
             ]
         )
-        result = run_remote_process(
+        result = run_observation(
+            run_remote_process,
             target=target,
             remote_command="bash -lc " + quote_linux(command),
             timeout_seconds=int(arguments.get("timeout_seconds") or 120),
@@ -298,7 +320,7 @@ def gaussian_module_preflight_check(
             side_effect_level="P3_remote_probe",
         )
     blockers = []
-    if result.get("status") != "completed" or int(result.get("exit_code") or 0) != 0:
+    if not complete_remote_receipt(result):
         blockers.append("module_load_failed")
     elif executable and not str(result.get("stdout") or "").strip():
         blockers.append("gaussian_executable_not_found")
@@ -416,7 +438,8 @@ def read_gaussian_input_head(
             f"sed -n '1,{line_count}p' {quote_linux(input_file)}",
         ]
     )
-    result = run_remote_process(
+    result = run_observation(
+        run_remote_process,
         target=target,
         remote_command="bash -lc " + quote_linux(script),
         timeout_seconds=int(arguments.get("timeout_seconds") or 120),
@@ -424,7 +447,7 @@ def read_gaussian_input_head(
         tool_id="remote-gaussian-link0-read",
         side_effect_level="P3_remote_read",
     )
-    if result.get("status") != "completed":
+    if not complete_remote_receipt(result):
         return {
             "status": "failed",
             "backend": backend,

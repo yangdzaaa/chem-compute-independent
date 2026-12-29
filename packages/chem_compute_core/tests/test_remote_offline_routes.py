@@ -52,6 +52,15 @@ if tool == "ssh":
     operands = []
     if cmd.startswith("bash -lc "):
         cmd, *operands = shlex.split(cmd)[2:]
+    if "acquire_submit_lock" in cmd:
+        assert str(root / "test" / "water") in cmd
+        # Isolated scheduling protocol. Don't call an installed scheduler.
+        scheduler = '''
+squeue() { :; }
+sbatch() { echo slurm >> ../dispatches; echo 'Submitted batch job 78'; }
+qsub() { echo pbs >> ../dispatches; echo 78.local; }
+'''
+        sys.exit(subprocess.run(["bash", "--noprofile", "--norc", "-c", scheduler + cmd], cwd=root).returncode)
     if "scontrol show job" in cmd and "sacct" in cmd:
         assert "123_0" in cmd and "123_1" in cmd
         sys.stdout.write((base / "controller.frames").read_text())
@@ -322,6 +331,31 @@ def test_offline_gaussian_submission_preview(router):
         assert shlex.split(result["submission"]["command_preview"])[0] == command
         assert not (local / script).exists() and not result["can_promote_to_success"]
     assert not (local.parent / "calls").read_text()
+
+
+@pytest.mark.parametrize("scheduler", ["slurm", "pbs"])
+def test_gaussian_submission_once_across_scheduler_entries(router, scheduler):
+    call, _, remote = router
+    task = remote / "test" / "water"
+    task.mkdir(parents=True)
+    ticket = call("authorization", "authorization_create_ticket", target=TARGET,
+                  purpose=f"Isolated Gaussian validation in {task}", operator="fixture",
+                  resource_budget="max_nodes=1 max_ntasks=1 max_walltime=00:10:00", walltime_budget="00:10:00",
+                  allowed_commands=["submit_slurm", "submit_pbs"], expected_artifacts=[],
+                  stop_condition=f"Stop outside {task}")
+    args = dict(workdir=str(task), backend="remote", input_file="water.gjf", resources={"ntasks": 1},
+                authorization_ticket_path=ticket["ticket_path"])
+    route = f"remote_submit_gaussian_{scheduler}"
+    no_input = call(CLUSTER, route, **args)
+    assert no_input["status"] == "BLOCK" and "gaussian_input_changed_or_missing" in no_input["blockers"], no_input
+    assert not list(task.iterdir())
+    (task / "water.gjf").write_text("# HF/STO-3G\n\nwater\n\n0 1\nO 0 0 0\nH 0 0 1\nH 1 0 0\n\n")
+    first = call(CLUSTER, route, **args)
+    assert first["status"] == "submitted" and first["job_id"] == ("78" if scheduler == "slurm" else "78.local"), first
+    other = "pbs" if scheduler == "slurm" else "slurm"
+    second = call(CLUSTER, f"remote_submit_gaussian_{other}", **args)
+    assert second["status"] == "REVIEW" and second["submission_uncertain"] and not second["resubmission_permitted"]
+    assert (task.parent / "dispatches").read_text().splitlines() == [scheduler]
 
 
 def test_adoption_never_grants_authority_through_stdio(router):

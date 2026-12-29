@@ -401,6 +401,51 @@ def active_queue_guard(workdir: str, logical_id: str = "") -> tuple[str, ...]:
     )
 
 
+def submission_reservation_guard(*, new_array_control: bool = False) -> tuple[str, ...]:
+    """Allow one scheduler attempt per directory, including across submission adapters."""
+    return (
+        f"submit_lock_name={quote_linux(SUBMIT_LOCK)}",
+        f"new_array_control={int(new_array_control)}",
+        r"""set -euo pipefail
+submission_blocker=remote_submit_workdir_invalid
+submission_started=0
+previous_submission=0
+acquired_locks=()
+acquire_submit_lock() {
+    local lock="$1/$submit_lock_name"
+    if mkdir -- "$lock"; then
+        acquired_locks+=("$lock")
+    else
+        if test -e "$lock" || test -L "$lock"; then
+            previous_submission=1
+            printf '%s\n' SUBMISSION_ALREADY_ATTEMPTED >&2
+        fi
+        exit 65
+    fi
+}
+finish_submit() {
+    local exit_status=$? lock
+    if (( exit_status == 0 || submission_started )); then
+        return
+    fi
+    for lock in ${acquired_locks[@]+"${acquired_locks[@]}"}; do
+        rmdir -- "$lock" || return
+    done
+    # Array preparation uses exclusive mkdir. Only undo that empty directory
+    # on capacity deferral, while still in the original locked directory.
+    if (( new_array_control )) && [[ "$submission_blocker" == project_concurrency_limit_reached ]]; then
+        [[ ! -L "$guarded_workdir" && . -ef "$guarded_workdir" ]] || return
+        rmdir -- "$guarded_workdir" || return
+    fi
+    if (( ! previous_submission )); then
+        printf 'CHEM_COMPUTE_SUBMIT_BLOCKED:%s\n' "$submission_blocker" >&2
+        exit 69
+    fi
+}
+trap finish_submit EXIT""",
+    )
+
+
 def submit_job_script(
     *,
     target: str,
@@ -495,45 +540,7 @@ def submit_job_script(
         submit_command = f'job=$(printf %s {quote_linux(script)} | sbatch "${{sbatch_args[@]}}")'
     options = " ".join(quote_linux(option) for option in scheduler_options)
     guard = [
-        f"submit_lock_name={quote_linux(SUBMIT_LOCK)}",
-        f"new_array_control={int(new_array_control)}",
-        r"""set -euo pipefail
-submission_blocker=remote_submit_workdir_invalid
-submission_started=0
-previous_submission=0
-acquired_locks=()
-acquire_submit_lock() {
-    local lock="$1/$submit_lock_name"
-    if mkdir -- "$lock"; then
-        acquired_locks+=("$lock")
-    else
-        if test -e "$lock" || test -L "$lock"; then
-            previous_submission=1
-            printf '%s\n' SUBMISSION_ALREADY_ATTEMPTED >&2
-        fi
-        exit 65
-    fi
-}
-finish_submit() {
-    local exit_status=$? lock
-    if (( exit_status == 0 || submission_started )); then
-        return
-    fi
-    for lock in ${acquired_locks[@]+"${acquired_locks[@]}"}; do
-        rmdir -- "$lock" || return
-    done
-    # Array preparation uses exclusive mkdir. Only undo that empty directory
-    # on capacity deferral, while still in the original locked directory.
-    if (( new_array_control )) && [[ "$submission_blocker" == project_concurrency_limit_reached ]]; then
-        [[ ! -L "$guarded_workdir" && . -ef "$guarded_workdir" ]] || return
-        rmdir -- "$guarded_workdir" || return
-    fi
-    if (( ! previous_submission )); then
-        printf 'CHEM_COMPUTE_SUBMIT_BLOCKED:%s\n' "$submission_blocker" >&2
-        exit 69
-    fi
-}
-trap finish_submit EXIT""",
+        *submission_reservation_guard(new_array_control=new_array_control),
         *workdir_guard,
         'guarded_workdir="$path"',
         "submission_blocker=remote_submit_lock_failed",

@@ -18,6 +18,7 @@ from chem_compute_core.recovery_receipts import (
     evaluate_recovery_action,
 )
 from chem_compute_core.text_hygiene import write_text_lf
+from chem_compute_ops.remote_observation import run_observation
 from chem_mcp_shared import (
     REMOTE_PROJECT_ROOT,
     JsonDict,
@@ -540,24 +541,34 @@ def write_gaussian_recovery_lineage(
 
 
 def write_remote_gaussian_provenance_job_id(
-    *, target: str, provenance_path: str, job_id: str, timeout_seconds: int
+    *, target: str, provenance_path: str, job_id: str, timeout_seconds: int, expected_sha256: str
 ) -> JsonDict:
     script = "\n".join(
         [
             f"path={quote_linux(provenance_path)}",
             f"job_id={quote_linux(job_id)}",
-            'python3 - "$path" "$job_id" <<\'PY\'',
-            "import json, sys",
-            "path, job_id = sys.argv[1], sys.argv[2]",
-            "with open(path, encoding='utf-8') as handle:",
-            "    payload = json.load(handle)",
-            "payload['job_id'] = job_id",
-            "with open(path, 'w', encoding='utf-8') as handle:",
-            "    json.dump(payload, handle, indent=2)",
+            f'python3 - "$path" "$job_id" {quote_linux(expected_sha256)} <<\'PY\'',
+            "import hashlib, json, os, stat, sys",
+            "path, job_id, expected = sys.argv[1:]",
+            "if os.path.realpath(path) != path or not stat.S_ISREG(os.lstat(path).st_mode):",
+            "    sys.exit('unexpected provenance path')",
+            "with os.fdopen(os.open(path, os.O_RDWR | os.O_NOFOLLOW), 'r+b') as handle:",
+            "    info = os.fstat(handle.fileno())",
+            "    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:",
+            "        sys.exit('unexpected provenance file')",
+            "    data = handle.read()",
+            "    if hashlib.sha256(data).hexdigest() != expected:",
+            "        sys.exit('provenance changed after submission')",
+            "    payload = json.loads(data.decode('utf-8'))",
+            "    payload['job_id'] = job_id",
+            "    handle.seek(0)",
+            "    handle.write((json.dumps(payload, indent=2) + '\\n').encode('utf-8'))",
+            "    handle.truncate()",
             "PY",
         ]
     )
-    return run_remote_process(
+    return run_observation(
+        run_remote_process,
         target=target,
         remote_command="bash -lc " + quote_linux(script),
         timeout_seconds=timeout_seconds,

@@ -146,6 +146,8 @@ Keep the MCP `task_id` and `task_record_ref`; query existing receipts through `c
 
 单独检查 Gaussian 提交脚本时，下面的本地预览需要已有输入、票据路径和实际分区名。省略节点时由 Slurm 分配。普通 `remote_submit_gaussian_slurm` 默认分配 1 核。遇到 `nprocshared_exceeds_cpus_per_task`，核对输入的 `%nprocshared`，并按授权设置 `cpus_per_task` 或别名 `cpus`。该入口在提交目录下为本次作业新建独立临时目录，结束时清理。canonical 入口若发现同名作业暂存目录已存在，脚本会停止。核查旧目录的归属和恢复价值，选择新的授权路径，避免清理旧检查点。
 
+规范提交在目录中有多个 `.gjf` 或 `.com` 时须用 `input_file` 指定文件名。真实提交依据现场预检和输入摘要，演示回执仅用于预览或隔离回放。远端规范入口和单项 Slurm、PBS 提交共用任务目录占用记录，Slurm 在占用后复查队列。脚本、日志及来源记录不得覆盖已有文件。若 `scheduler_request_sent=false`，按返回原因处理目录或输入冲突。若 `submission_uncertain=true` 或已有占用记录，先按目录查队列及历史。若 `REVIEW` 带作业号，保留编号，核对作业与来源记录，不换入口重投。
+
 ```json mcp=remote_submit_gaussian_slurm case=unbound_node
 {"server":"remote-cluster","tool":"remote_submit_gaussian_slurm","arguments":{"backend":"local","target":"cluster","workdir":"/path/to/project","input_file":"water.gjf","job_name":"water","module":"Gaussian/16.A03","resources":{"nodes":1,"ntasks":1,"cpus_per_task":1,"nprocshared":1,"walltime":"00:03:00","partition":"compute"},"authorization_ticket_path":"/path/to/ticket.yaml","dry_run":true,"background_monitor":false}}
 ```
