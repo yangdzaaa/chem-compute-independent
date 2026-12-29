@@ -71,8 +71,34 @@ def _spin_table(tail: str) -> list[tuple[int, str, str]]:
     return []
 
 
-def read_state(text: str, index: int | None) -> dict[str, Any]:
-    segment, source = current_segment(text, index)
+def orbital_links(segment: str, issues: list[str]) -> dict[str, str]:
+    """Only use echoed names. A local copy of the output may have been renamed."""
+    result: dict[str, str] = {}
+    for directive, key in (("moinp", "restart_file"), ("base", "orbital_base")):
+        directives = re.findall(
+            rf'(?im)^[ \t]*(?:\|[ \t]*\d+>[ \t]*)?%{directive}\b([^\r\n]*)', segment,
+        )
+        if not directives:
+            continue
+        match = re.fullmatch(r'\s+"([^"]+)"\s*(?:#.*)?', directives[0])
+        if len(directives) != 1 or not match or not match[1].strip():
+            issues.append("orca_ambiguous_orbital_source")
+        else:
+            result[key] = match[1]
+    if "orbital_base" in result:
+        result["checkpoint"] = result.pop("orbital_base") + ".gbw"
+    elif len(inputs := re.findall(r"(?im)^[ \t]*NAME\s*=\s*(\S+)\.inp[ \t\r]*$", segment)) == 1:
+        result["checkpoint"] = inputs[0] + ".gbw"
+    if ("restart_file" in result and "checkpoint" in result
+            and posixpath.normpath(result["restart_file"]) == posixpath.normpath(result["checkpoint"])):
+        issues.append("orca_orbital_input_output_alias")
+    return result
+
+
+def read_state(
+    text: str, index: int | None, *, _bounds: tuple[list[tuple[int, int]], int] | None = None,
+) -> dict[str, Any]:
+    segment, source = current_segment(text, index, _bounds=_bounds)
     if contains_gaussian_output(segment):
         raise ValueError("orca_log_contains_gaussian_output")
     segment = without_credits(segment)
@@ -153,26 +179,7 @@ def read_state(text: str, index: int | None) -> dict[str, Any]:
     restart = bool(re.search(r"(?i)\bMOREAD\b", route) or re.search(
         r"(?im)^[ \t]*(?:\|\s*\d+>\s*)?%moinp\b", segment,
     ))
-    # Bind only echoed input names, never derive a GBW name from an arbitrary
-    # local copy of an output file.
-    for directive, key in (("moinp", "restart_file"), ("base", "orbital_base")):
-        directives = re.findall(
-            rf'(?im)^[ \t]*(?:\|[ \t]*\d+>[ \t]*)?%{directive}\b([^\r\n]*)', segment,
-        )
-        if not directives:
-            continue
-        match = re.fullmatch(r'\s+"([^"]+)"\s*(?:#.*)?', directives[0])
-        if len(directives) != 1 or not match or not match[1].strip():
-            issues.append("orca_ambiguous_orbital_source")
-        else:
-            result[key] = match[1]
-    if "orbital_base" in result:
-        result["checkpoint"] = result.pop("orbital_base") + ".gbw"
-    elif len(inputs := re.findall(r"(?im)^[ \t]*NAME\s*=\s*(\S+)\.inp[ \t\r]*$", segment)) == 1:
-        result["checkpoint"] = inputs[0] + ".gbw"
-    if ("restart_file" in result and "checkpoint" in result
-            and posixpath.normpath(result["restart_file"]) == posixpath.normpath(result["checkpoint"])):
-        issues.append("orca_orbital_input_output_alias")
+    result.update(orbital_links(segment, issues))
     record = _observe(segment, "boundary_observation")
     counts = set(re.findall(r"(?im)^[ \t]*Number of Electrons[^\r\n]*?\.\.+[ \t]*(\d+)[ \t\r]*$", segment))
     references = set(re.findall(r"(?im)^[ \t]*Hartree-Fock type\s+HFTyp\s+\.+\s+(\w+)", segment))

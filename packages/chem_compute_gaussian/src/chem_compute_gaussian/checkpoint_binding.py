@@ -64,10 +64,14 @@ def _compare(
         else:
             coords = [[value * Bohr for value in xyz[i:i + 3]] for i in range(0, len(xyz), 3)]
             align: Callable[[list[int], list[list[float]], list[list[float]]], float] = _rmsd
-            residuals = [align(numbers, coords, f[1]) for f in (record["frames"][-1], record["evaluated_frame"])]
+            last, evaluated = record["frames"][-1][1], record["evaluated_frame"][1]
+            residuals = [align(numbers, coords, last)]
+            if last != evaluated:
+                residuals.extend((align(numbers, coords, evaluated), align(numbers, last, evaluated)))
             if not all(map(math.isfinite, residuals)):
                 raise ValueError("checkpoint_geometry_invalid")
             result["max_observed_rmsd_angstrom"] = max(residuals)
+            fchk["_positions_angstrom"] = coords
             if expected and max(residuals) > expected["max_rmsd_angstrom"]:
                 issues.append("checkpoint_geometry_mismatch")
     if wave["scf_energy_hartree"] is None:
@@ -190,6 +194,8 @@ def inspect_binding(
         ):
             issues.append("checkpoint_overwritten_by_later_segment")
     _compare(wave, geometry, record, expected, result, issues)
+    if _observed is None:
+        geometry.pop("_positions_angstrom", None)
     result["verified"] = bool(expected) and not issues and not restart
     result["restart_identity_verified"] = bool(restart and not issues)
     return result, geometry

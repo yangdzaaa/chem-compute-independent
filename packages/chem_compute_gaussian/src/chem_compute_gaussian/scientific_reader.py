@@ -186,21 +186,28 @@ class _SummaryStream:
                         parsed["log_scope"], self.observations is not None, self.observations)
 
 
-def selected_segment(
-    text: str, segment_index: int | None, *, include_previous: bool, trim_next_entry: bool = False,
-) -> tuple[str, str | None, dict[str, int | str]]:
-    """Select a single printed job, retaining its predecessor for internal frequencies."""
-    previous = None
+def segment_boundaries(text: str) -> tuple[list[tuple[int, int]], int]:
+    """Character offsets and preceding line counts in one decoded snapshot."""
     boundary = GaussianLogBoundary()
     starts = [(0, 0)]
     for line in _LOG_LINE.finditer(text):
         if boundary.consume_line(line[0]):
             starts.append((line.start(), boundary.line_number - 1))
+    return starts, boundary.line_number
+
+
+def selected_segment(
+    text: str, segment_index: int | None, *, include_previous: bool, trim_next_entry: bool = False,
+    _bounds: tuple[list[tuple[int, int]], int] | None = None,
+) -> tuple[str, str | None, dict[str, int | str]]:
+    """Select a single printed job, retaining its predecessor for internal frequencies."""
+    previous = None
+    starts, line_count = _bounds or segment_boundaries(text)
     selected = len(starts) - 1 if segment_index is None else segment_index
     if type(selected) is not int or not 0 <= selected < len(starts):
         raise ValueError("gaussian_segment_index_out_of_range")
     start, first_line = starts[selected]
-    stop, end_line = starts[selected + 1] if selected + 1 < len(starts) else (len(text), boundary.line_number)
+    stop, end_line = starts[selected + 1] if selected + 1 < len(starts) else (len(text), line_count)
     segment = text[start:stop]
     if trim_next_entry and re.match(r"[ \t]*Link1:\s+Proceeding to internal job step", text[stop:stop + 160], re.I):
         from .irc import before_internal_link

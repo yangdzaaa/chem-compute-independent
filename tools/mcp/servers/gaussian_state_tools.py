@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
+import posixpath
 import re
 from collections.abc import Callable
 from decimal import Decimal, InvalidOperation
@@ -49,7 +51,8 @@ def state_tool() -> ToolSpec:
     return ToolSpec(
         name="gaussian_compare_electronic_states",
         description=(
-            "Screen charges and multiplicities at one ordered XYZ geometry. Optionally verify Gaussian or ORCA "
+            "Screen charges and multiplicities at one ordered nonperiodic XYZ/extxyz geometry (angstrom). "
+            "Candidate state declarations must match that candidate. Optionally verify Gaussian or ORCA "
             "logs, parent endpoints, printed spin, local Mulliken signs and pinned Gaussian checkpoint evidence. "
             "Only comparable pairs get an "
             "electronic energy difference. No execution, ground-state claim or cross-charge ranking."
@@ -69,32 +72,53 @@ def state_tool() -> ToolSpec:
     )
 
 
+def _resolve(path: Path) -> Path:
+    try:
+        return path.resolve(strict=True)
+    except RuntimeError as exc:  # Python 3.12 symlink loop
+        raise OSError("state_source_unreadable") from exc
+
+
 class _Sources:
     """Cache only within one call. The same log may supply several explicitly selected steps."""
 
     def __init__(self, root: str):
-        self.root = Path(root).resolve(strict=True)
+        self.root = _resolve(Path(root))
         self.files: dict[Path, tuple[bytes, str]] = {}
+        self.versions: dict[Path, tuple[int, ...]] = {}
         self.records: dict[tuple[str, str, int], JsonDict] = {}
-        self.last_index: dict[tuple[str, str], int] = {}
+        self.bounds: dict[tuple[str, str], tuple[list[tuple[int, int]], int]] = {}
+        self.outputs: dict[tuple[str, str, int], str | None] = {}
+        self.bindings: dict[tuple[object, ...], tuple[JsonDict, list[list[float]] | None]] = {}
+        self.geometries: dict[str, tuple[list[int], list[list[float]], JsonDict]] = {}
+        self.reference_ids: str | None = None
+
+    def geometry(self, raw: bytes, digest: str) -> tuple[list[int], list[list[float]], JsonDict]:
+        if digest not in self.geometries:
+            self.geometries[digest] = _geometry(raw)
+        return self.geometries[digest]
 
     def read(self, name: str, expected: str | None, *, geometry: bool = False) -> tuple[bytes, str]:
-        path = (self.root / name).resolve(strict=True)
+        from chem_compute_gaussian.checkpoint_binding import _version
+
+        path = _resolve(self.root / name)
         if not path.is_relative_to(self.root) or not path.is_file():
             raise ValueError("state_input_outside_project_or_not_file")
         if path.suffix.lower() not in ({".xyz", ".extxyz"} if geometry else {".log", ".out"}):
             raise ValueError("unsupported_state_input_format")
-        if path not in self.files:
+        before = _version(path)
+        if path in self.files:
+            if self.versions[path] != before:
+                raise ValueError("state_input_changed_during_read")
+        else:
             limit = min(1 << 20 if geometry else _MAX_LOG, _MAX_TOTAL - sum(len(b) for b, _ in self.files.values()))
-            before = path.stat()
-            if before.st_size > limit:
+            if before[2] > limit:
                 raise ValueError("state_input_size_limit")
             with path.open("rb") as stream:
                 raw = stream.read(limit + 1)
-            after = path.stat()
-            if (before.st_ino != after.st_ino or before.st_mtime_ns != after.st_mtime_ns
-                    or before.st_size != len(raw) or len(raw) > limit):
+            if before != _version(path) or before[2] != len(raw) or len(raw) > limit:
                 raise ValueError("state_input_changed_during_read")
+            self.versions[path] = before
             self.files[path] = raw, hashlib.sha256(raw).hexdigest()
         raw, digest = self.files[path]
         if expected and digest != expected.lower():
@@ -104,51 +128,210 @@ class _Sources:
     def record(self, spec: JsonDict) -> JsonDict:
         engine, index = spec["engine"], spec.get("segment_index")
         raw, digest = self.read(spec["path"], spec.get("sha256"))
-        key = engine, digest, self.last_index.get((engine, digest), -1) if index is None else index
+        bounds = self.bounds.get((engine, digest))
+        text = None
+        if bounds is None:
+            if engine == "gaussian":
+                from chem_compute_gaussian.scientific_reader import segment_boundaries
+            else:
+                from chem_compute_orca.results import segment_boundaries
+
+            text = raw.decode(errors="replace")
+            bounds = segment_boundaries(text)
+            self.bounds[engine, digest] = bounds
+        key = engine, digest, len(bounds[0]) - 1 if index is None else index
         if key not in self.records:
-            reader: Callable[[str, int | None], JsonDict]
+            if text is None:
+                text = raw.decode(errors="replace")
             if engine == "gaussian":
                 from chem_compute_gaussian.electronic_state import read_state as gaussian_state
 
-                reader = gaussian_state
+                parsed = gaussian_state(text, index, _bounds=bounds)
             else:
                 from chem_compute_orca.electronic_state import read_state as orca_state
 
-                reader = orca_state
-            parsed = reader(raw.decode(errors="replace"), index)
-            self.last_index[engine, digest] = parsed["segment"]["segment_count"] - 1
-            key = engine, digest, parsed["segment"]["segment_index"]
+                parsed = orca_state(text, index, _bounds=bounds)
             self.records[key] = parsed
         row = {**self.records[key], "path": spec["path"], "engine": engine, "sha256": digest}
         if engine == "orca":
             row["segment"] = {**row["segment"], "selection": "last_job_only" if index is None else "explicit"}
         return row
 
+    def check_intervening_outputs(self, parent: JsonDict, child: JsonDict, name: str) -> None:
+        """Look for competing writers between linked segments, including failed jobs."""
+        engine, digest = child["engine"], child["sha256"]
+        if parent["engine"] != engine or parent["sha256"] != digest:
+            return
+        first = parent["segment"]["segment_index"] + 1
+        stop = child["segment"]["segment_index"]
+        if first >= stop:
+            return
+        starts = self.bounds[engine, digest][0]
+        text = None
+        for index in range(first, stop):
+            key = engine, digest, index
+            if key not in self.outputs:
+                if text is None:
+                    raw, _ = self.read(child["path"], digest)
+                    text = raw.decode(errors="replace")
+                part = text[starts[index][0]:starts[index + 1][0]]
+                if engine == "gaussian":
+                    from chem_compute_gaussian.irc import checkpoint_links
 
-def _geometry(raw: bytes) -> tuple[list[int], list[list[float]]]:
+                    output = checkpoint_links(part).get("checkpoint")
+                else:
+                    from chem_compute_orca.electronic_state import orbital_links
+
+                    issues: list[str] = []
+                    output = orbital_links(part, issues).get("checkpoint")
+                    if issues:
+                        raise ValueError(issues[0])
+                self.outputs[key] = output
+            target = self.outputs[key]
+            if not target:
+                raise ValueError("restart_intervening_output_unknown")
+            if posixpath.normpath(target) == posixpath.normpath(name):
+                raise ValueError("restart_parent_checkpoint_reused")
+
+
+# ASE 3.29 key_val_str_to_dict returns a mapping, which loses duplicate
+# declarations. Inspect individual top-level values before consuming the frame.
+_XYZ_ALIASES = {
+    "pbc": "pbc", "periodic": "pbc", "lattice": "lattice", "properties": "properties",
+    "units": "unit", "unit": "unit", "length_unit": "unit", "length_units": "unit",
+    "coordinate_unit": "unit", "coordinate_units": "unit",
+    "coordinates": "coordinates", "coordinate_mode": "coordinates", "coord_type": "coordinates",
+    "charge": "charge", "multiplicity": "multiplicity", "spin_multiplicity": "multiplicity",
+}
+_XYZ_FIELD = re.compile(
+    r"""(?P<key>[\w.:-]+)\s*=\s*(?:"(?P<double>(?:[^"\\]|\\.)*)"|'(?P<single>(?:[^'\\]|\\.)*)'"""
+    r"""|\[(?P<square>[^\[\]]*)\]|\{(?P<brace>[^{}]*)\}|(?P<bare>[^\s'"\[\]{}\\=]+))(?=\s|$)"""
+)
+_XYZ_WORD = re.compile(r"\S+")
+_ASSIGNMENT = re.compile(r"\s*=")
+_XYZ_NUM = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+
+def _xyz_declarations(comment: str) -> dict[str, str]:
+    if "=" not in comment:
+        # ASE treats a bare key as True. Preserve free-form XYZ titles
+        # mentioning PBC, but not a standalone flag or a broken vector.
+        if re.fullmatch(r"(?i)\s*(?:pbc|periodic)(?:[\s,]+(?:[ft01]|false|true))*\s*", comment):
+            raise ValueError("ambiguous_xyz_header")
+        return {}
+    fields: dict[str, str] = {}
+    pos = 0
+    while token := _XYZ_WORD.search(comment, pos):
+        if match := _XYZ_FIELD.match(comment, token.start()):
+            pos = match.end()
+            key = _XYZ_ALIASES.get(match["key"].casefold())
+            if key:
+                if key in fields:
+                    raise ValueError("duplicate_xyz_" + key)
+                fields[key] = next(v for v in match.groups()[1:] if v is not None).strip()
+        else:
+            # Ordinary titles can include free words. Never resume searching
+            # inside an unterminated value or accept a second bare pbc flag.
+            word = token[0]
+            if ("=" in word or word.casefold() in _XYZ_ALIASES or word[0] in "\"'[{" or "\\" in word
+                    or ("pbc" in fields and re.fullmatch(r"(?i)[ft01]|false|true", word))
+                    or _ASSIGNMENT.match(comment, token.end())):
+                raise ValueError("ambiguous_xyz_header")
+            pos = token.end()
+    return fields
+
+
+def _xyz_evidence(comment: str) -> JsonDict:
+    fields = _xyz_declarations(comment)
+    if "pbc" in fields:
+        flags = re.split(r"\s*,\s*|\s+", fields["pbc"].casefold())
+        if len(flags) not in (1, 3) or any(flag not in {"f", "false", "0"} for flag in flags):
+            raise ValueError("nonperiodic_molecule_required")
+    if "lattice" in fields:
+        if "pbc" not in fields:
+            raise ValueError("nonperiodic_molecule_required")
+        lattice = fields["lattice"].split()
+        if len(lattice) != 9 or not all(_XYZ_NUM.fullmatch(v) and math.isfinite(float(v)) for v in lattice):
+            raise ValueError("invalid_xyz_lattice")
+    if fields.get("unit", "angstrom").casefold() not in {"angstrom", "angstroms", "å", "ångström"}:
+        raise ValueError("xyz_length_unit_not_angstrom")
+    if fields.get("coordinates", "cartesian").casefold() not in {"cartesian", "cart"}:
+        raise ValueError("cartesian_xyz_required")
+    result: JsonDict = {
+        "unit": "angstrom", "unit_declared": "unit" in fields, "nonperiodic_declared": "pbc" in fields,
+        "properties": fields.get("properties"),
+    }
+    for key in ("charge", "multiplicity"):
+        if key in fields:
+            integral = re.fullmatch(r"([+-]?[0-9]+)(?:\.0+)?", fields[key])
+            if not integral or (key == "multiplicity" and int(integral[1]) < 1):
+                raise ValueError("invalid_xyz_" + key)
+            result[key] = int(integral[1])
+    return result
+
+
+def _geometry(raw: bytes) -> tuple[list[int], list[list[float]], JsonDict]:
     from ase.data import atomic_numbers
 
     lines = raw.decode().splitlines()
-    if not lines or not lines[0].strip().isdecimal() or not 1 <= int(lines[0]) <= 10000:
+    if not lines or not re.fullmatch(r"[0-9]+", lines[0].strip()) or not 1 <= int(lines[0]) <= 10000:
         raise ValueError("single_xyz_geometry_required")
-    comment = lines[1] if len(lines) > 1 else ""
-    if re.search(r"(?i)\b(?:pbc|lattice)\s*=", comment) and not re.search(
-        r'(?i)\bpbc\s*=\s*"(?:F|false)\s+(?:F|false)\s+(?:F|false)"', comment,
-    ):
-        raise ValueError("nonperiodic_molecule_required")
-    if re.search(r"(?i)\bproperties\s*=", comment) and not re.search(
-        r"(?i)\bproperties=species:S:1:pos:R:3(?:\s|$)", comment,
-    ):
+    evidence = _xyz_evidence(lines[1] if len(lines) > 1 else "")
+    count = int(lines[0])
+    coords = [line.split() for line in lines[2:count + 2]]
+    if len(coords) != count or not all(coords) or any(line.strip() for line in lines[count + 2:]):
         raise ValueError("ordered_xyz_atom_rows_required")
-    coords = [line.split() for line in lines[2:] if line.strip()]
-    if len(coords) != int(lines[0]) or any(len(row) != 4 or row[0] not in atomic_numbers for row in coords):
-        raise ValueError("ordered_xyz_atom_rows_required")
-    numbers = [atomic_numbers[row[0]] for row in coords]
-    xyz = [[float(v) for v in row[1:]] for row in coords]
+    properties = evidence["properties"]
+    if properties is None or properties == "species:S:1:pos:R:3":
+        if any(len(row) != 4 or row[0] not in atomic_numbers for row in coords):
+            raise ValueError("ordered_xyz_atom_rows_required")
+        if not all(_XYZ_NUM.fullmatch(v) for row in coords for v in row[1:]):
+            raise ValueError("invalid_xyz_geometry")
+        numbers = [atomic_numbers[row[0]] for row in coords]
+        xyz = [[float(v) for v in row[1:]] for row in coords]
+    else:
+        numbers, xyz = _extended_columns(coords, properties, evidence)
     if (not all(numbers) or not all(math.isfinite(x) for row in xyz for x in row)
             or len(set(map(tuple, xyz))) != len(numbers)):
         raise ValueError("invalid_xyz_geometry")
-    return numbers, xyz
+    return numbers, xyz, evidence
+
+
+def _extended_columns(
+    rows: list[list[str]], properties: str, evidence: JsonDict,
+) -> tuple[list[int], list[list[float]]]:
+    from ase.data import chemical_symbols
+    from chem_compute_core.project_structure_io import read_xyz_record
+
+    # Accept only explicit element and Cartesian position axes. The project
+    # reader checks exact row widths, dual species/Z agreement and atom IDs.
+    supported = {"species:S:1", "Z:I:1", "pos:R:3", "forces:R:3", "vel:R:3", "atom_id:I:1", "atom_id:S:1"}
+    columns = properties.split(":")
+    if len(columns) % 3 or len(set(columns[::3])) != len(columns[::3]):
+        raise ValueError("invalid_extxyz_properties")
+    fields = {":".join(columns[i:i + 3]) for i in range(0, len(columns), 3)}
+    if (not fields <= supported or "pos:R:3" not in fields or not {"species:S:1", "Z:I:1"} & fields):
+        raise ValueError("ordered_xyz_atom_rows_required")
+    types = [kind for kind, size in zip(columns[1::3], columns[2::3], strict=True) for _ in range(int(size))]
+    for row in rows:
+        if len(row) != len(types):
+            raise ValueError("xyz_column_count_mismatch")
+        for kind, value in zip(types, row, strict=True):
+            if kind == "R" and not (_XYZ_NUM.fullmatch(value) and math.isfinite(float(value))):
+                raise ValueError("invalid_xyz_geometry")
+            if kind == "I" and not re.fullmatch(r"[+-]?[0-9]+", value):
+                raise ValueError("invalid_xyz_integer")
+    # Pass only the validated schema. Never load an embedded secondary
+    # structure from the comment or reinterpret other metadata as positions.
+    frame = "\n".join([str(len(rows)), "Properties=" + properties, *(" ".join(row) for row in rows)]) + "\n"
+    atoms, metadata = read_xyz_record(frame.encode(), None)
+    if "atom_properties" in metadata:
+        ids = [item["atom_id"] for item in metadata["atom_properties"]]
+        evidence["atom_ids_sha256"] = hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
+    numbers = atoms.numbers.tolist()
+    if any(not 0 < number < len(chemical_symbols) for number in numbers):
+        raise ValueError("invalid_xyz_geometry")
+    return numbers, atoms.positions.tolist()
 
 
 def _model(record: JsonDict, model: JsonDict) -> tuple[str, ...]:
@@ -280,6 +463,8 @@ def _spin_review(
 
 
 def _distance(numbers: list[int], left: list[list[float]], right: list[list[float]]) -> float:
+    if left is right or left == right:
+        return 0.0
     import numpy as np
     from chem_compute_core.molecular_irc import _rmsd
 
@@ -320,7 +505,7 @@ def _evaluate(
             issues.append("ordered_geometry_mismatch")
         else:
             distance = _distance(numbers, positions, coords)
-            row["_coordinates"] = coords
+            row["_frames"] = [coords]
             row["rmsd_angstrom"] = distance
             if distance > options["max_rmsd_angstrom"]:
                 issues.append("fixed_geometry_mismatch")
@@ -330,6 +515,8 @@ def _evaluate(
                 or _distance(numbers, xyz, positions) > options["max_rmsd_angstrom"]
             )):
                 issues.append("energy_geometry_mismatch")
+            elif xyz != coords:
+                row["_frames"].append(xyz)
             if record["restart_requested"]:
                 start, initial = record["frames"][0]
                 if start != numbers or _distance(numbers, positions, initial) > options["max_rmsd_angstrom"]:
@@ -359,21 +546,29 @@ def _evaluate(
     row.update(_spin_review(record, targets, numbers, options, issues))
     if "checkpoint_evidence" in spec and not issues:
         try:
-            row["binding"] = _bind_checkpoint(sources.root, spec, record, options)
+            row["binding"], checkpoint = _bind_checkpoint(sources, spec, record, options)
             issues.extend(row["binding"]["blockers"])
+            if checkpoint is not None and not issues:
+                if _distance(numbers, positions, checkpoint) > options["max_rmsd_angstrom"]:
+                    issues.append("checkpoint_geometry_mismatch")
+                elif checkpoint not in row["_frames"]:
+                    row["_frames"].append(checkpoint)
         except (OSError, ValueError, OverflowError) as exc:
             issues.append(_input_issue(exc))
     return row
 
 
-def _bind_checkpoint(root: Path, spec: JsonDict, record: JsonDict, options: JsonDict) -> JsonDict:
-    from chem_compute_gaussian.checkpoint_binding import inspect_binding
+def _bind_checkpoint(
+    sources: _Sources, spec: JsonDict, record: JsonDict, options: JsonDict,
+) -> tuple[JsonDict, list[list[float]] | None]:
+    from chem_compute_gaussian.checkpoint_binding import _version, inspect_binding
 
     if spec["engine"] != "gaussian" or not spec.get("sha256"):
         raise ValueError("checkpoint_requires_pinned_gaussian_log")
     proof = spec["checkpoint_evidence"]
+    root = sources.root
     paths = root / proof["chk_path"], root / proof["fchk_path"], root / spec["path"]
-    if any(not p.resolve(strict=True).is_relative_to(root) for p in paths):
+    if any(not _resolve(p).is_relative_to(root) for p in paths):
         raise ValueError("checkpoint_outside_project")
     expected = dict(
         charge=record["state"][0], multiplicity=record["state"][1], reference=record["reference"],
@@ -381,8 +576,23 @@ def _bind_checkpoint(root: Path, spec: JsonDict, record: JsonDict, options: Json
         fchk_sha256=proof["fchk_sha256"], energy_tolerance_hartree=proof["energy_tolerance_hartree"],
         max_rmsd_angstrom=options["max_rmsd_angstrom"], spin_tolerance=options.get("spin_tolerance", 0),
     )
-    binding, _ = inspect_binding(*paths, segment_index=spec.get("segment_index"), expected=expected, _observed=record)
-    return binding
+    # Check live versions on every use. A changed tolerance, alternate claim
+    # or different segment must never inherit a verified receipt.
+    if any(p.is_symlink() for p in paths):
+        raise ValueError("checkpoint_paths_must_be_distinct_regular_files")
+    versions = tuple(_version(p) for p in paths)
+    key = paths, versions, record["segment"]["segment_index"], tuple(expected.items())
+    if key in sources.bindings:
+        return sources.bindings[key]
+    binding, snapshot = inspect_binding(
+        *paths, segment_index=spec.get("segment_index"), expected=expected, _observed=record,
+    )
+    if versions != tuple(_version(p) for p in paths):
+        raise ValueError("checkpoint_sources_changed")
+    receipt = binding, snapshot.get("_positions_angstrom")
+    if binding["verified"]:
+        sources.bindings[key] = receipt
+    return receipt
 
 
 def _input_issue(exc: Exception) -> str:
@@ -416,8 +626,14 @@ def _candidate(
         try:
             raw, digest = sources.read(item.get("geometry_path", options["geometry_path"]),
                                        item.get("geometry_sha256"), geometry=True)
-            atoms, candidate_positions = _geometry(raw)
+            atoms, candidate_positions, evidence = sources.geometry(raw, digest)
             row["geometry_sha256"] = digest
+            row["geometry_evidence"] = evidence
+            if sources.reference_ids and evidence.get("atom_ids_sha256", sources.reference_ids) != sources.reference_ids:
+                issues.append("ordered_atom_id_mismatch")
+            for key in ("charge", "multiplicity"):
+                if key in evidence and evidence[key] != item[key]:
+                    issues.append("candidate_" + key + "_mismatch")
             if atoms != numbers:
                 issues.append("ordered_geometry_mismatch")
             else:
@@ -425,6 +641,7 @@ def _candidate(
                 row["geometry_rmsd_angstrom"] = distance
                 if distance > options["max_rmsd_angstrom"]:
                     issues.append("candidate_geometry_mismatch")
+                row["_candidate_positions"] = candidate_positions
         except (OSError, ValueError, OverflowError) as exc:
             issues.append(_input_issue(exc))
         if issues:
@@ -445,8 +662,10 @@ def _candidate(
             continue
         try:
             result = _evaluate(spec, item, targets, sources, geometry, options)
-            if (candidate_positions is not None and "_coordinates" in result
-                    and _distance(numbers, result["_coordinates"], candidate_positions) > options["max_rmsd_angstrom"]):
+            if candidate_positions is not None and any(
+                _distance(numbers, frame, candidate_positions) > options["max_rmsd_angstrom"]
+                for frame in result.get("_frames", [])
+            ):
                 result["blockers"].append("candidate_geometry_mismatch")
         except (OSError, ValueError, IndexError, KeyError, OverflowError) as exc:
             result = {"blockers": [_input_issue(exc)]}
@@ -467,13 +686,24 @@ def _candidate(
         if _signature(parent) != _signature(current):
             issues.append("parent_model_or_reference_mismatch")
         if current.get("restart_file"):
-            if not parent.get("checkpoint"):
+            checkpoint = parent.get("checkpoint")
+            if not checkpoint and "parent_segment_index" in current:
+                checkpoint = parent.get("optimization_guess_echo")
+            if not checkpoint:
                 issues.append("restart_parent_filename_unconfirmed")
-            elif current["restart_file"] != parent["checkpoint"]:
+            elif current["restart_file"] != checkpoint:
                 issues.append("restart_parent_filename_mismatch")
             else:
-                row["restart_filename_matches"] = True
-        if _distance(numbers, parent["_coordinates"], current["_coordinates"]) > options["max_rmsd_angstrom"]:
+                try:
+                    sources.check_intervening_outputs(parent, current, checkpoint)
+                except (ValueError, OSError) as exc:
+                    issues.append(_input_issue(exc))
+                else:
+                    row["restart_filename_matches"] = True
+                    row["restart_filename_evidence"] = (
+                        "printed_filename" if parent.get("checkpoint") else "internal_optimization_echo"
+                    )
+        if _frame_distance(numbers, parent["_frames"], current["_frames"]) > options["max_rmsd_angstrom"]:
             issues.append("parent_geometry_mismatch")
     if not issues:
         row["status"] = "verified"
@@ -492,7 +722,30 @@ def _signature(source: JsonDict) -> tuple[str, str, tuple[str, ...]]:
     return source["engine"], source["reference"], source["electronic_keywords"]
 
 
-def _pair(a: JsonDict, b: JsonDict, numbers: list[int], tolerance: float) -> JsonDict:
+def _frame_distance(
+    numbers: list[int], first: list[list[list[float]]], second: list[list[list[float]]],
+    cache: dict[tuple[int, int], float] | None = None,
+) -> float:
+    # Being close to one common frame does not imply being close to each
+    # other. Check both energy-bearing frames and any linked FCHK directly.
+    if cache is None:
+        cache = {}
+    # The rows hold all coordinates until pair generation finishes. Reuse
+    # alignments only for the very same two live arrays in this request.
+    maximum = 0.0
+    for a in first:
+        for b in second:
+            key = min(id(a), id(b)), max(id(a), id(b))
+            if key not in cache:
+                cache[key] = _distance(numbers, a, b)
+            maximum = max(maximum, cache[key])
+    return maximum
+
+
+def _pair(
+    a: JsonDict, b: JsonDict, numbers: list[int], tolerance: float,
+    distances: dict[tuple[int, int], float],
+) -> JsonDict:
     pair = {"left": a["id"], "right": b["id"]}
     if a["charge"] != b["charge"]:
         return {**pair, "reason": "different_charge_requires_electron_reservoir"}
@@ -508,9 +761,23 @@ def _pair(a: JsonDict, b: JsonDict, numbers: list[int], tolerance: float) -> Jso
         if (not left or left.keys() != right.keys() or left == right
                 or (a["multiplicity"] == 1 and all(left[i] == -right[i] for i in left))):
             return {**pair, "reason": "distinct_state_character_unverified"}
-    distance = _distance(numbers, first["_coordinates"], second["_coordinates"])
+    distance = _frame_distance(numbers, first["_frames"], second["_frames"], distances)
     if distance > tolerance:
         return {**pair, "reason": "pair_geometry_mismatch", "rmsd_angstrom": distance}
+    left_ids = a.get("geometry_evidence", {}).get("atom_ids_sha256")
+    right_ids = b.get("geometry_evidence", {}).get("atom_ids_sha256")
+    if left_ids and right_ids and left_ids != right_ids:
+        return {**pair, "reason": "ordered_atom_id_mismatch"}
+    if "_candidate_positions" in a or "_candidate_positions" in b:
+        left_set = [*first["_frames"]]
+        right_set = [*second["_frames"]]
+        if "_candidate_positions" in a:
+            left_set.append(a["_candidate_positions"])
+        if "_candidate_positions" in b:
+            right_set.append(b["_candidate_positions"])
+        distance = _frame_distance(numbers, left_set, right_set, distances)
+        if distance > tolerance:
+            return {**pair, "reason": "candidate_pair_geometry_mismatch", "rmsd_angstrom": distance}
     delta = second["energy_hartree"] - first["energy_hartree"]
     if not math.isfinite(delta):
         return {**pair, "reason": "nonfinite_energy_difference"}
@@ -521,7 +788,9 @@ def compare_states(arguments: JsonDict) -> JsonDict:
     try:
         sources = _Sources(arguments["project_root"])
         raw, digest = sources.read(arguments["geometry_path"], arguments.get("geometry_sha256"), geometry=True)
-        geometry = _geometry(raw)
+        numbers, positions, evidence = sources.geometry(raw, digest)
+        sources.reference_ids = evidence.get("atom_ids_sha256")
+        geometry = numbers, positions
         items = arguments["candidates"]
         if len({item["id"] for item in items}) != len(items):
             raise ValueError("duplicate_state_id")
@@ -530,10 +799,12 @@ def compare_states(arguments: JsonDict) -> JsonDict:
         )):
             raise ValueError("invalid_state_tolerance")
         rows = [_candidate(item, sources, geometry, arguments) for item in items]
-        pairs = [_pair(a, b, geometry[0], arguments["max_rmsd_angstrom"]) for a, b in combinations(rows, 2)]
+        distances: dict[tuple[int, int], float] = {}
+        pairs = [_pair(a, b, geometry[0], arguments["max_rmsd_angstrom"], distances) for a, b in combinations(rows, 2)]
         for row in rows:
+            row.pop("_candidate_positions", None)
             for key in ("source", "parent"):
-                row.get(key, {}).pop("_coordinates", None)
+                row.get(key, {}).pop("_frames", None)
     except (OSError, UnicodeError, OverflowError):
         return toolkit.boundary_payload({"blockers": ["state_input_unreadable"]}, status="BLOCK",
                                         side_effect_level="P0_readonly")
@@ -546,11 +817,14 @@ def compare_states(arguments: JsonDict) -> JsonDict:
     return toolkit.boundary_payload({
         "contract_version": "molecular.electronic_state_review.v1",
         "geometry_sha256": digest, "atom_numbers": geometry[0], "model": arguments["model"],
+        "geometry_evidence": evidence,
         "max_rmsd_angstrom": arguments["max_rmsd_angstrom"],
         "spin_tolerance": arguments.get("spin_tolerance"),
         "local_spin_threshold": arguments.get("local_spin_threshold"),
         "candidates": rows, "pairs": pairs, "comparable_pairs": ready,
         "comparison": "fixed_geometry_electronic_energy_right_minus_left",
         "ground_state": None, "distinct_segments_read": len(sources.records),
+        "distinct_geometries_read": len(sources.geometries),
+        "distinct_logs_indexed": len(sources.bounds),
     }, status="ok" if ready else "review", side_effect_level="P0_readonly",
        evidence_ceiling="printed_fixed_geometry_state_comparison")
