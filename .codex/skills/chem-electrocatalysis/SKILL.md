@@ -19,7 +19,37 @@ description: Use for electrocatalysis, electrode potentials, adsorption energies
 4. 查 `review:R03`、`review:R06`、`review:R24`。实验比较注明电流符号、面积或位点归一、电阻补偿、传质、产物定量窗口、对照与重复。电荷不闭合时报告缺口。用 `kind=curve` 检查原始列名和重复标签。
 5. 交付包含来源的条件对照表、能量拆分和不可比项。动力学推论转至[反应动力学](../chem-reaction-kinetics/SKILL.md)。
 
+## 在同一裸载体上比较单原子与团簇
+
+按 n M/S → Mₙ/S + (n−1) S 计算聚集能，取团簇形成能减 n 倍单原子形成能。每个金属各用一个单原子和一个按原子计的参照。先核对裸板、超胞、缺陷、约束与计算设置，见 [EC01–EC03](references/decisions.md)。下面是两个 Ni 在 MgO 上的合成算例。
+
+```json mcp=chem_compute_project_free_energy case=supported-aggregation
+{
+  "method_profile":"fixture", "temperature_k":300,
+  "site_comparison":{"support_id":"surface","support_formula":"MgO","monomers":{"Ni":"single"},"energy_kind":"gibbs"},
+  "reference_stoichiometry":{"single":{"bulk-Ni":-1},"pair":{"bulk-Ni":-2}},
+  "states":[
+    {"state_id":"single","support_id":"surface","support_formula":"Mg2O2","net_formula":"Ni",
+     "reference_formulas":{"bulk-Ni":"Ni"},"reference_state":"bulk-Ni","energy_kind":"gibbs",
+     "method_profile":"fixture","temperature_k":300,"unit":"eV",
+     "delta_static_ev":-4.5,"delta_frequency_ev":0.03,"delta_reference_ev":4.0,"evidence":["synthetic single"]},
+    {"state_id":"pair","support_id":"surface","support_formula":"OMg","net_formula":"Ni2",
+     "reference_formulas":{"bulk-Ni":"Ni"},"reference_state":"bulk-Ni","energy_kind":"gibbs",
+     "method_profile":"fixture","temperature_k":300,"unit":"eV",
+     "delta_static_ev":-9.3,"delta_frequency_ev":0.10,"delta_reference_ev":8.0,"evidence":["synthetic pair"]}
+  ]
+}
+```
+
+读 `site_comparison.rows`，两项形成自由能应为 −0.47、−1.20 eV，聚集自由能为 −0.26 eV，每个 Ni 为 −0.13 eV。由此不能判断迁移速率或主反应路径。
+
+载体式按元素比例核对，允许正整数下标及不带括号的小数占位。相同比例不能证明超胞相同。可在状态给 `support_formula`，或在 `static_sources.support` 给 `formula`。缺两者时核对 `site_comparison.evidence.formula_unconfirmed_states`，数值以声明的共同载体为前提。原始输出缺失时 `common_support_frame` 为 null。将第二项载体改成 `MgO2` 应阻断，核对真实基底后恢复原例重试。
+
+在状态和比较层使用 `electronic` 或 `gibbs`，原始电子能类型写在各静态来源内。电子能比较需明确给零振动项。Gibbs 计算允许有依据的零修正，见 `zero_frequency_correction_states`，模型不会据此确认做过振动计算。缺修正或末态物种改变时，先单独读取已收敛的电子能，再依据实际物种补齐所需项。
+
 ## 混合候选批次与氢吸附参考
+
+单独复核已收敛且带有 `dissociated=true` 的 `total_energy` 时，`periodic_review` 可返回电子能并标注 `original_species_metric_eligible=false`。下例中将 H₂ 静态参照单独按此条件送审，保留该数值和来源后原样回填，应阻断 H₂ 参照的使用。换回已核对的完整分子参照才能继续。SCF 失败或缺少输出时没有可回填的电子能。
 
 同一批次先保留每个候选的原始能量、结构身份和日志。用 `chem_compute_campaign_plan_followups` 的 `task_family=bridge_batch` 提交独立的 `periodic_review` 条目，给每条记录唯一的 `task_id`。单个电子总能条目的 `handoff` 可用下例 `static_sources.references.H2` 的格式。总能以 `total_energy` 记录，保留原始能量类型。SCF 失败标 `electronic_converged=false`，解离标 `dissociated=true`，输出缺失标 `missing_output=true`。按条检查 `rows` 和 `details`，只允许通过的候选沿原物种路径继续。解离结构另以实际产物重新定名。不要用既有电子能填补缺失的热修正。
 

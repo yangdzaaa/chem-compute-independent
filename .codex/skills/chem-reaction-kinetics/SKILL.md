@@ -541,6 +541,22 @@ temperature, reference and method on each link. A single signed state supplies t
 again. An explicit potential-response grid or replacement temperature energies would overwrite
 this input and are rejected.
 
+For a signed state with an explicit `energy_kind`, use `gibbs` only after checking
+the thermal terms at the network temperature. Put `total_energy` or `e_0_energy`
+on the raw static points. To check the boundary, set the state in
+`adsorption-backfill` to `energy_kind="electronic"` and `delta_frequency_ev=0`.
+The electronic observation remains readable. Passing that receipt to the grid
+must return `free_energy_requires_gibbs_basis`. Restore the original verified
+terms and submit the fresh receipt to repeat all four conditions. A supported
+cluster aggregation energy alone supplies neither a migration barrier nor a rate.
+
+Keep the same energy basis throughout the selected source, including nested
+`parsed` and `energy_source` records. For several signed states on one slab,
+check that the shared bare slab and each named reservoir retain consistent
+energies, settings and geometry. If distinct structures come from one file,
+identify each frame explicitly in its point and evidence. On a conflict,
+rebuild the affected rows from the verified frames before resuming the solver.
+
 ```json mcp=chem_compute_campaign_plan_followups case=adsorption-che-grid
 {
   "task": {
