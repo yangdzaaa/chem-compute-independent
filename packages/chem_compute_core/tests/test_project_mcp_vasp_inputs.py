@@ -24,6 +24,38 @@ from _mcp_test_helpers import (
 )
 
 
+@pytest.mark.parametrize("engine", ["vasp", "gaussian"])
+@pytest.mark.parametrize("conflict", ["path", "bytes", "remote_path", "duplicate", None])
+def test_collector_checks_original_fields_before_reducing_evidence(tmp_path, engine, conflict):
+    from _mcp_router_helpers import load_mcp_module
+
+    directory, other = tmp_path / "run", tmp_path / "previous"
+    name = "OUTCAR" if engine == "vasp" else "run.log"
+    for path in (directory, other):
+        path.mkdir()
+        (path / name).write_bytes(b"ab")
+    digest = hashlib.sha256(b"ab").hexdigest()
+    item = {"name": name, "local_path": str(directory / name), "remote_path": f"/run/{name}",
+            "size": 2, "bytes": 2, "sha256": digest, "remote_sha256": digest}
+    if conflict in {"path", "bytes", "remote_path"}:
+        item[conflict] = {"path": str(other / name), "bytes": 19, "remote_path": f"/old/{name}"}[conflict]
+    rows = [item, {**item, "bytes": 1}] if conflict == "duplicate" else [item]
+    payload = {"call_status": "ok", "result": {"status": "completed", "artifacts": rows}}
+    paths = dict(project_root=tmp_path, local_dir=directory, remote_workdir="/run")
+    if engine == "vasp":
+        collect = load_mcp_module("mcp_vasp_collection")._project_facade_collect_vasp_outputs
+        result, errors = collect(payload, **paths, expected_artifacts=[name])
+    else:
+        collect = load_mcp_module("mcp_gaussian_collection")._project_facade_collect_gaussian_log
+        result, errors = collect(payload, **paths, log_name=name)
+    if conflict:
+        assert errors and result["collection_status"] != "completed"
+        assert any(error.startswith("output_manifest_") for error in errors)
+    else:
+        assert not errors and result["collection_status"] == "completed"
+        assert result["artifacts"][0]["local_sha256"] == digest
+
+
 def test_deferred_potcar_preview_through_project_mcp(tmp_path):
     tool = "chem_compute_project_prepare"
     args = skill_example("chem-vasp-real-compute-runbook", tool, case="deferred_potcar")

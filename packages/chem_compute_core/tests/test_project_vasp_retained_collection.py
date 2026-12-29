@@ -119,6 +119,30 @@ def retained_case(request, monkeypatch, tmp_path):
     return case
 
 
+def test_conflicting_output_version_is_blocked_in_event_and_public_receipt(retained_case, monkeypatch):
+    case = retained_case
+    module = load_mcp_module("mcp_project_results")
+    collect = module.implementation__project_facade_collect
+
+    def conflicting(*args, **kwargs):
+        result = collect(*args, **kwargs)
+        assert result["status"] == "collected"
+        result["output_identity"]["OUTCAR"]["sha256"] = "b" * 64
+        return result
+
+    monkeypatch.setattr(module, "implementation__project_facade_collect", conflicting)
+    payload = case.server.chem_compute_project_collect(case.arguments)
+    saved = case.tasks.latest_task(case.arguments)
+    assert saved["retained_vasp_collection"]["artifacts"][0]["sha256"] == hashlib.sha256(case.file.read_bytes()).hexdigest()
+    assert saved["status"] == payload["status"] == "blocked"
+    assert "output_manifest_hash_mismatch" in payload["blockers"]
+    assert not payload.get("output_identity") and not payload.get("analysis_id")
+    assert not payload.get("output_parsed") and not payload.get("execution_allowed")
+    before = list(case.calls)
+    _parsed(_analyze(case))
+    assert case.calls[len(before):] == ["parser"]
+
+
 def _analyze(case, **updates):
     return case.server.chem_compute_project_analyze(case.arguments | updates)
 

@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from chem_compute_core.collection_source_attestation import RemoteCollectionObservationV1
+from chem_compute_ops.output_identity import verify_collection_file_claims
 from chem_compute_ops.project_authorization import assert_no_reparse_path
 from chem_mcp_shared import JsonDict, is_remote_sensitive_content_name, remote_read_path_blocker
 from mcp_collection_files import (
@@ -130,6 +131,7 @@ def _project_facade_collect_vasp_outputs(
         artifacts = manifest.get("present") if isinstance(manifest, dict) else []
     collected: list[JsonDict] = []
     expected = set(expected_artifacts)
+    seen: set[str] = set()
     for item in artifacts if isinstance(artifacts, list) else []:
         if not isinstance(item, dict):
             blockers.append("vasp_artifact_manifest_invalid")
@@ -138,8 +140,13 @@ def _project_facade_collect_vasp_outputs(
         if not name or name not in expected or invalid_remote_artifact_pattern(name):
             blockers.append("vasp_artifact_not_declared")
             continue
+        if name in seen:
+            blockers.append("output_manifest_name_invalid")
+            continue
+        seen.add(name)
         raw_path = optional_string(item.get("local_path")) or optional_string(item.get("path"))
         if not raw_path:
+            blockers.append("output_manifest_path_missing")
             continue
         try:
             assert_no_reparse_path(project_root, Path(raw_path))
@@ -157,18 +164,19 @@ def _project_facade_collect_vasp_outputs(
         except (OSError, ValueError):
             blockers.append("vasp_artifact_readback_failed")
             continue
-        for field in ("sha256", "local_sha256"):
-            declared = optional_string(item.get(field))
-            if declared and declared.lower() != local_sha256.lower():
+        try:
+            verify_collection_file_claims(
+                item, project_root=project_root, local_dir=local_dir, remote_workdir=remote_workdir,
+                sha256=local_sha256, size=byte_size,
+            )
+        except ValueError as exc:
+            blockers.append(str(exc))
+            if str(exc) == "output_manifest_hash_mismatch":
                 blockers.append("vasp_artifact_hash_mismatch")
-        declared_size = item.get("size", item.get("byte_size"))
-        if declared_size is not None and (
-            type(declared_size) is not int or declared_size != byte_size
-        ):
-            blockers.append("vasp_artifact_size_mismatch")
+            elif str(exc) == "output_manifest_size_mismatch":
+                blockers.append("vasp_artifact_size_mismatch")
+            continue
         remote_sha256 = optional_string(item.get("remote_sha256"))
-        if remote_sha256 and remote_sha256.lower() != local_sha256.lower():
-            blockers.append("vasp_artifact_hash_mismatch")
         collected.append(
             {
                 "name": name,

@@ -793,6 +793,15 @@ def _save_task_event_locked(
     )
     if retained is not None:
         record["retained_vasp_collection"] = retained
+        # Retention can detect a conflicting output version after _event_result
+        # has made a private copy. Preserve the verified receipt for recovery
+        # while surfacing the rejection to direct event writers too.
+        if action == "collect" and result.get("status") == "blocked" and result.get("output_identity") == {}:
+            returned_result.update(
+                status="blocked", blockers=list(result.get("blockers") or []),
+                output_identity={}, output_origin=None, analysis_id=None,
+                execution_allowed=False, output_parsed=False,
+            )
     if same_attempt and context.get("engine") == "vasp":
         # Keep the latest evaluated criteria (including a stricter failed
         # check) for the next review/advance, only within this attempt.

@@ -294,6 +294,11 @@ retained upload needs a matching readback before the next file can proceed.
 New VASP staging directories are private. Existing directory permissions are preserved.
 Repeated file digests, conflicting byte counts and malformed reuse markers require
 a fresh check against the prepared inputs.
+On `output_manifest_*` errors compare the declared source and destination,
+byte count and SHA-256 for every file. Keep conflicting versions separate.
+A blocked active version cannot supply results. If the original collection
+was independently verified, analyze the retained task again and check the
+returned file identities before requesting a new transfer.
 If a lease, internal ticket or execution record is damaged, check its project,
 target, directory and original authorization before continuing. Keep the
 original records intact and never reuse a run ID for a different attempt.

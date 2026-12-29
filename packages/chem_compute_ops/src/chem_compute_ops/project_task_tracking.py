@@ -522,6 +522,12 @@ def _commit_execution_result(action: Any, hydrated: Any, result: dict[str, Any],
         )
         result.update(task_record_receipt(reference))
         saved = tasks.read_task_record(reference, hydrated)
+        if action == "collect" and saved.get("status") == "blocked" and result.get("status") != "blocked":
+            result.update(
+                status="blocked", blockers=list(saved.get("blockers") or outcome.get("blockers") or []),
+                execution_allowed=False, output_parsed=False, can_promote_to_success=False,
+                next_step="回收记录与当前输出版本不符。核对文件路径、大小和摘要后重新分析。",
+            )
         result["task_id"] = saved["task_id"]
         result["calculation_id"] = tasks._calculation_id(saved)
         if action != "prepare" or not result.get("input_identity"):
