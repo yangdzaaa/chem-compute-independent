@@ -21,6 +21,11 @@ _LABEL = {"type": "string", "minLength": 1, "maxLength": 96, "pattern": r"^\S+$"
 
 
 def state_tool() -> ToolSpec:
+    checkpoint = {
+        "chk_path": {"type": "string", "minLength": 1}, "fchk_path": {"type": "string", "minLength": 1},
+        "chk_sha256": _DIGEST, "fchk_sha256": _DIGEST,
+        "energy_tolerance_hartree": {"type": "number", "minimum": 0},
+    }
     source = object_schema({
         "path": {"type": "string", "minLength": 1},
         "engine": {"enum": ["gaussian", "orca"]},
@@ -29,6 +34,7 @@ def state_tool() -> ToolSpec:
         "role": {"enum": ["single_point", "optimization", "frequency", "scan_endpoint"]},
         "scan_points": {"type": "integer", "minimum": 2},
         "scan_energy_tolerance_hartree": {"type": "number", "minimum": 0},
+        "checkpoint_evidence": object_schema(checkpoint, required=list(checkpoint)),
     }, required=["engine", "path", "role"])
     candidate = object_schema({
         "id": _LABEL, "charge": {"type": "integer"},
@@ -44,7 +50,8 @@ def state_tool() -> ToolSpec:
         name="gaussian_compare_electronic_states",
         description=(
             "Screen charges and multiplicities at one ordered XYZ geometry. Optionally verify Gaussian or ORCA "
-            "logs, parent endpoints, printed spin and local Mulliken signs. Only comparable pairs get an "
+            "logs, parent endpoints, printed spin, local Mulliken signs and pinned Gaussian checkpoint evidence. "
+            "Only comparable pairs get an "
             "electronic energy difference. No execution, ground-state claim or cross-charge ranking."
         ),
         input_schema=object_schema({
@@ -99,11 +106,16 @@ class _Sources:
         raw, digest = self.read(spec["path"], spec.get("sha256"))
         key = engine, digest, self.last_index.get((engine, digest), -1) if index is None else index
         if key not in self.records:
+            reader: Callable[[str, int | None], JsonDict]
             if engine == "gaussian":
-                from chem_compute_gaussian.electronic_state import read_state
+                from chem_compute_gaussian.electronic_state import read_state as gaussian_state
+
+                reader = gaussian_state
             else:
-                from chem_compute_orca.electronic_state import read_state
-            parsed = read_state(raw.decode(errors="replace"), index)
+                from chem_compute_orca.electronic_state import read_state as orca_state
+
+                reader = orca_state
+            parsed = reader(raw.decode(errors="replace"), index)
             self.last_index[engine, digest] = parsed["segment"]["segment_count"] - 1
             key = engine, digest, parsed["segment"]["segment_index"]
             self.records[key] = parsed
@@ -345,7 +357,32 @@ def _evaluate(
     except ValueError as exc:
         issues.append(str(exc))
     row.update(_spin_review(record, targets, numbers, options, issues))
+    if "checkpoint_evidence" in spec and not issues:
+        try:
+            row["binding"] = _bind_checkpoint(sources.root, spec, record, options)
+            issues.extend(row["binding"]["blockers"])
+        except (OSError, ValueError, OverflowError) as exc:
+            issues.append(_input_issue(exc))
     return row
+
+
+def _bind_checkpoint(root: Path, spec: JsonDict, record: JsonDict, options: JsonDict) -> JsonDict:
+    from chem_compute_gaussian.checkpoint_binding import inspect_binding
+
+    if spec["engine"] != "gaussian" or not spec.get("sha256"):
+        raise ValueError("checkpoint_requires_pinned_gaussian_log")
+    proof = spec["checkpoint_evidence"]
+    paths = root / proof["chk_path"], root / proof["fchk_path"], root / spec["path"]
+    if any(not p.resolve(strict=True).is_relative_to(root) for p in paths):
+        raise ValueError("checkpoint_outside_project")
+    expected = dict(
+        charge=record["state"][0], multiplicity=record["state"][1], reference=record["reference"],
+        basis=record["basis"], log_sha256=spec["sha256"], chk_sha256=proof["chk_sha256"],
+        fchk_sha256=proof["fchk_sha256"], energy_tolerance_hartree=proof["energy_tolerance_hartree"],
+        max_rmsd_angstrom=options["max_rmsd_angstrom"], spin_tolerance=options.get("spin_tolerance", 0),
+    )
+    binding, _ = inspect_binding(*paths, segment_index=spec.get("segment_index"), expected=expected, _observed=record)
+    return binding
 
 
 def _input_issue(exc: Exception) -> str:
@@ -401,6 +438,8 @@ def _candidate(
         spec = item.get(key)
         if spec is None and key == "parent" and "parent_segment_index" in row["source"]:
             spec = {**item["source"], "role": "optimization", "segment_index": row["source"]["parent_segment_index"]}
+            # A generated frequency can replace the parent's binary checkpoint.
+            spec.pop("checkpoint_evidence", None)
             row["parent_derived_from_internal_link"] = True
         if spec is None:
             continue
@@ -427,6 +466,13 @@ def _candidate(
             issues.append("parent_must_precede_current_job")
         if _signature(parent) != _signature(current):
             issues.append("parent_model_or_reference_mismatch")
+        if current.get("restart_file"):
+            if not parent.get("checkpoint"):
+                issues.append("restart_parent_filename_unconfirmed")
+            elif current["restart_file"] != parent["checkpoint"]:
+                issues.append("restart_parent_filename_mismatch")
+            else:
+                row["restart_filename_matches"] = True
         if _distance(numbers, parent["_coordinates"], current["_coordinates"]) > options["max_rmsd_angstrom"]:
             issues.append("parent_geometry_mismatch")
     if not issues:

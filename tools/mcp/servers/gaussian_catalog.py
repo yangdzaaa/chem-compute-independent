@@ -507,13 +507,9 @@ def recovery_and_checkpoint_tools() -> list[ToolSpec]:
             ),
             ToolSpec(
                 name="gaussian_check_chk",
-                description="Developer utility: inspect a checkpoint locally or run remote chkchk outside the formal product-node path.",
+                description="Inspect CHK or run remote chkchk. Local expected pins bind files to one Gaussian segment and spin state. Inspect binding.verified before reuse.",
                 input_schema=checkpoint_schema(
-                    {
-                        "chk_path": {"type": "string"},
-                        "fchk_path": {"type": "string"},
-                        "log_path": {"type": "string"},
-                    },
+                    _checkpoint_sources(),
                     ["chk_path"],
                 ),
                 handler=gaussian_check_chk,
@@ -553,19 +549,19 @@ def recovery_and_checkpoint_tools() -> list[ToolSpec]:
             ),
             ToolSpec(
                 name="gaussian_restart_from_chk",
-                description="Render Gaussian continuation with distinct read and write checkpoints.",
+                description="Render distinct read/write checkpoints. For an interrupted optimization provide checkpoint_evidence to retain the original Opt options. A bare default assumes plain Opt.",
                 input_schema=checkpoint_input_schema(),
                 handler=gaussian_restart_from_chk,
             ),
             ToolSpec(
                 name="gaussian_freq_from_chk",
-                description="Render frequency-from-checkpoint Gaussian input. Explicit routes must include Freq.",
+                description="Render frequency-from-checkpoint Gaussian input. Explicit routes must include Freq. Optional checkpoint_evidence verifies the parent state and resolves the checkpoint workdir.",
                 input_schema=checkpoint_input_schema(),
                 handler=lambda arguments: _checkpoint_render(arguments, "freq"),
             ),
             ToolSpec(
                 name="gaussian_pop_from_chk",
-                description="Render population analysis from a checkpoint. Explicit routes must include Pop.",
+                description="Render population analysis from a checkpoint. Explicit routes must include Pop. Optional checkpoint_evidence verifies the parent state and resolves the checkpoint workdir.",
                 input_schema=checkpoint_input_schema(),
                 handler=lambda arguments: _checkpoint_render(arguments, "pop=full"),
             ),
@@ -666,10 +662,32 @@ def render_schema(extra: JsonDict | None = None) -> JsonDict:
     return object_schema(properties, required=["output_path"])
 
 
+def _checkpoint_sources() -> JsonDict:
+    digest = {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"}
+    tolerance = {"type": "number", "minimum": 0}
+    identity = {
+        "chk_sha256": digest, "fchk_sha256": digest, "log_sha256": digest,
+        "charge": {"type": "integer"}, "multiplicity": {"type": "integer", "minimum": 1},
+        "reference": {"type": "string", "minLength": 1}, "basis": {"type": "string", "minLength": 1},
+        "max_rmsd_angstrom": tolerance, "energy_tolerance_hartree": tolerance, "spin_tolerance": tolerance,
+    }
+    return {
+        "chk_path": {"type": "string"}, "fchk_path": {"type": "string"}, "log_path": {"type": "string"},
+        "segment_index": {"type": "integer", "minimum": 0},
+        "expected": object_schema(
+            {**identity, "purpose": {"enum": ["continuation", "interrupted_optimization"]}},
+            required=list(identity),
+        ),
+    }
+
+
 def checkpoint_input_schema() -> JsonDict:
     schema = render_schema(
         {
             "old_checkpoint": {"type": "string", "description": "Existing checkpoint basename."},
+            "checkpoint_evidence": object_schema(
+                _checkpoint_sources(), required=["chk_path", "fchk_path", "log_path", "expected"],
+            ),
             "checkpoint": {"type": "string", "description": "New checkpoint basename."},
         }
     )

@@ -219,6 +219,29 @@ def _printed_masses(segment, numbers):
     return tables[0] if tables and all(table == tables[0] for table in tables) else None
 
 
+ANGSTROM_TABLE = re.compile(r"(?im)^[ \t]*CARTESIAN COORDINATES \(ANGSTROEM\)[ \t\r]*$")
+
+
+def printed_frame(segment: str, role: str, start: int, stop: int) -> tuple[list[int], list[list[float]]]:
+    """Read one ordered Cartesian table bounded by its header and the next event."""
+    nums, xyz = [], []
+    lines = _LINE.finditer(segment, start, stop)
+    next(lines, None)
+    next(lines, None)
+    for match in lines:
+        line = match[0]
+        if not line.strip():
+            break
+        fields = line.split()
+        if len(fields) != 4:
+            raise ValueError(role + "_invalid_cartesian_row")
+        nums.append(atomic_numbers[fields[0].capitalize()])
+        xyz.append(list(map(printed_number, fields[1:])))
+    if not nums:
+        raise ValueError(role + "_empty_cartesian_frame")
+    return nums, xyz
+
+
 def endpoint_record(segment, role, *, path=None, irc_source=None):
     segment = without_credits(segment)
     if re.search(r"\bQM/?MM\b", segment, re.I):
@@ -242,7 +265,7 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
             raise ValueError(role + "_state_missing_or_mixed")
         state.append(int(values.pop()))
     frames = []
-    headers = list(re.finditer(r"(?im)^[ \t]*CARTESIAN COORDINATES \(ANGSTROEM\)[ \t\r]*$", segment))
+    headers = list(ANGSTROM_TABLE.finditer(segment))
     if role in ("forward", "reverse"):
         if _CONSTRAINTS.search(segment):
             raise ValueError(role + "_unconstrained_irc_required")
@@ -262,23 +285,8 @@ def endpoint_record(segment, role, *, path=None, irc_source=None):
         headers = list(dict.fromkeys((headers[0], evaluated, headers[-1])))
         evaluated_index = headers.index(evaluated)
     for i, header in enumerate(headers):
-        nums, xyz = [], []
         stop = headers[i + 1].start() if i + 1 < len(headers) else len(segment)
-        lines = _LINE.finditer(segment, header.end(), stop)
-        next(lines, None)
-        next(lines, None)
-        for match in lines:
-            line = match[0]
-            if not line.strip():
-                break
-            fields = line.split()
-            if len(fields) != 4:
-                raise ValueError(role + "_invalid_cartesian_row")
-            nums.append(atomic_numbers[fields[0].capitalize()])
-            xyz.append(list(map(printed_number, fields[1:])))
-        if not nums:
-            raise ValueError(role + "_empty_cartesian_frame")
-        frames.append((nums, xyz))
+        frames.append(printed_frame(segment, role, header.end(), stop))
     record = {"frames": frames, "state": state}
     if frames and (masses := _printed_masses(segment, frames[-1][0])) is not None:
         record["isotope_masses_amu"] = masses

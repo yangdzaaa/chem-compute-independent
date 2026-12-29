@@ -325,8 +325,46 @@ def render_gaussian_input(kind: str, arguments: JsonDict) -> RenderedInput:
     return RenderedInput(text="\n".join(lines).rstrip() + "\n\n", route=route, title=title)
 
 
+_OPT_OPTION = r"[a-z][\w-]*(?:=[+\-.\w]+)?"
+_OPT = re.compile(
+    rf"(?<!\S)opt\b(?:\s*=?\s*\((?P<group>{_OPT_OPTION}(?:\s*,\s*{_OPT_OPTION})*)\)"
+    rf"|\s*=\s*(?P<single>{_OPT_OPTION}))?(?=\s|$)", re.I,
+)
+
+
+def _opt_options(match: re.Match[str]) -> list[str]:
+    raw = match["group"] or match["single"]
+    return [part.strip() for part in raw.split(",")] if raw else []
+
+
+def optimization_restart_route(parent_route: str) -> str:
+    """G16 Opt / Restart requires the original Opt options and no other keywords."""
+    text = route_keywords(parent_route)
+    opts = list(_OPT.finditer(text))
+    if (len(opts) != 1 or len(re.findall(r"(?i)(?<!\S)opt\b", text)) != 1
+            or re.match(r"\s*[=(]", text[opts[0].end():])):
+        raise ValueError("original_optimization_options_unconfirmed")
+    options = _opt_options(opts[0])
+    if any(key.casefold() == "restart" for key in options):
+        raise ValueError("original_optimization_options_unconfirmed")
+    return "#p Opt=(" + ",".join([*options, "Restart"]) + ")" if options else "#p Opt=Restart"
+
+
+def _optimization_restart(route: str) -> bool:
+    request = re.sub(r"^#[pnt]?\s*", "", route_keywords(route).strip(), flags=re.I)
+    opt = _OPT.fullmatch(request)
+    return bool(opt and [key.casefold() for key in _opt_options(opt)].count("restart") == 1)
+
+
+def _mixed_opt_restart(route: str) -> bool:
+    return bool(re.search(r"(?i)\bopt\s*=?\s*(?:\([^()]*\b)?restart\b", route_keywords(route))
+                and not _optimization_restart(route))
+
+
 def _checkpoint_modes(route: str) -> set[str]:
     """Read all geometry options in one route, independent of their order."""
+    if "restart" in route.casefold() and _optimization_restart(route):
+        return {"allcheck"}
     return {
         mode.casefold().removesuffix("point")
         for group, single in re.findall(
@@ -371,7 +409,7 @@ def render_checkpoint_input(kind: str, arguments: JsonDict) -> RenderedInput:
     route = _optional_string(arguments.get("route"))
     if not route:
         if kind == "checkpoint_restart":
-            route = "#p Opt=Restart Geom=AllCheck Guess=Read"
+            route = "#p Opt=Restart"
         else:
             method = _optional_string(arguments.get("method"))
             basis = _optional_string(arguments.get("basis"))
@@ -379,6 +417,8 @@ def render_checkpoint_input(kind: str, arguments: JsonDict) -> RenderedInput:
                 raise ValueError("explicit_checkpoint_method_and_basis_or_route_required")
             keyword = "Freq" if kind == "checkpoint_freq" else "Pop=Full"
             route = f"#p {method}/{basis} {keyword} Geom=AllCheck Guess=Read"
+    if _mixed_opt_restart(route) or (kind != "checkpoint_restart" and _optimization_restart(route)):
+        raise ValueError("optimization_restart_requires_only_original_opt_options")
     mode = checkpoint_geometry_mode(route)
     if not mode or not route.startswith("#") or "\n" in route or "\r" in route:
         raise ValueError("single_gaussian_checkpoint_route_required")
@@ -475,11 +515,13 @@ def audit_route(arguments: JsonDict) -> JsonDict:
     warnings: list[str] = []
     if not normalized and not blockers:
         blockers.append("route_missing")
-    if "/" not in normalized and "gen" not in lower and "oniom" not in lower:
+    if "/" not in normalized and "gen" not in lower and "oniom" not in lower and not _optimization_restart(normalized):
         warnings.append("route_lacks_explicit_basis_separator")
     if not any(token in lower for token in ["opt", "freq", "sp", "irc", "td", "nmr", "epr"]):
         warnings.append("route_lacks_obvious_job_type")
     modes = _checkpoint_modes(normalized)
+    if _mixed_opt_restart(normalized):
+        blockers.append("optimization_restart_requires_only_original_opt_options")
     try:
         route_length_unit(normalized)
     except ValueError as exc:
@@ -574,6 +616,8 @@ def audit_input_text(arguments: JsonDict, *, kind: str = "input") -> JsonDict:
                 route_lines.append(route_keywords("\n".join(route_parts)))
                 break  # A title or later payload beginning with # is not a second route.
     modes = [_checkpoint_modes(route) for route in route_lines]
+    if any(_mixed_opt_restart(route) for route in route_lines):
+        blockers.append("optimization_restart_requires_only_original_opt_options")
     for route in route_lines:
         try:
             route_length_unit(route)
@@ -847,7 +891,7 @@ class GaussianLogScanner:
             or 0 < part["scf_energy_count"] < parsed["scf_energy_count"]
         ):
             parsed["spin_diagnostics"] = part["spin_diagnostics"]
-        if part["wavefunction_stability"].get("checked"):
+        if part["scf_energy_count"] or part["wavefunction_stability"].get("checked"):
             parsed["wavefunction_stability"] = part["wavefunction_stability"]
 
     def _current_result(self) -> JsonDict:
@@ -1489,21 +1533,20 @@ def infer_gaussian_job_type(lower_text: str) -> str | None:
 
 
 def parse_wavefunction_stability(lower_text: str) -> JsonDict:
-    stable_phrase = "wavefunction is stable under the perturbations considered" in lower_text
-    unstable_phrase = (
-        "wavefunction has an internal instability" in lower_text
-        or "wavefunction has an external instability" in lower_text
-        or "wavefunction is unstable" in lower_text
-    )
-    instability_type = None
-    if "internal instability" in lower_text:
-        instability_type = "internal"
-    elif "external instability" in lower_text:
-        instability_type = "external"
+    # Stable=Opt may reoptimize orbitals and repeat the stability test.
+    # Only the last assessment after the last SCF describes the final orbitals.
+    tail = lower_text.rpartition("scf done:")[2]
+    last = None
+    if "wavefunction" in tail:
+        for match in re.finditer(
+            r"(?m)^[ \t]*(?:the )?wavefunction (?:is (stable under the perturbations considered|unstable)"
+            r"|has an? (internal|external|[ru](?:hf|ks)\s*->\s*[ug](?:hf|ks)) instability)\b", tail,
+        ):
+            last = match
     return {
-        "checked": stable_phrase or unstable_phrase,
-        "stable": True if stable_phrase else False if unstable_phrase else None,
-        "instability_type": instability_type,
+        "checked": last is not None,
+        "stable": bool(last[1] and last[1].startswith("stable")) if last else None,
+        "instability_type": last[2] if last else None,
     }
 
 
@@ -1624,7 +1667,9 @@ def classify_error_text(text: str) -> JsonDict:
 
 
 def _failure_summary(parsed: JsonDict) -> JsonDict:
+    progress = parsed.get("family_evidence", {}).get("scan_progress")
     return {
+        **({"scan_progress": progress} if progress else {}),
         "failure_class": parsed["failure_class"],
         "markers": parsed["error_markers"],
         "last_entered_link": parsed["last_entered_link"],
@@ -1655,7 +1700,7 @@ def classify_failure(arguments: JsonDict) -> JsonDict:
 def diagnose_failure(arguments: JsonDict) -> JsonDict:
     classified = classify_failure(arguments)
     return boundary_payload(
-        {**classified, "diagnosis": [] if classified.get("blockers") else recovery_options(classified["failure_class"])},
+        {**classified, "diagnosis": [] if classified.get("blockers") else _observed_options(classified)},
         status="ok",
         scientific_gate_status="not_evaluated",
         side_effect_level="P0_readonly",
@@ -1676,11 +1721,17 @@ def recovery_plan(arguments: JsonDict) -> JsonDict:
         )
     blocked = bool(evidence.get("blockers"))
     return boundary_payload(
-        {**evidence, "options": [] if blocked else recovery_options(failure_class)},
+        {**evidence, "options": [] if blocked else _observed_options(evidence)},
         status="BLOCK" if blocked else "ok",
         scientific_gate_status="not_evaluated",
         side_effect_level="P0_readonly",
     )
+
+
+def _observed_options(evidence: JsonDict) -> list[JsonDict]:
+    if evidence.get("scan_progress") and evidence["failure_class"] == "opt_convergence":
+        return [{"rank": 1, "action": "verify_scan_point_and_checkpoint_before_restart", "route_patch": ""}]
+    return recovery_options(evidence["failure_class"])
 
 
 def recovery_options(failure_class: str) -> list[JsonDict]:
@@ -1696,7 +1747,7 @@ def recovery_options(failure_class: str) -> list[JsonDict]:
             {
                 "rank": 1,
                 "action": "continue_opt_from_checkpoint",
-                "route_patch": "geom=check guess=read opt=restart",
+                "route_patch": "",
             },
             {"rank": 2, "action": "increase_opt_cycles", "route_patch": "opt=(maxcycles=200)"},
         ],

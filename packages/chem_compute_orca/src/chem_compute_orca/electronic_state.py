@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import math
+import posixpath
 import re
 from collections.abc import Callable
-from itertools import pairwise
 from typing import Any
 
 from .electronic_methods import NORMAL_END, RUN_ERROR, echoed_methods
-from .irc import endpoint_record
+from .irc import ANGSTROM_TABLE, endpoint_record, printed_frame
 from .results import (
     OPTIMIZATION_CONVERGED,
     OPTIMIZATION_FAILURE,
@@ -25,6 +26,32 @@ from .results import (
 )
 
 _observe: Callable[[str, str], dict[str, Any]] = endpoint_record
+_SCF = re.compile(r"(?i)\bSCF CONVERGED AFTER\b")
+_FAILED = re.compile(r"(?i)\bSCF (?:(?:HAS )?NOT CONVERGED|DID NOT CONVERGE|FAILED)\b")
+
+
+def _scan_point_atoms(point: str) -> list[int] | None:
+    """A step's final electronic result must be supported inside that step."""
+    if OPTIMIZATION_CONVERGED not in point or SCAN_FAILURE.search(point) or _FAILED.search(point):
+        return None
+    records = list(final_energy_records(point))
+    if not records or records[-1][1] is None:
+        return None
+    tail = point[records[-2][0]:] if len(records) > 1 else point
+    markers = list(_SCF.finditer(tail))
+    if len(markers) != 1 or markers[0].start() >= tail.find("FINAL SINGLE POINT ENERGY"):
+        return None
+    stop = markers[0].start()
+    headers = list(ANGSTROM_TABLE.finditer(tail, 0, stop))
+    if not headers:
+        return None
+    try:
+        atoms, coords = printed_frame(tail, "scan", headers[-1].end(), stop)
+    except (KeyError, ValueError):
+        return None
+    if not all(math.isfinite(v) for row in coords for v in row):
+        return None
+    return atoms
 
 
 def _spin_table(tail: str) -> list[tuple[int, str, str]]:
@@ -60,8 +87,8 @@ def read_state(text: str, index: int | None) -> dict[str, Any]:
     energy = energies[-1][1] if energies else None
     # A previous cycle may have printed good spin data and then a failed final SCF.
     tail = current[energies[-2][0]:] if len(energies) > 1 else current
-    scf_markers = list(re.finditer(r"(?i)\bSCF CONVERGED AFTER\b", tail))
-    failed = bool(re.search(r"(?i)\bSCF (?:(?:HAS )?NOT CONVERGED|DID NOT CONVERGE|FAILED)\b", segment))
+    scf_markers = list(_SCF.finditer(tail))
+    failed = bool(_FAILED.search(segment))
     if failed:
         issues.append("scf_unconverged")
     elif energy is None or len(scf_markers) != 1 or scf_markers[0].start() >= tail.find("FINAL SINGLE POINT ENERGY"):
@@ -89,15 +116,63 @@ def read_state(text: str, index: int | None) -> dict[str, Any]:
     if re.search(r"(?im)^[ \t]*(?:\|\s*\d+>\s*)?%cpcm\b", segment):
         # A named solvent alone cannot identify custom dielectric/cavity overrides.
         issues.append("solvent_block_requires_review")
-    result = dict(segment=source, normal_termination=normal, energy_hartree=energy, route=route,
+    result: dict[str, Any] = dict(segment=source, normal_termination=normal, energy_hartree=energy, route=route,
                   scf_converged=False if failed else None if "scf_evidence_missing" in issues else True,
                   optimization_converged=False if "optimization_unconverged" in issues else True if optimized else None,
                   blockers=issues)
+    if steps:
+        contiguous = all(int(step[1]) == n for n, step in enumerate(steps, 1))
+        prefix = 0
+        atoms = None
+        for n, step in enumerate(steps, 1):
+            stop = steps[n].start() if n < len(steps) else len(segment)
+            ordered = _scan_point_atoms(segment[step.end():stop])
+            if int(step[1]) != n or not ordered:
+                break
+            if atoms is not None and atoms != ordered:
+                # With no atom map there is no defensible choice of which
+                # inventory belongs to the intended scan.
+                issues.append("scan_ordered_atoms_mismatch")
+                prefix = 0
+                break
+            atoms = ordered
+            prefix = n
+        result["scan_progress"] = {
+            "current_point": int(steps[-1][1]), "completed_prefix": prefix, "sequence_consistent": contiguous,
+        }
+        if len(steps) < 2 or not contiguous:
+            issues.append("scan_sequence_incomplete")
+        if prefix < len(steps):
+            issues.append("scan_point_convergence_unverified")
+        if "CARTESIAN COORDINATES (ANGSTROEM)" not in current or SCAN_FAILURE.search(current):
+            issues.append("scan_endpoint_unverified")
+        if not issues and prefix == len(steps):
+            result["scan_endpoint"] = {"point": int(steps[-1][1]), "energy_hartree": energy}
     if issues:
         return result
     restart = bool(re.search(r"(?i)\bMOREAD\b", route) or re.search(
         r"(?im)^[ \t]*(?:\|\s*\d+>\s*)?%moinp\b", segment,
     ))
+    # Bind only echoed input names, never derive a GBW name from an arbitrary
+    # local copy of an output file.
+    for directive, key in (("moinp", "restart_file"), ("base", "orbital_base")):
+        directives = re.findall(
+            rf'(?im)^[ \t]*(?:\|[ \t]*\d+>[ \t]*)?%{directive}\b([^\r\n]*)', segment,
+        )
+        if not directives:
+            continue
+        match = re.fullmatch(r'\s+"([^"]+)"\s*(?:#.*)?', directives[0])
+        if len(directives) != 1 or not match or not match[1].strip():
+            issues.append("orca_ambiguous_orbital_source")
+        else:
+            result[key] = match[1]
+    if "orbital_base" in result:
+        result["checkpoint"] = result.pop("orbital_base") + ".gbw"
+    elif len(inputs := re.findall(r"(?im)^[ \t]*NAME\s*=\s*(\S+)\.inp[ \t\r]*$", segment)) == 1:
+        result["checkpoint"] = inputs[0] + ".gbw"
+    if ("restart_file" in result and "checkpoint" in result
+            and posixpath.normpath(result["restart_file"]) == posixpath.normpath(result["checkpoint"])):
+        issues.append("orca_orbital_input_output_alias")
     record = _observe(segment, "boundary_observation")
     counts = set(re.findall(r"(?im)^[ \t]*Number of Electrons[^\r\n]*?\.\.+[ \t]*(\d+)[ \t\r]*$", segment))
     references = set(re.findall(r"(?im)^[ \t]*Hartree-Fock type\s+HFTyp\s+\.+\s+(\w+)", segment))
@@ -107,19 +182,6 @@ def read_state(text: str, index: int | None) -> dict[str, Any]:
         issues.append("reference_not_confirmed")
     elif next(iter(references)).upper() not in {"RHF", "UHF", "ROHF", "RKS", "UKS", "ROKS"}:
         issues.append("unsupported_reference")
-    if steps:
-        if len(steps) < 2 or any(int(step[1]) != n for n, step in enumerate(steps, 1)):
-            issues.append("scan_sequence_incomplete")
-        if "CARTESIAN COORDINATES (ANGSTROEM)" not in current or SCAN_FAILURE.search(current):
-            issues.append("scan_endpoint_unverified")
-        for step, following in pairwise(steps):
-            point = segment[step.end():following.start()]
-            records = list(final_energy_records(point))
-            if (OPTIMIZATION_CONVERGED not in point or SCAN_FAILURE.search(point)
-                    or not records or records[-1][1] is None):
-                issues.append("scan_point_convergence_unverified")
-                break
-        result["scan_endpoint"] = {"point": int(steps[-1][1]), "energy_hartree": energy}
     tail = tail[scf_markers[0].end():]
     modes = printed_vibrations(current[current.rfind(OPTIMIZATION_CONVERGED):] if optimized else current)
     frequency = modes["vibfreqs"] or re.search(r"(?i)\b(?:an|num)?freq\b", route)

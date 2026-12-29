@@ -29,6 +29,8 @@ def gaussian_check_chk(arguments: JsonDict) -> JsonDict:
     backend = optional_string(arguments.get("backend")) or "local"
     chk_path = str(arguments["chk_path"])
     if backend in {"remote", "ssh"}:
+        if any(key in arguments for key in ("expected", "segment_index", "log_path", "fchk_path")):
+            return _block("checkpoint_binding_requires_local_files")
         module = optional_string(arguments.get("module")) or "Gaussian/16.A03"
         command = "\n".join(
             [
@@ -50,7 +52,8 @@ def gaussian_check_chk(arguments: JsonDict) -> JsonDict:
             status="ok" if result.get("status") == "completed" else "BLOCK",
             side_effect_level="P3_remote_read",
         )
-    path = Path(chk_path).resolve()
+    workdir = Path(optional_string(arguments.get("workdir")) or ".").absolute()
+    path = workdir / chk_path
     if not path.is_file() or not path.stat().st_size:
         return _block(
             "missing_input",
@@ -60,13 +63,40 @@ def gaussian_check_chk(arguments: JsonDict) -> JsonDict:
                 **_developer_utility_boundary("chkchk"),
             },
         )
-    fchk_path = Path(str(arguments["fchk_path"])).resolve() if arguments.get("fchk_path") else None
-    log_path = Path(str(arguments["log_path"])).resolve() if arguments.get("log_path") else None
+    fchk_path = workdir / str(arguments["fchk_path"]) if arguments.get("fchk_path") else None
+    log_path = workdir / str(arguments["log_path"]) if arguments.get("log_path") else None
     fchk = checkpoint_sidecar_summary(fchk_path)
-    log = gaussian_log_sidecar_summary(log_path)
-    final_geometry = (
-        parse_fchk_final_geometry(fchk_path) if fchk_path and fchk_path.is_file() else {}
-    )
+    strict = "expected" in arguments or "segment_index" in arguments
+    binding: JsonDict = {"verified": False, "blockers": ["checkpoint_sidecars_required"]}
+    if fchk_path and fchk_path.is_file() and log_path and log_path.is_file():
+        from chem_compute_gaussian.checkpoint_binding import inspect_binding
+
+        try:
+            binding, final_geometry = inspect_binding(
+                path, fchk_path, log_path, segment_index=arguments.get("segment_index"),
+                expected=arguments.get("expected", {}),
+            )
+        except (OSError, ValueError, OverflowError) as exc:
+            reason = str(exc)
+            if strict or reason != "checkpoint_log_size_limit":
+                return _block(reason if reason.startswith("checkpoint_") else "checkpoint_binding_unreadable")
+            # A full identity join needs one bounded log snapshot. Preserve
+            # the original streaming summary for large, unpinned sidecars.
+            binding["blockers"] = [reason]
+            final_geometry = parse_fchk_final_geometry(fchk_path)
+    else:
+        final_geometry = parse_fchk_final_geometry(fchk_path) if fchk_path and fchk_path.is_file() else {}
+    if "segment" in binding:
+        log = {
+            **checkpoint_sidecar_summary(log_path), "normal_termination": binding["normal_termination"],
+            "segment": binding["segment"], "failure_class": binding["failure_class"],
+        }
+    elif "segment_index" in arguments:
+        log = {**checkpoint_sidecar_summary(log_path), "normal_termination": None}
+    else:
+        log = gaussian_log_sidecar_summary(log_path)
+    blockers = [issue for issue in binding["blockers"] if strict or issue.endswith("_mismatch")
+                or issue == "checkpoint_overwritten_by_later_segment"]
     return toolkit.boundary_payload(
         {
             "path": str(path),
@@ -74,6 +104,8 @@ def gaussian_check_chk(arguments: JsonDict) -> JsonDict:
             "chk": {"path": str(path), "exists": True, "size": path.stat().st_size},
             "fchk": fchk,
             "log": log,
+            "binding": binding,
+            "blockers": blockers,
             "consistency": {
                 "normal_termination": log.get("normal_termination"),
                 "fchk_available": fchk.get("exists"),
@@ -82,7 +114,7 @@ def gaussian_check_chk(arguments: JsonDict) -> JsonDict:
             "final_geometry": final_geometry,
             **_developer_utility_boundary("checkpoint_summary"),
         },
-        status="ok",
+        status="BLOCK" if blockers else "ok",
         side_effect_level="P0_readonly",
     )
 
@@ -205,7 +237,34 @@ def gaussian_restart_from_chk(arguments: JsonDict) -> JsonDict:
 def _checkpoint_render(arguments: JsonDict, job_keyword: str) -> JsonDict:
     kind = {"freq": "checkpoint_freq", "pop=full": "checkpoint_population", "restart": "checkpoint_restart"}[job_keyword]
     try:
-        return toolkit.write_gaussian_input(kind, arguments)
+        proof = arguments.get("checkpoint_evidence")
+        if proof is None:
+            return toolkit.write_gaussian_input(kind, arguments)
+        from chem_compute_gaussian.checkpoint_binding import check_continuation
+
+        old = arguments["old_checkpoint"]
+        if not toolkit.checkpoint_basename(old) or not toolkit.checkpoint_basename(arguments["checkpoint"]):
+            return _block("distinct_task_local_old_checkpoint_and_checkpoint_required")
+        # The router writes to a private staging directory. Gaussian resolves
+        # Link 0 basenames in its run directory, not in that temporary folder.
+        supplied = Path(proof["chk_path"]).absolute()
+        if old != supplied.name:
+            return _block("checkpoint_input_path_mismatch")
+        workdir = supplied.parent.resolve()
+        destination = workdir / arguments["checkpoint"]
+        if (destination.exists() or destination.is_symlink()
+                or destination.name.casefold() == Path(arguments["output_path"]).name.casefold()):
+            return _block("checkpoint_destination_not_fresh")
+        check = gaussian_check_chk(proof)
+        binding = check.get("binding") or {}
+        if not binding.get("verified") and not (job_keyword == "restart" and binding.get("restart_identity_verified")):
+            return _block("verified_parent_checkpoint_required", {"binding": binding, "issues": check["blockers"]})
+        if job_keyword == "restart" and binding.get("restart_identity_verified") and not arguments.get("route"):
+            arguments = {**arguments, "route": toolkit.optimization_restart_route(binding["route"])}
+        rendered = toolkit.render_checkpoint_input(kind, arguments)
+        check_continuation(binding, old, rendered.route, arguments)
+        return {**toolkit.write_gaussian_input(kind, arguments), "parent_binding": binding,
+                "checkpoint_workdir": str(workdir), "recheck_before_execution": True}
     except ValueError as exc:
         return _block(str(exc), {"kind": kind})
 

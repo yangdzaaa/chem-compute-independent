@@ -133,6 +133,7 @@ class FamilyEvidenceScanner:
         self._point: int | None = None
         self._expected: int | None = None
         self._scan_inventory_changed = False
+        self._point_gap = False
         self._completed: set[int] = set()
         self._failed: set[int] = set()
         self._tail = ""
@@ -254,6 +255,7 @@ class FamilyEvidenceScanner:
             step := re.search(r"on scan point\s+(\d+)\s+out of\s+(\d+)", line)
         ):
             point, expected = map(int, step.groups())
+            self._point_gap |= point != 1 if self._point is None else point not in (self._point, self._point + 1)
             self._scan_inventory_changed |= (
                 not 1 <= point <= expected or (self._expected is not None and expected != self._expected)
             )
@@ -278,13 +280,14 @@ class FamilyEvidenceScanner:
                 "points": [],
                 "malformed": offset is None,
             }
-            if optimized and self._scan_inventory_changed:
+            if optimized and (self._scan_inventory_changed or self._point_gap):
                 self._table["invalid_row"] = True
             self._segments.append(self._table)
             self._columns = []
             self._coordinate_rows = []
             self._point = self._expected = None
             self._scan_inventory_changed = False
+            self._point_gap = False
             self._convergence = self._completed - self._failed
             self._completed = set()
             self._failed.clear()
@@ -451,6 +454,16 @@ class FamilyEvidenceScanner:
                 and all(len(row["coordinates"]) == len(rows[0]["coordinates"]) for row in rows)
             )
             energies.extend(row["energy_hartree"] for row in rows)
+        if self._point is not None:
+            completed = self._completed - self._failed
+            prefix = 0
+            while prefix + 1 in completed:
+                prefix += 1
+            result["scan_progress"] = {
+                "current_point": self._point, "expected_points": self._expected,
+                "completed_prefix": prefix, "current_failed": self._point in self._failed,
+                "sequence_consistent": not self._point_gap and not self._scan_inventory_changed,
+            }
         result.update(
             scan_summary=bool(self._segments),
             scan_pending=self._point is not None,
