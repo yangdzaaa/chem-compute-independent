@@ -82,6 +82,30 @@ def suggest_compute_server(server: str) -> str | None:
     return None
 
 
+def _skill_binding() -> JsonDict:
+    """Locate guides belonging to this process, independent of cwd and user copies."""
+    deployment = RUNTIME_ROOT.parents[1]
+    shared = os.environ.get("CHEM_COMPUTE_SHARED_SKILLS_ROOT")
+    if shared and Path(shared).is_absolute():
+        root, kind = Path(shared), "shared"
+    elif (deployment / "install-manifest.json").is_file():
+        root, kind = deployment / "skills", "portable"
+    else:
+        root, kind = deployment / ".codex" / "skills", "source"
+    # Shared guides can change during a session. Do not cache or traverse assets.
+    try:
+        names = sorted(
+            child.name for child in root.iterdir()
+            if not child.name.startswith(".") and (child / "SKILL.md").is_file()
+        )
+    except OSError:
+        names = []
+    return {
+        "kind": kind, "root": str(root), "status": "available" if names else "unavailable",
+        "names": names[:32], "truncated": len(names) > 32,
+    }
+
+
 def chem_compute_list_servers(arguments: JsonDict) -> JsonDict:
     servers = compute_domain_servers()
     metadata = {
@@ -98,7 +122,7 @@ def chem_compute_list_servers(arguments: JsonDict) -> JsonDict:
         "router_server": "chem-compute",
         "router_only": True,
         **(
-            {"shared_metadata": metadata}
+            {"shared_metadata": metadata, "skill_binding": _skill_binding()}
             if arguments.get("compact") is True
             else {"server_metadata": {server: metadata.copy() for server in servers}}
         ),

@@ -103,8 +103,12 @@ async def catalog(session):
     assert tools.nextCursor is None, "unexpected pagination for public tools/list"
     first_list = perf_counter()
     public = {tool.name: tool.model_dump(mode="json") for tool in tools.tools}
+    assert len(public) == len(tools.tools), "duplicate public tool"
     domains = await call(session, "chem_compute_list_servers", {}, metrics=metrics)
     assert domains["status"] == "ok" and domains["servers"]
+    assert domains["server_version"] == init.serverInfo.version, "handshake and router versions differ"
+    assert len(set(domains["servers"])) == len(domains["servers"]) == domains["server_count"]
+    assert "compute" not in domains["servers"]
     rows = {}
     for server in ["compute", *domains["servers"]]:
         params = {"server": server, "detail": "full", "limit": 32, "text_mode": "summary"}
@@ -112,17 +116,28 @@ async def catalog(session):
         while params:
             current = await call(session, DISCOVER, params, text_full=False, metrics=metrics)
             assert current["status"] == "ok", (params, current.get("error"))
+            assert current["server"] == server and current["offset"] == len(combined), params
+            assert current["tool_count"] == len(current["tools"]), params
+            if "catalog_version" in params:
+                assert current["catalog_version"] == params["catalog_version"], params
             for item in current["tools"]:
                 name = item["canonical_name"]
+                assert item["server"] == server and item["name"] == name, (server, name)
                 assert name not in combined, (server, name)
                 assert {"inputSchema", "outputSchema", "defaults", "examples",
                         "compatibility_aliases", "schema_version"} <= item.keys(), (server, name)
                 # Tokens intentionally bind a deployment's absolute scope and runtime identity.
                 combined[name] = {key: value for key, value in item.items() if key != "schema_version"}
             cursor = current.get("next_call")
+            if cursor:
+                assert cursor["tool"] == DISCOVER and current["tools"], (server, cursor)
+                follow = cursor["arguments"]
+                assert follow["offset"] == len(combined) and follow["server"] == server, follow
+                assert follow["catalog_version"] == current["catalog_version"], follow
             params = {**cursor["arguments"], "text_mode": "summary"} if cursor else None
         assert len(combined) == current["available_tool_count"], server
         rows[server] = combined
+    assert rows["compute"].keys() == public.keys(), rows["compute"].keys() ^ public.keys()
     snapshot = {
         "identity": init.model_dump(mode="json"),
         "public": public, "domains": domains, "rows": rows,
@@ -306,21 +321,52 @@ def _skill_snapshot(root, helpers):
     # Share text only between the marker and link checks in this single scan.
     from functools import cache
 
-    read = cache(_markdown)
+    import yaml
+
+    documents = {}
+
+    @cache
+    def read(path):
+        text = _markdown(path)
+        relative = path.relative_to(root)
+        entry = len(relative.parts) == 2 and relative.name == "SKILL.md"
+        reference = relative.parts[1:2] == ("references",)
+        if entry and text.startswith("---\n"):
+            front, separator, _ = text[4:].partition("\n---\n")
+            assert separator, f"{relative.as_posix()}: unclosed Skill header"
+            header = yaml.safe_load(front)
+            assert isinstance(header, dict) and header.get("name") == relative.parts[0], (
+                f"{relative.as_posix()}: Skill name differs from directory"
+            )
+            assert isinstance(header.get("description"), str) and header["description"].strip(), (
+                f"{relative.as_posix()}: missing Skill description"
+            )
+        if entry or reference:
+            documents[relative.as_posix()] = hashlib.sha256(text.encode()).hexdigest()
+        return text
+
     examples = helpers.skill_example_inventory(root, read)
-    return examples, skill_links(root, read)
+    links = skill_links(root, read)
+    for document in documents:
+        assert document.split("/", 1)[0] + "/SKILL.md" in documents, f"orphan Skill reference: {document}"
+    return examples, links, documents
 
 
 def skill_bindings(snapshot, source_root, installed_root, helpers):
     from jsonschema.validators import validator_for
 
     source_root, installed_root = source_root.resolve(), installed_root.resolve()
-    source, links = _skill_snapshot(source_root, helpers)
+    source, links, documents = _skill_snapshot(source_root, helpers)
     installed = source
     if installed_root != source_root:
-        installed, installed_links = _skill_snapshot(installed_root, helpers)
-        assert links == installed_links
-    assert source and list(source) == list(installed)
+        installed, installed_links, installed_docs = _skill_snapshot(installed_root, helpers)
+        changed = sorted(
+            path for path in documents.keys() | installed_docs.keys()
+            if documents.get(path) != installed_docs.get(path)
+        )
+        assert not changed, f"Skill document mismatch ({len(changed)}): {changed[:5]}"
+        assert links == installed_links, f"Skill link differences: {sorted(links ^ installed_links)[:5]}"
+    assert source and source.keys() == installed.keys(), "missing or mismatched Skill examples"
     rows = snapshot["rows"]
     validators = {}
 
@@ -378,7 +424,28 @@ def skill_bindings(snapshot, source_root, installed_root, helpers):
                 f"{getattr(exc, 'message', exc)}"
             )
     assert not failures, "\n".join(failures)
-    return {"examples": len(source), "templates_bound": bound_count}
+    return {
+        "examples": len(source), "templates_bound": bound_count,
+        "documents": len(documents), "documents_sha256": hashlib.sha256(encoded(documents)).hexdigest(),
+        "schema_validated": len(source), "execution": "not_checked",
+    }
+
+
+async def exercise_skill_discovery(session, helpers, skill_root, kind, version, *, metrics=None):
+    """Check the active process before reading examples, even with stale host skills."""
+    request = helpers.skill_example(
+        "chem-real-compute-orchestration", "chem_compute_list_servers",
+        case="active_guides", skills_root=skill_root,
+    )
+    assert request == {"compact": True}
+    guides = await call(session, "chem_compute_list_servers", request, metrics=metrics)
+    assert guides["status"] == "ok" and guides["server_version"] == version
+    binding = guides["skill_binding"]
+    assert binding["kind"] == kind and binding["status"] == "available", binding
+    assert Path(binding["root"]).resolve(strict=True) == skill_root.resolve(strict=True), binding
+    available = sorted(path.parent.name for path in skill_root.glob("*/SKILL.md") if not path.parent.name.startswith("."))
+    assert binding["names"] == available[:32] and binding["truncated"] == (len(available) > 32)
+    return binding
 
 
 async def exercise_read_only(session, helpers, skill_root, project, *, source_version=None):
@@ -859,6 +926,9 @@ async def smoke(base: Path):
     )
     async with stdio_client(source_params) as streams, ClientSession(*streams) as session:
         source_catalog, source_metrics = await catalog(session)
+        await exercise_skill_discovery(
+            session, helpers, source_skills, "source", source_catalog["domains"]["server_version"],
+        )
         _, source_version, _ = await exercise_read_only(session, helpers, source_skills, project)
         source_force = await exercise_status_and_batch(session, helpers, source_skills, source_catalog, project)
         source_windows = await exercise_kinetics(session, helpers, source_skills, source_catalog)
@@ -876,6 +946,9 @@ async def smoke(base: Path):
     )
     async with stdio_client(params) as streams, ClientSession(*streams) as session:
         installed_catalog, installed_metrics = await catalog(session)
+        await exercise_skill_discovery(
+            session, helpers, installed_skills, "portable", installed_catalog["domains"]["server_version"],
+        )
         assert_same_catalog(source_catalog, installed_catalog)
         assert installed_catalog["identity"]["serverInfo"]["version"].endswith(
             "+sha256." + expected_runtime[:12]
