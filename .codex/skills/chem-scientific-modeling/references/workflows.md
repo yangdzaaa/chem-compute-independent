@@ -248,3 +248,49 @@
 ```
 
 `structure_check_clashes`、`structure_check_bond_lengths` 与 `structure_check_connectivity` 可用同一路径和格式。检查原子对数、最短距离和最小镜像标记。接触和按共价半径推测的连接关系无法确定键级或质子化。重排到 XYZ 的 `structure_align_atom_order` 仅接受两份普通单帧 XYZ，周期结构保留原生格式。
+
+## 记录选帧、原子映射与化学组装
+
+路径替换为已有输入和未占用的输出。通过 `chem_compute_call_tool` 读取 `result`。记录和原子行均从 0 开始，`frame=-1` 取末条。只选一帧时多记录文件必须指定 `frame`，检查返回的 `frame_index` 和 `frame_count`。追加整段轨迹用 `append_input_paths`，与选帧互斥。
+
+```json mcp=structure_check_connectivity case=graph_record
+{"server":"structure","tool":"structure_check_connectivity","arguments":{"structure_path":"/project/ligand.sdf","frame":0}}
+```
+
+SDF/MOL 的 `identity_record.scope=declared_molecular_graph` 使用 RDKit 解析的图，包括芳香性、键方向、同位素、显式氢及形式电荷。核对 `candidate_bonds`、`source_atom_mapping`、`donor_idx0` 和 `spin_multiplicity`。供体来自逗号分隔的零基 SD 字段，缺供体或多重度时返回空值。二维图只能用来检查连接。普通 XYZ、ExtXYZ 和 POSCAR 的距离近邻不能确认化学键。ExtXYZ 看 `periodic_boundary.pbc` 和 `move_mask_cartesian`，POSCAR 看 `move_mask_direct`，真值表示允许移动。
+
+```json mcp=structure_convert_with_ase case=graph_carrier
+{"server":"structure","tool":"structure_convert_with_ase","arguments":{"input_path":"/project/ligand.sdf","frame":0,"output_path":"/project/ligand.extxyz","output_format":"extxyz"}}
+```
+
+```json mcp=structure_convert_with_ase case=graph_restore
+{"server":"structure","tool":"structure_convert_with_ase","arguments":{"input_path":"/project/ligand.extxyz","output_path":"/project/restored.sdf","output_format":"sdf"}}
+```
+
+ExtXYZ 头包含选中记录的完整 SD 内容，包括原有属性。只在可共享相同数据的范围内传递。检查 `sd_record_sha256` 与恢复文件的 `output_sha256` 一致。坐标、顺序、约束或记录不匹配时保留原件，改用对应真实新几何的分子记录。普通 XYZ 不能恢复键级。
+
+用 `structure_conformer_search` 或 `structure_mmff_optimize` 处理多记录 SDF 也要选帧。普通 XYZ 要提供显式氢顺序匹配的 SMILES。收到 `candidate_connectivity_changed` 或 `candidate_stereochemistry_changed` 时核对行号、距离和手性，距离判据不适用时用含真实键表的 SDF。保存为 SDF，核对 `output_to_source`，补加的 H 没有原始行号。构象优化不会沿用原记录的能量。
+
+```json mcp=structure_conformer_search case=selected_conformer
+{"server":"structure","tool":"structure_conformer_search","arguments":{"input_path":"/project/ensemble.sdf","frame":1,"num_conformers":2,"output_path":"/project/conformer.sdf"}}
+```
+
+按 `conformer_count` 核对 `conformers` 的实际返回条数，只在同一力场的收敛记录中比较能量。最低值应对应 `selected_conformer_id`。请求数是嵌入上限，力场排序不代表量子化学资格。ExtXYZ 必须包含元素及三列真实位置，不能用速度代替坐标。追加时各帧元素、周期性和已提供的原子 ID 顺序应相同。
+
+```json mcp=structure_convert_with_ase case=species_blocks
+{"server":"structure","tool":"structure_convert_with_ase","arguments":{"input_path":"/project/support.extxyz","output_path":"/project/POSCAR","output_format":"vasp","frame":0}}
+```
+
+XYZ 或 ExtXYZ 转 VASP 按元素首次出现的顺序稳定分组。保存 `atom_mapping`，用 `source_to_output` 更新位点与冻结行，用 `output_to_source` 回查母结构。按 `potcar_order` 和 `counts` 重建并核对 POTCAR、逐元素参数和逐行 MAGMOM。此转换不生成赝势。VASP 强制三维周期，核对真空、镜像接触和约束读回。同元素使用多个不同赝势时保留原生 VASP 块。
+
+```json mcp=structure_build_reaction_complex case=donor_metal
+{"server":"structure","tool":"structure_build_reaction_complex","arguments":{"fragment_paths":["/project/ligand.sdf"],"assembly":{"frames":[0],"coordination":{"metal":"Fe","formal_charge":2,"position_angstrom":"donor_centroid"}},"output_path":"/project/complex.sdf"}}
+```
+
+单个三维配体可显式给 `coordination.donor_idx0`，也可沿用 SD 声明。金属位置可给 Å 三元组或明确请求供体几何中心。检查新金属的 `metal_index`、所有供体指向金属的 DATIVE 键和配位距离。输出为未优化 V3000 结构，不能由配体多重度推断金属自旋。
+
+```json mcp=structure_build_reaction_complex case=close_ring
+{"server":"structure","tool":"structure_build_reaction_complex","arguments":{"fragment_paths":["/project/precursor.sdf"],"assembly":{"reaction_smarts":"[O-:1]-[C:2]-[C:3]-[Br:4]>>[O+0:1]1-[C:2]-[C:3]-1.[Br-:4]","max_matches":64},"output_path":"/project/rings.sdf"}}
+```
+
+成环示例输入为 `[O-]CCBr`，输出包含环氧乙烷与溴离子。模板两侧每个原子都要有唯一且守恒的映射号，反应物顺序与 `fragment_paths` 一致。逐条检查元素、同位素、总氢数和总电荷，变更质子数或电子数时需重新配平。每个候选对应一条二维 SD 记录，`output_to_source` 给出片段号及行号，新增金属为空值。`candidate_id` 标识忽略映射号后的异构分子图，不区分同图不同构象。核对 `equivalent_mappings`、`unassigned_stereo_count` 和 `rejected_matches`。若 `enumeration_complete=false`，仅检查了部分匹配。未指明的立体中心需要另行指定，不能声称已经遍历全部异构体。

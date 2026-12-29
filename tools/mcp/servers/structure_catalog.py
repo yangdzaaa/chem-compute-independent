@@ -8,6 +8,50 @@ from chem_mcp_shared import JsonDict, ToolSpec, object_schema
 
 from servers.adsorption_policy_schema import adsorption_policy_schema_properties
 
+_FRAME = {
+    "type": "integer",
+    "description": "Required for multiple records. Zero-based, negative from end.",
+}
+
+_ASSEMBLY = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "frames": {"type": "array", "items": _FRAME},
+        "reaction_smarts": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Fully mapped, balanced reaction SMARTS. Include all coproducts.",
+        },
+        "max_matches": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 64},
+        "coordination": object_schema(
+            {
+                "metal": {"type": "string", "pattern": "^[A-Z][a-z]?$"},
+                "formal_charge": {"type": "integer"},
+                "position_angstrom": {
+                    "oneOf": [
+                        {"const": "donor_centroid"},
+                        {
+                            "type": "array",
+                            "items": {"type": "number"},
+                            "minItems": 3,
+                            "maxItems": 3,
+                        },
+                    ]
+                },
+                "donor_idx0": {
+                    "type": "array",
+                    "items": {"type": "integer", "minimum": 0},
+                    "minItems": 1,
+                    "uniqueItems": True,
+                },
+            },
+            required=["metal", "formal_charge", "position_angstrom"],
+        ),
+    },
+    "oneOf": [{"required": ["reaction_smarts"]}, {"required": ["coordination"]}],
+}
+
 
 def _clearance_properties() -> JsonDict:
     return {
@@ -307,6 +351,8 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
             name="structure_convert_with_ase",
             description=(
                 "Convert structures, select one frame, or concatenate trajectories using ASE. "
+                "For SDF/MOL use ExtXYZ to carry the complete selected SD record. Restore SDF only from unchanged records. "
+                "XYZ/ExtXYZ to POSCAR groups elements by first appearance. Use atom_mapping for indices and POTCAR order. "
                 "VASP Selective dynamics requires three explicit uppercase T/F flags per atom. "
                 "Constrained frames require verified VASP, ExtXYZ or ASE traj readback. "
                 "For incompatible component bases retain the source or use traj. "
@@ -325,10 +371,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                     "output_path": {"type": "string"},
                     "input_format": {"type": "string"},
                     "output_format": {"type": "string"},
-                    "frame": {
-                        "type": "integer",
-                        "description": "Zero-based frame index. Negative indices count from the end. Default is the last frame.",
-                    },
+                    "frame": _FRAME,
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600},
                 },
                 required=["input_path", "output_path"],
@@ -783,6 +826,7 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
                     "smiles": {"type": "string"},
                     "input_path": {"type": "string"},
                     "output_path": {"type": "string"},
+                    "frame": _FRAME,
                     "num_conformers": {"type": "integer", "minimum": 1, "maximum": 200},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 1200},
                 },
@@ -797,6 +841,7 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
                 {
                     "input_path": {"type": "string"},
                     "smiles": {"type": "string"},
+                    "frame": _FRAME,
                     "output_path": {"type": "string"},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600},
                 },
@@ -806,11 +851,12 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_check_bond_lengths",
-            description="Check distance-derived candidate bonds in one plain XYZ frame or periodic POSCAR/CONTCAR using minimum images.",
+            description="Check declared 3D SDF/MOL bonds or infer neighbours from XYZ, ExtXYZ or POSCAR/CONTCAR using per-axis minimum images.",
             input_schema=object_schema(
                 {
                     "structure_path": {"type": "string"},
                     "input_format": {"type": "string"},
+                    "frame": _FRAME,
                     "min_bond_length": {"type": "number"},
                     "max_bond_length": {"type": "number"},
                 },
@@ -820,11 +866,12 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_check_clashes",
-            description="Check all distinct atom pairs for short contacts in one plain XYZ frame or periodic POSCAR/CONTCAR.",
+            description="Check distinct atom pairs for short contacts in one XYZ, ExtXYZ, 3D SDF/MOL or POSCAR/CONTCAR record.",
             input_schema=object_schema(
                 {
                     "structure_path": {"type": "string"},
                     "input_format": {"type": "string"},
+                    "frame": _FRAME,
                     "min_distance": {"type": "number"},
                 },
                 required=["structure_path"],
@@ -834,12 +881,12 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="structure_check_connectivity",
             description=(
-                "For XYZ and POSCAR/CONTCAR, return distance-derived connectivity candidates "
+                "Return declared SDF/MOL bonds or XYZ, ExtXYZ and POSCAR/CONTCAR distance-derived candidates "
                 "and connected components. "
                 "This does not establish chemical identity, charge, spin, tautomer, or a name."
             ),
             input_schema=object_schema(
-                {"structure_path": {"type": "string"}, "input_format": {"type": "string"}},
+                {"structure_path": {"type": "string"}, "input_format": {"type": "string"}, "frame": _FRAME},
                 required=["structure_path"],
             ),
             handler=_handlers["structure_check_connectivity"],
@@ -932,10 +979,11 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_build_reaction_complex",
-            description="Build a translated complex, or use periodic_search for a two-fragment rigid search and optional lateral expansion. The periodic route writes a new VASP geometry only if a sampled pose passes.",
+            description="Translate XYZ fragments, use periodic_search for a two-fragment rigid search, or use assembly for balanced reaction SMARTS or declared coordination from SDF/MOL to new SDF. No energetic qualification.",
             input_schema=object_schema(
                 {
                     "fragment_paths": {"type": "array", "items": {"type": "string"}},
+                    "assembly": _ASSEMBLY,
                     "separation": {"type": "number"},
                     "periodic_search":{"type":"object","description":"slab_path (VASP), site_depth_A, axes [[anchor,tip],[anchor,tip]] (zero-based), heights_A, tilt_deg, seed, budget per cell, minimum_A {fragment,image,surface,vacuum}, optional jitter_A, jitter_start and repeat [nx,ny,1]."},
                     "output_path": {"type": "string"},

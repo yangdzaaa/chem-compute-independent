@@ -5,6 +5,8 @@ These are initial molecular geometries, not quantum-chemical acceptance checks.
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import math
 import sys
@@ -39,42 +41,73 @@ def boundary(payload: dict[str, Any], *, status: str = "ok") -> dict[str, Any]:
     }
 
 
-def load_molecule(args: dict[str, Any]) -> Any:
+def load_molecule(args: dict[str, Any], *, source_info: dict[str, Any] | None = None) -> Any:
+    from chem_compute_core.project_structure_io import read_sd_record, read_xyz_record, sd_identity
     from rdkit import Chem
 
     source = args.get("input_path")
     if not source:
+        if "frame" in args:
+            raise PreparationError("frame_requires_input_path")
         mol = Chem.MolFromSmiles(args.get("smiles") or "")
         if mol is None or not mol.GetNumAtoms():
             raise PreparationError("invalid_smiles")
         return Chem.AddHs(mol)
     path = Path(source)
+    content = path.read_bytes()
+    frame = args.get("frame")
+    if source_info is not None:
+        source_info["source_sha256"] = hashlib.sha256(content).hexdigest()
     if path.suffix.lower() == ".xyz":
+        from chem_compute_core.molecular_candidates import check_xyz_graph
+
         if not args.get("smiles"):
             raise PreparationError("xyz_topology_required")
         mol = load_molecule({"smiles": args["smiles"]})
-        xyz = Chem.MolFromXYZFile(str(path))
-        if xyz is None:
-            raise PreparationError("invalid_xyz")
-        if [a.GetSymbol() for a in xyz.GetAtoms()] != [a.GetSymbol() for a in mol.GetAtoms()]:
+        try:
+            xyz, info = read_xyz_record(content, frame)
+        except ValueError as exc:
+            raise PreparationError(str(exc)) from exc
+        if xyz.pbc.any() or xyz.constraints or "declared_bonds" in info:
+            raise PreparationError("plain_unconstrained_xyz_required")
+        if xyz.get_chemical_symbols() != [a.GetSymbol() for a in mol.GetAtoms()]:
             raise PreparationError("xyz_smiles_atom_sequence_mismatch")
-        mol.AddConformer(xyz.GetConformer(), assignId=True)
+        conformer = Chem.Conformer(len(xyz))
+        for i, point in enumerate(xyz.positions):
+            conformer.SetAtomPosition(i, point.tolist())
+        mol.AddConformer(conformer, assignId=True)
+        if "charge" in info and info["charge"]["value"] != Chem.GetFormalCharge(mol):
+            raise PreparationError("candidate_electronic_state_mismatch")
+        if "spin_multiplicity" in info:
+            mol.SetProp("multiplicity", str(info["spin_multiplicity"]["value"]))
+        try:
+            check_xyz_graph(mol)
+        except ValueError as exc:
+            raise PreparationError(str(exc)) from exc
+        if source_info is not None:
+            source_info.update(
+                source_frame=info["frame_index"], output_to_source=list(range(len(xyz)))
+            )
         return mol
     if args.get("smiles"):
         raise PreparationError("ambiguous_input_and_smiles")
-    if path.suffix.lower() == ".mol":
-        mol = Chem.MolFromMolFile(str(path), removeHs=False)
-    elif path.suffix.lower() == ".sdf":
-        records = iter(Chem.SDMolSupplier(str(path), removeHs=False))
-        mol = next(records, None)
-        end = object()
-        if next(records, end) is not end:
-            raise PreparationError("single_molecule_input_required")
-    else:
+    if path.suffix.lower() not in {".mol", ".sdf"}:
         raise PreparationError("unsupported_molecular_input_format")
-    if mol is None or not mol.GetNumAtoms() or not mol.GetNumConformers():
-        raise PreparationError("invalid_molecular_geometry")
-    return Chem.AddHs(mol, addCoords=True)
+    try:
+        mol, _, index, _ = read_sd_record(content, frame)
+        graph = sd_identity(mol)
+    except ValueError as exc:
+        raise PreparationError(str(exc)) from exc
+    result = Chem.AddHs(mol, addCoords=True)
+    if source_info is not None:
+        count = mol.GetNumAtoms()
+        source_info.update(
+            source_frame=index,
+            donor_idx0=graph["donor_idx0"],
+            spin_multiplicity=graph["spin_multiplicity"]["value"],
+            output_to_source=[*range(count), *([None] * (result.GetNumAtoms() - count))],
+        )
+    return result
 
 
 def optimize_conformers(mol: Any, conf_ids: list[int]) -> tuple[str, list[dict[str, Any]]]:
@@ -125,7 +158,7 @@ def prepare_molecule(action: str, args: dict[str, Any]) -> dict[str, Any]:
     if fmt not in {"xyz", "mol", "sdf"}:
         raise PreparationError("unsupported_molecular_output_format")
     args = dict(args)
-    identity = {}
+    identity: dict[str, Any] = {}
     if action == "from_pubchem":
         import pubchempy as pcp
 
@@ -145,7 +178,7 @@ def prepare_molecule(action: str, args: dict[str, Any]) -> dict[str, Any]:
     optimize = args.get("optimize", embed)
     if not embed and optimize:
         raise PreparationError("three_dimensional_embedding_required_for_optimization")
-    mol = load_molecule(args)
+    mol = load_molecule(args, source_info=identity)
     if args.get("input_path") and action == "mmff_optimize":
         if not mol.GetConformer().Is3D():
             raise PreparationError("three_dimensional_input_required")
@@ -197,12 +230,42 @@ def prepare_molecule(action: str, args: dict[str, Any]) -> dict[str, Any]:
         if fmt == "xyz"
         else Chem.MolToMolBlock(mol, confId=selected)
     )
+    identity["canonical_smiles"] = Chem.MolToSmiles(Chem.RemoveHs(mol), isomericSmiles=True)
     if fmt == "sdf":
-        text += "$$$$\n"
-    # Serialize completely before attempting an exclusive creation.
-    from chem_compute_core.file_output import write_new_text
+        from chem_compute_core.project_structure_io import read_sd_record
 
-    write_new_text(output, text)
+        # Preserve declared atom references, never carry over an old geometry's energy.
+        fields = [
+            name
+            for name in mol.GetPropNames()
+            if name in {"charge", "multiplicity"} or name.endswith("_idx0")
+        ]
+        if "source_sha256" in identity:
+            for name in ("source_sha256", "source_frame", "output_to_source"):
+                mol.SetProp(
+                    name,
+                    str(identity[name])
+                    if name != "output_to_source"
+                    else json.dumps(identity[name]),
+                )
+                fields.append(name)
+        buf = io.StringIO()
+        with Chem.SDWriter(buf) as writer:
+            writer.SetProps(fields)
+            writer.write(mol, confId=selected)
+        text = buf.getvalue()
+        check = read_sd_record(text.encode())[0]
+        if (
+            check.GetNumAtoms() != mol.GetNumAtoms()
+            or check.GetNumBonds() != mol.GetNumBonds()
+            or not check.HasSubstructMatch(mol, useChirality=True)
+        ):
+            raise PreparationError("conformer_graph_round_trip_mismatch")
+    # Serialize completely before attempting an exclusive creation.
+    from chem_compute_core.file_output import publish_new_bytes
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    publish_new_bytes(output, text.encode())
     warnings = ["some_conformers_failed"] if any(not r["converged"] for r in results) else []
     components = len(Chem.GetMolFrags(mol))
     if components > 1:
@@ -294,4 +357,9 @@ def run_request(action: str, args: dict[str, Any]) -> dict[str, Any]:
 
 if __name__ == "__main__":
     request = json.loads(sys.argv[1])
-    print(json.dumps(run_request(request["action"], request["arguments"]), allow_nan=False))
+    response = json.dumps(run_request(request["action"], request["arguments"]), allow_nan=False)
+    if len(sys.argv) == 3:
+        with Path(sys.argv[2]).open("x", encoding="utf-8") as handle:
+            handle.write(response)
+    else:
+        print(response)

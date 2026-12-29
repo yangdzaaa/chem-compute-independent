@@ -81,6 +81,15 @@ def ase_with_core() -> str:
 
 
 def structure_convert_with_ase(arguments: JsonDict, *, process_executor) -> JsonDict:
+    with tempfile.TemporaryDirectory(prefix="ase-map-") as scratch:
+        receipt = Path(scratch) / "conversion.json"
+        result = _convert(arguments, process_executor, receipt)
+        if result["status"] == "completed" and receipt.is_file():
+            result.update(json.loads(receipt.read_text(encoding="utf-8")))
+        return result
+
+
+def _convert(arguments: JsonDict, process_executor, receipt: Path) -> JsonDict:
     if arguments.get("append_input_paths") and "frame" in arguments:
         raise ValueError("trajectory_append_and_single_frame_are_mutually_exclusive")
     # Source and portable MCP workers can have different import roots. Reuse
@@ -93,8 +102,14 @@ def structure_convert_with_ase(arguments: JsonDict, *, process_executor) -> Json
         + """
 from ase.io import iread, read
 from ase.io.formats import filetype, get_compression, open_with_compression
-input_path, output_path, input_format, output_format, frame = sys.argv[1:6]
-append_paths = sys.argv[6:]
+import json
+from hashlib import sha256
+from chem_compute_core.project_structure_io import bound_sd_record, read_xyz_record, sd_atoms, xyz_frame_offsets
+input_path, output_path, input_format, output_format, frame, receipt = sys.argv[1:7]
+append_paths = sys.argv[7:]
+report = {}
+source_sd = None
+output_type = output_format or filetype(str(Path(output_path).absolute()), read=False)
 def checked_format(source):
     fmt = input_format or filetype(source)
     if fmt == "vasp":
@@ -106,32 +121,88 @@ def checked_format(source):
         with open_with_compression(source, "rb") as stream:
             validate_vasp_selective_flags(stream)
     return fmt
+def snapshots(source):
+    fmt = checked_format(source)
+    if fmt in {"sdf","mol"}:
+        raise ValueError("trajectory_target_or_source_not_supported")
+    if fmt in {"xyz","extxyz"}:
+        with open_with_compression(source,"rb") as stream:
+            data = stream.read()
+        for start,end in xyz_frame_offsets(data):
+            image,meta = read_xyz_record(data[start:end],0)
+            if "declared_bonds" in meta:
+                raise ValueError("append_requires_unbound_trajectory")
+            yield image
+    else:
+        yield from iread(source,index=":",format=fmt)
 if append_paths:
+    if output_type in {"vasp","sdf","mol"} or checked_format(input_path) in {"sdf","mol"}:
+        raise ValueError("trajectory_target_or_source_not_supported")
     atoms = []
     identity = None
     for source in [input_path, *append_paths]:
-        for snapshot in iread(source, index=":", format=checked_format(source)):
+        count = 0
+        for snapshot in snapshots(source):
+            count += 1
             require_ordered_ase_sites(snapshot)
-            signature = (tuple(snapshot.numbers), tuple(snapshot.pbc))
+            signature = (tuple(snapshot.numbers), tuple(snapshot.pbc),tuple(snapshot.arrays.get("atom_id",())))
             if identity is not None and identity != signature:
                 raise ValueError("trajectory_atoms_or_periodicity_changed")
             identity = signature
             atoms.append(snapshot)
             if len(atoms) > 10000:
                 raise ValueError("trajectory_frame_limit_exceeded")
+        if not count:
+            raise ValueError("trajectory_has_no_frames")
     if not atoms:
         raise ValueError("trajectory_has_no_frames")
 else:
-    atoms = read(input_path, format=checked_format(input_path), index=int(frame) if frame else None)
+    fmt = checked_format(input_path)
+    selected = int(frame) if frame else None
+    if fmt in {"sdf","mol","xyz","extxyz"}:
+        with open_with_compression(input_path,"rb") as source:
+            content = source.read()
+        reader = sd_atoms if fmt in {"sdf","mol"} else read_xyz_record
+        atoms, metadata = reader(content, selected)
+        report.update(source_sha256=sha256(content).hexdigest(),
+                      frame_index=metadata["frame_index"], frame_count=metadata["frame_count"])
+        source_sd = bound_sd_record(atoms)
+        if source_sd:
+            if output_type not in {"sdf","extxyz"}:
+                raise ValueError("sd_graph_requires_extxyz_or_sdf")
+            report.update(sd_record_sha256=sha256(source_sd[0]).hexdigest(),
+                          sd_source=atoms.info["cc_sd_source"], sd_frame=int(atoms.info["cc_sd_frame"]),
+                          donor_idx0=metadata["donor_idx0"], bond_count=len(metadata["declared_bonds"]),
+                          atom_count=len(atoms), atom_order="selected_record_unchanged")
+        if output_type == "vasp":
+            from chem_compute_core.project_structure_conversion import order_for_poscar
+            atoms, report["atom_mapping"] = order_for_poscar(atoms)
+    else:
+        if selected is None:
+            iterator = iread(input_path, format=fmt, index=":")
+            atoms = next(iterator)
+            if next(iterator, None) is not None:
+                raise ValueError("multiple_structure_frames_require_explicit_frame_selection")
+        else:
+            atoms = read(input_path, format=fmt, index=selected)
     require_ordered_ase_sites(atoms)
-output_type = output_format or filetype(str(Path(output_path).absolute()), read=False)
+if output_type in {"sdf","mol"}:
+    if not source_sd or output_type != "sdf" or get_compression(output_path)[1]:
+        raise ValueError("sdf_requires_bound_molecular_graph")
+    from chem_compute_core.file_output import publish_new_bytes
+    report["output_sha256"] = sha256(source_sd[0]).hexdigest()
+    Path(receipt).write_text(json.dumps(report), encoding="utf-8")
+    publish_new_bytes(Path(output_path),source_sd[0])
+    print("restored selected SD record")
+    sys.exit(0)
 output_name = Path(get_compression(output_path)[0]).name.upper()
 images = atoms if append_paths else [atoms]
 if output_type == "vasp" and output_name.split(".", 1)[0] != "CONTCAR":
     for image in images:
         image.set_momenta(None)
 verify = None
-if any(image.constraints for image in images):
+constrained = any(image.constraints for image in images)
+if constrained or "atom_mapping" in report or source_sd:
     from chem_compute_core.project_constraints import (
         prepare_constrained_export, verify_constrained_export,
     )
@@ -141,8 +212,14 @@ if any(image.constraints for image in images):
         frames = iread(staged, index=":", format=output_type)
         for before, after in zip(images, frames, strict=True):
             verify_constrained_export(before, after, output_type)
+            if source_sd and source_sd != bound_sd_record(after):
+                raise ValueError("bound_sd_record_round_trip_mismatch")
+        if source_sd or "atom_mapping" in report:
+            report["output_sha256"] = sha256(staged.read_bytes()).hexdigest()
+            Path(receipt).write_text(json.dumps(report),encoding="utf-8")
+Path(receipt).write_text(json.dumps(report), encoding="utf-8")
 write(output_path, atoms, format=output_type, verify=verify)
-if verify is not None:
+if constrained:
     print("constraint_round_trip_verified")
 print(f"converted {len(atoms)} frames" if append_paths else f"converted {len(atoms)} atoms")
 """
@@ -160,6 +237,7 @@ print(f"converted {len(atoms)} frames" if append_paths else f"converted {len(ato
             input_format,
             output_format,
             str(arguments["frame"]) if "frame" in arguments else "",
+            str(receipt),
             *arguments.get("append_input_paths", []),
         ],
         timeout_seconds=int(arguments.get("timeout_seconds") or 120),
@@ -187,6 +265,20 @@ print(f"converted {len(atoms)} frames" if append_paths else f"converted {len(ato
             next_actions=["Preserve the source CIF and supply an explicit ordered site model."],
         )
     else:
+        for reason in (
+            "single_molecule_input_required",
+            "select a single XYZ frame with frame",
+            "multiple_structure_frames_require_explicit_frame_selection",
+            "structure_frame_out_of_range",
+            "sd_graph_requires_extxyz_or_sdf",
+            "sdf_requires_bound_molecular_graph",
+            "bound_sd_record_geometry_or_mapping_changed",
+            "bound_sd_record_state_changed",
+            "invalid_or_duplicate_atom_id",
+        ):
+            if reason in (result.get("stderr") or ""):
+                result.update(blockers=[reason], output_written=False)
+                return result
         for reason in (
             "constraint_basis_not_representable_in_target",
             "constraints_not_representable_in_target",
