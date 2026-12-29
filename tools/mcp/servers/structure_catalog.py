@@ -357,6 +357,8 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
             name="structure_convert_with_ase",
             description=(
                 "Convert structures, select one frame, or concatenate trajectories using ASE. "
+                "For XYZ use unambiguous charge and multiplicity and Angstrom coordinates. "
+                "Keep labelled particle trajectories in ExtXYZ or ASE traj and verify identity_round_trip. "
                 "For SDF/MOL use ExtXYZ to carry the complete selected SD record. Restore SDF only from unchanged records. "
                 "XYZ/ExtXYZ to POSCAR groups elements by first appearance. Use atom_mapping for indices and POTCAR order. "
                 "ASE traj to POSCAR preserves row order unless group_by_element is explicitly true. "
@@ -896,7 +898,7 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
             name="structure_check_connectivity",
             description=(
                 "Return declared SDF/MOL bonds or XYZ, ExtXYZ and POSCAR/CONTCAR distance-derived candidates "
-                "and connected components. "
+                "and connected components. Inspect explicit frame state and parent indices in identity_record. "
                 "This does not establish chemical identity, charge, spin, tautomer, or a name."
             ),
             input_schema=object_schema(
@@ -938,7 +940,7 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
             name="structure_align_qst_endpoints",
             description=(
                 "Align QST2/QST3 endpoint order. Repeated elements require an explicit "
-                "0-based mapping for each endpoint."
+                "0-based mapping for each endpoint. Plain XYZ endpoints must agree on explicitly declared charge and multiplicity."
             ),
             input_schema=object_schema(
                 {
@@ -967,7 +969,10 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="structure_extract_scan_endpoint",
-            description="Extract one plain XYZ frame, zero-based. Negative indices count from the end. Default -1.",
+            description=(
+                "Extract one XYZ or ExtXYZ frame without rewriting its header or atom rows. "
+                "Use an .extxyz output for extended fields or a cell. Zero-based, default -1 (last frame)."
+            ),
             input_schema=object_schema(
                 {
                     "trajectory_path": {"type": "string"},

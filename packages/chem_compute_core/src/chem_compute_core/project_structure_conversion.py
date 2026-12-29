@@ -23,7 +23,7 @@ from chem_compute_core.project_scientific import (
     structure_dto,
 )
 from chem_compute_core.project_structure_candidates import _check_source, geometry_from_source
-from chem_compute_core.project_structure_io import XYZ_RESULT_KEYS
+from chem_compute_core.project_structure_io import XYZ_RESULT_KEYS, particle_properties
 
 
 def order_for_poscar(atoms: Any, *, group_by_element: bool = True) -> tuple[Any, dict[str, Any]]:
@@ -50,13 +50,43 @@ def order_for_poscar(atoms: Any, *, group_by_element: bool = True) -> tuple[Any,
         "output_pbc": [True] * 3,
         "requires_potential_and_incar_review": True,
     }
-    if "atom_id" in atoms.arrays:
-        mapping["output_atom_ids"] = atoms.arrays["atom_id"][order].tolist()
+    _map_particle_properties(mapping, atoms.arrays, order)
     ordered = atoms[order]
     if len(ordered.constraints) != len(atoms.constraints):
         raise ValueError("constraint_mapping_changed")
     ordered.set_pbc(True)
     return ordered, mapping
+
+
+def _map_particle_properties(
+    mapping: dict[str, Any], properties: Mapping[str, Any], order: list[int]
+) -> None:
+    columns = particle_properties(properties, len(order))
+    for field, key in (
+        ("atom_id", "output_atom_ids"),
+        ("id", "output_ids"),
+        ("source_index", "output_source_indices"),
+    ):
+        if field in columns:
+            mapping[key] = [columns[field][i] for i in order]
+
+
+def _check_retained_particles(original: Mapping[str, Any], proposed: Mapping[str, Any]) -> None:
+    """A row permutation is legitimate only when labels follow retained site IDs."""
+    try:
+        columns = particle_properties(proposed["site_properties"], len(proposed["site_ids"]))
+        old = particle_properties(original["site_properties"], len(original["site_ids"]))
+    except ValueError as exc:
+        raise ScientificEditError(str(exc)) from exc
+    if not old:
+        return
+    indices = {site: i for i, site in enumerate(original["site_ids"])}
+    for i, site in enumerate(proposed["site_ids"]):
+        if site in indices and any(
+            key not in columns or columns[key][i] != values[indices[site]]
+            for key, values in old.items()
+        ):
+            raise ScientificEditError("candidate_particle_mapping_changed")
 
 
 def serialize_structure_candidate(
@@ -91,6 +121,8 @@ def serialize_structure_candidate(
         if proposed["site_ids"] != original["site_ids"] and original["site_properties"]:
             raise ScientificEditError("candidate_site_properties_require_explicit_mapping")
         proposed["site_properties"] = copy.deepcopy(original["site_properties"])
+    if source["format"] in {"xyz", "extxyz"}:
+        _check_retained_particles(original, proposed)
     if format not in {"xyz", "extxyz", "vasp", "cif", "gaussian-input", "gro"}:
         raise ScientificEditError("candidate_target_format_not_supported")
     if source_content is not None and sha256(source_content).hexdigest() != source["source_sha256"]:
@@ -176,8 +208,7 @@ def serialize_structure_candidate(
                     atoms, mapping = order_for_poscar(atoms)
                     order = mapping["output_to_source"]
                     mapping["source_pbc"] = proposed["pbc"]
-                    if "atom_id" in properties:
-                        mapping["output_atom_ids"] = [properties["atom_id"][i] for i in order]
+                    _map_particle_properties(mapping, properties, order)
                     for field in ("symbols", "positions", "site_ids"):
                         expected[field] = [expected[field][i] for i in order]
                     regeneration.extend(["per_atom_parameters", "species_potentials_and_basis"])
