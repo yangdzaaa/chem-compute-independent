@@ -37,7 +37,19 @@ For ELF, Hirshfeld, orbitals, wavefunctions, vibrations, NEB and phonons discove
 
 ### 项目来源与电荷核验
 
+#### 核对多碎片能量
+
+下面用三个 He 原子的合成数值演示分组和缺项。在实际项目中替换所有来源、几何、电子态、方法和能量。工作台“高级分析与出图”选“多碎片相互作用与结合能”，选择同一引擎，将 `parameters` 的内容填入“分析参数”。本例无需原始路径，留空“保存到”直接查看。
+
+```json mcp=visualization_molecular_analysis case=three_frozen_fragments
+{"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"fragment_energies","engine":"orca","parameters":{"complex_energy_kind":"uncorrected_electronic","complex":{"source":"cluster","energy":-8.401,"unit":"hartree","method":"HF","basis":"def2-SVP","environment":"gas","charge":0,"multiplicity":1,"atom_indices":[0,1,2],"atomnos":[2,2,2],"xyz_angstrom":[[0,0,0],[3,0,0],[6,0,0]]},"fragments":[{"label":"A","frozen":{"source":"A","energy":-2.8,"unit":"hartree","method":"HF","basis":"def2-SVP","environment":"gas","charge":0,"multiplicity":1,"atom_indices":[0],"atomnos":[2],"xyz_angstrom":[[0,0,0]]}},{"label":"B","frozen":{"source":"B","energy":-2.8,"unit":"hartree","method":"HF","basis":"def2-SVP","environment":"gas","charge":0,"multiplicity":1,"atom_indices":[1],"atomnos":[2],"xyz_angstrom":[[3,0,0]]}},{"label":"C","frozen":{"source":"C","energy":-2.8,"unit":"hartree","method":"HF","basis":"def2-SVP","environment":"gas","charge":0,"multiplicity":1,"atom_indices":[2],"atomnos":[2],"xyz_angstrom":[[6,0,0]]}}]}}}
+```
+
+原子索引从 0 开始，各 `frozen` 必须无重叠地覆盖复合物，并保持对应坐标。本例只有未校正的相互作用能，约 −0.001 Eh。需要 CP 校正时，每个碎片都要提供含其余原子基组的 `ghost`，或核对 Gaussian CP 输出。求形变能和结合能需逐个补同电子态的 `relaxed` 优化结果。部分缺失时先核查原始文件，不能将缺项补零。ORCA 输出仅核对复合物单点，碎片数据仍须自行核对。参见 [ORCA 碎片参照](../chem-orca/SKILL.md)。
+
 #### 先核对弛豫末态
+
+在工作台按同一计算与分析记录比较 `endpoint_review`。它反映已登记文件的评估，未实时重读目录。独立目录的“文件快照”未绑定回收记录。将结构复用、数值收敛与原物种指标分开判读。评估力阈值可能严于运行时的 EDIFFG，核对两个阈值各自对应的来源。若显示证据不匹配，刷新后核对任务版本、POSCAR、CONTCAR 和 OUTCAR 的摘要再评估。迁氢或脱附候选仍需用轨迹和位点映射确认。
 
 以下为 Cu、Cu、O、H 顺序的受控示例，按实际项目替换目录、任务、方法、原子行号和距离范围。使用计算时的 POSCAR、同一作业的 CONTCAR 和 OUTCAR。示例的 2.3 Å 只用于这个几何测试。多原子吸附物按一个连通片段声明内部键或氢归属，未选中的行均视为基底。表面接触按晶胞前两个方向的最小镜像和全部接触对比较。体相体系不要套用该表面规则。
 

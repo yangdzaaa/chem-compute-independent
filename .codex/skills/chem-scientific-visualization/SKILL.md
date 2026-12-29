@@ -35,6 +35,12 @@ Structure and scalar-field visualization use shared atoms/fields and selection I
 
 The charge-analysis dialog can publish CHGDIFF and open the common field panel. Native VTK surfaces accept explicit display sampling, adjustable signed level/colors/opacity, geometry association and PNG capture. The panel identifies display sampling and requests independent full-resolution VASP density analysis for slices, plane means and integration. Slice PNG/PDF export uses the shared page preset and 600 DPI; viewport PNG capture uses pixel scaling, not an invented physical DPI. See `repo:docs/charge-difference-fields.md`. Sampled meshes and their areas remain display results; never use them as full-grid charge evidence.
 
+### 比较前核对证据
+
+在工作台的任务比较和逐帧诊断中，将活动方向最大力与同帧原始最大力分开读（eV/Å）。监控趋势取自对应作业的统计窗口，最近几步只显示窗口末段。遇到 SCF 未确认、距离缺测或范围缺失，先查帧和原子对应关系。重开回放若提示版本变化，先刷新任务再核对计算和分析记录。末态变化时，记录电子能仍可读，原物种指标须看单独的资格字段。
+
+复现[三碎片示例](../chem-scientific-analysis/SKILL.md#核对多碎片能量)时，核对表中的 Eh 与 kJ/mol 两列。保留未校正、CP 校正、形变和结合能的不同定义。缺值“—”在后续图上留空，避免与实测零混淆。切换项目后重新运行已恢复的参数，确认来源后再出图。
+
 ### Notebook 复现与报告附件
 
 仅运行已审阅的可信 Notebook。若 `ir.ipynb` 需要读取同目录的 `ir.csv`，显式启用 `use_notebook_directory`。它也会将相对写入定位到原目录，先检查代码不会覆盖数据。默认仍使用输出暂存目录。把下面示例的文件名换成项目内绝对路径。

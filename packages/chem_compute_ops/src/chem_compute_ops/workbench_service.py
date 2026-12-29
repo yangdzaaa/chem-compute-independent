@@ -32,6 +32,7 @@ from chem_compute_core.local_process import process_is_alive
 
 from chem_compute_ops.task_record_storage import TASK_SCOPE
 from chem_compute_ops.workbench_catalog import is_expired_development_project
+from chem_compute_ops.workbench_endpoint import endpoint_fields, with_endpoints
 
 OPERATION_SCOPE = "workbench_operation"
 OPERATION_SCHEMA = "chem_compute.workbench.operation.v1"
@@ -750,6 +751,10 @@ class WorkbenchService:
     def call(
         self, project: WorkbenchProject, action: str, supplied: dict[str, Any]
     ) -> dict[str, Any]:
+        if action == "tasks" and not supplied.get("task_id"):
+            # The launch profile may come from the newest job. Only an
+            # explicit engine selector should narrow a mixed project listing.
+            supplied = {"engine": None, **supplied}
         result = self._application_call(project, action, supplied)
         if action == "tasks" and supplied.get("view") == "full":
             from .workbench_monitor import with_scientific_progress
@@ -758,9 +763,9 @@ class WorkbenchService:
             result = dict(result)
             if isinstance(result.get("tasks"), list):
                 result["tasks"] = [with_scientific_progress(project, store, task, task)
-                                   for task in result["tasks"]]
+                                   for task in with_endpoints(project.root, store, result["tasks"])]
             if isinstance(task := result.get("task"), dict):
-                result["task"] = with_scientific_progress(project, store, task, task)
+                result["task"] = with_scientific_progress(project, store, task, {**task, **endpoint_fields(task)})
         return result
 
     def enqueue(
@@ -934,6 +939,7 @@ def _task_overview_row(payload: dict[str, Any], recorded_at: str, monitor_second
     stage = record.get("lifecycle_stage") or record.get("stage") or record.get("status") or "unknown"
     state = raw_job.get("JobState") or "Not provided"
     return {"task_id": str(task_id), "title": context.get("display_name") or str(task_id),
+            **endpoint_fields(record),
             "engine": context.get("engine") or record.get("engine"), "backend": context.get("backend"),
             "target": context.get("target"), "task_family": context.get("task_family"),
             "status": record.get("status") or stage, "stage": stage, "task_phase": stage,

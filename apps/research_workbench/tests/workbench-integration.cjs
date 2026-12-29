@@ -778,6 +778,10 @@ async function run() {
     assert.deepEqual(recoveryRequests().at(-1).body.arguments, { recovery_mode: "original", new_task_id: "explicit-next-run" });
     fs.writeFileSync(path.join(evidence, "recovery-selection.json"), JSON.stringify({ status: "passed", parent_task_id: "ui-fixture", selections: recoveryCases, cancel_posted: false, advanced_arguments_preserved: true }, null, 2));
     await page.getByRole("button", { name: "结果与历史", exact: true }).click();
+    const analysisLink = page.getByRole("link", {name:"高级分析与出图"});
+    const analysisURL = new URL(await analysisLink.getAttribute("href"), page.url());
+    assert.equal(analysisURL.searchParams.get("task"), "ui-fixture");
+    assert.equal(analysisURL.searchParams.get("project"), new URL(page.url()).searchParams.get("project"));
     const results = page.frameLocator(".wb-results");
     await results.locator('.task-item.active[data-task="vasp:ui-fixture"]').waitFor({ state: "attached" });
     const figure = results.locator(".scientific-figure:not(.figure-missing)");

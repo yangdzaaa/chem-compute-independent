@@ -24,6 +24,37 @@ export function reviewNotes(review?: Record<string, any>): string {
   return [...labels, ...flags, ...(review?.blocked_checks || [])].join(" · ");
 }
 
+const endpointLabels = new Map(Object.entries({
+  intact:"已声明的结构检查通过", not_evaluated:"物种未确认", desorbed:"脱附候选",
+  coordination_migration:"配位迁移", dissociation:"解离候选", hydrogen_transfer:"迁氢候选",
+  hydrogen_owner_mismatch:"氢归属不符", bond_formed:"成键候选", connectivity_change:"连接变化",
+  no_declared_species_checks:"未声明物种检查", hydrogen_owner_ambiguous:"氢归属不明确",
+  surface_contact_mapping_missing:"缺表面接触映射", surface_contact_not_declared:"未声明表面接触",
+  surface_site_reference_missing:"缺位点参照", incomplete_adsorbate_checks:"吸附物检查不完整",
+  frozen_parent_mapping_missing:"缺母结构映射", frozen_parent_reference_missing:"缺母结构参照",
+  hydrogen_owner_acquired:"新增氢归属", bond_out_of_range:"键长越界",
+  incompatible_geometry:"结构无法对应", evidence_mismatch:"证据与当前任务未核对",
+}));
+
+/** Project-bound endpoint checks describe geometry, not a reaction path or a Gibbs energy. */
+export function formatEndpointReview(task: Record<string, any>, compact = false): string {
+  const row = task.endpoint_review;
+  if (!row) return "";
+  const state = (value: unknown) => value === true ? "已收敛" : value === false ? "未通过" : "未确认";
+  const names = [row.classification, ...(row.changes || []), ...(row.evidence_gaps || [])].filter(Boolean);
+  const parts = ["末态 " + [...new Set(names)].map(code => endpointLabels.get(code) || code).join("、"),
+    "电子" + state(row.electronic), row.stage === "static" ? "静态单点" : "离子" + state(row.ionic)];
+  if (row.source_scope === "local_snapshot") parts.push(compact ? "文件快照" : "文件快照（未绑定回收记录）");
+  if (!compact && Number.isFinite(row.energy_sigma0_ev)) parts.push("记录 E(σ→0) " + row.energy_sigma0_ev + " eV" +
+    (row.stage === "frequency" ? "（频率任务，非静态能）" : ""));
+  if (!compact && row.reusable_as_new_structure === true) parts.push("结构可复用");
+  parts.push(row.original_species_metric_eligible === true && Number.isFinite(row.original_species_energy_ev)
+    ? "原物种电子能 " + row.original_species_energy_ev + " eV" : "原物种指标不可用");
+  const force = !compact && row.assessment_force && forceReading(row.assessment_force);
+  if (force) parts.push("末态评估 · " + force);
+  return parts.join(" · ");
+}
+
 export function resultValues(obs: Record<string, any>): string {
   const parts: string[] = [];
   if (Number.isFinite(obs.energy_ev)) parts.push("记录能量 " + obs.energy_ev + " eV");
@@ -45,8 +76,9 @@ export function resultValues(obs: Record<string, any>): string {
     parts.push("末次 SCF " + obs.last_scf_energy_hartree + " Eh");
   if (obs.energy_scope) parts.push("范围 " + obs.energy_scope);
   if (Number.isFinite(obs.sum_electronic_thermal_gibbs_hartree))
-    parts.push("G " + obs.sum_electronic_thermal_gibbs_hartree + " Eh（" + measurement(obs.temperature_kelvin) +
-      " K，" + measurement(obs.pressure_atm) + " atm）");
+    parts.push("记录 G " + obs.sum_electronic_thermal_gibbs_hartree + " Eh（" + measurement(obs.temperature_kelvin) +
+      " K，" + measurement(obs.pressure_atm) + " atm）" +
+      (Number.isFinite(obs.temperature_kelvin) && Number.isFinite(obs.pressure_atm) ? "" : " · 热力学条件缺失"));
   if (Number.isFinite(obs.frequency_count)) parts.push("频率数 " + obs.frequency_count);
   if (Number.isFinite(obs.imaginary_frequency_count) && obs.frequency_count !== 0)
     parts.push("虚频数 " + obs.imaginary_frequency_count);
@@ -59,13 +91,16 @@ export function measurement(value: unknown): string {
   return typeof value === "number" && Number.isFinite(value) ? String(Number(value.toPrecision(6))) : "—";
 }
 
-function outside(rule: Record<string, any>, distance: number): boolean {
-  return Number.isFinite(distance) && (distance < rule.min_ang || distance > rule.max_ang);
+function distanceIssue(rule: Record<string, any>, distance: number): string {
+  if (!Number.isFinite(distance) || distance < 0) return "缺测或无效";
+  if (!Number.isFinite(rule.min_ang) || !Number.isFinite(rule.max_ang) || rule.min_ang > rule.max_ang)
+    return "范围未确认";
+  return distance < rule.min_ang || distance > rule.max_ang ? "越界" : "";
 }
 
 export function frameFlagged(frame: Record<string, any>, rules: Record<string, any>[]): boolean {
-  return frame.scf_converged === false || Boolean(frame.projected_x_sign_changes_1based?.length) ||
-    rules.some((rule, i) => outside(rule, frame.bond_distances_ang?.[i]));
+  return frame.scf_converged !== true || Boolean(frame.projected_x_sign_changes_1based?.length) ||
+    rules.some((rule, i) => distanceIssue(rule, frame.bond_distances_ang?.[i]));
 }
 
 export function frameReading(frame: Record<string, any>, rules: Record<string, any>[]): string {
@@ -80,9 +115,20 @@ export function frameReading(frame: Record<string, any>, rules: Record<string, a
   rules.forEach((rule, i) => {
     const d = frame.bond_distances_ang?.[i];
     lines.push("原子 " + rule.i_1based + "–" + rule.j_1based + " 距离 " + measurement(d) +
-      " Å（" + measurement(rule.min_ang) + "–" + measurement(rule.max_ang) + " Å）" + (outside(rule, d) ? "越界" : ""));
+      " Å（" + measurement(rule.min_ang) + "–" + measurement(rule.max_ang) + " Å）" + distanceIssue(rule, d));
   });
-  if (frame.projected_x_sign_changes_1based?.length)
+  if (Number.isFinite(frame.fixed_raw_max_ev_per_ang))
+    lines.push("固定原子原始最大力 " + measurement(frame.fixed_raw_max_ev_per_ang) + " eV/Å");
+  if ("adsorbate_active_max_ev_per_ang" in frame || "substrate_active_max_ev_per_ang" in frame)
+    lines.push("活动最大力（吸附物 / 基底） " + measurement(frame.adsorbate_active_max_ev_per_ang) +
+      " / " + measurement(frame.substrate_active_max_ev_per_ang) + " eV/Å");
+  if ("adsorbate_max_displacement_ang" in frame || "substrate_max_displacement_ang" in frame)
+    lines.push("最大位移（吸附物 / 基底） " + measurement(frame.adsorbate_max_displacement_ang) +
+      " / " + measurement(frame.substrate_max_displacement_ang) + " Å");
+  if (Number.isFinite(frame.adsorbate_normal_force_ev_per_ang))
+    lines.push("吸附物法向合力 " + measurement(frame.adsorbate_normal_force_ev_per_ang) + " eV/Å");
+  if (Number.isFinite(frame.free_energy_ev)) lines.push("本帧 TOTEN " + frame.free_energy_ev + " eV");
+  if (Array.isArray(frame.projected_x_sign_changes_1based) && frame.projected_x_sign_changes_1based.length)
     lines.push("投影磁矩 x 分量变号 · 原子 " + frame.projected_x_sign_changes_1based.join("、"));
   return lines.join("\n");
 }
@@ -338,14 +384,17 @@ export function formatForceProgress(task: Record<string, any>): string | undefin
       (assigned.length && !assigned.includes(String(row.job_id))) ||
       [task.remote_workdir, scheduler.workdir].some(path => path && path !== row.workdir) ||
       scheduler.identity_verified === false || /^(PENDING|CONFIGURING)$/i.test(scheduler.state || task.scheduler_state)) return;
+  return forceReading(row, task.stale || scheduler.stale || task.monitor?.stale);
+}
 
+function forceReading(row: Record<string, any>, historical = false): string | undefined {
   const valid = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
   const display = (value: number) => Number(value.toPrecision(4)).toString();
   const atom = (id: unknown) => valid(id) && Number.isInteger(id) && id > 0 ? `原子 ${id}` : "原子编号未知";
   const raw = row.max_force_ev_per_ang, active = row.active_max_force_ev_per_ang;
   if (!valid(raw)) return;
   const parts: string[] = [];
-  if (task.stale || scheduler.stale || task.monitor?.stale) parts.push("历史采样");
+  if (historical) parts.push("历史采样");
   if (row.latest_force_block_complete === false) parts.push("末步未完整，仅列最近可用值");
   const known = valid(active) && !row.force_mask_warning;
   if (known) {
@@ -354,15 +403,18 @@ export function formatForceProgress(task: Record<string, any>): string | undefin
     parts.push(row.force_mask_warning === "no_active_directions" ? "无活动方向" : "活动方向最大力未知（约束或力表未核实）");
   }
   if (valid(row.force_threshold_ev_per_ang) && row.force_threshold_ev_per_ang > 0) {
-    const ratio = known && valid(row.force_to_threshold_ratio) ? `（${display(row.force_to_threshold_ratio)} 倍）` : "";
+    const ratio = known && valid(row.force_to_threshold_ratio) &&
+      display(active / row.force_threshold_ev_per_ang) === display(row.force_to_threshold_ratio)
+      ? `（${display(row.force_to_threshold_ratio)} 倍）` : "";
     parts.push(`力阈值 ${display(row.force_threshold_ev_per_ang)} eV/Å${ratio}`);
   } else if (row.force_criterion_status === "not_applicable") parts.push("力阈值不适用");
   else parts.push("力阈值未知");
   const trend = known ? row.active_force_trend : row.raw_force_trend;
   const recent = trend?.recent_ev_per_ang;
-  if (Array.isArray(recent) && recent.length > 1 && recent.length <= 5 && recent.every(valid)) {
+  if (Array.isArray(recent) && recent.length > 1 && recent.length <= 5 && recent.every(valid) &&
+      display(recent[recent.length - 1]) === display(known ? active : raw)) {
     const labels: Record<string, string> = { up: "上升", down: "下降", flat: "平稳" };
-    parts.push(`${known ? "活动方向" : "原始力"}近 ${recent.length} 步 ${recent.map(display).join(" → ")} eV/Å（${labels[trend.label] || "趋势未知"}）`);
+    parts.push(`${known ? "活动方向" : "原始力"}近 ${recent.length} 步 ${recent.map(display).join(" → ")} eV/Å（窗口趋势${labels[trend.label] || "未知"}）`);
   }
   parts.push(`原始最大力 ${display(raw)} eV/Å（${atom(row.max_force_atom_1based)}，含固定原子）`);
   if (row.sampled_at) parts.push(`采样于 ${formatLocalTime(row.sampled_at)}`);

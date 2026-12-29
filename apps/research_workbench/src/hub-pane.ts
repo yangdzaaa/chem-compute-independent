@@ -1,5 +1,5 @@
 import { errorText, HubTask, Project, requestJson, TaskOverview } from "./api";
-import { formatDuration, formatForceProgress, formatLocalTime, formatResource, formatSource, formatStatus, formatText, rawValue } from "./task-presentation";
+import { formatDuration, formatEndpointReview, formatForceProgress, formatLocalTime, formatResource, formatSource, formatStatus, formatText, rawValue } from "./task-presentation";
 
 type Filter = "all" | "running" | "pending" | "failed" | "attention";
 const filterLabels: [Filter, string][] = [["all", "全部任务"], ["running", "记录为运行中"], ["pending", "记录为排队 / 待运行"], ["failed", "记录为失败"], ["attention", "需处理"]];
@@ -124,7 +124,8 @@ export class HubPane {
       const priority = (task: HubTask) => { const type = filters.get(task)!; return type.includes("running") ? 0 : type.includes("pending") ? 1 : type.includes("attention") ? 2 : type.includes("failed") ? 3 : 4; };
       return priority(a) - priority(b) || taskTime(b).localeCompare(taskTime(a));
     });
-    const matches = sorted.filter(task => (this.filter === "all" || filters.get(task)?.includes(this.filter)) && contains([task.project_name, task.project_root, task.title, taskId(task), task.engine].join(" ")));
+    const matches = sorted.filter(task => (this.filter === "all" || filters.get(task)?.includes(this.filter)) &&
+      contains([task.project_name, task.project_root, task.title, taskId(task), task.engine, formatEndpointReview(task)].join(" ")));
     for (const task of matches.filter(available)) this.tasksNode.append(this.taskCard(task, source.get(task)));
     if (!this.tasksNode.childElementCount) { const note = document.createElement("p"); note.className = "wb-hub-empty"; note.textContent = this.readError ? "本次读取未完成，尚不能确定项目或任务是否为空。可刷新重试，已打开的草稿继续保留。" : this.projects.length ? this.overview.project_errors?.length ? "可读取项目中暂无匹配任务；上方列出了未完成的项目读取。" : "暂无匹配任务。进入项目可查看文件或准备新计算。" : "尚未发现项目。添加本机已有目录后即可使用，Agent 的新项目也会自动出现。"; this.tasksNode.append(note); }
     const historical = matches.filter(task => !available(task));
@@ -170,6 +171,8 @@ export class HubPane {
     ];
     const force = formatForceProgress(task);
     if (force) values.push(["OUTCAR 受力", force, task.scientific_progress ?? task.progress]);
+    const endpoint = formatEndpointReview(task);
+    if (endpoint) values.push(["末态与指标", endpoint, task.endpoint_review]);
     const fields = document.createElement("dl");
     for (const [key, value, original] of values) { const term = document.createElement("dt"), text = document.createElement("dd"); term.textContent = key; text.textContent = missing(value); const detail = rawValue(original ?? value); if (detail && detail !== text.textContent) text.title = detail; fields.append(term, text); }
     card.append(title, source, fields);
