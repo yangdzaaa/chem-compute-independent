@@ -27,7 +27,7 @@ from chem_compute_ops.workbench_projection_models import WorkbenchFigure
 
 def plot_from_figure(figure: WorkbenchFigure) -> ScientificPlot:
     """Reuse already analyzed figure data without reopening scientific outputs."""
-    if figure.data_status == "unavailable":
+    if figure.data_status == "unavailable" or figure.xvg_source_problem():
         raise ValueError("project_figure_unavailable")
     if not any(point.y is not None for series in figure.series for point in series.points):
         raise ValueError("project_figure_no_data")

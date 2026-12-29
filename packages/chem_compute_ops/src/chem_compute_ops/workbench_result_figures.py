@@ -11,7 +11,7 @@ from typing import Any
 
 from chem_compute_ops.workbench_gaussian_geometry import GEOMETRY_LABELS, geometry_tables
 from chem_compute_ops.workbench_gaussian_spectroscopy import gaussian_ir_figures
-from chem_compute_ops.workbench_msd import finite_metric, msd_fit_figures, xvg_source_matches
+from chem_compute_ops.workbench_msd import finite_metric, msd_fit_figures, xvg_receipt_matches
 from chem_compute_ops.workbench_projection_models import (
     WorkbenchFigure,
     WorkbenchFigurePoint,
@@ -469,10 +469,7 @@ def _xvg_updates(result: Mapping[str, Any], engine: str, task_id: str,
         fid = next((f.figure_id for f in previous if f.figure_id == legacy_id or (
             f.series and f.series[0].series_id == raw_id)), fid)
     updated = []
-    inputs = result.get("analysis_input_identity")
-    matching_inputs = (not inputs or not analysis.get("analysis_input_identity") or
-                       _portable_file_identity(inputs) == _portable_file_identity(analysis["analysis_input_identity"]))
-    if has_plot and matching_inputs and xvg_source_matches(analysis, result.get("output_identity")):
+    if has_plot and xvg_receipt_matches(analysis, result):
         updated = _xvg_plot_figures(analysis, engine=engine, task_id=task_id, slot=slot, fid=fid)
         if updated:
             updated.extend(_md_sampling_figures(analysis, engine=engine, task_id=task_id, original=updated[0]))

@@ -299,6 +299,67 @@ def test_first_source_conflict_survives_reopening_as_unavailable(tmp_path: Path)
     assert len(project(tmp_path, data)["figures"]) == 3
 
 
+@pytest.mark.parametrize("conflict", ["output_identity", "analysis_input_identity"])
+def test_table_review_and_note_share_fit_evidence(tmp_path: Path, conflict: str) -> None:
+    from chem_compute_ops.project_task_store import _task_review, analysis_metrics
+
+    data = fitted_result(tmp_path)
+    data["analysis_input_identity"] = {"source": {"sha256": "b" * 64, "bytes": 42}}
+    data["energy_ev"] = -1.0
+    data["diffusion_coefficient_candidate_cm2_s"] = data["msd_fit_diagnostics"]["candidate_diffusion_cm2_s"]
+    receipt = {"analysis_result": data, conflict: data[conflict]}
+    record = {"analysis_id": "stored"}
+    valid = _task_review(record, receipt)["observations"]
+    summary = valid["msd_fit_diagnostics"]
+    for field in ("slope", "slope_unit", "sample_count", "fit_count", "actual_fit_window",
+                  "r_squared", "candidate_diffusion_cm2_s", "source_sha256"):
+        assert summary[field] == data["msd_fit_diagnostics"][field]
+    assert valid["candidate_diffusion_cm2_s"] == summary["candidate_diffusion_cm2_s"]
+    assert analysis_metrics(receipt)["msd_fit_diagnostics"] == summary
+    assert "residual_points" not in summary
+    wrong = {key: {**item, "sha256": "c" * 64} for key, item in data[conflict].items()}
+    mismatch = {conflict: wrong}
+    for view in (_task_review(record, {**receipt, **mismatch}), _task_review({**record, **mismatch}, receipt)):
+        assert view["observations"]["msd_fit_status"] == "unavailable"
+        assert "sampling_review" in view["findings"]
+        assert "candidate_diffusion_cm2_s" not in view["observations"]
+    assert "candidate_diffusion_cm2_s" not in analysis_metrics({**receipt, **mismatch})["msd_fit_diagnostics"]
+    good = project(tmp_path, data, **{conflict: data[conflict]})
+    bad = project(tmp_path, data, **mismatch)
+    assert "cm" in str(good["tasks"][0]["stages"][0]["result_note"]["findings"])
+    assert "cm" not in str(bad["tasks"][0]["stages"][0]["result_note"]["findings"])
+    assert not any("diffusion" in r["type"] and r["value"] is not None for r in bad["raw_results"])
+    assert any(r["type"] == "energy_ev" and r["value"] == "-1 eV" for r in bad["raw_results"])
+    assert all(f["data_status"] == "unavailable" for f in bad["figures"] if "扩散系数" in f["title"])
+
+
+@pytest.mark.parametrize("field", ["source", "point_task", "point_run", "series_task", "series_run", "file"])
+def test_cached_xvg_provenance_rechecked_on_read_and_export(tmp_path: Path, field: str) -> None:
+    from chem_compute_ops.project_plots import plot_from_figure
+    from chem_compute_ops.workbench_projection import WorkbenchFigure
+
+    data = fitted_result(tmp_path)
+    view = project(tmp_path, data, output_identity=data["output_identity"])
+    for payload in view["figures"]:
+        figure = WorkbenchFigure.model_validate(payload)
+        assert plot_from_figure(figure).datasets
+        figure.calculation_id = "run-A"
+        series = figure.series[0]
+        point = series.points[0]
+        if field == "source":
+            point.source_ref = figure.source_ref.model_copy(update={"ref_id": "sha256:" + "c" * 64})
+        elif field == "file":
+            figure.output_identity = {"other.xvg": {"sha256": "d" * 64}}
+        elif field.endswith("_task"):
+            (point if field.startswith("point") else series).task_ids = ["md:different"]
+        else:
+            (point if field.startswith("point") else series).calculation_id = "run-B"
+        cached = WorkbenchFigure.model_validate(figure.model_dump())
+        assert not cached.series and cached.data_status == "unavailable"
+        with pytest.raises(ValueError, match="project_figure_unavailable"):
+            plot_from_figure(figure)
+
+
 def test_raw_energy_refresh_cannot_keep_older_confidence_bars(tmp_path: Path) -> None:
     data = energy_result(tmp_path)
     initial = project(tmp_path, data)

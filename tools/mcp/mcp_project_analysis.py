@@ -261,33 +261,33 @@ def chem_compute_project_analyze(arguments: JsonDict, *, engine_call, native_app
     return _analyze_gromacs_outputs(arguments=arguments, project_root=project_root, task_id=task_id, engine=engine, workdir=workdir, backend=backend, execute_requested=execute_requested, engine_call=engine_call, checksum_tool=checksum_tool, download=download, delegate=delegate)
 
 
-def _msd_plot(plot: JsonDict, selection: str) -> JsonDict:
-    """Reconcile the static atom-group profile with the actual Grace headers."""
+def _msd_plot(plot: JsonDict, selection: str, fit: JsonDict) -> tuple[JsonDict, JsonDict]:
+    """Keep verified raw series when the declared MSD profile cannot be applied."""
     labels = {axis: plot[f"{axis}_axis_label"] for axis in ("x", "y")}
-    for axis, label in labels.items():
-        suffix = re.search(r"(?:\(([^()]*)\)|\[([^\[\]]*)\]|/\s*([^/\s]+))\s*$", label)
-        if not suffix:
-            continue
-        unit = (suffix[1] or suffix[2] or suffix[3] or "").strip()
-        if unit == "单位未标注":
-            continue
-        expected = {"ps"} if axis == "x" else {"nm^2", "nm²", "nm2", r"nm\S2\N"}
-        if unit not in expected:
-            raise ValueError("xvg_msd_unit_conflict")
+    # The parser checks the original XVG headers, before display labels are
+    # shortened. Only the project has the requested GROMACS group as well.
+    reason = fit.get("reason")
     if len(plot["series"]) != 1:
-        raise ValueError("xvg_msd_single_group_required")
-    legend = plot["series"][0]["label"]
-    # Match the native D[group] fit legend only. An index selection and a
-    # printed group name cannot be compared without the original index map.
-    native = re.search(r"\bD\[([^\]]+)\]\s*=", legend)
-    if native:
-        group = native[1].strip()
-        if (group.isdecimal() == selection.isdecimal()
-            and group.casefold() != selection.strip().casefold()):
-            raise ValueError("xvg_msd_group_conflict")
+        reason = "xvg_msd_single_group_required"
+    else:
+        legend = plot["series"][0]["label"]
+        for group in re.findall(r"\bD\[([^\]]+)\]\s*=", legend, re.I):
+            group = group.strip()
+            if (group.isdecimal() == selection.strip().isdecimal()
+                    and group.casefold() != selection.strip().casefold()):
+                reason = "xvg_msd_group_conflict"
+    if (str(reason).startswith("xvg_") or reason in {
+            "time_not_strictly_increasing", "invalid_msd_values", "expected_single_static_atom_group"
+    }):
+        diagnostic = {k: fit[k] for k in (
+            "profile_id", "parameters", "qualification", "limitations", "source_sha256",
+            "sample_count", "native_fit", "header_evidence", "software_versions",
+        ) if k in fit}
+        diagnostic.update(status="unavailable", reason=reason or "msd_fit_unavailable")
+        return {**plot, "raw_axis_labels": labels, "raw_only": True}, diagnostic
     return {**plot, "raw_axis_labels": labels, "raw_legend": legend,
             "x_axis_label": "时间间隔 (ps)", "y_axis_label": "MSD (nm²)",
-            "series": [{**plot["series"][0], "label": selection}]}
+            "series": [{**plot["series"][0], "label": selection}]}, fit
 
 
 def _project_facade_gromacs_plot_result(
@@ -300,6 +300,9 @@ def _project_facade_gromacs_plot_result(
     from output_identity import verified_output_snapshot
 
     result = dict(analysis_result) if isinstance(analysis_result, dict) else {}
+    if result.get("analysis_kind") == "msd":
+        for name in ("diffusion_coefficient_candidate_cm2_s", "diffusion_coefficient", "candidate_diffusion_cm2_s"):
+            result.pop(name, None)
     previous_warning = result.pop("plot_warning", None)
     if previous_warning and result.get("scientific_warnings"):
         result["scientific_warnings"] = [w for w in result["scientific_warnings"] if w != previous_warning]
@@ -365,8 +368,6 @@ def _project_facade_gromacs_plot_result(
                 )
                 file_data = parsed.data["files"][0]
                 plot_data = file_data["plot_data"]
-                if msd_fit is not None:
-                    plot_data = _msd_plot(plot_data, result["msd_parameters"]["analysis_selection"])
                 if "sampling_diagnostics" in file_data:
                     diagnostic = file_data["sampling_diagnostics"]
                     result["sampling_diagnostics"] = diagnostic
@@ -382,7 +383,16 @@ def _project_facade_gromacs_plot_result(
                         ).hexdigest(),
                     }
                 if "msd_fit_diagnostics" in file_data:
-                    diagnostic = file_data["msd_fit_diagnostics"]
+                    plot_data, diagnostic = _msd_plot(
+                        plot_data, result["msd_parameters"]["analysis_selection"], file_data["msd_fit_diagnostics"]
+                    )
+                    if plot_data.get("raw_only"):
+                        reason = diagnostic["reason"]
+                        result["plot_error"] = reason
+                        result["plot_warning"] = f"已保留原始曲线。扩散系数不可用 ({reason})"
+                        result["scientific_warnings"] = [
+                            *result.get("scientific_warnings", []), result["plot_warning"],
+                        ]
                     result["msd_fit_diagnostics"] = diagnostic
                     result["parser_parameters"].update(
                         msd_fit_diagnostics={
@@ -394,14 +404,10 @@ def _project_facade_gromacs_plot_result(
                             json.dumps(diagnostic, sort_keys=True, allow_nan=False).encode()
                         ).hexdigest(),
                     )
-            except (ValueError, KeyError) as exc:
+            except (ValueError, KeyError):
                 plot_data = None
-                reasons = {"xvg_msd_unit_conflict": "XVG 单位与 MSD 方法的 ps、nm² 冲突",
-                           "xvg_msd_group_conflict": "XVG 扩散系数图例与 MSD 原子组选择冲突",
-                           "xvg_msd_single_group_required": "MSD 方法要求单一原子组"}
-                result["plot_error"] = str(exc) if str(exc) in reasons else "xvg_parse_failed"
-                reason = reasons.get(str(exc), "XVG 数据格式无法解析")
-                result["plot_warning"] = f"曲线未更新。{reason}。已回收的原文件保留"
+                result["plot_error"] = "xvg_parse_failed"
+                result["plot_warning"] = "曲线未更新。XVG 数据格式无法解析。已回收的原文件保留"
                 result["scientific_warnings"] = [
                     *result.get("scientific_warnings", []),
                     result["plot_warning"],

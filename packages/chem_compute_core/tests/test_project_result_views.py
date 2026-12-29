@@ -316,6 +316,22 @@ def test_review_exposes_unavailable_sampling_and_only_valid_candidates(status):
             assert obs["candidate_diffusion_cm2_s"] == 0.0
 
 
+@pytest.mark.parametrize(("status", "value"), [
+    ("partial", 1.2), ("review", 1.2), ("estimated", True), ("estimated", -1.0),
+    ("estimated", float("inf")), ("estimated", "1e-5"), ("unavailable", 1.0), ("", 1.5),
+])
+def test_review_and_summary_never_promote_bad_diffusion(status, value):
+    from chem_compute_ops.project_task_store import _task_review, analysis_metrics
+
+    fit = {"status": status, "candidate_diffusion_cm2_s": value}
+    data = {"analysis_result": {"msd_fit_diagnostics": fit}}
+    summary = analysis_metrics(data)["msd_fit_diagnostics"]
+    review = _task_review({"analysis_id": "test"}, data)
+    assert "candidate_diffusion_cm2_s" not in summary
+    assert "candidate_diffusion_cm2_s" not in review["observations"]
+    assert "sampling_review" in review["findings"]
+
+
 def test_review_separates_recorded_energy_force_and_numeric_convergence():
     from chem_compute_ops.project_task_store import _task_review
 

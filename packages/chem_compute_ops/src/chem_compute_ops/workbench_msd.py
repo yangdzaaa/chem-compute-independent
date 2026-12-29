@@ -52,6 +52,15 @@ def xvg_source_matches(analysis: Mapping[str, Any], outer: Any = None) -> bool:
                 if type(claimed) is not int or claimed <= 0 or size not in (None, claimed):
                     return False
                 size = claimed
+    if plot.get("raw_only") is True:
+        # This parse deliberately kept original labels after rejecting the fit.
+        fit = analysis.get("msd_fit_diagnostics")
+        return (
+            isinstance(fit, Mapping) and fit.get("status") == "unavailable"
+            and fit.get("source_sha256") == source and fit.get("reason") == analysis.get("plot_error")
+            and bool(fit.get("reason")) and "candidate_diffusion_cm2_s" not in fit
+            and plot.get("raw_axis_labels") == {k: plot.get(k + "_axis_label") for k in ("x", "y")}
+        )
     method = analysis.get("msd_parameters")
     if analysis.get("analysis_kind") != "msd" or not isinstance(method, Mapping):
         return True
@@ -193,6 +202,22 @@ def _regression_agrees(points: list[tuple[float, float]], slope: float,
     return finite_metric(d.get("r_squared")) and math.isclose(
         d["r_squared"], (xy / math.sqrt(xx * yy))**2, abs_tol=1e-10
     )
+
+
+def xvg_receipt_matches(analysis: Mapping[str, Any], receipt: Mapping[str, Any]) -> bool:
+    """Check the parsed file and any declared trajectory/TPR versions together."""
+    from chem_compute_ops.workbench_result_values import _portable_file_identity
+
+    inputs = receipt.get("analysis_input_identity")
+    parsed = analysis.get("analysis_input_identity")
+    if inputs and parsed:
+        if not isinstance(inputs, Mapping) or not isinstance(parsed, Mapping):
+            return False
+        actual = _portable_file_identity(inputs)
+        if (not actual or len(actual) != len(inputs) or len(actual) != len(parsed)
+                or actual != _portable_file_identity(parsed)):
+            return False
+    return xvg_source_matches(analysis, receipt.get("output_identity"))
 
 
 def verified_msd_fit(analysis: Any) -> Mapping[str, Any] | None:

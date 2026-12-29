@@ -206,14 +206,45 @@ def test_verified_xvg_fit_and_workbench_plot_keep_explicit_units(router):
     for conflict in [xvg.replace("ps", "ns"), xvg.replace("nm", "Å"), xvg.replace("(ps)", "/ ns")]:
         path.write_text(conflict)
         rejected = parse(request, collection=manifest(path))
-        assert "plot_data" not in rejected and "msd_fit_diagnostics" not in rejected
-        assert "parser_contract" not in rejected and "sampling_diagnostics_sha256" not in rejected["parser_parameters"]
+        raw, fit = rejected["plot_data"], rejected["msd_fit_diagnostics"]
+        assert raw["x_axis_label"] in conflict and raw["y_axis_label"] in conflict
+        assert raw["series"][0]["label"] == "D[System] = 10" and "stale" not in raw
+        assert fit["status"] == "unavailable" and "candidate_diffusion_cm2_s" not in fit
+        assert not ({"fit_line", "residual_points", "slope"} & fit.keys())
+        assert rejected["parser_contract"] == "chem.compute.md.xvg.v1"
+        assert "sampling_diagnostics_sha256" not in rejected["parser_parameters"]
         assert rejected["plot_error"] == "xvg_msd_unit_conflict"
         assert rejected["output_identity"]["msd.xvg"]["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
     path.write_text(xvg.replace("D[System]", "D[Solvent]"))
     rejected = parse(request, collection=manifest(path))
     assert rejected["plot_error"] == "xvg_msd_group_conflict"
-    assert "plot_data" not in rejected and "msd_fit_diagnostics" not in rejected
+    assert rejected["plot_data"]["series"][0]["label"] == "D[Solvent] = 10"
+    fit = rejected["msd_fit_diagnostics"]
+    assert fit["status"] == "unavailable" and fit["reason"] == "xvg_msd_group_conflict"
+    assert not ({"candidate_diffusion_cm2_s", "slope", "fit_line", "log_log_points"} & fit.keys())
+    assert rejected["parser_parameters"]["msd_fit_diagnostics_sha256"] == hashlib.sha256(
+        json.dumps(fit, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    for text, code in [
+        ('@ title "RMSD"\n' + xvg, "xvg_msd_observable_conflict"),
+        ('@ xaxis label "Time (ns)"\n' + xvg, "xvg_metadata_conflict"),
+        (xvg.replace("4 .4", "0 .4"), "time_not_strictly_increasing"),
+        (xvg.split("0 0\n")[0] + "0 0 0\n1 .1 .3\n2 .2 .6\n", "xvg_msd_single_group_required"),
+    ]:
+        path.write_text(text)
+        invalid = parse(request, collection=manifest(path))
+        assert invalid["plot_error"] == code
+        assert invalid["plot_data"]["series"] and invalid["msd_fit_diagnostics"]["status"] == "unavailable"
+        assert "candidate_diffusion_cm2_s" not in invalid["msd_fit_diagnostics"]
+        view = record_project_operation_result(
+            project_root=project, task_id="msd", engine="md", action="analyze",
+            result={"status": "ok", "analysis_result": invalid},
+        )
+        raw = [f for f in json.loads(view.read_bytes())["figures"] if f["series"]]
+        assert len(raw) == 1
+        assert [s["label"] for s in raw[0]["series"]] == [s["label"] for s in invalid["plot_data"]["series"]]
+        assert raw[0]["source_ref"]["ref_id"] == "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+        assert raw[0]["y_axis_label"] == invalid["plot_data"]["y_axis_label"]
+        assert "仅显示原始曲线" in raw[0]["data_note"]
     path.write_text(xvg)
     data = parse(rejected, collection=manifest(path))
     assert data["msd_fit_diagnostics"]["status"] == "estimated"

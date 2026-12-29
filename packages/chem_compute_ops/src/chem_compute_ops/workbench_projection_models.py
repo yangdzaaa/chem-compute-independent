@@ -173,17 +173,51 @@ class WorkbenchFigure(BaseModel):
     export_formats: list[str] = Field(default_factory=lambda: ["svg", "png", "json"])
     point_update: Literal["merge", "replace"] = "merge"
 
+    def xvg_source_problem(self) -> str | None:
+        """A single parsed XVG has one file, task and calculation across all points."""
+        if self.parser_contract != "chem.compute.md.xvg.v1":
+            return None
+        import re
+
+        source = self.source_ref
+        if (not source or source.ref_type != "artifact"
+                or not re.fullmatch("sha256:[a-f0-9]{64}", source.ref_id)):
+            return "XVG 图稿缺少可核对的文件来源。"
+        if self.output_identity:
+            files = [v for k, v in self.output_identity.items() if k.lower().endswith(".xvg")]
+            if len(files) != 1 or files[0].get("sha256") != source.ref_id[7:]:
+                return "XVG 图稿与任务输出文件不一致。"
+        tasks = set(self.task_ids)
+        calculation = self.calculation_id
+        for series in self.series:
+            tasks.update(series.task_ids)
+            if series.calculation_id:
+                calculation = calculation or series.calculation_id
+                if calculation != series.calculation_id:
+                    return "XVG 曲线与计算版本不一致。"
+            for point in series.points:
+                tasks.update(point.task_ids)
+                if point.source_ref and point.source_ref != source:
+                    return "XVG 数据点与曲线来源不一致。"
+                if point.calculation_id:
+                    calculation = calculation or point.calculation_id
+                    if calculation != point.calculation_id:
+                        return "XVG 数据点与计算版本不一致。"
+        return "XVG 数据来自不同任务。" if len(tasks) > 1 else None
+
     @model_validator(mode="after")
-    def validate_vasp_snapshot(self) -> WorkbenchFigure:
+    def validate_snapshot(self) -> WorkbenchFigure:
+        problem = self.xvg_source_problem() if self.series else None
         if self.series and len(self.task_ids) == 1 and self.task_ids[0].startswith("vasp:"):
             from chem_compute_ops.workbench_vasp_sources import cached_source_problem
 
-            if problem := cached_source_problem(self):
-                self.series = []
-                self.data_status = "unavailable"
-                self.source_ref = None
-                self.data_note = problem
-                self.point_update = "replace"
+            problem = problem or cached_source_problem(self)
+        if problem:
+            self.series = []
+            self.data_status = "unavailable"
+            self.source_ref = None
+            self.data_note = problem
+            self.point_update = "replace"
         return self
 
 

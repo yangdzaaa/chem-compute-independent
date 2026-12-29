@@ -33,7 +33,7 @@ Use `chem_compute_project_*` or the applicable domain tool first for every MD op
 {"operation":"preview","remote_root":"/scratch/project","remote_workdir":"/scratch/project/calculations/md_01","tpr_path":"md.tpr","resources":{"nodes":1,"cpus_per_task":4,"exclusive":true,"walltime":"00:05:00"}}
 ```
 
-For multiple saved MD analyses use `chem_compute_project_tasks` with `view=results` and `task_ids`. Review available sampling and MSD fit diagnostics, units and limitations. A stored candidate diffusion coefficient requires separate scientific review. Reanalyze changed trajectories before comparing them.
+批量查看用 `chem_compute_project_tasks` 的 `view=results` 和 `task_ids`。查 `review.observations.msd_fit_diagnostics` 的来源、实际滞后区间、点数、斜率和单位。`estimated` 仅给出候选扩散系数，高拟合度不能证明进入扩散区。XVG 单位、观测量、原子组或时钟冲突时，查看 `plot_error` 和保留原标签的曲线，不沿用旧拟合。若文件、轨迹或 TPR 版本不符，核对原件后重新分析再比较。
 
 已有 GROMACS 轨迹和匹配 TPR 时，可先预览以下 MSD 分析。换成项目实际目录、目标、静态原子组和采样范围。工作台改动 MDP 后要重新编译将要运行的 TPR，保留已有轨迹对应的原始 TPR。项目入口的 `deffnm` 放在 `analyze_arguments`。使用受支持的 GROMACS 2025 或更新稳定版，核对输出步距、轨迹连续性、跨周期位移和漂移。以下短窗口只演示参数传递。拟合区间相对各时间原点，不能超过最大滞后。比较多个窗口的斜率和独立块误差，弹道段不能用来报告扩散系数。已有带单位的 MSD 序列可直接使用 `md_analysis_diffusion_from_msd`。
 

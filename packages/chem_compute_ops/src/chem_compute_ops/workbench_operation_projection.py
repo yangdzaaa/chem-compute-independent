@@ -11,6 +11,7 @@ from chem_compute_core.stage_response import stage_response_from_payload
 
 from chem_compute_ops.workbench_force import active_magnitude, magnitude, mask_warning
 from chem_compute_ops.workbench_gaussian_geometry import gaussian_geometry_findings
+from chem_compute_ops.workbench_msd import xvg_receipt_matches
 from chem_compute_ops.workbench_projection_values import (
     _IDENTITY_DRIFT_REASON,
     _IDENTITY_DRIFT_WARNING,
@@ -478,6 +479,22 @@ def _operation_projection_update(
     )
     intermediate = safe_action == "status" and result.get("intermediate_observation") is True
     source_issues: dict[str, str] = {}
+    analysis = result.get("analysis_result")
+    if (isinstance(analysis, Mapping) and analysis.get("analysis_kind") == "msd"
+            and ("plot_data" in analysis or "msd_fit_diagnostics" in analysis)
+            and not xvg_receipt_matches(analysis, result)):
+        warnings.append("MSD 的输出文件或分析输入与记录不符, 请核实来源后重新分析。")
+        analysis = {k: v for k, v in analysis.items() if k not in (
+            "msd_fit_diagnostics", "diffusion_coefficient_candidate_cm2_s", "diffusion_coefficient",
+            "candidate_diffusion_cm2_s",
+        )}
+        result = {**result, "analysis_result": analysis}
+    if (isinstance(analysis, Mapping) and analysis.get("analysis_kind") == "msd"
+            and "diffusion_coefficient" not in analysis and "diffusion_coefficient_candidate_cm2_s" not in analysis):
+        # An absent field would let the projection merge retain a previous scalar and its figure.
+        slot = _stable_id(f"metric:{safe_engine}:{safe_task}:{safe_action}:diffusion_coefficient")
+        if any(row.get("result_id") == slot for row in current.raw_results):
+            result = {**result, "analysis_result": {**analysis, "diffusion_coefficient": None}}
     if safe_engine == "vasp":
         for filename in ("OSZICAR", "OUTCAR", "DOSCAR"):
             if problem := source_problem(result, filename):

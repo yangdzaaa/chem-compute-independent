@@ -562,6 +562,32 @@ def _force_comparison(data: JsonDict) -> JsonDict:
     return result
 
 
+def _msd_summary(data: JsonDict, *receipts: JsonDict) -> JsonDict:
+    from chem_compute_ops.workbench_msd import finite_metric, verified_msd_fit, xvg_receipt_matches
+
+    fit = data.get("msd_fit_diagnostics")
+    if not isinstance(fit, dict):
+        return {}
+    versioned = data.get("analysis_kind") == "msd" or "profile_id" in fit or "msd_parameters" in data
+    if versioned and (verified_msd_fit(data) is None
+                      or not all(xvg_receipt_matches(data, receipt) for receipt in receipts)):
+        return {"status": "unavailable", "reason": "msd_fit_binding_invalid"}
+    # Old summaries contain just status, reason and an optional candidate.
+    summary = {k: fit[k] for k in (
+        "status", "reason", "sample_count", "fit_count", "actual_fit_window",
+        "limitations", "profile_id", "qualification", "source_sha256",
+    ) if k in fit}
+    if fit.get("status") in ("unavailable", "partial", "insufficient", "failed", "blocked", "review"):
+        return summary
+    d = fit.get("candidate_diffusion_cm2_s")
+    if fit.get("status") != "estimated" or fit.get("reason") or not finite_metric(d) or d < 0:
+        return {"status": "unavailable", "reason": "msd_fit_candidate_invalid"}
+    summary.update({k: fit[k] for k in (
+        "slope", "slope_unit", "r_squared", "candidate_diffusion_cm2_s", "log_log_exponent",
+    ) if k in fit})
+    return summary
+
+
 def analysis_metrics(receipt: JsonDict) -> JsonDict:
     """Keep units and distinguish total, active and molecular quantities."""
     data = receipt.get("analysis_result") or {}
@@ -649,27 +675,8 @@ def analysis_metrics(receipt: JsonDict) -> JsonDict:
                 for item in series[:12]
             ],
         }
-    fit = data.get("msd_fit_diagnostics")
-    if isinstance(fit, dict):
-        metrics["msd_fit_diagnostics"] = {
-            k: fit[k]
-            for k in (
-                "status",
-                "reason",
-                "sample_count",
-                "fit_count",
-                "actual_fit_window",
-                "slope",
-                "slope_unit",
-                "r_squared",
-                "candidate_diffusion_cm2_s",
-                "log_log_exponent",
-                "limitations",
-                "profile_id",
-                "qualification",
-            )
-            if k in fit
-        }
+    if fit := _msd_summary(data, receipt):
+        metrics["msd_fit_diagnostics"] = fit
     return metrics
 
 
@@ -719,8 +726,8 @@ def _task_review(record: JsonDict, bound: JsonDict | None, *, replay: bool = Fal
     if analysis.get("analysis_kind") == "dos" and analysis.get("dos_diagnostic") and not analysis.get("plot_data"):
         flags.append("dos_unavailable")
     sampling = {}
-    for prefix in ("sampling", "msd_fit"):
-        sample = analysis.get(prefix + "_diagnostics")
+    fit = _msd_summary(analysis, bound or {}, record)
+    for prefix, sample in (("sampling", analysis.get("sampling_diagnostics")), ("msd_fit", fit)):
         if isinstance(sample, dict):
             for key in ("status", "reason"):
                 if isinstance(sample.get(key), str):
@@ -803,9 +810,9 @@ def _task_review(record: JsonDict, bound: JsonDict | None, *, replay: bool = Fal
             for k in ("sum_electronic_thermal_gibbs_hartree", "temperature_kelvin", "pressure_atm"):
                 if thermal.get(k) is not None:
                     observations[k] = thermal[k]
-        fit = analysis.get("msd_fit_diagnostics")
-        if (isinstance(fit, dict) and fit.get("candidate_diffusion_cm2_s") is not None
-                and fit.get("status") not in {"failed", "blocked", "unavailable"}):
+        if fit:
+            observations["msd_fit_diagnostics"] = fit
+        if "candidate_diffusion_cm2_s" in fit:
             observations["candidate_diffusion_cm2_s"] = fit["candidate_diffusion_cm2_s"]
         if replay:
             health = analysis.get("trajectory_health") or {}
