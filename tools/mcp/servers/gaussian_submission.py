@@ -10,6 +10,7 @@ import uuid
 from pathlib import Path, PurePosixPath
 
 from chem_compute_core.project_engine import clock_duration_seconds
+from chem_compute_core.slurm_queue import SLURM_TERMINAL_STATES
 from chem_compute_gaussian.input_validation import _input_checks as _input_checks
 from chem_compute_gaussian.input_validation import _memory_mb as _memory_mb
 from chem_compute_gaussian.input_validation import slurm_memory
@@ -19,6 +20,7 @@ from chem_compute_ops.job_execution import (
     submit_job_script,
 )
 from chem_compute_ops.project_authorization_scope import is_unlimited_slurm_time
+from chem_compute_ops.remote_observation import complete_remote_receipt
 from chem_mcp_shared import JsonDict, fetch_remote_file_snapshot, run_remote_process
 
 from servers import gaussian, remote_cluster
@@ -27,6 +29,7 @@ from servers.authorization import (
     validate_authorization_ticket_scope,
     validate_project_lease_scope,
 )
+from servers.slurm_node_memory import node_memory_request
 
 
 def gaussian_request_blockers(arguments: JsonDict) -> list[str]:
@@ -74,6 +77,22 @@ def gaussian_request_blockers(arguments: JsonDict) -> list[str]:
         blockers.append("explicit_walltime_required")
     if not _memory_mb(str(resources.get("mem") or "")):
         blockers.append("explicit_memory_required")
+    elif "memory" in resources or "mem_per_cpu" in resources:
+        try:
+            node_memory_request(resources)
+        except ValueError as exc:
+            blockers.append(str(exc))
+    # This entry renders one shared-memory task, with ntasks as the CPU
+    # budget. It does not render host directives or a second CPU budget.
+    if arguments.get("authorized_nodes") or any(
+        resources.get(field) for field in ("node", "nodelist", "req_node_list", "exclude_nodes")
+    ):
+        blockers.append("gaussian_project_node_directives_unsupported")
+    if any(
+        field in resources and (type(resources[field]) is not int or resources[field] != resources.get("ntasks"))
+        for field in ("cpus", "cpus_per_task", "slurm_allocated_cpus", "gaussian_nprocshared", "nprocshared")
+    ):
+        blockers.append("gaussian_project_cpu_mismatch")
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", str(resources.get("partition") or "")):
         blockers.append("explicit_partition_required")
     if (module and not re.fullmatch(r"[A-Za-z0-9_./+-]+", module)) or not re.fullmatch(
@@ -183,12 +202,16 @@ def submit_gaussian_job(arguments: JsonDict) -> JsonDict:
         blockers.extend(input_blockers)
     queue = remote_cluster.remote_slurm_queue({"target": target})
     result["queue"] = queue
-    if (queue.get("execution") or {}).get("status") != "completed":
+    if (
+        not complete_remote_receipt(queue.get("execution") or {}, require_exit_code=False)
+        or queue.get("status", "ok") not in {"ok", "no_jobs"}
+        or queue.get("completeness", "complete") != "complete"
+        or not isinstance(queue.get("jobs"), list)
+    ):
         blockers.append("scheduler_observation_failed")
     elif any(
         str(job.get("workdir") or "").rstrip("/") == workdir.rstrip("/")
-        and str(job.get("state") or "").upper()
-        in {"RUNNING", "PENDING", "CONFIGURING", "COMPLETING", "R", "PD"}
+        and str(job.get("state") or "").upper() not in SLURM_TERMINAL_STATES
         for job in queue.get("jobs") or []
     ):
         blockers.append("existing_active_job_same_workdir")
