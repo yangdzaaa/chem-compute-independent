@@ -69,6 +69,14 @@ description: Use for ORCA-specific molecular input review, geometry optimization
 4. 激发态按 `review:R13` 区分跃迁与连续谱，记录根编号、能量、强度与展宽。核磁按 `review:R34` 核实参考物、方法、屏蔽单位及近似。
 5. 按任务分列计算状态、已解析观察量、质量限制和下一项最有信息量的检查。
 
+**续算身份和扫描中断**。以下 H₂ 例从父输出的 `%base "parent"` 或原输入名 `NAME = parent.inp` 对照子输出的 `MOREAD` 和 `%moinp "parent.gbw"`。检查 `restart_filename_matches` 与候选状态。文件名冲突、输入输出同名覆盖或声明含混时，先查原始输入和归档 GBW。没有文件名证据时保持未知，几何、能量或文件名相同均不能证明 GBW 来源。与 Gaussian 的 CHK 凭据分开处理。
+
+```json mcp=gaussian_compare_electronic_states case=orca_restart_state
+{"server":"gaussian","tool":"gaussian_compare_electronic_states","arguments":{"project_root":"/path/to/project","geometry_path":"h2.xyz","model":{"method":"UHF","basis":"STO-3G","environment":"gas"},"max_rmsd_angstrom":0.00001,"spin_tolerance":0.01,"candidates":[{"id":"m1","charge":0,"multiplicity":1,"parent":{"engine":"orca","path":"state0.log","role":"single_point"},"source":{"engine":"orca","path":"child.log","role":"single_point"}},{"id":"m3","charge":0,"multiplicity":3,"source":{"engine":"orca","path":"state1.log","role":"single_point"}}]}}
+```
+
+扫描中断时核对 `source.scan_progress` 的 `completed_prefix`、`current_point` 和 `sequence_consistent`。每一点须有本点末次求能对应的有序坐标、SCF 收敛、有限能量和优化收敛证据。前面任一点缺失这些证据、原子顺序变化或末点失败时不使用端点能差。恢复后检查相同扫描定义和总点数，再读末次 SCF、自旋和局域布居。
+
 ## 本地分子轮询与恢复
 
 若正常终止后继续出现没有新作业边界的坐标、梯度或优化记录，`ambiguous_restart_after_termination` 表示无法确认末段归属。按作业拆分原始输出并核实对应输入，再分析或恢复末帧几何。

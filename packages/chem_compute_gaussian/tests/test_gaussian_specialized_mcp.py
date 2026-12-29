@@ -524,3 +524,52 @@ def test_nbo_rejects_partial_asymmetric_or_superseded_matrices(gaussian):
                 population + " SCF Done: E(RHF) = -1.1\n", split.replace("Atom 2", "Atom 3")):
         partial = evidence(bad)
         assert not partial["wiberg_complete"] and not partial["wiberg"]
+
+
+def test_checkpoint_skill_strict_continuation_and_interrupted_scan(gaussian, tmp_path):
+    from packages.chem_compute_gaussian.tests.test_checkpoint_state_binding import (
+        files,
+        interrupted,
+        proof,
+    )
+
+    paths = files(tmp_path)
+    evidence = proof(paths)
+    check = gaussian("check_chk", case="bound_checkpoint", **evidence)
+    assert check["binding"]["verified"] and not check["binding"]["binary_decoded"]
+    freq = gaussian.project / "inputs" / "checked-freq.gjf"
+    result = gaussian("freq_from_chk", case="bound_frequency", checkpoint_evidence=evidence,
+                      old_checkpoint="job.chk", route="#p UHF/STO-3G Freq Geom=AllCheck Guess=Read",
+                      output_path=str(freq))
+    assert result["status"] == "ok", result["blockers"]
+    assert result["parent_binding"]["verified"] and "%oldchk=job.chk" in freq.read_text()
+    assert result["checkpoint_workdir"] == str(tmp_path.resolve()) and result["recheck_before_execution"]
+    paths[-1].write_text(interrupted())
+    stale = gaussian("check_chk", case="bound_checkpoint", **evidence)
+    assert "log_sha256_mismatch" in stale["blockers"]
+    plan = gaussian("recovery_plan", case="stopped_scan", path=str(paths[-1]))
+    assert plan["scan_progress"]["current_failed"] and plan["scan_progress"]["completed_prefix"] == 1
+    fresh = proof(paths)
+    fresh["expected"]["purpose"] = "interrupted_optimization"
+    restart = gaussian.project / "inputs" / "checked-restart.gjf"
+    new = gaussian("restart_from_chk", case="bounded_scan_restart", checkpoint_evidence=fresh,
+                   output_path=str(restart))
+    assert new["parent_binding"]["restart_identity_verified"] and not new["parent_binding"]["verified"]
+    assert restart.read_text() == "%oldchk=job.chk\n%chk=continued.chk\n#p Opt=(ModRedundant,Restart)\n\n"
+
+
+def test_orca_restart_skill_rejects_swapped_gbw(gaussian, tmp_path):
+    from packages.chem_compute_gaussian.tests.test_state_comparison import orca, setup
+
+    setup(tmp_path, orca)
+    args = skill_example("chem-orca", "gaussian_compare_electronic_states", case="orca_restart_state")["arguments"]
+    args["project_root"] = str(tmp_path)
+    (tmp_path / "state0.log").write_text(' |  1> %base "parent"\n' + orca())
+    for stem, count in (("wrong", 0), ("parent", 1)):
+        (tmp_path / "child.log").write_text(f' |  1> %moinp "{stem}.gbw"\n' + orca(route="SP MOREAD"))
+        result = gaussian("compare_electronic_states", **args)
+        assert result["comparable_pairs"] == count
+        if count:
+            assert result["candidates"][0]["restart_filename_matches"]
+        else:
+            assert "restart_parent_filename_mismatch" in result["candidates"][0]["blockers"]

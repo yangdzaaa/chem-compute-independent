@@ -62,6 +62,40 @@ def linked(tmp_path):
     ))
 
 
+def test_irc_rejects_an_explicitly_different_checkpoint_even_with_identical_frames(linked, tmp_path):
+    primary = tmp_path / "path.log"
+    raw = " %chk=ts.chk\n" + primary.read_text()
+    raw = raw.replace(" #p HF/STO-3G IRC", " %oldchk=wrong.chk\n %chk=path.chk\n #p HF/STO-3G Guess=Read IRC")
+    primary.write_text(raw)
+    result = gate_gaussian_result("irc", linked)
+    assert "gaussian_irc_parent_checkpoint_mismatch" in result["blockers"]
+    primary.write_text(raw.replace("wrong.chk", "ts.chk"))
+    result = gate_gaussian_result("irc", linked)
+    assert result["status"] == "PASS"
+    assert result["irc"]["parent_checkpoint"] == "ts.chk"
+
+
+@pytest.mark.parametrize(("header", "echo", "problem"), [
+    ("", "", "gaussian_irc_parent_checkpoint_unconfirmed"),
+    ("", "stale.chk", "gaussian_irc_parent_checkpoint_mismatch"),
+    ("%oldchk=ts.chk\n %chk=path.chk\n ", "other.chk", "checkpoint_geometry_source_mismatch"),
+    ("%oldchk=ts.chk\n %chk=path.chk\n ", "path.chk", None),
+    ("", "ts.chk", None),
+])
+def test_irc_checkpoint_readback_is_not_just_a_requested_filename(linked, tmp_path, header, echo, problem):
+    primary = tmp_path / "path.log"
+    raw = " %chk=ts.chk\n" + primary.read_text()
+    banner = f' Structure from the checkpoint file:  "{echo}"\n' if echo else ""
+    raw = raw.replace(" #p HF/STO-3G IRC=CalcFC\n -----\n",
+                      f" {header}#p HF/STO-3G IRC=CalcFC Geom=AllCheck Guess=Read\n -----\n{banner}")
+    primary.write_text(raw)
+    result = gate_gaussian_result("irc", linked)
+    if problem:
+        assert problem in result["blockers"]
+    else:
+        assert result["status"] == "PASS" and result["irc"]["parent_checkpoint"] == "ts.chk"
+
+
 def test_mode_and_both_endpoints_are_bound_to_original_logs(linked):
     gate = gate_gaussian_result("irc", linked)
     assert gate["status"] == "PASS", gate["blockers"]

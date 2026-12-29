@@ -13,7 +13,7 @@ from chem_compute_core import molecular_irc
 from .irc import _CONSTRAINT_OPTIONS
 from .qst import OPTIMIZATION
 from .scientific_reader import read_scientific
-from .toolkit import JsonDict
+from .toolkit import JsonDict, reads_checkpoint_guess, uses_checkpoint_geometry
 
 # Narrow the shared readers to the in-memory Gaussian path and mode contracts.
 _SourceReader = Callable[[JsonDict, str], JsonDict]
@@ -77,10 +77,22 @@ def verify_linked_irc(path: Path, parsed: JsonDict, settings: JsonDict) -> JsonD
     if len({path, *locations.values()}) != 3:
         raise ValueError("independent_sources_required")
     sources.update(forward=branch, reverse=branch)
+    checkpoint_links: set[str] = set()
 
     def read(_spec: JsonDict, role: str) -> JsonDict:
         if role in ("forward", "reverse"):
             data = _record(path, raw, role, index)
+            parent = data.get("restart_file")
+            if not parent and (uses_checkpoint_geometry(data["route"]) or reads_checkpoint_guess(data["route"])):
+                parent = data.get("checkpoint")
+                if not parent:
+                    raise ValueError("gaussian_irc_parent_checkpoint_unconfirmed")
+            if parent:
+                if not ts.get("checkpoint"):
+                    raise ValueError("gaussian_irc_parent_checkpoint_unconfirmed")
+                if parent != ts["checkpoint"]:
+                    raise ValueError("gaussian_irc_parent_checkpoint_mismatch")
+                checkpoint_links.add(parent)
             return {**data, "path": str(path), "sha256": digest}
         source = locations[role]
         contents, identity = _snapshot(source)
@@ -119,4 +131,6 @@ def verify_linked_irc(path: Path, parsed: JsonDict, settings: JsonDict) -> JsonD
         "sha256": digest, "segment_index": index - 1, "origin_rmsd_angstrom": distances,
         "route": ts["route"], "min_imaginary_cm1": settings["min_imaginary_cm1"],
     }
+    if checkpoint_links:
+        result["parent_checkpoint"] = next(iter(checkpoint_links))
     return result

@@ -1,8 +1,10 @@
 """Read one Gaussian path direction or a minimum in one output segment."""
 
+import posixpath
 import re
 from bisect import bisect_left
 from itertools import pairwise
+from typing import Any
 
 from chem_compute_core.molecular_irc import _rmsd, continuation_seed, printed_path_frames
 
@@ -244,17 +246,8 @@ def _internal_optimization(previous, route, record):
     return opt["route"]
 
 
-def endpoint_record(segment, role, *, family_evidence=None, previous=None, thermal_metadata=None):
-    termination = re.search(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*", segment)
-    if termination is None or re.search(
-        r"Error termination|Optimization stopped|Convergence failure", segment, re.I
-    ):
-        raise ValueError(role + "_gaussian_termination_invalid")
-    if role != "observation" and any(
-        pattern.search(segment, termination.end())
-        for pattern in (IRC_STEP, IRC_POINT, IRC_COMPLETION, _RESULT_AFTER_END)
-    ):
-        raise ValueError(role + "_gaussian_termination_invalid")
+def printed_orientations(segment: str, role: str) -> tuple[dict[str, Any], list[re.Match[str]]]:
+    """Printed state and coordinates only. This does not classify termination or convergence."""
     states = set(re.findall(r"Charge\s*=\s*(-?\d+)\s+Multiplicity\s*=\s*(\d+)", segment))
     if len(states) != 1 or re.search(r"Counterpoise:|Counterpoise corrected energy", segment, re.I):
         raise ValueError(role + "_ambiguous_state_or_layer")
@@ -269,12 +262,12 @@ def endpoint_record(segment, role, *, family_evidence=None, previous=None, therm
             raise ValueError("scf_geometry_missing")
         headers = list(dict.fromkeys((headers[0], evaluated, headers[-1])))
         evaluated_index = headers.index(evaluated)
-    frames = []
+    frames: list[tuple[list[int], list[list[float]]]] = []
     for i, header in enumerate(headers):
         stop = headers[i + 1].start() if i + 1 < len(headers) else len(segment)
         lines = _LINE.finditer(segment, header.end(), stop)
         head = [next(lines, None) for _ in range(5)]
-        if head[-1] is None or "(Angstroms)" not in head[2][0]:
+        if head[-1] is None or head[2] is None or "(Angstroms)" not in head[2][0]:
             raise ValueError(role + "_invalid_orientation_header")
         nums, xyz = [], []
         for match in lines:
@@ -291,12 +284,57 @@ def endpoint_record(segment, role, *, family_evidence=None, previous=None, therm
         if not nums:
             raise ValueError(role + "_invalid_orientation_row")
         frames.append((nums, xyz))
-    record = {"frames": frames, "state": list(map(int, states.pop()))}
+    record: dict[str, Any] = {"frames": frames, "state": list(map(int, states.pop()))}
+    if role == "boundary_observation" and frames:
+        record["evaluated_frame"] = frames[evaluated_index]
+    return record, headers
+
+
+def checkpoint_links(segment: str) -> dict[str, str]:
+    """Read Link 0 declarations and cross-check the printed checkpoint geometry source."""
+    route = re.search(r"(?m)^[ \t]*#", segment)
+    header = segment[:route.start()] if route else segment
+    links = {}
+    for keyword, key in (("chk", "checkpoint"), ("oldchk", "restart_file")):
+        names = re.findall(rf"(?im)^[ \t]*%{keyword}[ \t]*=[ \t]*([^\r\n]*)", header)
+        if len(names) > 1 or (names and not names[0].strip()):
+            raise ValueError("ambiguous_checkpoint_directive")
+        if names:
+            links[key] = names[0].strip()
+    if ("restart_file" in links and "checkpoint" in links
+            and posixpath.normpath(links["restart_file"]) == posixpath.normpath(links["checkpoint"])):
+        raise ValueError("checkpoint_input_output_alias")
+    echoes = re.findall(
+        r'(?im)^[ \t]*Structure from the checkpoint file:[ \t]*"([^"\r\n]+)"[ \t\r]*$', segment,
+    )
+    if echoes:
+        # OldChk is copied into Chk before execution. Gaussian can report the
+        # working copy as the source, but never an unrelated third filename.
+        declared = {posixpath.normpath(name) for name in links.values()}
+        actual = {posixpath.normpath(name) for name in echoes}
+        if len(actual) != 1 or (declared and not actual <= declared):
+            raise ValueError("checkpoint_geometry_source_mismatch")
+        links["geometry_checkpoint"] = echoes[0]
+        links.setdefault("restart_file", links.get("checkpoint", echoes[0]))
+    return links
+
+
+def endpoint_record(segment, role, *, family_evidence=None, previous=None, thermal_metadata=None):
+    termination = re.search(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*", segment)
+    if termination is None or re.search(
+        r"Error termination|Optimization stopped|Convergence failure", segment, re.I
+    ):
+        raise ValueError(role + "_gaussian_termination_invalid")
+    if role != "observation" and any(
+        pattern.search(segment, termination.end())
+        for pattern in (IRC_STEP, IRC_POINT, IRC_COMPLETION, _RESULT_AFTER_END)
+    ):
+        raise ValueError(role + "_gaussian_termination_invalid")
+    record, headers = printed_orientations(segment, role)
+    frames = record["frames"]
     if frames and frames[-1][0] and (masses := _printed_masses(segment, frames[-1][0])) is not None:
         record["isotope_masses_amu"] = masses
     if role in {"observation", "boundary_observation"}:
-        if role == "boundary_observation" and frames:
-            record["evaluated_frame"] = frames[evaluated_index]
         return record
     layer_output = re.search(r"ONIOM:|ONIOM\s*\(", segment, re.I)
     evidence = family_evidence
@@ -312,6 +350,10 @@ def endpoint_record(segment, role, *, family_evidence=None, previous=None, therm
     if internal:
         route = _internal_optimization(previous, route, record)
         record["internal_frequency"] = True
+    if role in {"transition_state", "forward", "reverse"}:
+        record.update(checkpoint_links(segment))
+        if internal and "checkpoint" not in record:
+            record.update(checkpoint_links(previous))
     if role == "transition_state" or (
         role in {"stationary", "optimization"} and re.search(r"(?i)\b(?:TS|QST[23])\b", route)
     ):

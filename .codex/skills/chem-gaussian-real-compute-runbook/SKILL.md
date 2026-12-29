@@ -32,6 +32,50 @@ description: Use for Gaussian molecular inputs, job execution, monitoring, scans
 {"server":"gaussian","tool":"gaussian_compare_electronic_states","arguments":{"project_root":"/path/to/project","geometry_path":"copper/candidates.extxyz","model":{"method":"UHF","basis":"STO-3G","environment":"gas","reference":"UHF"},"max_rmsd_angstrom":0.0001,"candidates":[{"id":"doublet","charge":0,"multiplicity":2},{"id":"quartet","charge":0,"multiplicity":4,"geometry_path":"copper-quartet/candidates.extxyz"}]}}
 ```
 
+## 同几何双态与检查点续算
+
+以同一有序 OH 几何、两个独立的 UHF/STO-3G 单点为例。两个 Link1 段各写一个 CHK，分别运行 `gaussian_formchk` 并核实退出码。下文哈希均为占位符，请替换为原任务归档和转换回执中的独立 SHA-256。不要用待查文件自身的新摘要消除冲突。容差按本例打印精度设置，须结合实际输出核实。
+
+```json mcp=gaussian_compare_electronic_states case=oh_vertical_pair
+{"server":"gaussian","tool":"gaussian_compare_electronic_states","arguments":{"project_root":"/path/to/project","geometry_path":"oh.xyz","model":{"method":"UHF","basis":"STO-3G","environment":"gas"},"max_rmsd_angstrom":0.00001,"spin_tolerance":0.01,"candidates":[{"id":"OH-2","charge":0,"multiplicity":2,"source":{"engine":"gaussian","path":"oh.log","segment_index":0,"role":"single_point","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","checkpoint_evidence":{"chk_path":"oh2.chk","fchk_path":"oh2.fchk","chk_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","fchk_sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","energy_tolerance_hartree":1e-8}}},{"id":"OH-4","charge":0,"multiplicity":4,"source":{"engine":"gaussian","path":"oh.log","segment_index":1,"role":"single_point","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","checkpoint_evidence":{"chk_path":"oh4.chk","fchk_path":"oh4.fchk","chk_sha256":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","fchk_sha256":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","energy_tolerance_hartree":1e-8}}}]}}
+```
+
+两个 `source.binding.verified` 都为真、两态 `verified` 且 `comparable_pairs=1` 时可读垂直电子能差。若只核对其中一套文件，调用本地检查并明确所选段。省略段号默认末段。早段同名文件被后段写入时，改用该段单独保留的原档和相应日志。
+
+```json mcp=gaussian_check_chk case=bound_checkpoint
+{"server":"gaussian","tool":"gaussian_check_chk","arguments":{"chk_path":"/path/to/project/oh2.chk","fchk_path":"/path/to/project/oh2.fchk","log_path":"/path/to/project/oh.log","segment_index":0,"expected":{"chk_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","fchk_sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","log_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","charge":0,"multiplicity":2,"reference":"UHF","basis":"STO-3G","max_rmsd_angstrom":0.00001,"energy_tolerance_hartree":1e-8,"spin_tolerance":0.01}}}
+```
+
+只给 CHK 或缺少 `expected` 时是摘要，`status=ok` 不保证可复用。独立调用本地 `gaussian_check_chk` 时，三份文件的相对路径均基于 `workdir`。带凭据的检查要求可读的单参考全电子日志（至多 64 MiB），核对文件摘要、名称、原子顺序、末次求能和最后打印坐标、电子占据、MO 矩阵维数与有限性、SCF 能量和开壳层自旋。它不解码 CHK，不能独立证明转换来源、SCF 稳定性或极小值。核实两自旋通道时再用 `gaussian_parse_fchk_with_cclib`。
+
+将同一套检查参数传给 `gaussian_freq_from_chk` 或 `gaussian_pop_from_chk`。生成器将旧 CHK 所在目录作为 `checkpoint_workdir` 核对新 CHK 名是否已占用。保留父计算的模型、溶剂、对称性和精度设置。核对 `parent_binding` 及生成的输入。Gaussian 按启动目录读取相对路径，输入文件的发布位置不能证明实际启动位置。启动前须在目标计算目录再次检查路径、摘要和文件冲突。单点几何的频率不能直接用于平衡热化学。
+
+```json mcp=gaussian_freq_from_chk case=bound_frequency
+{"server":"gaussian","tool":"gaussian_freq_from_chk","arguments":{"old_checkpoint":"oh2.chk","checkpoint":"freq-2.chk","output_path":"/path/to/project/freq-2.gjf","route":"#p UHF/STO-3G Freq NoSymm Geom=AllCheck Guess=Read","checkpoint_evidence":{"chk_path":"/path/to/project/oh2.chk","fchk_path":"/path/to/project/oh2.fchk","log_path":"/path/to/project/oh.log","segment_index":0,"expected":{"chk_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","fchk_sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","log_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","charge":0,"multiplicity":2,"reference":"UHF","basis":"STO-3G","max_rmsd_angstrom":0.00001,"energy_tolerance_hartree":1e-8,"spin_tolerance":0.01}}}}
+```
+
+**波函数稳定性**。只采用最后一次 SCF 后的末次稳定性检验。若 `source.wavefunction_stability=false`，停止能差和检查点交接，复查占据或初猜。未检验时该值为 `null`，仍可按已有数据核对同态电子能，但不能推断波函数稳定或基态。指定 `Stable=Opt` 后必须有检验结果。该选项优化轨道，不代表几何已优化。
+
+**中断的优化或松弛扫描**。先读原始失败记录。例如 H₂ 扫描在第 2 点耗尽步数，`scan_progress.completed_prefix=1` 仅确认第 1 点。查清失败点及检查点仍对应末次 SCF，计划中的空 `route_patch` 表示没有可直接套用的改法。
+
+```json mcp=gaussian_recovery_plan case=stopped_scan
+{"server":"gaussian","tool":"gaussian_recovery_plan","arguments":{"path":"/path/to/project/job.log"}}
+```
+
+只有明确优化停止、L9999 错误终止、末次 SCF 和检查点匹配、扫描点顺序相符时，才用 `purpose=interrupted_optimization` 准备重启输入。核查 `parent_binding.restart_identity_verified`。此时 `verified=false`，不能接频率或能差。截断、SCF 失败、跳点或身份不明时先回收完整记录。实际续算后，仍需逐点复核完整扫描表和最终收敛。
+
+根据 [G16 Opt 的 Restart 规定](https://gaussian.com/opt/) 和 [GQ05](references/decisions.md)，重启路由仅保留原 Opt 选项并加入 Restart。下例从日志中的 `Opt=ModRedundant` 生成 `#p Opt=(ModRedundant,Restart)`，不附加方法、Geom、Guess、坐标或新约束。没有凭据和显式路由时只会生成适用于原始裸 Opt 的 `#p Opt=Restart`，不能据此判断适用性。改变选项或从坐标另算时建立新分支。
+
+```json mcp=gaussian_restart_from_chk case=bounded_scan_restart
+{"server":"gaussian","tool":"gaussian_restart_from_chk","arguments":{"old_checkpoint":"job.chk","checkpoint":"continued.chk","output_path":"/path/to/project/child.gjf","checkpoint_evidence":{"chk_path":"/path/to/project/job.chk","fchk_path":"/path/to/project/job.fchk","log_path":"/path/to/project/job.log","expected":{"chk_sha256":"1111111111111111111111111111111111111111111111111111111111111111","fchk_sha256":"2222222222222222222222222222222222222222222222222222222222222222","log_sha256":"3333333333333333333333333333333333333333333333333333333333333333","charge":0,"multiplicity":1,"reference":"UHF","basis":"STO-3G","max_rmsd_angstrom":0.00001,"energy_tolerance_hartree":1e-8,"spin_tolerance":0.01,"purpose":"interrupted_optimization"}}}}
+```
+
+**TS 与双向 IRC**。以下三个原子的示例按 C、N、H 排列。TS 和两向 IRC 在同一日志相邻段，端点各有独立 Opt/Freq。若 IRC 读检查点，先核对 TS 的 `%chk` 与 IRC 的 `%oldchk` 或原地读取的 `%chk`。留意 `Structure from the checkpoint file` 回显，原件与工作副本之外的第三个文件名表示来源冲突。名称无法确认时补查原日志。再查 `irc.parent_checkpoint`、唯一负频模式投影、方向指派和端点。文件名一致只能确认打印的名称。阈值按实际路径选择。
+
+```json mcp=gaussian_gate_irc case=ts_checkpoint_path
+{"server":"gaussian","tool":"gaussian_gate_irc","arguments":{"path":"/path/to/project/path.log","irc":{"minima":{"reactant":{"path":"/path/to/project/reactant.log","atom_map":[0,1,2],"expected_sha256":"1111111111111111111111111111111111111111111111111111111111111111"},"product":{"path":"/path/to/project/product.log","atom_map":[0,1,2],"expected_sha256":"2222222222222222222222222222222222222222222222222222222222222222"}},"expected_assignment":{"forward":"reactant","reverse":"product"},"electronic_model":{"method":"HF","basis":"STO-3G","environment":"gas"},"expected_bonds":{"reactant":[[0,2]],"product":[[1,2]]},"min_imaginary_cm1":50,"irc_min_abs_mode_overlap":0.9,"max_rmsd_angstrom":0.1,"bond_scale":1.2}}}
+```
+
 ## 读取已有日志或只检查输入
 
 每个 Link1 步只从首个路由段读取方法和 `Geom`。标题中的 `#` 不会切换检查点模式。末条 MP2、MP3、MP4 或 CCSD 系列总能损坏时，`printed_electronic.correlated_total_hartree` 会移除该级别的旧值。复合方法重复打印的热化学块不完整时，先核查完整日志。可独立读取有效 SCF 能量，不能用它补齐缺失的相关能或自由能。
