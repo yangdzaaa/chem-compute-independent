@@ -4,6 +4,8 @@
 
 ## 从裸态生成一组可复核的初始几何
 
+导出 POSCAR 会按元素分组。重新打开后按 `scientific_lineage.interface_export` 中的 `binding_site_id` 和 `substrate_site_ids` 追踪锚点及基底，核对元素和坐标，不能沿用导出前的行号。
+
 本例在项目源码环境运行，临时构造一个沿 x 周期、侧面朝 +y 的局部片段。用 `read_xyz_structure("structure", path.name, path.read_bytes())` 分别读入实际基底和非周期分子即可替换示例。真实位点须按结构选定，不能照抄索引。基底含 `atom_id` 等逐原子属性时，分子也需显式给出同名属性，使用可追溯的独立编号。
 
 ```python

@@ -74,7 +74,12 @@ def test_saved_interface_binding_uses_exported_identity(file_store, edited, targ
         export["output_sha256"]
         == hashlib.sha256((files.root / destination).read_bytes()).hexdigest()
     )
-    assert export["binding_site_id"] == reopened["site_ids"][4]
+    # The ligand carbon precedes the substrate nitrogen after POSCAR grouping.
+    order = [0, 1, 2, 4, 3, 5] if target == "vasp" else list(range(6))
+    assert reopened["symbols"] == [geometry["symbols"][i] for i in order]
+    for row, original in enumerate(order):
+        assert reopened["positions"][row] == pytest.approx(geometry["positions"][original], abs=1e-6)
+    assert export["binding_site_id"] == reopened["site_ids"][order.index(4)]
     assert export["substrate_site_ids"] == reopened["site_ids"][:2]
     if target == "extxyz":
         assert reopened["metadata"]["site_properties"]["atom_id"] == [31, 32, 33, 34, 41, 42]
