@@ -214,7 +214,8 @@ def diagnose_band(snapshot, top_atoms=3, moment_atoms_1based=None):
     tags = incar_values(snapshot["incar"])
     rows = []
     for image_id, image in sorted(snapshot["images"].items())[1:-1]:
-        history = image.get("history", [])
+        # A failed frame check suppresses its summary in this result only.
+        history = [dict(entry) for entry in image.get("history", [])]
         row = dict(image_id=image_id, atoms=[], history=history, projection_status="unavailable")
         rows.append(row)
         if history:
@@ -242,6 +243,8 @@ def diagnose_band(snapshot, top_atoms=3, moment_atoms_1based=None):
     threshold = float(tags.get("EDIFFG", "0"))
     threshold = -threshold if math.isfinite(threshold) and threshold < 0 else None
     return dict(status="ok" if complete else "partial", images=rows, band_history=_aligned_history(rows),
+                unverified_atom_projections={r["image_id"]: r["projection_status"] for r in rows
+                                             if r["projection_status"] != "verified_against_optimizer_max"},
                 local_moments=_site_moments(rows, snapshot["images"], tags, moment_atoms_1based, top_atoms),
                 common_step=rows[0]["step"] if synchronized else None,
                 magnetization_range_mu_b=[min(magnets), max(magnets)] if synchronized and None not in magnets else None,

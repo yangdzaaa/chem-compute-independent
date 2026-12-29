@@ -516,6 +516,11 @@ def _mark_collected_analysis(parsed, arguments, *, written):
     parsed["files_written"] = written
     parsed["output_collected"] = True
     analysis = parsed.get("analysis_result") or {}
+    if (parsed.get("status") == "partial" and parsed.get("output_parse_scope") == "internal_images"
+            and parsed.get("parser_contract") == "chem_compute_vasp.neb_observation.v1"):
+        # The NEB parser can read every internal image before endpoint
+        # calculations are linked or the path has reached its force threshold.
+        return parsed
     parsed["output_parsed"] = (
         parsed.get("status") in {"ok", "completed"} and bool(analysis)
         and (arguments.get("analysis_kind") != "dos" or bool(analysis.get("plot_data")))

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from chem_compute_core.runtime_support import remote_read_path_blocker
 from chem_compute_ops.project_task_store import latest_task
+from chem_compute_ops.remote_observation import complete_remote_receipt
 from chem_compute_vasp.neb_band import diagnose_band, restart_path
 from chem_mcp_shared import quote_linux, run_remote_snapshot_process
 from mcp_project_context import _project_facade_resolve_local_path, resolve_project_root
@@ -33,17 +34,36 @@ def _remote_band(record, restart, history, inherit):
         target=context["target"], remote_command=command, timeout_seconds=60,
         tool_id="vasp_neb_band_snapshot", side_effect_level="P3_remote_probe",
     )
-    if result.get("stdout_truncated") or result.get("status") != "completed":
-        raise ValueError("neb_snapshot_failed:"+str(result.get("failure_class") or "check_remote_python3"))
-    snapshot = json.loads(result["stdout"])
+    if not isinstance(result, dict) or not complete_remote_receipt(result):
+        failure = result.get("failure_class") if isinstance(result, dict) else None
+        raise ValueError("neb_snapshot_failed:" + str(failure or "incomplete_remote_receipt"))
+    try:
+        snapshot = json.loads(result.get("stdout"))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("neb_snapshot_invalid") from exc
+    if not isinstance(snapshot, dict):
+        raise ValueError("neb_snapshot_invalid")
     if "error" in snapshot:
         raise ValueError(snapshot["error"])
-    inputs = {"INCAR": snapshot["incar"]}
+    incar, images = snapshot.get("incar"), snapshot.get("images")
+    if not isinstance(incar, str) or not isinstance(images, dict):
+        raise ValueError("neb_snapshot_invalid")
+    count = neb_band_reader.declared_image_count(incar)
+    if count is None or set(images) != {f"{i:02d}" for i in range(count + 2)}:
+        raise ValueError("neb_snapshot_invalid:image_sequence")
+    inputs = {"INCAR": incar}
     if inherit:
-        inputs["KPOINTS"] = snapshot["kpoints"]
-    inputs.update({i+"/POSCAR": row["poscar"] for i, row in snapshot["images"].items()})
+        inputs["KPOINTS"] = snapshot.get("kpoints")
+    for image, row in images.items():
+        if not isinstance(row, dict):
+            raise ValueError("neb_snapshot_invalid:" + image)
+        inputs[image + "/POSCAR"] = row.get("poscar")
+    identity = record.get("input_identity") or {}
     for name, text in inputs.items():
-        if hashlib.sha256(text.encode()).hexdigest() != record["input_identity"][name]["sha256"]:
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("neb_snapshot_invalid:" + name)
+        expected = identity.get(name) if isinstance(identity, dict) else None
+        if not isinstance(expected, dict) or hashlib.sha256(text.encode()).hexdigest() != expected.get("sha256"):
             raise ValueError("neb_parent_input_changed:"+name)
     return snapshot
 

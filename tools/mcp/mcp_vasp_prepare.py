@@ -113,8 +113,18 @@ def _reuse_prepared_inputs(intent, resource_plan, *, recompiled=False):
         and not (remote_input_sources or arguments.get("materialize_arguments"))
         and (not input_bundle_arguments or recompiled)
         and (not (recompiled or selection) or previous_plan.get("remote_potential_selection") == selection)
-        and not (arguments.get("neb_path") or arguments.get("candidate_source"))
+        and not arguments.get("candidate_source")
+        and (not arguments.get("neb_path") or (recompiled and intent.neb_contents))
     ):
+        if arguments.get("neb_path"):
+            # The stored local hashes cover the root inputs. Bind the rebuilt
+            # candidate to its manifest and images before the remote dry run,
+            # which independently checks every image and the full input digest.
+            for name, expected_bytes in intent.neb_contents.items():
+                path = local_bundle_path / name
+                if (path.parent.is_symlink() or path.is_symlink() or not path.is_file()
+                        or path.stat().st_size != len(expected_bytes) or path.read_bytes() != expected_bytes):
+                    return None
         # Check local files and re-read the staged inputs before reusing a plan.
         # A missing local file follows normal preparation and yields its usual error.
         local_names = ("INCAR", "KPOINTS", "POSCAR", "POTCAR")
@@ -138,7 +148,7 @@ def _reuse_prepared_inputs(intent, resource_plan, *, recompiled=False):
             from servers.vasp_submission import submit_vasp_job
 
             # Explicit prepare may change the launcher or resources. Pin the
-            # newly rendered script, retaining the previous four input hashes.
+            # newly rendered script, retaining the original input digest.
             # Submit still checks the complete persisted plan independently.
             expected = {
                 **previous_plan,

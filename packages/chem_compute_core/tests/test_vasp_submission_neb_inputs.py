@@ -8,6 +8,7 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from _mcp_test_helpers import import_vasp_server, write_minimal_vasp_input_set
@@ -587,6 +588,73 @@ def test_neb_complete_tree_cannot_mask_failed_transport(neb_inputs, fault, monke
     result = module.inspect_neb_input_tree(args, local)
     assert result["blockers"] == ["neb_input_tree_read_failed"]
     assert not result["input_identity"]
+
+
+@pytest.mark.parametrize("damage", [None, "remote_image", "potcar", "local_image", "manifest", "extra_directory"])
+def test_replan_neb_rechecks_the_frozen_band_without_replacing_remote_potcar(neb_inputs, damage):
+    from mcp_vasp_prepare import _reuse_prepared_inputs
+    from project_neb import neb_candidate_inputs, write_neb_candidate_inputs
+
+    module, _, args, remote, metadata, _, calls = neb_inputs
+    local = remote.parent / "deferred"
+    local.mkdir()
+    for name in ("INCAR", "KPOINTS", "POSCAR"):
+        (local / name).write_bytes((remote / name).read_bytes())
+    path = json.loads((remote / "neb-path.json").read_text())
+    args.update(neb_path=path, local_bundle_dir=str(local), dry_run=True)
+    args["expected_input_identity"].pop("neb-path.json")
+    _, _, bundle, contents = neb_candidate_inputs(
+        args, {"defer_potcar": True}, project_root=local.parent, directory=local,
+    )
+    write_neb_candidate_inputs(local, contents)
+    (remote / "neb-path.json").unlink()
+    first = module.submit_vasp_job(args)
+    assert first["can_submit"], first["blockers"]
+    previous = {key: first.get(key) for key in (
+        "input_sha256", "target", "workdir", "authorized_nodes", "lease_scope_sha256",
+        "script_sha256", "resource_plan_sha256",
+    )}
+    previous.update(
+        local_bundle_dir=str(local), remote_potential_selection={},
+        local_hashes={name: first["input_identity"][name]["sha256"]
+                      for name in ("INCAR", "KPOINTS", "POSCAR", "POTCAR")},
+    )
+    args.pop("expected_input_identity")
+    args["resources"] = {**args["resources"], "ntasks": 4}
+    resource = module.submit_vasp_job(args, plan_only=True)
+    assert resource["resource_plan_sha256"] != previous["resource_plan_sha256"]
+    intent = SimpleNamespace(
+        arguments=args, remote_input_sources={}, nested_preflight={}, input_bundle_arguments=bundle,
+        execute=True, remote_workdir=str(remote), remote_project_execution=True,
+        previous_plan=previous, local_bundle_path=local, neb_contents=contents,
+    )
+    calls.clear()
+    assert _reuse_prepared_inputs(intent, resource) is None
+    if damage == "remote_image":
+        (remote / "01/POSCAR").write_text("changed")
+    elif damage == "potcar":
+        next(row for row in metadata["remote"]["files"] if row["name"] == "POTCAR")["sha256"] = "e" * 64
+    elif damage == "extra_directory":
+        (remote / "03").mkdir()
+    elif damage in {"local_image", "manifest"}:
+        (local / ("01/POSCAR" if damage == "local_image" else "neb-path.json")).write_text("changed")
+    answer = _reuse_prepared_inputs(intent, resource, recompiled=True)
+    if damage in {"local_image", "manifest"}:
+        assert answer is None and not calls
+        return
+    assert answer is not None
+    checked, stages, error = answer
+    assert error is None and not checked["submission_attempted"]
+    assert stages["readback_verified"] is (damage is None)
+    assert stages["remote_staging"]["reused_existing_inputs"] is (damage is None)
+    assert not stages["remote_staging"]["files_written"] and not (local / "POTCAR").exists()
+    assert all(call["tool_id"] == "vasp_neb_input_identity" for call in calls)
+    if not damage:
+        assert len(calls) == 1 and checked["input_sha256"] == previous["input_sha256"]
+        assert checked["script_sha256"] == resource["script_sha256"]
+        assert "01/POSCAR" in checked["input_identity"]
+    else:
+        assert checked["blockers"] and not checked["can_submit"]
 
 
 @pytest.mark.parametrize("neb_inputs", [8, 16, 32], indirect=True)

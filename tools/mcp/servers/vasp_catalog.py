@@ -785,7 +785,7 @@ def neb_tools(_handlers) -> list[ToolSpec]:
     return [
         ToolSpec(
             name="vasp_neb_band_diagnostics",
-            description="Read one NEB band. Choose a recorded remote parent_task_id or local source_dir under project_root. Returns aligned optimizer maxima and atom rankings (eV/Å), OSZICAR magnetization (μB) and recent steps. Partial evidence cannot qualify a barrier.",
+            description="Read one NEB band from a recorded remote parent_task_id or local source_dir under project_root. Returns aligned optimizer maxima and verified atom rankings (eV/Å), unverified_atom_projections by image, OSZICAR magnetization (μB) and recent steps. Partial evidence cannot qualify a barrier.",
             input_schema=object_schema({
                 "project_root": {"type": "string", "minLength": 1},
                 "source_dir": {"type": "string", "minLength": 1},

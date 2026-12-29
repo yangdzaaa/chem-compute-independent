@@ -40,6 +40,7 @@ def band(tmp_path):
 def test_complete_before_partial_and_magnetic_change(band):
     result = diagnose_band(read_band(str(band)), top_atoms=1)
     assert result["status"] == "ok"
+    assert result["unverified_atom_projections"] == {}
     assert result["force_ratio"] == pytest.approx(2.5)
     assert result["magnetization_range_mu_b"] == [1, 2]
     assert result["band_history"][-1]["max_neighbor_delta_mu_b"] == 1
@@ -101,12 +102,23 @@ def test_restart_rejects_ambiguous_image_declarations(band, duplicate):
     assert list(read_band(band)["images"]) == ["00", "01", "02", "03"]
 
 
+def test_incomplete_diagnosis_does_not_erase_a_reusable_optimizer_record(band):
+    snapshot = read_band(str(band))
+    image = snapshot["images"]["01"]
+    frame = image.pop("frame")
+    assert diagnose_band(snapshot)["force_ratio"] is None
+    image["frame"] = frame
+    assert diagnose_band(snapshot)["force_ratio"] == pytest.approx(2.5)
+
+
 def test_misalignment_and_projection_mismatch(band):
     path = band / "01/OUTCAR"
     path.write_text(path.read_text().replace("0.050000", "0.070000"))
     result = diagnose_band(read_band(str(band)))
     assert result["images"][0]["atoms"] == []
     assert result["images"][0]["projection_status"] == "optimizer_mismatch"
+    assert result["unverified_atom_projections"] == {"01": "optimizer_mismatch"}
+    assert result["force_ratio"] == pytest.approx(3.5)
     (band / "02/OSZICAR").write_text(" 3 F= -3 E0= -3\n")
     result = diagnose_band(read_band(str(band)))
     assert result["status"] == "partial" and result["max_optimizer_force_ev_per_ang"] is None

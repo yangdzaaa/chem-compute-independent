@@ -633,6 +633,27 @@ def test_project_operation_result_writes_safe_task_and_energy_figure(tmp_path: P
     assert any(item["type"] == "warning" for item in projection.raw_results)
 
 
+def test_partial_neb_note_reports_internal_images_without_a_barrier(tmp_path: Path) -> None:
+    path = record_project_operation_result(
+        project_root=tmp_path, task_id="unfinished-band", engine="vasp", action="analyze",
+        result={
+            "status": "partial", "output_origin": "collected", "output_parsed": True,
+            "output_parse_scope": "internal_images", "parser_contract": "chem_compute_vasp.neb_observation.v1",
+            "neb_readout": {"common_step": 3, "internal_image_count": 8,
+                            "missing_endpoint_outputs": ["00", "09"], "unconverged_images": ["01"]},
+            "blockers": ["image:00:endpoint_output_missing", "image:01:internal_image_accuracy_not_reached"],
+            "analysis_result": {"status": "partial"},
+        },
+    )
+    projection = ResearchWorkbenchProjection.model_validate_json(path.read_text(encoding="utf-8"))
+    note = projection.tasks[0].stages[0].result_note
+    assert note is not None
+    findings = " ".join(note.findings)
+    assert "第 3 步" in findings and "8 个中间像" in findings and "解析：成功" not in findings
+    assert "未收敛" in findings and "端点" in findings
+    assert any("势垒" in action for action in note.next_actions)
+
+
 def test_vasp_result_distinguishes_import_parse_convergence_forces_and_energy_kind(tmp_path: Path) -> None:
     path = record_project_operation_result(
         project_root=tmp_path,

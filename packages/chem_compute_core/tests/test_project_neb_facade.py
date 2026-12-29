@@ -90,6 +90,48 @@ def _image_data(case):
     return contents, identity
 
 
+@pytest.mark.parametrize("restart", [False, True])
+def test_remote_band_requires_complete_transport_and_exact_image_set(neb_facade, monkeypatch, restart):
+    band = load_mcp_module("servers.vasp_neb_band")
+    contents, identity = _image_data(neb_facade)
+    snapshot = {
+        "incar": "IMAGES = 1\n", "kpoints": "mesh\n0\nGamma\n1 1 1\n",
+        "images": {name[:2]: {"poscar": value.decode()} for name, value in contents.items()},
+    }
+    for name in ("INCAR", "KPOINTS"):
+        identity[name] = {"sha256": hashlib.sha256(snapshot[name.lower()].encode()).hexdigest()}
+    record = {
+        "context": {"engine": "vasp", "backend": "remote", "task_family": "neb",
+                    "target": "cluster.fixture", "remote_root": "/validation",
+                    "remote_workdir": "/validation/band"},
+        "job_ids": ["523"], "input_identity": identity,
+    }
+    good = {"status": "completed", "exit_code": 0, "stdout": json.dumps(snapshot)}
+    monkeypatch.setattr(band, "run_remote_snapshot_process", lambda **kw: receipt)
+    receipt = good
+    assert band._remote_band(record, restart, 3, restart) == snapshot
+    for fault in ({"exit_code": 1}, {"exit_code": False}, {"timed_out": True},
+                  {"stderr_truncated": True}, {"failure_class": "remote_disconnected"}):
+        receipt = {**good, **fault}
+        with pytest.raises(ValueError, match="neb_snapshot_failed"):
+            band._remote_band(record, restart, 3, restart)
+    for incomplete in (None, {"status": "completed", "stdout": good["stdout"]}):
+        receipt = incomplete
+        with pytest.raises(ValueError, match="neb_snapshot_failed"):
+            band._remote_band(record, restart, 3, restart)
+    for broken in (None, {"images": []}, {**snapshot, "images": []},
+                   {**snapshot, "images": {**snapshot["images"], "01": {}}},
+                   {**snapshot, "images": {k: v for k, v in snapshot["images"].items() if k != "01"}},
+                   {**snapshot, "images": {**snapshot["images"], "01": None}}):
+        receipt = {**good, "stdout": json.dumps(broken)}
+        with pytest.raises(ValueError, match="neb_snapshot_invalid"):
+            band._remote_band(record, restart, 3, restart)
+    receipt = good
+    identity["01/POSCAR"]["sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="neb_parent_input_changed:01/POSCAR"):
+        band._remote_band(record, restart, 3, restart)
+
+
 def test_neb_potcar_verifies_remote_images_without_local_manifest(neb_facade, monkeypatch):
     case = neb_facade
     contents, identity = _image_data(case)
@@ -540,6 +582,78 @@ def test_neb_nested_collection_reaches_actual_parser_and_reuses_retained_bytes(n
         assert result["scientific_qualification_passed"] is False
         assert result["publication_ready"] is False
     assert case.calls == calls
+
+
+@pytest.mark.parametrize("separate_endpoints,unfinished", [(True, True), (True, False), (False, True)])
+def test_neb_readable_images_remain_diagnostic_only(neb_collection, separate_endpoints, unfinished):
+    case = neb_collection
+    if separate_endpoints:
+        for image in ("00", "02"):
+            for name in ("OUTCAR", "OSZICAR"):
+                case.contents.pop(f"{image}/{name}")
+    if unfinished:
+        case.contents["01/OUTCAR"] = case.contents["01/OUTCAR"].replace(b"reached required accuracy", b"")
+    case.collection_arguments["artifact_names"] = list(case.contents)
+    collected = case.server.chem_compute_project_collect(case.collection_arguments)
+    assert collected["vasp_collection"]["collection_status"] == "completed"
+    calls = list(case.calls)
+    result = case.server.chem_compute_project_analyze(case.collection_arguments)
+    assert result["status"] == "partial"
+    assert result["output_parsed"] is True and result["output_parse_scope"] == "internal_images"
+    assert result["neb_readout"] == {
+        "common_step": 7, "internal_image_count": 1,
+        "missing_endpoint_outputs": ["00", "02"] if separate_endpoints else [],
+        "unconverged_images": ["01"] if unfinished else [],
+    }
+    assert Path(result["source_dir"]).samefile(case.output)
+    assert result["analysis_result"]["images"][1]["final_energy_ev"] == pytest.approx(-255.97297811)
+    assert result["blockers"] and set(result["blockers"]) == set(result["analysis_result"]["parser_blockers"])
+    assert result["scientific_qualification_passed"] is False and result["publication_ready"] is False
+    assert "势垒" in result["next_step"]
+    assert case.calls == calls
+
+
+@pytest.mark.parametrize("fault", ["bad_force", "bad_incar", "pending_scf", "fatal"])
+def test_neb_diagnostic_scope_rejects_damaged_image_or_ambiguous_input(neb_collection, fault):
+    case = neb_collection
+    for image in ("00", "02"):
+        for name in ("OUTCAR", "OSZICAR"):
+            case.contents.pop(f"{image}/{name}")
+    if fault == "bad_force":
+        case.contents["01/OUTCAR"] = case.contents["01/OUTCAR"].replace(b"TOTAL-FORCE", b"broken")
+    elif fault == "bad_incar":
+        case.contents["INCAR"] += b"\nIMAGES=2;IMAGES=1\n"
+    elif fault == "pending_scf":
+        case.contents["01/OSZICAR"] += b"\n DAV:   1    -3.0   0.1\n"
+    else:
+        case.contents["01/OUTCAR"] += b"\n BRMIX: very serious problems\n"
+    case.collection_arguments["artifact_names"] = list(case.contents)
+    case.server.chem_compute_project_collect(case.collection_arguments)
+    result = case.server.chem_compute_project_analyze(case.collection_arguments)
+    assert result["status"] == "blocked" and result["blockers"]
+    assert not result.get("output_parsed") and "neb_readout" not in result
+
+
+def test_neb_only_aligned_finite_rows_are_readable(neb_collection):
+    from mcp_vasp_parse import _neb_internal_readout
+
+    case = neb_collection
+    case.contents.pop("00/OSZICAR")
+    case.contents.pop("00/OUTCAR")
+    case.collection_arguments["artifact_names"] = list(case.contents)
+    case.server.chem_compute_project_collect(case.collection_arguments)
+    result = case.server.chem_compute_project_analyze(case.collection_arguments)
+    observation = result["analysis_result"]
+    initial, middle, final = observation["images"]
+    second = dict(middle, image_id="02")
+    ids = ["00", "01", "02", "03"]
+    observation = {**observation, "images": [initial, middle, second, dict(final, image_id="03")]}
+    assert _neb_internal_readout(observation, ids)["internal_image_count"] == 2
+    for fault in ({"ionic_step": 8}, {"ionic_step": True}, {"max_force_ev_per_ang": None},
+                  {"final_energy_ev": float("nan")}, {"runtime_fatal_status": "observed"},
+                  {"role": "final"}, {"image_id": "01"}):
+        observation["images"][2] = {**second, **fault}
+        assert _neb_internal_readout(observation, ids) is None
 
 
 def test_neb_local_import_reaches_actual_parser_with_optional_missing_root_files(neb_collection):

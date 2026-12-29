@@ -133,7 +133,20 @@ def _operation_note(
             else:
                 result_note.findings.insert(0, f"来源：{origin}；已绑定输出文件：{len(files)} 个。")
             parser_contract = result.get("parser_contract")
-            if result.get("output_parsed") is True and isinstance(parser_contract, str):
+            if result.get("output_parsed") is True and result.get("output_parse_scope") == "internal_images":
+                readout = result.get("neb_readout")
+                readout = readout if isinstance(readout, Mapping) else {}
+                step, count = readout.get("common_step"), readout.get("internal_image_count")
+                message = "仅解析了 NEB 中间像。"
+                if type(step) is int and step > 0 and type(count) is int and count > 0:
+                    message = f"已读取第 {step} 步的 {count} 个中间像。"
+                if readout.get("missing_endpoint_outputs"):
+                    message += "本次输出缺少端点结果。"
+                if readout.get("unconverged_images"):
+                    message += "路径仍有中间像未收敛。"
+                result_note.findings.insert(1, message)
+                result_note.next_actions.insert(0, "核对独立端点计算和路径收敛情况，暂不能报告势垒。")
+            elif result.get("output_parsed") is True and isinstance(parser_contract, str):
                 result_note.findings.insert(1, f"解析：成功（{parser_contract}）。")
             elif result.get("output_parsed") is not True:
                 result_note.findings.insert(1, "解析：尚未确认。")

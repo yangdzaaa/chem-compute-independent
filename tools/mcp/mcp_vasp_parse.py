@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -328,6 +329,44 @@ def _restore_neb_images(project_root, task_id, collection, snapshot):
     return restored
 
 
+def _neb_internal_readout(observation: JsonDict, image_ids: list[str]) -> JsonDict | None:
+    """Expose a same-step diagnostic without accepting a barrier or a damaged snapshot."""
+    if observation.get("status") != "partial" or len(image_ids) < 3:
+        return None
+    rows = observation.get("images") or []
+    if (len(rows) != len(image_ids) or any(not isinstance(row, dict) for row in rows)
+            or [row.get("image_id") for row in rows] != image_ids):
+        return None
+    step = rows[1].get("ionic_step")
+    if type(step) is not int or step < 1:
+        return None
+    missing, unfinished, reasons = [], [], []
+    for i, row in enumerate(rows):
+        image = image_ids[i]
+        role = "initial" if i == 0 else "final" if i == len(rows) - 1 else "internal"
+        if row.get("role") != role:
+            return None
+        if role == "internal":
+            if (type(row.get("ionic_step")) is not int or row["ionic_step"] != step
+                    or row.get("runtime_fatal_status") != "none_observed"
+                    or row.get("required_accuracy") not in ("reached", "not_reached")):
+                return None
+            for key in ("final_energy_ev", "max_force_ev_per_ang"):
+                value = row.get(key)
+                if type(value) not in (int, float) or not math.isfinite(value):
+                    return None
+            if row["required_accuracy"] == "not_reached":
+                unfinished.append(image)
+                reasons.append(f"image:{image}:internal_image_accuracy_not_reached")
+        elif row.get("parser_blockers") == ["endpoint_output_missing"]:
+            missing.append(image)
+            reasons.append(f"image:{image}:endpoint_output_missing")
+    if not reasons or reasons != observation.get("parser_blockers"):
+        return None
+    return {"common_step": step, "internal_image_count": len(rows) - 2,
+            "missing_endpoint_outputs": missing, "unconverged_images": unfinished}
+
+
 def _project_facade_vasp_parse_neb_outputs(arguments: JsonDict, *, project_root: Path, task_id: str, workdir: Path, output_dir: Path, backend: str, execute_requested: bool, collection: JsonDict | None, delegate) -> JsonDict:
     from output_identity import verified_output_snapshot
     from project_neb import safe_neb_artifact_name
@@ -345,15 +384,18 @@ def _project_facade_vasp_parse_neb_outputs(arguments: JsonDict, *, project_root:
             relative_root=output_dir,
         ) as snapshot:
             from chem_compute_vasp.calculation_analysis import incar_values
+            from chem_compute_vasp.neb_band_reader import declared_image_count
 
             prepared = _restore_neb_images(project_root, task_id, collection, snapshot) if collection else {}
             incar_path = snapshot.directory / "INCAR"
-            incar = incar_values(incar_path.read_text()) if incar_path.is_file() else {}
+            incar_text = incar_path.read_text() if incar_path.is_file() else ""
+            incar = incar_values(incar_text)
+            declared = declared_image_count(incar_text)
             image_ids = sorted(
                 (child.name for child in snapshot.directory.iterdir() if child.is_dir() and child.name.isdigit()),
                 key=int,
             )
-            if "IMAGES" in incar and incar["IMAGES"] != str(len(image_ids) - 2):
+            if declared is not None and declared != len(image_ids) - 2:
                 raise ValueError("neb_images_incar_mismatch")
             if image_ids != [f"{index:02d}" for index in range(len(image_ids))]:
                 raise ValueError("neb_collected_path_missing_or_misnumbered_images")
@@ -388,8 +430,9 @@ def _project_facade_vasp_parse_neb_outputs(arguments: JsonDict, *, project_root:
             observation = _project_facade_result_payload(delegated)
             blockers = list(observation.get("parser_blockers") or [])
             complete = observation.get("status") == "completed" and not blockers
+            readout = _neb_internal_readout(observation, image_ids)
             payload = {
-                "status": "ok" if complete else "blocked",
+                "status": "ok" if complete else "partial" if readout else "blocked",
                 "blockers": blockers or ([] if complete else ["neb_parser_observation_incomplete"]),
                 "scientific_warnings": ["neb_parser_success_is_not_barrier_qualification"],
             }
@@ -405,6 +448,7 @@ def _project_facade_vasp_parse_neb_outputs(arguments: JsonDict, *, project_root:
                 execute_requested=execute_requested,
                 extra={
                     "analysis_result": observation,
+                    "source_dir": str(output_dir),
                     "output_identity": snapshot.identity,
                     "output_origin": snapshot.origin,
                     "parser_contract": "chem_compute_vasp.neb_observation.v1",
@@ -413,7 +457,12 @@ def _project_facade_vasp_parse_neb_outputs(arguments: JsonDict, *, project_root:
                     "analyze_executed": True,
                     "source_mode": "real.local",
                     "output_collected": True,
-                    "output_parsed": complete,
+                    "output_parsed": complete or readout is not None,
+                    **({
+                        "output_parse_scope": "internal_images",
+                        "neb_readout": readout,
+                        "next_step": "已解析同一步的中间像。请核对两端独立任务的能量和路径收敛情况。暂不能报告势垒。",
+                    } if readout else {}),
                     "scientific_qualification_passed": False,
                     "publication_ready": False,
                     **({"vasp_collection": collection} if collection is not None else {}),

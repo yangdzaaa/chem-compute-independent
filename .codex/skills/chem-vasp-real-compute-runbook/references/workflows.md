@@ -418,13 +418,17 @@ An unreadable PROCAR header leaves the independent DOS and band edges available.
 {"server":"vasp","tool":"vasp_neb_band_diagnostics","arguments":{"project_root":"/project","source_dir":"03_计算/band_01","history_steps":3,"top_atoms":3,"moment_atoms_1based":[1]}}
 ```
 
-出现 `latest_complete_neb_frame_unverified` 时逐图像复查同一步的 TOTEN 与 F、零展宽能与 E0，并核对实际打印的优化器力。能量冲突时不可用该力证明路径收敛。能垒复核要求中间图像的正整数步号一致，独立端点可以来自不同步号。缺图、缺投影力或路径未收敛时保留诊断，不能用最高图像替代合格鞍点。
+出现 `latest_complete_neb_frame_unverified` 时逐图像复查同一步的 TOTEN 与 F、零展宽能与 E0，并核对实际打印的优化器力。能量冲突时不可用该力证明路径收敛。`unverified_atom_projections` 按图像列出无法给出原子排名的原因。`optimizer_mismatch` 表示重建力与打印值不符，仍可查看同步的优化器力。能垒复核要求中间图像的正整数步号一致，独立端点可以来自不同步号。缺图、缺投影力或路径未收敛时保留诊断，不能用最高图像替代合格鞍点。
 
 moment_atoms_1based 选取 1–32 个 POSCAR 序号，省略时每图取绝对局域磁矩最大的 top_atoms 个。images[].local_moments.atoms 的 history_mu_b 按该图 history 步号排列，delta_mu_b 是最新步减前一步，neighbor_delta_mu_b 是当前图像减同一步的前一张中间图像。根级 local_moments 在所有原子中找出相邻两步和同一步相邻图像的最大绝对变化，保留后者减前者的符号。核对 observed_images 和 missing_images，缺测时仅比较有完整数据的相邻对。仅读取共线 OUTCAR magnetization (x) 的 tot 列，缺失或非共线时不以总磁矩代替。按 [VASP LORBIT](https://www.vasp.at/wiki/index.php/LORBIT) 在相同投影设置与原子对应下作定性比较。
 
 仅同一步齐全时报告优化器最大力、峰值图像和负 EDIFFG 的比值。原始力包含固定原子。普通固定晶胞 NEB 用打印的切线与平行分量重建活动方向力，按 1 起始原子序号返回排名，最大值和打印值相差超过 0.00005 eV/Å 时不返回排名。该容差只用于核对打印舍入。攀爬图像、双重投影和变胞不套用普通投影。参见 [VASP NEB](https://www.vasp.at/wiki/index.php/Nudged_elastic_bands) 和 ASE 的 ImprovedTangentMethod.add_image_force。history 中的 mag 是 OSZICAR 标量总磁矩（μB），对比相邻步差和同一步跨图像范围，缺值保留未知。磁矩跳变需复查自旋态，不能据此判定局域翻转、鞍点或势垒。
 
 ## 路径续算
+
+若仅修改尚未提交任务的分区或资源，用原任务、目录和 `neb_path` 重新调用 `chem_compute_project_prepare`，说明 `input_revision_reason`。复核当前授权、本地清单、编号结构及远端全部输入摘要。`reused_existing_inputs=true` 和 `files_written=false` 表示沿用原输入。提交时绑定新计划的 `expected_input_identity`，无需重传路径。提交状态不明时先对账。已运行的路径按下文建立独立续算任务。
+
+当 `chem_compute_project_analyze` 返回 `partial`、`output_parsed=true` 和 `output_parse_scope=internal_images` 时，在 `source_dir` 查看已核实的文件。`neb_readout` 给出共同步号、中间像数、缺独立输出的端点和未收敛的中间像。保留两端独立任务的结果，核对端点和路径收敛后再评估势垒。远端快照失败或截断时重新读取，缺图、混步或身份不符时先核对原任务。
 
 修改精度后从完整路径重新准备时，核对父任务终态和各图像最近一步，使用新任务与新目录。远端仍将 source_dir 换为 parent_task_id。expected_step 绑定各 OSZICAR 最后完整步，CONTCAR 本身没有步号。用两端 POSCAR 和全部中间 CONTCAR，保持原子顺序、晶胞和整原子固定约束，不插值。缺图、混步、部分方向约束或文件变化时停止，先检查来源。inherit_settings=true 继承父 INCAR 和规则网格，按明确覆盖项重新编译，须为干净电子起点。默认 false 用新输入配方，适用于另选网格。复核物理方法、并行参数、POTCAR 和端点参照，勿混用不同精度的能量。下列数值仅作示例。预览后按授权执行 prepare，再以同一子任务提交，不复用父作业号。
 
